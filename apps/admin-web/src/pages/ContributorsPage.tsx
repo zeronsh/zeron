@@ -11,6 +11,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@ui-sdk/solid/select";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@ui-sdk/solid/tooltip";
 import { createEffect, createMemo, createSignal, For, Show } from "solid-js";
 import { fetchContributorsApi } from "../api";
 import {
@@ -26,10 +27,10 @@ import {
   ChevronDownIcon,
   CloseIcon,
   FlameIcon,
+  GitHubIcon,
   MenuIcon,
   RefreshIcon,
   SearchIcon,
-  TrophyIcon,
   UsersIcon,
 } from "../icons";
 import type {
@@ -37,7 +38,6 @@ import type {
   ContributorListResponse,
   ContributorRange,
   ContributorSort,
-  ContributorSummary,
   ContributorWeeklyBucket,
 } from "../types";
 import { gradeToneClass } from "./PullRequestsPage";
@@ -50,11 +50,11 @@ interface ContributorsPageProps {
 
 const ALL_SENTINEL = "__all__";
 
-const RANGE_OPTIONS: { value: ContributorRange; label: string }[] = [
-  { value: "7d", label: "7d" },
-  { value: "30d", label: "30d" },
-  { value: "90d", label: "90d" },
-  { value: "all", label: "All" },
+const RANGE_OPTIONS: { value: ContributorRange; label: string; crumb: string }[] = [
+  { value: "7d", label: "7d", crumb: "Last 7 days" },
+  { value: "30d", label: "30d", crumb: "Last 30 days" },
+  { value: "90d", label: "90d", crumb: "Last 90 days" },
+  { value: "all", label: "All", crumb: "All time" },
 ];
 
 const SORT_OPTIONS: { value: ContributorSort; label: string }[] = [
@@ -65,6 +65,14 @@ const SORT_OPTIONS: { value: ContributorSort; label: string }[] = [
   { value: "cost", label: "Highest AI spend" },
   { value: "recent", label: "Recently active" },
 ];
+
+export function gradeTextToneClass(grade: string | null | undefined): string {
+  if (!grade) return "";
+  if (grade.startsWith("A")) return "grade-text-a";
+  if (grade.startsWith("B")) return "grade-text-b";
+  if (grade.startsWith("C")) return "grade-text-c";
+  return "grade-text-df";
+}
 
 export function ContributorAvatar(props: {
   src: string | null;
@@ -86,7 +94,10 @@ export function ContributorAvatar(props: {
   );
 }
 
-export function GradeDistributionBar(props: { counts: ContributorGradeCounts }) {
+export function GradeDistributionBar(props: {
+  counts: ContributorGradeCounts;
+  compact?: boolean;
+}) {
   const segments = createMemo(() => {
     const c = props.counts;
     const total = c.aPlus + c.a + c.b + c.c + c.d + c.f;
@@ -108,8 +119,8 @@ export function GradeDistributionBar(props: { counts: ContributorGradeCounts }) 
   });
 
   return (
-    <div class="grade-dist-wrap">
-      <div class="grade-dist-bar" role="img" aria-label="Grade distribution">
+    <div class={{ "grade-dist-wrap": true, compact: Boolean(props.compact) }}>
+      <div class="grade-dist-bar" role="img" aria-label="Review grade distribution">
         <Show
           when={segments().total > 0}
           fallback={<span class="grade-dist-empty" style={{ width: "100%" }} />}
@@ -120,7 +131,7 @@ export function GradeDistributionBar(props: { counts: ContributorGradeCounts }) 
                 <span
                   class={`grade-dist-seg ${seg.cls}`}
                   style={{ width: `${(seg.count / segments().total) * 100}%` }}
-                  title={`${seg.label}: ${seg.count} (${seg.pct}%)`}
+                  title={`${seg.label}: ${seg.count} PR${seg.count === 1 ? "" : "s"} (${seg.pct}%)`}
                 />
               </Show>
             )}
@@ -130,14 +141,14 @@ export function GradeDistributionBar(props: { counts: ContributorGradeCounts }) 
       <div class="grade-dist-legend">
         <For each={segments().items}>
           {(seg) => (
-            <div class={{ "grade-legend-item": true, muted: seg.count === 0 }}>
+            <span
+              class={{ "grade-legend-item": true, muted: seg.count === 0 }}
+              title={`${seg.label}: ${seg.count} (${seg.pct}%)`}
+            >
               <span class={`grade-legend-dot ${seg.cls}`} />
               <span class="grade-legend-label">{seg.label}</span>
               <span class="grade-legend-val mono tabular">{seg.count}</span>
-              <Show when={segments().total > 0 && seg.count > 0}>
-                <span class="grade-legend-pct tabular">{seg.pct}%</span>
-              </Show>
-            </div>
+            </span>
           )}
         </For>
       </div>
@@ -157,23 +168,23 @@ function WeeklySparkline(props: { buckets: readonly ContributorWeeklyBucket[] })
   return (
     <svg
       class="contrib-sparkline"
-      viewBox="0 0 80 22"
-      width="80"
-      height="22"
+      viewBox="0 0 72 20"
+      width="72"
+      height="20"
       aria-label="8-week PR trend"
     >
       <For each={props.buckets}>
         {(b, idx) => {
-          const x = () => idx() * 10 + 1;
-          const totalH = () => (b.total > 0 ? Math.max(3, Math.round((b.total / maxVal()) * 18)) : 2);
+          const x = () => idx() * 9 + 1;
+          const totalH = () => (b.total > 0 ? Math.max(3, Math.round((b.total / maxVal()) * 16)) : 2);
           const mergedH = () =>
-            b.merged > 0 ? Math.max(3, Math.round((b.merged / maxVal()) * 18)) : 0;
+            b.merged > 0 ? Math.max(3, Math.round((b.merged / maxVal()) * 16)) : 0;
           return (
             <g>
               <rect
                 x={x()}
-                y={20 - totalH()}
-                width="7"
+                y={18 - totalH()}
+                width="6"
                 height={totalH()}
                 rx="1.5"
                 class={b.total > 0 ? "spark-bar-total" : "spark-bar-empty"}
@@ -181,8 +192,8 @@ function WeeklySparkline(props: { buckets: readonly ContributorWeeklyBucket[] })
               <Show when={mergedH() > 0}>
                 <rect
                   x={x()}
-                  y={20 - mergedH()}
-                  width="7"
+                  y={18 - mergedH()}
+                  width="6"
                   height={mergedH()}
                   rx="1.5"
                   class="spark-bar-merged"
@@ -209,7 +220,6 @@ export function ContributorsPage(props: ContributorsPageProps) {
   const [loading, setLoading] = createSignal(true);
   const [error, setError] = createSignal<string | null>(null);
 
-  // Debounce search input
   createEffect(
     () => searchDraft(),
     (draft) => {
@@ -219,7 +229,6 @@ export function ContributorsPage(props: ContributorsPageProps) {
     },
   );
 
-  // Fetch contributor leaderboard
   createEffect(
     () => ({
       range: range(),
@@ -258,7 +267,12 @@ export function ContributorsPage(props: ContributorsPageProps) {
   );
 
   const items = () => data()?.items ?? [];
-  const summary = () => data()?.summary;
+  const summary = () => data()?.summary ?? null;
+
+  const rangeCrumb = createMemo(
+    () => RANGE_OPTIONS.find((r) => r.value === range())?.crumb ?? "Last 90 days",
+  );
+
   const repoOptions = createMemo(() => {
     const opts = [{ value: ALL_SENTINEL, label: "All repositories" }];
     for (const r of data()?.repos ?? []) {
@@ -266,18 +280,6 @@ export function ContributorsPage(props: ContributorsPageProps) {
     }
     return opts;
   });
-
-  // Top-3 podium ordered [2nd, 1st, 3rd] for classic stepped podium visual
-  const podiumOrder = createMemo(() => {
-    const list = items();
-    const top3: { rank: 1 | 2 | 3; person: ContributorSummary }[] = [];
-    if (list[1]) top3.push({ rank: 2, person: list[1] });
-    if (list[0]) top3.push({ rank: 1, person: list[0] });
-    if (list[2]) top3.push({ rank: 3, person: list[2] });
-    return top3;
-  });
-
-  const runnersUp = createMemo(() => items().slice(3, 10));
 
   const maxTotalPrs = createMemo(() => {
     let m = 1;
@@ -293,7 +295,7 @@ export function ContributorsPage(props: ContributorsPageProps) {
 
   return (
     <div class="page-view contributors-page">
-      {/* Header */}
+      {/* 52px Page Header (matches PullRequestsPage & ErrorsPage) */}
       <header class="page-header">
         <div class="page-header-left">
           <button
@@ -304,18 +306,17 @@ export function ContributorsPage(props: ContributorsPageProps) {
           >
             <MenuIcon size={15} />
           </button>
-          <h1 class="page-title">Contributors</h1>
-          <Show when={summary()}>
-            {(s) => (
-              <span class="page-count-pill mono tabular">
-                {formatCount(s().totalContributors)}
-              </span>
-            )}
-          </Show>
+
+          <div class="page-breadcrumb">
+            <h1 class="page-title">Contributors</h1>
+            <span class="page-crumb-sep" aria-hidden="true">/</span>
+            <span class="page-crumb-sub">{rangeCrumb()}</span>
+          </div>
         </div>
 
         <div class="page-header-right">
           <SegmentedControl
+            class="seg-sans"
             value={range()}
             onValueChange={(v) => {
               if (v) setRange(v as ContributorRange);
@@ -330,194 +331,277 @@ export function ContributorsPage(props: ContributorsPageProps) {
             </For>
           </SegmentedControl>
 
-          <button
-            type="button"
-            class="btn btn-xs"
-            disabled={loading()}
-            onClick={() => setRefreshTick((n) => n + 1)}
-          >
-            <RefreshIcon size={12} class={loading() ? "spin" : undefined} />
-            <span>Refresh</span>
-          </button>
+          <Tooltip delay={350}>
+            <TooltipTrigger
+              render={(tProps) => (
+                <button
+                  {...tProps}
+                  type="button"
+                  class="btn btn-ghost btn-icon"
+                  aria-label="Refresh contributors"
+                  disabled={loading()}
+                  onClick={() => setRefreshTick((n) => n + 1)}
+                >
+                  <RefreshIcon size={14} class={loading() ? "spin" : undefined} />
+                </button>
+              )}
+            />
+            <TooltipContent side="bottom">Refresh</TooltipContent>
+          </Tooltip>
         </div>
       </header>
 
-      {/* Main Scroll Area */}
-      <div class="contributors-scroll">
-        <Show when={error()}>
-          {(err) => <div class="inline-alert inline-alert-danger">{err()}</div>}
-        </Show>
+      {/* Open Typographic Overview Band (zero boxes, matches ErrorsPage & PullRequestsPage) */}
+      <section class="overview-band contrib-overview-band" aria-label="Contributors summary">
+        <div class="metrics-row">
+          <div class="metric-item">
+            <span class="metric-label">Contributors</span>
+            <div class="metric-value-stack">
+              <span class="metric-value tabular">
+                {summary() ? formatCount(summary()!.totalContributors) : "—"}
+              </span>
+              <Show when={summary()}>
+                {(s) => (
+                  <span class="metric-sub tabular">{formatCount(s().totalPrs)} PRs</span>
+                )}
+              </Show>
+            </div>
+          </div>
 
-        {/* Summary KPI Strip */}
+          <div
+            class="metric-item"
+            title={
+              summary()
+                ? `${summary()!.mergedPrs} merged · ${summary()!.openPrs} open · ${summary()!.closedUnmergedPrs} closed unmerged`
+                : undefined
+            }
+          >
+            <span class="metric-label">Merged</span>
+            <div class="metric-value-stack">
+              <span class="metric-value tabular">
+                {summary() ? formatCount(summary()!.mergedPrs) : "—"}
+              </span>
+              <Show when={summary()?.mergeRate !== null && summary()?.mergeRate !== undefined}>
+                <span class="metric-sub tabular">{summary()!.mergeRate}%</span>
+              </Show>
+            </div>
+          </div>
+
+          <div
+            class="metric-item"
+            title={
+              summary()
+                ? `Average review score across ${summary()!.reviewedPrs} reviewed PRs`
+                : undefined
+            }
+          >
+            <span class="metric-label">Avg grade</span>
+            <div class="metric-value-stack">
+              <span
+                class={`metric-value tabular ${gradeTextToneClass(summary()?.avgGrade)}`}
+              >
+                {summary()?.avgGrade ?? "—"}
+              </span>
+              <Show when={summary()?.avgScore !== null && summary()?.avgScore !== undefined}>
+                <span class="metric-sub tabular">
+                  {summary()!.avgScore!.toFixed(2)} / 5
+                </span>
+              </Show>
+            </div>
+          </div>
+
+          <div
+            class="metric-item"
+            title={
+              summary()
+                ? `Findings: ${summary()!.findings.p0} P0 · ${summary()!.findings.p1} P1 · ${summary()!.findings.p2} P2`
+                : undefined
+            }
+          >
+            <span class="metric-label">Clean rate</span>
+            <div class="metric-value-stack">
+              <span class="metric-value tabular">
+                {summary()?.cleanRate !== null && summary()?.cleanRate !== undefined
+                  ? `${summary()!.cleanRate}%`
+                  : "—"}
+              </span>
+              <Show when={summary() && summary()!.findings.total > 0}>
+                <span class="metric-sub tabular">
+                  {summary()!.findings.p0} P0 · {summary()!.findings.p1} P1 ·{" "}
+                  {summary()!.findings.p2} P2
+                </span>
+              </Show>
+            </div>
+          </div>
+
+          <div
+            class="metric-item"
+            title={
+              summary() && summary()!.totalTokens > 0
+                ? `${formatExactCount(summary()!.totalTokens)} total tokens`
+                : undefined
+            }
+          >
+            <span class="metric-label">AI spend</span>
+            <div class="metric-value-stack">
+              <span class="metric-value tabular">
+                {summary() && (summary()!.totalCostUsd > 0 || summary()!.totalTokens > 0)
+                  ? formatUsd(summary()!.totalCostUsd)
+                  : "—"}
+              </span>
+              <Show when={summary() && summary()!.totalTokens > 0}>
+                <span class="metric-sub tabular">
+                  {summary()!.costPerPr !== null
+                    ? `${formatUsd(summary()!.costPerPr!)}/PR · `
+                    : ""}
+                  {formatTokens(summary()!.totalTokens)} tok
+                </span>
+              </Show>
+            </div>
+          </div>
+        </div>
+
+        {/* Inline Borderless Grade Distribution Widget (matches ErrorsPage activity chart slot) */}
         <Show when={summary()}>
           {(s) => (
-            <div class="contrib-kpi-strip">
-              <div class="contrib-kpi-card">
-                <div class="contrib-kpi-label">Contributors</div>
-                <div class="contrib-kpi-value tabular">{formatCount(s().totalContributors)}</div>
-                <div class="contrib-kpi-sub tabular">
-                  {formatCount(s().totalPrs)} synced PR{s().totalPrs === 1 ? "" : "s"}
-                </div>
+            <div class="contrib-grade-widget">
+              <div class="activity-chart-head">
+                <span class="activity-chart-label">Review grades</span>
+                <span class="activity-chart-readout">
+                  {formatCount(s().reviewedPrs)} / {formatCount(s().totalPrs)} reviewed
+                </span>
               </div>
-
-              <div class="contrib-kpi-card">
-                <div class="contrib-kpi-label">Merged PRs</div>
-                <div class="contrib-kpi-value tabular">
-                  <span>{formatCount(s().mergedPrs)}</span>
-                  <Show when={s().mergeRate !== null}>
-                    <span class="contrib-kpi-pill pill-success">{s().mergeRate}%</span>
-                  </Show>
-                </div>
-                <div class="contrib-kpi-sub tabular">
-                  {formatCount(s().openPrs)} open · {formatCount(s().closedUnmergedPrs)} closed
-                </div>
-              </div>
-
-              <div class="contrib-kpi-card">
-                <div class="contrib-kpi-label">Avg Review Grade</div>
-                <div class="contrib-kpi-value tabular">
-                  <Show
-                    when={s().avgGrade}
-                    fallback={<span class="text-muted">—</span>}
-                  >
-                    {(g) => (
-                      <span class={`grade-pill ${gradeToneClass(g())}`}>
-                        <strong>{g()}</strong>
-                        <Show when={s().avgScore !== null}>
-                          <span>{s().avgScore!.toFixed(2)}/5</span>
-                        </Show>
-                      </span>
-                    )}
-                  </Show>
-                </div>
-                <div class="contrib-kpi-sub tabular">
-                  {formatCount(s().reviewedPrs)} reviewed PR{s().reviewedPrs === 1 ? "" : "s"}
-                </div>
-              </div>
-
-              <div class="contrib-kpi-card">
-                <div class="contrib-kpi-label">Clean Rate (A/A+)</div>
-                <div class="contrib-kpi-value tabular">
-                  {s().cleanRate !== null ? `${s().cleanRate}%` : "—"}
-                </div>
-                <div class="contrib-kpi-sub tabular">
-                  {s().findings.p0} P0 · {s().findings.p1} P1 · {s().findings.p2} P2
-                </div>
-              </div>
-
-              <div class="contrib-kpi-card">
-                <div class="contrib-kpi-label">AI Review Spend</div>
-                <div class="contrib-kpi-value mono tabular">
-                  {formatUsd(s().totalCostUsd)}
-                </div>
-                <div class="contrib-kpi-sub mono tabular">
-                  {s().costPerPr !== null ? `${formatUsd(s().costPerPr)}/PR · ` : ""}
-                  {formatTokens(s().totalTokens)} tok
-                </div>
-              </div>
+              <GradeDistributionBar counts={s().gradeCounts} compact />
             </div>
           )}
         </Show>
+      </section>
 
-        {/* Filter Toolbar */}
-        <div class="contrib-toolbar">
-          <div class="search-box contrib-search-box">
-            <SearchIcon size={13} class="search-icon" />
+      {/* Single-Row Native Filter & Search Bar */}
+      <div class="filter-bar" role="region" aria-label="Filter contributors">
+        <div class="filter-bar-left">
+          <div class="inline-search">
+            <SearchIcon size={13} class="inline-search-icon" />
             <input
-              type="text"
-              class="search-input"
-              placeholder="Search @contributor or repo…"
+              type="search"
+              class="inline-search-input"
+              placeholder="Filter @contributor or repo…"
+              aria-label="Filter contributors"
               value={searchDraft()}
               onInput={(e) => setSearchDraft(e.currentTarget.value)}
             />
-            <Show when={searchDraft()}>
+            <Show when={searchDraft().length > 0}>
               <button
                 type="button"
-                class="search-clear"
+                class="search-clear-btn"
                 aria-label="Clear search"
                 onClick={() => {
                   setSearchDraft("");
                   setSearchQuery("");
                 }}
               >
-                <CloseIcon size={11} />
+                <CloseIcon size={12} />
               </button>
             </Show>
           </div>
 
-          <div class="contrib-toolbar-right">
-            <Select
-              value={repo() || ALL_SENTINEL}
-              onValueChange={(v) => setRepo(!v || v === ALL_SENTINEL ? "" : v)}
-            >
-              <SelectTrigger class="sort-select-trigger" aria-label="Filter by repository">
-                <SelectValue>{repo() || "All repositories"}</SelectValue>
-                <ChevronDownIcon size={11} />
-              </SelectTrigger>
-              <SelectContent>
-                <For each={repoOptions()}>
-                  {(opt) => (
-                    <SelectItem value={opt.value}>
-                      <SelectItemIndicator>
-                        <CheckIcon size={12} />
-                      </SelectItemIndicator>
-                      <span>{opt.label}</span>
-                    </SelectItem>
-                  )}
-                </For>
-              </SelectContent>
-            </Select>
-
-            <Select
-              value={sort()}
-              onValueChange={(v) => {
-                if (v) setSort(v as ContributorSort);
+          <Select
+            value={repo() || ALL_SENTINEL}
+            items={repoOptions()}
+            modal={false}
+            onValueChange={(v) => setRepo(!v || v === ALL_SENTINEL ? "" : v)}
+          >
+            <SelectTrigger
+              class={{
+                "facet-select-trigger": true,
+                active: Boolean(repo()),
               }}
+              aria-label="Filter by repository"
             >
-              <SelectTrigger class="sort-select-trigger" aria-label="Sort contributors">
-                <SelectValue>
-                  {SORT_OPTIONS.find((s) => s.value === sort())?.label ?? "Most merged"}
-                </SelectValue>
-                <ChevronDownIcon size={11} />
-              </SelectTrigger>
-              <SelectContent>
-                <For each={SORT_OPTIONS}>
-                  {(opt) => (
-                    <SelectItem value={opt.value}>
-                      <SelectItemIndicator>
-                        <CheckIcon size={12} />
-                      </SelectItemIndicator>
-                      <span>{opt.label}</span>
-                    </SelectItem>
-                  )}
-                </For>
-              </SelectContent>
-            </Select>
+              <GitHubIcon size={12} />
+              <SelectValue>{repo() || "All repositories"}</SelectValue>
+              <ChevronDownIcon size={11} />
+            </SelectTrigger>
+            <SelectContent>
+              <For each={repoOptions()}>
+                {(opt) => (
+                  <SelectItem value={opt.value}>
+                    <SelectItemIndicator>
+                      <CheckIcon size={12} />
+                    </SelectItemIndicator>
+                    <span>{opt.label}</span>
+                  </SelectItem>
+                )}
+              </For>
+            </SelectContent>
+          </Select>
 
+          <button
+            type="button"
+            class={{ "facet-select-trigger": true, "contrib-bot-toggle": true, active: includeBots() }}
+            aria-pressed={includeBots() ? "true" : "false"}
+            onClick={() => setIncludeBots((v) => !v)}
+          >
+            Include bots
+          </button>
+
+          <Show when={hasActiveFilters()}>
             <button
               type="button"
-              class={{ "preset-pill": true, active: includeBots() }}
-              onClick={() => setIncludeBots((v) => !v)}
+              class="filter-reset-btn"
+              onClick={() => {
+                setRepo("");
+                setSearchDraft("");
+                setSearchQuery("");
+                setIncludeBots(false);
+              }}
             >
-              Include bots
+              Reset
             </button>
-
-            <Show when={hasActiveFilters()}>
-              <button
-                type="button"
-                class="btn btn-ghost btn-xs"
-                onClick={() => {
-                  setRepo("");
-                  setSearchDraft("");
-                  setSearchQuery("");
-                  setIncludeBots(false);
-                }}
-              >
-                Reset
-              </button>
-            </Show>
-          </div>
+          </Show>
         </div>
+
+        <div class="filter-bar-right">
+          <span class="filter-count tabular">
+            {formatCount(items().length)}{" "}
+            {items().length === 1 ? "contributor" : "contributors"}
+          </span>
+
+          <Select
+            value={sort()}
+            items={SORT_OPTIONS}
+            modal={false}
+            onValueChange={(v) => {
+              if (v) setSort(v as ContributorSort);
+            }}
+          >
+            <SelectTrigger class="sort-select-trigger" aria-label="Sort contributors">
+              <SelectValue>
+                {SORT_OPTIONS.find((s) => s.value === sort())?.label ?? "Most merged"}
+              </SelectValue>
+              <ChevronDownIcon size={11} />
+            </SelectTrigger>
+            <SelectContent>
+              <For each={SORT_OPTIONS}>
+                {(opt) => (
+                  <SelectItem value={opt.value}>
+                    <SelectItemIndicator>
+                      <CheckIcon size={12} />
+                    </SelectItemIndicator>
+                    <span>{opt.label}</span>
+                  </SelectItem>
+                )}
+              </For>
+            </SelectContent>
+          </Select>
+        </div>
+      </div>
+
+      {/* Full-Bleed Contributors Ledger */}
+      <div class="contrib-ledger-scroll">
+        <Show when={error()}>
+          {(err) => <div class="inline-alert inline-alert-danger m-16">{err()}</div>}
+        </Show>
 
         <Show
           when={items().length > 0}
@@ -542,349 +626,255 @@ export function ContributorsPage(props: ContributorsPageProps) {
             </div>
           }
         >
-          {/* Two-column Hero: Podium + Team Review Quality */}
-          <div class="contrib-hero-grid">
-            {/* Top Shippers Podium Card */}
-            <section class="contrib-card contrib-podium-card">
-              <div class="contrib-card-head">
-                <div class="contrib-card-title-row">
-                  <TrophyIcon size={14} />
-                  <h2 class="contrib-card-title">Top Contributors</h2>
-                </div>
-                <span class="contrib-card-sub">
-                  Ranked by {SORT_OPTIONS.find((s) => s.value === sort())?.label.toLowerCase()}
-                </span>
-              </div>
-
-              <div class="podium-stage">
-                <For each={podiumOrder()}>
-                  {(entry) => (
+          <div class="contrib-table-wrap">
+            <table class={{ "contrib-table": true, "is-reloading": loading() }}>
+              <thead>
+                <tr>
+                  <th class="col-rank">#</th>
+                  <th class="col-person">Contributor</th>
+                  <th class="col-prs">
                     <button
                       type="button"
-                      class={`podium-col podium-rank-${entry.rank}`}
-                      onClick={() => props.onOpenContributor(entry.person.login)}
+                      class={{ "th-sort-btn": true, active: sort() === "merged" }}
+                      onClick={() => setSort("merged")}
                     >
-                      <div class="podium-person">
-                        <span class={`podium-medal podium-medal-${entry.rank}`}>
-                          #{entry.rank}
-                        </span>
-                        <ContributorAvatar
-                          src={entry.person.avatarUrl}
-                          login={entry.person.login}
-                          size={entry.rank === 1 ? "lg" : "md"}
-                        />
-                        <span class="podium-login">@{entry.person.login}</span>
-                        <div class="podium-stat-line">
-                          <span class="podium-primary-val tabular">
-                            {entry.person.mergedPrs} merged
-                          </span>
-                          <span class="podium-sep">/</span>
-                          <span class="tabular">{entry.person.totalPrs}</span>
-                        </div>
-                        <Show when={entry.person.avgGrade}>
-                          {(g) => (
-                            <span class={`grade-pill ${gradeToneClass(g())}`}>
-                              {g()}{" "}
-                              {entry.person.avgScore !== null
-                                ? entry.person.avgScore.toFixed(1)
-                                : ""}
-                            </span>
-                          )}
-                        </Show>
-                      </div>
-                      <div class={`podium-pedestal podium-pedestal-${entry.rank}`} />
+                      Merged / Total
                     </button>
-                  )}
-                </For>
-              </div>
+                  </th>
+                  <th class="col-trend">8w Activity</th>
+                  <th class="col-streak is-num">Streak</th>
+                  <th class="is-num col-compact">Open</th>
+                  <th class="is-num col-compact">
+                    <button
+                      type="button"
+                      class={{ "th-sort-btn": true, active: sort() === "reviewed" }}
+                      onClick={() => setSort("reviewed")}
+                    >
+                      Reviewed
+                    </button>
+                  </th>
+                  <th class="col-grade">
+                    <button
+                      type="button"
+                      class={{ "th-sort-btn": true, active: sort() === "score" }}
+                      onClick={() => setSort("score")}
+                    >
+                      Avg Grade
+                    </button>
+                  </th>
+                  <th class="is-num col-compact">Clean</th>
+                  <th class="col-findings">Findings</th>
+                  <th class="is-num col-cost">
+                    <button
+                      type="button"
+                      class={{ "th-sort-btn": true, active: sort() === "cost" }}
+                      onClick={() => setSort("cost")}
+                    >
+                      AI Cost
+                    </button>
+                  </th>
+                </tr>
+              </thead>
+              <tbody>
+                <For each={items()}>
+                  {(person, idx) => {
+                    const rank = () => idx() + 1;
+                    const barWidth = () =>
+                      Math.max(5, Math.round((person.totalPrs / maxTotalPrs()) * 100));
+                    const mergedShare = () =>
+                      person.totalPrs > 0
+                        ? Math.round((person.mergedPrs / person.totalPrs) * 100)
+                        : 0;
+                    const topRepo = () => person.repos[0]?.repo ?? null;
 
-              <Show when={runnersUp().length > 0}>
-                <div class="podium-runners">
-                  <For each={runnersUp()}>
-                    {(person, idx) => (
-                      <button
-                        type="button"
-                        class="podium-runner-chip"
+                    return (
+                      <tr
+                        class="contrib-row"
+                        tabindex="0"
                         onClick={() => props.onOpenContributor(person.login)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter" || e.key === " ") {
+                            e.preventDefault();
+                            props.onOpenContributor(person.login);
+                          }
+                        }}
                       >
-                        <span class="podium-runner-rank mono">#{idx() + 4}</span>
-                        <ContributorAvatar src={person.avatarUrl} login={person.login} size="sm" />
-                        <span class="podium-runner-login">@{person.login}</span>
-                        <span class="podium-runner-val mono tabular">
-                          {person.mergedPrs}/{person.totalPrs}
-                        </span>
-                        <Show when={person.avgGrade}>
-                          {(g) => (
-                            <span class={`grade-pill grade-pill-xs ${gradeToneClass(g())}`}>
-                              {g()}
-                            </span>
-                          )}
-                        </Show>
-                      </button>
-                    )}
-                  </For>
-                </div>
-              </Show>
-            </section>
+                        <td class="col-rank mono tabular">
+                          <span
+                            class={{
+                              "rank-num": true,
+                              "rank-1": rank() === 1,
+                              "rank-2": rank() === 2,
+                              "rank-3": rank() === 3,
+                            }}
+                          >
+                            {rank()}
+                          </span>
+                        </td>
 
-            {/* Review Quality & Grade Distribution Card */}
-            <Show when={summary()}>
-              {(s) => (
-                <section class="contrib-card">
-                  <div class="contrib-card-head">
-                    <div class="contrib-card-title-row">
-                      <h2 class="contrib-card-title">Review Grade Distribution</h2>
-                    </div>
-                    <span class="contrib-card-sub tabular">
-                      {formatCount(s().reviewedPrs)} of {formatCount(s().totalPrs)} PRs reviewed
-                    </span>
-                  </div>
-
-                  <GradeDistributionBar counts={s().gradeCounts} />
-
-                  <div class="contrib-findings-row">
-                    <div class="contrib-finding-box">
-                      <span class="sev-chip sev-p0">P0</span>
-                      <span class="contrib-finding-num mono tabular">{s().findings.p0}</span>
-                      <span class="contrib-finding-lbl">Critical</span>
-                    </div>
-                    <div class="contrib-finding-box">
-                      <span class="sev-chip sev-p1">P1</span>
-                      <span class="contrib-finding-num mono tabular">{s().findings.p1}</span>
-                      <span class="contrib-finding-lbl">Major</span>
-                    </div>
-                    <div class="contrib-finding-box">
-                      <span class="sev-chip sev-p2">P2</span>
-                      <span class="contrib-finding-num mono tabular">{s().findings.p2}</span>
-                      <span class="contrib-finding-lbl">Minor</span>
-                    </div>
-                  </div>
-                </section>
-              )}
-            </Show>
-          </div>
-
-          {/* Sortable Contributors Table */}
-          <section class="contrib-card contrib-table-card">
-            <div class="contrib-table-wrap">
-              <table class={{ "contrib-table": true, "is-reloading": loading() }}>
-                <thead>
-                  <tr>
-                    <th class="col-rank">#</th>
-                    <th class="col-person">Contributor</th>
-                    <th class="col-prs">
-                      <button
-                        type="button"
-                        class={{ "th-sort-btn": true, active: sort() === "merged" }}
-                        onClick={() => setSort("merged")}
-                      >
-                        Merged / Total
-                      </button>
-                    </th>
-                    <th class="col-trend">8w Trend</th>
-                    <th class="col-streak">Streak</th>
-                    <th class="col-num">Open</th>
-                    <th class="col-num">
-                      <button
-                        type="button"
-                        class={{ "th-sort-btn": true, active: sort() === "reviewed" }}
-                        onClick={() => setSort("reviewed")}
-                      >
-                        Reviewed
-                      </button>
-                    </th>
-                    <th class="col-grade">
-                      <button
-                        type="button"
-                        class={{ "th-sort-btn": true, active: sort() === "score" }}
-                        onClick={() => setSort("score")}
-                      >
-                        Avg Grade
-                      </button>
-                    </th>
-                    <th class="col-num">Clean</th>
-                    <th class="col-findings">Findings</th>
-                    <th class="col-cost">
-                      <button
-                        type="button"
-                        class={{ "th-sort-btn": true, active: sort() === "cost" }}
-                        onClick={() => setSort("cost")}
-                      >
-                        AI Cost
-                      </button>
-                    </th>
-                  </tr>
-                </thead>
-                <tbody>
-                  <For each={items()}>
-                    {(person, idx) => {
-                      const barWidth = () =>
-                        Math.max(4, Math.round((person.totalPrs / maxTotalPrs()) * 100));
-                      const mergedShare = () =>
-                        person.totalPrs > 0
-                          ? Math.round((person.mergedPrs / person.totalPrs) * 100)
-                          : 0;
-                      const topRepo = () => person.repos[0]?.repo ?? null;
-
-                      return (
-                        <tr
-                          class="contrib-row"
-                          tabindex="0"
-                          onClick={() => props.onOpenContributor(person.login)}
-                          onKeyDown={(e) => {
-                            if (e.key === "Enter" || e.key === " ") {
-                              e.preventDefault();
-                              props.onOpenContributor(person.login);
-                            }
-                          }}
-                        >
-                          <td class="col-rank mono tabular">{idx() + 1}</td>
-                          <td class="col-person">
-                            <div class="contrib-person-cell">
-                              <ContributorAvatar
-                                src={person.avatarUrl}
-                                login={person.login}
-                                size="sm"
-                              />
-                              <div class="contrib-person-meta">
-                                <div class="contrib-person-name-row">
-                                  <span class="contrib-person-login">@{person.login}</span>
-                                  <Show when={person.isBot}>
-                                    <span class="badge-muted">bot</span>
-                                  </Show>
-                                </div>
-                                <div class="contrib-person-sub">
-                                  <Show when={topRepo()}>
-                                    {(r) => <span class="mono">{r()}</span>}
-                                  </Show>
-                                  <Show when={person.repos.length > 1}>
-                                    <span> +{person.repos.length - 1}</span>
-                                  </Show>
-                                  <span> · </span>
-                                  <span title={formatUtcTimestamp(person.lastActiveAt)}>
-                                    {formatRelativeTime(person.lastActiveAt)}
-                                  </span>
-                                </div>
-                              </div>
-                            </div>
-                          </td>
-                          <td class="col-prs">
-                            <div class="contrib-pr-bar-cell">
-                              <div class="contrib-pr-nums tabular">
-                                <strong>{person.mergedPrs}</strong>
-                                <span class="text-muted"> / {person.totalPrs}</span>
-                                <Show when={person.mergeRate !== null}>
-                                  <span class="contrib-merge-pct">({person.mergeRate}%)</span>
+                        <td class="col-person">
+                          <div class="contrib-person-cell">
+                            <ContributorAvatar
+                              src={person.avatarUrl}
+                              login={person.login}
+                              size="sm"
+                            />
+                            <div class="contrib-person-meta">
+                              <div class="contrib-person-name-row">
+                                <span class="contrib-person-login">@{person.login}</span>
+                                <Show when={person.isBot}>
+                                  <span class="badge-muted">bot</span>
                                 </Show>
                               </div>
-                              <div class="contrib-pr-track" aria-hidden="true">
-                                <div
-                                  class="contrib-pr-total-fill"
-                                  style={{ width: `${barWidth()}%` }}
-                                >
-                                  <div
-                                    class="contrib-pr-merged-fill"
-                                    style={{ width: `${mergedShare()}%` }}
-                                  />
-                                </div>
-                              </div>
-                            </div>
-                          </td>
-                          <td class="col-trend">
-                            <WeeklySparkline buckets={person.weeklyTrend} />
-                          </td>
-                          <td class="col-streak tabular">
-                            <Show
-                              when={person.streakDays > 0 || person.bestStreakDays > 0}
-                              fallback={<span class="text-muted">—</span>}
-                            >
-                              <span
-                                class={{
-                                  "contrib-streak-pill": true,
-                                  hot: person.streakDays >= 3,
-                                }}
-                                title={`Current streak: ${person.streakDays}d · Best: ${person.bestStreakDays}d · Active days: ${person.activeDays}`}
-                              >
-                                <FlameIcon size={11} />
-                                <span>{person.streakDays}d</span>
-                              </span>
-                            </Show>
-                          </td>
-                          <td class="col-num mono tabular">
-                            {person.openPrs > 0 ? person.openPrs : <span class="text-muted">0</span>}
-                          </td>
-                          <td class="col-num mono tabular">
-                            {person.reviewedPrs > 0 ? (
-                              person.reviewedPrs
-                            ) : (
-                              <span class="text-muted">0</span>
-                            )}
-                          </td>
-                          <td class="col-grade">
-                            <Show
-                              when={person.avgGrade}
-                              fallback={<span class="text-muted">—</span>}
-                            >
-                              {(g) => (
-                                <span class={`grade-pill ${gradeToneClass(g())}`}>
-                                  <strong>{g()}</strong>
-                                  <Show when={person.avgScore !== null}>
-                                    <span class="tabular">{person.avgScore!.toFixed(2)}</span>
-                                  </Show>
+                              <div class="contrib-person-sub">
+                                <Show when={topRepo()}>
+                                  {(r) => <span class="mono">{r()}</span>}
+                                </Show>
+                                <Show when={person.repos.length > 1}>
+                                  <span> +{person.repos.length - 1}</span>
+                                </Show>
+                                <span class="contrib-sub-dot">·</span>
+                                <span title={formatUtcTimestamp(person.lastActiveAt)}>
+                                  {formatRelativeTime(person.lastActiveAt)}
                                 </span>
-                              )}
-                            </Show>
-                          </td>
-                          <td class="col-num mono tabular">
-                            {person.cleanRate !== null ? (
-                              `${person.cleanRate}%`
-                            ) : (
-                              <span class="text-muted">—</span>
-                            )}
-                          </td>
-                          <td class="col-findings">
-                            <Show
-                              when={person.findings.total > 0}
-                              fallback={<span class="text-muted">—</span>}
-                            >
-                              <div class="contrib-findings-chips">
-                                <Show when={person.findings.p0 > 0}>
-                                  <span class="sev-chip sev-p0">P0 {person.findings.p0}</span>
-                                </Show>
-                                <Show when={person.findings.p1 > 0}>
-                                  <span class="sev-chip sev-p1">P1 {person.findings.p1}</span>
-                                </Show>
-                                <Show when={person.findings.p2 > 0}>
-                                  <span class="sev-chip sev-p2">P2 {person.findings.p2}</span>
-                                </Show>
                               </div>
-                            </Show>
-                          </td>
-                          <td class="col-cost mono tabular">
-                            <Show
-                              when={person.totalCostUsd > 0 || person.totalTokens > 0}
-                              fallback={<span class="text-muted">—</span>}
-                            >
+                            </div>
+                          </div>
+                        </td>
+
+                        <td class="col-prs">
+                          <div class="contrib-pr-bar-cell">
+                            <div class="contrib-pr-nums tabular">
+                              <span>
+                                <strong>{person.mergedPrs}</strong>
+                                <span class="contrib-muted"> / {person.totalPrs}</span>
+                              </span>
+                              <Show when={person.mergeRate !== null}>
+                                <span class="contrib-merge-pct">{person.mergeRate}%</span>
+                              </Show>
+                            </div>
+                            <div class="contrib-pr-track" aria-hidden="true">
                               <div
-                                title={`${formatExactCount(person.totalTokens)} tokens across ${person.totalReviews} reviews`}
+                                class="contrib-pr-total-fill"
+                                style={{ width: `${barWidth()}%` }}
                               >
-                                <div>{formatUsd(person.totalCostUsd)}</div>
-                                <Show when={person.costPerPr !== null}>
-                                  <div class="contrib-cost-sub">
-                                    {formatUsd(person.costPerPr!)}/PR
-                                  </div>
-                                </Show>
+                                <div
+                                  class="contrib-pr-merged-fill"
+                                  style={{ width: `${mergedShare()}%` }}
+                                />
                               </div>
-                            </Show>
-                          </td>
-                        </tr>
-                      );
-                    }}
-                  </For>
-                </tbody>
-              </table>
-            </div>
-          </section>
+                            </div>
+                          </div>
+                        </td>
+
+                        <td class="col-trend">
+                          <WeeklySparkline buckets={person.weeklyTrend} />
+                        </td>
+
+                        <td class="col-streak is-num tabular">
+                          <Show
+                            when={person.streakDays > 0}
+                            fallback={<span class="contrib-muted">—</span>}
+                          >
+                            <span
+                              class={{
+                                "contrib-streak-pill": true,
+                                hot: person.streakDays >= 3,
+                              }}
+                              title={`Current streak: ${person.streakDays}d · Best: ${person.bestStreakDays}d · Active days: ${person.activeDays}`}
+                            >
+                              <FlameIcon size={11} />
+                              <span>{person.streakDays}d</span>
+                            </span>
+                          </Show>
+                        </td>
+
+                        <td class="is-num col-compact mono tabular">
+                          {person.openPrs > 0 ? (
+                            person.openPrs
+                          ) : (
+                            <span class="contrib-muted">0</span>
+                          )}
+                        </td>
+
+                        <td class="is-num col-compact mono tabular">
+                          {person.reviewedPrs > 0 ? (
+                            person.reviewedPrs
+                          ) : (
+                            <span class="contrib-muted">0</span>
+                          )}
+                        </td>
+
+                        <td class="col-grade">
+                          <Show
+                            when={person.avgGrade}
+                            fallback={<span class="contrib-muted">—</span>}
+                          >
+                            {(g) => (
+                              <span class={`grade-pill ${gradeToneClass(g())}`}>
+                                <strong>{g()}</strong>
+                                <Show when={person.avgScore !== null}>
+                                  <span class="tabular">{person.avgScore!.toFixed(2)}</span>
+                                </Show>
+                              </span>
+                            )}
+                          </Show>
+                        </td>
+
+                        <td class="is-num col-compact mono tabular">
+                          {person.cleanRate !== null ? (
+                            `${person.cleanRate}%`
+                          ) : (
+                            <span class="contrib-muted">—</span>
+                          )}
+                        </td>
+
+                        <td class="col-findings">
+                          <Show
+                            when={person.findings.total > 0}
+                            fallback={<span class="contrib-muted">—</span>}
+                          >
+                            <div class="contrib-findings-chips">
+                              <Show when={person.findings.p0 > 0}>
+                                <span class="sev-pill sev-p0">P0 {person.findings.p0}</span>
+                              </Show>
+                              <Show when={person.findings.p1 > 0}>
+                                <span class="sev-pill sev-p1">P1 {person.findings.p1}</span>
+                              </Show>
+                              <Show when={person.findings.p2 > 0}>
+                                <span class="sev-pill sev-p2">P2 {person.findings.p2}</span>
+                              </Show>
+                            </div>
+                          </Show>
+                        </td>
+
+                        <td class="is-num col-cost mono tabular">
+                          <Show
+                            when={person.totalCostUsd > 0 || person.totalTokens > 0}
+                            fallback={<span class="contrib-muted">—</span>}
+                          >
+                            <div
+                              class="contrib-cost-stack"
+                              title={`${formatExactCount(person.totalTokens)} tokens across ${person.totalReviews} reviews`}
+                            >
+                              <span class="contrib-cost-main">
+                                {formatUsd(person.totalCostUsd)}
+                              </span>
+                              <Show when={person.costPerPr !== null}>
+                                <span class="contrib-cost-sub">
+                                  {formatUsd(person.costPerPr!)}/PR
+                                </span>
+                              </Show>
+                            </div>
+                          </Show>
+                        </td>
+                      </tr>
+                    );
+                  }}
+                </For>
+              </tbody>
+            </table>
+          </div>
         </Show>
       </div>
     </div>

@@ -261,6 +261,13 @@ describe("admin.zeron.sh MCP server + WorkOS OAuth 2.1", () => {
     );
     expect(okCb.status).toBe(200);
     expect(okCb.headers.get("referrer-policy")).toBe("same-origin");
+    // Consent page CSP must not set `form-action 'self'`, which blocks Chromium from
+    // following POST /oauth/consent's 302 redirect to loopback/desktop callback URIs.
+    const consentCsp = okCb.headers.get("content-security-policy") ?? "";
+    expect(consentCsp).toContain("default-src 'none'");
+    expect(consentCsp).toContain("base-uri 'none'");
+    expect(consentCsp).toContain("frame-ancestors 'none'");
+    expect(consentCsp).not.toContain("form-action");
     expect(extractCookie(okCb, "__Host-zeron_admin")).toBeUndefined();
     const consentCookie = extractCookie(okCb, "__Host-zeron_admin_consent");
     expect(consentCookie).toBeTruthy();
@@ -514,6 +521,19 @@ describe("admin.zeron.sh MCP server + WorkOS OAuth 2.1", () => {
       prodEnv
     );
     expect(cookieOnMcp.status).toBe(401);
+
+    // 6b. An already-signed-in browser admin hitting /oauth/authorize skips the redundant
+    //     WorkOS redirect and renders the interactive consent screen directly.
+    const directConsent = await callAdmin(
+      authUrl.toString(),
+      { headers: { cookie: browserSessionCookie } },
+      prodEnv
+    );
+    expect(directConsent.status).toBe(200);
+    expect(extractCookie(directConsent, "__Host-zeron_admin_consent")).toBeTruthy();
+    const directConsentHtml = await directConsent.text();
+    expect(directConsentHtml).toContain("Zeron Desktop");
+    expect(directConsentHtml).toContain("admin@zeron.sh");
 
     // 7. Seed an error event so MCP tools return real data.
     const ingestRes = await SELF.fetch("https://edge.test/telemetry/errors", {

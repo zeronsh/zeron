@@ -362,7 +362,14 @@ const escapeHtml = (value: string): string =>
     .replace(/"/g, "&quot;")
     .replace(/'/g, "&#39;");
 
-export const errorPage = (title: string, detail: string, status: number, extraHtml = "", headers: HeadersInit = {}): Response => {
+export const errorPage = (
+  title: string,
+  detail: string,
+  status: number,
+  extraHtml = "",
+  headers: HeadersInit = {},
+  action: { readonly href: string; readonly label: string } = { href: "/auth/logout", label: "Back to sign in" }
+): Response => {
   const h = new Headers({
     "content-type": "text/html; charset=utf-8",
     "cache-control": "no-store",
@@ -388,7 +395,7 @@ export const errorPage = (title: string, detail: string, status: number, extraHt
   <h1>${escapeHtml(title)}</h1>
   <p>${escapeHtml(detail)}</p>
   ${extraHtml}
-  <a class="btn" href="/auth/logout">Back to sign in</a>
+  <a class="btn" href="${escapeHtml(action.href)}">${escapeHtml(action.label)}</a>
 </div></body></html>`;
   return new Response(body, { status, headers: h });
 };
@@ -438,7 +445,12 @@ export const renderMcpConsentResponse = async (
     "x-frame-options": "DENY",
     "x-content-type-options": "nosniff",
     "referrer-policy": "same-origin",
-    "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'"
+    // Intentionally omit `form-action`: Chromium enforces `form-action` on the
+    // 302 redirect target returned by POST /oauth/consent (e.g. loopback
+    // http://127.0.0.1:<port>/callback or custom desktop schemes), which
+    // otherwise silently blocks OAuth callback completion after clearing the
+    // CSRF consent cookie. Scripts and framing remain strictly disabled.
+    "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'"
   });
   if (clearState) headers.append("set-cookie", clearCookie(stateCookieName(url), url));
   headers.append("set-cookie", formatCookie(consentCookieName(url), csrfNonce, url, MCP_CONSENT_TTL_SECONDS));

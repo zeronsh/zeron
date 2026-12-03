@@ -11,6 +11,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@ui-sdk/solid/select";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@ui-sdk/solid/tooltip";
 import { createEffect, createMemo, createSignal, For, Show } from "solid-js";
 import { fetchContributorProfileApi } from "../api";
 import {
@@ -32,7 +33,11 @@ import {
   RefreshIcon,
 } from "../icons";
 import type { ContributorProfileResponse, ContributorRange } from "../types";
-import { ContributorAvatar, GradeDistributionBar } from "./ContributorsPage";
+import {
+  ContributorAvatar,
+  GradeDistributionBar,
+  gradeTextToneClass,
+} from "./ContributorsPage";
 import { gradeToneClass } from "./PullRequestsPage";
 
 interface ContributorDetailViewProps {
@@ -113,13 +118,12 @@ export function ContributorDetailView(props: ContributorDetailViewProps) {
 
   const scorePoints = createMemo(() => {
     const hist = data()?.scoreHistory ?? [];
-    // Show up to the most recent 28 reviewed PRs in chronological order
     return hist.slice(-28);
   });
 
   return (
     <div class="page-view contributor-detail-view">
-      {/* Header */}
+      {/* 52px Page Header */}
       <header class="page-header">
         <div class="page-header-left">
           <button
@@ -142,6 +146,7 @@ export function ContributorDetailView(props: ContributorDetailViewProps) {
 
         <div class="page-header-right">
           <SegmentedControl
+            class="seg-sans"
             value={range()}
             onValueChange={(v) => {
               if (v) setRange(v as ContributorRange);
@@ -159,9 +164,15 @@ export function ContributorDetailView(props: ContributorDetailViewProps) {
           <Show when={(data()?.repos.length ?? 0) > 1}>
             <Select
               value={repo() || ALL_SENTINEL}
+              items={repoOptions()}
+              modal={false}
               onValueChange={(v) => setRepo(!v || v === ALL_SENTINEL ? "" : v)}
             >
-              <SelectTrigger class="sort-select-trigger" aria-label="Filter by repository">
+              <SelectTrigger
+                class={{ "facet-select-trigger": true, active: Boolean(repo()) }}
+                aria-label="Filter by repository"
+              >
+                <GitHubIcon size={12} />
                 <SelectValue>{repo() || "All repositories"}</SelectValue>
                 <ChevronDownIcon size={11} />
               </SelectTrigger>
@@ -180,15 +191,23 @@ export function ContributorDetailView(props: ContributorDetailViewProps) {
             </Select>
           </Show>
 
-          <button
-            type="button"
-            class="btn btn-xs"
-            disabled={loading()}
-            onClick={() => setRefreshTick((n) => n + 1)}
-          >
-            <RefreshIcon size={12} class={loading() ? "spin" : undefined} />
-            <span>Refresh</span>
-          </button>
+          <Tooltip delay={350}>
+            <TooltipTrigger
+              render={(tProps) => (
+                <button
+                  {...tProps}
+                  type="button"
+                  class="btn btn-ghost btn-icon"
+                  aria-label="Refresh profile"
+                  disabled={loading()}
+                  onClick={() => setRefreshTick((n) => n + 1)}
+                >
+                  <RefreshIcon size={14} class={loading() ? "spin" : undefined} />
+                </button>
+              )}
+            />
+            <TooltipContent side="bottom">Refresh</TooltipContent>
+          </Tooltip>
 
           <a
             href={`https://github.com/${encodeURIComponent(props.login)}`}
@@ -203,7 +222,7 @@ export function ContributorDetailView(props: ContributorDetailViewProps) {
         </div>
       </header>
 
-      <div class="contributors-scroll">
+      <div class="contrib-detail-scroll">
         <Show
           when={!loading() && profile()}
           fallback={
@@ -236,10 +255,10 @@ export function ContributorDetailView(props: ContributorDetailViewProps) {
         >
           {(p) => (
             <>
-              {/* Profile Hero Card */}
-              <section class="contrib-card contrib-profile-hero">
+              {/* Borderless Profile Identity Band */}
+              <section class="contrib-profile-band">
                 <div class="contrib-profile-identity">
-                  <ContributorAvatar src={p().avatarUrl} login={p().login} size="xl" />
+                  <ContributorAvatar src={p().avatarUrl} login={p().login} size="lg" />
                   <div class="contrib-profile-meta">
                     <div class="contrib-profile-name-row">
                       <h2 class="contrib-profile-login">@{p().login}</h2>
@@ -257,9 +276,11 @@ export function ContributorDetailView(props: ContributorDetailViewProps) {
                       </Show>
                     </div>
                     <div class="contrib-profile-sub">
-                      <span>{p().activeDays} active day{p().activeDays === 1 ? "" : "s"}</span>
+                      <span>
+                        {p().activeDays} active day{p().activeDays === 1 ? "" : "s"}
+                      </span>
                       <Show when={p().bestStreakDays > 0}>
-                        <span> · best streak {p().bestStreakDays}d</span>
+                        <span> · best {p().bestStreakDays}d</span>
                       </Show>
                       <span> · </span>
                       <span class="mono tabular">
@@ -279,15 +300,13 @@ export function ContributorDetailView(props: ContributorDetailViewProps) {
                   </div>
                 </div>
 
-                <div class="contrib-profile-grade-box">
+                <div class="contrib-grade-hero">
                   <Show
                     when={p().avgGrade}
-                    fallback={
-                      <div class="contrib-unreviewed-pill">No completed reviews yet</div>
-                    }
+                    fallback={<span class="contrib-muted">No completed reviews yet</span>}
                   >
                     {(g) => (
-                      <div class="contrib-grade-hero">
+                      <>
                         <span class={`grade-pill grade-pill-lg ${gradeToneClass(g())}`}>
                           <strong>{g()}</strong>
                           <Show when={p().avgScore !== null}>
@@ -295,136 +314,169 @@ export function ContributorDetailView(props: ContributorDetailViewProps) {
                           </Show>
                         </span>
                         <span class="contrib-grade-hero-sub">
-                          Avg across {p().reviewedPrs} reviewed PR
-                          {p().reviewedPrs === 1 ? "" : "s"}
+                          {p().reviewedPrs} reviewed PR{p().reviewedPrs === 1 ? "" : "s"} ·{" "}
+                          {p().totalReviews} run{p().totalReviews === 1 ? "" : "s"}
                         </span>
-                      </div>
+                      </>
                     )}
                   </Show>
                 </div>
               </section>
 
-              {/* Profile KPI Strip */}
-              <div class="contrib-kpi-strip">
-                <div class="contrib-kpi-card">
-                  <div class="contrib-kpi-label">Total PRs</div>
-                  <div class="contrib-kpi-value tabular">{formatCount(p().totalPrs)}</div>
-                  <div class="contrib-kpi-sub tabular">
-                    {p().repos.length} repo{p().repos.length === 1 ? "" : "s"}
-                  </div>
-                </div>
-
-                <div class="contrib-kpi-card">
-                  <div class="contrib-kpi-label">Merged</div>
-                  <div class="contrib-kpi-value tabular">
-                    <span>{formatCount(p().mergedPrs)}</span>
-                    <Show when={p().mergeRate !== null}>
-                      <span class="contrib-kpi-pill pill-success">{p().mergeRate}%</span>
-                    </Show>
-                  </div>
-                  <div class="contrib-kpi-sub tabular">
-                    {p().openPrs} open · {p().closedUnmergedPrs} closed unmerged
-                  </div>
-                </div>
-
-                <div class="contrib-kpi-card">
-                  <div class="contrib-kpi-label">Clean Reviews (A/A+)</div>
-                  <div class="contrib-kpi-value tabular">
-                    {p().cleanRate !== null ? `${p().cleanRate}%` : "—"}
-                  </div>
-                  <div class="contrib-kpi-sub tabular">
-                    {p().cleanPrs} of {p().reviewedPrs} reviewed PRs
-                  </div>
-                </div>
-
-                <div class="contrib-kpi-card">
-                  <div class="contrib-kpi-label">Findings</div>
-                  <div class="contrib-kpi-value tabular">{p().findings.total}</div>
-                  <div class="contrib-kpi-sub tabular">
-                    {p().findings.p0} P0 · {p().findings.p1} P1 · {p().findings.p2} P2
-                  </div>
-                </div>
-
-                <div class="contrib-kpi-card">
-                  <div class="contrib-kpi-label">AI Review Cost</div>
-                  <div class="contrib-kpi-value mono tabular">
-                    {formatUsd(p().totalCostUsd)}
-                  </div>
-                  <div class="contrib-kpi-sub mono tabular">
-                    {p().costPerPr !== null ? `${formatUsd(p().costPerPr!)}/PR · ` : ""}
-                    {formatTokens(p().totalTokens)} tok
-                  </div>
-                </div>
-              </div>
-
-              {/* Analytics Grid: Score Trajectory + Grade Dist & Repos */}
-              <div class="contrib-hero-grid">
-                {/* Score Trajectory Chart */}
-                <section class="contrib-card">
-                  <div class="contrib-card-head">
-                    <h3 class="contrib-card-title">Review Score Trajectory</h3>
-                    <span class="contrib-card-sub">
-                      {scorePoints().length > 0
-                        ? `Last ${scorePoints().length} reviewed PR${scorePoints().length === 1 ? "" : "s"} (click a bar to inspect)`
-                        : "No reviewed PRs in range"}
-                    </span>
-                  </div>
-
-                  <Show
-                    when={scorePoints().length > 0}
-                    fallback={
-                      <div class="contrib-empty-chart">
-                        Run AI reviews on @{p().login}&apos;s pull requests to see their score
-                        history over time.
-                      </div>
-                    }
-                  >
-                    <div class="score-chart-wrap">
-                      <div class="score-chart-bars">
-                        <For each={scorePoints()}>
-                          {(pt) => {
-                            const pct = () => Math.max(8, Math.round((pt.score / 5) * 100));
-                            return (
-                              <button
-                                type="button"
-                                class="score-bar-col"
-                                title={`${pt.repo}#${pt.prNumber}: ${pt.title}\nGrade ${pt.grade} (${pt.score.toFixed(1)}/5) · ${pt.state}`}
-                                onClick={() => props.onOpenPr(pt.repo, pt.prNumber)}
-                              >
-                                <span class="score-bar-val mono tabular">
-                                  {pt.score.toFixed(1)}
-                                </span>
-                                <span class="score-bar-track">
-                                  <span
-                                    class={`score-bar-fill ${gradeToneClass(pt.grade)}`}
-                                    style={{ height: `${pct()}%` }}
-                                  />
-                                </span>
-                                <span class="score-bar-label mono">#{pt.prNumber}</span>
-                              </button>
-                            );
-                          }}
-                        </For>
-                      </div>
-                    </div>
-                  </Show>
-                </section>
-
-                {/* Grade Distribution + Repositories */}
-                <section class="contrib-card stack-md">
-                  <div>
-                    <div class="contrib-card-head">
-                      <h3 class="contrib-card-title">Grade Distribution</h3>
-                      <span class="contrib-card-sub tabular">
-                        {p().totalReviews} total review run{p().totalReviews === 1 ? "" : "s"}
+              {/* Open Typographic Metrics Band */}
+              <section class="overview-band contrib-overview-band" aria-label="Author metrics">
+                <div class="metrics-row">
+                  <div class="metric-item">
+                    <span class="metric-label">Total PRs</span>
+                    <div class="metric-value-stack">
+                      <span class="metric-value tabular">{formatCount(p().totalPrs)}</span>
+                      <span class="metric-sub tabular">
+                        {p().repos.length} repo{p().repos.length === 1 ? "" : "s"}
                       </span>
                     </div>
-                    <GradeDistributionBar counts={p().gradeCounts} />
                   </div>
 
-                  <Show when={p().repos.length > 0}>
-                    <div class="contrib-repo-breakdown">
-                      <div class="contrib-sub-heading">Repositories ({p().repos.length})</div>
+                  <div class="metric-item">
+                    <span class="metric-label">Merged</span>
+                    <div class="metric-value-stack">
+                      <span class="metric-value tabular">{formatCount(p().mergedPrs)}</span>
+                      <Show when={p().mergeRate !== null}>
+                        <span class="metric-sub tabular">
+                          {p().mergeRate}% · {p().openPrs} open
+                        </span>
+                      </Show>
+                    </div>
+                  </div>
+
+                  <div class="metric-item">
+                    <span class="metric-label">Avg grade</span>
+                    <div class="metric-value-stack">
+                      <span class={`metric-value tabular ${gradeTextToneClass(p().avgGrade)}`}>
+                        {p().avgGrade ?? "—"}
+                      </span>
+                      <Show when={p().avgScore !== null}>
+                        <span class="metric-sub tabular">{p().avgScore!.toFixed(2)} / 5</span>
+                      </Show>
+                    </div>
+                  </div>
+
+                  <div class="metric-item">
+                    <span class="metric-label">Clean rate</span>
+                    <div class="metric-value-stack">
+                      <span class="metric-value tabular">
+                        {p().cleanRate !== null ? `${p().cleanRate}%` : "—"}
+                      </span>
+                      <Show when={p().findings.total > 0}>
+                        <span class="metric-sub tabular">
+                          {p().findings.p0} P0 · {p().findings.p1} P1 · {p().findings.p2} P2
+                        </span>
+                      </Show>
+                    </div>
+                  </div>
+
+                  <div
+                    class="metric-item"
+                    title={
+                      p().totalTokens > 0
+                        ? `${formatExactCount(p().totalTokens)} total tokens`
+                        : undefined
+                    }
+                  >
+                    <span class="metric-label">AI spend</span>
+                    <div class="metric-value-stack">
+                      <span class="metric-value tabular">
+                        {p().totalCostUsd > 0 || p().totalTokens > 0
+                          ? formatUsd(p().totalCostUsd)
+                          : "—"}
+                      </span>
+                      <Show when={p().totalTokens > 0}>
+                        <span class="metric-sub tabular">
+                          {p().costPerPr !== null ? `${formatUsd(p().costPerPr!)}/PR · ` : ""}
+                          {formatTokens(p().totalTokens)} tok
+                        </span>
+                      </Show>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="contrib-grade-widget">
+                  <div class="activity-chart-head">
+                    <span class="activity-chart-label">Review grades</span>
+                    <span class="activity-chart-readout">
+                      {p().reviewedPrs} / {p().totalPrs} reviewed
+                    </span>
+                  </div>
+                  <GradeDistributionBar counts={p().gradeCounts} compact />
+                </div>
+              </section>
+
+              {/* Insights Split: Score Trajectory + Repositories */}
+              <div class="contrib-detail-body">
+                <div class="contrib-insights-grid">
+                  {/* Score Trajectory Chart */}
+                  <section class="contrib-panel">
+                    <div class="contrib-panel-head">
+                      <h3 class="contrib-panel-title">Review score trajectory</h3>
+                      <span class="contrib-panel-sub">
+                        {scorePoints().length > 0
+                          ? `Last ${scorePoints().length} reviewed PR${scorePoints().length === 1 ? "" : "s"}`
+                          : "No reviewed PRs in range"}
+                      </span>
+                    </div>
+
+                    <Show
+                      when={scorePoints().length > 0}
+                      fallback={
+                        <div class="contrib-empty-chart">
+                          Run AI reviews on @{p().login}&apos;s pull requests to chart score
+                          history over time.
+                        </div>
+                      }
+                    >
+                      <div class="score-chart-wrap">
+                        <div class="score-chart-bars">
+                          <For each={scorePoints()}>
+                            {(pt) => {
+                              const pct = () => Math.max(8, Math.round((pt.score / 5) * 100));
+                              return (
+                                <button
+                                  type="button"
+                                  class="score-bar-col"
+                                  title={`${pt.repo}#${pt.prNumber}: ${pt.title}\nGrade ${pt.grade} (${pt.score.toFixed(1)}/5) · ${pt.state}`}
+                                  onClick={() => props.onOpenPr(pt.repo, pt.prNumber)}
+                                >
+                                  <span class="score-bar-val mono tabular">
+                                    {pt.score.toFixed(1)}
+                                  </span>
+                                  <span class="score-bar-track">
+                                    <span
+                                      class={`score-bar-fill ${gradeToneClass(pt.grade)}`}
+                                      style={{ height: `${pct()}%` }}
+                                    />
+                                  </span>
+                                  <span class="score-bar-label mono">#{pt.prNumber}</span>
+                                </button>
+                              );
+                            }}
+                          </For>
+                        </div>
+                      </div>
+                    </Show>
+                  </section>
+
+                  {/* Repositories Breakdown */}
+                  <section class="contrib-panel">
+                    <div class="contrib-panel-head">
+                      <h3 class="contrib-panel-title">Repositories</h3>
+                      <span class="contrib-panel-sub tabular">
+                        {p().repos.length} repo{p().repos.length === 1 ? "" : "s"}
+                      </span>
+                    </div>
+
+                    <Show
+                      when={p().repos.length > 0}
+                      fallback={<div class="contrib-empty-chart">No synced repositories.</div>}
+                    >
                       <div class="contrib-repo-list">
                         <For each={p().repos}>
                           {(r) => {
@@ -439,7 +491,10 @@ export function ContributorDetailView(props: ContributorDetailViewProps) {
                                   </span>
                                 </div>
                                 <div class="contrib-repo-right">
-                                  <Show when={r.avgGrade}>
+                                  <Show
+                                    when={r.avgGrade}
+                                    fallback={<span class="contrib-muted">—</span>}
+                                  >
                                     {(g) => (
                                       <span
                                         class={`grade-pill grade-pill-xs ${gradeToneClass(g())}`}
@@ -454,209 +509,204 @@ export function ContributorDetailView(props: ContributorDetailViewProps) {
                           }}
                         </For>
                       </div>
+                    </Show>
+                  </section>
+                </div>
+
+                {/* Recent Findings */}
+                <Show when={(data()?.recentFindings.length ?? 0) > 0}>
+                  <section class="contrib-panel">
+                    <div class="contrib-panel-head">
+                      <h3 class="contrib-panel-title">Recent review findings</h3>
+                      <span class="contrib-panel-sub">
+                        Latest {data()!.recentFindings.length} finding
+                        {data()!.recentFindings.length === 1 ? "" : "s"}
+                      </span>
+                    </div>
+                    <div class="contrib-findings-list">
+                      <For each={data()!.recentFindings}>
+                        {(f) => (
+                          <button
+                            type="button"
+                            class="contrib-finding-row"
+                            onClick={() => props.onOpenPr(f.repo, f.prNumber)}
+                          >
+                            <span class={`sev-pill sev-${f.severity.toLowerCase()}`}>
+                              {f.severity}
+                            </span>
+                            <div class="contrib-finding-main">
+                              <div class="contrib-finding-title">{f.title}</div>
+                              <div class="contrib-finding-meta mono">
+                                <span>
+                                  {f.repo}#{f.prNumber}
+                                </span>
+                                <Show when={f.path}>
+                                  <span>
+                                    {" "}
+                                    · {f.path}
+                                    {f.line > 0 ? `:${f.line}` : ""}
+                                  </span>
+                                </Show>
+                              </div>
+                            </div>
+                            <span class="contrib-finding-time tabular">
+                              {formatRelativeTime(f.createdAt)}
+                            </span>
+                          </button>
+                        )}
+                      </For>
+                    </div>
+                  </section>
+                </Show>
+
+                {/* Pull Requests History */}
+                <section class="contrib-panel contrib-panel-table">
+                  <div class="contrib-prs-head">
+                    <h3 class="contrib-panel-title">
+                      Pull Requests ({filteredPrs().length})
+                    </h3>
+                    <SegmentedControl
+                      class="seg-sans"
+                      value={prStateTab()}
+                      onValueChange={(v) => {
+                        if (v) setPrStateTab(v as PrTabState);
+                      }}
+                      aria-label="Filter pull requests by state"
+                    >
+                      <SegmentedControlIndicator />
+                      <SegmentedControlItem value="all">
+                        All ({data()?.prs.length ?? 0})
+                      </SegmentedControlItem>
+                      <SegmentedControlItem value="merged">
+                        Merged ({p().mergedPrs})
+                      </SegmentedControlItem>
+                      <SegmentedControlItem value="open">
+                        Open ({p().openPrs})
+                      </SegmentedControlItem>
+                      <SegmentedControlItem value="closed">
+                        Closed ({p().closedUnmergedPrs})
+                      </SegmentedControlItem>
+                    </SegmentedControl>
+                  </div>
+
+                  <Show
+                    when={filteredPrs().length > 0}
+                    fallback={
+                      <div class="contrib-empty-inline">
+                        No pull requests in this state for the selected range.
+                      </div>
+                    }
+                  >
+                    <div class="contrib-table-wrap">
+                      <table class="contrib-table contrib-detail-table">
+                        <thead>
+                          <tr>
+                            <th>Pull Request</th>
+                            <th>State</th>
+                            <th>Grade</th>
+                            <th>Findings</th>
+                            <th class="is-num">Diff</th>
+                            <th class="is-num">AI Cost</th>
+                            <th class="is-num">Updated</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          <For each={filteredPrs()}>
+                            {(pr) => (
+                              <tr
+                                class="contrib-row"
+                                tabindex="0"
+                                onClick={() => props.onOpenPr(pr.repo, pr.prNumber)}
+                                onKeyDown={(e) => {
+                                  if (e.key === "Enter" || e.key === " ") {
+                                    e.preventDefault();
+                                    props.onOpenPr(pr.repo, pr.prNumber);
+                                  }
+                                }}
+                              >
+                                <td>
+                                  <div class="contrib-pr-title-cell">
+                                    <span class="mono contrib-pr-ref">
+                                      {pr.repo}#{pr.prNumber}
+                                    </span>
+                                    <span class="contrib-pr-title">{pr.title}</span>
+                                  </div>
+                                </td>
+                                <td>
+                                  <span
+                                    class={`pr-state-pill pr-state-pill-${pr.draft ? "draft" : pr.state}`}
+                                  >
+                                    {pr.draft ? "Draft" : pr.state}
+                                  </span>
+                                </td>
+                                <td>
+                                  <Show
+                                    when={pr.latestGrade}
+                                    fallback={<span class="contrib-muted">—</span>}
+                                  >
+                                    {(g) => (
+                                      <span class={`grade-pill ${gradeToneClass(g())}`}>
+                                        <strong>{g()}</strong>
+                                        <Show when={pr.latestScore !== null}>
+                                          <span class="tabular">{pr.latestScore!.toFixed(1)}</span>
+                                        </Show>
+                                      </span>
+                                    )}
+                                  </Show>
+                                </td>
+                                <td>
+                                  <Show
+                                    when={
+                                      pr.openP0Count > 0 ||
+                                      pr.openP1Count > 0 ||
+                                      pr.openP2Count > 0
+                                    }
+                                    fallback={<span class="contrib-muted">—</span>}
+                                  >
+                                    <div class="contrib-findings-chips">
+                                      <Show when={pr.openP0Count > 0}>
+                                        <span class="sev-pill sev-p0">P0 {pr.openP0Count}</span>
+                                      </Show>
+                                      <Show when={pr.openP1Count > 0}>
+                                        <span class="sev-pill sev-p1">P1 {pr.openP1Count}</span>
+                                      </Show>
+                                      <Show when={pr.openP2Count > 0}>
+                                        <span class="sev-pill sev-p2">P2 {pr.openP2Count}</span>
+                                      </Show>
+                                    </div>
+                                  </Show>
+                                </td>
+                                <td class="is-num mono tabular">
+                                  <span class="diff-add">+{pr.additions}</span>{" "}
+                                  <span class="diff-del">-{pr.deletions}</span>
+                                </td>
+                                <td class="is-num mono tabular">
+                                  <Show
+                                    when={pr.totalReviewCostUsd > 0 || pr.totalReviewTokens > 0}
+                                    fallback={<span class="contrib-muted">—</span>}
+                                  >
+                                    <span
+                                      title={`${formatExactCount(pr.totalReviewTokens)} tokens`}
+                                    >
+                                      {formatUsd(pr.totalReviewCostUsd)}
+                                    </span>
+                                  </Show>
+                                </td>
+                                <td
+                                  class="is-num tabular contrib-updated-cell"
+                                  title={formatUtcTimestamp(pr.updatedAt)}
+                                >
+                                  {formatRelativeTime(pr.updatedAt)}
+                                </td>
+                              </tr>
+                            )}
+                          </For>
+                        </tbody>
+                      </table>
                     </div>
                   </Show>
                 </section>
               </div>
-
-              {/* Recent Findings Card */}
-              <Show when={(data()?.recentFindings.length ?? 0) > 0}>
-                <section class="contrib-card">
-                  <div class="contrib-card-head">
-                    <h3 class="contrib-card-title">Recent Review Findings</h3>
-                    <span class="contrib-card-sub">
-                      Latest {data()!.recentFindings.length} finding
-                      {data()!.recentFindings.length === 1 ? "" : "s"} across reviewed PRs
-                    </span>
-                  </div>
-                  <div class="contrib-findings-list">
-                    <For each={data()!.recentFindings}>
-                      {(f) => (
-                        <button
-                          type="button"
-                          class="contrib-finding-row"
-                          onClick={() => props.onOpenPr(f.repo, f.prNumber)}
-                        >
-                          <span
-                            class={`sev-chip sev-${f.severity.toLowerCase()}`}
-                          >
-                            {f.severity}
-                          </span>
-                          <div class="contrib-finding-main">
-                            <div class="contrib-finding-title">{f.title}</div>
-                            <div class="contrib-finding-meta mono">
-                              <span>
-                                {f.repo}#{f.prNumber}
-                              </span>
-                              <Show when={f.path}>
-                                <span>
-                                  {" "}
-                                  · {f.path}
-                                  {f.line > 0 ? `:${f.line}` : ""}
-                                </span>
-                              </Show>
-                            </div>
-                          </div>
-                          <span class="contrib-finding-time tabular">
-                            {formatRelativeTime(f.createdAt)}
-                          </span>
-                        </button>
-                      )}
-                    </For>
-                  </div>
-                </section>
-              </Show>
-
-              {/* Pull Requests History Table */}
-              <section class="contrib-card contrib-table-card">
-                <div class="contrib-prs-head">
-                  <h3 class="contrib-card-title">
-                    Pull Requests ({filteredPrs().length})
-                  </h3>
-                  <div class="contrib-pr-tabs">
-                    <button
-                      type="button"
-                      class={{ "preset-pill": true, active: prStateTab() === "all" }}
-                      onClick={() => setPrStateTab("all")}
-                    >
-                      All ({data()?.prs.length ?? 0})
-                    </button>
-                    <button
-                      type="button"
-                      class={{ "preset-pill": true, active: prStateTab() === "merged" }}
-                      onClick={() => setPrStateTab("merged")}
-                    >
-                      Merged ({p().mergedPrs})
-                    </button>
-                    <button
-                      type="button"
-                      class={{ "preset-pill": true, active: prStateTab() === "open" }}
-                      onClick={() => setPrStateTab("open")}
-                    >
-                      Open ({p().openPrs})
-                    </button>
-                    <button
-                      type="button"
-                      class={{ "preset-pill": true, active: prStateTab() === "closed" }}
-                      onClick={() => setPrStateTab("closed")}
-                    >
-                      Closed ({p().closedUnmergedPrs})
-                    </button>
-                  </div>
-                </div>
-
-                <Show
-                  when={filteredPrs().length > 0}
-                  fallback={
-                    <div class="empty-state">No pull requests in this state for the selected range.</div>
-                  }
-                >
-                  <div class="contrib-table-wrap">
-                    <table class="contrib-table">
-                      <thead>
-                        <tr>
-                          <th>Pull Request</th>
-                          <th>State</th>
-                          <th>Grade</th>
-                          <th>Findings</th>
-                          <th>Diff</th>
-                          <th>AI Cost</th>
-                          <th>Updated</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        <For each={filteredPrs()}>
-                          {(pr) => (
-                            <tr
-                              class="contrib-row"
-                              tabindex="0"
-                              onClick={() => props.onOpenPr(pr.repo, pr.prNumber)}
-                              onKeyDown={(e) => {
-                                if (e.key === "Enter" || e.key === " ") {
-                                  e.preventDefault();
-                                  props.onOpenPr(pr.repo, pr.prNumber);
-                                }
-                              }}
-                            >
-                              <td>
-                                <div class="contrib-pr-title-cell">
-                                  <span class="mono contrib-pr-ref">
-                                    {pr.repo}#{pr.prNumber}
-                                  </span>
-                                  <span class="contrib-pr-title">{pr.title}</span>
-                                </div>
-                              </td>
-                              <td>
-                                <span
-                                  class={`pr-state-pill pr-state-pill-${pr.draft ? "draft" : pr.state}`}
-                                >
-                                  {pr.draft ? "Draft" : pr.state}
-                                </span>
-                              </td>
-                              <td>
-                                <Show
-                                  when={pr.latestGrade}
-                                  fallback={<span class="text-muted">—</span>}
-                                >
-                                  {(g) => (
-                                    <span class={`grade-pill ${gradeToneClass(g())}`}>
-                                      <strong>{g()}</strong>
-                                      <Show when={pr.latestScore !== null}>
-                                        <span class="tabular">{pr.latestScore!.toFixed(1)}</span>
-                                      </Show>
-                                    </span>
-                                  )}
-                                </Show>
-                              </td>
-                              <td>
-                                <Show
-                                  when={
-                                    pr.openP0Count > 0 ||
-                                    pr.openP1Count > 0 ||
-                                    pr.openP2Count > 0
-                                  }
-                                  fallback={<span class="text-muted">—</span>}
-                                >
-                                  <div class="contrib-findings-chips">
-                                    <Show when={pr.openP0Count > 0}>
-                                      <span class="sev-chip sev-p0">P0 {pr.openP0Count}</span>
-                                    </Show>
-                                    <Show when={pr.openP1Count > 0}>
-                                      <span class="sev-chip sev-p1">P1 {pr.openP1Count}</span>
-                                    </Show>
-                                    <Show when={pr.openP2Count > 0}>
-                                      <span class="sev-chip sev-p2">P2 {pr.openP2Count}</span>
-                                    </Show>
-                                  </div>
-                                </Show>
-                              </td>
-                              <td class="mono tabular">
-                                <span class="diff-add">+{pr.additions}</span>{" "}
-                                <span class="diff-del">-{pr.deletions}</span>
-                              </td>
-                              <td class="mono tabular">
-                                <Show
-                                  when={pr.totalReviewCostUsd > 0 || pr.totalReviewTokens > 0}
-                                  fallback={<span class="text-muted">—</span>}
-                                >
-                                  <span
-                                    title={`${formatExactCount(pr.totalReviewTokens)} tokens`}
-                                  >
-                                    {formatUsd(pr.totalReviewCostUsd)}
-                                  </span>
-                                </Show>
-                              </td>
-                              <td class="tabular" title={formatUtcTimestamp(pr.updatedAt)}>
-                                {formatRelativeTime(pr.updatedAt)}
-                              </td>
-                            </tr>
-                          )}
-                        </For>
-                      </tbody>
-                    </table>
-                  </div>
-                </Show>
-              </section>
             </>
           )}
         </Show>

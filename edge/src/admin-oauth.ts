@@ -25,6 +25,7 @@ import {
   parseCookies,
   randomToken,
   renderMcpConsentResponse,
+  sessionCookieName,
   signCookiePayload,
   signingSecret,
   STATE_TTL_SECONDS,
@@ -35,7 +36,8 @@ import {
   type AdminAuthResult,
   type AdminMcpAuthCodePayload,
   type AdminMcpAuthState,
-  type AdminMcpConsentPayload
+  type AdminMcpConsentPayload,
+  type AdminSession
 } from "./admin-auth";
 import type { Env } from "./env";
 import { getUser, listOrgs, WorkOsAuthFailed } from "./workos";
@@ -558,6 +560,68 @@ export const handleAdminOAuthRoute = async (
       return errorPage("WorkOS not configured", "WORKOS_CLIENT_ID and WORKOS_API_KEY must be configured on the Worker.", 503);
     }
 
+    // If the browser already holds a valid, live-verified Zeron Admin session cookie,
+    // skip the redundant WorkOS redirect and go straight to interactive MCP consent.
+    const existingCookies = parseCookies(request.headers.get("cookie"));
+    const existingSession = await verifyCookiePayload<AdminSession>(
+      secret,
+      existingCookies[sessionCookieName(url)],
+      "admin_session"
+    );
+    if (
+      existingSession &&
+      existingSession.v === 1 &&
+      existingSession.typ === "admin_session" &&
+      typeof existingSession.exp === "number" &&
+      existingSession.exp > nowMs
+    ) {
+      const directAllowed = isAdminAllowed(env, {
+        userId: existingSession.userId,
+        email: existingSession.email,
+        orgIds: []
+      });
+      let liveOrgIds: readonly string[] = existingSession.orgIds ?? [];
+      if (adminAccessUsesOrgs(env.ADMIN_ACCESS)) {
+        try {
+          const orgs = await listOrgs(env.WORKOS_API_KEY, existingSession.userId);
+          liveOrgIds = orgs.map((o) => o.organizationId);
+        } catch {
+          if (!directAllowed) {
+            return errorPage(
+              "Unable to verify admin access",
+              "Could not reach WorkOS to verify your organization memberships. Please retry in a moment.",
+              503,
+              "",
+              {},
+              { href: "/", label: "Return to Zeron Admin" }
+            );
+          }
+        }
+      }
+      if (
+        directAllowed ||
+        isAdminAllowed(env, {
+          userId: existingSession.userId,
+          email: existingSession.email,
+          orgIds: liveOrgIds
+        })
+      ) {
+        return renderMcpConsentResponse(
+          secret,
+          url,
+          mcpState,
+          {
+            userId: existingSession.userId,
+            email: existingSession.email,
+            name: existingSession.name,
+            orgIds: liveOrgIds
+          },
+          nowMs,
+          false
+        );
+      }
+    }
+
     const workosState = randomToken(24);
     const stateCookie = await signCookiePayload(
       secret,
@@ -590,18 +654,28 @@ export const handleAdminOAuthRoute = async (
     const origin = request.headers.get("origin");
     const secFetchSite = request.headers.get("sec-fetch-site");
     if (secFetchSite && secFetchSite !== "same-origin") {
-      return errorPage("Cross-site request blocked", "Consent form must be submitted directly from Zeron Admin.", 403, "", {
-        "set-cookie": clearConsentHeader
-      });
+      return errorPage(
+        "Cross-site request blocked",
+        "Consent form must be submitted directly from Zeron Admin.",
+        403,
+        "",
+        { "set-cookie": clearConsentHeader },
+        { href: "/", label: "Return to Zeron Admin" }
+      );
     }
     const originValid =
       !origin ||
       origin === url.origin ||
       (origin === "null" && secFetchSite === "same-origin");
     if (!originValid) {
-      return errorPage("Invalid request origin", "Consent form must be submitted from Zeron Admin.", 403, "", {
-        "set-cookie": clearConsentHeader
-      });
+      return errorPage(
+        "Invalid request origin",
+        "Consent form must be submitted from Zeron Admin.",
+        403,
+        "",
+        { "set-cookie": clearConsentHeader },
+        { href: "/", label: "Return to Zeron Admin" }
+      );
     }
 
     const params = await parseTokenParams(request);
@@ -628,7 +702,8 @@ export const handleAdminOAuthRoute = async (
         "Your consent session expired or could not be verified. Please restart sign-in from your MCP client.",
         400,
         "",
-        { "set-cookie": clearConsentHeader }
+        { "set-cookie": clearConsentHeader },
+        { href: "/", label: "Return to Zeron Admin" }
       );
     }
 
