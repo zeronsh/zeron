@@ -804,6 +804,9 @@ mod tests {
             text.insert(text.len_unicode(), &format!("{op},")).unwrap();
             doc.doc().commit();
             persistence.applied(op, false);
+            if op == 1 {
+                std::fs::write(std::path::Path::new(&dir).join("saving"), b"").unwrap();
+            }
         }
     }
 
@@ -819,6 +822,14 @@ mod tests {
                 .stderr(std::process::Stdio::null())
                 .spawn()
                 .unwrap();
+            let started = std::time::Instant::now();
+            while !dir.path().join("saving").exists() {
+                assert!(
+                    started.elapsed() < Duration::from_secs(60),
+                    "round {round}: the child never saved"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
             std::thread::sleep(Duration::from_millis(kill_after_ms));
             unsafe { libc::kill(child.id() as i32, libc::SIGKILL) };
             child.wait().unwrap();
