@@ -502,7 +502,7 @@ pub async fn ensure_registered(
     account: &str,
     step_up: Option<&str>,
 ) -> Result<bool, String> {
-    ensure_registered_checked(data_dir, directory, device_id, account, step_up)
+    ensure_registered_checked(data_dir, directory, device_id, account, step_up, None)
         .await
         .map_err(RegisterAttemptError::into_string)
 }
@@ -513,6 +513,7 @@ pub(super) async fn ensure_registered_checked(
     device_id: &str,
     account: &str,
     step_up: Option<&str>,
+    rotate_lock: Option<&std::sync::Mutex<()>>,
 ) -> Result<bool, RegisterAttemptError> {
     let mut key =
         super::signing::load_or_create_key(data_dir).map_err(RegisterAttemptError::Other)?;
@@ -545,6 +546,10 @@ pub(super) async fn ensure_registered_checked(
                 {
                     owe_revoke(data_dir, &key.public(), other);
                 }
+                // Serialize epoch advance + key rotation against any in-flight
+                // `auto_resign` signer (never holding the mutex across `.await`).
+                let _rotate_guard =
+                    rotate_lock.map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
                 if error == RegisterError::Revoked {
                     super::record_key_revocation_epoch(data_dir)
                         .map_err(RegisterAttemptError::RevocationRecordFailed)?;

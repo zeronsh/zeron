@@ -110,7 +110,7 @@ struct Config {
     releases_url: String,
 }
 
-pub(super) fn is_managed(exe: &Path) -> bool {
+pub fn is_managed(exe: &Path) -> bool {
     exe.file_name().is_some_and(|name| name.eq_ignore_ascii_case("zeron.exe"))
         && exe.parent().is_some_and(|dir| dir.join(CONFIG).is_file())
 }
@@ -378,6 +378,16 @@ fn install_version_files(
         "{} is not a real installation directory",
         directory.display()
     );
+    // Settle any outstanding sibling `.zeron-update-*` transaction in
+    // `directory` BEFORE modifying `beta\<version>` so an older stage (e.g.
+    // one whose exe swap succeeded before its commit marker was written) can
+    // never later misclassify and roll back this installation's resources.
+    settle_other_pending_stages_before_install(
+        directory,
+        staged.parent(),
+        Some(version),
+        Some(super::app_version()),
+    )?;
     let installed = directory.join(BETA);
     match std::fs::symlink_metadata(&installed) {
         Ok(_) => ensure!(
@@ -634,16 +644,36 @@ fn parse_swap_target_record(text: &str) -> Option<SwapTargetRecord> {
 /// synced temporary file in the same real parent directory atomically renamed
 /// onto `path` (nofollow, pinned to parent handle) and flushed before return.
 fn write_durable_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    write_durable_file_checked_with_post_sync(path, bytes, |f| f.sync_all())
+        .map_err(win_nofollow_rename::DurableWriteError::into_io)
+}
+
+fn write_durable_file_checked_with_post_sync<PostSync>(
+    path: &Path,
+    bytes: &[u8],
+    post_sync: PostSync,
+) -> Result<(), win_nofollow_rename::DurableWriteError>
+where
+    PostSync: FnOnce(&std::fs::File) -> std::io::Result<()>,
+{
     use std::os::windows::io::AsHandle as _;
     let (Some(parent), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str()))
     else {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "durable file path has no valid parent or filename",
+        return Err(win_nofollow_rename::DurableWriteError::BeforePublish(
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "durable file path has no valid parent or filename",
+            ),
         ));
     };
-    let parent_h = win_nofollow_rename::open_real_dir_nofollow(parent)?;
-    win_nofollow_rename::write_durable_child_file_in_handle(parent_h.as_handle(), name, bytes)
+    let parent_h = win_nofollow_rename::open_real_dir_nofollow(parent)
+        .map_err(win_nofollow_rename::DurableWriteError::BeforePublish)?;
+    win_nofollow_rename::write_durable_child_file_in_handle_with_post_sync(
+        parent_h.as_handle(),
+        name,
+        bytes,
+        post_sync,
+    )
 }
 
 fn remove_file_if_exists(path: &Path) -> std::io::Result<()> {
@@ -710,6 +740,26 @@ fn remove_file_confirmed(path: &Path) -> bool {
     }
 }
 
+#[derive(Debug)]
+enum CommitMovedError {
+    /// Failed BEFORE [`COMMITTED_VERSION_FILES`] was renamed into place on
+    /// disk: backup and markers remain untouched, and non-swap callers
+    /// (`complete_install`) may safely roll back.
+    Unpublished(anyhow::Error),
+    /// [`COMMITTED_VERSION_FILES`] WAS already renamed into place on disk and
+    /// only the post-rename flush failed: callers MUST NOT roll back (recovery
+    /// and callers stay on the same committed decision).
+    PublishedFlushFailed(anyhow::Error),
+}
+
+impl CommitMovedError {
+    fn into_anyhow(self) -> anyhow::Error {
+        match self {
+            Self::Unpublished(err) | Self::PublishedFlushFailed(err) => err,
+        }
+    }
+}
+
 /// Finalize a committed [`install_version_files`] move AFTER post-move
 /// verification (and executable replacement, for `apply`) succeeds: durably
 /// write [`COMMITTED_VERSION_FILES`] FIRST and abort WITHOUT deleting the
@@ -720,14 +770,38 @@ fn commit_moved_version_files(
     staged: &Path,
     directory: &Path,
     version: &str,
-) -> anyhow::Result<()> {
+) -> Result<(), CommitMovedError> {
+    commit_moved_version_files_with_post_sync(staged, directory, version, |f| f.sync_all())
+}
+
+fn commit_moved_version_files_with_post_sync<PostSync>(
+    staged: &Path,
+    directory: &Path,
+    version: &str,
+    post_sync: PostSync,
+) -> Result<(), CommitMovedError>
+where
+    PostSync: FnOnce(&std::fs::File) -> std::io::Result<()>,
+{
     let committed_marker = staged.with_file_name(COMMITTED_VERSION_FILES);
-    write_durable_file(&committed_marker, version.as_bytes()).with_context(|| {
-        format!(
-            "recording durable commit marker {}",
-            committed_marker.display()
-        )
-    })?;
+    if let Err(err) =
+        write_durable_file_checked_with_post_sync(&committed_marker, version.as_bytes(), post_sync)
+    {
+        return Err(match err {
+            win_nofollow_rename::DurableWriteError::BeforePublish(io) => {
+                CommitMovedError::Unpublished(anyhow::Error::new(io).context(format!(
+                    "recording durable commit marker {}",
+                    committed_marker.display()
+                )))
+            }
+            win_nofollow_rename::DurableWriteError::AfterPublishFlush(io) => {
+                CommitMovedError::PublishedFlushFailed(anyhow::Error::new(io).context(format!(
+                    "flushing published commit marker {}",
+                    committed_marker.display()
+                )))
+            }
+        });
+    }
     let backup_marker = staged.with_file_name(REPLACED_VERSION_FILES_BACKUP);
     if let Ok(text) = std::fs::read_to_string(&backup_marker)
         && let Some((_ver, aside_name)) = parse_backup_marker(&text)
@@ -1174,6 +1248,24 @@ mod win_nofollow_rename {
         create_exclusive_temp_file_for_rename_with_options(parent, name, 0)
     }
 
+    pub(super) enum DurableWriteError {
+        /// Failed before the temp file was renamed onto the target name;
+        /// the target marker was NOT published.
+        BeforePublish(io::Error),
+        /// The temp file was already written, flushed, and renamed onto the
+        /// target name (so the marker IS now visible on disk); only the
+        /// post-rename flush failed.
+        AfterPublishFlush(io::Error),
+    }
+
+    impl DurableWriteError {
+        pub(super) fn into_io(self) -> io::Error {
+            match self {
+                Self::BeforePublish(err) | Self::AfterPublishFlush(err) => err,
+            }
+        }
+    }
+
     /// Atomically and durably write `bytes` into child file `name` strictly
     /// inside pinned directory handle `parent`: creates an exclusive
     /// write-through temporary file in `parent`, writes and flushes its bytes
@@ -1184,10 +1276,23 @@ mod win_nofollow_rename {
         name: &str,
         bytes: &[u8],
     ) -> io::Result<()> {
+        write_durable_child_file_in_handle_with_post_sync(parent, name, bytes, |f| f.sync_all())
+            .map_err(DurableWriteError::into_io)
+    }
+
+    pub(super) fn write_durable_child_file_in_handle_with_post_sync<PostSync>(
+        parent: BorrowedHandle<'_>,
+        name: &str,
+        bytes: &[u8],
+        post_sync: PostSync,
+    ) -> Result<(), DurableWriteError>
+    where
+        PostSync: FnOnce(&std::fs::File) -> io::Result<()>,
+    {
         use std::io::Write as _;
         static NEXT_TMP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let name_u16: Vec<u16> = OsStr::new(name).encode_wide().collect();
-        let _ = validate_child_name(&name_u16)?;
+        let _ = validate_child_name(&name_u16).map_err(DurableWriteError::BeforePublish)?;
         let mut last_err = None;
         let mut file = None;
         for _ in 0..32 {
@@ -1206,16 +1311,16 @@ mod win_nofollow_rename {
                     last_err = Some(err);
                     continue;
                 }
-                Err(err) => return Err(err),
+                Err(err) => return Err(DurableWriteError::BeforePublish(err)),
             }
         }
         let mut file = file.ok_or_else(|| {
-            last_err.unwrap_or_else(|| {
+            DurableWriteError::BeforePublish(last_err.unwrap_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::AlreadyExists,
                     "could not allocate durable temporary file name",
                 )
-            })
+            }))
         })?;
         let pre_rename = (|| -> io::Result<()> {
             file.write_all(bytes)?;
@@ -1225,9 +1330,9 @@ mod win_nofollow_rename {
         })();
         if let Err(err) = pre_rename {
             delete_open_file_handle(file);
-            return Err(err);
+            return Err(DurableWriteError::BeforePublish(err));
         }
-        file.sync_all()?;
+        post_sync(&file).map_err(DurableWriteError::AfterPublishFlush)?;
         Ok(())
     }
 
@@ -1819,7 +1924,12 @@ fn is_staged_move_committed_in_handles(
         stage_h,
         COMMITTED_VERSION_FILES,
     ) {
-        Ok(text) if text.trim() == recorded => return Ok(true),
+        Ok(text)
+            if text.trim() == recorded
+                && win_nofollow_rename::beta_version_exists_in_handles(directory_h, recorded)? =>
+        {
+            return Ok(true);
+        }
         Ok(_)
         | Err(win_nofollow_rename::ReadChildFileError::NotFound)
         | Err(win_nofollow_rename::ReadChildFileError::NotRealFile) => {}
@@ -1895,6 +2005,19 @@ fn restore_staged_version_files(staged: &Path, directory: &Path, version: &str) 
     else {
         return false;
     };
+    // Never roll back if `COMMITTED_VERSION_FILES` is already visible on disk
+    // (or unreadable) so rollback and crash recovery always agree on the
+    // transaction decision.
+    match win_nofollow_rename::read_child_real_file_string_nofollow(
+        stage_h.as_handle(),
+        COMMITTED_VERSION_FILES,
+    ) {
+        Ok(text) if text.trim() == version => return false,
+        Err(win_nofollow_rename::ReadChildFileError::Io(_)) => return false,
+        Ok(_)
+        | Err(win_nofollow_rename::ReadChildFileError::NotFound)
+        | Err(win_nofollow_rename::ReadChildFileError::NotRealFile) => {}
+    }
     let already_moved_back = match win_nofollow_rename::read_child_real_file_string_nofollow(
         stage_h.as_handle(),
         MOVED_BACK_VERSION_FILES,
@@ -2172,6 +2295,210 @@ fn recover_moved_staged_version_files(
     )
 }
 
+/// Settle every sibling `.zeron-update-*` stage in `directory` (excluding
+/// `current_stage_dir`, if it lives inside `directory`) BEFORE starting a new
+/// resource installation or executable swap:
+///
+/// - Any sibling stage whose transaction is currently proven committed (e.g.
+///   via [`SWAP_TARGET_EXE_FILE`] matching live `zeron.exe` before this stage
+///   replaces `zeron.exe`) has its obsolete backup swept and its pending
+///   markers cleared; if a marker is locked, [`COMMITTED_VERSION_FILES`] is
+///   crystallized and this call fails closed so no overlapping install starts.
+/// - Any sibling stage with an uncommitted pending move/backup targeting the
+///   same `target_version` is rolled back and its markers cleared; if rollback
+///   or marker cleanup fails, this call fails closed.
+/// - Any unreadable sibling stage or marker fails closed so an older stage can
+///   never later roll back a newer same-version install.
+fn settle_other_pending_stages_before_install(
+    directory: &Path,
+    current_stage_dir: Option<&Path>,
+    target_version: Option<&str>,
+    keep: Option<&str>,
+) -> anyhow::Result<()> {
+    use std::os::windows::io::AsHandle as _;
+    let directory_h = win_nofollow_rename::open_real_dir_nofollow(directory)
+        .with_context(|| format!("opening installation directory {}", directory.display()))?;
+    let skip_stage_id = current_stage_dir
+        .and_then(|dir| win_nofollow_rename::path_dir_file_id_nofollow(dir).ok());
+    settle_other_pending_stages_in_handle(
+        directory_h.as_handle(),
+        directory,
+        skip_stage_id,
+        target_version,
+        keep,
+    )
+}
+
+fn settle_other_pending_stages_in_handle(
+    directory_h: std::os::windows::io::BorrowedHandle<'_>,
+    directory: &Path,
+    skip_stage_id: Option<win_nofollow_rename::WinFileId>,
+    target_version: Option<&str>,
+    keep: Option<&str>,
+) -> anyhow::Result<()> {
+    use std::os::windows::io::AsHandle as _;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, SYNCHRONIZE,
+    };
+
+    let entries = std::fs::read_dir(directory)
+        .with_context(|| format!("listing staged updates in {}", directory.display()))?;
+    for entry in entries {
+        let entry = entry.with_context(|| {
+            format!("reading staged update entry in {}", directory.display())
+        })?;
+        let name = entry.file_name();
+        let Some(stage_name) = name.to_str() else {
+            continue;
+        };
+        if !stage_name.starts_with(".zeron-update-") {
+            continue;
+        }
+        let stage_h = match win_nofollow_rename::open_child_real_dir_nofollow(
+            directory_h,
+            stage_name,
+            FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+        ) {
+            Ok(h) => h,
+            Err(err) if super::is_transient_io_error(&err) => {
+                return Err(err).with_context(|| {
+                    format!("opening sibling staged update directory {stage_name}")
+                });
+            }
+            Err(_) => continue,
+        };
+        let other_id = win_nofollow_rename::handle_file_id(stage_h.as_handle())
+            .with_context(|| format!("identifying sibling staged update {stage_name}"))?;
+        if skip_stage_id == Some(other_id) {
+            continue;
+        }
+        let moved_recorded = match win_nofollow_rename::read_child_real_file_string_nofollow(
+            stage_h.as_handle(),
+            MOVED_VERSION_FILES,
+        ) {
+            Ok(text) => {
+                let v = text.trim().to_owned();
+                if valid_version(&v) { Some(v) } else { None }
+            }
+            Err(win_nofollow_rename::ReadChildFileError::NotFound)
+            | Err(win_nofollow_rename::ReadChildFileError::NotRealFile) => None,
+            Err(win_nofollow_rename::ReadChildFileError::Io(err)) => {
+                return Err(err).with_context(|| {
+                    format!("reading {MOVED_VERSION_FILES} in sibling stage {stage_name}")
+                });
+            }
+        };
+        let backup_info = match win_nofollow_rename::read_child_real_file_string_nofollow(
+            stage_h.as_handle(),
+            REPLACED_VERSION_FILES_BACKUP,
+        ) {
+            Ok(text) => parse_backup_marker(&text),
+            Err(win_nofollow_rename::ReadChildFileError::NotFound)
+            | Err(win_nofollow_rename::ReadChildFileError::NotRealFile) => None,
+            Err(win_nofollow_rename::ReadChildFileError::Io(err)) => {
+                return Err(err).with_context(|| {
+                    format!(
+                        "reading {REPLACED_VERSION_FILES_BACKUP} in sibling stage {stage_name}"
+                    )
+                });
+            }
+        };
+        if moved_recorded.is_none() && backup_info.is_none() {
+            continue;
+        }
+        let stage_ver = moved_recorded
+            .as_deref()
+            .or_else(|| backup_info.as_ref().map(|(v, _)| v.as_str()))
+            .unwrap_or_default()
+            .to_owned();
+        let committed = is_staged_move_committed_in_handles(
+            directory_h,
+            stage_h.as_handle(),
+            &stage_ver,
+            keep,
+        )
+        .with_context(|| {
+            format!("checking commit state for sibling stage {stage_name} ({stage_ver})")
+        })?;
+        let same_version = target_version.is_some_and(|v| v == stage_ver);
+        if committed {
+            if let Some((_, aside_name)) = backup_info.as_ref() {
+                let aside = directory.join(BETA).join(aside_name);
+                if super::is_real_dir(&aside) {
+                    let _ = std::fs::remove_dir_all(&aside);
+                }
+            }
+            let moved_cleared = moved_recorded.is_none()
+                || win_nofollow_rename::delete_child_real_file_nofollow(
+                    stage_h.as_handle(),
+                    MOVED_VERSION_FILES,
+                );
+            let backup_cleared = backup_info.is_none()
+                || win_nofollow_rename::delete_child_real_file_nofollow(
+                    stage_h.as_handle(),
+                    REPLACED_VERSION_FILES_BACKUP,
+                );
+            if moved_cleared && backup_cleared {
+                clear_stage_aux_markers_in_handle(stage_h.as_handle());
+            } else {
+                let _ = win_nofollow_rename::write_durable_child_file_in_handle(
+                    stage_h.as_handle(),
+                    COMMITTED_VERSION_FILES,
+                    stage_ver.as_bytes(),
+                );
+                bail!(
+                    "cannot start a new update while committed sibling stage {stage_name} still has locked recovery markers"
+                );
+            }
+        } else if same_version {
+            // Uncommitted sibling stage targeting the SAME version: verify it
+            // and roll it back completely before starting a new replacement of
+            // `stage_ver`.
+            match win_nofollow_rename::read_child_real_file_string_nofollow(
+                stage_h.as_handle(),
+                "version",
+            ) {
+                Ok(v) if v.trim() == stage_ver => {}
+                Ok(_)
+                | Err(win_nofollow_rename::ReadChildFileError::NotFound)
+                | Err(win_nofollow_rename::ReadChildFileError::NotRealFile) => {
+                    bail!(
+                        "cannot start replacement for {stage_ver}: sibling stage {stage_name} has pending markers without matching version metadata"
+                    );
+                }
+                Err(win_nofollow_rename::ReadChildFileError::Io(err)) => {
+                    return Err(err).with_context(|| {
+                        format!("reading version metadata in sibling stage {stage_name}")
+                    });
+                }
+            }
+            match win_nofollow_rename::verify_staged_exe_in_handle(stage_h.as_handle()) {
+                Ok(_) => {}
+                Err(win_nofollow_rename::VerifyStageError::Transient(err)) => {
+                    return Err(err).with_context(|| {
+                        format!("verifying sibling stage {stage_name} before rollback")
+                    });
+                }
+                Err(win_nofollow_rename::VerifyStageError::Invalid) => {
+                    bail!(
+                        "cannot start replacement for {stage_ver}: sibling stage {stage_name} has pending markers and failed executable verification"
+                    );
+                }
+            }
+            recover_moved_staged_version_files_in_handles(
+                directory_h,
+                stage_h.as_handle(),
+                directory,
+                &stage_ver,
+            )
+            .with_context(|| {
+                format!("settling sibling stage {stage_name} for {stage_ver} before starting new install")
+            })?;
+        }
+    }
+    Ok(())
+}
+
 /// Install a packaged update's `beta\<version>` folder (when `packaged_update`
 /// is true) and swap the already-verified, read-locked `exe_file` onto
 /// `installed_name` inside the pinned `directory_h` using `exe_sha256` (never
@@ -2276,7 +2603,8 @@ where
     // fails — `SWAP_TARGET_EXE_FILE` proves commit on the next recovery pass.
     after_swap_before_commit()?;
     if outcome == InstalledVersionFiles::MovedFromStage {
-        commit_moved_version_files(staged, directory, version)?;
+        commit_moved_version_files(staged, directory, version)
+            .map_err(CommitMovedError::into_anyhow)?;
     }
     Ok(())
 }
@@ -2820,9 +3148,16 @@ fn install_and_verify_staged_version_files_and_cleanup(
     directory: &Path,
     version: &str,
 ) -> anyhow::Result<()> {
-    install_and_verify_staged_version_files_and_cleanup_with_hook(staged, directory, version, || {})
+    install_and_verify_staged_version_files_and_cleanup_with_hooks(
+        staged,
+        directory,
+        version,
+        || {},
+        |f| f.sync_all(),
+    )
 }
 
+#[cfg(test)]
 fn install_and_verify_staged_version_files_and_cleanup_with_hook<F>(
     staged: &Path,
     directory: &Path,
@@ -2831,6 +3166,26 @@ fn install_and_verify_staged_version_files_and_cleanup_with_hook<F>(
 ) -> anyhow::Result<()>
 where
     F: FnOnce(),
+{
+    install_and_verify_staged_version_files_and_cleanup_with_hooks(
+        staged,
+        directory,
+        version,
+        after_install,
+        |f| f.sync_all(),
+    )
+}
+
+fn install_and_verify_staged_version_files_and_cleanup_with_hooks<F, PostSync>(
+    staged: &Path,
+    directory: &Path,
+    version: &str,
+    after_install: F,
+    post_commit_sync: PostSync,
+) -> anyhow::Result<()>
+where
+    F: FnOnce(),
+    PostSync: FnOnce(&std::fs::File) -> std::io::Result<()>,
 {
     let mut rollback_confirmed = true;
     let result = install_version_files(staged, directory, version).and_then(|outcome| {
@@ -2841,11 +3196,26 @@ where
             }
             bail!("installed {BETA}\\{version} folder is still incomplete");
         }
-        if outcome == InstalledVersionFiles::MovedFromStage
-            && let Err(err) = commit_moved_version_files(staged, directory, version)
-        {
-            rollback_confirmed = restore_staged_version_files(staged, directory, version);
-            return Err(err);
+        if outcome == InstalledVersionFiles::MovedFromStage {
+            match commit_moved_version_files_with_post_sync(
+                staged,
+                directory,
+                version,
+                post_commit_sync,
+            ) {
+                Ok(()) => {}
+                Err(CommitMovedError::Unpublished(err)) => {
+                    rollback_confirmed = restore_staged_version_files(staged, directory, version);
+                    return Err(err);
+                }
+                Err(CommitMovedError::PublishedFlushFailed(err)) => {
+                    // `COMMITTED_VERSION_FILES` is already visible on disk:
+                    // keep the verified resources and markers intact so
+                    // recovery and this caller agree on the committed decision.
+                    rollback_confirmed = false;
+                    return Err(err);
+                }
+            }
         }
         Ok(())
     });
@@ -2888,11 +3258,17 @@ pub async fn complete_install(
             }
             bail!("installed {BETA}\\{version} folder is still incomplete");
         }
-        if outcome == InstalledVersionFiles::MovedFromStage
-            && let Err(err) = commit_moved_version_files(&exe, directory, version)
-        {
-            let _ = restore_staged_version_files(&exe, directory, version);
-            return Err(err);
+        if outcome == InstalledVersionFiles::MovedFromStage {
+            match commit_moved_version_files(&exe, directory, version) {
+                Ok(()) => {}
+                Err(CommitMovedError::Unpublished(err)) => {
+                    let _ = restore_staged_version_files(&exe, directory, version);
+                    return Err(err);
+                }
+                Err(CommitMovedError::PublishedFlushFailed(err)) => {
+                    return Err(err);
+                }
+            }
         }
         return Ok(Completion::Installed);
     }
@@ -3210,6 +3586,16 @@ fn apply_locked(staged: &Path, directory: &Path, relaunch: bool) -> anyhow::Resu
     recover_from_backup(&installed)?;
     let packaged_update = verified.stage_kind == super::WindowsStageKind::Packaged;
     let version = verified.version.clone();
+    // Settle any outstanding sibling stage BEFORE replacing `zeron.exe` (even
+    // for non-packaged single-exe swaps that skip `install_version_files`) so
+    // an older committed stage's `SWAP_TARGET_EXE_FILE` is settled while the
+    // current `zeron.exe` still matches it.
+    settle_other_pending_stages_before_install(
+        directory,
+        staged.parent(),
+        packaged_update.then_some(version.as_str()),
+        Some(super::app_version()),
+    )?;
     install_version_files_and_swap_verified(
         staged,
         directory,
@@ -3279,6 +3665,12 @@ pub(super) fn commit_trial(incoming: &Path, directory: &Path, version: &str) -> 
     let _ = super::detect_install();
     let installed = directory.join("zeron.exe");
     recover_from_backup(&installed)?;
+    settle_other_pending_stages_before_install(
+        directory,
+        incoming.parent(),
+        Some(version),
+        Some(super::app_version()),
+    )?;
     let backup = directory.join(BACKUP);
     std::fs::rename(&installed, &backup).context("moving the old executable aside")?;
     if let Err(err) = std::fs::rename(incoming, &installed) {
@@ -5495,5 +5887,230 @@ mod tests {
         assert!(!stage3.join(MOVED_VERSION_FILES_ORIGIN).exists());
         assert!(!stage3.join(SWAP_TARGET_EXE_FILE).exists());
         assert!(!stage3.join(COMMITTED_VERSION_FILES).exists());
+    }
+
+    #[test]
+    fn round26_two_stage_same_version_supersede_and_post_publish_flush_failure() {
+        use std::os::windows::io::AsHandle as _;
+
+        let app_ver = super::super::app_version();
+
+        // 1. Finding #1 (P1): Stage A performs a same-version replacement and
+        //    swaps `zeron.exe`, then its `COMMITTED_VERSION_FILES` write fails
+        //    (leaving A's `MOVED_VERSION_FILES`, `REPLACED_VERSION_FILES_BACKUP`,
+        //    and `SWAP_TARGET_EXE_FILE` on disk). Stage B then installs a NEWER
+        //    build of the SAME version with DIFFERENT resources and runs
+        //    post-apply `cleanup_installation_directory`.
+        //    Stage B MUST settle Stage A while live `zeron.exe` still matches
+        //    Stage A's `WinFileId`, so Stage B's post-apply cleanup NEVER moves
+        //    Stage B's live resources into Stage A or restores Stage A's old
+        //    backup under Stage B's executable!
+        let install = tempfile::tempdir().unwrap();
+        let installed_exe = install.path().join("zeron.exe");
+        std::fs::write(&installed_exe, b"orig-exe-v0").unwrap();
+        let target = version_files(install.path(), app_ver);
+        write_complete_windows_pkg_for_test(&target, app_ver);
+        std::fs::write(target.join("ui/app.luau"), "return { build = 'orig-v0' }").unwrap();
+
+        let stage_a = install.path().join(".zeron-update-r26-stage-a");
+        let staged_exe_a = stage_a.join("zeron.exe");
+        let incoming_a = stage_a.join(PACKAGE).join(BETA).join(app_ver);
+        write_complete_windows_pkg_for_test(&incoming_a, app_ver);
+        std::fs::write(incoming_a.join("ui/app.luau"), "return { build = 'stage-a' }").unwrap();
+        std::fs::write(&staged_exe_a, b"stage-a-exe").unwrap();
+        std::fs::write(
+            stage_a.join("sha256"),
+            format!("{:x}", Sha256::digest(b"stage-a-exe")),
+        )
+        .unwrap();
+        std::fs::write(stage_a.join("version"), app_ver).unwrap();
+        std::fs::write(
+            stage_a.join(super::super::WINDOWS_STAGE_KIND_FILE),
+            super::super::WindowsStageKind::Packaged.as_str(),
+        )
+        .unwrap();
+
+        // Simulate Stage A swapping its executable and then failing to write
+        // `COMMITTED_VERSION_FILES` (blocked by a directory at that path after
+        // swap via hook).
+        let (dir_h_a, stage_h_a) =
+            win_nofollow_rename::open_stage_handles(&staged_exe_a, install.path()).unwrap();
+        let mut verified_a =
+            verify_staged_exe_in_handle_read_locked_strict(stage_h_a.as_handle()).unwrap();
+        let err_a = install_version_files_and_swap_verified_with_hooks(
+            &staged_exe_a,
+            install.path(),
+            dir_h_a.as_handle(),
+            "zeron.exe",
+            app_ver,
+            true,
+            &mut verified_a.file,
+            &verified_a.sha256,
+            || {
+                std::fs::create_dir(stage_a.join(COMMITTED_VERSION_FILES))?;
+                Ok(())
+            },
+        );
+        assert!(err_a.is_err());
+        drop(verified_a);
+        drop(stage_h_a);
+        drop(dir_h_a);
+        std::fs::remove_dir(stage_a.join(COMMITTED_VERSION_FILES)).unwrap();
+        assert_eq!(std::fs::read(&installed_exe).unwrap(), b"stage-a-exe");
+        assert_eq!(
+            std::fs::read_to_string(target.join("ui/app.luau")).unwrap(),
+            "return { build = 'stage-a' }"
+        );
+        assert!(stage_a.join(MOVED_VERSION_FILES).is_file());
+        assert!(stage_a.join(REPLACED_VERSION_FILES_BACKUP).is_file());
+        assert!(stage_a.join(SWAP_TARGET_EXE_FILE).is_file());
+        assert!(!incoming_a.exists());
+
+        // Now Stage B installs a newer build of the SAME version with DIFFERENT
+        // resources and a different executable.
+        let stage_b = install.path().join(".zeron-update-r26-stage-b");
+        let staged_exe_b = stage_b.join("zeron.exe");
+        let incoming_b = stage_b.join(PACKAGE).join(BETA).join(app_ver);
+        write_complete_windows_pkg_for_test(&incoming_b, app_ver);
+        std::fs::write(incoming_b.join("ui/app.luau"), "return { build = 'stage-b' }").unwrap();
+        std::fs::write(&staged_exe_b, b"stage-b-exe").unwrap();
+        std::fs::write(
+            stage_b.join("sha256"),
+            format!("{:x}", Sha256::digest(b"stage-b-exe")),
+        )
+        .unwrap();
+        std::fs::write(stage_b.join("version"), app_ver).unwrap();
+        std::fs::write(
+            stage_b.join(super::super::WINDOWS_STAGE_KIND_FILE),
+            super::super::WindowsStageKind::Packaged.as_str(),
+        )
+        .unwrap();
+
+        install_version_files_and_swap(
+            &staged_exe_b,
+            install.path(),
+            &installed_exe,
+            app_ver,
+            true,
+        )
+        .unwrap();
+        // Run post-apply cleanup just as `apply_locked` does after swapping B!
+        cleanup_installation_directory(install.path(), Some(app_ver));
+
+        assert_eq!(
+            std::fs::read(&installed_exe).unwrap(),
+            b"stage-b-exe",
+            "Stage B's executable must remain installed"
+        );
+        assert_eq!(
+            std::fs::read_to_string(target.join("ui/app.luau")).unwrap(),
+            "return { build = 'stage-b' }",
+            "older Stage A MUST NOT roll back Stage B's live resources or restore Stage A's backup under Stage B's executable"
+        );
+        assert!(!incoming_a.exists());
+        assert!(!stage_a.join(MOVED_VERSION_FILES).exists());
+        assert!(!stage_a.join(REPLACED_VERSION_FILES_BACKUP).exists());
+        assert!(!stage_a.join(SWAP_TARGET_EXE_FILE).exists());
+        assert!(!stage_b.join(MOVED_VERSION_FILES).exists());
+        assert!(!stage_b.join(REPLACED_VERSION_FILES_BACKUP).exists());
+
+        // 2. Finding #2 (P1): Inject a second-flush failure AFTER
+        //    `COMMITTED_VERSION_FILES` has already been renamed into place in
+        //    `install_and_verify_staged_version_files_and_cleanup_with_hooks`.
+        //    The caller MUST treat this as `PublishedFlushFailed` (NOT rolling
+        //    back while `COMMITTED_VERSION_FILES` is visible on disk!), keeping
+        //    verified resources and markers intact so startup recovery agrees
+        //    on the committed decision.
+        let install2 = tempfile::tempdir().unwrap();
+        let target2 = version_files(install2.path(), app_ver);
+        write_complete_windows_pkg_for_test(&target2, app_ver);
+        std::fs::write(target2.join("ui/app.luau"), "return { state = 'orig-2' }").unwrap();
+
+        let stage2 = install2.path().join(".zeron-update-r26-post-publish-flush");
+        let staged_exe2 = stage2.join("zeron.exe");
+        let incoming2 = stage2.join(PACKAGE).join(BETA).join(app_ver);
+        write_complete_windows_pkg_for_test(&incoming2, app_ver);
+        std::fs::write(incoming2.join("ui/app.luau"), "return { state = 'new-2' }").unwrap();
+        std::fs::write(&staged_exe2, b"r26-flush-exe").unwrap();
+        std::fs::write(
+            stage2.join("sha256"),
+            format!("{:x}", Sha256::digest(b"r26-flush-exe")),
+        )
+        .unwrap();
+        std::fs::write(stage2.join("version"), app_ver).unwrap();
+
+        let flush_err = install_and_verify_staged_version_files_and_cleanup_with_hooks(
+            &staged_exe2,
+            install2.path(),
+            app_ver,
+            || {},
+            |_file| Err(std::io::Error::other("injected post-rename flush failure")),
+        );
+        assert!(flush_err.is_err());
+        // `COMMITTED_VERSION_FILES` is visible on disk -> NO rollback occurred!
+        assert!(stage2.join(COMMITTED_VERSION_FILES).is_file());
+        assert!(stage2.join(MOVED_VERSION_FILES).is_file());
+        assert!(stage2.join(REPLACED_VERSION_FILES_BACKUP).is_file());
+        assert!(!incoming2.exists(), "must NOT roll back after commit marker was published");
+        assert_eq!(
+            std::fs::read_to_string(target2.join("ui/app.luau")).unwrap(),
+            "return { state = 'new-2' }",
+            "verified new resources must stay in place when commit marker is visible"
+        );
+        // Defense in depth: even calling `restore_staged_version_files` directly
+        // while `COMMITTED_VERSION_FILES` is visible MUST refuse to roll back!
+        assert!(
+            !restore_staged_version_files(&staged_exe2, install2.path(), app_ver),
+            "restore_staged_version_files must refuse to roll back while COMMITTED_VERSION_FILES is visible"
+        );
+        assert_eq!(
+            std::fs::read_to_string(target2.join("ui/app.luau")).unwrap(),
+            "return { state = 'new-2' }"
+        );
+        // Startup cleanup agrees with the published commit marker, keeps new
+        // resources, clears markers, and sweeps the obsolete backup!
+        cleanup_installation_directory(install2.path(), Some(app_ver));
+        assert_eq!(
+            std::fs::read_to_string(target2.join("ui/app.luau")).unwrap(),
+            "return { state = 'new-2' }"
+        );
+        assert!(!stage2.join(COMMITTED_VERSION_FILES).exists());
+        assert!(!stage2.join(MOVED_VERSION_FILES).exists());
+        assert!(!stage2.join(REPLACED_VERSION_FILES_BACKUP).exists());
+
+        // Defense in depth: if an interrupted process somehow left
+        // `COMMITTED_VERSION_FILES` visible while `beta\<app_ver>` is MISSING
+        // and only the backup exists, startup cleanup MUST NOT discard the only
+        // installed-resource backup — it must restore `aside -> beta\<app_ver>`!
+        let install3 = tempfile::tempdir().unwrap();
+        let target3 = version_files(install3.path(), app_ver);
+        write_complete_windows_pkg_for_test(&target3, app_ver);
+        std::fs::write(target3.join("ui/app.luau"), "return { state = 'only-backup' }").unwrap();
+        let stage3 = install3.path().join(".zeron-update-r26-missing-target");
+        let staged_exe3 = stage3.join("zeron.exe");
+        let incoming3 = stage3.join(PACKAGE).join(BETA).join(app_ver);
+        write_complete_windows_pkg_for_test(&incoming3, app_ver);
+        std::fs::write(incoming3.join("ui/app.luau"), "return { state = 'staged-3' }").unwrap();
+        std::fs::write(&staged_exe3, b"r26-exe-3").unwrap();
+        std::fs::write(
+            stage3.join("sha256"),
+            format!("{:x}", Sha256::digest(b"r26-exe-3")),
+        )
+        .unwrap();
+        std::fs::write(stage3.join("version"), app_ver).unwrap();
+        assert_eq!(
+            install_version_files(&staged_exe3, install3.path(), app_ver).unwrap(),
+            InstalledVersionFiles::MovedFromStage
+        );
+        // Simulate Phase 1 moving `target3` back to `incoming3` and crashing
+        // BEFORE Phase 2 while a stale `COMMITTED_VERSION_FILES` is on disk.
+        std::fs::rename(&target3, &incoming3).unwrap();
+        write_durable_file(&stage3.join(COMMITTED_VERSION_FILES), app_ver.as_bytes()).unwrap();
+        cleanup_installation_directory(install3.path(), Some(app_ver));
+        assert_eq!(
+            std::fs::read_to_string(target3.join("ui/app.luau")).unwrap(),
+            "return { state = 'only-backup' }",
+            "when beta\\<version> is absent, recovery must restore the backup rather than discarding it"
+        );
     }
 }

@@ -251,12 +251,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // On Windows this app's engine is a whole Zeron `zeron.exe`, in this
     // version's folder (scripts/package-windows.ps1), which an older updater
     // may not have brought: bring it in first (src/windows_install.rs), then
-    // resolve the single canonical/trial install root once for engine and UI.
+    // cache the single verified version directory for both engine and UI,
+    // skipping verification altogether for metadata-only CLI invocations.
     #[cfg(all(windows, feature = "beta"))]
     {
-        windows_install::complete_if_needed(&argv)?;
-        if let Some(engine) = windows_engine_path() {
-            zeron_launch::set_full_app_engine(engine);
+        let verified_version_dir = windows_install::complete_if_needed(&argv)?;
+        if !is_metadata_cli_command(&argv) {
+            cache_windows_verified_version_dir(verified_version_dir);
+            if let Some(engine) = windows_engine_path() {
+                zeron_launch::set_full_app_engine(engine);
+            }
         }
     }
     if cfg!(feature = "beta") || !dev_launch(&argv[1..]) {
@@ -1481,6 +1485,25 @@ fn resolve_windows_engine_for(
         .then(|| version_dir.join("engine").join("zeron.exe"))
 }
 
+/// Metadata-only CLI invocations (`--version`, `--help`, `help`) that clap
+/// answers directly without needing the packaged engine helper or UI folder.
+#[cfg(any(all(windows, feature = "beta"), test))]
+pub(crate) fn is_metadata_cli_command(argv: &[String]) -> bool {
+    matches!(
+        argv.get(1).map(String::as_str),
+        Some("--version" | "-V" | "--help" | "-h" | "help")
+    )
+}
+
+#[cfg(all(windows, feature = "beta"))]
+static WINDOWS_VERIFIED_VERSION_DIR: std::sync::OnceLock<Option<PathBuf>> =
+    std::sync::OnceLock::new();
+
+#[cfg(all(windows, feature = "beta"))]
+fn cache_windows_verified_version_dir(verified: Option<PathBuf>) {
+    let _ = WINDOWS_VERIFIED_VERSION_DIR.set(verified);
+}
+
 #[cfg(all(windows, feature = "beta"))]
 fn windows_install_root() -> Option<PathBuf> {
     static ROOT: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
@@ -1501,10 +1524,18 @@ fn windows_install_root() -> Option<PathBuf> {
 }
 
 #[cfg(all(windows, feature = "beta"))]
+fn windows_verified_version_dir() -> Option<PathBuf> {
+    WINDOWS_VERIFIED_VERSION_DIR
+        .get_or_init(|| {
+            let version_dir = windows_install_root()?.join("beta").join(about::APP_VERSION);
+            zeron_update::windows_version_files_complete(&version_dir).then_some(version_dir)
+        })
+        .clone()
+}
+
+#[cfg(all(windows, feature = "beta"))]
 fn windows_engine_path() -> Option<PathBuf> {
-    let version_dir = windows_install_root()?.join("beta").join(about::APP_VERSION);
-    zeron_update::windows_version_files_complete(&version_dir)
-        .then(|| version_dir.join("engine").join("zeron.exe"))
+    windows_verified_version_dir().map(|version_dir| version_dir.join("engine").join("zeron.exe"))
 }
 
 #[cfg(any(not(all(windows, feature = "beta")), test))]
@@ -1521,15 +1552,18 @@ fn bundled_ui_candidates(
             out.push(candidate);
         }
     };
-    // Always prefer the canonical executable's package over the raw invocation
-    // path so a symlink in another folder cannot override the real install.
-    let exes = [canonical_exe, Some(exe)];
+    // When canonicalization succeeds, derive the resource root strictly from
+    // the canonical executable so a launcher symlink cannot fall back to an
+    // unrelated package beside the alias if the canonical package is damaged.
+    let target_exe = canonical_exe.unwrap_or(exe);
     match platform {
         Platform::MacOs => {
-            for e in exes.into_iter().flatten() {
-                if let Some(ui) = e.parent().and_then(|d| d.parent()).map(|d| d.join("Resources").join("ui")) {
-                    push(ui);
-                }
+            if let Some(ui) = target_exe
+                .parent()
+                .and_then(|d| d.parent())
+                .map(|d| d.join("Resources").join("ui"))
+            {
+                push(ui);
             }
         }
         Platform::Windows => {
@@ -1538,10 +1572,8 @@ fn bundled_ui_candidates(
             }
         }
         Platform::Other => {
-            for e in exes.into_iter().flatten() {
-                if let Some(dir) = e.parent() {
-                    push(dir.join("ui"));
-                }
+            if let Some(dir) = target_exe.parent() {
+                push(dir.join("ui"));
             }
         }
     }
@@ -1579,9 +1611,7 @@ fn bundled_ui() -> Option<PathBuf> {
         .get_or_init(|| {
             #[cfg(all(windows, feature = "beta"))]
             {
-                let version_dir = windows_install_root()?.join("beta").join(about::APP_VERSION);
-                return zeron_update::windows_version_files_complete(&version_dir)
-                    .then(|| version_dir.join("ui"));
+                return windows_verified_version_dir().map(|version_dir| version_dir.join("ui"));
             }
             #[cfg(not(all(windows, feature = "beta")))]
             {
@@ -1958,11 +1988,25 @@ mod bundled_ui_tests {
             None
         );
         std::fs::remove_file(mac_ui.join("unlisted.luau")).unwrap();
-        // Partial macOS UI missing intro.luau is rejected.
+        // Partial macOS UI missing intro.luau is rejected — and MUST NOT fall
+        // back to an intact bundle beside a launcher symlink/alias!
+        let mac_alias_res = root.join("Alias.app/Contents/Resources");
+        write_packaged(&mac_alias_res);
+        let mac_alias_exe = root.join("Alias.app/Contents/MacOS/zeron");
         std::fs::remove_file(mac_ui.join("intro.luau")).unwrap();
         assert_eq!(
             resolve_bundled_ui_for(Platform::MacOs, &mac_exe, None, None, "0.3.23"),
             None
+        );
+        assert_eq!(
+            resolve_bundled_ui_for(Platform::MacOs, &mac_alias_exe, Some(&mac_exe), None, "0.3.23"),
+            None,
+            "damaged canonical macOS bundle must NOT fall back to an intact bundle beside the alias"
+        );
+        // When canonicalization fails (`canonical_exe: None`), the invocation path is still used.
+        assert_eq!(
+            resolve_bundled_ui_for(Platform::MacOs, &mac_alias_exe, None, None, "0.3.23"),
+            Some(mac_alias_res.join("ui"))
         );
 
         let linux_res = root.join("linux");
@@ -1973,12 +2017,47 @@ mod bundled_ui_tests {
             resolve_bundled_ui_for(Platform::Other, &linux_exe, None, None, "0.3.23"),
             Some(linux_ui.clone())
         );
-        // Missing listed UI module (`ds/transcript.luau`) is rejected on Linux too.
+        // Missing listed UI module (`ds/transcript.luau`) is rejected on Linux too —
+        // and MUST NOT fall back to an intact portable package beside a symlink alias!
+        let linux_alias_res = root.join("linux-alias");
+        write_packaged(&linux_alias_res);
+        let linux_alias_exe = linux_alias_res.join("zeron");
         std::fs::remove_file(linux_ui.join("ds/transcript.luau")).unwrap();
         assert_eq!(
             resolve_bundled_ui_for(Platform::Other, &linux_exe, None, None, "0.3.23"),
             None
         );
+        assert_eq!(
+            resolve_bundled_ui_for(Platform::Other, &linux_alias_exe, Some(&linux_exe), None, "0.3.23"),
+            None,
+            "damaged canonical Linux package must NOT fall back to an intact package beside the alias"
+        );
+        assert_eq!(
+            resolve_bundled_ui_for(Platform::Other, &linux_alias_exe, None, None, "0.3.23"),
+            Some(linux_alias_res.join("ui"))
+        );
+
+        // Metadata-only CLI commands skip packaged verification altogether.
+        for flag in ["--version", "-V", "--help", "-h", "help"] {
+            assert!(
+                is_metadata_cli_command(&["zeron.exe".into(), flag.into()]),
+                "{flag} should be classified as a metadata-only CLI command"
+            );
+        }
+        for args in [
+            &[][..],
+            &["status"][..],
+            &["engine"][..],
+            &["--safe-mode"][..],
+            &["zeron://open"][..],
+        ] {
+            let mut cmd = vec!["zeron.exe".to_owned()];
+            cmd.extend(args.iter().map(|s| (*s).to_owned()));
+            assert!(
+                !is_metadata_cli_command(&cmd),
+                "{cmd:?} should NOT bypass packaged verification"
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&root);
     }

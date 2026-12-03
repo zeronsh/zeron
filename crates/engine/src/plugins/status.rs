@@ -94,6 +94,12 @@ pub struct State {
     /// `.state.json` and before finishing re-signing still completes on restart.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub pending_resign: BTreeSet<String>,
+    /// Random per-root provenance identifier stamped into `.state.json` on
+    /// write so platforms without long-lived directory handles (Windows, where
+    /// file IDs may be reused across directory deletion/recreation) can still
+    /// verify root continuity across reloads and deferred-state restoration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -385,18 +391,24 @@ impl State {
                 journal_pending,
                 had_journal,
                 root_pin,
-            } => LoadState::Loaded {
-                state,
-                journal_pending,
-                had_journal,
-                root_pin,
-            },
-            super::snapshot::LoadRecovered::FileMissing { root_pin } => LoadState::Loaded {
-                state: State::default(),
-                journal_pending: false,
-                had_journal: false,
-                root_pin,
-            },
+            } => {
+                let root_pin = root_pin.with_state_provenance(true, state.root_id.as_deref());
+                LoadState::Loaded {
+                    state,
+                    journal_pending,
+                    had_journal,
+                    root_pin,
+                }
+            }
+            super::snapshot::LoadRecovered::FileMissing { root_pin } => {
+                let root_pin = root_pin.with_state_provenance(false, None);
+                LoadState::Loaded {
+                    state: State::default(),
+                    journal_pending: false,
+                    had_journal: false,
+                    root_pin,
+                }
+            }
             super::snapshot::LoadRecovered::DirMissing => LoadState::RootMissing,
             super::snapshot::LoadRecovered::Error(err) => LoadState::Unreadable(err),
         }

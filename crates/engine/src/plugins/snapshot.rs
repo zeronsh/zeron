@@ -68,20 +68,131 @@ impl DirIdentity {
     }
 }
 
+#[cfg(windows)]
+fn sha256_bytes_array(bytes: &[u8]) -> [u8; 32] {
+    use sha2::Digest as _;
+    let digest = sha2::Sha256::digest(bytes);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest);
+    out
+}
+
+/// Provenance state carried alongside `DirIdentity` on Windows, where
+/// long-lived directory handles are not held (to avoid blocking directory
+/// renames/deletes) and file IDs can be reused across directory deletion and
+/// recreation (including on FAT/exFAT/NTFS).
+#[cfg(windows)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum WinRootProvenance {
+    /// Root's `.state.json` carries a cryptographically random `root_id`.
+    Token(String),
+    /// Root had a legacy `.state.json` without `root_id` yet: bound to its
+    /// exact `.state.json` SHA-256 content hash while read-only (never trusted
+    /// to restore deferred state across an offline interval), and upgraded to
+    /// a fresh `Token` on first writable load or write.
+    LegacyUnstamped([u8; 32]),
+    /// Root existed with no `.state.json` yet (zero saved authority).
+    NoStateFile,
+}
+
 /// Pinned OS directory identity that retains an open directory file descriptor
 /// on Unix (`Arc<OwnedFd>`) so the kernel cannot recycle `(dev, ino)` after
 /// the directory is deleted while this identity is still held as current or
-/// deferred root state.
+/// deferred root state, and carries cryptographic `.state.json` `root_id`
+/// provenance on Windows so file-ID reuse cannot carry authority across roots.
 #[derive(Debug, Clone)]
 pub struct RootPin {
     identity: DirIdentity,
     #[cfg(unix)]
     _hold: std::sync::Arc<std::os::fd::OwnedFd>,
+    #[cfg(windows)]
+    provenance: WinRootProvenance,
 }
 
 impl RootPin {
     pub fn identity(&self) -> DirIdentity {
         self.identity
+    }
+
+    pub fn with_state_provenance(self, had_state_file: bool, root_id: Option<&str>) -> Self {
+        #[cfg(unix)]
+        {
+            let _ = (had_state_file, root_id);
+            self
+        }
+        #[cfg(windows)]
+        {
+            let provenance = match root_id.filter(|s| !s.is_empty()) {
+                Some(token) => WinRootProvenance::Token(token.to_owned()),
+                None if had_state_file => match self.provenance {
+                    WinRootProvenance::LegacyUnstamped(hash) => {
+                        WinRootProvenance::LegacyUnstamped(hash)
+                    }
+                    _ => WinRootProvenance::LegacyUnstamped([0u8; 32]),
+                },
+                None => WinRootProvenance::NoStateFile,
+            };
+            Self {
+                identity: self.identity,
+                provenance,
+            }
+        }
+    }
+
+    pub fn is_legacy_unstamped(&self) -> bool {
+        #[cfg(unix)]
+        {
+            false
+        }
+        #[cfg(windows)]
+        {
+            matches!(self.provenance, WinRootProvenance::LegacyUnstamped(_))
+        }
+    }
+
+    /// Whether this pin can establish directory continuity across an offline
+    /// interval (always true on Unix via the held `OwnedFd`; on Windows, only
+    /// when a persisted cryptographic `root_id` token exists in `.state.json`).
+    pub fn can_preserve_deferred(&self) -> bool {
+        #[cfg(unix)]
+        {
+            true
+        }
+        #[cfg(windows)]
+        {
+            matches!(self.provenance, WinRootProvenance::Token(_))
+        }
+    }
+
+    /// Whether a freshly loaded root matches this deferred pin closely enough
+    /// to restore deferred authority into it.
+    pub fn matches_loaded_for_deferred(&self, loaded: &RootPin) -> bool {
+        if self.identity != loaded.identity {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            true
+        }
+        #[cfg(windows)]
+        {
+            matches!(
+                (&self.provenance, &loaded.provenance),
+                (WinRootProvenance::Token(a), WinRootProvenance::Token(b)) if a == b
+            )
+        }
+    }
+
+    /// Whether two pins identify the same root instance.
+    pub fn same_root(&self, other: &RootPin) -> bool {
+        #[cfg(unix)]
+        {
+            self.identity == other.identity
+        }
+        #[cfg(windows)]
+        {
+            self.identity == other.identity && self.provenance == other.provenance
+        }
     }
 }
 
@@ -764,6 +875,7 @@ pub fn load_and_recover_state_in_real_dir<T>(
         };
         let root_pin = RootPin {
             identity: root_identity,
+            provenance: WinRootProvenance::NoStateFile,
         };
         let rb_u16 = win_nofollow::encode_name(std::ffi::OsStr::new(rollback_name));
         let name_u16 = win_nofollow::encode_name(std::ffi::OsStr::new(name));
@@ -856,7 +968,12 @@ pub fn load_and_recover_state_in_real_dir<T>(
                     value: chosen,
                     journal_pending: !healed,
                     had_journal: true,
-                    root_pin,
+                    root_pin: RootPin {
+                        identity: root_identity,
+                        provenance: WinRootProvenance::LegacyUnstamped(sha256_bytes_array(
+                            &chosen_bytes,
+                        )),
+                    },
                 };
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
@@ -873,7 +990,12 @@ pub fn load_and_recover_state_in_real_dir<T>(
                         value,
                         journal_pending: false,
                         had_journal: false,
-                        root_pin,
+                        root_pin: RootPin {
+                            identity: root_identity,
+                            provenance: WinRootProvenance::LegacyUnstamped(sha256_bytes_array(
+                                &bytes,
+                            )),
+                        },
                     },
                     Err(err) => LoadRecovered::Error(err),
                 }
@@ -1231,6 +1353,24 @@ pub enum RootPathMatch {
     Indeterminate,
 }
 
+/// Classified error from [`PinnedRoot::list_child_dirs`], preserving whether
+/// directory enumeration hit a transient I/O error (e.g. `EIO`, `EMFILE`,
+/// Windows sharing violation) so callers schedule transient retry rather than
+/// stranding the user root as unready.
+#[derive(Debug)]
+pub enum ListChildDirsError {
+    Transient(String),
+    Invalid(String),
+}
+
+impl std::fmt::Display for ListChildDirsError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Transient(msg) | Self::Invalid(msg) => f.write_str(msg),
+        }
+    }
+}
+
 /// Error returned by [`PinnedRoot::open_child_dir`], distinguishing definitive
 /// absence or non-directory/symlink targets from transient OS I/O errors.
 #[derive(Debug)]
@@ -1274,13 +1414,81 @@ impl PinnedRoot {
             identity: self.root_identity,
             #[cfg(unix)]
             _hold: std::sync::Arc::clone(&self.root),
+            #[cfg(windows)]
+            provenance: WinRootProvenance::NoStateFile,
         }
+    }
+
+    #[cfg(windows)]
+    fn read_state_provenance(&self, state_file: &str) -> std::io::Result<WinRootProvenance> {
+        use std::io::Read as _;
+        use std::os::windows::io::AsHandle as _;
+        #[derive(serde::Deserialize)]
+        struct StateRootIdOnly {
+            #[serde(default)]
+            root_id: Option<String>,
+        }
+        let name_u16 = win_nofollow::encode_name(std::ffi::OsStr::new(state_file));
+        let mut file = match win_nofollow::open_child_file_nofollow(self.root.as_handle(), &name_u16)
+        {
+            Ok(file) => file,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(WinRootProvenance::NoStateFile);
+            }
+            Err(err) => return Err(err),
+        };
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        let parsed: StateRootIdOnly = serde_json::from_slice(&bytes)
+            .map_err(|err| std::io::Error::other(format!("invalid {state_file}: {err}")))?;
+        Ok(match parsed.root_id.filter(|s| !s.is_empty()) {
+            Some(token) => WinRootProvenance::Token(token),
+            None => WinRootProvenance::LegacyUnstamped(sha256_bytes_array(&bytes)),
+        })
+    }
+
+    /// Whether this pinned directory still matches `pin` for reading/reusing
+    /// cached authority. On Unix, the live `OwnedFd` in `pin` guarantees
+    /// `(dev, ino)` cannot be reused; on Windows, `.state.json`'s `root_id`
+    /// (or exact raw bytes SHA-256 while a read-only legacy state file cannot
+    /// be stamped yet) is re-checked strictly through this handle.
+    pub fn matches_current_pin(&self, pin: &RootPin, state_file: &str) -> bool {
+        if self.root_identity != pin.identity {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            let _ = state_file;
+            true
+        }
+        #[cfg(windows)]
+        {
+            match (&pin.provenance, self.read_state_provenance(state_file)) {
+                (WinRootProvenance::Token(expected), Ok(WinRootProvenance::Token(ref got))) => {
+                    expected == got
+                }
+                (WinRootProvenance::NoStateFile, Ok(WinRootProvenance::NoStateFile)) => true,
+                (
+                    WinRootProvenance::LegacyUnstamped(expected),
+                    Ok(WinRootProvenance::LegacyUnstamped(got)),
+                ) => *expected == got,
+                _ => false,
+            }
+        }
+    }
+
+    /// Like [`Self::matches_current_pin`], for persisting state into this
+    /// exact handle: matches `Token`, `NoStateFile`, or exact-hash
+    /// `LegacyUnstamped` so the first write can upgrade a legacy root with a
+    /// fresh `root_id` token while rejecting any replacement directory.
+    pub fn matches_pin_for_write(&self, pin: &RootPin, state_file: &str) -> bool {
+        self.matches_current_pin(pin, state_file)
     }
 
     /// List direct non-dot real subdirectory names strictly inside this pinned
     /// directory handle (sorted lexicographically, never following symlinks or
-    /// Windows junctions).
-    pub fn list_child_dirs(&self) -> std::io::Result<Vec<String>> {
+    /// Windows junctions), preserving transient vs non-transient classification.
+    pub fn list_child_dirs(&self) -> Result<Vec<String>, ListChildDirsError> {
         let mut names = Vec::new();
         #[cfg(unix)]
         {
@@ -1300,9 +1508,8 @@ impl PinnedRoot {
                 Ok(())
             })
             .map_err(|err| match err {
-                CacheVerifyError::Transient(msg) | CacheVerifyError::Invalid(msg) => {
-                    std::io::Error::other(msg)
-                }
+                CacheVerifyError::Transient(msg) => ListChildDirsError::Transient(msg),
+                CacheVerifyError::Invalid(msg) => ListChildDirsError::Invalid(msg),
             })?;
         }
         #[cfg(windows)]
@@ -1325,9 +1532,8 @@ impl PinnedRoot {
                 Ok(())
             })
             .map_err(|err| match err {
-                CacheVerifyError::Transient(msg) | CacheVerifyError::Invalid(msg) => {
-                    std::io::Error::other(msg)
-                }
+                CacheVerifyError::Transient(msg) => ListChildDirsError::Transient(msg),
+                CacheVerifyError::Invalid(msg) => ListChildDirsError::Invalid(msg),
             })?;
         }
         names.sort();
@@ -5591,6 +5797,11 @@ pub fn remove(path: &Path) {
 /// Which snapshot each id used last, and since when it was superseded.
 #[derive(Default)]
 pub struct Retention {
+    /// Identity of the plugins root directory whose snapshots this retention
+    /// table tracks. Switching to a different root resets `current`, `previous`,
+    /// and `seeded` from the new pinned root so Root A's bookkeeping never
+    /// deletes snapshots in Root B.
+    root_identity: Option<DirIdentity>,
     current: HashMap<String, String>,
     previous: HashMap<(String, String), Instant>,
     /// Real snapshots already on disk in `.loaded/` when the engine started
@@ -5621,26 +5832,36 @@ impl Retention {
         retention
     }
 
+    pub fn from_existing_pinned(pinned: &PinnedRoot, _now: Instant) -> Self {
+        let mut retention = Self::default();
+        retention.seed_from_pinned_handle(pinned);
+        retention
+    }
+
     fn seed_from_disk(&mut self, plugins_dir: &Path) {
+        match PinnedRoot::open_existing(plugins_dir) {
+            Ok(pinned) => self.seed_from_pinned_handle(&pinned),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                self.incomplete_loaded_seed = false;
+                self.root_identity = None;
+            }
+            Err(_) => {
+                self.incomplete_loaded_seed = true;
+            }
+        }
+    }
+
+    fn seed_from_pinned_handle(&mut self, pinned: &PinnedRoot) {
+        self.root_identity = Some(pinned.identity());
         #[cfg(unix)]
         {
             use std::os::fd::AsFd as _;
-            let plugins_fd = match unix_nofollow::open_dir_nofollow(plugins_dir) {
-                Ok(fd) => fd,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    self.incomplete_loaded_seed = false;
-                    return;
-                }
-                Err(_) => {
-                    self.incomplete_loaded_seed = true;
-                    return;
-                }
-            };
+            let plugins_fd = pinned.root.as_fd();
             let Ok(loaded_cstr) = unix_nofollow::cstr_name(std::ffi::OsStr::new(LOADED_DIR)) else {
                 return;
             };
             let loaded_fd = match unix_nofollow::openat_dir_nofollow_classified(
-                plugins_fd.as_fd(),
+                plugins_fd,
                 &loaded_cstr,
             ) {
                 Ok(unix_nofollow::OpenChildDir::RealDir(fd)) => fd,
@@ -5704,20 +5925,10 @@ impl Retention {
         #[cfg(windows)]
         {
             use std::os::windows::io::AsHandle as _;
-            let plugins_dir_h = match win_nofollow::open_dir_nofollow(plugins_dir) {
-                Ok(h) => h,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    self.incomplete_loaded_seed = false;
-                    return;
-                }
-                Err(_) => {
-                    self.incomplete_loaded_seed = true;
-                    return;
-                }
-            };
+            let plugins_dir_h = pinned.root.as_handle();
             let loaded_u16 = win_nofollow::encode_name(std::ffi::OsStr::new(LOADED_DIR));
             let loaded_dir = match win_nofollow::open_child_dir_nofollow_classified(
-                plugins_dir_h.as_handle(),
+                plugins_dir_h,
                 &loaded_u16,
             ) {
                 Ok(win_nofollow::OpenChildDir::RealDir(dir)) => dir,
@@ -5776,6 +5987,11 @@ impl Retention {
         }
     }
 
+    /// Whether any previous or unseeded snapshots still require a future sweep.
+    pub fn has_pending(&self) -> bool {
+        !self.previous.is_empty() || self.incomplete_loaded_seed || !self.unseeded_ids.is_empty()
+    }
+
     /// Record the current `{id → hash16}` and delete every snapshot that is
     /// neither current nor an id's previous one superseded under
     /// [`KEEP_PREVIOUS`] ago. Returns whether some previous one is still kept
@@ -5801,9 +6017,21 @@ impl Retention {
         now: Instant,
         hold_seeded: bool,
     ) -> bool {
-        if self.incomplete_loaded_seed {
-            self.seed_from_disk(plugins_dir);
+        match PinnedRoot::open_existing(plugins_dir) {
+            Ok(pinned) => self.sweep_with_pinned(&pinned, current, now, hold_seeded),
+            Err(_) => {
+                self.update_bookkeeping(current, now, hold_seeded);
+                self.has_pending()
+            }
         }
+    }
+
+    fn update_bookkeeping(
+        &mut self,
+        current: HashMap<String, String>,
+        now: Instant,
+        hold_seeded: bool,
+    ) {
         for (id, old) in &self.current {
             if current.get(id) != Some(old) {
                 self.previous.insert((id.clone(), old.clone()), now);
@@ -5833,45 +6061,66 @@ impl Retention {
             now.saturating_duration_since(*since) < KEEP_PREVIOUS && current.get(id) != Some(hash)
         });
         self.current = current;
-        let pending_retry =
-            |r: &Self| !r.previous.is_empty() || r.incomplete_loaded_seed || !r.unseeded_ids.is_empty();
-        if self.incomplete_loaded_seed {
-            return pending_retry(self);
+    }
+
+    /// Sweep `.loaded/` strictly through the scanned [`PinnedRoot`] handle,
+    /// scoping all retention bookkeeping (`current`, `previous`, `seeded`) to
+    /// `pinned.identity()` so a replacement root can never inherit another
+    /// root's deletion sets or have its snapshots deleted by a stale scan.
+    pub fn sweep_with_pinned(
+        &mut self,
+        pinned: &PinnedRoot,
+        current: HashMap<String, String>,
+        now: Instant,
+        hold_seeded: bool,
+    ) -> bool {
+        if self
+            .root_identity
+            .is_some_and(|recorded| recorded != pinned.identity())
+        {
+            *self = Self::from_existing_pinned(pinned, now);
+        } else if self.incomplete_loaded_seed {
+            self.seed_from_pinned_handle(pinned);
+        } else if self.root_identity.is_none() {
+            self.root_identity = Some(pinned.identity());
         }
-        // Never through a link: descend strictly from an open handle on
-        // `plugins_dir` → `.loaded` → `<id>`. Confirmed non-directories /
-        // symlinks / junctions are unlinked non-recursively; indeterminate
-        // open errors (`EACCES`, `EMFILE`, sharing violations) are skipped so
-        // real directories holding current snapshots are never deleted (R25).
+        self.update_bookkeeping(current, now, hold_seeded);
+        if self.incomplete_loaded_seed {
+            return self.has_pending();
+        }
+        // Never through a pathname or link: descend strictly from the already
+        // pinned `pinned.root` handle → `.loaded` → `<id>`. Confirmed
+        // non-directories / symlinks / junctions are unlinked non-recursively;
+        // indeterminate open errors (`EACCES`, `EMFILE`, sharing violations)
+        // are skipped so real directories holding current snapshots are never
+        // deleted (R25).
         #[cfg(unix)]
         {
             use std::os::fd::AsFd as _;
-            let Ok(plugins_fd) = unix_nofollow::open_dir_nofollow(plugins_dir) else {
-                return pending_retry(self);
-            };
+            let plugins_fd = pinned.root.as_fd();
             let Ok(loaded_cstr) = unix_nofollow::cstr_name(std::ffi::OsStr::new(LOADED_DIR)) else {
-                return pending_retry(self);
+                return self.has_pending();
             };
             let loaded_fd = match unix_nofollow::openat_dir_nofollow_classified(
-                plugins_fd.as_fd(),
+                plugins_fd,
                 &loaded_cstr,
             ) {
                 Ok(unix_nofollow::OpenChildDir::RealDir(fd)) => fd,
                 Ok(unix_nofollow::OpenChildDir::NotDirOrLink) => {
-                    let _ = unix_nofollow::unlink_non_dir_at(plugins_fd.as_fd(), &loaded_cstr);
+                    let _ = unix_nofollow::unlink_non_dir_at(plugins_fd, &loaded_cstr);
                     self.unseeded_ids.clear();
-                    return pending_retry(self);
+                    return self.has_pending();
                 }
                 Ok(unix_nofollow::OpenChildDir::NotFound) => {
                     self.unseeded_ids.clear();
-                    return pending_retry(self);
+                    return self.has_pending();
                 }
                 Err(_) => {
-                    return pending_retry(self);
+                    return self.has_pending();
                 }
             };
             let Ok(ids) = unix_nofollow::list_dir_fd(loaded_fd.as_fd()) else {
-                return pending_retry(self);
+                return self.has_pending();
             };
             // After an authoritative listing of `.loaded/`, any retry ID confirmed
             // absent from `.loaded/` is gone and must not keep scheduling rescans.
@@ -5990,33 +6239,31 @@ impl Retention {
         #[cfg(windows)]
         {
             use std::os::windows::io::AsHandle as _;
-            let Ok(plugins_dir_h) = win_nofollow::open_dir_nofollow(plugins_dir) else {
-                return pending_retry(self);
-            };
+            let plugins_dir_h = pinned.root.as_handle();
             let loaded_u16 = win_nofollow::encode_name(std::ffi::OsStr::new(LOADED_DIR));
             let loaded_dir = match win_nofollow::open_child_dir_nofollow_classified(
-                plugins_dir_h.as_handle(),
+                plugins_dir_h,
                 &loaded_u16,
             ) {
                 Ok(win_nofollow::OpenChildDir::RealDir(dir)) => dir,
                 Ok(win_nofollow::OpenChildDir::NotDirOrReparse) => {
                     let _ = win_nofollow::delete_child_non_dir_or_reparse(
-                        plugins_dir_h.as_handle(),
+                        plugins_dir_h,
                         &loaded_u16,
                     );
                     self.unseeded_ids.clear();
-                    return pending_retry(self);
+                    return self.has_pending();
                 }
                 Ok(win_nofollow::OpenChildDir::NotFound) => {
                     self.unseeded_ids.clear();
-                    return pending_retry(self);
+                    return self.has_pending();
                 }
                 Err(_) => {
-                    return pending_retry(self);
+                    return self.has_pending();
                 }
             };
             let Ok(ids) = win_nofollow::list_dir_handle(loaded_dir.as_handle()) else {
-                return pending_retry(self);
+                return self.has_pending();
             };
             let listed_ids: HashSet<&str> = ids.iter().filter_map(|e| e.name.as_deref()).collect();
             self.unseeded_ids.retain(|id| listed_ids.contains(id.as_str()));
@@ -6130,7 +6377,7 @@ impl Retention {
                 }
             }
         }
-        pending_retry(self)
+        self.has_pending()
     }
 }
 

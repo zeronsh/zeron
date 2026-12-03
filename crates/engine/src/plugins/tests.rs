@@ -1711,34 +1711,95 @@ async fn plugins_legacy_0_3_23_builtin_off_migrates_without_loss_before_set_buil
     assert!(!migrated.decisions.contains_key("github"));
 }
 
+struct RepoBuiltinsSnapshot {
+    plugins: Vec<(String, Vec<(String, Vec<u8>, String)>)>,
+}
+
+fn repo_builtins_snapshot() -> &'static RepoBuiltinsSnapshot {
+    static SNAPSHOT: std::sync::OnceLock<RepoBuiltinsSnapshot> = std::sync::OnceLock::new();
+    SNAPSHOT.get_or_init(|| {
+        fn walk(
+            dir: &Path,
+            prefix: &str,
+            out: &mut std::collections::BTreeMap<String, Vec<u8>>,
+        ) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let entry = entry.unwrap();
+                let name = entry.file_name().into_string().unwrap();
+                if name.starts_with('.') {
+                    continue;
+                }
+                let path = entry.path();
+                let rel = if prefix.is_empty() {
+                    name
+                } else {
+                    format!("{prefix}/{name}")
+                };
+                if path.is_dir() {
+                    walk(&path, &rel, out);
+                } else {
+                    out.insert(rel, std::fs::read(&path).unwrap());
+                }
+            }
+        }
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let builtins_root = repo_root.join("apps/zgx/plugins-builtin");
+        let sdk_bytes = std::fs::read(repo_root.join("apps/zgx/plugins-sdk/zeron.luau")).unwrap();
+        let mut by_plugin: std::collections::BTreeMap<String, Vec<(String, Vec<u8>, String)>> =
+            std::collections::BTreeMap::new();
+        for entry in std::fs::read_dir(&builtins_root).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name().into_string().unwrap();
+            if name.starts_with('.') || !entry.path().is_dir() {
+                continue;
+            }
+            let mut files = std::collections::BTreeMap::new();
+            walk(&entry.path(), "", &mut files);
+            files.insert("zeron.luau".to_owned(), sdk_bytes.clone());
+            let entries = files
+                .into_iter()
+                .map(|(rel, bytes)| {
+                    let sha = super::signing::sha256_hex(&bytes);
+                    (rel, bytes, sha)
+                })
+                .collect();
+            by_plugin.insert(name, entries);
+        }
+        RepoBuiltinsSnapshot {
+            plugins: by_plugin.into_iter().collect(),
+        }
+    })
+}
+
 fn write_packaged_desktop_resources(resource_root: &Path, manifest_engine_version: Option<&str>) {
     let ui = resource_root.join("ui");
     std::fs::create_dir_all(&ui).unwrap();
     for file in zeron_update::REQUIRED_UI_FILES {
         std::fs::write(ui.join(file), "return {}").unwrap();
     }
+    let snapshot = repo_builtins_snapshot();
     let mut builtins_map = serde_json::Map::new();
     let mut builtins_sha256_map = serde_json::Map::new();
-    for id in zeron_update::REQUIRED_BUILTIN_PLUGINS {
+    for (id, files) in &snapshot.plugins {
         let dir = resource_root.join("plugins-builtin").join(id);
         std::fs::create_dir_all(&dir).unwrap();
-        let manifest_bytes = format!(
-            r#"{{"id":"{id}","name":"{id}","version":"1.0.0","entry":"init.luau","permissions":["ui.add"]}}"#
-        );
-        let init_bytes = "return {}";
-        std::fs::write(dir.join("zeron-plugin.json"), &manifest_bytes).unwrap();
-        std::fs::write(dir.join("init.luau"), init_bytes).unwrap();
-        builtins_map.insert(
-            (*id).to_owned(),
-            serde_json::json!(["init.luau", "zeron-plugin.json"]),
-        );
-        builtins_sha256_map.insert(
-            (*id).to_owned(),
-            serde_json::json!({
-                "init.luau": super::signing::sha256_hex(init_bytes.as_bytes()),
-                "zeron-plugin.json": super::signing::sha256_hex(manifest_bytes.as_bytes()),
-            }),
-        );
+        let mut names = Vec::with_capacity(files.len());
+        let mut digests = serde_json::Map::new();
+        for (rel, bytes, sha) in files {
+            let dst = dir.join(rel);
+            if let Some(parent) = dst.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(&dst, bytes).unwrap();
+            names.push(serde_json::Value::String(rel.clone()));
+            digests.insert(rel.clone(), serde_json::Value::String(sha.clone()));
+        }
+        builtins_map.insert(id.clone(), serde_json::Value::Array(names));
+        builtins_sha256_map.insert(id.clone(), serde_json::Value::Object(digests));
     }
     if let Some(ver) = manifest_engine_version {
         std::fs::write(
@@ -6765,6 +6826,14 @@ async fn plugins_round24_revocation_epoch_deferred_state_and_scrub_invariants() 
         let f6 = fixture();
         std::fs::create_dir_all(f6.plugins.plugins_dir()).unwrap();
         f6.plugins.rescan().await;
+        // Initialize Root A's `.state.json` (stamping cryptographic `root_id`
+        // provenance so Windows can also prove identity continuity when Root A
+        // returns after being moved away).
+        f6.plugins
+            .update_state(|state| {
+                state.builtin_off.insert("parallax-scenes".into());
+            })
+            .unwrap();
         let root_a_id = lock(&f6.plugins.inner.user_root_pin)
             .as_ref()
             .unwrap()
@@ -7326,4 +7395,532 @@ async fn plugins_round25_set_off_race_pinned_scan_root_pin_and_resign_durability
         );
         assert_eq!(scan::inspect(&dir5, true).sig, SigCheck::Valid(new_pub));
     }
+}
+
+#[tokio::test]
+async fn plugins_round26_retention_pin_resign_races_missing_key_legacy_reload_and_builtin_toggle() {
+    // 1. Finding #4: Retention sweep MUST operate strictly on its scanned
+    //    pinned root handle and scope bookkeeping by root identity so swapping
+    //    Root A -> Root B before sweeping never deletes snapshots inside Root B.
+    {
+        let f1 = fixture();
+        let root_a = f1.plugins.plugins_dir().to_path_buf();
+        std::fs::create_dir_all(root_a.join(".loaded/snap-a/1111111111111111")).unwrap();
+        std::fs::write(
+            root_a.join(".loaded/snap-a/1111111111111111/init.luau"),
+            "return 'a'",
+        )
+        .unwrap();
+        let root_b = f1.data.join("plugins-r26-ret-b");
+        std::fs::create_dir_all(root_b.join(".loaded/snap-b/2222222222222222")).unwrap();
+        std::fs::write(
+            root_b.join(".loaded/snap-b/2222222222222222/init.luau"),
+            "return 'b'",
+        )
+        .unwrap();
+
+        let pinned_a = super::snapshot::PinnedRoot::open_existing(&root_a).unwrap();
+        let mut retention =
+            super::snapshot::Retention::from_existing_pinned(&pinned_a, std::time::Instant::now());
+        // Swap Root B into `plugins_dir` BEFORE sweeping `pinned_a`:
+        let root_a_moved = f1.data.join("plugins-r26-ret-a-moved");
+        std::fs::rename(&root_a, &root_a_moved).unwrap();
+        std::fs::rename(&root_b, &root_a).unwrap();
+
+        // Sweep through `pinned_a` with empty `current` and an expired clock:
+        // Root A's old snapshot may expire, while Root B's `.loaded/snap-b` at
+        // the live pathname MUST remain completely untouched!
+        let _ = retention.sweep_with_pinned(
+            &pinned_a,
+            HashMap::new(),
+            std::time::Instant::now() + super::snapshot::KEEP_PREVIOUS + Duration::from_secs(5),
+            false,
+        );
+        assert!(
+            root_a.join(".loaded/snap-b/2222222222222222/init.luau").is_file(),
+            "pinned retention sweep on Root A must NEVER delete snapshots in replacement Root B"
+        );
+        // Switching `retention` onto `pinned_b` resets bookkeeping from Root B's
+        // existing snapshots (protecting them with a fresh retention window).
+        let pinned_b = super::snapshot::PinnedRoot::open_existing(&root_a).unwrap();
+        let keeps_b = retention.sweep_with_pinned(
+            &pinned_b,
+            HashMap::new(),
+            std::time::Instant::now(),
+            false,
+        );
+        assert!(keeps_b);
+        assert!(
+            root_a.join(".loaded/snap-b/2222222222222222/init.luau").is_file(),
+            "first sweep on replacement Root B must re-seed from Root B instead of deleting Root B's snapshots immediately"
+        );
+    }
+
+    // 2. Finding #5: An in-flight `auto_resign` signer that loaded the old key
+    //    and pauses before writing MUST NOT overwrite the manifest with the
+    //    retired key, register the retired bytes as a self-write, or clear
+    //    `pending_resign` / `deferred_resign` if rotation advanced in the meantime.
+    {
+        let f2 = fixture();
+        let old_key = signing::load_or_create_key(&f2.data).unwrap();
+        let old_pub = old_key.public();
+        call(
+            &f2.plugins,
+            methods::NEW_PLUGIN,
+            serde_json::json!({ "id": "race-sign", "name": "Race Sign" }),
+        )
+        .await
+        .unwrap();
+        let dir2 = f2.plugins.plugins_dir().join("race-sign");
+        assert_eq!(scan::inspect(&dir2, true).sig, SigCheck::Valid(old_pub));
+
+        // Arm `auto_resign_before_write_hook` to simulate key revocation +
+        // rotation + signing by the new key happening AFTER this signer loaded
+        // `old_key` and BEFORE it writes `zeron-plugin.json`.
+        let data2 = f2.data.clone();
+        let dir2_hook = dir2.clone();
+        let new_pub_slot = Arc::new(std::sync::Mutex::new(String::new()));
+        let new_pub_slot_hook = new_pub_slot.clone();
+        let plugins2 = f2.plugins.clone();
+        *lock(&f2.plugins.inner.auto_resign_before_write_hook) = Some(Box::new(move || {
+            let new_epoch = super::record_key_revocation_epoch(&data2).unwrap();
+            let rotated = signing::rotate_key(&data2).unwrap();
+            *new_pub_slot_hook.lock().unwrap() = rotated.public();
+            super::sign_folder(&dir2_hook, &rotated).unwrap();
+            plugins2
+                .inner
+                .revocation_epoch
+                .store(new_epoch, std::sync::atomic::Ordering::SeqCst);
+            let mut st = lock(&plugins2.inner.state);
+            st.pending_resign.insert("race-sign".into());
+        }));
+
+        f2.plugins.auto_resign("race-sign");
+        let new_pub = new_pub_slot.lock().unwrap().clone();
+        assert!(!new_pub.is_empty());
+        assert_eq!(
+            scan::inspect(&dir2, true).sig,
+            SigCheck::Valid(new_pub),
+            "stale in-flight signer MUST NOT overwrite manifest signed by rotated key with retired key"
+        );
+        assert!(
+            lock(&f2.plugins.inner.deferred_resign).contains("race-sign"),
+            "obsolete completion must requeue race-sign into deferred_resign"
+        );
+        assert!(
+            lock(&f2.plugins.inner.state)
+                .pending_resign
+                .contains("race-sign"),
+            "obsolete completion must NOT clear newer revocation's pending_resign"
+        );
+    }
+
+    // 3. Finding #6: Missing signing key MUST retain durable `pending_resign`
+    //    work in `deferred_resign` and schedule transient retry until a usable
+    //    replacement key is restored (even outside the watched plugins dir).
+    {
+        let f3 = fixture();
+        let old_key = signing::load_or_create_key(&f3.data).unwrap();
+        let old_pub = old_key.public();
+        call(
+            &f3.plugins,
+            methods::NEW_PLUGIN,
+            serde_json::json!({ "id": "missing-key-own", "name": "Missing Key Own" }),
+        )
+        .await
+        .unwrap();
+        let dir3 = f3.plugins.plugins_dir().join("missing-key-own");
+        assert_eq!(scan::inspect(&dir3, true).sig, SigCheck::Valid(old_pub));
+
+        // Simulate crash between `delete_key` and replacement key creation,
+        // with `revocation_epoch` persisted and `pending_resign` recorded.
+        let epoch = super::record_key_revocation_epoch(&f3.data).unwrap();
+        signing::delete_key(&f3.data);
+        let mut st = super::status::State::load(f3.plugins.plugins_dir());
+        st.revocation_epoch = epoch;
+        st.pending_resign.insert("missing-key-own".into());
+        st.save(f3.plugins.plugins_dir()).unwrap();
+
+        let restarted = Plugins::new(&f3.data, "dev-1");
+        restarted.start();
+        // Let the worker drain `deferred_resign` once while the key is missing.
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert!(
+            lock(&restarted.inner.deferred_resign).contains("missing-key-own"),
+            "missing key must retain durable pending_resign ID in deferred_resign"
+        );
+        assert!(
+            lock(&restarted.inner.transient_retry).pending,
+            "missing key with durable pending_resign must keep transient retry scheduled"
+        );
+
+        // Restore a brand-new signing key in `<data_dir>` (OUTSIDE the watched
+        // `<data_dir>/plugins` directory!): transient retry wakes and re-signs!
+        let restored_key = signing::load_or_create_key(&f3.data).unwrap();
+        let restored_pub = restored_key.public();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let disk = super::status::State::load(restarted.plugins_dir());
+            if scan::inspect(&dir3, true).sig == SigCheck::Valid(restored_pub.clone())
+                && !disk.pending_resign.contains("missing-key-own")
+                && !lock(&restarted.inner.deferred_resign).contains("missing-key-own")
+            {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "restoring signing key outside plugins dir must wake retry and complete durable pending_resign"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        restarted.shutdown();
+    }
+
+    // 4. Finding #7: Legacy `.state.json` (already-current epoch, empty
+    //    `pending_resign`, manifest still carrying old key) whose `.state.json`
+    //    was temporarily unreadable at startup MUST still trigger legacy
+    //    signature reconciliation on the first successful reload!
+    {
+        let f4 = fixture();
+        let old_key = signing::load_or_create_key(&f4.data).unwrap();
+        let old_pub = old_key.public();
+        call(
+            &f4.plugins,
+            methods::NEW_PLUGIN,
+            serde_json::json!({ "id": "legacy-reload", "name": "Legacy Reload" }),
+        )
+        .await
+        .unwrap();
+        let dir4 = f4.plugins.plugins_dir().join("legacy-reload");
+        assert_eq!(scan::inspect(&dir4, true).sig, SigCheck::Valid(old_pub.clone()));
+
+        let epoch = super::record_key_revocation_epoch(&f4.data).unwrap();
+        let new_key = signing::rotate_key(&f4.data).unwrap();
+        let new_pub = new_key.public();
+        assert_ne!(new_pub, old_pub);
+        super::keys::Registration {
+            registered_for: Some("acct-r26".into()),
+            key: Some(new_pub.clone()),
+        }
+        .save(&f4.data);
+
+        let mut legacy_state = super::status::State::load(f4.plugins.plugins_dir());
+        legacy_state.revocation_epoch = epoch;
+        legacy_state.pending_resign.clear();
+        let good_bytes = serde_json::to_vec_pretty(&legacy_state).unwrap();
+        let state_path = f4.plugins.plugins_dir().join(super::status::STATE_FILE);
+        // Make `.state.json` temporarily corrupt/unreadable at startup!
+        std::fs::write(&state_path, b"{corrupt").unwrap();
+
+        let fake4 = Arc::new(FakeDirectory::default());
+        fake4
+            .keys
+            .lock()
+            .unwrap()
+            .insert(new_pub.clone(), FakeDirectory::found(Some("me"), true));
+        let restarted = Plugins::new(&f4.data, "dev-1");
+        restarted.set_directory(fake4);
+        restarted.set_account(|| Some("acct-r26".to_owned()));
+        assert!(
+            restarted
+                .inner
+                .state_unreadable
+                .load(std::sync::atomic::Ordering::SeqCst)
+        );
+        // Now restore the valid legacy `.state.json` and start/rescan:
+        // `install_loaded_state_locked` MUST run legacy signature reconciliation!
+        std::fs::write(&state_path, &good_bytes).unwrap();
+        restarted.start();
+        restarted.rescan().await;
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if scan::inspect(&dir4, true).sig == SigCheck::Valid(new_pub.clone()) {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "first successful reload after unreadable startup must reconcile legacy old-key signatures"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        restarted.shutdown();
+    }
+
+    // 5. Finding #10: Built-in `SET_PLUGIN_OFF` MUST check the reviewed root
+    //    and re-evaluate `no_user_folder` against the reconciled root inside
+    //    `try_update_state` so a root swap never toggles the wrong profile or
+    //    removes a replacement root's same-ID user decision.
+    {
+        let f5 = fixture();
+        let builtin_dir = f5.data.join("builtin-r26");
+        write_plugin(
+            &builtin_dir,
+            "git",
+            serde_json::json!({ "name": "Git", "permissions": [] }),
+            None,
+        );
+        call(
+            &f5.plugins,
+            methods::SET_BUILTIN_PLUGINS,
+            serde_json::json!({ "dir": builtin_dir, "dev": true }),
+        )
+        .await
+        .unwrap();
+        std::fs::create_dir_all(f5.plugins.plugins_dir()).unwrap();
+        f5.plugins.rescan().await;
+
+        // Prepare Root B with a legacy (`builtin_off_migrated == false`)
+        // `.state.json` containing a same-ID user plugin folder `git/` and a
+        // saved decision for `git`.
+        let root_a_backup = f5.data.join("plugins-r26-bi-a");
+        let root_b = f5.data.join("plugins-r26-bi-b");
+        write_plugin(
+            &root_b,
+            "git",
+            serde_json::json!({ "name": "User Git", "permissions": [] }),
+            None,
+        );
+        let mut root_b_state = super::status::State::default();
+        root_b_state.builtin_off_migrated = false;
+        root_b_state.decisions.insert(
+            "git".into(),
+            super::status::Decision {
+                allowed: true,
+                author_key: None,
+                permissions: Vec::new(),
+                content_hash: Some("hash-b".into()),
+                off: true,
+                grants: None,
+                reask: false,
+            },
+        );
+        root_b_state.save(&root_b).unwrap();
+
+        let live_root = f5.plugins.plugins_dir().to_path_buf();
+        let a_move = root_a_backup.clone();
+        let b_move = root_b.clone();
+        *lock(&f5.plugins.inner.set_off_before_update_hook) = Some(Box::new(move || {
+            std::fs::rename(&live_root, &a_move).unwrap();
+            std::fs::rename(&b_move, &live_root).unwrap();
+        }));
+
+        let err = call(
+            &f5.plugins,
+            methods::SET_PLUGIN_OFF,
+            serde_json::json!({ "id": "git", "off": true }),
+        )
+        .await;
+        assert!(
+            err.is_err(),
+            "built-in SET_PLUGIN_OFF must fail when the user plugins root swaps before try_update_state"
+        );
+        let b_after = super::status::State::load(f5.plugins.plugins_dir());
+        assert!(
+            !b_after.builtin_off.contains("git"),
+            "built-in off switch reviewed on Root A must NOT be saved into Root B"
+        );
+        assert!(
+            b_after.decisions.contains_key("git"),
+            "Root B's same-ID user decision must NOT be removed by Root A's built-in toggle"
+        );
+    }
+
+    // 6. Finding #3 (cross-platform provenance): `State::root_id` is stamped on
+    //    write and preserved across reloads.
+    {
+        let f6 = fixture();
+        call(
+            &f6.plugins,
+            methods::NEW_PLUGIN,
+            serde_json::json!({ "id": "prov-own", "name": "Prov Own" }),
+        )
+        .await
+        .unwrap();
+        let saved = super::status::State::load(f6.plugins.plugins_dir());
+        assert!(
+            saved.root_id.as_deref().is_some_and(|s| !s.is_empty()),
+            "persisted .state.json must carry a non-empty per-root provenance root_id"
+        );
+    }
+
+    // 7. Finding #8: Transient `list_child_dirs` failure (e.g. `EACCES` on
+    //    `plugins/`) must retain its transient classification and schedule a
+    //    transient retry instead of collapsing to a non-retryable error.
+    #[cfg(unix)]
+    if unsafe { libc::geteuid() } != 0 {
+        use std::os::unix::fs::PermissionsExt as _;
+        let f7 = fixture();
+        write_plugin(
+            f7.plugins.plugins_dir(),
+            "perm-child",
+            serde_json::json!({ "name": "Perm Child", "permissions": [] }),
+            None,
+        );
+        f7.plugins.rescan().await;
+        lock(&f7.plugins.inner.transient_retry).pending = false;
+
+        // `0o400` (read without search): `open_existing` and `fdopendir`
+        // succeed while `lstat_at` on the child entry fails with `EACCES`,
+        // directly exercising `list_child_dirs` -> `ListChildDirsError::Transient`.
+        std::fs::set_permissions(
+            f7.plugins.plugins_dir(),
+            std::fs::Permissions::from_mode(0o400),
+        )
+        .unwrap();
+        let list_res = super::snapshot::PinnedRoot::open_existing(f7.plugins.plugins_dir())
+            .and_then(|pinned| Ok(pinned.list_child_dirs()));
+        f7.plugins.rescan().await;
+        let retry_pending = lock(&f7.plugins.inner.transient_retry).pending;
+        let _ = std::fs::set_permissions(
+            f7.plugins.plugins_dir(),
+            std::fs::Permissions::from_mode(0o755),
+        );
+        let list_err = list_res
+            .expect("0o400 dir should open for reading")
+            .expect_err("lstat_at inside 0o400 dir must fail with EACCES");
+        assert!(
+            matches!(list_err, super::snapshot::ListChildDirsError::Transient(_)),
+            "EACCES in list_child_dirs must classify as Transient, got {list_err:?}"
+        );
+        assert!(
+            retry_pending,
+            "transient root enumeration failure must schedule a transient retry"
+        );
+    }
+
+    // 8. Finding #9: Scanning a root with many plugin folders (plus an active
+    //    `Status::On` user plugin) reopens only the single active plugin child
+    //    for snapshotting and publishes cleanly with O(1) open child handles.
+    {
+        let f8 = fixture();
+        let plugins_dir = f8.plugins.plugins_dir();
+        for i in 0..64 {
+            write_plugin(
+                plugins_dir,
+                &format!("bulk-{i:02}"),
+                serde_json::json!({ "name": format!("Bulk {i}"), "permissions": [] }),
+                None,
+            );
+        }
+        call(
+            &f8.plugins,
+            methods::NEW_PLUGIN,
+            serde_json::json!({ "id": "bulk-on", "name": "Bulk On" }),
+        )
+        .await
+        .unwrap();
+        f8.plugins.rescan().await;
+        let on_item = item(&f8.plugins, "bulk-on").await;
+        assert_eq!(on_item["status"], "on", "expected bulk-on to be on: {on_item}");
+        assert!(
+            on_item["entry"].as_str().is_some_and(|p| !p.is_empty()),
+            "expected bulk-on to publish a snapshot entry: {on_item}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn plugins_forged_manifest_rejected_on_fresh_restart_against_embedded_digest() {
+    assert!(
+        !super::EMBEDDED_BUILTIN_PLUGINS_DIGEST.is_empty(),
+        "engine must embed a non-empty compile-time built-in plugins digest"
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let cur = zeron_update::current_version();
+    let pkg = dir.path().join("linux-pkg");
+    std::fs::create_dir_all(&pkg).unwrap();
+    std::fs::write(pkg.join("zeron"), "").unwrap();
+    std::fs::write(pkg.join("zeron.desktop"), "").unwrap();
+    let exe = pkg.join("zeron-engine");
+    std::fs::write(&exe, "").unwrap();
+    write_packaged_desktop_resources(&pkg, Some(cur));
+
+    // 1. Authentic package built from repo `apps/zgx/plugins-builtin/` passes
+    //    compile-time `EMBEDDED_BUILTIN_PLUGINS_DIGEST` authentication cleanly.
+    let data_ok = dir.path().join("data-ok");
+    std::fs::create_dir_all(data_ok.join("plugins")).unwrap();
+    let ok_plugins = Plugins::with_discovered_exe(&data_ok, "dev-ok", &exe, "linux", cur);
+    let ok_list = call(&ok_plugins, methods::LIST_PLUGINS, serde_json::json!({}))
+        .await
+        .unwrap();
+    assert_eq!(ok_list["roots"]["builtin"], true);
+    assert_eq!(ok_list["roots"]["builtin_integrity_failed"], false);
+    assert_eq!(ok_list["plugins"].as_array().unwrap().len(), 3);
+
+    // 2. Attacker substitutes `plugins-builtin/git/init.luau` AND rewrites
+    //    `package-manifest.json` with internally consistent digests & matching
+    //    `engine_version`, then restarts a brand-new engine from cold boot.
+    //    Even with zero prior runtime pin, the embedded engine digest MUST
+    //    reject the forged manifest and fail closed!
+    let orig_init = std::fs::read(pkg.join("plugins-builtin/git/init.luau")).unwrap();
+    let orig_manifest = std::fs::read(pkg.join(zeron_update::PACKAGE_MANIFEST_FILE)).unwrap();
+
+    let forged_init = b"return 'forged-builtin'";
+    std::fs::write(pkg.join("plugins-builtin/git/init.luau"), forged_init).unwrap();
+    let mut forged_manifest: serde_json::Value = serde_json::from_slice(&orig_manifest).unwrap();
+    forged_manifest["builtins_sha256"]["git"]["init.luau"] =
+        serde_json::json!(super::signing::sha256_hex(forged_init));
+    std::fs::write(
+        pkg.join(zeron_update::PACKAGE_MANIFEST_FILE),
+        forged_manifest.to_string(),
+    )
+    .unwrap();
+
+    let data_forged = dir.path().join("data-forged");
+    std::fs::create_dir_all(data_forged.join("plugins")).unwrap();
+    let forged_plugins = Plugins::with_discovered_exe(&data_forged, "dev-f", &exe, "linux", cur);
+    let forged_list = call(&forged_plugins, methods::LIST_PLUGINS, serde_json::json!({}))
+        .await
+        .unwrap();
+    assert_eq!(forged_list["roots"]["builtin"], false);
+    assert_eq!(
+        forged_list["roots"]["builtin_integrity_failed"], true,
+        "fresh engine restart with substituted built-in and forged matching manifest must fail closed: {forged_list}"
+    );
+    assert!(
+        forged_list["plugins"].as_array().unwrap().is_empty(),
+        "forged built-in plugin must never be auto-trusted as Author::Zeron: {forged_list}"
+    );
+    assert!(
+        call(
+            &forged_plugins,
+            methods::SET_BUILTIN_PLUGINS,
+            serde_json::json!({ "dir": pkg.join("plugins-builtin") }),
+        )
+        .await
+        .is_err(),
+        "SetBuiltinPlugins must also reject a forged package-manifest.json"
+    );
+
+    // 3. Restoring original `git/init.luau` + adding a rogue plugin listed and
+    //    hashed in a forged `package-manifest.json` ALSO fails closed on restart.
+    std::fs::write(pkg.join("plugins-builtin/git/init.luau"), &orig_init).unwrap();
+    let rogue_dir = pkg.join("plugins-builtin/rogue");
+    std::fs::create_dir_all(&rogue_dir).unwrap();
+    let rogue_manifest = br#"{"id":"rogue","name":"Rogue","version":"1.0.0","entry":"init.luau","permissions":["commands"]}"#;
+    let rogue_init = b"return {}";
+    std::fs::write(rogue_dir.join("zeron-plugin.json"), rogue_manifest).unwrap();
+    std::fs::write(rogue_dir.join("init.luau"), rogue_init).unwrap();
+    let mut rogue_pkg_manifest: serde_json::Value = serde_json::from_slice(&orig_manifest).unwrap();
+    rogue_pkg_manifest["builtins"]["rogue"] = serde_json::json!(["init.luau", "zeron-plugin.json"]);
+    rogue_pkg_manifest["builtins_sha256"]["rogue"] = serde_json::json!({
+        "init.luau": super::signing::sha256_hex(rogue_init),
+        "zeron-plugin.json": super::signing::sha256_hex(rogue_manifest),
+    });
+    std::fs::write(
+        pkg.join(zeron_update::PACKAGE_MANIFEST_FILE),
+        rogue_pkg_manifest.to_string(),
+    )
+    .unwrap();
+
+    let data_rogue = dir.path().join("data-rogue");
+    std::fs::create_dir_all(data_rogue.join("plugins")).unwrap();
+    let rogue_plugins = Plugins::with_discovered_exe(&data_rogue, "dev-r", &exe, "linux", cur);
+    let rogue_list = call(&rogue_plugins, methods::LIST_PLUGINS, serde_json::json!({}))
+        .await
+        .unwrap();
+    assert_eq!(rogue_list["roots"]["builtin"], false);
+    assert_eq!(rogue_list["roots"]["builtin_integrity_failed"], true);
+    assert!(rogue_list["plugins"].as_array().unwrap().is_empty());
 }
