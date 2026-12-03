@@ -453,4 +453,128 @@ mod tests {
         assert!(!a.paused && !a.archived && a.hue == 0);
         assert_eq!(a.updated_at, a.created_at);
     }
+
+    #[tokio::test]
+    async fn an_open_subscription_stops_seeing_a_released_crew_thread_and_hides_private_board_changes() {
+        use std::time::Duration;
+        use zeron_proto::HarnessId;
+        use zeron_rpc::{Caller, RpcReply, RpcService, methods, with_caller};
+
+        let temp = tempfile::tempdir().unwrap();
+        let core = crate::EngineCore::assemble_with_profile(
+            crate::EngineProfile::local(temp.path()).unwrap(),
+            std::sync::Arc::new(crate::registry::HarnessRegistry::new()),
+            HarnessId::Codex,
+            None,
+        )
+        .unwrap();
+        core.set_orchestrators(true).await;
+        let call = |params: serde_json::Value| {
+            let rpc = core.rpc_service();
+            async move {
+                match with_caller(Caller::Local, rpc.handle(methods::ORCHESTRATE, params)).await {
+                    Ok(RpcReply::Value(v)) => v,
+                    Ok(RpcReply::Stream(_)) => serde_json::Value::Null,
+                    Err(error) => panic!("orchestrate failed: {error}"),
+                }
+            }
+        };
+        let create_chat = |id: &str| {
+            let rpc = core.rpc_service();
+            let id = id.to_owned();
+            async move {
+                with_caller(
+                    Caller::Local,
+                    rpc.handle(
+                        methods::MUTATE,
+                        serde_json::json!({
+                            "op": "createChat",
+                            "chatId": id,
+                            "deviceId": "dev-remote",
+                            "config": {"harness": "codex", "sandbox": "workspace-write"}
+                        }),
+                    ),
+                )
+                .await
+                .unwrap();
+            }
+        };
+
+        let orch_a = call(serde_json::json!({
+            "op": "createOrchestrator",
+            "name": "Alpha",
+            "goal": "g",
+            "deviceId": "dev-remote"
+        }))
+        .await["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let orch_b = call(serde_json::json!({
+            "op": "createOrchestrator",
+            "name": "Beta",
+            "goal": "g",
+            "deviceId": "dev-remote"
+        }))
+        .await["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        create_chat("crew-1").await;
+        create_chat("plain-1").await;
+        call(serde_json::json!({"op": "addToCrew", "orchestratorId": orch_a, "chatId": "crew-1"})).await;
+
+        // Open both subscriptions BEFORE release and private mutations.
+        let mut comms_a = core.orchestration.scoped_comms(Some(orch_a.clone()));
+        let mut stream_plain = core.orchestration.scoped_stream(Some("plain-1".into()));
+
+        // Drain initial frames.
+        let _ = comms_a.next().await.expect("initial comms backlog");
+        let first_plain: OrchestrationState =
+            serde_json::from_value(stream_plain.next().await.expect("initial plain state")).unwrap();
+        assert!(first_plain.items.is_empty());
+
+        // Before release: orch_a sees comms involving crew-1.
+        core.orchestration.comms().say(CommKind::Message, "crew-1", "external", "before release");
+        let before_frame: Vec<CommEvent> =
+            serde_json::from_value(tokio::time::timeout(Duration::from_secs(2), comms_a.next()).await.unwrap().unwrap())
+                .unwrap();
+        assert!(before_frame.iter().any(|e| e.summary == "before release"));
+
+        // Release crew-1 from orch_a and attach it to orch_b while orch_a's
+        // subscription remains open.
+        call(serde_json::json!({"op": "releaseFromCrew", "chatId": "crew-1"})).await;
+        call(serde_json::json!({"op": "addToCrew", "orchestratorId": orch_b, "chatId": "crew-1"})).await;
+
+        // New comms involving crew-1 and orch_b must NOT arrive on orch_a's open stream.
+        core.orchestration.comms().say(CommKind::Message, "crew-1", &orch_b, "after release");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), comms_a.next()).await.is_err(),
+            "former orchestrator must not receive comms for a released crew thread"
+        );
+
+        // Private board activity and orchestrator pause must emit NO frame to plain-1.
+        call(serde_json::json!({"op": "upsertItem", "item": {"title": "Private", "orchestratorId": orch_a}})).await;
+        call(serde_json::json!({"op": "updateOrchestrator", "id": orch_a, "paused": true})).await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(350), stream_plain.next()).await.is_err(),
+            "plain chat stream must stay silent when its authorized projection did not change"
+        );
+
+        // Renaming an orchestrator changes plain-1's permitted projection and DOES emit a frame.
+        call(serde_json::json!({"op": "updateOrchestrator", "id": orch_a, "name": "Alpha Renamed"})).await;
+        let next_plain: OrchestrationState = serde_json::from_value(
+            tokio::time::timeout(Duration::from_secs(2), stream_plain.next())
+                .await
+                .expect("plain chat receives permitted name update")
+                .unwrap(),
+        )
+        .unwrap();
+        let a = next_plain.orchestrators.iter().find(|o| o.id == orch_a).unwrap();
+        assert_eq!(a.name, "Alpha Renamed");
+        assert!(!a.paused && !a.archived && a.hue == 0);
+        assert_eq!(a.updated_at, a.created_at);
+
+        core.shutdown().await;
+    }
 }

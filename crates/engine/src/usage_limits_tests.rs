@@ -414,5 +414,64 @@ async fn a_switched_chat_past_its_reset_waits_for_its_turn_boundary_not_a_clock(
     );
     // Before its reset, the reset itself is the next look.
     assert_eq!(book.next_wake(&rows, t - TimeDelta::minutes(10)), t - TimeDelta::minutes(5));
+    // If a switch-back attempt fails, an explicit retry deadline wakes the task.
+    let retry_at = t + TimeDelta::seconds(RECHECK_SECS);
+    book.chats.get_mut("switched").unwrap().hold_until = Some(retry_at);
+    assert_eq!(book.next_wake(&rows, t), retry_at);
+    core.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_stale_scheduled_resume_does_not_fire_or_mark_a_newer_limit_generation() {
+    let temp = tempfile::tempdir().unwrap();
+    let core = core_at(temp.path()).await;
+    let rpc = core.rpc_service();
+    chat(&core, "gen-chat").await;
+    let t = Utc::now();
+    let old_since = t - TimeDelta::hours(2);
+    let old_until = t - TimeDelta::minutes(1);
+    let new_since = t - TimeDelta::seconds(5);
+    let new_until = t + TimeDelta::hours(1);
+
+    // The live row already holds a newer limit generation (`new_since`), while
+    // `mark_limit_resumed` is called for the superseded `old_since`.
+    limited(&core, "gen-chat", limit(new_since, Some(new_until)));
+    assert!(
+        !core.sessions.mark_limit_resumed("gen-chat", old_since, t),
+        "stale generation must not stamp resumed_at on a newer limit mark"
+    );
+    let mark = core
+        .sessions
+        .limit_marks()
+        .into_iter()
+        .find(|m| m.chat_id == "gen-chat")
+        .expect("newer limit mark kept");
+    assert_eq!(mark.limit.since, new_since);
+    assert_eq!(mark.resumed_at, None);
+
+    // Matching generation stamps cleanly.
+    assert!(core.sessions.mark_limit_resumed("gen-chat", new_since, t));
+    let mark = core
+        .sessions
+        .limit_marks()
+        .into_iter()
+        .find(|m| m.chat_id == "gen-chat")
+        .expect("mark updated");
+    assert_eq!(mark.resumed_at, Some(t));
+
+    // A scheduled entry whose `fire_at` is due does not fire when the live row
+    // moved to a newer limit generation.
+    let mut book = LimitBook::default();
+    book.chats.insert(
+        "gen-chat".into(),
+        Entry {
+            since: Some(old_since),
+            completed: true,
+            fire_at: Some(old_until),
+            ..Entry::default()
+        },
+    );
+    assert!(rpc.limits_pass(&mut book, t).await.is_empty());
+    assert_eq!(resumes_sent(&core, "gen-chat"), 0);
     core.shutdown().await;
 }

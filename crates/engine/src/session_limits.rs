@@ -85,10 +85,74 @@ impl Inner {
     }
 }
 
+/// Result of atomically rechecking whether a chat is still idle and waiting
+/// on a scheduled usage-limit generation right before dispatching its resume.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LimitDispatchCheck {
+    /// Still idle and waiting on the exact `since` generation.
+    StillWaiting,
+    /// Same waiting `since` generation, but a turn is currently active.
+    TurnActive,
+    /// The limit cleared, switched, or was replaced by a newer `since`.
+    Changed,
+}
+
 impl SessionsEngine {
     /// Every row here holding a limit.
     pub(crate) fn limited_rows(&self) -> Vec<Session> {
         lock(&self.inner.statuses).values().filter(|row| row.limited.is_some()).cloned().collect()
+    }
+
+    /// Atomically verify whether `chat_id` is still idle and waiting on the
+    /// exact usage-limit generation `since`.
+    pub(crate) fn check_limit_waiting(
+        &self,
+        chat_id: &str,
+        since: chrono::DateTime<Utc>,
+    ) -> LimitDispatchCheck {
+        let statuses = lock(&self.inner.statuses);
+        let Some(row) = statuses.get(chat_id) else {
+            return LimitDispatchCheck::Changed;
+        };
+        let same_waiting = row
+            .limited
+            .as_ref()
+            .is_some_and(|l| l.waiting() && l.since == since);
+        if !same_waiting {
+            return LimitDispatchCheck::Changed;
+        }
+        if is_active(row) {
+            return LimitDispatchCheck::TurnActive;
+        }
+        LimitDispatchCheck::StillWaiting
+    }
+
+    /// Record `resumed_at` in the restart journal only if `chat_id` still
+    /// holds the exact waiting limit generation `since` (never stamping a
+    /// newer limit).
+    pub(crate) fn mark_limit_resumed(
+        &self,
+        chat_id: &str,
+        since: chrono::DateTime<Utc>,
+        resumed_at: chrono::DateTime<Utc>,
+    ) -> bool {
+        let statuses = lock(&self.inner.statuses);
+        let Some(limit) = statuses
+            .get(chat_id)
+            .and_then(|row| row.limited.as_ref())
+            .filter(|l| l.waiting() && l.since == since)
+        else {
+            return false;
+        };
+        self.inner.journal.note_limited(
+            chat_id,
+            &LimitMark {
+                chat_id: chat_id.to_owned(),
+                limit: limit.clone(),
+                resumed_at: Some(resumed_at),
+            },
+        );
+        true
     }
 
     /// Change `chat_id`'s limit in place (see [`Inner::update_limited`]).

@@ -23,6 +23,7 @@ mod activity;
 mod live;
 #[path = "session_limits.rs"]
 mod limits;
+pub(crate) use limits::LimitDispatchCheck;
 use crate::registry::{HarnessDescriptor, HarnessRegistry};
 use crate::run_journal::RunJournal;
 use crate::{EngineError, new_id, now_ms};

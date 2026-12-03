@@ -91,13 +91,18 @@ impl LimitBook {
         for row in rows {
             let (Some(limit), Some(entry)) = (row.limited.as_ref(), self.chats.get(&row.chat_id)) else { continue };
             let at = if !limit.waiting() {
-                // Switched to another account: past its reset, the turn
-                // boundary it waits for is a row change, which wakes the task.
+                // Switched to another account: past its reset, wait for a row
+                // change (turn boundary), or an explicit retry deadline if a
+                // switch-back attempt could not complete yet.
                 let due = due_at(limit);
                 if due <= now {
-                    continue;
+                    match entry.hold_until {
+                        Some(hold) => hold,
+                        None => continue,
+                    }
+                } else {
+                    due
                 }
-                due
             } else if let Some(sent) = entry.resumed_at {
                 sent + TimeDelta::seconds(RESUME_STALE_SECS)
             } else if let Some(fire) = entry.fire_at {
@@ -326,11 +331,15 @@ impl EngineRpc {
                     && row.waiting.is_none()
                     && row.running_subagents == 0;
                 let key = boundary(row);
-                if at_boundary && due_at(&limit) <= now && entry.boundary.as_ref() != Some(&key) {
+                let retry_due = entry.hold_until.is_some_and(|h| h <= now);
+                if at_boundary && due_at(&limit) <= now && (entry.boundary.as_ref() != Some(&key) || retry_due) {
                     entry.boundary = Some(key);
+                    entry.hold_until = None;
                     if self.switch_back_after_reset(chat, &limit).await {
                         tracing::info!(chat, "usage limit: switched back to its own account");
                         self.drop_limit(chat, limit.since);
+                    } else {
+                        entry.hold_until = Some(now + TimeDelta::seconds(RECHECK_SECS));
                     }
                 }
                 continue;
@@ -404,6 +413,15 @@ impl EngineRpc {
             .collect();
         firing.sort();
         let mut resumed = Vec::new();
+        // Re-read orchestration state after any `.await` above so pauses made
+        // during another chat's account switch are respected before dispatch.
+        let dispatch_state = orch.map(|o| o.state()).unwrap_or_default();
+        let is_paused_now = |chat: &str| {
+            dispatch_state
+                .items
+                .iter()
+                .any(|i| !i.removed && i.paused() && i.threads.iter().any(|t| t == chat))
+        };
         // A chat a restart resume just sent its "[Resumed]" (its cut-off turn,
         // its wait, its subagents, a cut-off send) is left a moment: that
         // turn clears its limit as it starts, and one message is enough.
@@ -448,7 +466,7 @@ impl EngineRpc {
             // Recheck guards that may have changed during the stagger window
             // (a card paused, the chat archived, or a turn started since
             // `fire_at` was scheduled).
-            if is_paused(&chat) {
+            if is_paused_now(&chat) {
                 if let Some(entry) = book.chats.get_mut(&chat) {
                     entry.fire_at = None;
                     entry.hold_until = Some(now + TimeDelta::seconds(PAUSED_RECHECK_SECS));
@@ -464,28 +482,22 @@ impl EngineRpc {
                 self.drop_limit(&chat, limit.since);
                 continue;
             }
-            if self.sessions_ref().turn_in_flight(&chat) {
-                if let Some(entry) = book.chats.get_mut(&chat) {
-                    entry.fire_at = None;
-                }
-                continue;
-            }
             // `rows` was read before this pass awaited other chats' switches:
-            // the chat may since have run and met a newer limit, which this
-            // resume must neither answer nor mark as resumed.
+            // atomically verify the live row is still idle and waiting on the
+            // exact limit generation (`since`) before dispatching or stamping it.
             let since = limit.since;
-            let current = self
-                .sessions_ref()
-                .limited_rows()
-                .into_iter()
-                .find(|r| r.chat_id == chat)
-                .and_then(|r| r.limited)
-                .is_some_and(|l| l.waiting() && l.since == since);
-            if !current {
-                if let Some(entry) = book.chats.get_mut(&chat) {
-                    entry.fire_at = None;
+            match self.sessions_ref().check_limit_waiting(&chat, since) {
+                crate::sessions::LimitDispatchCheck::StillWaiting => {}
+                crate::sessions::LimitDispatchCheck::TurnActive => {
+                    if let Some(entry) = book.chats.get_mut(&chat) {
+                        entry.fire_at = None;
+                    }
+                    continue;
                 }
-                continue;
+                crate::sessions::LimitDispatchCheck::Changed => {
+                    book.chats.remove(&chat);
+                    continue;
+                }
             }
             let injected = zeron_doc::Injected {
                 chat_id: Some(chat.clone()),
@@ -496,8 +508,9 @@ impl EngineRpc {
                     if let Some(entry) = book.chats.get_mut(&chat) {
                         entry.resumed_at = Some(now);
                     }
-                    // (Its mark says so: a restart doesn't send it again.)
-                    self.sessions_ref().update_limited(&chat, |_| {}, Some(now));
+                    // (Its mark says so only for this generation: a restart
+                    // doesn't send it again, and a newer limit is never stamped.)
+                    self.sessions_ref().mark_limit_resumed(&chat, since, now);
                     tracing::info!(chat = %chat, "usage limit reset: resumed");
                     resumed.push(chat);
                 }

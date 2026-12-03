@@ -1651,7 +1651,6 @@ impl Chats {
         let mock = std::env::var("ZERON_ZGX_MOCK").is_ok_and(|v| v == "1");
         let list = engine::get().call("ListHarnesses", json!({ "includeRegistry": true })).await;
         self.listing.set(false);
-        self.relist_next();
         let list = match list {
             Ok(list) => list,
             Err(error) => {
@@ -1660,6 +1659,7 @@ impl Chats {
                 // again as a picker opens.)
                 self.catalog_state.set(was);
                 self.finish_catalog();
+                self.relist_next();
                 return;
             }
         };
@@ -1681,6 +1681,7 @@ impl Chats {
         for (id, force) in asks {
             self.ask_models(id, force);
         }
+        self.relist_next();
     }
 
     /// The next agent signed in to during the listing that just ended, listed
