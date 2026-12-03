@@ -244,7 +244,7 @@ fn catalog() -> Vec<ToolDef> {
                     "device": { "type": "string", "description": "Host device (id or name). With project, it must own that project. Without either, use the local engine." },
                     "parent": { "type": "string", "description": "Parent chat to record (id, prefix, or title). Defaults to the chat you are speaking from." },
                     "harness": { "type": "string", "description": "Harness id (see list_harnesses with the chosen device). Prefers a connected provider, claude-code first." },
-                    "model": { "type": "string", "description": "Model id from list_models on the chosen device. Omit for the harness default." },
+                    "model": { "type": "string", "description": "Model id from list_models on the chosen device. Omit to use this chat's model when the harness is the same and the device offers it, else the harness default." },
                     "reasoning": { "type": "string", "description": "Reasoning level the model supports (e.g. low, medium, high, max)." },
                     "sandbox": { "type": "string", "enum": ["read-only", "workspace-write", "danger-full-access"], "default": "workspace-write", "description": "Never wider than the sandbox of the chat you are speaking from: more is lowered to it (accessCapped)." },
                     "access": { "type": "string", "enum": ["supervised", "auto-accept-edits", "auto", "full-access"], "description": "What the agent may do without asking: supervised asks before commands and file changes, auto-accept-edits applies edits and asks before the rest, auto lets the agent's own reviewer (Claude Code's auto mode, Codex's auto-review) approve safe actions and ask about the rest, full-access asks nothing. Questions go to the person in the chat. Must be one of the harness's accessModes (list_harnesses). Defaults to the access of the chat you are speaking from, and never exceeds it: more is lowered to it (the reply's accessCapped says so)." },
@@ -1843,6 +1843,11 @@ impl Tools {
             .zeron
             .resolve_target(args.project.as_deref(), args.device.as_deref())
             .await?;
+        // The calling chat's harness and model, for a new chat that names none.
+        let own_model = own
+            .as_ref()
+            .and_then(|own| own.config.as_ref())
+            .map(|c| (c.harness, c.model.clone()));
         // Delegated with no place named, it works where its parent does, as a
         // subagent of the agent's own would: an empty folder of its own has
         // none of what it was asked about.
@@ -1890,6 +1895,27 @@ impl Tools {
                     .join(", ")
             );
         }
+        // No model asked: this chat's own, on the same harness, where the
+        // device offers it. Left unset, the new chat runs on the CLI's own
+        // default, which need not be the model this chat runs (2026-12-02:
+        // five delegated chats from an Opus chat started on a spent Fable).
+        let model = match args.model.clone() {
+            Some(model) => Some(model),
+            None if args.cloud => None,
+            None => match own_model
+                .filter(|(own_harness, _)| *own_harness == harness)
+                .and_then(|(_, model)| model)
+            {
+                Some(inherited) => self
+                    .zeron
+                    .models_on(harness, Some(&device_id))
+                    .await
+                    .ok()
+                    .filter(|models| models.iter().any(|m| m.id == inherited))
+                    .map(|_| inherited),
+                None => None,
+            },
+        };
         let reasoning: Option<ReasoningLevel> = match args.reasoning.as_deref() {
             Some(raw) => Some(parse_enum("reasoning level", raw).map_err(anyhow::Error::msg)?),
             None => None,
@@ -1941,7 +1967,7 @@ impl Tools {
         }
         let config = ChatConfig {
             harness,
-            model: args.model.clone(),
+            model: model.clone(),
             reasoning,
             model_options: Default::default(),
             sandbox,
@@ -2041,7 +2067,7 @@ impl Tools {
             "deviceId": device_id,
             "project": space.as_ref().map(|s| json!({ "id": s.id, "name": s.display_name(), "path": s.path })),
             "harness": harness,
-            "model": args.model,
+            "model": model,
             "reasoning": reasoning,
             "title": args.title,
             "parentChatId": parent_chat_id,
@@ -3825,6 +3851,37 @@ mod tests {
             .find(|(_, w)| w["op"] == "createChat")
             .unwrap();
         assert!(last.1["config"].get("access").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_chat_created_without_a_model_runs_its_creators() {
+        let world = Arc::new(World::default());
+        let alpha = tools_from(&world, "chat-alpha-1");
+        let created = alpha.call("create_chat", json!({})).await.unwrap();
+        assert_eq!(created["model"], "opus", "inherited");
+        let picked = alpha
+            .call("create_chat", json!({"model": "sonnet"}))
+            .await
+            .unwrap();
+        assert_eq!(picked["model"], "sonnet", "an explicit pick wins");
+        // A model the target device does not offer is not inherited.
+        let off_catalog = json!({
+            "id": "chat-custom", "deviceId": "dev-local", "title": "Custom",
+            "archived": false, "spaceId": "space-1",
+            "config": { "harness": "claude-code", "model": "gateway/x", "sandbox": "workspace-write" },
+            "createdAt": "2026-09-01T00:00:00Z"
+        });
+        let world = Arc::new(World {
+            extra_chats: vec![off_catalog],
+            ..Default::default()
+        });
+        let created = tools_from(&world, "chat-custom")
+            .call("create_chat", json!({}))
+            .await
+            .unwrap();
+        assert!(created["model"].is_null(), "{created}");
+        let writes = world.writes.lock().unwrap();
+        assert!(writes[0].1["config"]["model"].is_null());
     }
 
     #[tokio::test]
