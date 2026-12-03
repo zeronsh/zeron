@@ -98,6 +98,20 @@ fn tool_detail_short_truncated_execution_key_and_sparse_blob() {
         app.tree()
     );
 
+    app.click(r#"role:button "Ran same anon""#);
+    app.frames(15);
+    assert!(app.tree().contains("same-anon-out"));
+    app.host
+        .set_state("ui_errors_missing_mode", Value::from("same_sig_diff_output"))
+        .unwrap();
+    app.frames(20);
+    assert_eq!(app.error(), None, "replacing anonymous row with same-sig different-output row errored");
+    assert!(
+        !app.tree().contains("replaced-invocation-out"),
+        "same-signature replacement with different output inherited expansion:\n{}",
+        app.tree()
+    );
+
     app.click(r#"role:button "Ran short truncated""#);
     app.frames(20);
     assert_eq!(app.error(), None, "short truncated output errored");
@@ -169,6 +183,13 @@ fn session_tabs_mark_install_row_dropdown_and_composer_ask() {
     assert_eq!(tree.matches("strip:t1").count(), 1, "TabStrip should deduplicate tab keys");
     assert_eq!(tree.matches("First row").count(), 1);
     assert_eq!(tree.matches("Duplicate row").count(), 0, "EachList should deduplicate keys");
+
+    let first_diff_h = app.bounds(".diff-line [1]").height;
+    let second_diff_h = app.bounds(".diff-line [2]").height;
+    assert!(
+        first_diff_h > 24.0 && second_diff_h > 24.0,
+        "disambiguated duplicate Git diff row should stay wrapped (first={first_diff_h}, second={second_diff_h})"
+    );
 
     for next in [Value::Nil, Value::from("unknown-mark"), Value::from("openai")] {
         app.host.set_state("ui_errors_mark_name", next).unwrap();

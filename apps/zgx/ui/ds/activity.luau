@@ -912,42 +912,6 @@ return ui.component(function(props: Props): Node
 						end
 					end
 				end
-				local prev_sig: { [string]: { number } } = {}
-				local cur_sig_count: { [string]: number } = {}
-				for pi = 1, #prev do
-					if not prev_used[pi] then
-						local sig = prev[pi].sig
-						local list = prev_sig[sig]
-						if not list then
-							list = {}
-							prev_sig[sig] = list
-						end
-						table.insert(list, pi)
-					end
-				end
-				for _, idx in pending do
-					if not assigned[idx] then
-						local sig = pending_sig[idx]
-						cur_sig_count[sig] = (cur_sig_count[sig] or 0) + 1
-					end
-				end
-				for _, idx in pending do
-					if not assigned[idx] then
-						local sig = pending_sig[idx]
-						local list = prev_sig[sig]
-						if list and cur_sig_count[sig] >= #list then
-							for _, pi in list do
-								local cand = prev[pi].key
-								if not prev_used[pi] and not used_keys[cand] then
-									prev_used[pi] = true
-									used_keys[cand] = true
-									assigned[idx] = cand
-									break
-								end
-							end
-						end
-					end
-				end
 			end
 			for _, idx in pending do
 				local k = assigned[idx]

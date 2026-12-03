@@ -41,7 +41,7 @@ function M.count(n: number): string
 	return (string.gsub(string.reverse(s), "(%d%d%d)", "%1,"):reverse():gsub("^,", ""))
 end
 
-export type Row = { key: string, kind: string, h: number, file: File?, dir: string?, index: number?, lkey: string?, label: string?, path: string?, split: boolean? }
+export type Row = { key: string, kind: string, h: number, file: File?, dir: string?, index: number?, lkey: string?, label: string?, path: string?, split: boolean?, wrap: boolean? }
 
 export type ListProps = {
 	files: { File } | () -> { File },
@@ -244,7 +244,7 @@ local List = ui.component(function(props: ListProps): Node
 								table.insert(out, { key = `h:{fkey(f)}:s{i}`, kind = "hunk", h = M.HUNK, path = f.path, index = i, split = true })
 							else
 								local key = `p:{fkey(f)}:{i}{w}`
-								table.insert(out, { key = key, kind = "pair", h = M.LINE, path = f.path, index = i })
+								table.insert(out, { key = key, kind = "pair", h = M.LINE, path = f.path, index = i, wrap = wrapped })
 								if p.left and p.left ~= p.right then
 									blocks_after(p.left)
 								end
@@ -259,7 +259,7 @@ local List = ui.component(function(props: ListProps): Node
 								table.insert(out, { key = `h:{fkey(f)}:{i}`, kind = "hunk", h = M.HUNK, path = f.path, index = i })
 							else
 								local key = `l:{fkey(f)}:{i}{w}`
-								table.insert(out, { key = key, kind = "line", h = M.LINE, path = f.path, index = i })
+								table.insert(out, { key = key, kind = "line", h = M.LINE, path = f.path, index = i, wrap = wrapped })
 								blocks_after(l)
 							end
 						end
@@ -452,7 +452,7 @@ local List = ui.component(function(props: ListProps): Node
 				return ui.div { h = M.LINE }
 			end
 			local hl = git.highlight(lines, f.path)
-			local wrapped = string.sub(key, -2) == ":w"
+			local wrapped = r.wrap == true
 			local target: git.Line? = nil
 			local at: number? = nil
 			if r.kind == "pair" then

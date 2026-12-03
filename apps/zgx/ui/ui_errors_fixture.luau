@@ -9,6 +9,7 @@ local Dropdown = require("@ds/dropdown")
 local ModelPicker = require("@ds/model_picker")
 local Settings = require("@ds/settings")
 local ComposerAsk = require("@ds/composer_ask")
+local GitChanges = require("@ds/git_changes")
 local TabStrip = require("@ds/tab_strip")
 local session_tabs = require("@app/screens/shell/session_tabs")
 local sessions = require("@account/sessions")
@@ -22,6 +23,7 @@ local model_value = ui.state("ui_errors_model_value", "claude/sonnet" :: string?
 local effort_value = ui.state("ui_errors_effort_value", "medium" :: string?)
 local model_open = ui.state("ui_errors_model_open", 0)
 local ask_chosen = ui.state("ui_errors_ask_chosen", {} :: { [string]: boolean })
+local git_wrap = ui.state("ui_errors_git_wrap", true)
 local each_list = ui.state("ui_errors_each_list", {
 	{ id = "row-1", label = "First row" },
 	{ id = "row-1", label = "Duplicate row" },
@@ -202,6 +204,16 @@ local function second_tools(): { any }
 			},
 		}
 	end
+	if mode == "same_sig_diff_output" then
+		return {
+			{
+				kind = "exec",
+				verb = "Ran",
+				target = "same anon",
+				output = "replaced-invocation-out",
+			},
+		}
+	end
 	return {
 		{
 			kind = "exec",
@@ -291,6 +303,15 @@ local Strips = ui.component(function(): Node
 		},
 	}
 end)
+
+local dup_git_file = GitChanges.file("src/dup_wrapped.luau", "modified", 1, 0)
+local dup_git_lines = {
+	{
+		kind = "+",
+		new = 1,
+		text = "local repeated_wrapped_line = 'alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi'",
+	},
+}
 
 return ui.scroll {
 	w_full = true,
@@ -400,6 +421,19 @@ return ui.scroll {
 				command = "echo {uid}",
 				cwd = "/tmp/{uid}",
 				detail = "Touches {target}",
+			},
+		},
+		ui.div {
+			w = 260,
+			h = 180,
+			GitChanges.list {
+				id = "ui-errors-git-list",
+				bare = true,
+				wrap = git_wrap,
+				files = { dup_git_file, dup_git_file },
+				lines = function()
+					return dup_git_lines
+				end,
 			},
 		},
 	},

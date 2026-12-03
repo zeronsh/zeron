@@ -9,6 +9,14 @@ test("desktop UI error regressions stay error-free across tool_detail, session_t
 	expect(app:has('~"Custom Agent"')).to_be(true)
 	expect(app:count(".dup-strip-tab")).to_be(2)
 	expect(app:count(".each-list-row")).to_be(2)
+	expect(app:count(".diff-line")).to_be(2)
+	local function height_of(target: string): number
+		local line = string.match(app:tree(target), "[^\n]+") or ""
+		local _, _, _, h = line:match(" (%-?%d+),(%-?%d+) (%d+)x(%d+)")
+		return tonumber(h) or 0
+	end
+	expect(height_of(".diff-line [1]") > 24).to_be(true)
+	expect(height_of(".diff-line [2]") > 24).to_be(true)
 
 	app:set_state("ui_errors_mark_name", nil)
 	app:frames(10)
@@ -57,6 +65,14 @@ test("desktop UI error regressions stay error-free across tool_detail, session_t
 	app:frames(20)
 	expect(app:error()).to_be_nil()
 	expect(app:has('.tool-output-text >> ~"same-anon-out"')).to_be(false)
+
+	app:click('role:button "Ran same anon"')
+	app:frames(15)
+	expect(app:has('.tool-output-text >> ~"same-anon-out"')).to_be(true)
+	app:set_state("ui_errors_missing_mode", "same_sig_diff_output")
+	app:frames(20)
+	expect(app:error()).to_be_nil()
+	expect(app:has('.tool-output-text >> ~"replaced-invocation-out"')).to_be(false)
 
 	app:click('role:button "Ran short truncated"')
 	app:frames(20)
