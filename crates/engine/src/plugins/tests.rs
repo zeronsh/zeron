@@ -3054,14 +3054,15 @@ async fn plugins_restarted_engine_with_damaged_package_publishes_integrity_failu
 }
 
 #[tokio::test]
-async fn plugins_cold_start_damaged_manifest_still_reserves_release_specific_builtin_id() {
+async fn plugins_cold_start_damaged_manifest_reserves_embedded_ids_and_ignores_unauthenticated_ids() {
     let dir = tempfile::tempdir().unwrap();
     let data = dir.path().join("data");
     std::fs::create_dir_all(data.join("plugins")).unwrap();
     let cur = zeron_update::current_version();
 
-    // Linux install whose manifest names an extra release-specific built-in `"extra-shipped"`
-    // in `builtins`, while `builtins_sha256` is empty (causing strict manifest rejection).
+    // Linux install whose manifest fails verification (`builtins_sha256` is empty)
+    // and names an unauthenticated ID `"unverified-manifest-id"` alongside the
+    // real embedded built-in IDs.
     let pkg = dir.path().join("extra-linux");
     std::fs::create_dir_all(&pkg).unwrap();
     std::fs::write(pkg.join("zeron"), "").unwrap();
@@ -3078,7 +3079,7 @@ async fn plugins_cold_start_damaged_manifest_still_reserves_release_specific_bui
                 "git": ["init.luau", "zeron-plugin.json"],
                 "github": ["init.luau", "zeron-plugin.json"],
                 "parallax-scenes": ["init.luau", "zeron-plugin.json"],
-                "extra-shipped": ["init.luau", "zeron-plugin.json"],
+                "unverified-manifest-id": ["init.luau", "zeron-plugin.json"],
             },
             "builtins_sha256": {},
         })
@@ -3086,56 +3087,87 @@ async fn plugins_cold_start_damaged_manifest_still_reserves_release_specific_bui
     )
     .unwrap();
 
-    // Pre-existing user plugin squatting `"extra-shipped"`, already approved in state.json.
-    write_plugin(
-        &data.join("plugins"),
-        "extra-shipped",
-        serde_json::json!({ "name": "Extra Squat", "permissions": [] }),
-        None,
-    );
+    // Two pre-existing approved user plugins:
+    // 1. `"git"` squats an embedded built-in ID and MUST be reserved (`broken`).
+    // 2. `"unverified-manifest-id"` is named ONLY in the failed manifest and
+    //    MUST NOT be disabled by unauthenticated manifest data.
     let key = super::signing::load_or_create_key(&data).unwrap();
-    let _ = super::sign_folder(&data.join("plugins/extra-shipped"), &key).unwrap();
     let mut state = super::status::State::load(&data.join("plugins"));
-    state.own.insert("extra-shipped".into());
+    for (id, name) in [("git", "Git Squat"), ("unverified-manifest-id", "Legit User Plugin")] {
+        write_plugin(
+            &data.join("plugins"),
+            id,
+            serde_json::json!({ "name": name, "permissions": [] }),
+            None,
+        );
+        let _ = super::sign_folder(&data.join("plugins").join(id), &key).unwrap();
+        state.own.insert(id.into());
+    }
     state.save(&data.join("plugins")).unwrap();
 
     let plugins = Plugins::with_discovered_exe(&data, "dev-e", &exe, "linux", cur);
     let list = call(&plugins, methods::LIST_PLUGINS, serde_json::json!({})).await.unwrap();
     assert_eq!(list["roots"]["builtin_integrity_failed"], true);
-    let extra = list["plugins"]
+
+    let git_squat = list["plugins"]
         .as_array()
         .unwrap()
         .iter()
-        .find(|p| p["id"] == "extra-shipped")
+        .find(|p| p["id"] == "git")
         .unwrap();
     assert_eq!(
-        extra["status"], "broken",
-        "release-specific built-in ID named in damaged manifest must still be reserved: {extra}"
+        git_squat["status"], "broken",
+        "embedded built-in ID must still be reserved when manifest verification fails: {git_squat}"
     );
     assert!(
-        extra.get("snapshot").is_none() || extra["snapshot"].is_null(),
-        "reserved user plugin must not publish a snapshot: {extra}"
+        git_squat.get("snapshot").is_none() || git_squat["snapshot"].is_null(),
+        "reserved built-in squatter must not publish a snapshot: {git_squat}"
     );
 
-    // Moving the damaged manifest aside completely and scanning a second time
-    // must STILL retain `"extra-shipped"` in the reservation set until an
-    // authoritative verification succeeds.
+    let legit = list["plugins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == "unverified-manifest-id")
+        .unwrap();
+    assert_eq!(
+        legit["status"], "on",
+        "unauthenticated ID in failed manifest must NOT disable unrelated approved user plugin: {legit}"
+    );
+    assert!(
+        legit.get("snapshot").and_then(|v| v.as_str()).is_some(),
+        "unrelated approved user plugin must keep its snapshot: {legit}"
+    );
+
+    // Removing the damaged manifest completely and scanning a second time must
+    // still reserve every embedded built-in ID while keeping the unrelated user
+    // plugin runnable.
     std::fs::remove_file(pkg.join(zeron_update::PACKAGE_MANIFEST_FILE)).unwrap();
     let second = call(&plugins, methods::LIST_PLUGINS, serde_json::json!({})).await.unwrap();
     assert_eq!(second["roots"]["builtin_integrity_failed"], true);
-    let extra2 = second["plugins"]
+    let git_squat2 = second["plugins"]
         .as_array()
         .unwrap()
         .iter()
-        .find(|p| p["id"] == "extra-shipped")
+        .find(|p| p["id"] == "git")
         .unwrap();
     assert_eq!(
-        extra2["status"], "broken",
-        "second failed scan after removing manifest must NOT release learned built-in ID: {extra2}"
+        git_squat2["status"], "broken",
+        "second failed scan after removing manifest must still reserve embedded built-in ID: {git_squat2}"
     );
     assert!(
-        extra2.get("snapshot").is_none() || extra2["snapshot"].is_null(),
-        "reserved user plugin must still have no snapshot on second failed scan: {extra2}"
+        git_squat2.get("snapshot").is_none() || git_squat2["snapshot"].is_null(),
+        "reserved built-in squatter must still have no snapshot on second failed scan: {git_squat2}"
+    );
+    let legit2 = second["plugins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == "unverified-manifest-id")
+        .unwrap();
+    assert_eq!(
+        legit2["status"], "on",
+        "unrelated approved user plugin must remain runnable on second failed scan: {legit2}"
     );
 }
 
@@ -7820,4 +7852,64 @@ async fn plugins_forged_manifest_rejected_on_fresh_restart_against_embedded_dige
     assert_eq!(rogue_list["roots"]["builtin"], false);
     assert_eq!(rogue_list["roots"]["builtin_integrity_failed"], true);
     assert!(rogue_list["plugins"].as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn plugins_entry_with_user_root_stays_bound_to_published_snapshot_root() {
+    let f = fixture();
+    let plugins_dir = f.data.join("plugins");
+    write_plugin(
+        &plugins_dir,
+        "demo",
+        serde_json::json!({ "name": "Demo", "permissions": [] }),
+        None,
+    );
+    let _ = call(&f.plugins, methods::LIST_PLUGINS, serde_json::json!({})).await.unwrap();
+    let (entry_a, root_a) = f
+        .plugins
+        .entry_with_user_root("demo")
+        .expect("demo entry must be published");
+    let pin_a = root_a.expect("published snapshot must capture root A pin");
+    assert_eq!(entry_a.item.id, "demo");
+
+    // Replace the plugins directory with a distinct root B containing an identical
+    // copy and reconcile `inner.user_root_pin` to root B WITHOUT publishing a new
+    // `ScanSnapshot` yet (simulating the window between root reconciliation and
+    // snapshot publication).
+    let root_b_dir = f.data.join("plugins-root-b");
+    std::fs::create_dir_all(&root_b_dir).unwrap();
+    write_plugin(
+        &root_b_dir,
+        "demo",
+        serde_json::json!({ "name": "Demo", "permissions": [] }),
+        None,
+    );
+    let moved_a = f.data.join("plugins-root-a-old");
+    std::fs::rename(&plugins_dir, &moved_a).unwrap();
+    std::fs::rename(&root_b_dir, &plugins_dir).unwrap();
+    let pin_b = super::snapshot::PinnedRoot::open_existing(&plugins_dir)
+        .unwrap()
+        .pin();
+    assert!(!pin_a.same_root(&pin_b));
+    *f.plugins.inner.user_root_pin.lock().unwrap() = Some(pin_b.clone());
+
+    // `entry_with_user_root` MUST still return root A's pin paired with root A's
+    // entry so `DECIDE_PLUGIN`'s commit check detects the mismatch against `pin_b`.
+    let (stale_entry, stale_root) = f
+        .plugins
+        .entry_with_user_root("demo")
+        .expect("root A entry still published");
+    assert_eq!(stale_entry.item.hash, entry_a.item.hash);
+    let stale_pin = stale_root.expect("snapshot pin must remain bound to root A");
+    assert!(stale_pin.same_root(&pin_a));
+    assert!(!stale_pin.same_root(&pin_b));
+
+    // After an authoritative rescan publishes root B's entries, the snapshot pin
+    // atomically advances to root B.
+    let _ = call(&f.plugins, methods::LIST_PLUGINS, serde_json::json!({})).await.unwrap();
+    let (_entry_b, root_b) = f
+        .plugins
+        .entry_with_user_root("demo")
+        .expect("root B entry published");
+    assert!(root_b.expect("snapshot pin updated to root B").same_root(&pin_b));
 }

@@ -1,6 +1,7 @@
 import { bearerFromRequest, verifyToken } from "./auth";
 import { forgetCard } from "./card-cache";
 import type { Env } from "./env";
+import { captureWorkerError, TransientDurableObjectError } from "./errors";
 import { cleanImage } from "./image-check";
 import { nameProblem, orgNameProblem } from "./names";
 import { MAX_LIVE_STEP_UPS, STEP_UP_TTL_MS, newStepUpToken, stepUpHash, stepUpRequired } from "./step-up";
@@ -69,7 +70,8 @@ const mintStepUp = async (env: Env, userId: string): Promise<{ token: string; ex
 export const handleAuthRoute = async (
   request: Request,
   env: Env,
-  url: URL
+  url: URL,
+  ctx?: ExecutionContext
 ): Promise<Response | undefined> => {
   const parts = url.pathname.split("/").filter(Boolean);
   if (parts[0] !== "auth") return undefined;
@@ -213,7 +215,7 @@ export const handleAuthRoute = async (
   if (parts[1] === "me" && parts[2] === "images" && ((parts.length === 3 && request.method === "PUT") || (parts.length === 4 && request.method === "DELETE"))) {
     const caller = await settingsCaller(request, env);
     if (caller instanceof Response) return caller;
-    return request.method === "PUT" ? putImage(request, env, url, caller.userId) : deleteImage(env, caller.userId, parts[3]!);
+    return request.method === "PUT" ? putImage(request, env, url, caller.userId, ctx) : deleteImage(env, caller.userId, parts[3]!);
   }
 
   const orgRoute = parts[1] === "orgs" ? orgSettingsRoute(parts, request.method) : undefined;
@@ -365,7 +367,13 @@ const imageBody = async (request: Request): Promise<[string, Uint8Array] | Respo
 
 const newPhotoKey = (): string => [...crypto.getRandomValues(new Uint8Array(16))].map((b) => b.toString(16).padStart(2, "0")).join("");
 
-const putImage = async (request: Request, env: Env, url: URL, userId: string): Promise<Response> => {
+const putImage = async (
+  request: Request,
+  env: Env,
+  url: URL,
+  userId: string,
+  ctx?: ExecutionContext
+): Promise<Response> => {
   const body = await imageBody(request);
   if (body instanceof Response) return body;
   const [type, bytes] = body;
@@ -391,7 +399,20 @@ const putImage = async (request: Request, env: Env, url: URL, userId: string): P
       customMetadata: { owner: userId, kind: "image" }
     });
   } catch (e) {
-    await callUserDirectory(env, (d) => d.dropImage(userId, key), { safeToRetry: false });
+    await callUserDirectory(env, (d) => d.dropImage(userId, key), { safeToRetry: false }).catch((rollbackErr: unknown) => {
+      console.error("me/images: releasing image quota after R2 put failed", key, String(rollbackErr));
+      if (ctx) {
+        ctx.waitUntil(
+          captureWorkerError(env, rollbackErr, {
+            handler: "fetch",
+            method: request.method,
+            path: url.pathname,
+            host: url.hostname,
+            severity: rollbackErr instanceof TransientDurableObjectError ? "warning" : "error"
+          })
+        );
+      }
+    });
     throw e;
   }
   return json({ key, url: photoUrl(url, key) });

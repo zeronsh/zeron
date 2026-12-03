@@ -28,18 +28,19 @@ fn main() {
         .parent()
         .and_then(Path::parent)
         .map(Path::to_path_buf);
-    let builtin_digest = repo_root
+    let (builtin_digest, builtin_ids) = repo_root
         .as_deref()
-        .and_then(compute_builtin_plugins_digest)
+        .and_then(compute_builtin_plugins_metadata)
         .unwrap_or_default();
     println!("cargo:rustc-env=ZERON_BUILTIN_PLUGINS_DIGEST={builtin_digest}");
+    println!("cargo:rustc-env=ZERON_BUILTIN_PLUGIN_IDS={builtin_ids}");
 
     // (Run again only when this script or the packaged built-in plugin inputs
     // change: the build's own time is the executable's, read as it runs.)
     println!("cargo:rerun-if-changed=build.rs");
 }
 
-fn compute_builtin_plugins_digest(repo_root: &Path) -> Option<String> {
+fn compute_builtin_plugins_metadata(repo_root: &Path) -> Option<(String, String)> {
     let builtins_root = repo_root.join("apps/zgx/plugins-builtin");
     let sdk_path = repo_root.join("apps/zgx/plugins-sdk/zeron.luau");
     println!("cargo:rerun-if-changed={}", builtins_root.display());
@@ -84,7 +85,12 @@ fn compute_builtin_plugins_digest(repo_root: &Path) -> Option<String> {
             hasher.update(digest_hex.as_bytes());
         }
     }
-    Some(to_hex(&hasher.finalize()))
+    let ids = inventory
+        .keys()
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(",");
+    Some((to_hex(&hasher.finalize()), ids))
 }
 
 fn collect_plugin_files(

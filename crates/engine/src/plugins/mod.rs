@@ -112,6 +112,14 @@ struct BundledInstallSpec {
 /// `zeron.luau`, excluding dot-named entries), computed by `crates/engine/build.rs`.
 /// Used to authenticate `package-manifest.json` before auto-trusting built-ins.
 pub(super) const EMBEDDED_BUILTIN_PLUGINS_DIGEST: &str = env!("ZERON_BUILTIN_PLUGINS_DIGEST");
+pub(super) const EMBEDDED_BUILTIN_PLUGIN_IDS: &str = env!("ZERON_BUILTIN_PLUGIN_IDS");
+
+fn embedded_builtin_plugin_ids() -> impl Iterator<Item = String> {
+    EMBEDDED_BUILTIN_PLUGIN_IDS
+        .split(',')
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned)
+}
 
 /// Compute the canonical length-prefixed SHA-256 digest over a package
 /// manifest's `builtins_sha256` inventory, matching `crates/engine/build.rs`.
@@ -727,6 +735,10 @@ struct BuiltinRoot {
 struct ScanSnapshot {
     revision: u64,
     entries: Vec<Entry>,
+    /// User plugins root pin from which `entries` were produced, stored
+    /// atomically alongside `entries` so `DECIDE_PLUGIN` binds reviewed
+    /// consent to the exact root that produced the entry.
+    user_root_pin: Option<snapshot::RootPin>,
     roots_ready: (bool, bool),
     /// True when the packaged built-in root failed integrity verification on
     /// the latest scan (distinct from transient I/O errors or pre-registration
@@ -1497,15 +1509,13 @@ impl Plugins {
         let mut initial_reserved_builtins: HashSet<String> = HashSet::new();
         if let Some(spec) = bundled_package.as_ref().and_then(|r| r.packaged.as_ref()) {
             initial_reserved_builtins.extend(spec.allowlist.iter().cloned());
-        } else if let Some(install) = bundled_install.as_ref() {
+        } else if bundled_install.is_some() {
             initial_reserved_builtins.extend(
                 zeron_update::REQUIRED_BUILTIN_PLUGINS
                     .iter()
                     .map(|id| (*id).to_owned()),
             );
-            initial_reserved_builtins.extend(
-                zeron_update::read_package_manifest_builtin_ids_best_effort(&install.resource_root),
-            );
+            initial_reserved_builtins.extend(embedded_builtin_plugin_ids());
         }
         let plugins = Self {
             inner: Arc::new(Inner {
@@ -1547,6 +1557,7 @@ impl Plugins {
                 snapshot: Mutex::new(ScanSnapshot {
                     revision: 0,
                     entries: Vec::new(),
+                    user_root_pin: None,
                     roots_ready: (false, false),
                     builtin_integrity_failed: false,
                     state_unreadable,
@@ -2787,15 +2798,13 @@ impl Plugins {
             lock(&self.inner.reserved_builtin_ids).clone();
         if let Some(spec) = builtin_root.as_ref().and_then(|r| r.packaged.as_ref()) {
             reserved_builtin_ids.extend(spec.allowlist.iter().cloned());
-        } else if let Some(install) = self.inner.bundled_install.as_ref() {
+        } else if self.inner.bundled_install.is_some() {
             reserved_builtin_ids.extend(
                 zeron_update::REQUIRED_BUILTIN_PLUGINS
                     .iter()
                     .map(|id| (*id).to_owned()),
             );
-            reserved_builtin_ids.extend(
-                zeron_update::read_package_manifest_builtin_ids_best_effort(&install.resource_root),
-            );
+            reserved_builtin_ids.extend(embedded_builtin_plugin_ids());
         }
 
         let preserve_cached_builtins =
@@ -3962,7 +3971,7 @@ impl Plugins {
     }
 
     async fn rescan_locked(&self, _guard: &tokio::sync::MutexGuard<'_, ()>) {
-        let mut published_outcome: Option<ScanOutcome> = None;
+        let mut published_outcome: Option<(ScanOutcome, Option<snapshot::RootPin>)> = None;
         for attempt in 0..2 {
             let this = self.clone();
             let Ok(outcome) = tokio::task::spawn_blocking(move || this.scan_blocking()).await
@@ -3977,16 +3986,28 @@ impl Plugins {
                 self.kick(Kick::Rescan);
                 return;
             }
+            let mut matched_user_pin: Option<snapshot::RootPin> = None;
             let root_still_matches = match outcome.scanned_user_root.as_ref() {
                 Some(pinned) => {
-                    pinned.check_root_path(&self.inner.plugins_dir)
-                        == snapshot::RootPathMatch::Matches
-                        && (outcome.state_unreadable
-                            || lock(&self.inner.user_root_pin)
-                                .as_ref()
-                                .is_some_and(|pin| {
-                                    pinned.matches_current_pin(pin, status::STATE_FILE)
-                                }))
+                    if pinned.check_root_path(&self.inner.plugins_dir)
+                        != snapshot::RootPathMatch::Matches
+                    {
+                        false
+                    } else if outcome.state_unreadable {
+                        matched_user_pin = Some(pinned.pin());
+                        true
+                    } else {
+                        let current = lock(&self.inner.user_root_pin).clone();
+                        if current
+                            .as_ref()
+                            .is_some_and(|pin| pinned.matches_current_pin(pin, status::STATE_FILE))
+                        {
+                            matched_user_pin = current;
+                            true
+                        } else {
+                            false
+                        }
+                    }
                 }
                 None => true,
             };
@@ -3999,10 +4020,10 @@ impl Plugins {
                 self.kick(Kick::Rescan);
                 return;
             }
-            published_outcome = Some(outcome);
+            published_outcome = Some((outcome, matched_user_pin));
             break;
         }
-        let Some(outcome) = published_outcome else {
+        let Some((outcome, matched_user_pin)) = published_outcome else {
             self.schedule_transient_retry();
             return;
         };
@@ -4020,6 +4041,9 @@ impl Plugins {
                 snap.revision += 1;
             }
             snap.entries = outcome.entries;
+            if outcome.scanned_user_root.is_some() || outcome.roots_ready.0 {
+                snap.user_root_pin = matched_user_pin;
+            }
             snap.roots_ready = outcome.roots_ready;
             snap.builtin_integrity_failed = outcome.builtin_integrity_failed;
             snap.state_unreadable = outcome.state_unreadable;
@@ -4305,12 +4329,18 @@ impl Plugins {
     }
 
     fn entry(&self, id: &str) -> Option<Entry> {
+        self.entry_with_user_root(id).map(|(entry, _)| entry)
+    }
+
+    fn entry_with_user_root(&self, id: &str) -> Option<(Entry, Option<snapshot::RootPin>)> {
         let snap = lock(&self.inner.snapshot);
-        snap.entries
+        let entry = snap
+            .entries
             .iter()
             .find(|e| e.item.id == id && e.item.builtin)
             .or_else(|| snap.entries.iter().find(|e| e.item.id == id))
-            .cloned()
+            .cloned()?;
+        Some((entry, snap.user_root_pin.clone()))
     }
 
     fn item(&self, id: &str) -> Result<RpcReply, RpcError> {
@@ -4882,10 +4912,9 @@ impl Plugins {
                     self.redeem_review(reviews::Kind::Plugin, &p.id, &p.hash, p.review.as_deref())?;
                 }
                 self.rescan().await;
-                let reviewed_root = lock(&self.inner.user_root_pin).clone();
                 let reviewed_epoch = self.inner.revocation_epoch.load(Ordering::SeqCst);
-                let entry = self
-                    .entry(&p.id)
+                let (entry, reviewed_root) = self
+                    .entry_with_user_root(&p.id)
                     .ok_or_else(|| failed(format!("There's no plugin {}", p.id)))?;
                 if entry.item.hash != p.hash {
                     return Err(failed("It changed while you were looking; review it again"));

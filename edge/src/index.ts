@@ -86,7 +86,7 @@ const routeFetch = async (request: Request, env: Env, ctx: ExecutionContext, url
     const errorIngest = await handleErrorIngest(request, env, url);
     if (errorIngest) return errorIngest;
 
-    const authRouted = await handleAuthRoute(request, env, url);
+    const authRouted = await handleAuthRoute(request, env, url, ctx);
     if (authRouted) return authRouted;
 
     const adminRouted = await handleAdminRoute(request, env, url);

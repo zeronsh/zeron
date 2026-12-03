@@ -3,6 +3,7 @@ import { CARD_SCENES, HOLOS, cardFirstName, deriveCard, type CardFace, type Holo
 import { forgetCard } from "./card-cache";
 import { EARNED_BADGES, V3_BETA, earnsV3Beta, isEarnedBadge } from "./earned-badges";
 import type { Env } from "./env";
+import { TransientDurableObjectError } from "./errors";
 import { callDurableObjectRpc } from "./forward";
 import { json, jsonError } from "./http";
 import { adminAuthorized } from "./cloud/billing";
@@ -1326,7 +1327,14 @@ const handleUsernameAdminRoute = async (
     if (username === undefined) return jsonError(404, "unknown_user", "That user isn't in the directory.");
     if (!username) return json({ username: null });
     await forgetCard(username);
-    return json(await callUserDirectory(env, (d) => d.card(username), { safeToRetry: true }));
+    try {
+      return json(await callUserDirectory(env, (d) => d.card(username), { safeToRetry: true }));
+    } catch (err) {
+      if (err instanceof TransientDurableObjectError) {
+        throw new TransientDurableObjectError(err.cause, { safeToRetry: false, afterRetry: err.afterRetry });
+      }
+      throw err;
+    }
   }
   if (action === "clear") {
     const release = body?.release === true;

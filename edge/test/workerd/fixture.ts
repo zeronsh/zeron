@@ -214,7 +214,7 @@ const routeFixture = async (request: Request, env: Env, ctx: ExecutionContext, u
     if (modelList) return modelList;
     const errorIngest = await handleErrorIngest(request, env, url);
     if (errorIngest) return errorIngest;
-    const authRouted = await handleAuthRoute(request, env, url);
+    const authRouted = await handleAuthRoute(request, env, url, ctx);
     if (authRouted) return authRouted;
     const admin = await handleAdminRoute(request, env, url);
     if (admin) return admin;

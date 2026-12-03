@@ -2,8 +2,9 @@ import { env, SELF } from "cloudflare:test";
 import { beforeAll, beforeEach, describe, expect, it } from "vitest";
 import migrationSql from "../../migrations/0001_errors.sql?raw";
 import { handleAdminDashboard } from "../../src/admin-ui";
-import { captureWorkerError, runErrorRetentionCron } from "../../src/errors";
+import { captureWorkerError, runErrorRetentionCron, TransientDurableObjectError } from "../../src/errors";
 import type { Env } from "../../src/env";
+import { handleUserDirectoryRoute } from "../../src/user-directory";
 import worker from "./fixture";
 
 const applyMigration = async (db: D1Database) => {
@@ -831,6 +832,29 @@ describe("error telemetry D1 + FTS5 + admin.zeron.sh", () => {
       expect(res.status).toBe(503);
       expect(res.headers.get("retry-after")).toBeNull();
       expect(await res.json()).toEqual({ error: "unavailable" });
+
+      // Even called directly without the outer HTTP method guard, the thrown
+      // TransientDurableObjectError itself must mark safeToRetry: false after the write commits.
+      let directErr: unknown;
+      try {
+        await handleUserDirectoryRoute(
+          new Request("https://edge.zeron.sh/admin/usernames/face", {
+            method: "POST",
+            headers: {
+              authorization: `Bearer ${env.ADMIN_TOKEN}`,
+              "content-type": "application/json"
+            },
+            body: JSON.stringify({ userId: "user_0123456789ABCDEF", scene: 1, holo: null })
+          }),
+          testEnv,
+          new URL("https://edge.zeron.sh/admin/usernames/face")
+        );
+      } catch (e) {
+        directErr = e;
+      }
+      expect(directErr).toBeInstanceOf(TransientDurableObjectError);
+      expect((directErr as TransientDurableObjectError).safeToRetry).toBe(false);
+      expect((directErr as TransientDurableObjectError).afterRetry).toBe(true);
     }
 
     // 12. POST /auth/orgs existing-admin branch releases its claim outside WorkOS try/catch:
@@ -941,6 +965,54 @@ describe("error telemetry D1 + FTS5 + admin.zeron.sh", () => {
       expect(res.headers.get("retry-after")).toBeNull();
     }
 
+    // 15. PUT /auth/me/images: if R2 put fails AND the compensating dropImage rollback
+    //     also hits a transient DO disconnect, the original R2 500 error is preserved as
+    //     the primary error while the rollback failure is reported separately as a warning.
+    {
+      const { ctx, flush } = makeCtx();
+      const png = Uint8Array.from(
+        atob("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="),
+        (c) => c.charCodeAt(0)
+      );
+      let dropCalls = 0;
+      const testEnv = {
+        ...env,
+        AUTH_MODE: "dev",
+        USER_DIRECTORY: {
+          idFromName: (n: string) => n,
+          get: () => ({
+            reserveImage: async () => "ok",
+            dropImage: async () => {
+              dropCalls += 1;
+              throw new Error("Network connection lost.");
+            }
+          })
+        },
+        BLOBS: {
+          put: async () => {
+            throw new Error("R2 image upload failed");
+          }
+        }
+      } as unknown as Env;
+      const res = await worker.fetch(
+        new Request("https://edge.zeron.sh/auth/me/images", {
+          method: "PUT",
+          headers: {
+            ...devAuthHeader,
+            "content-type": "image/png"
+          },
+          body: png
+        }),
+        testEnv,
+        ctx
+      );
+      await flush();
+      expect(dropCalls).toBe(1);
+      expect(res.status).toBe(500);
+      expect(res.headers.get("retry-after")).toBeNull();
+      expect(await res.json()).toEqual({ error: "internal_error" });
+    }
+
     const listRes = await SELF.fetch("https://admin.zeron.sh/api/errors/issues?status=all", {
       headers: { authorization: `Bearer ${env.ADMIN_TOKEN}` }
     });
@@ -998,6 +1070,13 @@ describe("error telemetry D1 + FTS5 + admin.zeron.sh", () => {
     const chatRowsInternal = byFp.get("worker_error|edge|GET /chat2/:id/rows|Error: internal error; reference = <ref>");
     expect(chatRowsInternal?.severity).toBe("error");
     expect(chatRowsInternal?.eventCount).toBe(2);
-    expect(list.total).toBe(13);
+    // PUT /auth/me/images preserves primary R2 upload failure as error and records rollback DO disconnect separately as warning:
+    const imagePutErr = byFp.get("worker_error|edge|PUT /auth/me/images|Error: R2 image upload failed");
+    expect(imagePutErr?.severity).toBe("error");
+    expect(imagePutErr?.eventCount).toBe(1);
+    const imageRollbackWarn = byFp.get("worker_error|edge|PUT /auth/me/images|Error: Network connection lost.");
+    expect(imageRollbackWarn?.severity).toBe("warning");
+    expect(imageRollbackWarn?.eventCount).toBe(1);
+    expect(list.total).toBe(15);
   });
 });

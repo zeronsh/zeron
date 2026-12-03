@@ -201,6 +201,12 @@ pub struct Bridge {
     /// connection, used to gate reconnect snapshot recovery until the new
     /// engine's authoritative root is ready.
     roots_ready: Cell<(bool, bool)>,
+    /// Whether the active engine connection/instance has authoritatively scanned
+    /// the user plugins root (`roots.user == true`) at least once. Reset to
+    /// `false` on `connect()` and whenever the engine `instance` changes so
+    /// prior user-plugin rows preserved across an unready reconnect have their
+    /// snapshots and grants withheld until the active engine confirms them.
+    user_root_confirmed: Cell<bool>,
     ui: zgx::widgets::WeakUi,
     looks: looks::Cache,
     records: RefCell<HashMap<String, Shared>>,
@@ -271,9 +277,25 @@ fn preload(b: &Rc<Bridge>) {
 }
 
 fn connect(b: &Rc<Bridge>, rpc: &Rpc) {
-    b.connection_gen.set(b.connection_gen.get().wrapping_add(1));
+    let next_gen = b.connection_gen.get().wrapping_add(1);
+    b.connection_gen.set(next_gen);
     b.roots_ready.set((false, false));
+    b.user_root_confirmed.set(false);
     b.missing_snapshots.borrow_mut().on_reconnect();
+    // On a reconnect (connection_gen > 1), withhold any previously running
+    // user-plugin rows immediately without calling `forget()` so stale user VMs
+    // and grants never stay active until the new engine confirms them.
+    if next_gen > 1 {
+        let mut withheld_any = false;
+        for item in b.items.borrow_mut().iter_mut() {
+            if !item.builtin() && withhold_item(item) {
+                withheld_any = true;
+            }
+        }
+        if withheld_any {
+            b.apply();
+        }
+    }
     // Zeron's own plugins, shipped beside the app's scripts: the engine
     // scans them with yours (each connection: an engine started again
     // forgets). Development checkouts pass `dev: true`; packaged / beta
@@ -392,6 +414,26 @@ fn accept_frame_version(latest: &mut Option<(String, u64)>, frame: &Json) -> boo
     true
 }
 
+fn withhold_item(item: &mut Item) -> bool {
+    let mut changed = false;
+    if item.status() == "on" {
+        item.json["status"] = json!("off");
+        changed = true;
+    }
+    for key in ["allowed", "permissions", "network_hosts"] {
+        if item.json[key].as_array().is_none_or(|a| !a.is_empty()) {
+            item.json[key] = json!([]);
+            changed = true;
+        }
+    }
+    if let Some(obj) = item.json.as_object_mut()
+        && obj.remove("snapshot").is_some()
+    {
+        changed = true;
+    }
+    changed
+}
+
 /// Merge an incoming engine plugin list with `before` while respecting
 /// per-root readiness (`roots.user`, `roots.builtin`, and
 /// `roots.builtin_integrity_failed`).
@@ -406,18 +448,6 @@ fn accept_frame_version(latest: &mut Option<(String, u64)>, frame: &Json) -> boo
 /// folder failed integrity verification), prior built-ins are NOT kept runnable:
 /// they are downgraded to `status: "broken"` with their `snapshot`,
 /// `permissions`, and `network_hosts` stripped so `apply()` immediately unloads
-fn withhold_item(item: &mut Item) {
-    if item.status() == "on" {
-        item.json["status"] = json!("off");
-    }
-    item.json["allowed"] = json!([]);
-    item.json["permissions"] = json!([]);
-    item.json["network_hosts"] = json!([]);
-    if let Some(obj) = item.json.as_object_mut() {
-        obj.remove("snapshot");
-    }
-}
-
 /// their VMs and revokes their grants without calling `forget()` (preserving
 /// user settings and continuing to block any squatting user plugin).
 ///
@@ -425,6 +455,13 @@ fn withhold_item(item: &mut Item) {
 /// parse `.state.json`), preserved rows for unready roots are withheld (`off`,
 /// no snapshot, empty grants/hosts) so desktop unloads their VMs immediately
 /// without calling `forget()`.
+///
+/// When `require_user_confirmation` is true (after an engine reconnect or
+/// instance change, before the active engine has authoritatively scanned the
+/// user plugins root), omitted prior user-plugin rows are also preserved with
+/// their snapshots and grants withheld so a fresh engine that cannot yet
+/// enumerate the user directory never leaves a previous connection's user
+/// plugin running with stale grants.
 fn reconcile_list(
     before: &[Item],
     mut incoming: Vec<Item>,
@@ -432,6 +469,7 @@ fn reconcile_list(
     builtin_ready: bool,
     builtin_integrity_failed: bool,
     state_unreadable: bool,
+    require_user_confirmation: bool,
 ) -> (Vec<Item>, Vec<(String, Item)>) {
     for old in before {
         if old.builtin() {
@@ -500,7 +538,7 @@ fn reconcile_list(
             }
         } else if !user_ready {
             let mut kept = old.clone();
-            if state_unreadable {
+            if state_unreadable || require_user_confirmation {
                 withhold_item(&mut kept);
             }
             incoming.push(kept);
@@ -698,6 +736,7 @@ pub fn install(cx: &mut WindowContext, host: &ScriptHost) {
         list_version: RefCell::default(),
         connection_gen: Cell::new(0),
         roots_ready: Cell::new((true, true)),
+        user_root_confirmed: Cell::new(false),
         ui: cx.ui.downgrade(),
         looks: looks::Cache::default(),
         records: RefCell::default(),
@@ -1366,8 +1405,18 @@ impl Bridge {
     }
 
     fn heard(&self, frame: &Json) {
+        let prev_instance = self
+            .list_version
+            .borrow()
+            .as_ref()
+            .map(|(inst, _)| inst.clone());
         if !accept_frame_version(&mut self.list_version.borrow_mut(), frame) {
             return;
+        }
+        if let (Some(prev), Some(cur)) = (prev_instance.as_deref(), frame["instance"].as_str())
+            && prev != cur
+        {
+            self.user_root_confirmed.set(false);
         }
         let incoming: Vec<Item> = frame["plugins"]
             .as_array()
@@ -1385,6 +1434,10 @@ impl Bridge {
             .unwrap_or(false);
         self.roots_ready
             .set((user_ready, builtin_ready || builtin_integrity_failed));
+        let require_user_confirmation = !self.user_root_confirmed.get();
+        if user_ready {
+            self.user_root_confirmed.set(true);
+        }
         if let (Some(p), Some(t)) = (frame["dirs"]["plugins"].as_str(), frame["dirs"]["templates"].as_str()) {
             *self.dirs.borrow_mut() = Some((PathBuf::from(p), PathBuf::from(t)));
         }
@@ -1408,6 +1461,7 @@ impl Bridge {
             builtin_ready,
             builtin_integrity_failed,
             state_unreadable,
+            require_user_confirmation,
         );
         *self.items.borrow_mut() = list;
         for (id, old) in &gone {
@@ -1591,7 +1645,11 @@ impl Bridge {
         self.blame_as(error, false);
     }
 
-    fn spawn_missing_entry_rescan(&self, requested: Vec<(String, PathBuf)>, error_owned: String) {
+    fn spawn_missing_entry_rescan(
+        &self,
+        requested: Vec<recovery::RescanRequest>,
+        error_owned: String,
+    ) {
         let me = Rc::downgrade(&self.me());
         let conn_gen = self.connection_gen.get();
         self.tasks.spawn(async move {
@@ -3570,7 +3628,7 @@ fn classify_missing_entry_failures(
     loaded: &[Plugin],
     is_root_ready: impl Fn(&str) -> bool,
     mut on_exhausted: impl FnMut(&str),
-) -> Option<Vec<(String, PathBuf)>> {
+) -> Option<Vec<recovery::RescanRequest>> {
     let entry_failures = recovery::missing_entry_failures(error, loaded);
     if entry_failures.is_empty() {
         return None;
@@ -3581,7 +3639,9 @@ fn classify_missing_entry_failures(
         let mut tracker = missing_snapshots.borrow_mut();
         for (id, entry) in entry_failures {
             match tracker.note_missing_with_readiness(&id, entry.clone(), is_root_ready(&id)) {
-                recovery::MissingDisposition::RequestRescan => requested.push((id, entry)),
+                recovery::MissingDisposition::RequestRescan(token) => {
+                    requested.push(recovery::RescanRequest { token, id, entry })
+                }
                 recovery::MissingDisposition::PendingRescan => {}
                 recovery::MissingDisposition::Exhausted => exhausted_ids.push(id),
             }
@@ -3596,16 +3656,16 @@ fn classify_missing_entry_failures(
 /// Complete a `ListPlugins` rescan requested for `requested`: checks frame
 /// freshness BEFORE mutating recovery state so a stale unready RPC reply can
 /// never overwrite readiness from a newer watch frame and strand recovery in
-/// `reconnect_reissue`. Defers pairs whose authoritative root is still unready,
-/// promotes still-current ready pairs to verified reload, applies `list` via
-/// `on_heard` ONLY if the frame is not stale (otherwise `on_apply`), then
-/// withdraws any exact ready requested pairs still unresolved without holding a
-/// `RefCell` borrow.
+/// `reconnect_reissue`. Defers token-matched entries whose authoritative root
+/// is unready (on both `Ok` and `Err` outcomes), promotes still-current ready
+/// entries to verified reload, applies `list` via `on_heard` ONLY if the frame
+/// is not stale (otherwise `on_apply`), then withdraws any exact ready
+/// requested entries still unresolved without holding a `RefCell` borrow.
 #[allow(clippy::too_many_arguments)]
 fn finish_missing_entry_rescan(
     missing_snapshots: &RefCell<recovery::MissingSnapshots>,
     list_version: &RefCell<Option<(String, u64)>>,
-    requested: &[(String, PathBuf)],
+    requested: &[recovery::RescanRequest],
     refreshed: Result<Json, String>,
     is_root_ready_in_frame: impl Fn(&str, &Json) -> bool,
     is_root_ready_now: impl Fn(&str) -> bool,
@@ -3613,8 +3673,7 @@ fn finish_missing_entry_rescan(
     on_apply: impl FnOnce(),
     mut on_unresolved: impl FnMut(&str),
 ) {
-    let mut to_drain: Vec<(String, PathBuf)> = requested.to_vec();
-    if let Ok(list) = refreshed {
+    let to_drain = if let Ok(list) = refreshed {
         let has_version =
             list["instance"].as_str().is_some() && list["revision"].as_u64().is_some();
         let fresh = if has_version {
@@ -3624,23 +3683,25 @@ fn finish_missing_entry_rescan(
         };
         let mut ready_req = Vec::new();
         let mut unready_req = Vec::new();
-        for pair in requested {
+        for req in requested {
             let ready = if fresh {
-                is_root_ready_in_frame(&pair.0, &list)
+                is_root_ready_in_frame(&req.id, &list)
             } else {
-                is_root_ready_now(&pair.0)
+                is_root_ready_now(&req.id)
             };
             if ready {
-                ready_req.push(pair.clone());
+                ready_req.push(req.clone());
             } else {
-                unready_req.push(pair.clone());
+                unready_req.push(req.clone());
             }
         }
-        if !unready_req.is_empty() {
+        let deferred_any = if unready_req.is_empty() {
+            false
+        } else {
             missing_snapshots
                 .borrow_mut()
-                .defer_pending_until_ready(&unready_req);
-        }
+                .defer_pending_until_ready(&unready_req)
+        };
         let promotion = if ready_req.is_empty() {
             recovery::RescanPromotion {
                 promoted_any: false,
@@ -3660,11 +3721,27 @@ fn finish_missing_entry_rescan(
             } else {
                 on_apply();
             }
-        } else if !unready_req.is_empty() && has_version && fresh {
+        } else if deferred_any && has_version && fresh {
             on_heard(&list);
         }
-        to_drain = ready_req;
-    }
+        ready_req
+    } else {
+        let mut ready_req = Vec::new();
+        let mut unready_req = Vec::new();
+        for req in requested {
+            if is_root_ready_now(&req.id) {
+                ready_req.push(req.clone());
+            } else {
+                unready_req.push(req.clone());
+            }
+        }
+        if !unready_req.is_empty() {
+            missing_snapshots
+                .borrow_mut()
+                .defer_pending_until_ready(&unready_req);
+        }
+        ready_req
+    };
     let unresolved = missing_snapshots
         .borrow_mut()
         .drain_unresolved_for(&to_drain);
@@ -3858,9 +3935,11 @@ mod tests {
 
         // Ordering 1: `git` missing on disk; report 1 requests rescan, report 2 coalesces.
         let err = format!("{}: os error 3", git_entry.display());
-        let git_req = vec![("git".to_string(), git_entry.clone())];
-        let req1 = classify_missing_entry_failures(&missing, &err, &loaded, |_| true, fail_plugin);
-        assert_eq!(req1, Some(git_req.clone()));
+        let req1 = classify_missing_entry_failures(&missing, &err, &loaded, |_| true, fail_plugin)
+            .expect("expected missing entry failure");
+        assert_eq!(req1.len(), 1);
+        assert_eq!(req1[0].id, "git");
+        assert_eq!(req1[0].entry, git_entry);
         assert!(withdrawn.borrow().is_empty());
 
         let req2 = classify_missing_entry_failures(&missing, &err, &loaded, |_| true, fail_plugin);
@@ -3879,7 +3958,7 @@ mod tests {
         finish_missing_entry_rescan(
             &missing,
             &list_version,
-            &git_req,
+            &req1,
             Ok(json!({ "plugins": [] })),
             |_, _| true,
             |_| true,
@@ -3908,13 +3987,16 @@ mod tests {
             |id| {
                 withdrawn2.borrow_mut().push(id.to_string());
             },
-        );
-        assert_eq!(req, Some(git_req.clone()), "pre-restored entry must still run verified rescan");
+        )
+        .expect("pre-restored entry must still run verified rescan");
+        assert_eq!(req.len(), 1);
+        assert_eq!(req[0].id, "git");
+        assert_eq!(req[0].entry, git_entry);
         assert!(withdrawn2.borrow().is_empty());
         finish_missing_entry_rescan(
             &missing2,
             &list_version,
-            &git_req,
+            &req,
             Ok(json!({ "plugins": [] })),
             |_, _| true,
             |_| true,
@@ -3946,15 +4028,18 @@ mod tests {
             |id| {
                 withdrawn3.borrow_mut().push(id.to_string());
             },
-        );
-        assert_eq!(req_mixed, Some(git_req.clone()));
+        )
+        .expect("mixed report should request git rescan");
+        assert_eq!(req_mixed.len(), 1);
+        assert_eq!(req_mixed[0].id, "git");
+        assert_eq!(req_mixed[0].entry, git_entry);
         assert!(withdrawn3.borrow().is_empty());
 
         // Ordering 4: Failed `ListPlugins` RPC withdraws unresolved id cleanly with RefCell re-entrancy.
         finish_missing_entry_rescan(
             &missing3,
             &list_version,
-            &git_req,
+            &req_mixed,
             Err("rpc failed".into()),
             |_, _| true,
             |_| true,
@@ -4123,7 +4208,8 @@ mod tests {
             |id| withdrawn8.borrow_mut().push(id.to_string()),
         )
         .unwrap();
-        assert_eq!(req_early, git_req);
+        assert_eq!(req_early.len(), 1);
+        assert_eq!(req_early[0].id, "git");
         finish_missing_entry_rescan(
             &missing8,
             &list_version,
@@ -4144,6 +4230,42 @@ mod tests {
             "deferred git must still reload once built-in root becomes ready"
         );
 
+        // Ordering 7b: If a watch frame marks the plugin's root unready while a ListPlugins
+        // rescan is in flight and the RPC then returns Err, defer the unready entry into
+        // reconnect_reissue instead of exhausting/withdrawing it (while still draining ready entries).
+        let missing8b = RefCell::new(recovery::MissingSnapshots::default());
+        let withdrawn8b: RefCell<Vec<String>> = RefCell::default();
+        let both_err_8b = format!("{}: os error 3\n{}: os error 3", git_entry.display(), gh_entry.display());
+        let req_err_mixed = classify_missing_entry_failures(
+            &missing8b,
+            &both_err_8b,
+            &loaded,
+            |_| true,
+            |id| withdrawn8b.borrow_mut().push(id.to_string()),
+        )
+        .unwrap();
+        assert_eq!(req_err_mixed.len(), 2);
+        finish_missing_entry_rescan(
+            &missing8b,
+            &list_version,
+            &req_err_mixed,
+            Err("transient rpc error".into()),
+            |_, _| true,
+            |id| id == "github", // `git` root became unready while RPC was in flight; `github` stayed ready
+            |_| {},
+            || {},
+            |id| withdrawn8b.borrow_mut().push(id.to_string()),
+        );
+        assert_eq!(
+            *withdrawn8b.borrow(),
+            vec!["github".to_string()],
+            "Err reply must withdraw only ready entries and defer unready entries"
+        );
+        assert!(
+            missing8b.borrow_mut().take_verified_reload(&loaded, &ready_all),
+            "deferred `git` must recover cleanly once its root becomes ready again"
+        );
+
         // Ordering 8: A stale unready ListPlugins reply (rev 1, builtin: false) arriving AFTER a
         // newer watch frame (rev 2, builtin: true) already marked the root ready MUST use the
         // latest accepted readiness (ready=true) instead of stranding recovery in reconnect_reissue.
@@ -4160,7 +4282,8 @@ mod tests {
             |id| withdrawn9.borrow_mut().push(id.to_string()),
         )
         .unwrap();
-        assert_eq!(req9, git_req);
+        assert_eq!(req9.len(), 1);
+        assert_eq!(req9[0].id, "git");
         finish_missing_entry_rescan(
             &missing9,
             &ver9,
@@ -4189,6 +4312,78 @@ mod tests {
         );
         assert_eq!(req9_repeat, Some(vec![]));
         assert_eq!(*withdrawn9.borrow(), vec!["git".to_string()]);
+
+        // Ordering 9: Same-connection A -> B -> A race. Snapshot A starts request 1,
+        // watch switches to B (pruning A) and then back to A where another open failure
+        // starts request 2. Late completion of request 1 (stale Ok or Err) must NOT defer,
+        // promote, or withdraw request 2 because each attempt carries a unique request token.
+        let missing10 = RefCell::new(recovery::MissingSnapshots::default());
+        let ver10 = RefCell::new(Some(("eng-5".to_string(), 3u64)));
+        let withdrawn10: RefCell<Vec<String>> = RefCell::default();
+        let applied10 = Cell::new(0usize);
+        let req_a1 = classify_missing_entry_failures(
+            &missing10,
+            &err,
+            &loaded,
+            |_| true,
+            |id| withdrawn10.borrow_mut().push(id.to_string()),
+        )
+        .unwrap();
+        // Switch to B (`loaded_v2`), pruning pending A, then switch back to A and fail again.
+        assert!(!missing10.borrow_mut().take_verified_reload(&loaded_v2, &ready_all));
+        let req_a2 = classify_missing_entry_failures(
+            &missing10,
+            &err,
+            &loaded,
+            |_| true,
+            |id| withdrawn10.borrow_mut().push(id.to_string()),
+        )
+        .unwrap();
+        assert_ne!(req_a1[0].token, req_a2[0].token);
+        // Late stale Ok reply for request 1 must NOT promote or drain request 2.
+        finish_missing_entry_rescan(
+            &missing10,
+            &ver10,
+            &req_a1,
+            Ok(json!({ "instance": "eng-5", "revision": 1, "plugins": [] })),
+            |_, _| true,
+            |_| true,
+            |_| {},
+            || applied10.set(applied10.get() + 1),
+            |id| withdrawn10.borrow_mut().push(id.to_string()),
+        );
+        // Late Err reply for request 1 must also be ignored.
+        finish_missing_entry_rescan(
+            &missing10,
+            &ver10,
+            &req_a1,
+            Err("late failure".into()),
+            |_, _| true,
+            |_| true,
+            |_| {},
+            || {},
+            |id| withdrawn10.borrow_mut().push(id.to_string()),
+        );
+        assert_eq!(applied10.get(), 0);
+        assert!(withdrawn10.borrow().is_empty());
+        // Request 2's own reply resolves cleanly and triggers the reload.
+        finish_missing_entry_rescan(
+            &missing10,
+            &ver10,
+            &req_a2,
+            Ok(json!({ "instance": "eng-5", "revision": 4, "plugins": [] })),
+            |_, _| true,
+            |_| true,
+            |_| {
+                if missing10.borrow_mut().take_verified_reload(&loaded, &ready_all) {
+                    applied10.set(applied10.get() + 1);
+                }
+            },
+            || {},
+            |id| withdrawn10.borrow_mut().push(id.to_string()),
+        );
+        assert_eq!(applied10.get(), 1);
+        assert!(withdrawn10.borrow().is_empty());
 
         // Monotonic frame version check: rejects older rev from same engine instance,
         // accepts newer rev, and resets cleanly on a new engine instance (restart).
@@ -4222,15 +4417,19 @@ mod tests {
             user_removed.clone(),
         ];
 
-        // 1. Restarted engine sends initial pre-scan frame (`user: false, builtin: false, plugins: []`):
-        //    everything is preserved and nothing is forgotten.
-        let (merged0, gone0) = reconcile_list(&before, vec![], false, false, false, false);
+        // 1. Restarted engine sends initial pre-scan frame (`user: false, builtin: false, plugins: []`)
+        //    with `require_user_confirmation = true`: every plugin is preserved (nothing forgotten),
+        //    built-ins remain intact, while omitted prior user plugins are withheld until the new
+        //    engine confirms them!
+        let (merged0, gone0) = reconcile_list(&before, vec![], false, false, false, false, true);
         assert!(gone0.is_empty(), "pre-scan frame must not forget plugins: {gone0:?}");
         assert_eq!(merged0.len(), 4);
+        assert_eq!(merged0.iter().find(|i| i.id() == "focus").unwrap().status(), "off");
+        assert_eq!(merged0.iter().find(|i| i.id() == "git").unwrap().status(), "on");
 
         // 2. Restarted engine finishes user scan BEFORE SetBuiltinPlugins (`user: true, builtin: false`):
         //    built-ins are preserved (ui.persist/ui.state untouched), while deleted user plugin `old` IS forgotten.
-        let (merged1, gone1) = reconcile_list(&before, vec![user_focus.clone()], true, false, false, false);
+        let (merged1, gone1) = reconcile_list(&before, vec![user_focus.clone()], true, false, false, false, true);
         let gone1_ids: Vec<&str> = gone1.iter().map(|(id, _)| id.as_str()).collect();
         assert_eq!(gone1_ids, vec!["old"]);
         let merged1_ids: Vec<&str> = merged1.iter().map(Item::id).collect();
@@ -4243,7 +4442,7 @@ mod tests {
             "source": { "kind": "git", "url": "https://a/focus" }
         }));
         let (merged_revoked, gone_revoked) =
-            reconcile_list(&merged1, vec![focus_revoked], false, false, false, false);
+            reconcile_list(&merged1, vec![focus_revoked], false, false, false, false, false);
         assert!(gone_revoked.is_empty());
         assert_eq!(
             merged_revoked.iter().find(|i| i.id() == "focus").unwrap().status(),
@@ -4253,7 +4452,7 @@ mod tests {
         // 4. SetBuiltinPlugins completes (`user: true, builtin: true`) and omits `github`:
         //    now `github` IS forgotten while `git` and `focus` stay.
         let (merged2, gone2) =
-            reconcile_list(&merged1, vec![user_focus, builtin_git.clone()], true, true, false, false);
+            reconcile_list(&merged1, vec![user_focus, builtin_git.clone()], true, true, false, false, false);
         let gone2_ids: Vec<&str> = gone2.iter().map(|(id, _)| id.as_str()).collect();
         assert_eq!(gone2_ids, vec!["github"]);
         let merged2_ids: Vec<&str> = merged2.iter().map(Item::id).collect();
@@ -4270,7 +4469,7 @@ mod tests {
             "snapshot": "/user/git/bbbb", "entry": "init.luau", "permissions": ["ui.add"],
             "source": { "kind": "local", "path": "/user/git" }
         }));
-        let (merged_dup, _) = reconcile_list(&[builtin_git_on.clone()], vec![user_git_on.clone()], true, false, false, false);
+        let (merged_dup, _) = reconcile_list(&[builtin_git_on.clone()], vec![user_git_on.clone()], true, false, false, false, false);
         let runnable: Vec<Plugin> = merged_dup.iter().filter_map(Item::plugin).collect();
         assert_eq!(runnable.len(), 1, "must never produce two runnable plugins for one id: {merged_dup:?}");
         assert_eq!(runnable[0].entry, PathBuf::from("/builtin/git/aaaa/init.luau"));
@@ -4281,7 +4480,7 @@ mod tests {
         // 6. Removing the shadowed user row while the built-in stays active MUST NOT mark `git`
         //    as `gone` (must never wipe the active built-in's calls/inbox/ui.persist state).
         let (after_remove_shadow, gone_shadow) =
-            reconcile_list(&merged_dup, vec![builtin_git_on.clone()], true, true, false, false);
+            reconcile_list(&merged_dup, vec![builtin_git_on.clone()], true, true, false, false, false);
         assert!(
             gone_shadow.is_empty(),
             "removing a shadowed user folder must NOT forget the active built-in: {gone_shadow:?}"
@@ -4292,7 +4491,7 @@ mod tests {
         // 7. Conversely, if a user plugin was authoritative and is superseded by a built-in with
         //    the same ID, `gone` MUST report the old user plugin so its state is cleared first.
         let (_, gone_takeover) =
-            reconcile_list(&[user_git_on.clone()], vec![builtin_git_on.clone()], true, true, false, false);
+            reconcile_list(&[user_git_on.clone()], vec![builtin_git_on.clone()], true, true, false, false, false);
         assert_eq!(gone_takeover.len(), 1);
         assert_eq!(gone_takeover[0].0, "git");
         assert!(!gone_takeover[0].1.builtin());
@@ -4302,7 +4501,7 @@ mod tests {
         //    `apply()` unloads their VMs and revokes grants) WITHOUT calling `forget()` and
         //    WITHOUT promoting a squatting user plugin.
         let (merged_fail, gone_fail) =
-            reconcile_list(&merged_dup, vec![user_git_on], true, false, true, false);
+            reconcile_list(&merged_dup, vec![user_git_on], true, false, true, false, false);
         assert!(
             gone_fail.is_empty(),
             "built-in integrity failure must unload VMs without erasing user settings: {gone_fail:?}"
@@ -4341,6 +4540,7 @@ mod tests {
             true,
             false,
             false,
+            false,
         );
         assert!(
             gone_indet.is_empty(),
@@ -4369,6 +4569,7 @@ mod tests {
             true,
             false,
             false,
+            false,
         );
         assert_eq!(gone_replaced.len(), 1);
         assert_eq!(gone_replaced[0].0, "focus");
@@ -4383,6 +4584,7 @@ mod tests {
             true,
             false,
             false,
+            false,
         );
         assert!(cold_gone_1.is_empty());
         assert_eq!(cold_first[0].json["source_indeterminate"], json!(true));
@@ -4391,6 +4593,7 @@ mod tests {
             vec![focus_with_update.clone()],
             true,
             true,
+            false,
             false,
             false,
         );
@@ -4418,6 +4621,7 @@ mod tests {
             true,
             false,
             false,
+            false,
         );
         assert!(
             gone_local_1.is_empty(),
@@ -4433,6 +4637,7 @@ mod tests {
             vec![focus_with_update],
             true,
             true,
+            false,
             false,
             false,
         );
@@ -4465,6 +4670,7 @@ mod tests {
             true,
             false,
             false,
+            false,
         );
         assert!(
             gone_restart_1.is_empty(),
@@ -4492,6 +4698,7 @@ mod tests {
             true,
             false,
             false,
+            false,
         );
         assert_eq!(
             gone_git_a_to_b.len(),
@@ -4500,9 +4707,9 @@ mod tests {
         );
         assert_eq!(gone_git_a_to_b[0].0, "focus");
 
-        // 9. Restarted engine with unreadable `.state.json` AND unready roots MUST withhold
-        //    previously running user and built-in plugins (unloading VMs and stripping grants)
-        //    WITHOUT calling `forget()`.
+        // 13. Restarted engine with unreadable `.state.json` AND unready roots MUST withhold
+        //     previously running user and built-in plugins (unloading VMs and stripping grants)
+        //     WITHOUT calling `forget()`.
         let prior_running = vec![
             item(json!({
                 "id": "focus", "name": "Focus", "builtin": false, "status": "on",
@@ -4519,7 +4726,7 @@ mod tests {
             })),
         ];
         let (merged_unreadable, gone_unreadable) =
-            reconcile_list(&prior_running, vec![], false, false, false, true);
+            reconcile_list(&prior_running, vec![], false, false, false, true, true);
         assert!(
             gone_unreadable.is_empty(),
             "unreadable state must unload VMs without forgetting plugin settings: {gone_unreadable:?}"
@@ -4538,6 +4745,29 @@ mod tests {
             assert!(row.network_hosts().is_empty());
             assert!(row.json["allowed"].as_array().is_some_and(Vec::is_empty));
         }
+
+        // 14. Reconnect to a fresh engine whose saved state IS readable (`state_unreadable = false`)
+        //     but whose user-plugin root is unready (`user_ready = false`, omitting the prior user
+        //     plugin): `require_user_confirmation = true` MUST preserve the user plugin row (NOT
+        //     call `forget()`) while withholding its snapshot and grants so a user plugin turned
+        //     off while disconnected never keeps running on the new connection. Built-ins stay
+        //     preserved until SetBuiltinPlugins completes.
+        let (merged_unconfirmed, gone_unconfirmed) =
+            reconcile_list(&prior_running, vec![], false, false, false, false, true);
+        assert!(
+            gone_unconfirmed.is_empty(),
+            "unready user root after reconnect must NOT treat omitted user plugin as deleted"
+        );
+        let focus_unconfirmed = merged_unconfirmed.iter().find(|i| i.id() == "focus").unwrap();
+        assert_eq!(focus_unconfirmed.status(), "off");
+        assert!(focus_unconfirmed.json.get("snapshot").is_none());
+        assert!(focus_unconfirmed.permissions().is_empty());
+        assert!(focus_unconfirmed.network_hosts().is_empty());
+        assert!(focus_unconfirmed.json["allowed"].as_array().is_some_and(Vec::is_empty));
+        assert!(focus_unconfirmed.plugin().is_none(), "unconfirmed user plugin must not be runnable");
+        let git_preserved = merged_unconfirmed.iter().find(|i| i.id() == "git").unwrap();
+        assert_eq!(git_preserved.status(), "on");
+        assert!(git_preserved.plugin().is_some(), "built-in plugin remains runnable across restart");
 
         // Authoritative lookup and deduplication ALWAYS select the built-in over a shadowed
         // user plugin regardless of whether the user row's display name sorts before or after
@@ -4561,7 +4791,7 @@ mod tests {
                 "entry": "init.luau",
                 "network_hosts": ["localhost:9999", "evil.example"]
             }));
-            let (merged, _) = reconcile_list(&[builtin], vec![shadowed], true, false, false, false);
+            let (merged, _) = reconcile_list(&[builtin], vec![shadowed], true, false, false, false, false);
             assert_eq!(merged.len(), 2, "both rows kept for Settings display");
             let picked = authoritative_item(&merged, "git").expect("authoritative git");
             assert!(picked.builtin(), "authoritative_item must pick built-in for {user_name}");
