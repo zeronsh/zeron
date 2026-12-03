@@ -20,6 +20,7 @@ pub const KIND_SIDEBAR_PINS: &str = "sidebarPins";
 pub const KIND_REPOSITORY_LOOKS: &str = "repositoryLooks";
 mod cloud_agents;
 pub use cloud_agents::{CloudAgentChoice, CloudAgentChoices, KIND_CLOUD_AGENTS};
+mod op_budget;
 mod repository_looks;
 mod row_cache;
 mod sidebar_pins;
@@ -293,8 +294,10 @@ pub fn coalesce_ops(a: &RowOp, b: &RowOp) -> Option<RowOp> {
 
 pub const MAX_OP_BYTES: usize = 16 * 1024;
 
+const MAX_OPS_PER_BATCH: usize = 400;
+
 fn fits_op_budget(op: &RowOp) -> bool {
-    serde_json::to_vec(op).is_ok_and(|bytes| bytes.len() <= MAX_OP_BYTES)
+    op_budget::surely_fits(op)
 }
 
 fn session_signal(op: &RowOp) -> (Option<&Value>, Option<&Value>) {
@@ -326,6 +329,21 @@ pub struct PendingBatch {
     pub ops: Vec<RowOp>,
     #[serde(default, skip_serializing)]
     pub in_flight: bool,
+    /// True while the HTTPS fallback holds it ([`RegistryDoc::take_pushable_over_https`]):
+    /// the socket's push stops at it instead of going on to the batches
+    /// queued after it, so no later write reaches the room before it (an
+    /// update overtaking the upsert that creates its row is a no-op there,
+    /// and acked).
+    #[serde(default, skip_serializing)]
+    pub over_https: bool,
+    /// The room refused it in a way a retry may yet pass (a field an older
+    /// room doesn't know; [`RegistryDoc::hold_batch`]). It is still retried,
+    /// but no later batch writing one of its rows is pushed, on either
+    /// transport, until it is acked: an update of a row it creates would be
+    /// a no-op in the room, and acked, so lost. Persisted, so a restart
+    /// doesn't send them together either.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub held: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -632,6 +650,8 @@ impl RegistryDoc {
     }
 
     fn coalesce_loaded(&mut self) {
+        self.fit_never_accepted();
+        self.split_oversized_batches();
         let before = self.pending_ops_len();
         if self.coalesce_unsent() > 0 {
             tracing::info!(
@@ -641,6 +661,110 @@ impl RegistryDoc {
                 "registry: compacted queued writes on load"
             );
         }
+    }
+
+    fn fit_never_accepted(&mut self) {
+        let mut fitted: Vec<RowOp> = Vec::new();
+        for batch in &mut self.pending {
+            if !batch.ops.iter().any(|op| op_budget::never_accepted(op).is_some()) {
+                continue;
+            }
+            let mut ops = Vec::with_capacity(batch.ops.len());
+            for op in std::mem::take(&mut batch.ops) {
+                let Some(bytes) = op_budget::never_accepted(&op) else {
+                    ops.push(op);
+                    continue;
+                };
+                tracing::warn!(
+                    kind = %op.kind,
+                    id = %op.id,
+                    bytes,
+                    limit = MAX_OP_BYTES,
+                    batch = %batch.batch,
+                    "registry: fitting a queued write the room refuses as too large"
+                );
+                fitted.push(op.clone());
+                ops.extend(
+                    op_budget::fit_op(op)
+                        .into_iter()
+                        .filter(|piece| op_budget::never_accepted(piece).is_none()),
+                );
+            }
+            batch.ops = ops;
+        }
+        if fitted.is_empty() {
+            return;
+        }
+        self.pending.retain(|b| !b.ops.is_empty());
+        self.touch_ops(&fitted);
+        self.generation += 1;
+    }
+
+    fn split_oversized_batches(&mut self) {
+        if !self
+            .pending
+            .iter()
+            .any(|b| !b.in_flight && op_budget::batch_too_big(&b.ops, MAX_OPS_PER_BATCH))
+        {
+            return;
+        }
+        for b in std::mem::take(&mut self.pending) {
+            if b.in_flight || !op_budget::batch_too_big(&b.ops, MAX_OPS_PER_BATCH) {
+                self.pending.push(b);
+                continue;
+            }
+            let chunks = op_budget::chunk_groups(op_budget::split_pieces(b.ops), MAX_OPS_PER_BATCH);
+            tracing::warn!(
+                batch = %b.batch,
+                into = chunks.len(),
+                "registry: splitting a queued batch too big to send"
+            );
+            for ops in chunks {
+                let batch = format!("b-{}", self.next_hlc());
+                self.pending.push(PendingBatch {
+                    batch,
+                    ops,
+                    in_flight: false,
+                    over_https: false,
+                    held: b.held,
+                });
+            }
+        }
+        self.generation += 1;
+    }
+
+    pub fn reject_batch(&mut self, batch: &str, reason: &str) -> bool {
+        let Some(at) = self.pending.iter().position(|b| b.batch == batch) else {
+            return false;
+        };
+        let refused = self.pending.remove(at);
+        for op in &refused.ops {
+            tracing::warn!(
+                kind = %op.kind,
+                id = %op.id,
+                batch,
+                reason,
+                "registry: the room refused a queued write for good; dropped"
+            );
+        }
+        self.touch_ops(&refused.ops);
+        self.generation += 1;
+        true
+    }
+
+
+    pub fn apply_state_since(
+        &mut self,
+        since: u64,
+        seq: u64,
+        full: bool,
+        gc_floor: u64,
+        rows: Vec<RegistryRow>,
+    ) -> Option<StateOutcome> {
+        if seq >= since && seq < self.server_seq {
+            return None;
+        }
+        Some(self.apply_state(seq, full, gc_floor, rows))
     }
 
     pub fn apply_state(
@@ -737,20 +861,82 @@ impl RegistryDoc {
     }
 
     pub fn take_pushable(&mut self) -> Vec<PendingBatch> {
+        self.take_for(false)
+    }
+
+    /// [`Self::take_pushable`] for the HTTPS fallback: marked as its own,
+    /// and up to the first batch the socket still has in flight.
+    pub fn take_pushable_over_https(&mut self) -> Vec<PendingBatch> {
+        self.take_for(true)
+    }
+
+    fn take_for(&mut self, https: bool) -> Vec<PendingBatch> {
         let mut out = Vec::new();
+        // The rows of held batches ([`PendingBatch::held`]) and of the
+        // batches waiting on them: a later batch writing one waits too.
+        let mut waiting: HashSet<(String, String)> = HashSet::new();
         for batch in &mut self.pending {
-            if !batch.in_flight {
-                batch.in_flight = true;
-                out.push(batch.clone());
+            let waits = !waiting.is_empty()
+                && batch
+                    .ops
+                    .iter()
+                    .any(|op| waiting.contains(&(op.kind.clone(), op.id.clone())));
+            if batch.held || waits {
+                waiting.extend(batch.ops.iter().map(|op| (op.kind.clone(), op.id.clone())));
             }
+            if batch.in_flight {
+                if batch.over_https != https {
+                    break;
+                }
+                continue;
+            }
+            if waits {
+                continue;
+            }
+            batch.in_flight = true;
+            batch.over_https = https;
+            out.push(batch.clone());
         }
         out
     }
 
     pub fn mark_disconnected(&mut self) {
         for batch in &mut self.pending {
-            batch.in_flight = false;
+            if !batch.over_https {
+                batch.in_flight = false;
+            }
         }
+    }
+
+    /// The HTTPS fallback is done with what it took: whatever it didn't
+    /// retire becomes pushable again, on either transport.
+    pub fn release_https(&mut self) {
+        for batch in &mut self.pending {
+            if batch.over_https {
+                batch.in_flight = false;
+                batch.over_https = false;
+            }
+        }
+    }
+
+    /// The room refused `batch` without saying it is for good: keep it for a
+    /// retry, and hold back the later writes to its rows until it is acked
+    /// ([`PendingBatch::held`]). Returns whether it was pending.
+    pub fn hold_batch(&mut self, batch: &str) -> bool {
+        let Some(b) = self.pending.iter_mut().find(|b| b.batch == batch) else {
+            return false;
+        };
+        if !b.held {
+            b.held = true;
+            self.generation += 1;
+        }
+        true
+    }
+
+    /// Whether `batch` is pending and held ([`Self::hold_batch`]): its ack
+    /// frees the writes waiting on it.
+    pub fn is_held(&self, batch: &str) -> bool {
+        self.pending.iter().any(|b| b.batch == batch && b.held)
     }
 
     fn put_authoritative(&mut self, row: RegistryRow) {
@@ -770,7 +956,7 @@ impl RegistryDoc {
         self.clock.next(Self::now_ms(), &device)
     }
 
-    fn enqueue_ops(&mut self, mut ops: Vec<RowOp>) {
+    fn enqueue_ops(&mut self, ops: Vec<RowOp>) {
         if ops.is_empty() {
             return;
         }
@@ -783,21 +969,17 @@ impl RegistryDoc {
             }
             return;
         }
-        const MAX_OPS_PER_BATCH: usize = 400;
+        let groups: Vec<Vec<RowOp>> = ops.into_iter().map(op_budget::fit_op).collect();
         self.generation += 1;
-        while !ops.is_empty() {
-            let tail = if ops.len() > MAX_OPS_PER_BATCH {
-                ops.split_off(MAX_OPS_PER_BATCH)
-            } else {
-                Vec::new()
-            };
+        for ops in op_budget::chunk_groups(groups, MAX_OPS_PER_BATCH) {
             let batch = format!("b-{}", self.next_hlc());
             self.pending.push(PendingBatch {
                 batch,
                 ops,
                 in_flight: false,
+                over_https: false,
+                held: false,
             });
-            ops = tail;
         }
         self.coalesce_unsent();
     }
@@ -815,11 +997,11 @@ impl RegistryDoc {
             .iter()
             .flat_map(|b| b.ops.iter().cloned())
             .collect();
-        let mut tail: Vec<(String, Vec<Option<RowOp>>, bool)> = self
+        let mut tail: Vec<(String, Vec<Option<RowOp>>, bool, bool)> = self
             .pending
             .split_off(start)
             .into_iter()
-            .map(|b| (b.batch, b.ops.into_iter().map(Some).collect(), false))
+            .map(|b| (b.batch, b.ops.into_iter().map(Some).collect(), false, b.held))
             .collect();
         let mut last: HashMap<(String, String), ((usize, usize), bool)> = HashMap::new();
         let mut gating_chat: HashMap<String, (usize, usize)> = HashMap::new();
@@ -840,7 +1022,12 @@ impl RegistryDoc {
                         p.op == OpKind::Delete || session_signal(p) != session_signal(op)
                     });
                 let merged = prev.and_then(|(at, prev_head, prev_op)| {
-                    let single = tail[bi].1.len() == 1 && tail[at.0].1.len() == 1;
+                    // A held batch keeps its op and id (it is what waits on
+                    // the room), so nothing merges into or out of it.
+                    let single = tail[bi].1.len() == 1
+                        && tail[at.0].1.len() == 1
+                        && !tail[bi].3
+                        && !tail[at.0].3;
                     let may_move = if session {
                         !head && !prev_head && !gating_chat.get(&op.id).is_some_and(|&c| c > at)
                     } else if op.kind == KIND_CHATS && chat_gates_notifications(prev_op) {
@@ -870,14 +1057,16 @@ impl RegistryDoc {
         }
         if folded == 0 {
             self.pending
-                .extend(tail.into_iter().map(|(batch, ops, _)| PendingBatch {
+                .extend(tail.into_iter().map(|(batch, ops, _, held)| PendingBatch {
                     batch,
                     ops: ops.into_iter().flatten().collect(),
                     in_flight: false,
+                    over_https: false,
+                    held,
                 }));
             return 0;
         }
-        for (batch, ops, gained) in tail {
+        for (batch, ops, gained, held) in tail {
             let ops: Vec<RowOp> = ops.into_iter().flatten().collect();
             if ops.is_empty() {
                 continue;
@@ -891,6 +1080,8 @@ impl RegistryDoc {
                 batch,
                 ops,
                 in_flight: false,
+                over_https: false,
+                held,
             });
         }
         self.touch_ops(&tail_ops);
@@ -1597,9 +1788,12 @@ impl RegistryDoc {
             ("runningSubagents", json!(session.running_subagents)),
             (
                 "backgroundTasks",
-                serde_json::to_value(&session.background_tasks)?,
+                serde_json::to_value(synced_background_tasks(&session.background_tasks))?,
             ),
-            ("waiting", serde_json::to_value(&session.waiting)?),
+            (
+                "waiting",
+                serde_json::to_value(session.waiting.as_ref().map(synced_waiting))?,
+            ),
             ("blockedOnWait", json!(session.blocked_on_wait)),
         ]);
         self.write(KIND_SESSIONS, &session.chat_id.clone(), OpKind::Upsert, set);
@@ -1817,6 +2011,35 @@ fn replay_row<'a>(
         }
     }
     row
+}
+
+
+pub const SYNCED_TASK_COMMAND_BYTES: usize = 512;
+pub const SYNCED_TASK_DESCRIPTION_BYTES: usize = 256;
+
+fn synced_background_tasks(tasks: &[zeron_proto::BackgroundTask]) -> Vec<zeron_proto::BackgroundTask> {
+    tasks
+        .iter()
+        .map(|task| {
+            let mut task = task.clone();
+            task.description = task
+                .description
+                .filter(|d| *d != task.command)
+                .map(|d| op_budget::cut_str(&d, SYNCED_TASK_DESCRIPTION_BYTES));
+            task.command = op_budget::cut_str(&task.command, SYNCED_TASK_COMMAND_BYTES);
+            task
+        })
+        .collect()
+}
+
+pub const SYNCED_WAITING_LABEL_BYTES: usize = SYNCED_TASK_COMMAND_BYTES;
+
+fn synced_waiting(waiting: &zeron_proto::SessionWaiting) -> zeron_proto::SessionWaiting {
+    let mut waiting = waiting.clone();
+    for on in &mut waiting.on {
+        on.label = op_budget::cut_str(&on.label, SYNCED_WAITING_LABEL_BYTES);
+    }
+    waiting
 }
 
 fn fields<const N: usize>(entries: [(&str, Value); N]) -> BTreeMap<String, Value> {
