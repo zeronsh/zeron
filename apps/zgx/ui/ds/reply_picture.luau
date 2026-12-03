@@ -648,7 +648,13 @@ function M.plain(reason: string?): string?
 		return nil
 	end
 	if #line > 140 then
-		line = string.sub(line, 1, 139) .. "…"
+		-- (Whole characters only: a cut in the middle of one shows as the
+		-- replacement character.)
+		local e = 139
+		while e > 0 and bit32.band(string.byte(line, e + 1) or 0, 0xC0) == 0x80 do
+			e -= 1
+		end
+		line = string.sub(line, 1, e) .. "…"
 	end
 	return line
 end

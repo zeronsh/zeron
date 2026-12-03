@@ -48,9 +48,27 @@ local function fresh_id(): string
 	return `chip-{seq}`
 end
 
+-- Characters in the first `upto` bytes of `s` (all of it, by default): for
+-- text that is not text at all (a byte cut a character in two), every byte
+-- that starts one counts, so the count stays a count of characters.
+local function count_chars(s: string, upto: number?): number
+	local n = utf8.len(s, 1, upto)
+	if n then
+		return n
+	end
+	local count = 0
+	for i = 1, upto or #s do
+		local b = string.byte(s, i)
+		if b < 0x80 or b >= 0xC0 then
+			count += 1
+		end
+	end
+	return count
+end
+
 -- UTF-8 character count of `s`.
 function M.char_len(s: string): number
-	return (utf8.len(s) :: number?) or #s
+	return count_chars(s)
 end
 
 -- 0-based character offset in `s` for 0-based byte offset `byte`.
@@ -70,7 +88,7 @@ function M.char_of_byte(s: string, byte: number): number
 	if b <= 0 then
 		return 0
 	end
-	return (utf8.len(s, 1, b) :: number?) or b
+	return count_chars(s, b)
 end
 
 -- 0-based byte offset in `s` for 0-based character offset `chars`.
