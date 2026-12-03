@@ -37,6 +37,9 @@ struct Shared {
     legacy_refusals: bool,
     /// Refuse ops on this row id as the room refuses an invalid id.
     refused_id: Option<String>,
+    /// Close every new connection before its upgrade (a network that won't
+    /// pass the socket, while plain HTTPS gets through).
+    refuse_joins: bool,
 }
 
 /// A running mock registry server on a local TCP port.
@@ -46,6 +49,8 @@ pub struct MockRegistryServer {
     task: tokio::task::JoinHandle<()>,
     /// Bumped to cut every open socket at once (no close handshake).
     drop_all: tokio::sync::watch::Sender<u64>,
+    /// Frames to every socket (rows applied by an HTTPS push).
+    bcast: broadcast::Sender<Frame>,
 }
 
 /// A broadcast frame and the connection it must skip (the DO never echoes
@@ -67,6 +72,10 @@ impl MockRegistryServer {
                 let Ok((stream, _)) = listener.accept().await else {
                     return;
                 };
+                if lock(&accept_state).refuse_joins {
+                    drop(stream);
+                    continue;
+                }
                 next_conn += 1;
                 let conn = next_conn;
                 let state = accept_state.clone();
@@ -89,6 +98,7 @@ impl MockRegistryServer {
             state,
             task,
             drop_all,
+            bcast: tx,
         }
     }
 
@@ -147,6 +157,52 @@ impl MockRegistryServer {
         lock(&self.state).legacy_refusals = legacy;
     }
 
+    /// Refuse (or again accept) socket joins: every new connection is
+    /// closed before its upgrade, so a client dials in vain and syncs over
+    /// HTTPS. Open sockets stay.
+    pub fn set_refuse_joins(&self, refuse: bool) {
+        lock(&self.state).refuse_joins = refuse;
+    }
+
+    /// `POST /registry/{org}/push?device=` as the room answers it: apply the
+    /// batch in `body` (`{batch, ops}`), send its rows to every socket, and
+    /// return the ack body, or the refusal's body (the room's 400).
+    pub fn apply_push(&self, device: &str, body: &str) -> Result<String, String> {
+        let malformed = || json!({"error":"bad_push","message":"malformed push"}).to_string();
+        let frame: Value = serde_json::from_str(body).map_err(|_| malformed())?;
+        let batch = frame.get("batch").and_then(Value::as_str).ok_or_else(malformed)?;
+        let ops = frame.get("ops").cloned().unwrap_or(Value::Null);
+        let ops = serde_json::from_value::<Vec<RowOp>>(ops).map_err(|_| malformed())?;
+        let mut state = lock(&self.state);
+        state.push_bytes += body.len() as u64;
+        if let Some(message) = refusal(&mut state, &ops) {
+            return Err(if state.legacy_refusals {
+                json!({"error":"invalid_op","message":message})
+            } else {
+                json!({"error":"invalid_op","message":message,"batch":batch,"permanent":true})
+            }
+            .to_string());
+        }
+        let (seq, applied, touched) = apply(&mut state, device, &ops);
+        if applied > 0 {
+            let _ = self
+                .bcast
+                .send((None, json!({"t":"rows","seq":seq,"rows":touched}).to_string()));
+        }
+        Ok(json!({"batch":batch,"seq":seq,"applied":applied}).to_string())
+    }
+
+    /// `GET /registry/{org}/rows?since=` as the room answers it: the hello's
+    /// delta, as JSON.
+    pub fn pull(&self, since: u64) -> String {
+        let state = lock(&self.state);
+        let mut reply = state_frame(&state, Some(since));
+        if let Value::Object(fields) = &mut reply {
+            fields.remove("t");
+        }
+        reply.to_string()
+    }
+
     /// Simulate an operator wipe (`POST /reset`): clients re-seed on rejoin.
     pub fn reset(&self) {
         let mut state = lock(&self.state);
@@ -165,6 +221,83 @@ impl Drop for MockRegistryServer {
     fn drop(&mut self) {
         self.task.abort();
     }
+}
+
+/// The hello's answer to `cursor`: every row past it, or all of them when
+/// it can't be served a delta.
+fn state_frame(state: &Shared, cursor: Option<u64>) -> Value {
+    let full = match cursor {
+        None => true,
+        Some(c) => c < state.gc_floor || c > state.seq,
+    };
+    let rows: Vec<&RegistryRow> = state
+        .rows
+        .values()
+        .filter(|r| full || r.seq > cursor.unwrap_or(0))
+        .collect();
+    json!({
+        "t": "state",
+        "seq": state.seq,
+        "full": full,
+        "gcFloor": state.gc_floor,
+        "rows": rows,
+        "presence": state.presence,
+    })
+}
+
+/// Why the room refuses `ops`, if it does: the room's size check
+/// (`validateOp`: the op as JSON.stringify measures it, in UTF-16), or the
+/// row id set to refuse.
+fn refusal(state: &mut Shared, ops: &[RowOp]) -> Option<String> {
+    let refused = ops.iter().find_map(|op| {
+        let too_large = serde_json::to_string(op).is_ok_and(|s| {
+            s.chars().map(char::len_utf16).sum::<usize>() > zeron_doc::MAX_OP_BYTES
+        });
+        if too_large {
+            Some((op, "op too large"))
+        } else if state.refused_id.as_deref() == Some(op.id.as_str()) {
+            Some((op, "bad id"))
+        } else {
+            None
+        }
+    })?;
+    let (op, why) = refused;
+    state.refusals += 1;
+    Some(format!("{}/{}: {why}", op.kind, op.id))
+}
+
+/// Apply `ops` from `device` as one batch: the room's seq after it, how
+/// many ops changed a row, and the rows they changed.
+fn apply(state: &mut Shared, device: &str, ops: &[RowOp]) -> (u64, u64, Vec<RegistryRow>) {
+    let next_seq = state.seq + 1;
+    let mut touched: Vec<RegistryRow> = Vec::new();
+    let mut applied = 0u64;
+    for op in ops {
+        let key = (op.kind.clone(), op.id.clone());
+        let before = touched
+            .iter()
+            .find(|r| r.kind == op.kind && r.id == op.id)
+            .or_else(|| state.rows.get(&key));
+        let (next, changed) = apply_op(before, op);
+        let Some(mut next) = next else { continue };
+        if !changed {
+            continue;
+        }
+        applied += 1;
+        next.seq = next_seq;
+        touched.retain(|r| !(r.kind == next.kind && r.id == next.id));
+        touched.push(next);
+    }
+    if applied > 0 {
+        for row in &touched {
+            state
+                .rows
+                .insert((row.kind.clone(), row.id.clone()), row.clone());
+        }
+        state.seq = next_seq;
+    }
+    *state.pushes.entry(device.to_owned()).or_default() += 1;
+    (state.seq, applied, touched)
 }
 
 async fn serve(
@@ -203,27 +336,7 @@ async fn serve(
                             .unwrap_or("")
                             .to_string();
                         ready = true;
-                        let reply = {
-                            let state = lock(&state);
-                            let full = match cursor {
-                                None => true,
-                                Some(c) => c < state.gc_floor || c > state.seq,
-                            };
-                            let rows: Vec<&RegistryRow> = state
-                                .rows
-                                .values()
-                                .filter(|r| full || r.seq > cursor.unwrap_or(0))
-                                .collect();
-                            json!({
-                                "t": "state",
-                                "seq": state.seq,
-                                "full": full,
-                                "gcFloor": state.gc_floor,
-                                "rows": rows,
-                                "presence": state.presence,
-                            })
-                            .to_string()
-                        };
+                        let reply = state_frame(&lock(&state), cursor).to_string();
                         if sink.send(WsMessage::Text(reply)).await.is_err() {
                             return;
                         }
@@ -248,24 +361,7 @@ async fn serve(
                         let refusal = {
                             let mut state = lock(&state);
                             state.push_bytes += text.len() as u64;
-                            // The room's size check (`validateOp`): the
-                            // op as JSON.stringify measures it, in UTF-16.
-                            let refused = ops.iter().find_map(|op| {
-                                let too_large = serde_json::to_string(op).is_ok_and(|s| {
-                                    s.chars().map(char::len_utf16).sum::<usize>()
-                                        > zeron_doc::MAX_OP_BYTES
-                                });
-                                if too_large {
-                                    Some((op, "op too large"))
-                                } else if state.refused_id.as_deref() == Some(op.id.as_str()) {
-                                    Some((op, "bad id"))
-                                } else {
-                                    None
-                                }
-                            });
-                            refused.map(|(op, why)| {
-                                let message = format!("{}/{}: {why}", op.kind, op.id);
-                                state.refusals += 1;
+                            refusal(&mut state, &ops).map(|message| {
                                 if state.legacy_refusals {
                                     json!({"t":"error","code":"invalid_op","message":message})
                                 } else {
@@ -282,36 +378,8 @@ async fn serve(
                             continue;
                         }
                         let (ack, rows_frame) = {
-                            let mut state = lock(&state);
-                            let next_seq = state.seq + 1;
-                            let mut touched: Vec<RegistryRow> = Vec::new();
-                            let mut applied = 0u64;
-                            for op in &ops {
-                                let key = (op.kind.clone(), op.id.clone());
-                                let before = touched
-                                    .iter()
-                                    .find(|r| r.kind == op.kind && r.id == op.id)
-                                    .or_else(|| state.rows.get(&key));
-                                let (next, changed) = apply_op(before, op);
-                                let Some(mut next) = next else { continue };
-                                if !changed {
-                                    continue;
-                                }
-                                applied += 1;
-                                next.seq = next_seq;
-                                touched.retain(|r| !(r.kind == next.kind && r.id == next.id));
-                                touched.push(next);
-                            }
-                            if applied > 0 {
-                                for row in &touched {
-                                    state
-                                        .rows
-                                        .insert((row.kind.clone(), row.id.clone()), row.clone());
-                                }
-                                state.seq = next_seq;
-                            }
-                            *state.pushes.entry(device.clone()).or_default() += 1;
-                            let seq = state.seq;
+                            let (seq, applied, touched) =
+                                apply(&mut lock(&state), &device, &ops);
                             let ack =
                                 json!({"t":"ack","batch":batch,"seq":seq,"applied":applied})
                                     .to_string();

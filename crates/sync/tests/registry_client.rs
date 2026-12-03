@@ -700,10 +700,12 @@ async fn a_batch_refused_by_a_room_that_names_none_holds_back_nothing_else() {
 }
 
 /// HTTPS transport (no socket ever joins) whose room refuses every batch
-/// carrying row `poison`, the way the room answers an invalid op: a 400
-/// with a body, naming the batch only when `named`.
+/// creating row `poison`, the way the room answers an invalid op: a 400
+/// with a body, naming the batch only when `named`, until `deployed` (a
+/// newer room that takes it). `acked` records each acked op as "op id".
 struct RefusingTransport {
     named: bool,
+    deployed: Arc<std::sync::atomic::AtomicBool>,
     acked: Arc<Mutex<Vec<String>>>,
 }
 
@@ -722,6 +724,7 @@ impl zeron_sync::registry::RegistryTransport for RefusingTransport {
         body: String,
     ) -> futures::future::BoxFuture<'static, Result<String, zeron_sync::SyncError>> {
         let named = self.named;
+        let deployed = self.deployed.load(std::sync::atomic::Ordering::SeqCst);
         let acked = self.acked.clone();
         Box::pin(async move {
             let v: serde_json::Value = serde_json::from_str(&body).expect("push body is json");
@@ -729,11 +732,17 @@ impl zeron_sync::registry::RegistryTransport for RefusingTransport {
             let ops = v["ops"].as_array().unwrap();
             let ids: Vec<String> = ops
                 .iter()
-                .map(|op| op["id"].as_str().unwrap().to_owned())
+                .map(|op| {
+                    format!(
+                        "{} {}",
+                        op["op"].as_str().unwrap(),
+                        op["id"].as_str().unwrap()
+                    )
+                })
                 .collect();
             // The create of row `poison` is what's refused; an update of it
             // is a no-op the room acks (its row isn't there).
-            if ops.iter().any(|op| op["id"] == "poison" && op["op"] == "upsert") {
+            if !deployed && ops.iter().any(|op| op["id"] == "poison" && op["op"] == "upsert") {
                 let refusal = if named {
                     serde_json::json!({"error":"invalid_op","message":"chats/poison: bad id",
                         "batch": batch, "permanent": true})
@@ -765,6 +774,7 @@ async fn refused_batch_over_https(named: bool) {
         zeron_sync::RegistryTuning::default(),
         Arc::new(RefusingTransport {
             named,
+            deployed: Arc::default(),
             acked: acked.clone(),
         }),
     )
@@ -773,7 +783,7 @@ async fn refused_batch_over_https(named: bool) {
     // Before, the cycle stopped at the refused head and nothing behind it
     // was ever sent while the socket stayed down.
     wait_until(|| acked.lock().unwrap().len() >= 2).await;
-    assert_eq!(acked.lock().unwrap()[..2], ["chat-2", "chat-3"]);
+    assert_eq!(acked.lock().unwrap()[..2], ["upsert chat-2", "upsert chat-3"]);
     if named {
         wait_until(|| doc.lock().unwrap().pending_len() == 0).await;
     } else {
@@ -799,6 +809,7 @@ async fn https_sync_keeps_writes_to_a_row_whose_create_it_keeps_for_a_retry() {
     // of that chat queued while the create was in flight is a batch of its
     // own, and so is an unrelated chat.
     let acked = Arc::new(Mutex::new(Vec::new()));
+    let deployed = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let doc = new_doc("dev-a");
     {
         let mut d = doc.lock().unwrap();
@@ -816,6 +827,7 @@ async fn https_sync_keeps_writes_to_a_row_whose_create_it_keeps_for_a_retry() {
         zeron_sync::RegistryTuning::default(),
         Arc::new(RefusingTransport {
             named: false,
+            deployed: deployed.clone(),
             acked: acked.clone(),
         }),
     )
@@ -823,10 +835,119 @@ async fn https_sync_keeps_writes_to_a_row_whose_create_it_keeps_for_a_retry() {
     .expect("transport clients construct immediately");
     // The unrelated chat lands; the rename waits with the create it needs
     // (sent, the room would ack it as a no-op and it would be gone).
-    wait_until(|| acked.lock().unwrap().iter().any(|id| id == "chat-3")).await;
+    wait_until(|| acked.lock().unwrap().iter().any(|op| op == "upsert chat-3")).await;
     wait_until(|| client.stats().rejected >= 1).await;
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    assert!(!acked.lock().unwrap().iter().any(|id| id == "poison"));
+    assert_eq!(*acked.lock().unwrap(), ["upsert chat-3"]);
     assert_eq!(doc.lock().unwrap().pending_len(), 2);
+
+    // A room that takes the create: a later cycle (the next dial's backoff,
+    // under a second here) sends it, then the rename that waited for it.
+    deployed.store(true, std::sync::atomic::Ordering::SeqCst);
+    wait_until(|| doc.lock().unwrap().pending_len() == 0).await;
+    assert_eq!(
+        *acked.lock().unwrap(),
+        ["upsert chat-3", "upsert poison", "update poison"]
+    );
+    client.shutdown().await;
+}
+
+/// HTTPS transport onto the mock room (`apply_push` and `pull`) whose first
+/// push waits for `gate` before the room sees it: the fallback holding a
+/// batch while the socket comes back.
+struct GatedTransport {
+    server: Arc<MockRegistryServer>,
+    device: String,
+    gate: Arc<tokio::sync::Notify>,
+    /// Pushes that reached the transport.
+    pushes: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl zeron_sync::registry::RegistryTransport for GatedTransport {
+    fn fetch(
+        &self,
+        since: u64,
+    ) -> futures::future::BoxFuture<'static, Result<String, zeron_sync::SyncError>> {
+        let pulled = self.server.pull(since);
+        Box::pin(async move { Ok(pulled) })
+    }
+
+    fn push(
+        &self,
+        body: String,
+    ) -> futures::future::BoxFuture<'static, Result<String, zeron_sync::SyncError>> {
+        let server = self.server.clone();
+        let device = self.device.clone();
+        let gate = self.gate.clone();
+        let first = self.pushes.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
+        Box::pin(async move {
+            if first {
+                gate.notified().await;
+            }
+            server
+                .apply_push(&device, &body)
+                .map_err(zeron_sync::SyncError::Refused)
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_rename_queued_while_https_holds_the_create_reaches_the_room_after_it() {
+    // A network that won't pass the socket: the client syncs over HTTPS,
+    // whose push of the chat's create is slow to come back.
+    let server = Arc::new(MockRegistryServer::start().await);
+    server.set_refuse_joins(true);
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let pushes = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let doc = new_doc("dev-a");
+    doc.lock()
+        .unwrap()
+        .upsert_chat(&chat("chat-1", "dev-a"))
+        .unwrap();
+    let client = RegistryClient::connect_via_transport(
+        Arc::new(zeron_sync::StaticUrl(server.url())),
+        doc.clone(),
+        "dev-a",
+        zeron_sync::RegistryTuning::default(),
+        Arc::new(GatedTransport {
+            server: server.clone(),
+            device: "dev-a".into(),
+            gate: gate.clone(),
+            pushes: pushes.clone(),
+        }),
+    )
+    .await
+    .expect("transport clients construct immediately");
+    wait_until(|| pushes.load(std::sync::atomic::Ordering::SeqCst) == 1).await;
+    assert!(!client.stats().connected);
+
+    // The socket rejoins while HTTPS still holds the create, and the chat
+    // is renamed.
+    server.set_refuse_joins(false);
+    wait_until(|| client.stats().connected).await;
+    assert!(doc.lock().unwrap().rename_chat("chat-1", "Renamed").unwrap());
+    client.nudge();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    // Before, the socket sent the rename at once: an update of a row the
+    // room doesn't have, acked as a no-op and retired, and the create,
+    // landing after it, left the chat with its old title.
+    assert_eq!(
+        server.pushes("dev-a"),
+        0,
+        "nothing reached the room past the create HTTPS holds"
+    );
+    assert!(server.row("chats", "chat-1").is_none());
+    assert_eq!(doc.lock().unwrap().pending_len(), 2);
+
+    // The create lands; the rename follows it.
+    gate.notify_one();
+    wait_until(|| {
+        server
+            .row("chats", "chat-1")
+            .is_some_and(|row| row.fields["title"] == "Renamed")
+    })
+    .await;
+    wait_until(|| doc.lock().unwrap().pending_len() == 0).await;
+    assert_eq!(server.pushes("dev-a"), 2);
     client.shutdown().await;
 }
