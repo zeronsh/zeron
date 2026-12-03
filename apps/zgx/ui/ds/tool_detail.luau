@@ -35,6 +35,7 @@ local LINE = 20
 local NUM, SIGN = 36, 16
 
 local BLOBS = ui.state("tool_blobs", {} :: { [string]: Blob })
+local WHOLE_OUTPUTS = ui.state("tool_whole_outputs", {} :: { [string]: Blob })
 local OUTPUT_OPEN = ui.state("tool_output_open", {} :: { [string]: boolean })
 local asked = 0
 
@@ -46,10 +47,10 @@ M.fetch_output = function(chat: string, id: string, execution_key: string?): any
 	return ui.call("chat.tool_output", { chat = chat, id = id, execution_key = execution_key })
 end
 
-local function put(blob_ref: string, blob: Blob)
-	local now = table.clone(BLOBS:peek())
-	now[blob_ref] = blob
-	BLOBS:set(now)
+local function put(store: State<{ [string]: Blob }>, key: string, blob: Blob)
+	local now = table.clone(store:peek())
+	now[key] = blob
+	store:set(now)
 end
 
 local function word(err: any): string
@@ -60,14 +61,15 @@ local function normalize_lines(raw: any): { string }
 	if type(raw) ~= "table" then
 		return {}
 	end
-	local max_i = #raw
+	local indices: { number } = {}
 	for k in raw do
-		if type(k) == "number" and k >= 1 and k == math.floor(k) and k > max_i then
-			max_i = k
+		if type(k) == "number" and k >= 1 and k == math.floor(k) and k < math.huge then
+			table.insert(indices, k)
 		end
 	end
+	table.sort(indices)
 	local out: { string } = {}
-	for i = 1, max_i do
+	for _, i in indices do
 		local line = raw[i]
 		if line ~= nil then
 			table.insert(out, if type(line) == "string" then line else tostring(line))
@@ -99,30 +101,41 @@ local function normalize_blob(value: any): any
 	return copy
 end
 
-local function request(blob_ref: string, fetch: (() -> any)?)
+local function request_in(store: State<{ [string]: Blob }>, key: string, fetch: () -> any, normalize: boolean)
 	asked += 1
-	local was = BLOBS:peek()[blob_ref]
+	local was = store:peek()[key]
 	if was and was.state == "ready" then
-		put(blob_ref, { state = "ready", value = was.value, order = asked })
+		put(store, key, { state = "ready", value = was.value, order = asked })
 		return
 	end
 	if was and was.state == "loading" then
 		return
 	end
 	local order = asked
-	put(blob_ref, { state = "loading", order = order })
-	local ok, promise = pcall(fetch or function(): any
-		return M.fetch(blob_ref)
-	end)
+	put(store, key, { state = "loading", order = order })
+	local ok, promise = pcall(fetch)
 	if not ok or not promise then
-		put(blob_ref, { state = "failed", order = order, error = if ok then nil else word(promise) })
+		put(store, key, { state = "failed", order = order, error = if ok then nil else word(promise) })
 		return
 	end
 	promise:after(function(value: any)
-		put(blob_ref, if type(value) == "table" then { state = "ready", value = normalize_blob(value), order = order } else { state = "failed", order = order })
+		local ready = if normalize then normalize_blob(value) else value
+		put(store, key, if type(ready) == "table" then { state = "ready", value = ready, order = order } else { state = "failed", order = order })
 	end, function(err: any)
-		put(blob_ref, { state = "failed", order = order, error = word(err) })
+		put(store, key, { state = "failed", order = order, error = word(err) })
 	end)
+end
+
+local function request_blob(blob_ref: string)
+	request_in(BLOBS, blob_ref, function(): any
+		return M.fetch(blob_ref)
+	end, true)
+end
+
+local function request_whole(key: string, chat: string, id: string, execution_key: string?)
+	request_in(WHOLE_OUTPUTS, key, function(): any
+		return M.fetch_output(chat, id, execution_key)
+	end, false)
 end
 
 local function kb(bytes: number): string
@@ -290,7 +303,7 @@ end
 type Source = { text: string, more: number, earlier: boolean? }
 
 local function whole_key(t: Tool): string?
-	if t.output_truncated and t.chat then
+	if t.output_truncated and t.chat and type(t.id) == "string" and t.id ~= "" then
 		if t.execution_key and t.execution_key ~= "" then
 			return `output:{t.chat}/{t.id}#{t.execution_key}`
 		end
@@ -299,8 +312,13 @@ local function whole_key(t: Tool): string?
 	return nil
 end
 
-local function open_key_of(id: string, t: Tool): string
-	local base = t.id or id
+local function open_key_of(id: string?, t: Tool): string
+	local list_key = (t :: any)._list_key
+	local base = if type(list_key) == "string" and list_key ~= ""
+		then list_key
+		elseif type(t.id) == "string" and t.id ~= "" then t.id
+		elseif type(id) == "string" then id
+		else ""
 	if t.execution_key and t.execution_key ~= "" then
 		return `{base}#{t.execution_key}`
 	end
@@ -336,7 +354,7 @@ local function output_view(id: string, source: () -> Source, tool: () -> Tool): 
 	end
 	local function blob(): Blob?
 		local k = whole()
-		return if k then BLOBS:get()[k] else nil
+		return if k then WHOLE_OUTPUTS:get()[k] else nil
 	end
 	local function open_key(): string
 		return open_key_of(id, tool())
@@ -495,11 +513,8 @@ local function output_view(id: string, source: () -> Source, tool: () -> Tool): 
 					all[open_key()] = if opening then true else nil
 					OUTPUT_OPEN:set(all)
 					local k, t = whole(), tool()
-					if opening and k and t.chat then
-						local chat = t.chat
-						request(k, function(): any
-							return M.fetch_output(chat, t.id, t.execution_key)
-						end)
+					if opening and k and t.chat and type(t.id) == "string" and t.id ~= "" then
+						request_whole(k, t.chat, t.id, t.execution_key)
 					end
 				end,
 				place = { self = "start" },
@@ -645,7 +660,7 @@ M.ToolDetail = ui.component(function(props: { tool: () -> Tool }): Node
 		local t = now()
 		local r = t.output_ref
 		if r and fetches_output(t) and BLOBS:peek()[r] == nil then
-			request(r)
+			request_blob(r)
 		end
 	end)
 	local function affordance(): (string?, string?)
@@ -691,11 +706,11 @@ M.ToolDetail = ui.component(function(props: { tool: () -> Tool }): Node
 			elseif key == "stats" then
 				return stats_view(s.value)
 			elseif key == "output" then
-				return output_view(now().id, function(): Source
+				return output_view(now().id or "", function(): Source
 					local t = now()
 					local k = whole_key(t)
-					local b = if k and OUTPUT_OPEN:get()[open_key_of(t.id, t)] then BLOBS:get()[k] else nil
-					if b and b.state == "ready" and type(b.value) == "table" and b.value.text then
+					local b = if k and OUTPUT_OPEN:get()[open_key_of(t.id, t)] then WHOLE_OUTPUTS:get()[k] else nil
+					if b and b.state == "ready" and type(b.value) == "table" and type(b.value.text) == "string" then
 						return { text = b.value.text, more = 0, earlier = b.value.trimmed == true }
 					end
 					return { text = t.output or "", more = 0 }
@@ -709,10 +724,10 @@ M.ToolDetail = ui.component(function(props: { tool: () -> Tool }): Node
 				return diff_view(v)
 			end
 			local fetched: Source = {
-				text = if type(v.text) == "string" then v.text else table.concat(normalize_lines(v.lines), "\n"),
+				text = table.concat(normalize_lines(v.lines), "\n"),
 				more = if type(v.more) == "number" then v.more else 0,
 			}
-			return output_view(now().id, function(): Source
+			return output_view(now().id or "", function(): Source
 				return fetched
 			end, now)
 		end),
@@ -738,7 +753,7 @@ M.ToolDetail = ui.component(function(props: { tool: () -> Tool }): Node
 				on_click = function()
 					local r = affordance()
 					if r then
-						request(r)
+						request_blob(r)
 					end
 				end,
 				ui.text {
@@ -759,6 +774,7 @@ end
 
 function M.forget()
 	BLOBS:set({})
+	WHOLE_OUTPUTS:set({})
 	OUTPUT_OPEN:set({})
 end
 

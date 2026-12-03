@@ -694,6 +694,7 @@ return ui.component(function(props: Props): Node
 		return live()
 	end
 	local opened = ui.computed(open)
+	local group_key = key or tostring(own)
 	local tools = ui.computed(function(): { Tool }
 		local raw = props.tools()
 		if type(raw) ~= "table" then
@@ -733,10 +734,7 @@ return ui.component(function(props: Props): Node
 				seen[base] = n
 				if n > 1 or missing_id then
 					local copy: any = table.clone(t)
-					if missing_id then
-						copy.id = base
-					end
-					copy._list_key = if n > 1 then `{base}\0{n}` else base
+					copy._list_key = if missing_id then `{group_key}\0{base}` else `{group_key}\0{base}\0{n}`
 					table.insert(out, copy)
 				else
 					table.insert(out, t)
@@ -789,7 +787,7 @@ return ui.component(function(props: Props): Node
 		end
 	end)
 	local Tree = ui.component(function(_: {}): Node
-		local own_key = key or tostring(own)
+		local own_key = group_key
 		local heights = ui.use_state({} :: { number })
 		local listed: { string } = {}
 		local arriving: { [string]: boolean } = {}

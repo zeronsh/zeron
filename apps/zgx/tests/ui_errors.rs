@@ -24,14 +24,34 @@ fn mount_fixture() -> TestApp {
 fn tool_detail_short_truncated_execution_key_and_sparse_blob() {
     let mut app = mount_fixture();
 
-    app.click(r#"role:button "Ran 6 commands · 1 failed""#);
+    app.click(r#"role:button "Ran 7 commands · 1 failed""#);
     app.frames(25);
     assert_eq!(app.error(), None, "activity group with duplicate and missing ids errored");
+
+    app.click(r#"role:button "Ran 1 command""#);
+    app.frames(20);
+    assert_eq!(app.error(), None, "second activity group errored");
 
     app.click(r#"role:button "Ran missing id""#);
     app.frames(15);
     assert_eq!(app.error(), None, "tool with missing id errored when opened");
-    assert!(app.tree().contains("no-id-ok"));
+    let tree = app.tree();
+    assert!(tree.contains("no-id-ok"));
+    assert!(
+        !tree.contains("other-group-secret"),
+        "missing-id tool expansion leaked across activity groups:\n{tree}"
+    );
+    assert!(
+        !tree.contains("Show all 99 lines"),
+        "missing-id tool should not offer whole-output fetch:\n{tree}"
+    );
+    let calls = app
+        .host
+        .states()
+        .into_iter()
+        .find(|(k, _)| k == "ui_errors_whole_calls")
+        .map(|(_, v)| v);
+    assert_eq!(calls, Some(Value::from("")));
 
     app.click(r#"role:button "Ran short truncated""#);
     app.frames(20);
@@ -64,6 +84,15 @@ fn tool_detail_short_truncated_execution_key_and_sparse_blob() {
     assert_eq!(app.error(), None, "sparse blob lines errored");
     let tree = app.tree();
     assert!(tree.contains("sparse-first") && tree.contains("sparse-third"));
+
+    app.click(r#"role:button "Ran collision blob""#);
+    app.frames(20);
+    assert_eq!(app.error(), None, "blob cache isolation check errored");
+    let tree = app.tree();
+    assert!(
+        tree.contains("blob-cache-isolated"),
+        "generic blob ref must not reuse whole-output cache:\n{tree}"
+    );
 }
 
 #[test]
@@ -108,4 +137,9 @@ fn session_tabs_mark_install_row_dropdown_and_composer_ask() {
     app.host.set_state("ui_errors_model_open", Value::Num(1.)).unwrap();
     app.frames(20);
     assert_eq!(app.error(), None, "opening ModelPicker with duplicate models/harnesses errored");
+    let tree = app.tree();
+    assert!(
+        tree.contains("First Account Group") && !tree.contains("Second Account Group"),
+        "ModelPicker controls should resolve using the first canonical duplicate model:\n{tree}"
+    );
 }

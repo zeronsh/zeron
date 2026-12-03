@@ -154,9 +154,45 @@ return ui.component(function(props: Props): Node
 		end
 		return out
 	end
+	local model_list = ui.computed(function(): { Model }
+		local raw = read(props.models) :: { Model }
+		local n = #raw
+		if n == 0 then
+			return raw
+		end
+		if n == 1 then
+			local first = raw[1]
+			if type(first) == "table" and first.value ~= nil then
+				return raw
+			end
+		end
+		local seen: { [string]: boolean } = {}
+		local dirty = false
+		for i = 1, n do
+			local m = raw[i]
+			if type(m) ~= "table" or m.value == nil or seen[m.value] then
+				dirty = true
+				break
+			end
+			seen[m.value] = true
+		end
+		if not dirty then
+			return raw
+		end
+		table.clear(seen)
+		local out: { Model } = {}
+		for i = 1, n do
+			local m = raw[i]
+			if type(m) == "table" and m.value ~= nil and not seen[m.value] then
+				seen[m.value] = true
+				table.insert(out, m)
+			end
+		end
+		return out
+	end)
 	local by_id = ui.computed(function(): { [string]: Model }
 		local out: { [string]: Model } = {}
-		for _, m in read(props.models) :: { Model } do
+		for _, m in model_list:get() do
 			out[m.value] = m
 		end
 		return out
@@ -281,23 +317,18 @@ return ui.component(function(props: Props): Node
 
 	local items = ui.computed(function(): { Dropdown.Item }
 		local out: { Dropdown.Item } = {}
-		local seen: { [string]: boolean } = {}
 		local by_agent = agents:get()
-		local models = read(props.models) :: { Model }
-		for _, m in models do
-			if type(m) == "table" and m.value ~= nil and not seen[m.value] then
-				seen[m.value] = true
-				local agent = by_agent[m.harness]
-				table.insert(out, {
-					value = m.value,
-					label = m.label,
-					mark = if agent then agent.mark else nil,
-					svg = if agent then agent.icon else nil,
-					svg_seed = m.harness,
-					hint = if m.provider then m.provider.name else nil,
-					hint_when_found = nil,
-				})
-			end
+		for _, m in model_list:get() do
+			local agent = by_agent[m.harness]
+			table.insert(out, {
+				value = m.value,
+				label = m.label,
+				mark = if agent then agent.mark else nil,
+				svg = if agent then agent.icon else nil,
+				svg_seed = m.harness,
+				hint = if m.provider then m.provider.name else nil,
+				hint_when_found = nil,
+			})
 		end
 		return out
 	end)

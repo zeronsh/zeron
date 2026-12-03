@@ -52,14 +52,24 @@ ToolDetail.fetch = function(blob_ref: string): any
 	if blob_ref == "c/sparse" then
 		return settled({
 			kind = "output",
-			lines = { [1] = "sparse-first", [3] = "sparse-third" },
+			lines = { [1] = "sparse-first", [10000000] = "sparse-third" },
+			more = 0,
+		})
+	end
+	if blob_ref == "output:c1/short-trunc" then
+		return settled({
+			kind = "output",
+			lines = { "blob-cache-isolated" },
 			more = 0,
 		})
 	end
 	return settled({ kind = "output", lines = { "fetched-line" }, more = 0 })
 end
 
-ToolDetail.fetch_output = function(_chat: string, id: string, execution_key: string?): any
+local whole_calls = ui.state("ui_errors_whole_calls", "")
+
+ToolDetail.fetch_output = function(chat: string, id: string, execution_key: string?): any
+	whole_calls:set(`{whole_calls:peek()}{chat}/{id}\n`)
 	if id == "short-trunc" then
 		return settled({ kind = "output", text = "full-line-1\nfull-line-2\nfull-line-3\nfull-line-4\nfull-line-5", trimmed = false, exit_code = 0 })
 	end
@@ -72,6 +82,15 @@ end
 local nine_lines = "Exit code 1\nL1\nL2\nL3\nL4\nL5\nL6\nL7\nL8\nL9\n"
 
 local TOOLS = {
+	{
+		kind = "exec",
+		verb = "Ran",
+		target = "missing id",
+		output = "no-id-ok",
+		output_truncated = true,
+		output_lines = 99,
+		chat = "c1",
+	},
 	{
 		id = "short-trunc",
 		kind = "exec",
@@ -116,10 +135,20 @@ local TOOLS = {
 		output = "dup-b",
 	},
 	{
+		id = "collision-blob",
 		kind = "exec",
 		verb = "Ran",
-		target = "missing id",
-		output = "no-id-ok",
+		target = "collision blob",
+		output_ref = "output:c1/short-trunc",
+	},
+}
+
+local SECOND_TOOLS = {
+	{
+		kind = "exec",
+		verb = "Ran",
+		target = "other group missing id",
+		output = "other-group-secret",
 	},
 }
 
@@ -241,16 +270,38 @@ return ui.scroll {
 					{ id = "claude", label = "Claude Dup", mark = "claude" },
 				},
 				models = {
-					{ value = "claude/sonnet", label = "Sonnet", harness = "claude" },
-					{ value = "claude/sonnet", label = "Sonnet Dup", harness = "claude" },
+					{
+						value = "claude/sonnet",
+						label = "Sonnet",
+						harness = "claude",
+						provider = { id = "first-prov", name = "First Provider" },
+					},
+					{
+						value = "claude/sonnet",
+						label = "Sonnet Dup",
+						harness = "claude",
+						provider = { id = "second-prov", name = "Second Provider" },
+					},
 					{ value = "claude/opus", label = "Opus {uid}", harness = "claude" },
 				},
+				account_group = function(_harness: string, provider: string?)
+					if provider == "first-prov" then
+						return { name = "First Account Group", add = "Add account", on_add = function() end }
+					end
+					return { name = "Second Account Group", add = "Add account", on_add = function() end }
+				end,
 			},
 		},
 		Activity {
 			key = "ui-errors-activity",
 			tools = function()
 				return TOOLS
+			end,
+		},
+		Activity {
+			key = "ui-errors-activity-two",
+			tools = function()
+				return SECOND_TOOLS
 			end,
 		},
 		Settings.EachList(each_list, function(item: any): Node

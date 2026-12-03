@@ -20,14 +20,21 @@ test("desktop UI error regressions stay error-free across tool_detail, session_t
 	app:frames(10)
 	expect(app:error()).to_be_nil()
 
-	app:click('role:button "Ran 6 commands · 1 failed"')
+	app:click('role:button "Ran 7 commands · 1 failed"')
 	app:frames(25)
+	expect(app:error()).to_be_nil()
+
+	app:click('role:button "Ran 1 command"')
+	app:frames(20)
 	expect(app:error()).to_be_nil()
 
 	app:click('role:button "Ran missing id"')
 	app:frames(15)
 	expect(app:error()).to_be_nil()
 	expect(app:has('.tool-output-text >> ~"no-id-ok"')).to_be(true)
+	expect(app:has('.tool-output-text >> ~"other-group-secret"')).to_be(false)
+	expect(app:has('role:button "Show all 99 lines"')).to_be(false)
+	expect(app:state("ui_errors_whole_calls")).to_be("")
 
 	app:click('role:button "Ran short truncated"')
 	app:frames(20)
@@ -54,6 +61,12 @@ test("desktop UI error regressions stay error-free across tool_detail, session_t
 	expect(app:has('.tool-output-text >> ~"sparse-first"')).to_be(true)
 	expect(app:has('.tool-output-text >> ~"sparse-third"')).to_be(true)
 
+	app:click('role:button "Ran collision blob"')
+	app:frames(20)
+	expect(app:error()).to_be_nil()
+	expect(app:has('.tool-output-text >> ~"blob-cache-isolated"')).to_be(true)
+	expect(app:has('.tool-output-text >> ~"full-line-5"')).to_be(true)
+
 	app:set_state("ui_errors_dropdown_open", 1)
 	app:frames(20)
 	expect(app:error()).to_be_nil()
@@ -70,4 +83,6 @@ test("desktop UI error regressions stay error-free across tool_detail, session_t
 	app:set_state("ui_errors_model_open", 1)
 	app:frames(20)
 	expect(app:error()).to_be_nil()
+	expect(app:has('~"First Account Group"')).to_be(true)
+	expect(app:has('~"Second Account Group"')).to_be(false)
 end)
