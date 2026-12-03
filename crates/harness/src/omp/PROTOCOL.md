@@ -29,9 +29,11 @@ only where it differs from `../pi/PROTOCOL.md`. Upstream reference:
   then `PI_CODING_AGENT_DIR`, then `~/<PI_CONFIG_DIR or .omp>/agent`. Not
   mirrored: `XDG_*_HOME/omp` after `omp config init-xdg`, and a
   `PI_CODING_AGENT_DIR` set from an agent `.env` file.
-- Auth lives in `<agent>/agent.db`. The model catalog keys on its credential
-  listing (provider, type, enabled), never on token rows, plus `config.yml`,
-  `models.yml` and `.env`.
+- Auth lives in `<agent>/agent.db`. OMP rewrites that file whenever it runs, so
+  the model catalog never keys on its bytes. It keys on each `auth_credentials`
+  row's provider, type, `identity_key`, enabled state and an API key's value,
+  read-only and only hashed, plus `config.yml`, `models.yml` and `.env`. A token
+  refresh keeps the key; a new, removed, disabled or re-keyed login changes it.
 - RPC modes already disable title generation (`PI_NO_TITLE=1`).
 
 ## Handshake

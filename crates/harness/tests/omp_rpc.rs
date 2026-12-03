@@ -197,6 +197,101 @@ async fn system_instructions_append_to_the_system_prompt() {
 }
 
 #[tokio::test]
+async fn a_session_whose_saved_model_is_gone_resumes_with_the_picked_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = harness().with_session_store(dir.path().join("index"));
+    let id = collect_in(&h, request(dir.path(), "first"))
+        .await
+        .into_iter()
+        .find_map(|e| match e {
+            AgentEvent::Done { session_id, .. } => session_id,
+            _ => None,
+        });
+    std::fs::write(dir.path().join("saved-model-gone"), "").unwrap();
+    for (model, status) in [
+        (None, DoneStatus::Errored),
+        (Some("mock/mock-2"), DoneStatus::Completed),
+    ] {
+        let mut req = request(dir.path(), "which-model");
+        req.resume = id.clone();
+        req.model = model.map(str::to_owned);
+        let events = collect_in(&h, req).await;
+        assert_eq!(dones(&events), vec![status], "{events:?}");
+        if model.is_some() {
+            assert!(text(&events).contains("mock-2"), "{events:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn images_past_the_input_limit_stay_as_file_references() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("small-input"), "").unwrap();
+    let png = |name: &str| {
+        let path = dir.path().join(name);
+        let mut bytes = b"\x89PNG".to_vec();
+        bytes.resize(700 * 1024, 0);
+        std::fs::write(&path, bytes).unwrap();
+        path.display().to_string()
+    };
+    let mut req = request(dir.path(), "images");
+    req.attachments = vec![png("a.png"), png("b.png")];
+    let h = harness().with_session_store(dir.path().join("index"));
+    assert_eq!(text(&collect_in(&h, req).await), "reply:images:1");
+}
+
+#[tokio::test]
+async fn an_unreadable_message_ends_the_turn_with_omps_parse_error() {
+    let events = collect("parse-error").await;
+    assert_eq!(dones(&events), vec![DoneStatus::Errored], "{events:?}");
+    let shown = format!("{events:?}");
+    assert!(
+        shown.contains("could not read a message from Zeron")
+            && shown.contains("Failed to parse command"),
+        "{shown}"
+    );
+}
+
+#[tokio::test]
+async fn a_command_sent_after_a_turn_is_confirmed_before_it_asks() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::<&str>::new()));
+    let (mut c, tx, _) = controls();
+    let asked = log.clone();
+    c.request_input = Box::new(move |questions| {
+        asked.lock().unwrap().push("asked");
+        let (tx, rx) = oneshot::channel();
+        let _ = tx.send(vec![zeron_proto::UserInputAnswer {
+            question_id: questions[0].id.clone(),
+            labels: vec!["second".into()],
+        }]);
+        rx
+    });
+    let mut stream = harness()
+        .with_session_store(dir.path().join("index"))
+        .run(request(dir.path(), "first"), c)
+        .await
+        .unwrap();
+    let mut sender = Some(tx);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(event) = stream.next().await {
+            match event.unwrap() {
+                AgentEvent::Done { .. } => {
+                    if let Some(tx) = sender.take() {
+                        tx.send(SteerMessage::text("/dialog select")).await.unwrap();
+                    }
+                }
+                AgentEvent::Steered { .. } => log.lock().unwrap().push("steered"),
+                _ => {}
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(*log.lock().unwrap(), ["steered", "asked"]);
+}
+
+#[tokio::test]
 async fn resumes_the_same_session_after_process_shutdown() {
     let dir = tempfile::tempdir().unwrap();
     let h = harness().with_session_store(dir.path().join("index"));

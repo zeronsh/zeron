@@ -4,7 +4,7 @@ pub(crate) mod sessions;
 use crate::{
     Harness, HarnessError, RunControls,
     pi::{
-        Launch, Process, load_images,
+        Launch, Process,
         normalize::{Normalizer, string},
         response_data, ui,
     },
@@ -22,6 +22,7 @@ use zeron_proto::{AgentEvent, HarnessId, Model, ReasoningLevel, RunRequest, Stee
 
 const LABEL: &str = "Oh My Pi";
 const MIN_VERSION: semver::Version = semver::Version::new(18, 11, 0);
+const INPUT_LIMIT: usize = 64 * 1024 * 1024;
 
 pub struct OmpHarness {
     models_cache: crate::catalog::Catalog,
@@ -149,7 +150,7 @@ impl OmpHarness {
             .map_err(|_| HarnessError::Protocol("Oh My Pi discovery task failed".into()))?
     }
 }
-async fn handshake(process: &mut Process, backlog: &mut Vec<Value>) -> Result<(), HarnessError> {
+async fn handshake(process: &mut Process, backlog: &mut Vec<Value>) -> Result<usize, HarnessError> {
     let ready = loop {
         let frame = process.next().await?;
         if frame["type"] == "ready" {
@@ -174,7 +175,9 @@ async fn handshake(process: &mut Process, backlog: &mut Vec<Value>) -> Result<()
             )
             .await?;
     }
-    Ok(())
+    Ok(ready["maxReassembledFrameBytes"]
+        .as_u64()
+        .map_or(INPUT_LIMIT, |limit| limit as usize))
 }
 fn credential_providers(agent: &Path) -> String {
     use rusqlite::{Connection, OpenFlags};
@@ -185,16 +188,21 @@ fn credential_providers(agent: &Path) -> String {
         )?;
         db.busy_timeout(Duration::from_millis(250))?;
         let mut query = db.prepare(
-            "SELECT provider, credential_type, disabled_cause IS NULL \
-             FROM auth_credentials ORDER BY 1, 2, 3",
+            "SELECT provider, credential_type, identity_key, disabled_cause IS NULL, \
+             CAST(CASE WHEN credential_type = 'api_key' AND json_valid(data) \
+             THEN json_extract(data, '$.key') END AS TEXT) \
+             FROM auth_credentials ORDER BY 1, 2, 3, 4, 5",
         )?;
         let rows = query.query_map([], |row| {
-            Ok(format!(
-                "{}:{}:{}\n",
+            Ok(json!([
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
-                row.get::<_, bool>(2)?
-            ))
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, bool>(3)?,
+                row.get::<_, Option<String>>(4)?,
+            ])
+            .to_string()
+                + "\n")
         })?;
         rows.collect()
     };
@@ -324,6 +332,11 @@ impl Harness for OmpHarness {
             },
             None => vec![],
         };
+        if request.resume.is_some()
+            && let Some(model) = request.model.as_deref().filter(|m| *m != "default")
+        {
+            args.extend(["--model".into(), model.into()]);
+        }
         args.extend(crate::pi::append_system_prompt_args(&request));
         let process = self.spawn(
             Path::new(&request.cwd),
@@ -355,6 +368,8 @@ impl Harness for OmpHarness {
                 session: String::new(),
                 assistant: uuid::Uuid::new_v4().to_string(),
                 lost_context,
+                input_limit: INPUT_LIMIT,
+                parked: None,
             };
             let RunControls {
                 realtime: _,
@@ -407,6 +422,8 @@ struct Runner {
     session: String,
     assistant: String,
     lost_context: Option<String>,
+    input_limit: usize,
+    parked: Option<String>,
 }
 impl Runner {
     async fn emit(&self, event: AgentEvent) -> Result<(), HarnessError> {
@@ -445,6 +462,24 @@ impl Runner {
         })
         .await
     }
+    async fn images(&self, text: &str, paths: &[String]) -> Value {
+        let text = serde_json::to_string(text).map_or(usize::MAX, |s| s.len());
+        let room = self
+            .input_limit
+            .saturating_sub(text)
+            .saturating_sub(1 << 20);
+        crate::pi::load_images_capped(paths, 20 * 1024 * 1024, (room / 4 * 3) as u64).await
+    }
+    async fn begin_parked_command(&mut self) -> Result<(), HarnessError> {
+        let Some(id) = self.parked.take() else {
+            return Ok(());
+        };
+        if self.deliveries.contains(&id) {
+            self.confirm_delivery(Some(&id)).await?;
+            let _ = self.tx.reserve_many(self.tx.max_capacity()).await;
+        }
+        Ok(())
+    }
     fn submit(&mut self, text: String, images: Value) -> Result<String, HarnessError> {
         let id = self.process.transport.client.request(
             json!({"type":"prompt","message":text,"images":images,"streamingBehavior":if self.initial_pending {"followUp"} else {"steer"}}),
@@ -454,7 +489,7 @@ impl Runner {
         Ok(id)
     }
     async fn bootstrap(&mut self, backlog: &mut Vec<Value>) -> Result<Value, HarnessError> {
-        handshake(&mut self.process, backlog).await?;
+        self.input_limit = handshake(&mut self.process, backlog).await?;
         self.process
             .query(json!({"type":"set_steering_mode","mode":"all"}), backlog)
             .await?;
@@ -582,7 +617,9 @@ impl Runner {
             }
             self.frame(frame).await?;
         }
-        let images = load_images(&self.request.attachments).await;
+        let images = self
+            .images(&self.request.prompt, &self.request.attachments)
+            .await;
         self.initial = Some(self.submit(self.request.prompt.clone(), images)?);
         let mut open = true;
         loop {
@@ -599,12 +636,16 @@ impl Runner {
                         self.frame(frame).await?;
                     }
                 }
-                if !self.active {
+                let parked = !self.active;
+                if parked {
                     self.norm.reset();
                     self.active = true;
                 }
-                let images = load_images(&steer.attachments).await;
+                let images = self.images(&steer.prompt, &steer.attachments).await;
                 let id = self.submit(steer.prompt.clone(), images)?;
+                if parked {
+                    self.parked = Some(id.clone());
+                }
                 self.deliveries.push_back(id);
                 self.barrier = None;
             }
@@ -722,6 +763,7 @@ impl Runner {
                     tracing::debug!(method = %string(&frame, "method"), "Oh My Pi UI request outside a run");
                     return Ok(());
                 }
+                self.begin_parked_command().await?;
                 self.process
                     .dialogs
                     .request(self.process.transport.client.clone(), &frame);
@@ -752,6 +794,7 @@ impl Runner {
                 return Ok(());
             }
             "command_output" if self.active => {
+                self.begin_parked_command().await?;
                 return self
                     .emit(AgentEvent::TextDelta {
                         text: string(&frame, "text").into(),
@@ -759,6 +802,12 @@ impl Runner {
                     .await;
             }
             "response" => {
+                if frame["id"].is_null() && frame["command"] == "parse" {
+                    return Err(HarnessError::Protocol(format!(
+                        "Oh My Pi could not read a message from Zeron: {}",
+                        frame["error"].as_str().unwrap_or("parse failure")
+                    )));
+                }
                 let id = string(&frame, "id").to_owned();
                 if self.barrier.as_deref() == Some(id.as_str()) {
                     self.barrier = None;
@@ -841,5 +890,60 @@ impl Runner {
             self.emit(event).await?;
         }
         Ok(())
+    }
+}
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn credential_key_follows_logins_not_token_refreshes() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = rusqlite::Connection::open(dir.path().join("agent.db")).unwrap();
+        db.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             CREATE TABLE auth_credentials (id INTEGER PRIMARY KEY, provider TEXT NOT NULL,
+               credential_type TEXT NOT NULL, data TEXT NOT NULL, disabled_cause TEXT,
+               identity_key TEXT, created_at INTEGER, updated_at INTEGER, salt TEXT);
+             INSERT INTO auth_credentials (provider, credential_type, data, identity_key) VALUES
+               ('anthropic', 'oauth', '{\"access\":\"a1\",\"refresh\":\"r1\",\"expires\":1}', 'acct-1'),
+               ('deepseek', 'api_key', '{\"key\":\"sk-1\",\"source\":\"login\"}', NULL);",
+        )
+        .unwrap();
+        let key = || super::credential_providers(dir.path());
+        let mut seen = vec![key()];
+        assert!(
+            seen[0].contains("acct-1") && seen[0].contains("sk-1"),
+            "{}",
+            seen[0]
+        );
+        for (change, keeps) in [
+            (
+                "UPDATE auth_credentials SET data = '{\"access\":\"a2\",\"refresh\":\"r2\",\"expires\":2}', updated_at = 2 WHERE provider = 'anthropic'",
+                true,
+            ),
+            (
+                "UPDATE auth_credentials SET identity_key = 'acct-2' WHERE provider = 'anthropic'",
+                false,
+            ),
+            (
+                "UPDATE auth_credentials SET data = '{\"key\":\"sk-2\",\"source\":\"login\"}' WHERE provider = 'deepseek'",
+                false,
+            ),
+            (
+                "UPDATE auth_credentials SET disabled_cause = 'revoked' WHERE provider = 'deepseek'",
+                false,
+            ),
+            (
+                "INSERT INTO auth_credentials (provider, credential_type, data, identity_key) VALUES ('zai', 'oauth', '{}', 'z')",
+                false,
+            ),
+            ("DELETE FROM auth_credentials WHERE provider = 'zai'", false),
+        ] {
+            db.execute_batch(change).unwrap();
+            let now = key();
+            assert_eq!(&now == seen.last().unwrap(), keeps, "{change}");
+            seen.push(now);
+        }
+        assert_eq!(seen[1], seen[0]);
+        assert_eq!(super::credential_providers(&dir.path().join("missing")), "");
     }
 }
