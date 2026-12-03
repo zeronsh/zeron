@@ -469,13 +469,11 @@ pub type KnownServer = (String, Vec<String>);
 pub fn unexpected_descendants(root: u32, known: &[KnownServer]) -> Vec<String> {
     #[cfg(unix)]
     {
-        let known: Vec<KnownServer> = known
+        let inferred: Vec<KnownServer> = known
             .iter()
-            .flat_map(|(command, args)| {
-                std::iter::once((command.clone(), args.clone()))
-                    .chain(shell_exec_targets(command, args))
-            })
+            .flat_map(|(command, args)| shell_exec_targets(command, args))
             .collect();
+        let mut claimed = vec![false; inferred.len()];
         let table = proc_table::read();
         if table.is_empty() {
             return vec!["(the process table can't be read)".to_owned()];
@@ -501,6 +499,14 @@ pub fn unexpected_descendants(root: u32, known: &[KnownServer]) -> Vec<String> {
                 .iter()
                 .any(|(command, args)| started_as(&argv, command, args))
             {
+                continue;
+            }
+            if let Some(slot) = inferred
+                .iter()
+                .zip(&claimed)
+                .position(|((command, args), taken)| !taken && started_as(&argv, command, args))
+            {
+                claimed[slot] = true;
                 continue;
             }
             let name = proc_table::name(entry.pid)
@@ -530,24 +536,48 @@ fn shell_exec_targets(command: &str, args: &[String]) -> Vec<KnownServer> {
     if !SHELLS.contains(&shell) {
         return Vec::new();
     }
+    let mut command_string = false;
+    let mut operands = 0usize;
     let mut script = None;
-    for (i, arg) in args.iter().enumerate() {
-        let Some(flags) = arg.strip_prefix('-') else {
-            break;
-        };
-        if flags.is_empty() || !flags.chars().all(|c| c.is_ascii_alphabetic()) {
-            break;
+    let mut rest = args.iter();
+    while let Some(arg) = rest.next() {
+        if operands > 0 {
+            operands -= 1;
+            continue;
         }
-        if flags.contains('c') {
-            script = args.get(i + 1);
-            break;
+        match arg.as_str() {
+            "--" | "-" => {
+                script = rest.next();
+                break;
+            }
+            "--login" | "--noprofile" | "--norc" | "--posix" | "--restricted" | "--verbose"
+            | "--noediting" => continue,
+            "--rcfile" | "--init-file" => {
+                operands += 1;
+                continue;
+            }
+            _ => {}
+        }
+        let flags = arg.strip_prefix('-').or_else(|| arg.strip_prefix('+'));
+        match flags {
+            Some(flags) if !flags.is_empty() && flags.chars().all(|c| c.is_ascii_alphabetic()) => {
+                command_string |= arg.starts_with('-') && flags.contains('c');
+                operands += flags.chars().filter(|c| matches!(c, 'o' | 'O')).count();
+            }
+            Some(_) => return Vec::new(),
+            None => {
+                script = Some(arg);
+                break;
+            }
         }
     }
-    let Some(script) = script else {
+    let Some(script) = script.filter(|_| command_string) else {
         return Vec::new();
     };
     let dynamic = |word: &String| word.contains('$') || word.contains('`');
-    let commands = shell_commands(script);
+    let Some(commands) = shell_commands(script) else {
+        return Vec::new();
+    };
     let only = commands.len() == 1;
     commands
         .into_iter()
@@ -575,7 +605,16 @@ fn shell_exec_targets(command: &str, args: &[String]) -> Vec<KnownServer> {
             if !replaced || dynamic(&program) {
                 return None;
             }
-            let args = words.take_while(|word| !dynamic(word)).collect();
+            let mut args = Vec::new();
+            for word in words {
+                if dynamic(&word) {
+                    if args.is_empty() {
+                        return None;
+                    }
+                    break;
+                }
+                args.push(word);
+            }
             Some((program, args))
         })
         .collect()
@@ -598,7 +637,9 @@ struct ShellLexer {
     quoted: bool,
     redirected: bool,
     depth: usize,
+    braces: usize,
     piped: bool,
+    heredoc: bool,
 }
 
 #[cfg_attr(not(unix), allow(dead_code))]
@@ -606,7 +647,13 @@ impl ShellLexer {
     fn end_word(&mut self) {
         if std::mem::take(&mut self.started) {
             let word = std::mem::take(&mut self.word);
-            if !std::mem::take(&mut self.redirected) {
+            let opens = !self.quoted && self.words.is_empty();
+            if std::mem::take(&mut self.redirected) {
+            } else if opens && word == "{" {
+                self.braces += 1;
+            } else if opens && word == "}" {
+                self.braces = self.braces.saturating_sub(1);
+            } else {
                 self.words.push(word);
             }
         }
@@ -616,7 +663,7 @@ impl ShellLexer {
     fn end_command(&mut self, piped_next: bool) {
         self.end_word();
         self.redirected = false;
-        let launcher = self.depth == 0 && !self.piped && !piped_next;
+        let launcher = self.depth == 0 && self.braces == 0 && !self.piped && !piped_next;
         self.piped = piped_next;
         if !self.words.is_empty() {
             self.commands.push(ShellCommand {
@@ -626,31 +673,32 @@ impl ShellLexer {
         }
     }
 
-    fn redirect(&mut self, chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
+    fn redirect(&mut self, first: char, chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
         if self.started && !self.quoted && self.word.chars().all(|c| c.is_ascii_digit()) {
             self.word.clear();
             self.started = false;
         } else {
             self.end_word();
         }
-        while chars
-            .next_if(|c| matches!(c, '<' | '>' | '&' | '|'))
-            .is_some()
-        {}
+        let mut operator = String::from(first);
+        while let Some(c) = chars.next_if(|c| matches!(c, '<' | '>' | '&' | '|')) {
+            operator.push(c);
+        }
+        self.heredoc |= operator == "<<";
         self.redirected = true;
     }
 }
 
 #[cfg_attr(not(unix), allow(dead_code))]
-fn shell_commands(script: &str) -> Vec<ShellCommand> {
+fn shell_commands(script: &str) -> Option<Vec<ShellCommand>> {
     let mut lexer = ShellLexer::default();
     let mut chars = script.chars().peekable();
     while let Some(c) = chars.next() {
         match c {
             ' ' | '\t' => lexer.end_word(),
             '#' if !lexer.started => while chars.next_if(|c| *c != '\n').is_some() {},
-            '<' | '>' => lexer.redirect(&mut chars),
-            '&' if chars.peek() == Some(&'>') => lexer.redirect(&mut chars),
+            '<' | '>' => lexer.redirect(c, &mut chars),
+            '&' if chars.peek() == Some(&'>') => lexer.redirect(c, &mut chars),
             '&' | '|' => {
                 let doubled = chars.next_if_eq(&c).is_some();
                 lexer.end_command(false);
@@ -686,18 +734,20 @@ fn shell_commands(script: &str) -> Vec<ShellCommand> {
                 while let Some(c) = chars.next() {
                     match c {
                         '"' => break,
-                        '\\' => lexer.word.extend(chars.next()),
+                        '\\' => {
+                            if chars.next_if_eq(&'\n').is_none() {
+                                lexer.word.extend(chars.next());
+                            }
+                        }
                         c => lexer.word.push(c),
                     }
                 }
             }
             '\\' => {
-                lexer.started = true;
-                lexer.quoted = true;
-                if let Some(next) = chars.next()
-                    && next != '\n'
-                {
-                    lexer.word.push(next);
+                if chars.next_if_eq(&'\n').is_none() {
+                    lexer.started = true;
+                    lexer.quoted = true;
+                    lexer.word.extend(chars.next());
                 }
             }
             '`' => {
@@ -735,7 +785,7 @@ fn shell_commands(script: &str) -> Vec<ShellCommand> {
         }
     }
     lexer.end_command(false);
-    lexer.commands
+    (!lexer.heredoc).then_some(lexer.commands)
 }
 
 #[cfg_attr(not(unix), allow(dead_code))]
@@ -1166,7 +1216,9 @@ mod unexpected_descendants_tests {
             "(exec git fetch --all) && exec xcodebuildmcp mcp",
             "exec git fetch | cat; exec xcodebuildmcp mcp",
             "exec git fetch & exec xcodebuildmcp mcp",
-            "{ exec xcodebuildmcp mcp; }",
+            "{ exec npm ci; } | tee setup.log; exec xcodebuildmcp mcp",
+            "cd /x && \\\n  exec xcodebuildmcp \\\n    mcp",
+            "exec \"xcode\\\nbuildmcp\" mcp",
         ] {
             assert_eq!(
                 shell_exec_targets("sh", &argv(&["-c", script])),
@@ -1189,7 +1241,15 @@ mod unexpected_descendants_tests {
             shell_exec_targets("sh", &argv(&["-c", "exec server 2'>'x"])),
             vec![("server".into(), argv(&["2>x"]))]
         );
-        for script in ["(exec server)", "exec server | tee log", "exec server &"] {
+        for script in [
+            "(exec server)",
+            "exec server | tee log",
+            "exec server &",
+            "{ exec server; }",
+            "cat <<'EOF' >t\nexec npm run build\nEOF\nexec server",
+            "cat <<-EOF >t\nexec npm run build\nEOF\nexec server",
+            "exec node \"$root/tools/mcp.js\"",
+        ] {
             assert_eq!(
                 shell_exec_targets("sh", &argv(&["-c", script])),
                 Vec::<KnownServer>::new(),
@@ -1198,6 +1258,24 @@ mod unexpected_descendants_tests {
         }
         assert_eq!(
             shell_exec_targets("/bin/zsh", &argv(&["-c", "exec \"$HOME/bin/server\""])),
+            Vec::<KnownServer>::new()
+        );
+        for flags in [
+            &["-euo", "pipefail", "-c"][..],
+            &["-o", "errexit", "+O", "extglob", "-lc"],
+            &["--norc", "--rcfile", "x", "-c"],
+            &["-c", "-e"],
+        ] {
+            let mut args = argv(flags);
+            args.push("cd / && exec server".into());
+            assert_eq!(
+                shell_exec_targets("bash", &args),
+                vec![("server".into(), Vec::new())],
+                "{flags:?}"
+            );
+        }
+        assert_eq!(
+            shell_exec_targets("bash", &argv(&["-e", "script.sh", "exec server"])),
             Vec::<KnownServer>::new()
         );
         assert_eq!(
@@ -1318,6 +1396,32 @@ mod unexpected_descendants_tests {
         );
         let _ = agent.kill();
         let _ = agent.wait();
+    }
+
+    #[test]
+    fn an_exec_target_covers_only_one_process() {
+        let agent = std::process::Command::new("/bin/sh")
+            .args(["-c", "sleep 3620 & sleep 3620 & wait"])
+            .spawn()
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while unexpected_descendants(agent.id(), &[]).len() < 2 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the children never started"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let launcher: Vec<KnownServer> = vec![(
+            "/bin/sh".into(),
+            vec!["-c".into(), "cd / && exec sleep 3620".into()],
+        )];
+        let found = unexpected_descendants(agent.id(), &launcher);
+        let direct: Vec<KnownServer> = vec![("sleep".into(), vec!["3620".into()])];
+        let none = unexpected_descendants(agent.id(), &direct);
+        end(agent);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(none, Vec::<String>::new());
     }
 
     #[test]
