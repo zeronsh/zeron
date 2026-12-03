@@ -532,6 +532,54 @@ describe("Zeron Pages (MCP + Admin API + isolated pages.zeron.sh)", () => {
     expect((await callPublic(urlB, { method: "GET" }, customEnv)).status).toBe(200);
   });
 
+  it("preserves disjoint metadata fields across concurrent partial PATCH updates", async () => {
+    const customEnv = makeEnv();
+    const created = await mcpCall(customEnv, "publish_page", {
+      slug: "partial-patch-page",
+      title: "Initial Title",
+      description: "Initial Description",
+      visibility: "private",
+      html: "<!doctype html><html><body><h1>Hello</h1></body></html>"
+    });
+    const pageId = (created.result?.structuredContent as { page: { id: string } }).page.id;
+
+    // Interleave a visibility-only PATCH with a description-only PATCH (and title-only PATCH)
+    const [visRes, descRes] = await Promise.all([
+      callAdmin(
+        `https://admin.zeron.sh/api/pages/${pageId}`,
+        {
+          method: "PATCH",
+          headers: { authorization: "Bearer test-admin-token-secret", "content-type": "application/json" },
+          body: JSON.stringify({ visibility: "public" })
+        },
+        customEnv
+      ),
+      callAdmin(
+        `https://admin.zeron.sh/api/pages/${pageId}`,
+        {
+          method: "PATCH",
+          headers: { authorization: "Bearer test-admin-token-secret", "content-type": "application/json" },
+          body: JSON.stringify({ description: "Updated Description" })
+        },
+        customEnv
+      )
+    ]);
+    expect(visRes.status).toBe(200);
+    expect(descRes.status).toBe(200);
+
+    const detail = await mcpCall(customEnv, "get_page", { pageId });
+    const page = detail.result?.structuredContent?.page as {
+      visibility: string;
+      description: string | null;
+      title: string;
+      slug: string;
+    };
+    expect(page.visibility).toBe("public");
+    expect(page.description).toBe("Updated Description");
+    expect(page.title).toBe("Initial Title");
+    expect(page.slug).toBe("partial-patch-page");
+  });
+
   it("serves admin SPA HTML with frame-src 'self' for /pages and /pages/:slug", async () => {
     const customEnv = makeEnv();
     const resDir = await callAdmin("https://admin.zeron.sh/pages", { method: "GET" }, customEnv);

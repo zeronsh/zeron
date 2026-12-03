@@ -36,7 +36,8 @@ import {
   type ReviewCoverage,
   type ReviewFinding
 } from "../../src/pr-review-grade";
-import { computeFilesPatchId, computePrRebaseSignature, verifyPatchIdenticalRebase } from "../../src/pr-review-rebase";
+import { listPullRequestFilesChecked } from "../../src/admin-github";
+import { computeFilesPatchId, computePrRebaseSignature, normalizeUnifiedPatch, verifyPatchIdenticalRebase } from "../../src/pr-review-rebase";
 
 const applySql = async (db: D1Database, sql: string) => {
   const statements: string[] = [];
@@ -3446,6 +3447,655 @@ describe("PR Review Dashboard, Settings, ChatGPT & GitHub Connections, PrReviewe
       await doObj.alarm();
       expect(pollStatusDuringResumeStep).toBe("running");
     });
+  });
+
+  it("hardening v2: rejects incomplete file lists, preserves hunk ---/+++ lines, hashes file modes, pins search_code to PR SHA, reconciles GitHub posts, guards stale PR promotion, and fences cancel before post", async () => {
+    const customEnv = makeEnv();
+
+    // [f_2] listPullRequestFilesChecked MUST fail closed when page 2 errors (never returning page-1 prefix)
+    await fetch("https://api.github.com/__fail_pr42_page2", { method: "POST" });
+    const partialRes = await listPullRequestFilesChecked("gh_tok", "zeronsh/zeron", 42, 10, 150);
+    expect(partialRes.ok).toBe(false);
+    if (!partialRes.ok) {
+      expect(partialRes.error).toContain("page 2");
+    }
+    await fetch("https://api.github.com/__reset", { method: "POST" });
+
+    // [f_2] listPullRequestFilesChecked also fails closed when expectedCount mismatches returned length
+    const mismatchRes = await listPullRequestFilesChecked("gh_tok", "zeronsh/zeron", 42, 10, 99);
+    expect(mismatchRes.ok).toBe(false);
+    if (!mismatchRes.ok) {
+      expect(mismatchRes.error).toContain("Incomplete");
+    }
+
+    // [f_5] normalizeUnifiedPatch & computeFilesPatchId MUST preserve --- and +++ content lines inside hunks
+    const patchHunkA = "@@ -1,3 +1,3 @@\n context\n--- old banner A\n+++ new banner A";
+    const patchHunkB = "@@ -1,3 +1,3 @@\n context\n--- old banner B\n+++ new banner B";
+    expect(normalizeUnifiedPatch(patchHunkA)).toContain("--- old banner A");
+    expect(normalizeUnifiedPatch(patchHunkA)).toContain("+++ new banner A");
+    const idHunkA = await computeFilesPatchId([
+      { filename: "doc.md", status: "modified", additions: 1, deletions: 1, patch: patchHunkA }
+    ]);
+    const idHunkB = await computeFilesPatchId([
+      { filename: "doc.md", status: "modified", additions: 1, deletions: 1, patch: patchHunkB }
+    ]);
+    expect(idHunkA).toBeTruthy();
+    expect(idHunkB).toBeTruthy();
+    expect(idHunkA).not.toBe(idHunkB);
+
+    // [f_11] computeFilesPatchId with modes produces a DIFFERENT hash when executable bit changes (100644 -> 100755)
+    const idMode644 = await computeFilesPatchId(
+      [{ filename: "script.sh", status: "modified", additions: 1, deletions: 1, patch: patchHunkA, oldMode: "100644", newMode: "100644" }],
+      { requireModes: true }
+    );
+    const idMode755 = await computeFilesPatchId(
+      [{ filename: "script.sh", status: "modified", additions: 1, deletions: 1, patch: patchHunkA, oldMode: "100644", newMode: "100755" }],
+      { requireModes: true }
+    );
+    const idModeMissing = await computeFilesPatchId(
+      [{ filename: "script.sh", status: "modified", additions: 1, deletions: 1, patch: patchHunkA }],
+      { requireModes: true }
+    );
+    expect(idMode644).toBeTruthy();
+    expect(idMode755).toBeTruthy();
+    expect(idMode644).not.toBe(idMode755);
+    expect(idModeMissing).toBeNull();
+
+    // [f_11] E2E rebase carry refuses when file mode changes from 100644 -> 100755 despite identical text patch!
+    await callAdmin(
+      "https://admin.zeron.sh/api/connections/chatgpt/api-key",
+      {
+        method: "POST",
+        headers: authHeaders({ "content-type": "application/json" }),
+        body: JSON.stringify({ apiKey: "sk-test-hardening-v2-key-1234567890" })
+      },
+      customEnv
+    );
+    const rev74Trigger = await callAdmin(
+      "https://admin.zeron.sh/api/prs/zeronsh/zeron/74/reviews",
+      {
+        method: "POST",
+        headers: authHeaders({ "content-type": "application/json" }),
+        body: JSON.stringify({ mode: "full", enableSpecialists: true, useBoatVm: true, autoPostReviews: false, force: true })
+      },
+      customEnv
+    );
+    expect(rev74Trigger.status).toBe(202);
+    const { review: rev74Start } = (await rev74Trigger.json()) as { review: { id: string } };
+    for (let i = 0; i < 60; i++) {
+      const r = await callAdmin(
+        `https://admin.zeron.sh/api/prs/zeronsh/zeron/74/reviews/${rev74Start.id}`,
+        { headers: authHeaders() },
+        customEnv
+      );
+      const b = (await r.json()) as { review: { status: string } };
+      if (["completed", "failed", "canceled"].includes(b.review.status)) break;
+      await new Promise((res) => setTimeout(res, 50));
+    }
+    await fetch("https://api.github.com/__set_pr74_mode", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ mode: "rebased_mode_changed" })
+    });
+    const modeCarry = await mcpCall(customEnv, "carry_pr_review", {
+      repo: "zeronsh/zeron",
+      prNumber: 74,
+      autoPostReviews: false
+    });
+    const modeCarryRes = modeCarry.result?.structuredContent as { carried: boolean; reason?: string };
+    expect(modeCarryRes.carried).toBe(false);
+
+    // [f_8] & [f_12] Atomic terminal D1 flush + conditional PR summary guard:
+    // If PR #42 has moved to head B with a completed review B, a delayed retry of older review A
+    // MUST update review A's row & usage rollup WITHOUT replacing admin_pull_requests.latest_review_id!
+    const now = Date.now();
+    await env.ERRORS_DB.prepare(
+      `INSERT INTO admin_pull_requests
+         (repo, pr_number, title, state, draft, author_login, head_ref, head_sha, base_ref, base_sha, additions, deletions, changed_files, html_url, latest_review_id, latest_score, latest_grade, open_p0_count, open_p1_count, open_p2_count, created_at, updated_at, synced_at)
+       VALUES ('zeronsh/zeron', 42, 'PR 42', 'open', 0, 'alice', 'feat/x', 'head_B', 'main', 'base1', 10, 2, 2, 'https://github.com/zeronsh/zeron/pull/42', 'rev_newer_B', 3, 'C+', 0, 1, 0, ?, ?, ?)
+       ON CONFLICT(repo, pr_number) DO UPDATE SET head_sha = 'head_B', latest_review_id = 'rev_newer_B', latest_score = 3, latest_grade = 'C+', open_p1_count = 1`
+    )
+      .bind(now, now, now)
+      .run();
+    await env.ERRORS_DB.batch([
+      env.ERRORS_DB.prepare(
+        `INSERT INTO admin_pr_reviews (id, repo, pr_number, head_sha, base_sha, status, stage, mode, model, provider, use_boat_vm, score, grade, triggered_by_user_id, triggered_by_email, started_at, completed_at, created_at)
+         VALUES ('rev_newer_B', 'zeronsh/zeron', 42, 'head_B', 'base1', 'completed', 'completed', 'deep', 'gpt-6.2-sol', 'openai_api', 0, 3, 'C+', 'u1', 'alice@zeron.sh', ?, ?, ?)`
+      ).bind(now, now + 5000, now),
+      env.ERRORS_DB.prepare(
+        `INSERT INTO admin_pr_reviews (id, repo, pr_number, head_sha, base_sha, status, stage, mode, model, provider, use_boat_vm, triggered_by_user_id, triggered_by_email, started_at, created_at)
+         VALUES ('rev_stale_A', 'zeronsh/zeron', 42, 'head_A', 'base1', 'running', 'posting', 'deep', 'gpt-6.2-sol', 'openai_api', 0, 'u1', 'alice@zeron.sh', ?, ?)`
+      ).bind(now - 10_000, now - 10_000)
+    ]);
+
+    const staleStub = customEnv.PR_REVIEWERS!.get(customEnv.PR_REVIEWERS!.idFromName("rev/rev_stale_A"));
+    await runInDurableObject(staleStub, async (instance, state) => {
+      const doObj = instance as unknown as { writeSqlJson(id: string, value: unknown, ts?: number): void };
+      doObj.writeSqlJson(
+        "current",
+        {
+          reviewId: "rev_stale_A",
+          repo: "zeronsh/zeron",
+          prNumber: 42,
+          headSha: "head_A",
+          baseSha: "base1",
+          status: "completed",
+          stage: "completed",
+          mode: "deep",
+          focus: null,
+          model: "gpt-6.2-sol",
+          provider: "openai_api",
+          riskTier: "low",
+          specialists: [],
+          coverage: null,
+          diffPatchId: null,
+          commitPatchIds: [],
+          carriedFromReviewId: null,
+          carriedFromHeadSha: null,
+          useBoatVm: false,
+          boatSandboxId: null,
+          boatVmStatus: "unused",
+          boatLogs: [],
+          summary: "Stale A summary",
+          prImpact: "low",
+          score: 5,
+          grade: "A+",
+          penalty: 0,
+          findings: [],
+          droppedFindings: [],
+          resolved: [],
+          steps: [],
+          usage: { inputTokens: 100, cachedInputTokens: 0, outputTokens: 50, reasoningTokens: 0, totalTokens: 150, llmCalls: 1, estimatedCostUsd: 0.01 },
+          errorMessage: null,
+          postedToGithubAt: null,
+          postedReviewId: null,
+          postedBy: null,
+          startedAt: now - 10_000,
+          completedAt: now - 5_000,
+          lastHeartbeatAt: now - 5_000,
+          canceled: false
+        },
+        now
+      );
+      doObj.writeSqlJson(
+        "pending_d1_sync",
+        {
+          attempts: 0,
+          prSummaryUpdate: {
+            reviewId: "rev_stale_A",
+            headSha: "head_A",
+            completedAt: now - 5_000,
+            score: 5,
+            grade: "A+",
+            p0: 0,
+            p1: 0,
+            p2: 0
+          }
+        },
+        now
+      );
+      await state.storage.setAlarm(now + 100);
+    });
+
+    await runDurableObjectAlarm(staleStub);
+    const staleRevRow = await env.ERRORS_DB.prepare("SELECT status, grade FROM admin_pr_reviews WHERE id = 'rev_stale_A'").first<{
+      status: string;
+      grade: string | null;
+    }>();
+    expect(staleRevRow?.status).toBe("completed");
+    expect(staleRevRow?.grade).toBe("A+");
+
+    const prLedgerAfter = await env.ERRORS_DB.prepare(
+      "SELECT latest_review_id, latest_grade, open_p1_count, total_review_tokens FROM admin_pull_requests WHERE repo = 'zeronsh/zeron' AND pr_number = 42"
+    ).first<{ latest_review_id: string; latest_grade: string; open_p1_count: number; total_review_tokens: number }>();
+    // Latest summary stays pinned to rev_newer_B (C+, 1 P1), while usage rollup includes rev_stale_A!
+    expect(prLedgerAfter?.latest_review_id).toBe("rev_newer_B");
+    expect(prLedgerAfter?.latest_grade).toBe("C+");
+    expect(prLedgerAfter?.open_p1_count).toBe(1);
+    expect(prLedgerAfter?.total_review_tokens).toBe(150);
+
+    // [f_6] & [f_14] GitHub posting reconciliation (zero duplicate posts on resume) + cancellation check after token minting
+    await fetch("https://api.github.com/__reset", { method: "POST" });
+    // Pre-seed an already-posted GitHub review carrying our marker (simulates crash right after GitHub accepted POST)
+    const reconcileId = "rev_reconcile_post_1";
+    await fetch("https://api.github.com/repos/zeronsh/zeron/pulls/42/reviews", {
+      method: "POST",
+      headers: { authorization: "Bearer ghu_test_bot", "content-type": "application/json" },
+      body: JSON.stringify({
+        body: `Existing review body\n<!-- zeron-review-id:${reconcileId} -->`,
+        event: "COMMENT"
+      })
+    });
+    await env.ERRORS_DB.prepare(
+      `INSERT INTO admin_pr_reviews (id, repo, pr_number, head_sha, base_sha, status, stage, mode, model, provider, use_boat_vm, triggered_by_user_id, triggered_by_email, started_at, created_at)
+       VALUES (?, 'zeronsh/zeron', 42, 'head222222222222222222222222222222222222', 'base111111111111111111111111111111111111', 'running', 'posting', 'quick', 'gpt-6.2-sol', 'openai_api', 0, 'u1', 'alice@zeron.sh', ?, ?)`
+    )
+      .bind(reconcileId, now, now)
+      .run();
+    const recStub = customEnv.PR_REVIEWERS!.get(customEnv.PR_REVIEWERS!.idFromName(`rev/${reconcileId}`));
+    await runInDurableObject(recStub, async (instance) => {
+      const doObj = instance as unknown as {
+        writeSqlJson(id: string, value: unknown, ts?: number): void;
+        alarm(): Promise<void>;
+      };
+      doObj.writeSqlJson(
+        "payload",
+        {
+          reviewId: reconcileId,
+          repo: "zeronsh/zeron",
+          prNumber: 42,
+          mode: "quick",
+          model: "gpt-6.2-sol",
+          reasoningEffort: "low",
+          enableSpecialists: false,
+          useBoatVm: false,
+          boatMachine: "small",
+          autoPostReviews: true,
+          customInstructions: "",
+          adminOrigin: "https://admin.zeron.sh",
+          triggeredByUserId: "u1",
+          triggeredByEmail: "alice@zeron.sh"
+        },
+        now
+      );
+      doObj.writeSqlJson(
+        "checkpoint",
+        {
+          nextStage: "posting",
+          stageAttempts: {},
+          activeSandboxId: null,
+          egressSandboxId: null,
+          postAttempted: true,
+          boatCheckedOut: false,
+          boatUsedByAgent: false,
+          preferBoatEgress: false,
+          pr: {
+            number: 42,
+            title: "PR 42",
+            body: "",
+            state: "open",
+            draft: false,
+            authorLogin: "alice",
+            headRef: "feat/x",
+            headSha: "head222222222222222222222222222222222222",
+            baseRef: "main",
+            baseSha: "base111111111111111111111111111111111111",
+            additions: 1,
+            deletions: 0,
+            changedFiles: 1
+          },
+          files: [{ filename: "edge/src/auth.ts", status: "modified", additions: 1, deletions: 0, patch: "@@ -1,1 +1,2 @@\n a\n+b" }],
+          summary: "Clean.",
+          prImpact: "low",
+          verifiedFindings: [],
+          droppedFindings: [],
+          resolved: [],
+          chosenSpecialists: [],
+          completedSpecialists: [],
+          triggeredSpecialists: [],
+          verifierRan: true
+        },
+        now
+      );
+      doObj.writeSqlJson(
+        "current",
+        {
+          reviewId: reconcileId,
+          repo: "zeronsh/zeron",
+          prNumber: 42,
+          headSha: "head222222222222222222222222222222222222",
+          baseSha: "base111111111111111111111111111111111111",
+          status: "running",
+          stage: "posting",
+          mode: "quick",
+          focus: null,
+          model: "gpt-6.2-sol",
+          provider: "openai_api",
+          riskTier: "low",
+          specialists: [],
+          coverage: null,
+          diffPatchId: null,
+          commitPatchIds: [],
+          carriedFromReviewId: null,
+          carriedFromHeadSha: null,
+          useBoatVm: false,
+          boatSandboxId: null,
+          boatVmStatus: "unused",
+          boatLogs: [],
+          summary: null,
+          prImpact: null,
+          score: null,
+          grade: null,
+          penalty: null,
+          findings: [],
+          droppedFindings: [],
+          resolved: [],
+          steps: [],
+          usage: { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0, reasoningTokens: 0, totalTokens: 0, llmCalls: 0, estimatedCostUsd: 0 },
+          errorMessage: null,
+          postedToGithubAt: null,
+          postedReviewId: null,
+          postedBy: null,
+          startedAt: now,
+          completedAt: null,
+          lastHeartbeatAt: now,
+          canceled: false
+        },
+        now
+      );
+      await doObj.alarm();
+    });
+    const recState = (await (await recStub.fetch("https://do/status")).json()) as {
+      status: string;
+      postedReviewId: string | null;
+      steps: { message: string }[];
+    };
+    expect(recState.status).toBe("completed");
+    expect(recState.postedReviewId).toBeTruthy();
+    expect(recState.steps.some((s) => s.message.includes("Reconciled existing GitHub review"))).toBe(true);
+    const ghAfterRec = (await (await fetch("https://api.github.com/__state")).json()) as {
+      calls: { method: string; path: string }[];
+    };
+    // Only the 1 pre-seeded POST exists — zero duplicate POST from resumed posting stage!
+    expect(
+      ghAfterRec.calls.filter((c) => c.method === "POST" && c.path === "/repos/zeronsh/zeron/pulls/42/reviews")
+    ).toHaveLength(1);
+
+    // [f_14] Cancel while awaiting write token prevents GitHub POST completely
+    const cancelPostId = "rev_cancel_before_post_1";
+    await env.ERRORS_DB.prepare(
+      `INSERT INTO admin_pr_reviews (id, repo, pr_number, head_sha, base_sha, status, stage, mode, model, provider, use_boat_vm, triggered_by_user_id, triggered_by_email, started_at, created_at)
+       VALUES (?, 'zeronsh/zeron', 42, 'head222222222222222222222222222222222222', 'base111111111111111111111111111111111111', 'running', 'posting', 'quick', 'gpt-6.2-sol', 'openai_api', 0, 'u1', 'alice@zeron.sh', ?, ?)`
+    )
+      .bind(cancelPostId, now, now)
+      .run();
+    const cancelPostStub = customEnv.PR_REVIEWERS!.get(customEnv.PR_REVIEWERS!.idFromName(`rev/${cancelPostId}`));
+    await runInDurableObject(cancelPostStub, async (instance) => {
+      const doObj = instance as unknown as {
+        writeSqlJson(id: string, value: unknown, ts?: number): void;
+        getBotToken: (...args: unknown[]) => Promise<{ ok: true; token: string }>;
+        alarm(): Promise<void>;
+      };
+      doObj.writeSqlJson(
+        "payload",
+        {
+          reviewId: cancelPostId,
+          repo: "zeronsh/zeron",
+          prNumber: 42,
+          mode: "quick",
+          model: "gpt-6.2-sol",
+          reasoningEffort: "low",
+          enableSpecialists: false,
+          useBoatVm: false,
+          boatMachine: "small",
+          autoPostReviews: true,
+          customInstructions: "",
+          adminOrigin: "https://admin.zeron.sh",
+          triggeredByUserId: "u1",
+          triggeredByEmail: "alice@zeron.sh"
+        },
+        now
+      );
+      doObj.writeSqlJson(
+        "checkpoint",
+        {
+          nextStage: "posting",
+          stageAttempts: {},
+          activeSandboxId: null,
+          egressSandboxId: null,
+          boatCheckedOut: false,
+          boatUsedByAgent: false,
+          preferBoatEgress: false,
+          pr: {
+            number: 42,
+            title: "PR 42",
+            body: "",
+            state: "open",
+            draft: false,
+            authorLogin: "alice",
+            headRef: "feat/x",
+            headSha: "head222222222222222222222222222222222222",
+            baseRef: "main",
+            baseSha: "base111111111111111111111111111111111111",
+            additions: 1,
+            deletions: 0,
+            changedFiles: 1
+          },
+          files: [{ filename: "edge/src/auth.ts", status: "modified", additions: 1, deletions: 0, patch: "@@ -1,1 +1,2 @@\n a\n+b" }],
+          summary: "P0 finding.",
+          prImpact: "critical",
+          verifiedFindings: [],
+          droppedFindings: [],
+          resolved: [],
+          chosenSpecialists: [],
+          completedSpecialists: [],
+          triggeredSpecialists: [],
+          verifierRan: true
+        },
+        now
+      );
+      doObj.writeSqlJson(
+        "current",
+        {
+          reviewId: cancelPostId,
+          repo: "zeronsh/zeron",
+          prNumber: 42,
+          headSha: "head222222222222222222222222222222222222",
+          baseSha: "base111111111111111111111111111111111111",
+          status: "running",
+          stage: "posting",
+          mode: "quick",
+          focus: null,
+          model: "gpt-6.2-sol",
+          provider: "openai_api",
+          riskTier: "low",
+          specialists: [],
+          coverage: null,
+          diffPatchId: null,
+          commitPatchIds: [],
+          carriedFromReviewId: null,
+          carriedFromHeadSha: null,
+          useBoatVm: false,
+          boatSandboxId: null,
+          boatVmStatus: "unused",
+          boatLogs: [],
+          summary: null,
+          prImpact: null,
+          score: null,
+          grade: null,
+          penalty: null,
+          findings: [],
+          droppedFindings: [],
+          resolved: [],
+          steps: [],
+          usage: { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0, reasoningTokens: 0, totalTokens: 0, llmCalls: 0, estimatedCostUsd: 0 },
+          errorMessage: null,
+          postedToGithubAt: null,
+          postedReviewId: null,
+          postedBy: null,
+          startedAt: now,
+          completedAt: null,
+          lastHeartbeatAt: now,
+          canceled: false
+        },
+        now
+      );
+      doObj.getBotToken = async () => {
+        // Admin cancels while write token is minting!
+        await instance.fetch(new Request("https://do/cancel", { method: "POST" }));
+        return { ok: true, token: "ghu_fresh_write_tok" };
+      };
+      await doObj.alarm();
+    });
+    const cancelPostState = (await (await cancelPostStub.fetch("https://do/status")).json()) as {
+      status: string;
+      postedReviewId: string | null;
+    };
+    expect(cancelPostState.status).toBe("canceled");
+    expect(cancelPostState.postedReviewId).toBeNull();
+    const ghAfterCancelPost = (await (await fetch("https://api.github.com/__state")).json()) as {
+      calls: { method: string; path: string }[];
+    };
+    // Still only the 1 pre-seeded POST from the reconciliation test — ZERO POST dispatched after cancel!
+    expect(
+      ghAfterCancelPost.calls.filter((c) => c.method === "POST" && c.path === "/repos/zeronsh/zeron/pulls/42/reviews")
+    ).toHaveLength(1);
+
+    // [f_3] Verify search_code tool returns pinned PR head/base source lines and NEVER default-branch search fragments!
+    await fetch("https://api.github.com/__reset", { method: "POST" });
+    const searchPinId = "rev_search_pin_test";
+    const searchPinStub = customEnv.PR_REVIEWERS!.get(customEnv.PR_REVIEWERS!.idFromName(`rev/${searchPinId}`));
+    await runInDurableObject(searchPinStub, async (instance) => {
+      const doObj = instance as unknown as {
+        createStageAgentRunner: (...args: unknown[]) => (
+          sys: string,
+          usr: string,
+          maxTurns: number,
+          allowBoatVm: boolean
+        ) => Promise<string>;
+      };
+      // Use Boat egress queue to inspect tool output sent back to the model when it invokes search_code
+      const stateObj = {
+        reviewId: searchPinId,
+        repo: "zeronsh/zeron",
+        prNumber: 42,
+        headSha: "head222222222222222222222222222222222222",
+        baseSha: "base111111111111111111111111111111111111",
+        status: "running",
+        stage: "verifying",
+        mode: "deep",
+        focus: null,
+        model: "gpt-6.2-sol",
+        provider: "openai_api",
+        riskTier: "high",
+        specialists: [],
+        coverage: null,
+        diffPatchId: null,
+        commitPatchIds: [],
+        carriedFromReviewId: null,
+        carriedFromHeadSha: null,
+        useBoatVm: false,
+        boatSandboxId: null,
+        boatVmStatus: "unused",
+        boatLogs: [],
+        summary: null,
+        prImpact: null,
+        score: null,
+        grade: null,
+        penalty: null,
+        findings: [],
+        droppedFindings: [],
+        resolved: [],
+        steps: [],
+        usage: { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0, reasoningTokens: 0, totalTokens: 0, llmCalls: 0, estimatedCostUsd: 0 },
+        errorMessage: null,
+        postedToGithubAt: null,
+        postedReviewId: null,
+        postedBy: null,
+        startedAt: now,
+        completedAt: null,
+        lastHeartbeatAt: now,
+        canceled: false
+      };
+      const cpObj = {
+        nextStage: "verifying",
+        stageAttempts: {},
+        activeSandboxId: null,
+        egressSandboxId: null,
+        boatCheckedOut: false,
+        boatUsedByAgent: false,
+        preferBoatEgress: false
+      };
+      const prSnap = {
+        number: 42,
+        title: "PR 42",
+        body: "",
+        state: "open",
+        draft: false,
+        authorLogin: "alice",
+        headRef: "feat/oauth-hardening",
+        headSha: "head222222222222222222222222222222222222",
+        baseRef: "main",
+        baseSha: "base111111111111111111111111111111111111",
+        additions: 10,
+        deletions: 2,
+        changedFiles: 2
+      };
+      // Trigger a review turn via Boat egress mock where model calls search_code("verifyToken") then finishes
+      await fetch("https://boat.test/__queue_curl", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          responses: [
+            {
+              id: "resp_search_call_1",
+              output: [
+                {
+                  type: "function_call",
+                  call_id: "call_sc_1",
+                  name: "search_code",
+                  arguments: JSON.stringify({ query: "verifyToken", ref: "head" })
+                }
+              ]
+            },
+            {
+              id: "resp_search_done_2",
+              output: [{ type: "message", content: [{ type: "output_text", text: "done" }] }]
+            }
+          ]
+        })
+      });
+      const runner = doObj.createStageAgentRunner(
+        {
+          reviewId: searchPinId,
+          repo: "zeronsh/zeron",
+          prNumber: 42,
+          mode: "deep",
+          model: "gpt-6.2-sol",
+          reasoningEffort: "low",
+          enableSpecialists: false,
+          useBoatVm: true,
+          boatMachine: "small",
+          autoPostReviews: false,
+          customInstructions: "",
+          adminOrigin: "https://admin.zeron.sh",
+          triggeredByUserId: "u1",
+          triggeredByEmail: "alice@zeron.sh"
+        },
+        stateObj,
+        { ...cpObj, preferBoatEgress: true },
+        prSnap,
+        [],
+        "ghu_test_bot",
+        {
+          primary: {
+            kind: "chatgpt",
+            connectionId: "chatgpt:test",
+            authMethod: "codex_oauth",
+            apiEndpoint: "https://chatgpt.com/backend-api/codex/responses",
+            accessToken: "edge_blocked_tok_sc"
+          },
+          pool: []
+        }
+      );
+      await runner("sys", "usr", 4, false);
+    });
+    const boatCallsAfterSc = (await (await fetch("https://boat.test/__state")).json()) as {
+      calls: { method: string; path: string; body?: { command?: string } }[];
+    };
+    // Decode the staged second LLM request payload sent via Boat egress to inspect the exact search_code tool output!
+    const stagedCmds = boatCallsAfterSc.calls
+      .filter((c) => c.method === "POST" && c.path.endsWith("/commands") && (c.body?.command ?? "").includes("> /tmp/.req.b64"))
+      .map((c) => c.body?.command ?? "");
+    expect(stagedCmds.length).toBeGreaterThanOrEqual(2);
+    const secondPayloadMatch = /'\\''([A-Za-z0-9+/=]+)'\\'' > \/tmp\/\.req\.b64/.exec(
+      stagedCmds[stagedCmds.length - 1]!
+    );
+    expect(secondPayloadMatch?.[1]).toBeTruthy();
+    const decodedSecondReq = atob(secondPayloadMatch![1]!);
+    expect(decodedSecondReq).toContain("PINNED_HEAD_EVIDENCE");
+    expect(decodedSecondReq).not.toContain("DEFAULT_BRANCH_STALE_FRAGMENT_DO_NOT_LEAK");
+    expect(decodedSecondReq).not.toContain("DEFAULT_BRANCH_CALLER_STALE_GUARD");
   });
 });
 

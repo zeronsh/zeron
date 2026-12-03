@@ -10,7 +10,7 @@
  * redeploying.
  */
 import type { Env } from "./env";
-import { exchange, listOrgs, WorkOsAuthFailed } from "./workos";
+import { exchange, getUser, listOrgs, WorkOsAuthFailed } from "./workos";
 
 export const adminBearerMatches = async (request: Request, adminToken: string): Promise<boolean> => {
   const header = request.headers.get("authorization") ?? "";
@@ -267,34 +267,63 @@ export const isAdminAllowed = (
 };
 
 /**
- * Evaluate `ADMIN_ACCESS` with live WorkOS org membership re-verification whenever
- * access depends on an `org_` allowlist entry and `WORKOS_API_KEY` is configured.
- * Fails closed (`upstream_unavailable` 503) if WorkOS cannot be reached.
+ * Evaluate `ADMIN_ACCESS` against the current live WorkOS user profile (and live org
+ * memberships when `ADMIN_ACCESS` references `org_` entries) whenever `WORKOS_API_KEY`
+ * is configured. Rejects deleted accounts (404 → 403), evaluates email/domain rules
+ * against the live WorkOS email rather than stale cookie/token claims, and fails closed
+ * (`upstream_unavailable` 503) if WorkOS cannot be reached.
  */
 export const verifyAdminAllowedLive = async (
   env: Env,
-  identity: { readonly userId: string; readonly email: string; readonly orgIds?: readonly string[] }
-): Promise<{ readonly allowed: true } | { readonly allowed: false; readonly status: 403 | 503; readonly reason: "forbidden" | "upstream_unavailable" }> => {
-  if (isAdminAllowed(env, { userId: identity.userId, email: identity.email, orgIds: [] })) {
-    return { allowed: true };
+  identity: {
+    readonly userId: string;
+    readonly email: string;
+    readonly name?: string | null;
+    readonly orgIds?: readonly string[];
   }
-  if (!adminAccessUsesOrgs(env.ADMIN_ACCESS)) {
-    return { allowed: false, status: 403, reason: "forbidden" };
-  }
+): Promise<
+  | {
+      readonly allowed: true;
+      readonly email: string;
+      readonly name: string | null;
+      readonly orgIds: readonly string[];
+    }
+  | { readonly allowed: false; readonly status: 403 | 503; readonly reason: "forbidden" | "upstream_unavailable" }
+> => {
   if (env.WORKOS_API_KEY) {
+    let liveEmail: string;
+    let liveName: string | null;
+    try {
+      const profile = await getUser(env.WORKOS_API_KEY, identity.userId);
+      liveEmail = profile.email;
+      liveName = [profile.first_name, profile.last_name].filter(Boolean).join(" ").trim() || null;
+    } catch (e) {
+      if (e instanceof WorkOsAuthFailed && e.status === 404) {
+        return { allowed: false, status: 403, reason: "forbidden" };
+      }
+      return { allowed: false, status: 503, reason: "upstream_unavailable" };
+    }
+
+    if (isAdminAllowed(env, { userId: identity.userId, email: liveEmail, orgIds: [] })) {
+      return { allowed: true, email: liveEmail, name: liveName, orgIds: identity.orgIds ?? [] };
+    }
+    if (!adminAccessUsesOrgs(env.ADMIN_ACCESS)) {
+      return { allowed: false, status: 403, reason: "forbidden" };
+    }
     try {
       const orgs = await listOrgs(env.WORKOS_API_KEY, identity.userId);
       const liveOrgIds = orgs.map((o) => o.organizationId);
-      if (isAdminAllowed(env, { userId: identity.userId, email: identity.email, orgIds: liveOrgIds })) {
-        return { allowed: true };
+      if (isAdminAllowed(env, { userId: identity.userId, email: liveEmail, orgIds: liveOrgIds })) {
+        return { allowed: true, email: liveEmail, name: liveName, orgIds: liveOrgIds };
       }
       return { allowed: false, status: 403, reason: "forbidden" };
     } catch {
       return { allowed: false, status: 503, reason: "upstream_unavailable" };
     }
   }
+
   return isAdminAllowed(env, identity)
-    ? { allowed: true }
+    ? { allowed: true, email: identity.email, name: identity.name ?? null, orgIds: identity.orgIds ?? [] }
     : { allowed: false, status: 403, reason: "forbidden" };
 };
 
@@ -341,8 +370,8 @@ export const resolveAdminAuth = async (
     actor: {
       via: "workos",
       userId: session.userId,
-      email: session.email,
-      name: session.name
+      email: access.email,
+      name: access.name
     }
   };
 };

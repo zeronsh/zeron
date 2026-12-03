@@ -1067,4 +1067,135 @@ describe("admin.zeron.sh MCP server + WorkOS OAuth 2.1", () => {
     const blockedAccess = await mcpRpc(prodEnv, tokens.access_token, { jsonrpc: "2.0", id: 3, method: "ping" });
     expect(blockedAccess.status).toBe(401);
   });
+
+  it("rechecks live WorkOS user profile & email before authorizing MCP via browser session or accepting MCP access tokens", async () => {
+    await workosControl("__users", {
+      id: "user_domain_admin",
+      email: "staff@zeron.sh",
+      first_name: "Grace",
+      last_name: "Hopper"
+    });
+
+    const domainEnv: Env = {
+      ...(env as unknown as Env),
+      AUTH_MODE: "workos",
+      WORKOS_CLIENT_ID: "client_test",
+      WORKOS_API_KEY: "sk_workos_test",
+      ADMIN_SESSION_SECRET: "mcp-live-workos-secret",
+      ADMIN_ACCESS: "@zeron.sh"
+    };
+
+    // 1. Sign into browser dashboard so the browser has an unexpired session cookie with email=staff@zeron.sh
+    const loginRes = await callAdmin("https://admin.zeron.sh/auth/login", undefined, domainEnv);
+    const loginState = new URL(loginRes.headers.get("location")!).searchParams.get("state")!;
+    const loginStateCookie = extractCookie(loginRes, "__Host-zeron_admin_state")!;
+    const cbRes = await callAdmin(
+      `https://admin.zeron.sh/auth/callback?code=code:user_domain_admin&state=${loginState}`,
+      { headers: { cookie: loginStateCookie } },
+      domainEnv
+    );
+    expect(cbRes.status).toBe(302);
+    const sessionCookie = extractCookie(cbRes, "__Host-zeron_admin")!;
+    expect(sessionCookie).toBeTruthy();
+
+    // 2. Register MCP client and mint an access token while user still has @zeron.sh email
+    const redirectUri = "http://127.0.0.1:54321/cb";
+    const dcr = (await (
+      await callAdmin(
+        "https://admin.zeron.sh/oauth/register",
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ client_name: "Live Check Client", redirect_uris: [redirectUri] })
+        },
+        domainEnv
+      )
+    ).json()) as { client_id: string };
+    const verifier = "live_verifier_0123456789_ABCDEFGHIJKLMNOPQRSTUVWXYZ_abcdefghijklm";
+    const challenge = await pkceS256(verifier);
+
+    const authUrl = new URL("https://admin.zeron.sh/oauth/authorize");
+    authUrl.searchParams.set("response_type", "code");
+    authUrl.searchParams.set("client_id", dcr.client_id);
+    authUrl.searchParams.set("redirect_uri", redirectUri);
+    authUrl.searchParams.set("code_challenge", challenge);
+    authUrl.searchParams.set("code_challenge_method", "S256");
+    authUrl.searchParams.set("state", "live-state-1");
+    authUrl.searchParams.set("resource", "https://admin.zeron.sh/mcp");
+
+    const consentRes = await callAdmin(authUrl.toString(), { headers: { cookie: sessionCookie } }, domainEnv);
+    expect(consentRes.status).toBe(200);
+    const consentCookie = extractCookie(consentRes, "__Host-zeron_admin_consent")!;
+    const consentHtml = await consentRes.text();
+    const approveRes = await callAdmin(
+      "https://admin.zeron.sh/oauth/consent",
+      {
+        method: "POST",
+        headers: {
+          origin: "https://admin.zeron.sh",
+          cookie: consentCookie,
+          "content-type": "application/x-www-form-urlencoded"
+        },
+        body: new URLSearchParams({
+          consent_token: parseHiddenInput(consentHtml, "consent_token"),
+          csrf: parseHiddenInput(consentHtml, "csrf"),
+          decision: "approve"
+        }).toString()
+      },
+      domainEnv
+    );
+    const code = new URL(approveRes.headers.get("location")!).searchParams.get("code")!;
+    const tokenRes = await callAdmin(
+      "https://admin.zeron.sh/oauth/token",
+      {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          grant_type: "authorization_code",
+          code,
+          redirect_uri: redirectUri,
+          client_id: dcr.client_id,
+          code_verifier: verifier,
+          resource: "https://admin.zeron.sh/mcp"
+        }).toString()
+      },
+      domainEnv
+    );
+    expect(tokenRes.status).toBe(200);
+    const { access_token } = (await tokenRes.json()) as { access_token: string };
+
+    // Sanity check: works while WorkOS email is @zeron.sh
+    expect((await mcpRpc(domainEnv, access_token, { jsonrpc: "2.0", id: 1, method: "ping" })).status).toBe(200);
+
+    // 3. WorkOS outage on getUser fails closed with 503 for BOTH /mcp and /oauth/authorize existing-session shortcut!
+    await workosControl("__fail", { path: "/user_management/users/user_domain_admin", times: 2, status: 500 });
+    expect((await mcpRpc(domainEnv, access_token, { jsonrpc: "2.0", id: 2, method: "ping" })).status).toBe(503);
+    expect((await callAdmin(authUrl.toString(), { headers: { cookie: sessionCookie } }, domainEnv)).status).toBe(503);
+
+    // 4. WorkOS updates the user's email to a non-allowlisted domain -> existing access token & session cookie MUST be denied!
+    await fetch("https://api.workos.com/user_management/users/user_domain_admin", { method: "DELETE" });
+    await workosControl("__users", {
+      id: "user_domain_admin",
+      email: "former-staff@external.example",
+      first_name: "Grace",
+      last_name: "Hopper"
+    });
+    expect((await mcpRpc(domainEnv, access_token, { jsonrpc: "2.0", id: 3, method: "ping" })).status).toBe(403);
+    // Browser session shortcut must NOT render consent (must redirect back to WorkOS re-auth instead of minting grant)
+    const changedEmailAuth = await callAdmin(authUrl.toString(), { headers: { cookie: sessionCookie } }, domainEnv);
+    expect(changedEmailAuth.status).toBe(302);
+    expect(changedEmailAuth.headers.get("location")).toContain("api.workos.com");
+
+    // 5. WorkOS deletes the user completely -> existing access token is immediately rejected with 403!
+    await fetch("https://api.workos.com/user_management/users/user_domain_admin", { method: "DELETE" });
+    await workosControl("__users", {
+      id: "user_domain_admin",
+      email: "staff@zeron.sh",
+      first_name: "Grace",
+      last_name: "Hopper"
+    });
+    expect((await mcpRpc(domainEnv, access_token, { jsonrpc: "2.0", id: 4, method: "ping" })).status).toBe(200);
+    await fetch("https://api.workos.com/user_management/users/user_domain_admin", { method: "DELETE" });
+    expect((await mcpRpc(domainEnv, access_token, { jsonrpc: "2.0", id: 5, method: "ping" })).status).toBe(403);
+  });
 });

@@ -40,6 +40,7 @@ import {
   type AdminSession
 } from "./admin-auth";
 import { openAdminSecret, sealAdminSecret } from "./admin-crypto";
+import { ensureAdminHardeningSchema } from "./admin-schema";
 import type { Env } from "./env";
 import { getUser, listOrgs, WorkOsAuthFailed } from "./workos";
 
@@ -323,6 +324,7 @@ export const resolveAdminMcpAuth = async (
   }
   let revoked: { revoked: number } | null;
   try {
+    await ensureAdminHardeningSchema(env.ERRORS_DB);
     revoked = await env.ERRORS_DB.prepare(
       `SELECT 1 AS revoked FROM admin_oauth_refresh_families
        WHERE family_id = ?1 AND revoked_at IS NOT NULL
@@ -357,8 +359,8 @@ export const resolveAdminMcpAuth = async (
     actor: {
       via: "workos",
       userId: payload.userId,
-      email: payload.email,
-      name: payload.name
+      email: access.email,
+      name: access.name
     }
   };
 };
@@ -590,7 +592,7 @@ export const handleAdminOAuthRoute = async (
     }
 
     // If the browser already holds a valid, live-verified Zeron Admin session cookie,
-    // skip the redundant WorkOS redirect and go straight to interactive MCP consent.
+    // re-check the live WorkOS user profile + allowlist before skipping to interactive consent.
     const existingCookies = parseCookies(request.headers.get("cookie"));
     const existingSession = await verifyCookiePayload<AdminSession>(
       secret,
@@ -604,46 +606,27 @@ export const handleAdminOAuthRoute = async (
       typeof existingSession.exp === "number" &&
       existingSession.exp > nowMs
     ) {
-      const directAllowed = isAdminAllowed(env, {
-        userId: existingSession.userId,
-        email: existingSession.email,
-        orgIds: []
-      });
-      let liveOrgIds: readonly string[] = existingSession.orgIds ?? [];
-      if (adminAccessUsesOrgs(env.ADMIN_ACCESS)) {
-        try {
-          const orgs = await listOrgs(env.WORKOS_API_KEY, existingSession.userId);
-          liveOrgIds = orgs.map((o) => o.organizationId);
-        } catch {
-          if (!directAllowed) {
-            return errorPage(
-              "Unable to verify admin access",
-              "Could not reach WorkOS to verify your organization memberships. Please retry in a moment.",
-              503,
-              "",
-              {},
-              { href: "/", label: "Return to Zeron Admin" }
-            );
-          }
-        }
+      const liveAccess = await verifyAdminAllowedLive(env, existingSession);
+      if (!liveAccess.allowed && liveAccess.status === 503) {
+        return errorPage(
+          "Unable to verify admin access",
+          "Could not reach WorkOS to verify your account status. Please retry in a moment.",
+          503,
+          "",
+          {},
+          { href: "/", label: "Return to Zeron Admin" }
+        );
       }
-      if (
-        directAllowed ||
-        isAdminAllowed(env, {
-          userId: existingSession.userId,
-          email: existingSession.email,
-          orgIds: liveOrgIds
-        })
-      ) {
+      if (liveAccess.allowed) {
         return renderMcpConsentResponse(
           secret,
           url,
           mcpState,
           {
             userId: existingSession.userId,
-            email: existingSession.email,
-            name: existingSession.name,
-            orgIds: liveOrgIds
+            email: liveAccess.email,
+            name: liveAccess.name,
+            orgIds: liveAccess.orgIds
           },
           nowMs,
           false
@@ -770,6 +753,7 @@ export const handleAdminOAuthRoute = async (
         "set-cookie": clearConsentHeader
       });
     }
+    await ensureAdminHardeningSchema(env.ERRORS_DB);
 
     // Issue a purely random opaque authorization code; store only its SHA-256 digest
     // and AES-256-GCM sealed grant payload in D1 so WorkOS identity PII never appears in callback URLs.
@@ -786,9 +770,9 @@ export const handleAdminOAuthRoute = async (
       resource: payload.resource,
       scope: payload.scope,
       userId: payload.userId,
-      email: payload.email,
-      name: payload.name,
-      orgIds: payload.orgIds,
+      email: access.email,
+      name: access.name,
+      orgIds: access.orgIds,
       exp: codeExp
     };
     const encryptedGrant = await sealAdminSecret(env, `oauth_code||${codeDigest}`, mcpCodePayload);
@@ -818,6 +802,7 @@ export const handleAdminOAuthRoute = async (
     if (!env.ERRORS_DB) {
       return oauthError("server_error", "ERRORS_DB is not configured on this Worker.", 503);
     }
+    await ensureAdminHardeningSchema(env.ERRORS_DB);
     const params = await parseTokenParams(request);
     if (!params) {
       return oauthError("invalid_request", "Could not parse token request body.");
@@ -931,9 +916,9 @@ export const handleAdminOAuthRoute = async (
             refreshJti,
             clientId: payload.clientId,
             userId: payload.userId,
-            email: payload.email,
-            name: payload.name,
-            orgIds: payload.orgIds,
+            email: access.email,
+            name: access.name,
+            orgIds: access.orgIds,
             resource: payload.resource,
             scope: payload.scope
           },

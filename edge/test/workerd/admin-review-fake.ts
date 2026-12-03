@@ -25,10 +25,12 @@ export const createAdminReviewFake = () => {
   const calls: RecordedCall[] = [];
   const issueComments: Record<string, unknown>[] = [];
   const inlineComments: Record<string, unknown>[] = [];
+  const submittedReviews: { prNumber: number; review: Record<string, unknown> }[] = [];
   let nextCommentId = 9001;
   let nextReviewId = 7001;
-  let pr74Mode: "original" | "rebased_identical" | "rebased_modified" = "original";
+  let pr74Mode: "original" | "rebased_identical" | "rebased_modified" | "rebased_mode_changed" = "original";
   let pr42ShiftPending = false;
+  let pr42FailPage2 = false;
   const usedSingleUseRefreshTokens = new Set<string>();
 
   const samplePr42 = {
@@ -186,7 +188,9 @@ export const createAdminReviewFake = () => {
         ? "385cc92c11111111111111111111111111111111"
         : pr74Mode === "rebased_identical"
           ? "a029e9fd22222222222222222222222222222222"
-          : "b999999933333333333333333333333333333333";
+          : pr74Mode === "rebased_mode_changed"
+            ? "f075500044444444444444444444444444444444"
+            : "b999999933333333333333333333333333333333";
     const baseSha =
       pr74Mode === "original"
         ? "base740000000000000000000000000000000000"
@@ -263,14 +267,16 @@ export const createAdminReviewFake = () => {
         ? "c111111111111111111111111111111111111111"
         : pr74Mode === "rebased_identical"
           ? "d111111111111111111111111111111111111111"
-          : "e111111111111111111111111111111111111111";
+          : pr74Mode === "rebased_mode_changed"
+            ? "f111111111111111111111111111111111111111"
+            : "e111111111111111111111111111111111111111";
     const c2Sha = headSha;
     return {
       pr,
       files,
       commits: [
-        { sha: c1Sha, subject: "dom: rewrite single text node in place", files: [files[0]!] },
-        { sha: c2Sha, subject: "bench: update ratchet allocs_per_frame", files: [files[1]!] }
+        { sha: c1Sha, parentSha: baseSha, subject: "dom: rewrite single text node in place", files: [files[0]!] },
+        { sha: c2Sha, parentSha: c1Sha, subject: "bench: update ratchet allocs_per_frame", files: [files[1]!] }
       ]
     };
   };
@@ -278,14 +284,16 @@ export const createAdminReviewFake = () => {
   const handleGitHub = async (request: Request, url: URL, body: unknown): Promise<Response> => {
     const p = url.pathname;
     if (p === "/__state") {
-      return json({ calls, issueComments, inlineComments, pr74Mode });
+      return json({ calls, issueComments, inlineComments, submittedReviews, pr74Mode });
     }
     if (p === "/__reset") {
       calls.length = 0;
       issueComments.length = 0;
       inlineComments.length = 0;
+      submittedReviews.length = 0;
       pr74Mode = "original";
       pr42ShiftPending = false;
+      pr42FailPage2 = false;
       usedSingleUseRefreshTokens.clear();
       return json({ ok: true });
     }
@@ -293,9 +301,18 @@ export const createAdminReviewFake = () => {
       pr42ShiftPending = true;
       return json({ ok: true });
     }
+    if (p === "/__fail_pr42_page2" && request.method === "POST") {
+      pr42FailPage2 = true;
+      return json({ ok: true });
+    }
     if (p === "/__set_pr74_mode" && request.method === "POST") {
       const b = (body ?? {}) as { mode?: typeof pr74Mode };
-      if (b.mode === "original" || b.mode === "rebased_identical" || b.mode === "rebased_modified") {
+      if (
+        b.mode === "original" ||
+        b.mode === "rebased_identical" ||
+        b.mode === "rebased_modified" ||
+        b.mode === "rebased_mode_changed"
+      ) {
         pr74Mode = b.mode;
       }
       return json({ ok: true, pr74Mode });
@@ -452,6 +469,21 @@ export const createAdminReviewFake = () => {
     }
 
     if (request.method === "GET" && p === "/repos/zeronsh/zeron/pulls/42/files") {
+      const pageNum = Number(url.searchParams.get("page") ?? "1");
+      if (pr42FailPage2) {
+        if (pageNum === 1) {
+          const page1 = Array.from({ length: 100 }, (_, i) => ({
+            filename: `src/file_${i}.ts`,
+            status: "modified",
+            additions: 1,
+            deletions: 0,
+            changes: 1,
+            patch: `@@ -1,1 +1,2 @@\n a\n+b_${i}`
+          }));
+          return json(page1);
+        }
+        return json({ message: "Internal Server Error" }, 500);
+      }
       if (pr42ShiftPending) {
         // Simulate a contributor pushing a new commit right while/after /files is fetched!
         pr42ShiftPending = false;
@@ -468,6 +500,7 @@ export const createAdminReviewFake = () => {
     if (request.method === "GET" && p === `/repos/zeronsh/zeron/commits/${samplePr42.head.sha}`) {
       return json({
         sha: samplePr42.head.sha,
+        parents: [{ sha: samplePr42.base.sha }],
         commit: { message: "Tighten OAuth token check and add audit table" },
         files: sampleFiles42
       });
@@ -483,7 +516,12 @@ export const createAdminReviewFake = () => {
       return json([{ sha: samplePr76.head.sha, commit: { message: samplePr76.title } }]);
     }
     if (request.method === "GET" && p === `/repos/zeronsh/zeron/commits/${samplePr76.head.sha}`) {
-      return json({ sha: samplePr76.head.sha, commit: { message: samplePr76.title }, files: sampleFiles76 });
+      return json({
+        sha: samplePr76.head.sha,
+        parents: [{ sha: samplePr76.base.sha }],
+        commit: { message: samplePr76.title },
+        files: sampleFiles76
+      });
     }
 
     if (request.method === "GET" && p === "/repos/zeronsh/zeron/pulls/74") {
@@ -501,7 +539,12 @@ export const createAdminReviewFake = () => {
       const s = getSamplePr74();
       const hit = s.commits.find((c) => c.sha === sha);
       if (hit) {
-        return json({ sha: hit.sha, commit: { message: hit.subject }, files: hit.files });
+        return json({
+          sha: hit.sha,
+          parents: [{ sha: hit.parentSha }],
+          commit: { message: hit.subject },
+          files: hit.files
+        });
       }
     }
     if (request.method === "GET" && p.startsWith("/repos/zeronsh/zeron/compare/")) {
@@ -513,36 +556,72 @@ export const createAdminReviewFake = () => {
       });
     }
 
+    if (request.method === "GET" && p.startsWith("/repos/zeronsh/zeron/git/trees/")) {
+      const refSha = decodeURIComponent(p.slice("/repos/zeronsh/zeron/git/trees/".length));
+      const textContentMode =
+        refSha === "f111111111111111111111111111111111111111" ||
+        refSha === "f075500044444444444444444444444444444444"
+          ? "100755"
+          : "100644";
+      return json({
+        sha: refSha,
+        truncated: false,
+        tree: [
+          { path: "edge/src/auth.ts", mode: "100644", type: "blob", sha: "blob_auth" },
+          { path: "edge/migrations/0009_audit.sql", mode: "100644", type: "blob", sha: "blob_mig" },
+          { path: "src/aether/js/engine.odin", mode: "100644", type: "blob", sha: "blob_eng" },
+          { path: "src/aether/shell/threads/inbox.odin", mode: "100644", type: "blob", sha: "blob_inb" },
+          { path: "tests/js/engine_wake_test.odin", mode: "100644", type: "blob", sha: "blob_tst" },
+          { path: "src/dom/text_content.odin", mode: textContentMode, type: "blob", sha: "blob_dom" },
+          { path: "bench/pipeline/ratchet.json", mode: "100644", type: "blob", sha: "blob_rat" }
+        ]
+      });
+    }
+
     if (
       request.method === "POST" &&
       (p === "/repos/zeronsh/zeron/pulls/76/reviews" || p === "/repos/zeronsh/zeron/pulls/74/reviews")
     ) {
       const b = (body ?? {}) as { body?: string; event?: string; commit_id?: string };
+      const prNum = p.includes("/76/") ? 76 : 74;
       const id = nextReviewId++;
-      return json({
+      const created = {
         id,
-        html_url: `https://github.com/zeronsh/zeron/pull/${p.includes("/76/") ? 76 : 74}#pullrequestreview-${id}`,
+        html_url: `https://github.com/zeronsh/zeron/pull/${prNum}#pullrequestreview-${id}`,
         state: b.event ?? "COMMENTED",
         body: b.body ?? "",
         commit_id: b.commit_id ?? "",
+        submitted_at: new Date().toISOString(),
         user: { login: "zeronsh[bot]", avatar_url: "https://avatars.githubusercontent.com/u/101?v=4" }
-      });
+      };
+      submittedReviews.push({ prNumber: prNum, review: created });
+      return json(created);
+    }
+
+    if (
+      request.method === "GET" &&
+      (p === "/repos/zeronsh/zeron/pulls/42/reviews" ||
+        p === "/repos/zeronsh/zeron/pulls/76/reviews" ||
+        p === "/repos/zeronsh/zeron/pulls/74/reviews")
+    ) {
+      const prNum = p.includes("/42/") ? 42 : p.includes("/76/") ? 76 : 74;
+      return json(submittedReviews.filter((r) => r.prNumber === prNum).map((r) => r.review));
     }
 
     if (
       request.method === "GET" &&
       (p === "/repos/zeronsh/zeron/issues/76/comments" ||
         p === "/repos/zeronsh/zeron/pulls/76/comments" ||
-        p === "/repos/zeronsh/zeron/pulls/76/reviews" ||
         p === "/repos/zeronsh/zeron/issues/74/comments" ||
-        p === "/repos/zeronsh/zeron/pulls/74/comments" ||
-        p === "/repos/zeronsh/zeron/pulls/74/reviews")
+        p === "/repos/zeronsh/zeron/pulls/74/comments")
     ) {
       return json([]);
     }
 
     if (request.method === "GET" && p.startsWith("/repos/zeronsh/zeron/contents")) {
       const filePath = decodeURIComponent(p.slice("/repos/zeronsh/zeron/contents".length).replace(/^\/+/, ""));
+      const ref = url.searchParams.get("ref") ?? "";
+      const wantsRaw = (request.headers.get("accept") ?? "").includes("raw");
       if (filePath === "" || filePath === "edge/src") {
         return json([
           { name: "auth.ts", path: "edge/src/auth.ts", type: "file", size: 140 },
@@ -550,18 +629,26 @@ export const createAdminReviewFake = () => {
         ]);
       }
       if (filePath === "AGENTS.md") {
-        return json({
-          encoding: "base64",
-          content: b64("Always use constant-time comparisons for tokens.\n")
-        });
+        const text = "Always use constant-time comparisons for tokens.\n";
+        return wantsRaw
+          ? new Response(text, { status: 200, headers: { "content-type": "text/plain" } })
+          : json({ encoding: "base64", content: b64(text) });
       }
       if (filePath === "edge/src/auth.ts") {
-        return json({
-          encoding: "base64",
-          content: b64(
-            "export const verifyToken = (presented: string, expected: string) => {\n  if (!presented) return false;\n  return presented.startsWith(expected.slice(0, 8));\n};\n"
-          )
-        });
+        const text =
+          "export const verifyToken = (presented: string, expected: string) => {\n  if (!presented) return false;\n  return presented.startsWith(expected.slice(0, 8));\n};\n";
+        return wantsRaw
+          ? new Response(text, { status: 200, headers: { "content-type": "text/plain" } })
+          : json({ encoding: "base64", content: b64(text) });
+      }
+      if (filePath === "edge/src/caller.ts") {
+        const text =
+          ref === samplePr42.head.sha
+            ? "export const pinnedHeadCaller = () => verifyToken('PINNED_HEAD_EVIDENCE', 'expected');\n"
+            : "export const pinnedBaseCaller = () => verifyToken('PINNED_BASE_EVIDENCE', 'expected');\n";
+        return wantsRaw
+          ? new Response(text, { status: 200, headers: { "content-type": "text/plain" } })
+          : json({ encoding: "base64", content: b64(text) });
       }
       return json({ message: "Not Found" }, 404);
     }
@@ -571,7 +658,11 @@ export const createAdminReviewFake = () => {
         items: [
           {
             path: "edge/src/auth.ts",
-            text_matches: [{ fragment: "export const verifyToken = (presented: string, expected: string)" }]
+            text_matches: [{ fragment: "DEFAULT_BRANCH_STALE_FRAGMENT_DO_NOT_LEAK" }]
+          },
+          {
+            path: "edge/src/caller.ts",
+            text_matches: [{ fragment: "DEFAULT_BRANCH_CALLER_STALE_GUARD" }]
           }
         ]
       });
@@ -650,13 +741,16 @@ export const createAdminReviewFake = () => {
       const user = resolveUserFromAuth(request.headers.get("authorization") ?? "");
       const login = user?.login ?? "zeronsh[bot]";
       const id = nextReviewId++;
-      return json({
+      const created = {
         id,
         html_url: `https://github.com/zeronsh/zeron/pull/42#pullrequestreview-${id}`,
         state: b.event ?? "COMMENTED",
         body: b.body ?? "",
-        user: { login }
-      });
+        submitted_at: new Date().toISOString(),
+        user: { login, avatar_url: user?.avatar ?? "https://avatars.githubusercontent.com/u/101?v=4" }
+      };
+      submittedReviews.push({ prNumber: 42, review: created });
+      return json(created);
     }
 
     return json({ message: `Unmocked GitHub route ${request.method} ${p}` }, 404);

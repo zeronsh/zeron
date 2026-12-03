@@ -135,6 +135,8 @@ export interface PrFileSummary {
   readonly additions: number;
   readonly deletions: number;
   readonly patch?: string;
+  readonly oldMode?: string | null;
+  readonly newMode?: string | null;
 }
 
 export interface RiskClassification {

@@ -18,6 +18,7 @@ import {
   verifyCookiePayload,
   type AdminActor
 } from "./admin-auth";
+import { ensureAdminHardeningSchema } from "./admin-schema";
 import type { Env } from "./env";
 import { servePagesKit } from "./pages-kit";
 
@@ -699,6 +700,7 @@ export const publishPage = async (
   }
 
   const hash = await sha256Hex(htmlBytes);
+  await ensureAdminHardeningSchema(db);
 
   // Update existing page
   const existingRef = input.pageId?.trim();
@@ -1027,26 +1029,28 @@ export const updatePageSettings = async (
     requestedVisibility = patch.visibility;
   }
 
-  let nextTitle = existing.title;
+  let requestedTitle: string | undefined;
   if (patch.title !== undefined) {
     if (typeof patch.title !== "string" || !patch.title.trim() || patch.title.trim().length > 200) {
       return { ok: false, error: "invalid_title", message: "title must be a non-empty string (<= 200 chars).", status: 400 };
     }
-    nextTitle = patch.title.trim();
+    requestedTitle = patch.title.trim();
   }
 
-  let nextDescription = existing.description;
+  let hasRequestedDescription = false;
+  let requestedDescription: string | null = null;
   if (patch.description !== undefined) {
+    hasRequestedDescription = true;
     if (patch.description === null) {
-      nextDescription = null;
+      requestedDescription = null;
     } else if (typeof patch.description === "string") {
-      nextDescription = patch.description.trim().slice(0, 500) || null;
+      requestedDescription = patch.description.trim().slice(0, 500) || null;
     } else {
       return { ok: false, error: "invalid_description", message: "description must be a string or null.", status: 400 };
     }
   }
 
-  let nextSlug = existing.slug;
+  let requestedSlug: string | undefined;
   if (patch.slug !== undefined) {
     if (typeof patch.slug !== "string") {
       return { ok: false, error: "invalid_slug", message: "slug must be a string.", status: 400 };
@@ -1058,57 +1062,44 @@ export const updatePageSettings = async (
     if (normalized !== existing.slug && (await isSlugTaken(db, normalized, existing.id))) {
       return { ok: false, error: "slug_taken", message: `Slug '${normalized}' is already used by another page.`, status: 409 };
     }
-    nextSlug = normalized;
+    requestedSlug = normalized;
   }
 
-  const visibilityChanged = requestedVisibility !== undefined && requestedVisibility !== existing.visibility;
-  const changed =
-    visibilityChanged ||
-    nextTitle !== existing.title ||
-    nextDescription !== existing.description ||
-    nextSlug !== existing.slug;
+  // Only include explicitly supplied fields in SET so concurrent PATCHes on disjoint fields
+  // (e.g. visibility-only vs description-only) never overwrite each other from stale snapshots.
+  const setClauses: string[] = [];
+  const bindValues: unknown[] = [];
+  const addAssignment = (col: string, val: unknown) => {
+    bindValues.push(val);
+    setClauses.push(`${col} = ?${bindValues.length}`);
+  };
 
-  if (changed) {
-    if (requestedVisibility !== undefined) {
-      await db
-        .prepare(
-          `UPDATE admin_pages
-           SET visibility = ?1, title = ?2, description = ?3, slug = ?4,
-               updated_by_id = ?5, updated_by_email = ?6, updated_by_name = ?7, updated_at = ?8
-           WHERE id = ?9 AND deleted_at IS NULL`
-        )
-        .bind(
-          requestedVisibility,
-          nextTitle,
-          nextDescription,
-          nextSlug,
-          actor.userId,
-          actor.email,
-          actor.name,
-          nowMs,
-          existing.id
-        )
-        .run();
-    } else {
-      await db
-        .prepare(
-          `UPDATE admin_pages
-           SET title = ?1, description = ?2, slug = ?3,
-               updated_by_id = ?4, updated_by_email = ?5, updated_by_name = ?6, updated_at = ?7
-           WHERE id = ?8 AND deleted_at IS NULL`
-        )
-        .bind(
-          nextTitle,
-          nextDescription,
-          nextSlug,
-          actor.userId,
-          actor.email,
-          actor.name,
-          nowMs,
-          existing.id
-        )
-        .run();
-    }
+  const visibilityChanged = requestedVisibility !== undefined && requestedVisibility !== existing.visibility;
+  const titleChanged = requestedTitle !== undefined && requestedTitle !== existing.title;
+  const descriptionChanged = hasRequestedDescription && requestedDescription !== existing.description;
+  const slugChanged = requestedSlug !== undefined && requestedSlug !== existing.slug;
+
+  if (requestedVisibility !== undefined) addAssignment("visibility", requestedVisibility);
+  if (requestedTitle !== undefined) addAssignment("title", requestedTitle);
+  if (hasRequestedDescription) addAssignment("description", requestedDescription);
+  if (requestedSlug !== undefined) addAssignment("slug", requestedSlug);
+
+  if (setClauses.length > 0 && (visibilityChanged || titleChanged || descriptionChanged || slugChanged)) {
+    addAssignment("updated_by_id", actor.userId);
+    addAssignment("updated_by_email", actor.email);
+    addAssignment("updated_by_name", actor.name);
+    addAssignment("updated_at", nowMs);
+    bindValues.push(existing.id);
+    const idParamIdx = bindValues.length;
+
+    await db
+      .prepare(
+        `UPDATE admin_pages
+         SET ${setClauses.join(", ")}
+         WHERE id = ?${idParamIdx} AND deleted_at IS NULL`
+      )
+      .bind(...bindValues)
+      .run();
 
     if (visibilityChanged && requestedVisibility) {
       await recordAudit(
@@ -1121,14 +1112,18 @@ export const updatePageSettings = async (
         nowMs
       );
     }
-    if (nextTitle !== existing.title || nextDescription !== existing.description || nextSlug !== existing.slug) {
+    if (titleChanged || descriptionChanged || slugChanged) {
       await recordAudit(
         db,
         existing.id,
         existing.current_version,
         "update_meta",
         actor,
-        { title: nextTitle, slug: nextSlug },
+        {
+          ...(titleChanged ? { title: requestedTitle } : {}),
+          ...(descriptionChanged ? { description: requestedDescription } : {}),
+          ...(slugChanged ? { slug: requestedSlug } : {})
+        },
         nowMs
       );
     }
@@ -1171,6 +1166,7 @@ export const rollbackPage = async (
     return { ok: false, error: "version_not_found", message: `Version v${version} was not found for this page.`, status: 404 };
   }
 
+  await ensureAdminHardeningSchema(db);
   // Ensure legacy pre-migration versions have immutable versioned asset links populated
   // in the same atomic transaction that switches `current_version`.
   const rollbackStmts: D1PreparedStatement[] = [];
@@ -1319,6 +1315,7 @@ export const uploadPageAsset = async (
     linkedPageId = page.id;
   }
 
+  await ensureAdminHardeningSchema(db);
   const assetId = `as_${randomHex(10)}`;
   const key = pageAssetKey(assetId);
   await blobs.put(key, bytes, { httpMetadata: { contentType: ct } });

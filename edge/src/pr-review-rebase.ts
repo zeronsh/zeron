@@ -8,6 +8,7 @@ import {
   fetchCommitFiles,
   listPullRequestCommits,
   listPullRequestFilesChecked,
+  resolveGitTreeFileModes,
   type GitHubPrCommitRef
 } from "./admin-github";
 import type { PrFileSummary } from "./pr-review-grade";
@@ -48,34 +49,57 @@ const sha256Hex = async (text: string): Promise<string> => {
 };
 
 /**
- * Strip line-number hunk headers (`@@ -a,b +c,d @@ ...`) and diff file metadata
- * while keeping EVERY surrounding context line (` `), added line (`+`), and
- * deleted line (`-`) verbatim.
+ * Strip file-header preamble metadata ONLY outside unified diff hunks and normalize
+ * `@@ -a,b +c,d @@` line-number headers to `@@`, while keeping EVERY hunk line
+ * (context ` `, added `+`, deleted `-`, no-newline `\`) verbatim — including added or
+ * deleted content lines that happen to start with `--- ` or `+++ `.
  *
  * Keeping context lines is intentionally stricter than ignoring them: if the
  * new rebase target modified code adjacent to the PR's hunks, the context lines
  * change and the patch-ID will NOT match (triggering a real re-review).
  */
-export const normalizeUnifiedPatch = (patch: string): string =>
-  patch
-    .replace(/\r\n/g, "\n")
+export const normalizeUnifiedPatch = (patch: string): string => {
+  const lines = patch.replace(/\r\n/g, "\n").split("\n");
+  const out: string[] = [];
+  let inHunk = false;
+  for (const line of lines) {
+    if (/^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@/.test(line)) {
+      inHunk = true;
+      out.push("@@");
+      continue;
+    }
+    if (!inHunk) {
+      if (
+        line.startsWith("diff --git ") ||
+        line.startsWith("index ") ||
+        line.startsWith("--- ") ||
+        line.startsWith("+++ ")
+      ) {
+        continue;
+      }
+      out.push(line);
+      continue;
+    }
+    out.push(line);
+  }
+  return out.join("\n");
+};
+
+const hasVerifiableHunkContent = (normalizedPatch: string): boolean =>
+  normalizedPatch
     .split("\n")
-    .filter(
-      (line) =>
-        !/^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@/.test(line) &&
-        !line.startsWith("diff --git ") &&
-        !line.startsWith("index ") &&
-        !line.startsWith("--- ") &&
-        !line.startsWith("+++ ")
-    )
-    .join("\n");
+    .some((line) => line.startsWith("+") || line.startsWith("-") || line.startsWith(" "));
 
 /**
- * Compute a deterministic SHA-256 canonical patch ID for a list of changed files.
- * Fails closed (`null`) if the file list is empty or if any modified file lacks
- * a text patch (binary file or GitHub API truncation).
+ * Compute a deterministic SHA-256 canonical patch ID (`v2:<hex>`) for a list of changed files.
+ * Fails closed (`null`) if the file list is empty, if any file lacks verifiable hunk content
+ * (binary file, mode-only diff, or GitHub API truncation), or (when `requireModes` is true)
+ * if verified Git tree file modes are unavailable.
  */
-export const computeFilesPatchId = async (files: readonly PrFileSummary[]): Promise<string | null> => {
+export const computeFilesPatchId = async (
+  files: readonly PrFileSummary[],
+  options?: { readonly requireModes?: boolean }
+): Promise<string | null> => {
   if (files.length === 0 || files.length > MAX_PR_FILES_FOR_PATCH_ID) return null;
 
   const sorted = [...files].sort(
@@ -92,21 +116,76 @@ export const computeFilesPatchId = async (files: readonly PrFileSummary[]): Prom
       return null;
     }
     const normalized = normalizeUnifiedPatch(f.patch);
-    if (normalized.trim().length === 0) {
+    if (!hasVerifiableHunkContent(normalized)) {
       // Empty patch provides no verifiable file content diff — fail closed.
       return null;
     }
+    const includeMode = options?.requireModes || f.oldMode !== undefined || f.newMode !== undefined;
+    if (options?.requireModes) {
+      const status = f.status.toLowerCase();
+      if (status === "added") {
+        if (!f.newMode) return null;
+      } else if (status === "removed") {
+        if (!f.oldMode) return null;
+      } else {
+        if (!f.oldMode || !f.newMode) return null;
+      }
+    }
+    const modeLine = includeMode ? `\nMODE ${f.oldMode ?? "none"} -> ${f.newMode ?? "none"}` : "";
     const renameFrom = f.previousFilename ? `${f.previousFilename} -> ` : "";
-    blocks.push(`FILE ${f.status} ${renameFrom}${f.filename}\n${normalized}`);
+    blocks.push(`FILE ${f.status} ${renameFrom}${f.filename}${modeLine}\n${normalized}`);
   }
 
-  return sha256Hex(blocks.join("\n---FILE---\n"));
+  return `v2:${await sha256Hex(blocks.join("\n---FILE---\n"))}`;
+};
+
+const attachFileModesForDiff = async (
+  token: string,
+  repo: string,
+  oldRefSha: string,
+  newRefSha: string,
+  files: readonly PrFileSummary[]
+): Promise<
+  | { readonly ok: true; readonly files: readonly PrFileSummary[] }
+  | { readonly ok: false; readonly error: string }
+> => {
+  if (!oldRefSha || !newRefSha) {
+    return { ok: false, error: "Missing base or head SHA for file mode verification" };
+  }
+  const oldPaths: string[] = [];
+  const newPaths: string[] = [];
+  for (const f of files) {
+    const status = f.status.toLowerCase();
+    if (status !== "added") {
+      oldPaths.push(f.previousFilename ?? f.filename);
+    }
+    if (status !== "removed") {
+      newPaths.push(f.filename);
+    }
+  }
+  const [oldModesRes, newModesRes] = await Promise.all([
+    resolveGitTreeFileModes(token, repo, oldRefSha, oldPaths),
+    resolveGitTreeFileModes(token, repo, newRefSha, newPaths)
+  ]);
+  if (!oldModesRes.ok) return oldModesRes;
+  if (!newModesRes.ok) return newModesRes;
+
+  const enriched: PrFileSummary[] = files.map((f) => {
+    const status = f.status.toLowerCase();
+    const oldPath = (f.previousFilename ?? f.filename).replace(/^\/+/, "");
+    const newPath = f.filename.replace(/^\/+/, "");
+    const oldMode = status === "added" ? null : (oldModesRes.modes.get(oldPath) ?? null);
+    const newMode = status === "removed" ? null : (newModesRes.modes.get(newPath) ?? null);
+    return { ...f, oldMode, newMode };
+  });
+  return { ok: true, files: enriched };
 };
 
 const computeCommitFingerprints = async (
   token: string,
   repo: string,
-  commits: readonly GitHubPrCommitRef[]
+  commits: readonly GitHubPrCommitRef[],
+  baseSha?: string
 ): Promise<
   | { readonly ok: true; readonly fingerprints: readonly CommitPatchFingerprint[] }
   | { readonly ok: false; readonly reason: string }
@@ -125,18 +204,39 @@ const computeCommitFingerprints = async (
     const slice = commits.slice(i, i + batchSize);
     const results = await Promise.all(
       slice.map(async (c, offset) => {
+        const idx = i + offset;
         const res = await fetchCommitFiles(token, repo, c.sha);
         if (!res.ok) return { ok: false as const, reason: res.error };
-        const patchId = await computeFilesPatchId(res.files);
+        if (res.parentShas.length > 1) {
+          return {
+            ok: false as const,
+            reason: `commit ${c.sha.slice(0, 8)} is a merge commit; rebase carry requires linear commits`
+          };
+        }
+        const parentSha = res.parentShas[0] ?? (idx === 0 ? baseSha : commits[idx - 1]?.sha) ?? "";
+        if (!parentSha) {
+          return {
+            ok: false as const,
+            reason: `commit ${c.sha.slice(0, 8)} is missing parent SHA for mode verification`
+          };
+        }
+        const withModes = await attachFileModesForDiff(token, repo, parentSha, c.sha, res.files);
+        if (!withModes.ok) {
+          return {
+            ok: false as const,
+            reason: `commit ${c.sha.slice(0, 8)} mode verification unavailable: ${withModes.error}`
+          };
+        }
+        const patchId = await computeFilesPatchId(withModes.files, { requireModes: true });
         if (!patchId) {
           return {
             ok: false as const,
-            reason: `commit ${c.sha.slice(0, 8)} has binary/omitted patch or empty diff`
+            reason: `commit ${c.sha.slice(0, 8)} has binary/omitted patch, missing mode, or empty diff`
           };
         }
         return {
           ok: true as const,
-          index: i + offset,
+          index: idx,
           fp: {
             sha: c.sha,
             patchId,
@@ -160,45 +260,76 @@ export const computePrRebaseSignature = async (
   repo: string,
   prNumber: number,
   existingFiles?: readonly PrFileSummary[],
-  options?: { readonly expectedHeadSha?: string }
+  options?: {
+    readonly expectedHeadSha?: string;
+    readonly baseSha?: string;
+    readonly expectedFileCount?: number;
+  }
 ): Promise<PrRebaseSignature> => {
+  if (
+    existingFiles &&
+    typeof options?.expectedFileCount === "number" &&
+    existingFiles.length !== options.expectedFileCount
+  ) {
+    return {
+      diffPatchId: null,
+      commitPatchIds: [],
+      incompleteReason: `Incomplete PR file list (${existingFiles.length} of ${options.expectedFileCount})`
+    };
+  }
+
   const [commitsRes, filesRes] = await Promise.all([
     listPullRequestCommits(token, repo, prNumber, MAX_REBASE_COMMITS),
     existingFiles
       ? Promise.resolve({ ok: true as const, files: existingFiles })
-      : listPullRequestFilesChecked(token, repo, prNumber)
+      : listPullRequestFilesChecked(token, repo, prNumber, 10, options?.expectedFileCount)
   ]);
 
-  const diffPatchId = filesRes.ok ? await computeFilesPatchId(filesRes.files) : null;
-  if (!diffPatchId) {
+  if (!filesRes.ok) {
     return {
       diffPatchId: null,
       commitPatchIds: [],
-      incompleteReason: filesRes.ok
-        ? "PR diff contains binary or truncated patches"
-        : filesRes.error
+      incompleteReason: filesRes.error
     };
   }
   if (!commitsRes.ok) {
     return {
-      diffPatchId,
+      diffPatchId: null,
       commitPatchIds: [],
       incompleteReason: commitsRes.error
     };
   }
 
-  if (options?.expectedHeadSha) {
-    const tipSha = commitsRes.commits[commitsRes.commits.length - 1]?.sha;
-    if (!tipSha || tipSha !== options.expectedHeadSha) {
-      return {
-        diffPatchId: null,
-        commitPatchIds: [],
-        incompleteReason: "PR head SHA changed while computing rebase signature"
-      };
-    }
+  const tipSha = commitsRes.commits[commitsRes.commits.length - 1]?.sha ?? "";
+  if (options?.expectedHeadSha && (!tipSha || tipSha !== options.expectedHeadSha)) {
+    return {
+      diffPatchId: null,
+      commitPatchIds: [],
+      incompleteReason: "PR head SHA changed while computing rebase signature"
+    };
   }
 
-  const fps = await computeCommitFingerprints(token, repo, commitsRes.commits);
+  const headShaForModes = options?.expectedHeadSha || tipSha;
+  const baseShaForModes = options?.baseSha || "";
+  const withModes = await attachFileModesForDiff(token, repo, baseShaForModes, headShaForModes, filesRes.files);
+  if (!withModes.ok) {
+    return {
+      diffPatchId: null,
+      commitPatchIds: [],
+      incompleteReason: `PR file mode metadata unavailable: ${withModes.error}`
+    };
+  }
+
+  const diffPatchId = await computeFilesPatchId(withModes.files, { requireModes: true });
+  if (!diffPatchId) {
+    return {
+      diffPatchId: null,
+      commitPatchIds: [],
+      incompleteReason: "PR diff contains binary, mode-incomplete, or truncated patches"
+    };
+  }
+
+  const fps = await computeCommitFingerprints(token, repo, commitsRes.commits, baseShaForModes);
   if (!fps.ok) {
     return {
       diffPatchId,
@@ -215,7 +346,7 @@ export const computePrRebaseSignature = async (
 
 /**
  * Fallback signature builder using GitHub Compare API for prior reviews
- * recorded before `diff_patch_id` / `commit_patch_ids_json` columns existed.
+ * recorded before `diff_patch_id` / `commit_patch_ids_json` columns (or v2 mode hashes) existed.
  */
 export const computeCompareRebaseSignature = async (
   token: string,
@@ -230,15 +361,23 @@ export const computeCompareRebaseSignature = async (
   if (!cmp.ok) {
     return { diffPatchId: null, commitPatchIds: [], incompleteReason: cmp.error };
   }
-  const diffPatchId = await computeFilesPatchId(cmp.files);
+  const withModes = await attachFileModesForDiff(token, repo, baseSha, headSha, cmp.files);
+  if (!withModes.ok) {
+    return {
+      diffPatchId: null,
+      commitPatchIds: [],
+      incompleteReason: `Prior PR file mode metadata unavailable: ${withModes.error}`
+    };
+  }
+  const diffPatchId = await computeFilesPatchId(withModes.files, { requireModes: true });
   if (!diffPatchId) {
     return {
       diffPatchId: null,
       commitPatchIds: [],
-      incompleteReason: "Prior PR compare diff contains binary or truncated patches"
+      incompleteReason: "Prior PR compare diff contains binary, mode-incomplete, or truncated patches"
     };
   }
-  const fps = await computeCommitFingerprints(token, repo, cmp.commits);
+  const fps = await computeCommitFingerprints(token, repo, cmp.commits, baseSha);
   if (!fps.ok) {
     return { diffPatchId, commitPatchIds: [], incompleteReason: fps.reason };
   }

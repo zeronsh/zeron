@@ -1037,13 +1037,16 @@ export const tryCarryReviewAcrossRebaseService = async (
 
   let currentHeadSha = options.headSha?.trim() || "";
   let currentBaseSha = options.baseSha?.trim() || "";
-  if (!currentHeadSha) {
-    const fetched = await fetchSinglePullRequest(bot.token, options.repo, options.prNumber);
-    if (!fetched.ok) return { carried: false, reason: fetched.error };
-    await upsertSyncedPr(env.ERRORS_DB, options.repo, fetched.pr, nowMs);
-    currentHeadSha = fetched.pr.headSha;
-    currentBaseSha = fetched.pr.baseSha;
+  let currentChangedFiles: number | undefined;
+  const fetched = await fetchSinglePullRequest(bot.token, options.repo, options.prNumber);
+  if (!fetched.ok) return { carried: false, reason: fetched.error };
+  await upsertSyncedPr(env.ERRORS_DB, options.repo, fetched.pr, nowMs);
+  if (!currentHeadSha) currentHeadSha = fetched.pr.headSha;
+  if (!currentBaseSha) currentBaseSha = fetched.pr.baseSha;
+  if (fetched.pr.headSha !== currentHeadSha || fetched.pr.baseSha !== currentBaseSha) {
+    return { carried: false, reason: "PR head or base revision moved before rebase verification." };
   }
+  currentChangedFiles = fetched.pr.changedFiles;
 
   if (!currentHeadSha) {
     return { carried: false, reason: "Could not determine current PR head commit SHA." };
@@ -1085,7 +1088,11 @@ export const tryCarryReviewAcrossRebaseService = async (
     diffPatchId: prior.diff_patch_id ?? null,
     commitPatchIds: safeJson<CommitPatchFingerprint[]>(prior.commit_patch_ids_json, [])
   };
-  if (!priorSig.diffPatchId || priorSig.commitPatchIds.length === 0) {
+  const hasV2Prior =
+    Boolean(priorSig.diffPatchId?.startsWith("v2:")) &&
+    priorSig.commitPatchIds.length > 0 &&
+    priorSig.commitPatchIds.every((c) => c.patchId.startsWith("v2:"));
+  if (!hasV2Prior) {
     priorSig = await computeCompareRebaseSignature(
       bot.token,
       options.repo,
@@ -1107,14 +1114,19 @@ export const tryCarryReviewAcrossRebaseService = async (
     options.repo,
     options.prNumber,
     undefined,
-    { expectedHeadSha: currentHeadSha }
+    {
+      expectedHeadSha: currentHeadSha,
+      baseSha: currentBaseSha,
+      expectedFileCount: currentChangedFiles
+    }
   );
   // Recheck PR head/base after PR-number endpoints to ensure files and commits belong to one immutable revision.
   const verifyPr = await fetchSinglePullRequest(bot.token, options.repo, options.prNumber);
   if (
     !verifyPr.ok ||
     verifyPr.pr.headSha !== currentHeadSha ||
-    (currentBaseSha && verifyPr.pr.baseSha !== currentBaseSha)
+    verifyPr.pr.baseSha !== currentBaseSha ||
+    verifyPr.pr.changedFiles !== currentChangedFiles
   ) {
     return { carried: false, reason: "PR head or base revision moved during rebase verification." };
   }

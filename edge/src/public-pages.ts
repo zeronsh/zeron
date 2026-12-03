@@ -11,6 +11,7 @@
  *   sandboxed iframe (`/r/<slug>`).
  */
 import { pageAssetKey, pageBlobKey, publicPagesOrigin, serveSandboxedPageHtml } from "./admin-pages";
+import { ensureAdminHardeningSchema } from "./admin-schema";
 import type { Env } from "./env";
 import { servePagesKit } from "./pages-kit";
 
@@ -313,6 +314,7 @@ export const handlePublicPagesHost = async (
 
   // GET /a/:assetId — uploaded media assets, strictly gated by active public page's live version
   if (parts.length === 2 && parts[0] === "a" && parts[1] && /^as_[a-f0-9]{12,32}$/.test(parts[1])) {
+    await ensureAdminHardeningSchema(env.ERRORS_DB);
     const assetRow = await env.ERRORS_DB.prepare(
       `SELECT a.id, a.content_type, a.r2_key, a.created_at
        FROM admin_page_assets a

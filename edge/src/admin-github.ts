@@ -964,29 +964,47 @@ export const listPullRequestFilesChecked = async (
   token: string,
   repo: string,
   prNumber: number,
-  maxPages = 3
+  maxPages = 10,
+  expectedCount?: number
 ): Promise<
   | { readonly ok: true; readonly files: readonly PrFileSummary[] }
   | { readonly ok: false; readonly error: string }
 > => {
   const out: PrFileSummary[] = [];
   for (let page = 1; page <= maxPages; page++) {
-    const resp = await fetch(
-      `${GITHUB_API}/repos/${repo}/pulls/${prNumber}/files?per_page=100&page=${page}`,
-      { headers: ghHeaders(token), signal: AbortSignal.timeout(GITHUB_READ_TIMEOUT_MS) }
-    );
-    if (!resp.ok) {
-      if (page === 1) {
-        return { ok: false, error: `GitHub diff fetch failed (HTTP ${resp.status})` };
-      }
-      break;
+    let resp: Response;
+    try {
+      resp = await fetch(
+        `${GITHUB_API}/repos/${repo}/pulls/${prNumber}/files?per_page=100&page=${page}`,
+        { headers: ghHeaders(token), signal: AbortSignal.timeout(GITHUB_READ_TIMEOUT_MS) }
+      );
+    } catch (err) {
+      return {
+        ok: false,
+        error: `GitHub diff fetch failed on page ${page}: ${err instanceof Error ? err.message : String(err)}`
+      };
     }
-    const items = (await resp.json().catch(() => [])) as unknown;
-    if (!Array.isArray(items) || items.length === 0) break;
+    if (!resp.ok) {
+      return { ok: false, error: `GitHub diff fetch failed on page ${page} (HTTP ${resp.status})` };
+    }
+    let items: unknown;
+    try {
+      items = await resp.json();
+    } catch {
+      return { ok: false, error: `GitHub diff returned invalid JSON on page ${page}` };
+    }
+    if (!Array.isArray(items)) {
+      return { ok: false, error: `GitHub diff returned non-array payload on page ${page}` };
+    }
+    if (items.length === 0) break;
     for (const raw of items) {
-      if (typeof raw !== "object" || raw === null) continue;
+      if (typeof raw !== "object" || raw === null) {
+        return { ok: false, error: `GitHub diff returned malformed file entry on page ${page}` };
+      }
       const f = raw as Record<string, unknown>;
-      if (typeof f.filename !== "string") continue;
+      if (typeof f.filename !== "string" || !f.filename) {
+        return { ok: false, error: `GitHub diff returned file entry without filename on page ${page}` };
+      }
       out.push({
         filename: f.filename,
         ...(typeof f.previous_filename === "string" ? { previousFilename: f.previous_filename } : {}),
@@ -996,7 +1014,23 @@ export const listPullRequestFilesChecked = async (
         ...(typeof f.patch === "string" ? { patch: f.patch } : {})
       });
     }
-    if (items.length < 100) break;
+    const linkHeader = resp.headers.get("link") ?? "";
+    const hasNextLink = /rel="next"/i.test(linkHeader);
+    if (items.length < 100 && !hasNextLink) break;
+    if (page === maxPages) {
+      if (hasNextLink || typeof expectedCount !== "number" || out.length < expectedCount) {
+        return {
+          ok: false,
+          error: `GitHub diff exceeded ${maxPages * 100}-file pagination budget (loaded ${out.length}${typeof expectedCount === "number" ? ` of ${expectedCount}` : ""})`
+        };
+      }
+    }
+  }
+  if (typeof expectedCount === "number" && expectedCount >= 0 && out.length !== expectedCount) {
+    return {
+      ok: false,
+      error: `Incomplete GitHub diff: expected ${expectedCount} changed file(s), received ${out.length}`
+    };
   }
   return { ok: true, files: out };
 };
@@ -1005,7 +1039,7 @@ export const listPullRequestFiles = async (
   token: string,
   repo: string,
   prNumber: number,
-  maxPages = 3
+  maxPages = 10
 ): Promise<readonly PrFileSummary[]> => {
   const res = await listPullRequestFilesChecked(token, repo, prNumber, maxPages);
   return res.ok ? res.files : [];
@@ -1082,7 +1116,12 @@ export const fetchCommitFiles = async (
   repo: string,
   sha: string
 ): Promise<
-  | { readonly ok: true; readonly files: readonly PrFileSummary[]; readonly subject: string }
+  | {
+      readonly ok: true;
+      readonly files: readonly PrFileSummary[];
+      readonly subject: string;
+      readonly parentShas: readonly string[];
+    }
   | { readonly ok: false; readonly error: string }
 > => {
   const resp = await fetch(
@@ -1104,7 +1143,137 @@ export const fetchCommitFiles = async (
     typeof body.commit === "object" && body.commit !== null ? (body.commit as Record<string, unknown>) : undefined;
   const msg = typeof commitObj?.message === "string" ? commitObj.message : "";
   const subject = msg.split(/\r?\n/)[0]?.trim().slice(0, 140) ?? "";
-  return { ok: true, files: parseRawCommitFiles(body.files), subject };
+  const parentShas = Array.isArray(body.parents)
+    ? body.parents
+        .map((p) => (typeof p === "object" && p !== null && typeof (p as Record<string, unknown>).sha === "string" ? (p as Record<string, unknown>).sha as string : ""))
+        .filter(Boolean)
+    : [];
+  return { ok: true, files: parseRawCommitFiles(body.files), subject, parentShas };
+};
+
+interface GitTreeEntry {
+  readonly path: string;
+  readonly mode: string;
+  readonly type: string;
+  readonly sha: string;
+}
+
+const fetchGitTreeEntries = async (
+  token: string,
+  repo: string,
+  treeOrCommitRef: string,
+  recursive: boolean
+): Promise<
+  | { readonly ok: true; readonly entries: readonly GitTreeEntry[]; readonly truncated: boolean }
+  | { readonly ok: false; readonly error: string }
+> => {
+  const resp = await fetch(
+    `${GITHUB_API}/repos/${repo}/git/trees/${encodeURIComponent(treeOrCommitRef)}${recursive ? "?recursive=1" : ""}`,
+    { headers: ghHeaders(token), signal: AbortSignal.timeout(GITHUB_READ_TIMEOUT_MS) }
+  ).catch(() => null);
+  if (!resp?.ok) {
+    return {
+      ok: false,
+      error: `GitHub git tree ${treeOrCommitRef.slice(0, 8)} fetch failed (HTTP ${resp?.status ?? "network"})`
+    };
+  }
+  const body = (await resp.json().catch(() => null)) as Record<string, unknown> | null;
+  if (!body || !Array.isArray(body.tree)) {
+    return { ok: false, error: `GitHub git tree ${treeOrCommitRef.slice(0, 8)} returned invalid payload` };
+  }
+  const entries: GitTreeEntry[] = [];
+  for (const raw of body.tree) {
+    if (typeof raw !== "object" || raw === null) continue;
+    const e = raw as Record<string, unknown>;
+    if (typeof e.path === "string" && typeof e.mode === "string") {
+      entries.push({
+        path: e.path,
+        mode: e.mode,
+        type: typeof e.type === "string" ? e.type : "blob",
+        sha: typeof e.sha === "string" ? e.sha : ""
+      });
+    }
+  }
+  return { ok: true, entries, truncated: body.truncated === true };
+};
+
+/**
+ * Resolve exact Git tree file modes (e.g. `100644`, `100755`, `120000`) for a set
+ * of paths at a specific commit/tree SHA. Uses recursive tree fetch first, falling back
+ * to non-recursive directory tree traversal when a huge repo marks `truncated: true`.
+ * Fails closed (`ok: false`) if tree metadata cannot be verified.
+ */
+export const resolveGitTreeFileModes = async (
+  token: string,
+  repo: string,
+  refSha: string,
+  paths: readonly string[]
+): Promise<
+  | { readonly ok: true; readonly modes: ReadonlyMap<string, string | null> }
+  | { readonly ok: false; readonly error: string }
+> => {
+  const uniquePaths = Array.from(new Set(paths.map((p) => p.replace(/^\/+/, "")).filter(Boolean)));
+  if (uniquePaths.length === 0) return { ok: true, modes: new Map() };
+  if (!refSha) return { ok: false, error: "Missing ref SHA for git tree mode resolution" };
+
+  const recursiveRes = await fetchGitTreeEntries(token, repo, refSha, true);
+  if (!recursiveRes.ok) return recursiveRes;
+
+  const modes = new Map<string, string | null>();
+  if (!recursiveRes.truncated) {
+    const byPath = new Map<string, string>();
+    for (const e of recursiveRes.entries) {
+      byPath.set(e.path, e.mode);
+    }
+    for (const p of uniquePaths) {
+      modes.set(p, byPath.get(p) ?? null);
+    }
+    return { ok: true, modes };
+  }
+
+  // Fallback for truncated huge-repo trees: walk only the directories along each requested path.
+  const dirCache = new Map<string, readonly GitTreeEntry[]>();
+  const loadDir = async (treeSha: string): Promise<readonly GitTreeEntry[] | null> => {
+    const cached = dirCache.get(treeSha);
+    if (cached) return cached;
+    const res = await fetchGitTreeEntries(token, repo, treeSha, false);
+    if (!res.ok) return null;
+    dirCache.set(treeSha, res.entries);
+    return res.entries;
+  };
+
+  const rootRes = await fetchGitTreeEntries(token, repo, refSha, false);
+  if (!rootRes.ok) return rootRes;
+  dirCache.set(refSha, rootRes.entries);
+
+  for (const fullPath of uniquePaths) {
+    const segments = fullPath.split("/").filter(Boolean);
+    let currentEntries: readonly GitTreeEntry[] | null = rootRes.entries;
+    let resolvedMode: string | null = null;
+    for (let i = 0; i < segments.length; i++) {
+      if (!currentEntries) {
+        return { ok: false, error: `Failed to traverse git tree at ${refSha.slice(0, 8)} for ${fullPath}` };
+      }
+      const seg = segments[i]!;
+      const hit = currentEntries.find((e) => e.path === seg);
+      if (!hit) {
+        resolvedMode = null;
+        break;
+      }
+      if (i === segments.length - 1) {
+        resolvedMode = hit.mode;
+        break;
+      }
+      if (hit.type !== "tree" || !hit.sha) {
+        resolvedMode = null;
+        break;
+      }
+      currentEntries = await loadDir(hit.sha);
+    }
+    modes.set(fullPath, resolvedMode);
+  }
+
+  return { ok: true, modes };
 };
 
 export const compareRepoCommits = async (
@@ -1452,6 +1621,75 @@ export const postGitHubInlineComment = async (
     login: typeof user.login === "string" ? user.login : "unknown",
     avatarUrl: typeof user.avatar_url === "string" ? user.avatar_url : null
   };
+};
+
+export const findGitHubPullReviewByMarker = async (
+  token: string,
+  repo: string,
+  prNumber: number,
+  marker: string
+): Promise<
+  | {
+      readonly ok: true;
+      readonly found:
+        | {
+            readonly id: number;
+            readonly htmlUrl: string | null;
+            readonly login: string;
+            readonly avatarUrl: string | null;
+            readonly state: string;
+            readonly submittedAt: number;
+          }
+        | null;
+    }
+  | { readonly ok: false; readonly error: string }
+> => {
+  for (let page = 1; page <= 5; page++) {
+    let resp: Response;
+    try {
+      resp = await fetch(
+        `${GITHUB_API}/repos/${repo}/pulls/${prNumber}/reviews?per_page=100&page=${page}`,
+        { headers: ghHeaders(token), signal: AbortSignal.timeout(GITHUB_READ_TIMEOUT_MS) }
+      );
+    } catch (err) {
+      return {
+        ok: false,
+        error: `GitHub reviews lookup failed: ${err instanceof Error ? err.message : String(err)}`
+      };
+    }
+    if (!resp.ok) {
+      return { ok: false, error: `GitHub reviews lookup failed (HTTP ${resp.status})` };
+    }
+    const items = (await resp.json().catch(() => null)) as unknown;
+    if (!Array.isArray(items)) {
+      return { ok: false, error: "GitHub reviews lookup returned invalid payload" };
+    }
+    for (const raw of items) {
+      if (typeof raw !== "object" || raw === null) continue;
+      const r = raw as Record<string, unknown>;
+      const body = typeof r.body === "string" ? r.body : "";
+      if (body.includes(marker) && typeof r.id === "number") {
+        const user = (typeof r.user === "object" && r.user !== null ? r.user : {}) as Record<string, unknown>;
+        const submittedMs =
+          typeof r.submitted_at === "string" && Number.isFinite(Date.parse(r.submitted_at))
+            ? Date.parse(r.submitted_at)
+            : Date.now();
+        return {
+          ok: true,
+          found: {
+            id: r.id,
+            htmlUrl: typeof r.html_url === "string" ? r.html_url : null,
+            login: typeof user.login === "string" ? user.login : "zeronsh[bot]",
+            avatarUrl: typeof user.avatar_url === "string" ? user.avatar_url : null,
+            state: typeof r.state === "string" ? r.state : "COMMENTED",
+            submittedAt: submittedMs
+          }
+        };
+      }
+    }
+    if (items.length < 100) break;
+  }
+  return { ok: true, found: null };
 };
 
 export const submitGitHubPullReview = async (

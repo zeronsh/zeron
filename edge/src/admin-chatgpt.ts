@@ -30,6 +30,7 @@ import {
   type AdminActor
 } from "./admin-auth";
 import { openAdminSecret, sealAdminSecret, sha256Base64Url } from "./admin-crypto";
+import { ensureAdminHardeningSchema } from "./admin-schema";
 import type { Env } from "./env";
 
 export const OPENAI_ISSUER = "https://auth.openai.com";
@@ -193,37 +194,45 @@ const buildChatGptRowId = (ownerUserId: string, payload: ChatGptSealedPayload): 
 };
 
 let ensuredPoolStatsDb: WeakSet<D1Database> | undefined;
-let ensuredRefreshLocksDb: WeakSet<D1Database> | undefined;
 
-const REFRESH_LEASE_MS = 25_000;
+const REFRESH_LEASE_MS = 30_000;
+const REFRESH_FETCH_TIMEOUT_MS = 12_000;
+const REFRESH_BODY_TIMEOUT_MS = 4_000;
+const REFRESH_UNKNOWN_HOLD_MS = 5_000;
 const REFRESH_WAIT_POLL_MS = 250;
 const REFRESH_WAIT_MAX_ATTEMPTS = 16;
 
 const waitMs = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
+const readJsonWithTimeout = async (
+  resp: Response,
+  timeoutMs: number
+): Promise<Record<string, unknown> | undefined> => {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const timed = await Promise.race([
+      resp.json().catch(() => undefined) as Promise<Record<string, unknown> | undefined>,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error("REFRESH_BODY_TIMEOUT")), timeoutMs);
+      })
+    ]);
+    return timed;
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+};
+
 const ensureRefreshLocksTable = async (env: Env): Promise<void> => {
   if (!env.ERRORS_DB) return;
-  if (!ensuredRefreshLocksDb) ensuredRefreshLocksDb = new WeakSet<D1Database>();
-  if (ensuredRefreshLocksDb.has(env.ERRORS_DB)) return;
-  try {
-    await env.ERRORS_DB.prepare(
-      `CREATE TABLE IF NOT EXISTS admin_refresh_locks (
-         connection_id TEXT PRIMARY KEY,
-         owner_id TEXT NOT NULL,
-         expires_at INTEGER NOT NULL
-       )`
-    ).run();
-    ensuredRefreshLocksDb.add(env.ERRORS_DB);
-  } catch {
-    // Best-effort; migration 0009 creates this table eagerly.
-  }
+  await ensureAdminHardeningSchema(env.ERRORS_DB);
 };
 
 const tryAcquireRefreshLease = async (
   db: D1Database,
   connectionId: string,
   ownerId: string,
-  nowMs: number
+  nowMs: number,
+  leaseMs = REFRESH_LEASE_MS
 ): Promise<boolean> => {
   const res = await db
     .prepare(
@@ -234,7 +243,7 @@ const tryAcquireRefreshLease = async (
          expires_at = excluded.expires_at
        WHERE admin_refresh_locks.expires_at <= ?4`
     )
-    .bind(connectionId, ownerId, nowMs + REFRESH_LEASE_MS, nowMs)
+    .bind(connectionId, ownerId, nowMs + leaseMs, nowMs)
     .run();
   if ((res.meta?.changes ?? 0) < 1) return false;
   const check = await db
@@ -242,6 +251,24 @@ const tryAcquireRefreshLease = async (
     .bind(connectionId)
     .first<{ owner_id: string }>();
   return check?.owner_id === ownerId;
+};
+
+const renewRefreshLease = async (
+  db: D1Database,
+  connectionId: string,
+  ownerId: string,
+  nowMs: number,
+  leaseMs = REFRESH_LEASE_MS
+): Promise<boolean> => {
+  const res = await db
+    .prepare(
+      `UPDATE admin_refresh_locks
+       SET expires_at = ?1
+       WHERE connection_id = ?2 AND owner_id = ?3 AND expires_at > ?4`
+    )
+    .bind(nowMs + leaseMs, connectionId, ownerId, nowMs)
+    .run();
+  return (res.meta?.changes ?? 0) === 1;
 };
 
 const releaseRefreshLease = async (db: D1Database, connectionId: string, ownerId: string): Promise<void> => {
@@ -817,6 +844,7 @@ export const refreshStoredChatGptToken = async (
     return { ok: false, error: "ChatGPT token refresh is already in progress; please retry." };
   }
 
+  let holdLeaseOnUnknownOutcome = false;
   try {
     // Re-read authoritative row under the per-connection lease so we never use a stale refresh token.
     const row = await readConnectionRow();
@@ -828,7 +856,7 @@ export const refreshStoredChatGptToken = async (
     if (!current) return { ok: false, error: "Stored ChatGPT credentials could not be decrypted" };
 
     // If another worker already committed a refreshed token right before we acquired the lease, reuse it.
-    if (row.updated_at !== initialRow.updated_at && isFreshEnough(current, nowMs)) {
+    if (row.updated_at !== initialRow.updated_at && isFreshEnough(current, currentNowMs())) {
       return { ok: true, connectionId: row.id, payload: current };
     }
     if (options?.staleAccessToken && current.accessToken !== options.staleAccessToken) {
@@ -836,42 +864,76 @@ export const refreshStoredChatGptToken = async (
     }
     if (!current.refreshToken) return { ok: false, error: "No refresh token available; sign in again" };
 
-    const isSiwc = current.authMethod === "siwc";
-    let resp: Response;
-    if (isSiwc) {
-      const clientId = current.siwcClientId?.trim() || env.OPENAI_SIWC_CLIENT_ID?.trim();
-      if (!clientId) {
-        return { ok: false, error: "Sign in with ChatGPT client_id is missing; reconnect this account." };
-      }
-      const form = new URLSearchParams({
-        grant_type: "refresh_token",
-        refresh_token: current.refreshToken,
-        client_id: clientId,
-        resource: SIWC_RESOURCE
-      });
-      if (env.OPENAI_SIWC_CLIENT_SECRET?.trim() && env.OPENAI_SIWC_CLIENT_ID?.trim() === clientId) {
-        form.set("client_secret", env.OPENAI_SIWC_CLIENT_SECRET.trim());
-      }
-      resp = await fetch(SIWC_TOKEN_URL, {
-        method: "POST",
-        headers: { "content-type": "application/x-www-form-urlencoded", accept: "application/json" },
-        body: form.toString()
-      });
-    } else {
-      resp = await fetch(OPENAI_TOKEN_URL, {
-        method: "POST",
-        headers: { "content-type": "application/json", accept: "application/json" },
-        body: JSON.stringify({
-          client_id: OPENAI_CLIENT_ID,
-          grant_type: "refresh_token",
-          refresh_token: current.refreshToken,
-          scope: "openid profile email"
-        })
-      });
+    // Ensure full lease budget right before dispatching the bounded provider refresh request.
+    const preFetchNow = currentNowMs();
+    if (!(await renewRefreshLease(env.ERRORS_DB, row.id, ownerId, preFetchNow, REFRESH_LEASE_MS))) {
+      return { ok: false, error: "ChatGPT refresh lease expired before provider exchange; please retry." };
     }
 
-    const nextUpdatedAt = Math.max(nowMs, row.updated_at + 1);
-    const body = (await resp.json().catch(() => undefined)) as Record<string, unknown> | undefined;
+    const isSiwc = current.authMethod === "siwc";
+    let resp: Response;
+    let body: Record<string, unknown> | undefined;
+    try {
+      if (isSiwc) {
+        const clientId = current.siwcClientId?.trim() || env.OPENAI_SIWC_CLIENT_ID?.trim();
+        if (!clientId) {
+          return { ok: false, error: "Sign in with ChatGPT client_id is missing; reconnect this account." };
+        }
+        const form = new URLSearchParams({
+          grant_type: "refresh_token",
+          refresh_token: current.refreshToken,
+          client_id: clientId,
+          resource: SIWC_RESOURCE
+        });
+        if (env.OPENAI_SIWC_CLIENT_SECRET?.trim() && env.OPENAI_SIWC_CLIENT_ID?.trim() === clientId) {
+          form.set("client_secret", env.OPENAI_SIWC_CLIENT_SECRET.trim());
+        }
+        resp = await fetch(SIWC_TOKEN_URL, {
+          method: "POST",
+          headers: { "content-type": "application/x-www-form-urlencoded", accept: "application/json" },
+          body: form.toString(),
+          signal: AbortSignal.timeout(REFRESH_FETCH_TIMEOUT_MS)
+        });
+      } else {
+        resp = await fetch(OPENAI_TOKEN_URL, {
+          method: "POST",
+          headers: { "content-type": "application/json", accept: "application/json" },
+          body: JSON.stringify({
+            client_id: OPENAI_CLIENT_ID,
+            grant_type: "refresh_token",
+            refresh_token: current.refreshToken,
+            scope: "openid profile email"
+          }),
+          signal: AbortSignal.timeout(REFRESH_FETCH_TIMEOUT_MS)
+        });
+      }
+      body = await readJsonWithTimeout(resp, REFRESH_BODY_TIMEOUT_MS);
+    } catch (err) {
+      // Provider outcome is unknown (timeout / transport reset). Do NOT mark needs_reconnect
+      // and hold the lease briefly so another caller doesn't immediately submit the same rotating token.
+      holdLeaseOnUnknownOutcome = true;
+      await renewRefreshLease(env.ERRORS_DB, row.id, ownerId, currentNowMs(), REFRESH_UNKNOWN_HOLD_MS).catch(
+        () => undefined
+      );
+      const detail = err instanceof Error ? err.message : String(err);
+      return { ok: false, error: `OpenAI token refresh timed out or failed transiently (${detail})` };
+    }
+
+    const commitNow = currentNowMs();
+    const stillOwnsLease = await renewRefreshLease(env.ERRORS_DB, row.id, ownerId, commitNow, REFRESH_LEASE_MS);
+    if (!stillOwnsLease) {
+      // Lease lapsed while in flight; never clobber a newer owner's state.
+      const latest = await readConnectionRow();
+      if (latest && latest.status === "connected" && latest.updated_at !== row.updated_at) {
+        const latestPayload = await openAdminSecret<ChatGptSealedPayload>(env, aad, latest.encrypted_payload);
+        if (latestPayload) {
+          return { ok: true, connectionId: row.id, payload: latestPayload };
+        }
+      }
+      return { ok: false, error: "ChatGPT refresh lease was superseded; please retry." };
+    }
+
+    const nextUpdatedAt = Math.max(commitNow, row.updated_at + 1);
     if (!resp.ok || !body || typeof body.access_token !== "string") {
       const errMsg =
         (typeof body?.error_description === "string" && body.error_description) ||
@@ -881,9 +943,13 @@ export const refreshStoredChatGptToken = async (
       await env.ERRORS_DB.prepare(
         `UPDATE admin_connections
          SET status = ?1, last_error = ?2, updated_at = ?3
-         WHERE id = ?4 AND status = 'connected' AND updated_at = ?5`
+         WHERE id = ?4 AND status = 'connected' AND updated_at = ?5
+           AND EXISTS (
+             SELECT 1 FROM admin_refresh_locks
+             WHERE connection_id = ?4 AND owner_id = ?6 AND expires_at > ?7
+           )`
       )
-        .bind(permanent ? "needs_reconnect" : "error", errMsg, nextUpdatedAt, row.id, row.updated_at)
+        .bind(permanent ? "needs_reconnect" : "error", errMsg, nextUpdatedAt, row.id, row.updated_at, ownerId, commitNow)
         .run();
       return { ok: false, error: errMsg };
     }
@@ -904,7 +970,7 @@ export const refreshStoredChatGptToken = async (
       accountId: id.accountId ?? current.accountId,
       email: id.email ?? current.email,
       plan: id.plan ?? current.plan,
-      expiresAt: id.expiresAt ?? (expiresIn ? nowMs + expiresIn : current.expiresAt),
+      expiresAt: id.expiresAt ?? (expiresIn ? commitNow + expiresIn : current.expiresAt),
       lastRefresh: nextUpdatedAt,
       ...(current.authMethod ? { authMethod: current.authMethod } : {}),
       ...(current.siwcClientId ? { siwcClientId: current.siwcClientId } : {}),
@@ -923,7 +989,11 @@ export const refreshStoredChatGptToken = async (
            last_refresh_at = ?7,
            last_error = NULL,
            updated_at = ?8
-       WHERE id = ?9 AND status = 'connected' AND updated_at = ?10`
+       WHERE id = ?9 AND status = 'connected' AND updated_at = ?10
+         AND EXISTS (
+           SELECT 1 FROM admin_refresh_locks
+           WHERE connection_id = ?9 AND owner_id = ?11 AND expires_at > ?12
+         )`
     )
       .bind(
         next.email ?? next.accountId ?? "ChatGPT Account",
@@ -935,7 +1005,9 @@ export const refreshStoredChatGptToken = async (
         next.lastRefresh,
         nextUpdatedAt,
         row.id,
-        row.updated_at
+        row.updated_at,
+        ownerId,
+        commitNow
       )
       .run();
 
@@ -956,7 +1028,9 @@ export const refreshStoredChatGptToken = async (
     }
     return { ok: true, connectionId: row.id, payload: next };
   } finally {
-    await releaseRefreshLease(env.ERRORS_DB, initialRow.id, ownerId);
+    if (!holdLeaseOnUnknownOutcome) {
+      await releaseRefreshLease(env.ERRORS_DB, initialRow.id, ownerId);
+    }
   }
 };
 
