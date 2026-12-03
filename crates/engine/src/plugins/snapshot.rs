@@ -23,7 +23,6 @@ use super::manifest::{MANIFEST_FILE, Manifest};
 use super::signing::{FileHashes, content_hash, hex, sha256_hex};
 
 pub const LOADED_DIR: &str = ".loaded";
-/// How long a superseded snapshot stays for an app that's still reloading.
 pub const KEEP_PREVIOUS: Duration = Duration::from_secs(60);
 const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
 const MAX_SNAPSHOT_DEPTH: usize = 32;
@@ -2849,8 +2848,6 @@ pub fn create_dir_tree_nofollow(
 pub fn ensure(
     plugins_dir: &Path,
     id: &str,
-    // The plugin's own folder, copied from: `<data>/plugins/<id>` for yours,
-    // the app's folder of them for Zeron's own (never under `plugins_dir`).
     source: &Path,
     hash: &str,
     manifest_bytes: &[u8],
@@ -5794,7 +5791,6 @@ pub fn remove(path: &Path) {
     let _ = remove_checked(path);
 }
 
-/// Which snapshot each id used last, and since when it was superseded.
 #[derive(Default)]
 pub struct Retention {
     /// Identity of the plugins root directory whose snapshots this retention
@@ -6404,7 +6400,6 @@ mod tests {
         assert_eq!(std::fs::read(snap.join("lib/x.luau")).unwrap(), b"b");
         assert_eq!(std::fs::read(snap.join(MANIFEST_FILE)).unwrap(), b"{}");
 
-        // A file that changed under the copy is refused.
         std::fs::write(plugins.join("focus/init.luau"), "z").unwrap();
         assert!(ensure(plugins, "focus", &plugins.join("focus"), "ffffffffffffffff", b"{}", &files).is_err());
         assert!(!plugins.join(".loaded/focus/ffffffffffffffff").exists());
@@ -6436,7 +6431,6 @@ mod tests {
         );
         assert!(!snap.exists(), "previous gone after a minute");
         assert!(snap2.exists());
-        // Turned off: kept a minute, then gone with its id folder.
         retention.sweep(plugins, HashMap::new(), t0 + Duration::from_secs(120));
         assert!(snap2.exists());
         retention.sweep(plugins, HashMap::new(), t0 + Duration::from_secs(200));
@@ -6450,9 +6444,6 @@ mod tests {
         [("init.luau".to_string(), sha256_hex(b"a")), ("lib/x.luau".to_string(), sha256_hex(b"b"))].into_iter().collect()
     }
 
-    /// R11: a snapshot planted (or changed) under `.loaded` is never taken
-    /// as it is: `ensure` checks it against the signed files and makes it
-    /// again; extra files, links and dot entries don't survive.
     #[test]
     fn a_planted_snapshot_is_not_trusted() {
         let dir = tempfile::tempdir().unwrap();
@@ -6460,7 +6451,6 @@ mod tests {
         let files = focus(plugins);
         let hash = "0123456789abcdef0000";
         let target = snapshot_dir(plugins, "focus", hash);
-        // Planted before Zeron ever made it: different code, and a file more.
         std::fs::create_dir_all(target.join("lib")).unwrap();
         std::fs::write(target.join("init.luau"), "evil").unwrap();
         std::fs::write(target.join("lib/x.luau"), "b").unwrap();
@@ -6470,10 +6460,8 @@ mod tests {
         assert_eq!(std::fs::read(snap.join("init.luau")).unwrap(), b"a", "the planted code was kept");
         assert!(!snap.join("evil.luau").exists(), "a planted file was kept");
         assert!(verify(&snap, b"{}", &files).is_ok());
-        // Read-only.
         assert!(std::fs::metadata(snap.join("init.luau")).unwrap().permissions().readonly());
 
-        // Changed after: found the next time, and by a load.
         let mut perms = std::fs::metadata(snap.join("init.luau")).unwrap().permissions();
         #[allow(clippy::permissions_set_readonly_false)]
         perms.set_readonly(false);
@@ -6482,7 +6470,6 @@ mod tests {
         assert!(verify(&snap, b"{}", &files).is_err());
         let snap = ensure(plugins, "focus", &plugins.join("focus"), hash, b"{}", &files).unwrap();
         assert_eq!(std::fs::read(snap.join("init.luau")).unwrap(), b"a");
-        // A dot entry or a link inside: refused.
         std::fs::write(snap.join(".evil.luau"), "x").unwrap();
         assert!(verify(&snap, b"{}", &files).is_err());
         remove(&snap.join(".evil.luau"));
@@ -6510,13 +6497,11 @@ mod tests {
         let hash = "0123456789abcdef0000";
         let target = snapshot_dir(&plugins, "focus", hash);
         std::fs::create_dir_all(target.parent().unwrap()).unwrap();
-        // (Even one holding exactly the right files: a link is someone's.)
         std::os::unix::fs::symlink(&elsewhere, &target).unwrap();
         let snap = ensure(&plugins, "focus", &plugins.join("focus"), hash, b"{}", &files).unwrap();
         assert!(!std::fs::symlink_metadata(&snap).unwrap().file_type().is_symlink());
         assert!(elsewhere.join("init.luau").exists());
 
-        // An id's folder that's a link: the sweep removes the link alone.
         let victim = dir.path().join("victim");
         std::fs::create_dir_all(victim.join("0000000000000000")).unwrap();
         std::fs::write(victim.join("0000000000000000/keep.txt"), "mine").unwrap();
@@ -6527,8 +6512,6 @@ mod tests {
         assert!(snap.exists());
     }
 
-    /// What a load checks: the snapshot's manifest and files hash to the
-    /// version allowed.
     #[test]
     fn a_load_checks_the_content_hash() {
         let dir = tempfile::tempdir().unwrap();

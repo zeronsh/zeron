@@ -1,10 +1,4 @@
 #!/bin/sh
-# fake devin acp server for zeron-harness sign-in tests.
-#
-# advertises only `devin-browser` (devin has no default method), carries an
-# unrelated url in its handshake (the sign-in must not announce it), prints
-# its sign-in page to stderr, and saves the login under $XDG_DATA_HOME the
-# way `devin acp` does.
 
 emit() { printf '%s\n' "$1"; }
 rid() { printf '%s' "$1" | sed 's/.*"id":\([0-9]*\).*/\1/'; }

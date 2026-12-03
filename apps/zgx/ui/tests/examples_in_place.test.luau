@@ -1,12 +1,3 @@
--- Gallery examples that change in place as they're used: choosing a colour
--- scheme keeps the step (and the picker clicked) as it is, its theme
--- following; an invitation answered keeps the organizations above it; a
--- search keeps the rows it still finds. (Each was built again for each
--- change: the scheme rebuilt the window, the picker too; the invitation's
--- answer the list; each letter typed the list.) On the examples in
--- ui/demo_fixture.luau, the one shown named by `test_demo`.
-
--- A node's identity, by its kind and label (or text): `@id`.
 local function node(app: any, kind: string, label: string): string?
 	for line in app:tree():gmatch("[^\n]+") do
 		if line:find(` {kind} "{label}"`, 1, true) then

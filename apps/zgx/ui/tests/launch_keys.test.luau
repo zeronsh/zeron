@@ -1,9 +1,3 @@
--- A launch gives the composer the keys: what's typed as the window opens
--- goes into it, with no click first, whether the window opens on a new chat
--- or on the session it was left on. (ademark's A1 types from the launch and
--- reads the composer; with the keys nowhere, every run timed out.) On the
--- shell in ui/shell_fixture.luau; a second `mount` is the next launch.
-
 local BOX = 'role:textbox "Message"'
 local SIDE = "#shell-sidebar"
 

@@ -1,16 +1,3 @@
-//! UniFFI facade over `zeron-client`: the account-scoped [`CoreClient`], the
-//! per-chat [`SessionHandle`], the foreign [`ClientListener`], and the static
-//! helpers the platform needs before a client exists (sign-in, catalogs,
-//! formatting).
-//!
-//! Threading: every method is safe from any thread and never blocks on the
-//! network; `async` methods run on the client's own tokio runtime and can be
-//! awaited from Swift concurrency / Kotlin coroutines directly.
-//!
-//! Rust consumers inside this crate (the layout engine) reach the transcript
-//! through [`CoreClient::session_handle`] → [`zeron_client::SessionHandle`]
-//! (`snapshot()` / `subscribe()`), never over FFI.
-
 mod cloud;
 pub(crate) mod companions;
 mod providers;
@@ -28,8 +15,6 @@ pub use cloud::*;
 pub use session::*;
 pub use types::*;
 
-/// Receives coalesced change events (at most one burst per display frame).
-/// Called on a client thread: hop to the main thread and pull there.
 #[uniffi::export(with_foreign)]
 pub trait ClientListener: Send + Sync {
     fn on_event(&self, event: ClientEvent);
@@ -43,7 +28,6 @@ impl zc::ClientListener for ListenerBridge {
     }
 }
 
-/// Upload progress: fraction of the file's bytes the host has committed.
 #[uniffi::export(with_foreign)]
 pub trait UploadProgress: Send + Sync {
     fn on_progress(&self, fraction: f64);
@@ -57,23 +41,17 @@ where
     zc::runtime::run(fut).await.map_err(Into::into)
 }
 
-/// One signed-in account (or Demo mode). Create one per sign-in; call
-/// `shutdown()` on sign-out.
 #[derive(uniffi::Object)]
 pub struct CoreClient {
     pub(crate) client: zc::Client,
 }
 
-#[allow(dead_code)] // consumed in Rust by the layout engine
+#[allow(dead_code)]
 impl CoreClient {
-    /// The Rust client (crate-internal consumers).
     pub fn client(&self) -> &zc::Client {
         &self.client
     }
 
-    /// The Rust session handle for `chat_id` — opening it if needed — for the
-    /// layout engine: `handle.snapshot()` (an `Arc<SessionSnapshot>`) and
-    /// `handle.subscribe()` (a `watch::Receiver`). `None` for an unknown chat.
     pub fn session_handle(&self, chat_id: &str) -> Option<zc::SessionHandle> {
         self.client.open_session(chat_id).ok()
     }
@@ -81,8 +59,6 @@ impl CoreClient {
 
 #[uniffi::export]
 impl CoreClient {
-    /// Build and start. Never blocks on the network: live mode hydrates from
-    /// `data_dir` and connects in the background; Demo seeds its dataset.
     #[uniffi::constructor]
     pub fn new(
         config: CoreConfig,
@@ -113,29 +89,22 @@ impl CoreClient {
         self.client.org_id().to_owned()
     }
 
-    /// Stop all background work (sign-out). Snapshots stay readable.
     pub fn shutdown(&self) {
         self.client.shutdown();
     }
 
-    /// The platform restored/re-signed a newer WorkOS pair.
     pub fn update_tokens(&self, tokens: AuthTokens) {
         self.client.update_tokens(tokens.into());
     }
 
-    // ── workspace reads ────────────────────────────────────────────────────
-
-    /// Current workspace revision (cheap; compare before pulling).
     pub fn workspace_revision(&self) -> u64 {
         self.client.workspace().revision
     }
 
-    /// The whole derived workspace.
     pub fn workspace(&self) -> WorkspaceSnapshot {
         (&*self.client.workspace()).into()
     }
 
-    /// Threads page: pinned, sections, recent.
     pub fn front_page(&self) -> FrontPage {
         (&self.client.workspace().front).into()
     }
@@ -153,7 +122,6 @@ impl CoreClient {
         self.client.workspace().project(&space_id).map(Into::into)
     }
 
-    /// Active sessions without a project.
     pub fn projectless_sessions(&self) -> Vec<SessionRow> {
         rows(&self.client.workspace().projectless)
     }
@@ -175,7 +143,6 @@ impl CoreClient {
             .collect()
     }
 
-    /// Devices that can run sessions (new-session / new-project pickers).
     pub fn execution_devices(&self) -> Vec<DeviceView> {
         self.client
             .workspace()
@@ -185,7 +152,6 @@ impl CoreClient {
             .collect()
     }
 
-    /// Any chat row (archived and child chats included).
     pub fn session_row(&self, chat_id: String) -> Option<SessionRow> {
         self.client
             .workspace()
@@ -193,7 +159,6 @@ impl CoreClient {
             .map(|r| (&**r).into())
     }
 
-    /// Side chats / subagent chats of `parent_id`, recency order.
     pub fn child_sessions(&self, parent_id: String) -> Vec<SessionRow> {
         rows(self.client.workspace().children(&parent_id))
     }
@@ -217,9 +182,6 @@ impl CoreClient {
         self.client.connectivity().into()
     }
 
-    // ── workspace writes ───────────────────────────────────────────────────
-
-    /// Mint a chat row (born on chat2). Returns the new chat id.
     pub fn create_session(&self, new_session: NewSession) -> CoreResult<String> {
         Ok(self.client.create_session(new_session.try_into()?)?)
     }
@@ -232,14 +194,10 @@ impl CoreClient {
         Ok(self.client.unarchive_session(&chat_id)?)
     }
 
-    /// Put a chat to sleep until `until_ms` (the Activity view's Asleep),
-    /// or wake it now (`None`). Synced: every device shows it asleep.
     pub fn sleep_session(&self, chat_id: String, until_ms: Option<i64>) -> CoreResult<()> {
         Ok(self.client.sleep_session(&chat_id, until_ms)?)
     }
 
-    /// Stop waiting on the background processes a chat's agent said it
-    /// waits on (asked of its host). `false` when it no longer was.
     pub async fn stop_waiting(&self, chat_id: String) -> CoreResult<bool> {
         let client = self.client.clone();
         on_runtime(async move { client.stop_waiting(&chat_id).await }).await
@@ -255,7 +213,6 @@ impl CoreClient {
 
     pub fn set_session_config(&self, chat_id: String, config: ChatConfig) -> CoreResult<()> {
         let mut config: zc::ChatConfig = config.try_into()?;
-        // The phone does not pick a mode yet: keep the chat's own.
         if let Some(current) = self.client.session_config(&chat_id) {
             config.access = current.access;
             config.plan = current.plan;
@@ -271,7 +228,6 @@ impl CoreClient {
         Ok(self.client.pin_session(&chat_id)?)
     }
 
-    /// Pin between neighbours (`None` at either end).
     pub fn pin_session_at(
         &self,
         chat_id: String,
@@ -285,7 +241,6 @@ impl CoreClient {
         Ok(self.client.unpin_session(&chat_id)?)
     }
 
-    /// Reorder a pin between neighbours (`None` at either end).
     pub fn move_pin(
         &self,
         chat_id: String,
@@ -295,7 +250,6 @@ impl CoreClient {
         Ok(self.client.move_pin(&chat_id, after, before)?)
     }
 
-    /// Returns the new section id.
     pub fn create_section(&self, name: String) -> CoreResult<String> {
         Ok(self.client.create_section(&name)?)
     }
@@ -312,13 +266,10 @@ impl CoreClient {
         Ok(self.client.set_section_collapsed(&section_id, collapsed)?)
     }
 
-    /// Move a session into a section (`None` = back to recent).
     pub fn assign_section(&self, chat_id: String, section_id: Option<String>) -> CoreResult<()> {
         Ok(self.client.assign_section(&chat_id, section_id)?)
     }
 
-    /// Move a session into a section between its members (`None` at either
-    /// end), as a drop into the section does.
     pub fn place_session(
         &self,
         chat_id: String,
@@ -331,7 +282,6 @@ impl CoreClient {
             .place_session(&chat_id, section_id, after, before)?)
     }
 
-    /// Create (or find) the project for `path` on `device_id`. Returns its id.
     pub async fn create_project(
         &self,
         device_id: String,
@@ -351,38 +301,27 @@ impl CoreClient {
         Ok(self.client.delete_project(&space_id)?)
     }
 
-    /// Mid-session ref switch (worktree retarget or `git checkout`).
     pub async fn switch_session_ref(&self, chat_id: String, reference: RepoRef) -> CoreResult<()> {
         let client = self.client.clone();
         on_runtime(async move { client.switch_session_ref(&chat_id, reference.into()).await }).await
     }
 
-    // ── sessions ───────────────────────────────────────────────────────────
-
-    /// Open (or return the open) session — instant from the local snapshot.
     pub fn open_session(&self, chat_id: String) -> CoreResult<Arc<SessionHandle>> {
         Ok(SessionHandle::new(self.client.open_session(&chat_id)?))
     }
 
-    /// An already-open session.
     pub fn session(&self, chat_id: String) -> Option<Arc<SessionHandle>> {
         self.client.session(&chat_id).map(SessionHandle::new)
     }
 
-    /// The view closed; the session stays warm until evicted.
     pub fn close_session(&self, chat_id: String) {
         self.client.close_session(&chat_id);
     }
 
-    /// Warm the most relevant sessions (capped).
     pub fn preload_sessions(&self) {
         self.client.preload_sessions();
     }
 
-    // ── host RPC ───────────────────────────────────────────────────────────
-
-    /// Harness catalog of an execution device (static fallback when it's
-    /// unreachable).
     pub async fn list_harnesses(&self, device_id: String) -> Vec<HarnessInfo> {
         let client = self.client.clone();
         on_runtime(async move { Ok(client.list_harnesses(&device_id).await) })
@@ -393,7 +332,6 @@ impl CoreClient {
             .collect()
     }
 
-    /// Model catalog for `harness` on `device_id` (normalized; static fallback).
     pub async fn list_models(&self, device_id: String, harness: String) -> Vec<ModelInfo> {
         let client = self.client.clone();
         let fallback = harness.clone();
@@ -405,8 +343,6 @@ impl CoreClient {
             .collect()
     }
 
-    /// Cloud's model catalog for `harness`: the edge's list, else the last
-    /// one read, else the static list.
     pub async fn cloud_models(&self, harness: String) -> Vec<ModelInfo> {
         let client = self.client.clone();
         let fallback = harness.clone();
@@ -418,8 +354,6 @@ impl CoreClient {
             .collect()
     }
 
-    /// Ask for session notifications on this device (APNs token as hex,
-    /// "production" | "sandbox", and which kinds).
     pub async fn register_push_target(
         &self,
         token: String,
@@ -439,7 +373,6 @@ impl CoreClient {
         .await
     }
 
-    /// Stop session notifications to this device.
     pub async fn unregister_push_target(&self) -> CoreResult<()> {
         let client = self.client.clone();
         on_runtime(async move { client.unregister_push_target().await }).await
@@ -456,8 +389,6 @@ impl CoreClient {
         Ok(refs.into_iter().map(Into::into).collect())
     }
 
-    /// Files matching `query` in the chat's (or project's) workspace, for
-    /// composer `@` mentions.
     pub async fn search_files(
         &self,
         device_id: String,
@@ -476,7 +407,6 @@ impl CoreClient {
             .collect())
     }
 
-    /// Browse folders on a device (`None` = its home folder).
     pub async fn list_folders(
         &self,
         device_id: String,
@@ -490,7 +420,6 @@ impl CoreClient {
         )
     }
 
-    /// `git checkout <ref>` in `repo_path` on the device.
     pub async fn switch_ref(
         &self,
         device_id: String,
@@ -501,7 +430,6 @@ impl CoreClient {
         on_runtime(async move { client.switch_ref(&device_id, &repo_path, &ref_name).await }).await
     }
 
-    /// Create a worktree off `base`; returns its path.
     pub async fn create_worktree(
         &self,
         device_id: String,
@@ -518,7 +446,6 @@ impl CoreClient {
         .await
     }
 
-    /// Chunked upload of one file; returns its durable path on the host.
     pub async fn upload_attachment(
         &self,
         device_id: String,
@@ -537,7 +464,6 @@ impl CoreClient {
         .await
     }
 
-    /// Attachment bytes (LRU-cached): host paths and own `pending://` refs.
     pub async fn read_attachment(&self, device_id: String, path: String) -> CoreResult<Vec<u8>> {
         let client = self.client.clone();
         let bytes =
@@ -545,69 +471,51 @@ impl CoreClient {
         Ok(bytes.as_ref().clone())
     }
 
-    // ── lifecycle ──────────────────────────────────────────────────────────
-
-    /// OS network path: `false` only for a definitive "unsatisfied".
     pub fn set_network_online(&self, online: bool) {
         self.client.set_network_online(online);
     }
 
-    /// The OS network path changed (another interface or route): direct
-    /// connections re-pair now; terminals ride the relay meanwhile.
     pub fn network_path_changed(&self) {
         self.client.network_path_changed();
     }
 
-    /// Start pairing with the computer hosting `chat_id` (a terminal is
-    /// about to open there), so it starts on the direct link.
     pub fn warm_direct(&self, chat_id: String) {
         self.client.warm_direct(&chat_id);
     }
 
-    /// App returned to the foreground: resume, redial/probe rooms.
     pub fn on_foreground(&self) {
         self.client.on_foreground();
     }
 
-    /// App is backgrounding: persist now; pause time-driven work.
     pub fn on_background(&self) {
         self.client.on_background();
     }
 
-    /// Still backgrounded after any delivery's had its time, where the OS doesn't
-    /// suspend the process: every socket closes until `on_foreground`.
     pub fn on_background_idle(&self) {
         self.client.on_background_idle();
     }
 }
 
-// ── static helpers ─────────────────────────────────────────────────────────
-
-/// Production edge base URL.
 #[uniffi::export]
 pub fn auth_production_edge_url() -> String {
     zc::auth::PRODUCTION_EDGE_URL.to_owned()
 }
 
-/// OAuth callback scheme (`zeron`).
 #[uniffi::export]
 pub fn auth_callback_scheme() -> String {
     zc::auth::CALLBACK_SCHEME.to_owned()
 }
 
-/// WorkOS AuthKit authorize URL (start of the web-auth session).
 #[uniffi::export]
 pub fn workos_authorize_url(state: String) -> String {
     zc::auth::workos_authorize_url(&state)
 }
 
-/// `code`/`state` (or the provider error) of a `zeron://callback?…` URL.
 #[uniffi::export]
 pub fn parse_auth_callback(url: String) -> Option<AuthCallback> {
     zc::auth::parse_auth_callback(&url).map(Into::into)
 }
 
-/// Exchange an authorization code for an (unscoped) token pair.
 #[uniffi::export]
 pub async fn auth_exchange_code(edge_url: String, code: String) -> CoreResult<AuthExchange> {
     let exchange = zc::auth::exchange_code(&edge_url, &code).await?;
@@ -617,7 +525,6 @@ pub async fn auth_exchange_code(edge_url: String, code: String) -> CoreResult<Au
     })
 }
 
-/// Organizations the (unscoped) access token's user belongs to.
 #[uniffi::export]
 pub async fn auth_list_orgs(edge_url: String, access_token: String) -> CoreResult<Vec<AuthOrg>> {
     Ok(zc::auth::list_orgs(&edge_url, &access_token)
@@ -627,7 +534,6 @@ pub async fn auth_list_orgs(edge_url: String, access_token: String) -> CoreResul
         .collect())
 }
 
-/// Rotate the pair; `organization_id` scopes the access token to an org.
 #[uniffi::export]
 pub async fn auth_refresh(
     edge_url: String,
@@ -641,13 +547,11 @@ pub async fn auth_refresh(
     )
 }
 
-/// A JWT's `exp` claim (epoch seconds).
 #[uniffi::export]
 pub fn jwt_expiry(jwt: String) -> Option<i64> {
     zc::auth::jwt_expiry(&jwt)
 }
 
-/// Static harness catalog (the device-unreachable fallback).
 #[uniffi::export]
 pub fn fallback_harnesses() -> Vec<HarnessInfo> {
     zc::catalog::fallback_harnesses()
@@ -656,7 +560,6 @@ pub fn fallback_harnesses() -> Vec<HarnessInfo> {
         .collect()
 }
 
-/// Curated models for a harness (first = default).
 #[uniffi::export]
 pub fn fallback_models(harness: String) -> Vec<ModelInfo> {
     zc::catalog::fallback_models(&harness)
@@ -680,31 +583,26 @@ pub fn reasoning_label(level: String) -> String {
     zc::catalog::reasoning_label(&level)
 }
 
-/// `now` / `34m` / `4h` / `2d`.
 #[uniffi::export]
 pub fn relative_time_label(at_ms: i64, now_ms: i64) -> String {
     zc::relative_time_label(at_ms, now_ms)
 }
 
-/// Stable palette slot for a project path (`"home"` without a project).
 #[uniffi::export]
 pub fn project_color_index(space_path: String) -> u32 {
     zc::project_color_index(&space_path)
 }
 
-/// Size of the project palette `project_color_index` indexes.
 #[uniffi::export]
 pub fn project_color_count() -> u32 {
     zc::workspace::PROJECT_COLOR_COUNT
 }
 
-/// Split a user prompt into visible text + attachment refs.
 #[uniffi::export]
 pub fn parse_user_message(content: String) -> ParsedUserMessage {
     zc::attachments::parse_user_message(&content).into()
 }
 
-/// Largest attachment the composer may pick (bytes).
 #[uniffi::export]
 pub fn max_attachment_bytes() -> u64 {
     zc::attachments::MAX_ATTACHMENT_BYTES as u64

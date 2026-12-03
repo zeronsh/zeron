@@ -1,6 +1,3 @@
-// Extracted from Bezel 6141af9c16f7353cdf36003f7404e0a94566a163; MIT. See THIRD_PARTY_NOTICES.md.
-//! Braid: three strands plait around the sphere — the "weaving" state.
-
 use crate::engine::{
     core::{Dot, Frame, frac, make_proj, radius_scale, with_fib_dirs},
     profiles::{MAX_GHOST_N, MAX_STRAND_N, ModeOpts, count_usize},

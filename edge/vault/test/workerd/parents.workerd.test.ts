@@ -7,7 +7,6 @@ afterEach(() => vi.restoreAllMocks());
 
 const KEY = "sk-ant-api03-parents-test-key-4242";
 
-/** Enroll a Cloud session sandbox under the logical Cloud device `parentId`. */
 const enrollChild = async (caller: VaultCaller, parentId: string) => {
   const child = await makeDevice(`session-${crypto.randomUUID()}`);
   value(
@@ -16,7 +15,6 @@ const enrollChild = async (caller: VaultCaller, parentId: string) => {
   return child;
 };
 
-/** A user whose anthropic key is connected "for Cloud" (the logical id only). */
 const connectedForCloud = async () => {
   const ctx = await setup();
   const cloudId = `cloud-${crypto.randomUUID()}`;
@@ -30,11 +28,9 @@ describe("parent devices", () => {
     const child = await enrollChild(caller, cloudId);
 
     expect(value(await vault().grant(caller, await signedGrant(child, userId, "anthropic-key"))).accessToken).toBe(KEY);
-    // The sandbox's own runner token works too.
     const runner = runnerCaller(userId, child.deviceId);
     expect(value(await vault().grant(runner, await signedGrant(child, userId, "anthropic-key"))).accessToken).toBe(KEY);
 
-    // Not authorized: the laptop, and a session under some other parent.
     expect(await vault().grant(caller, await signedGrant(laptop, userId, "anthropic-key"))).toMatchObject({
       ok: false,
       error: "not_authorized"
@@ -65,7 +61,6 @@ describe("parent devices", () => {
         error: "device_revoked"
       });
     }
-    // A new session under the revoked parent cannot enroll.
     const late = await makeDevice("session-late");
     expect(
       await vault().enrollDevice(caller, { deviceId: late.deviceId, kind: "cloud", publicKey: late.publicKey, parentId: cloudId })

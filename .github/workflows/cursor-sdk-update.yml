@@ -45,6 +45,4 @@ jobs:
           BODY
             gh pr create --base main --head "$branch" --title 'chore(cursor): update pinned SDK' --body-file "$RUNNER_TEMP/cursor-sdk-pr.md"
           fi
-          # GITHUB_TOKEN-created pushes/PRs do not trigger normal PR workflows.
-          # workflow_dispatch is explicitly allowed and validates this branch.
           gh workflow run cursor-compatibility.yml --ref "$branch"

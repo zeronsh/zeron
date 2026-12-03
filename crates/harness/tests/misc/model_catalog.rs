@@ -220,8 +220,6 @@ fn each_spec_hashes_its_auth_file_contents() {
     );
 }
 
-/// A Pi that lists `state.models` and refuses `set_model` for those in
-/// `state.refuse`; it exits on `set_model` for those in `state.crash`.
 fn pi_binary(root: &Path) -> std::path::PathBuf {
     use std::os::unix::fs::PermissionsExt;
     let path = root.join("pi");
@@ -256,7 +254,6 @@ async fn pi_discovery_skips_a_listed_model_that_set_model_refuses() {
     let state = dir.path().join("state.json");
     let catalog = |json: &str| {
         std::fs::write(&state, json).unwrap();
-        // A fresh harness each time: no catalog cached from a previous case.
         zeron_harness::PiHarness::new().with_executable(&binary)
     };
 
@@ -266,12 +263,10 @@ async fn pi_discovery_skips_a_listed_model_that_set_model_refuses() {
     let ids: Vec<_> = found.models.iter().map(|m| m.id.as_str()).collect();
     assert_eq!(ids, ["fixture/first", "fixture/last"]);
 
-    // Every model refused: Pi's own reason, not an empty catalog.
     let harness = catalog(r#"{"models":["a","b"],"refuse":["a","b"]}"#);
     let error = harness.model_catalog(true).await.unwrap_err().to_string();
     assert!(error.contains("Model not found: fixture/a"), "{error}");
 
-    // Pi dying mid-discovery fails it, never a partial catalog.
     let harness = catalog(r#"{"models":["first","boom","last"],"crash":["boom"]}"#);
     assert!(harness.model_catalog(true).await.is_err());
 }

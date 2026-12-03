@@ -54,21 +54,14 @@ import uniffi.zeron_core.reasoningLabel
 
 private data class ModelChoice(val harness: String, val harnessLabel: String, val model: ModelInfo)
 
-/** Cloud's catalog in [modelCache] (no device id is empty or starts with NUL). */
 private const val CLOUD_MODELS = "\u0000cloud"
 
-/** The last catalog each host reported, so chips open on real model names. */
 private val modelCache = HashMap<String, List<ModelChoice>>()
 
 private fun catalogModels(): List<ModelChoice> = fallbackHarnesses().filter { it.offered }.flatMap { h ->
     fallbackModels(h.id).map { ModelChoice(h.id, h.label, it) }
 }
 
-/**
- * "What are we building?" — a composer-first canvas. Context is set with the
- * composer's chips (project, branch or host, model, effort); the prompt is
- * focused at once so the common case is: tap, type, send.
- */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun NewSessionScreen(
@@ -76,13 +69,11 @@ fun NewSessionScreen(
     onClose: (() -> Unit)?,
     onCreated: (String) -> Unit,
     onOpenBilling: () -> Unit = {},
-    /** Focus the prompt at once (a large screen's page at launch waits: the keyboard would cover the column). */
     focusOnAppear: Boolean = true,
 ) {
     val workspace by model.workspace.collectAsState()
     val client by model.client.collectAsState()
     var draft by remember { mutableStateOf(model.lastDraft) }
-    // What was set up when the page was last closed unsent comes back.
     val composer = remember { ComposerModel(model.newSessionText).apply { images.addAll(model.newSessionImages) } }
     var created by remember { mutableStateOf(false) }
     fun rememberDraft() {
@@ -93,7 +84,6 @@ fun NewSessionScreen(
     }
     val lifecycle = androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle
     androidx.compose.runtime.DisposableEffect(lifecycle) {
-        // The app can be killed in the background: keep the draft first.
         val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
             if (event == androidx.lifecycle.Lifecycle.Event.ON_STOP) rememberDraft()
         }
@@ -110,14 +100,11 @@ fun NewSessionScreen(
 
     val cloud = model.cloud
     LaunchedEffect(Unit) { if (cloud.info == null) cloud.refresh() }
-    // A Cloud project runs only on Cloud: hidden where this account isn't offered it.
     val projects = workspace?.projects.orEmpty().filter { !it.isCloud || model.cloudOffered }
     val hosts = workspace?.devices.orEmpty().filter { it.isExecutionHost }
     val project = projects.firstOrNull { it.id == draft.projectId }
-    // On its own Cloud machine: a Cloud project, or Cloud picked for a project whose repository Cloud reaches.
     val runsOnCloud = project != null && (project.isCloud || (draft.cloud && (cloud.reaches(project.githubRepo) || model.isDemo && model.cloudOffered)))
     val cloudReach = project != null && model.cloudOffered && (project.isCloud || cloud.reaches(project.githubRepo) || model.isDemo && project.githubRepo != null)
-    // `route new:cloud` (screenshots): open on Cloud for the first project Cloud can run.
     LaunchedEffect(projects.size) {
         if (model.launch.route == "new:cloud" && !draft.cloud) {
             projects.firstOrNull { it.isCloud || it.githubRepo != null }?.let { draft = draft.copy(projectId = it.id, hostId = null, branch = null, cloud = true) }
@@ -131,15 +118,12 @@ fun NewSessionScreen(
             draft = draft.copy(projectId = (projects.firstOrNull { it.deviceOnline } ?: projects.firstOrNull())?.id)
         }
         if (draft.projectId == null && draft.hostId == null) {
-            // No projects yet: run on the first reachable host.
             draft = draft.copy(hostId = (hosts.firstOrNull { it.online } ?: hosts.firstOrNull())?.id)
         }
     }
     val deviceId = project?.deviceId ?: draft.hostId ?: ""
-    // Cloud runs the agents it has accounts for (Claude Code, Codex), listed by the edge.
     val modelsKey = if (runsOnCloud) CLOUD_MODELS else deviceId
 
-    // Models for the draft's host: cached (or the built-in catalog) at once, then the host's own list.
     var models by remember(modelsKey) {
         mutableStateOf(modelCache[modelsKey] ?: catalogModels().filter { !runsOnCloud || it.harness in sh.zeron.android.core.CloudStore.harnesses })
     }
@@ -173,7 +157,6 @@ fun NewSessionScreen(
 
     LaunchedEffect(Unit) { if (focusOnAppear) focus.requestFocus() }
 
-    /** Cloud: the edge mints the machine first (a moment), then the chat opens with the message waiting in it. */
     fun createOnCloud() {
         if (starting) return
         fun outOfCredits() = scope.launch {
@@ -235,7 +218,6 @@ fun NewSessionScreen(
                 .navigationBarsPadding(),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-            // The headline lives in the free space above the composer.
             Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(16.dp)) {
                     HarnessMark(draft.harness, 40.dp, tint = MaterialTheme.colorScheme.onSurface)
@@ -247,7 +229,6 @@ fun NewSessionScreen(
                     )
                 }
             }
-            // "Starting on Cloud…" above the composer while the machine is minted.
             androidx.compose.animation.AnimatedVisibility(starting) {
                 androidx.compose.material3.Surface(shape = androidx.compose.foundation.shape.RoundedCornerShape(50), color = MaterialTheme.colorScheme.secondaryContainer, modifier = Modifier.padding(bottom = 10.dp)) {
                     androidx.compose.foundation.layout.Row(Modifier.padding(start = 10.dp, end = 18.dp, top = 6.dp, bottom = 6.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -335,7 +316,6 @@ private fun ProjectChip(
     projects: List<uniffi.zeron_core.ProjectView>,
     onPick: (sh.zeron.android.core.NewSessionDraft) -> Unit,
     onNewProject: () -> Unit,
-    /** Make a GitHub repository a project on Cloud (when Cloud is offered). */
     onNewCloudProject: (() -> Unit)? = null,
 ) {
     var open by remember { mutableStateOf(false) }
@@ -357,10 +337,6 @@ private fun ProjectChip(
     }
 }
 
-/**
- * One entry per project — checkouts of one repository, on any device, are
- * one entry listing their hosts; the host chip then picks which.
- */
 @Composable
 private fun ProjectSheet(
     draft: sh.zeron.android.core.NewSessionDraft,
@@ -401,7 +377,6 @@ private fun ProjectSheet(
                         supporting = hosts.joinToString(", "),
                         mono = false,
                     ) {
-                        // Keep the host when it has a checkout of the project, else the first reachable one.
                         val device = picked?.deviceId ?: draft.hostId
                         val pick = members.firstOrNull { it.id == draft.projectId }
                             ?: members.firstOrNull { it.deviceId == device }
@@ -494,19 +469,13 @@ private fun ProjectRow(
     ) { Text(title, style = MaterialTheme.typography.titleMedium) }
 }
 
-/**
- * With a project: its checkouts, by host (the path tells apart several on
- * one host). Without: every host — project-less sessions run in its home.
- */
 @Composable
 private fun HostChip(
     draft: sh.zeron.android.core.NewSessionDraft,
     project: uniffi.zeron_core.ProjectView?,
     projects: List<uniffi.zeron_core.ProjectView>,
     hosts: List<uniffi.zeron_core.DeviceView>,
-    /** The session runs on its own Cloud machine. */
     onCloud: Boolean = false,
-    /** Cloud can run this project's sessions. */
     cloudOffered: Boolean = false,
     credits: Double? = null,
     onPick: (sh.zeron.android.core.NewSessionDraft) -> Unit,
@@ -532,7 +501,6 @@ private fun HostChip(
         } else {
             hosts.map { h -> MenuChoice(h.name, h.id == draft.hostId, if (h.online) "Online" else "Offline") { onPick(draft.copy(hostId = h.id)) } }
         }
-        // Its own machine on Cloud, from a branch of the repository.
         val cloudChoice = if (cloudOffered) listOf(
             MenuChoice("Cloud", onCloud, credits?.let { "${sh.zeron.android.core.CloudStore.credits(it)} credits left" } ?: "Its own machine", leading = { ZIcon(ZIcons.Cloud, null, Modifier.size(20.dp)) }) {
                 onPick(draft.copy(cloud = true, branch = null, worktree = false))
@@ -542,7 +510,6 @@ private fun HostChip(
     }
 }
 
-/** A Cloud session starts from a branch of the repository (GitHub's, through Cloud). */
 @Composable
 private fun CloudBranchChip(
     model: AppModel,
@@ -619,12 +586,10 @@ private fun ModelChip(
             open = true
         }
     }
-    // Never the harness name in place of a model.
     val title = choice?.model?.label ?: draft.model?.let { modelLabel(draft.harness, it) }
         ?: fallbackModels(draft.harness).firstOrNull()?.label ?: harnessLabel(draft.harness)
     ContextChip(title, leading = { HarnessMark(draft.harness, 14.dp) }, onClick = { open = true })
     if (open) {
-        // A tab per provider the target runs (the draft's first), each listing the models already loaded for it.
         val order = (listOf(draft.harness) + models.map { it.harness }).distinct()
         val tabs = order.mapNotNull { h ->
             val list = models.filter { it.harness == h }

@@ -1,6 +1,3 @@
-// The member card function, ported from edge/src/card.ts (the card-usernames
-// branch): a card comes from a seed and nothing else. `node tools/card-face.mjs`
-// checks the port against the published test vectors.
 export const CARD_SCENES = 20;
 export const HOLOS = ["aurora", "reverse", "secret", "starlight", "glyph"];
 

@@ -1,25 +1,8 @@
-//! A plugin's GitHub, lent by proxy ("github"): Zeron's own sign-in does the
-//! asking, through the engine's GitHub calls (which resolve on the device
-//! where a session's checkout lives), and the plugin hears only what comes
-//! back. No token ever reaches a plugin's scripts, so none can be kept or
-//! sent elsewhere.
-//!
-//! A plugin names the sessions it shows (`zeron.github.watch_pr`); the host
-//! keeps one watch of each one's pull request (`WatchCheckoutChangeRequest`,
-//! pushed by the engine as it changes, never polled by the plugin) and
-//! writes what it hears to `plugin.<id>.github`: `{ [session] = pr | false }`.
-
 use serde_json::{Value as Json, json};
 
-/// What the engine's watch of a session's checkout takes: its folder and
-/// branch, on the device it's on. `None` for a session without a folder (a
-/// new chat not yet started, a Cloud session the engine can't see).
 pub fn watch_params(session: &Json) -> Option<Json> {
     let cwd = session["cwd"].as_str().filter(|c| !c.is_empty())?;
     let mut params = json!({ "cwd": cwd });
-    // The branch its latest run started on (the engine's stamp), else the one
-    // it was made on: a branch the agent made in its first run is the chat's
-    // from its next, as the shipping app's sidebar has it.
     let stamped = session["source_branch"].as_str().filter(|b| !b.is_empty());
     if let Some(branch) = stamped.or_else(|| session["branch"].as_str().filter(|b| !b.is_empty())) {
         params["branch"] = json!(branch);
@@ -30,8 +13,6 @@ pub fn watch_params(session: &Json) -> Option<Json> {
     Some(params)
 }
 
-/// What a watch is of: a session's checkout as it stands (a new branch or
-/// folder is another watch).
 pub fn watch_key(params: &Json) -> String {
     format!(
         "{}\u{0}{}\u{0}{}",
@@ -41,12 +22,6 @@ pub fn watch_key(params: &Json) -> String {
     )
 }
 
-/// How long before a session's pull request watch that ended is started
-/// again: 2 s, doubling to five minutes while it keeps ending, and back to
-/// 2 s once it's heard (as the shipping app's sidebar retries, #1128).
-/// Without it, a watch that failed once (the engine restarting) left the
-/// chat's badge missing until its branch changed. A watch that ended because
-/// its chat isn't there to watch ([`away`]) isn't retried on a timer at all.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Retry {
     next: std::time::Duration,
@@ -60,14 +35,12 @@ impl Retry {
         Self { next: Self::FIRST }
     }
 
-    /// It ended: how long to wait before starting it again.
     pub fn ended(&mut self) -> std::time::Duration {
         let wait = self.next;
         self.next = (self.next * 2).min(Self::MOST);
         wait
     }
 
-    /// It was heard: the next end waits the least again.
     pub fn heard(&mut self) {
         self.next = Self::FIRST;
     }
@@ -79,18 +52,12 @@ impl Default for Retry {
     }
 }
 
-/// Why a watch ended when asking again soon can't help: its folder isn't a
-/// checkout on the device it names (another device's chat, a removed
-/// worktree), or that device is offline. Each kept being asked every few
-/// seconds, for as long as its row showed: hundreds of failed watches a
-/// minute with a few such chats open.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Away {
     NotHere,
     Offline,
 }
 
-/// What a watch's end (`why`, the engine's words) says of its chat.
 pub fn away(why: &str) -> Option<Away> {
     if why.contains("not a known checkout") {
         Some(Away::NotHere)
@@ -101,15 +68,10 @@ pub fn away(why: &str) -> Option<Away> {
     }
 }
 
-/// A watch set aside ([`away`]) until something it depends on changes: its
-/// chat's folder, branch or device (another watch, by its key), or its
-/// device coming back online.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Parked {
     pub why: Away,
     pub device: String,
-    /// The session list has shown its device offline since: online again,
-    /// it's worth asking.
     seen_offline: bool,
 }
 
@@ -118,10 +80,6 @@ impl Parked {
         Self { why, device: params["targetDeviceId"].as_str().unwrap_or("").to_string(), seen_offline: false }
     }
 
-    /// Its device as the session list has it now (`None`: not listed):
-    /// whether to try again. Only coming back online after being seen
-    /// offline counts, so a device the list calls online while the engine
-    /// can't reach it is asked once, not again and again.
     pub fn wake(&mut self, online: Option<bool>) -> bool {
         match online {
             Some(false) => {
@@ -134,28 +92,18 @@ impl Parked {
     }
 }
 
-/// What [`Watches::ended`] made of a watch's end.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Ended {
-    /// Not the watch that's wanted now (another key, let go): nothing.
     Stale,
-    /// Set aside until its chat or device changes.
     Parked,
-    /// Started again after this long, if still wanted then.
     Wait(std::time::Duration),
 }
 
-/// One session's pull request watch, as the host keeps it: what it's of
-/// (`key`, `params`), the watch itself (`W`; none while it waits, having
-/// ended, or is set aside), and why it waits.
 pub struct Entry<W> {
     pub key: String,
     pub params: Json,
     pub watch: Option<W>,
     retry: Retry,
-    /// The plugin shows its session now. One it stopped showing is kept
-    /// while it's set aside or waiting, so its row scrolling back into view
-    /// doesn't start it over at once (each start was a failed watch more).
     wanted: bool,
     parked: Option<Parked>,
     again_at: Option<std::time::Instant>,
@@ -171,9 +119,6 @@ impl<W> Entry<W> {
     }
 }
 
-/// A plugin's pull request watches, by session: which to start, when to
-/// start one that ended again, and which to set aside. The host does the
-/// starting (`W` is its watch) and tells each end here.
 pub struct Watches<W> {
     entries: std::collections::HashMap<String, Entry<W>>,
 }
@@ -184,7 +129,6 @@ impl<W> Default for Watches<W> {
     }
 }
 
-/// A watch to start: its session, key and params.
 pub type Start = (String, String, Json);
 
 impl<W> Watches<W> {
@@ -192,9 +136,6 @@ impl<W> Watches<W> {
         self.entries.get(session)
     }
 
-    /// The sessions the plugin shows now, each with its watch's params:
-    /// those to start now. One no longer shown stops; its wait or its being
-    /// set aside is kept (at most `keep_most` entries in all).
     pub fn want(&mut self, wanted: &[(String, Json)], now: std::time::Instant, keep_most: usize) -> Vec<Start> {
         let shown: std::collections::HashSet<&str> = wanted.iter().map(|(id, _)| id.as_str()).collect();
         for (id, w) in self.entries.iter_mut() {
@@ -211,9 +152,6 @@ impl<W> Watches<W> {
         for (id, params) in wanted {
             let key = watch_key(params);
             match self.entries.get_mut(id) {
-                // Watched, set aside, or waiting with its start still to
-                // come: as it is. Its wait ran out while it wasn't shown:
-                // started now.
                 Some(w) if w.key == key => {
                     if w.ready() && !w.again_at.is_some_and(|at| at > now) {
                         w.again_at = None;
@@ -229,7 +167,6 @@ impl<W> Watches<W> {
         start
     }
 
-    /// `session`'s watch of `key` started.
     pub fn started(&mut self, session: &str, key: &str, watch: W) {
         if let Some(w) = self.entries.get_mut(session).filter(|w| w.key == key) {
             w.again_at = None;
@@ -237,12 +174,10 @@ impl<W> Watches<W> {
         }
     }
 
-    /// `session`'s watch heard: the next end waits the least again.
     pub fn heard(&mut self, session: &str) -> bool {
         self.entries.get_mut(session).map(|w| w.retry.heard()).is_some()
     }
 
-    /// `session`'s watch of `key` ended (`why`, the engine's words).
     pub fn ended(&mut self, session: &str, key: &str, why: &str, now: std::time::Instant) -> Ended {
         let Some(w) = self.entries.get_mut(session).filter(|w| w.key == key) else {
             return Ended::Stale;
@@ -258,20 +193,14 @@ impl<W> Watches<W> {
         Ended::Wait(wait)
     }
 
-    /// `session`'s wait for `key` is over: its params, to start it again,
-    /// if it's still shown as it was and neither watched nor set aside.
     pub fn due(&self, session: &str, key: &str) -> Option<Json> {
         self.entries.get(session).filter(|w| w.key == key && w.ready()).map(|w| w.params.clone())
     }
 
-    /// Whether any watch is set aside (nothing to wake otherwise).
     pub fn any_parked(&self) -> bool {
         self.entries.values().any(|w| w.parked.is_some())
     }
 
-    /// The session list moved: each set-aside watch that's shown, whose
-    /// chat changed (`params`: its watch's params now) or whose device came
-    /// back online (`online`), to start again.
     pub fn wake(&mut self, params: impl Fn(&str) -> Option<Json>, online: impl Fn(&str) -> Option<bool>) -> Vec<Start> {
         let mut start = Vec::new();
         for (session, w) in self.entries.iter_mut() {
@@ -281,7 +210,6 @@ impl<W> Watches<W> {
             let Some(parked) = w.parked.as_mut() else { continue };
             match params(session) {
                 Some(now) if watch_key(&now) != w.key => {
-                    // Its chat moved: a watch of where it is now.
                     *w = Entry::new(watch_key(&now), now);
                 }
                 Some(_) if parked.wake(online(&parked.device)) => w.parked = None,
@@ -293,14 +221,10 @@ impl<W> Watches<W> {
     }
 }
 
-/// What a plugin asked of GitHub (`zeron.github.pr(url)`, `.diff(url)`), as
-/// the engine's call that answers it, or why it may not: reading needs
-/// "github"; and only a pull request's own address on GitHub is asked about.
 pub fn call(asked: &Json, may: impl Fn(&str) -> bool) -> Result<(&'static str, Json), String> {
     if !may("github") {
         return Err("This plugin wasn't allowed to see your pull requests on GitHub".into());
     }
-    // What's asked of a repository rather than a pull request.
     if asked["op"].as_str() == Some("list") {
         return list_or_repository(asked);
     }
@@ -316,8 +240,6 @@ pub fn call(asked: &Json, may: impl Fn(&str) -> bool) -> Result<(&'static str, J
         return Err("That isn't a pull request on GitHub".into());
     }
     let method = match asked["op"].as_str() {
-        // A file's place in the pull request's changes on GitHub (its
-        // anchor is its path's SHA-256): answered here, nothing asked.
         Some("file_url") => {
             let path = asked["path"].as_str().filter(|p| !p.is_empty()).ok_or("file_url needs a path")?;
             use sha2::Digest;
@@ -327,7 +249,6 @@ pub fn call(asked: &Json, may: impl Fn(&str) -> bool) -> Result<(&'static str, J
         }
         Some("pr") => "GetChangeRequest",
         Some("diff") => "GetChangeRequestDiff",
-        // Writing as you is its own grant.
         Some("comment") => {
             if !may("github.write") {
                 return Err("This plugin wasn't allowed to comment as you".into());
@@ -338,8 +259,6 @@ pub fn call(asked: &Json, may: impl Fn(&str) -> bool) -> Result<(&'static str, J
             }
             return Ok(("PostChangeRequestComment", json!({ "url": url, "body": body })));
         }
-        // A comment on a line (a new review thread), a reply in a thread,
-        // a thread resolved or opened again: writing as you too.
         Some(op @ ("line_comment" | "reply" | "resolve")) => {
             if !may("github.write") {
                 return Err("This plugin wasn't allowed to comment as you".into());
@@ -377,8 +296,6 @@ pub fn call(asked: &Json, may: impl Fn(&str) -> bool) -> Result<(&'static str, J
     if asked["refresh"].as_bool() == Some(true) {
         params["refresh"] = json!(true);
     }
-    // The diff at the revisions the plugin shows (Zeron's viewer asks so),
-    // when both are commit ids.
     let oid = |v: &Json| v.as_str().filter(|s| s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())).map(str::to_string);
     if method == "GetChangeRequestDiff"
         && let (Some(head), Some(base)) = (oid(&asked["headRefOid"]), oid(&asked["baseRefOid"]))
@@ -389,8 +306,6 @@ pub fn call(asked: &Json, may: impl Fn(&str) -> bool) -> Result<(&'static str, J
     Ok((method, params))
 }
 
-/// A repository's open pull requests, a page at a time (`after`: the
-/// cursor the last page gave).
 fn list_or_repository(asked: &Json) -> Result<(&'static str, Json), String> {
     let repository = asked["repository"].as_str().unwrap_or_default();
     if !valid_repository(repository) {
@@ -409,15 +324,12 @@ fn list_or_repository(asked: &Json) -> Result<(&'static str, Json), String> {
     Ok(("ListChangeRequestPage", params))
 }
 
-/// `owner/name`, as GitHub names a repository.
 pub fn valid_repository(repository: &str) -> bool {
     let mut parts = repository.split('/');
     let ok = |p: Option<&str>| p.is_some_and(|p| !p.is_empty() && p.len() <= 100 && p.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c)) && p != "." && p != "..");
     ok(parts.next()) && ok(parts.next()) && parts.next().is_none()
 }
 
-/// A checkout's pull request as a plugin reads it: `{ number, title, url,
-/// state = "open" | "merged" | "closed", base, head }`, or `false` for none.
 pub fn summary(status: &Json) -> Json {
     let pr = &status["changeRequest"];
     let Some(number) = pr["number"].as_u64() else {
@@ -432,9 +344,6 @@ pub fn summary(status: &Json) -> Json {
         "base": pr["baseRef"].as_str().unwrap_or(""),
         "head": pr["headRef"].as_str().unwrap_or(""),
     });
-    // An open one's review and checks, when the engine told them: `review`
-    // ("approved" | "changesRequested" | "reviewRequired" | "unknown"),
-    // `requested_of_you`, `ci` ("passed" | "failed" | "pending" | …).
     let signals = &pr["signals"];
     if signals.is_object() {
         out["review"] = json!(signals["reviewDecision"].as_str().unwrap_or("unknown"));
@@ -462,11 +371,8 @@ mod tests {
 
     #[test]
     fn the_branch_its_latest_run_started_on_wins_over_the_one_it_was_made_on() {
-        // Made on main; the agent branched off and its next run was stamped
-        // on the new branch: that branch's pull request is the chat's.
         let s = json!({ "cwd": "/w/atlas", "branch": "main", "source_branch": "zeron/readme-pr", "device": "mac" });
         assert_eq!(watch_params(&s).unwrap()["branch"], json!("zeron/readme-pr"));
-        // Not stamped yet: the one it was made on.
         let s = json!({ "cwd": "/w/atlas", "branch": "main", "device": "mac" });
         assert_eq!(watch_params(&s).unwrap()["branch"], json!("main"));
     }
@@ -484,7 +390,6 @@ mod tests {
 
     #[test]
     fn a_chat_that_isn_t_here_or_whose_device_is_offline_is_set_aside() {
-        // (The words the app log showed, Nov 9.)
         assert_eq!(away("bad params: cwd is not a known checkout on this device"), Some(Away::NotHere));
         assert_eq!(away("transport: peer cloud-3f2a: device is offline (no recent presence)"), Some(Away::Offline));
         for transient in ["closed", "no engine", "transport: peer mac: connect timed out", "transport: peer mac: unreachable (backing off after 3 failed dials; retrying in ~8s)"] {
@@ -497,8 +402,6 @@ mod tests {
         let params = json!({ "cwd": "/w", "targetDeviceId": "box" });
         let mut parked = Parked::new(Away::Offline, &params);
         assert_eq!(parked.device, "box");
-        // The list still calls it online (its last beat is recent): no
-        // asking again on every change of the list.
         for _ in 0..50 {
             assert!(!parked.wake(Some(true)));
         }
@@ -506,8 +409,6 @@ mod tests {
         assert!(!parked.wake(Some(false)));
         assert!(!parked.wake(Some(false)));
         assert!(parked.wake(Some(true)), "back online");
-        // A chat whose folder isn't on this device: this device is always
-        // online, so only a change of its chat wakes it.
         let mut here = Parked::new(Away::NotHere, &json!({ "cwd": "/gone", "targetDeviceId": "mac" }));
         assert!((0..50).all(|_| !here.wake(Some(true))));
     }
@@ -529,8 +430,6 @@ mod tests {
         let (session, key, _) = start[0].clone();
         w.started(&session, &key, 1);
         assert_eq!(w.ended(&session, &key, "bad params: cwd is not a known checkout on this device", t0), Ended::Parked);
-        // Its row scrolling away and back, the list moving, its device
-        // (this one) online all along: nothing started.
         for i in 0..100 {
             let at = t0 + Duration::from_secs(i);
             assert!(w.want(if i % 2 == 0 { &list } else { &[] }, at, 512).is_empty());
@@ -538,7 +437,6 @@ mod tests {
             assert!(w.wake(|_| Some(same.clone()), |_| Some(true)).is_empty());
             assert_eq!(w.due(&session, &key), None);
         }
-        // Shown, and its chat moved to another branch: a watch of that.
         assert!(w.want(&list, t0, 512).is_empty());
         let moved = watch_params(&json!({ "cwd": "/elsewhere", "branch": "next", "device": "mac" })).unwrap();
         let start = w.wake(|_| Some(moved.clone()), |_| Some(true));
@@ -574,24 +472,16 @@ mod tests {
             w.started(&session, &key, n as u32);
             assert_eq!(w.ended(&session, &key, "closed", t0), Ended::Wait(Duration::from_secs(wait)));
         }
-        // Away and back before its 8 s wait is up: not started (its timer
-        // will), and its wait didn't start over at 2 s.
         assert!(w.want(&[], t0 + Duration::from_secs(1), 512).is_empty());
         assert_eq!(w.due(&session, &key), None, "not shown: not started");
         assert!(w.want(&list, t0 + Duration::from_secs(2), 512).is_empty());
         assert!(w.due(&session, &key).is_some(), "shown again: its timer starts it");
-        // Its wait ran out while it wasn't shown: started as it shows.
         w.want(&[], t0 + Duration::from_secs(3), 512);
         assert_eq!(w.want(&list, t0 + Duration::from_secs(20), 512).len(), 1);
         w.started(&session, &key, 9);
         assert_eq!(w.ended(&session, &key, "closed", t0), Ended::Wait(Duration::from_secs(16)));
     }
 
-    /// Ten chats (five whose watch fails: three not on this device, two on
-    /// an offline one), their rows in and out of view every 5 s, for 20
-    /// minutes: how many watches are started, under the old rules (a retry
-    /// on a 2 s → 60 s timer, started over each time a row comes back) and
-    /// these. `cargo test … watch_starts -- --nocapture` prints them.
     #[test]
     fn watch_starts_over_twenty_minutes_with_ten_chats() {
         use std::time::{Duration, Instant};
@@ -606,14 +496,12 @@ mod tests {
             "i" | "j" => Some("transport: peer box: device is offline (no recent presence)"),
             _ => None,
         };
-        // Rows: all shown, then the last three scrolled away, by turns.
         let shown_at = |tick: u64| -> Vec<(String, Json)> {
             let n = if tick % 2 == 0 { 10 } else { 7 };
             shown(&chats[..n])
         };
         let end = Duration::from_secs(20 * 60);
 
-        // These rules.
         let mut w: Watches<()> = Watches::default();
         let mut timers: Vec<(Duration, String, String)> = Vec::new();
         let mut failed_starts = 0;
@@ -639,7 +527,6 @@ mod tests {
                     start(&mut w, &mut timers, at, (session, key, params));
                 }
             }
-            // (The list moves; box stays offline.)
             let list = shown_at(tick);
             let params = |id: &str| list.iter().find(|(s, _)| s == id).map(|(_, p)| p.clone());
             for s in w.wake(params, |d| Some(d == "mac")) {
@@ -649,10 +536,8 @@ mod tests {
             tick += 1;
         }
 
-        // The old rules: a failed watch waits 2 s doubling to 60 s; a row
-        // that comes back is a new watch, its wait started over.
         let mut old_failed = 0;
-        let mut waits: std::collections::HashMap<&str, (Duration, Duration)> = Default::default(); // id → (next start, next wait)
+        let mut waits: std::collections::HashMap<&str, (Duration, Duration)> = Default::default();
         let mut at = Duration::ZERO;
         let mut tick = 0;
         let mut shown_before: Vec<&str> = Vec::new();
@@ -669,7 +554,6 @@ mod tests {
                 if fresh {
                     *entry = (at, Duration::from_secs(2));
                 }
-                // (A 5 s step: every start due in it.)
                 while entry.0 < at + Duration::from_secs(5) {
                     old_failed += 1;
                     entry.0 += entry.1;
@@ -708,7 +592,6 @@ mod tests {
         assert_eq!(call(&json!({ "op": "reply", "url": url, "body": "Done", "thread": "T" }), ok).unwrap().0, "ReplyChangeRequestThread");
         assert_eq!(call(&json!({ "op": "resolve", "url": url, "thread": "T", "resolved": false }), ok).unwrap().1["resolved"], false);
         assert!(call(&json!({ "op": "reply", "url": url, "body": " ", "thread": "T" }), ok).is_err());
-        // A repository's list, a page at a time.
         let (m, p) = call(&json!({ "op": "list", "repository": "zeronsh/zgx", "filter": "reviewing", "after": "Y3Vy", "cached": true }), ok).unwrap();
         assert_eq!((m, p), ("ListChangeRequestPage", json!({ "repository": "zeronsh/zgx", "filter": "reviewing", "after": "Y3Vy", "cached": true })));
         for bad in ["zeronsh", "a/b/c", "../x", "a/ b", "a/.."] {
@@ -716,7 +599,6 @@ mod tests {
         }
         assert!(call(&json!({ "op": "list", "repository": "o/r" }), |_| false).is_err(), "github's to ask");
         let (_, file) = call(&json!({ "op": "file_url", "url": url, "path": "README.md" }), ok).unwrap();
-        // (GitHub's anchor: the path's SHA-256.)
         assert_eq!(file, json!(format!("{url}/files#diff-b335630551682c19a781afebcf4d07bf978fb1f8ac04c6bf87428ed5106870f5")));
         let (h, b) = ("a".repeat(40), "b".repeat(40));
         let p = call(&json!({ "op": "diff", "url": url, "headRefOid": h, "baseRefOid": b }), ok).unwrap().1;

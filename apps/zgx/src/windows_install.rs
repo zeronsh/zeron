@@ -21,8 +21,6 @@ use zeron_update::windows::{self, Completion};
 
 use crate::about::APP_VERSION;
 
-/// Why this launch can't go on, as `main`'s error: said as written
-/// ("Error: …"), exit status 1.
 pub struct Failed(String);
 
 impl std::fmt::Debug for Failed {
@@ -83,7 +81,6 @@ pub fn complete_if_needed(argv: &[String]) -> Result<Option<PathBuf>, Failed> {
     }
 }
 
-/// The error in words, its causes included.
 fn complete(directory: &Path) -> Result<Completion, String> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -94,9 +91,6 @@ fn complete(directory: &Path) -> Result<Completion, String> {
         .map_err(|error| format!("{error:#}"))
 }
 
-/// The feed had a newer release, now installed as `zeron.exe`: it runs this
-/// launch instead, and its exit is this one's. Returns only when it
-/// couldn't start.
 fn run_installed(directory: &Path, args: &[String], version: &str) -> Failed {
     let installed = directory.join("zeron.exe");
     match std::process::Command::new(&installed).args(args).status() {
@@ -105,8 +99,6 @@ fn run_installed(directory: &Path, args: &[String], version: &str) -> Failed {
     }
 }
 
-/// Retry or Cancel, in a dialog of the system's own (this app's window
-/// can't open without the files it's missing).
 fn ask_to_retry(error: &str) -> bool {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         IDRETRY, MB_ICONERROR, MB_RETRYCANCEL, MB_SETFOREGROUND, MessageBoxW,
@@ -116,7 +108,6 @@ fn ask_to_retry(error: &str) -> bool {
     );
     let wide = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
     let (text, caption) = (wide(&text), wide("Zeron"));
-    // SAFETY: both are NUL-terminated UTF-16 strings that outlive the call.
     let answer = unsafe {
         MessageBoxW(
             std::ptr::null_mut(),

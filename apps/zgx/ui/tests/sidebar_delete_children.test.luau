@@ -1,9 +1,3 @@
--- Deleting a session deletes its subagents and side chats, and theirs in
--- turn, so "Delete session?" says what goes with it, as the host counts it
--- (src/sessions.rs `deleted_with`, archived ones too, never a computer's
--- Cloud delegate). With nothing going with it, the dialog reads as it
--- always did. On ui/shell_fixture.luau (`tidy_side_chats`, `tidy_subagent`).
-
 local DIALOG = `role:dialog "Delete session?"`
 local ROW = '#shell-sidebar >> role:button "Tidy the tests"'
 local WILL = "“Tidy the tests” will be permanently deleted. This can’t be undone."

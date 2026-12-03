@@ -8,7 +8,6 @@ import { DAY, codexMaterial, json, mockUpstream, runnerCaller, sec, setup, signe
 
 afterEach(() => vi.restoreAllMocks());
 
-/** A `codex login` for `email`, valid for days. */
 const codexLogin = (email: string) => ({
   id_token: fakeJwt({ email, nonce: crypto.randomUUID() }),
   access_token: fakeJwt({ exp: sec(Date.now() + 5 * DAY), jti: crypto.randomUUID() }),
@@ -42,7 +41,6 @@ describe("multiple accounts per provider", () => {
     ]);
     expect(value(await grantedToken(ctx)).accessToken).toBe(bob.access_token);
 
-    // The connection summary counts them and reads from the active one.
     const status = value(await vault().status(ctx.caller));
     expect(status.connections.find((c) => c.provider === "codex")).toMatchObject({
       account: "bob@example.com",
@@ -63,7 +61,6 @@ describe("multiple accounts per provider", () => {
     expect(accounts.find((a) => a.active)?.account).toBe("ada@example.com");
     const grant = value(await grantedToken(ctx));
     expect(grant.accessToken).toBe(again.access_token);
-    // Generations stay unique across accounts.
     expect(grant.generation).toBe(3);
   });
 
@@ -94,7 +91,6 @@ describe("multiple accounts per provider", () => {
 
     const left = value(await vault().forgetAccount(ctx.caller, "codex", bobSlot));
     expect(left.map((a) => [a.account, a.active])).toEqual([["ada@example.com", false]]);
-    // Idempotent.
     expect(value(await vault().forgetAccount(ctx.caller, "codex", bobSlot))).toHaveLength(1);
     const none = await grantedToken(ctx);
     expect(!none.ok && none.error).toBe("not_found");
@@ -124,7 +120,6 @@ describe("multiple accounts per provider", () => {
     await putCodex(ctx, ada);
     const slot = value(await vault().accounts(ctx.caller, "codex"))[0]!.slot;
 
-    // Built per call: a Response made outside the account object can't be read in it.
     let answer = () => json({ plan_type: "pro", rate_limit: { primary_window: { used_percent: 12 } } });
     const upstream = mockUpstream({ [CODEX_USAGE_URL]: () => answer() });
     const usage = value(await vault().accountUsage(ctx.caller, "codex", slot));
@@ -160,7 +155,6 @@ describe("multiple accounts per provider", () => {
     const ctx = await setup();
     const ada = codexLogin("ada@example.com");
     await putCodex(ctx, ada);
-    // Rewind the object to the old layout: one `record` row, no accounts.
     await runInDurableObject(accountStub(env, ctx.userId, "codex"), (instance, state) => {
       const sql = state.storage.sql;
       const row = sql.exec<Record<string, SqlStorageValue>>("SELECT * FROM accounts").toArray()[0]!;
@@ -187,7 +181,6 @@ describe("multiple accounts per provider", () => {
 
     const accounts = value(await vault().accounts(ctx.caller, "codex"));
     expect(accounts.map((a) => [a.account, a.active])).toEqual([["ada@example.com", true]]);
-    // Same generation and envelope, so the same AAD: it still opens.
     const grant = value(await grantedToken(ctx));
     expect(grant).toMatchObject({ accessToken: ada.access_token, generation: 1 });
   });

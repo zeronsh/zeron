@@ -42,14 +42,13 @@ it("delivers an HTTPS-accepted prompt with the phone offline and no relaunch or 
   await waitForRetry(chat);
   await runInDurableObject(chatRoom(chat), async (_i, state) => {
     const wake = pendingChatWake(state.storage.sql)!;
-    expect(wake.chat_id).toBe(chat); // route defeats spoofed query
+    expect(wake.chat_id).toBe(chat);
     expect(wake.host_device).toBe(host);
     expect(logStats(state.storage.sql).rowCount).toBe(1);
     expect(await state.storage.getAlarm()).not.toBeNull();
     expect(await state.storage.getAlarm()).toBeLessThanOrEqual(Date.now() + 2000);
     expect(Number([...state.storage.sql.exec("SELECT value FROM meta WHERE key='backupDue'")][0].value)).toBeGreaterThan(Date.now() + 60_000);
   });
-  // No more phone requests. Only the server alarm transfers the obligation.
   const desktop = await hostSocket(host);
   await retryNow(chat);
   await expect.poll(() => desktop.wakes.map(w => w.chatId)).toContain(chat);
@@ -160,8 +159,6 @@ it("deduplicates replays, avoids host-output wake loops, and preserves legacy pu
 
 it("accepts rows with an unroutable wake, rejects unauthorized pushes, and drops a wake another owner's device refuses", async () => {
   const chat = crypto.randomUUID();
-  // A malformed wake hint never refuses the user's message: the row lands,
-  // only host discovery is skipped.
   const bad = await SELF.fetch(`https://edge/chat2/${chat}/rows?device=phone&hostDevice=invalid/host&batchId=bad`, {
     method: "POST", headers: auth, body: new Uint8Array([1])
   });
@@ -173,8 +170,6 @@ it("accepts rows with an unroutable wake, rejects unauthorized pushes, and drops
     method: "POST", headers: { authorization: "Bearer stranger@org" }
   });
   expect(forbidden.status).toBe(403); await forbidden.text();
-  // Another owner's device room refuses the forward (403): no retry can
-  // succeed, so the receipt is dropped rather than retried forever.
   const host = crypto.randomUUID(); const other = await hostSocket(host, "stranger");
   const accepted = await post(chat, host, "foreign"); expect(accepted.status).toBe(200); await accepted.text();
   await retryNow(chat);
@@ -192,7 +187,6 @@ it("moves the backup deadline a day on when rows land during the upload", async 
     sql.exec("DELETE FROM chat_wake");
     setMeta(sql, "backupDue", "0");
     await state.storage.setAlarm(Date.now());
-    // The chat keeps streaming while the R2 put is in flight.
     const target = instance as unknown as { env: { BLOBS: { put: (...args: unknown[]) => Promise<unknown> } } };
     const real = target.env.BLOBS;
     target.env = { ...target.env, BLOBS: { ...real, put: async (...args: unknown[]) => {
@@ -200,13 +194,11 @@ it("moves the backup deadline a day on when rows land during the upload", async 
       return real.put.apply(real, args);
     } } };
   });
-  // Fire it if the runtime has not already.
   await runDurableObjectAlarm(room);
   await expect.poll(() => runInDurableObject(room, (_i, state) => getMeta(state.storage.sql, "backupSeq"))).toBe("1");
   await runInDurableObject(room, async (_instance, state) => {
     const sql = state.storage.sql;
     expect(getMeta(sql, "backupSeq")).toBe("1");
-    // The new row waits for the NEXT nightly backup, not an immediate re-run.
     expect(getMeta(sql, "backupDirty")).toBe("1");
     const due = Number(getMeta(sql, "backupDue"));
     expect(due).toBeGreaterThan(Date.now() + 23 * 60 * 60 * 1000);

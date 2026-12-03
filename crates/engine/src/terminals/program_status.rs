@@ -1,6 +1,3 @@
-//! Bounded, streaming OSC 7501 receiver. Observes bytes without rewriting the
-//! terminal stream. Runs beside the PTY, including while no viewport is attached.
-
 use std::collections::BTreeMap;
 
 use base64::Engine as _;
@@ -73,7 +70,6 @@ impl ProgramTracker {
                     if byte == b'\\' {
                         self.finish(4, &mut update);
                     } else {
-                        // An unrelated escape cancels the unfinished report.
                         self.escape(byte, &mut update);
                     }
                 }
@@ -103,7 +99,6 @@ impl ProgramTracker {
                 self.oversized = false;
                 Scan::Osc
             }
-            // Do not interpret OSC-shaped data inside DCS/APC/PM/SOS strings.
             b'P' | b'_' | b'^' | b'X' => Scan::String,
             b'c' => {
                 update.changed |= !self.records.is_empty();
@@ -126,7 +121,6 @@ impl ProgramTracker {
         } else if self.osc == b"133;A" || self.osc.starts_with(b"133;A;") {
             update.changed |= self.end_command();
         } else if let Some(body) = self.osc.strip_prefix(b"7501;") {
-            // Validate the entire report before changing any record.
             if let Some(report) = parse(body) {
                 match report {
                     Report::Clear(id) => {
@@ -174,8 +168,6 @@ impl ProgramTracker {
         }
     }
 
-    /// Process exit and OSC 133 A end live records, never invent success.
-    /// Completed/error records survive until cleared or acknowledged by the UI.
     pub fn end_command(&mut self) -> bool {
         let before = self.records.len();
         self.records.retain(|_, record| {
@@ -255,7 +247,6 @@ fn text(
     if value.chars().any(|c| c.is_control()) {
         return Err(());
     }
-    // These strings appear outside the terminal grid. Disarm bidi overrides.
     Ok(Some(
         value
             .chars()
@@ -279,8 +270,6 @@ fn parse(body: &[u8]) -> Option<Report> {
         if key.len() > 16 {
             return None;
         }
-        // Limits apply to every pair, including overwritten duplicates. An
-        // oversized optional field discards the report rather than disappearing.
         match key {
             "msg" if value.len() > 2732 => return None,
             "title" if value.len() > 256 => return None,

@@ -1,10 +1,3 @@
--- The chat page on its own, with a made-up session and no engine: what
--- tests/chat_*.test.luau drive. The host's calls (screens/chat/store) are
--- stubbed to change this data as the engine would; `ui.command`s stand in
--- for what the engine does on its own (a reply streaming, a turn ending,
--- an approval asked). Here, beside app.luau, as a mounted script loads
--- modules from its own directory down.
-
 ui.theme.strict("warn")
 local ds = require("@ds")
 ds.setup()
@@ -13,7 +6,6 @@ local route = require("@app/screens/shell/route")
 local chat = require("@app/screens/chat")
 local sessions = require("@account/sessions")
 local files = require("@app/screens/files/api")
--- Cloud for the new chat's Work in (none until `cloud_stub.offer`).
 require("./cloud_stub")
 
 local EFFORT = {
@@ -27,8 +19,6 @@ store.catalog:set {
 	models = {
 		{ value = "opus", label = "Opus", harness = "claude-code", efforts = EFFORT, effort = "high" },
 		{ value = "sonnet", label = "Sonnet", harness = "claude-code", efforts = EFFORT, effort = "medium" },
-		-- A model configured in place (Devin Fusion's shape): its lead and
-		-- sidekick are options.
 		{
 			value = "fusion",
 			label = "Fusion",
@@ -44,7 +34,6 @@ store.catalog:set {
 	},
 }
 
--- Two sessions' transcripts: a long one and a short one.
 local function long(n: number): { any }
 	local out = {}
 	for i = 1, n do
@@ -54,7 +43,6 @@ local function long(n: number): { any }
 			role = "assistant",
 			text = `Part {i} works like this.\n\nIt reads its input, then it writes **its answer**, then it stops. That's the whole of part {i}.`,
 			model = "Opus",
-			-- (Each its own minute, so a lane can be told from another.)
 			at = `Sep 8, 4:{10 + i} PM`,
 			copy = `Part {i} works like this.`,
 			tools = { { id = `t{i}`, kind = "read", verb = "Read", target = `part{i}.rs` } },
@@ -71,15 +59,12 @@ local META: { [string]: any } = {
 	s2 = { title = "Short chat", project = "atlas", model = "sonnet", effort = "medium", access = "edits", plan = false },
 }
 
--- What the page asked of the host, in order (`calls`).
 local said: { string } = {}
 local calls = ui.state("calls", "")
 local function note(what: string)
 	table.insert(said, what)
 	calls:set(table.concat(said, ","))
 end
--- (The composer's accounts: `agents.on_device` set by a test, what's asked of
--- the host noted.)
 do
 	local stub_agents = require("@account/agents") :: any
 	stub_agents.watch_device = function(key: string)
@@ -92,7 +77,6 @@ do
 		note(`switch_on:{key}:{id}:{account}`)
 		return { after = function(_: any, done: (any) -> ()) done(nil) end }
 	end
-	-- (An Account row adding one of its provider's accounts.)
 	stub_agents.target = function(device: string?)
 		note(`target:{device or ""}`)
 	end
@@ -105,9 +89,6 @@ local function publish(id: string, patch: { [string]: any }?)
 	local s = table.clone(META[id] or {})
 	s.id = id
 	s.state = if META[id] then "ready" else "missing"
-	-- (Its agent takes a word mid-turn, as Claude Code's does: a queued
-	-- row's action is Steer. A test of one that doesn't says `steers =
-	-- false`.)
 	if s.steers == nil then
 		s.steers = true
 	end
@@ -119,7 +100,6 @@ local function publish(id: string, patch: { [string]: any }?)
 end
 
 local stub = store :: any
--- The open session with a dev server running in the background.
 ui.command {
 	id = "task_running",
 	title = "A background process runs",
@@ -130,24 +110,16 @@ ui.command {
 		end
 	end,
 }
--- The open session with subagents (the host says them, as it does from the
--- transcript's spawn chips): `subagents_running` has two working and one
--- done; opening one is noted (`open_subagent:<session>:<doc>`).
 do
 	local lanes = require("@app/screens/chat/lanes") :: any
 	lanes.open_subagent = function(session: string, sub: any)
 		note(`open_subagent:{session}:{sub.ref}`)
 	end
-	-- What a lane opens, noted (`open_lane:<session>:<kind>:<id>`), then
-	-- opened as ever.
 	local open_lane = lanes.open
 	lanes.open = function(session: string, lane: any)
 		note(`open_lane:{session}:{lane.kind}:{lane.id}`)
 		open_lane(session, lane)
 	end
-	-- s2's child chats, as the host lists them: a subagent and a side chat a
-	-- Zeron chat started (through Zeron's tools: `child_kind`), working and
-	-- at rest, and a side chat the person started.
 	ui.command {
 		id = "child_chats",
 		title = "s2 has child chats: two a Zeron chat started, one the person did",
@@ -163,9 +135,6 @@ do
 			sessions.now:set(now)
 		end,
 	}
-	-- s2 delegated to two children on other providers, one on another device,
-	-- which asks to run a command (as the host says it); answers are noted
-	-- (`respond_child:<chat>:<request>:<decision>`), stops too.
 	ui.command {
 		id = "delegated",
 		title = "s2 waits on children it delegated to, one asking for approval",
@@ -194,7 +163,6 @@ do
 			ui.shared("chat.asks", {} :: { [string]: string }):set({ k1 = "question" })
 		end,
 	}
-	-- s2 hands work to them: the call still out, then its chats there.
 	local function handing(live: boolean)
 		return {
 			id = "start1",
@@ -218,7 +186,6 @@ do
 			},
 		}
 	end
-	-- A dozen at once, their names long, every way one can stand.
 	ui.command {
 		id = "delegated_many",
 		title = "s2 delegated to a dozen, in every state",
@@ -278,7 +245,6 @@ do
 			publish("s2", { running = false })
 		end,
 	}
-	-- s2 was woken with what they came to.
 	ui.command {
 		id = "delegated_woke",
 		title = "s2 is woken with its children's results",
@@ -313,8 +279,6 @@ do
 		end,
 	}
 end
--- The open session, as if it ran on the box (a remote device that's up),
--- or on the old laptop (one gone quiet).
 for _, d in { "box", "old" } do
 	ui.command {
 		id = `session_on_{d}`,
@@ -327,9 +291,6 @@ for _, d in { "box", "old" } do
 		end,
 	}
 end
--- The open session, on a Cloud machine of its own, which the device list
--- says isn't online (a machine asleep or waking, as it does): what it says
--- comes from `cloud_stub.session.*`.
 ui.command {
 	id = "session_on_cloud",
 	title = "The open session runs on Cloud",
@@ -345,13 +306,8 @@ ui.command {
 		end
 	end,
 }
--- The chat open, kept across a reload as the host keeps it (the fixture
--- runs again on one; the host's transcript doesn't start over).
 local kept_open = ui.state("fixture_opened", nil :: string?)
 local opened: string? = kept_open:peek()
--- `tail_first`: a chat opens as the engine opens one it no longer holds
--- (`openingTail`): its newest rows first, its whole history (`history`)
--- a moment later, the session ready from the first.
 local TAIL_FIRST = ui.state("fixture_tail_first", 0)
 ui.command {
 	id = "tail_first",
@@ -368,8 +324,6 @@ ui.command {
 		SLOW_OPEN:set(true)
 	end,
 }
--- `never_open`: a chat that isn't here at all (never read on this device):
--- the session stays loading, nothing comes.
 local NEVER_OPEN = ui.state("fixture_never_open", false)
 ui.command {
 	id = "never_open",
@@ -391,7 +345,6 @@ ui.command {
 	end,
 }
 stub.open = function(id: string?)
-	-- (As the host: the chat open already, nothing changes.)
 	if id == opened then
 		return
 	end
@@ -414,9 +367,6 @@ stub.open = function(id: string?)
 		store.draft:set { id = "", text = "" }
 		publish(id)
 	end
-	-- `slow_open`: as the host opens a chat it no longer holds, the
-	-- transcript emptied and the session loading at once, the chat a moment
-	-- later.
 	if NEVER_OPEN:peek() then
 		ui.batch(function()
 			store.messages:set({})
@@ -440,12 +390,6 @@ stub.open = function(id: string?)
 	end
 	arrive()
 end
--- Run in the app itself (its Rust host installed, as `zgx inspect` drives
--- it), the host writes `chat.session` too: it never opened this chat (the
--- stub above did), so an engine frame (WatchSessions, WatchChats, the engine
--- unreachable) has it publish none (src/chat.rs `publish_session`), and the
--- page went back to opening, its transcript gone. The fixture is the engine
--- here: its chat stays open, as an engine's does through its frames.
 ui.effect(function()
 	if store.session:get() == nil and opened and META[opened] then
 		local id = opened :: string
@@ -456,7 +400,6 @@ ui.effect(function()
 		end)
 	end
 end)
--- A promise settled at once.
 local function settled(value: any): any
 	return {
 		after = function(self: any, ok: (any) -> (), _err: any)
@@ -464,7 +407,6 @@ local function settled(value: any): any
 		end,
 	}
 end
--- `send_fails`: the next message doesn't go (an engine that refuses it).
 local SEND_FAILS = ui.state("fixture_send_fails", false)
 ui.command {
 	id = "send_fails",
@@ -473,9 +415,6 @@ ui.command {
 		SEND_FAILS:set(true)
 	end,
 }
--- A new chat's agent started early (screens/chat/warm): noted, with whether
--- it was typed into (`warm:<new|id>:<typed>`; a new chat's id is "new"), and
--- what it was asked for (`warm_ask:<id>|<model>|<cwd>|<device>`).
 stub.warm = function(id: string, req: any, typed: boolean): any
 	local m = META[id]
 	note(`warm:{if m then id else "new"}:{if typed then "typed" else "open"}`)
@@ -493,8 +432,6 @@ stub.warm_taken = function(id: string)
 end
 stub.send = function(req: any)
 	note(`send:{req.session or "new"}:{req.text}`)
-	-- A send carries no time of its own: the host starts its clock when it
-	-- gets it (a message held back goes with its week starting then).
 	if req.at or req.issued_at or req.sent_at or req.expires_at then
 		note(`stamped:{req.text}`)
 	end
@@ -509,18 +446,12 @@ stub.send = function(req: any)
 	for _, a in req.attachments or {} do
 		note(`att:{a.path}|{if a.on_host then "host" else "upload"}`)
 	end
-	-- (And the name each goes up as.)
 	for _, a in req.attachments or {} do
 		note(`attname:{a.name or "-"}`)
 	end
-	-- (An Appshot's: what the host writes after the words.)
 	for _, a in req.appshots or {} do
 		note(`appshot:{a.app}|{a.title or "-"}|{a.path}|{if a.text then "text" else "-"}`)
 	end
-	-- Sent with a pick (another agent, model or effort): the run takes it,
-	-- and the session with it, as the host does once the run is sent.
-	-- (While a turn is already running, the message queues with that pick and
-	-- the session stays on the live provider until the queued turn dispatches.)
 	if req.session and not req.fresh and (req.model or req.effort or req.fast ~= nil) then
 		note(`took:{req.session}:{req.harness or "-"}|{req.model or "-"}|{req.effort or "-"}`)
 		if not (META[req.session] and META[req.session].running) then
@@ -537,14 +468,11 @@ stub.send = function(req: any)
 		note(`run:{req.cwd or "-"}|{if req.worktree then "worktree" else "local"}|{req.branch or "-"}`)
 	end
 	if req.fresh then
-		-- (On Cloud, on its way to a machine still to come: sending, as the
-		-- host's own copy says until the machine takes it.)
 		local m = META[req.session]
 		local on_cloud = m ~= nil and type(m.device) == "string" and string.sub(m.device, 1, 6) == "cloud-"
 		TRANSCRIPTS[req.session] = {
 			{ id = req.message_id or `{req.session}u`, role = "user", text = req.text, waiting = if on_cloud then "sending" else nil },
 		}
-		-- (As the host: a prompt to the chat open shows at once.)
 		if opened == req.session then
 			store.messages:set(TRANSCRIPTS[req.session])
 		end
@@ -554,9 +482,6 @@ end
 stub.retry = function(id: string, message: string)
 	note(`retry:{id}:{message}`)
 end
--- This device's outbox, as the engine takes a send out of it (#1256's
--- RemoveHeldSend): gone from the chat's waiting list, or not there. An
--- engine from before it refuses.
 local no_removal = false
 ui.command {
 	id = "engine_without_removal",
@@ -584,8 +509,6 @@ stub.remove_held = function(id: string, item: string, message: string?): any
 	end
 	return settled(found)
 end
--- Each project's branches, as git where it lives would list them (the
--- box's asked of the box).
 local REFS: { [string]: { any } } = {
 	["/tmp/atlas"] = {
 		{ name = "main", current = true },
@@ -597,8 +520,6 @@ local REFS: { [string]: { any } } = {
 		{ name = "feature/sync", current = false },
 	},
 }
--- The clipboard's picture, written out (noted): a picture of the app's own
--- here, or none after `clipboard_empty`.
 local CLIPBOARD_IMAGE = ui.state("fixture_clipboard_image", true)
 stub.paste_image = function()
 	note("paste_image")
@@ -611,8 +532,6 @@ ui.command {
 		CLIPBOARD_IMAGE:set(false)
 	end,
 }
--- The open session working in a worktree of Atlas, where the agent has
--- since switched to a branch of its own (the chat still names main).
 REFS["/tmp/atlas-wt/pr"] = {
 	{ name = "main", current = false },
 	{ name = "zeron/readme-pr", current = true, worktree = "/tmp/atlas-wt/pr" },
@@ -641,7 +560,6 @@ ui.command {
 stub.interrupt = function(id: string)
 	note(`interrupt:{id}`)
 end
--- A child's approval answered, and a child chat stopped.
 stub.respond_child = function(chat: string, request: string, decision: string, option: string?): any
 	note(`respond_child:{chat}:{request}:{option or decision}`)
 	return settled(nil)
@@ -653,7 +571,6 @@ do
 		return settled(nil)
 	end
 end
--- A background process stopped (noted); `stop_fails` makes the next fail.
 local STOP_FAILS = ui.state("fixture_stop_fails", false)
 stub.stop_task = function(session: string, task: string): any
 	note(`stop_task:{session}:{task}`)
@@ -691,8 +608,6 @@ stub.deny = function(id: string, request: string)
 	note(`deny:{id}:{request}`)
 end
 stub.answer = function() end
--- A queued message sent on (steered in): noted; `steer_fails` makes the
--- next one not go.
 local STEER_FAILS = ui.state("fixture_steer_fails", false)
 stub.queue = function(id: string, op: any, failed: (() -> ())?)
 	if op.op ~= "send" then
@@ -706,9 +621,6 @@ stub.queue = function(id: string, op: any, failed: (() -> ())?)
 		end
 	end
 end
--- The engine's copy of a steered message landing (a moment after the
--- steer): the queued row's id is its prompt's in the transcript, and it
--- leaves the queue.
 ui.command {
 	id = "steer_lands",
 	title = "The steered message joins the transcript",
@@ -726,12 +638,10 @@ ui.command {
 		STEER_FAILS:set(true)
 	end,
 }
--- A queued message's files, as the host hands them to an edit (`q2`'s).
 local QUEUED_FILES = {
 	{ path = "/host/uploads/9e97a72f-shot.png", name = "shot.png", kind = "image", src = "/host/uploads/9e97a72f-shot.png", on_host = true },
 	{ path = "/host/uploads/ea958e1e-note.txt", name = "note.txt", kind = "file", on_host = true },
 }
--- One queued message, editable here.
 stub.queue_edit = function(id: string, item: string): any
 	note(`queue_edit:{id}:{item}`)
 	local s = table.clone(META[id] or {})
@@ -792,12 +702,10 @@ ui.command {
 	end,
 }
 stub.load_catalog = function() end
--- (The device whose catalog the composer reads, noted as it changes.)
 stub.catalog_on = function(device: string?)
 	note(`catalog_on:{device or "here"}`)
 end
 
--- The session's files, searched for `@`.
 local FILES = { "src/chat.rs", "src/main.rs", "ui/screens/chat/composer.luau", "README.md" }
 local files_stub = files :: any
 files_stub.search = function(target: any, query: string): any
@@ -812,8 +720,6 @@ files_stub.search = function(target: any, query: string): any
 	return settled(found)
 end
 
--- The agent's `/` commands and `$` skills, as the host lists them
--- (screens/chat/invocations), each read noted.
 local Invocations = require("@app/screens/chat/invocations")
 local invocations_stub = Invocations :: any
 invocations_stub.read = function(harness: string, target: any): any
@@ -822,15 +728,12 @@ invocations_stub.read = function(harness: string, target: any): any
 		rows = {
 			{ kind = "command", name = "review", label = "/review", detail = "Review the diff · <branch>", link = "[/review](zeron-invoke:7b226b696e64223a22636f6d6d616e64222c226e616d65223a22726576696577227d)" },
 			{ kind = "command", name = "compact", label = "/compact", detail = "Summarize the conversation", link = "[/compact](zeron-invoke:7b7d)" },
-			-- (The agent's own `/new`: Zeron's is `/zeron:new` beside it.)
 			{ kind = "command", name = "new", label = "/new", detail = "The agent's new", link = "[/new](zeron-invoke:7b7d)" },
 			{ kind = "skill", name = "code-review", label = "Code Review", detail = "Careful review — /s/code-review/SKILL.md", link = "[$code-review](zeron-invoke:7b7d)" },
 		},
 	})
 end
 
--- The engine's copy of the prompt just sent landing: the same message (its
--- id), a new table, as the host publishes it.
 ui.command {
 	id = "engine_copy",
 	title = "The engine's copy of the prompt lands",
@@ -839,15 +742,11 @@ ui.command {
 		local list = table.clone(all)
 		local last = list[#list]
 		if last and last.role == "user" then
-			-- (Still sending: the session's turn hasn't begun.)
 			list[#list] = { id = last.id, role = "user", text = last.text, attachments = {}, waiting = "sending" }
 			store.messages:set(list)
 		end
 	end,
 }
--- A Cloud machine up for the newest prompt writes its own setup steps under
--- it (the engine's `<message>.cloud-setup` entry), as src/chat.rs builds them:
--- the prompt's line gives way to them.
 ui.command {
 	id = "cloud_setup_lands",
 	title = "The Cloud machine's own setup steps land",
@@ -876,7 +775,6 @@ ui.command {
 		end)
 	end,
 }
--- The engine starts the turn: the newest prompt's line turns to working.
 ui.command {
 	id = "turn_starts",
 	title = "The turn begins",
@@ -892,7 +790,6 @@ ui.command {
 	end,
 }
 
--- The engine's side: a reply streaming into the open session, word by word.
 local REPLY = "Here is a longer answer, written a few words at a time so the transcript grows in place while you read it. It keeps going for a while."
 local shown = 0
 ui.command {
@@ -903,7 +800,6 @@ ui.command {
 			return
 		end
 		shown = 0
-		-- The prompt's line gives way to the reply's own.
 		local n = store.messages:len()
 		local prompt = store.messages:peek()[n]
 		if prompt and prompt.role == "user" and prompt.waiting then
@@ -917,8 +813,6 @@ ui.command {
 			streaming = true,
 			started = ui.now() / 1000,
 			tools = {},
-			-- (A host sending its time early, as an older one did: no lane
-			-- shows it until the reply is done.)
 			at = "Sep 8, 5:00 PM",
 			copy = "early",
 		}
@@ -926,9 +820,6 @@ ui.command {
 		publish(opened, { running = true })
 	end,
 }
--- A reply as the host sends one: its words a text block, the draft naming
--- the block being written (`part`, `part_text`: src/chat.rs `publish_draft`).
--- What tests/streaming_cost.rs streams into.
 ui.command {
 	id = "start_block_reply",
 	title = "A reply in blocks starts",
@@ -973,9 +864,6 @@ ui.command {
 		store.messages:set_key({ n, "tools" }, tools)
 	end,
 }
--- The reply's host stops reporting mid-turn (it died, or slept): the reply
--- stays unfinished in the transcript, begun a while ago, and its session no
--- longer says a turn runs.
 ui.command {
 	id = "reply_stalls",
 	title = "The reply's host stops reporting",
@@ -989,8 +877,6 @@ ui.command {
 		end
 	end,
 }
--- On its way to the chat and not yet taken, sent three days ago (the
--- engine's WatchWaitingMessages); and one whose files the store refused.
 ui.command {
 	id = "waiting_old",
 	title = "A message sent three days ago, not yet taken",
@@ -1018,8 +904,6 @@ ui.command {
 		end
 	end,
 }
--- This device's outbox for the chat: one send still uploading, one that
--- stopped trying.
 ui.command {
 	id = "waiting_outbox",
 	title = "Two sends in this device's outbox",
@@ -1032,7 +916,6 @@ ui.command {
 		end
 	end,
 }
--- A message queued three days ago, still waiting.
 ui.command {
 	id = "queue_old",
 	title = "A message queued three days ago",
@@ -1076,8 +959,6 @@ ui.command {
 	end,
 }
 
--- A settled reply the host gave no time (as Windows did before it could
--- read one): its Copy shows all the same (tests/chat_in_place).
 ui.command {
 	id = "reply_without_time",
 	title = "A reply with no time",
@@ -1086,8 +967,6 @@ ui.command {
 	end,
 }
 
--- Messages from other chats, as the host gives them: one from a chat that's
--- listed, one from a chat that isn't, one with a long title (tests/chat_sender).
 ui.command {
 	id = "messages_from_chats",
 	title = "Other chats send messages",
@@ -1098,13 +977,11 @@ ui.command {
 	end,
 }
 
--- The theme, for captures in both.
 ui.command { id = "theme_light", title = "Light theme", run = function() ui.theme.follow_system(false); ui.theme.current:set("zeron-light") end }
 ui.command { id = "theme_dark", title = "Dark theme", run = function() ui.theme.follow_system(false); ui.theme.current:set("zeron-dark") end }
 ui.command { id = "opaque", title = "Opaque surfaces", run = function() require("@ds/material").frosted:set(false) end }
 ui.command { id = "frosted", title = "Frosted surfaces", run = function() require("@ds/material").frosted:set(true) end }
 
--- A passage of a reply attached, as the transcript's selection Attach does.
 ui.command {
 	id = "attach_passage",
 	title = "A reply's passage attached",
@@ -1139,7 +1016,6 @@ ui.command {
 	end,
 }
 
--- The same question as the second of two pages (the first answered).
 ui.command {
 	id = "ask_question_page2",
 	title = "The agent's question, on its second page",
@@ -1164,10 +1040,8 @@ ui.command {
 		end
 	end,
 }
--- Back a page (noted): what the first page had picked.
 stub.question_back = function(id: string, request: string): any
 	note(`question_back:{id}:{request}`)
-	-- (The host shows the first page again.)
 	if opened then
 		publish(opened, {
 			ask = {
@@ -1189,15 +1063,11 @@ stub.question_back = function(id: string, request: string): any
 	return settled({ "fix" })
 end
 
--- The registry icons the app has heard of (src/agents.rs `agent_icons`):
--- Factory Droid's, as the registry draws it.
 local ICONS = {
-	-- (Factory Droid's icon as the registry serves it.)
 	["acp.factory-droid"] = [==[<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 900 900" fill="none"><path fill="currentColor" d="M622.037 192.524a10.58 10.58 0 0 1-4.056-2.001 10.573 10.573 0 0 1-3.98-7.89 10.595 10.595 0 0 1 .804-4.452c20.214-49.194 29.134-88.555 14.74-105.033-38.123-43.716-191.004 43.219-239.75 72.663a10.596 10.596 0 0 1-10.841.041 10.576 10.576 0 0 1-4.396-5.07c-20.491-49.089-42.031-83.233-63.865-84.714-57.871-3.96-104.516 165.624-118.17 220.895a10.574 10.574 0 0 1-1.993 4.057 10.572 10.572 0 0 1-7.884 3.977 10.586 10.586 0 0 1-4.447-.802c-49.194-20.215-88.572-29.134-105.033-14.74-43.717 38.123 43.202 191.005 72.644 239.75a10.553 10.553 0 0 1 1.454 4.279 10.573 10.573 0 0 1-6.481 10.958c-49.072 20.491-83.216 42.031-84.715 63.864-3.944 57.871 165.624 104.516 220.913 118.171a10.566 10.566 0 0 1 5.658 3.601 10.57 10.57 0 0 1 2.355 6.281 10.58 10.58 0 0 1-.799 4.442c-20.214 49.194-29.134 88.572-14.739 105.033 38.121 43.717 191.021-43.202 239.767-72.644a10.566 10.566 0 0 1 15.238 5.027c20.489 49.072 42.013 83.216 63.862 84.715 57.871 3.944 104.516-165.624 118.153-220.913a10.603 10.603 0 0 1 9.895-8.021 10.566 10.566 0 0 1 4.449.808c49.193 20.214 88.553 29.116 105.032 14.738 43.718-38.121-43.219-191.022-72.663-239.767a10.602 10.602 0 0 1 1.326-12.655 10.604 10.604 0 0 1 3.703-2.582c49.089-20.49 83.233-42.031 84.714-63.863 3.96-57.871-165.624-104.516-220.895-118.153Zm-66.394-55.478c11.123 19.938-46.196 152.797-88.83 245.724a8.36 8.36 0 0 1-8.239 4.855 8.374 8.374 0 0 1-7.412-6.043c-17.219-60.42-36.899-131.411-57.957-191.675a10.557 10.557 0 0 1 4.924-12.759c52.586-28.721 142.568-66.86 157.514-40.102ZM303.635 153.49c21.953 6.233 75.365 140.709 110.92 236.564a8.364 8.364 0 0 1-2.394 9.249 8.364 8.364 0 0 1-9.504.978c-54.943-30.493-119.013-66.824-176.522-94.546a10.565 10.565 0 0 1-5.528-12.501c16.926-57.44 53.532-148.095 83.028-139.744ZM137.064 343.322c19.921-11.123 152.795 46.197 245.707 88.83a8.369 8.369 0 0 1-1.189 15.652c-60.401 17.219-131.411 36.899-191.675 57.957a10.552 10.552 0 0 1-12.742-4.925c-28.668-52.584-66.876-142.568-40.101-157.514Zm16.443 252.009c6.217-21.953 140.709-75.365 236.564-110.921a8.368 8.368 0 0 1 10.227 11.898c-30.511 54.945-66.842 119.014-94.563 176.507a10.548 10.548 0 0 1-5.229 5.075 10.544 10.544 0 0 1-7.271.468c-57.441-16.822-148.095-53.531-139.728-83.027ZM343.34 761.902c-11.14-19.922 46.197-152.796 88.829-245.707a8.383 8.383 0 0 1 5.713-4.66 8.38 8.38 0 0 1 7.182 1.664 8.371 8.371 0 0 1 2.758 4.184c17.217 60.403 36.898 131.412 57.957 191.675a10.558 10.558 0 0 1-4.942 12.743c-52.568 28.668-142.568 66.875-157.445 40.101h-.052Zm252.009-16.443c-21.971-6.216-75.383-140.709-110.939-236.564a8.37 8.37 0 0 1 11.916-10.228c54.926 30.494 119.014 66.842 176.506 94.563a10.538 10.538 0 0 1 5.527 12.502c-16.909 57.526-53.515 148.094-83.01 139.727Zm166.57-189.834c-19.938 11.141-152.796-46.197-245.724-88.83a8.367 8.367 0 0 1-2.993-12.892 8.378 8.378 0 0 1 4.182-2.759c60.419-17.218 131.41-36.899 191.675-57.958a10.577 10.577 0 0 1 12.758 4.943c28.652 52.568 66.86 142.569 40.102 157.496Zm-16.444-252.009c-6.232 21.971-140.709 75.383-236.562 110.94a8.371 8.371 0 0 1-10.229-11.917c30.495-54.926 66.825-119.012 94.547-176.505a10.555 10.555 0 0 1 12.5-5.528c57.441 16.909 148.096 53.516 139.744 83.01Z"/></svg>]==],
 }
 local agent_icons = ui.shared("agent_icons", {} :: { [string]: string })
 agent_icons:set(ICONS)
--- (Not heard of yet, then heard of.)
 ui.command { id = "forget_icons", title = "Forget the registry icons", run = function()
 	agent_icons:set({})
 end }
@@ -1205,7 +1075,6 @@ ui.command { id = "learn_icons", title = "Hear of the registry icons", run = fun
 	agent_icons:set(ICONS)
 end }
 
--- The shell's sessions: one project, two chats, this computer.
 local function seed()
 	local chats: { any } = {}
 	for id, m in META do
@@ -1217,17 +1086,14 @@ local function seed()
 	sessions.now:set(({
 		state = "ready",
 		here = "mac",
-		-- This computer; a box that's up (seen a moment ago); one gone quiet.
 		devices = {
 			{ id = "mac", name = "MacBook Pro", platform = "macos", here = true, online = true },
-			-- (Its beat a day ahead: up however long the fixture runs.)
 			{ id = "box", name = "Build box", platform = "linux", here = false, online = true, seen = ui.now() / 1000 + 86400 },
 			{ id = "old", name = "Old laptop", platform = "macos", here = false, online = false, seen = ui.now() / 1000 - 3 * 3600 },
 		},
 		projects = {
 			{ id = "atlas", name = "Atlas", device = "mac", path = "/tmp/atlas", git = true, github = "acme/atlas" },
 			{ id = "notes", name = "Notes", device = "mac", path = "/tmp/notes", git = false },
-			-- (Its folder the app's own assets: a picture in it loads.)
 			{ id = "kit", name = "Kit", device = "mac", path = "assets", git = false },
 			{ id = "borealis", name = "Borealis", device = "box", path = "/srv/borealis", git = true },
 			{ id = "attic", name = "Attic", device = "old", path = "/Users/me/attic", git = true },
@@ -1239,8 +1105,6 @@ local function seed()
 	}) :: any)
 end
 seed()
--- Cloud chats' machines, each with its own copy of Atlas's repository
--- (acme/atlas), as the engine lists them.
 ui.command {
 	id = "fixture.cloud_copies",
 	title = "Fixture: Cloud machines, each with a copy of Atlas's repository",
@@ -1255,7 +1119,6 @@ ui.command {
 		sessions.now:set(now)
 	end,
 }
--- A second repository Cloud can open: Site (acme/site), on the build box.
 ui.command {
 	id = "fixture.site_project",
 	title = "Fixture: Site, a second repository Cloud can open",
@@ -1266,7 +1129,6 @@ ui.command {
 		sessions.now:set(now)
 	end,
 }
--- This device's connection as the shell hears it (`connection`).
 for _, c in { { "connection_reconnecting", "reconnecting" }, { "connection_offline", "offline" }, { "connection_back", nil } } do
 	ui.command {
 		id = c[1],
@@ -1280,9 +1142,6 @@ for _, c in { { "connection_reconnecting", "reconnecting" }, { "connection_offli
 end
 local made_chats = 0
 local sessions_stub = sessions :: any
--- A new chat on Cloud being made: `slow_cloud_create` holds Cloud's answer
--- until `cloud_create_lands` (or `cloud_create_refused`); `cloud_creates_fail`
--- refuses the next at once.
 local SLOW_CLOUD_CREATE = ui.state("fixture_slow_cloud_create", false)
 local CLOUD_CREATE_FAILS = ui.state("fixture_cloud_create_fails", false)
 local held_create: { ok: (any) -> (), bad: (any) -> (), value: any }? = nil
@@ -1306,8 +1165,6 @@ ui.command { id = "cloud_create_refused", title = "Cloud refuses the new chat be
 		h.bad({ message = "Cloud is out of credits for new machines." })
 	end
 end }
--- The host's side of a new chat on Cloud opened before Cloud has made it
--- (src/chat.rs `chat.creating`): a chat on Cloud, its first message sending.
 stub.creating = function(req: any)
 	note(`creating:{req.session}`)
 	META[req.session] = { title = "New chat", project = req.project, cloud = true }
@@ -1316,7 +1173,6 @@ stub.creating = function(req: any)
 end
 stub.created = function(id: string)
 	note(`created:{id}`)
-	-- (The engine's list has it now: the session as made.)
 	if opened == id then
 		publish(id)
 	end
@@ -1344,13 +1200,11 @@ sessions_stub.create = function(req: any)
 	note(`create:{req.project or "none"}:{req.config and req.config.model or ""}`)
 	note(`made:{req.project or "-"}|{req.device or "-"}|{req.branch or "-"}|{req.cwd or "-"}{if req.cloud then "|cloud" else ""}`)
 	META[id] = { title = "New chat", project = req.project, model = req.config and req.config.model }
-	-- (On Cloud, its machine's device, as the engine's list will say.)
 	if req.cloud then
 		META[id].device = `cloud-{id}`
 	end
 	TRANSCRIPTS[id] = TRANSCRIPTS[id] or {}
 	seed()
-	-- On Cloud: made on a machine of its own, its checkout of the repository.
 	if req.cloud then
 		if CLOUD_CREATE_FAILS:peek() then
 			CLOUD_CREATE_FAILS:set(false)
@@ -1372,8 +1226,6 @@ sessions_stub.archive = function(id: string)
 	note(`archive:{id}`)
 end
 
--- Where the shell is, moved as the sidebar would.
--- A session whose config has no model (made elsewhere, with none set).
 ui.command {
 	id = "model_less",
 	title = "A session with no model",
@@ -1383,8 +1235,6 @@ ui.command {
 		seed()
 	end,
 }
--- A Codex session on its agent's default model (none set, so none the
--- catalog names): its agent only the one its config records.
 ui.command {
 	id = "codex_model_less",
 	title = "A Codex session with no model",
@@ -1394,7 +1244,6 @@ ui.command {
 		seed()
 	end,
 }
--- A session of long messages (each folds to five lines).
 do
 	local long_chat = {}
 	for n = 1, 4 do
@@ -1409,8 +1258,6 @@ do
 	TRANSCRIPTS.s4 = long_chat
 	seed()
 end
--- A reply in blocks, as the host lays one out: text, three tools, text,
--- then two tools still running (its open group, at the tail).
 local function tool_of(id: string, kind: string, verb: string, target: string): any
 	return { id = id, kind = kind, verb = verb, target = target }
 end
@@ -1439,9 +1286,6 @@ local GROUPED = {
 }
 META.s5 = { title = "Grouped tools", project = "atlas", model = "opus", effort = "high", access = "full", plan = false }
 TRANSCRIPTS.s5 = GROUPED
--- Settled replies and a move to another agent, as the shipping app's
--- reply-footer fixture has them: each message's time and Copy under it on
--- hover, the switch seam over the prompt that moved the chat.
 local function line(id: string, role: string, minute: number, text: string, extra: any?): any
 	local m: any = { id = id, role = role, text = text, at = `Sep 8, 1:{minute + 40} PM`, copy = text, model = "GPT-5.5" }
 	if extra then
@@ -1456,7 +1300,6 @@ TRANSCRIPTS.s6 = {
 	line("f1", "assistant", 1, "Layout is 61% of the frame and paint 22%. The rest is present and input.", {
 		blocks = {
 			{ id = "g:fr", kind = "tools", summary = "Thought process", tools = {
-				-- (As the host gives a thought: its words to open to, as prose.)
 				{
 					id = "fr",
 					kind = "thought",
@@ -1485,9 +1328,6 @@ ui.command {
 		store.messages:set_key({ n, "blocks", 4, "summary" }, "Read 2 files · searched 1 time")
 	end,
 }
--- Tall replies, far taller than the list's estimate for a row not yet
--- measured (as a real agent's are): what a view put back after a reload
--- has to find its place among.
 do
 	local tall = {}
 	for i = 1, 20 do
@@ -1510,8 +1350,6 @@ do
 	META.s7 = { title = "Tall replies", project = "atlas", model = "opus", effort = "high", access = "full", plan = false }
 	TRANSCRIPTS.s7 = tall
 	seed()
-	-- `reply_away`: another turn of s7's, a tall reply, lands (in the chat
-	-- open, or for when it opens next).
 	local added = 0
 	ui.command {
 		id = "reply_away",
@@ -1533,9 +1371,6 @@ do
 			end
 		end,
 	}
-	-- `long_chat`: Tall replies becomes a long working chat as a real
-	-- agent's reads (ui/long_chat_fixture), opened at its end: replies of
-	-- markdown and tables cut by their work, short prompts between them.
 	ui.command {
 		id = "long_chat",
 		title = "Tall replies becomes a long working chat",
@@ -1546,7 +1381,6 @@ do
 			end
 		end,
 	}
-	-- `tall_reply`: a short chat whose one reply is very tall (ui/tall_reply_fixture).
 	ui.command {
 		id = "tall_reply",
 		title = "A short chat with one very tall reply",
@@ -1557,7 +1391,6 @@ do
 			end
 		end,
 	}
-	-- (table_fixture's `status`.)
 	local STATUS_TABLE = [[
 Beta.5 is almost out. Here's where everything stands:
 
@@ -1569,8 +1402,6 @@ Beta.5 is almost out. Here's where everything stands:
 | **Scrolling** | Waiting on zgx CI: accessibility updates (#1931), zgx's built-in scroll bar (#1961), and the "scrolling stopped" timer (#1975). The Zeron side of each is ready on branches. The working-rings fix is merged. |
 | **The scroll-skip / overlapping-rows bug** | Not reproduced, and no cause yet. Tests are in place. If it happens again, send a screenshot and the chat name before navigating away. |
 ]]
-	-- `status_table`: a reply whose table has a 38-character label beside
-	-- long prose (table_fixture's `status`, the one Wing couldn't scroll).
 	ui.command {
 		id = "status_table",
 		title = "A reply with a wide status table",
@@ -1584,8 +1415,6 @@ Beta.5 is almost out. Here's where everything stands:
 			end
 		end,
 	}
-	-- `long_chat_cross`: the same, other chats' long messages (folded behind
-	-- Show more) between its turns.
 	ui.command {
 		id = "long_chat_cross",
 		title = "Tall replies becomes a long working chat with other chats' messages",
@@ -1596,9 +1425,6 @@ Beta.5 is almost out. Here's where everything stands:
 			end
 		end,
 	}
-	-- `long_chat_cross_late`: the same, but its other chats' messages and
-	-- the replies after them not yet whole (a synced chat's rows as they first
-	-- come); `long_chat_cross_fill`: they come whole, in place.
 	ui.command {
 		id = "long_chat_cross_late",
 		title = "A long working chat whose last rows aren't whole yet",
@@ -1632,9 +1458,6 @@ Beta.5 is almost out. Here's where everything stands:
 			end
 		end,
 	}
-	-- `long_chat_sent`: the same, up to the reply before its last prompt
-	-- (sent then from the composer); `long_chat_streams`, run again and
-	-- again: its last reply streams in, a step at a time, then ends.
 	ui.command {
 		id = "long_chat_sent",
 		title = "Tall replies becomes a long working chat, its last turn to come",
@@ -1693,8 +1516,6 @@ Beta.5 is almost out. Here's where everything stands:
 		end,
 	}
 end
--- The content of the shipping app's compare fixture (a reply's text, a
--- tool group and a code block, then a settled turn), for side by sides.
 do
 	local fix = "The second check fails: the engine drops before the write lands. The fix:\n\n```rust\nlet ack = engine.write(doc, change).await?;\nack.persisted().await?;\n```\n\nIt passes now, **200 runs** in a row."
 	TRANSCRIPTS.s8 = {
@@ -1714,8 +1535,6 @@ do
 				} },
 				{ id = "p2", kind = "text", text = fix },
 			},
-			-- Compact (as the host lays it out): its work folded, done in
-			-- 12 s, the reply it ends on shown.
 			compact = {
 				{ id = "work", kind = "work", summary = "Worked for 12s", tools = {
 					{ id = "k1", kind = "exec", verb = "Ran", target = "cargo test" },
@@ -1734,8 +1553,6 @@ do
 		{ id = "ca1", role = "assistant", text = "Done. The release workflow is running.", model = "Opus", at = "Sep 8, 1:43 PM", copy = "Done. The release workflow is running.", blocks = { { id = "t", kind = "text", text = "Done. The release workflow is running." } } },
 	}
 	META.s8 = { title = "Fix the failing test", project = "atlas", model = "opus", effort = "high", access = "full", plan = false }
-	-- An agent from the ACP registry: a chat moved to it, named by its
-	-- harness alone everywhere (its mark found by that: `agent_icons`).
 	TRANSCRIPTS.s9 = {
 		line("g0", "user", 0, "Look at the flaky upload test."),
 		line("g1", "assistant", 1, "It races the progress callback; I'll pin the order."),
@@ -1745,8 +1562,6 @@ do
 	META.s9 = { title = "Moved to Factory Droid", project = "atlas", model = "droid", effort = "high", access = "full", plan = false, agent = "acp.factory-droid" }
 	seed()
 end
--- A reply as the engine starts one: no blocks yet (its first part an
--- empty thought), then its text, then done with its time.
 ui.command {
 	id = "bare_reply",
 	title = "A reply starts with nothing to show",
@@ -1762,7 +1577,6 @@ ui.command {
 		}
 	end,
 }
--- The files pane's "Add to chat" on two of the project's files.
 ui.command {
 	id = "add_to_chat",
 	title = "Add two project files to the chat",
@@ -1770,8 +1584,6 @@ ui.command {
 		require("@app/screens/chat/shared").add_to_chat({ "src/lib.rs", "docs/notes.md" }, "/tmp/atlas")
 	end,
 }
--- Files dropped from outside: a GIF and a HEIC (no thumbnail zgx can
--- draw yet), and a PNG of the app's own.
 ui.command {
 	id = "drop_pictures",
 	title = "Drop a GIF, a HEIC and a PNG",
@@ -1783,7 +1595,6 @@ ui.command {
 		})
 	end,
 }
--- Two review comments left on files in the files pane.
 ui.command {
 	id = "leave_comments",
 	title = "Leave two review comments",
@@ -1794,8 +1605,6 @@ ui.command {
 		shared.update_comment(id, "Rename this.\nIt reads badly.")
 	end,
 }
--- A review comment as the files pane leaves it (screens/files/comments:
--- `{ path, line, body, root }`), then carried two lines down by edits.
 ui.command {
 	id = "comment_from_files",
 	title = "Leave a comment from the files pane",
@@ -1805,10 +1614,6 @@ ui.command {
 		ui.state("test_comment_id", ""):set(id)
 	end,
 }
--- Two comments a plugin left on a diff (Git's Changes, through
--- `zeron.compose_comment`; screens/plugins hands them on as this does): a
--- range of the changed file's lines with its code, and an old line.
--- `test_plugin_comments` says which of the plugin's are still carried.
 ui.command {
 	id = "plugin_diff_comments",
 	title = "A plugin leaves two comments on a diff",
@@ -1828,9 +1633,6 @@ ui.effect(function()
 	table.sort(keys)
 	plugin_comments:set(table.concat(keys, ","))
 end)
--- The draft lifted out whole and laid back (a plugin's `zeron.take_draft`
--- and `put_draft`; screens/plugins keeps it between the two, as this
--- does). `test_lifted` says what was lifted: its words and how many chips.
 local lifted: any = nil
 local lifted_said = ui.state("test_lifted", "")
 ui.command {
@@ -1859,9 +1661,6 @@ ui.command {
 		shared.move_comment(ui.state("test_comment_id", ""):peek(), 14)
 	end,
 }
--- One long reply (about 400 top-level blocks: paragraphs, lists, code,
--- quotes), as a long agent answer comes: what a message's own windowing is
--- measured on.
 local function long_reply_text(): string
 	local parts: { string } = {}
 	for i = 1, 100 do
@@ -1888,10 +1687,6 @@ ui.command {
 		}
 	end,
 }
--- `long_thread`: ademark's A11 thread, one reply of a thousand steps, each a
--- short text (one in five with a code block) and a call reading a file, its
--- last text holding `LONGTHREAD-END` (the engine's mock `/longthread`), as
--- Tall replies (s7).
 local function long_thread(steps: number): { any }
 	local blocks: { any } = {}
 	for n = 1, steps do
@@ -1931,8 +1726,6 @@ ui.command {
 		end
 	end,
 }
--- A long chat: many long messages, landing at once (a chat of a day's
--- work), for what the transcript asks of each as it's listed and scrolled.
 ui.command {
 	id = "many_long_messages",
 	title = "Many long messages",
@@ -1950,8 +1743,6 @@ ui.command {
 		end
 	end,
 }
--- The long reply goes on: a part more at its end, as a reply streaming
--- grows (its earlier runs stay as they are).
 ui.command {
 	id = "long_reply_grows",
 	title = "The long reply grows",
@@ -1966,7 +1757,6 @@ ui.command {
 		store.messages:set_key({ n, "blocks" }, { { id = "t", kind = "text", text = text } })
 	end,
 }
--- The shell's ⌘/: the composer's model picker opened.
 ui.command {
 	id = "open_model_picker",
 	title = "Open the model picker",
@@ -1974,7 +1764,6 @@ ui.command {
 		note(`model_picker:{tostring(require("@app/screens/chat").open_model_picker())}`)
 	end,
 }
--- A picture of a project on this computer (Kit's), added to the chat.
 ui.command {
 	id = "add_picture_to_chat",
 	title = "Add a picture of a project here to the chat",
@@ -1982,7 +1771,6 @@ ui.command {
 		require("@app/screens/chat/shared").add_to_chat({ "favicons/zgx.png" }, "assets")
 	end,
 }
--- A picture of a project on another computer (the build box's).
 ui.command {
 	id = "add_far_picture_to_chat",
 	title = "Add a picture of a project elsewhere to the chat",
@@ -1990,8 +1778,6 @@ ui.command {
 		require("@app/screens/chat/shared").add_to_chat({ "ui/logo.png" }, "/srv/borealis")
 	end,
 }
--- A turn with emoji and an inline code span long enough to wrap: what a
--- look at colour glyphs and wrapped code corners wants.
 ui.command {
 	id = "emoji_turn",
 	title = "A turn with emoji and wrapped code",
@@ -2010,15 +1796,10 @@ ui.command {
 		}
 	end,
 }
--- A turn whose prompt mentions a file and whose reply links files (one at
--- a line, one outside the chat's folder, one on the web), in a chat whose
--- folder is /work/atlas; what opens a file there noted (`open_file:`).
 local panel_stub: any = (require :: any)("@app/screens/panel")
 panel_stub.open_file = function(session: any, path: string)
 	note(`open_file:{if type(session) == "table" then session.id else session}:{path}`)
 end
--- The app taking web links (ds/links, as the shell sets it for "Open links
--- in Zeron"): each link opened is noted, nothing else happens.
 ui.command {
 	id = "set_opener",
 	title = "Take web links",
@@ -2030,9 +1811,6 @@ ui.command {
 		end
 	end,
 }
--- "Open links in" as the shell has it (`test_open_links`: "zeron" or
--- "external"), the panel's browser tab noting what it's sent (`panel:`); a
--- chat's Zeron link and Reveal in Finder noted as asked (ds/links' menus).
 local open_links = ui.state("test_open_links", "zeron")
 ui.command {
 	id = "set_links",
@@ -2087,9 +1865,6 @@ ui.command {
 		}
 	end,
 }
--- A turn whose prompt and reply each start a paragraph with a file, a
--- chat, a skill and a command (chips), then a web link (a link), in a chat
--- whose folder is /work/atlas.
 local function invoke(kind: string, name: string): string
 	local json = `\{"kind":"{kind}","name":"{name}"\}`
 	return "zeron-invoke:" .. (string.gsub(json, ".", function(c: string): string
@@ -2123,10 +1898,6 @@ ui.command {
 		}
 	end,
 }
--- A prompt as the engine gives it back (a reload): its words name a
--- picture it carries "(attachment: zgx.png)" and one it doesn't
--- "(attachment: gone.png)"; and one carrying nothing whose words only
--- look so.
 ui.command {
 	id = "attachment_turn",
 	title = "A prompt naming what it carries",
@@ -2138,7 +1909,6 @@ ui.command {
 			attachments = { { kind = "image", name = "zgx.png", src = "assets/favicons/zgx.png" } },
 			at = "Sep 8, 1:54 PM",
 		}
-		-- (Words that only say so: it carries nothing.)
 		store.messages:push {
 			id = "au2",
 			role = "user",
@@ -2147,9 +1917,6 @@ ui.command {
 		}
 	end,
 }
--- Pictures and files with names that trip a careless reader: a macOS
--- screenshot's (a narrow no-break space before "PM"), brackets and an
--- emoji, one that says "(attachment:", a long one, and two the same.
 ui.command {
 	id = "attach_odd",
 	title = "Attach pictures and files with odd names",
@@ -2164,8 +1931,6 @@ ui.command {
 		})
 	end,
 }
--- A prompt as the engine gives it back after a relaunch: its words keep the
--- mentions' links; its attachments are named as uploaded (`{id8}-…`).
 ui.command {
 	id = "mention_turn",
 	title = "A prompt mentioning what it carries, read back",
@@ -2182,9 +1947,6 @@ ui.command {
 		}
 	end,
 }
--- A live turn whose tools include a command of five lines (a shell script
--- run as one call), a tool named only, and a thought: as the user's turn
--- had it. `call` is the whole command, as the host gives it.
 local SCRIPT = table.concat({
 	"echo '--- extension-ish in main'; git grep -n 'extension' -- '*.rs' | head -20",
 	"echo '--- plugin dirs'; ls -d crates/*plugin* apps/*/plugins 2>/dev/null",
@@ -2214,9 +1976,6 @@ ui.command {
 		}
 	end,
 }
--- The same, with the command's newlines left in its line (what the host
--- sent before it made each tool's line one line): the row must still hold
--- it to one line.
 ui.command {
 	id = "script_turn_raw",
 	title = "A live turn whose command's line has its newlines",
@@ -2238,7 +1997,6 @@ ui.command {
 		}
 	end,
 }
--- ⌘F's find in the chat shown (what the shell's Find runs).
 ui.command {
 	id = "find_open",
 	title = "Find in the chat",
@@ -2246,8 +2004,6 @@ ui.command {
 		require("@app/screens/chat/find").open()
 	end,
 }
--- A live turn still thinking (its thought being written, as the host gives
--- it: live), then the thought settling.
 ui.command {
 	id = "thinking_turn",
 	title = "A live turn, thinking",
@@ -2267,7 +2023,6 @@ ui.command {
 		}
 	end,
 }
--- The thought going on (its words past the fold, the latest still coming).
 ui.command {
 	id = "thought_grows",
 	title = "The thought grows past the fold",
@@ -2279,8 +2034,6 @@ ui.command {
 		)
 	end,
 }
--- More of it, as the host streams one: the draft's words alone, its row's
--- own (`call`) left as they were.
 ui.command {
 	id = "thought_streams",
 	title = "More of the thought arrives",
@@ -2288,7 +2041,6 @@ ui.command {
 		store.draft:set { id = "th1", text = "", thought = "th-r", thought_text = "Weighing the parser first. Then the host." }
 	end,
 }
--- Written: the row takes its words, then the draft lets them go.
 ui.command {
 	id = "thought_written",
 	title = "The thought is written",
@@ -2328,7 +2080,6 @@ ui.command {
 		store.messages:set_key({ n, "copy" }, "The moon knocked. I opened the window. It came home.")
 	end,
 }
--- (A session dropped from the sidebar on the chat: s1 mentioned.)
 ui.command {
 	id = "mention_s9",
 	title = "Mention s9",
@@ -2352,7 +2103,6 @@ for _, id in { "s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8", "s9" } do
 		end,
 	}
 end
--- A new chat with no project asked of it (⌘N, the sidebar's New chat).
 ui.command {
 	id = "go_new",
 	title = "New chat",
@@ -2360,7 +2110,6 @@ ui.command {
 		route.new_chat()
 	end,
 }
--- The person's own new chat (⌘N's own path: screens/chat/warm hears it).
 ui.command {
 	id = "go_new_by_hand",
 	title = "New chat, by hand",
@@ -2376,8 +2125,6 @@ ui.command {
 	end,
 }
 
--- The catalog changing: an agent arriving with its models, and none at all
--- (signed out of every agent, or still looking).
 ui.command {
 	id = "catalog_grows",
 	title = "Another agent arrives",
@@ -2390,8 +2137,6 @@ ui.command {
 		store.catalog:set { state = "ready", harnesses = harnesses, models = models }
 	end,
 }
--- An agent from the ACP registry in the catalog, as the host lists it: its
--- mark its harness (no icon carried: found by that).
 ui.command {
 	id = "catalog_registry",
 	title = "Factory Droid arrives",
@@ -2411,7 +2156,6 @@ ui.command {
 		store.catalog:set { state = "ready", harnesses = {}, models = {} }
 	end,
 }
--- The box's catalog come, as the host sends it (`device`: whose).
 ui.command {
 	id = "catalog_of_box",
 	title = "The box's catalog comes",
@@ -2421,9 +2165,6 @@ ui.command {
 		store.catalog:set(c)
 	end,
 }
--- The box's catalog as the host has it while the box doesn't answer
--- (offline): looking, nothing listed; then settled with that, as the host
--- settles a look that goes unanswered (src/chat.rs `settle_remote`).
 ui.command {
 	id = "catalog_box_looking",
 	title = "The box doesn't answer",
@@ -2438,8 +2179,6 @@ ui.command {
 		store.catalog:set { state = "ready", complete = true, device = "box", harnesses = {}, models = {} }
 	end,
 }
--- The open session names no model (made without one: its agent runs its
--- own), the host naming that one.
 ui.command {
 	id = "session_names_no_model",
 	title = "The open session names no model",
@@ -2458,7 +2197,6 @@ ui.command {
 		end
 	end,
 }
--- Every agent here has said, and none offers Opus.
 ui.command {
 	id = "catalog_complete_without_opus",
 	title = "The catalog is complete, without Opus",
@@ -2473,8 +2211,6 @@ ui.command {
 		store.catalog:set({ state = "ready", complete = true, harnesses = c.harnesses, models = models } :: any)
 	end,
 }
--- The agent marks a default that isn't its first row (Claude lists
--- best-first and marks the CLI's own default).
 ui.command {
 	id = "catalog_marks_fusion_default",
 	title = "The catalog marks Fusion its agent's default",
@@ -2489,7 +2225,6 @@ ui.command {
 		store.catalog:set({ state = "ready", complete = (c :: any).complete, harnesses = c.harnesses, models = models } :: any)
 	end,
 }
--- The same, complete and without Opus: a new chat on Opus gives way.
 ui.command {
 	id = "catalog_complete_without_opus_marks_fusion",
 	title = "The catalog is complete, without Opus, Fusion its default",
@@ -2506,8 +2241,6 @@ ui.command {
 		store.catalog:set({ state = "ready", complete = true, harnesses = c.harnesses, models = models } :: any)
 	end,
 }
--- The open session runs a model no catalog shown lists (Pi's, on a device
--- not looked at yet), named by the host.
 ui.command {
 	id = "session_model_elsewhere",
 	title = "The open session runs a model the catalog doesn't list",
@@ -2519,7 +2252,6 @@ ui.command {
 	end,
 }
 
--- A plugin putting words into the composer (`zeron.compose.insert`).
 ui.command {
 	id = "insert_words",
 	title = "Insert words into the composer",
@@ -2528,7 +2260,6 @@ ui.command {
 	end,
 }
 
--- The session page made again, as a hot reload or a saved template does.
 local remade = ui.state("remade", 0)
 ui.command {
 	id = "remake_session",
@@ -2538,8 +2269,6 @@ ui.command {
 	end,
 }
 
--- The shell, as small as can hold the page: the route's page, and the
--- composer over it.
 return ui.overlay {
 	w_full = true,
 	h_full = true,
@@ -2548,7 +2277,6 @@ return ui.overlay {
 		h_full = true,
 		pt = ui.raw(38, "the title bar's height"),
 		ui.presence(function(): string
-			-- (Keyed by the remake count too: the test's stand-in for a reload.)
 			return `{route.current:get().name}:{remade:get()}`
 		end, function(key: string): Node
 			local name = string.match(key, "^(%a+)")
@@ -2559,12 +2287,8 @@ return ui.overlay {
 		end, { w_full = true, grow = 1, min_h = 0 }),
 	},
 	chat.Composer(),
-	-- A link's context menu, as the shell hangs it (ds/menu_at).
 	require("@ds/menu_at").Host {},
-	-- What's said for a moment, as the shell has it (ds/toast).
 	ds.toast.Host {},
-	-- In the title bar's strip, what a drag may come from: the files pane's
-	-- files (their paths), and something else (a sidebar section).
 	ui.row {
 		absolute = true,
 		left = ui.raw(80, "past the traffic lights"),

@@ -17,7 +17,6 @@
 :root {
   color-scheme: dark;
 
-  /* Zeron dark ground hierarchy (matches apps/landing): #08080a shell -> #0e0e10 lifted window */
   --bg-base: #08080a;
   --bg-window: #0e0e10;
   --bg-recessed: #0a0a0c;
@@ -28,31 +27,26 @@
   --bg-popover: #161619;
   --bg-tooltip: #232328;
 
-  /* Hairlines */
   --border-subtle: rgba(255, 255, 255, 0.055);
   --border: rgba(255, 255, 255, 0.085);
   --border-strong: rgba(255, 255, 255, 0.15);
 
-  /* Ink hierarchy (opaque values so multi-path stroked SVGs never double-blend at intersections) */
   --ink: #ededef;
   --ink-2: #9d9da0;
   --ink-3: #6c6c70;
   --ink-4: #444448;
 
-  /* Monochrome primary CTA */
   --cta-bg: #ededef;
   --cta-hover: #ffffff;
   --cta-active: #d4d4d8;
   --cta-ink: #0a0a0c;
 
-  /* Zeron dusk violet — strictly for focus rings, active filter tint & selection hairline */
   --accent: #9277b0;
   --accent-soft: #b299cc;
   --accent-ring: rgba(146, 119, 176, 0.56);
   --accent-tint: rgba(146, 119, 176, 0.12);
   --accent-border: rgba(146, 119, 176, 0.34);
 
-  /* Semantic — surgical usage only */
   --danger: #f87171;
   --danger-tint: rgba(248, 113, 113, 0.11);
   --danger-border: rgba(248, 113, 113, 0.3);
@@ -65,11 +59,9 @@
   --success-tint: rgba(52, 211, 153, 0.1);
   --success-border: rgba(52, 211, 153, 0.28);
 
-  /* Typography */
   --font-sans: "Geist", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   --font-mono: "Geist Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 
-  /* Concentric geometry */
   --radius-xs: 4px;
   --radius-sm: 6px;
   --radius-md: 8px;
@@ -80,7 +72,6 @@
   --rail-w-collapsed: 56px;
   --header-h: 52px;
 
-  /* Elevation strictly for popovers & dialogs */
   --shadow-popover: 0 12px 32px rgba(0, 0, 0, 0.58), 0 1px 0 rgba(255, 255, 255, 0.04) inset;
   --shadow-dialog: 0 24px 64px rgba(0, 0, 0, 0.76), 0 1px 0 rgba(255, 255, 255, 0.05) inset;
 }
@@ -154,7 +145,6 @@ a {
   border: 0;
 }
 
-/* Quiet thin dark scrollbars without native arrow buttons */
 @supports not selector(::-webkit-scrollbar) {
   * {
     scrollbar-width: thin;

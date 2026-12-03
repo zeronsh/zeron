@@ -1,7 +1,3 @@
--- The gallery's Math page: LaTeX formulas as replies set them (ds/math),
--- in each face and size the settings offer, and what a reply shows for TeX
--- that can't be set (its source, as code).
-
 local ds = require("@ds")
 local math_ = require("@ds/math")
 
@@ -15,7 +11,6 @@ local SAMPLES = {
 	{ tex = "x + \\nosuchcommand{y}", display = true },
 }
 
--- A sample: its formula, or its TeX as code where it can't be set.
 local function sample(s: { tex: string, display: boolean }): Node
 	local formula = math_.Math { tex = s.tex, display = s.display }
 	return ui.column {
@@ -37,7 +32,6 @@ local function sample(s: { tex: string, display: boolean }): Node
 	}
 end
 
--- The samples (each follows the face and size chosen in place).
 local function samples(): Node
 	local list: { Node } = {}
 	for _, s in SAMPLES do

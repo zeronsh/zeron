@@ -1,4 +1,3 @@
-//! Structural mutations execute on the workspace host, serialized against saves.
 use super::*;
 use zeron_proto::{
     CreateWorkspaceEntryRequest, MoveWorkspaceEntryRequest, WorkspaceMutationOutcome,
@@ -129,7 +128,6 @@ impl WorkspaceFiles {
         Ok(result)
     }
 
-    /// An empty file or folder at a new path; never replaces an entry.
     pub async fn create_entry(
         &self,
         request: CreateWorkspaceEntryRequest,
@@ -237,8 +235,6 @@ fn create_blocking(
     })
 }
 
-/// Makes the entry through its parent's handle (no link on the way is
-/// followed), failing if anything already has its name.
 #[cfg(unix)]
 fn create_no_replace(root: &Path, relative: &Path, dir: bool) -> std::io::Result<()> {
     use std::os::{fd::AsRawFd, unix::ffi::OsStrExt};
@@ -249,7 +245,6 @@ fn create_no_replace(root: &Path, relative: &Path, dir: bool) -> std::io::Result
             .ok_or(std::io::ErrorKind::InvalidInput)?
             .as_bytes(),
     )?;
-    // SAFETY: a live directory handle and a NUL-terminated single component.
     let result = unsafe {
         if dir {
             libc::mkdirat(parent.as_raw_fd(), name.as_ptr(), 0o777)
@@ -287,8 +282,6 @@ fn create_no_replace(root: &Path, relative: &Path, dir: bool) -> std::io::Result
             .open(&target)
             .map(|_| ())
             .map_err(|error| {
-                // Windows refuses to open a folder as a file with "access
-                // denied", not "already exists": the name is taken all the same.
                 if error.kind() == std::io::ErrorKind::PermissionDenied
                     && std::fs::symlink_metadata(&target).is_ok()
                 {
@@ -325,8 +318,6 @@ fn delete_blocking(
     }
     let target = workspace.root.join(relative.as_path());
     if metadata.is_dir() {
-        // std::fs::remove_dir_all does not follow symbolic links and uses platform
-        // handle-relative traversal. A failed recursive delete may have removed children.
         std::fs::remove_dir_all(target).map_err(|e| {
             (
                 Reason::PartialFailure,
@@ -371,7 +362,6 @@ fn io_error(error: std::io::Error) -> (Reason, String) {
     )
 }
 
-/// Metadata revision is deliberately cheap; directory revisions are not recursive snapshots.
 pub(super) fn revision(metadata: &std::fs::Metadata) -> String {
     let mut hash = Sha256::new();
     hash.update(format!(
@@ -400,7 +390,7 @@ pub(super) fn is_link(metadata: &std::fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
-        return metadata.file_attributes() & 0x400 != 0; // FILE_ATTRIBUTE_REPARSE_POINT, includes junctions.
+        return metadata.file_attributes() & 0x400 != 0;
     }
     #[cfg(not(windows))]
     {
@@ -415,7 +405,6 @@ fn source(
     kind: WorkspaceEntryKind,
 ) -> MutationResult<(WorkspaceRelativePath, std::fs::Metadata)> {
     let relative = WorkspaceRelativePath::file(path).map_err(domain_error)?;
-    // Require canonical wire spelling so identity/deduplication is unambiguous.
     if relative.wire_path() != path {
         return Err((
             Reason::InvalidPath,
@@ -498,8 +487,6 @@ fn move_blocking(
     })
 }
 
-/// Case-insensitive filesystems may reject even a spelling-only rename under
-/// NOREPLACE. Stage that single directory entry, never a second hard link.
 fn move_entry_no_replace(root: &Path, source: &Path, destination: &Path) -> MutationResult<()> {
     match move_no_replace(root, source, destination) {
         Ok(()) => Ok(()),
@@ -553,8 +540,6 @@ fn is_case_alias(root: &Path, source: &Path, destination: &Path) -> bool {
     if a.dev() != b.dev() || a.ino() != b.ino() || is_link(&a) || is_link(&b) {
         return false;
     }
-    // Distinct hard-link names are a real collision, not an alias in a
-    // case-insensitive directory. A failed enumeration never authorizes a move.
     let Ok(entries) = std::fs::read_dir(root.join(source.parent().unwrap_or(Path::new("")))) else {
         return false;
     };
@@ -568,7 +553,6 @@ fn is_case_alias(root: &Path, source: &Path, destination: &Path) -> bool {
     true
 }
 
-/// Open every ancestor without following links, and anchor the native rename to those handles.
 #[cfg(unix)]
 fn open_parent(root: &Path, relative: &Path) -> std::io::Result<std::fs::File> {
     use std::os::unix::fs::OpenOptionsExt;
@@ -585,7 +569,6 @@ fn open_parent(root: &Path, relative: &Path) -> std::io::Result<std::fs::File> {
             return Err(std::io::ErrorKind::InvalidInput.into());
         };
         let name = std::ffi::CString::new(name.as_bytes())?;
-        // SAFETY: a valid directory descriptor and NUL-terminated single path component.
         let fd = unsafe {
             libc::openat(
                 directory.as_raw_fd(),
@@ -596,7 +579,6 @@ fn open_parent(root: &Path, relative: &Path) -> std::io::Result<std::fs::File> {
         if fd < 0 {
             return Err(std::io::Error::last_os_error());
         }
-        // SAFETY: openat returned a newly owned descriptor.
         directory = unsafe { std::fs::File::from_raw_fd(fd) };
     }
     Ok(directory)
@@ -619,7 +601,6 @@ fn move_no_replace(root: &Path, source: &Path, destination: &Path) -> std::io::R
             .ok_or(std::io::ErrorKind::InvalidInput)?
             .as_bytes(),
     )?;
-    // SAFETY: live parent handles and NUL-terminated basename buffers; replacement is disabled.
     #[cfg(target_os = "linux")]
     let result = unsafe {
         libc::renameat2(
@@ -663,7 +644,6 @@ fn move_no_replace(root: &Path, source: &Path, destination: &Path) -> std::io::R
         .encode_wide()
         .chain(Some(0))
         .collect();
-    // SAFETY: NUL-terminated paths; neither REPLACE_EXISTING nor COPY_ALLOWED is enabled.
     if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), MOVEFILE_WRITE_THROUGH) } == 0 {
         Err(std::io::Error::last_os_error())
     } else {
@@ -749,7 +729,6 @@ mod tests {
         std::os::unix::fs::symlink(outside.path(), root.join("away")).unwrap();
         assert!(create(root, "away/escape.txt", WorkspaceEntryKind::File).is_err());
         assert!(!outside.path().join("escape.txt").exists());
-        // A dangling link at the name itself is never written through.
         std::os::unix::fs::symlink(outside.path().join("target.txt"), root.join("link.txt")).unwrap();
         assert!(create(root, "link.txt", WorkspaceEntryKind::File).is_err());
         assert!(!outside.path().join("target.txt").exists());
@@ -799,7 +778,6 @@ mod tests {
     fn case_similar_hard_links_are_still_collisions() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("A"), "keep").unwrap();
-        // Only filesystems supporting distinct case names can create this fixture.
         if std::fs::hard_link(dir.path().join("A"), dir.path().join("a")).is_err() {
             return;
         }

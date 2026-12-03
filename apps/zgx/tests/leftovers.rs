@@ -1,30 +1,9 @@
-//! No debugging left behind: what a session of poking at a bug leaves in the
-//! source, found before it ships (README, "Patterns").
-//!
-//! - In `ui/` (every `.luau`, tests included):
-//!   - a `print(` whose message isn't a `zeron-zgx: …` log line (the one
-//!     form the app logs in);
-//!   - a call of a bare `warn(` or `log(` the file doesn't define itself;
-//!   - a state, persisted value or shared value named like a probe (`probe`,
-//!     `debug`, `dbg`, `tmp`, `temp`, `scratch` in its name);
-//!   - a `TEMP`, `XXX`, `DEBUG` or `REMOVE ME` marker in a comment.
-//! - In `src/` (outside tests):
-//!   - an `eprintln!`, `println!`, `eprint!` or `print!` that isn't a
-//!     `zeron-zgx: …` log line (or one of the few other known prefixes);
-//!   - a `dbg!` anywhere, tests included;
-//!   - the same comment markers.
-//!
-//! Text only: comments and string literals are told from code, so a demo
-//! file's sample source or a comment quoting `print(` doesn't count. Runs in
-//! well under a second.
-
 use std::path::{Path, PathBuf};
 
 fn root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
 
-/// Every file under `dir` with extension `ext`.
 fn files(dir: &Path, ext: &str) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let mut dirs = vec![dir.to_path_buf()];
@@ -42,8 +21,6 @@ fn files(dir: &Path, ext: &str) -> Vec<PathBuf> {
     out
 }
 
-/// A file split into code (string contents and comments blanked, so offsets
-/// and line numbers still match the source) and its comments.
 struct Source {
     text: String,
     code: Vec<u8>,
@@ -55,8 +32,6 @@ impl Source {
         self.text.as_bytes()[..at].iter().filter(|&&b| b == b'\n').count() + 1
     }
 
-    /// The string literal starting at or after `at` (skipping whitespace),
-    /// without its quotes, if the next thing there is one.
     fn literal_after(&self, at: usize) -> Option<&str> {
         let bytes = self.text.as_bytes();
         let mut i = at;
@@ -75,9 +50,6 @@ impl Source {
         self.text.get(start..j.min(bytes.len()))
     }
 
-    /// Where `needle` starts in the code, each time it does, as a whole
-    /// call: not preceded by part of a longer name (or by `.` or `:` when
-    /// `bare`).
     fn calls(&self, needle: &str, bare: bool) -> Vec<usize> {
         let code = &self.code;
         let n = needle.as_bytes();
@@ -101,7 +73,6 @@ impl Source {
     }
 }
 
-/// Blank `text[from..to]` in `code`, newlines kept.
 fn blank(code: &mut [u8], from: usize, to: usize) {
     for b in &mut code[from..to] {
         if *b != b'\n' {
@@ -110,7 +81,6 @@ fn blank(code: &mut [u8], from: usize, to: usize) {
     }
 }
 
-/// `[[`, `[=[`, … at `i`: the level (count of `=`), if it opens a long bracket.
 fn long_open(b: &[u8], i: usize) -> Option<usize> {
     if b.get(i) != Some(&b'[') {
         return None;
@@ -122,7 +92,6 @@ fn long_open(b: &[u8], i: usize) -> Option<usize> {
     (b.get(j) == Some(&b'[')).then_some(j - i - 1)
 }
 
-/// The end (one past) of a long bracket of `level` whose body starts at `i`.
 fn long_close(b: &[u8], mut i: usize, level: usize) -> usize {
     while i < b.len() {
         if b[i] == b']' {
@@ -191,7 +160,6 @@ fn rust(text: String) -> Source {
             blank(&mut code, i, end);
             i = end;
         } else if b[i] == b'r' && matches!(b.get(i + 1), Some(b'"' | b'#')) && (i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_')) {
-            // A raw string: r"…", r#"…"#, …
             let mut j = i + 1;
             while b.get(j) == Some(&b'#') {
                 j += 1;
@@ -214,7 +182,6 @@ fn rust(text: String) -> Source {
             blank(&mut code, i + 1, end);
             i = end + 1;
         } else if b[i] == b'\'' {
-            // A char literal ('x', '\n', '{'), not a lifetime ('a).
             let len = if b.get(i + 1) == Some(&b'\\') {
                 b[i + 2..].iter().position(|&c| c == b'\'').map(|n| n + 3)
             } else {
@@ -235,7 +202,6 @@ fn rust(text: String) -> Source {
     Source { text, code, comments }
 }
 
-/// Where a `#[cfg(test)] mod … { … }` runs in `src`, as byte ranges.
 fn test_modules(src: &Source) -> Vec<(usize, usize)> {
     let code = &src.code;
     let mut out = Vec::new();
@@ -269,7 +235,6 @@ fn test_modules(src: &Source) -> Vec<(usize, usize)> {
     out
 }
 
-/// A comment marking something to take out again.
 fn marker(comment: &str) -> Option<&'static str> {
     let words: Vec<&str> = comment.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).collect();
     for word in ["TEMP", "XXX", "DEBUG"] {
@@ -280,17 +245,12 @@ fn marker(comment: &str) -> Option<&'static str> {
     (comment.contains("REMOVE ME") || comment.to_ascii_lowercase().contains("remove before")).then_some("REMOVE ME")
 }
 
-/// The app's one log form, and the other prefixes known to be logs.
 const LOG_PREFIXES: &[&str] = &["zeron-zgx: ", "terminal-bridge: "];
 
-/// Source files whose output is the point (dev tools printing results).
 const PRINTERS: &[&str] = &["src/audit_shots.rs"];
 
-/// Prints that are what a person sees, by file: the terminal bridge's
-/// stdout is the terminal itself (its notices in the pane).
 const SHOWN: &[(&str, &str)] = &[("src/terminal.rs", "print!(")];
 
-/// Words a probe's state is named with.
 fn probe_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     if ["probe", "debug", "dbg"].iter().any(|w| lower.contains(w)) {
@@ -392,7 +352,6 @@ fn no_debugging_left_in_src() {
     assert!(found.is_empty(), "{} debugging leftovers in src/:\n{}", found.len(), found.join("\n"));
 }
 
-/// The scanner itself: what it must catch and what it must let be.
 #[test]
 fn the_scanner_tells_code_from_text() {
     let s = luau(

@@ -1,18 +1,9 @@
--- Plugins' settings pages in the main window (screens/plugins/settings):
--- the shell (ui/shell_fixture.luau, as it is) with screens/plugins loaded,
--- one plugin made up here (Greeter, plugins-dev/settings-demo's manifest
--- as the host publishes it), and the host played here: what a page sets is
--- kept in `stored` (the plugin's `.settings.json`, which outlives it being
--- turned off) and published back with the defaults filled in, as
--- src/plugins/settings.rs does. What tests/plugin_settings.test.luau drives.
-
 local node = require("./shell_fixture")
 require("@app/screens/plugins")
 local psettings = require("@app/screens/plugins/settings")
 local pstate = require("@app/screens/plugins/state")
 local permissions = require("@app/screens/plugins/permissions")
 
--- Greeter's settings, as the host checks and fills them in.
 local function declared(words_default: string, every_default: number): { any }
 	return {
 		{ id = "show", kind = "switch", section = "Greeting", label = "Show the greeting", description = "A word of welcome in the title bar.", default = true },
@@ -46,37 +37,24 @@ local function declared(words_default: string, every_default: number): { any }
 	}
 end
 
--- (Greeter's manifest also declares a Screen Recording row: it isn't one
--- of Zeron's own, so the host leaves it out, as here.)
 local model = {
 	on = false,
-	-- Greeter as someone else's, signed by no one Zeron knows.
 	unverified = false,
 	settings = declared("Hello", 30),
-	-- What's been set (only that): kept while the plugin is off.
 	stored = {} :: { [string]: any },
-	-- What it reports of its settings (held while it's on).
 	status = {} :: { [string]: any },
-	-- Snapper: one of Zeron's own, with permission rows.
 	snapper = false,
-	-- Parallax scenes: Zeron's own plugin that draws a new chat's
-	-- background (it replaces #new-chat-background), with settings of its
-	-- own. (Load the real one too, ZERON_ZGX_DEV_PLUGINS=plugins-builtin/
-	-- parallax-scenes, and its scene draws in the new chat.)
 	scenes = false,
 	scenes_stored = {} :: { [string]: any },
-	-- Backdrops: someone else's plugin that offers a wallpaper too.
 	backdrops = false,
 }
 
--- Parallax scenes' settings (plugins-builtin/parallax-scenes/zeron-plugin.json's).
 local SCENES_SETTINGS = {
 	{ id = "wallpaper", kind = "wallpaper", section = "Wallpaper" },
 	{ id = "scene", kind = "choice", style = "select", section = "Scene", label = "Scene", description = "What a new chat opens on.", default = "violet-dusk", options = { { value = "shuffle", label = "Shuffle", description = "Another scene each time a new chat opens." }, { value = "violet-dusk", label = "Dusk" }, { value = "aurora", label = "Aurora" }, { value = "blossom", label = "Blossom" }, { value = "lighthouse", label = "Lighthouse" }, { value = "canyon", label = "Canyon" }, { value = "lotus", label = "Lotus" }, { value = "icebergs", label = "Icebergs" }, { value = "wheat", label = "Wheat" }, { value = "volcano", label = "Volcano" }, { value = "terraces", label = "Terraces" }, { value = "surf", label = "Surf" }, { value = "saturnine", label = "Saturnine" }, { value = "rooftops", label = "Rooftops" }, { value = "station", label = "Station" } } },
 	{ id = "parallax", kind = "choice", style = "segmented", section = "Motion", label = "Parallax", description = "How far the layers move with the pointer.", default = "normal", options = { { value = "off", label = "Off", description = "The scene holds still." }, { value = "subtle", label = "Subtle" }, { value = "normal", label = "Normal" }, { value = "deep", label = "Deep" } } },
 }
 
--- The permissions as macOS has them, and as the host last read them.
 local granted = { capture = false, text = true }
 local function read_permissions()
 	ui.shared("appshots.state", nil :: any):set({
@@ -181,7 +159,6 @@ local function publish()
 			values = scene_values,
 			status = {},
 		})
-		-- (What the plugin itself reads, when it's loaded.)
 		ui.shared("plugin.parallax-scenes.settings", {} :: any):set(scene_values)
 	end
 	if model.backdrops then
@@ -196,7 +173,6 @@ local function publish()
 	psettings.list:set(list)
 end
 
--- The host, played.
 local stub = psettings :: any
 stub.set = function(plugin: string, id: string, value: any)
 	note(`set:{plugin}:{id}:{tostring(value)}`)

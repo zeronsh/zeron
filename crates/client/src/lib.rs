@@ -1,29 +1,3 @@
-//! zeron-client — the engine-free thin client ("viewer device").
-//!
-//! A phone (or any frontend without an engine) is a *peer* on the zeron mesh:
-//! it mirrors the workspace registry, joins per-chat chat2 rooms, renders the
-//! session docs, and drives remote engines through the durable command ledger
-//! (`zeron_doc::SessionDoc::queue_command`) plus host RPCs over the device
-//! relay. No agent ever runs here.
-//!
-//! # Shape
-//!
-//! - [`Client`] — one signed-in account (or the offline Demo mode). Owns the
-//!   registry mirror, open sessions, and background tasks on the crate's
-//!   shared tokio runtime ([`runtime::shared`]). Every snapshot read is an
-//!   `Arc` clone — never a network wait, never a whole-doc decode.
-//! - [`WorkspaceSnapshot`] — the derived view models (front page with pins and
-//!   sections, projects, PRs, archived, devices, search), rebuilt only when
-//!   the registry, presence, or time-dependent status actually changes.
-//! - [`SessionHandle`] — one chat: an incrementally maintained transcript
-//!   ([`SessionSnapshot`], per-entry `Arc`s that stay pointer-equal while
-//!   unchanged) plus the composer-facing [`ComposerState`] and every command.
-//! - [`ClientListener`] — coalesced change notifications; platforms pull the
-//!   new snapshot after an event.
-//!
-//! Demo mode ([`Credentials::Demo`]) runs the *same* registry/session code
-//! against an in-process simulated host, so it exercises the real pipeline.
-
 pub mod attachments;
 pub mod auth;
 pub mod catalog;
@@ -70,15 +44,12 @@ pub use workspace::{
 };
 pub use zeron_term_link::remote::TerminalPath;
 
-/// Re-exported so consumers (the layout engine) name the exact doc types the
-/// transcript carries without a direct `zeron-doc` dependency.
 pub use zeron_doc::{MessagePart, MessageRole, MessageStatus, SessionMessageEntry};
 pub use zeron_proto::{
     ChangeRequestState, ChangeRequestSummary, ChatConfig, ChatIndicator, ContextUsage,
     UserInputAnswer, UserInputQuestion, WorktreeSpec,
 };
 
-/// Wall clock in epoch millis.
 pub(crate) fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
@@ -99,7 +70,6 @@ pub(crate) fn write<T>(lock: &std::sync::RwLock<T>) -> std::sync::RwLockWriteGua
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// Lowercase v4 uuid (the id format every writer in the fleet mints).
 pub(crate) fn new_id() -> String {
     uuid::Uuid::new_v4().to_string()
 }

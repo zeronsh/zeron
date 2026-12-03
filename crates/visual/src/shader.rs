@@ -1,48 +1,13 @@
-//! `ui.shader`: a fragment shader the desktop runs on the GPU, in the
-//! convention agents already know from Shadertoy. The script supplies
-//! `void mainImage(out vec4 fragColor, in vec2 fragCoord)`; Zeron wraps it in
-//! a complete GLSL program with the usual inputs and validates it here, so a
-//! compile error reaches the agent (with its line) before the reader sees it.
-//!
-//! Inputs, as in Shadertoy: `iResolution` (vec3, pixels), `iTime` and
-//! `iTimeDelta` (seconds), `iFrame` (int), `iMouse` (vec4: xy while the
-//! button is down, zw where it went down, negative z/w once released;
-//! origin bottom-left). Zeron adds `iCamera` (vec4: yaw, pitch, zoom, 0),
-//! which the reader orbits by dragging when `orbit = true`, and named number
-//! inputs the script binds to its state (`inputs = { speed = s.speed }`
-//! makes `speed` a float in the shader).
-//!
-//! Like Shadertoy's buffers, up to four extra passes (`buffers = { A, B,
-//! ... }`) render first, each into its own float texture that every pass
-//! reads as `iChannel0`-`iChannel3`: a later pass sees an earlier one's
-//! current frame, and a pass sees its own previous frame (feedback: trails,
-//! simulations, accumulation). `iChannelResolution[i]` is each channel's
-//! size, and `iNoise` is a tiling 256x256 texture of independent random RGBA.
-//!
-//! Image assets shipped with the visual (`textures = { "rock.jpg" }`) are
-//! `iTexture0`-`iTexture3`, repeating, with mipmaps.
-
-/// At most this many named inputs (four vec4 slots).
 pub const MAX_INPUTS: usize = 16;
-/// Longest shader source a script may pass.
 pub const MAX_SHADER_BYTES: usize = 64 * 1024;
-/// Buffer passes before the image pass.
 pub const MAX_BUFFERS: usize = 4;
-/// Image assets a shader may sample.
 pub const MAX_TEXTURES: usize = 4;
 
-/// How a shader's output sits on the chat.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum Blend {
-    /// The alpha the shader writes (0 shows the chat through).
     Alpha,
-    /// The output is light: brightness is opacity, so black is clear. For
-    /// beams, glows, particles, and anything drawn as emitted light. The
-    /// default: shader code habitually writes alpha 1 over a black clear
-    /// color, which would otherwise be a black box on the chat.
     #[default]
     Light,
-    /// Fully opaque, as on Shadertoy.
     Opaque,
 }
 
@@ -57,25 +22,19 @@ impl Blend {
     }
 }
 
-/// What a shader frame is drawn with, in the uniform block's layout.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 #[repr(C)]
 pub struct ShaderUniforms {
-    /// Width, height, pixel ratio, unused.
     pub resolution: [f32; 4],
     pub mouse: [f32; 4],
-    /// Yaw, pitch, zoom, unused.
     pub camera: [f32; 4],
-    /// Time, time delta, frame, unused.
     pub time: [f32; 4],
     pub inputs: [[f32; 4]; MAX_INPUTS / 4],
-    /// Each channel's width, height, 1, unused.
     pub channels: [[f32; 4]; 4],
 }
 
 impl ShaderUniforms {
     pub fn as_bytes(&self) -> &[u8] {
-        // SAFETY: plain `f32` arrays with no padding.
         unsafe {
             std::slice::from_raw_parts(
                 (self as *const Self).cast::<u8>(),
@@ -85,12 +44,6 @@ impl ShaderUniforms {
     }
 }
 
-/// The complete fragment program around `code`, and how many lines precede
-/// the script's own first line (to report errors at its line numbers).
-///
-/// Passes render rows bottom-up (fragCoord.y is the texture row), so a
-/// buffer reads back exactly what it wrote, as on Shadertoy; the desktop
-/// turns the final image upright.
 pub fn program(code: &str, inputs: &[String]) -> (String, usize) {
     let mut header = String::from(
         "#version 450\n\
@@ -136,8 +89,6 @@ pub fn program(code: &str, inputs: &[String]) -> (String, usize) {
         ));
     }
     let lines = header.lines().count();
-    // Shadertoy sources often carry an ES precision statement; GLSL 4.50
-    // has no use for it.
     let body: String = code
         .lines()
         .map(|line| {
@@ -160,8 +111,6 @@ pub fn program(code: &str, inputs: &[String]) -> (String, usize) {
     (program, lines)
 }
 
-/// Whether `name` can be a shader input: a GLSL identifier that does not
-/// shadow the built-in inputs.
 pub fn valid_input_name(name: &str) -> bool {
     let mut chars = name.chars();
     let starts = chars
@@ -193,8 +142,6 @@ pub fn valid_input_name(name: &str) -> bool {
         )
 }
 
-/// Compile `code` as the GPU will, and report the first problem at the
-/// script's own line numbers.
 pub fn validate(code: &str, inputs: &[String]) -> Result<(), String> {
     if code.len() > MAX_SHADER_BYTES {
         return Err(format!("a shader is at most {MAX_SHADER_BYTES} bytes"));
@@ -255,7 +202,6 @@ mod tests {
         }";
         let error = validate(broken, &[]).unwrap_err();
         assert!(error.starts_with("shader line 3:"), "{error}");
-        // An undeclared input is the same mistake.
         assert!(validate(RINGS, &[]).is_err());
     }
 

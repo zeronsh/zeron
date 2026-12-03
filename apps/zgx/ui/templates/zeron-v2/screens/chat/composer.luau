@@ -1,21 +1,3 @@
--- The window's one composer, wired: it travels between a new chat (lifted
--- to a little over the page's middle, opened out, its menus below) and a
--- session (docked at the foot, its menus above), on one critically damped
--- spring, as the gallery's App shell has it (Zeron's composer_dock.rs). It
--- is made once and follows where the shell is: the draft and what it
--- carries are each chat's own (screens/chat/shared), its model, effort
--- and access the session's (changed there, they change the session) or,
--- on a new chat, the new chat's own: those last chosen there, never a
--- chat's.
---
--- In a session it sends to that session (queued while a turn runs, which
--- Stop ends), and shows what the agent asks (an approval, a question) in
--- the pill, the queue, the plan and what runs behind it in its trays. On a
--- new chat it starts a chat in the route's project and opens it.
---
--- `Composer()` is placed once over the page pane (absolute, filling it):
--- it lays itself out.
-
 local ds = require("@ds")
 local Draft = require("@ds/draft_text")
 local Dictation = require("@app/screens/chat/dictation")
@@ -40,25 +22,15 @@ local DropOverlay = require("@ds/drop_overlay")
 local Asks = require("@app/screens/chat/asks")
 local Invocations = require("@app/screens/chat/invocations")
 local ZeronCommands = require("@app/screens/chat/zeron_commands")
--- (Loaded with the chat page: captures land on its composer.)
 local Appshots = require("@app/screens/chat/appshots")
 local Carried = require("@app/screens/chat/carried")
 local ComposerAtoms = require("@ds/composer_atoms")
 local Completions = require("@app/screens/chat/completions")
 
--- Zeron's dock spring (ω ≈ 27).
 local DOCK: SpringOptions = { stiffness = 730, damping = 54 }
--- Its gap to the window's foot, docked. Its width, rising and docked: the
--- transcript's column (Settings' "Conversation width"), as Zeron's
--- composer lines up with the conversation over it (its edges on the
--- column's).
 local Dock = require("@app/screens/chat/dock")
 local FOOT = Dock.GAP
 
--- What a new chat starts with: what was last chosen on the new-chat page
--- (its settings, its own: a chat shown or made never changes them), kept
--- across launches. Each is put back as it was, none included, as the page
--- is come back to.
 local defaults = ui.persist("chat_new_defaults", {
 	model = nil :: string?,
 	effort = nil :: string?,
@@ -68,28 +40,16 @@ local defaults = ui.persist("chat_new_defaults", {
 	plan = false,
 	checkout = "worktree" :: string?,
 	device = nil :: string?,
-	-- Where (nil: none picked yet; screens/chat/where picks one).
 	project = nil :: string?,
 	branch = nil :: string?,
 })
--- A new chat's own value of each choice where its default is none: what
--- the composer shows then.
 local NONE: { [string]: any } = { fast = false, options = {}, plan = false }
 
--- The last default a plugin chose that was taken (its time, ms): one is
--- taken once, across restarts, never again over a pick made since.
 local plugin_default_seen = ui.persist("chat_new_defaults_plugin", 0)
 
 local FIELDS = { "model", "effort", "fast", "options", "access", "plan" }
--- Where a new chat is made, kept with them.
 local WHERE = { "checkout", "device", "project", "branch" }
--- Those a session takes only with a message sent (shared.picks keeps them
--- meanwhile); the rest change it as they're picked.
 local DRAFTED: { [string]: boolean } = { model = true, effort = true, fast = true, options = true }
--- Whether two choices are the same: the options' picks (tables) by their
--- entries, none and an empty table alike; the rest by value.
--- An agent's default model: the row its catalog marks, else its first
--- (harness nil: the first agent listed's).
 local function default_of(models: { any }, harness: string?): any
 	local first = nil
 	for _, m in models do
@@ -122,7 +82,6 @@ local function equal(a: any, b: any): boolean
 	end
 	return a == b
 end
--- Whether two picks hold the same choices.
 local function same_pick(a: { [string]: any }?, b: { [string]: any }?): boolean
 	if a == nil or b == nil then
 		return a == b
@@ -134,12 +93,9 @@ local function same_pick(a: { [string]: any }?, b: { [string]: any }?): boolean
 	end
 	return true
 end
--- The tray open behind the composer (its todos, tasks or queue), kept
--- across a reload.
 local TRAY = ui.state("chat_tray", nil :: ("todos" | "tasks" | "queue")?)
 
 local function Composer(): Node
-	-- The session shown, or nil on a new chat.
 	local session_id = ui.computed(function(): string?
 		local now = route.current:get()
 		return if now.name == "session" then now.session else nil
@@ -147,29 +103,15 @@ local function Composer(): Node
 	local function new_chat(): boolean
 		return session_id:get() == nil
 	end
-	-- (Set as it sends from a new chat, to the session it opens: the move
-	-- there slides and eases into its docked form, as the prompt glides;
-	-- see `place`. Kept until the route moves anywhere else, so neither
-	-- effect that sees the move depends on which of them runs first.)
 	local slide_to: string? = nil
-	-- Its form (a new chat's, opened out; a session's): the place it shows
-	-- at's, changing with its place (see `place`).
 	local form_new = ui.state("chat_composer_form_new", session_id:peek() == nil)
 	form_new:set(session_id:peek() == nil)
-	-- Moved as it switches between them (ds.Composer's `snap`): its form and
-	-- size there at once, not eased.
 	local snap = ui.state("chat_composer_snap", 0)
 	local place_snap = ui.state("chat_composer_place_snap", true)
-	-- Whether its model picker is open: the composer is held where it is
-	-- while it is (the picker hangs from its chip; a new chat's composer,
-	-- re-centring as its draft grows or shrinks, moved the chip and the
-	-- picker with it on every frame of its glide), and goes to its place
-	-- as the picker closes.
 	local model_open = ui.state("chat_model_open", false)
 	local function shown_new(): boolean
 		return form_new:get()
 	end
-	-- The open session, once it is the one shown.
 	local function open(): store.Session?
 		local s = store.session:get()
 		local id = session_id:get()
@@ -179,13 +121,9 @@ local function Composer(): Node
 		return nil
 	end
 
-	-- The choices, bound to the composer, following the session (or a new
-	-- chat's defaults) and changing it.
 	local model = ui.state("chat_model", nil :: string?)
 	local effort = ui.state("chat_effort", nil :: string?)
 	local fast = ui.state("chat_fast", false)
-	-- The choices made of the model's options (Devin Fusion's lead and
-	-- sidekick), by option id.
 	local options = ui.state("chat_options", {} :: { [string]: string })
 	local access = ui.state("chat_access", "full" :: string?)
 	local plan = ui.state("chat_plan", false)
@@ -193,19 +131,11 @@ local function Composer(): Node
 	local checkout = ui.state("chat_checkout", "worktree" :: string?)
 	local branch = ui.state("chat_branch", nil :: string?)
 	local project = ui.state("chat_project", nil :: string?)
-	-- On Cloud, what a new chat's machine reaches (nil: the account's
-	-- default, Settings → Cloud). Each new chat starts from the default.
 	local reach = ui.state("chat_reach", nil :: string?)
 	local locals: { [string]: State<any> } =
 		{ model = model, effort = effort, fast = fast, options = options, access = access, plan = plan }
 
-	-- In: what the session says (or the defaults, arriving on a new chat).
-	-- `applied`: what the choices were set to from the session, so only a
-	-- choice made here goes out to it (a session whose config isn't known,
-	-- or has no model, is never handed this composer's).
 	local applied: { [string]: any } = {}
-	-- The chat it last followed ("?" before any): kept, so a reload isn't
-	-- an arrival (a new chat's choices put back to its defaults).
 	local was = ui.state("chat_composer_was", "?" :: string?)
 	ui.effect(function()
 		local id = session_id:get()
@@ -213,8 +143,6 @@ local function Composer(): Node
 		ui.batch(function()
 			if id == nil then
 				if was:peek() ~= nil then
-					-- Its own settings, each as it was left (none too: never
-					-- what the chat just shown had).
 					local d = defaults:peek()
 					for _, k in FIELDS do
 						local v = (d :: any)[k]
@@ -227,15 +155,11 @@ local function Composer(): Node
 					end
 					checkout:set(d.checkout)
 					branch:set(d.branch)
-					-- (A device asked of this new chat, a device's "+" in the
-					-- sidebar, over the one last used; a project asked of it,
-					-- a project's "+", over the one last picked here.)
 					device:set(route.take_device() or d.device)
 					local asked = route.take_project()
 					project:set(if asked then asked.project elseif d.project ~= nil then d.project else route.current:peek().project)
 				end
 			elseif s then
-				-- (Its own pick, unsent, over what the session runs with.)
 				local all_picks = shared.picks:peek()
 				local raw_pick = all_picks[id]
 				if raw_pick then
@@ -266,9 +190,6 @@ local function Composer(): Node
 					if v ~= nil and not equal(locals[k]:peek(), v) then
 						locals[k]:set(v)
 					elseif v == nil and (k == "model" or k == "effort") and locals[k]:peek() ~= nil then
-						-- A session that names none runs its agent's own: never
-						-- the last chat's model (another agent's, maybe one
-						-- this device doesn't have), sent along as a pick.
 						locals[k]:set(nil)
 					end
 					applied[k] = if v ~= nil then v else locals[k]:peek()
@@ -285,9 +206,6 @@ local function Composer(): Node
 			was:set(id)
 		end
 	end)
-	-- What a new chat starts with, as a plugin allowed "models.set" chose it
-	-- (screens/plugins publishes it once the engine allowed it): kept as a
-	-- pick made here would be, and shown at once on a new chat.
 	local plugin_default = ui.shared("plugins.new_chat_model", nil :: any)
 	ui.effect(function()
 		local asked = plugin_default:get()
@@ -312,10 +230,6 @@ local function Composer(): Node
 			end)
 		end
 	end)
-	-- A project asked of a new chat already showing (a project's "+", the
-	-- palette's New chat in…): picked. (One asked on the way here is the
-	-- arrival's, above; a project picked here is otherwise the page's own,
-	-- whatever the route last asked for.)
 	ui.effect(function()
 		local pick = route.project_pick:get()
 		if pick == nil or session_id:peek() ~= nil or was:peek() ~= nil then
@@ -326,9 +240,6 @@ local function Composer(): Node
 			project:set(asked.project)
 		end
 	end)
-	-- A device asked of a new chat already showing (a device's "+" in the
-	-- sidebar, the composer here): picked, with the route's project. (One
-	-- asked on the way here from a session is the arrival's, above.)
 	ui.effect(function()
 		local pick = route.device_pick:get()
 		if pick == nil or session_id:peek() ~= nil or was:peek() ~= nil then
@@ -336,7 +247,6 @@ local function Composer(): Node
 		end
 		local d = route.take_device()
 		ui.batch(function()
-			-- (None: the device's own pick, screens/chat/where.)
 			local p = route.current:peek().project
 			if project:peek() ~= p then
 				project:set(p)
@@ -346,8 +256,6 @@ local function Composer(): Node
 			end
 		end)
 	end)
-	-- Out: a choice made here changes the session, or is what the next new
-	-- chat starts with.
 	ui.effect(function()
 		local picked: { [string]: any } = {}
 		for _, k in FIELDS do
@@ -361,8 +269,6 @@ local function Composer(): Node
 		}
 		local id = session_id:peek()
 		if id == nil then
-			-- (Only once the page's own are out: never the chat left's, on
-			-- their way out.)
 			if was:peek() ~= nil then
 				return
 			end
@@ -375,7 +281,6 @@ local function Composer(): Node
 					changed = true
 				end
 			end
-			-- (By name: a choice of none is a nil a table's loop skips.)
 			for _, k in WHERE do
 				if d[k] ~= where[k] then
 					d[k] = where[k]
@@ -391,15 +296,11 @@ local function Composer(): Node
 		if not s or s.id ~= id or s.state ~= "ready" then
 			return
 		end
-		-- The agent, model and effort: kept as this chat's pick (nothing of
-		-- the session changes until a message goes with them); the pick gone
-		-- once it is what the session runs with again.
 		local pick: { [string]: any } = {}
 		local picking = false
 		for k in DRAFTED do
 			local v = picked[k]
 			local own = (s :: any)[k]
-			-- (Fast off is what a session with none set runs with.)
 			if v ~= nil and not equal(own, v) and not (v == false and own == nil) then
 				pick[k] = v
 				picking = true
@@ -430,7 +331,6 @@ local function Composer(): Node
 			end
 		end
 		if any_change then
-			-- A model of another agent takes its agent with it.
 			if patch.model then
 				for _, m in store.catalog:peek().models do
 					if m.value == patch.model then
@@ -442,9 +342,6 @@ local function Composer(): Node
 		end
 	end)
 
-	-- The device it runs on (the session's, or where a new chat is made):
-	-- the model picker lists that device's agents and models, as the
-	-- shipping app's does. (nil: this one, or not known yet.)
 	local catalog_device = ui.state("chat_catalog_device", nil :: string?)
 	local function run_device(): string?
 		local d = device:get()
@@ -454,13 +351,10 @@ local function Composer(): Node
 		end
 		return d
 	end
-	-- Whether the catalog shown is `d`'s (one of this device's says none).
 	local function shows_catalog_of(d: string?): boolean
 		local shown = (store.catalog:get() :: any).device
 		return shown == d or (shown == nil and (d == nil or d == sessions.now:get().here))
 	end
-	-- (Asked once per device: the host keeps a look current itself, a late
-	-- answer to an older one changing nothing, src/chat.rs `reload_remote`.)
 	ui.effect(function()
 		local d = run_device()
 		if d ~= catalog_device:peek() then
@@ -468,12 +362,6 @@ local function Composer(): Node
 			store.catalog_on(d)
 		end
 	end)
-	-- A new chat moved onto Cloud runs only the agents Cloud has accounts
-	-- for: a model it doesn't run gives way to Cloud's first, as the
-	-- shipping app drops one on the switch. So does one the last new chat
-	-- used that its device doesn't offer (once all its agents have said: a
-	-- model still on its way isn't dropped), so a chat isn't made on a
-	-- device for an agent it doesn't have.
 	ui.effect(function()
 		local cat = store.catalog:get()
 		if session_id:get() ~= nil then
@@ -501,8 +389,6 @@ local function Composer(): Node
 			end
 		end
 	end)
-	-- Where a new chat works (screens/chat/where): the devices, the chosen
-	-- one's projects, its refs, kept in step and remembered; how it's sent.
 	local where = Where.bind {
 		device = device,
 		project = project,
@@ -510,8 +396,6 @@ local function Composer(): Node
 		branch = branch,
 		active = new_chat,
 	}
-	-- A new chat's agent, started as the person opens it or types (see
-	-- screens/chat/warm), with the send's own choices.
 	local warm = Warm.bind {
 		session = function(): string?
 			return session_id:get()
@@ -519,7 +403,6 @@ local function Composer(): Node
 		text = shared.text,
 		owner = shared.owner,
 		request = function(): any?
-			-- (Only a new chat's.)
 			if not new_chat() then
 				return nil
 			end
@@ -531,7 +414,6 @@ local function Composer(): Node
 				access = access:get(),
 				plan = plan:get(),
 			}
-			-- (Heard when the place changes too.)
 			device:get()
 			project:get()
 			checkout:get()
@@ -543,8 +425,6 @@ local function Composer(): Node
 			if p.cloud or p.worktree then
 				return nil
 			end
-			-- (Only for a chat that will run here: one on another device
-			-- would outlive this app's quit.)
 			local here = (sessions.now:peek() :: any).here
 			if p.device ~= nil and p.device ~= here then
 				return nil
@@ -562,7 +442,6 @@ local function Composer(): Node
 			return req
 		end,
 	}
-	-- (A new chat's project, for what follows the route: its panel.)
 	ui.effect(function()
 		if new_chat() then
 			local id = project:get()
@@ -576,10 +455,6 @@ local function Composer(): Node
 		local s = open()
 		return s ~= nil and s.running == true
 	end)
-	-- What the agent asks, and which of a question's options are chosen
-	-- (fresh for each question); its queue, todos and tasks (screens/chat/asks).
-	-- A line above it: one of its own (a send that failed), else the
-	-- session's.
 	local own_notice = ui.state("chat_own_notice", nil :: any)
 	local asks = Asks.bind {
 		id = function(): string?
@@ -587,17 +462,12 @@ local function Composer(): Node
 		end,
 		session = open,
 		chosen = shared.chosen,
-		-- (The request the options were picked for: kept, so a reload keeps
-		-- them.)
 		asked = ui.state("chat_asked_by", nil :: any),
 		say = function(tone: string, key: string)
 			own_notice:set { tone = tone, key = key, dismissable = true }
 		end,
 	}
 	local ask, queue = asks.ask, asks.queue
-	-- What runs behind it: this chat's subagents (the open chat's: its
-	-- transcript is the session shown), the chats a Zeron chat started
-	-- under it, and the processes it left running.
 	local tasks = ui.computed(function(): { any }
 		local out: { any } = {}
 		local shown = store.session:get()
@@ -612,14 +482,12 @@ local function Composer(): Node
 				break
 			end
 		end
-		-- (Processes after the subagents that run, before those that ended.)
 		for _, t in asks.tasks:get() do
 			table.insert(out, first_ended, t)
 			first_ended += 1
 		end
 		return out
 	end)
-	-- Its own goes as the chat changes (kept: a reload isn't a change).
 	local notice_for = ui.state("chat_notice_for", "?")
 	ui.effect(function()
 		local id = session_id:get() or ""
@@ -628,7 +496,6 @@ local function Composer(): Node
 			own_notice:set(nil)
 		end
 	end)
-	-- Its Cloud machine, on a chat that has one: its state and its alert.
 	local machine = CloudTray.bind {
 		chat = function(): string?
 			return session_id:get()
@@ -653,16 +520,10 @@ local function Composer(): Node
 				store.retry(id, message)
 			end
 		end,
-		-- A send on its way: its machine coming up is said in the
-		-- transcript, under it.
 		sending = function(): boolean
 			return CloudMachine.sending_last(store.messages)
 		end,
 	}
-	-- This device's outbox for the chat (#1256): sends uploading or stopped,
-	-- each removable where the engine can take one back. Whether it can is
-	-- asked once a chat has one, by taking out a send that isn't there (an
-	-- engine from before it refuses "unsupported"; then no Remove).
 	local outbox = ui.computed(function(): { any }?
 		local s = open()
 		return s and s.waiting
@@ -684,7 +545,6 @@ local function Composer(): Node
 			end
 		end, function(err: any)
 			local m = if type(err) == "table" and err.message then tostring(err.message) else tostring(err)
-			-- (Unsure, not refused: asked again next time.)
 			if m ~= "unsupported" and session_id:peek() == chat then
 				removes_held:set(nil)
 			end
@@ -694,9 +554,6 @@ local function Composer(): Node
 		local known = removes_held:get()
 		return known ~= nil and known.chat == session_id:get() and known.can
 	end
-	-- The queue it shows: its own (one that waited long says how long), then
-	-- what's held back for its machine (screens/chat/held), each removable,
-	-- then this device's outbox.
 	local shown_queue = ui.computed(function(): { any }
 		local out: { any } = {}
 		local now = machine.now()
@@ -714,7 +571,6 @@ local function Composer(): Node
 			table.insert(out, {
 				id = Held.PREFIX .. h.id,
 				text = h.text,
-				-- (Refused, and its machine can take it: the person's to send.)
 				waiting = if h.refused and not reason then nil else CloudMachine.held_label(reason),
 			})
 		end
@@ -723,10 +579,6 @@ local function Composer(): Node
 		end
 		return out
 	end)
-	-- A held message sent: out of the hold, to the chat. Refused, it's back in
-	-- its place, marked so it doesn't only go again at once (and again): its
-	-- row's Send sends it, Edit takes its words back, and the composer says
-	-- it didn't send. Never lost: only Remove lets it go.
 	local function release(chat: string, id: string)
 		local e = Held.remove(chat, id)
 		if not e then
@@ -739,8 +591,6 @@ local function Composer(): Node
 			own_notice:set { tone = "danger", key = "chat.composer.didnt_send", dismissable = true }
 		end)
 	end
-	-- The machine can take them now (a size picked, a fresh machine): what's
-	-- held goes, in order, however long it waited.
 	ui.effect(function()
 		local chat = session_id:get()
 		if not chat or machine.hold_reason() ~= nil or machine.session() == nil then
@@ -755,7 +605,6 @@ local function Composer(): Node
 	local notice = ui.computed(function(): any
 		local mine = own_notice:get()
 		if mine then
-			-- (Its words kept as a catalogue key, said in the language shown.)
 			if mine.key then
 				local said = table.clone(mine)
 				said.text = ui.t(mine.key):get()
@@ -763,7 +612,6 @@ local function Composer(): Node
 			end
 			return mine
 		end
-		-- A new chat that can't start where it's set to: why.
 		local why = where.blocked:get()
 		if why then
 			return { tone = "warning", text = why }
@@ -772,7 +620,6 @@ local function Composer(): Node
 		if s and s.notice then
 			return s.notice
 		end
-		-- The connection: this device's, then the chat's host.
 		local host_unreachable, host = false, nil
 		if s and s.device and s.device ~= sessions.here:get() then
 			for _, d in sessions.devices:get() or {} do
@@ -790,8 +637,6 @@ local function Composer(): Node
 		}
 	end)
 
-	-- The models looked up once: not again on each reload after a lookup
-	-- that failed (the composer made again).
 	local looked_up = ui.state("chat_catalog_asked", false)
 	ui.on_mount(function()
 		if store.catalog:peek().state ~= "ready" and not looked_up:peek() then
@@ -799,10 +644,6 @@ local function Composer(): Node
 			store.load_catalog()
 		end
 	end)
-	-- A new chat with no model yet: the first agent's default. (Never a session's:
-	-- its model is its own.) Whenever that's so: the catalog come, or the
-	-- new page come back to with none chosen there, so what shows is what a
-	-- reload shows too.
 	ui.effect(function()
 		local c = store.catalog:get()
 		if session_id:get() == nil and c.state == "ready" and model:get() == nil and #c.models > 0 then
@@ -812,16 +653,9 @@ local function Composer(): Node
 		end
 	end)
 
-	-- The agent the chat runs (its model's): whose completion settings the
-	-- composer follows (the chat's own when the catalog doesn't name it).
 	local function agent(): string?
 		return Completions.agent_of(model:get(), if session_id:get() then open() else nil)
 	end
-	-- What each trigger lists, as the agent's settings have it: with
-	-- "Separate / commands" off, `/` lists the skills after the commands
-	-- (Zeron's composer.rs `completion_trigger`).
-	-- Where the agent works, for its commands and skills: the session's
-	-- folder (on its device), or a new chat's project.
 	local function invocation_target(): Invocations.Target?
 		local id = session_id:get()
 		if id then
@@ -840,8 +674,6 @@ local function Composer(): Node
 		text = shared.text,
 		agent = agent,
 		target = invocation_target,
-		-- (A made chat's files are on its host: the device goes too, or this
-		-- Mac's engine is asked about a chat it doesn't hold.)
 		files = function(): any
 			local id = session_id:peek()
 			if id then
@@ -857,7 +689,6 @@ local function Composer(): Node
 		run = function(name: string)
 			ZeronCommands.run(name, session_id:peek())
 		end,
-		-- (`@` lists what the draft carries, and the other chats.)
 		cargo = function(): { any }
 			return shared.cargo:get()
 		end,
@@ -866,8 +697,6 @@ local function Composer(): Node
 		end,
 	}
 
-	-- A queued message being edited in the composer: which, and the draft
-	-- it set aside (put back when the edit ends).
 	local editing = ui.state("chat_editing", nil :: { item: string, aside: string, aside_cargo: { any }?, aside_atoms: { any }? }?)
 	local edits = Asks.queue_edits {
 		id = function(): string?
@@ -890,11 +719,6 @@ local function Composer(): Node
 		end,
 	}
 	local end_edit = edits.finish
-	-- Moving to another chat: an edit under way is left as it was (its
-	-- displaced draft back in place), then the draft shown is put away
-	-- under the chat left and the next chat's own comes out (shared.show),
-	-- as Zeron's composer swaps drafts on navigation.
-	-- (Only a real move: a reload, the same chat shown, keeps the edit.)
 	ui.effect(function()
 		local key = session_id:get() or ""
 		if shared.showing() == key then
@@ -906,38 +730,20 @@ local function Composer(): Node
 		shared.show(key)
 	end)
 
-	-- Arriving on a chat (another session or a new chat shown: a sidebar or
-	-- Activity row, Back or Forward, ⌘N, the palette; a split's pane taking
-	-- the focus; back from Settings): the composer takes the keys. Once
-	-- what brought it here is done (a palette closing
-	-- puts focus back where it was first), so this comes last; a field
-	-- that takes the keys after (a rename) has them. The window opening on
-	-- a chat is an arrival too: what's typed from the launch on goes into
-	-- the composer, with no click first (Zeron's composer has the keys as it
-	-- opens; ademark's A1 types from the launch and timed out on every run
-	-- while they were nowhere). (Kept: a reload isn't one.)
 	local arrived = ui.state("chat_composer_arrived", "?")
 	ui.effect(function()
 		local now = route.current:get()
 		local pane = route.chat:get().session
 		local chat = now.name == "session" or now.name == "home"
-		-- (A session's project is the chat's own, known once the engine
-		-- lists it: its coming isn't a move, and it took the keys from
-		-- whatever had them by then, a dialog opened at launch.)
 		local project = if now.name == "home" then now.project or "" else ""
 		local at = `{now.name}|{now.session or ""}|{project}|{pane or ""}`
 		if arrived:peek() == at then
 			return
 		end
-		-- (A tab strip's arrows keep the keys on the tab they chose.)
 		if route.take_keys_kept() or not chat then
 			arrived:set(at)
 			return
 		end
-		-- Marked arrived as the keys are given, not before: the window's
-		-- scripts loaded again meanwhile (the engine's plugins coming in as
-		-- the window opens) drop this turn's callback, and the scripts made
-		-- again give them instead.
 		ui.after(0, function()
 			if arrived:peek() == at then
 				return
@@ -948,13 +754,10 @@ local function Composer(): Node
 	end)
 
 	local function send(text: string)
-		-- Editing a queued message: Send saves it.
 		if editing:peek() then
 			end_edit("commit")
 			return
 		end
-		-- A draft that is only one of Zeron's own commands runs it (its
-		-- token goes; anything carried stays).
 		local zeron = completions.command_of(shared.text:peek())
 		if zeron then
 			ui.batch(function()
@@ -967,22 +770,11 @@ local function Composer(): Node
 		local typed, carried, raw_draft, raw_atoms = shared.take()
 		local pack = Carried.pack(carried, typed, text)
 		local attachments = pack.attachments
-		-- (Each command or skill picked: its canonical reference.)
-		-- (And each reference to what it carries, `@` picked: its name, as
-		-- what follows names it.)
 		local words = Carried.settle(Invocations.encode(if pack.typed ~= "" then pack.typed else text), carried)
 		local text_out = Carried.text(words, pack)
 		local id = session_id:peek()
 		own_notice:set(nil)
 		if id then
-			-- The prompt shows at once, rising to the view's top with its
-			-- reply's room under it (ds/transcript's send); the engine's copy
-			-- arrives as the same row.
-			-- (While a turn runs it's queued instead: it shows in the queue.)
-			-- The chat's unsent pick goes with it (the run takes that agent,
-			-- model and effort, and the session with them); while a turn runs
-			-- the queued message carries the pick so it runs on the chosen
-			-- agent/model when promoted or drained.
 			local pick = shared.picks:peek()[id]
 			local req: { [string]: any } = { session = id, text = text_out, attachments = attachments, appshots = Appshots.of_cargo(carried) }
 			if pick then
@@ -1004,14 +796,8 @@ local function Composer(): Node
 				local queued = message_id == nil
 				req.message_id = message_id
 				store.send(req :: any):after(function()
-					-- Sent with it: the session has it now; no pick left.
-					-- While a turn is running, keep the pick visible in the
-					-- composer until the session adopts it so the picker
-					-- doesn't snap back to the old provider mid-turn.
 					if not queued and (req.model or req.effort or req.fast ~= nil or req.options) then
 						local all = table.clone(shared.picks:peek())
-						-- (By what it holds, not which table: a state's snapshot
-						-- read again needn't be the same table.)
 						if same_pick(all[id], pick) then
 							all[id] = nil
 							shared.picks:set(all)
@@ -1022,11 +808,9 @@ local function Composer(): Node
 					if shared.text:peek() == "" then
 						ComposerAtoms.apply(shared.text, shared.atoms, if #raw_atoms > 0 then raw_draft else text_out, raw_atoms)
 					end
-					-- Its files too, before any added since.
 					shared.restore_cargo_of(id, carried)
 				end)
 			end
-			-- Its machine can't take it yet: kept, in the queue, till it can.
 			if machine.hold_reason() then
 				Held.add(id, { id = store.new_id(), at = os.time(), text = words, req = req })
 				return
@@ -1035,11 +819,6 @@ local function Composer(): Node
 				deliver(nil)
 				return
 			end
-			-- Handed to the host as the prompt joins the transcript (ds/
-			-- transcript's send steps clear of the end first, a frame
-			-- before): nothing of the host's (its copy of the prompt, the
-			-- engine's) can reach the list before the glide is ready, and
-			-- the prompt is there once, whoever adds it first.
 			local mid = store.new_id()
 			local catalog = store.catalog:peek()
 			local from_h = T.session_harness(catalog, store.session:peek())
@@ -1057,8 +836,6 @@ local function Composer(): Node
 						role = "user",
 						text = words,
 						attachments = Carried.shown(pack),
-						-- On its way from this moment: the line under it
-						-- says so at once.
 						waiting = "sending",
 					}
 				end
@@ -1086,24 +863,16 @@ local function Composer(): Node
 				req.harness = m.harness
 			end
 		end
-		-- Nowhere it can start (a project no longer there): the line above
-		-- says why, and the draft stays.
 		if where.blocked:peek() then
 			return
 		end
 		local plan = where.plan()
-		-- (`why`: what to say instead, a Cloud chat's reason in words.)
 		local failed = function(why: string?)
 			own_notice:set { tone = "danger", text = why, key = if why then nil else "chat.composer.didnt_start", dismissable = true }
 			if shared.text:peek() == "" then
 				ComposerAtoms.apply(shared.text, shared.atoms, if #raw_atoms > 0 then raw_draft else text_out, raw_atoms)
 			end
 		end
-		-- On Cloud, as the shipping app starts one: the chat opens at once
-		-- under the id it's made with, your message in it, sending, and its
-		-- machine starting under that (a tool row, as the machine's own setup
-		-- steps are); Cloud makes it meanwhile, and the message goes once it
-		-- has. Refused, back to the new chat with the words and why.
 		if plan.cloud then
 			warm.stop()
 			local chat_id = store.new_id()
@@ -1118,7 +887,6 @@ local function Composer(): Node
 			own_notice:set(nil)
 			store.creating(req)
 			store.open(chat_id)
-			-- (Down with its prompt: the dock's one slide.)
 			slide_to = chat_id
 			route.open_session(chat_id)
 			sessions
@@ -1126,7 +894,6 @@ local function Composer(): Node
 				:after(function(made: any)
 					local cwd = if type(made) == "table" then made.cwd else nil
 					req.cwd = if type(cwd) == "string" and cwd ~= "" then cwd else nil
-					-- (The next new chat starts from the default again.)
 					reach:set(nil)
 					store.created(chat_id)
 					store.send(req):after(function() end, function(_e: any) end)
@@ -1135,13 +902,8 @@ local function Composer(): Node
 						then e.message
 						else nil
 					store.create_failed(chat_id)
-					-- Still on it: back to the new chat, where the words and
-					-- why are said. (Gone to another chat meanwhile, that
-					-- chat's composer is left alone.)
 					if route.current:peek().name == "session" and route.current:peek().session == chat_id then
 						route.new_chat(plan.project)
-						-- (Said once the new chat is back: a chat moving
-						-- clears the composer's own line.)
 						ui.after(0, function()
 							failed(why)
 						end)
@@ -1150,17 +912,9 @@ local function Composer(): Node
 			return
 		end
 		own_notice:set { key = "chat.composer.starting", spinner = true }
-		-- Made where the project is (or on the device chosen), then its first
-		-- message run there, as the shipping app starts one (the send sets
-		-- its config: the model, effort, access and plan chosen here): in
-		-- the project's folder, the worktree its ref is checked out in, or a
-		-- new worktree off that ref (screens/chat/where's plan). On Cloud, made
-		-- there: the run goes in its machine's checkout, named as it's made.
 		req.project = plan.project
 		req.device = plan.device
 		req.branch = plan.branch
-		-- (The id its agent was started early for, if it was: the send goes
-		-- into that agent.)
 		local warmed = warm.take()
 		sessions
 			.create({
@@ -1185,30 +939,19 @@ local function Composer(): Node
 				end
 				req.session = id
 				req.fresh = true
-				-- Sent from here: its turn holds the runway as it opens.
 				req.message_id = store.new_id()
 				T.sent_here(req.message_id :: string)
 				req.cwd = plan.cwd
 				req.worktree = plan.worktree
-				-- Opened first, then sent: the host shows a prompt at once
-				-- only for the chat it has open, so the new page has your
-				-- message from its first frame, sending, rather than nothing
-				-- until the engine's first word. (Sent after it, it waited
-				-- for the transcript, an empty page meanwhile.) A send that
-				-- fails then says so on that message, with Retry, as any
-				-- chat's does.
 				own_notice:set(nil)
 				store.open(id)
-				-- (Down with its prompt: the dock's one slide.)
 				slide_to = id
 				route.open_session(id)
 				store.send(req):after(function() end, function(_e: any) end)
 			end, function(e: any)
-				-- (Never made: the agent started for it goes.)
 				if warmed then
 					store.unwarm(warmed)
 				end
-				-- (A Cloud chat's reason is said in words; an outcome word isn't.)
 				local why = if plan.cloud and type(e) == "table" and type(e.message) == "string" and string.find(e.message, " ", 1, true)
 					then e.message
 					else nil
@@ -1216,10 +959,6 @@ local function Composer(): Node
 			end)
 	end
 
-	-- Where the open chat works, live: git's current branch in its own
-	-- folder (an agent may have made or switched one since it began; the
-	-- branch named on the chat is only where it started), and whether that
-	-- folder is a worktree of its project's. Asked again as each turn ends.
 	local live_branch = ui.state("chat_live_branch", { key = "", name = nil :: string? })
 	ui.effect(function()
 		local s = open()
@@ -1249,7 +988,6 @@ local function Composer(): Node
 			end
 		end, function() end)
 	end)
-	-- (The catalog's device, a new chat's project's host included.)
 	local accounts = shared.model_accounts(run_device)
 	local function branch_fixed(): ds.ComposerFixed?
 		local s = open()
@@ -1270,7 +1008,6 @@ local function Composer(): Node
 				on = d.name
 			end
 		end
-		-- On Cloud: its machine's session (a side chat shares its parent's).
 		local machine = if cloud.on_device((s :: any).device) then cloud.session_for(s.id, (s :: any).device) else nil
 		return {
 			device = on,
@@ -1307,14 +1044,11 @@ local function Composer(): Node
 					shared.dock_target:set(sizes.target)
 				end
 			end,
-			-- Its measures, fold and open tray kept across a reload, so it
-			-- is laid out as it was from the first frame.
 			keep = "chat",
 			toolbar_id = "composer-toolbar",
 			open_model = shared.open_model,
 			model_open = model_open,
 			tray = TRAY,
-			-- ("Scroll to end", while it shows: the trays' pill moves aside.)
 			aside = function(): number?
 				return shared.jump_width:get()
 			end,
@@ -1339,17 +1073,12 @@ local function Composer(): Node
 			effort = effort,
 			fast = fast,
 			options = options,
-			-- The catalog, followed in place as it comes and changes.
 			harnesses = function(): { ds.Harness }
 				return store.catalog:get().harnesses
 			end,
 			models_loading = function(): boolean
 				return store.catalog:get().complete ~= true
 			end,
-			-- The session's model named by the host (its catalog's name, else
-			-- its id), for the chip while the catalog shown doesn't list it.
-			-- (Not a pick of another: that one's in the catalog. A session
-			-- naming none: its agent's own default, by name.)
 			model_label = function(): string?
 				local s = open()
 				if s and s.model == model:get() then
@@ -1357,9 +1086,6 @@ local function Composer(): Node
 				end
 				return nil
 			end,
-			-- A session naming no model runs its agent's own: the catalog's
-			-- first of that agent (the host's `model_label` names it too),
-			-- shown with its mark and reasoning, never sent as a pick.
 			default_model = function(): string?
 				local s = open()
 				if not s or s.model ~= nil or s.harness == nil then
@@ -1375,8 +1101,6 @@ local function Composer(): Node
 			account_group = accounts.account_group,
 			on_account = accounts.on_account,
 			on_accounts_open = accounts.on_accounts_open,
-			-- What its context holds (the ring shows once a window is
-			-- reported, its card saying the numbers).
 			usage = function(): ds.ComposerUsage?
 				local s = open()
 				if not s or (s.context_tokens == nil and s.context_window == nil) then
@@ -1384,14 +1108,11 @@ local function Composer(): Node
 				end
 				return { tokens = s.context_tokens, window = s.context_window }
 			end,
-			-- A new chat stands over its wallpaper (Settings → Appearance):
-			-- the footer's chips take their backing.
 			over_art = function(): boolean
 				return shown_new() and art.showing:get()
 			end,
 			project = project,
 			projects = where.projects,
-			-- (Work in's "New project": the shell's New project palette.)
 			on_new_project = function()
 				local add: any = require("@app/screens/shell/boundary").load("@app/screens/shell/add_project")
 				if add then
@@ -1405,7 +1126,6 @@ local function Composer(): Node
 			branches = where.branches,
 			branches_empty = where.branches_empty,
 			branch_fixed = branch_fixed,
-			-- (Only ever the person's: the engine takes it from this app alone.)
 			on_reach = function(r: string)
 				local s = open()
 				local machine = if s then cloud.session_for(s.id, (s :: any).device) else nil
@@ -1425,14 +1145,10 @@ local function Composer(): Node
 					end
 				end, function() end)
 			end,
-			-- (A drop on the pill: the chat's overlay goes with it.)
 			on_files = function(files: { any })
 				shared.dropping:set({})
 				shared.drop_files(files)
 			end,
-			-- A picture pasted (a screenshot): written out by the host, then
-			-- carried as an image, as one dropped is, named as Zeron names
-			-- it (attachments.rs `stage_clipboard_image`).
 			on_paste_image = function(): boolean
 				store.paste_image():after(function(path: string?)
 					if type(path) == "string" and path ~= "" then
@@ -1449,15 +1165,11 @@ local function Composer(): Node
 					store.interrupt(id)
 				end
 			end,
-			-- The shipping app's settings: what sends, and whether Escape
-			-- stops the agent.
 			send_with = function(): string
 				return prefs.send_with:get()
 			end,
 			on_escape = store.escape,
 			queue = shown_queue,
-			-- (Steer only where its agent takes a word mid-turn: else the row's
-			-- Send now stops the turn, as the host does.)
 			can_steer = function(): boolean
 				local s = open()
 				return running:get() and s ~= nil and s.steers == true
@@ -1465,8 +1177,6 @@ local function Composer(): Node
 			turn_running = function(): boolean
 				return running:get()
 			end,
-			-- (A held row is the hold's: it goes on its own, or is let go.)
-			-- (A held row goes on its own; one refused, by its Send.)
 			on_queue_send = function(row: string)
 				local held, chat = Held.id_of(row), session_id:peek()
 				if CloudMachine.outbox_id(row) then
@@ -1477,8 +1187,6 @@ local function Composer(): Node
 					release(chat, held)
 				end
 			end,
-			-- (A refused held row's Edit: its words back in the composer,
-			-- after what's there.)
 			on_queue_edit = function(row: string)
 				local held, chat = Held.id_of(row), session_id:peek()
 				if CloudMachine.outbox_id(row) then
@@ -1503,9 +1211,6 @@ local function Composer(): Node
 					end
 					return
 				end
-				-- An outbox send: out for good, and its prompt with it. (Gone
-				-- already, it went out or was taken out elsewhere; the list
-				-- says so as it changes.)
 				local sent = CloudMachine.outbox_id(row)
 				if sent then
 					if chat and can_remove_held() then
@@ -1523,7 +1228,6 @@ local function Composer(): Node
 				end
 				asks.on_queue_remove(row)
 			end,
-			-- (Held rows stay after the queue's own: only those move.)
 			on_queue_reorder = function(from: number, to: number)
 				local own = #queue:peek()
 				if from <= own and to <= own then
@@ -1532,14 +1236,12 @@ local function Composer(): Node
 			end,
 			todos = asks.todos,
 			tasks = tasks,
-			-- A subagent's row opens it, a tab of the session's panel.
 			on_open_task = function(ref: string)
 				local id = session_id:peek()
 				if id then
 					lanes.open_task(id, ref)
 				end
 			end,
-			-- What a subagent asks, answered on its row.
 			on_answer_task = function(ref: string, answer: string)
 				local id = session_id:peek()
 				if id then
@@ -1548,14 +1250,11 @@ local function Composer(): Node
 					end)
 				end
 			end,
-			-- Stop on a background process: its host stops it, and its row
-			-- goes as the session stops listing it (production's tray).
 			on_stop_task = function(task: string)
 				local id = session_id:peek()
 				if not id then
 					return
 				end
-				-- A child chat's: its turn's Stop, wherever it runs.
 				local child = lanes.child_of(task)
 				if child then
 					sessions.stop(child):after(function() end, function()
@@ -1581,7 +1280,6 @@ local function Composer(): Node
 			on_dismiss_notice = function()
 				own_notice:set(nil)
 			end,
-			-- (The only notice with an action: a sleeping machine's Wake.)
 			on_notice_action = machine.wake,
 			alerts = machine.alerts,
 			on_alert_action = machine.on_alert,
@@ -1604,16 +1302,8 @@ local function Composer(): Node
 	end
 
 	local page = ui.ref()
-	-- The page's height as last laid out, kept (a reload keeps state): a
-	-- composer made again reads it until its own page is measured, so its
-	-- spring starts where it rests instead of rising into place again.
 	local page_h = ui.state("chat_page_h", 0)
 	local composer_zone = shared.drop_zone("composer")
-	-- There to open the model picker in (the shell's ⌘/), while it is:
-	-- counted, not a flag. A page that swaps its composer mounts the new one
-	-- before the old one's cleanup runs, and a flag the old one cleared was
-	-- left false under the new one: ⌘/ did nothing (seen on Windows). Each
-	-- composer takes back only the count it added.
 	local counted = false
 	ui.on_mount(function()
 		if not counted then
@@ -1635,14 +1325,10 @@ local function Composer(): Node
 		local sizes = composer_sizes:get()
 		return if sizes then sizes.presented else shared.dock_h:get()
 	end
-	-- Where it stands: mid-page on a new chat (centred under the title bar),
-	-- else docked at the foot (0), as laid out now.
 	local function target_y(): number
 		if not new_chat() then
 			return 0
 		end
-		-- (Measured, else as last measured: a node made again reads 0 until
-		-- laid out.)
 		local h = page.height or 0
 		if h <= 0 then
 			h = page_h:get()
@@ -1651,21 +1337,10 @@ local function Composer(): Node
 		if tall <= 0 then
 			tall = shared.dock_h:get()
 		end
-		-- (Its top stays as a draft grows: it's placed by its empty height,
-		-- and grows down from there. Only a draft that would run off the
-		-- page's foot moves it, up by as much.)
 		local rest = rest_tall:get() or tall
 		return Placement.dock_offset(h, rest, tall, FOOT, Dock.hero_offset())
 	end
-	-- Moving between a new chat and a session: its own send from a new chat
-	-- slides it down with the prompt (`slide_to`); any other move (another
-	-- chat opened, a new chat) puts it there at once, in its new form and
-	-- size, no fade, no slide, nothing growing (and as that size is
-	-- measured, it follows at once too). In the page, as it grows or the window resizes, it
-	-- moves there as the dock's spring did. Motion reduced, it's there.
 	local GLIDE = { duration = 260, ease = "out(3)" }
-	-- Snap until this context has valid metrics and its destination has
-	-- been laid out. A deferred acknowledgement replaces elapsed deadlines.
 	local place = ui.state("chat_composer_place", 0)
 	local was_new: boolean? = nil
 	local hold = ui.state("chat_composer_hold", 0)
@@ -1699,8 +1374,6 @@ local function Composer(): Node
 		local nc = new_chat()
 		local switched = was_new ~= nil and nc ~= was_new
 		was_new = nc
-		-- (A send's move: out of the new chat, to the session it opened. Its
-		-- form and size ease there as it slides, not snapped.)
 		local sent = switched and not nc and slide_to ~= nil
 		if switched and nc then
 			slide_to = nil
@@ -1719,8 +1392,6 @@ local function Composer(): Node
 		else
 			form_new:set(nc)
 		end
-		-- New chats are placed by layout; this coordinate only remembers
-		-- where a send's page transition starts.
 		if nc then
 			cancel_glide()
 			place:set(y)
@@ -1742,14 +1413,11 @@ local function Composer(): Node
 		hold:set(0)
 		glide_to(y)
 	end)
-	-- Split focus can change the draft without changing page mode. Every
-	-- such context owns its snap; only an intentional new-chat send glides.
 	local chat_was: string? = route.chat:peek().session
 	ui.effect(function()
 		local now = route.chat:get().session
 		if now ~= chat_was then
 			chat_was = now
-			-- (The session a send opened: the page's move glides, no snap.)
 			if slide_to ~= nil and now == slide_to then
 				place_snap:set(false)
 				return
@@ -1761,19 +1429,12 @@ local function Composer(): Node
 			end)
 		end
 	end)
-	-- Over the whole pane, the pointer passing through it to the page
-	-- (its wheel too) but for the composer itself. (Under settings the shell
-	-- hides the chat frame, its state kept: nothing here is made again.)
 	return ui.overlay {
 		ref = page,
-		-- Not seen over a plugin's page (the chat's is kept unseen under it),
-		-- nor anything placed round the composer: the page takes the pointer.
 		opacity = function(): number
 			return if route.current:get().name == "plugin" then 0 else 1
 		end,
 		on_resize = function(size: { w: number, h: number })
-			-- (Hidden, Settings standing in its place, it has no height: not somewhere to
-			-- move to, nor to glide back from.)
 			if size.h >= 1 and math.abs(page_h:peek() - size.h) >= 1 then
 				page_h:set(size.h)
 			end
@@ -1789,9 +1450,6 @@ local function Composer(): Node
 			pointer_events = "none",
 			left = 0,
 			right = 0,
-			-- On a new chat by its top, from the page's middle: it moves with
-			-- the page as the page lays out, and what's written grows it down.
-			-- Docked, by its foot.
 			top = function(): any
 				return if new_chat() then "50%" else nil
 			end,
@@ -1800,9 +1458,6 @@ local function Composer(): Node
 			end,
 			px = require("@app/screens/chat/dock").SIDES,
 			justify = "center",
-			-- Mid-page on a new chat, docked on a session: sliding there as it
-			-- sends from a new chat (with its prompt), there at once otherwise
-			-- (another chat, a new chat: `place`).
 			id = "chat-composer-dock",
 			y = function(): number
 				if not new_chat() then
@@ -1819,8 +1474,6 @@ local function Composer(): Node
 			ui.div {
 				id = "chat-composer",
 				hook = "chat.composer",
-				-- (Over the page, not in it: the session it sends to, as the
-				-- session page provides it; none on a new chat.)
 				provide = { session = session_id },
 				w_full = true,
 				pointer_events = "auto",
@@ -1831,8 +1484,6 @@ local function Composer(): Node
 					DOCK
 				),
 
-				-- Files carried over the composer itself: the chat's drop,
-				-- as over the page under it.
 				on_file_hover = composer_zone.on_file_hover,
 				on_file_drop = composer_zone.on_file_drop,
 				drop_when = composer_zone.drop_when,
@@ -1840,23 +1491,12 @@ local function Composer(): Node
 				on_drag_leave = composer_zone.on_drag_leave,
 				on_hover = composer_zone.on_hover,
 				on_drop = composer_zone.on_drop,
-				-- (A new chat with nowhere to work: its page asks for a project in
-				-- its place, as Zeron's first launch does. Hidden here, inside
-				-- the pill's own box: a `hidden` on the row above, which spans
-				-- the pane, left a box over the transcript taking its wheel.)
-				-- (And not over a plugin's page: the chat's page is kept unseen
-				-- under it, and so is this.)
 				ui.show(function(): boolean
 					return not route.needs_project:get() and route.current:get().name ~= "plugin"
 				end, composer()),
 			},
 		},
-		-- Files carried over the chat (the page or the composer): all of it
-		-- dimmed under "Drop to attach", as Zeron's conversation shows it
-		-- (shell.rs `attachment_drop_overlay`: the scrim, the words in the
-		-- text's ink, at once and gone at once; no accent).
 		DropOverlay { shown = shared.carrying, id = "chat-drop" },
-		-- (A sidebar session carried: dropped, a mention; production's words.)
 		DropOverlay { shown = shared.carrying_session, id = "chat-drop-mention", label = ui.t("chat.composer.drop_to_mention") :: any },
 	}
 end

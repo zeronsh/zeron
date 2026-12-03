@@ -1,7 +1,3 @@
--- Error & crash telemetry storage (D1 / SQLite + FTS5).
--- Apply locally:  npx wrangler d1 migrations apply zeron-errors --local
--- Apply remote:   npx wrangler d1 migrations apply zeron-errors --remote
-
 CREATE TABLE IF NOT EXISTS error_issues (
   id TEXT PRIMARY KEY,
   fingerprint TEXT NOT NULL UNIQUE,
@@ -92,8 +88,6 @@ CREATE INDEX IF NOT EXISTS idx_error_events_platform
 CREATE INDEX IF NOT EXISTS idx_error_events_kind
   ON error_events (kind);
 
--- External-content FTS5 index over error_events for instant full-text search
--- across messages, file:line locations, stack traces, context JSON, and users.
 CREATE VIRTUAL TABLE IF NOT EXISTS error_events_fts USING fts5(
   message,
   location,

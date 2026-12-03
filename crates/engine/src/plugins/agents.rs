@@ -1,49 +1,3 @@
-//! What plugins may know and do about the agents: their accounts' usage,
-//! the saved accounts and which is active, the models a harness offers and
-//! a chat's model; and the events of those changing (`zeron.on`).
-//!
-//! **The engine decides.** Every op and every event is checked here against
-//! what this device allowed the plugin (`Sink::grants`), never against what
-//! a window or a service says it may do:
-//!
-//! | permission | lets the plugin |
-//! |---|---|
-//! | `usage.read` | read each account's usage windows and plan; usage events |
-//! | `accounts.read` | read the saved accounts (and their email); account events |
-//! | `accounts.switch` | make another saved account the active one |
-//! | `accounts.pin` | run one chat on a saved account of its own, and answer the pre-run hook |
-//! | `models.read` | read a harness's models and a chat's model; model events |
-//! | `models.set` | set a chat's model, effort and options |
-//! | `messages.send` | send a chat a message, start a chat, answer a question, as the composer does |
-//!
-//! Turn and input events need `sessions.read`; a turn's reply rides its
-//! `turn.finished` with `messages.read`. A field a plugin wasn't allowed is
-//! left out of what it's told, never blanked. The turns a plugin's message
-//! set off carry its `by`, which is what the loop guard counts.
-//!
-//! **Never** tokens, login flows, reset credits, or creating and forgetting
-//! logins: those stay Settings'.
-//!
-//! **Fired on change.** The engine already learns each change (an accounts
-//! list or switch, from Settings, the composer's usage ring or a plugin; a
-//! session's status; a chat's config; a catalog listed; a turn's error):
-//! each is compared with the last, and what changed is told. Nothing here
-//! polls, and a plugin's read never forces a usage probe (a probe can
-//! rotate a saved login's single-use refresh token): only `usage_refresh`
-//! does, paced per plugin on top of the engine's own 30 s per account.
-//!
-//! **Controls are attributed**, not limited: each switch or model set is
-//! logged as the plugin's and told with `by`.
-//!
-//! **A loop is stopped** (`loop_guard`): a plugin told of its own change
-//! that answers with another, and again, [`LOOP_HOPS`] times in a row, has
-//! that next change refused (`loop`), and its row in Settings says so. How
-//! often a plugin changes things never counts, only its changes setting off
-//! its own (as cloud functions stop a function re-triggering itself).
-//!
-//! **A failing listener stays**: each failure is logged, and its row in
-//! Settings says the latest and how many in a row.
-
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
@@ -65,7 +19,6 @@ pub const MESSAGES_SEND: &str = "messages.send";
 const FILES_READ: &str = "files.read";
 const SESSIONS_READ: &str = "sessions.read";
 
-/// Every event a plugin may listen for (`zeron.on`).
 pub const EVENTS: &[&str] = &[
     "usage.changed",
     "usage.threshold",
@@ -86,7 +39,6 @@ pub const EVENTS: &[&str] = &[
     "chat.input_answered",
 ];
 
-/// What an event needs the plugin to have been allowed.
 pub fn event_needs(event: &str) -> Option<&'static str> {
     Some(match event {
         "usage.changed" | "usage.threshold" | "usage.reset" | "limit.hit" => USAGE_READ,
@@ -100,15 +52,10 @@ pub fn event_needs(event: &str) -> Option<&'static str> {
     })
 }
 
-/// Pacing (tests make them short).
 #[derive(Debug, Clone)]
 pub struct Pacing {
-    /// Between two forced usage reads by one plugin.
     pub refresh_gap: Duration,
-    /// How long a `when_idle` switch waits for that provider's chats.
     pub idle_wait: Duration,
-    /// How long a chat's first run waits for a plugin's `run.preparing`
-    /// answer before it goes on without a pin.
     pub prepare_wait: Duration,
 }
 
@@ -122,7 +69,6 @@ impl Default for Pacing {
     }
 }
 
-/// Why an op was refused: a word callers branch on, and words for a person.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Refused {
     pub reason: &'static str,
@@ -137,108 +83,70 @@ impl Refused {
         }
     }
 
-    /// `"<reason>: <words>"`, as a promise fails with it.
     pub fn text(&self) -> String {
         format!("{}: {}", self.reason, self.message)
     }
 }
 
 pub mod reason {
-    /// This device didn't allow the plugin what the op needs.
     pub const NOT_ALLOWED: &str = "not_allowed";
-    /// Too soon after the last usage refresh (see [`super::Pacing`]).
     pub const PACED: &str = "paced";
-    /// It's that way already.
     pub const ALREADY: &str = "already";
-    /// The plugin's own changes kept setting each other off (`LOOP_HOPS`).
     pub const LOOP: &str = "loop";
-    /// No such provider, account, chat, model, effort or option.
     pub const NOT_FOUND: &str = "not_found";
-    /// The op itself is wrong.
     pub const BAD_CALL: &str = "bad_call";
-    /// Zeron tried and it failed (the words say why).
     pub const FAILED: &str = "failed";
 }
 
-/// The engine, as plugins' agent ops reach it (lib.rs implements it).
 pub trait AgentHost: Send + Sync + 'static {
-    /// `ListAgentAccounts` on this device (`force`: probe usage).
     fn accounts(&self, force: bool) -> BoxFuture<'static, Result<AgentAccountsSnapshot, String>>;
-    /// `ActivateAgentAccount` on this device.
     fn activate(&self, harness: HarnessId, account: String) -> BoxFuture<'static, Result<AgentAccountsSnapshot, String>>;
-    /// `ListModels` on this device.
     fn models(&self, harness: HarnessId) -> BoxFuture<'static, Result<Vec<Model>, String>>;
-    /// The workspace's chats.
     fn chats(&self) -> Vec<Chat>;
-    /// This device's sessions (their status).
     fn sessions(&self) -> Vec<Session>;
-    /// `Mutate setChatConfig`.
     fn set_chat_config(&self, chat: &str, config: ChatConfig) -> Result<(), String>;
-    /// A chat's status wherever it runs (this device's, else the
-    /// workspace's mirror of its host's).
     fn status(&self, _chat: &str) -> Option<SessionStatus> {
         None
     }
-    /// A message into `chat`, as the composer sends one: a run of its own
-    /// (`QueueCommand run`), a steer of the turn running, or a queued row
-    /// (`QueueMessage`, held for the turn's end). Its id: the message's, or
-    /// the queued row's.
     fn deliver(&self, _chat: &str, _text: &str, _attachments: Vec<String>, _how: Delivery) -> Result<String, String> {
         Err("Sending messages isn't available on this device".into())
     }
-    /// `Mutate createChat`, hosted where `new` says.
     fn create_chat(&self, _new: &NewChat) -> Result<(), String> {
         Err("Starting chats isn't available on this device".into())
     }
-    /// The request a chat's question (or approval) waits on, latest first.
     fn pending_input(&self, _chat: &str) -> Result<Option<String>, String> {
         Ok(None)
     }
-    /// `QueueCommand respondInput`, as `respond_to_input` answers.
     fn answer(&self, _chat: &str, _request: &str, _answers: Vec<UserInputAnswer>) -> Result<String, String> {
         Err("Answering isn't available on this device".into())
     }
-    /// Record who sent `id` (a message, a queued row) beside `chat`'s
-    /// transcript.
     fn mark_sent_by(&self, _chat: &str, _id: &str, _by: Json) {}
-    /// The harness a new chat runs when none is asked.
     fn default_harness(&self) -> Option<HarnessId> {
         None
     }
-    /// How a chat can run on `account` while the live login stays as it is
-    /// (`"env"`: a credential in the chat's own process, `"root"`: a config
-    /// of its own), or `None` when this device can't.
     fn pin_mechanism(&self, _account: &AgentAccount) -> Option<&'static str> {
         None
     }
-    /// Every chat pinned to an account on this device.
     fn pins(&self) -> Vec<Pin> {
         Vec::new()
     }
-    /// Pin `chat` (of `harness`) to `account`, or take its pin back (`None`).
     fn set_pin(&self, _harness: HarnessId, _chat: &str, _account: Option<&str>) -> Result<(), String> {
         Err("Pinning isn't available on this device".into())
     }
 }
 
-/// A chat running on a saved account of its own.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Pin {
     pub chat: String,
     pub harness: HarnessId,
     pub account: String,
-    /// Epoch millis it was pinned.
     pub since: i64,
 }
 
-/// How a plugin's message goes, as the composer would send it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Delivery {
-    /// Nothing runs: a turn of its own.
     Run,
-    /// Into the turn running.
     Steer,
-    /// Held until the turn running ends.
     Queue,
 }
 
@@ -252,7 +160,6 @@ impl Delivery {
     }
 }
 
-/// A chat a plugin starts (`zeron.new_chat`).
 #[derive(Debug, Clone)]
 pub struct NewChat {
     pub chat_id: String,
@@ -262,7 +169,6 @@ pub struct NewChat {
     pub cwd: Option<String>,
 }
 
-/// What a plugin was allowed on this device, while it's on.
 #[derive(Debug, Clone)]
 pub struct Grant {
     pub name: String,
@@ -275,15 +181,10 @@ impl Grant {
     }
 }
 
-/// Where events go, and who may hear them (plugins/mod.rs implements it).
 pub trait Sink: Send + Sync + 'static {
-    /// What `plugin` was allowed here, if it's on.
     fn grants(&self, plugin: &str) -> Option<Grant>;
-    /// To `plugin`'s windows on this device.
     fn to_window(&self, plugin: &str, listener: &str, event: &str, data: Json);
-    /// To `plugin`'s service on this device (started if need be).
     fn to_service(&self, plugin: &str, listener: &str, event: &str, data: Json) -> BoxFuture<'static, Result<(), String>>;
-    /// To `plugin`'s service, and what its listener answers (`run.preparing`).
     fn ask_service(&self, _plugin: &str, _listener: &str, _event: &str, _data: Json) -> BoxFuture<'static, Result<Json, String>> {
         Box::pin(async { Err("its service isn't running here".into()) })
     }
@@ -302,7 +203,6 @@ struct Listener {
     opts: Json,
 }
 
-/// Who made a change.
 #[derive(Debug, Clone)]
 struct By {
     plugin: String,
@@ -322,45 +222,30 @@ struct PendingSwitch {
     until: Instant,
 }
 
-/// A chat's model as last seen.
 type ChatModel = (Option<String>, Option<ReasoningLevel>, Map<String, Json>);
 
 #[derive(Default)]
 struct State {
     listeners: BTreeMap<(String, Target), Vec<Listener>>,
-    /// Each threshold listener's side of its line, per account window.
     below: HashMap<(String, Target, String, String, String, String), bool>,
     accounts: Option<AgentAccountsSnapshot>,
     sessions: Option<HashMap<String, SessionStatus>>,
     outcomes: HashMap<String, Option<DoneStatus>>,
     chats: Option<HashMap<String, ChatModel>>,
     models: HashMap<String, Vec<String>>,
-    /// The provider problem a chat's turn reported, until it ends.
     problems: HashMap<String, ProviderProblem>,
     refreshed_at: HashMap<String, Instant>,
     pending: HashMap<(String, String), PendingSwitch>,
-    /// A switch or set a plugin is making: told with its `by`.
     switch_by: HashMap<String, (String, By)>,
     model_by: HashMap<String, By>,
-    /// The plugin whose message a chat's turn is running (its turn events
-    /// carry its `by`), until the turn ends.
     turn_by: HashMap<String, By>,
-    /// A plugin's message queued behind a chat's running turn: the next
-    /// turn is its.
     queued_by: HashMap<String, By>,
-    /// Chats `run.preparing` passed on, so each is asked once.
     declined: HashSet<(String, HarnessId)>,
-    /// Each chat's last turn's final reply, until its `turn.finished`.
     replies: HashMap<String, String>,
-    /// Each plugin's last actions (`plugin_status`).
     actions: HashMap<String, VecDeque<Json>>,
-    /// What each plugin's row says (a listener failing, a loop stopped).
     notices: HashMap<String, VecDeque<String>>,
-    /// A listener's failures in a row.
     failures: HashMap<(String, Target, String), u32>,
-    /// When each plugin was last told of a change it made itself.
     echoed: HashMap<String, Instant>,
-    /// Each plugin's changes in a row, each set off by its last.
     chain: HashMap<String, u32>,
 }
 
@@ -370,17 +255,12 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 const ACTIONS_KEPT: usize = 20;
 const NOTICES_KEPT: usize = 5;
-/// The end of a turn's reply a plugin is told (`turn.finished`'s `reply`).
 const MAX_REPLY_BYTES: usize = 16 * 1024;
 const MESSAGES_READ: &str = "messages.read";
 
-/// A plugin's changes, each set off by its last, before the next is refused.
 pub const LOOP_HOPS: u32 = 16;
-/// How soon after a plugin is told of its own change another counts as set
-/// off by it.
 const LOOP_WINDOW: Duration = Duration::from_secs(10);
 
-/// Plugins' agent ops and events. Cheap to clone.
 #[derive(Clone)]
 pub struct Agents {
     inner: Arc<Inner>,
@@ -391,13 +271,9 @@ struct Inner {
     sink: Mutex<Option<Arc<dyn Sink>>>,
     pacing: Pacing,
     state: Mutex<State>,
-    /// One chat's `run.preparing` at a time: each answer sees the pin of the
-    /// last (a plugin that spreads chats counts pins).
     preparing: tokio::sync::Mutex<()>,
 }
 
-/// One event before it's fitted to a plugin's grants: what it says, and the
-/// fields only a further permission shows.
 #[derive(Debug, Clone)]
 struct Raw {
     event: &'static str,
@@ -421,7 +297,6 @@ impl Raw {
         self
     }
 
-    /// What `grant` may be told of it, or nothing.
     fn fitted(&self, grant: &Grant) -> Option<Json> {
         if !grant.allows(event_needs(self.event)?) {
             return None;
@@ -437,8 +312,6 @@ impl Raw {
     }
 }
 
-/// Whether `opts` (a listener's `provider`, `account`, `window`, `chat`)
-/// lets `data` through.
 fn matches(opts: &Json, data: &Json) -> bool {
     ["provider", "account", "window", "chat"].iter().all(|key| match opts.get(*key).and_then(Json::as_str) {
         None => true,
@@ -459,7 +332,6 @@ fn window_json(w: &zeron_proto::AgentUsageWindow) -> Json {
     })
 }
 
-/// An account's usage, as `usage.read` shows it (no email).
 fn usage_row(a: &AgentAccount) -> Json {
     let limited_until = a
         .usage_windows
@@ -489,7 +361,6 @@ fn usage_row(a: &AgentAccount) -> Json {
     row
 }
 
-/// Whether a usage error says the login needs signing in again.
 fn signed_out(error: &Option<String>) -> bool {
     error.as_deref().is_some_and(|e| {
         zeron_proto::run_errors::provider_problem(e) == Some(ProviderProblem::SignedOut)
@@ -497,7 +368,6 @@ fn signed_out(error: &Option<String>) -> bool {
     })
 }
 
-/// An account, as `accounts.read` shows it (never a token, never a credit).
 fn account_row(a: &AgentAccount, mechanism: Option<&'static str>) -> Json {
     let mut row = json!({
         "provider": a.harness.as_str(),
@@ -591,9 +461,6 @@ impl Agents {
         *lock(&self.inner.host) = Some(host);
     }
 
-    /// The engine is shutting down: let go of its host (it holds the
-    /// engine, which holds this). Ops after this are refused as before a
-    /// host was set.
     pub fn shutdown(&self) {
         lock(&self.inner.host).take();
     }
@@ -616,9 +483,6 @@ impl Agents {
         lock(&self.inner.state)
     }
 
-    // ── Ops ────────────────────────────────────────────────────────────────
-
-    /// `plugin`'s op (`args.op`) on this device: its answer, or why not.
     pub async fn call(&self, plugin: &str, args: Json) -> Result<Json, Refused> {
         let grant = self
             .sink()
@@ -749,8 +613,6 @@ impl Agents {
                 self.answer(&by, &args)
             }
             "set_default_model" => {
-                // The default for new chats is the window's own (the app
-                // keeps it): checked and told here, kept there.
                 need(MODELS_SET, "change your chats' models")?;
                 let harness = provider_arg(&args, "harness")?
                     .ok_or_else(|| Refused::new(reason::BAD_CALL, "Say which harness's default"))?;
@@ -810,7 +672,6 @@ impl Agents {
             .ok_or_else(|| Refused::new(reason::NOT_FOUND, format!("There's no chat {id}")))
     }
 
-    /// Whether a chat on `harness` runs on this device now.
     fn busy(&self, host: &dyn AgentHost, harness: HarnessId) -> bool {
         let chats: HashMap<String, HarnessId> = host
             .chats()
@@ -844,8 +705,6 @@ impl Agents {
             return Err(Refused::new(reason::FAILED, "Zeron can't switch to that account"));
         }
         self.loop_guard(by)?;
-        // Switched at once, running chats or not; `when_idle` asks to wait
-        // for that provider's chats here to finish first.
         if args.get("when_idle").and_then(Json::as_bool) == Some(true) && self.busy(host.as_ref(), harness) {
             self.state().pending.insert(
                 (by.plugin.clone(), harness.as_str().to_owned()),
@@ -861,8 +720,6 @@ impl Agents {
         self.activate(by, harness, &account).await
     }
 
-    /// `pin_account { provider, chat, account? }`: run `chat` on `account`
-    /// (a saved login), or, with no account, take its pin back.
     async fn pin_account(&self, by: &By, args: &Json) -> Result<Json, Refused> {
         let harness = provider_arg(args, "provider")?
             .ok_or_else(|| Refused::new(reason::BAD_CALL, "Say which provider's account"))?;
@@ -917,12 +774,6 @@ impl Agents {
         self.tell(vec![Raw::new("account.unpinned", data).with(SESSIONS_READ, "chat", json!(chat))]);
     }
 
-    /// A chat of `harness` is about to run for the first time without a pin:
-    /// the plugins that listen for `run.preparing` (and may pin) are asked,
-    /// each for at most `prepare_wait`, and the first account one answers
-    /// (`{ account }`) becomes the chat's pin. `None`: the chat runs on the
-    /// live login. A listener that fails, is late or answers with something
-    /// else is passed over (its row says so). Each chat is asked once.
     pub async fn preparing(&self, harness: HarnessId, chat: &str) -> Option<String> {
         let (host, sink) = (self.host().ok()?, self.sink()?);
         let _one_at_a_time = self.inner.preparing.lock().await;
@@ -941,12 +792,10 @@ impl Agents {
                 })
                 .collect()
         };
-        // (Nobody listening: nothing to ask, and nothing read.)
         if listeners.is_empty() || host.pins().iter().any(|p| p.harness == harness && p.chat == chat) {
             return None;
         }
         let snapshot = self.read_accounts(false).await.ok()?;
-        // Only where a chat of this provider can run on another account.
         if !snapshot.accounts.iter().any(|a| a.harness == harness && host.pin_mechanism(a).is_some()) {
             return None;
         }
@@ -1070,7 +919,6 @@ impl Agents {
         if let Some(effort) = effort {
             config.reasoning = Some(effort);
         } else if changed_model && config.reasoning.is_some_and(|r| !model.reasoning_levels.contains(&r)) {
-            // An effort the new model doesn't have: its own start.
             config.reasoning = None;
         }
         config.model_options = options;
@@ -1086,16 +934,9 @@ impl Agents {
         }
         tracing::info!(plugin = %by.plugin, chat = %chat.id, "plugins: set a chat's model");
         self.record(by, json!({ "op": "set_model", "chat": chat.id, "model": config.model }));
-        // (The chat's row changing tells model.changed, with `by`.)
         Ok(json!({ "status": "set", "applies": "next_turn", "model": chat_model_json(&chat.id, &config) }))
     }
 
-    // ── Messages ───────────────────────────────────────────────────────────
-
-    /// `zeron.send_message { chat, text, attachments?, mode? }`: as the
-    /// composer sends, by the chat's status wherever it runs. Running, it's
-    /// queued for the turn's end (`mode = "queue"`, the default) or steers
-    /// it (`"steer"`); not running, it's a turn of its own.
     fn send_message(&self, by: &By, args: &Json) -> Result<Json, Refused> {
         let text = args.get("text").and_then(Json::as_str).unwrap_or_default().trim().to_owned();
         if text.is_empty() {
@@ -1135,8 +976,6 @@ impl Agents {
         Ok(json!({ "status": "sent", "chat": chat.id, "delivery": how.word(), "id": id }))
     }
 
-    /// Who sent `id` in `chat`: beside its transcript, in `plugin_status`,
-    /// and on the turn it runs (its events carry `by`).
     fn attribute(&self, by: &By, chat: &str, id: &str, how: Delivery) {
         if let Ok(host) = self.host() {
             host.mark_sent_by(chat, id, json!({ "plugin": by.plugin, "name": by.name, "kind": how.word(), "at": crate::now_ms() }));
@@ -1151,9 +990,6 @@ impl Agents {
         self.record(by, json!({ "op": "send_message", "chat": chat, "id": id, "delivery": how.word() }));
     }
 
-    /// `zeron.new_chat { prompt, device?, project?, harness?, model?, effort?,
-    /// cwd? }`: a chat made as the composer makes one, and its first
-    /// message. Its id.
     async fn new_chat(&self, by: &By, args: &Json) -> Result<Json, Refused> {
         let prompt = args.get("prompt").and_then(Json::as_str).unwrap_or_default().trim().to_owned();
         if prompt.is_empty() {
@@ -1208,9 +1044,6 @@ impl Agents {
         Ok(json!({ "status": "sent", "chat": new.chat_id, "id": id }))
     }
 
-    /// `zeron.answer { chat, answers, request? }`: a chat's question (or
-    /// approval) answered, as `respond_to_input` answers it. `answers`:
-    /// `{ { question, labels } }` (or `{ [question] = label(s) }`).
     fn answer(&self, by: &By, args: &Json) -> Result<Json, Refused> {
         let chat = self.chat(args)?;
         let host = self.host()?;
@@ -1262,7 +1095,6 @@ impl Agents {
         kept.push_back(action);
     }
 
-    /// What `plugin_status` says: its last actions, and what its row says.
     pub fn status(&self, plugin: &str) -> Json {
         let st = self.state();
         let actions: Vec<Json> = st.actions.get(plugin).map(|a| a.iter().cloned().collect()).unwrap_or_default();
@@ -1273,13 +1105,10 @@ impl Agents {
         json!({ "actions": actions, "notices": notices })
     }
 
-    /// What `plugin`'s row in Settings says, latest last.
     pub fn notices(&self, plugin: &str) -> Vec<String> {
         self.state().notices.get(plugin).map(|n| n.iter().cloned().collect()).unwrap_or_default()
     }
 
-    /// Kept for `plugin_status`, and told to the plugin's window, which
-    /// reports it as a problem of its own (its row in Settings → Plugins).
     fn notice(&self, plugin: &str, notice: String) {
         {
             let mut st = self.state();
@@ -1294,14 +1123,9 @@ impl Agents {
         }
     }
 
-    /// Before a plugin's change: refused when its own changes have set each
-    /// other off `LOOP_HOPS` times in a row. A change not set off by its own
-    /// starts the count again.
     fn loop_guard(&self, by: &By) -> Result<(), Refused> {
         let now = Instant::now();
         let mut st = self.state();
-        // Set off by its own last change: told of it since that change (each
-        // telling sets off one change at most).
         let set_off = st.echoed.remove(&by.plugin).is_some_and(|at| now.duration_since(at) < LOOP_WINDOW);
         let hops = if set_off { st.chain.get(&by.plugin).copied().unwrap_or(0) + 1 } else { 1 };
         if hops > LOOP_HOPS {
@@ -1322,11 +1146,6 @@ impl Agents {
         Ok(())
     }
 
-    // ── Listeners ──────────────────────────────────────────────────────────
-
-    /// `plugin`'s listeners at `target` (all of them, replacing those it
-    /// had): `(key, event, opts)`. An event it can't hear is kept (its
-    /// grants may change) but never told.
     pub fn listen(&self, plugin: &str, target: Target, listeners: &[(String, String, Json)]) {
         let mut st = self.state();
         let key = (plugin.to_owned(), target);
@@ -1346,7 +1165,6 @@ impl Agents {
         }
         st.below.retain(|(p, t, ..), _| !(p == plugin && *t == target));
         st.failures.retain(|(p, t, _), _| !(p == plugin && *t == target));
-        // A threshold's baseline is what's known now.
         let accounts = st.accounts.clone();
         drop(st);
         if let Some(snapshot) = accounts {
@@ -1354,14 +1172,12 @@ impl Agents {
         }
     }
 
-    /// Forget every plugin but `keep` (after a scan: off, removed).
     pub fn retain(&self, keep: &HashSet<String>) {
         let mut st = self.state();
         st.listeners.retain(|(p, _), _| keep.contains(p));
         st.pending.retain(|(p, _), _| keep.contains(p));
     }
 
-    /// Tell each listener what it may hear of `events`.
     fn tell(&self, events: Vec<Raw>) {
         if events.is_empty() {
             return;
@@ -1373,18 +1189,15 @@ impl Agents {
             let Some(grant) = sink.grants(&plugin) else { continue };
             for raw in &events {
                 if raw.event == "usage.threshold" {
-                    continue; // (Each listener's own: `thresholds`.)
+                    continue;
                 }
                 let Some(data) = raw.fitted(&grant) else { continue };
-                // Its own change, told back to it: what `loop_guard` counts.
                 let own = raw.data.get("by").and_then(|b| b.get("plugin")).and_then(Json::as_str) == Some(plugin.as_str());
                 let mut told = false;
                 for listener in list.iter().filter(|l| l.event == raw.event && matches(&l.opts, &data)) {
                     self.deliver(&sink, &plugin, target, &listener.key, raw.event, data.clone());
                     told = true;
                 }
-                // What it heard last decides: its own change sets off the next
-                // (`loop_guard` counts it); anyone else's starts it over.
                 if told {
                     let mut st = self.state();
                     if own {
@@ -1404,8 +1217,6 @@ impl Agents {
                 let Ok(runtime) = tokio::runtime::Handle::try_current() else { return };
                 let told = sink.to_service(plugin, key, event, data);
                 let (this, plugin, key, event) = (self.clone(), plugin.to_owned(), key.to_owned(), event.to_owned());
-                // Never awaited by whoever changed something: a handler that's
-                // slow or fails slows nothing, and fails only itself.
                 runtime.spawn(async move {
                     let outcome = told.await;
                     this.heard(&plugin, target, &key, &event, outcome);
@@ -1414,9 +1225,6 @@ impl Agents {
         }
     }
 
-    /// How a listener took an event. A failure is logged and said on the
-    /// plugin's row (how many in a row); the listener stays, and is told the
-    /// next event as before.
     pub fn heard(&self, plugin: &str, target: Target, key: &str, event: &str, outcome: Result<(), String>) {
         let id = (plugin.to_owned(), target, key.to_owned());
         match outcome {
@@ -1437,10 +1245,6 @@ impl Agents {
         }
     }
 
-    // ── What changed ───────────────────────────────────────────────────────
-
-    /// An accounts snapshot, from whoever read it (Settings, the composer's
-    /// ring, a plugin, a switch): what changed since the last is told.
     pub fn observe_accounts(&self, next: &AgentAccountsSnapshot) {
         let prev = {
             let mut st = self.state();
@@ -1522,7 +1326,6 @@ impl Agents {
         self.unpin_gone(next);
     }
 
-    /// Pins on an account that's no longer saved are taken back, and told.
     fn unpin_gone(&self, snapshot: &AgentAccountsSnapshot) {
         let Ok(host) = self.host() else { return };
         for pin in host.pins() {
@@ -1535,9 +1338,6 @@ impl Agents {
         }
     }
 
-    /// Each threshold listener's line, for the accounts in `snapshot`: told
-    /// once as remaining crosses under it, again only after it's back over.
-    /// `baseline`: only learn which side each is on.
     fn thresholds(&self, snapshot: &AgentAccountsSnapshot, baseline: bool) {
         let Some(sink) = self.sink() else { return };
         let mut tell = Vec::new();
@@ -1556,7 +1356,6 @@ impl Agents {
                 }
                 let account = listener.opts.get("account").and_then(Json::as_str);
                 for a in &snapshot.accounts {
-                    // The active account, unless it names one.
                     if account.map_or(!a.active, |id| id != a.id) {
                         continue;
                     }
@@ -1593,8 +1392,6 @@ impl Agents {
         }
     }
 
-    /// This device's sessions, as they change: turns starting and ending,
-    /// a chat asking and being answered.
     pub fn observe_sessions(&self, sessions: &[Session]) {
         let mut events = Vec::new();
         let provider_of = |chat: &str| -> Option<String> {
@@ -1615,8 +1412,6 @@ impl Agents {
                     continue;
                 }
                 let active = |x: Option<SessionStatus>| matches!(x, Some(SessionStatus::Working | SessionStatus::AwaitingInput));
-                // A turn a plugin's message set off: the next queued behind it
-                // is the plugin's turn, once it starts.
                 if !active(was)
                     && active(Some(s.status))
                     && let Some(by) = st.queued_by.remove(&s.chat_id)
@@ -1660,11 +1455,9 @@ impl Agents {
                         if problem == Some(ProviderProblem::SignedOut) {
                             data["problem"] = json!("signed_out");
                         }
-                        // The turn ends: whose it was goes with it.
                         if let Some(by) = st.turn_by.remove(&s.chat_id) {
                             data["by"] = by.json();
                         }
-                        // (Its reply, for those allowed messages.read: below.)
                         let mut finished = data.clone();
                         if let Some(reply) = st.replies.remove(&s.chat_id) {
                             finished["@reply"] = json!(reply);
@@ -1697,12 +1490,9 @@ impl Agents {
         }
     }
 
-    /// A turn's final reply, as its harness ended it: told with its
-    /// `turn.finished` (`reply`, to plugins allowed `messages.read`).
     pub fn observe_reply(&self, chat: &str, reply: &str) {
         let mut reply = reply.to_owned();
         if reply.len() > MAX_REPLY_BYTES {
-            // Its end is what a plugin reads it for (a marker, a last word).
             let mut cut = reply.len() - MAX_REPLY_BYTES;
             while !reply.is_char_boundary(cut) {
                 cut += 1;
@@ -1712,7 +1502,6 @@ impl Agents {
         self.state().replies.insert(chat.to_owned(), reply);
     }
 
-    /// A turn's error, as a harness said it: a limit, a sign-in.
     pub fn observe_problem(&self, chat: &str, message: &str) {
         let Some(problem) = zeron_proto::run_errors::provider_problem(message) else { return };
         {
@@ -1735,8 +1524,6 @@ impl Agents {
         ]);
     }
 
-    /// The workspace's chats, as they change: a chat's model, effort or
-    /// options changing is told (with `by` when a plugin set it).
     pub fn observe_chats(&self, chats: &[Chat]) {
         let mut events = Vec::new();
         {
@@ -1761,7 +1548,6 @@ impl Agents {
         self.tell(events);
     }
 
-    /// A harness's catalog, as it was listed: told when its models change.
     pub fn observe_models(&self, harness: HarnessId, models: &[Model]) {
         let ids: Vec<String> = models.iter().map(|m| m.id.clone()).collect();
         let changed = {
@@ -1776,7 +1562,6 @@ impl Agents {
         }
     }
 
-    /// The `when_idle` switches whose provider has nothing running now.
     fn run_pending(&self) {
         let Ok(host) = self.host() else { return };
         let now = Instant::now();
@@ -1794,7 +1579,6 @@ impl Agents {
             let Ok(runtime) = tokio::runtime::Handle::try_current() else { return };
             let this = self.clone();
             runtime.spawn(async move {
-                // Still allowed. (Its loop was counted as it asked.)
                 let still = this.sink().and_then(|s| s.grants(&plugin)).is_some_and(|g| g.allows(ACCOUNTS_SWITCH));
                 if !still {
                     return;
@@ -1807,8 +1591,6 @@ impl Agents {
     }
 }
 
-/// The engine's feeds into `agents`: account snapshots, sessions and
-/// chats as they change. Each lasts while `agents` does.
 pub fn follow(
     agents: &Agents,
     mut accounts: tokio::sync::watch::Receiver<Option<AgentAccountsSnapshot>>,

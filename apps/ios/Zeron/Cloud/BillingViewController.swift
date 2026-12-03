@@ -1,9 +1,6 @@
 import SafariServices
 import UIKit
 
-/// Settings → Billing, as on the desktop: the balance and the time it buys,
-/// the three monthly plans, and extra credits that never expire. Payment
-/// pages open in a browser sheet; the page re-reads when it closes.
 final class BillingViewController: UIViewController, SFSafariViewControllerDelegate {
     private let app: AppModel
     private var token: AnyObject?
@@ -50,15 +47,11 @@ final class BillingViewController: UIViewController, SFSafariViewControllerDeleg
         Task { await cloud.refreshBilling() }
     }
 
-    // MARK: Layout
-
     private func render() {
         stack.arrangedSubviews.forEach { $0.removeFromSuperview() }
         guard let billing = cloud.billing else {
             stack.addArrangedSubview(spacer(40))
             if let error = cloud.billingError {
-                // A failed read is said, with a way forward — never a spinner
-                // that runs forever.
                 stack.addArrangedSubview(note("Couldn't load billing. \(error)"))
                 let retry = CloudUI.secondaryButton("Try again", symbol: "arrow.clockwise") { [weak self] in
                     guard let self else { return }
@@ -100,8 +93,6 @@ final class BillingViewController: UIViewController, SFSafariViewControllerDeleg
         stack.addArrangedSubview(content)
     }
 
-    /// The balance: one number and the time it buys, a quiet bar split into
-    /// plan and extra credits, then a row for each kind.
     private func credits(_ b: BillingInfo) -> UIView {
         let total = max(b.creditsTotal, 0)
         let monthly = max(b.creditsMonthly, 0)
@@ -128,8 +119,6 @@ final class BillingViewController: UIViewController, SFSafariViewControllerDeleg
         ])
     }
 
-    /// The three plans, the current one marked; on a plan, switching and
-    /// canceling go through Stripe's portal.
     private func plans(_ b: BillingInfo) -> UIView {
         let current = b.plan?.id
         let idle = busy == nil && b.available
@@ -175,7 +164,6 @@ final class BillingViewController: UIViewController, SFSafariViewControllerDeleg
         return column
     }
 
-    /// One-off packs: how many in one pill (− count +), then Buy.
     private func extra(_ b: BillingInfo) -> UIView {
         let credits = b.packCredits * Double(packs)
         let stepper = PackStepper(count: packs, max: Self.maxPacks) { [weak self] count in
@@ -192,11 +180,8 @@ final class BillingViewController: UIViewController, SFSafariViewControllerDeleg
         return card([row, padded(buy, vertical: 0, bottom: 14)], separators: false)
     }
 
-    // MARK: Pieces
-
     private static let captionTag = 7301
 
-    /// A titled row with a muted line under it and a value or control after.
     private func line(_ title: String, _ detail: String, value: String? = nil, accessory: UIView? = nil) -> UIView {
         let t = UILabel()
         t.text = title
@@ -280,7 +265,6 @@ final class BillingViewController: UIViewController, SFSafariViewControllerDeleg
 
     enum Tone { case solid, filled, quiet }
 
-    /// The desktop's text actions: solid (text color), filled (a wash), quiet.
     static func button(_ title: String, tone: Tone, enabled: Bool, action: @escaping () -> Void) -> UIButton {
         var c = UIButton.Configuration.filled()
         c.title = title
@@ -307,7 +291,6 @@ final class BillingViewController: UIViewController, SFSafariViewControllerDeleg
         }
         let button = UIButton(configuration: c, primaryAction: UIAction { _ in action() })
         button.isEnabled = enabled
-        // Disabled reads as dimmed, not as the system's grey.
         button.configurationUpdateHandler = { b in
             b.alpha = b.isEnabled ? 1 : 0.5
             var c = b.configuration
@@ -321,12 +304,9 @@ final class BillingViewController: UIViewController, SFSafariViewControllerDeleg
         return button
     }
 
-    /// "about 750 small-machine hours": a credit is a minute of a small machine.
     static func hours(_ credits: Double) -> String {
         "about \(CloudUI.credits((credits / 60).rounded())) small-machine hours"
     }
-
-    // MARK: Payments
 
     private func checkout(kind: String, plan: String? = nil, packs: Int? = nil, busy: String) {
         open(busy) { client in try await client.billingCheckout(kind: kind, plan: plan, packs: packs.map(UInt32.init)) }
@@ -358,8 +338,6 @@ final class BillingViewController: UIViewController, SFSafariViewControllerDeleg
         }
     }
 
-    /// Back from Stripe: Checkout lands through a webhook, so re-read for a
-    /// little while until the change shows.
     func safariViewControllerDidFinish(_ controller: SFSafariViewController) {
         let before = (cloud.billing?.plan?.id, cloud.billing?.creditsTotal)
         Task { @MainActor in
@@ -372,8 +350,6 @@ final class BillingViewController: UIViewController, SFSafariViewControllerDeleg
     }
 }
 
-/// A large figure with its small unit after it on one baseline, and an
-/// optional muted caption at the trailing edge on the same baseline.
 final class FigureRow: UIView {
     private let figureLabel = UILabel()
     private let unitLabel = UILabel()
@@ -422,7 +398,6 @@ final class FigureRow: UIView {
     required init?(coder: NSCoder) { fatalError() }
 }
 
-/// A thin track split into shares, each a fainter tint of the text color.
 final class SplitBar: UIView {
     init(parts: [(Double, CGFloat)]) {
         super.init(frame: .zero)
@@ -450,8 +425,6 @@ final class SplitBar: UIView {
     required init?(coder: NSCoder) { fatalError() }
 }
 
-/// A plan: its name (and "Current"), the price on a baseline with "/ month",
-/// the credits it brings and the time they buy, then its one action.
 final class PlanCard: UIView {
     init(plan: BillingPlanInfo, current: Bool, hours: String, action: UIButton) {
         super.init(frame: .zero)
@@ -509,7 +482,6 @@ final class PlanCard: UIView {
     required init?(coder: NSCoder) { fatalError() }
 }
 
-/// − count + in one quiet pill.
 final class PackStepper: UIView {
     init(count: Int, max: Int, onChange: @escaping (Int) -> Void) {
         super.init(frame: .zero)
@@ -552,7 +524,6 @@ final class PackStepper: UIView {
     required init?(coder: NSCoder) { fatalError() }
 }
 
-/// A label with room around its text (badges).
 final class PaddedLabel: UILabel {
     private let insets: UIEdgeInsets
 

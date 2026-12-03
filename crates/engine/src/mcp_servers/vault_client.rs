@@ -1,17 +1,3 @@
-//! Vault Connections HTTP client & Ed25519 device enrollment/grant signing.
-//!
-//! Matches `edge/src/vault-routes.ts`, `edge/vault/src/api.ts`, and
-//! `edge/vault/src/devices.ts` verbatim:
-//! - Cloud runners reuse [`RunnerIdentity`]'s Ed25519 key & `deviceId`.
-//! - Laptops lazily load or generate an Ed25519 PKCS#8 key at
-//!   `{data_dir}/vault-device-key` (`0600`), enroll via
-//!   `POST /vault/{orgId}/devices/enroll`, and re-enroll once if a grant
-//!   returns `device_unknown` / `not_enrolled`.
-//! - Grant message format:
-//!   `"zeron-vault-grant\n{userId}\n{deviceId}\n{subject}\n{ts}"`
-//!   where `subject` is `"conn:mcp:{id}"` (single) or
-//!   `"conns:{sorted_ids.join(',')}"` (batch).
-
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -35,21 +21,17 @@ use crate::runner::{EdgeErrorBody, RunnerIdentity, write_private_atomic};
 
 const GRANT_DOMAIN: &str = "zeron-vault-grant";
 const LAPTOP_KEY_FILE: &str = "vault-device-key";
-/// Refresh cached OAuth grants when less than 60s remains before expiry.
 const GRANT_EXPIRY_SLACK_MS: i64 = 60_000;
-/// Cache static (non-expiring) grants for 5 minutes; mutations invalidate immediately.
 const STATIC_GRANT_CACHE_TTL: Duration = Duration::from_secs(300);
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Exact Ed25519 message verified by `edge/vault/src/devices.ts:grantMessage`.
 pub fn vault_grant_message(user_id: &str, device_id: &str, subject: &str, ts: i64) -> String {
     format!("{GRANT_DOMAIN}\n{user_id}\n{device_id}\n{subject}\n{ts}")
 }
 
-/// Canonical Vault connection id for an MCP server (`mcp:{id}`).
 pub fn mcp_connection_id(id: &str) -> String {
     if id.starts_with("mcp:") {
         id.to_owned()
@@ -58,7 +40,6 @@ pub fn mcp_connection_id(id: &str) -> String {
     }
 }
 
-/// Strip the `mcp:` prefix from a Vault connection id.
 pub fn strip_mcp_prefix(id: &str) -> &str {
     id.strip_prefix("mcp:").unwrap_or(id)
 }
@@ -67,13 +48,13 @@ fn encoded_mcp_connection_id(id: &str) -> String {
     format!("mcp%3A{}", strip_mcp_prefix(id))
 }
 
-/// Error returned by Vault Connections HTTP calls.
 #[derive(Debug, Clone, thiserror::Error)]
 #[error("{message}")]
 pub struct VaultClientError {
     pub code: Option<String>,
     pub status: Option<u16>,
     pub message: String,
+    pub committed_failure_epoch: Option<(u64, u64)>,
 }
 
 impl VaultClientError {
@@ -82,6 +63,7 @@ impl VaultClientError {
             code: None,
             status: None,
             message: message.into(),
+            committed_failure_epoch: None,
         }
     }
 
@@ -100,15 +82,11 @@ impl VaultClientError {
         self.code.as_deref() == Some("needs_reconnect")
     }
 
-    /// Refused by the device's replay fence (`ts` not newer than its last):
-    /// another signer of this device's (a provider grant) got there first.
-    /// Signing again, later, goes through.
     pub fn is_stale(&self) -> bool {
         self.code.as_deref() == Some("stale")
     }
 }
 
-/// Wire type matching `VaultConnectionsView` in `edge/vault/src/api.ts`.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VaultConnectionsView {
@@ -118,7 +96,6 @@ pub struct VaultConnectionsView {
     pub connections: Vec<VaultConnectionView>,
 }
 
-/// Wire type matching `VaultConnectionView` in `edge/vault/src/api.ts`.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VaultConnectionView {
@@ -146,6 +123,10 @@ pub struct VaultConnectionView {
     #[serde(default)]
     pub authorized_devices: Vec<String>,
     #[serde(default)]
+    pub generation: i64,
+    #[serde(default)]
+    pub config_revision: i64,
+    #[serde(default)]
     pub updated_at: i64,
     #[serde(default)]
     pub expires_at: Option<i64>,
@@ -154,7 +135,6 @@ pub struct VaultConnectionView {
 }
 
 impl VaultConnectionView {
-    /// Convert a Vault connection view to a redacted [`McpServerView`].
     pub fn to_mcp_server_view(&self) -> McpServerView {
         let id = strip_mcp_prefix(&self.id).to_owned();
         let transport = match self.transport.as_str() {
@@ -209,7 +189,6 @@ impl VaultConnectionView {
     }
 }
 
-/// Wire type matching `VaultConnectionMaterial` in `edge/vault/src/api.ts`.
 #[derive(Clone, Serialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum VaultConnectionMaterial {
@@ -260,7 +239,6 @@ impl std::fmt::Debug for VaultConnectionMaterial {
     }
 }
 
-/// Wire type matching `PutConnectionRequest` in `edge/vault/src/api.ts`.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VaultPutConnectionRequest {
@@ -283,7 +261,6 @@ pub struct VaultPutConnectionRequest {
     pub account_label: Option<String>,
 }
 
-/// Wire type matching `UpdateConnectionRequest` in `edge/vault/src/api.ts`.
 #[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VaultUpdateConnectionRequest {
@@ -301,7 +278,6 @@ pub struct VaultUpdateConnectionRequest {
     pub account_label: Option<Option<String>>,
 }
 
-/// Wire type matching `ConnectionGrant` in `edge/vault/src/api.ts`.
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VaultConnectionGrant {
@@ -315,6 +291,8 @@ pub struct VaultConnectionGrant {
     pub expires_at: Option<i64>,
     #[serde(default)]
     pub generation: i64,
+    #[serde(default)]
+    pub config_revision: i64,
 }
 
 impl std::fmt::Debug for VaultConnectionGrant {
@@ -326,11 +304,11 @@ impl std::fmt::Debug for VaultConnectionGrant {
             .field("header_keys", &self.headers.keys().collect::<Vec<_>>())
             .field("expires_at", &self.expires_at)
             .field("generation", &self.generation)
+            .field("config_revision", &self.config_revision)
             .finish()
     }
 }
 
-/// Wire type matching `ConnectionGrantManyReply` in `edge/vault/src/api.ts`.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VaultConnectionGrantManyReply {
@@ -346,6 +324,8 @@ pub struct VaultConnectionGrantMissing {
     pub id: String,
     pub error: String,
     pub message: String,
+    #[serde(skip)]
+    pub committed_failure_epoch: Option<(u64, u64)>,
 }
 
 #[derive(Debug, Serialize)]
@@ -365,6 +345,8 @@ struct ConnectionGrantBody {
     sig: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     force_refresh: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    failed_generation: Option<i64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -382,7 +364,6 @@ struct DeleteReply {
     deleted: bool,
 }
 
-/// Lazily loaded/generated Ed25519 keypair for a laptop/headless device.
 pub struct LaptopDeviceKey {
     device_id: String,
     key_path: PathBuf,
@@ -406,8 +387,6 @@ impl LaptopDeviceKey {
         &self.device_id
     }
 
-    /// Load `{data_dir}/vault-device-key` if present, otherwise generate a new
-    /// Ed25519 PKCS#8 keypair and persist it atomically at `0600`.
     pub fn keypair(&self) -> Result<Arc<Ed25519KeyPair>, VaultClientError> {
         let mut slot = lock(&self.key);
         if let Some(existing) = slot.as_ref() {
@@ -435,8 +414,6 @@ impl LaptopDeviceKey {
         Ok(pair)
     }
 
-    /// Generate a fresh Ed25519 keypair (e.g., after a previous key was revoked)
-    /// and atomically replace `{data_dir}/vault-device-key` at `0600`.
     pub fn rotate(&self) -> Result<Arc<Ed25519KeyPair>, VaultClientError> {
         let mut slot = lock(&self.key);
         let pair = Arc::new(self.generate_and_persist()?);
@@ -486,7 +463,6 @@ impl LaptopDeviceKey {
     }
 }
 
-/// Ed25519 signer used to authenticate Vault connection grant requests.
 #[derive(Clone)]
 pub enum VaultDeviceSigner {
     Runner(Arc<RunnerIdentity>),
@@ -542,7 +518,25 @@ impl CachedGrant {
     }
 }
 
-/// Client for `/vault/{orgId}/connections/*` and laptop device enrollment.
+const MAX_STALE_RETRIES: usize = 3;
+const MAX_VAULT_GRANT_BATCH: usize = 100;
+
+#[derive(Default)]
+struct GrantCacheState {
+    grants: HashMap<String, CachedGrant>,
+    per_id_epochs: HashMap<String, u64>,
+    global_epoch: u64,
+}
+
+impl GrantCacheState {
+    fn epoch_for(&self, short_id: &str) -> (u64, u64) {
+        (
+            self.global_epoch,
+            self.per_id_epochs.get(short_id).copied().unwrap_or(0),
+        )
+    }
+}
+
 pub struct VaultClient {
     edge_url: String,
     org_id: String,
@@ -550,12 +544,9 @@ pub struct VaultClient {
     tokens: Arc<dyn TokenSource>,
     signer: VaultDeviceSigner,
     http: reqwest::Client,
-    grants: Mutex<HashMap<String, CachedGrant>>,
+    grant_state: Mutex<GrantCacheState>,
+    inflight_grants: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     enroll_lock: tokio::sync::Mutex<()>,
-    /// Held from signing a grant request until its answer: the vault's
-    /// replay fence takes only a `ts` newer than the device's last, so two
-    /// grants in flight at once (a run's servers starting together) must
-    /// reach it in the order they were signed.
     grant_lock: tokio::sync::Mutex<()>,
 }
 
@@ -575,10 +566,98 @@ impl VaultClient {
             tokens,
             signer,
             http,
-            grants: Mutex::new(HashMap::new()),
+            grant_state: Mutex::new(GrantCacheState::default()),
+            inflight_grants: Mutex::new(HashMap::new()),
             enroll_lock: tokio::sync::Mutex::new(()),
             grant_lock: tokio::sync::Mutex::new(()),
         }
+    }
+
+    pub fn epoch_for(&self, id: &str) -> (u64, u64) {
+        let short = strip_mcp_prefix(id);
+        lock(&self.grant_state).epoch_for(short)
+    }
+
+    pub fn failure_guard_snapshot(&self, id: &str) -> ((u64, u64), Option<i64>) {
+        let short = strip_mcp_prefix(id);
+        let st = lock(&self.grant_state);
+        (
+            st.epoch_for(short),
+            st.grants.get(short).map(|c| c.grant.generation),
+        )
+    }
+
+    pub fn commit_reconnect_failure_if_current(
+        &self,
+        id: &str,
+        expected_epoch: (u64, u64),
+        max_generation: Option<i64>,
+    ) -> Option<(u64, u64)> {
+        let short = strip_mcp_prefix(id);
+        let mut st = lock(&self.grant_state);
+        if st.epoch_for(short) != expected_epoch {
+            return None;
+        }
+        if let Some(existing) = st.grants.get(short) {
+            match max_generation {
+                Some(max_gen) if existing.grant.generation > max_gen => return None,
+                None => return None,
+                Some(_) => {}
+            }
+        }
+        st.grants.remove(short);
+        let next_id_epoch = {
+            let entry = st.per_id_epochs.entry(short.to_owned()).or_insert(0);
+            *entry = entry.saturating_add(1);
+            *entry
+        };
+        Some((st.global_epoch, next_id_epoch))
+    }
+
+    pub fn is_failure_barrier_current(&self, id: &str, committed_epoch: (u64, u64)) -> bool {
+        let short = strip_mcp_prefix(id);
+        let st = lock(&self.grant_state);
+        st.epoch_for(short) == committed_epoch && !st.grants.contains_key(short)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cached_grant(&self, id: &str) -> Option<VaultConnectionGrant> {
+        let short = strip_mcp_prefix(id);
+        lock(&self.grant_state)
+            .grants
+            .get(short)
+            .map(|c| c.grant.clone())
+    }
+
+    fn prune_idle_inflight_locks(&self) {
+        let mut map = lock(&self.inflight_grants);
+        map.retain(|_, mutex| Arc::strong_count(mutex) > 1 || mutex.try_lock().is_err());
+    }
+
+    async fn lock_signing_order(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        match &self.signer {
+            VaultDeviceSigner::Runner(identity) => identity.lock_grant().await,
+            VaultDeviceSigner::Laptop(_) => self.grant_lock.lock().await,
+        }
+    }
+
+    fn inflight_lock_for(&self, short_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut map = lock(&self.inflight_grants);
+        map.entry(short_id.to_owned())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+
+    pub fn uncached_ids<'a>(&self, ids: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+        let now = now_ms();
+        let st = lock(&self.grant_state);
+        ids.into_iter()
+            .filter_map(|id| {
+                let short = strip_mcp_prefix(id);
+                let fresh = st.grants.get(short).is_some_and(|c| c.is_fresh(now));
+                (!fresh).then(|| short.to_owned())
+            })
+            .collect()
     }
 
     pub fn org_id(&self) -> &str {
@@ -608,18 +687,26 @@ impl VaultClient {
             .map_err(|err| VaultClientError::other(format!("vault bearer unavailable: {err}")))
     }
 
-    /// Invalidate any cached grant for `id`.
     pub fn invalidate_grant(&self, id: &str) {
-        lock(&self.grants).remove(strip_mcp_prefix(id));
+        let short = strip_mcp_prefix(id);
+        {
+            let mut st = lock(&self.grant_state);
+            let entry = st.per_id_epochs.entry(short.to_owned()).or_insert(0);
+            *entry = entry.saturating_add(1);
+            st.grants.remove(short);
+        }
+        self.prune_idle_inflight_locks();
     }
 
-    /// Clear all cached grants.
     pub fn clear_grants(&self) {
-        lock(&self.grants).clear();
+        {
+            let mut st = lock(&self.grant_state);
+            st.global_epoch = st.global_epoch.saturating_add(1);
+            st.grants.clear();
+        }
+        self.prune_idle_inflight_locks();
     }
 
-    /// Ensure this laptop device's Ed25519 key is enrolled with Vault.
-    /// No-op for Cloud runners (enrolled during machine provisioning).
     pub async fn ensure_enrolled(&self) -> Result<(), VaultClientError> {
         let VaultDeviceSigner::Laptop(laptop) = &self.signer else {
             return Ok(());
@@ -664,7 +751,6 @@ impl VaultClient {
         }
     }
 
-    /// `GET /vault/{orgId}/connections?kind=mcp`
     pub async fn list_connections(&self) -> Result<VaultConnectionsView, VaultClientError> {
         let bearer = self.bearer().await?;
         let url = format!("{}/connections?kind=mcp", self.base_url());
@@ -678,7 +764,6 @@ impl VaultClient {
         parse_json_response(resp).await
     }
 
-    /// `PUT /vault/{orgId}/connections/mcp%3A{id}`
     pub async fn put_connection(
         &self,
         id: &str,
@@ -699,7 +784,6 @@ impl VaultClient {
         Ok(view)
     }
 
-    /// `PATCH /vault/{orgId}/connections/mcp%3A{id}`
     pub async fn update_connection(
         &self,
         id: &str,
@@ -720,7 +804,6 @@ impl VaultClient {
         Ok(view)
     }
 
-    /// `DELETE /vault/{orgId}/connections/mcp%3A{id}`
     pub async fn delete_connection(&self, id: &str) -> Result<bool, VaultClientError> {
         let bearer = self.bearer().await?;
         let url = format!("{}/connections/{}", self.base_url(), encoded_mcp_connection_id(id));
@@ -733,10 +816,10 @@ impl VaultClient {
             .map_err(|e| VaultClientError::other(describe_http_error(e)))?;
         let reply: DeleteReply = parse_json_response(resp).await?;
         self.invalidate_grant(id);
+        lock(&self.inflight_grants).remove(strip_mcp_prefix(id));
         Ok(reply.deleted)
     }
 
-    /// `POST /vault/{orgId}/connections/mcp%3A{id}/disconnect`
     pub async fn disconnect_auth(&self, id: &str) -> Result<VaultConnectionView, VaultClientError> {
         let bearer = self.bearer().await?;
         let url = format!(
@@ -756,85 +839,159 @@ impl VaultClient {
         Ok(view)
     }
 
-    /// `POST /vault/{orgId}/connections/grant` with in-memory expiry cache and
-    /// automatic single re-enrollment retry on laptops.
     pub async fn grant_connection(
         &self,
         id: &str,
         force_refresh: bool,
     ) -> Result<VaultConnectionGrant, VaultClientError> {
+        self.grant_connection_with_generation(id, force_refresh, None)
+            .await
+    }
+
+    pub async fn grant_connection_with_generation(
+        &self,
+        id: &str,
+        force_refresh: bool,
+        failed_generation: Option<i64>,
+    ) -> Result<VaultConnectionGrant, VaultClientError> {
         let short_id = strip_mcp_prefix(id);
-        if !force_refresh {
+        let cache_hit = || {
             let now = now_ms();
-            if let Some(cached) = lock(&self.grants).get(short_id)
-                && cached.is_fresh(now)
-            {
-                return Ok(cached.grant.clone());
+            let st = lock(&self.grant_state);
+            let cached = st.grants.get(short_id)?;
+            if !cached.is_fresh(now) {
+                return None;
             }
+            if !force_refresh {
+                return Some(cached.grant.clone());
+            }
+            if failed_generation.is_some_and(|fg| cached.grant.generation > fg) {
+                return Some(cached.grant.clone());
+            }
+            None
+        };
+
+        if let Some(hit) = cache_hit() {
+            return Ok(hit);
+        }
+
+        let gate = self.inflight_lock_for(short_id);
+        let _inflight = gate.lock().await;
+        if let Some(hit) = cache_hit() {
+            return Ok(hit);
         }
 
         self.ensure_enrolled().await?;
         let full_id = mcp_connection_id(short_id);
-        let mut result = self.send_grant_connection(&full_id, force_refresh).await;
-        if result.as_ref().is_err_and(VaultClientError::is_stale) {
-            result = self.send_grant_connection(&full_id, force_refresh).await;
-        }
-        let grant = match result {
-            Ok(grant) => grant,
-            Err(err) if err.is_not_enrolled() && self.signer.is_laptop() => {
+
+        for attempt in 0..2 {
+            let (start_epoch, start_cached_gen) = self.failure_guard_snapshot(short_id);
+            let start_max_gen = match (failed_generation, start_cached_gen) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (Some(a), None) | (None, Some(a)) => Some(a),
+                (None, None) => None,
+            };
+            let mut result = self
+                .send_grant_connection(&full_id, force_refresh, failed_generation)
+                .await;
+            for _ in 0..MAX_STALE_RETRIES {
+                if !result.as_ref().is_err_and(VaultClientError::is_stale) {
+                    break;
+                }
+                result = self
+                    .send_grant_connection(&full_id, force_refresh, failed_generation)
+                    .await;
+            }
+            if result
+                .as_ref()
+                .is_err_and(VaultClientError::is_not_enrolled)
+                && self.signer.is_laptop()
+            {
                 if let VaultDeviceSigner::Laptop(laptop) = &self.signer {
                     laptop.set_enrolled(false);
                 }
                 self.ensure_enrolled().await?;
-                self.send_grant_connection(&full_id, force_refresh).await?
+                result = self
+                    .send_grant_connection(&full_id, force_refresh, failed_generation)
+                    .await;
             }
-            Err(err) => {
-                if err.is_needs_reconnect() {
-                    self.invalidate_grant(short_id);
+            let grant = match result {
+                Ok(grant) => grant,
+                Err(mut err) => {
+                    if err.is_needs_reconnect() {
+                        err.committed_failure_epoch = self.commit_reconnect_failure_if_current(
+                            short_id,
+                            start_epoch,
+                            start_max_gen,
+                        );
+                    }
+                    return Err(err);
                 }
-                return Err(err);
-            }
-        };
+            };
 
-        lock(&self.grants).insert(
-            short_id.to_owned(),
-            CachedGrant {
-                grant: grant.clone(),
-                fetched_at: Instant::now(),
-            },
-        );
-        Ok(grant)
+            let mut st = lock(&self.grant_state);
+            if st.epoch_for(short_id) != start_epoch {
+                drop(st);
+                if attempt == 0 {
+                    continue;
+                }
+                return Err(VaultClientError {
+                    code: Some("stale".into()),
+                    status: Some(409),
+                    message: format!(
+                        "Vault connection '{short_id}' changed while fetching credentials; retry"
+                    ),
+                    committed_failure_epoch: None,
+                });
+            }
+            if let Some(existing) = st.grants.get(short_id)
+                && existing.grant.generation > grant.generation
+            {
+                return Ok(existing.grant.clone());
+            }
+            st.grants.insert(
+                short_id.to_owned(),
+                CachedGrant {
+                    grant: grant.clone(),
+                    fetched_at: Instant::now(),
+                },
+            );
+            return Ok(grant);
+        }
+        unreachable!("loop returns on publish or retry exhaustion")
     }
 
     async fn send_grant_connection(
         &self,
         full_id: &str,
         force_refresh: bool,
+        failed_generation: Option<i64>,
     ) -> Result<VaultConnectionGrant, VaultClientError> {
         let bearer = self.bearer().await?;
-        let _in_order = self.grant_lock.lock().await;
-        let subject = format!("conn:{full_id}");
-        let (ts, sig) = self.signer.sign_grant(&self.user_id, &subject)?;
-        let body = ConnectionGrantBody {
-            id: full_id.to_owned(),
-            device_id: self.signer.device_id().to_owned(),
-            ts,
-            sig,
-            force_refresh: force_refresh.then_some(true),
+        let resp = {
+            let _in_order = self.lock_signing_order().await;
+            let subject = format!("conn:{full_id}");
+            let (ts, sig) = self.signer.sign_grant(&self.user_id, &subject)?;
+            let body = ConnectionGrantBody {
+                id: full_id.to_owned(),
+                device_id: self.signer.device_id().to_owned(),
+                ts,
+                sig,
+                force_refresh: force_refresh.then_some(true),
+                failed_generation: if force_refresh { failed_generation } else { None },
+            };
+            let url = format!("{}/connections/grant", self.base_url());
+            self.http
+                .post(&url)
+                .bearer_auth(&bearer)
+                .json(&body)
+                .send()
+                .await
+                .map_err(|e| VaultClientError::other(describe_http_error(e)))?
         };
-        let url = format!("{}/connections/grant", self.base_url());
-        let resp = self
-            .http
-            .post(&url)
-            .bearer_auth(&bearer)
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| VaultClientError::other(describe_http_error(e)))?;
         parse_json_response(resp).await
     }
 
-    /// `POST /vault/{orgId}/connections/grants` for a batch of server IDs.
     pub async fn grant_connections(
         &self,
         ids: &[String],
@@ -850,34 +1007,96 @@ impl VaultClient {
         }
 
         self.ensure_enrolled().await?;
-        let mut result = self.send_grant_connections(&sorted).await;
-        if result.as_ref().is_err_and(VaultClientError::is_stale) {
-            result = self.send_grant_connections(&sorted).await;
-        }
-        let reply = match result {
-            Ok(reply) => reply,
-            Err(err) if err.is_not_enrolled() && self.signer.is_laptop() => {
-                if let VaultDeviceSigner::Laptop(laptop) = &self.signer {
-                    laptop.set_enrolled(false);
-                }
-                self.ensure_enrolled().await?;
-                self.send_grant_connections(&sorted).await?
-            }
-            Err(err) => return Err(err),
-        };
+        let mut all_grants = Vec::new();
+        let mut all_missing = Vec::new();
+        for chunk in sorted.chunks(MAX_VAULT_GRANT_BATCH) {
+            let start_snapshots: HashMap<String, ((u64, u64), Option<i64>)> = {
+                let st = lock(&self.grant_state);
+                chunk
+                    .iter()
+                    .map(|full| {
+                        let short = strip_mcp_prefix(full).to_owned();
+                        let ep = st.epoch_for(&short);
+                        let cached_gen = st.grants.get(&short).map(|c| c.grant.generation);
+                        (short, (ep, cached_gen))
+                    })
+                    .collect()
+            };
 
-        let fetched_at = Instant::now();
-        let mut cache = lock(&self.grants);
-        for grant in &reply.grants {
-            cache.insert(
-                strip_mcp_prefix(&grant.id).to_owned(),
-                CachedGrant {
-                    grant: grant.clone(),
-                    fetched_at,
-                },
-            );
+            let mut result = self.send_grant_connections(chunk).await;
+            for _ in 0..MAX_STALE_RETRIES {
+                if !result.as_ref().is_err_and(VaultClientError::is_stale) {
+                    break;
+                }
+                result = self.send_grant_connections(chunk).await;
+            }
+            let reply = match result {
+                Ok(reply) => reply,
+                Err(err) if err.is_not_enrolled() && self.signer.is_laptop() => {
+                    if let VaultDeviceSigner::Laptop(laptop) = &self.signer {
+                        laptop.set_enrolled(false);
+                    }
+                    self.ensure_enrolled().await?;
+                    self.send_grant_connections(chunk).await?
+                }
+                Err(err) => return Err(err),
+            };
+
+            let fetched_at = Instant::now();
+            {
+                let mut st = lock(&self.grant_state);
+                for grant in reply.grants {
+                    let short = strip_mcp_prefix(&grant.id);
+                    if start_snapshots
+                        .get(short)
+                        .is_some_and(|&(ep, _)| st.epoch_for(short) == ep)
+                    {
+                        if let Some(existing) = st.grants.get(short)
+                            && existing.grant.generation > grant.generation
+                        {
+                            all_grants.push(existing.grant.clone());
+                        } else {
+                            st.grants.insert(
+                                short.to_owned(),
+                                CachedGrant {
+                                    grant: grant.clone(),
+                                    fetched_at,
+                                },
+                            );
+                            all_grants.push(grant);
+                        }
+                    }
+                }
+                for mut miss in reply.missing {
+                    let short = strip_mcp_prefix(&miss.id);
+                    if let Some(&(ep, start_gen)) = start_snapshots.get(short)
+                        && st.epoch_for(short) == ep
+                    {
+                        let superseded_by_newer = st.grants.get(short).is_some_and(|c| match start_gen {
+                            Some(max_g) => c.grant.generation > max_g,
+                            None => true,
+                        });
+                        if !superseded_by_newer {
+                            if miss.error == "needs_reconnect" {
+                                st.grants.remove(short);
+                                let next_id_epoch = {
+                                    let entry = st.per_id_epochs.entry(short.to_owned()).or_insert(0);
+                                    *entry = entry.saturating_add(1);
+                                    *entry
+                                };
+                                miss.committed_failure_epoch =
+                                    Some((st.global_epoch, next_id_epoch));
+                            }
+                            all_missing.push(miss);
+                        }
+                    }
+                }
+            }
         }
-        Ok(reply)
+        Ok(VaultConnectionGrantManyReply {
+            grants: all_grants,
+            missing: all_missing,
+        })
     }
 
     async fn send_grant_connections(
@@ -885,24 +1104,25 @@ impl VaultClient {
         sorted_full_ids: &[String],
     ) -> Result<VaultConnectionGrantManyReply, VaultClientError> {
         let bearer = self.bearer().await?;
-        let _in_order = self.grant_lock.lock().await;
-        let subject = format!("conns:{}", sorted_full_ids.join(","));
-        let (ts, sig) = self.signer.sign_grant(&self.user_id, &subject)?;
-        let body = ConnectionGrantManyBody {
-            ids: sorted_full_ids.to_vec(),
-            device_id: self.signer.device_id().to_owned(),
-            ts,
-            sig,
+        let resp = {
+            let _in_order = self.lock_signing_order().await;
+            let subject = format!("conns:{}", sorted_full_ids.join(","));
+            let (ts, sig) = self.signer.sign_grant(&self.user_id, &subject)?;
+            let body = ConnectionGrantManyBody {
+                ids: sorted_full_ids.to_vec(),
+                device_id: self.signer.device_id().to_owned(),
+                ts,
+                sig,
+            };
+            let url = format!("{}/connections/grants", self.base_url());
+            self.http
+                .post(&url)
+                .bearer_auth(&bearer)
+                .json(&body)
+                .send()
+                .await
+                .map_err(|e| VaultClientError::other(describe_http_error(e)))?
         };
-        let url = format!("{}/connections/grants", self.base_url());
-        let resp = self
-            .http
-            .post(&url)
-            .bearer_auth(&bearer)
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| VaultClientError::other(describe_http_error(e)))?;
         parse_json_response(resp).await
     }
 }
@@ -934,12 +1154,14 @@ async fn parse_error_response(resp: reqwest::Response) -> VaultClientError {
             code,
             status: Some(status.as_u16()),
             message,
+            committed_failure_epoch: None,
         };
     }
     VaultClientError {
         code: None,
         status: Some(status.as_u16()),
         message: format!("vault HTTP {}", status.as_u16()),
+        committed_failure_epoch: None,
     }
 }
 
@@ -996,8 +1218,175 @@ mod tests {
             .verify(msg.as_bytes(), &sig_bytes)
             .expect("Ed25519 signature must verify against raw 32-byte public key");
 
-        // Reloading from disk recovers the exact same public key.
         let reloaded = LaptopDeviceKey::new(dir.path(), "dev-laptop-1");
         assert_eq!(reloaded.public_key_b64url().unwrap(), pub_b64);
+    }
+
+    #[tokio::test]
+    async fn single_flight_coalesces_401_refresh_and_batch_prefetch_populates_cache() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        #[derive(Default)]
+        struct ServerState {
+            enrolls: AtomicUsize,
+            single_grants: AtomicUsize,
+            batch_grants: AtomicUsize,
+            last_failed_gen: Mutex<Option<i64>>,
+        }
+
+        let state = Arc::new(ServerState::default());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_state = state.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let s = srv_state.clone();
+                tokio::spawn(async move {
+                    let mut raw = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    let header_end = loop {
+                        let n = stream.read(&mut buf).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        raw.extend_from_slice(&buf[..n]);
+                        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos;
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&raw[..header_end]).into_owned();
+                    let mut lines = head.lines();
+                    let path = lines
+                        .next()
+                        .unwrap_or("")
+                        .split_whitespace()
+                        .nth(1)
+                        .unwrap_or("/")
+                        .to_owned();
+                    let mut content_len = 0usize;
+                    for line in lines {
+                        if let Some((k, v)) = line.split_once(':')
+                            && k.trim().eq_ignore_ascii_case("content-length")
+                        {
+                            content_len = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                    let mut body = raw[header_end + 4..].to_vec();
+                    while body.len() < content_len {
+                        let n = stream.read(&mut buf).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        body.extend_from_slice(&buf[..n]);
+                    }
+                    body.truncate(content_len);
+                    let parsed: serde_json::Value =
+                        serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
+
+                    let resp_json = match path.as_str() {
+                        "/vault/org-1/devices/enroll" => {
+                            s.enrolls.fetch_add(1, Ordering::SeqCst);
+                            serde_json::json!({ "ok": true })
+                        }
+                        "/vault/org-1/connections/grant" => {
+                            s.single_grants.fetch_add(1, Ordering::SeqCst);
+                            *lock(&s.last_failed_gen) =
+                                parsed.get("failedGeneration").and_then(serde_json::Value::as_i64);
+                            tokio::time::sleep(Duration::from_millis(60)).await;
+                            serde_json::json!({
+                                "id": parsed["id"],
+                                "kind": "mcp",
+                                "url": "https://slack.example/mcp",
+                                "transport": "http",
+                                "authKind": "oauth",
+                                "headers": { "Authorization": "Bearer fresh-gen-2" },
+                                "expiresAt": now_ms() + 3_600_000,
+                                "generation": 2
+                            })
+                        }
+                        "/vault/org-1/connections/grants" => {
+                            s.batch_grants.fetch_add(1, Ordering::SeqCst);
+                            let ids = parsed["ids"].as_array().unwrap();
+                            let grants: Vec<serde_json::Value> = ids
+                                .iter()
+                                .map(|id| {
+                                    serde_json::json!({
+                                        "id": id,
+                                        "kind": "mcp",
+                                        "url": "https://batch.example/mcp",
+                                        "transport": "http",
+                                        "authKind": "oauth",
+                                        "headers": { "Authorization": "Bearer batch-token" },
+                                        "expiresAt": now_ms() + 3_600_000,
+                                        "generation": 5
+                                    })
+                                })
+                                .collect();
+                            serde_json::json!({ "grants": grants, "missing": [] })
+                        }
+                        _ => serde_json::json!({ "error": "not_found" }),
+                    };
+                    let payload = resp_json.to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        payload.len(),
+                        payload
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let laptop = Arc::new(LaptopDeviceKey::new(dir.path(), "dev-laptop-sf"));
+        let client = Arc::new(VaultClient::new(
+            format!("http://{addr}"),
+            "org-1",
+            "user-1",
+            Arc::new(zeron_rpc::StaticToken("tok".into())),
+            VaultDeviceSigner::Laptop(laptop),
+            reqwest::Client::new(),
+        ));
+
+        let (a, b) = tokio::join!(
+            client.grant_connection_with_generation("slack", true, Some(1)),
+            client.grant_connection_with_generation("slack", true, Some(1)),
+        );
+        let a = a.unwrap();
+        let b = b.unwrap();
+        assert_eq!(a.generation, 2);
+        assert_eq!(b.generation, 2);
+        assert_eq!(state.single_grants.load(Ordering::SeqCst), 1);
+        assert_eq!(*lock(&state.last_failed_gen), Some(1));
+
+        let c = client
+            .grant_connection_with_generation("slack", true, Some(1))
+            .await
+            .unwrap();
+        assert_eq!(c.generation, 2);
+        assert_eq!(state.single_grants.load(Ordering::SeqCst), 1);
+
+        assert_eq!(
+            client.uncached_ids(["slack", "linear", "notion"]),
+            vec!["linear".to_owned(), "notion".to_owned()]
+        );
+        let batch = client
+            .grant_connections(&["linear".into(), "notion".into()])
+            .await
+            .unwrap();
+        assert_eq!(batch.grants.len(), 2);
+        assert_eq!(state.batch_grants.load(Ordering::SeqCst), 1);
+        assert!(client.uncached_ids(["slack", "linear", "notion"]).is_empty());
+
+        let linear = client.grant_connection("linear", false).await.unwrap();
+        assert_eq!(linear.generation, 5);
+        assert_eq!(state.single_grants.load(Ordering::SeqCst), 1);
+
+        server.abort();
     }
 }

@@ -63,7 +63,6 @@ describe("runner registry writes, in either reach", () => {
         expect(runnerOpRefusal(CLOUD, undefined, upsert("preferences", "sidebar", { x: 1 }), reach)).toMatch(/not writable/);
         expect(runnerOpRefusal(CLOUD, undefined, upsert("sidebarPins", "c1", { pinned: true }), reach)).toMatch(/not writable/);
         expect(runnerOpRefusal(CLOUD, undefined, upsert("somethingNew", "x", { deviceId: CLOUD }), reach)).toMatch(/not writable/);
-        // How the person runs an agent on Cloud is theirs, read by its machines alone.
         expect(runnerOpRefusal(CLOUD, undefined, upsert("cloudAgents", "codex", { zeronMcpOnly: true }), reach)).toMatch(/not writable/);
         expect(runnerOpRefusal(CLOUD, row("cloudAgents", "codex", { codeMode: true }), upsert("cloudAgents", "codex", { codeMode: false }), reach)).toMatch(/not writable/);
         expect(runnerOpRefusal(CLOUD, row("cloudAgents", "codex", { codeMode: true }), del("cloudAgents", "codex"), reach)).toMatch(/not writable/);
@@ -76,7 +75,6 @@ describe("runner registry writes, in either reach", () => {
         expect(runnerOpRefusal(CLOUD, row("sessions", "child", { deviceId: OTHER }), del("sessions", "child"), reach, children)).toBeNull();
         expect(runnerOpRefusal(CLOUD, child, upsert("chats", "child", { deviceId: CLOUD }), reach, children)).not.toBeNull();
         expect(runnerOpRefusal(CLOUD, row("sessions", "child", { deviceId: OTHER }), upsert("sessions", "child", { status: "idle" }), reach, children)).toMatch(/another device/);
-        // Not its child: no delete.
         expect(runnerOpRefusal(CLOUD, child, del("chats", "child"), reach)).toMatch(/another device/);
       });
     });
@@ -134,7 +132,7 @@ describe("runner registry reads", () => {
     expect(runnerCanSee(CLOUD, child, "isolated", scope)).toBe(true);
     expect(runnerCanSee(CLOUD, row("sessions", "child", { deviceId: OTHER }), "isolated", scope)).toBe(true);
     expect(runnerCanSee(CLOUD, row("chats", "other-main", { deviceId: OTHER }), "isolated", scope)).toBe(false);
-    expect(runnerCanSee(CLOUD, child, "isolated")).toBe(false); // no scope: hosted rows only
+    expect(runnerCanSee(CLOUD, child, "isolated")).toBe(false);
     expect(runnerCanSee(CLOUD, row("chats", "c3", {}, true), "isolated")).toBe(true);
     expect(runnerCanSee(CLOUD, row("preferences", "p", { a: 1 }), "isolated")).toBe(false);
   });

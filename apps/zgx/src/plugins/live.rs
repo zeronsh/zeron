@@ -1,28 +1,3 @@
-//! What the main window runs: Zeron's own interface, with the active template
-//! laid over it. A template is a whole app (its `app.luau`, `screens/`,
-//! `ds/`, `assets/`…, like a WordPress theme), and any file it doesn't have
-//! is Zeron's, as a child theme inherits.
-//!
-//! zgx fixes a host's app file when the host is made, and keys each module's
-//! state by its path from the app's folder (`screens/shell/sidebar.luau::…`).
-//! So the main window always runs from one folder, `<data>/templates/.live/`,
-//! and switching templates rewrites what's in it, then reloads: no new window,
-//! and state kept wherever the two have the same module.
-//!
-//! ```text
-//! <data>/templates/
-//!   .zeron/        Zeron's own, as this build has it (`sync_zeron`), with
-//!                  zeron-template.json, .hashes.json, .catalog.json
-//!   .live/         .zeron with the active template on top (`compose`)
-//!   .active        the active template's id ("zeron", Zeron's own)
-//!   .status.json   what failed, per template
-//!   <id>/          a template: zeron-template.json, any of .zeron's files
-//! ```
-//!
-//! Files are copied, never linked, and rewritten only where their bytes
-//! differ (zgx reloads for any file whose time moves). Some paths are never a
-//! template's, whatever it holds (`NEVER_TEMPLATED`): Zeron's own always.
-
 use std::{
     collections::{BTreeMap, BTreeSet},
     hash::{DefaultHasher, Hash, Hasher},
@@ -33,21 +8,11 @@ pub const ZERON: &str = ".zeron";
 pub const LIVE: &str = ".live";
 pub const ACTIVE: &str = ".active";
 pub const STATUS: &str = ".status.json";
-/// Zeron's own template's id.
 pub const BUILTIN: &str = "zeron";
-/// This Zeron's version (the root workspace's, from build.rs): what `.zeron`
-/// is stamped with, and what a template made from it records.
 pub const ZERON_VERSION: &str = env!("ZERON_VERSION");
 
-/// Paths no template replaces: allowing plugins, your account and signing
-/// in, and the aliases every module resolves by. A template's copies of them
-/// are left out.
 pub const NEVER_TEMPLATED: &[&str] = &["screens/plugins/", "screens/templates/", "account/", ".luaurc"];
 
-/// What of `ui/` isn't the main window's interface: the gallery and its
-/// demos, tests and their fixtures, the intro, the consent windows (each
-/// its own host, always Zeron's own), and the official templates' files
-/// (`official`: each installed as a template of its own).
 fn not_the_app(rel: &str) -> bool {
     let first = rel.split('/').next().unwrap_or(rel);
     matches!(first, "demos" | "tests" | ".zgx") || super::official::source_file(rel)
@@ -55,10 +20,6 @@ fn not_the_app(rel: &str) -> bool {
         || (!rel.contains('/') && rel.ends_with("_fixture.luau"))
 }
 
-/// Compared as a case-insensitive filesystem (macOS's, Windows') names
-/// files (`zeron_plugin_guard::path::fold`): `Screens/Plugins/page.luau`,
-/// `ſcreens/plugins/page.luau` (U+017F folds to s) and
-/// `screens/plugins./page.luau` are Zeron's plugins page there too.
 pub fn never_templated(rel: &str) -> bool {
     use zeron_plugin_guard::path::fold;
     let rel = fold(rel);
@@ -68,8 +29,6 @@ pub fn never_templated(rel: &str) -> bool {
     })
 }
 
-/// A template's own files that aren't part of its interface (its README
-/// links the authoring guide).
 pub fn template_meta(rel: &str) -> bool {
     matches!(rel, "zeron-template.json" | "preview.png" | "README.md")
 }
@@ -80,8 +39,6 @@ pub fn hash(bytes: &[u8]) -> String {
     format!("{:016x}", h.finish())
 }
 
-/// Whether `rel` is a plain relative path: normal parts, none a dotfile but
-/// `.luaurc` at the top.
 pub fn plain(rel: &str) -> bool {
     !rel.is_empty()
         && Path::new(rel).components().all(|c| match c {
@@ -93,8 +50,6 @@ pub fn plain(rel: &str) -> bool {
         })
 }
 
-/// Every regular file under `dir` (no links followed), by its path from `dir`,
-/// that `keep` keeps. Dot folders are skipped.
 pub fn files(dir: &Path, keep: impl Fn(&str) -> bool) -> BTreeMap<String, PathBuf> {
     let mut out = BTreeMap::new();
     walk(dir, keep, |rel, path, _| {
@@ -103,9 +58,6 @@ pub fn files(dir: &Path, keep: impl Fn(&str) -> bool) -> BTreeMap<String, PathBu
     out
 }
 
-/// Each regular file under `dir` that `keep` keeps, as [`files`] finds them,
-/// handed to `each` with its folder entry (which has its size and time
-/// written: on Windows without opening the file, which `fs::metadata` does).
 fn walk(dir: &Path, keep: impl Fn(&str) -> bool, mut each: impl FnMut(String, PathBuf, &std::fs::DirEntry)) {
     let mut stack = vec![dir.to_path_buf()];
     while let Some(at) = stack.pop() {
@@ -126,8 +78,6 @@ fn walk(dir: &Path, keep: impl Fn(&str) -> bool, mut each: impl FnMut(String, Pa
     }
 }
 
-/// Writes `bytes` to `path` unless it holds them already (through a file
-/// beside it renamed over it, so nothing reads half a file): whether it wrote.
 pub fn put(path: &Path, bytes: &[u8]) -> std::io::Result<bool> {
     if std::fs::read(path).is_ok_and(|now| now == bytes) {
         return Ok(false);
@@ -142,20 +92,10 @@ pub fn put(path: &Path, bytes: &[u8]) -> std::io::Result<bool> {
     Ok(true)
 }
 
-/// Makes `to` hold exactly `want` (by path from `to`: where each comes from),
-/// touching only what differs and leaving `keep`'s paths alone: how many
-/// files changed.
 pub fn mirror(to: &Path, want: &BTreeMap<String, PathBuf>, keep: impl Fn(&str) -> bool) -> std::io::Result<usize> {
     mirror_reading(to, want, keep, |_, _| {})
 }
 
-/// [`mirror`], handing each wanted file's bytes to `read` as they're read.
-///
-/// The files are read and written on several threads: on Windows, the
-/// antivirus scans each file as it's first read and as it's written, one at
-/// a time on the thread doing it, so a thousand files laid down one by one
-/// (a first launch, Zeron's own copied twice over) took six seconds before
-/// the window could open, and a few at once take a fraction of that.
 fn mirror_reading(
     to: &Path,
     want: &BTreeMap<String, PathBuf>,
@@ -182,13 +122,8 @@ fn mirror_reading(
     Ok(changed)
 }
 
-/// The most threads [`in_parallel`] uses: past this, laying files down
-/// went no faster on Windows (Defender's own scanning was the limit).
 const MAX_FILE_THREADS: usize = 8;
 
-/// `work` for each of `jobs`, on up to [`MAX_FILE_THREADS`] threads, each
-/// taking the next job as it finishes one: the first error, once every
-/// thread has stopped (no new job is started after an error).
 fn in_parallel<T: Sync>(jobs: &[T], work: impl Fn(&T) -> std::io::Result<()> + Sync) -> std::io::Result<()> {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(MAX_FILE_THREADS).min(jobs.len());
@@ -215,14 +150,9 @@ fn in_parallel<T: Sync>(jobs: &[T], work: impl Fn(&T) -> std::io::Result<()> + S
     }
 }
 
-/// `.zeron`, as `ui/` has it now: the app's files, their hashes, the catalog
-/// of screens (what each draws, the hooks it declares) and Zeron's manifest;
-/// and the official templates beside it, as this build ships them
-/// (`official::install`). How many of `.zeron`'s files changed.
 pub fn sync_zeron(ui: &Path, templates: &Path) -> std::io::Result<usize> {
     let dir = templates.join(ZERON);
     let want = files(ui, |rel| !not_the_app(rel));
-    // Each file's hash from the bytes the copy read (`ui/` read once).
     let hashes = std::sync::Mutex::new(BTreeMap::new());
     let changed = mirror_reading(&dir, &want, |rel| rel == "zeron-template.json", |rel, bytes| {
         hashes.lock().unwrap_or_else(|p| p.into_inner()).insert(rel.to_string(), hash(bytes));
@@ -246,9 +176,6 @@ pub fn sync_zeron(ui: &Path, templates: &Path) -> std::io::Result<usize> {
     Ok(changed)
 }
 
-/// The active template's id, from `.active` (Zeron's own if none, or if it's
-/// gone or isn't a plain id), and Zeron's own whatever it says in safe mode
-/// (`preview::safe`): no template re-selects itself from there.
 pub fn active(templates: &Path) -> String {
     if super::preview::safe() {
         return BUILTIN.to_string();
@@ -256,7 +183,6 @@ pub fn active(templates: &Path) -> String {
     chosen(templates)
 }
 
-/// What `.active` names, safe mode or not (the Templates page shows it).
 pub fn chosen(templates: &Path) -> String {
     let id = std::fs::read_to_string(templates.join(ACTIVE)).unwrap_or_default();
     let id = id.trim();
@@ -270,25 +196,17 @@ pub fn set_active(templates: &Path, id: &str) -> std::io::Result<bool> {
     put(&templates.join(ACTIVE), id.as_bytes())
 }
 
-/// What `.live` holds: each file's source, and which came from the template.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Overlay {
     pub template: String,
-    /// Files the template supplies (its own, or its version of Zeron's).
     pub from_template: BTreeSet<String>,
 }
 
-/// `.live` as `.zeron` with template `id` on top, leaving out the template's
-/// `failed` files (Zeron's show in their place) and the paths never templated.
-/// Zeron's own alone for `BUILTIN`, or `whole_failed`. How many files changed.
 pub fn compose(templates: &Path, id: &str, failed: &BTreeSet<String>, whole_failed: bool) -> std::io::Result<(usize, Overlay)> {
     compose_from(templates, id, &templates.join(id), failed, whole_failed)
 }
 
-/// `compose`, template `id`'s files read from `source` (a `snapshot` of it).
 pub fn compose_from(templates: &Path, id: &str, source: &Path, failed: &BTreeSet<String>, whole_failed: bool) -> std::io::Result<(usize, Overlay)> {
-    // (A copy gone, by another Zeron on this data folder say: nothing laid,
-    // never Zeron's own taken for the template's.)
     if id != BUILTIN && !whole_failed && !source.is_dir() {
         return Err(std::io::Error::new(std::io::ErrorKind::NotFound, format!("{} isn't there", source.display())));
     }
@@ -297,21 +215,10 @@ pub fn compose_from(templates: &Path, id: &str, source: &Path, failed: &BTreeSet
     Ok((changed, overlay))
 }
 
-/// Where a look keeps the copy of a template it judges and lays from
-/// (`snapshot`): the host's own, a dot folder no template's id can be.
 pub const SNAPSHOTS: &str = ".snapshots";
 
 static SNAPSHOT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Template `id`'s files copied once into a folder of the host's own
-/// (`SNAPSHOTS/<pid>-<n>/<id>`): what's judged (`preview::judged`) and what's
-/// laid (`compose_from`), so no edit comes between. Every regular file, read
-/// once (what's copied is what's judged). Left out, and said (`plain` false:
-/// such a copy is never Zeron's official one): a link or anything else that
-/// isn't a file or folder (never followed), a dot folder (`.git`: not the
-/// template's interface), a file gone or unreadable as it's copied (an
-/// editor's save renames one away). This process's earlier copies go; any
-/// other's stays (another Zeron on this data folder may be laying from it).
 pub fn snapshot(templates: &Path, id: &str) -> std::io::Result<(PathBuf, bool)> {
     let root = templates.join(SNAPSHOTS);
     let mine = format!("{}-", std::process::id());
@@ -328,7 +235,6 @@ pub fn snapshot(templates: &Path, id: &str) -> std::io::Result<(PathBuf, bool)> 
     let from = templates.join(id);
     let mut plain = true;
     let mut stack = vec![from.clone()];
-    // (A template folder that isn't there: no copy, never an empty one.)
     std::fs::read_dir(&from)?;
     while let Some(at) = stack.pop() {
         let Ok(entries) = std::fs::read_dir(&at) else {
@@ -362,8 +268,6 @@ pub fn snapshot(templates: &Path, id: &str) -> std::io::Result<(PathBuf, bool)> 
     Ok((to, plain))
 }
 
-/// The copies a launch finds (`snapshot`): its own earlier ones (a crash's),
-/// and any a day old, gone.
 pub fn clear_snapshots(templates: &Path) {
     let day = std::time::Duration::from_secs(24 * 60 * 60);
     let Ok(entries) = std::fs::read_dir(templates.join(SNAPSHOTS)) else { return };
@@ -375,11 +279,6 @@ pub fn clear_snapshots(templates: &Path) {
     }
 }
 
-/// How what `.live` holds of a template was judged when it was laid
-/// (`preview::judged` of the copy laid): its id, whether it's Zeron's official
-/// one, and its digest, by which what you kept is asked. Kept beside what you
-/// kept (`preview::judged_record`), so a launch that runs `.live` as it is
-/// judges what it runs, never the folder as it is now.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Judged {
     pub id: String,
@@ -388,8 +287,6 @@ pub struct Judged {
 }
 
 impl Judged {
-    /// The record at `at` (`preview::judged_record`, beside the approvals,
-    /// out of the templates' folder), if it's of `templates`.
     pub fn read(at: &Path, templates: &Path) -> Option<Self> {
         let v = read_json(at);
         (v["templates"].as_str()? == templates.to_string_lossy()).then_some(())?;
@@ -404,26 +301,19 @@ impl Judged {
         put(at, &serde_json::to_vec_pretty(&v).unwrap_or_default())
     }
 
-    /// Gone: what `.live` holds is unknown (a lay-down under way).
     pub fn forget(at: &Path) {
         let _ = std::fs::remove_file(at);
     }
 }
 
-/// What `compose` lays down, each file's source by its path in `.live`, and
-/// the overlay that is: folders listed, nothing read.
 pub fn plan(templates: &Path, id: &str, failed: &BTreeSet<String>, whole_failed: bool) -> (BTreeMap<String, PathBuf>, Overlay) {
     plan_from(templates, id, &templates.join(id), failed, whole_failed)
 }
 
-/// `plan`, template `id`'s files read from `source`.
 pub fn plan_from(templates: &Path, id: &str, source: &Path, failed: &BTreeSet<String>, whole_failed: bool) -> (BTreeMap<String, PathBuf>, Overlay) {
     let mut want = files(&templates.join(ZERON), |rel| !template_meta(rel));
     let mut from_template = BTreeSet::new();
     if id != BUILTIN && !whole_failed {
-        // Each file is written under one spelling: a template's `App.luau`
-        // stands in for Zeron's `app.luau` (one file on a case-insensitive
-        // filesystem), never both written, whichever sorts last winning.
         let mut spelled: BTreeMap<String, String> = want.keys().map(|rel| (zeron_plugin_guard::path::fold(rel), rel.clone())).collect();
         for (rel, path) in files(source, |rel| !template_meta(rel)) {
             if never_templated(&rel) || failed.contains(&rel) {
@@ -442,18 +332,8 @@ pub fn plan_from(templates: &Path, id: &str, source: &Path, failed: &BTreeSet<St
     (want, Overlay { template: id.to_string(), from_template })
 }
 
-/// Beside the templates: what a launch last laid `.live` down from, and
-/// `.live` as that left it (`LaunchStamp`).
 pub const LAUNCH_STAMP: &str = ".launch-stamp.json";
 
-/// What a launch lays `.live` down from, as it stands (each file's path,
-/// size and time written; nothing read): this Zeron, `ui/`, the active
-/// template, and `.live` itself. A launch that finds the one the last left
-/// needs neither `sync_zeron` nor `compose`, which read every file of
-/// Zeron's (twice) to write none: a quarter of a second of a warm launch
-/// spent before the window, more from a cold disk. Anything changed since
-/// (an update, a template edited or switched, `.live` written by anyone)
-/// stamps differently, and the launch lays everything down as before.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LaunchStamp {
     pub zeron: String,
@@ -464,7 +344,6 @@ pub struct LaunchStamp {
 }
 
 impl LaunchStamp {
-    /// `ui/` and template `id` under `templates` as they stand now.
     pub fn now(ui: &Path, templates: &Path, id: &str) -> Self {
         Self {
             zeron: ZERON_VERSION.to_string(),
@@ -475,7 +354,6 @@ impl LaunchStamp {
         }
     }
 
-    /// The one the last launch left, if any.
     pub fn read(templates: &Path) -> Option<Self> {
         let v = read_json(&templates.join(LAUNCH_STAMP));
         let field = |k: &str| v[k].as_str().map(str::to_string);
@@ -489,8 +367,6 @@ impl LaunchStamp {
         put(&templates.join(LAUNCH_STAMP), &serde_json::to_vec_pretty(&v).unwrap_or_default())
     }
 
-    /// Whether `.live` can run as it is: laid from just this, and whole
-    /// (Zeron's copy and its hashes there, the official templates too).
     pub fn still_laid(&self, ui: &Path, templates: &Path) -> bool {
         Self::read(templates).as_ref() == Some(self)
             && templates.join(LIVE).join("app.luau").is_file()
@@ -499,16 +375,6 @@ impl LaunchStamp {
     }
 }
 
-/// The files of `.live` an error names, first mention first: each
-/// `<path>.luau:<line>`, its path from the app's folder (as zgx names the
-/// app's modules) or through `.live` (as given, or as the system resolves
-/// it: macOS's `/var/…` is `/private/var/…` to scripts). The VM's own name
-/// before "runtime error" is who ran it, not where it failed, and is skipped.
-///
-/// Windows names them with `\` (`screens\card.luau:3`, `C:\…\.live\…`):
-/// read as `/`, the way `files` names a template's files, so a template
-/// file that breaks there falls back like anywhere. (A token stops at a `:`,
-/// so `.live`'s spellings are matched without their drive, or `\\?\`.)
 pub fn named(error: &str, templates: &Path) -> Vec<String> {
     let live = templates.join(LIVE);
     let spelt = |path: &Path| {
@@ -547,16 +413,10 @@ pub fn named(error: &str, templates: &Path) -> Vec<String> {
     out
 }
 
-/// Whom an error is on: the first file it names that the template supplies
-/// (a template file required by Zeron's, or Zeron's called from the
-/// template's), else none (Zeron's own error).
 pub fn blame(error: &str, templates: &Path, overlay: &Overlay) -> Option<String> {
     named(error, templates).into_iter().find(|rel| overlay.from_template.contains(rel))
 }
 
-/// A file as it stands, without reading it: its size and the time it was
-/// last written. A save changes it, so a failure recorded against it is
-/// tried again once the file is edited.
 pub fn file_stamp(path: &Path) -> String {
     std::fs::metadata(path).map(|meta| stamp_of(&meta)).unwrap_or_default()
 }
@@ -566,20 +426,10 @@ fn stamp_of(meta: &std::fs::Metadata) -> String {
     format!("{}:{}", meta.len(), at.as_nanos())
 }
 
-/// Everything in `dir` that `keep` keeps, as it stands (each file's path,
-/// size and time written; nothing read): a template or `ui/` edited reads
-/// as new. A stat each, where reading the bytes was most of a look's time.
 pub fn stamp(dir: &Path, keep: impl Fn(&str) -> bool) -> String {
     stamped(dir, keep, |_, path| file_stamp(path))
 }
 
-/// [`stamp`], each file's size and time as its folder lists them: for the
-/// folders only Zeron's installer and this app write (`ui/`, `.live`), whose
-/// files are replaced whole. On Windows, asking each file opened and closed
-/// it (40 µs a file): an eighth of a second of every launch, for `ui/` and
-/// `.live`'s thousand files each. (NTFS can list a file edited through
-/// another of its links with its old size and time: so not for templates,
-/// which anyone edits.)
 pub fn listed_stamp(dir: &Path, keep: impl Fn(&str) -> bool) -> String {
     stamped(dir, keep, |entry, path| entry.metadata().map(|meta| stamp_of(&meta)).unwrap_or_else(|_| file_stamp(path)))
 }
@@ -597,41 +447,29 @@ fn stamped(dir: &Path, keep: impl Fn(&str) -> bool, stamp: impl Fn(&std::fs::Dir
     format!("{:016x}", h.finish())
 }
 
-/// A template's folder as it stands: what a failure of the whole template
-/// is recorded against.
 pub fn template_stamp(dir: &Path) -> String {
     stamp(dir, |_| true)
 }
 
-/// `ui/`'s app files (and the official templates') as they stand:
-/// unchanged, `.zeron` needn't be copied again.
 pub fn ui_stamp(ui: &Path) -> String {
     listed_stamp(ui, synced)
 }
 
-/// What of `ui/` a sync copies: the app's files, and the official templates'.
 fn synced(rel: &str) -> bool {
     !not_the_app(rel) || super::official::source_file(rel)
 }
 
-/// What a look found, off the UI thread: `.zeron` brought up to date (only
-/// when `ui/` changed since the last look), the active template, and its
-/// files as they stand.
 #[derive(Debug)]
 pub struct Survey {
     pub ui_stamp: String,
-    /// `.zeron` copied again: how many files changed (none when `ui/` hadn't),
-    /// or why it failed.
     pub synced: Result<usize, String>,
     pub id: String,
     pub template_stamp: String,
-    /// Each of the active template's files, by its path, as it stands.
     pub files: Vec<(String, String)>,
 }
 
 pub fn survey(ui: &Path, templates: &Path, last_ui_stamp: Option<&str>) -> Survey {
     let ui_stamp = ui_stamp(ui);
-    // (An official template gone, deleted by hand: put back, as `.zeron` is.)
     let current =
         last_ui_stamp == Some(ui_stamp.as_str()) && templates.join(ZERON).join(".hashes.json").is_file() && !super::official::missing(ui, templates);
     let synced = if current { Ok(0) } else { sync_zeron(ui, templates).map_err(|e| e.to_string()) };
@@ -646,8 +484,6 @@ pub fn survey(ui: &Path, templates: &Path, last_ui_stamp: Option<&str>) -> Surve
     Survey { ui_stamp, synced, id, template_stamp, files: files_ }
 }
 
-/// What `.live` was last laid down from: the same again needs no compose
-/// (which reads every file of Zeron's and the template's).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Laid {
     pub ui_stamp: String,
@@ -657,21 +493,11 @@ pub struct Laid {
     pub failed: BTreeSet<String>,
 }
 
-/// What to watch so a change reaches the window: the templates folder
-/// (`.active`, a template made or removed), the active template's files and
-/// folders, and Zeron's own `ui/` (a save while developing).
-///
-/// `ui/` (over a thousand files, most of them art) is watched by its
-/// folders, which hear a file made, removed or saved by replacing it, plus
-/// its scripts and themes, the files saved in place. The gallery's and the
-/// tests' folders aren't the app's and aren't watched.
 pub fn watched(templates: &Path, ui: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
     let mut files_ = vec![templates.join(ACTIVE)];
     let mut dirs = vec![templates.to_path_buf()];
     let id = active(templates);
     let edited_in_place = |rel: &str| rel.ends_with(".luau") || rel.ends_with(".json") || rel == ".luaurc";
-    // (A bundle's interface doesn't change while it runs: it's read again at
-    // the next launch.)
     if !in_app_bundle(ui) {
         files_.extend(files(ui, |rel| synced(rel) && edited_in_place(rel)).into_values());
         folders(ui, &mut dirs, synced);
@@ -684,15 +510,10 @@ pub fn watched(templates: &Path, ui: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
     (files_, dirs)
 }
 
-/// Whether `ui` is what a release shipped: a macOS app bundle's, or this
-/// installed version's own folder (Windows' `beta\<version>\ui`, which an
-/// update never changes: it installs the next version beside it).
 fn in_app_bundle(ui: &Path) -> bool {
     ui.ends_with("Contents/Resources/ui") || crate::bundled_ui().as_deref() == Some(ui)
 }
 
-/// `root` and every folder under it that `keep` keeps (by its path from
-/// `root`), but dot folders.
 fn folders(root: &Path, out: &mut Vec<PathBuf>, keep: impl Fn(&str) -> bool) {
     let mut stack = vec![root.to_path_buf()];
     while let Some(at) = stack.pop() {
@@ -712,7 +533,6 @@ fn folders(root: &Path, out: &mut Vec<PathBuf>, keep: impl Fn(&str) -> bool) {
     }
 }
 
-/// A template, as its manifest and files say.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Installed {
     pub id: String,
@@ -720,25 +540,12 @@ pub struct Installed {
     pub description: String,
     pub author: String,
     pub version: String,
-    /// The Zeron it was made from (its manifest's `zeron_version`).
     pub zeron_version: String,
-    /// It was made from another version of Zeron than this one (its
-    /// manifest's `zeron_version` against `.zeron`'s): only a real update
-    /// says so, never a save while developing. Which files changed is
-    /// `template_status`'s (`.base.json` against `.zeron/.hashes.json`).
     pub out_of_date: bool,
-    /// Installed from someone's signed package: `.imported.json`'s
-    /// `{key, author}` (the engine's `template_packages`).
     pub imported: Option<serde_json::Value>,
-    /// One of Zeron's official templates, exactly as this build wrote it
-    /// (`official::verified`): built in, as the default is.
     pub official: Option<super::official::Official>,
 }
 
-/// Whether a template made for Zeron `made_for` is out of date in Zeron
-/// `now`: both known, and not the same. One with no version recorded (written
-/// by hand) never is, nor one stamped "0.0.0" (what development builds
-/// stamped before Zeron's version reached them: no real Zeron's).
 pub fn version_out_of_date(made_for: &str, now: &str) -> bool {
     let known = |v: &str| !v.is_empty() && v != "0.0.0";
     let (made_for, now) = (made_for.trim(), now.trim());
@@ -749,8 +556,6 @@ fn read_json(path: &Path) -> serde_json::Value {
     std::fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
 }
 
-/// The default first, then the official templates in Zeron's order, then
-/// every other template, by name.
 pub fn installed(templates: &Path) -> Vec<Installed> {
     let zeron = read_json(&templates.join(ZERON).join("zeron-template.json"));
     let now = zeron["zeron_version"].as_str().unwrap_or("").to_string();
@@ -791,8 +596,6 @@ pub fn installed(templates: &Path) -> Vec<Installed> {
     out
 }
 
-/// Packages waiting for you to allow them (the engine keeps each in
-/// `.pending/<name>.json`, beside the package), oldest first.
 pub fn pending(templates: &Path) -> Vec<serde_json::Value> {
     let dir = templates.join(".pending");
     let mut out: Vec<serde_json::Value> = std::fs::read_dir(&dir)
@@ -806,8 +609,6 @@ pub fn pending(templates: &Path) -> Vec<serde_json::Value> {
                 return None;
             }
             let mut about = read_json(&e.path());
-            // Where it came from, as the window may show it (never a local
-            // path): `from`.
             if let Some(origin) = about.as_object_mut().and_then(|a| a.remove("origin"))
                 && let Some(kind) = origin["kind"].as_str()
             {
@@ -826,8 +627,6 @@ pub fn pending(templates: &Path) -> Vec<serde_json::Value> {
     out
 }
 
-/// A new template's id from the name it's given: lowercase letters, digits
-/// and dashes (a template id), never Zeron's, and free (`<slug>-2`…).
 pub fn new_id(templates: &Path, name: &str) -> String {
     let mut slug = String::new();
     for c in name.trim().chars().flat_map(char::to_lowercase) {
@@ -851,7 +650,6 @@ pub fn new_id(templates: &Path, name: &str) -> String {
     id
 }
 
-/// A duplicate's id and name: `<id>-copy`, `<id>-copy-2`… and "<name> copy".
 pub fn copy_name(templates: &Path, from: &str) -> (String, String) {
     let name = installed(templates).into_iter().find(|t| t.id == from).map(|t| t.name).unwrap_or_else(|| from.to_string());
     let stem: String = from.chars().take(30).collect();
@@ -890,10 +688,6 @@ mod tests {
         std::fs::metadata(path).unwrap().modified().unwrap()
     }
 
-    /// The files an error names, however the platform spells them: `/`, or
-    /// Windows' `\` (as zgx names the app's modules there, and in full
-    /// paths through `.live`); what isn't in `.live`, and the VM that ran
-    /// it, aren't.
     #[test]
     fn an_error_names_its_files_with_either_separator() {
         let templates = dir("named");
@@ -918,10 +712,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&templates);
     }
 
-    /// A mirror laid down on several threads is the one laid down one file
-    /// at a time: every file's bytes, what changed counted once, the ones it
-    /// doesn't want removed, and laying it again changes (or rewrites)
-    /// nothing.
     #[test]
     fn a_mirror_on_several_threads_lays_every_file_once() {
         let root = dir("mirror-threads");
@@ -943,7 +733,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// Several threads stop at the first error, and say it.
     #[test]
     fn work_on_several_threads_says_its_first_error() {
         let ran = std::sync::atomic::AtomicUsize::new(0);
@@ -963,7 +752,6 @@ mod tests {
         assert_eq!(done.into_inner(), jobs.len(), "all of them, once");
     }
 
-    /// `.zeron`'s hashes, taken from the bytes its copy read, are each file's.
     #[test]
     fn zeron_s_hashes_are_its_files() {
         let root = dir("hashes");
@@ -977,9 +765,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// A folder stamped as its listing says is stamped as asking each file
-    /// says (the launch stamps written before read the same), and a file
-    /// replaced restamps it.
     #[test]
     fn a_listed_stamp_is_the_files_own() {
         let root = dir("listed-stamp");
@@ -994,7 +779,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// A templates folder with a small Zeron and a template `t`.
     fn setup(name: &str) -> PathBuf {
         let root = dir(name);
         let t = root.join("templates");
@@ -1031,9 +815,6 @@ mod tests {
         );
     }
 
-    /// R30: a protected path spelled as a case-insensitive filesystem reads
-    /// it the same (`Screens/`, `ſcreens/` with U+017F, a trailing dot) is
-    /// still Zeron's, and never laid down over Zeron's own.
     #[test]
     fn a_protected_path_in_another_spelling_is_still_zeron_s() {
         for rel in ["Screens/Plugins/page.luau", "\u{17f}creens/plugins/page.luau", "screens/plugins./page.luau", "ACCOUNT/x.luau", ".LUAURC", "screens\\templates\\page.luau"] {
@@ -1049,7 +830,6 @@ mod tests {
         let live = t.join(LIVE);
         assert_eq!(read(&live, "screens/plugins/page.luau"), "-- zeron plugins page");
         assert!(!overlay.from_template.iter().any(|r| r.contains("plugins")), "{:?}", overlay.from_template);
-        // One spelling of a file written: the template's, in Zeron's place.
         assert!(overlay.from_template.contains("App.luau"));
         let names: Vec<String> = files(&live, |_| true).into_keys().filter(|r| r.eq_ignore_ascii_case("app.luau")).collect();
         assert_eq!(names.len(), 1, "{names:?}");
@@ -1068,7 +848,6 @@ mod tests {
         assert_eq!(mtime(&live.join("ds/tokens.luau")), tokens, "an unchanged file isn't touched");
         let (again, _) = compose(&t, "t", &BTreeSet::new(), false).unwrap();
         assert_eq!(again, 0, "nothing differs, nothing written");
-        // Back to Zeron: the template's file goes, its version reverts.
         let (back, overlay) = compose(&t, BUILTIN, &BTreeSet::new(), false).unwrap();
         assert_eq!(back, 2);
         assert!(!live.join("screens/extra.luau").exists());
@@ -1093,23 +872,15 @@ mod tests {
         let t = setup("blame");
         let (_, overlay) = compose(&t, "t", &BTreeSet::new(), false).unwrap();
         let live = t.join(LIVE).display().to_string();
-        // Zeron's shell required the template's sidebar, which failed.
         let e = format!("app.luau: runtime error: {live}/app.luau:3: in require\n\t{live}/screens/shell/sidebar.luau:12: attempt to index nil");
         assert_eq!(blame(&e, &t, &overlay).as_deref(), Some("screens/shell/sidebar.luau"));
-        // The template's file called Zeron's tokens with something wrong: still the template's.
         let e = format!("{live}/ds/tokens.luau:4: bad argument\nstack traceback:\n\t{live}/screens/extra.luau:9: in function");
         assert_eq!(blame(&e, &t, &overlay).as_deref(), Some("screens/extra.luau"));
-        // Zeron's own error: nobody's to drop.
         assert_eq!(blame(&format!("{live}/ds/tokens.luau:4: oops"), &t, &overlay), None);
-        // The app's modules are named from its folder; the VM's own name
-        // (who ran it) isn't where it failed.
         assert_eq!(blame("app.luau: runtime error: screens/extra.luau:3: broke later", &t, &overlay).as_deref(), Some("screens/extra.luau"));
         assert_eq!(blame("app.luau: runtime error: ds/tokens.luau:3: oops", &t, &overlay), None);
     }
 
-    /// R12: safe mode runs Zeron's own whatever `.active` says, so a
-    /// template re-selecting itself (from a timer, a terminal, an agent)
-    /// changes nothing until you pick one on the Templates page.
     #[test]
     fn safe_mode_holds_zeron_s_own_whatever_active_says() {
         let t = setup("safe");
@@ -1148,7 +919,6 @@ mod tests {
         assert!(!z.join("gallery.luau").exists() && !z.join("tests").exists() && !z.join("demos").exists());
         assert!(!z.join("consent.luau").exists());
         assert!(z.join(".hashes.json").is_file() && z.join(".catalog.json").is_file());
-        // Stamped with Zeron's version, the root workspace's (build.rs).
         let manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(z.join("zeron-template.json")).unwrap()).unwrap();
         let root = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.toml")).unwrap();
         assert!(!ZERON_VERSION.is_empty() && root.contains(&format!("version = \"{ZERON_VERSION}\"")));
@@ -1167,20 +937,16 @@ mod tests {
         let first = survey(&ui, &t, None);
         assert!(first.synced.as_ref().is_ok_and(|n| *n > 0));
         assert_eq!(first.id, BUILTIN);
-        // Nothing changed: nothing copied, the same stamp.
         let again = survey(&ui, &t, Some(&first.ui_stamp));
         assert_eq!((again.synced.clone().unwrap(), &again.ui_stamp), (0, &first.ui_stamp));
-        // A demo isn't the app's.
         std::thread::sleep(std::time::Duration::from_millis(5));
         write(&ui, "demos/d.luau", "-- changed");
         assert_eq!(survey(&ui, &t, Some(&first.ui_stamp)).ui_stamp, first.ui_stamp);
-        // A screen saved: copied again.
         write(&ui, "screens/x.luau", "-- x, saved");
         let saved = survey(&ui, &t, Some(&first.ui_stamp));
         assert_ne!(saved.ui_stamp, first.ui_stamp);
         assert_eq!(saved.synced.unwrap(), 1);
         assert_eq!(read(&t.join(ZERON), "screens/x.luau"), "-- x, saved");
-        // A template in use: its files as they stand, and a stamp that follows them.
         write(&t, "mine/zeron-template.json", r#"{"name":"Mine"}"#);
         write(&t, "mine/screens/x.luau", "-- mine");
         set_active(&t, "mine").unwrap();
@@ -1192,10 +958,6 @@ mod tests {
         assert_ne!(survey(&ui, &t, Some(&saved.ui_stamp)).template_stamp, used.template_stamp);
     }
 
-    /// A launch lays `.live` down once; the next, finding everything as the
-    /// last left it, runs it as it is. Anything changed since lays it down
-    /// again: `ui/` (an update), the template switched or edited, `.live`
-    /// written by anyone, a file of it gone.
     #[test]
     fn a_launch_runs_live_as_it_is_only_while_nothing_changed() {
         let root = dir("launch-stamp");
@@ -1209,19 +971,16 @@ mod tests {
             LaunchStamp::now(&ui, &t, id).write(&t).unwrap();
         };
         let runs_as_is = |id: &str| LaunchStamp::now(&ui, &t, id).still_laid(&ui, &t);
-        // Nothing laid yet.
         assert!(!runs_as_is(BUILTIN));
         lay(BUILTIN);
         assert!(runs_as_is(BUILTIN));
         assert!(runs_as_is(BUILTIN), "looking writes nothing");
-        // Zeron's own changed (an update): laid again, then as it is.
         std::thread::sleep(std::time::Duration::from_millis(5));
         write(&ui, "screens/x.luau", "-- x, updated");
         assert!(!runs_as_is(BUILTIN));
         lay(BUILTIN);
         assert!(runs_as_is(BUILTIN));
         assert_eq!(read(&t.join(LIVE), "screens/x.luau"), "-- x, updated");
-        // `.live` written by someone else, or a file of it gone.
         std::thread::sleep(std::time::Duration::from_millis(5));
         write(&t.join(LIVE), "screens/x.luau", "-- not this Zeron's");
         assert!(!runs_as_is(BUILTIN));
@@ -1230,7 +989,6 @@ mod tests {
         assert!(!runs_as_is(BUILTIN));
         lay(BUILTIN);
         assert!(runs_as_is(BUILTIN));
-        // Another template in use, then one of its files edited.
         write(&t, "mine/zeron-template.json", r#"{"name":"Mine"}"#);
         write(&t, "mine/screens/x.luau", "-- mine");
         assert!(!runs_as_is("mine"));
@@ -1240,7 +998,6 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(5));
         write(&t, "mine/screens/x.luau", "-- mine, edited");
         assert!(!runs_as_is("mine"));
-        // (The overlay a launch that skips the copy still knows.)
         let (_, overlay) = plan(&t, "mine", &Default::default(), false);
         assert!(overlay.from_template.contains("screens/x.luau"));
     }
@@ -1250,14 +1007,12 @@ mod tests {
         let ui = Path::new(env!("CARGO_MANIFEST_DIR")).join("ui");
         let t = setup("watched");
         let (files_, dirs) = watched(&t, &ui);
-        // (By `/`, as on every platform: Windows' paths say `\`.)
         let rel = |p: &PathBuf| p.strip_prefix(&ui).map(|r| r.to_string_lossy().replace('\\', "/")).unwrap_or_default();
         assert!(files_.iter().any(|p| rel(p) == "app.luau"));
         assert!(files_.iter().any(|p| rel(p).starts_with("ds/themes/") && rel(p).ends_with(".json")));
         assert!(!files_.iter().any(|p| rel(p).ends_with(".svg") || rel(p).ends_with(".webp")), "art is heard by its folder");
         assert!(!files_.iter().chain(&dirs).any(|p| rel(p).starts_with("demos") || rel(p).starts_with("tests")));
         assert!(dirs.iter().any(|p| rel(p) == "assets"));
-        // A template in use: all of it.
         set_active(&t, "t").unwrap();
         let (files_, dirs) = watched(&t, &ui);
         assert!(files_.contains(&t.join("t/screens/extra.luau")) && dirs.contains(&t.join("t/screens")));
@@ -1268,13 +1023,9 @@ mod tests {
         let t = setup("installed");
         std::fs::write(t.join(ZERON).join("zeron-template.json"), r#"{"name":"Zeron","author":"Zeron","zeron_version":"0.3.0"}"#).unwrap();
         std::fs::write(t.join(ZERON).join(".hashes.json"), r#"{"screens/shell/sidebar.luau":"now"}"#).unwrap();
-        // Made for an earlier Zeron: out of date.
         write(&t, "t/zeron-template.json", r#"{"name":"Tidy","author":"you","zeron_version":"0.2.9"}"#);
         write(&t, "t/.base.json", r#"{"screens/shell/sidebar.luau":"then"}"#);
-        // No version recorded: never out of date.
         write(&t, "a/zeron-template.json", r#"{"name":"Airy"}"#);
-        // This Zeron's, though a file it copied has changed since (a save
-        // while developing): not out of date.
         write(&t, "b/zeron-template.json", r#"{"name":"Brisk","zeron_version":"0.3.0"}"#);
         write(&t, "b/.base.json", r#"{"screens/shell/sidebar.luau":"then"}"#);
         write(&t, "notatemplate/file.txt", "x");
@@ -1307,7 +1058,6 @@ mod tests {
         let (files_, dirs) = watched(&templates, &ui);
         assert_eq!(files_, vec![templates.join(ACTIVE)]);
         assert_eq!(dirs, vec![templates.clone()]);
-        // A source tree, which is edited as it runs, still is.
         let source = root.join("apps/zgx/ui");
         write(&source, "app.luau", "return 1");
         let (files_, dirs) = watched(&templates, &source);

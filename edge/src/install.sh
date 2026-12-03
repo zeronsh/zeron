@@ -1,22 +1,8 @@
 #!/bin/sh
-# Zeron (native) headless installer.
-#
-#   curl -fsSL https://zeron.sh/install.sh | sh
-#
-# Installs the native binary (requires the system ALSA runtime) to
-# ~/.zeron/app, puts `zeron` on PATH, adds a launcher entry and icon under
-# $XDG_DATA_HOME (default ~/.local/share), and runs it as a local-only
-# systemd user service that survives reboots. Signing in is optional and
-# enables sync after a restart. Re-running
-# upgrades in place; ~/.zeron state is preserved.
-#
-# The binary ships with production endpoints baked in: no ZERON_EDGE_URL or
-# client-id configuration needed. Overrides (if any) go in ~/.zeron/env.
 set -eu
 
 BASE="${ZERON_BASE_URL:-https://zeron.sh}"
 
-# --- platform ---------------------------------------------------------------
 os="$(uname -s)"
 arch="$(uname -m)"
 case "$os" in
@@ -40,7 +26,6 @@ case "$arch" in
     ;;
 esac
 
-# --- download ----------------------------------------------------------------
 ver="$(curl -fsSL "$BASE/releases/latest.txt" | tr -d '[:space:]')"
 [ -n "$ver" ] || { echo "zeron install: could not resolve latest version" >&2; exit 1; }
 file="zeron-$ver-$plat-$arch.tar.gz"
@@ -59,8 +44,6 @@ else
   tar -xzf "$tmp/$file" -C "$dest" --strip-components=1
 fi
 
-# Probe before changing a working installation or starting its service. The
-# desktop and headless modes share one binary, including CPAL's ALSA linkage.
 if ! "$dest/zeron" --version >/dev/null; then
   echo "zeron install: the downloaded executable could not start; see the loader error above." >&2
   echo "Install the missing runtime libraries (including ALSA, libasound.so.2), then rerun this installer." >&2
@@ -71,15 +54,6 @@ ln -sfn "$dest" "$app_root/current"
 mkdir -p "$HOME/.local/bin"
 ln -sf "$app_root/current/zeron" "$HOME/.local/bin/zeron"
 
-# --- desktop entry -------------------------------------------------------------
-# Launchers list Zeron through a per-user .desktop entry. The one in the tarball
-# says `Exec=zeron` and `TryExec=zeron`, which only resolve when ~/.local/bin is
-# on the PATH of the desktop session (often not, e.g. a bare Wayland + fuzzel
-# setup) and TryExec then hides the entry outright. So write it with absolute
-# paths through the `current` symlink, which keeps working across updates. The
-# icon is referenced by path too: the only artwork is 1024x1024, a size the
-# hicolor theme doesn't index, so a name lookup alone can come up empty.
-# (Duplicated in scripts/package-linux.sh's install.sh; keep the two in sync.)
 install_desktop_entry() {
   src="$1"
   app="$2"
@@ -92,9 +66,6 @@ install_desktop_entry() {
   icon_dir="$data_home/icons/hicolor/1024x1024/apps"
   bin="$app/current/zeron"
   icon="$app/current/zeron.png"
-  # Desktop Entry `Exec` quoting: double-quote an argument with reserved
-  # characters, backslash-escape ", `, $ and \ inside, then double every
-  # backslash again for the file's own string escaping. `%` must be `%%`.
   case "$bin" in
     *[!A-Za-z0-9_./-]*)
       exec_bin="\"$(printf '%s' "$bin" | sed -e 's/\\/\\\\\\\\/g' -e 's/["`$]/\\\\&/g' -e 's/%/%%/g')\""
@@ -105,10 +76,6 @@ install_desktop_entry() {
   icon_val="$(printf '%s' "$icon" | sed 's/\\/\\\\/g')"
 
   mkdir -p "$apps_dir" "$icon_dir" || return 1
-  # Write beside the final name, then rename, so a launcher watching the
-  # directory never reads a half-written entry (a leading dot is ignored).
-  # Not `tmp`: sh has no `local`, and the curl installer's EXIT trap removes
-  # its download dir through `$tmp`.
   entry_tmp="$apps_dir/.zeron.desktop.$$"
   while IFS= read -r line || [ -n "$line" ]; do
     case "$line" in
@@ -122,10 +89,6 @@ install_desktop_entry() {
   cp "$src/zeron.png" "$icon_dir/.zeron.png.$$" \
     && mv -f "$icon_dir/.zeron.png.$$" "$icon_dir/zeron.png" || return 1
 
-  # Best-effort cache refresh; both tools are optional. The icon cache is only
-  # refreshed, never created: a user-level hicolor cache nobody else maintains
-  # would hide icons other apps later install there, and the entry above
-  # references the icon by path anyway.
   command -v update-desktop-database >/dev/null 2>&1 \
     && update-desktop-database "$apps_dir" >/dev/null 2>&1 || true
   [ -f "$data_home/icons/hicolor/icon-theme.cache" ] \
@@ -133,13 +96,8 @@ install_desktop_entry() {
     && gtk-update-icon-cache -q -t -f "$data_home/icons/hicolor" >/dev/null 2>&1 || true
   return 0
 }
-# A missing desktop entry must never fail an otherwise good install.
 install_desktop_entry "$dest" "$app_root" \
   || echo "warn: could not install the desktop entry — Zeron won't appear in application launchers"
-
-# --- service -----------------------------------------------------------------
-# The daemon is useful before auth: without a saved session it serves the local
-# profile. Login only changes which profile the next daemon start selects.
 
 service=manual
 if command -v systemctl >/dev/null 2>&1 && [ -n "${XDG_RUNTIME_DIR:-}" ]; then
@@ -164,7 +122,6 @@ UNIT
   systemctl --user enable zeron
   systemctl --user restart zeron
   service=running
-  # Keep the user manager (and the engine) running without an active login.
   loginctl enable-linger "$USER" 2>/dev/null \
     || sudo -n loginctl enable-linger "$USER" 2>/dev/null \
     || echo "warn: could not enable linger — the engine stops when you log out (run: sudo loginctl enable-linger $USER)"
@@ -172,7 +129,6 @@ else
   echo "warn: systemd user session not available — run the engine manually with: zeron headless"
 fi
 
-# --- agent CLIs ---------------------------------------------------------------
 command -v claude >/dev/null 2>&1 || \
   echo "note: Claude Code CLI not found — install it with: curl -fsSL https://claude.ai/install.sh | bash"
 

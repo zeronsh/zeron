@@ -1,13 +1,3 @@
--- A split button: an action and its variants in one control (Commit, and
--- beside it ▾ for Commit and push, Amend). The face does the usual thing;
--- the chevron opens the others as a menu under it. Both halves are the
--- same Button tone and size, joined: the inner corners square, a hairline
--- of the label's ink between them.
---
--- `SplitButton { "Commit", on_click = commit, items = {
---   { label = "Commit and push", icon = "arrow-up", shortcut = "cmd+shift+enter", on_click = … },
---   { label = "Amend last commit", on_click = … } } }`
-
 local Button = require("@self/button")
 local Icon = require("@self/icon")
 local Menu = require("@self/menu")
@@ -15,7 +5,6 @@ local Kbd = require("@self/kbd")
 local FadeText = require("@self/fade_text")
 local locale = require("@self/locale")
 
--- (Its words may be messages, `ui.t`, drawn as they are.)
 export type Item = {
 	label: string | Message,
 	icon: Icon.Name?,
@@ -32,7 +21,6 @@ export type Props = {
 	tone: Button.Tone?,
 	size: Button.Size?,
 	disabled: (boolean | () -> boolean)?,
-	-- What assistive technology calls the chevron.
 	menu_label: (string | Message)?,
 }
 
@@ -54,7 +42,6 @@ return ui.component(function(props: Props): Node
 		local d = props.disabled
 		return if type(d) == "function" then d() else d == true
 	end
-	-- Inside the halves: the row round them clips anything outside.
 	local ring: Styles = { outline = "$zeron.focus.width", outline_color = "$zeron.focus.ring", outline_offset = -2 }
 	local face: Button.Props = {
 		tone = tone,
@@ -62,7 +49,6 @@ return ui.component(function(props: Props): Node
 		disabled = props.disabled,
 		on_click = props.on_click,
 		focus = ring,
-		-- Square: the row round both halves rounds and clips them.
 		rounded = 0,
 	}
 	for _, c in ipairs(props :: any) do
@@ -113,18 +99,14 @@ return ui.component(function(props: Props): Node
 	return ui.row {
 		shrink = 0,
 		items = "center",
-		-- One control: its corner (the size's), clipping both halves.
 		rounded = RADIUS[size],
 		overflow = "hidden",
 		Button(face),
-		-- The seam: the label's ink, faint, inset from the ends.
 		ui.div {
 			w = 1,
 			h = SQUARE[size],
 			shrink = 0,
 			relative = true,
-			-- Behind it, the tone's own fill, so the two halves read as one
-			-- (dimmed with them).
 			bg = FILL[tone],
 			opacity = function()
 				return if off() then 0.4 else 1

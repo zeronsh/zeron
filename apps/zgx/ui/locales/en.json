@@ -75,7 +75,7 @@
       "name_taken_file": "This folder already has a file named \"{name}\"",
       "into_itself": "A folder can't go inside itself",
       "open_new_tab": "Open in New Tab",
-      "reveal": "Reveal in Finder",
+      "reveal": "Reveal in {platform, select, linux {File Manager} windows {Explorer} other {Finder}}",
       "new_file": "New File…",
       "new_folder": "New Folder…",
       "add_to_chat": "Add to Chat",
@@ -241,7 +241,7 @@
       "fit": "Fit",
       "actual_size": "Actual Size",
       "copy_path": "Copy Path",
-      "reveal": "Reveal in Finder",
+      "reveal": "Reveal in {platform, select, linux {File Manager} windows {Explorer} other {Finder}}",
       "open_in_editor": "Open in Editor",
       "find": "Find",
       "deleted_on_disk": "Deleted on disk",
@@ -562,7 +562,7 @@
       "image_copied": "Image copied",
       "copy_failed": "Couldn't copy the image",
       "path_copied": "Path copied",
-      "reveal_failed": "Couldn't show it in Finder",
+      "reveal_failed": "Couldn't show it in {platform, select, linux {File Manager} windows {Explorer} other {Finder}}",
       "image": "Image",
       "image_named": "Image {name}",
       "previous": "Previous image",
@@ -574,7 +574,7 @@
       "copy_image": "Copy image",
       "copy_image_menu": "Copy Image",
       "copy_path": "Copy Path",
-      "show_in_finder": "Show in Finder",
+      "show_in_finder": "Show in {platform, select, linux {File Manager} windows {Explorer} other {Finder}}",
       "not_shown_named": "{name} couldn't be shown",
       "not_shown": "The picture couldn't be shown",
       "gone": "Its file has gone.",
@@ -801,7 +801,7 @@
       "copy_image": "Copy image",
       "copy_image_menu": "Copy Image",
       "copy_path": "Copy Path",
-      "show_in_finder": "Show in Finder",
+      "show_in_finder": "Show in {platform, select, linux {File Manager} windows {Explorer} other {Finder}}",
       "open": "Open",
       "actions": "Picture actions"
     },
@@ -1022,7 +1022,7 @@
       "key_provider": "Provider",
       "key_body": "{agent} uses this key for {name} models.",
       "key_field": "API key",
-      "key_kept": "Stored on this Mac in {agent}'s settings.",
+      "key_kept": "Stored on this computer in {agent}'s settings.",
       "key_name_label": "Name",
       "key_name_placeholder": "Work, Personal…",
       "rename": "Rename",
@@ -1084,7 +1084,7 @@
       "copy_link": "Copy link",
       "copy_address": "Copy address",
       "copy_path": "Copy path",
-      "reveal": "Reveal in Finder",
+      "reveal": "Reveal in {platform, select, linux {File Manager} windows {Explorer} other {Finder}}",
       "copied_link": "Link copied",
       "link_not_ready": "This chat's link isn't ready yet"
     },
@@ -1695,7 +1695,7 @@
       },
       "couldnt_switch": "Couldn't switch accounts",
       "cloud": "Cloud",
-      "cloud_key_kept": "Kept in Zeron's vault for Cloud, never on this Mac. Every Cloud machine uses it from its next turn, wherever no sign-in is in use.",
+      "cloud_key_kept": "Kept in Zeron's vault for Cloud, never on this computer. Every Cloud machine uses it from its next turn, wherever no sign-in is in use.",
       "zeron_mcp_only": {
         "label": "Only Zeron's MCP servers",
         "description": "Hide {name}'s own MCP servers and connectors, so it uses the ones in Settings → MCP without duplicates or extra tokens.",
@@ -1742,7 +1742,7 @@
     "projects": {
       "title": "Projects",
       "description": "The folders your sessions work in, on each of your devices.",
-      "terms": "projects folders repositories repos rename remove delete forget finder icon emoji color picture",
+      "terms": "projects folders repositories repos rename remove delete forget finder file manager explorer icon emoji color picture",
       "yours": {
         "label": "Your projects",
         "terms": "folders paths devices sessions"
@@ -1768,7 +1768,7 @@
       "icon_of": "Change icon for {name}",
       "change_icon": "Change icon…",
       "change_icon_tip": "Change icon",
-      "show": "Show in Finder",
+      "show": "Show in {platform, select, linux {File Manager} windows {Explorer} other {Finder}}",
       "remove": "Remove…",
       "remove_title": "Remove “{name}”?",
       "remove_sessions": "{n, plural, one {Its session is deleted for good, on every device.} other {Its # sessions are deleted for good, on every device.}}",
@@ -3504,7 +3504,7 @@
         "saved": "Saved",
         "failed": "Couldn’t download",
         "failed_why": "Couldn’t download: {why}",
-        "show": "Show in Finder",
+        "show": "Show in {platform, select, linux {File Manager} windows {Explorer} other {Finder}}",
         "dismiss": "Dismiss {name}",
         "saving": "Saving…"
       },
@@ -3617,7 +3617,7 @@
       "not_made": "{name} couldn't be made",
       "cant_delete": "Files can't be deleted here",
       "not_deleted": "{name} couldn't be deleted",
-      "not_revealed": "{name} couldn't be shown in Finder",
+      "not_revealed": "{name} couldn't be shown in {platform, select, linux {File Manager} windows {Explorer} other {Finder}}",
       "not_opened": "{name} couldn't be opened"
     }
   },

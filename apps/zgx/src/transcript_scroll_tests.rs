@@ -1,13 +1,3 @@
-//! Scrolling up a long chat from its end passes through every message: a
-//! trackpad's steps, one a refresh, with the window's spare time building rows
-//! ahead of the view as Zeron.app's does, move what shows by each step and no
-//! more. (Nov 10, beta.4: scrolling up from the end of one chat skipped past a
-//! message in one frame, every time, until a send; scrolling back down showed
-//! it. Not reproduced here: these hold the ways it was looked for.) On a long
-//! working chat (ui/long_chat_fixture.luau's texts, its rows built by
-//! src/chat.rs as the engine's entries are): replies of markdown, tables and
-//! work far taller than the list's estimate for a row not yet measured.
-
 use std::path::PathBuf;
 
 use serde_json::{Value as Json, json};
@@ -17,7 +7,6 @@ fn ui() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("ui")
 }
 
-/// Each text in the transcript's view, by its words: its top.
 pub(crate) fn shown(app: &mut TestApp) -> Vec<(String, f32)> {
     let view = app.bounds("transcript");
     let tree = app.tree();
@@ -45,8 +34,6 @@ pub(crate) fn shown(app: &mut TestApp) -> Vec<(String, f32)> {
     out
 }
 
-/// How far what shows moved between two looks (the median of the texts seen
-/// in both), and how many were seen in both.
 pub(crate) fn moved(before: &[(String, f32)], after: &[(String, f32)]) -> (Option<f32>, usize) {
     let mut deltas: Vec<f32> = before
         .iter()
@@ -57,7 +44,6 @@ pub(crate) fn moved(before: &[(String, f32)], after: &[(String, f32)]) -> (Optio
     (deltas.get(n / 2).copied(), n)
 }
 
-/// The fixture's long texts (`local NAME = [[…]]` in ui/long_chat_fixture.luau).
 fn texts() -> std::collections::HashMap<String, String> {
     let source = std::fs::read_to_string(ui().join("long_chat_fixture.luau")).unwrap();
     let mut out = std::collections::HashMap::new();
@@ -72,13 +58,9 @@ fn texts() -> std::collections::HashMap<String, String> {
     out
 }
 
-/// The same chat as the host builds it from the engine's entries
-/// (src/chat.rs): thoughts, commands and texts as a reply's parts.
 fn built_chat(turns: usize) -> Value {
     built_chat_keyed(turns, None)
 }
-/// `built_chat`, with prompt `rekey.0` under another id (a row the host
-/// publishes again under a new one).
 fn built_chat_keyed(turns: usize, rekey: Option<(usize, String)>) -> Value {
     let t = texts();
     let prompts = [
@@ -131,27 +113,15 @@ fn built_chat_keyed(turns: usize, rekey: Option<(usize, String)>) -> Value {
     Value::List(rows.into())
 }
 
-/// What happens to the chat as the reader scrolls (a synced chat's host
-/// publishing it), besides the scroll.
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Meanwhile {
-    /// Nothing.
     Nothing,
-    /// Published again, the same rows built anew, every other step.
     Republished,
-    /// Published again every other step, a prompt far above under a new id
-    /// each time.
     Rekeyed,
-    /// Opened with its newest 40 rows; the rest arrive with the first step.
     HistoryOnFirstStep,
-    /// Published once without its last two rows, then whole again, with the
-    /// first step.
     LastRowsDroppedOnce,
 }
 
-/// Scrolled `step` points up each refresh from the chat's end, what shows moves
-/// down by the step each time (a synced chat's, never more), and the person's
-/// prompt between the last two replies passes through the view.
 fn scroll_up_through(step: f32, meanwhile: Meanwhile) {
     let fixture = ui().join("chat_fixture.luau");
     let mut app = TestApp::with_spare_time(move |runtime| ScriptHost::new(runtime, fixture));
@@ -175,9 +145,6 @@ fn scroll_up_through(step: f32, meanwhile: Meanwhile) {
         app.frame();
     }
     let node = app.find("transcript").expect("the transcript");
-    // Up a way and back down to the end, building and keeping rows, then a
-    // while at the end: the window's frames stop and its lists let go of what
-    // they kept (`zgx::spare::KEPT_REST`), so the next scroll is a first move.
     for dy in [-40., 40.] {
         for _ in 0..if dy < 0. { 60 } else { 90 } {
             zgx_script::driver::wheel(&mut app.ui, node, 0., dy, None);
@@ -193,7 +160,6 @@ fn scroll_up_through(step: f32, meanwhile: Meanwhile) {
     app.frames(5);
     let mut seen_prompt = false;
     let mut jumps = Vec::new();
-    // (Far enough up to pass the prompt between the last two replies.)
     for i in 0..(2400. / step) as usize {
         let before = shown(&mut app);
         seen_prompt |= before
@@ -212,8 +178,6 @@ fn scroll_up_through(step: f32, meanwhile: Meanwhile) {
         {
             messages.set(chat);
         }
-        // A step, then the window's refresh: its spare time first, then its
-        // frame.
         zgx_script::driver::wheel(&mut app.ui, node, 0., -step, None);
         if i == 0 {
             match meanwhile {
@@ -235,9 +199,6 @@ fn scroll_up_through(step: f32, meanwhile: Meanwhile) {
         app.frame();
         let after = shown(&mut app);
         let (d, n) = moved(&before, &after);
-        // A skip: what showed went out of view, or moved more than the step.
-        // (With nothing else going on, exactly the step. A synced chat's
-        // republish may take a step back to the end it holds: no skip.)
         let skipped = match d {
             None => true,
             Some(d) if meanwhile == Meanwhile::Nothing => (d - step).abs() > 1.,

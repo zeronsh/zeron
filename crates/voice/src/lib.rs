@@ -1,5 +1,3 @@
-//! Desktop-local speech recognition (transcribe.cpp, one model from
-//! `models.json`). No engine, document, RPC or audio persistence.
 use anyhow::{Context, Result, bail};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use sha2::{Digest, Sha256};
@@ -21,20 +19,15 @@ pub struct Artifact {
     pub name: String,
     pub size: u64,
     pub sha256: String,
-    /// "language": the language-ID model a model that can't tell the
-    /// language itself is given. (None: the weights.)
     #[serde(default)]
     pub role: Option<String>,
-    /// Where it comes from when not the model's own repository.
     #[serde(default)]
     pub repository: Option<String>,
     #[serde(default)]
     pub revision: Option<String>,
 }
-/// One model Zeron can download: pinned bytes, where they come from, what they speak.
 #[derive(serde::Deserialize, Clone)]
 pub struct Manifest {
-    /// Its folder under `<data>/models`.
     pub id: String,
     pub name: String,
     pub repository: String,
@@ -42,29 +35,20 @@ pub struct Manifest {
     pub source: String,
     pub license: String,
     pub languages: Vec<String>,
-    /// The weights (the first file) and what they need beside them.
     pub files: Vec<Artifact>,
-    /// Its makers' marks, as Settings shows them (ds.Mark names): the base
-    /// model's maker first.
     #[serde(default)]
     pub marks: Vec<String>,
-    /// About what it holds in memory while loaded (measured on the CPU).
     #[serde(default)]
     pub memory: u64,
-    /// Much slower where it runs on the CPU (Linux, Windows).
     #[serde(default)]
     pub cpu_slow: bool,
 }
-/// The models on offer, the default first.
 pub fn models() -> Vec<Manifest> {
     serde_json::from_str(include_str!("../models.json")).expect("pinned model list")
 }
-/// The default model.
 pub fn manifest() -> Manifest {
     models().swap_remove(0)
 }
-/// The model a folder holds: the one its name is the id of (each lives in
-/// `<data>/models/<id>`). None for any other folder.
 pub fn model_for(dir: &Path) -> Option<Manifest> {
     let id = dir.file_name().and_then(|n| n.to_str())?;
     models().into_iter().find(|m| m.id == id)
@@ -81,10 +65,6 @@ pub fn download(dir: &Path, cancel: &AtomicBool, progress: impl FnMut(u64)) -> R
         .download(dir, cancel, progress)
 }
 
-/// Whether this computer's processor runs the models: on x86-64 they're
-/// built for AVX2, FMA, F16C and BMI2 (most since 2013, not every Celeron or
-/// Pentium: Gemini Lake and Jasper Lake have none of them), and would crash
-/// the app without them.
 pub fn cpu_supported() -> bool {
     #[cfg(target_arch = "x86_64")]
     {
@@ -99,10 +79,7 @@ pub fn cpu_supported() -> bool {
 pub const CPU_UNSUPPORTED: &str =
     "This computer's processor can't run speech models (they need AVX2).";
 
-/// Models Zeron no longer offers, by folder.
 const RETIRED: &[&str] = &["parakeet-tdt-0.6b-v3-int8"];
-/// Frees what retired models take in `models` (Parakeet v3: 670 MB). Whoever
-/// had one is offered the current model on their next dictation, as anyone is.
 pub fn retire_old_models(models: &Path) {
     for id in RETIRED {
         let dir = models.join(id);
@@ -116,25 +93,18 @@ impl Manifest {
     pub fn size(&self) -> u64 {
         self.files.iter().map(|f| f.size).sum()
     }
-    /// Downloaded and verified: each file was hashed as it arrived, and
-    /// `verified` names the revision they matched.
     pub fn installed(&self, dir: &Path) -> bool {
         self.files
             .iter()
             .all(|f| std::fs::metadata(dir.join(&f.name)).is_ok_and(|m| m.len() == f.size))
             && std::fs::read_to_string(dir.join("verified")).is_ok_and(|r| r == self.marker())
     }
-    /// What `verified` says once every file matched its pin: each file's
-    /// SHA-256 and name, so a pin changed on any of them verifies again.
     pub fn marker(&self) -> String {
         self.files
             .iter()
             .map(|f| format!("{}  {}\n", f.sha256, f.name))
             .collect()
     }
-    /// Called only on a worker. Temporary files never establish readiness.
-    /// A file already here that matches its pin is kept (an earlier attempt
-    /// stopped after it); a cancelled download leaves nothing behind.
     pub fn download(
         &self,
         dir: &Path,
@@ -239,8 +209,6 @@ async fn cancelled(cancel: &AtomicBool) {
 
 pub struct Recognizer {
     session: transcribe_cpp::Session,
-    /// For a model that can't tell the language itself: who tells it, the
-    /// model's languages, and the person's among them, the likeliest first.
     language: Option<(transcribe_cpp::LangIdSession, Vec<String>, Vec<String>)>,
 }
 impl Recognizer {
@@ -249,7 +217,6 @@ impl Recognizer {
             bail!(CPU_UNSUPPORTED)
         }
         let m = model_for(dir).context("No such speech model")?;
-        // Hashed once, at download: a load reads only what it needs.
         if !m.installed(dir) {
             bail!("Model is damaged. Remove it in Settings and download again.")
         }
@@ -273,8 +240,6 @@ impl Recognizer {
             )),
             None => None,
         };
-        // After the first load, so it runs before the C++ statics this load
-        // made (exit runs its handlers newest first).
         static AT_EXIT: std::sync::Once = std::sync::Once::new();
         AT_EXIT.call_once(|| unsafe {
             atexit(release_at_exit);
@@ -284,8 +249,6 @@ impl Recognizer {
     pub fn transcribe(&mut self, samples: Vec<f32>, rate: u32) -> Result<String> {
         self.transcribe_until(samples, rate, &Cancel::new())
     }
-    /// As `transcribe`, and `cancel` stops it mid-decode (language ID's
-    /// too): it returns at once.
     pub fn transcribe_until(
         &mut self,
         samples: Vec<f32>,
@@ -318,10 +281,6 @@ impl Recognizer {
             .map(|r| r.text.trim().to_owned())
             .map_err(|_| anyhow::anyhow!("Could not transcribe this recording"))
     }
-    /// The language of the whole recording: what language ID hears among
-    /// all the model speaks, when it's sure; else the likeliest of the
-    /// person's own (their system's that the model speaks, in its order);
-    /// else the first of those. (None: the model tells by itself.)
     fn language(&mut self, pcm: &[f32]) -> Option<String> {
         let (detect, all, mine) = self.language.as_mut()?;
         let all = transcribe_cpp::LangIdOptions {
@@ -348,8 +307,6 @@ impl Recognizer {
     }
 }
 
-/// The languages of `locales` (BCP 47, preferred first) that `supported`
-/// has, once each; English when none.
 fn spoken(locales: impl IntoIterator<Item = String>, supported: &[String]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for locale in locales {
@@ -368,20 +325,14 @@ fn spoken(locales: impl IntoIterator<Item = String>, supported: &[String]) -> Ve
     out
 }
 
-/// How sure language ID must be to override the person's own languages.
 const SURE: f32 = 0.8;
 
-/// Below this, a sample is silence: no microphone is that quiet while it hears a room.
 const SILENT: f32 = 0.0001;
 
 struct Audio {
-    /// Only the audio callback touches this until the stream is dropped.
     samples: Mutex<Vec<f32>>,
-    // Outside the lock: the capture loop polls these every 10 ms and must
-    // never make the real-time callback's `try_lock` drop a buffer.
     failed: AtomicBool,
     full: AtomicBool,
-    /// The microphone delivered its first real sound.
     heard: AtomicBool,
 }
 impl Audio {
@@ -394,8 +345,6 @@ impl Audio {
         }
     }
 }
-/// Loudest RMS since the UI last read it. Non-negative `f32` bit patterns sort
-/// like their values, so `fetch_max` keeps the peak without a lock.
 fn meter<T: cpal::Sample>(data: &[T], channels: usize, level: &AtomicU32)
 where
     f32: cpal::FromSample<T>,
@@ -434,15 +383,12 @@ where
         }
     }
 }
-/// A microphone the user can choose: a stable identifier and a display name.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InputDevice {
     pub id: String,
     pub name: String,
 }
 
-/// Every input device the default host reports. Enumeration can block on the
-/// audio server, so call it off the UI thread.
 pub fn input_devices() -> Vec<InputDevice> {
     let Ok(devices) = cpal::default_host().input_devices() else {
         return Vec::new();
@@ -460,10 +406,6 @@ pub fn input_devices() -> Vec<InputDevice> {
     devices
 }
 
-/// What to show for a device. WASAPI's `name()` is the endpoint description
-/// ("Microphone", "Line"), the same for every device of that kind; the
-/// friendly name that includes the hardware ("Microphone (Realtek Audio)") is
-/// kept by cpal as the first extended line when it differs.
 fn display_name(description: &cpal::DeviceDescription) -> String {
     friendly(description.name(), description.extended())
 }
@@ -475,7 +417,6 @@ fn friendly(name: &str, extended: &[String]) -> String {
         .map_or_else(|| name.to_owned(), |line| line.trim().to_owned())
 }
 
-/// Two devices with the same name stay tell-apart-able: "Mic", "Mic (2)".
 fn disambiguate(devices: &mut [InputDevice]) {
     let names: Vec<String> = devices.iter().map(|d| d.name.clone()).collect();
     for (i, device) in devices.iter_mut().enumerate() {
@@ -486,7 +427,6 @@ fn disambiguate(devices: &mut [InputDevice]) {
     }
 }
 
-/// The id of the device the system currently records from by default.
 pub fn default_input_device() -> Option<String> {
     Some(
         cpal::default_host()
@@ -497,8 +437,6 @@ pub fn default_input_device() -> Option<String> {
     )
 }
 
-/// The chosen device when it is connected (and whether it is), the system
-/// default otherwise.
 fn input_device(id: Option<&str>) -> Option<(cpal::Device, bool)> {
     let host = cpal::default_host();
     id.and_then(|id| id.parse::<cpal::DeviceId>().ok())
@@ -507,9 +445,6 @@ fn input_device(id: Option<&str>) -> Option<(cpal::Device, bool)> {
         .or_else(|| Some((host.default_input_device()?, false)))
 }
 
-/// The chosen microphone, found by the last recording. Finding it again
-/// costs time before the first sample; its configuration is asked each time
-/// (the system's audio settings may have changed it).
 static OPENED: Mutex<Option<(String, cpal::Device)>> = Mutex::new(None);
 
 pub struct Capture {
@@ -546,8 +481,6 @@ impl Capture {
         let a = audio.clone();
         let e = audio.clone();
         let err = move |_| e.failed.store(true, Ordering::Release);
-        // Preserve the device's native configuration; convert every CPAL
-        // sample representation through the same bounded mono callback.
         macro_rules! stream {
             ($sample:ty) => {
                 device.build_input_stream(
@@ -603,8 +536,6 @@ pub enum Event {
     Final(String),
     Failed(String),
 }
-/// A session's cancel: the capture loop reads it, and a decode under way
-/// (the model's and language ID's) stops on it.
 type Cancel = transcribe_cpp::CancelToken;
 struct Job {
     dir: std::path::PathBuf,
@@ -614,11 +545,8 @@ struct Job {
     device: Option<String>,
     events: std::sync::mpsc::SyncSender<Event>,
 }
-// Capture owns its stream on a separate thread. Model loading and inference
-// remain serialized on WORKER, including after the user cancels native work.
 trait Recording {
     fn ended(&self) -> bool;
-    /// Real sound has arrived: what is said from now on is kept.
     fn flowing(&self) -> bool;
     fn finish(self) -> Result<(Vec<f32>, u32)>;
 }
@@ -634,7 +562,6 @@ impl Recording for Capture {
     }
 }
 
-/// The longest "Listening" waits for a first sound.
 const WARM_UP: Duration = Duration::from_millis(600);
 
 fn record<C: Recording>(
@@ -645,9 +572,6 @@ fn record<C: Recording>(
         return Ok(None);
     }
     let capture = start()?;
-    // A microphone delivers its first sound some 150 ms after it opens, and
-    // words said before it are lost: "Listening" waits for that sound, or
-    // for WARM_UP in a silent room. Stop/cancel may arrive meanwhile.
     let opened = Instant::now();
     while !capture.flowing()
         && opened.elapsed() < WARM_UP
@@ -674,7 +598,7 @@ fn record<C: Recording>(
     if job.cancel.is_cancelled() {
         return Ok(None);
     }
-    let audio = capture.finish()?; // Close the microphone before waiting for the model.
+    let audio = capture.finish()?;
     let _ = job.events.try_send(Event::Finalizing);
     Ok(Some(audio))
 }
@@ -695,8 +619,6 @@ where
         let capture = std::thread::Builder::new()
             .name("dictation-capture".into())
             .spawn_scoped(scope, || record(job, start))?;
-        // If native loading unwinds, scope teardown still has to close capture
-        // before joining it. Normal cancellation uses the same signal.
         struct CancelOnDrop<'a>(&'a Cancel);
         impl Drop for CancelOnDrop<'_> {
             fn drop(&mut self) {
@@ -705,8 +627,6 @@ where
         }
         let _close_capture = CancelOnDrop(&job.cancel);
         let model = load();
-        // A load failure must stop capture even if the user has not pressed Stop.
-        // Keep the admission guard until the stream has actually been dropped.
         if model.is_err() {
             job.cancel.cancel();
         }
@@ -726,8 +646,6 @@ where
 }
 
 static BUSY: AtomicBool = AtomicBool::new(false);
-// The command owns admission through capture teardown and uninterruptible
-// native work. Queue failure also releases it, so rapid retries cannot wedge it.
 struct BusyGuard;
 impl BusyGuard {
     fn acquire() -> Result<Self> {
@@ -746,21 +664,13 @@ impl Drop for BusyGuard {
     }
 }
 enum Command {
-    /// (The admission is none only in tests: it is process-wide.)
     Transcribe(Job, Option<BusyGuard>),
-    /// How long to keep the model changed: look again.
     Keep,
-    /// Lets the loaded model go if `which` says so (its folder), and answers
-    /// once its weights are gone: a loaded model maps its file, which Windows
-    /// won't delete while it is mapped.
     Unload(std::sync::mpsc::SyncSender<()>, Which),
 }
-/// Which loaded model `Command::Unload` lets go.
 enum Which {
     Any,
-    /// This one (it's being removed).
     Only(PathBuf),
-    /// Any but this one (it's now the one in use).
     Except(PathBuf),
 }
 impl Which {
@@ -774,15 +684,9 @@ impl Which {
 }
 static WORKER: std::sync::OnceLock<std::sync::mpsc::SyncSender<Command>> =
     std::sync::OnceLock::new();
-/// How long the worker keeps a model after a dictation, in ms (0: released
-/// at once; ALWAYS: while Zeron is open).
 static KEEP_MS: AtomicU64 = AtomicU64::new(300_000);
 const ALWAYS: u64 = u64::MAX;
 
-/// Keep the model loaded this long after a dictation (zero: released at
-/// once; `None`: while Zeron is open). Reloading costs well under a second
-/// from the disk's cache, seconds from a cold one; a model held costs its
-/// memory.
 pub fn keep_ready(time: Option<Duration>) {
     let ms = time.map_or(ALWAYS, |t| (t.as_millis() as u64).min(ALWAYS - 1));
     KEEP_MS.store(ms, Ordering::Release);
@@ -791,9 +695,7 @@ pub fn keep_ready(time: Option<Duration>) {
     }
 }
 
-/// What the worker transcribes with: a model loaded from its folder.
 trait Model {
-    /// Stops mid-decode once `cancel` is.
     fn transcribe(&mut self, samples: Vec<f32>, rate: u32, cancel: &Cancel) -> Result<String>;
 }
 impl Model for Recognizer {
@@ -802,8 +704,6 @@ impl Model for Recognizer {
     }
 }
 
-/// The worker: one job at a time, the model kept between them for `keep`
-/// after the last, one model in memory at a time.
 fn serve<C: Recording, M: Model>(
     rx: std::sync::mpsc::Receiver<Command>,
     keep: &AtomicU64,
@@ -838,19 +738,15 @@ fn serve<C: Recording, M: Model>(
             Err(_) => break,
         };
         if EXITING.load(Ordering::Acquire) {
-            // (Queued as Zeron quits: it ends before it starts.)
             job.cancel.cancel();
         }
         *running.lock().unwrap_or_else(|e| e.into_inner()) = Some(job.cancel.clone());
-        // A native panic must not take down the worker, and with it every
-        // later session, until the app restarts.
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             run_job(
                 &job,
                 || start(&job),
                 || {
                     if cached.as_ref().is_none_or(|(path, _)| *path != job.dir) {
-                        // One model in memory at a time: the other goes first.
                         cached = None;
                         let model = load(&job.dir).context(
                             "Could not load the model. Remove it in Settings and download again.",
@@ -879,8 +775,6 @@ fn serve<C: Recording, M: Model>(
                 let _ = job.events.try_send(Event::Final(text));
             }
             Ok(None) => {}
-            // Keep loaded weights: a microphone or recording error says
-            // nothing about the model.
             Err(e) => {
                 let _ = job.events.try_send(Event::Failed(e.to_string()));
             }
@@ -894,8 +788,6 @@ pub struct Session {
     events: std::sync::mpsc::Receiver<Event>,
 }
 impl Session {
-    /// `device` is an [`InputDevice::id`]; `None` or a disconnected device
-    /// records from the system default.
     pub fn start(dir: std::path::PathBuf, device: Option<String>) -> Result<Self> {
         let admission = BusyGuard::acquire()?;
         let sender = WORKER.get_or_init(|| {
@@ -944,8 +836,6 @@ impl Session {
     pub fn finish(&mut self) {
         self.stop.store(true, Ordering::Release);
     }
-    /// Peak microphone RMS (0–1) since the previous call. Level only; the
-    /// samples themselves stay on the worker.
     pub fn take_level(&self) -> f32 {
         f32::from_bits(self.level.swap(0, Ordering::Relaxed))
     }
@@ -959,18 +849,10 @@ pub fn busy() -> bool {
     BUSY.load(Ordering::Acquire)
 }
 
-/// Zeron is exiting: no model stays loaded after a job.
 static EXITING: AtomicBool = AtomicBool::new(false);
-/// The job the worker runs now: its cancel, for `release_models`.
 type Running = Mutex<Option<Cancel>>;
 static RUNNING: Running = Mutex::new(None);
 
-/// Frees the loaded model before the process goes: a decode under way stops,
-/// the worker lets the model go, and this waits for it (2 s at most). On
-/// macOS, Metal's device is a C++ static whose destructor, at exit, aborts
-/// the app if a model still holds its buffers. Runs at exit by itself
-/// (registered after the first load, so before that destructor); call it
-/// too where the app knows it's quitting.
 pub fn release_models() {
     EXITING.store(true, Ordering::Release);
     if let Some(worker) = WORKER.get() {
@@ -978,14 +860,12 @@ pub fn release_models() {
     }
 }
 fn release(worker: &std::sync::mpsc::SyncSender<Command>, running: &Running, within: Duration) {
-    // A recording under way ends (nothing comes of it), a decode stops.
     if let Some(job) = running.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
         job.cancel();
     }
     let until = Instant::now() + within;
     let (done, released) = std::sync::mpsc::sync_channel(1);
     let mut command = Command::Unload(done, Which::Any);
-    // (A job may be queued ahead: Zeron exiting, it ends before it starts.)
     loop {
         match worker.try_send(command) {
             Ok(()) => break,
@@ -1005,8 +885,6 @@ unsafe extern "C" {
     fn atexit(callback: extern "C" fn()) -> i32;
 }
 
-/// The model in `dir` is being removed: its weights go, if they're the ones
-/// loaded, and this waits (briefly) until they are. Another model stays.
 pub fn unload(dir: &Path) {
     if let Some(worker) = WORKER.get() {
         let (done, unloaded) = std::sync::mpsc::sync_channel(1);
@@ -1019,8 +897,6 @@ pub fn unload(dir: &Path) {
     }
 }
 
-/// The model in `dir` is now the one in use: any other loaded goes at once
-/// (after a dictation under way), without waiting for it.
 pub fn use_model(dir: &Path) {
     if let Some(worker) = WORKER.get() {
         let (done, _) = std::sync::mpsc::sync_channel(1);
@@ -1045,7 +921,6 @@ mod tests {
                 "Microphone"
             }
         );
-        // Never swapped for an unrelated extended line.
         assert_eq!(friendly("Line", &["Driver 1.2".to_owned()]), "Line");
         assert_eq!(friendly("USB Mic", &[]), "USB Mic");
     }
@@ -1109,9 +984,7 @@ mod tests {
         assert_eq!(download_size(), 740363168);
         let dir = Path::new("models/cohere-transcribe-q5");
         assert_eq!(model_for(dir).unwrap().name, "Cohere Transcribe");
-        // Any other folder is no model's, not the default's.
         assert!(model_for(Path::new("models/parakeet-tdt-0.6b-v3-int8")).is_none());
-        // A model that can't tell the language hears the person's own.
         let cohere = model_for(dir).unwrap().languages;
         let locales = ["fr-FR", "en_GB.UTF-8", "fr-CA", "uk-UA"].map(String::from);
         assert_eq!(spoken(locales, &cohere), ["fr", "en"]);
@@ -1133,9 +1006,6 @@ mod tests {
     }
     #[test]
     fn files_already_verified_are_kept_not_fetched_again() {
-        // A download that stopped after its first file: retried, that file
-        // is kept as it matches its pin, and only what's missing is fetched
-        // (here nothing: no network is touched).
         let root = tempfile::tempdir().unwrap();
         let bytes = b"weights".as_slice();
         let m = Manifest {
@@ -1158,7 +1028,6 @@ mod tests {
             .unwrap();
         assert_eq!(seen, bytes.len() as u64);
         assert!(m.installed(&dir));
-        // A pin changed on any file verifies again.
         let mut changed = m.clone();
         changed.files[0].sha256 = "0".repeat(64);
         assert!(!changed.installed(&dir));

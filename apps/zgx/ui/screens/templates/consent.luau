@@ -1,29 +1,4 @@
 --!strict
--- Installing someone else's template: what it is, who signed it, that its
--- signature checks out, and plainly what it can do: a template is Zeron's
--- own code, so it runs with everything Zeron can. Its window is its own
--- (ui/template_consent.luau): no plugin and no template runs there, and
--- only that window can install anything (`templates.decide`), so nothing
--- standing in for Zeron's screens can say yes on your behalf.
---
--- The host publishes what to show as `template_consent`:
---   { item = Pending?, busy = boolean, error = string? }
--- (a package as the engine lists it waiting: `pending, id, name,
--- description, version, zeron_version, key, files, ignored, hash, source,
--- from = { kind, url?, ref? } (where it came from: a file, a link),
--- author = { kind = "you" | "verified" | "unknown", username?, reason? }`)
--- and answers `templates.decide { pending, allow, hash }` (the hash it was
--- shown: a package that changed meanwhile isn't installed).
---
--- An unsigned or changed package never gets here: the engine refuses it on
--- import. So the signature line always says it checks out; who signed it is
--- the question.
---
--- Keeping a template in preview (`item.keep`, the template's id: one an
--- agent made, changed or switched to, or signed by "you" and never kept)
--- shows the same sheet, as a keep: `templates.decide { keep, allow, hash }`,
--- `hash` the digest of its files as shown (src/plugins/preview.rs). Kept,
--- it runs with Zeron's powers until its files change.
 
 local ds = require("@ds")
 local words = require("@screens/plugins/words")
@@ -36,7 +11,6 @@ local function item(): any
 	return consent:get().item
 end
 
--- Who signed it, as Zeron's directory knows the key.
 local function signer(it: any): Node
 	local kind = it.author and it.author.kind
 	if kind == "you" then
@@ -47,7 +21,6 @@ local function signer(it: any): Node
 	return ds.Badge { ui.t("plugins.words.unverified"), tone = "warning", icon = "danger-triangle" }
 end
 
--- Whom the warning names (read now: in a function, it follows the locale).
 local function whom(it: any): string
 	local kind = it.author and it.author.kind
 	if kind == "verified" then
@@ -58,13 +31,11 @@ local function whom(it: any): string
 	return ui.t("templates.consent.whom_unknown"):get()
 end
 
--- The signing key, short: enough to tell two apart.
 local function short(key: string?): string
 	local k = key or ""
 	return if #k > 12 then `{string.sub(k, 1, 12)}…` else k
 end
 
--- A line of facts: its glyph, its words, and the words under them.
 local function fact(icon: string, title: string | Message, detail: (string | Message)?, tone: string?): Node
 	return ui.row {
 		w_full = true,
@@ -162,8 +133,6 @@ local function body(key: string): Node
 			then ds.Callout {
 				tone = "warning",
 				title = ui.t("plugins.words.unverified"),
-				-- (The host's reason as it gives it; else Zeron's words, with
-				-- where it came from.)
 				body = (it.author and it.author.reason) or (function(): any
 					local where = words.where(it.from)
 					return if where
@@ -253,12 +222,7 @@ function M.View(): Node
 		w_full = true,
 		h_full = true,
 		p = "$space.6",
-		-- (Its window's title bar, with the window's buttons, above.)
 		pt = "$space.7",
-		-- One package's sheet, swapped for the next one's (or none): keyed by
-		-- which package, as what, and who signed it, so it's built again only
-		-- when there's something new to read. (The sheet is read once, as a
-		-- whole: a decision is made on what was shown.)
 		ui.presence(function(): string
 			local s = consent:get()
 			local it = s.item

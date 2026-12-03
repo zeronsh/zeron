@@ -4,10 +4,6 @@ import { decodeFrame, encodeFrame, FRAME, type Frame } from "../../src/chat-fram
 import { getMeta, headSeq, logStats, rowsAfter, setMeta } from "../../src/chat-log";
 import { AUTH_USER_HEADER } from "../../src/env";
 
-/** What a ChatRoom push costs in billed SQLite rows, measured against the real
- * runtime: every statement's `rowsWritten` (which counts index entries), plus
- * `setAlarm`, which Cloudflare bills as a row. */
-
 const user = "writes-owner";
 const room = (name: string) => env.CHAT_ROOMS.get(env.CHAT_ROOMS.idFromName(`chat2/${name}`));
 
@@ -15,7 +11,6 @@ class Meter {
   statements: Array<{ sql: string; rows: number }> = [];
   alarms = 0;
   settle = () => {};
-  /** Billed rows since the last reset. */
   total(): number {
     this.settle();
     return this.statements.reduce((sum, s) => sum + s.rows, 0) + this.alarms;
@@ -27,10 +22,8 @@ class Meter {
   }
 }
 
-/** Wrap this DO instance's storage so every write lands in the meter. */
 const meter = async (name: string): Promise<Meter> => {
   const taken = new Meter();
-  // The object lives in the test isolate, so the closure sees the live meter.
   await runInDurableObject(room(name), (_instance, state) => {
     const sql = state.storage.sql;
     const exec = sql.exec.bind(sql);
@@ -93,8 +86,6 @@ const connect = async (name: string, device: string) => {
   };
 };
 
-/** A room created before the batch id lost its index, mid-life: the head only
- * in `meta`, as every existing room has it. */
 const seedLegacyRoom = (name: string, rows: number) =>
   runInDurableObject(room(name), (_instance, state) => {
     const sql = state.storage.sql;
@@ -116,7 +107,6 @@ describe("rows written per push", () => {
     const name = crypto.randomUUID();
     const taken = await meter(name);
     const host = await connect(name, "host");
-    // The first push pays one-off setup (first backup deadline, flush alarm).
     await host.push("first");
     taken.reset();
     const pushes = 100;
@@ -158,14 +148,12 @@ describe("rows written per push", () => {
     const host = await connect(name, "host");
     await host.push("first");
     for (let i = 0; i < 50; i++) await host.push(`batch-${i}`);
-    await runDurableObjectAlarm(room(name)); // first flush also inserts the meta keys
-    // A full cycle: pushes, the alarm they arm, the flush, re-arming for backup.
+    await runDurableObjectAlarm(room(name));
     taken.reset();
     const pushes = 50;
     for (let i = 0; i < pushes; i++) await host.push(`cycle-${i}`);
     await runDurableObjectAlarm(room(name));
     expect(taken.total() - pushes).toBe(4);
-    // Nothing changed since: the next alarm has nothing to flush.
     taken.reset();
     await runDurableObjectAlarm(room(name));
     taken.settle();
@@ -180,7 +168,6 @@ describe("a cheaper push is no weaker a push", () => {
     const first = await connect(name, "host");
     expect((await first.push("a")).header.seq).toBe(1);
     expect((await first.push("b")).header.seq).toBe(2);
-    // Stored head is deliberately behind: no flush has run.
     await runInDurableObject(room(name), (_instance, state) => {
       expect(getMeta(state.storage.sql, "headSeq")).toBeUndefined();
     });
@@ -282,7 +269,6 @@ describe("a cheaper push is no weaker a push", () => {
 });
 
 describe("rolling back past this release", () => {
-  /** What the previous release's appendRow computes. */
   const oldNextSeq = (sql: SqlStorage) => Number(getMeta(sql, "headSeq") ?? "0") + 1;
 
   it("the alarm brings the stored head current, so older code can't collide", async () => {

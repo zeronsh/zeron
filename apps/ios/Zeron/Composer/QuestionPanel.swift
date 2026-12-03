@@ -1,9 +1,5 @@
 import UIKit
 
-/// Replaces the composer while the agent asks questions: one glass card per
-/// question, large option rows, "Other…" free text, and a single-select
-/// auto-advance (220ms) so a 3-question form is three taps. A corner close
-/// answers nothing: the agent reads that the questions went unanswered.
 final class QuestionPanel: UIView, UITextFieldDelegate, UITextViewDelegate {
     var onSubmit: (([(questionId: String, labels: [String])]) -> Void)?
     var onHeightChange: (() -> Void)?
@@ -68,7 +64,6 @@ final class QuestionPanel: UIView, UITextFieldDelegate, UITextViewDelegate {
         nextButton.configuration = nextConfig
         nextButton.accessibilityIdentifier = "question-next"
         nextButton.addAction(UIAction { [weak self] _ in self?.advance() }, for: .touchUpInside)
-        // The model picker's close: a 36pt glass capsule, 13pt semibold xmark.
         var closeConfig = UIButton.Configuration.glass()
         closeConfig.image = UIImage(systemName: "xmark", withConfiguration: UIImage.SymbolConfiguration(pointSize: 13, weight: .semibold))
         closeConfig.baseForegroundColor = Palette.secondary
@@ -81,7 +76,6 @@ final class QuestionPanel: UIView, UITextFieldDelegate, UITextViewDelegate {
 
         let buttons = UIStackView(arrangedSubviews: [back, UIView(), nextButton])
         buttons.axis = .horizontal
-        // The header and question wrap clear of the corner close (8pt in, 36pt wide).
         func clearOfClose(_ label: UILabel) -> UIView {
             let row = UIView()
             label.translatesAutoresizingMaskIntoConstraints = false
@@ -102,8 +96,6 @@ final class QuestionPanel: UIView, UITextFieldDelegate, UITextViewDelegate {
         stack.setCustomSpacing(14, after: other)
         stack.translatesAutoresizingMaskIntoConstraints = false
         card.contentView.addSubview(stack)
-        // Pinned over the header's empty corner so the card keeps its layout,
-        // 8pt in so it is concentric with the card's 26pt radius.
         card.contentView.addSubview(close)
         NSLayoutConstraint.activate([
             card.topAnchor.constraint(equalTo: topAnchor),
@@ -123,7 +115,6 @@ final class QuestionPanel: UIView, UITextFieldDelegate, UITextViewDelegate {
 
     required init?(coder: NSCoder) { fatalError() }
 
-    /// Glass materializes in/out with the panel.
     func setGlassVisible(_ visible: Bool, animated: Bool) {
         Glass.setVisible(card, visible, animated: animated)
     }
@@ -134,7 +125,6 @@ final class QuestionPanel: UIView, UITextFieldDelegate, UITextViewDelegate {
         page = 0
         submitted = false
         picks = [:]
-        // Question ids arrive from agents and synced docs: never trap on a duplicate.
         custom = Dictionary(questions.map { ($0.id, $0.prefill ?? "") }, uniquingKeysWith: { first, _ in first })
         render()
     }
@@ -222,8 +212,6 @@ final class QuestionPanel: UIView, UITextFieldDelegate, UITextViewDelegate {
         UIView.transition(with: card, duration: 0.2, options: [.transitionCrossDissolve, .allowUserInteraction]) { self.render() }
     }
 
-    /// Answers go once per question set (a quick double tap on the last
-    /// page would submit twice).
     private var submitted = false
 
     private func advance() {
@@ -246,8 +234,6 @@ final class QuestionPanel: UIView, UITextFieldDelegate, UITextViewDelegate {
         onSubmit?(answers)
     }
 
-    /// No answers at all is the decline: the run reads its harness's own
-    /// "dismissed", and the chip records the questions closed.
     private func dismissUnanswered() {
         guard !submitted else { return }
         submitted = true
@@ -255,7 +241,6 @@ final class QuestionPanel: UIView, UITextFieldDelegate, UITextViewDelegate {
     }
 }
 
-/// Messages waiting for the current turn to end, stacked above the composer.
 final class QueuePanel: UIView {
     var onAction: ((String, QueueAction) -> Void)?
     private let card = Glass.surface(radius: 20)
@@ -341,9 +326,6 @@ final class QueuePanel: UIView {
             s.translatesAutoresizingMaskIntoConstraints = false
             v.addSubview(s)
         }
-        // A long message fades inside the row; it must never outweigh the
-        // row's width (it used to stretch the row past the card and push the
-        // send / more buttons off the edge).
         label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         label.setContentHuggingPriority(.defaultLow, for: .horizontal)
         for b in [send, more] {

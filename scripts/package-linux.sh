@@ -1,27 +1,4 @@
 #!/usr/bin/env bash
-# Linux packaging: build the release binary and produce
-#   target/package/zeron-<version>-linux-<arch>.tar.gz
-# containing the binaries (the app and its background engine), the .desktop
-# entry, and the icon, plus an install.sh
-# that installs them into the self-updating ~/.zeron/app layout and links
-# ~/.local (XDG) paths to it.
-#
-# Usage: scripts/package-linux.sh
-# Env:   PROFILE=debug for a fast unoptimized package (CI smoke); default release.
-#
-# The zgx app (release.yml's stable, zgx-beta.yml's beta), with both of these
-# set: the zgx interface (apps/zgx, its `beta` feature) as `zeron`, its
-# scripts beside it, and the `zeron-engine` it's given, built from the same
-# commit:
-#   ZGX_VERSION=<workspace version>, or <workspace version>-beta.<n>, or
-#     <workspace version>-dev.<n> for a staging edge's Cloud machines: a
-#     stable-channel build they take from its `releases/` (a beta build
-#     moves an install onto the beta channel, `releases/beta/`)
-#   ZGX_ENGINE=<a zeron-engine binary, or a release's linux tarball>
-# The engine must be built with LUAU_CXXFLAGS=-DNDEBUG (checked below), which
-# a stable release from before that isn't.
-# Without them: the old app (apps/zeron), kept for a release that has to go
-# back to it.
 
 set -euo pipefail
 
@@ -43,7 +20,6 @@ TARBALL="$STAGE.tar.gz"
 
 cd "$ROOT"
 if [[ -n "$ZGX_VERSION" ]]; then
-  # The engine: the binary given, or the one in a release's tarball.
   if [[ "$ZGX_ENGINE" == *.tar.gz ]]; then
     UNPACK="$OUT_DIR/.stable"
     rm -rf "$UNPACK" && mkdir -p "$UNPACK"
@@ -82,13 +58,10 @@ sys.exit(r.returncode)' "$ENGINE_BIN" --version | sed -n 's/^zeron-engine //p')"
   BIN="$ROOT/apps/zgx/target/release/zeron-zgx"
   [[ "$("$BIN" --version)" == "zeron $ZGX_VERSION" ]] ||
     { echo "$BIN isn't the $ZGX_VERSION app (it says '$("$BIN" --version)')" >&2; exit 1; }
-  # Luau without its asserts (a fifth of script time): zgx-script compiles its
-  # warning about them in only when they're on (cfg luau_asserts).
   if LC_ALL=C grep -aq "Luau was built with its asserts" "$BIN"; then
     echo "$BIN was built with Luau's asserts: LUAU_CXXFLAGS=-DNDEBUG (apps/zgx/.cargo/config.toml) didn't reach it" >&2
     exit 1
   fi
-  # Production's only: neither binary may carry staging's edge or sign-in.
   STAGING_MARKS='staging\.zeron\.sh|zeron-edge-staging|client_01KWD0E9SYPV2WE4QN9TP9DP0W'
   for bin in "$BIN" "$ENGINE_BIN"; do
     if LC_ALL=C grep -aqE "$STAGING_MARKS" "$bin"; then
@@ -98,12 +71,6 @@ sys.exit(r.returncode)' "$ENGINE_BIN" --version | sed -n 's/^zeron-engine //p')"
     fi
   done
 elif [[ "$PROFILE" == "release" ]]; then
-  # Fat LTO in one codegen unit: `zeron` goes from 205 to 172 MB (16% less), with
-  # the same start-up (median engine boot 387 ms both ways, n=20 each), at about
-  # 60% more build time. A Cloud machine copies the binary back in on every wake,
-  # so its size is wake time. Only here: macOS and Windows keep their build times.
-  # The release was already stripped, with no debug info to split. Luau (the
-  # engine's visuals and plugin services) without its asserts.
   CARGO_PROFILE_RELEASE_LTO=fat CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 LUAU_CXXFLAGS=-DNDEBUG \
     cargo build --release -p zeron
   BIN="$ROOT/target/release/zeron"
@@ -111,12 +78,7 @@ else
   cargo build -p zeron
   BIN="$ROOT/target/debug/zeron"
 fi
-# The background engine the app starts: sessions keep running with the app
-# closed, in a process of its own.
 ENGINE_BIN="${ENGINE_BIN:-$(dirname "$BIN")/zeron-engine}"
-# The engine's Luau (visuals, plugin services) without its asserts: with them,
-# each LUAU_ASSERT keeps its Luau source file's path (Luau/Common.h's
-# __FILE__), VM/src/l*.cpp; with NDEBUG, none. (A debug package has them.)
 if [[ "$PROFILE" == "release" ]] && LC_ALL=C grep -aqE 'VM[\\/]src[\\/]l[a-z]+\.cpp' "$ENGINE_BIN"; then
   echo "$ENGINE_BIN was built with Luau's asserts: build it with LUAU_CXXFLAGS=-DNDEBUG" >&2
   exit 1
@@ -133,8 +95,6 @@ mkdir -p "$STAGE/licenses/fonts"
 cp "$ROOT/assets/fonts/licenses/"* "$STAGE/licenses/fonts/"
 cp "$ROOT/crates/voice/NOTICE.md" "$STAGE/licenses/speech-models.txt"
 if [[ -n "$ZGX_VERSION" ]]; then
-  # The scripts and Zeron's own plugins, as scripts/package-zgx-macos.sh: read
-  # beside the binary. Not zgx's generated types or the tests.
   rsync -a --exclude '.zgx/' --exclude '/tests/' --exclude '.lock' --exclude '.DS_Store' \
     "$ROOT/apps/zgx/ui/" "$STAGE/ui/"
   # Exclude all dot-named files and directories in built-in plugins to match
@@ -216,23 +176,16 @@ fi
 
 cat >"$STAGE/install.sh" <<'INSTALL'
 #!/usr/bin/env bash
-# Install Zeron for this user (no root needed), in the layout the in-app
-# updater manages: ~/.zeron/app/<version> behind a `current` symlink — the
-# same layout `curl -fsSL https://zeron.sh/install.sh | sh` uses — with
-# ~/.local/bin/zeron and the desktop entry pointing through it.
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 VERSION="__VERSION__"
 APP_ROOT="$HOME/.zeron/app"
-# A beta's directory isn't named as a version: crates/update `managed_dir`.
 case "$VERSION" in
   *-beta.*) DEST="$APP_ROOT/beta-$VERSION" ;;
   *) DEST="$APP_ROOT/$VERSION" ;;
 esac
 mkdir -p "$APP_ROOT"
 if [ ! -x "$DEST/zeron" ]; then
-  # Copy beside the final name, then rename: an interrupted install never
-  # leaves a half-copied version the updater would trust.
   STAGE="$(mktemp -d "$APP_ROOT/.install-$VERSION-XXXXXX")"
   cp -R "$HERE/." "$STAGE/"
   rm -rf "$DEST"
@@ -246,14 +199,6 @@ ln -sfn "$DEST" "$APP_ROOT/current"
 mkdir -p "$HOME/.local/bin"
 ln -sfn "$APP_ROOT/current/zeron" "$HOME/.local/bin/zeron"
 
-# Launchers list Zeron through a per-user .desktop entry. The one in the tarball
-# says `Exec=zeron` and `TryExec=zeron`, which only resolve when ~/.local/bin is
-# on the PATH of the desktop session (often not, e.g. a bare Wayland + fuzzel
-# setup) and TryExec then hides the entry outright. So write it with absolute
-# paths through the `current` symlink, which keeps working across updates. The
-# icon is referenced by path too: the only artwork is 1024x1024, a size the
-# hicolor theme doesn't index, so a name lookup alone can come up empty.
-# (Duplicated in edge/src/install.sh, the curl installer; keep the two in sync.)
 install_desktop_entry() {
   src="$1"
   app="$2"
@@ -266,9 +211,6 @@ install_desktop_entry() {
   icon_dir="$data_home/icons/hicolor/1024x1024/apps"
   bin="$app/current/zeron"
   icon="$app/current/zeron.png"
-  # Desktop Entry `Exec` quoting: double-quote an argument with reserved
-  # characters, backslash-escape ", `, $ and \ inside, then double every
-  # backslash again for the file's own string escaping. `%` must be `%%`.
   case "$bin" in
     *[!A-Za-z0-9_./-]*)
       exec_bin="\"$(printf '%s' "$bin" | sed -e 's/\\/\\\\\\\\/g' -e 's/["`$]/\\\\&/g' -e 's/%/%%/g')\""
@@ -279,10 +221,6 @@ install_desktop_entry() {
   icon_val="$(printf '%s' "$icon" | sed 's/\\/\\\\/g')"
 
   mkdir -p "$apps_dir" "$icon_dir" || return 1
-  # Write beside the final name, then rename, so a launcher watching the
-  # directory never reads a half-written entry (a leading dot is ignored).
-  # Not `tmp`: sh has no `local`, and the curl installer's EXIT trap removes
-  # its download dir through `$tmp`.
   entry_tmp="$apps_dir/.zeron.desktop.$$"
   while IFS= read -r line || [ -n "$line" ]; do
     case "$line" in
@@ -296,10 +234,6 @@ install_desktop_entry() {
   cp "$src/zeron.png" "$icon_dir/.zeron.png.$$" \
     && mv -f "$icon_dir/.zeron.png.$$" "$icon_dir/zeron.png" || return 1
 
-  # Best-effort cache refresh; both tools are optional. The icon cache is only
-  # refreshed, never created: a user-level hicolor cache nobody else maintains
-  # would hide icons other apps later install there, and the entry above
-  # references the icon by path anyway.
   command -v update-desktop-database >/dev/null 2>&1 \
     && update-desktop-database "$apps_dir" >/dev/null 2>&1 || true
   [ -f "$data_home/icons/hicolor/icon-theme.cache" ] \

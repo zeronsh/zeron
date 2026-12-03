@@ -13,7 +13,6 @@ fn row(id: &str, label: &str) -> Model {
     }
 }
 
-/// A built-in style catalog: best-first, Opus preselected.
 fn catalog() -> Vec<Model> {
     let mut models = vec![
         row("claude-fable-5-2", "Fable 5.2"),
@@ -49,8 +48,6 @@ fn default_of(models: &[Model]) -> Vec<&str> {
         .collect()
 }
 
-// ── merge rules ─────────────────────────────────────────────────────────
-
 #[test]
 fn an_empty_or_unrelated_list_changes_nothing() {
     for list in [
@@ -80,7 +77,6 @@ fn relabels_keep_what_the_row_launches() {
 #[test]
 fn order_moves_listed_rows_and_others_follow_their_neighbour() {
     let mut models = catalog();
-    // A CLI-reported row the list doesn't name, right after Sonnet.
     models.insert(3, row("gateway/sol", "Sol"));
     let list = hosted(serde_json::json!([
         {"id": "claude-opus-5-5", "order": 10},
@@ -129,7 +125,6 @@ fn the_cli_default_wins_and_a_hosted_default_only_replaces_the_built_in_guess() 
         default_of(&apply(catalog(), &list, None, Source::BuiltIn)),
         ["claude-fable-5-2"]
     );
-    // A default for a row that isn't listed is ignored.
     let missing = hosted(serde_json::json!([{"id": "claude-nova-1", "default": true}]));
     assert_eq!(
         default_of(&apply(catalog(), &missing, None, Source::BuiltIn)),
@@ -150,7 +145,6 @@ fn an_alias_row_folds_into_its_model_and_hands_over_the_default() {
     let merged = apply(models, &list, None, Source::Cli);
     assert_eq!(ids(&merged), ids(&catalog()));
     assert_eq!(default_of(&merged), ["claude-opus-5-5"]);
-    // With the model itself not listed, the alias row is all there is: kept.
     let only_alias = vec![row("claude-opus-5-5-20261101", "Opus snapshot")];
     assert_eq!(
         apply(only_alias.clone(), &list, None, Source::Cli),
@@ -158,11 +152,8 @@ fn an_alias_row_folds_into_its_model_and_hands_over_the_default() {
     );
 }
 
-// ── the CLI-version gate ────────────────────────────────────────────────
-
 #[test]
 fn a_new_model_is_added_only_for_a_cli_known_to_be_new_enough() {
-    // The list orders the rows it names; the added row goes before Fable 5.2.
     let list = hosted(
         serde_json::json!([{"id": "claude-fable-5-2", "order": 10}, {
             "id": "claude-fable-5-3", "label": "Fable 5.3", "order": 5, "minCli": "2.1.330",
@@ -191,11 +182,9 @@ fn a_new_model_is_added_only_for_a_cli_known_to_be_new_enough() {
                 ReasoningLevel::Max
             ]
         );
-        // The unknown option name is skipped, the known one built.
         assert_eq!(added.options.len(), 1);
         assert_eq!(added.options[0].id, "fastMode");
     }
-    // Without minCli an entry never adds a row.
     let ungated = hosted(serde_json::json!([{"id": "claude-fable-5-3", "label": "Fable 5.3"}]));
     assert_eq!(
         ids(&apply(catalog(), &ungated, Some("9.9.9"), Source::Cli)),
@@ -210,7 +199,6 @@ fn min_cli_on_an_existing_row_hides_it_from_an_older_known_cli() {
         {"id": "claude-opus-5-5", "minCli": "2.1.290"}
     ]));
     let old = apply(catalog(), &list, Some("2.1.200"), Source::Cli);
-    // Fable goes; Opus is preselected, so it stays.
     assert_eq!(
         ids(&old),
         ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-4-5"]
@@ -222,8 +210,6 @@ fn min_cli_on_an_existing_row_hides_it_from_an_older_known_cli() {
         );
     }
 }
-
-// ── validation ──────────────────────────────────────────────────────────
 
 fn reject(value: serde_json::Value) -> String {
     validate(&serde_json::to_vec(&value).unwrap()).unwrap_err()
@@ -311,14 +297,11 @@ fn unknown_fields_and_harnesses_are_allowed_for_newer_lists() {
     assert_eq!(list.harnesses.len(), 2);
 }
 
-/// The checked-in staging list must pass this engine's own checks.
 #[test]
 fn the_staging_list_on_the_edge_is_valid() {
     let list = validate(include_bytes!("../../../edge/src/models/staging-v1.json")).unwrap();
     let claude = &list.harnesses["claude-code"];
     assert!(!claude.models.is_empty());
-    // And applied to the real built-in catalog it keeps every built-in row
-    // for a current CLI and marks one default.
     let builtin = zeron_harness::claude::catalog::static_models();
     let models = apply(builtin.clone(), claude, Some("2.1.322"), Source::BuiltIn);
     for model in &builtin {
@@ -359,10 +342,6 @@ fn only_https_on_zeron_sh_may_serve_the_list() {
     }
 }
 
-// ── cache, offline, fetch ───────────────────────────────────────────────
-
-/// A one-route HTTP server on loopback: each request gets the next reply
-/// (`status`, `etag`, `body`); the request heads are recorded.
 async fn server(
     replies: Vec<(u16, Option<&'static str>, Vec<u8>)>,
 ) -> (String, Arc<Mutex<Vec<String>>>) {
@@ -416,12 +395,10 @@ async fn a_fetched_list_is_cached_on_disk_and_used_offline() {
     hosted.fetch().await.unwrap();
     assert_eq!(label_of(&hosted), "Haiku 4.5 (hosted)");
     assert_eq!(seen.lock().unwrap().len(), 1);
-    // A new engine with the server gone: the disk copy, no network needed.
     let offline = HostedModels::new(dir.path(), Some(url.clone()), true);
     assert_eq!(label_of(&offline), "Haiku 4.5 (hosted)");
     assert!(offline.fetch().await.is_err());
     assert_eq!(label_of(&offline), "Haiku 4.5 (hosted)");
-    // A copy saved for another URL (another edge) is not used.
     let other = HostedModels::new(dir.path(), Some(format!("{url}?other")), true);
     assert_eq!(label_of(&other), "Haiku 4.5");
 }
@@ -467,7 +444,6 @@ async fn bad_oversized_or_failed_replies_keep_the_last_good_list() {
         assert!(hosted.fetch().await.is_err());
         assert_eq!(label_of(&hosted), "Haiku 4.5 (hosted)");
     }
-    // Nothing bad reached the disk either.
     let reloaded = HostedModels::new(dir.path(), Some(url), true);
     assert_eq!(label_of(&reloaded), "Haiku 4.5 (hosted)");
 }
@@ -509,7 +485,6 @@ async fn a_stale_list_refreshes_in_the_background_without_blocking() {
     let dir = tempfile::tempdir().unwrap();
     let (url, seen) = server(vec![(200, Some("\"v1\""), good())]).await;
     let hosted = HostedModels::new(dir.path(), Some(url), true);
-    // The first listing answers from what it has and starts the fetch…
     assert_eq!(label_of(&hosted), "Haiku 4.5");
     for _ in 0..200 {
         if label_of(&hosted) == "Haiku 4.5 (hosted)" {
@@ -517,7 +492,6 @@ async fn a_stale_list_refreshes_in_the_background_without_blocking() {
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    // …which the next listings use; a fresh list is not fetched again.
     assert_eq!(label_of(&hosted), "Haiku 4.5 (hosted)");
     assert_eq!(seen.lock().unwrap().len(), 1);
 }

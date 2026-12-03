@@ -1,22 +1,3 @@
-//! LaTeX math for the scripts (`ds/math`): zatex, the shipping app's layout
-//! (crates/ui/src/markdown/math.rs), over its bundled math faces.
-//!
-//! `ui.call_sync("math.layout", { tex, display?, face? })` answers at once:
-//!
-//! ```text
-//! { w, ascent, descent, left, path = { op, …, op, … } }   in ems
-//! { error, at }                                           it can't be set
-//! ```
-//!
-//! zatex's layout is linear in the size, so a formula is laid out once at
-//! 1 em and the script scales it to its text. `path` is every glyph outline
-//! and rule as one path, the origin `left` in from the box's left edge on
-//! the baseline, `ascent` down from its top: opcodes 0 move (x y), 1 line
-//! (x y), 2 quad (x1 y1 x y), 3 cubic (x1 y1 x2 y2 x y), 4 close, each
-//! followed by its numbers. Filled with the non-zero rule. Answers are kept
-//! by source, face and style, bounded by count and size; laying a formula
-//! out takes microseconds, so it runs here, on the UI thread.
-
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 
@@ -24,13 +5,9 @@ use zatex::bundled::Face;
 use zatex::{Options, PathSink};
 use zgx_script::{ScriptHost, Value};
 
-/// Formulas kept: every one on screen plus recent scrollback.
 const KEEP: usize = 2048;
-/// And the numbers they may hold in all (a long formula is thousands).
 const KEEP_NUMBERS: usize = 2_000_000;
 
-/// A face by the name the settings keep ("fira", "stix", …): Fira Math,
-/// the shipping app's default, for any other.
 pub fn face(name: &str) -> Face {
     match name {
         "stix" => Face::StixTwo,
@@ -42,7 +19,6 @@ pub fn face(name: &str) -> Face {
     }
 }
 
-/// A formula laid out at 1 em, as the script gets it.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Laid {
     Formula { w: f32, ascent: f32, descent: f32, left: f32, path: Vec<f32> },
@@ -58,7 +34,6 @@ impl Laid {
     }
 }
 
-/// The outlines as opcodes and numbers.
 struct Ops(Vec<f32>);
 
 impl PathSink for Ops {
@@ -79,14 +54,11 @@ impl PathSink for Ops {
     }
 }
 
-/// `tex` laid out at 1 em in `face`, display style or inline.
 pub fn lay_out(tex: &str, display: bool, face: Face) -> Laid {
     let options = if display { Options::display(1.0) } else { Options::inline(1.0) };
     match zatex::bundled::layout(tex, face, &options) {
         Ok(formula) => {
             let mut ops = Ops(Vec::new());
-            // The origin `-left` in from the box's left edge, on the
-            // baseline `ascent` down: the box's top-left is (0, 0).
             formula.paint(zatex::bundled::font(face), -formula.left, formula.ascent, &mut ops);
             Laid::Formula { w: formula.span(), ascent: formula.ascent, descent: formula.descent, left: formula.left, path: ops.0 }
         }
@@ -94,7 +66,6 @@ pub fn lay_out(tex: &str, display: bool, face: Face) -> Laid {
     }
 }
 
-/// What's been laid out, newest last.
 #[derive(Default)]
 struct Kept {
     by: HashMap<(String, bool, Face), Laid>,
@@ -162,7 +133,6 @@ mod tests {
         };
         assert!(w > 1.0 && w < 10.0 && ascent > 0.3 && descent > 0.1 && left <= 0.0, "{w} {ascent} {descent} {left}");
         assert!(path.len() > 50 && path[0] == 0.0);
-        // Every point sits in the box (a little ink may overhang it).
         let mut i = 0;
         let (h, slack) = (ascent + descent, 0.2);
         while i < path.len() {

@@ -1,11 +1,7 @@
-//! Durable work discovery uses metadata only; no document/network is opened
-//! until the engine admits a bounded page. Conditional completion cannot erase
-//! a newer wakeup that arrived during a catch-up.
 use crate::store::{DocsStore, StoreError, store_blocking};
 use rusqlite::{OptionalExtension, params};
 
 impl DocsStore {
-    /// Counts only; diagnostics must not materialize queued payloads.
     pub fn sync_work_counts(&self) -> Result<(u64, u64), StoreError> {
         store_blocking(|| {
             Ok(self.conn().query_row(
@@ -41,14 +37,9 @@ impl DocsStore {
         })
     }
 
-    /// Atomically accept one bounded page and advance the durable scan cursor.
     pub fn reconcile_page(&self, version: i64, ids: &[String]) -> Result<(), StoreError> {
         store_blocking(|| {
             let mut conn = self.conn();
-            // IMMEDIATE: it reads, then writes. A deferred transaction whose
-            // read predates another connection's commit (the snapshot
-            // connection's) fails its first write at once with
-            // SQLITE_BUSY_SNAPSHOT; this one waits for the write lock first.
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let current: Option<i64> = tx
                 .query_row(
@@ -123,8 +114,6 @@ impl DocsStore {
         })
     }
 
-    /// Thin-client delivery discovery includes an unacknowledged host wake
-    /// even after the room has ACKed every outgoing row.
     pub fn pending_viewer_deliveries(
         &self,
         after: &str,
@@ -209,9 +198,6 @@ mod tests {
         );
     }
 
-    /// Another connection commits while a page is starting (the snapshot
-    /// connection, on every save): the page waits for the write lock and
-    /// lands, rather than failing with SQLITE_BUSY_SNAPSHOT.
     #[test]
     fn a_reconcile_page_waits_out_another_connections_commit() {
         let dir = tempfile::tempdir().unwrap();

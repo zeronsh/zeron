@@ -1,6 +1,3 @@
--- The gallery's Icon button page: every size and tone, lit, disabled, a
--- tooltip moved below, and a bar of them as the find bar has.
-
 local ds = require("@ds")
 
 local function block(title: string, ...: Child): Node

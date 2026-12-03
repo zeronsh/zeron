@@ -1,9 +1,3 @@
--- Reduce motion (ds/motion: the system's setting or Zeron's own,
--- `motion_reduce`): what a state change shows is there on the next frame,
--- with no travel after it. The sidebar's fold and the panel's opening land
--- at once.
-
--- How wide node `id` stands now (its line in the tree).
 local function width(app: any, id: string): number
 	for line in app:tree("#shell"):gmatch("[^\n]+") do
 		if line:find(" " .. id, 1, true) then
@@ -23,8 +17,6 @@ local function reduced_shell(): any
 	return app
 end
 
--- After `act`, two frames (the press's, then the one it shows on), its
--- width as it stays: no frame after those moves it.
 local function lands_at_once(app: any, id: string, act: () -> ()): (number, number)
 	local before = width(app, id)
 	act()
@@ -37,8 +29,6 @@ end
 
 test("with motion reduced, the sidebar folds and comes back at once", function()
 	local app = reduced_shell()
-	-- (Its card, at once. The window's 5-point edge before it is a tween, fixed as
-	-- it's built: here that was before motion was reduced.)
 	local function card(act: () -> ()): (number, number)
 		local before = width(app, "#shell-sidebar")
 		act()
@@ -82,11 +72,9 @@ test("without it, the sidebar's fold still travels", function()
 	local early = width(app, "#shell-sidebar")
 	app:frames(40)
 	local folded = width(app, "#shell-sidebar")
-	-- Part way two frames in, then on to where it rests.
 	expect(early > folded and early <= open_w).to_be(true)
 end)
 
--- A send's prompt, frame by frame from when it joins: its y on each.
 local function prompt_ys(app: any, words: string): { number }
 	app:type('role:textbox "Message"', words)
 	app:key("Enter")
@@ -121,8 +109,6 @@ test("with motion reduced, a send's prompt lands at the top without gliding", fu
 	app:frames(2)
 	local ys = prompt_ys(app, "Straight there")
 	expect(#ys > 5).to_be(true)
-	-- Where it rests; at most one frame anywhere between where it joined
-	-- and there (the frame the jump shows on).
 	local rest = ys[#ys]
 	local between = 0
 	for _, y in ys do
@@ -134,8 +120,6 @@ test("with motion reduced, a send's prompt lands at the top without gliding", fu
 	expect(between <= 1).to_be(true)
 end)
 
--- A switch's knob, left of its track (`x` from its line): off at the
--- track's inset, on across it.
 local function knob_x(app: any, scope: string): (number, number)
 	local lines = {}
 	for line in app:tree(scope):gmatch("[^\n]+") do
@@ -161,14 +145,12 @@ test("with motion reduced, a switch built on stands its knob on the right", func
 	app:frames(30)
 	local on = knob_x(app, reduce)
 	expect(on > off).to_be(true)
-	-- Away and back: the page builds again, now with motion reduced.
 	app:click('#settings-nav >> role:tab "General"')
 	app:frames(20)
 	app:click('#settings-nav >> role:tab "Appearance"')
 	app:frames(20)
 	expect(app:tree(reduce)).never.to_contain("unchecked")
 	expect(knob_x(app, reduce)).to_be(on)
-	-- And it still moves: off at once, back where it started.
 	app:click(reduce)
 	app:frames(2)
 	expect(app:tree(reduce)).to_contain("unchecked")

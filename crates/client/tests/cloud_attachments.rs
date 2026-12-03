@@ -1,7 +1,3 @@
-//! A phone's send to a Cloud-hosted chat (docs/design/cloud-attachments.md):
-//! the bytes reach the edge's store before the message reaches the chat, the
-//! echo shows meanwhile, and a relaunch picks up where it left off.
-
 mod support;
 
 use std::sync::{Arc, Mutex};
@@ -111,7 +107,6 @@ async fn wait_for(what: &str, mut f: impl FnMut() -> bool) {
     }
 }
 
-/// The phone in a joined chat, the host's capabilities known.
 async fn open(client: &Client, attachment_store: bool) -> SessionHandle {
     wait_for("the chat row", || {
         client.workspace().session(CHAT).is_some()
@@ -154,7 +149,6 @@ fn send_text(session: &SessionHandle, text: &str) {
         .unwrap();
 }
 
-/// What the host would see: every Run and Steer the room has, in order.
 fn room_prompts(edge: &MockEdge) -> Vec<String> {
     let doc = LoroDoc::new();
     for row in edge.rows(CHAT) {
@@ -188,8 +182,6 @@ fn room_commands(edge: &MockEdge) -> Vec<zeron_doc::SessionCommandEntry> {
         .unwrap_or_default()
 }
 
-/// The host's word on the room's first command: its status, and (when it ran)
-/// the user's message in the transcript.
 fn host_marks(edge: &MockEdge, status: zeron_doc::SessionCommandStatus, ran: bool) {
     let doc = LoroDoc::new();
     for row in edge.rows(CHAT) {
@@ -250,14 +242,12 @@ async fn a_send_waits_for_its_bytes_to_be_stored_and_shows_meanwhile() {
 
     send_image(&session);
 
-    // The echo is up with the image; nothing has reached the room.
     let pending = session.snapshot().pending[0].clone();
     assert_eq!(pending.visible_text, "look at this");
     assert_eq!(pending.state, zeron_client::SendState::Sending);
     assert!(room_prompts(&edge).is_empty());
     let upload = upload_of(&session);
 
-    // The first PUT fails; the retry lands, and only then the message goes.
     wait_for("the message", || !room_prompts(&edge).is_empty()).await;
     assert_eq!(edge.stored(&upload).as_deref(), Some(IMAGE));
     assert!(edge.store_puts() >= 2, "retried");
@@ -268,7 +258,6 @@ async fn a_send_waits_for_its_bytes_to_be_stored_and_shows_meanwhile() {
         zeron_doc::CLOUD_COMMAND_TTL_MS,
         "a Cloud machine's message waits a week"
     );
-    // Kept until the message has run, for a retry after it expired.
     let stash = dir.path().join(format!("uploads/{upload}.bin"));
     assert!(stash.exists());
     host_marks(&edge, zeron_doc::SessionCommandStatus::Applied, true);
@@ -319,7 +308,6 @@ async fn a_relaunch_resumes_a_held_send() {
 
     let client = phone(&edge, dir.path());
     let session = open(&client, true).await;
-    // Still showing, with the relaunch's fresh state.
     if room_prompts(&edge).is_empty() {
         assert_eq!(session.snapshot().pending.len(), 1);
     }
@@ -357,15 +345,10 @@ async fn a_failing_upload_backs_off_instead_of_hammering_the_edge() {
     let dir = tempfile::tempdir().unwrap();
     let client = phone(&edge, dir.path());
     let session = open(&client, true).await;
-    // Past the startup dials, whose success cuts backoffs short on purpose.
     tokio::time::sleep(Duration::from_millis(500)).await;
 
     send_image(&session);
     tokio::time::sleep(Duration::from_millis(1500)).await;
-    // Alone, this is exactly 1: still waiting out the first backoff. Any
-    // successful dial in the process cuts a backoff short on purpose, and this
-    // binary's other tests dial in parallel, so how many more depends on them
-    // (12 seen on CI). A hot loop against a local edge makes thousands.
     let puts = edge.store_puts();
     assert!((1..=50).contains(&puts), "{puts} uploads in 1.5 s");
     assert_eq!(
@@ -403,7 +386,6 @@ async fn an_edge_without_the_store_falls_back_to_the_peer_path() {
     let upload = upload_of(&session);
     wait_for("the message", || !room_prompts(&edge).is_empty()).await;
     assert_eq!(edge.stored(&upload), None);
-    // The bytes stay stashed for the escort to push once the host is up.
     let meta = std::fs::read_to_string(dir.path().join(format!("uploads/{upload}.json"))).unwrap();
     assert!(meta.contains("\"viaStore\":false"), "{meta}");
     client.shutdown();
@@ -494,7 +476,6 @@ async fn a_retry_after_expiry_uploads_the_kept_file_again() {
     wait_for("the message", || !room_prompts(&edge).is_empty()).await;
     assert_eq!(edge.store_puts(), 1);
 
-    // The machine never came back in time.
     host_marks(&edge, zeron_doc::SessionCommandStatus::Expired, false);
     wait_for("the failed state", || {
         session

@@ -1,49 +1,13 @@
-//! Claude Code's OAuth refresh lock — honoured by everything zeron does to a
-//! Claude login or a Claude process.
-//!
-//! A Claude.ai refresh token is single-use: every refresh rotates the pair,
-//! and the CLI saves the new pair with a compare-and-swap that keeps the
-//! store only while it still holds the refresh token that was posted
-//! (2.1.x). The CLI answers an `invalid_grant` by wiping the stored login
-//! ("Not logged in · Please run /login"). So a rotated pair that never
-//! reaches the store logs the user out on the next refresh, and zeron used to
-//! lose one in two ways:
-//!
-//! - **Killing a child mid-refresh.** SIGKILL saves nothing; on SIGTERM the
-//!   CLI waits only 2s for an in-flight refresh before exiting without it.
-//!   Short-lived probe children (`initialize`) start right when an expired
-//!   token gets refreshed, and are torn down as soon as they answer.
-//! - **Swapping the stored login mid-refresh.** The CLI's CAS then drops the
-//!   rotated pair, so the saved slot of the old account keeps a spent refresh
-//!   token — and switching back to it installs a dead login.
-//!
-//! The CLI serialises refreshes across processes with a proper-lockfile
-//! directory lock: `<config>/.oauth_refresh.lock` (2.1.x; stale after 60s,
-//! its mtime bumped every 5s while held), taken together with the legacy
-//! `<realpath(config)>.lock` (older CLIs take only that one). [`settle`] waits
-//! out a live holder before a Claude child is signalled; [`RefreshLock`] takes
-//! both locks the way the CLI does, so a login swap never interleaves with a
-//! refresh.
-
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-/// The current lock, inside the config dir.
 const LOCK_NAME: &str = ".oauth_refresh.lock";
-/// A holder bumps its lock's mtime every 5s; one untouched for longer than
-/// this lost its holder (killed mid-refresh) and holds nothing up.
 const LIVE_WINDOW: Duration = Duration::from_secs(20);
-/// How often a held [`RefreshLock`] bumps its mtime (the CLI's is 5s).
 const TOUCH_EVERY: Duration = Duration::from_secs(2);
 const POLL: Duration = Duration::from_millis(150);
-/// Longest [`settle`] wait before a Claude child is signalled anyway: the
-/// CLI's refresh POST times out at 30s, then the profile fetch and the save.
 pub const SETTLE_MAX: Duration = Duration::from_secs(40);
 
-/// Claude Code's credential config dir: `CLAUDE_SECURESTORAGE_CONFIG_DIR`
-/// (an empty value meaning `~/.claude`), else `CLAUDE_CONFIG_DIR`, else
-/// `~/.claude` — the dir the CLI locks.
 pub fn config_dir() -> PathBuf {
     config_dir_with(
         std::env::var_os("CLAUDE_SECURESTORAGE_CONFIG_DIR"),
@@ -51,7 +15,6 @@ pub fn config_dir() -> PathBuf {
     )
 }
 
-/// [`config_dir`] for a run whose own environment may relocate the config.
 pub(crate) fn config_dir_for(env: &std::collections::BTreeMap<String, String>) -> PathBuf {
     let var = |name: &str| {
         env.get(name)
@@ -79,7 +42,6 @@ pub(crate) fn config_dir_with(
     }
 }
 
-/// Both lock paths for `config_dir`: the current one, then the legacy one.
 pub fn lock_paths(config_dir: &Path) -> [PathBuf; 2] {
     let real = std::fs::canonicalize(config_dir).unwrap_or_else(|_| config_dir.to_path_buf());
     let mut legacy = real.into_os_string();
@@ -87,7 +49,6 @@ pub fn lock_paths(config_dir: &Path) -> [PathBuf; 2] {
     [config_dir.join(LOCK_NAME), PathBuf::from(legacy)]
 }
 
-/// Lock age, `None` when there is no lock at `path`.
 fn lock_age(path: &Path) -> Option<Duration> {
     let modified = std::fs::metadata(path).ok()?.modified().ok()?;
     Some(
@@ -97,15 +58,12 @@ fn lock_age(path: &Path) -> Option<Duration> {
     )
 }
 
-/// Whether a live Claude process is refreshing the login in `config_dir`.
 pub fn refresh_in_flight(config_dir: &Path) -> bool {
     lock_paths(config_dir)
         .iter()
         .any(|path| lock_age(path).is_some_and(|age| age < LIVE_WINDOW))
 }
 
-/// Wait (at most `max`) until no live process holds the refresh lock.
-/// `true` = idle; `false` = still held when `max` ran out.
 pub async fn settle(config_dir: &Path, max: Duration) -> bool {
     let deadline = tokio::time::Instant::now() + max;
     let mut waited = false;
@@ -131,17 +89,12 @@ pub async fn settle(config_dir: &Path, max: Duration) -> bool {
     true
 }
 
-/// Both of Claude Code's refresh locks, held. While held no CLI refreshes
-/// (each retries until it can take the lock, then re-reads the store), so
-/// the stored login can be read and replaced as one step. Released on drop.
 pub struct RefreshLock {
     held: Vec<PathBuf>,
     touch: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl RefreshLock {
-    /// Take both locks, waiting (at most `timeout`) for a live holder to
-    /// finish. A lock whose holder died is taken over, as the CLI does.
     pub async fn acquire(config_dir: &Path, timeout: Duration) -> std::io::Result<Self> {
         std::fs::create_dir_all(config_dir)?;
         let paths = lock_paths(config_dir);
@@ -174,8 +127,6 @@ impl RefreshLock {
                 }));
                 return Ok(lock);
             }
-            // Release a partial hold before waiting: never sit on one lock
-            // while the CLI holds the other.
             drop(lock);
             if tokio::time::Instant::now() >= deadline {
                 return Err(std::io::Error::new(
@@ -188,15 +139,12 @@ impl RefreshLock {
     }
 }
 
-/// `mkdir` the lock (proper-lockfile's primitive). `false` = a live holder
-/// has it; a dead holder's lock is removed and taken.
 fn try_take(path: &Path) -> std::io::Result<bool> {
     match std::fs::create_dir(path) {
         Ok(()) => Ok(true),
         Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
             match lock_age(path) {
                 Some(age) if age < LIVE_WINDOW => Ok(false),
-                // Gone in between, or abandoned: take it.
                 _ => {
                     let _ = std::fs::remove_dir_all(path);
                     match std::fs::create_dir(path) {
@@ -270,12 +218,10 @@ mod tests {
         assert!(refresh_in_flight(&config));
         assert!(!settle(&config, Duration::from_millis(300)).await);
 
-        // The holder was killed: its lock stops being touched.
         age_lock(&current, Duration::from_secs(30));
         assert!(!refresh_in_flight(&config));
         assert!(settle(&config, Duration::from_millis(300)).await);
 
-        // Older CLIs lock only the legacy path.
         std::fs::create_dir(&legacy).unwrap();
         assert!(refresh_in_flight(&config));
     }
@@ -305,7 +251,6 @@ mod tests {
         let [current, legacy] = lock_paths(&config);
         assert!(current.is_dir() && legacy.is_dir());
         assert!(refresh_in_flight(&config));
-        // A second taker (another CLI) waits.
         assert!(
             RefreshLock::acquire(&config, Duration::from_millis(300))
                 .await
@@ -322,7 +267,6 @@ mod tests {
         std::fs::create_dir_all(&config).unwrap();
         let [current, legacy] = lock_paths(&config);
 
-        // Live holder of the legacy lock only: nothing is left half-held.
         std::fs::create_dir(&legacy).unwrap();
         assert!(
             RefreshLock::acquire(&config, Duration::from_millis(300))
@@ -331,7 +275,6 @@ mod tests {
         );
         assert!(!current.exists());
 
-        // The holder died long ago.
         age_lock(&legacy, Duration::from_secs(120));
         let lock = RefreshLock::acquire(&config, Duration::from_secs(1))
             .await

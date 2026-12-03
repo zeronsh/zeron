@@ -1,9 +1,5 @@
 import UIKit
 
-/// Settings → Providers, as on the desktop: pick a device (a computer or
-/// Cloud), then turn its agents on or off and choose the account each runs
-/// on. A computer's agents and logins live on that computer; Cloud's live in
-/// its vault.
 final class ProvidersViewController: UIViewController, UICollectionViewDelegate {
     private let app: AppModel
     private var collectionView: UICollectionView!
@@ -11,7 +7,6 @@ final class ProvidersViewController: UIViewController, UICollectionViewDelegate 
     private var appToken: AnyObject?
     private var cloudToken: AnyObject?
 
-    /// The device shown: a computer's id, or `cloud`.
     private var target: String
     private var harnesses: [String: [HarnessInfo]] = [:]
     private var accounts: [String: [DeviceAccountInfo]] = [:]
@@ -19,8 +14,6 @@ final class ProvidersViewController: UIViewController, UICollectionViewDelegate 
     private var toggling: Set<String> = []
     private let signIn = ProviderSignIn()
     private var signingIn: String?
-    /// Where it's looking and the agents found there (`nil` while looking),
-    /// for a host's heading (onboarding's "Your agents").
     var onSummary: ((_ place: String, _ cloud: Bool, _ names: [String]?) -> Void)?
 
     static let cloud = "cloud"
@@ -38,7 +31,6 @@ final class ProvidersViewController: UIViewController, UICollectionViewDelegate 
         var disclosure = false
         var busy = false
         var value: String?
-        /// Cloud, nothing signed in: a "Sign in" button on the row.
         var signIn = false
     }
 
@@ -59,7 +51,6 @@ final class ProvidersViewController: UIViewController, UICollectionViewDelegate 
 
     @MainActor private var cloud: CloudStore { app.cloud }
 
-    /// This account is offered Cloud (the edge says so; demos opt in).
     @MainActor private var cloudOffered: Bool {
         app.isDemo ? ProcessInfo.processInfo.arguments.contains("-cloud") : cloud.available
     }
@@ -115,8 +106,6 @@ final class ProvidersViewController: UIViewController, UICollectionViewDelegate 
             cell.backgroundConfiguration = bg
             var accessories: [UICellAccessory] = []
             if row.id == "device" {
-                // UIKit aborts on a pop-up menu with nothing to select: a new
-                // account with no computer and no Cloud offer has no devices.
                 let menu = self.deviceMenu()
                 if !menu.children.isEmpty {
                     accessories.append(.popUpMenu(menu, displayed: .always, options: .init(tintColor: Palette.text)))
@@ -182,7 +171,6 @@ final class ProvidersViewController: UIViewController, UICollectionViewDelegate 
 
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
-        // Back from an agent's accounts: they may have switched or removed one.
         if dataSource != nil, !onCloud { loadAccounts() }
     }
 
@@ -195,8 +183,6 @@ final class ProvidersViewController: UIViewController, UICollectionViewDelegate 
         }
         return "Agents run with the logins on \(targetName). Switch accounts here; to add one, sign in from Zeron on that computer."
     }
-
-    // MARK: Loading
 
     private func load() {
         if onCloud {
@@ -256,18 +242,14 @@ final class ProvidersViewController: UIViewController, UICollectionViewDelegate 
         load()
     }
 
-    // MARK: Rows
-
     private func reload() {
         guard dataSource != nil else { return }
-        // Remembered Cloud, but this account isn't offered it: a computer.
         if onCloud, !app.isDemo, cloud.info != nil, !cloud.available, let computer = app.hostOptions.first {
             target = computer.id
             load()
         }
         var s = NSDiffableDataSourceSnapshot<String, Row>()
         s.appendSections(["device"])
-        // The device in the row's value: switching re-renders it.
         s.appendItems([Row(id: "device", title: "Device", subtitle: nil, symbol: onCloud ? "cloud" : "laptopcomputer", value: target)])
         s.appendSections(["Agents"])
         s.appendItems(onCloud ? cloudRows() : computerRows())
@@ -284,12 +266,9 @@ final class ProvidersViewController: UIViewController, UICollectionViewDelegate 
 
     private func cloudRows() -> [Row] {
         if !cloudOffered, !app.isDemo {
-            // Not known yet: say so (a beta user's Cloud is coming; `load`
-            // asked for it — never from here, which runs on every change).
             if cloud.info == nil {
                 return [Row(id: "loading", title: "Loading…", symbol: "ellipsis")]
             }
-            // Landed on Cloud (no computers yet) without being offered it.
             return [Row(id: "no-computers", title: "No computers yet", subtitle: "Install Zeron on a computer to run agents and manage their accounts here.", symbol: "desktopcomputer")]
         }
         return CloudStore.agents.map { agent in
@@ -331,11 +310,8 @@ final class ProvidersViewController: UIViewController, UICollectionViewDelegate 
                 subtitle: subtitle,
                 harness: h.id,
                 toggle: h.installed ? on : false,
-                // The last agent standing stays on: new sessions need one.
                 toggleEnabled: online && h.installed && !(on && enabledCount <= 1),
                 dimmed: !h.installed,
-                // Every agent with logins opens its accounts — to add the
-                // first one too.
                 disclosure: h.installed && (agentLoginRules(harness: h.id).signsIn || !mine.isEmpty),
                 busy: toggling.contains(h.id)
             )
@@ -355,8 +331,6 @@ final class ProvidersViewController: UIViewController, UICollectionViewDelegate 
         case let (nil, n): return "\(n) accounts"
         }
     }
-
-    // MARK: Actions
 
     private func setEnabled(_ harness: String, _ on: Bool) {
         let device = target
@@ -399,8 +373,6 @@ final class ProvidersViewController: UIViewController, UICollectionViewDelegate 
         }
     }
 
-    /// Pushed in Settings; over the page as a sheet where there's no stack
-    /// (onboarding).
     private func show(_ vc: UIViewController) {
         if let nav = navigationController {
             return nav.pushViewController(vc, animated: true)

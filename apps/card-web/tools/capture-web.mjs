@@ -1,11 +1,3 @@
-// Captures the web card in a frozen pose, as the native comparisons need it:
-// `node tools/capture-web.mjs --member graham --out web.png [--theme dark]
-// [--pose rest|0.25,0.3] [--lit 0|1] [--drift 4,-5|ms] [--frame 420x560]
-// [--origin 60,40] [--scale 1] [--dpr 2] [--caption 1] [--route gallery]
-// [--tilt 0] [--swiftshader]`. `--route gallery` captures one of the
-// comparison fixtures (tools/fixtures/gallery.json) instead of a member.
-// The frame is the page's size in CSS px; the card's top-left lands at
-// `origin`; the PNG is the frame at `dpr`.
 import { writeFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { launch, settle } from "./browser.mjs";

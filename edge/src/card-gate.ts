@@ -1,17 +1,5 @@
-/**
- * The gate in front of every public card route: `/@…` (the page and anything
- * under it) and `/cards/…`. It limits reads per client IP, so usernames can't
- * be enumerated in bulk, and turns any failure behind it into one plain 503,
- * so no internal detail reaches the public. The gate runs before the edge
- * cache, so cached answers count too.
- *
- * There is no listing or search of usernames, and every name that isn't a
- * live card answers the same 404, so a reader learns only "card" or "no card",
- * at most CARD_READS's rate.
- */
 import type { Env } from "./env";
 
-/** Whether `pathname` is a public card route. */
 export const isPublicCardPath = (pathname: string): boolean => /^\/(?:@|%40|c\/|cards(?:\/|$))/i.test(pathname);
 
 const plain = (status: number, error: string, extra: Record<string, string> = {}): Response =>
@@ -20,12 +8,6 @@ const plain = (status: number, error: string, extra: Record<string, string> = {}
     headers: { "content-type": "application/json", "cache-control": "no-store", ...extra }
   });
 
-/**
- * Serve a public card route through the gate: undefined when `url` isn't one,
- * else `serve`'s answer, a 429 past the limit, or a 503 if it throws. Requests
- * with no `cf-connecting-ip` (a service binding, a test) aren't limited:
- * Cloudflare sets it on every request from outside.
- */
 export const publicCardGate = async (
   request: Request,
   env: Pick<Env, "CARD_READS">,

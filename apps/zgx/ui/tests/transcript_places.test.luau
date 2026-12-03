@@ -1,10 +1,3 @@
--- A chat switched away from and back to opens where it was left: at its
--- end if it was there, else at the message that was at the top of the view
--- (screens/chat/session keeps each chat's place; ds/transcript, made anew
--- for it, puts the view back). On the chat fixture's long chat (s1) and a
--- short one (s2).
-
--- The questions in view, top to bottom, and the transcript's top.
 local function shown(app: any): ({ string }, number)
 	local top = 0
 	local ids = {}
@@ -21,8 +14,6 @@ local function shown(app: any): ({ string }, number)
 	return ids, top
 end
 
--- Real time for the transcript's own waits (it notes its place 150 ms
--- after a scroll, and settles a restored place over 80 ms).
 local function settle(app: any)
 	app:wait("#never-shown", { timeout_ms = 250 })
 	app:frames(10)

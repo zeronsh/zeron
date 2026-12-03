@@ -1,8 +1,4 @@
 --!strict
--- The scenes, each its folder under art/ and its layers back to front:
--- the first the sky (depth 0, still), the rest cut-outs at increasing
--- depth, moving more as they come nearer. (Zeron's member-card scenes,
--- the ones laid wide enough for a window.)
 
 export type Scene = { slug: string, layers: { string } }
 
@@ -27,7 +23,6 @@ local M = {}
 
 M.LIST = SCENES
 
--- A scene by its folder's name, or nil.
 function M.find(slug: string): Scene?
 	for _, s in SCENES do
 		if s.slug == slug then
@@ -37,7 +32,6 @@ function M.find(slug: string): Scene?
 	return nil
 end
 
--- One at random, not `but` while there are others.
 function M.random(but: string?): Scene
 	local pool: { Scene } = {}
 	for _, s in SCENES do
@@ -48,7 +42,6 @@ function M.random(but: string?): Scene
 	return pool[math.random(1, #pool)]
 end
 
--- A layer's picture, from the plugin's folder.
 function M.src(scene: Scene, layer: string): string
 	return `art/{scene.slug}/{layer}.webp`
 end

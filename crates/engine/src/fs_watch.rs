@@ -1,54 +1,3 @@
-//! FsWatchHub — one `notify` watcher shared by every subsystem that live-watches
-//! folders (diff-sync checkouts, space folders).
-//!
-//! Every `notify::RecommendedWatcher` owns a dedicated OS thread (the FSEvents
-//! run loop on macOS, the inotify loop on Linux). One watcher per checkout and
-//! per space folder put ~25-30 idle threads on a normal device at boot. The hub
-//! instead installs every path on a single watcher and routes each event to
-//! the registrations whose path covers it, so the whole engine pays for one
-//! watcher thread. Exception: inotify/kqueue get one watcher per installed
-//! root (see [`SHARED_WATCHER`]); they still share the routing and batching.
-//!
-//! Semantics match a private watcher per registration:
-//!
-//! - a [`notify::RecursiveMode::NonRecursive`] registration only sees events for
-//!   its folder and that folder's direct children (notify's own rule);
-//! - pathless events (inotify queue overflow → rescan) reach every registration,
-//!   since an overflow loses events for all of them;
-//! - dropping the [`FsWatch`] handle stops delivery immediately and releases the
-//!   OS watch once no other registration needs it.
-//!
-//! Handlers also receive synthetic *rescan* events
-//! ([`notify::Event::need_rescan`]): once when the registration's watch goes
-//! live (anything before that was unobserved), and whenever events may have
-//! been lost (see below). Callers treat them like any change.
-//!
-//! **Batching.** Registration changes are coalesced on a short-lived worker
-//! thread ([`BATCH_QUIET`] of quiet, at most [`BATCH_MAX`]) and applied in one
-//! pass, so a boot or a burst of entries is one reconcile, not one per path.
-//!
-//! **Restart gaps.** notify 7's FSEvents backend stops the stream, joins its
-//! thread and starts a new stream (from "now" — the event id is not settable)
-//! on *every* `watch`/`unwatch`, so each change drops events for every other
-//! path for that moment. While a pass changes the main watcher, the hub runs
-//! a temporary *bridge* stream on the surviving paths' common ancestor, started
-//! before the first restart and stopped after the last: the surviving paths
-//! stay covered throughout and nothing needs re-capturing. If the bridge cannot
-//! be opened, the pass ends by sending a rescan to every registration that was
-//! live across it (one per registration per pass; callers debounce). inotify
-//! and Windows watches are per path and never restart, so neither applies.
-//!
-//! OS watches are the minimal cover of the registrations: identical paths are
-//! installed once (recursive if any registration wants recursion) and a path
-//! under a recursively watched ancestor is not installed separately. When the
-//! covering watch of a live registration is replaced (a nested path takes over
-//! from a dropped recursive ancestor, a mode change), the registration gets a
-//! rescan: the swap itself was unobserved.
-//!
-//! Watch failures (the folder vanished, inotify limits) are logged and the
-//! registration stays without a live watch, exactly like a private watcher
-//! whose `watch()` failed — callers keep their repair ticks for that case.
-
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -57,18 +6,9 @@ use std::time::{Duration, Instant};
 
 use notify::Watcher as _;
 
-/// A batch applies once registrations have been quiet this long…
 const BATCH_QUIET: Duration = Duration::from_millis(100);
-/// …or this long after its first change, whichever comes first.
 const BATCH_MAX: Duration = Duration::from_secs(1);
-/// Whether a watch change restarts the stream for every path (FSEvents).
 const STREAM_RESTARTS_ON_CHANGE: bool = cfg!(target_os = "macos");
-/// Whether every root can share one watcher. inotify (and kqueue) build a
-/// recursive watch by walking the tree *following symlinks*, so in a shared
-/// instance a checkout that symlinks into another checkout (`npm link`) would
-/// alias that checkout's watch descriptors: its events would be relabelled
-/// and unwatching either root would strip the other. Those backends get one
-/// watcher per installed root instead, exactly as before the hub.
 const SHARED_WATCHER: bool = cfg!(any(target_os = "macos", windows));
 
 type Handler = Arc<dyn Fn(&notify::Event) + Send + Sync>;
@@ -77,17 +17,14 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// The synthetic "anything may have changed" signal.
 fn rescan_event() -> notify::Event {
     notify::Event::new(notify::EventKind::Other).set_flag(notify::event::Flag::Rescan)
 }
 
 struct Registration {
-    /// Canonical path — what FSEvents/inotify report events under.
     path: PathBuf,
     recursive: bool,
     handler: Handler,
-    /// Shared with the [`FsWatch`]: an installed OS watch covers `path`.
     attached: Arc<AtomicBool>,
 }
 
@@ -106,55 +43,35 @@ struct Routes {
 
 #[derive(Default)]
 struct OsState {
-    /// The shared watcher ([`SHARED_WATCHER`] backends). Created lazily on the
-    /// first install. On macOS an FSEvents watcher with no paths has no
-    /// run-loop thread at all.
     watcher: Option<notify::RecommendedWatcher>,
-    /// One watcher per installed root on the other backends. Dropping one
-    /// closes its instance, releasing every OS watch it added — including
-    /// those a failed recursive `watch` left behind.
     roots: HashMap<PathBuf, notify::RecommendedWatcher>,
-    /// Canonical path → recursive, as installed.
     installed: HashMap<PathBuf, bool>,
-    /// Wanted paths whose watch failed. Not retried while still wanted (every
-    /// FSEvents watch/unwatch restarts the stream for *all* paths); forgotten
-    /// once nothing registers them, so a fresh registration retries.
     failed: HashSet<PathBuf>,
 }
 
 #[derive(Default)]
 struct Batch {
-    /// Bumped on every registration change.
     generation: u64,
-    /// A batch worker thread is pending or applying.
     worker: bool,
 }
 
 #[derive(Default)]
 struct Stats {
-    /// Passes that changed the main watcher.
     passes: AtomicUsize,
-    /// Bridge streams opened.
     bridges: AtomicUsize,
 }
 
 pub(crate) struct FsWatchHub {
-    /// Shared with the watcher callbacks. Never held across a watcher call:
-    /// FSEvents `watch`/`unwatch`/drop stop and join the run-loop thread,
-    /// which may be inside the callback waiting on this lock.
     routes: Arc<Mutex<Routes>>,
-    /// Serializes OS watch changes.
     os: Mutex<OsState>,
     batch: Mutex<Batch>,
     restarts_on_change: bool,
-    /// [`SHARED_WATCHER`]; a field so tests can drive both modes.
     shared_watcher: bool,
     bridge_enabled: AtomicBool,
     #[cfg_attr(not(test), allow(dead_code))]
     stats: Stats,
 }
 
-/// A registration. Dropping it stops delivery and releases the OS watch.
 pub(crate) struct FsWatch {
     hub: Arc<FsWatchHub>,
     id: u64,
@@ -162,8 +79,6 @@ pub(crate) struct FsWatch {
 }
 
 impl FsWatch {
-    /// Whether an installed OS watch currently covers the path. False until
-    /// the registration's batch applies, and for good if the watch failed.
     pub(crate) fn is_live(&self) -> bool {
         self.attached.load(Ordering::Acquire)
     }
@@ -177,8 +92,6 @@ impl Drop for FsWatch {
     }
 }
 
-/// Resets [`Batch::worker`] if a pass panics, so later changes still get a
-/// worker. A normal exit resets it in [`FsWatchHub::run_batches`] itself.
 struct WorkerGuard<'a>(&'a FsWatchHub);
 
 impl Drop for WorkerGuard<'_> {
@@ -202,16 +115,11 @@ impl FsWatchHub {
         })
     }
 
-    /// The process-wide hub.
     pub(crate) fn global() -> Arc<Self> {
         static HUB: OnceLock<Arc<FsWatchHub>> = OnceLock::new();
         HUB.get_or_init(Self::new).clone()
     }
 
-    /// Route events under `path` to `handler` until the returned handle drops.
-    /// Returns at once; the OS watch is installed by the next batch, which
-    /// then sends `handler` a rescan event. Canonicalizes `path` (a blocking
-    /// stat) — call from the blocking pool.
     pub(crate) fn watch(
         self: &Arc<Self>,
         path: &Path,
@@ -243,10 +151,6 @@ impl FsWatchHub {
         }
     }
 
-    /// Note a registration change; start a batch worker unless one is pending.
-    /// The worker is a short-lived plain thread (not the tokio blocking pool):
-    /// a task queued on a runtime that shuts down before running it would
-    /// leave `worker` set and wedge the hub for the rest of the process.
     fn schedule(self: &Arc<Self>) {
         {
             let mut batch = lock(&self.batch);
@@ -282,9 +186,6 @@ impl FsWatchHub {
                 }
             }
             self.apply();
-            // Changes that landed during the pass need another one. Release
-            // `worker` under the same lock as the check: a `schedule` between
-            // the two would see a worker that is about to exit and be lost.
             let mut batch = lock(&self.batch);
             if batch.generation == seen {
                 batch.worker = false;
@@ -293,8 +194,6 @@ impl FsWatchHub {
         }
     }
 
-    /// Bring the installed OS watches in line with the registrations and
-    /// deliver the resulting rescan signals. Blocking. Idempotent.
     pub(crate) fn apply(&self) {
         let rescans = {
             let mut os = lock(&self.os);
@@ -307,7 +206,6 @@ impl FsWatchHub {
     }
 
     fn reconcile_os(&self, os: &mut OsState) -> Vec<Handler> {
-        // Wanted set: distinct paths, recursive if any registration recurses.
         let mut wanted: HashMap<PathBuf, bool> = HashMap::new();
         for reg in lock(&self.routes).regs.values() {
             *wanted.entry(reg.path.clone()).or_default() |= reg.recursive;
@@ -317,8 +215,6 @@ impl FsWatchHub {
         let mut bridge: Option<notify::RecommendedWatcher> = None;
         let mut bridge_tried = false;
         let mut touched = false;
-        // A failed install may uncover paths it would have covered — iterate
-        // until a pass adds no new failures (bounded: `failed` only grows).
         loop {
             let desired = minimal_cover(&wanted, &os.failed);
             if desired == os.installed {
@@ -328,8 +224,6 @@ impl FsWatchHub {
                 bridge_tried = true;
                 bridge = self.open_bridge(&os.installed, &desired);
             }
-            // Removals before additions, so an outgoing watch never overlaps an
-            // incoming one on the same watcher.
             let stale: Vec<PathBuf> = os
                 .installed
                 .iter()
@@ -377,7 +271,6 @@ impl FsWatchHub {
         if touched {
             self.stats.passes.fetch_add(1, Ordering::Relaxed);
         }
-        // Only now — the main stream is back up — may the bridge stop.
         let bridged = bridge.is_some();
         drop(bridge);
         let gap = self.restarts_on_change && touched && !bridged;
@@ -390,11 +283,6 @@ impl FsWatchHub {
                 continue;
             }
             let was_attached = reg.attached.swap(true, Ordering::AcqRel);
-            // New: everything before the watch went live was unobserved.
-            // Gap: events may have been dropped while the stream restarted.
-            // Moved: the OS watch covering it was replaced (a recursive root
-            // dropped for a nested one, a mode change) — the bridge only spans
-            // unchanged roots, so the swap itself was unobserved.
             let moved =
                 covering_roots(&reg.path, &before) != covering_roots(&reg.path, &os.installed);
             if !was_attached || moved || (gap && is_covered(&reg.path, &before)) {
@@ -404,11 +292,6 @@ impl FsWatchHub {
         rescans
     }
 
-    /// Start a stream covering every installed path that survives this pass,
-    /// so the main stream's restarts drop nothing for them. One recursive
-    /// watch on their common ancestor: FSEvents filters a volume-wide journal
-    /// by path prefix, so a broad path costs no per-directory watches — only
-    /// unrelated events to filter in [`dispatch`] for the bridge's short life.
     fn open_bridge(
         &self,
         installed: &HashMap<PathBuf, bool>,
@@ -461,8 +344,6 @@ fn install(
     recursive: bool,
     touched: &mut bool,
 ) -> Result<(), notify::Error> {
-    // FSEvents restarts the stream for every path even when `watch` fails —
-    // skip the obvious failure without touching the watcher.
     if !path.exists() {
         return Err(notify::Error::path_not_found().add_path(path.to_path_buf()));
     }
@@ -479,7 +360,6 @@ fn install(
         notify::RecursiveMode::NonRecursive
     };
     if !shared {
-        // On failure the watcher drops here, with any partial watches.
         let mut watcher = new_watcher()?;
         *touched = true;
         watcher.watch(path, mode)?;
@@ -528,8 +408,6 @@ fn common_ancestor(paths: &[&PathBuf]) -> Option<PathBuf> {
     Some(ancestor.to_path_buf())
 }
 
-/// Paths to install: every wanted, non-failed path not already inside another
-/// installable recursive path.
 fn minimal_cover(
     wanted: &HashMap<PathBuf, bool>,
     failed: &HashSet<PathBuf>,
@@ -551,8 +429,6 @@ fn minimal_cover(
 }
 
 fn dispatch(routes: &Mutex<Routes>, event: &notify::Event) {
-    // Collect under the lock, call outside it: a handler must never be able to
-    // stall registration bookkeeping.
     let handlers: Vec<Handler> = lock(routes)
         .regs
         .values()
@@ -578,7 +454,6 @@ mod tests {
         }
     }
 
-    /// Kind of signal a test handler saw.
     #[derive(Debug, PartialEq)]
     enum Seen {
         Event,
@@ -621,7 +496,6 @@ mod tests {
         }
     }
 
-    /// Wait for the batch worker, then FSEvents' first deliveries, to settle.
     async fn settle(hub: &FsWatchHub) {
         let deadline = Instant::now() + Duration::from_secs(10);
         while lock(&hub.batch).worker {
@@ -653,9 +527,9 @@ mod tests {
     fn cover_dedupes_merges_modes_and_skips_nested_paths() {
         let wanted: HashMap<PathBuf, bool> = [
             ("/r/main", true),
-            ("/r/main/.git/worktrees/wt", true), // inside a recursive watch
+            ("/r/main/.git/worktrees/wt", true),
             ("/r/flat", false),
-            ("/r/flat/sub", true), // a non-recursive parent covers nothing
+            ("/r/flat/sub", true),
         ]
         .into_iter()
         .map(|(p, r)| (PathBuf::from(p), r))
@@ -669,7 +543,6 @@ mod tests {
                 .map(PathBuf::from)
                 .to_vec()
         );
-        // A failed ancestor no longer covers its descendants.
         let failed: HashSet<PathBuf> = [PathBuf::from("/r/main")].into();
         assert!(
             minimal_cover(&wanted, &failed).contains_key(Path::new("/r/main/.git/worktrees/wt"))
@@ -720,14 +593,11 @@ mod tests {
         dispatch(&routes, &event("/r/b"));
         let mut got = std::mem::take(&mut *lock(&hits));
         got.sort();
-        assert_eq!(got, vec!["b", "flat"]); // `/r/b` is a direct child of `/r`
+        assert_eq!(got, vec!["b", "flat"]);
         dispatch(&routes, &notify::Event::new(notify::EventKind::Other));
         assert_eq!(lock(&hits).len(), 3, "a rescan reaches every registration");
     }
 
-    /// End to end through one real watcher: two folders, each event reaches
-    /// only its own registration, each gets one rescan when it goes live, and
-    /// a dropped handle unwatches.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn shared_watcher_routes_events_and_unwatches_on_drop() {
         let (_tmp, root) = tree();
@@ -770,8 +640,6 @@ mod tests {
         drop(watch_b);
     }
 
-    /// A burst of registrations is one pass over the OS watcher (one stream
-    /// restart on FSEvents), not one per path.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn registration_burst_applies_in_one_pass() {
         let (_tmp, root) = tree();
@@ -796,9 +664,6 @@ mod tests {
         );
     }
 
-    /// Changing the watch set restarts the FSEvents stream. With the bridge,
-    /// surviving registrations stay covered and get no rescan; without it
-    /// (bridge unavailable) each gets exactly one rescan per pass.
     #[cfg(target_os = "macos")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn restart_gap_is_bridged_or_compensated() {
@@ -881,7 +746,6 @@ mod tests {
         );
         let deep = hub.watch(&root, notify::RecursiveMode::Recursive, |_| {});
         hub.apply();
-        // Same path merges to recursive; the nested path rides along inside it.
         assert_eq!(hub.installed(), HashMap::from([(root.clone(), true)]));
         assert!(nested.is_live());
         drop(deep);
@@ -896,7 +760,6 @@ mod tests {
         assert!(hub.installed().is_empty());
     }
 
-    /// A hub configured like inotify's: a watcher per root, no restarts.
     fn per_root_hub() -> Arc<FsWatchHub> {
         let hub = Arc::into_inner(FsWatchHub::new()).expect("fresh hub");
         Arc::new(FsWatchHub {
@@ -920,8 +783,6 @@ mod tests {
             let deep = hub.watch(&root, notify::RecursiveMode::Recursive, |_| {});
             hub.apply();
             drain(&mut nested_rx);
-            // `nested` rode inside `root`'s watch; it now gets its own, and
-            // nothing observed the swap.
             drop(deep);
             hub.apply();
             assert_eq!(
@@ -929,7 +790,6 @@ mod tests {
                 HashMap::from([(root.join("nested"), true)])
             );
             assert!(drain(&mut nested_rx).contains(&Seen::Rescan));
-            // A pass that leaves its cover alone sends nothing.
             let _other = hub.watch(&root, notify::RecursiveMode::NonRecursive, |_| {});
             hub.apply();
             assert!(!drain(&mut nested_rx).contains(&Seen::Rescan));

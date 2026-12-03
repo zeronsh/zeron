@@ -1,28 +1,3 @@
--- A chart laid straight on the page: bars (grouped, stacked or across),
--- lines, areas and scatter, drawn on one canvas in theme colours. Quiet
--- structure: gridlines a hairline at each round tick, the zero line firmer,
--- tick labels small in the tertiary ink; the data is what reads. Under the
--- pointer a category is picked out (a wash behind its bars, a hairline
--- through a line's points) and the legend says its values, in its own
--- line over the plot that's there with the pointer or without it.
---
---   Chart {
---     data = function() return {
---       type = "bar" | "line" | "area" | "scatter",
---       x = { "Jan", "Feb" },                    -- categories
---       series = { { name, color, values = { 3, false, 5 }, points = { x1, y1, … } } },
---       stacked, horizontal, legend,
---       yaxis = { lo, hi, ticks, labels },       -- round ticks and their labels
---       xaxis = { … },                           -- a scatter's
---       fmt = { prefix, unit, decimals },        -- how values read
---     } end,
---     height = 220,
---   }
---
--- (`false` is a gap in a series. A colour is a visual's colour word or
--- `{ token, mix, t, alpha }`: ds/visual_ink. ds/visual gives its charts'
--- axes from the host, src/visuals.rs.)
-
 local ink = require("@self/visual_ink")
 
 export type Props = {
@@ -31,7 +6,6 @@ export type Props = {
 	label: string?,
 }
 
--- The plot's insets: room for the tick labels.
 local PAD_TOP, PAD_RIGHT, LABEL_GAP, X_LABELS = 8, 6, 8, 22
 local DOT = 8
 
@@ -56,7 +30,6 @@ end
 
 return ui.component(function(props: Props): Node
 	local hovered = ui.use_state(0)
-	-- Where the last drawing put things, for the pointer.
 	local geometry = { left = 0, top = 0, w = 0, h = 0, n = 0, horizontal = false }
 
 	local function data(): any
@@ -76,8 +49,6 @@ return ui.component(function(props: Props): Node
 		end
 		local size = n("zeron.visual.text.xs.size", 12)
 		local faint, grid, axis = "$text.tertiary", "$border.subtle", "$border"
-		-- The insets: the widest tick label on the left (a horizontal
-		-- chart's, its widest category), the categories' line underneath.
 		local left_labels = if horizontal then cats else (y.labels or {})
 		local left = 0
 		for _, label in left_labels do
@@ -92,7 +63,6 @@ return ui.component(function(props: Props): Node
 		geometry.scatter = kind == "scatter"
 		local lo, hi = y.lo or 0, y.hi or 1
 		local span = if hi - lo == 0 then 1 else hi - lo
-		-- A value's place along the value axis.
 		local function vy(v: number): number
 			return top + ph - (v - lo) / span * ph
 		end
@@ -101,7 +71,6 @@ return ui.component(function(props: Props): Node
 		end
 		local hover = hovered:get()
 
-		-- Gridlines and their labels, along the value axis.
 		for i, t in y.ticks or {} do
 			local label = (y.labels or {})[i] or ""
 			local line = if t == 0 then axis else grid
@@ -142,7 +111,6 @@ return ui.component(function(props: Props): Node
 			return
 		end
 		local band = (if horizontal then ph else pw) / count
-		-- Category labels: as many as fit, evenly skipped.
 		local widest = 0
 		for _, label in cats do
 			widest = math.max(widest, (c:measure_text(tostring(label), { size = size })))
@@ -213,8 +181,6 @@ return ui.component(function(props: Props): Node
 			return
 		end
 
-		-- Lines and areas: each series through its categories' middles, a
-		-- gap breaking the line; a stacked area on the ones under it.
 		local function cx(i: number): number
 			return left + (i - 0.5) * band
 		end
@@ -236,7 +202,6 @@ return ui.component(function(props: Props): Node
 					tops[i] = if stacked then base[i] + v else v
 				end
 			end
-			-- Runs of values, between gaps.
 			local runs: { { number } } = {}
 			local run: { number }? = nil
 			for i = 1, count do
@@ -270,7 +235,6 @@ return ui.component(function(props: Props): Node
 					end
 					c:stroke(p, paint, 2, { join = "round", cap = "round" })
 				end
-				-- Points where there are few enough to tell apart, or one alone.
 				if #r == 1 or (band >= 14 and kind == "line") then
 					for _, i in r do
 						c:circle(cx(i), vy(tops[i] :: number), if hover == i then 4 else 2.5, paint)
@@ -299,13 +263,6 @@ return ui.component(function(props: Props): Node
 		hovered:set(if at >= 0 and at < 1 then i else 0)
 	end
 
-	-- The legend: each series' mark and name, and under the pointer its
-	-- value there, after the category's name. Its line is the chart's
-	-- whether the pointer is on it or not: a lone series' name and value
-	-- come only under the pointer, into a line kept for them, and what the
-	-- pointer adds wraps over the plot rather than pushing it down. The
-	-- chart is one height, so nothing under it moves as the pointer
-	-- crosses it.
 	local function legend(): boolean
 		local d = data()
 		if d.legend == false then
@@ -321,7 +278,6 @@ return ui.component(function(props: Props): Node
 	local function entries(): boolean
 		return #(data().series or {}) > 1 or hovered:get() > 0
 	end
-	-- The legend's height with the pointer away, which it keeps under it.
 	local resting = ui.use_state(0)
 	local function category(): string
 		local i = hovered:get()
@@ -347,7 +303,6 @@ return ui.component(function(props: Props): Node
 				flex_wrap = true,
 				items = "center",
 				gap = "$space.4",
-				-- (The line's height as a number: a token doesn't size a box here.)
 				min_h = function(): number
 					return n("zeron.visual.text.sm.line", 20)
 				end,
@@ -382,7 +337,6 @@ return ui.component(function(props: Props): Node
 						local v = if i > 0 then value_at(s(), i) else nil
 						return if v then ink.format(v, data().fmt) else ""
 					end
-					-- A lone series' mark and name only beside its value.
 					return ui.show(entries, ui.row {
 						items = "center",
 						gap = "$zeron.space.tight",
@@ -419,9 +373,6 @@ return ui.component(function(props: Props): Node
 							}
 						),
 					})
-				-- (Its entries side by side as they have always drawn: the
-				-- `gap_x`/`gap_y` tokens it had took effect only once zgx read
-				-- tokens there.)
 				end, { flex_wrap = true, items = "center" }),
 			}
 		),

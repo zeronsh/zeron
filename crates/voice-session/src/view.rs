@@ -1,12 +1,7 @@
-//! What a client-media call shows: phase, live caption, levels and the orb's
-//! state, reduced from the owner stream. Renderer-agnostic so every platform
-//! presents the orchestrator the same way.
 use std::time::{Duration, Instant};
 use zeron_orb::OrbState;
 use zeron_proto::voice::*;
 
-/// The orb for a voice phase and host snapshot. Speaking wins over work and
-/// mute, so a muted user still sees the assistant answer.
 pub fn orb_state(phase: VoicePhase, snapshot: Option<&VoiceSnapshot>) -> OrbState {
     if matches!(
         phase,
@@ -24,9 +19,6 @@ pub fn orb_state(phase: VoicePhase, snapshot: Option<&VoiceSnapshot>) -> OrbStat
     }
 }
 
-/// Visual speaker activity from playout peaks: hysteresis and a short hold
-/// bridge syllable gaps. Client media has no host-side meter, so the client
-/// derives `playing` itself.
 #[derive(Default)]
 pub struct SpeakerActivity {
     playing: bool,
@@ -50,23 +42,16 @@ impl SpeakerActivity {
     }
 }
 
-/// Speaker turns the caption remembers; older ones can no longer complete.
 const CAPTION_TURNS: usize = 8;
 
-/// The live caption across speaker turns. Codex interleaves them: a user
-/// turn's final often lands after the assistant has started answering. Each
-/// turn keeps its own text and the caption stays on the newest one, so a late
-/// final never takes the caption back and deltas never restart it.
 #[derive(Default)]
 pub struct Caption {
-    /// Oldest first; the last turn is the one shown.
     turns: Vec<CaptionTurn>,
 }
 
 struct CaptionTurn {
     item: Option<String>,
     text: String,
-    /// Known once the turn's final arrives.
     role: Option<VoiceRole>,
 }
 
@@ -75,12 +60,10 @@ impl Caption {
         self.turns.last().map_or("", |t| t.text.as_str())
     }
 
-    /// The shown turn's item: a change is a new speaker turn.
     pub fn item(&self) -> Option<&str> {
         self.turns.last().and_then(|t| t.item.as_deref())
     }
 
-    /// The shown turn's speaker, once its final arrived.
     pub fn role(&self) -> Option<VoiceRole> {
         self.turns.last().and_then(|t| t.role)
     }
@@ -101,10 +84,6 @@ impl Caption {
         self.turns.drain(..excess);
     }
 
-    /// Append a streamed delta to its turn; a new item starts a new turn. A
-    /// delta without an item continues the shown turn while it streams.
-    /// Returns false when the turn outgrew [`MAX_TRANSCRIPT_BYTES`]: it then
-    /// restarts from this delta, showing the tail rather than growing.
     pub fn partial(&mut self, item: Option<String>, delta: &str) -> bool {
         let index = match item {
             Some(ref item) => self.position(item),
@@ -124,7 +103,6 @@ impl Caption {
         });
         let turn = &mut self.turns[index];
         if turn.role.is_some() {
-            // The final already settled this turn.
             return true;
         }
         let fits = turn.text.len() + delta.len() <= MAX_TRANSCRIPT_BYTES;
@@ -135,11 +113,8 @@ impl Caption {
         fits
     }
 
-    /// A turn's final text and speaker. An unseen turn that completes while
-    /// another one streams is older than it, so it never takes the caption.
     pub fn complete(&mut self, transcript: &VoiceTranscript) {
         let found = self.position(&transcript.item_id).or_else(|| {
-            // Deltas without an item belong to the turn this final completes.
             self.turns
                 .last()
                 .filter(|t| t.item.is_none() && t.role.is_none())
@@ -169,8 +144,6 @@ impl Caption {
     }
 }
 
-/// Reduced state of one remote call. Events from another generation or
-/// session are ignored; the first snapshot names the orchestrator chat.
 #[derive(Default)]
 pub struct VoiceView {
     pub phase: VoicePhase,
@@ -194,17 +167,14 @@ impl VoiceView {
         self.snapshot.as_ref().map(|s| s.chat_id.as_str())
     }
 
-    /// The newest speaker turn: live deltas, then its final text.
     pub fn caption(&self) -> &str {
         self.caption.text()
     }
 
-    /// Set once the caption is a final segment; live deltas have none.
     pub fn caption_role(&self) -> Option<VoiceRole> {
         self.caption.role()
     }
 
-    /// The utterance (speaker turn) the caption belongs to, if named.
     pub fn caption_item(&self) -> Option<&str> {
         self.caption.item()
     }
@@ -221,8 +191,6 @@ impl VoiceView {
         self.muted
     }
 
-    /// The local mute is authoritative for presentation: it applies before
-    /// the host acknowledges it.
     pub fn set_muted(&mut self, muted: bool) -> bool {
         let changed = self.muted != muted;
         self.muted = muted;
@@ -236,7 +204,6 @@ impl VoiceView {
         orb_state(self.phase, self.snapshot.as_ref())
     }
 
-    /// Normalized 0…1 microphone loudness; zero while muted.
     pub fn microphone_level(&self) -> f32 {
         if self.muted {
             0.0
@@ -255,7 +222,6 @@ impl VoiceView {
             .is_some_and(|s| s.generation == generation)
     }
 
-    /// Whether the event changed what the call shows.
     pub fn reduce(&mut self, event: VoiceEvent, now: Instant) -> bool {
         match event {
             VoiceEvent::Snapshot { mut snapshot } => {
@@ -276,7 +242,6 @@ impl VoiceView {
                 item_id,
                 text,
             } if self.current(generation) => {
-                // A runaway utterance shows its tail rather than grow.
                 self.caption.partial(item_id, &text);
             }
             VoiceEvent::Final { transcript }
@@ -367,7 +332,6 @@ mod tests {
         let mut working = snapshot(2);
         working.work = VoiceWork::AwaitingInput;
         view.reduce(VoiceEvent::Snapshot { snapshot: working }, now);
-        // The host never meters client media; its `playing: false` is stale.
         assert!(view.playing());
         view.reduce(
             VoiceEvent::Levels {
@@ -468,8 +432,6 @@ mod tests {
         }
     }
 
-    /// The order Codex really sends: the user's final lands after the
-    /// assistant has started answering.
     #[test]
     fn a_late_user_final_never_takes_the_caption_from_the_assistant() {
         let mut caption = Caption::default();
@@ -493,7 +455,6 @@ mod tests {
         assert_eq!(caption.role(), Some(VoiceRole::Assistant));
     }
 
-    /// A user turn transcribed only as a final, after the answer started.
     #[test]
     fn an_unseen_final_is_older_than_the_streaming_turn() {
         let mut caption = Caption::default();
@@ -501,7 +462,6 @@ mod tests {
         caption.complete(&final_of("user", VoiceRole::User, "Open the test"));
         assert_eq!(caption.text(), "On it");
         assert_eq!(caption.item(), Some("assistant"));
-        // With nothing streaming, a final is the newest turn.
         caption.complete(&final_of("assistant", VoiceRole::Assistant, "On it."));
         caption.complete(&final_of("user-2", VoiceRole::User, "Thanks"));
         assert_eq!(caption.text(), "Thanks");
@@ -516,7 +476,6 @@ mod tests {
         assert_eq!(caption.text(), "Hello there");
         caption.complete(&final_of("a", VoiceRole::Assistant, "Hello there."));
         assert_eq!(caption.item(), Some("a"));
-        // A settled turn is not continued: the next delta starts a new one.
         caption.partial(None, "Next");
         assert_eq!(caption.text(), "Next");
         assert_eq!(caption.role(), None);

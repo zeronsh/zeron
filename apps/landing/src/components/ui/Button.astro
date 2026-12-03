@@ -1,6 +1,4 @@
 ---
-// The app's buttons (apps/zgx/ui/ds/button.luau): the same tones, heights
-// and corners, as links.
 import type { HTMLAttributes } from "astro/types";
 
 interface Props extends HTMLAttributes<"a"> {
@@ -37,7 +35,6 @@ const { tone = "primary", size = "md", class: className, ...rest } = Astro.props
   .ghost:hover { color: var(--text); background: var(--secondary-bg); }
   .ghost:active { background: var(--secondary-hover); }
 
-  /* src/scripts/downloads.ts names the visitor's system on the main buttons. */
   .button[data-os]::before {
     content: "";
     flex: none;

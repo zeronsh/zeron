@@ -1,28 +1,3 @@
-//! An editor's context menu, the design system's (ds/editor_menu) rather
-//! than zgx's own: zgx gives an editor its menu only when it has none, and
-//! its actions aren't open to scripts, so the host does them here, as zgx's
-//! own menu does them (editor_menu.rs), for the editor the menu is about.
-//!
-//!   editor_menu.at { x, y }  the editor at window point x, y (or, with none
-//!                            there, the one with focus), and its selection
-//!                            now, are the menu's from now on; `editor_menu`
-//!                            (shared) says what it can do, or nil with no
-//!                            editor:
-//!                            { selected, copyable, editable, clipboard,
-//!                              platform, looks_up }
-//!   editor_menu.cut / .copy / .paste / .select_all / .look_up
-//!                            on that editor, as zgx's menu items do them:
-//!                            a paste through the editor's own paste hook
-//!                            first (a picture pasted into the composer)
-//!
-//! The menu takes the focus while it is open, so the editor hides its
-//! selection (zgx draws a field's only while it has the focus), and what
-//! happens to the editor until an item is chosen isn't the menu's to say.
-//! So each item first gives the editor the focus back and puts back the
-//! selection the menu opened on (when that text is still there), then
-//! acts, as AppKit's menu does on the selection it opened on: the result
-//! selected, or the caret placed, in the focused editor.
-
 use std::{cell::RefCell, rc::Rc};
 
 use zgx::{
@@ -33,8 +8,6 @@ use zgx_script::{ScriptHost, Value};
 
 type Platform = Rc<RefCell<Option<PlatformService>>>;
 
-/// What the open menu is about: the editor, where it was asked, and its
-/// selection then (the range and its text).
 #[derive(Clone)]
 struct Opened {
     editor: EditorHandle,
@@ -60,7 +33,6 @@ pub fn install(host: &ScriptHost, ui: WeakUi, platform: Platform) {
                 return;
             };
             let service = platform.borrow().clone();
-            // (A password field's text never leaves it: `copy` gives nothing.)
             let selected = editor.copy();
             let clipboard = service
                 .as_ref()
@@ -78,8 +50,6 @@ pub fn install(host: &ScriptHost, ui: WeakUi, platform: Platform) {
             *current.borrow_mut() = Some(Opened { editor, at: (x, y), range, selected });
         });
     }
-    // The menu's editor, ready for an item: focused, its selection the one
-    // the menu opened on.
     let ready = {
         let (ui, current) = (ui.clone(), current.clone());
         move || -> Option<EditorHandle> {
@@ -128,10 +98,6 @@ pub fn install(host: &ScriptHost, ui: WeakUi, platform: Platform) {
             }
         });
     }
-    // (Over the selected text: the definition hangs from the selection's
-    // start, so it needs the selection back first.)
-    // (zgx looks up in an editor shown a line at a time too, the composer's,
-    // since 6f8ad524.)
     host.action("editor_menu.look_up", move |_| {
         if let (Some(editor), Some(service)) = (ready(), &*platform.borrow()) {
             editor.look_up(service);
@@ -139,9 +105,6 @@ pub fn install(host: &ScriptHost, ui: WeakUi, platform: Platform) {
     });
 }
 
-/// `opened`'s editor, given the focus back with the selection the menu
-/// opened on: the same editor, or, rebuilt since (its node gone), the one
-/// at the same point, if its text there is the same.
 fn ready(ui: &Ui, opened: &Opened) -> Option<EditorHandle> {
     let editor = if ui.scene.borrow().contains(opened.editor.node) {
         opened.editor.clone()
@@ -153,7 +116,6 @@ fn ready(ui: &Ui, opened: &Opened) -> Option<EditorHandle> {
     if editor.selection() != opened.range {
         let was = editor.selection();
         editor.set_selection(anchor, focus);
-        // (Its text changed under the menu: what it shows now stands.)
         if editor.copy() != opened.selected {
             editor.set_selection(was.0, was.1);
         }
@@ -161,8 +123,6 @@ fn ready(ui: &Ui, opened: &Opened) -> Option<EditorHandle> {
     Some(editor)
 }
 
-/// The editor at window point `x`, `y`: the node there, or the nearest
-/// above it that is one.
 fn editor_at(ui: &Ui, x: f32, y: f32) -> Option<EditorHandle> {
     let scene = ui.scene.borrow();
     let mut node = scene.hit_test(x, y);
@@ -191,8 +151,6 @@ mod tests {
         testing::{FakeDesktop, TestApp},
     };
 
-    // An editor, and a command for each action (the menu asks the host
-    // through `ui.invoke`, as ds/editor_menu does).
     const APP: &str = r#"
 local read_only = ui.state("read_only", false)
 local function asks(id, action, arg)
@@ -229,7 +187,6 @@ return ui.column {
         app.frames(1);
     }
 
-    /// The editor's text, as its state holds it.
     fn text(app: &TestApp) -> Option<String> {
         app.host
             .states()
@@ -248,16 +205,13 @@ return ui.column {
     #[test]
     fn the_menu_knows_the_editor_at_the_click_and_does_what_zgx_s_did() {
         let mut app = app();
-        // Nothing selected: nothing to copy; it edits.
         assert!(app.host.run_command("at"));
         let state = said(&app);
         assert_eq!(field(&state, "copyable"), Value::Bool(false));
         assert_eq!(field(&state, "editable"), Value::Bool(true));
         assert_eq!(field(&state, "platform"), Value::Bool(true));
-        // No editor there: nil.
         assert!(app.host.run_command("nowhere"));
         assert_eq!(said(&app), Value::Nil);
-        // "hello" selected: copied to the clipboard, then cut from the text.
         select(&mut app, 0, 5);
         assert!(app.host.run_command("at"));
         assert_eq!(field(&said(&app), "selected"), Value::from("hello"));
@@ -266,13 +220,11 @@ return ui.column {
         assert!(app.host.run_command("cut"));
         app.frames(1);
         assert_eq!(text(&app), Some(" world".into()));
-        // The clipboard pasted back in, at the caret.
         assert!(app.host.run_command("at"));
         assert_eq!(field(&said(&app), "clipboard"), Value::Bool(true));
         assert!(app.host.run_command("paste"));
         app.frames(1);
         assert_eq!(text(&app), Some("hello world".into()));
-        // Select All, then read-only: it copies but doesn't edit.
         assert!(app.host.run_command("all"));
         assert!(app.host.run_command("at"));
         assert_eq!(field(&said(&app), "selected"), Value::from("hello world"));
@@ -285,9 +237,6 @@ return ui.column {
         assert_eq!(text(&app), Some("hello world".into()), "a read-only editor isn't cut");
     }
 
-    /// A platform that looks words up (the fake desktop doesn't), noting
-    /// each word asked and the point its definition hangs from; the rest is
-    /// the fake desktop's (its clipboard).
     struct LooksUp {
         desktop: Rc<FakeDesktop>,
         asked: RefCell<Vec<(String, (f32, f32))>>,
@@ -315,9 +264,6 @@ return ui.column {
         }
     }
 
-    /// The window's composer (ui/composer_place_fixture.luau: ds/composer,
-    /// its editor with ds/editor_menu, the window's menu host), the real
-    /// host installed over a platform that looks words up.
     fn composer() -> (TestApp, Rc<LooksUp>) {
         let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("ui/composer_place_fixture.luau");
         let app = TestApp::with_desktop(move |runtime| ScriptHost::new(runtime, path));
@@ -330,8 +276,6 @@ return ui.column {
         (app, platform)
     }
 
-    /// A few frames over real time (the menu opens, and an item runs, on
-    /// timers).
     fn settle(app: &TestApp) {
         for _ in 0..8 {
             std::thread::sleep(std::time::Duration::from_millis(15));
@@ -354,7 +298,6 @@ return ui.column {
         (r.x + r.width / 2., r.y + r.height / 2.)
     }
 
-    /// A hand's drag across bytes `from..to` of the editor's text.
     fn drag(app: &mut TestApp, editor: &EditorHandle, from: usize, to: usize) {
         let (a, b) = (editor.text_area(from..from).unwrap(), editor.text_area(to..to).unwrap());
         let (ay, by) = (a.y + a.height / 2., b.y + b.height / 2.);
@@ -365,8 +308,6 @@ return ui.column {
         settle(app);
     }
 
-    /// A hand's secondary click at `(x, y)`: the button comes up a few
-    /// frames on, the menu open under it by then.
     fn secondary_click(app: &mut TestApp, (x, y): (f32, f32)) {
         app.ui.dispatch(InputEvent::PointerMove { x, y });
         app.ui.dispatch(InputEvent::PointerDown { x, y, button: PointerButton::Secondary });
@@ -375,8 +316,6 @@ return ui.column {
         settle(app);
     }
 
-    /// The pointer moved from `(x, y)` onto the menu's item `label`, and
-    /// clicked; then time for it to blink, close and run.
     fn choose(app: &mut TestApp, from: (f32, f32), label: &str) {
         let item = app.find(&format!("role:menuitem \"{label}\"")).unwrap_or_else(|| panic!("{label} in the menu"));
         let (ix, iy) = middle(app.ui.scene.borrow().transformed_bounds(item));
@@ -395,18 +334,12 @@ return ui.column {
         app.ui.focused_editor().is_some_and(|e| e.node == editor.node)
     }
 
-    // The bug as it was met in the composer: a selection, a secondary
-    // click inside it, then Cut or Look Up did nothing the first time.
-    // Each item acts on the selection the menu opened on, the first time,
-    // and gives the editor the focus back.
     #[test]
     fn each_item_acts_on_the_selection_the_menu_opened_on_the_first_time() {
         let (mut app, platform) = composer();
         let id = app.find("role:textbox \"Message\"").expect("the draft");
         let editor = app.ui.editor_within(id).expect("an editor");
 
-        // "hello" selected; a secondary click inside it keeps it, and it
-        // survives the menu opening (and taking the focus).
         drag(&mut app, &editor, 0, 5);
         assert_eq!(editor.selection(), (0, 5));
         let inside = middle(editor.text_area(1..2).unwrap());
@@ -414,16 +347,12 @@ return ui.column {
         assert!(app.find("role:menuitem \"Cut\"").is_some(), "the menu is open");
         assert_eq!(field(&said(&app), "selected"), Value::from("hello"));
         assert_eq!(editor.selection(), (0, 5), "the selection survives the menu opening");
-        // Cut, the first time: on the clipboard, out of the text, the caret
-        // where it was, in the focused editor.
         choose(&mut app, inside, "Cut");
         assert_eq!(app.desktop.as_ref().unwrap().clipboard(), "hello");
         assert_eq!(draft(&app), Some(" world".into()));
         assert!(focused(&app, &editor), "the editor has the focus back");
         assert_eq!(editor.selection(), (0, 0));
 
-        // Look Up, the first time, on "world": over the selected text (its
-        // definition hangs from the selection's start), the selection kept.
         drag(&mut app, &editor, 1, 6);
         let inside = middle(editor.text_area(2..3).unwrap());
         secondary_click(&mut app, inside);
@@ -438,9 +367,6 @@ return ui.column {
         assert!(focused(&app, &editor));
         assert_eq!(editor.selection(), (1, 6));
 
-        // Whatever befalls the selection while the menu is open (here,
-        // gone to a caret), Copy copies what it opened on, and that is
-        // selected again.
         app.desktop.as_ref().unwrap().copy("");
         secondary_click(&mut app, inside);
         editor.set_selection(6, 6);
@@ -450,8 +376,6 @@ return ui.column {
         assert_eq!(editor.selection(), (1, 6));
         assert!(focused(&app, &editor));
 
-        // Paste over it, the first time: the clipboard's text in place of
-        // the selection, the caret after it.
         app.desktop.as_ref().unwrap().copy("there");
         secondary_click(&mut app, inside);
         choose(&mut app, inside, "Paste");
@@ -459,10 +383,6 @@ return ui.column {
         assert_eq!(editor.selection(), (6, 6));
         assert!(focused(&app, &editor));
 
-        // Outside the selection (here a caret), as macOS has it: the word
-        // there selected, and the menu about it. Elsewhere (zgx's editor,
-        // as GTK's and Windows' fields have it), the caret goes there and
-        // nothing is selected.
         let off = middle(editor.text_area(3..4).unwrap());
         secondary_click(&mut app, off);
         if cfg!(target_os = "macos") {

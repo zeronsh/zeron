@@ -1,7 +1,3 @@
--- The model picker lists the agents and models of the device the chat runs
--- on, as Zeron's does (crates/client `list_harnesses(device)`): the composer
--- tells the host which device that is as it changes (`store.catalog_on`).
-
 test("a session on another device reads that device's catalog, and back", function()
 	local app = mount("chat_fixture.luau")
 	app:resize(900, 700)
@@ -10,7 +6,6 @@ test("a session on another device reads that device's catalog, and back", functi
 	app:command("session_on_box")
 	app:frames(30)
 	expect(app:state("calls")).to_contain("catalog_on:box")
-	-- Once: the same device again asks nothing more.
 	local _, n = string.gsub(app:state("calls"), "catalog_on:box", "")
 	app:command("session_on_box")
 	app:frames(30)
@@ -19,7 +14,6 @@ test("a session on another device reads that device's catalog, and back", functi
 	expect(app:error()).to_be(nil)
 end)
 
--- The chip's words, as they show (composer_place.test.luau's).
 local function chip_text(app: any, name: string): string
 	local out = {}
 	for line in app:tree(`role:button "{name}"`):gmatch("[^\n]+") do
@@ -42,8 +36,6 @@ test("a device's catalog is asked for once, whatever catalog shows meanwhile", f
 	app:frames(30)
 	local _, n = string.gsub(app:state("calls"), "catalog_on:box", "")
 	expect(n).to_be(1)
-	-- (Another's showing, or this one's changing, asks nothing again: the
-	-- host keeps its look current, and asking each time it shows looped.)
 	app:command("catalog_of_box")
 	app:frames(30)
 	app:command("catalog_grows")
@@ -74,7 +66,6 @@ test("a chat that names no model shows its agent's default row, and sends no pic
 	app:frames(30)
 	app:command("session_names_no_model")
 	app:frames(30)
-	-- The agent's first model, with its own reasoning, as Zeron's chip has it.
 	local chip = chip_text(app, "Model")
 	expect(chip).to_contain("Opus")
 	expect(chip).to_contain("High")
@@ -137,7 +128,6 @@ test("a new chat's model its device doesn't offer gives way to one it does", fun
 	expect(app:error()).to_be(nil)
 end)
 
--- The connection, as Zeron's composer says it (composer.rs `link_notice`).
 local LinkNotice = require("../screens/chat/link_notice")
 
 test("the connection notice follows production's cases", function()
@@ -169,17 +159,12 @@ test("the composer says when the connection or the chat's host is gone", functio
 	app:command("connection_back")
 	app:frames(10)
 	expect(app:has('~"Reconnecting"')).to_be(false)
-	-- On the old laptop, which has gone quiet: said only with a draft.
 	app:command("session_on_old")
 	app:frames(10)
 	expect(app:has('~"Can\'t reach Old laptop — messages will send when it\'s reachable."')).to_be(true)
 	expect(app:error()).to_be(nil)
 end)
 
--- `@` searches the files where the chat runs: its host goes with the search
--- (the engine forwards it there). Asked of this Mac's engine alone, a chat on
--- another device is refused ("chat belongs to another device"), and the list
--- showed "Files 0" (beta.5, a chat on home-laptop).
 test("@ in a session on another device searches that device's files", function()
 	local app = mount("chat_fixture.luau")
 	app:resize(900, 700)

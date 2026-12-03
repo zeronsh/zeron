@@ -1,13 +1,9 @@
-//! Dictation uses the native editor, with deterministic transcription events.
 use serde_json::{Value as Json, json};
 use std::{cell::RefCell, path::PathBuf, rc::Rc};
 use zgx_script::{ScriptHost, Value, testing::TestApp};
 type Heard = Rc<RefCell<Vec<Json>>>;
 const ULTRA: &str = "parakeet-ultra-q8";
-/// Settings → Voice's switch, as saved (prefs.dictation).
 const DICTATION_ON: &str = "screens/settings/prefs.luau::settings_dictation";
-/// The models `status` lists (crates/voice/models.json's), the default first,
-/// each as it is on disk.
 fn models(installed: &Rc<RefCell<Vec<String>>>) -> Json {
     let here = |id: &str| installed.borrow().iter().any(|i| i == id);
     json!({
@@ -22,9 +18,6 @@ fn models(installed: &Rc<RefCell<Vec<String>>>) -> Json {
         ],
     })
 }
-/// `dictation.call` as the host answers it, heard and never opening a
-/// microphone; `installed`, the models downloaded (a test adds one as its
-/// download arrives).
 fn played(host: &ScriptHost, installed: Rc<RefCell<Vec<String>>>) -> Heard {
     let heard: Heard = Rc::default();
     let said = heard.clone();
@@ -79,7 +72,6 @@ fn at(fixture: &str, installed: Rc<RefCell<Vec<String>>>) -> (TestApp, Heard) {
     let heard = heard.borrow().clone().unwrap();
     (app, heard)
 }
-/// The default model downloaded.
 fn ultra() -> Rc<RefCell<Vec<String>>> {
     Rc::new(RefCell::new(vec![ULTRA.to_string()]))
 }
@@ -92,7 +84,6 @@ fn app() -> TestApp {
 fn ops(heard: &Heard, op: &str) -> usize {
     heard.borrow().iter().filter(|a| a["op"] == op).count()
 }
-/// The last `op` the host was asked for, as asked.
 fn last(heard: &Heard, op: &str) -> Json {
     heard.borrow().iter().rev().find(|a| a["op"] == op).cloned().unwrap_or_default()
 }
@@ -250,7 +241,6 @@ fn dictation_holds_from_the_shortcut_and_a_repeat_starts_nothing() {
     assert!(a.host.run_command("shell.dictate"));
     a.frames(3);
     assert_eq!(ops(&heard, "start"), 1, "key repeat must not start another session");
-    // Letting go at once is a tap: nothing is transcribed.
     zgx::input::set_held_modifiers(&a.ui.runtime, zgx::input::Modifiers::default());
     assert!(a.wait_until(|_| ops(&heard, "cancel") >= 1));
     assert_eq!(ops(&heard, "stop"), 0);
@@ -284,7 +274,6 @@ fn voice_page_downloads_the_default_model_on_first_turning_on_and_removes_it() {
     assert_eq!(last(&heard, "download")["model"], ULTRA);
     a.frames(5);
     assert!(a.tree().contains("Downloading · 201 MB of 740 MB"), "{}", a.tree());
-    // It arrives: on, the model in use, and Remove on its row.
     installed.borrow_mut().push(ULTRA.into());
     a.host.shared("dictation", Value::Nil).set(Value::from_json(r#"{"phase":"ready"}"#).unwrap());
     assert!(a.wait_until(|a| a.tree().contains("In use")), "{}", a.tree());
@@ -313,15 +302,10 @@ fn voice_page_turned_off_mid_download_cancels_it() {
     assert_eq!(flag(&a, DICTATION_ON), Some(false));
     assert_eq!(a.error(), None);
 }
-/// The voice bar's waveform while listening, and what a slot costs: scripts
-/// run as the host's levels change, not between them (only the track's
-/// clock, its `ui.every(500)`, ticks there), and not at all when nothing is
-/// being dictated. Prints the numbers (`--nocapture`).
 #[test]
 fn dictation_waveform_follows_levels_with_no_script_between_slots() {
     let (mut a, _) = at("dictation_fixture.luau", ultra());
     let levels = a.host.shared("dictation_levels", Value::Nil);
-    // Not dictating: no track, and frames run no scripts.
     let before = a.calls();
     a.frames(30);
     assert_eq!(a.calls() - before, 0, "idle frames call scripts");
@@ -330,7 +314,6 @@ fn dictation_waveform_follows_levels_with_no_script_between_slots() {
     a.frames(30);
     assert!(a.find("#voice-bar-1").is_some(), "{}", a.tree());
     assert_eq!(a.bounds("#voice-bar-1").height, 3.0);
-    // A slot: the newest at the trailing edge, older ones scrolling left.
     let mut bars: Vec<f64> = Vec::new();
     let (mut per_slot, mut times, mut between) = (Vec::new(), Vec::new(), 0);
     for n in 0..60u32 {
@@ -343,16 +326,13 @@ fn dictation_waveform_follows_levels_with_no_script_between_slots() {
         a.frame();
         times.push(start.elapsed());
         per_slot.push(a.calls() - calls);
-        // The rest of the slot (60 ms: three more frames).
         let calls = a.calls();
         a.frames(3);
         between += a.calls() - calls;
     }
-    // 60 slots of 4 frames: 4 s, 8 ticks of the clock at most.
     assert!(between <= 9, "frames between slots call scripts: {between}");
     let newest = a.bounds("#voice-bar-1");
     let older = a.bounds("#voice-bar-2");
-    // 0.25: 0.08 + 0.92 × 0.25 of 16 points.
     assert!((newest.height - (0.08 + 0.92 * 0.25) * 16.0).abs() < 0.01, "{newest:?}");
     assert!(older.x + 6.0 - newest.x < 0.01, "6 points a slot: {older:?} {newest:?}");
     assert_eq!(a.bounds("#voice-bar-4").height, 16.0);
@@ -365,8 +345,6 @@ fn dictation_waveform_follows_levels_with_no_script_between_slots() {
         times[times.len() / 2],
         times[times.len() - 1]
     );
-    // Finalizing: the bars hold; frames run no scripts (the sweep is the
-    // engine's).
     command(&mut a, "finalizing");
     let held = a.bounds("#voice-bar-4").height;
     let calls = a.calls();
@@ -374,7 +352,6 @@ fn dictation_waveform_follows_levels_with_no_script_between_slots() {
     let sweep = a.calls() - calls;
     assert!(sweep <= 2, "the sweep calls scripts: {sweep}");
     assert_eq!(a.bounds("#voice-bar-4").height, held);
-    // Starting: the breathing baseline alone, no bars.
     command(&mut a, "starting");
     assert!(a.find("#voice-bar-1").is_none());
     let calls = a.calls();

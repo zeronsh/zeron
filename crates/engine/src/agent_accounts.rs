@@ -1,86 +1,3 @@
-//! AgentAccounts — the logins of every agent CLI on this device that has one
-//! (feature-inventory §3.7 "Agent accounts"; port of zeron's
-//! `agent-accounts.ts`).
-//!
-//! Grok, Devin, OpenCode, Pi and Hermes live in [`stores`] (credential
-//! formats and detection), [`oauth`] (the sign-ins the engine drives itself)
-//! and [`usage`] (their quota probes); each module documents per provider
-//! what is supported and why. In short:
-//!
-//! | agent    | detect | switch | add account                    | usage |
-//! |----------|--------|--------|--------------------------------|-------|
-//! | Grok     | yes    | yes    | `grok login --device-auth`     | yes   |
-//! | Devin    | yes    | yes    | ACP `authenticate` (loopback)  | yes   |
-//! | OpenCode | yes    | yes²   | ChatGPT loopback, Copilot code | yes   |
-//! | Pi       | yes    | yes²   | ChatGPT loopback, Copilot code | yes   |
-//! | Hermes   | yes    | no¹    | `hermes auth add` (device code) | yes  |
-//!
-//! ¹ Hermes keeps every account in its own credential pool and rotates
-//! through it itself; zeron lists the pool and adds to it through Hermes'
-//! own CLI, but never rewrites it.
-//!
-//! ² Per model provider: these agents keep one login per provider in one
-//! store, and a run reads the entry of its model's provider. Each row
-//! carries its provider (`AgentAccount::provider`); rows sharing one form a
-//! group with at most one in use, and switching (or a new sign-in) rewrites
-//! that provider's entry alone — a ChatGPT switch never touches the Claude
-//! or Copilot login beside it.
-//!
-//! The original four providers each store exactly one live login:
-//!
-//! - **Claude Code** — credentials in `~/.claude/.credentials.json`
-//!   (`$CLAUDE_CONFIG_DIR` relocates the dir) or, on macOS, the Keychain item
-//!   `Claude Code-credentials`; the account identity (`oauthAccount`, `userID`)
-//!   lives in `~/.claude.json`.
-//! - **Codex** — `$CODEX_HOME/auth.json` (default `~/.codex`): a ChatGPT OAuth
-//!   token set (identity inside the `id_token` JWT) or a raw API key.
-//! - **Cursor** — `~/.cursor/sdk/auth.json`: the Cursor SDK's credential store
-//!   (`StoredSdkCredentials`) holding the named, expiring user API key its
-//!   browser login mints. Deliberately SEPARATE from `cursor-agent login`'s
-//!   whole-account session tokens, which zeron never reads.
-//! - **Antigravity** — its ACP server keeps one Google login per
-//!   `GEMINI_HOME`: a token blob in the macOS Keychain (service `gemini`) or
-//!   `antigravity-acp/acp_token.json`, plus the method in `settings.json`.
-//!   The blob carries no identity and is never read — the login is listed
-//!   from the method and the token's PRESENCE only, active and unswitchable.
-//!
-//! Claude-swap mechanics:
-//!
-//! 1. **Detect** the live login of each CLI and auto-snapshot it into a slot
-//!    under `{data_dir}/agent-accounts/{harness}/{slotId}.json` — the current
-//!    session is always backed up before any swap, and refreshed tokens stay
-//!    current.
-//! 2. **Swap** (`activate`): overwrite the CLI's credential store (and, for
-//!    Claude, merge the identity back into `~/.claude.json`) with a saved slot.
-//!    Claude's credential blob is overloaded: `claudeAiOauth` is per-account,
-//!    but sibling keys such as `mcpOAuth` are machine-shared MCP/plugin tokens.
-//!    Activate splices those live shared fields onto the target login so a
-//!    switch does not force every MCP server to re-auth.
-//! 3. **Add** (`start_login`…): drive an OAuth flow for a NEW account without
-//!    touching the live one (unless it re-signs the live account in, or there
-//!    is no live login) — the way each CLI signs in itself: the browser
-//!    redirects to a loopback callback that finishes the login unattended.
-//!    Claude runs the CLI's PKCE flow against our own `localhost:<port>/callback`
-//!    (pasting the code is only the fallback when no port can be bound);
-//!    Codex spawns `codex login` against a throwaway `CODEX_HOME` and polls
-//!    until its loopback callback lands; Antigravity runs its server's
-//!    `authenticate`. A login run for ANOTHER device (`requester`) publishes
-//!    its callback port to [`zeron_preview::login`], so the requester can
-//!    forward its own loopback to it over the P2P link.
-//!
-//! Usage probes: all three providers expose the rate-limit view their own CLIs render
-//! (`/usage` in Claude Code, `/status` in Codex; Cursor's key has no quota view,
-//! so the probe exchanges it for a dashboard session and reads the
-//! `GetCurrentPeriodUsage` call the Cursor app itself makes). Usage is
-//! stale-while-revalidate: every list serves each account's last good probe
-//! (persisted to `agent-accounts/usage-cache.json`, so it survives restarts)
-//! with its fetch time; only `force_usage` hits the network, probing all
-//! accounts concurrently. The UI paints from a plain list, then forces one to
-//! update in place. A failed probe keeps the last good windows, records why
-//! (shown instead of "Usage unavailable"), and backs off — honouring
-//! `Retry-After` — before that account is probed again. Only 401/403 counts
-//! as a rejected token (and only then is a saved Claude slot refreshed).
-
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -103,8 +20,6 @@ use crate::repos::home_dir;
 use crate::sign_in_catalog::CatalogPublisher;
 use crate::{EngineError, new_id, now_ms};
 
-/// What a relayed sign-in callback answered ([`AgentAccounts::relay_callback`]):
-/// the device that caught the browser redirect answers the browser alike.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RelayedCallback {
@@ -125,17 +40,12 @@ pub use pins::{ChatPin, PinHook, PinRunEnvironment};
 mod stores;
 mod usage;
 
-// Claude Code's public OAuth client (the one the CLI itself uses for the manual
-// "paste the code" flow — no secret involved, PKCE carries the proof).
 const CLAUDE_CLIENT_ID: &str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
 const CLAUDE_REDIRECT: &str = "https://console.anthropic.com/oauth/code/callback";
 const CLAUDE_SCOPES: &str = "org:create_api_key user:profile user:inference";
 const CLAUDE_TOKEN_URL: &str = "https://console.anthropic.com/v1/oauth/token";
 const CLAUDE_PROFILE_URL: &str = "https://api.anthropic.com/api/oauth/profile";
 const CLAUDE_USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage";
-// Claude Code 2.1.x's automatic (loopback) login: the claude.ai authorize
-// page, the token endpoint it exchanges at, the page it sends the browser to
-// once the code is redeemed, and the scopes it asks for.
 const CLAUDE_LOOPBACK_AUTHORIZE_URL: &str = "https://claude.com/cai/oauth/authorize";
 const CLAUDE_LOOPBACK_TOKEN_URL: &str = "https://platform.claude.com/v1/oauth/token";
 const CLAUDE_LOOPBACK_SUCCESS_URL: &str =
@@ -147,16 +57,10 @@ const CODEX_RESET_CREDITS_URL: &str =
     "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits";
 const CODEX_CONSUME_RESET_URL: &str =
     "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits/consume";
-/// The Cursor dashboard's current-period usage RPC (Connect-style POST).
 const CURSOR_CURRENT_PERIOD_USAGE: &str = "aiserver.v1.DashboardService/GetCurrentPeriodUsage";
-/// The Grok Bot ("sand") quota: its own weekly window, separate from the plan's
-/// monthly buckets.
 const CURSOR_SAND_USAGE: &str = "aiserver.v1.DashboardService/GetSandUsageStatus";
 const CURSOR_DEFAULT_BACKEND: &str = "https://api2.cursor.sh";
 
-/// Claude Code stores these next to `claudeAiOauth` in the same credential
-/// blob, but they are machine-shared (MCP server OAuth, plugin secrets) and
-/// rotate independently of any account slot. On activate the live copies win.
 const CLAUDE_SHARED_CREDENTIAL_KEYS: &[&str] = &[
     "mcpOAuth",
     "mcpOAuthClientConfig",
@@ -165,77 +69,39 @@ const CLAUDE_SHARED_CREDENTIAL_KEYS: &[&str] = &[
     "pluginSecrets",
 ];
 
-/// A forced list re-probes an account only when its last attempt is older
-/// than this — the page's paint-then-refresh pair and Refresh mashing must
-/// not multiply provider calls (Anthropic's usage endpoint 429s eagerly).
 const FORCED_MIN_INTERVAL: Duration = Duration::from_secs(30);
-/// How long a Claude login swap waits for Claude Code to finish saving a
-/// refresh it has in flight (its token POST alone may take 30s).
 const CLAUDE_REFRESH_LOCK_WAIT: Duration = Duration::from_secs(45);
-/// How long a live Claude credential read is reused (see
-/// [`AgentAccounts::read_claude_credentials_cached`]).
 const CLAUDE_CREDENTIALS_TTL: Duration = Duration::from_secs(10);
-/// An abandoned login flow (dialog dismissed without Cancel) is reaped past this.
 const FLOW_TTL: Duration = Duration::from_secs(15 * 60);
 const HTTP_TIMEOUT: Duration = Duration::from_secs(8);
 
-/// A failed identity lookup is retried no sooner than this — an offline
-/// device must not call the profile endpoint on every list.
 const IDENTITY_RETRY: Duration = Duration::from_secs(5 * 60);
 
-/// A remembered identity lookup (see `Inner::identities`).
 #[derive(Clone)]
 enum IdentityLookup {
     Known(String, SlotProfile),
     Failed(Instant),
 }
 
-/// Filesystem knobs — env-resolved in production ([`AgentAccountsConfig::detect`]),
-/// explicit in tests.
 #[derive(Debug, Clone)]
 pub struct AgentAccountsConfig {
-    /// Engine data dir; slots live under `{data_dir}/agent-accounts/`.
     pub data_dir: PathBuf,
-    /// Claude config dir (`$CLAUDE_CONFIG_DIR` or `~/.claude`) — holds `.credentials.json`.
     pub claude_config_dir: PathBuf,
-    /// Claude identity file (`~/.claude.json`, or `$CLAUDE_CONFIG_DIR/.claude.json`).
     pub claude_config_file: PathBuf,
-    /// Codex home (`$CODEX_HOME` or `~/.codex`) — holds `auth.json`.
     pub codex_home: PathBuf,
-    /// The Cursor SDK's credential store (`~/.cursor/sdk/auth.json`): the
-    /// named, expiring API key minted by its browser login. SEPARATE from
-    /// `cursor-agent login`'s session tokens — deliberately never read.
     pub cursor_sdk_auth_file: PathBuf,
-    /// macOS Keychain service holding Claude Code's credentials, or `None`
-    /// to use `.credentials.json` only (tests — a temp config must never
-    /// read or write the real login). See [`claude_keychain_service`].
     pub claude_keychain_service: Option<String>,
-    /// Antigravity's `GEMINI_HOME` (`None`: unresolvable — no Antigravity row).
     pub antigravity_home: Option<PathBuf>,
-    /// Whether Antigravity's Keychain token counts (macOS production); tests
-    /// look at the temp token files only.
     pub antigravity_keychain: bool,
-    /// Grok's `GROK_HOME` (default `~/.grok`) — holds `auth.json`.
     pub grok_home: PathBuf,
-    /// Devin's `credentials.toml` (`$XDG_DATA_HOME/devin/`, default
-    /// `~/.local/share/devin/`).
     pub devin_credentials_file: PathBuf,
-    /// OpenCode's `auth.json` (`$XDG_DATA_HOME/opencode/`, default
-    /// `~/.local/share/opencode/`).
     pub opencode_auth_file: PathBuf,
-    /// Pi's agent dir (`$PI_CODING_AGENT_DIR`, default `~/.pi/agent`) —
-    /// holds `auth.json`.
     pub pi_agent_dir: PathBuf,
-    /// Hermes' `HERMES_HOME` (default `~/.hermes`) — holds `auth.json`.
     pub hermes_home: PathBuf,
-    /// The user's real config root (`$XDG_CONFIG_HOME` or `~/.config`): what
-    /// each zeron-kept Muse account's root mirrors (see [`muse`]).
     pub muse_config_root: PathBuf,
 }
 
 impl AgentAccountsConfig {
-    /// Production resolution: `CLAUDE_CONFIG_DIR` relocates both the Claude config
-    /// json and the credentials file; `CODEX_HOME` relocates the Codex auth file.
     pub fn detect(data_dir: &Path) -> Self {
         let env_dir = |name: &str| {
             std::env::var_os(name)
@@ -247,8 +113,6 @@ impl AgentAccountsConfig {
             Some(dir) => dir.join(".claude.json"),
             None => home_dir().join(".claude.json"),
         };
-        // A Cloud device's logins are files the credential broker writes;
-        // it never has (or prompts for) a keychain.
         let keychain = cfg!(target_os = "macos") && !crate::runner::is_cloud_platform();
         Self {
             data_dir: data_dir.to_path_buf(),
@@ -274,8 +138,6 @@ impl AgentAccountsConfig {
         }
     }
 
-    /// Every provider pointed into `root` — never a real login or the
-    /// Keychain. For tests.
     #[doc(hidden)]
     pub fn isolated(root: &Path) -> Self {
         Self {
@@ -308,8 +170,6 @@ impl AgentAccountsConfig {
         self.data_dir.join("agent-accounts")
     }
 
-    /// [`Self::root_dir`], created (or tightened) owner-only — it holds slot
-    /// files and every throwaway sign-in home.
     fn private_root(&self) -> std::io::Result<PathBuf> {
         let root = self.root_dir();
         private_dir(&root)?;
@@ -321,10 +181,6 @@ impl AgentAccountsConfig {
     }
 }
 
-/// `dir` created (parents as needed) and itself made owner-only — 0700 on
-/// Unix, an existing looser dir included. Sign-in homes hold whatever a CLI
-/// writes there (fresh tokens, in modes the CLI picks), so the directory is
-/// the boundary that keeps other local users out.
 fn private_dir(dir: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
@@ -345,9 +201,6 @@ fn private_dir(dir: &Path) -> std::io::Result<()> {
     }
 }
 
-/// Claude Code's Keychain service name (2.1.x `CL()`): `Claude Code-credentials`,
-/// suffixed with the first 8 hex of sha256(config dir) when `CLAUDE_CONFIG_DIR`
-/// relocates the config — each config dir is its own login.
 fn claude_keychain_service(config_dir: Option<&Path>) -> String {
     match config_dir {
         None => "Claude Code-credentials".to_string(),
@@ -360,8 +213,6 @@ fn claude_keychain_service(config_dir: Option<&Path>) -> String {
         }
     }
 }
-
-// ── slot storage ────────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -376,50 +227,34 @@ struct SlotProfile {
     auth_kind: AgentAuthKind,
 }
 
-/// One saved login (`{slotId}.json`), same field surface as zeron's slot files.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Slot {
     id: String,
     harness: HarnessId,
-    /// The provider-side identity the slot is keyed by (account uuid/email).
     account_key: String,
     profile: SlotProfile,
-    /// Claude: the `.credentials.json`/Keychain payload. Codex: `auth.json`.
     credentials: serde_json::Value,
-    /// Claude only: `{oauthAccount, userID}` merged into `~/.claude.json` on swap.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     claude_config: Option<serde_json::Value>,
     saved_at: i64,
-    /// First time this account was saved — the STABLE sort key, so switching the
-    /// active account (which re-snapshots and bumps `saved_at`) never reorders.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     created_at: Option<i64>,
-    /// Agents that keep one login PER model provider in one store (OpenCode,
-    /// Pi, Hermes): the store key this slot's `credentials` entry lives
-    /// under (`openai`, `anthropic`, …). Swapping rewrites that entry only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     store_key: Option<String>,
 }
 
-/// A live detection result (before it's persisted into a slot).
 #[derive(Debug, Clone)]
 struct Detected {
     account_key: String,
     profile: SlotProfile,
-    /// `None` ⇒ we know a login exists but couldn't read the secret.
     credentials: Option<serde_json::Value>,
     claude_config: Option<serde_json::Value>,
-    /// See [`Slot::store_key`].
     store_key: Option<String>,
-    /// `false` when the store carries no identity (Devin's bare API key):
-    /// the profile is a placeholder, and a snapshot keeps whatever identity
-    /// a usage probe already wrote into the slot.
     identity_known: bool,
 }
 
 impl Detected {
-    /// A login whose store names who it is — the common case.
     fn known(account_key: String, profile: SlotProfile, credentials: serde_json::Value) -> Self {
         Self {
             account_key,
@@ -437,13 +272,6 @@ impl Detected {
     }
 }
 
-// ── login flows ─────────────────────────────────────────────────────────────
-
-/// Where a CAPTURED sign-in goes instead of this device: the Cloud credential
-/// vault's upload ([`AgentAccounts::start_capture_login`]). Called with the
-/// provider's credential blob — Codex's `auth.json`, Claude's `claudeAiOauth`
-/// — and answers the user-facing reason on failure. `Fn`, not `FnOnce`: a
-/// mistyped paste-code may retry the same flow.
 pub type CaptureSink = Arc<
     dyn Fn(serde_json::Value) -> futures::future::BoxFuture<'static, Result<(), String>>
         + Send
@@ -453,53 +281,29 @@ pub type CaptureSink = Arc<
 enum LoginFlow {
     Claude {
         verifier: String,
-        /// The OAuth `state`, random and separate from the PKCE verifier (a
-        /// verifier in the authorize url would defeat PKCE).
         state: String,
         started_at: Instant,
-        /// Capture-only: the redeemed tokens go here, never into a slot or
-        /// this device's live Claude store.
         capture: Option<CaptureSink>,
     },
-    /// A spawned login child polled to completion: `codex login` against a
-    /// throwaway `CODEX_HOME`, the cursor shim's login mode minting into a
-    /// throwaway store file, `grok login` against a throwaway `GROK_HOME`, or
-    /// `hermes auth add` appending to Hermes' own pool.
     Spawned {
         harness: HarnessId,
-        /// The login child; monitored (try_wait) + killable from cancel.
         child: Arc<Mutex<Option<zeron_harness::process::Child>>>,
-        /// Throwaway dir, reclaimed on cancel/completion.
         home: PathBuf,
-        /// What finishing looks like.
         completion: SpawnedCompletion,
         started_at: Instant,
         output: Arc<Mutex<String>>,
-        /// `Some(code)` once the child exited (`None` code = killed by signal).
         exit: Arc<Mutex<Option<Option<i32>>>>,
-        /// Finds the sign-in page in the child's output.
         scan_url: fn(&str) -> Option<String>,
-        /// The device a remote login's callback is forwarded for.
         requester: Option<String>,
     },
-    /// A sign-in the engine drives itself — Claude's and ChatGPT's loopback
-    /// callbacks, GitHub's device code, Antigravity's and Devin's ACP
-    /// `authenticate` — reporting the browser url and its outcome through
-    /// `state`.
     Task {
         harness: HarnessId,
         started_at: Instant,
         state: Arc<Mutex<TaskLoginState>>,
-        /// aborting drops the sign-in future, which kills its agent child.
         handle: tokio::task::JoinHandle<()>,
-        /// A throwaway dir the sign-in writes into, reclaimed on cancel.
         home: Option<PathBuf>,
-        /// A FIXED loopback port the sign-in holds (ChatGPT's 1455) — a new
-        /// sign-in needing the same port supersedes this one.
         port: Option<u16>,
     },
-    /// Unified Antigravity CLI paste-code login (`antigravity acp --login`),
-    /// waiting for the pasted OAuth code or callback URL via `complete_login`.
     AntigravityPaste {
         login: Arc<tokio::sync::Mutex<Option<zeron_harness::acp::AntigravityPasteLogin>>>,
         home: PathBuf,
@@ -507,30 +311,18 @@ enum LoginFlow {
         capture: Option<CaptureSink>,
         catalog: Option<CatalogPublisher>,
     },
-    /// A sign-in whose agent isn't installed on this device yet: installed
-    /// first, then its own sign-in started (`inner`, once it has) and
-    /// followed under this login id (see
-    /// [`AgentAccounts::start_installing_login`]).
     Installing {
         harness: HarnessId,
         started_at: Instant,
         state: Arc<Mutex<TaskLoginState>>,
-        /// aborting drops the install (its process group goes with it) or
-        /// the follow-up loop.
         handle: tokio::task::JoinHandle<()>,
-        /// The sign-in started once the agent was installed; cancelled with
-        /// this one.
         inner: Arc<Mutex<Option<String>>>,
     },
 }
 
-/// How a [`LoginFlow::Spawned`] child signals success.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SpawnedCompletion {
-    /// Its credential file appears under the throwaway home (`auth.json`);
-    /// the child keeps running until then.
     CredentialFile,
-    /// It exits 0 — the CLI saved the login into its own store (Hermes).
     ExitSuccess,
 }
 
@@ -538,15 +330,11 @@ enum SpawnedCompletion {
 struct TaskLoginState {
     url: Option<String>,
     message: Option<String>,
-    /// A device code it showed, said apart for the app to show plainly.
     code: Option<String>,
     outcome: Option<Result<(), String>>,
-    /// The device a remote login's callback is forwarded for.
     requester: Option<String>,
 }
 
-/// What a sign-in's install step asks and runs instead of the harness
-/// installer ([`AgentAccounts::override_installer`]; tests).
 #[derive(Clone)]
 #[doc(hidden)]
 pub struct SignInInstaller {
@@ -556,14 +344,8 @@ pub struct SignInInstaller {
     >,
 }
 
-/// How often an installed agent's sign-in is followed for the login that
-/// installed it.
 const INSTALLED_SIGN_IN_POLL: Duration = Duration::from_millis(500);
 
-/// Whether `harness`'s sign-in on this device runs its own CLI, and so needs
-/// it installed first. Claude's, and the ChatGPT, Copilot and Claude
-/// sign-ins of OpenCode and Pi, are the engine's own OAuth; an agent from the
-/// ACP registry installs through its record.
 fn sign_in_runs_cli(harness: HarnessId) -> bool {
     matches!(
         harness,
@@ -589,12 +371,6 @@ impl LoginFlow {
     }
 }
 
-// ── service ─────────────────────────────────────────────────────────────────
-
-/// One live usage probe: rate-limit windows plus the plan label the provider
-/// reported alongside them (Codex's usage endpoint carries a live `plan_type`,
-/// which supersedes the login-time JWT claim — plan changes show up here
-/// without a re-login). Claude's usage endpoint has no plan field.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct UsageSnapshot {
@@ -605,52 +381,35 @@ struct UsageSnapshot {
     codex_reset_credits: Option<CodexResetCredits>,
 }
 
-/// Why a usage probe produced no windows. Drives the backoff and the reason
-/// the UI shows instead of a bare "Usage unavailable". Persisted with the
-/// usage cache so a relaunch neither forgets a Retry-After nor the reason.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "kebab-case")]
 enum ProbeError {
-    /// 401/403 — the token was rejected; the ONLY status worth a refresh.
     #[serde(rename_all = "camelCase")]
     Unauthorized { status: u16 },
-    /// 429 — `retry_after_secs` from the `Retry-After` header when sent.
     #[serde(rename_all = "camelCase")]
     RateLimited { retry_after_secs: Option<u64> },
-    /// Any other non-2xx: 5xx outages, a 404 from a moved endpoint, ….
     #[serde(rename_all = "camelCase")]
     Http {
         status: u16,
         retry_after_secs: Option<u64>,
     },
-    /// Never reached the provider (DNS/connect/TLS) or it didn't answer in time.
     Network { timeout: bool },
-    /// A 2xx whose body didn't carry the windows we parse (schema drift).
     Schema,
-    /// The slot holds nothing probeable.
     #[serde(rename_all = "camelCase")]
     NoCredentials { why: NoCredentials },
-    /// The credentials name a server (issuer, API or portal url) outside the
-    /// provider's known hosts: nothing was sent.
     UntrustedEndpoint,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 enum NoCredentials {
-    /// Codex API-key mode: no ChatGPT rate windows exist.
     ApiKey,
-    /// The slot has no access token / key at all.
     Missing,
-    /// Cursor's minted key is past its expiry.
     KeyExpired,
-    /// The provider behind this login has no usage view zeron can read
-    /// (a Hermes API key for some other vendor, Pi's Copilot session).
     Unsupported,
 }
 
 impl ProbeError {
-    /// Short machine class for logs.
     fn class(&self) -> &'static str {
         match self {
             ProbeError::Unauthorized { .. } => "unauthorized",
@@ -673,9 +432,6 @@ impl ProbeError {
         }
     }
 
-    /// How long to leave the provider alone after this failure. A server-sent
-    /// Retry-After wins (clamped so a bogus value can't stall usage for a
-    /// day, nor a 0 turn into hammering).
     fn backoff(&self) -> Duration {
         const MIN: u64 = 30;
         match self {
@@ -688,11 +444,8 @@ impl ProbeError {
             } if *status >= 500 => {
                 Duration::from_secs(retry_after_secs.unwrap_or(60).clamp(MIN, 30 * 60))
             }
-            // 404/400…: the request itself is wrong — retrying soon won't help.
             ProbeError::Http { .. } | ProbeError::Schema => Duration::from_secs(15 * 60),
             ProbeError::Network { .. } => Duration::from_secs(MIN),
-            // Lifted early when the slot's credentials change (re-login, the
-            // CLI refreshing its token) — see `UsageEntry::probe_due`.
             ProbeError::Unauthorized { .. }
             | ProbeError::NoCredentials { .. }
             | ProbeError::UntrustedEndpoint => Duration::from_secs(10 * 60),
@@ -700,9 +453,6 @@ impl ProbeError {
     }
 }
 
-/// The kept usage, its probes that failed on a reply this build couldn't read
-/// due again at once: a start is often a new build, which may read it (a
-/// format error otherwise waits out its backoff through the update).
 fn retry_format_errors(mut entries: HashMap<String, UsageEntry>) -> HashMap<String, UsageEntry> {
     for entry in entries.values_mut() {
         if matches!(entry.error, Some(ProbeError::Schema)) {
@@ -712,43 +462,30 @@ fn retry_format_errors(mut entries: HashMap<String, UsageEntry>) -> HashMap<Stri
     entries
 }
 
-/// Per-account usage state, persisted to `agent-accounts/usage-cache.json`
-/// so the first list after launch paints the last known windows instantly.
-/// All times are epoch millis (they must survive a restart).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct UsageEntry {
-    /// The last SUCCESSFUL probe — kept through later failures (a 429 must
-    /// not blank meters that were right a minute ago).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     usage: Option<UsageSnapshot>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     fetched_at: Option<i64>,
-    /// The last probe's failure; cleared by the next success.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     error: Option<ProbeError>,
-    /// Last probe attempt, success or failure.
     #[serde(default)]
     checked_at: i64,
-    /// No probe before this (Retry-After / backoff).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     retry_at: Option<i64>,
-    /// Fingerprint of the credentials the last failure was against.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     credentials: Option<String>,
 }
 
 impl UsageEntry {
-    /// Whether a forced list should probe this account now.
     fn probe_due(&self, credentials: &str, now: i64) -> bool {
         if now - self.checked_at < FORCED_MIN_INTERVAL.as_millis() as i64 {
             return false;
         }
         match (self.retry_at, &self.error) {
             (Some(at), Some(error)) if now < at => {
-                // A token rejection (or a credential-less slot) is about THAT
-                // credential: new credentials deserve a probe right away. A
-                // rate limit or outage is not, so it holds regardless.
                 matches!(
                     error,
                     ProbeError::Unauthorized { .. }
@@ -785,49 +522,27 @@ struct UsageCacheFile {
     entries: HashMap<String, UsageEntry>,
 }
 
-/// Network knobs — the real provider endpoints in production, a local mock
-/// in tests. `allow_slot_refresh = false` keeps a probe strictly read-only
-/// (the live diagnosis harness must never rotate a real refresh token).
 #[derive(Debug, Clone)]
 struct ProbeEndpoints {
     claude_usage: String,
     claude_token: String,
-    /// Where the loopback login redeems its code (and reads the profile).
     claude_loopback_token: String,
     claude_profile: String,
     codex_usage: String,
     codex_reset_credits: String,
     codex_consume_reset: String,
-    /// Grok's billing view (`/v1/billing?format=credits`).
     grok_usage: String,
-    /// GitHub's REST root (`/user`, `/copilot_internal/user`).
     github_api: String,
-    /// GitHub's OAuth root (`/login/device/code`, `/login/oauth/access_token`).
     github_login: String,
-    /// A Copilot session's API root (`/models`): `None` in production, where
-    /// it's read from the session token itself.
     copilot_api: Option<String>,
-    /// Where API keys are checked: `None` in production (each provider's
-    /// own host, `api_keys::key_check`), a mock in tests.
     api_key_check: Option<String>,
-    /// OpenAI's OAuth root (`/oauth/authorize`, `/oauth/token`).
     openai_auth: String,
-    /// The ChatGPT sign-in's loopback port — FIXED at 1455 by the client
-    /// registration; tests bind any free port (0).
     openai_port: u16,
-    /// The Nous portal (`/api/oauth/account`).
     nous_portal: String,
-    /// Google's token endpoint and `userinfo`: an Antigravity capture names
-    /// its account with them.
     google_token: String,
     google_userinfo: String,
-    /// Google's Code Assist API, where Antigravity's plan and limits are
-    /// read (`loadCodeAssist`, `retrieveUserQuotaSummary`).
     antigravity_api: String,
     allow_slot_refresh: bool,
-    /// Test seam: admit `http://127.0.0.1` for credential-DEFINED endpoints
-    /// (Grok issuer, Devin server, …) so mock servers can stand in. Always
-    /// `false` in production — see [`stores::trusted_base`].
     allow_loopback_http: bool,
 }
 
@@ -858,8 +573,6 @@ impl Default for ProbeEndpoints {
     }
 }
 
-/// The live Claude credential read, cached briefly per identity (see
-/// [`AgentAccounts::read_claude_credentials_cached`]).
 struct CachedClaudeCredentials {
     account_key: String,
     read: (Option<serde_json::Value>, Option<String>),
@@ -870,41 +583,18 @@ struct Inner {
     config: AgentAccountsConfig,
     http: reqwest::Client,
     endpoints: ProbeEndpoints,
-    /// Serializes operations that inspect and then mutate live credential
-    /// stores and slots. Without this, a concurrent list can snapshot stale
-    /// credentials over a freshly signed-in slot, or a switch can race a
-    /// removal and cause the wrong live account to be signed out.
     ops: tokio::sync::Mutex<()>,
     flows: Mutex<HashMap<String, LoginFlow>>,
-    /// `"{harness}:{accountKey}"` → usage state; mirrored to disk.
     usage: Mutex<HashMap<String, UsageEntry>>,
-    /// Accounts with a usage probe in flight — overlapping forced lists (the
-    /// page's paint-then-refresh, two open windows) share one probe.
     inflight_probes: Mutex<std::collections::HashSet<String>>,
-    /// Slots with a token refresh in flight — a second refresh of the same
-    /// (commonly single-use) refresh token would revoke the family.
     inflight_refreshes: Mutex<std::collections::HashSet<String>>,
     claude_credentials: Mutex<Option<CachedClaudeCredentials>>,
-    /// Callback ports of logins run for another device (see module docs).
     callback_routes: zeron_preview::login::CallbackRoutes,
-    /// Who an opaque live token belongs to (Pi's Claude login, a Copilot
-    /// token), by token fingerprint — one profile call per token, not per
-    /// list; a failed lookup waits [`IDENTITY_RETRY`] before the next. See
-    /// [`stores`].
     identities: Mutex<HashMap<String, IdentityLookup>>,
-    /// Test seam: fixed CLI binaries per agent instead of PATH resolution.
     cli_overrides: Mutex<HashMap<HarnessId, PathBuf>>,
-    /// Test seam: what a sign-in's install step checks and runs instead of
-    /// the harness installer (see [`AgentAccounts::override_installer`]).
     installer: Mutex<Option<SignInInstaller>>,
-    /// The last snapshot a list, switch or removal made, for whoever follows
-    /// them (plugins' usage and account events). Never holds a credential.
     snapshots: tokio::sync::watch::Sender<Option<AgentAccountsSnapshot>>,
-    /// Chats pinned to an account of their own; mirrored to disk (see
-    /// [`pins`]).
     pins: Mutex<pins::PinState>,
-    /// Asked for a chat's account at its first run (a plugin's
-    /// `run.preparing`).
     pin_hook: Mutex<Option<PinHook>>,
 }
 
@@ -912,10 +602,6 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Releases single-flight markers on drop. RPC handlers are aborted when the
-/// client cancels or disconnects, so a marker removed only after the await
-/// would stay forever — and that account would never probe (or refresh)
-/// again until restart.
 struct InflightGuard<'a> {
     set: &'a Mutex<std::collections::HashSet<String>>,
     keys: Vec<String>,
@@ -940,8 +626,6 @@ impl AgentAccounts {
         Self::with_endpoints(config, ProbeEndpoints::default(), Default::default())
     }
 
-    /// [`Self::new`], publishing remote logins' callback ports to `routes`
-    /// (the engine's P2P service, which serves them to the requester).
     pub fn with_callback_routes(
         config: AgentAccountsConfig,
         routes: zeron_preview::login::CallbackRoutes,
@@ -954,11 +638,7 @@ impl AgentAccounts {
         endpoints: ProbeEndpoints,
         callback_routes: zeron_preview::login::CallbackRoutes,
     ) -> Self {
-        // Startup sweep: a previous process that crashed mid-login leaves
-        // `.login-<uuid>` throwaway CODEX_HOME dirs — each may hold live OAuth
-        // tokens — with no owner to clean them. Reclaim them at boot.
         let root = config.root_dir();
-        // A root from an older build may be group/world-readable: tighten it.
         if root.is_dir()
             && let Err(err) = private_dir(&root)
         {
@@ -977,8 +657,6 @@ impl AgentAccounts {
             .timeout(HTTP_TIMEOUT)
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
-        // Last known usage from the previous run — a missing or torn file is
-        // just a cold cache.
         let usage = std::fs::read_to_string(config.usage_cache_file())
             .ok()
             .and_then(|raw| serde_json::from_str::<UsageCacheFile>(&raw).ok())
@@ -1006,9 +684,6 @@ impl AgentAccounts {
         }
     }
 
-    /// Each snapshot as lists, switches and removals make them (from
-    /// Settings, the composer's usage ring, a plugin): the current one at
-    /// once, then every change.
     pub fn watch_snapshots(&self) -> tokio::sync::watch::Receiver<Option<AgentAccountsSnapshot>> {
         self.inner.snapshots.subscribe()
     }
@@ -1017,7 +692,6 @@ impl AgentAccounts {
         &self,
         result: Result<AgentAccountsSnapshot, EngineError>,
     ) -> Result<AgentAccountsSnapshot, EngineError> {
-        // (A live login is saved again at each list: when isn't a change.)
         fn unstamped(s: &AgentAccountsSnapshot) -> AgentAccountsSnapshot {
             let mut s = s.clone();
             for a in &mut s.accounts {
@@ -1037,22 +711,16 @@ impl AgentAccounts {
         result
     }
 
-    /// Test seam: run `harness`'s sign-in with the CLI at `path` instead of
-    /// the one PATH resolution finds.
     #[doc(hidden)]
     pub fn override_cli(&self, harness: HarnessId, path: impl Into<PathBuf>) {
         lock(&self.inner.cli_overrides).insert(harness, path.into());
     }
 
-    /// Test seam: a sign-in's install step asks `installer` whether the agent
-    /// is installed and has it install it, instead of the harness installer.
     #[doc(hidden)]
     pub fn override_installer(&self, installer: SignInInstaller) {
         *lock(&self.inner.installer) = Some(installer);
     }
 
-    /// Whether `harness`'s CLI is installed here (a CLI override counts, unless
-    /// an installer override says otherwise).
     fn agent_installed(&self, harness: HarnessId) -> bool {
         if let Some(installer) = lock(&self.inner.installer).as_ref() {
             return (installer.installed)(harness);
@@ -1061,8 +729,6 @@ impl AgentAccounts {
             || zeron_harness::install::installed(harness)
     }
 
-    /// Install `harness`'s CLI as Settings' Install does. Dropping the future
-    /// stops the installer and its process group.
     async fn install_agent(&self, harness: HarnessId) -> Result<(), String> {
         let seam = lock(&self.inner.installer).as_ref().map(|i| i.install.clone());
         match seam {
@@ -1076,7 +742,6 @@ impl AgentAccounts {
         }
     }
 
-    /// The ACP harness for `harness`'s CLI, honouring [`Self::override_cli`].
     fn acp_harness(&self, harness: HarnessId) -> Option<zeron_harness::AcpHarness> {
         let acp = match harness {
             HarnessId::Grok => zeron_harness::AcpHarness::grok(),
@@ -1091,30 +756,15 @@ impl AgentAccounts {
         })
     }
 
-    // ── list ────────────────────────────────────────────────────────────────
-
-    /// Detect the CLIs, auto-snapshot the live logins, and assemble the view.
-    ///
-    /// Usage is stale-while-revalidate: every list serves each account's last
-    /// good probe (memory, seeded from disk) with its fetch time, so a plain
-    /// list is offline-fast. `force_usage` additionally re-probes — all
-    /// accounts concurrently — skipping any still inside a Retry-After /
-    /// backoff window or probed in the last [`FORCED_MIN_INTERVAL`].
     pub async fn list(&self, force_usage: bool) -> Result<AgentAccountsSnapshot, EngineError> {
         let _ops = self.inner.ops.lock().await;
         let listed = self.list_locked(force_usage).await;
         self.published(listed)
     }
 
-    /// Caller holds [`Inner::ops`].
     async fn list_locked(&self, force_usage: bool) -> Result<AgentAccountsSnapshot, EngineError> {
         let mut warnings: Vec<AgentAccountWarning> = Vec::new();
-        // Per agent, the live logins' account keys — one for single-login
-        // agents, one per model provider for OpenCode / Pi.
         let mut active_keys: HashMap<HarnessId, std::collections::HashSet<String>> = HashMap::new();
-        // Live logins listed without a slot: credentials unreadable (Keychain
-        // denied) or identity unresolvable (an opaque token whose profile
-        // call failed). Active, never switchable.
         let mut unreadable: Vec<(HarnessId, Detected)> = Vec::new();
         let mut live = |harness: HarnessId, detected: &Detected| {
             active_keys
@@ -1146,8 +796,6 @@ impl AgentAccounts {
         if let Some(detected) = self.detect_cursor() {
             live(HarnessId::Cursor, &detected);
             self.snapshot_detected(HarnessId::Cursor, &detected)?;
-            // The SDK's minted keys expire (90-day default) — an expired live
-            // key fails every run with an auth error, so say so up front.
             if !self.cursor_live_usable() {
                 warnings.push(AgentAccountWarning {
                     harness: HarnessId::Cursor,
@@ -1189,16 +837,11 @@ impl AgentAccounts {
                 message,
             });
         }
-        // A login Zeron can't read or switch (the Keychain's, a key, Gemini
-        // Enterprise): one row of its own, when no token file is live.
         let antigravity = match antigravity_in_file {
             true => None,
             false => self.detect_antigravity().await,
         };
 
-        // Stable presentation order: provider, then slot creation order (never
-        // active-first — switching must not reshuffle the cards). Hermes'
-        // rows are its own credential pool, read live (never copied).
         let mut providers: Vec<(HarnessId, Vec<Slot>)> = [
             HarnessId::ClaudeCode,
             HarnessId::Codex,
@@ -1213,7 +856,6 @@ impl AgentAccounts {
         .into_iter()
         .map(|harness| (harness, self.read_slots(harness)))
         .collect();
-        // Muse: the zeron-kept account runs use (none: Muse's own login).
         if let Some(slot) = self.muse_active() {
             active_keys
                 .entry(HarnessId::Muse)
@@ -1238,8 +880,6 @@ impl AgentAccounts {
                 })
                 .collect();
             self.refresh_usage(&targets).await;
-            // A probe can teach a slot who it is (Devin's key file names no
-            // one): show that in this very list.
             for (harness, slots) in providers.iter_mut() {
                 if *harness == HarnessId::Devin {
                     *slots = self.read_slots(*harness);
@@ -1260,9 +900,6 @@ impl AgentAccounts {
                     id: slot.id.clone(),
                     harness,
                     email: Some(slot.profile.email.clone()),
-                    // A live plan from the usage probe (Codex `plan_type`)
-                    // supersedes the login-time snapshot; fall back to the
-                    // snapshot when no probe has succeeded yet.
                     plan_label: snapshot
                         .and_then(|usage| usage.plan_label.clone())
                         .or_else(|| slot.profile.plan.clone()),
@@ -1286,14 +923,11 @@ impl AgentAccounts {
                     display_name: slot.profile.display_name.clone(),
                     organization: slot.profile.organization.clone(),
                     auth_kind: Some(slot.profile.auth_kind),
-                    // Hermes' pool is Hermes' to order (see module docs).
                     switchable: harness != HarnessId::Hermes,
                     saved_at: (harness != HarnessId::Hermes).then_some(slot.saved_at),
                     provider: provider_group(harness, slot.store_key.as_deref()),
                 });
             }
-            // A live login whose credentials we couldn't read has no slot — still
-            // show it (active, but not re-activatable until the Keychain relents).
             for (_, u) in unreadable.iter().filter(|(h, _)| *h == harness) {
                 if slots.iter().any(|s| s.account_key == u.account_key) {
                     continue;
@@ -1317,24 +951,12 @@ impl AgentAccounts {
                 });
             }
         }
-        // An Antigravity login whose token zeron can't read: one active,
-        // unswitchable row, and no usage (nothing to ask Google with).
         if let Some(login) = antigravity {
             accounts.push(login.account());
         }
         Ok(AgentAccountsSnapshot { accounts, warnings })
     }
 
-    // ── swap ────────────────────────────────────────────────────────────────
-
-    /// Swap the CLI's live login to a saved slot. Detection runs first, so the
-    /// CURRENT login is snapshotted into its slot before being overwritten (the
-    /// claude-swap trick — a swap never strands the session it replaces).
-    ///
-    /// Refused for Hermes (and by [`Self::forget`]): Hermes owns its
-    /// credential pool and rotates through it itself — a running Hermes
-    /// would write its own order back over any change — so zeron keeps it
-    /// read-only (see [`stores`]).
     pub async fn activate(
         &self,
         harness: HarnessId,
@@ -1357,15 +979,10 @@ impl AgentAccounts {
             ));
         }
         let _ops = self.inner.ops.lock().await;
-        // Claude: no CLI may be mid-refresh from here until the swap is
-        // written — its rotated pair would be dropped, leaving the old
-        // account's slot (snapshotted next) with a spent refresh token.
         let _claude_lock = match harness {
             HarnessId::ClaudeCode => Some(self.claude_refresh_lock().await?),
             _ => None,
         };
-        // The pre-swap snapshot must hold the CURRENT tokens (the CLI may have
-        // rotated its refresh token seconds ago) — never a cached read.
         *lock(&self.inner.claude_credentials) = None;
         self.list_locked(false).await?;
         let slot = self
@@ -1389,7 +1006,6 @@ impl AgentAccounts {
             }
             HarnessId::Devin => self.write_devin_credentials(&slot.credentials)?,
             HarnessId::Antigravity => self.write_antigravity_token(&slot.credentials)?,
-            // Nothing is swapped: runs are pointed at this account's root.
             HarnessId::Muse => self.set_muse_active(Some(&slot.id))?,
             HarnessId::Opencode | HarnessId::Pi => {
                 let key = slot.store_key.as_deref().ok_or_else(|| {
@@ -1407,14 +1023,6 @@ impl AgentAccounts {
         self.list_locked(false).await
     }
 
-    /// Point OpenCode's / Pi's entry for `key` at `slot`'s login, under the
-    /// agent's own lock (Pi's is the one it refreshes under). The login in
-    /// use is identified first and saved into its slot with the tokens it
-    /// has NOW — the agent may have refreshed it since the last list, and
-    /// Claude's and ChatGPT's refresh tokens are single-use. If it can't be
-    /// identified (its profile call rate limited), or it changes between
-    /// that and the lock, the switch is refused rather than overwrite a
-    /// login no slot holds.
     async fn swap_keyed(&self, harness: HarnessId, key: &str, slot: &Slot) -> Result<(), EngineError> {
         let live = match self.detect_keyed_entry(harness, key).await {
             None => None,
@@ -1442,9 +1050,6 @@ impl AgentAccounts {
         })
     }
 
-    /// Claude Code's own refresh lock (see
-    /// [`zeron_harness::claude::refresh_lock`]), held while the live Claude
-    /// login is read and replaced.
     async fn claude_refresh_lock(
         &self,
     ) -> Result<zeron_harness::claude::refresh_lock::RefreshLock, EngineError> {
@@ -1461,13 +1066,6 @@ impl AgentAccounts {
         })
     }
 
-    /// A saved Claude login about to become live, checked first. Its access
-    /// token expired (or never said when): refresh it here — zeron is the
-    /// only holder of a slot that isn't live — so a spent refresh token is
-    /// refused with a way out instead of installed, where the CLI's
-    /// `invalid_grant` would wipe it: the user signed out of everything.
-    /// A refresh that merely failed (offline, 5xx) still switches: the CLI
-    /// refreshes on its own once it can.
     async fn revive_claude_slot(&self, slot: Slot) -> Result<Slot, EngineError> {
         let fresh_for = slot
             .credentials
@@ -1499,19 +1097,9 @@ impl AgentAccounts {
     }
 
     async fn activate_claude(&self, slot: &Slot) -> Result<(), EngineError> {
-        // Slot owns the account login; live owns MCP/plugin OAuth that lives in
-        // the same blob. A wholesale replace would restore stale (or empty)
-        // mcpOAuth from the target snapshot and force every MCP to re-auth.
         let (live, _) = self.read_claude_credentials().await;
         let credentials = compose_claude_credentials(&slot.credentials, live.as_ref());
         self.write_claude_credentials(&credentials).await?;
-        // Merge the identity back into ~/.claude.json — everything else (caches,
-        // project history, onboarding flags, mcpServers) is left untouched, which
-        // is all Claude Code needs to treat this as a fresh login.
-        //
-        // GUARD the merge: a parse failure on an EXISTING file means "don't touch
-        // it", not "start fresh" — writing only our identity fields would destroy
-        // the user's entire Claude config. Only a missing file may start from {}.
         let file = &self.inner.config.claude_config_file;
         let cfg = read_json(file);
         if cfg.is_none() && file.exists() {
@@ -1548,8 +1136,6 @@ impl AgentAccounts {
                 map.remove("userID");
             }
         }
-        // Atomic: Claude Code rewrites this file frequently — a torn write from
-        // our side must never be readable as "empty config".
         write_file_atomic(file, merged.to_string().as_bytes(), false)
     }
 
@@ -1560,10 +1146,6 @@ impl AgentAccounts {
         write_file_atomic(&self.inner.config.codex_auth_file(), json.as_bytes(), true)
     }
 
-    /// The live login's account key, from the identity alone (no secret read
-    /// for Claude). `store_key` names the entry for agents that keep one
-    /// login per model provider (OpenCode, Pi); an entry that is there but
-    /// can't be identified has no key.
     async fn live_account_key(
         &self,
         harness: HarnessId,
@@ -1589,9 +1171,6 @@ impl AgentAccounts {
         }
     }
 
-    /// Whether a per-provider agent has a live entry under `store_key` at
-    /// all, identified or not — a live login zeron can't identify is still
-    /// never replaced unasked.
     fn has_live_entry(&self, harness: HarnessId, store_key: Option<&str>) -> bool {
         match harness {
             HarnessId::Opencode | HarnessId::Pi => {
@@ -1601,11 +1180,6 @@ impl AgentAccounts {
         }
     }
 
-    /// A fresh sign-in replaces the live login when it IS the live account
-    /// (a re-login — otherwise the next list would snapshot the old, possibly
-    /// revoked, live tokens straight back over the fresh slot) or when there
-    /// is no live login at all (nothing to strand; "add" must mean "works").
-    /// Any other live login stays untouched — switching remains explicit.
     async fn adopt_if_live(&self, slot: &Slot) -> Result<(), EngineError> {
         let _claude_lock = match slot.harness {
             HarnessId::ClaudeCode => Some(self.claude_refresh_lock().await?),
@@ -1638,7 +1212,6 @@ impl AgentAccounts {
         Ok(())
     }
 
-    /// Sign the CLI's live login out, so removing its slot sticks.
     async fn sign_out(
         &self,
         harness: HarnessId,
@@ -1664,8 +1237,6 @@ impl AgentAccounts {
                     ));
                 }
                 if let Some(mut credentials) = live {
-                    // Only the account login goes — machine-shared MCP/plugin
-                    // OAuth in the same blob stays.
                     if let Some(map) = credentials.as_object_mut() {
                         map.remove("claudeAiOauth");
                     }
@@ -1686,8 +1257,6 @@ impl AgentAccounts {
             }
             HarnessId::Codex => remove_if_exists(&self.inner.config.codex_auth_file())?,
             HarnessId::Cursor => remove_if_exists(&self.inner.config.cursor_sdk_auth_file)?,
-            // Only this login's own entry goes: other issuers (Grok) and
-            // other providers' logins and API keys (OpenCode, Pi) stay.
             HarnessId::Grok => {
                 let map_key = self
                     .detect_grok()
@@ -1698,8 +1267,6 @@ impl AgentAccounts {
                 self.remove_grok_entry(&map_key)?;
             }
             HarnessId::Devin => remove_if_exists(&self.inner.config.devin_credentials_file)?,
-            // Its token file: a login it keeps elsewhere (the Keychain) runs
-            // again, as before a sign-in through Zeron.
             HarnessId::Antigravity => {
                 let home = self.antigravity_home()?;
                 remove_if_exists(&zeron_harness::acp::antigravity_oauth_token_file(home))?;
@@ -1719,8 +1286,6 @@ impl AgentAccounts {
         Ok(())
     }
 
-    // ── forget ──────────────────────────────────────────────────────────────
-
     pub async fn forget(
         &self,
         harness: HarnessId,
@@ -1735,9 +1300,6 @@ impl AgentAccounts {
         harness: HarnessId,
         account_id: &str,
     ) -> Result<AgentAccountsSnapshot, EngineError> {
-        // Reject anything that isn't a slot id (16 lowercase hex) BEFORE touching
-        // the filesystem: `account_id` is a raw RPC string that becomes a path,
-        // so a crafted id (`../../…`) must never reach `remove_file`.
         if account_id.len() != 16
             || !account_id
                 .bytes()
@@ -1746,7 +1308,6 @@ impl AgentAccounts {
             return Err(EngineError::Other("Unknown account.".into()));
         }
         if harness == HarnessId::Hermes {
-            // Hermes' rows are its own pool, not zeron slots.
             return Err(EngineError::Other(
                 "Hermes keeps this login in its own credential pool — remove it with \
                  `hermes auth remove`."
@@ -1755,7 +1316,6 @@ impl AgentAccounts {
         }
         let _ops = self.inner.ops.lock().await;
         if harness == HarnessId::Muse {
-            // Its own root, not a live store: signed out and deleted alone.
             self.forget_muse(account_id).await?;
             return self.list_locked(false).await;
         }
@@ -1764,12 +1324,8 @@ impl AgentAccounts {
             .accounts
             .iter()
             .find(|a| a.harness == harness && a.id == account_id);
-        // Per-provider agents (OpenCode, Pi): the store entry this row is.
         let store_key = row.and_then(|a| a.provider.clone());
         if row.is_some_and(|a| a.active) {
-            // Removing the live login signs the CLI out — dropping only the
-            // slot would re-detect (and re-snapshot) it on the next list, and
-            // the only account must stay removable.
             let expected = self
                 .live_account_key(harness, store_key.as_deref())
                 .await
@@ -1795,15 +1351,10 @@ impl AgentAccounts {
         self.list_locked(false).await
     }
 
-    // ── add-account OAuth flows ─────────────────────────────────────────────
-
     pub async fn start_login(&self, harness: HarnessId) -> Result<AgentLoginStart, EngineError> {
         self.start_login_for(harness, None).await
     }
 
-    /// [`Self::start_login`] on behalf of `requester` — another device, whose
-    /// browser finishes the sign-in. The login's loopback callback port is
-    /// published for that device alone, for as long as the login runs.
     pub async fn start_login_for(
         &self,
         harness: HarnessId,
@@ -1812,14 +1363,6 @@ impl AgentAccounts {
         self.start_login_with(harness, None, requester).await
     }
 
-    /// [`Self::start_login_for`] for one model provider of an agent that
-    /// keeps a login per provider (`provider`: OpenCode's `openai` /
-    /// `github-copilot`, Pi's `openai-codex` / `github-copilot`, Hermes'
-    /// `openai-codex` / `nous` / `xai-oauth` —
-    /// `zeron_proto::providers::login_options`); `None` picks the agent's
-    /// default. The new login joins its provider's group only: it takes
-    /// over that provider's live login when there is none (or it re-signs
-    /// that one in), and never touches another provider's.
     pub async fn start_login_with(
         &self,
         harness: HarnessId,
@@ -1827,7 +1370,6 @@ impl AgentAccounts {
         requester: Option<&str>,
     ) -> Result<AgentLoginStart, EngineError> {
         self.sweep_flows();
-        // A new start supersedes an install still under way for this agent.
         self.reap_installing_flows(harness);
         if sign_in_runs_cli(harness) && !self.agent_installed(harness) {
             if harness == HarnessId::Antigravity {
@@ -1846,9 +1388,6 @@ impl AgentAccounts {
             .await
     }
 
-    /// `harness`'s sign-in, its CLI (when it runs one) installed: the
-    /// sign-in flow of each agent, and the callback route a remote login's
-    /// browser lands through.
     async fn start_installed_login(
         &self,
         harness: HarnessId,
@@ -1858,8 +1397,6 @@ impl AgentAccounts {
         let provider = provider.filter(|p| !p.is_empty());
         let mut start = match harness {
             HarnessId::ClaudeCode => {
-                // A new start supersedes any earlier Claude flow and its
-                // loopback listener (the others reap the same way).
                 self.reap_spawned_flows(HarnessId::ClaudeCode);
                 self.start_claude_login().await
             }
@@ -1868,8 +1405,6 @@ impl AgentAccounts {
             HarnessId::Antigravity => self.start_antigravity_login(requester).await?,
             HarnessId::Grok => self.start_grok_login(requester).await?,
             HarnessId::Devin => self.start_devin_login(requester)?,
-            // Every agent from the ACP registry: its own sign-in, `provider`
-            // naming one of the methods it offers.
             HarnessId::Registry(agent) => self.start_registry_login(agent, provider, requester)?,
             HarnessId::Muse => self.start_muse_login().await?,
             HarnessId::Opencode => match provider.unwrap_or("openai") {
@@ -1913,15 +1448,10 @@ impl AgentAccounts {
         Ok(start)
     }
 
-    /// Claude: the CLI's own automatic login — PKCE against a loopback
-    /// `localhost:<port>/callback` we serve, finishing when the browser lands
-    /// there. Pasting the code is the fallback when no port can be bound.
     async fn start_claude_login(&self) -> AgentLoginStart {
         self.start_claude_login_with(None).await
     }
 
-    /// [`Self::start_claude_login`]; with `capture`, the redeemed tokens go
-    /// there instead of a slot / the live login.
     async fn start_claude_login_with(&self, capture: Option<CaptureSink>) -> AgentLoginStart {
         match tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await {
             Ok(listener) => match listener.local_addr() {
@@ -1946,8 +1476,6 @@ impl AgentAccounts {
     ) -> AgentLoginStart {
         let login_id = new_id();
         let (verifier, challenge) = pkce_pair();
-        // 32 random bytes, like the CLI's own `state` — Anthropic's authorize
-        // page rejects a shorter one as "Invalid request format".
         let state = random_url_token();
         let redirect = format!("http://localhost:{port}/callback");
         let url = format!(
@@ -1994,8 +1522,6 @@ impl AgentAccounts {
         }
     }
 
-    /// Wait for the browser on the loopback callback, redeem its code, and
-    /// answer the browser: the CLI's success page, or why it failed.
     async fn finish_claude_loopback_login(
         &self,
         listener: tokio::net::TcpListener,
@@ -2043,8 +1569,6 @@ impl AgentAccounts {
         result
     }
 
-    /// The paste-code fallback: Anthropic's manual redirect shows the code
-    /// for the user to paste back ([`Self::complete_login`]).
     #[cfg(test)]
     fn start_claude_paste_login(&self) -> AgentLoginStart {
         self.start_claude_paste_login_with(None)
@@ -2078,11 +1602,6 @@ impl AgentAccounts {
         }
     }
 
-    /// `harness`'s sign-in when its CLI isn't installed on this device: the
-    /// agent installs first (the poll says so, as Cloud's Antigravity
-    /// sign-in does), then its own sign-in starts and is followed under this
-    /// login id — its page, code, words and outcome — so the app sees one
-    /// sign-in, its page arriving with a poll. Cancelling it cancels both.
     fn start_installing_login(
         &self,
         harness: HarnessId,
@@ -2146,7 +1665,6 @@ impl AgentAccounts {
                 }
             }
             .await;
-            // (Finished: nothing left to cancel with it.)
             *lock(&task_inner) = None;
             lock(&task_state).outcome = Some(outcome);
         });
@@ -2168,7 +1686,6 @@ impl AgentAccounts {
         }
     }
 
-    /// Cancel any install-then-sign-in still under way for `harness`.
     fn reap_installing_flows(&self, harness: HarnessId) {
         let stale: Vec<String> = lock(&self.inner.flows)
             .iter()
@@ -2182,10 +1699,6 @@ impl AgentAccounts {
         }
     }
 
-    /// Supersede — and reap — any pending spawned flow for `harness` (codex:
-    /// `codex login` binds a fixed loopback OAuth port, so a lingering flow
-    /// makes every retry exit on EADDRINUSE; cursor: one flow is simply the
-    /// sane state).
     fn reap_spawned_flows(&self, harness: HarnessId) {
         let stale: Vec<String> = lock(&self.inner.flows)
             .iter()
@@ -2204,9 +1717,6 @@ impl AgentAccounts {
         }
     }
 
-    /// Cancel every pending flow holding the fixed loopback `port` — the
-    /// ChatGPT sign-ins (codex's, OpenCode's, Pi's) all need 1455, and a
-    /// lingering one makes every retry fail to bind.
     fn reap_port_flows(&self, port: u16) {
         let stale: Vec<String> = lock(&self.inner.flows)
             .iter()
@@ -2225,9 +1735,6 @@ impl AgentAccounts {
         }
     }
 
-    /// Spawn a CLI login child, register it as a [`LoginFlow::Spawned`], and
-    /// wait briefly for the sign-in page it prints. `home` is the flow's
-    /// throwaway dir — reclaimed on any failure here, and on cancel/finish.
     #[allow(clippy::too_many_arguments)]
     async fn spawn_login_child(
         &self,
@@ -2286,16 +1793,9 @@ impl AgentAccounts {
         requester: Option<&str>,
     ) -> Result<AgentLoginStart, EngineError> {
         self.reap_spawned_flows(HarnessId::Codex);
-        // `codex login` binds the same fixed port as the ChatGPT sign-ins.
         self.reap_port_flows(oauth::OPENAI_LOOPBACK_PORT);
         let login_id = new_id();
-        // A throwaway CODEX_HOME isolates the new login completely — the live
-        // ~/.codex session is never touched until the user explicitly switches.
         let home = self.login_home(&login_id)?;
-        // Resolve through the harness itself (`CODEX_EXECUTABLE`, PATH, the
-        // login-shell snapshot, install dirs — the Windows npm payload
-        // included) and compose the same child PATH a chat run gets, so
-        // account login never diverges from what the harness can launch.
         let mut command = match zeron_harness::codex::login_command(&home) {
             Ok(command) => command,
             Err(err) => {
@@ -2314,19 +1814,10 @@ impl AgentAccounts {
             .stdin(zeron_harness::process::Stdio::null())
             .stdout(zeron_harness::process::Stdio::piped())
             .stderr(zeron_harness::process::Stdio::piped());
-        // The CLI opens the authorization tab itself (via the `webbrowser`
-        // crate) AND the app opens the page when this start reply lands —
-        // users got TWO identical auth.openai.com tabs. `webbrowser` prefers
-        // $BROWSER over xdg-open, so a no-op script there keeps the CLI's
-        // open quiet; a failed open is advisory to `codex login` (it prints
-        // the URL and keeps serving the loopback callback either way).
         #[cfg(unix)]
         if let Some(noop_browser) = ensure_noop_browser(&self.inner.config.root_dir()) {
             command.env("BROWSER", noop_browser);
         }
-        // codex prints the authorize URL (to stderr as of 0.142 — scan both
-        // streams); grab it so the app can open the single authorization tab
-        // (the CLI's own browser-open is suppressed via BROWSER above).
         self.spawn_login_child(
             login_id,
             HarnessId::Codex,
@@ -2339,25 +1830,6 @@ impl AgentAccounts {
         .await
     }
 
-    /// Sign in to `harness` for a credential that LEAVES this device — the
-    /// Cloud credential vault (docs/design/cloud-device.md, "Sign-in stays on
-    /// the device"). The provider's own flow runs exactly as for "Add
-    /// account", but the result goes to `capture` and nowhere else: no slot,
-    /// no live credential store or Keychain, no adoption. This device's own
-    /// login is untouched and the capturer is the grant's only refresher.
-    ///
-    /// Same lifecycle as [`Self::start_login`]: the reply is an
-    /// [`AgentLoginStart`]; a `browser` flow is polled with
-    /// [`Self::poll_login`] (`done` once `capture` succeeded, its message on
-    /// failure), a `paste-code` flow is finished with [`Self::complete_login`],
-    /// and [`Self::cancel_login`] stops either. Abandoned flows are reaped
-    /// after [`FLOW_TTL`].
-    ///
-    /// What `capture` receives: Codex's `auth.json` (also for Pi's ChatGPT —
-    /// one `codex` login serves both), Claude's `{credential, profile}`, and
-    /// for every other sign-in the vault upload itself, `{provider, material,
-    /// profile?}` (Cursor's minted key, Grok's token set, Devin's
-    /// `credentials.toml`, Pi's GitHub Copilot token).
     pub async fn start_capture_login(
         &self,
         harness: HarnessId,
@@ -2368,10 +1840,6 @@ impl AgentAccounts {
             .await
     }
 
-    /// [`Self::start_capture_login`]; with `catalog`, an agent whose new
-    /// account is all Cloud runs it on (`sign_in_catalog::discovers_at_sign_in`)
-    /// has its models discovered in the sign-in's home once the upload is
-    /// done, and they go to `catalog` (kept as that account's).
     pub async fn start_capture_login_with(
         &self,
         harness: HarnessId,
@@ -2381,10 +1849,6 @@ impl AgentAccounts {
     ) -> Result<AgentLoginStart, EngineError> {
         self.sweep_flows();
         let provider = provider.filter(|p| !p.is_empty());
-        // Logins several agents share go through one capture each: Pi's
-        // Claude is Claude Code's sign-in (the `claude` login), every agent's
-        // ChatGPT is Codex's (`codex`), every Copilot is Pi's editor-app
-        // device flow (`copilot`).
         let mut start = match (harness, provider) {
             (HarnessId::ClaudeCode, _) | (HarnessId::Pi, Some("anthropic")) => {
                 self.reap_spawned_flows(HarnessId::ClaudeCode);
@@ -2422,10 +1886,6 @@ impl AgentAccounts {
         Ok(start)
     }
 
-    /// Codex half of [`Self::start_capture_login`]: `codex login` into a
-    /// throwaway `CODEX_HOME`; once its `auth.json` holds a ChatGPT token set
-    /// it goes to `capture` and the home is shredded. Holds ChatGPT's fixed
-    /// callback port like every Codex sign-in, so a newer one supersedes it.
     async fn start_codex_capture(
         &self,
         capture: CaptureSink,
@@ -2434,8 +1894,6 @@ impl AgentAccounts {
         self.reap_port_flows(oauth::OPENAI_LOOPBACK_PORT);
         let login_id = new_id();
         let home = self.login_home(&login_id)?;
-        // From here on every exit path — error, success, cancel (abort),
-        // engine shutdown — shreds the throwaway home.
         let shred = ShredOnDrop(home.clone());
         let cli = lock(&self.inner.cli_overrides)
             .get(&HarnessId::Codex)
@@ -2459,7 +1917,6 @@ impl AgentAccounts {
             .stdin(zeron_harness::process::Stdio::null())
             .stdout(zeron_harness::process::Stdio::piped())
             .stderr(zeron_harness::process::Stdio::piped());
-        // The app opens the one authorization tab (see `start_codex_login`).
         #[cfg(unix)]
         if let Some(noop_browser) = ensure_noop_browser(&self.inner.config.root_dir()) {
             command.env("BROWSER", noop_browser);
@@ -2492,8 +1949,6 @@ impl AgentAccounts {
             )
             .await
             .unwrap_or_else(|_| Err("The sign-in timed out — start again.".into()));
-            // The CLI answers the browser right after writing auth.json; give
-            // it a moment to exit on its own, then stop it either way.
             if waited.is_ok() {
                 for _ in 0..30 {
                     if lock(&exit).is_some() {
@@ -2503,8 +1958,6 @@ impl AgentAccounts {
                 }
             }
             drop(kill);
-            // Off the disk before the upload: the token set lives on only in
-            // this task's memory until the capturer has it.
             drop(shred);
             let outcome = match waited {
                 Ok(auth) => capture(auth).await,
@@ -2519,8 +1972,6 @@ impl AgentAccounts {
                 started_at: Instant::now(),
                 state,
                 handle,
-                // The task's own guard shreds the home; a plain remove here
-                // could beat it to the files.
                 home: None,
                 port: Some(oauth::OPENAI_LOOPBACK_PORT),
             },
@@ -2533,9 +1984,6 @@ impl AgentAccounts {
         })
     }
 
-    /// Cursor half of [`Self::start_capture_login`]: the SDK's browser
-    /// sign-in mints its key into a throwaway store, and the key (with its
-    /// expiry) goes to `capture` as a `cursor-key` upload.
     async fn start_cursor_capture(
         &self,
         capture: CaptureSink,
@@ -2561,9 +2009,6 @@ impl AgentAccounts {
         .await
     }
 
-    /// Grok half of [`Self::start_capture_login`]: `grok login --device-auth`
-    /// against a throwaway `GROK_HOME`; its xAI token set goes to `capture`
-    /// as a `grok` upload (the vault refreshes it from then on).
     async fn start_grok_capture(
         &self,
         capture: CaptureSink,
@@ -2597,12 +2042,6 @@ impl AgentAccounts {
         .await
     }
 
-    /// Hermes half of [`Self::start_capture_login`] (`nous`, `xai-oauth`):
-    /// `hermes auth add <provider> --type oauth --no-browser` (a device code)
-    /// against a throwaway `HERMES_HOME` — and shared Nous store — so the
-    /// new grant lands there, never in this device's pool; its record goes
-    /// to `capture` as a `nous` / `xai-oauth` upload (the vault refreshes it
-    /// from then on).
     async fn start_hermes_capture(
         &self,
         provider: &str,
@@ -2638,12 +2077,6 @@ impl AgentAccounts {
         .await
     }
 
-    /// Antigravity half of [`Self::start_capture_login`]: its own Google
-    /// sign-in (ACP `authenticate`, `oauth-personal`) against a throwaway
-    /// `GEMINI_HOME`, its token stored as a file there whatever the OS
-    /// (`AGY_ACP_FORCE_FILE_STORAGE`), then uploaded as an `antigravity`
-    /// login. Google refresh tokens don't rotate, so the account's email is
-    /// looked up with a token minted from it first (best effort).
     async fn start_antigravity_capture(
         &self,
         capture: CaptureSink,
@@ -2700,8 +2133,6 @@ impl AgentAccounts {
         let browser = None;
         let options = zeron_harness::acp::SignInOptions {
             browser,
-            // Its Google sign-in, whatever method this device's own
-            // Antigravity is set to.
             method: Some("oauth-personal".into()),
             env: vec![
                 ("GEMINI_HOME".into(), home.clone().into()),
@@ -2780,12 +2211,6 @@ impl AgentAccounts {
         str_field(&info, "email").filter(|email| email.contains('@'))
     }
 
-    /// The Google account behind an Antigravity token blob: for legacy
-    /// `acp_token.json` mints a token from its refresh token + client_id, then
-    /// reads `id_token` or `userinfo`; for unified CLI `antigravity-oauth-token`
-    /// queries `userinfo` directly with `token.access_token` (refreshing via
-    /// the CLI once if expired). `None` on any failure — it only names the
-    /// account.
     async fn google_email(&self, blob: &serde_json::Value) -> Option<String> {
         if let (Some(refresh), Some(client_id)) =
             (str_field(blob, "refresh_token"), str_field(blob, "client_id"))
@@ -2813,8 +2238,6 @@ impl AgentAccounts {
                     return None;
                 }
             };
-            // The refresh's `id_token` names the account (its `email` claim);
-            // the profile endpoint only when it doesn't.
             if let Some(email) = token["id_token"]
                 .as_str()
                 .and_then(jwt_claims)
@@ -2843,11 +2266,6 @@ impl AgentAccounts {
         None
     }
 
-    /// A captured sign-in run by a CLI that writes its credential file under
-    /// the throwaway home `shred` owns: polled until `read` finds a complete
-    /// login there, which goes to `capture` once the home is shredded. The
-    /// CLI is killed and the home shredded on every exit path (done, failed,
-    /// timed out, cancelled, superseded).
     #[allow(clippy::too_many_arguments)]
     async fn start_file_capture(
         &self,
@@ -2885,7 +2303,6 @@ impl AgentAccounts {
             let home = shred.0.clone();
             let wait = async {
                 loop {
-                    // Read before checking exit: a CLI may write and exit in one tick.
                     let exited = *lock(&exit);
                     if let Some(found) = read(&home)? {
                         return Ok(found);
@@ -2938,14 +2355,6 @@ impl AgentAccounts {
         })
     }
 
-    /// Antigravity: its ACP server's Google sign-in (`oauth-personal`) into a
-    /// throwaway `GEMINI_HOME`, its token kept in a file there — never a
-    /// session already on this computer (the Keychain's), whose account
-    /// zeron can't name or switch, so "Sign in" always asks Google and the
-    /// account picked is the one saved. The token is saved as a slot named
-    /// by its Google account, and goes live when no other file login is
-    /// (Zeron's runs read it: `zeron_harness::acp::antigravity_reads_token_file`).
-    /// Polls carry the browser url once the server prints it.
     async fn start_antigravity_login(
         &self,
         requester: Option<&str>,
@@ -3031,12 +2440,9 @@ impl AgentAccounts {
                             .to_string()
                     })
             });
-            // Off the disk before anything else: the token lives on in this
-            // task until it's saved.
             let _ = std::fs::remove_dir_all(&task_home);
             let outcome = match token {
                 Ok(token) => {
-                    // (Remembered: the list names this login without asking again.)
                     let email = this.antigravity_email(&token).await;
                     match antigravity_file_login(&token, email) {
                         Some(detected) => this
@@ -3069,11 +2475,6 @@ impl AgentAccounts {
         })
     }
 
-    /// Antigravity set to a sign-in other than a personal Google account's
-    /// (Gemini Enterprise, a key): its ACP server's own sign-in in its own
-    /// home, the method its settings name kept. A server that already holds
-    /// a valid token answers `authenticate` without any browser at all, which
-    /// is success: the poll reports done and the list shows the login.
     fn start_antigravity_method_login(&self, requester: Option<&str>) -> AgentLoginStart {
         self.reap_spawned_flows(HarnessId::Antigravity);
         let login_id = new_id();
@@ -3107,8 +2508,6 @@ impl AgentAccounts {
                 })
                 .await
                 .map_err(|e| e.to_string());
-            // A success the list can't show would drop the user back at
-            // "Connect" with no word why — say where the login went missing.
             if outcome.is_ok()
                 && let Some(home) = &home
                 && detect_antigravity_login(home, keychain).await.is_none()
@@ -3139,10 +2538,6 @@ impl AgentAccounts {
         }
     }
 
-    /// Cursor: the SDK's own PKCE browser flow, driven through the zeron shim
-    /// in login mode. The minted key lands in a throwaway store file (never
-    /// the live `~/.cursor/sdk/auth.json`), then snapshots into a slot on
-    /// poll — mirroring codex's throwaway `CODEX_HOME`.
     async fn start_cursor_login(&self) -> Result<AgentLoginStart, EngineError> {
         self.reap_spawned_flows(HarnessId::Cursor);
         let login_id = new_id();
@@ -3165,8 +2560,6 @@ impl AgentAccounts {
         .await
     }
 
-    /// Exchange the pasted `code#state` for tokens and save the account as a
-    /// slot (see [`Self::adopt_if_live`] for when it also becomes live).
     pub async fn complete_login(
         &self,
         login_id: &str,
@@ -3275,11 +2668,6 @@ impl AgentAccounts {
         self.list(false).await
     }
 
-    /// Redeem a Claude authorization code at `token_url` and save the account
-    /// as a slot (see [`Self::adopt_if_live`] for when it also becomes live).
-    /// `redirect` must be the one the authorize url named. With `capture`
-    /// the `claudeAiOauth` blob goes there INSTEAD: no slot, no live store,
-    /// no Keychain — the capturer becomes the grant's only holder.
     #[allow(clippy::too_many_arguments)]
     async fn redeem_claude_code(
         &self,
@@ -3309,8 +2697,6 @@ impl AgentAccounts {
             .map_err(|e| EngineError::Other(format!("token exchange failed: {e}")))?;
         if !token.status().is_success() {
             let status = token.status();
-            // Never echo the body: it can carry token material on odd errors,
-            // and the loopback page shows this message to the browser.
             return Err(EngineError::Other(format!(
                 "Anthropic rejected the code ({status}) — try again."
             )));
@@ -3332,7 +2718,6 @@ impl AgentAccounts {
             ));
         };
 
-        // Best-effort profile fetch — fills in the plan/org the way Claude Code does.
         let profile: Option<serde_json::Value> = match self
             .inner
             .http
@@ -3393,8 +2778,6 @@ impl AgentAccounts {
             map.insert("subscriptionType".into(), serde_json::json!(sub));
         }
         if let Some(capture) = capture {
-            // The login's identity rides along (never secret): Cloud keeps
-            // several logins and tells them apart by it.
             let profile = serde_json::json!({
                 "email": email,
                 "displayName": display_name,
@@ -3501,8 +2884,6 @@ impl AgentAccounts {
         if let Some(detected) = detected {
             let _ops = self.inner.ops.lock().await;
             self.snapshot_detected(harness, &detected)?;
-            // "Connect" semantics: with no (usable) live login, or a re-login
-            // of the live account, the fresh login becomes the live one.
             let id = slot_id_for(harness, &detected.account_key);
             if let Some(slot) = self.read_slots(harness).into_iter().find(|s| s.id == id) {
                 self.adopt_if_live(&slot).await?;
@@ -3532,8 +2913,6 @@ impl AgentAccounts {
                 "The sign-in finished without credentials.".to_string()
             } else {
                 let output = lock(&output);
-                // The cursor shim reports failures as a JSONL fatal frame;
-                // the CLIs print plain text. Surface the human part.
                 scan_shim_fatal(&output).unwrap_or_else(|| {
                     strip_ansi(&output)
                         .trim()
@@ -3543,8 +2922,6 @@ impl AgentAccounts {
                         .to_string()
                 })
             };
-            // A CLI's last words can carry an authorize url, a device code or
-            // worse — never hand them to the UI (or a log) raw.
             return Ok(AgentLoginPoll {
                 code: None,
                 status: AgentLoginStatus::Error,
@@ -3553,13 +2930,8 @@ impl AgentAccounts {
                 callback_port: None,
             });
         }
-        // Still waiting: re-report the sign-in page (a page printed after
-        // the start's short wait only reaches the app here) and any device
-        // code the user has to type in.
         let (url, message) = {
             let output = lock(&output);
-            // Only the device-code CLIs print a code; a loopback login's
-            // output (codex's authorize url) is never scanned for one.
             let code = matches!(harness, HarnessId::Grok | HarnessId::Hermes)
                 .then(|| scan_device_code(&output))
                 .flatten();
@@ -3582,9 +2954,6 @@ impl AgentAccounts {
         })
     }
 
-    /// Poll an engine-driven sign-in; `None` when `login_id` isn't one. A
-    /// page first learned here (Antigravity's) publishes its callback port
-    /// for a remote requester before the poll hands the url out.
     fn poll_task_login(&self, login_id: &str) -> Option<AgentLoginPoll> {
         let state = match lock(&self.inner.flows).get(login_id) {
             Some(LoginFlow::Task { state, .. } | LoginFlow::Installing { state, .. }) => {
@@ -3632,12 +3001,6 @@ impl AgentAccounts {
         Some(poll)
     }
 
-    /// Replay a sign-in's browser callback that another device caught on its
-    /// own loopback (the phone, which can't pipe the connection): one GET of
-    /// `path` to the port this login registered for `requester` — only a
-    /// live login that device started, only that port, only a plain path.
-    /// The CLI (or engine) listening there finishes the login as if the
-    /// browser had landed on this computer.
     pub async fn relay_callback(
         &self,
         login_id: &str,
@@ -3704,15 +3067,11 @@ impl AgentAccounts {
         Ok(RelayedCallback { status, location })
     }
 
-    /// Drop a flow's bookkeeping, and with it any callback route it published.
     fn remove_flow(&self, login_id: &str) -> Option<LoginFlow> {
         self.inner.callback_routes.remove(login_id);
         lock(&self.inner.flows).remove(login_id)
     }
 
-    /// Drop a flow: kill a pending login child (`codex login` holds the fixed
-    /// loopback OAuth port; the cursor shim polls Cursor's backend) and
-    /// reclaim its throwaway home dir. Idempotent.
     pub fn cancel_login(&self, login_id: &str) {
         let flow = self.remove_flow(login_id);
         match flow {
@@ -3762,8 +3121,6 @@ impl AgentAccounts {
         }
     }
 
-    /// Engine shutdown: kill any in-flight login child so an orphan `codex login`
-    /// can't survive the restart and brick the next attempt.
     pub fn shutdown(&self) {
         let ids: Vec<String> = lock(&self.inner.flows).keys().cloned().collect();
         for id in ids {
@@ -3771,8 +3128,6 @@ impl AgentAccounts {
         }
     }
 
-    /// Lazy TTL sweep (zeron uses a background fiber; native reaps on the next
-    /// accounts call — same bound, no standing task).
     fn sweep_flows(&self) {
         let stale: Vec<String> = lock(&self.inner.flows)
             .iter()
@@ -3784,8 +3139,6 @@ impl AgentAccounts {
         }
     }
 
-    // ── detection ───────────────────────────────────────────────────────────
-
     async fn detect_claude(&self) -> (Option<Detected>, Option<String>) {
         let cfg = read_json(&self.inner.config.claude_config_file);
         let Some(oauth) = cfg.as_ref().and_then(|c| c.get("oauthAccount")).cloned() else {
@@ -3796,10 +3149,6 @@ impl AgentAccounts {
         };
         let account_key = str_field(&oauth, "accountUuid").unwrap_or_else(|| email.clone());
         let (credentials, warning) = self.read_claude_credentials_cached(&account_key).await;
-        // A read that came with a warning (the Keychain refused or didn't
-        // answer) fell back to the credentials file, which may be days stale:
-        // never snapshot it as this account's login — switching back to it
-        // would install a spent refresh token. The row stays, unswitchable.
         let credentials = credentials.filter(|_| warning.is_none());
         let user_id = cfg.as_ref().and_then(|c| c.get("userID")).cloned();
         let mut claude_config = serde_json::json!({ "oauthAccount": oauth });
@@ -3830,10 +3179,6 @@ impl AgentAccounts {
         )
     }
 
-    /// Antigravity's live Google login in its token file — what a sign-in
-    /// through Zeron writes, and what Zeron's runs then read
-    /// ([`zeron_harness::acp::antigravity_reads_token_file`]) — unless its home
-    /// is set to another method, which runs instead.
     async fn detect_antigravity_file(&self) -> Option<Detected> {
         let home = self.inner.config.antigravity_home.as_ref()?;
         if zeron_harness::acp::antigravity_saved_auth_method(home)
@@ -3846,9 +3191,6 @@ impl AgentAccounts {
         antigravity_file_login(&token, email)
     }
 
-    /// Whose Google login `token` is: asked once per login (its refresh
-    /// token's fingerprint), a failed lookup again after [`IDENTITY_RETRY`]
-    /// rather than the login staying a nameless "Google account".
     async fn antigravity_email(&self, token: &serde_json::Value) -> Option<String> {
         let refresh = antigravity_refresh_token(token)?;
         let fingerprint = format!("antigravity:{}", crate::repos::hex(&Sha256::digest(refresh.as_bytes())));
@@ -3882,11 +3224,6 @@ impl AgentAccounts {
         })
     }
 
-    /// Make `token` Antigravity's live login: writes the unified CLI's
-    /// `antigravity-oauth-token` (converting legacy slots on the fly), keeps
-    /// legacy `acp_token.json` in sync for legacy slots (or removes stale ones
-    /// when activating a unified-only slot), and sets `settings.json` to
-    /// `oauth-personal` (preserving everything else).
     fn write_antigravity_token(&self, token: &serde_json::Value) -> Result<(), EngineError> {
         let home = self.antigravity_home()?;
         let oauth_file = zeron_harness::acp::antigravity_oauth_token_file(home);
@@ -3925,10 +3262,6 @@ impl AgentAccounts {
         read_json(&self.inner.config.codex_auth_file()).and_then(parse_codex_auth)
     }
 
-    /// Codex slots used to be keyed only by `chatgpt_account_id`. Every seat
-    /// in a Team workspace shares that id, so move legacy slots to the
-    /// user-plus-workspace key returned by [`parse_codex_auth`]. Caller holds
-    /// [`Inner::ops`].
     fn migrate_codex_slot_keys(&self) -> Result<(), EngineError> {
         for slot in self.read_slots(HarnessId::Codex) {
             let Some(detected) = parse_codex_auth(slot.credentials.clone()) else {
@@ -3939,8 +3272,6 @@ impl AgentAccounts {
             }
             let dir = self.slots_dir(HarnessId::Codex)?;
             let id = slot_id_for(HarnessId::Codex, &detected.account_key);
-            // If both forms exist, the new-key slot was written after the
-            // upgrade and is the authoritative copy.
             if !dir.join(format!("{id}.json")).exists() {
                 let mut moved = slot.clone();
                 moved.id = id;
@@ -3957,8 +3288,6 @@ impl AgentAccounts {
         read_json(&self.inner.config.cursor_sdk_auth_file).and_then(parse_cursor_auth)
     }
 
-    /// A live cursor login that runs can actually use: present, parseable,
-    /// and not past the minted key's expiry.
     fn cursor_live_usable(&self) -> bool {
         read_json(&self.inner.config.cursor_sdk_auth_file)
             .is_some_and(|auth| cursor_key_usable(&auth))
@@ -3974,7 +3303,6 @@ impl AgentAccounts {
         write_file_atomic(file, json.as_bytes(), true)
     }
 
-    /// Persist a detected login into its slot (refreshing stored tokens).
     fn snapshot_detected(&self, harness: HarnessId, d: &Detected) -> Result<(), EngineError> {
         let Some(credentials) = &d.credentials else {
             return Ok(());
@@ -3984,14 +3312,9 @@ impl AgentAccounts {
             && let Some(existing) = self.read_slot(harness, &id)
             && claude_login_is_older(credentials, &existing.credentials)
         {
-            // A stale read (a leftover credentials file, a store mid-swap)
-            // must never replace a newer pair: the older refresh token is
-            // spent, and switching back to this slot would install it.
             tracing::warn!(slot = %id, "live Claude login is older than its slot; slot kept");
             return Ok(());
         }
-        // A store without identity (Devin's bare key) must not overwrite the
-        // identity a usage probe already wrote into the slot.
         let profile = match d.identity_known {
             true => d.profile.clone(),
             false => self
@@ -4012,20 +3335,11 @@ impl AgentAccounts {
         })
     }
 
-    /// One saved slot by id (`None` when missing or unparseable).
     fn read_slot(&self, harness: HarnessId, id: &str) -> Option<Slot> {
         let file = self.slots_dir(harness).ok()?.join(format!("{id}.json"));
         serde_json::from_str(&std::fs::read_to_string(file).ok()?).ok()
     }
 
-    // ── Claude credential store (Keychain on macOS, file elsewhere) ─────────
-
-    /// [`Self::read_claude_credentials`], reused for [`CLAUDE_CREDENTIALS_TTL`]
-    /// while the live identity (`account_key`, from `~/.claude.json`) is
-    /// unchanged. The page lists twice per open (paint, then refresh), and
-    /// each Keychain read spawns `security` twice. Keying on the identity
-    /// means a re-login is never paired with the previous login's secret;
-    /// activate drops the cache so a swap always snapshots fresh tokens.
     async fn read_claude_credentials_cached(
         &self,
         account_key: &str,
@@ -4045,17 +3359,6 @@ impl AgentAccounts {
         read
     }
 
-    /// Read the live Claude credentials. `None` payload + warning ⇒ we know a
-    /// login exists but couldn't read the secret (Keychain denied us).
-    ///
-    /// Same precedence as Claude Code itself (2.1.x secure storage =
-    /// keychain-with-plaintext-fallback): the Keychain FIRST, the
-    /// `.credentials.json` file only when the Keychain holds nothing. The
-    /// file is a fallback Claude Code leaves behind (it is only deleted when
-    /// a write migrates an EMPTY Keychain), so a stale one routinely sits
-    /// next to the live Keychain login — reading it first captured tokens
-    /// that expired days ago, and every usage probe for the active account
-    /// came back 401 ("Usage unavailable").
     async fn read_claude_credentials(&self) -> (Option<serde_json::Value>, Option<String>) {
         #[cfg(target_os = "macos")]
         if let Some(service) = &self.inner.config.claude_keychain_service {
@@ -4063,8 +3366,6 @@ impl AgentAccounts {
             if creds.is_some() {
                 return (creds, None);
             }
-            // Denied/unparseable Keychain: Claude Code falls back to the
-            // file too, but keep the warning — the file may be stale.
             return (read_json(&self.inner.config.claude_creds_file()), warning);
         }
         (read_json(&self.inner.config.claude_creds_file()), None)
@@ -4077,24 +3378,13 @@ impl AgentAccounts {
         let json = credentials.to_string();
         #[cfg(target_os = "macos")]
         if let Some(service) = &self.inner.config.claude_keychain_service {
-            // claude-swap's primitive: update the Keychain item in place —
-            // wherever Claude Code will READ it (see `read_claude_credentials`):
-            // the Keychain whenever it holds an item or no file exists; the
-            // file only for a file-only (Keychain-less) login.
             let has_item = keychain::has_item(service).await;
             if has_item || !self.inner.config.claude_creds_file().exists() {
                 match keychain::write_credentials(service, &json).await {
                     Ok(()) => return Ok(()),
-                    // Claude Code's own fallback when the Keychain can't be
-                    // used (no item it can see, writes refused — e.g. an
-                    // engine outside the login session): the plaintext file,
-                    // which it reads whenever the Keychain holds nothing. A
-                    // failed write must not leave the CLI signed out.
                     Err(err) if !has_item => {
                         tracing::warn!(error = %err, "Keychain write failed; using Claude Code's credentials file");
                     }
-                    // An item we can't update would shadow the file (the
-                    // Keychain is read first): say how to recover.
                     Err(err) => {
                         return Err(EngineError::Other(format!(
                             "macOS Keychain wouldn't update the Claude Code login, so it can't \
@@ -4106,15 +3396,12 @@ impl AgentAccounts {
             }
         }
         std::fs::create_dir_all(&self.inner.config.claude_config_dir)?;
-        // Atomic + owner-only from birth — live tokens.
         write_file_atomic(
             &self.inner.config.claude_creds_file(),
             json.as_bytes(),
             true,
         )
     }
-
-    // ── slot files ──────────────────────────────────────────────────────────
 
     fn slots_dir(&self, harness: HarnessId) -> Result<PathBuf, EngineError> {
         let dir = self
@@ -4139,7 +3426,6 @@ impl AgentAccounts {
             if path.extension().and_then(|e| e.to_str()) != Some("json") {
                 continue;
             }
-            // One malformed slot file must skip THAT slot, not brick the page.
             if let Some(slot) = std::fs::read_to_string(&path)
                 .ok()
                 .and_then(|raw| serde_json::from_str::<Slot>(&raw).ok())
@@ -4147,11 +3433,6 @@ impl AgentAccounts {
                 slots.push(slot);
             }
         }
-        // Creation order — stable across switches (saved_at churns on every
-        // auto-snapshot; created_at never does). Slot id breaks creation-time
-        // ties: two logins saved in the same millisecond otherwise land in
-        // read_dir order, which is filesystem-arbitrary for UUID-named files
-        // and reshuffles the page between restarts (issue #161).
         slots.sort_by(|a, b| {
             (a.created_at.unwrap_or(a.saved_at), &a.id)
                 .cmp(&(b.created_at.unwrap_or(b.saved_at), &b.id))
@@ -4171,10 +3452,6 @@ impl AgentAccounts {
             .and_then(|e| e.created_at.or(Some(e.saved_at)))
             .or(slot.created_at)
             .or_else(|| {
-                // A brand-new slot: stamp it strictly after every sibling, so
-                // two logins inside the same millisecond still list in the
-                // order they were saved (creation order is the page's sort
-                // key; ms-resolution ties otherwise fall to read_dir order).
                 let floor = self
                     .read_slots(slot.harness)
                     .iter()
@@ -4186,17 +3463,9 @@ impl AgentAccounts {
             });
         let json = serde_json::to_string_pretty(&full)
             .map_err(|e| EngineError::Other(format!("serialize slot: {e}")))?;
-        // Atomic + 0600 from birth: tokens must never be world-readable, and a
-        // crash mid-write must never leave torn JSON.
         write_file_atomic(&file, json.as_bytes(), true)
     }
 
-    // ── remaining usage ─────────────────────────────────────────────────────
-
-    /// Probe every due account concurrently and fold the outcomes into the
-    /// usage cache (then disk). Accounts inside a backoff window, probed a
-    /// moment ago, or already being probed by an overlapping list are left
-    /// alone — they keep serving their last known usage.
     async fn refresh_usage(&self, targets: &[(HarnessId, &Slot, bool)]) {
         let now = now_ms();
         let mut probes = Vec::new();
@@ -4205,8 +3474,6 @@ impl AgentAccounts {
             let usage = lock(&self.inner.usage);
             let mut inflight = lock(&self.inner.inflight_probes);
             for &(harness, slot, active) in targets {
-                // Muse reports its usage from runs (`record_muse_usage`); a
-                // probe's fresh host has observed none.
                 if harness == HarnessId::Muse {
                     continue;
                 }
@@ -4249,18 +3516,14 @@ impl AgentAccounts {
                 .or_default()
                 .record(result, credentials, now);
         }
-        // Drop entries for accounts that no longer have a slot (forgotten).
         let live: std::collections::HashSet<String> = targets
             .iter()
             .map(|(harness, slot, _)| usage_key(*harness, &slot.account_key))
             .collect();
         usage.retain(|key, _| live.contains(key));
-        // Persist under the lock: overlapping lists must not interleave
-        // writes of the same file.
         self.persist_usage(&usage);
     }
 
-    /// Write the usage cache; the caller holds [`Inner::usage`].
     fn persist_usage(&self, usage: &HashMap<String, UsageEntry>) {
         let file = UsageCacheFile {
             entries: usage.clone(),
@@ -4276,7 +3539,6 @@ impl AgentAccounts {
         }
     }
 
-    /// One account's probe. Never touches the cache (see [`Self::refresh_usage`]).
     async fn probe_usage(
         &self,
         harness: HarnessId,
@@ -4298,7 +3560,6 @@ impl AgentAccounts {
             }),
         };
         if let Err(error) = &result {
-            // Expected, quiet outcomes (API-key logins have no windows).
             if !matches!(error, ProbeError::NoCredentials { .. }) {
                 tracing::warn!(
                     provider = harness_slug(harness),
@@ -4328,13 +3589,6 @@ impl AgentAccounts {
             .ok_or(missing.clone())?;
         let access_token = str_field(oauth, "accessToken").ok_or(missing)?;
         match self.claude_usage_request(&access_token).await {
-            // The stored expiry metadata can lie (a Claude Code regression
-            // wrote `expiresAt: 0` for fresh logins), so probe with the
-            // stored token first and rotate the slot-owned pair only after
-            // the endpoint actually REJECTED it (401/403) — a 429 or 5xx says
-            // nothing about the token, and a refresh there would burn a
-            // single-use refresh token for nothing. The active login is never
-            // rotated: the running CLI may hold its single-use refresh token.
             Err(ProbeError::Unauthorized { status })
                 if !is_active
                     && self.inner.endpoints.allow_slot_refresh
@@ -4342,8 +3596,6 @@ impl AgentAccounts {
             {
                 match self.refresh_claude_slot(slot).await? {
                     Some(fresh) => self.claude_usage_request(&fresh).await,
-                    // Refresh in flight elsewhere (single-flight) — report
-                    // the original rejection; the next probe sees the result.
                     None => Err(ProbeError::Unauthorized { status }),
                 }
             }
@@ -4351,7 +3603,6 @@ impl AgentAccounts {
         }
     }
 
-    /// One usage probe: GET the endpoint and parse windows.
     async fn claude_usage_request(&self, access_token: &str) -> Result<UsageSnapshot, ProbeError> {
         let body = probe_json(
             "claude-code",
@@ -4368,7 +3619,6 @@ impl AgentAccounts {
     }
 
     async fn codex_usage(&self, slot: &Slot) -> Result<UsageSnapshot, ProbeError> {
-        // api-key mode has no ChatGPT rate windows.
         let Some(tokens) = slot.credentials.get("tokens") else {
             return Err(ProbeError::NoCredentials {
                 why: if str_field(&slot.credentials, "OPENAI_API_KEY").is_some() {
@@ -4411,7 +3661,6 @@ impl AgentAccounts {
             }),
             _ => self.codex_reset_credits(slot).await.ok(),
         };
-        // an exhausted account can report no windows yet still hold banked resets
         let mut snapshot = codex_usage_snapshot(&body)
             .or_else(|| {
                 codex_reset_credits.is_some().then(|| UsageSnapshot {
@@ -4500,7 +3749,6 @@ impl AgentAccounts {
         let outcome = str_field(&body, "code")
             .ok_or_else(|| EngineError::Other("Codex returned an unknown reset result.".into()))?;
         if outcome == "reset" || outcome == "already_redeemed" {
-            // keep the last known meters on screen but let the next forced list re-probe at once
             let key = usage_key(HarnessId::Codex, &slot.account_key);
             if let Some(entry) = lock(&self.inner.usage).get_mut(&key) {
                 entry.checked_at = 0;
@@ -4511,9 +3759,6 @@ impl AgentAccounts {
     }
 
     async fn cursor_usage(&self, slot: &Slot) -> Result<UsageSnapshot, ProbeError> {
-        // The SDK key tracks identity/expiry but has no quota view — the
-        // account numbers live on the dashboard API the Cursor app itself
-        // calls, reachable with a session minted from the key.
         let api_key = str_field(&slot.credentials, "apiKey").ok_or(ProbeError::NoCredentials {
             why: NoCredentials::Missing,
         })?;
@@ -4556,7 +3801,6 @@ impl AgentAccounts {
         if windows.is_empty() {
             return Err(schema_error("cursor", &body));
         }
-        // Best effort: a failed or absent Grok quota never hides the plan meters.
         let sand = probe_json(
             "cursor",
             "grok",
@@ -4569,7 +3813,6 @@ impl AgentAccounts {
         )
         .await
         .ok();
-        // Cursor, Grok, Other: the weekly Grok quota sits between the two monthly buckets.
         if let Some(grok) = sand.as_ref().and_then(cursor_grok_window) {
             windows.insert(1.min(windows.len()), grok);
         }
@@ -4580,10 +3823,6 @@ impl AgentAccounts {
         })
     }
 
-    /// Whether `slot` is provably NOT the grant Claude Code runs on, so zeron
-    /// may rotate its refresh token. `is_active` alone isn't proof: it is
-    /// false whenever the live identity couldn't be read (`~/.claude.json`
-    /// mid-rewrite), and rotating the CLI's own refresh token logs it out.
     async fn claude_slot_is_not_live(&self, slot: &Slot) -> bool {
         let file = &self.inner.config.claude_config_file;
         let cfg = read_json(file);
@@ -4613,11 +3852,6 @@ impl AgentAccounts {
             .is_none_or(|live| Some(live) != refresh(&slot.credentials))
     }
 
-    /// Refresh a saved Claude slot's expired access token so its usage stays
-    /// queryable. NEVER called for the active login. Single-flight per slot:
-    /// OAuth refresh tokens are commonly single-use, and a concurrent second
-    /// POST of the same one would revoke the family and brick the slot.
-    /// `Ok(None)` = another refresh of this slot is already in flight.
     async fn refresh_claude_slot(&self, slot: &Slot) -> Result<Option<String>, ProbeError> {
         if !lock(&self.inner.inflight_refreshes).insert(slot.id.clone()) {
             return Ok(None);
@@ -4653,8 +3887,6 @@ impl AgentAccounts {
         )
         .await
         .map_err(|error| match error {
-            // A refused refresh (400 invalid_grant: revoked/used token) means
-            // this login is dead — surface it as a rejection ("Sign in again").
             ProbeError::Http { status, .. } if status == 400 => ProbeError::Unauthorized { status },
             other => other,
         })?;
@@ -4675,8 +3907,6 @@ impl AgentAccounts {
                 "expiresAt".into(),
                 serde_json::json!(now_ms() + expires_in * 1000),
             );
-            // The rotated refresh token's own lifetime: a stale one would read
-            // as an expired sign-in to the CLI once this slot is switched to.
             match body
                 .get("refresh_token_expires_in")
                 .and_then(|v| v.as_i64())
@@ -4695,9 +3925,6 @@ impl AgentAccounts {
             }
         }
         let mut refreshed = slot.clone();
-        // Keep sibling keys (mcpOAuth, pluginSecrets, …) — rewriting the blob
-        // as oauth-only would drop them, and a later activate of this slot
-        // would have nothing to merge if live credentials were also empty.
         refreshed.credentials = with_claude_ai_oauth(&slot.credentials, updated);
         refreshed.saved_at = now_ms();
         if let Err(err) = self.write_slot(&refreshed) {
@@ -4707,23 +3934,12 @@ impl AgentAccounts {
     }
 }
 
-// ── macOS Keychain (documented here; compiled only on macOS) ────────────────
-//
-// Claude Code stores its credentials in the login Keychain under the service
-// `Claude Code-credentials` (suffixed per `CLAUDE_CONFIG_DIR`, see
-// `claude_keychain_service`), account = the current username. Reads use
-// `security find-generic-password` — two-step (existence probe needs no
-// authorization, then `-w` for the secret) so a user denial is distinguishable
-// from "not logged in". Writes use `add-generic-password -U` (update in place).
-// Every call is bounded at 15s: an unanswered Keychain consent dialog blocks
-// `security` INDEFINITELY, and this runs on every list.
 #[cfg(target_os = "macos")]
 mod keychain {
     use super::*;
 
     const EXEC_TIMEOUT: Duration = Duration::from_secs(15);
 
-    /// Tests stand a fake `security` in (never a real Keychain).
     #[cfg(test)]
     pub(super) static SECURITY_OVERRIDE: std::sync::Mutex<Option<std::path::PathBuf>> =
         std::sync::Mutex::new(None);
@@ -4741,14 +3957,10 @@ mod keychain {
         (code == Some(0), stdout, stderr)
     }
 
-    /// [`exec`] with the exit code (`None`: never ran or timed out).
     async fn exec_code(args: &[&str]) -> (Option<i32>, String, String) {
-        // A Cloud device never uses a keychain (see `detect`); this also
-        // covers lookups that don't go through the config.
         if crate::runner::is_cloud_platform() {
             return (None, String::new(), "a Cloud device has no keychain".into());
         }
-        // Absolute path: a PATH-planted `security` must never see secrets.
         let run = tokio::process::Command::new(security_bin())
             .args(args)
             .stdin(std::process::Stdio::null())
@@ -4763,17 +3975,12 @@ mod keychain {
         }
     }
 
-    /// `security`'s exit status for `errSecItemNotFound`.
     const ITEM_NOT_FOUND: i32 = 44;
 
-    /// What a metadata lookup of a Keychain item found.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub(super) enum Lookup {
         Present,
-        /// The Keychain answered: no such item.
         Absent,
-        /// No answer (timed out, refused, no Keychain reachable from this
-        /// process) — the item may well exist.
         Unknown,
     }
 
@@ -4789,22 +3996,16 @@ mod keychain {
         std::env::var("USER").unwrap_or_else(|_| "unknown".into())
     }
 
-    /// Whether the item exists (metadata only — needs no authorization).
     pub(super) async fn has_item(service: &str) -> bool {
         exec(&["find-generic-password", "-s", service]).await.0
     }
 
-    /// [`has_item`] for one account of a shared service (metadata only).
     pub(super) async fn has_account_item(service: &str, account: &str) -> bool {
         exec(&["find-generic-password", "-s", service, "-a", account])
             .await
             .0
     }
 
-    /// `(None, None)` only when the Keychain says there is no item; an
-    /// unanswered lookup is a warning, never "not logged in" (the caller
-    /// would fall back to a possibly stale credentials file as if it were
-    /// the live login).
     pub(super) async fn read_credentials(
         service: &str,
     ) -> (Option<serde_json::Value>, Option<String>) {
@@ -4877,19 +4078,12 @@ mod keychain {
     }
 }
 
-// ── Antigravity ─────────────────────────────────────────────────────────────
-
-/// Antigravity's live login, as far as zeron can see it without its secret.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct AntigravityLogin {
-    /// The canonical auth method (`oauth-personal`, `oauth-business`, …).
     method: String,
 }
 
 impl AntigravityLogin {
-    /// The account row. The token blob holds no identity (the server looks
-    /// the email up per session and keeps it in memory), so the row names
-    /// the kind of login instead of an address.
     fn account(&self) -> AgentAccount {
         let (label, plan, kind) = match self.method.as_str() {
             "oauth-personal" => ("Google account", None, AgentAuthKind::Oauth),
@@ -4926,13 +4120,6 @@ impl AntigravityLogin {
     }
 }
 
-/// Detect Antigravity's login under `home` without reading any secret: the
-/// method its server saves on every successful sign-in (`settings.json`
-/// `auth.type`), and for Google sign-ins the PRESENCE of the token it stores —
-/// a Keychain item (`gemini` / `antigravity-acp[-business]`, metadata only)
-/// or its file fallback. Key-based methods keep the key in the environment,
-/// so the saved method is all there is. A first run saves no method; its
-/// default is the personal Google sign-in.
 fn antigravity_refresh_token(blob: &serde_json::Value) -> Option<String> {
     blob.get("token")
         .and_then(|t| str_field(t, "refresh_token"))
@@ -5001,12 +4188,6 @@ fn antigravity_oauth_token_from_slot(token: &serde_json::Value) -> Option<serde_
     }))
 }
 
-/// An Antigravity Google token blob as a login: keyed by its refresh token,
-/// which Google never rotates (the blob names no account, and its access
-/// token changes at every refresh), named by `email` when it's known — a
-/// sign-in looks it up; the live file alone can't say, so a slot keeps the
-/// one it was saved with. Accepts both the unified CLI's
-/// `antigravity-oauth-token` and legacy `acp_token.json`.
 fn antigravity_file_login(token: &serde_json::Value, email: Option<String>) -> Option<Detected> {
     let refresh = if is_unified_antigravity_token(token) {
         antigravity_refresh_token(token)?
@@ -5065,12 +4246,6 @@ async fn antigravity_keychain_item(_account: &str) -> bool {
     false
 }
 
-// ── helpers ─────────────────────────────────────────────────────────────────
-
-/// The upstream group a row belongs to (`AgentAccount::provider`): only
-/// agents that keep one login PER model provider have one. (Grok slots also
-/// carry a store key — the issuer entry they swap — but one Grok login is
-/// live at a time, so its rows form a single group.)
 fn provider_group(harness: HarnessId, store_key: Option<&str>) -> Option<String> {
     matches!(
         harness,
@@ -5113,8 +4288,6 @@ fn str_field(value: &serde_json::Value, key: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-/// Decode a JWT payload without verifying — we only mine identity claims from a
-/// token the user's own CLI already trusts.
 fn jwt_claims(jwt: &str) -> Option<serde_json::Value> {
     let payload = jwt.split('.').nth(1)?;
     let bytes = BASE64_URL
@@ -5129,7 +4302,6 @@ fn slot_id_for(harness: HarnessId, account_key: &str) -> String {
     crate::repos::hex(&digest)[..16].to_string()
 }
 
-/// Pretty plan label from Claude's org type + rate-limit tier ("Max 20×").
 fn claude_plan(org_type: Option<&str>, tier: Option<&str>) -> Option<String> {
     let base = match org_type {
         Some("claude_max") => "Max",
@@ -5138,7 +4310,6 @@ fn claude_plan(org_type: Option<&str>, tier: Option<&str>) -> Option<String> {
         Some("claude_enterprise") => "Enterprise",
         _ => return None,
     };
-    // "…_20x" style tiers carry a multiplier suffix.
     let mult = tier.and_then(|t| {
         let stem = t.strip_suffix('x')?;
         let digits: String = stem
@@ -5163,22 +4334,10 @@ fn codex_plan(plan: Option<&str>) -> Option<String> {
     zeron_proto::plan_usage::codex_plan(plan)
 }
 
-/// Meter label for a Codex rate-limit window from its `limit_window_seconds`:
-/// the free tier's window is a 30-day month (2_592_000s), Plus runs a 5-hour
-/// primary (~18_000s) with a weekly secondary (604_800s). A bare "> 1 day =
-/// week" rule mislabeled the monthly window "Week"; thresholds in seconds
-/// leave the middle gaps to the nearest label rather than guessing a plan.
 fn codex_window_label(span_seconds: i64) -> &'static str {
     zeron_proto::plan_usage::codex_window_label(span_seconds)
 }
 
-/// Compose a target Claude login with the machine's current shared fields.
-///
-/// `claudeAiOauth` (and any other slot-owned sibling, including
-/// `trustedDeviceToken`) come from `target`. Allowlisted shared keys come
-/// from `live`, presence and absence alike — a key the live blob no longer
-/// holds is not resurrected from the slot. When there is no live JSON object
-/// (or the target is not a Claude OAuth blob), `target` is returned unchanged.
 fn compose_claude_credentials(
     target: &serde_json::Value,
     live: Option<&serde_json::Value>,
@@ -5221,11 +4380,6 @@ fn compose_claude_credentials(
     serde_json::Value::Object(composed)
 }
 
-/// Replace `claudeAiOauth` without dropping sibling keys on the same blob.
-/// Whether `candidate`'s Claude.ai token pair is an OLDER rotation than
-/// `saved`'s: a different refresh token whose access token expires earlier.
-/// Unknown expiries (a CLI regression wrote `expiresAt: 0`/null) never
-/// count as older.
 fn claude_login_is_older(candidate: &serde_json::Value, saved: &serde_json::Value) -> bool {
     let pair = |creds: &serde_json::Value| {
         let oauth = creds.get("claudeAiOauth")?;
@@ -5258,7 +4412,6 @@ fn with_claude_ai_oauth(
     }
 }
 
-/// Parse a codex `auth.json` (the live one or a fresh login's).
 fn parse_codex_auth(auth: serde_json::Value) -> Option<Detected> {
     if let Some(id_token) = auth
         .get("tokens")
@@ -5271,8 +4424,6 @@ fn parse_codex_auth(auth: serde_json::Value) -> Option<Detected> {
             .cloned()
             .unwrap_or_default();
         let email = str_field(&claims, "email")?;
-        // Team seats share a workspace id. Include the user id so one
-        // teammate's login cannot collide with, or be mistaken for, another's.
         let workspace = str_field(&oa, "chatgpt_account_id");
         let user = str_field(&oa, "chatgpt_user_id").or_else(|| str_field(&oa, "user_id"));
         let account_key = match (user, workspace) {
@@ -5321,8 +4472,6 @@ fn parse_codex_auth(auth: serde_json::Value) -> Option<Detected> {
     })
 }
 
-// account keys put the user id before "::" so team seats sharing a workspace
-// stay distinct (`parse_codex_auth`), but openai only ever reports the workspace
 fn codex_workspace(account_key: &str) -> &str {
     account_key
         .rsplit_once("::")
@@ -5377,9 +4526,6 @@ fn parse_codex_reset_credits(body: &serde_json::Value) -> Option<CodexResetCredi
     })
 }
 
-/// ISO string (Claude) or unix seconds (Codex) → timestamp.
-/// The Cursor SDK's credential store (`StoredSdkCredentials`, version 1):
-/// the named user API key its browser login minted, plus identity/expiry.
 fn parse_cursor_auth(auth: serde_json::Value) -> Option<Detected> {
     let api_key = str_field(&auth, "apiKey")?;
     let email = str_field(&auth, "email");
@@ -5388,8 +4534,6 @@ fn parse_cursor_auth(auth: serde_json::Value) -> Option<Detected> {
         format!("api-key:{}", &crate::repos::hex(&digest)[..12])
     });
     let expires_at = auth.get("apiKeyExpiresAtMs").and_then(|v| v.as_i64());
-    // The key's expiry doubles as the plan chip — with 90-day keys it is the
-    // one fact worth showing on the card.
     let plan = expires_at.and_then(|ms| {
         let when = DateTime::<Utc>::from_timestamp_millis(ms)?;
         Some(if ms < now_ms() {
@@ -5420,7 +4564,6 @@ fn parse_cursor_auth(auth: serde_json::Value) -> Option<Detected> {
     })
 }
 
-/// Present, parseable, and unexpired — what a run can actually use.
 fn cursor_key_usable(auth: &serde_json::Value) -> bool {
     str_field(auth, "apiKey").is_some()
         && auth
@@ -5437,16 +4580,10 @@ fn usage_key(harness: HarnessId, account_key: &str) -> String {
     format!("{}:{account_key}", harness_slug(harness))
 }
 
-/// A short digest of a slot's credential blob — tells "same token that was
-/// rejected" from "the CLI refreshed / the user re-logged in". Never the
-/// secret itself: this lands in the usage cache file.
 fn credentials_fingerprint(credentials: &serde_json::Value) -> String {
     crate::repos::hex(&Sha256::digest(credentials.to_string().as_bytes()))[..16].to_string()
 }
 
-/// Send one probe request and decode its JSON body, classifying every
-/// failure. Logs provider/step/status/class/Retry-After — never the request
-/// (bearer tokens) or the response body (it can echo account details).
 async fn probe_json(
     provider: &'static str,
     step: &'static str,
@@ -5504,7 +4641,6 @@ fn classify_status(status: u16, retry_after_secs: Option<u64>) -> ProbeError {
     }
 }
 
-/// `Retry-After` as delay-seconds or an HTTP-date (RFC 9110 §10.2.3).
 fn retry_after_secs(headers: &reqwest::header::HeaderMap, now: DateTime<Utc>) -> Option<u64> {
     let value = headers
         .get(reqwest::header::RETRY_AFTER)?
@@ -5523,8 +4659,6 @@ fn retry_after_secs(headers: &reqwest::header::HeaderMap, now: DateTime<Utc>) ->
     )
 }
 
-/// A 2xx without the fields we parse: log the top-level KEYS (never values)
-/// so schema drift is diagnosable from the log alone.
 fn schema_error(provider: &'static str, body: &serde_json::Value) -> ProbeError {
     let keys: Vec<&str> = body
         .as_object()
@@ -5539,8 +4673,6 @@ fn schema_error(provider: &'static str, body: &serde_json::Value) -> ProbeError 
     ProbeError::Schema
 }
 
-/// The UI's reason line for an account whose last probe failed. `None` for
-/// failures that need no explanation beyond the missing meters.
 fn usage_error_message(
     harness: HarnessId,
     store_key: Option<&str>,
@@ -5565,21 +4697,15 @@ fn usage_error_message(
         .unwrap_or_default();
     Some(match error {
         ProbeError::RateLimited { .. } => format!("Rate limited by {provider}{retry}"),
-        // Devin's key never expires on its own: a rejection means it was
-        // revoked, whichever login it is.
         ProbeError::Unauthorized { .. } if harness == HarnessId::Devin => {
             "Signed out — sign in again".to_string()
         }
         ProbeError::Unauthorized { .. } if active => {
-            // The CLI owns (and refreshes) the live token; it just hasn't yet.
             format!(
                 "Session expired — it refreshes the next time {} runs",
                 stores::cli_name(harness)
             )
         }
-        // Codex-style slots aren't refreshed in the background (their
-        // refresh tokens rotate); the CLI refreshes a switched-to login on
-        // its next run. Hermes refreshes its own pool.
         ProbeError::Unauthorized { .. }
             if matches!(
                 harness,
@@ -5617,7 +4743,6 @@ fn usage_error_message(
     })
 }
 
-/// "45s" / "2m" / "3h" — the coarse countdown the reason line needs.
 fn short_duration(ms: i64) -> String {
     let secs = (ms + 999) / 1000;
     if secs < 60 {
@@ -5629,9 +4754,6 @@ fn short_duration(ms: i64) -> String {
     }
 }
 
-/// A usage reply from `harness`'s plan endpoint (Claude's `/api/oauth/usage`,
-/// Codex's `/wham/usage`) as windows and the live plan label — for logins
-/// whose usage is read elsewhere (Cloud's, by the vault).
 pub(crate) fn usage_windows_from_reply(
     harness: HarnessId,
     body: &serde_json::Value,
@@ -5645,8 +4767,6 @@ pub(crate) fn usage_windows_from_reply(
     Some((snapshot.windows, snapshot.plan_label))
 }
 
-/// Antigravity's limits per group of models, and its paid plan
-/// ([`zeron_proto::plan_usage::antigravity`]).
 fn antigravity_usage_snapshot(body: &serde_json::Value) -> Option<UsageSnapshot> {
     zeron_proto::plan_usage::antigravity(body).map(|(windows, plan_label)| UsageSnapshot {
         windows,
@@ -5655,7 +4775,6 @@ fn antigravity_usage_snapshot(body: &serde_json::Value) -> Option<UsageSnapshot>
     })
 }
 
-/// Codex `/wham/usage`: primary/secondary windows + the live plan.
 fn codex_usage_snapshot(body: &serde_json::Value) -> Option<UsageSnapshot> {
     zeron_proto::plan_usage::codex(body).map(|(windows, plan_label)| UsageSnapshot {
         windows,
@@ -5664,8 +4783,6 @@ fn codex_usage_snapshot(body: &serde_json::Value) -> Option<UsageSnapshot> {
     })
 }
 
-/// Windows from Claude's `/api/oauth/usage`: the 5-hour session and weekly
-/// buckets, each a 0-100 `utilization` with an RFC3339 `resets_at`.
 fn claude_usage_windows(body: &serde_json::Value) -> Option<UsageSnapshot> {
     zeron_proto::plan_usage::claude(body).map(|windows| UsageSnapshot {
         windows,
@@ -5674,11 +4791,6 @@ fn claude_usage_windows(body: &serde_json::Value) -> Option<UsageSnapshot> {
     })
 }
 
-/// The plan's two monthly buckets as Cursor itself reports them: first-party
-/// models (Composer, Grok, ...; `autoPercentUsed`) and third-party API models
-/// (`apiPercentUsed`). `totalSpend / limit` is wrong once bonus usage is
-/// granted on top of the paid allowance (it counts the bonus against the limit:
-/// 63989 / 7000 = 914% when Cursor shows 49%), so these are read as given.
 fn cursor_bucket_windows(body: &serde_json::Value) -> Vec<AgentUsageWindow> {
     let Some(plan) = body.get("planUsage") else {
         return Vec::new();
@@ -5700,9 +4812,6 @@ fn cursor_bucket_windows(body: &serde_json::Value) -> Vec<AgentUsageWindow> {
     .collect()
 }
 
-/// `GetSandUsageStatus`: the Grok Bot plan's weekly quota. `usagePercent` is
-/// read on the same 0-100 scale as the plan buckets (observed 0.177784 an hour
-/// into a fresh period), not as a 0-1 fraction.
 fn cursor_grok_window(body: &serde_json::Value) -> Option<AgentUsageWindow> {
     let percent = body.get("usagePercent").and_then(|v| v.as_f64())?;
     Some(AgentUsageWindow {
@@ -5716,13 +4825,6 @@ fn cursor_grok_window(body: &serde_json::Value) -> Option<AgentUsageWindow> {
     })
 }
 
-/// The billing-cycle window from Cursor's `GetCurrentPeriodUsage`. The blended
-/// percent is derived from spend/limit in cents: the payload's own
-/// `totalPercentUsed` disagrees with the number Cursor's UI narrates ("You've
-/// used 72% of your included usage" against `totalSpend`/`limit`, not the
-/// precomputed 11.5). proto3 JSON omits zero-valued fields, so an absent
-/// `limit` means unusable, not 0% — a synthetic 0% would render a healthy bar
-/// for an account whose usage nobody knows.
 fn cursor_usage_window(body: &serde_json::Value) -> Option<AgentUsageWindow> {
     let plan = body.get("planUsage")?;
     let limit = plan.get("limit").and_then(|v| v.as_f64())?;
@@ -5740,7 +4842,6 @@ fn cursor_usage_window(body: &serde_json::Value) -> Option<AgentUsageWindow> {
     })
 }
 
-/// Unix-millis timestamp arriving as a JSON number or proto3 int64 string.
 fn json_ms(value: Option<&serde_json::Value>) -> Option<DateTime<Utc>> {
     let ms = match value? {
         serde_json::Value::Number(n) => n.as_i64()?,
@@ -5754,8 +4855,6 @@ fn scan_openai_url(output: &str) -> Option<String> {
     scan_https_url(output, &["auth.openai.com"])
 }
 
-/// Terminal escape sequences (colours, cursor moves) removed — the CLIs
-/// colour their sign-in urls and codes.
 fn strip_ansi(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
@@ -5765,7 +4864,6 @@ fn strip_ansi(text: &str) -> String {
             continue;
         }
         match chars.peek() {
-            // CSI: parameters/intermediates up to a final byte in @..~.
             Some('[') => {
                 chars.next();
                 for c in chars.by_ref() {
@@ -5774,7 +4872,6 @@ fn strip_ansi(text: &str) -> String {
                     }
                 }
             }
-            // OSC (hyperlinks): up to BEL or ESC \.
             Some(']') => {
                 chars.next();
                 while let Some(c) = chars.next() {
@@ -5795,9 +4892,6 @@ fn strip_ansi(text: &str) -> String {
     out
 }
 
-/// The first `https://` url in `output` (escapes stripped) whose host is
-/// one of `hosts` or a subdomain of one (on a label boundary), with no
-/// userinfo or explicit port — see [`stores::trusted_page`].
 fn scan_https_url(output: &str, hosts: &[&str]) -> Option<String> {
     let text = strip_ansi(output);
     let mut rest = text.as_str();
@@ -5815,10 +4909,6 @@ fn scan_https_url(output: &str, hosts: &[&str]) -> Option<String> {
     None
 }
 
-/// A device-flow user code a CLI printed for the user to type in: `Code:
-/// ABCD-1234` / `enter code: ABCD-1234` on one line, or a line saying to
-/// enter the code followed by the code alone. `None` for anything else — a
-/// loopback login's output has no code.
 fn scan_device_code(output: &str) -> Option<String> {
     let text = strip_ansi(output);
     let is_code = |token: &str| {
@@ -5853,10 +4943,6 @@ fn scan_device_code(output: &str) -> Option<String> {
     None
 }
 
-/// Path of the no-op "browser" script `start_codex_login` hands the CLI via
-/// `BROWSER` so `codex login` doesn't open a second authorization tab (the
-/// app opens the one tab). Unix only — `webbrowser` only consults `BROWSER`
-/// on unix; elsewhere the CLI's own open is left as-is.
 #[cfg(unix)]
 fn ensure_noop_browser(root: &Path) -> Option<PathBuf> {
     const SCRIPT: &str = "#!/bin/sh\nexit 0\n";
@@ -5869,14 +4955,8 @@ fn ensure_noop_browser(root: &Path) -> Option<PathBuf> {
     Some(path)
 }
 
-/// A "browser" that records the url it was asked to open into
-/// `$ZERON_LOGIN_URL_FILE` instead of opening it — so the app opens the
-/// one tab (on the requesting device, for a remote login) even when the CLI
-/// never prints its sign-in url. Unix only, like [`ensure_noop_browser`].
 #[cfg(unix)]
 fn ensure_recording_browser(root: &Path) -> Option<PathBuf> {
-    // `umask 077`: should the file not exist yet, it's still owner-only
-    // (the sign-in pre-creates it 0600).
     const SCRIPT: &str = "#!/bin/sh\numask 077\n[ -n \"$ZERON_LOGIN_URL_FILE\" ] && \
                           printf '%s\\n' \"$1\" >> \"$ZERON_LOGIN_URL_FILE\"\nexit 0\n";
     let path = root.join(".record-browser");
@@ -5888,7 +4968,6 @@ fn ensure_recording_browser(root: &Path) -> Option<PathBuf> {
     Some(path)
 }
 
-/// First JSONL frame with the given `ev` in a cursor-shim output accumulator.
 fn scan_shim_event(output: &str, ev: &str) -> Option<serde_json::Value> {
     output.lines().find_map(|line| {
         let v: serde_json::Value = serde_json::from_str(line.trim()).ok()?;
@@ -5896,14 +4975,11 @@ fn scan_shim_event(output: &str, ev: &str) -> Option<serde_json::Value> {
     })
 }
 
-/// The Cursor SDK's sign-in page from the shim's `auth-url` frame — only a
-/// Cursor https page (it's opened on the requesting device).
 fn scan_cursor_url(output: &str) -> Option<String> {
     str_field(&scan_shim_event(output, "auth-url")?, "url")
         .filter(|url| stores::trusted_page(url, CURSOR_DOMAINS))
 }
 
-/// Where the Cursor SDK's browser sign-in lives.
 const CURSOR_DOMAINS: &[&str] = &["cursor.com", "cursor.sh"];
 
 fn scan_shim_fatal(output: &str) -> Option<String> {
@@ -5916,10 +4992,6 @@ type LoginChildHandles = (
     Arc<Mutex<Option<Option<i32>>>>,
 );
 
-/// Wire a spawned login child: both pipes accumulate into one output buffer
-/// (the URL can land on either stream), and a monitor polls `try_wait` so the
-/// child is reaped without owning it — the cancel path needs concurrent kill
-/// access.
 fn wire_login_child(mut child: zeron_harness::process::Child) -> LoginChildHandles {
     let output = Arc::new(Mutex::new(String::new()));
     for pipe in [
@@ -5979,8 +5051,6 @@ fn wire_login_child(mut child: zeron_harness::process::Child) -> LoginChildHandl
     (child, output, exit)
 }
 
-/// The user-facing reason a login child exited without credentials: its last
-/// output line, redacted (a CLI's last words can carry a url or a code).
 fn login_child_failure(code: Option<i32>, output: &Mutex<String>) -> String {
     if code == Some(0) {
         return "The sign-in finished without credentials.".into();
@@ -5995,9 +5065,6 @@ fn login_child_failure(code: Option<i32>, output: &Mutex<String>) -> String {
     zeron_harness::redact::redact_output(&last)
 }
 
-/// Wait for a captured `codex login` to write a ChatGPT token set into its
-/// throwaway home. An API-key login can't be refreshed by the vault, so it
-/// is refused rather than uploaded.
 async fn await_codex_capture(
     auth_file: &Path,
     output: &Mutex<String>,
@@ -6017,7 +5084,6 @@ async fn await_codex_capture(
             .then_some(())
     };
     loop {
-        // Read before checking exit: the CLI may write and exit in one tick.
         let exited = *lock(exit);
         if let Some(auth) = read_json(auth_file) {
             if complete(&auth).is_some() {
@@ -6044,8 +5110,6 @@ async fn await_codex_capture(
     }
 }
 
-/// A captured Cursor sign-in's upload, once the shim minted its key into
-/// `home/auth.json`: `{provider: "cursor-key", material: {key, expiresAt?}}`.
 fn cursor_capture(home: &Path) -> Result<Option<serde_json::Value>, String> {
     let Some(auth) = read_json(&home.join("auth.json")) else {
         return Ok(None);
@@ -6064,10 +5128,6 @@ fn cursor_capture(home: &Path) -> Result<Option<serde_json::Value>, String> {
     Ok(Some(upload))
 }
 
-/// A captured Grok sign-in's upload, once `grok login` wrote a complete xAI
-/// token set to `home/auth.json`: `{provider: "grok", material: {grokAuth,
-/// scope}, profile}` — the one issuer entry the agent would use, refresh
-/// token included (the vault becomes its only refresher).
 fn grok_capture(home: &Path) -> Result<Option<serde_json::Value>, String> {
     let Some(auth) = read_json(&home.join("auth.json")) else {
         return Ok(None);
@@ -6079,7 +5139,6 @@ fn grok_capture(home: &Path) -> Result<Option<serde_json::Value>, String> {
         return Ok(None);
     };
     if str_field(&entry, "refresh_token").is_none() {
-        // Written in two steps by some builds: wait for the whole set.
         return Ok(None);
     }
     let mut profile = serde_json::Map::new();
@@ -6100,13 +5159,11 @@ fn grok_capture(home: &Path) -> Result<Option<serde_json::Value>, String> {
     })))
 }
 
-/// The email a JWT names, if it is one with an `email` claim.
 fn jwt_email(token: Option<&str>) -> Option<String> {
     let claims = jwt_claims(token?)?;
     str_field(&claims, "email").filter(|email| email.contains('@'))
 }
 
-/// `profile` with the email, when there is one.
 fn email_profile(email: Option<String>) -> serde_json::Value {
     match email {
         Some(email) => serde_json::json!({ "email": email }),
@@ -6114,10 +5171,6 @@ fn email_profile(email: Option<String>) -> serde_json::Value {
     }
 }
 
-/// A captured Hermes Nous Portal sign-in, once `hermes auth add nous` wrote
-/// a complete token set to `home/auth.json` (`providers.nous`): `{provider:
-/// "nous", material: {nousAuth}, profile}`, refresh token included (the
-/// vault becomes its only refresher).
 fn hermes_nous_capture(home: &Path) -> Result<Option<serde_json::Value>, String> {
     let Some(auth) = read_json(&home.join("auth.json")) else {
         return Ok(None);
@@ -6135,8 +5188,6 @@ fn hermes_nous_capture(home: &Path) -> Result<Option<serde_json::Value>, String>
     })))
 }
 
-/// A captured Hermes xAI sign-in (`providers["xai-oauth"]`, its `tokens`
-/// complete): `{provider: "xai-oauth", material: {xaiOauth}, profile}`.
 fn hermes_xai_capture(home: &Path) -> Result<Option<serde_json::Value>, String> {
     let Some(auth) = read_json(&home.join("auth.json")) else {
         return Ok(None);
@@ -6156,10 +5207,6 @@ fn hermes_xai_capture(home: &Path) -> Result<Option<serde_json::Value>, String> 
     })))
 }
 
-/// A captured Antigravity Google sign-in, once its server saved the token
-/// file under the throwaway `GEMINI_HOME`: `{provider: "antigravity",
-/// material: {antigravityToken}}` (the blob names no account; the caller
-/// adds the profile it can look up).
 fn antigravity_capture(home: &Path) -> Result<Option<serde_json::Value>, String> {
     if let Some(blob) = read_json(&zeron_harness::acp::antigravity_oauth_token_file(home))
         && is_unified_antigravity_token(&blob)
@@ -6181,9 +5228,6 @@ fn antigravity_capture(home: &Path) -> Result<Option<serde_json::Value>, String>
     })))
 }
 
-/// A captured Muse sign-in: its whole `auth.json` once it holds a Meta
-/// login (`{provider: "muse", material: {museAuth}, profile}`). The record
-/// is found wherever Muse nests it (`providers.meta`), by its access token.
 pub(crate) fn muse_capture(file: &Path) -> Option<serde_json::Value> {
     let auth = read_json(file)?;
     let login = muse_login_record(&auth)?;
@@ -6201,9 +5245,6 @@ pub(crate) fn muse_capture(file: &Path) -> Option<serde_json::Value> {
     }))
 }
 
-/// Muse's Meta login inside its `auth.json`: `providers.meta` when it is
-/// there, else the first object holding an `access_token` (the nesting is
-/// Muse's to change).
 fn muse_login_record(auth: &serde_json::Value) -> Option<&serde_json::Value> {
     let meta = &auth["providers"]["meta"];
     if str_field(meta, "access_token").is_some() {
@@ -6226,8 +5267,6 @@ fn muse_login_record(auth: &serde_json::Value) -> Option<&serde_json::Value> {
     find(auth, 3)
 }
 
-/// Kills a captured sign-in's CLI when its task ends or is aborted (cancel,
-/// a superseding sign-in, engine shutdown).
 struct KillOnDrop(Arc<Mutex<Option<zeron_harness::process::Child>>>);
 
 impl Drop for KillOnDrop {
@@ -6238,11 +5277,6 @@ impl Drop for KillOnDrop {
     }
 }
 
-/// A Cloud sign-in's throwaway home past its sign-in. Off the disk before
-/// the upload — the credential lives on only in the task's memory until the
-/// capturer has it — unless the new account's models are discovered there
-/// once the vault has it (`sign_in_catalog`): then it's shredded as that
-/// discovery ends, in seconds, on a task of its own.
 enum SignInHome {
     Shredded,
     Kept(HarnessId, ShredOnDrop, CatalogPublisher),
@@ -6256,8 +5290,6 @@ impl SignInHome {
         }
     }
 
-    /// The upload's done (`outcome`): discover and keep the models when it
-    /// went; the home goes either way.
     fn after_upload(self, outcome: &Result<(), String>) {
         if let (Self::Kept(harness, shred, catalog), Ok(())) = (self, outcome) {
             let env = crate::sign_in_catalog::home_env(harness, &shred.0);
@@ -6266,12 +5298,6 @@ impl SignInHome {
     }
 }
 
-/// Securely deletes a captured sign-in's throwaway home when dropped: every
-/// regular file is overwritten with zeros and synced before the tree is
-/// removed. Best effort by nature — copy-on-write filesystems and SSD wear
-/// levelling may keep old blocks — but nothing readable stays behind under
-/// the path, and a crash leaves only `.login-*` dirs the startup sweep
-/// reclaims.
 struct ShredOnDrop(PathBuf);
 
 impl Drop for ShredOnDrop {
@@ -6317,9 +5343,6 @@ fn shred_dir(dir: &Path) {
     }
 }
 
-/// Wait briefly for the login child to print its authorize URL (empty when it
-/// exits or stays silent past the deadline — the flow still completes via
-/// poll; the UI just can't offer an open-browser button).
 async fn await_login_url(
     output: &Arc<Mutex<String>>,
     exit: &Arc<Mutex<Option<Option<i32>>>>,
@@ -6337,9 +5360,6 @@ async fn await_login_url(
     }
 }
 
-/// 32 random bytes (two v4 uuids — OS randomness), base64url without
-/// padding (43 chars): the size Claude Code uses for both its PKCE verifier
-/// and its OAuth `state`.
 fn random_url_token() -> String {
     let raw: Vec<u8> = uuid::Uuid::new_v4()
         .as_bytes()
@@ -6350,20 +5370,12 @@ fn random_url_token() -> String {
     BASE64_URL.encode(&raw)
 }
 
-/// PKCE: a verifier of 32 random bytes and its S256 challenge.
 fn pkce_pair() -> (String, String) {
     let verifier = random_url_token();
     let challenge = BASE64_URL.encode(Sha256::digest(verifier.as_bytes()));
     (verifier, challenge)
 }
 
-/// The loopback port an authorize url's `redirect_uri` lands on — where the
-/// login's CLI (or our own listener) waits for the browser. `None` for flows
-/// that don't redirect to this machine.
-/// Whether a remote login's reported callback `port` may be forwarded on this
-/// device: never a privileged port, and only the one its authorize `url`
-/// actually redirects to — a buggy or hostile peer can't make us bind (and
-/// receive local traffic on) an arbitrary loopback port.
 pub(crate) fn tunnel_port_allowed(port: u16, url: Option<&str>) -> bool {
     port >= 1024
         && url
@@ -6387,11 +5399,6 @@ pub(crate) fn loopback_port(url: &str) -> Option<u16> {
         .flatten()
 }
 
-/// Serve Claude's loopback redirect until a `/callback` request carries our
-/// `state`: its `code`, or why the provider refused. Strays — a favicon, a
-/// request with anyone else's state — are answered and ignored, so a stray
-/// can neither finish nor kill the login. Returns the browser's socket, to
-/// be answered once the code is redeemed.
 async fn await_claude_callback(
     listener: &tokio::net::TcpListener,
     state: &str,
@@ -6399,8 +5406,6 @@ async fn await_claude_callback(
     await_loopback_callback(listener, "/callback", state, "Claude").await
 }
 
-/// [`await_claude_callback`] for any loopback redirect: serve `path` until a
-/// request carries our `state`; `who` names the provider in a refusal.
 async fn await_loopback_callback(
     listener: &tokio::net::TcpListener,
     path: &str,
@@ -6444,7 +5449,6 @@ async fn await_loopback_callback(
     }
 }
 
-/// The request target of a browser's `GET` (headers read and discarded).
 async fn read_request_target(socket: &mut tokio::net::TcpStream) -> Option<String> {
     use tokio::io::AsyncReadExt as _;
     let mut head = Vec::new();
@@ -6490,8 +5494,6 @@ fn html_escape(text: &str) -> String {
         .replace('"', "&quot;")
 }
 
-/// Minimal percent-encoding for OAuth query params (matches `encodeURIComponent`
-/// for the constant inputs used here).
 fn urlencode(input: &str) -> String {
     let mut out = String::with_capacity(input.len() * 3);
     for byte in input.bytes() {
@@ -6521,14 +5523,6 @@ fn remove_if_exists(file: &Path) -> Result<(), EngineError> {
     }
 }
 
-/// Atomic write via a same-dir temp file + rename; `secret` = 0600 from birth.
-///
-/// The temp file has a random name and is created exclusively (`O_CREAT |
-/// O_EXCL`, which never follows or reuses a pre-planted path or symlink),
-/// gets its permissions set on the open handle before any byte is written,
-/// is fsynced, then renamed over `file` — replacing a symlink there rather
-/// than writing through it. A crash leaves at worst an owner-only temp file
-/// and never a torn target.
 fn write_file_atomic(file: &Path, bytes: &[u8], secret: bool) -> Result<(), EngineError> {
     stage_file_atomic(file, bytes, secret)?
         .persist(file)
@@ -6536,12 +5530,6 @@ fn write_file_atomic(file: &Path, bytes: &[u8], secret: bool) -> Result<(), Engi
     Ok(())
 }
 
-/// The first half of [`write_file_atomic`]: `bytes` written and synced to a
-/// fresh, exclusive, same-directory temp file with the final permissions,
-/// ready to `persist` over `file`. Callers that must re-check the target
-/// right before replacing it (see `stores::merge_json_entry`) stage first, so
-/// only the comparison and the rename remain between their check and the
-/// swap. Dropping the returned file deletes it.
 fn stage_file_atomic(
     file: &Path,
     bytes: &[u8],
@@ -6563,8 +5551,6 @@ fn stage_file_atomic(
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        // Secrets: owner-only. Anything else keeps the target's mode (a
-        // config file the user made group-readable stays so).
         let mode = if secret {
             0o600
         } else {
@@ -6585,8 +5571,6 @@ fn stage_file_atomic(
 #[cfg(test)]
 mod tests {
 
-    /// A start retries a probe that failed on a reply the last build couldn't
-    /// read; any other failure keeps its backoff.
     #[test]
     fn a_start_retries_format_errors_only() {
         let failed = |error: ProbeError| UsageEntry {
@@ -6603,11 +5587,6 @@ mod tests {
         assert!(entries["limited"].retry_at.is_some());
     }
 
-    /// A Cloud sign-in's home is gone before its upload, unless its agent's
-    /// new account has its models discovered there: then it stays through
-    /// the upload, the models go to the publisher, and it's gone as
-    /// discovery ends. A failed upload, or an agent that reaches several
-    /// providers (Hermes), keeps nothing.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_sign_in_home_stays_only_for_its_new_accounts_models() {
@@ -6642,8 +5621,6 @@ mod tests {
         kept.after_upload(&Err("refused".into()));
         assert!(!failed.exists(), "a failed upload: gone, nothing discovered");
 
-        // The child lists models only when pointed at the home, and only
-        // while it's still there.
         let grok = home("grok");
         let script = dir.path().join("engine");
         std::fs::write(
@@ -6666,11 +5643,6 @@ mod tests {
     }
     use super::*;
 
-    /// A Keychain the engine can't use (the search and the write both
-    /// refused, as reported from an engine outside the login session) must
-    /// not leave Claude Code signed out: the login lands in its credentials
-    /// file, Claude Code's own fallback. An item it can't update would shadow
-    /// that file, so then it errs with the way out.
     #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn claude_login_falls_back_to_the_file_when_the_keychain_refuses() {
@@ -6715,7 +5687,6 @@ mod tests {
                 & 0o777,
             0o600
         );
-        // Read back the same way Claude Code would: Keychain empty → the file.
         assert_eq!(
             accounts.read_claude_credentials().await.0,
             Some(creds.clone())
@@ -6813,13 +5784,9 @@ mod tests {
 
     #[test]
     fn codex_window_labels_track_the_window_span() {
-        // Codex free tier: one 30-day window (observed live:
-        // limit_window_seconds = 2_592_000) — NOT a week.
         assert_eq!(codex_window_label(2_592_000), "Month");
-        // Plus: 5-hour primary + weekly secondary.
         assert_eq!(codex_window_label(18_000), "Session");
         assert_eq!(codex_window_label(604_800), "Week");
-        // Unknown/absent span falls back to the shortest label.
         assert_eq!(codex_window_label(0), "Session");
     }
 
@@ -6848,15 +5815,12 @@ mod tests {
 
     #[test]
     fn claude_usage_windows_none_without_any_bucket() {
-        // A 200 with only `extra_usage` (no rate windows) is not a snapshot —
-        // the UI then says "Usage unavailable" instead of showing nothing.
         assert!(claude_usage_windows(&serde_json::json!({ "extra_usage": {} })).is_none());
         assert!(claude_usage_windows(&serde_json::json!({ "five_hour": {} })).is_none());
     }
 
     #[test]
     fn cursor_buckets_read_cursors_own_percentages_not_spend_over_limit() {
-        // Observed Pro+ payload: $570 of bonus spend on a $70 allowance.
         let body = serde_json::json!({
             "billingCycleEnd": "1794158314000",
             "planUsage": {
@@ -6891,9 +5855,6 @@ mod tests {
 
     #[test]
     fn cursor_usage_window_derives_percent_from_spend_not_total_percent() {
-        // Real payload flavor (observed shape): proto3 JSON with string int64
-        // cycle bounds. `totalPercentUsed` (11.53) contradicts the derived
-        // 28846/40000 = 72.1% that Cursor's own UI narrates — derive.
         let body = serde_json::json!({
             "billingCycleStart": "1768399334000",
             "billingCycleEnd": "1771077734000",
@@ -6918,8 +5879,6 @@ mod tests {
 
     #[test]
     fn cursor_usage_window_absent_limit_is_unusable_not_zero() {
-        // proto3 JSON omits zero-valued fields: an account with no usage-based
-        // spend simply lacks `limit` — never render a synthetic 0% bar.
         assert!(cursor_usage_window(&serde_json::json!({ "planUsage": {} })).is_none());
         assert!(cursor_usage_window(&serde_json::json!({ "planUsage": { "limit": 0 } })).is_none());
     }
@@ -6936,7 +5895,6 @@ mod tests {
 
     #[test]
     fn cursor_auth_parses_and_gates_on_expiry() {
-        // The SDK's StoredSdkCredentials shape (credential-store.d.ts, 1.0.28).
         let live = serde_json::json!({
             "version": 1,
             "backendUrl": "https://api2.cursor.sh",
@@ -6966,11 +5924,9 @@ mod tests {
         });
         let detected = parse_cursor_auth(expired.clone()).expect("expired still detects");
         assert_eq!(detected.profile.plan.as_deref(), Some("Key expired"));
-        // No email → keyed (and labeled) off the key itself, codex-api-key style.
         assert!(detected.account_key.starts_with("api-key:"));
         assert!(!cursor_key_usable(&expired));
 
-        // No expiry field = never expires.
         assert!(cursor_key_usable(&serde_json::json!({"apiKey": "k"})));
         assert!(parse_cursor_auth(serde_json::json!({"version": 1})).is_none());
     }
@@ -6986,7 +5942,6 @@ mod tests {
             Some("https://cursor.com/loginDeepControl?challenge=x")
         );
         assert_eq!(scan_cursor_url("no frames here"), None);
-        // Only a Cursor https page is ever opened on the requesting device.
         for url in [
             "https://evil.example/loginDeepControl?challenge=x",
             "https://cursor.com.evil.example/loginDeepControl",
@@ -7043,7 +5998,6 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             assert!(path.metadata().unwrap().permissions().mode() & 0o111 != 0);
         }
-        // A second ensure is idempotent (same path, same content).
         assert_eq!(ensure_noop_browser(root.path()), Some(path));
     }
 
@@ -7145,8 +6099,6 @@ mod probe_tests {
         let url = "https://auth.openai.com/oauth/authorize?client_id=x\
                    &redirect_uri=http%3A%2F%2Flocalhost%3A1455%2Fauth%2Fcallback";
         assert!(tunnel_port_allowed(1455, Some(url)));
-        // A port the authorize url doesn't redirect to, a privileged port,
-        // or no url at all: refused.
         assert!(!tunnel_port_allowed(22, Some(url)));
         assert!(!tunnel_port_allowed(8080, Some(url)));
         assert!(!tunnel_port_allowed(1455, None));
@@ -7170,7 +6122,6 @@ mod probe_tests {
         });
         let start = accounts.start_claude_paste_login();
         assert!(start.url.contains("state="));
-        // The verifier never rides the authorize url.
         let verifier = match lock(&accounts.inner.flows).get(&start.login_id) {
             Some(LoginFlow::Claude {
                 verifier, state, ..
@@ -7216,7 +6167,6 @@ mod probe_tests {
             retry_after_secs: secs,
         };
         assert_eq!(limited(Some(120)).backoff(), Duration::from_secs(120));
-        // Clamped: a 0 must not turn into hammering, a day must not stall usage.
         assert_eq!(limited(Some(0)).backoff(), Duration::from_secs(30));
         assert_eq!(limited(Some(86_400)).backoff(), Duration::from_secs(3600));
         assert_eq!(limited(None).backoff(), Duration::from_secs(300));
@@ -7247,11 +6197,8 @@ mod probe_tests {
             "creds".into(),
             later,
         );
-        // The meters that were right a minute ago survive the 429.
         assert_eq!(entry.usage, Some(snapshot()));
         assert_eq!(entry.fetched_at, Some(1_000));
-        // Inside the Retry-After window nothing re-probes — not even with
-        // fresh credentials, since a rate limit isn't about the token.
         let inside = later + 60_000;
         assert!(!entry.probe_due("creds", inside));
         assert!(!entry.probe_due("new-creds", inside));
@@ -7328,7 +6275,6 @@ mod probe_tests {
         let entry = &back.entries["claude-code:acct"];
         assert_eq!(entry.usage, Some(snapshot()));
         assert_eq!(entry.fetched_at, Some(5));
-        // The fingerprint is a digest, never the credential blob.
         assert!(!json.contains("accessToken"));
     }
 }
@@ -7338,7 +6284,6 @@ mod login_tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    /// Temp homes for every provider; never the real logins or Keychain.
     fn config(root: &Path) -> AgentAccountsConfig {
         AgentAccountsConfig {
             data_dir: root.join("data"),
@@ -7373,7 +6318,6 @@ mod login_tests {
             ),
             Some(51234)
         );
-        // Anthropic's manual page, a remote host, no redirect at all.
         assert_eq!(
             loopback_port(
                 "https://claude.ai/oauth/authorize?redirect_uri=https%3A%2F%2Fconsole.anthropic.com%2Foauth%2Fcode%2Fcallback"
@@ -7407,9 +6351,7 @@ mod login_tests {
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path().join("gemini");
         let acp = home.join("antigravity-acp");
-        // Never signed in.
         assert_eq!(detect_antigravity_login(&home, false).await, None);
-        // A first sign-in: the consumer token, no saved method yet.
         write(&acp.join("acp_token.json"), "{}");
         let login = detect_antigravity_login(&home, false).await.unwrap();
         assert_eq!(login.method, "oauth-personal");
@@ -7419,7 +6361,6 @@ mod login_tests {
         assert_eq!(row.email, None);
         assert!(row.active && !row.switchable);
         assert!(row.usage_windows.is_empty() && row.usage_error.is_none());
-        // Gemini Enterprise keeps its own token file.
         write(
             &acp.join("settings.json"),
             r#"{"auth": {"type": "oauth-business"}}"#,
@@ -7431,7 +6372,6 @@ mod login_tests {
             business.account().plan_label.as_deref(),
             Some("Gemini Enterprise")
         );
-        // Key-based methods: the saved method is the login.
         write(
             &acp.join("settings.json"),
             r#"{"auth": {"type": "gemini-api-key"}}"#,
@@ -7442,7 +6382,6 @@ mod login_tests {
             Some("Gemini API key")
         );
         assert_eq!(key.account().auth_kind, Some(AgentAuthKind::ApiKey));
-        // Signed out: the method stays, the Google token is gone.
         write(
             &acp.join("settings.json"),
             r#"{"auth": {"type": "oauth-personal"}}"#,
@@ -7476,7 +6415,6 @@ mod login_tests {
         let rows = listed(&accounts.list(true).await.unwrap());
         assert_eq!(rows.len(), 1);
         assert!(rows[0].active && !rows[0].switchable);
-        // The live login can't be forgotten out from under the agent.
         assert!(
             accounts
                 .forget(HarnessId::Antigravity, &rows[0].id)
@@ -7485,8 +6423,6 @@ mod login_tests {
         );
     }
 
-    /// A stand-in for Anthropic's token endpoint: accepts one code and
-    /// replies with a token set naming the account.
     async fn token_server() -> (String, tokio::task::JoinHandle<()>) {
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
             .await
@@ -7509,7 +6445,6 @@ mod login_tests {
                     })
                     .to_string()
                 } else if leaky {
-                    // An odd error that echoes token material.
                     r#"{"error":"invalid_grant","access_token":"LEAKED-SECRET-123"}"#.into()
                 } else {
                     String::new()
@@ -7578,7 +6513,6 @@ mod login_tests {
             .1
             .into_owned();
 
-        // Strays neither finish nor kill the login.
         assert!(
             browser_get(port, "/favicon.ico")
                 .await
@@ -7592,14 +6526,11 @@ mod login_tests {
         let poll = accounts.poll_login(&start.login_id).await.unwrap();
         assert_eq!(poll.status, AgentLoginStatus::Pending);
 
-        // The real redirect: redeemed, saved, and the browser sent on to the
-        // CLI's success page.
         let response = browser_get(port, &format!("/callback?code=good-code&state={state}")).await;
         assert!(response.starts_with("HTTP/1.1 302"), "{response}");
         assert!(response.contains(CLAUDE_LOOPBACK_SUCCESS_URL));
         let poll = poll_until_settled(&accounts, &start.login_id).await;
         assert_eq!(poll.status, AgentLoginStatus::Done, "{:?}", poll.message);
-        // No live login to strand: the new account goes live at once.
         let snapshot = accounts.list(false).await.unwrap();
         assert!(
             snapshot
@@ -7655,7 +6586,6 @@ mod login_tests {
         AgentAccounts::with_endpoints(config(root), endpoints, Default::default())
     }
 
-    /// Answers every request with `status`/`body`, counting them.
     async fn fixed_server(
         status: &'static str,
         body: &'static str,
@@ -7670,8 +6600,6 @@ mod login_tests {
             while let Ok((mut socket, _)) = listener.accept().await {
                 let mut request = vec![0u8; 16 * 1024];
                 let _ = socket.read(&mut request).await;
-                // (A preview scan elsewhere in the test process probes every
-                // local listener with `HEAD /`: not counted.)
                 if !request.starts_with(b"HEAD ") {
                     counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 }
@@ -7719,7 +6647,6 @@ mod login_tests {
             &pair("old", 10.into()),
             &pair("new", 20.into())
         ));
-        // The same pair, a newer one, or unknown expiries never count.
         assert!(!claude_login_is_older(
             &pair("new", 10.into()),
             &pair("new", 20.into())
@@ -7782,7 +6709,6 @@ mod login_tests {
         assert_eq!(live["claudeAiOauth"]["accessToken"], "live");
         let cfg = read_json(&config(tmp.path()).claude_config_file).unwrap();
         assert_eq!(cfg["oauthAccount"]["accountUuid"], "acct-a");
-        // Claude Code's refresh locks are released.
         for lock in
             zeron_harness::claude::refresh_lock::lock_paths(&config(tmp.path()).claude_config_dir)
         {
@@ -7797,7 +6723,6 @@ mod login_tests {
         write_live_claude(tmp.path(), "acct-a", "a@example.com", "live");
         let other = claude_slot("acct-b", "b@example.com", "rt-b", now_ms() + 3_600_000);
         accounts.write_slot(&other).unwrap();
-        // A Claude Code process is saving a refreshed pair.
         let claude_dir = config(tmp.path()).claude_config_dir;
         let [held, _] = zeron_harness::claude::refresh_lock::lock_paths(&claude_dir);
         std::fs::create_dir_all(&held).unwrap();
@@ -7839,8 +6764,6 @@ mod login_tests {
             AgentAccounts::with_endpoints(config(tmp.path()), endpoints, Default::default());
         write_live_claude(tmp.path(), "acct-a", "a@example.com", "live");
         accounts.list(false).await.unwrap();
-        // Claude Code is mid-rewrite of ~/.claude.json: no live identity, so
-        // the slot reads as inactive — but it shares the CLI's refresh token.
         write(&config(tmp.path()).claude_config_file, "{\"oauthAcc");
 
         accounts.list(true).await.unwrap();
@@ -7889,8 +6812,6 @@ mod login_tests {
 
         sign_in_new_account(&accounts).await;
 
-        // The fresh tokens are live (not clobbered by a re-snapshot of the
-        // dead ones), shared MCP OAuth survives, and so does the slot.
         let creds = read_json(&config(tmp.path()).claude_creds_file()).unwrap();
         assert_eq!(creds["claudeAiOauth"]["accessToken"], "access");
         assert_eq!(creds["mcpOAuth"]["server"], "keep");
@@ -7937,8 +6858,6 @@ mod login_tests {
         );
     }
 
-    /// A failed exchange reports its status only — never the provider's
-    /// body — on the browser page and in the poll.
     #[tokio::test]
     async fn a_failed_claude_exchange_never_echoes_the_response_body() {
         let tmp = tempfile::tempdir().unwrap();
@@ -8008,7 +6927,6 @@ mod login_tests {
         let tmp = tempfile::tempdir().unwrap();
         let routes = zeron_preview::login::CallbackRoutes::default();
         let accounts = AgentAccounts::with_callback_routes(config(tmp.path()), routes.clone());
-        // The CLI's loopback listener, waiting for the browser.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let cli = tokio::spawn(async move {
@@ -8023,8 +6941,6 @@ mod login_tests {
             request
         });
         routes.register("login-1", port, "phone", Duration::from_secs(60));
-        // Another device, an unknown login, or a request that isn't a plain
-        // path go nowhere.
         for (login, requester, path) in [
             ("login-1", "laptop", "/callback"),
             ("login-2", "phone", "/callback"),
@@ -8034,7 +6950,6 @@ mod login_tests {
             let refused = accounts.relay_callback(login, requester, path).await;
             assert!(refused.is_err(), "{login} {requester} {path:?}");
         }
-        // The phone's relay lands on the CLI exactly as the browser would.
         let relayed = accounts
             .relay_callback("login-1", "phone", "/callback?code=abc&state=xyz")
             .await
@@ -8053,11 +6968,9 @@ mod login_tests {
         let tmp = tempfile::tempdir().unwrap();
         let routes = zeron_preview::login::CallbackRoutes::default();
         let accounts = AgentAccounts::with_callback_routes(config(tmp.path()), routes.clone());
-        // A local login publishes nothing.
         let local = accounts.start_login(HarnessId::ClaudeCode).await.unwrap();
         assert!(!routes.is_registered(&local.login_id));
         accounts.cancel_login(&local.login_id);
-        // A login started for device-a serves its port to device-a only.
         let remote = accounts
             .start_login_for(HarnessId::ClaudeCode, Some("device-a"))
             .await
@@ -8068,8 +6981,6 @@ mod login_tests {
         assert!(!routes.is_registered(&remote.login_id));
     }
 
-    /// A capture sink that records what it is handed (the vault upload in
-    /// production), failing with `fail` when given.
     fn recording_sink(
         fail: Option<&'static str>,
     ) -> (CaptureSink, Arc<Mutex<Vec<serde_json::Value>>>) {
@@ -8085,7 +6996,6 @@ mod login_tests {
         (sink, got)
     }
 
-    /// [`poll_until_settled`] with room for a spawned CLI's own timing.
     async fn poll_until_settled_slowly(accounts: &AgentAccounts, login_id: &str) -> AgentLoginPoll {
         for _ in 0..200 {
             let poll = accounts.poll_login(login_id).await.unwrap();
@@ -8112,7 +7022,6 @@ mod login_tests {
         let tmp = tempfile::tempdir().unwrap();
         let (token_url, _server) = token_server().await;
         let accounts = loopback_accounts(tmp.path(), token_url);
-        // No live login: a regular sign-in would go live here at once.
         let (sink, captured) = recording_sink(None);
         let start = accounts
             .start_capture_login(HarnessId::ClaudeCode, None, sink)
@@ -8132,8 +7041,6 @@ mod login_tests {
         let poll = poll_until_settled(&accounts, &start.login_id).await;
         assert_eq!(poll.status, AgentLoginStatus::Done, "{:?}", poll.message);
 
-        // The capturer got the claudeAiOauth blob, with the login's
-        // profile beside it (what tells two stored logins apart)…
         let captured = lock(&captured).clone();
         assert_eq!(captured.len(), 1);
         let credential = &captured[0]["credential"];
@@ -8146,8 +7053,6 @@ mod login_tests {
                 .is_some_and(|s| !s.is_empty())
         );
         assert!(captured[0]["profile"].is_object());
-        // …and nothing landed on this device: no live credentials, no
-        // identity rewrite, no slot, no account row.
         let config = config(tmp.path());
         assert!(!config.claude_creds_file().exists());
         assert!(!config.claude_config_file.exists());
@@ -8208,8 +7113,6 @@ mod login_tests {
         );
     }
 
-    /// A stand-in `codex` CLI: prints the authorize url, then writes
-    /// `auth_json` into `$CODEX_HOME/auth.json` and exits.
     #[cfg(unix)]
     fn fake_codex(root: &Path, auth_json: &str) -> PathBuf {
         use std::os::unix::fs::PermissionsExt;
@@ -8258,7 +7161,6 @@ mod login_tests {
         let captured = lock(&captured).clone();
         assert_eq!(captured.len(), 1);
         assert_eq!(captured[0]["tokens"]["refresh_token"], "rt");
-        // The throwaway home is gone and nothing touched this device's Codex.
         assert!(no_sign_in_homes_left(tmp.path()));
         assert!(!config(tmp.path()).codex_auth_file().exists());
         assert!(accounts.read_slots(HarnessId::Codex).is_empty());
@@ -8285,8 +7187,6 @@ mod login_tests {
         assert!(no_sign_in_homes_left(tmp.path()));
     }
 
-    /// A fake CLI that prints `url` and a device code, then writes
-    /// `contents` to `$<home_var>/auth.json`.
     #[cfg(unix)]
     fn fake_login_cli(
         root: &Path,
@@ -8385,7 +7285,6 @@ mod login_tests {
             captured[0]["material"]["nousAuth"]["portal_base_url"],
             "https://portal.nousresearch.com"
         );
-        // This device's own pool is untouched, and the throwaway home gone.
         assert_eq!(
             std::fs::read_to_string(&live).unwrap(),
             r#"{"version":1,"providers":{}}"#
@@ -8403,7 +7302,6 @@ mod login_tests {
                 BASE64_URL.encode(serde_json::to_vec(&claims).unwrap())
             )
         };
-        // Hermes' xAI: its tokens, complete.
         assert_eq!(hermes_xai_capture(home), Ok(None));
         let id_token = claims(serde_json::json!({ "email": "ada@x.ai" }));
         let auth = serde_json::json!({ "providers": { "xai-oauth": {
@@ -8417,7 +7315,6 @@ mod login_tests {
         assert_eq!(xai["material"]["xaiOauth"]["tokens"]["refresh_token"], "xrt");
         assert_eq!(xai["profile"]["email"], "ada@x.ai");
         assert_eq!(hermes_nous_capture(home), Ok(None), "no Nous login there");
-        // Antigravity: the Google token blob, once it holds a refresh token.
         assert_eq!(antigravity_capture(home), Ok(None));
         let acp = home.join("antigravity-acp");
         std::fs::create_dir_all(&acp).unwrap();
@@ -8429,7 +7326,6 @@ mod login_tests {
         let google = antigravity_capture(home).unwrap().unwrap();
         assert_eq!(google["provider"], "antigravity");
         assert_eq!(google["material"]["antigravityToken"]["project_id"], "p1");
-        // Muse: the whole document, its Meta login found where it nests.
         let muse = home.join("muse.json");
         assert_eq!(muse_capture(&muse), None);
         std::fs::write(
@@ -8471,7 +7367,6 @@ mod login_tests {
                 "profile": {"email": "ada@example.com"},
             }))
         );
-        // A token set without its refresh token isn't a login yet.
         std::fs::write(
             tmp.path().join("auth.json"),
             r#"{"https://auth.x.ai::c":{"key":"at","user_id":"u"}}"#,
@@ -8485,8 +7380,6 @@ mod login_tests {
         let tmp = tempfile::tempdir().unwrap();
         let accounts = AgentAccounts::new(config(tmp.path()));
         let (sink, _) = recording_sink(None);
-        // (Every agent's own sign-ins are offered on Cloud; these are not
-        // any agent's.)
         for (harness, provider) in [
             (HarnessId::Hermes, Some("qwen-oauth")),
             (HarnessId::Opencode, Some("anthropic")),
@@ -8515,7 +7408,6 @@ mod snapshot_watch_tests {
         std::fs::write(path, contents).unwrap();
     }
 
-    /// Lists publish what they found (for plugins' events), once per change.
     #[tokio::test]
     async fn a_list_publishes_its_snapshot_once_per_change() {
         let dir = tempfile::tempdir().unwrap();
@@ -8536,7 +7428,6 @@ mod snapshot_watch_tests {
         assert_eq!(watch.borrow_and_update().as_ref(), Some(&listed));
         let text = serde_json::to_string(&listed).unwrap();
         assert!(!text.contains("\"at\"") && !text.contains("\"rt\""), "no credential in a snapshot: {text}");
-        // (A live login is saved again at each list: not a change.)
         accounts.list(false).await.unwrap();
         assert!(!watch.has_changed().unwrap(), "the same snapshot again isn't a change");
     }

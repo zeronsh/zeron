@@ -72,7 +72,6 @@ pub fn missing_entry_failures(error: &str, plugins: &[Plugin]) -> Vec<(String, P
 /// plugin replaced, run as the app's), never words anywhere in it (one
 /// plugin's message naming another's snapshot once had that one withdrawn).
 pub fn blame(error: &str, plugins: &[Plugin]) -> Option<String> {
-    // Its own VM's error: named for it, first thing.
     if let Some(plugin) = plugins.iter().find(|p| error.starts_with(&format!("{}: ", p.name))) {
         return Some(plugin.name.clone());
     }
@@ -90,8 +89,6 @@ pub fn blame(error: &str, plugins: &[Plugin]) -> Option<String> {
         .map(|p| p.name.clone())
 }
 
-/// The file an app's error is at: after its VM's preamble (`app.luau:
-/// runtime error: `), up to `.luau:<line>`.
 fn located(error: &str) -> Option<&str> {
     let line = error.lines().next()?;
     let rest = line.split_once(" error: ").map_or(line, |(_, rest)| rest);
@@ -99,8 +96,6 @@ fn located(error: &str) -> Option<&str> {
     rest[end + 1..].starts_with(|c: char| c.is_ascii_digit()).then(|| &rest[..end])
 }
 
-/// Whether `file` is in `dir`, by whole parts (`/var` and `/private/var`
-/// are one folder on macOS).
 fn within(file: &std::path::Path, dir: &std::path::Path) -> bool {
     if dir.as_os_str().is_empty() {
         return false;
@@ -109,15 +104,12 @@ fn within(file: &std::path::Path, dir: &std::path::Path) -> bool {
     bare(file).starts_with(bare(dir))
 }
 
-/// What failed, by name, with what it was when it failed (its file's print,
-/// a plugin's hash) and why: told once, tried again once it changes.
 #[derive(Default)]
 pub struct Failures {
     by: HashMap<String, (String, String)>,
 }
 
 impl Failures {
-    /// `what` failed as of `version`: whether that's news (to be told).
     pub fn fail(&mut self, what: &str, version: &str, why: &str) -> bool {
         match self.by.get(what) {
             Some((v, _)) if v == version => false,
@@ -128,8 +120,6 @@ impl Failures {
         }
     }
 
-    /// Whether `what`, as of `version`, stays out. One that has changed
-    /// since it failed is forgotten, to be tried again.
     pub fn holds(&mut self, what: &str, version: &str) -> bool {
         match self.by.get(what) {
             Some((v, _)) if v == version => true,
@@ -141,13 +131,10 @@ impl Failures {
         }
     }
 
-    /// `what` is gone (removed): a new one of that name starts afresh.
     pub fn forget(&mut self, what: &str) {
         self.by.remove(what);
     }
 
-    /// Everything named under `prefix` is forgotten, to be tried again:
-    /// whether any was.
     pub fn forget_under(&mut self, prefix: &str) -> bool {
         let before = self.by.len();
         self.by.retain(|what, _| !what.starts_with(prefix));
@@ -386,13 +373,11 @@ pub fn reason(error: &str) -> String {
     rule_broken(&line).unwrap_or(line)
 }
 
-/// What's between the first pair of backticks after `start`.
 fn quoted<'a>(line: &'a str, start: &str) -> Option<&'a str> {
     let rest = &line[line.find(start)? + start.len()..];
     rest.split('`').next()
 }
 
-/// `line` (zgx's words) in plain ones, if it's a rule a plugin broke.
 fn rule_broken(line: &str) -> Option<String> {
     if line.contains("ui.slot `") {
         let slot = quoted(line, "ui.slot `")?;
@@ -417,8 +402,6 @@ fn rule_broken(line: &str) -> Option<String> {
     None
 }
 
-/// An error's first line, without the VM's preamble and the copy's path: what
-/// a person reads ("sidebar.luau:12: attempt to index nil").
 pub fn first_line(error: &str) -> String {
     let line = error.lines().next().unwrap_or(error);
     let line = line.split(": runtime error: ").last().unwrap_or(line);
@@ -448,15 +431,12 @@ mod tests {
         assert_eq!(blame("focus: runtime error: focus:3: filter broke", &plugins).as_deref(), Some("focus"));
         let replaced = "app.luau: runtime error: /d/plugins/.loaded/focus/0123/sidebar.luau:9: nil";
         assert_eq!(blame(replaced, &plugins).as_deref(), Some("focus"));
-        // The app's own, or a plugin whose name only starts another's: nobody's.
         assert_eq!(blame("app.luau: runtime error: screens/card.luau:3: oops", &plugins), None);
         assert_eq!(blame("focused: runtime error: x", &plugins), None);
         let private = "app.luau: runtime error: /private/d/plugins/.loaded/focus/0123/a.luau:2: x";
         assert_eq!(blame(private, &plugins).as_deref(), Some("focus"));
     }
 
-    /// R26: one plugin can't get another withdrawn by naming its snapshot
-    /// in an error of its own (or of a module it replaced).
     #[test]
     fn an_error_naming_another_plugin_s_files_is_never_blamed_on_it() {
         let plugins = vec![
@@ -469,7 +449,6 @@ mod tests {
         assert_eq!(blame(replaced, &plugins).as_deref(), Some("evil"));
         let app = "app.luau: runtime error: screens/x.luau:3: see /d/plugins/.loaded/victim/aa/init.luau:1";
         assert_eq!(blame(app, &plugins), None);
-        // (A folder whose name only starts another's isn't in it.)
         let near = "app.luau: runtime error: /d/plugins/.loaded/victim/aaa/x.luau:3: x";
         assert_eq!(blame(near, &plugins), None);
     }
@@ -481,7 +460,6 @@ mod tests {
         assert!(!f.fail("focus", "h1", "focus: runtime error: focus:3: filter broke"));
         assert!(f.holds("focus", "h1"));
         assert_eq!(f.why("focus"), Some("focus:3: filter broke"));
-        // A new version: tried again, and told again if it fails again.
         assert!(!f.holds("focus", "h2"));
         assert!(f.fail("focus", "h2", "again"));
     }
@@ -495,8 +473,6 @@ mod tests {
         assert_eq!(first_line("focus: runtime error: focus:3: filter broke"), "focus:3: filter broke");
     }
 
-    /// zgx's words for its rules, as a plugin's row says them; anything else
-    /// as it is. (`loading_tests` holds these to what zgx really says.)
     #[test]
     fn what_a_person_reads_of_a_rule_broken() {
         let slot = reason("plug: runtime error: init.luau:1: ui.slot `bar`: the plugin `plug` offers only slots of its own, named `plug.…`");

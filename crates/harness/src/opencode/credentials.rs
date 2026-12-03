@@ -1,62 +1,27 @@
-//! Logins a Cloud machine hands OpenCode ([`CREDENTIALS_ENV`]).
-//!
-//! OpenCode 2.x keeps its logins in its own database, not a file, so a Cloud
-//! machine's credential broker can't write them where the CLI reads them.
-//! Instead it puts them in the run's environment under [`CREDENTIALS_ENV`]
-//! — a JSON list of `{integrationID, value}`, `value` OpenCode's own
-//! `Credential.Value` without its `methodID` — and the harness, once the
-//! server it started is up, installs them through the server's credential
-//! API before anything else asks it a question:
-//!
-//! - `GET /api/credential` lists what the database holds. Ours carry the
-//!   label [`LABEL`]; nothing else is ever changed or removed.
-//! - A login of the machine's own for the same integration (any other label)
-//!   stays and is used: ours is not added beside it.
-//! - The API changes a credential's label only, never its value, so a new
-//!   token replaces ours: `DELETE /api/credential/{id}`, then `POST
-//!   /api/credential {integrationID, label, value, activate: true}`. One
-//!   whose access token is already ours is left as it is.
-//! - An OAuth value needs the integration's sign-in method:
-//!   `GET /api/integration/{id}` lists them, the first `oauth` one is taken.
-//! - Ours for an integration the list no longer names are removed (the vault
-//!   stopped granting it).
-//!
-//! The variable never reaches the server's process. A 1.x server, which has
-//! no credential API and reads `auth.json` on every request instead, gets
-//! the same logins as `auth.json` entries
-//! (`{type: "oauth", refresh, access, expires, accountId?}`).
-
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{Protocol, Server};
 use crate::HarnessError;
 
-/// The run-environment variable a Cloud machine's broker hands logins in.
 pub const CREDENTIALS_ENV: &str = "ZERON_OPENCODE_CREDENTIALS";
 
-/// The label of every credential the harness installs.
 pub const LABEL: &str = "Zeron Cloud";
 
-/// One login to install.
 #[derive(Debug, Clone, PartialEq, Deserialize, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Handoff {
     #[serde(rename = "integrationID")]
     pub integration_id: String,
-    /// OpenCode's `Credential.Value`, without `methodID` (filled here).
     pub value: Value,
 }
 
-/// Parse [`CREDENTIALS_ENV`]'s value. Malformed = nothing to install, said
-/// as an error (the broker wrote it, so it's a bug worth surfacing).
 pub fn parse(raw: &str) -> Result<Vec<Handoff>, HarnessError> {
     serde_json::from_str(raw).map_err(|e| {
         HarnessError::Protocol(format!("Cloud's OpenCode sign-ins are malformed: {e}"))
     })
 }
 
-/// Install `logins` on `server` (see the module docs).
 pub(super) async fn install(server: &Server, logins: &[Handoff]) -> Result<(), HarnessError> {
     match server.protocol().await {
         Protocol::V2 => install_v2(server, logins).await,
@@ -81,8 +46,6 @@ async fn install_v2(server: &Server, logins: &[Handoff]) -> Result<(), HarnessEr
     let entries: Vec<Entry> = serde_json::from_value(listed).map_err(|e| {
         HarnessError::Protocol(format!("opencode GET /api/credential: unexpected reply: {e}"))
     })?;
-    // Ours for an integration no longer handed over: the vault stopped
-    // granting it.
     for entry in entries.iter().filter(|e| e.label == LABEL) {
         if !logins.iter().any(|l| l.integration_id == entry.integration_id) {
             delete(server, &entry.id).await?;
@@ -93,7 +56,6 @@ async fn install_v2(server: &Server, logins: &[Handoff]) -> Result<(), HarnessEr
             .iter()
             .filter(|e| e.integration_id == login.integration_id)
             .collect();
-        // The machine's own login for it stays, and is used.
         if mine.iter().any(|e| e.label != LABEL) {
             continue;
         }
@@ -124,7 +86,6 @@ async fn install_v2(server: &Server, logins: &[Handoff]) -> Result<(), HarnessEr
     Ok(())
 }
 
-/// The same login already installed: same kind, same access token.
 fn same_token(installed: &Value, wanted: &Value) -> bool {
     installed["type"] == wanted["type"]
         && installed["access"] == wanted["access"]
@@ -132,8 +93,6 @@ fn same_token(installed: &Value, wanted: &Value) -> bool {
         && installed["expires"] == wanted["expires"]
 }
 
-/// `login.value`, with the integration's OAuth sign-in method when it is
-/// an OAuth login (OpenCode files every OAuth credential under one).
 async fn with_method(server: &Server, login: &Handoff) -> Result<Value, HarnessError> {
     let mut value = login.value.clone();
     if value["type"] != "oauth" || value.get("methodID").is_some_and(Value::is_string) {
@@ -154,7 +113,6 @@ async fn with_method(server: &Server, login: &Handoff) -> Result<Value, HarnessE
     Ok(value)
 }
 
-/// The first OAuth sign-in method an `Integration.Info` lists.
 pub(super) fn oauth_method(info: &Value) -> Option<String> {
     info["methods"]
         .as_array()?
@@ -183,7 +141,6 @@ async fn delete(server: &Server, id: &str) -> Result<(), HarnessError> {
     )))
 }
 
-/// 1.x's credential file: `$XDG_DATA_HOME/opencode/auth.json`.
 fn v1_auth_file() -> std::path::PathBuf {
     std::env::var_os("XDG_DATA_HOME")
         .filter(|v| !v.is_empty())
@@ -194,8 +151,6 @@ fn v1_auth_file() -> std::path::PathBuf {
         .join("auth.json")
 }
 
-/// The handed-over logins as 1.x `auth.json` entries, every other entry
-/// left as it is (one of the machine's own for the same provider stays).
 pub(super) fn write_v1_auth(file: &std::path::Path, logins: &[Handoff]) -> Result<(), HarnessError> {
     let mut map = match std::fs::read(file) {
         Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
@@ -218,8 +173,6 @@ pub(super) fn write_v1_auth(file: &std::path::Path, logins: &[Handoff]) -> Resul
         } else if let Some(account) = value["metadata"]["accountID"].as_str() {
             entry["accountId"] = json!(account);
         }
-        // An entry with a real refresh token of its own (not ours: ours is
-        // empty, or Copilot's GitHub token, the same every time).
         let own = map.get(&login.integration_id).is_some_and(|e| {
             e["refresh"].as_str().is_some_and(|r| !r.is_empty()) && e["refresh"] != value["refresh"]
         });
@@ -276,7 +229,6 @@ mod tests {
         assert_eq!(oauth_method(&json!({"methods": []})), None);
     }
 
-    /// A 2.x server's credential API, recording every call.
     async fn mock_v2(calls: std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>) -> String {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -383,8 +335,6 @@ mod tests {
         server.shutdown(std::time::Duration::ZERO).await;
         let calls = calls.lock().unwrap().clone();
         let names: Vec<&str> = calls.iter().map(|(c, _)| c.as_str()).collect();
-        // Ours for an integration no longer handed over goes; our stale
-        // ChatGPT one is replaced; the machine's own Copilot login stays.
         assert!(names.contains(&"DELETE /api/credential/c-gone"), "{names:?}");
         assert!(names.contains(&"DELETE /api/credential/c-old"), "{names:?}");
         assert!(!names.iter().any(|c| c.contains("c-own")), "{names:?}");
@@ -403,7 +353,6 @@ mod tests {
                           "expires": 99, "metadata": {"accountID": "acct-1"}},
             })]
         );
-        // The handoff never reaches the server as an environment variable.
         assert!(calls.iter().all(|(_, body)| !body.contains(CREDENTIALS_ENV)));
     }
 
@@ -477,7 +426,6 @@ mod tests {
             json!({"type":"oauth","refresh":"","access":"a1","expires":9,"accountId":"acct"})
         );
         assert_eq!(written["anthropic"]["key"], "sk-own");
-        // The machine's own Copilot login (a real token) stays.
         assert_eq!(written["github-copilot"]["refresh"], "gho_own");
         #[cfg(unix)]
         {

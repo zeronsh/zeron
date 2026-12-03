@@ -1,11 +1,4 @@
 #!/usr/bin/env python3
-"""Convert Zeron's line icons (desktop assets/icons, iOS tab and
-tool icons) into Android VectorDrawables, so every platform draws the same
-glyphs. Handles the subset those icons use: <g>/<path>/<circle>/<rect>,
-inherited fill/stroke attributes, caps, joins and even-odd fills.
-
-    scripts/android/svg2vd.py <out_res_dir>
-"""
 import glob
 import os
 import re
@@ -17,10 +10,8 @@ SOURCES = [
     ("", os.path.join(ROOT, "assets/icons/*.svg")),
     ("", os.path.join(ROOT, "apps/ios/Zeron/Assets.xcassets/TabIcons/*/*.svg")),
     ("", os.path.join(ROOT, "apps/ios/Zeron/Assets.xcassets/ToolIcons/*/*.svg")),
-    # Android-only glyphs (share sheet, camera) in the same Solar Linear style.
     ("", os.path.join(ROOT, "apps/android/icons/*.svg")),
 ]
-# Brand marks are drawn from path data at runtime (their own colors).
 SKIP = re.compile(r"-mark$|^zeron-logo$")
 INHERITED = ("fill", "stroke", "stroke-width", "stroke-linecap", "stroke-linejoin",
              "fill-rule", "fill-opacity", "stroke-opacity", "opacity")
@@ -33,7 +24,6 @@ def tag(el):
 def color(v):
     if v is None or v == "none":
         return None
-    # Everything is a single-ink glyph tinted by the caller.
     return "#FF000000"
 
 

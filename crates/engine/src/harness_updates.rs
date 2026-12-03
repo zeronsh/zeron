@@ -1,7 +1,3 @@
-//! Device-local monitoring and safe mutation of independently-installed agent
-//! CLIs. This deliberately does no work from `ListHarnesses`: all subprocess
-//! and network probes live behind this coordinator and its watch stream.
-
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
@@ -30,28 +26,13 @@ const FIRST_RETRY: Duration = Duration::from_secs(5 * 60);
 mod compatibility;
 mod ownership;
 
-/// How often the published compatibility policy is fetched (see
-/// [`compatibility`]).
 const COMPATIBILITY_REFRESH: Duration = Duration::from_secs(60 * 60);
 const COMPATIBILITY_CACHE: &str = "harness-compatibility.json";
 
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(20);
-/// Long enough for a slow link: native updaters download hundreds of megabytes
-/// without printing progress, and stopping one mid-download can leave a
-/// truncated CLI behind.
 pub(crate) const UPDATE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
-/// How long a device asking another to update one of its CLIs waits for the
-/// answer: [`UPDATE_TIMEOUT`], and room for a check, verification and the
-/// relay. (Waiting for that device's chats to finish comes before it, and
-/// isn't bounded: the row there says what it waits on.)
 pub(crate) const APPLY_REPLY_DEADLINE: Duration = Duration::from_secs(40 * 60);
-/// How long an updater may sit on a question (a `y/N` with nobody to answer)
-/// before it's stopped with that question as the reason, rather than left to
-/// run out [`UPDATE_TIMEOUT`].
 const PROMPT_STALL: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 10 });
-/// Every command runs with these, so nothing stops to ask: Git (Hermes
-/// pulls, npm's git dependencies) and its credential manager mustn't prompt
-/// for a login, Homebrew's and installers' `NONINTERACTIVE`, npm/npx's yes.
 const NONINTERACTIVE_ENV: &[(&str, &str)] = &[
     ("GIT_TERMINAL_PROMPT", "0"),
     ("GCM_INTERACTIVE", "never"),
@@ -59,8 +40,6 @@ const NONINTERACTIVE_ENV: &[(&str, &str)] = &[
     ("npm_config_yes", "true"),
     ("AGY_CLI_DISABLE_AUTO_UPDATE", "1"),
 ];
-/// Between full checks, how often each CLI's binary is looked at (stat only)
-/// for an update made outside zeron — its own auto-updater or the user.
 const BINARY_WATCH_INTERVAL: Duration = Duration::from_secs(5 * 60);
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -82,22 +61,13 @@ enum LatestSource {
     },
     Command(&'static [&'static str]),
     Hermes,
-    /// Muse's release channel manifest (see [`MUSE_CHANNELS`]).
     Muse,
-    /// An agent from the ACP registry: the registry's current version
-    /// (`crate::acp_registry`), installed by Zeron.
     Registry,
-    /// The release Cursor's installer installs, which `cursor-agent update`
-    /// fetches too.
     Cursor,
     Manual,
 }
 
-/// Muse Code's public release channels; the launcher follows `MUSE_CHANNEL`.
 const MUSE_CHANNELS: &[&str] = &["muse-stable", "muse-canary"];
-/// The launch environment that makes Muse's launcher refresh its own
-/// installation synchronously (it has no `update` subcommand), then report
-/// the version it now runs.
 const MUSE_UPDATE_ENV: &[(&str, &str)] = &[
     ("MUSE_NO_AUTO_UPDATE", "0"),
     ("MUSE_SYNC_UPDATE", "1"),
@@ -124,26 +94,19 @@ struct CodexStandaloneInstall {
     target: String,
 }
 
-/// A Homebrew cask or formula that owns the resolved CLI. The token is taken
-/// from the `Caskroom` or `Cellar` directory, never from installer output.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct HomebrewPackage {
     brew: PathBuf,
     cask: bool,
     token: String,
-    /// The tap it came from, when not Homebrew's own (`sst/tap`), as its
-    /// install receipt records: a tap's package goes by its full name, and
-    /// formulae.brew.sh knows only Homebrew's own.
     tap: Option<String>,
 }
 
 impl HomebrewPackage {
-    /// A global npm package kept in a Node keg belongs to that Node's npm.
     fn is_node_runtime(&self) -> bool {
         self.token == "node" || self.token.starts_with("node@")
     }
 
-    /// The name brew knows it by: `sst/tap/opencode` for a tap's.
     fn name(&self) -> String {
         match &self.tap {
             Some(tap) => format!("{tap}/{}", self.token),
@@ -165,8 +128,6 @@ impl HomebrewPackage {
     }
 }
 
-/// The tap a keg's or cask's install receipt names, when it isn't Homebrew's
-/// own.
 fn homebrew_tap(receipt: &Path) -> Option<String> {
     let json: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(receipt).ok()?).ok()?;
     let tap = json.pointer("/source/tap")?.as_str()?;
@@ -177,8 +138,6 @@ fn homebrew_tap(receipt: &Path) -> Option<String> {
 }
 
 enum UpdatePlan {
-    /// An agent from the ACP registry: the registry's build, installed by
-    /// Zeron in a folder of its own.
     Registry(zeron_proto::RegistryAgent),
     Command {
         executable: PathBuf,
@@ -186,18 +145,13 @@ enum UpdatePlan {
     },
     AntigravityArchive,
     CodexStandalone(CodexStandaloneInstall),
-    /// Muse's official launcher, refreshed through its update environment.
     MuseLauncher(PathBuf),
     Homebrew(HomebrewPackage),
-    /// A WinGet package, upgraded by WinGet. The CLI's own updater asks
-    /// whether to install over it, and with nobody to answer waits for ever.
     Winget {
         winget: PathBuf,
         id: String,
     },
-    /// A Scoop app, updated by that Scoop.
     Scoop(ScoopApp),
-    /// An npm-packaged CLI, updated by the package manager that owns it.
     Package {
         owner: ownership::PackageOwner,
         launcher: PathBuf,
@@ -207,10 +161,6 @@ enum UpdatePlan {
 }
 
 impl UpdatePlan {
-    /// Who this plan says owns the install, and what it would run: compared
-    /// between the check that offered an update and the moment before it
-    /// runs. A release tag isn't part of it; which release to install is
-    /// judged separately.
     fn identity(&self) -> String {
         let real = |path: &Path| {
             std::fs::canonicalize(path)
@@ -245,19 +195,9 @@ impl UpdatePlan {
         }
     }
 
-    /// Whether an update someone asked for can go ahead while chats use this
-    /// CLI, with chats that are running keeping the version they started on and
-    /// new ones getting the new one. `Err` says why not, in words for the person.
-    ///
-    /// That takes an install that keeps the old version's files. A chat's process
-    /// lives for its whole session and goes on loading files from where it
-    /// started: lazily imported chunks, sidecars, helpers it spawns. Replacing
-    /// them under it gives it missing-module errors or a mix of two versions.
     fn while_chats_run(&self, harness: HarnessId) -> Result<(), &'static str> {
         const REPLACES_FILES: &str = "Updating replaces files running chats still load.";
         match self {
-            // Zeron's own installers: a folder per version, and old ones go only
-            // when nothing is running from them.
             UpdatePlan::Registry(_) | UpdatePlan::AntigravityArchive | UpdatePlan::CodexStandalone(_) => Ok(()),
             UpdatePlan::Homebrew(_) => Err("Homebrew deletes the old version straight away."),
             UpdatePlan::Winget { .. } | UpdatePlan::Scoop(_) => {
@@ -268,8 +208,6 @@ impl UpdatePlan {
             UpdatePlan::Command { executable, .. } => {
                 let real = std::fs::canonicalize(executable).unwrap_or_else(|_| executable.clone());
                 match harness {
-                    // The native install: `versions/<version>`, a symlink to the
-                    // newest, and cleanup that skips versions in use.
                     HarnessId::ClaudeCode
                         if real
                             .parent()
@@ -278,7 +216,6 @@ impl UpdatePlan {
                     {
                         Ok(())
                     }
-                    // Chats run Cursor through its SDK, not this CLI.
                     HarnessId::Cursor => Ok(()),
                     HarnessId::Grok if !real.components().any(|part| part.as_os_str() == "node_modules") => Ok(()),
                     HarnessId::Opencode => Err("Updating replaces the program in place."),
@@ -288,13 +225,9 @@ impl UpdatePlan {
         }
     }
 
-    /// The installation owner whose updater this plan runs, when another CLI
-    /// can share it: a Homebrew prefix, or the npm global prefix an npm
-    /// package's self-updater reinstalls into.
     fn owner(&self) -> Option<String> {
         match self {
             UpdatePlan::Homebrew(package) => Some(format!("homebrew:{}", package.brew.display())),
-            // WinGet runs one install at a time for the whole user.
             UpdatePlan::Winget { .. } => Some("winget".into()),
             UpdatePlan::Scoop(app) => Some(format!("scoop:{}", app.root.display())),
             UpdatePlan::Package {
@@ -321,9 +254,6 @@ impl UpdatePlan {
     }
 }
 
-/// The npm prefix owning an executable installed as a global package:
-/// `<prefix>/lib/node_modules/…` (Unix) or `<prefix>/node_modules/…`
-/// (Windows), judged by where the launcher really lives.
 fn npm_global_prefix(executable: &Path) -> Option<PathBuf> {
     let canonical = std::fs::canonicalize(executable).ok()?;
     let mut prefix = PathBuf::new();
@@ -339,8 +269,6 @@ fn npm_global_prefix(executable: &Path) -> Option<PathBuf> {
     None
 }
 
-/// Identity of an installed CLI: where it really lives, and its size and
-/// modification time there. Two stats, so it is cheap enough to watch often.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct BinaryFingerprint {
     path: PathBuf,
@@ -378,8 +306,6 @@ struct CodexPackageManifest {
     path_dir: String,
 }
 
-/// Held for the complete standalone install so Zeron cannot race the Codex
-/// installer (which uses the same lock file) or another Zeron process.
 struct InstallFileLock {
     file: File,
 }
@@ -431,8 +357,6 @@ impl Drop for InstallFileLock {
     }
 }
 
-/// Removes only nonce-scoped artifacts made by one update attempt. Installed
-/// releases remain immutable and are deliberately never deleted here.
 struct CodexStageCleanup {
     archive: PathBuf,
     staging: Option<PathBuf>,
@@ -474,8 +398,6 @@ fn provider(id: HarnessId) -> ProviderSpec {
                 repository: "openai/codex",
                 tag_prefix: "rust-v",
             },
-            // npm stays manual. Homebrew casks and formulae are upgraded with
-            // `brew upgrade`; the official standalone layout is updated in place.
             update_args: None,
             manual_command: "Update Codex with its original installer or package manager",
         },
@@ -524,23 +446,15 @@ fn provider(id: HarnessId) -> ProviderSpec {
         HarnessId::Antigravity => ProviderSpec {
             version_args: &["--version"],
             latest: LatestSource::AntigravityAcp,
-            // Zeron installs and updates the Antigravity ACP server from the
-            // ACP registry (`UpdatePlan::AntigravityArchive`); custom binaries
-            // remain user-managed.
             update_args: None,
             manual_command: "Update the configured Antigravity ACP server",
         },
         HarnessId::Muse => ProviderSpec {
             version_args: &["--version"],
             latest: LatestSource::Muse,
-            // Only the official launcher can refresh itself (see
-            // `is_muse_launcher`); a standalone binary is reinstalled.
             update_args: None,
             manual_command: "curl -fsSL https://dev.meta.ai/install.sh | bash",
         },
-        // An agent from the ACP registry: its version is its record's, its
-        // latest the registry's, and an update installs the registry's
-        // build (`UpdatePlan::Registry`), never a vendor updater.
         HarnessId::Registry(_) => ProviderSpec {
             version_args: &[],
             latest: LatestSource::Registry,
@@ -556,19 +470,12 @@ fn provider(id: HarnessId) -> ProviderSpec {
     }
 }
 
-/// What a plan needs to know about the install beyond its path: the version
-/// installed (OpenCode's package follows its generation) and Claude's
-/// release channel (the npm dist-tag its own updater would install).
 #[derive(Debug, Clone, Copy, Default)]
 struct PlanContext<'a> {
     installed: Option<&'a str>,
     channel: Option<&'a str>,
 }
 
-/// How this install gets updated, decided by who owns it (see [`ownership`]):
-/// a mise pin and a project's copy are the user's; an npm-packaged CLI goes
-/// through the package manager that installed it; then Homebrew, the CLI's
-/// own updater, and zeron's own installers.
 fn update_plan(
     harness: HarnessId,
     executable: &Path,
@@ -584,13 +491,8 @@ fn update_plan(
     if ownership::mise_managed(executable) {
         return Err(ownership::Manual::Mise.instruction().into());
     }
-    // A formula that packages an npm CLI keeps it inside its own keg
-    // (`Cellar/<token>/<version>/libexec/lib/node_modules/…`): that's Homebrew's
-    // install. `npm install --prefix` there would change a keg behind brew's back.
     let homebrew = homebrew_package(executable);
     if let Some(package) = homebrew.as_ref().filter(|package| !package.is_node_runtime()) {
-        // Without that prefix's own brew nothing proves who owns it, and the
-        // CLI's own updater would write a second copy elsewhere.
         resolve_brew(&package.brew)?;
         return Ok(UpdatePlan::Homebrew(package.clone()));
     }
@@ -602,7 +504,6 @@ fn update_plan(
             _ => "latest",
         }
         .to_string();
-        // Proves the owner's tool is there (and a project copy is manual).
         ownership::package_update(&owner, executable, package, &tag, None)?;
         return Ok(UpdatePlan::Package {
             owner,
@@ -615,10 +516,6 @@ fn update_plan(
         resolve_brew(&package.brew)?;
         return Ok(UpdatePlan::Homebrew(package));
     }
-    // The other package managers that can own a CLI. Each is updated by
-    // itself or, where only an administrator or root can, left to the
-    // person with the exact command; the CLI's own updater would write a
-    // second copy somewhere else, or ask whether to.
     if let Some(id) = winget_package(executable) {
         let winget = resolve_winget().ok_or_else(|| {
             format!("WinGet installed this copy, but WinGet wasn't found. Update it with `winget upgrade --id {id} --exact`")
@@ -684,8 +581,6 @@ fn manual_update_command(harness: HarnessId, executable: &Path, can_apply: bool)
     if can_apply {
         return None;
     }
-    // An install zeron won't touch says who owns it, not a command that would
-    // update some other copy.
     if ownership::mise_managed(executable) {
         return Some(ownership::Manual::Mise.instruction().into());
     }
@@ -700,7 +595,6 @@ fn manual_update_command(harness: HarnessId, executable: &Path, can_apply: bool)
     {
         return Some("Update Zeron to install this release".into());
     }
-    // Homebrew owns it: the CLI's own updater would write a second copy.
     if let Some(package) = homebrew_package(executable).filter(|package| !package.is_node_runtime())
     {
         return Some(package.upgrade_command());
@@ -724,8 +618,6 @@ fn manual_update_command(harness: HarnessId, executable: &Path, can_apply: bool)
     .filter(|command| !command.is_empty())
 }
 
-/// [`manual_update_command`], with the exact package a system package
-/// manager installed it as, asked of its database.
 async fn manual_command_for(harness: HarnessId, executable: &Path, can_apply: bool) -> Option<String> {
     if !can_apply && system_package_path(executable)
         && let Some(command) = system_package_command(executable).await
@@ -735,7 +627,6 @@ async fn manual_command_for(harness: HarnessId, executable: &Path, can_apply: bo
     manual_update_command(harness, executable, can_apply)
 }
 
-/// What's installed just before an updater with no release to aim for runs.
 struct UpdateBaseline {
     version: Option<String>,
     binary: Option<BinaryFingerprint>,
@@ -747,13 +638,9 @@ struct ActiveUpdate {
     previous_phase: HarnessUpdatePhase,
 }
 
-/// The compatibility policy in force: the last published one (fetched or
-/// cached), then the built-in list.
 struct CompatibilityState {
     published: compatibility::Feed,
     built_in: compatibility::Feed,
-    /// `{edge}/releases/harness-compatibility.json`; `None` until the engine
-    /// knows its edge (and in tests).
     url: Option<String>,
     fetched_at: Option<std::time::Instant>,
 }
@@ -772,9 +659,6 @@ impl CompatibilityState {
 
 struct Inner {
     registry: Arc<HarnessRegistry>,
-    /// The harnesses tracked, in Settings' order: the built-in ones from the
-    /// start, and agents from the ACP registry as they're added and removed
-    /// ([`HarnessUpdateCoordinator::track`]).
     order: Mutex<Vec<HarnessId>>,
     prefs_path: PathBuf,
     prefs: Mutex<Preferences>,
@@ -782,38 +666,24 @@ struct Inner {
     status_tx: watch::Sender<Vec<HarnessUpdateStatus>>,
     cancellations: Mutex<HashMap<HarnessId, ActiveUpdate>>,
     operation_gates: Mutex<HashMap<HarnessId, Arc<tokio::sync::Mutex<()>>>>,
-    /// One updater per installation owner (a Homebrew prefix, an npm global
-    /// prefix): two CLIs it manages must not run `brew upgrade` or npm in the
-    /// same prefix at once — the owner's own lock fails the second one.
     owner_gates: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
-    /// The executable each harness's last completed check probed (see
-    /// [`BinaryFingerprint`]): a later difference means the CLI changed
-    /// outside zeron, so its status is stale.
     checked_binaries: Mutex<HashMap<HarnessId, BinaryFingerprint>>,
-    /// Who the last completed check found owning each harness's install
-    /// ([`UpdatePlan::identity`]). An update refuses to run a different plan.
     checked_plans: Mutex<HashMap<HarnessId, String>>,
     compatibility: Mutex<CompatibilityState>,
-    /// One policy fetch at a time: concurrent checks share it.
     compatibility_refresh: tokio::sync::Mutex<()>,
     data_dir: PathBuf,
     check_slots: tokio::sync::Semaphore,
     shutdown: CancellationToken,
     worker: Mutex<Option<tokio::task::JoinHandle<()>>>,
     client: reqwest::Client,
-    /// the registry release the last check reported, installed verbatim by
-    /// apply so a registry change in between cannot swap what gets installed.
     antigravity_release: Mutex<Option<zeron_harness::acp::AntigravityRelease>>,
 }
 
-/// Cloneable engine service exposed to RPC and the periodic worker.
 #[derive(Clone)]
 pub struct HarnessUpdateCoordinator {
     inner: Arc<Inner>,
 }
 
-/// Cancellation-safety for an RPC/app task disappearing mid-update. Dropping
-/// the future must never leave the registry's pending marker set forever.
 struct UpdateIntentGuard {
     coordinator: HarnessUpdateCoordinator,
     harness: HarnessId,
@@ -948,9 +818,6 @@ impl HarnessUpdateCoordinator {
         }
     }
 
-    /// Start the immediate check plus the six-hour jittered/retry loop. Bare
-    /// synchronous test assemblies simply omit the worker and can still use
-    /// the explicit RPC methods once running under Tokio.
     pub fn start(&self) {
         if tokio::runtime::Handle::try_current().is_err() {
             return;
@@ -960,9 +827,6 @@ impl HarnessUpdateCoordinator {
             return;
         }
         let coordinator = self.clone();
-        // A Cloud machine is woken by a message: a check started now spawns
-        // the CLI twice on a disk still arriving, and if it finds a release
-        // the install holds the message's run back until it ends.
         let settle = crate::runner::is_cloud_platform().then_some(crate::runner::CLOUD_BOOT_SETTLE);
         *worker = Some(tokio::spawn(async move {
             if let Some(settle) = settle {
@@ -973,7 +837,6 @@ impl HarnessUpdateCoordinator {
             }
             let mut retry = FIRST_RETRY;
             'checks: loop {
-                // Shutdown must not wait out slow probes or registry requests.
                 let snapshot = tokio::select! {
                     _ = coordinator.inner.shutdown.cancelled() => break,
                     snapshot = coordinator.check_all() => snapshot,
@@ -1010,8 +873,6 @@ impl HarnessUpdateCoordinator {
         }));
     }
 
-    /// [`Self::recheck_changed_binaries`] in the background: a status view
-    /// just opened, and a row stale since an outside update would show now.
     pub fn recheck_changed_binaries_soon(&self) {
         if tokio::runtime::Handle::try_current().is_err() {
             return;
@@ -1020,12 +881,8 @@ impl HarnessUpdateCoordinator {
         tokio::spawn(async move { coordinator.recheck_changed_binaries().await });
     }
 
-    /// Re-check every monitored CLI whose binary changed since its last
-    /// check (see [`BinaryFingerprint`]). Unchanged ones cost two stats and
-    /// no subprocess or network request.
     pub async fn recheck_changed_binaries(&self) {
         let coordinator = self.clone();
-        // Resolving an executable can probe candidates' versions (blocking).
         let changed = tokio::task::spawn_blocking(move || coordinator.changed_binaries())
             .await
             .unwrap_or_default();
@@ -1047,7 +904,6 @@ impl HarnessUpdateCoordinator {
             })
             .filter(|harness| {
                 let Some(last) = lock(&self.inner.checked_binaries).get(harness).cloned() else {
-                    // Never checked: the periodic check owns it.
                     return false;
                 };
                 self.executable(*harness)
@@ -1062,9 +918,6 @@ impl HarnessUpdateCoordinator {
         lock(&self.inner.order).clone()
     }
 
-    /// Tracks an agent just added from the ACP registry: a row of its own,
-    /// checked now and with the rest from then on, its policy as any
-    /// agent's. (Already tracked: checked again, an update having moved it.)
     pub fn track(&self, harness: HarnessId) {
         let added = {
             let mut order = lock(&self.inner.order);
@@ -1092,7 +945,6 @@ impl HarnessUpdateCoordinator {
         }
     }
 
-    /// Forgets an agent removed from this device.
     pub fn untrack(&self, harness: HarnessId) {
         self.cancel(harness);
         lock(&self.inner.order).retain(|h| *h != harness);
@@ -1115,7 +967,6 @@ impl HarnessUpdateCoordinator {
 
     pub async fn check_all(&self) -> Vec<HarnessUpdateStatus> {
         let enabled = self.inner.registry.enabled_set();
-        // Disabled rows remain visible in Settings but never spawn a probe.
         for id in &self.order() {
             let policy = self.policy(*id);
             if (!enabled.contains(id) || policy == HarnessUpdatePolicy::Off)
@@ -1141,7 +992,6 @@ impl HarnessUpdateCoordinator {
         self.snapshot()
     }
 
-    /// Where the published compatibility policy lives (see [`compatibility`]).
     pub fn set_compatibility_feed(&self, url: String) {
         let mut state = lock(&self.inner.compatibility);
         if state.url.as_deref() != Some(url.as_str()) {
@@ -1150,8 +1000,6 @@ impl HarnessUpdateCoordinator {
         }
     }
 
-    /// Fetch the published policy when it is due. A missing file (404) is an
-    /// empty policy; any other failure keeps the one in force.
     async fn refresh_compatibility(&self) {
         let _refreshing = self.inner.compatibility_refresh.lock().await;
         let url = {
@@ -1198,9 +1046,6 @@ impl HarnessUpdateCoordinator {
         }
     }
 
-    /// Fold the policy into a checked row: the installed release's verdict,
-    /// and a newer release it holds back — which is then not available, so
-    /// neither the Update button nor an automatic install can reach it.
     fn apply_compatibility(&self, harness: HarnessId) {
         let status = self.status(harness);
         let state = lock(&self.inner.compatibility);
@@ -1232,8 +1077,6 @@ impl HarnessUpdateCoordinator {
                         .is_some_and(|installed| !version_is_newer(&held.version, installed))
                 })
             {
-                // A newer, installable release; or the CLI got past the held
-                // one by itself.
                 status.held_back = None;
             }
         });
@@ -1242,12 +1085,8 @@ impl HarnessUpdateCoordinator {
     pub async fn check_one(&self, harness: HarnessId) -> Result<(), String> {
         self.refresh_compatibility().await;
         let checked = self.check_one_inner(harness).await;
-        // Even a failed check keeps the installed release's verdict current.
         self.apply_compatibility(harness);
         checked?;
-        // Every successful discovery, including policy changes and single-row
-        // retries, gets the same automatic-install behavior. The check's
-        // operation lock has been released before scheduling the mutation.
         self.schedule_automatic_update(harness);
         Ok(())
     }
@@ -1268,8 +1107,6 @@ impl HarnessUpdateCoordinator {
         let coordinator = self.clone();
         tokio::spawn(async move {
             let _operation = coordinator.operation_gate(harness).lock_owned().await;
-            // A policy change, disable, dismissal, or another update may have
-            // won while this task waited for the provider operation slot.
             if coordinator.automatic_update_ready(harness)
                 && let Err(error) = coordinator.apply_locked(harness, true).await
             {
@@ -1279,14 +1116,10 @@ impl HarnessUpdateCoordinator {
     }
 
     async fn check_one_inner(&self, harness: HarnessId) -> Result<(), String> {
-        // Checks and activation refreshes must never overwrite a live
-        // mutation phase (especially Installing, which is non-interruptible).
         if self.is_mutating(harness) {
             return Ok(());
         }
         let _operation = self.operation_gate(harness).lock_owned().await;
-        // The mutation may have claimed this harness while the check was
-        // waiting for its per-provider operation slot.
         if self.is_mutating(harness) {
             return Ok(());
         }
@@ -1302,8 +1135,6 @@ impl HarnessUpdateCoordinator {
         if self.settle_if_unmonitored(harness) {
             return Ok(());
         }
-        // A failed install keeps saying why while it's checked again (see
-        // [`kept_install_failure`]): the row isn't put through Checking.
         let prior = self.status(harness);
         if !failed_install(&prior) {
             self.mutate(harness, |status| {
@@ -1365,10 +1196,6 @@ impl HarnessUpdateCoordinator {
         if self.settle_if_unmonitored(harness) {
             return Ok(());
         }
-        // A package manager that owns the install can only deliver what it
-        // has published, which trails the vendor's feed by hours or days:
-        // that's the release on offer.
-        // (mise installed by Homebrew is mise's keg, not the CLI's.)
         let owner_latest = match &plan {
             Ok(UpdatePlan::Winget { winget, id }) => Some(self.winget_latest(winget, id).await),
             Ok(UpdatePlan::Scoop(app)) => Some(app.latest()),
@@ -1395,9 +1222,6 @@ impl HarnessUpdateCoordinator {
                 let channel = if let Some(channel) = claude_cask_channel(&executable) {
                     Some(channel)
                 } else {
-                    // Let the CLI resolve user, project, MDM and server-managed
-                    // policy. Guessing from a subset of its files can advertise
-                    // a release that its updater will never install.
                     let lease = self.inner.registry.execution_lease(harness).await;
                     let diagnostic =
                         run_command_output(&executable, &["doctor"], COMMAND_TIMEOUT).await;
@@ -1410,8 +1234,6 @@ impl HarnessUpdateCoordinator {
                     status.channel = channel.map(str::to_owned)
                 });
                 match channel {
-                    // The native install's updater installs its own feed's
-                    // release, which can trail npm's by a while.
                     Some(channel) if claude_native_install(&executable) => self
                         .claude_native_release(channel)
                         .await
@@ -1420,9 +1242,6 @@ impl HarnessUpdateCoordinator {
                         .npm_release("@anthropic-ai/claude-code", channel)
                         .await
                         .map(UpdateCheck::Version),
-                    // Older doctor commands can require a terminal or omit the
-                    // channel. Keep explicit checks/updates available, without
-                    // claiming a release or scheduling automatic installation.
                     None => Ok(UpdateCheck::Manual),
                 }
             }
@@ -1464,8 +1283,6 @@ impl HarnessUpdateCoordinator {
         if self.settle_if_unmonitored(harness) {
             return Ok(());
         }
-        // A system package is its package manager's, whatever its own check
-        // says (distributions often strip that updater), so the row says who.
         let latest = match latest {
             Err(_) if !can_apply && system_package_path(&executable) => Ok(UpdateCheck::Manual),
             latest => latest,
@@ -1479,12 +1296,9 @@ impl HarnessUpdateCoordinator {
                 let available = version_is_newer(&version, &installed) && !dismissed;
                 (Some(version), available)
             }
-            // Hermes tracks Git commits, which can advance without changing
-            // its CLI version. Preserve its verdict without inventing a release.
             Ok(UpdateCheck::Available) => (None, true),
             Ok(UpdateCheck::Current) => (None, false),
             Ok(UpdateCheck::Manual) => {
-                // Computed outside the status lock: it runs the CLIs' install probes.
                 let enabled = self.inner.registry.enabled_set().contains(&harness);
                 let manual_command = manual_command_for(harness, &executable, can_apply)
                     .await
@@ -1511,15 +1325,12 @@ impl HarnessUpdateCoordinator {
                 return self.fail_check_with_installed(harness, installed, source, error);
             }
         };
-        // Zeron installs a registry release only when it can verify it (code
-        // signature on macOS/Windows, or a published SHA-256 digest on Linux).
         let can_apply = can_apply
             && (harness != HarnessId::Antigravity
                 || lock(&self.inner.antigravity_release)
                     .as_ref()
                     .is_some_and(|release| release.installable()));
         let manual_command = manual_command_for(harness, &executable, can_apply).await;
-        // Computed outside the status lock: it runs the CLIs' install probes.
         let enabled = self.inner.registry.enabled_set().contains(&harness);
         let kept = kept_install_failure(&prior, &installed, latest.as_deref(), available && can_apply);
         self.mutate(harness, |status| {
@@ -1545,9 +1356,6 @@ impl HarnessUpdateCoordinator {
         Ok(())
     }
 
-    /// A package manager (Homebrew, WinGet, Scoop) owns this binary, so the
-    /// only release on offer is the one it has: they trail upstream by hours
-    /// or days, and can't install what they haven't published.
     #[allow(clippy::too_many_arguments)]
     async fn finish_owner_check(
         &self,
@@ -1578,7 +1386,6 @@ impl HarnessUpdateCoordinator {
             .then(|| claude_cask_channel(executable))
             .flatten()
             .map(str::to_owned);
-        // Computed outside the status lock: it runs the CLIs' install probes.
         let enabled = self.inner.registry.enabled_set().contains(&harness);
         let kept = kept_install_failure(prior, &installed, Some(&latest), available && can_apply);
         self.mutate(harness, |status| {
@@ -1607,7 +1414,6 @@ impl HarnessUpdateCoordinator {
         Ok(())
     }
 
-    /// The release WinGet would install for `id`.
     async fn winget_latest(&self, winget: &Path, id: &str) -> Result<String, String> {
         let output = run_command_output(
             winget,
@@ -1628,8 +1434,6 @@ impl HarnessUpdateCoordinator {
     }
 
     async fn homebrew_latest(&self, package: &HomebrewPackage) -> Result<String, String> {
-        // The brew beside the keg is the one that owns it, as long as it says
-        // that prefix is its own (a copied or relocated tree wouldn't).
         let brew = resolve_brew(&package.brew)?;
         let prefix = package.brew.parent().and_then(Path::parent).map(Path::to_path_buf);
         let says = run_command_output_env(&brew, &["--prefix"], COMMAND_TIMEOUT, BREW_INFO_ENV).await?;
@@ -1693,16 +1497,10 @@ impl HarnessUpdateCoordinator {
         } else {
             &["info", "--formula", "--json=v2", &name]
         };
-        // Don't refresh taps on a probe. `brew upgrade` does that when applying.
         let output = run_command_output_env(&brew, args, COMMAND_TIMEOUT, BREW_INFO_ENV).await?;
         parse_homebrew_version(package.cask, &output)
     }
 
-    /// Apply one known release. Cancellation is honored while waiting for the
-    /// exclusive lease and before mutation; once the vendor updater starts,
-    /// the installation phase is intentionally non-interruptible. The owned
-    /// task is detached from the requesting RPC so closing Settings, losing a
-    /// relay, or timing out a client cannot drop an updater mid-mutation.
     pub async fn apply(&self, harness: HarnessId) -> Result<String, String> {
         let coordinator = self.clone();
         tokio::spawn(async move { coordinator.apply_inner(harness).await })
@@ -1711,9 +1509,6 @@ impl HarnessUpdateCoordinator {
     }
 
     async fn apply_inner(&self, harness: HarnessId) -> Result<String, String> {
-        // A provider probe and mutation must never overlap: a late check
-        // result could otherwise overwrite Installing/Verifying state or
-        // inspect a binary while its owner is replacing it.
         let _operation = tokio::select! {
             biased;
             _ = self.inner.shutdown.cancelled() => return Err("update cancelled".into()),
@@ -1722,7 +1517,6 @@ impl HarnessUpdateCoordinator {
         self.apply_locked(harness, false).await
     }
 
-    /// Caller holds the provider operation lock through verification.
     async fn apply_locked(&self, harness: HarnessId, automatic: bool) -> Result<String, String> {
         if self.inner.shutdown.is_cancelled() {
             return Err("update cancelled".into());
@@ -1732,7 +1526,6 @@ impl HarnessUpdateCoordinator {
             .into_iter()
             .find(|status| status.harness == harness)
             .ok_or_else(|| "unknown harness".to_string())?;
-        // A failed install still knows its release: retrying it is an update.
         let retry = current.phase == HarnessUpdatePhase::Failed
             && current
                 .error
@@ -1755,8 +1548,6 @@ impl HarnessUpdateCoordinator {
             return Err(held.message);
         }
         let executable = self.executable(harness)?;
-        // The check judged one install; a different one now (reinstalled
-        // elsewhere, PATH changed) must be checked before anything runs.
         if !self.is_checked_binary(harness, &executable) {
             return Err(self.install_changed(harness));
         }
@@ -1772,11 +1563,7 @@ impl HarnessUpdateCoordinator {
         if advisory.as_ref().is_some_and(|advisory| *advisory != plan.identity()) {
             return Err(self.install_changed(harness));
         }
-        // What the rest of this update holds the install to: what the check
-        // saw, or (no check on record) what was true when it was asked for.
         let advisory = advisory.unwrap_or_else(|| plan.identity());
-        // A request queued behind a check must inherit shutdown even if it
-        // reaches this point after shutdown's cancellation-map snapshot.
         let cancel = self.inner.shutdown.child_token();
         {
             let mut cancellations = lock(&self.inner.cancellations);
@@ -1795,10 +1582,6 @@ impl HarnessUpdateCoordinator {
                 },
             );
         }
-        // An update someone asked for doesn't wait for chats when its installer
-        // leaves their files alone. It then doesn't drain them either: running
-        // chats and new ones carry on, and only new processes get the new
-        // version. Automatic updates still pick a quiet moment.
         let wait_reason = match plan.while_chats_run(harness) {
             Ok(()) if !automatic => None,
             Ok(()) => Some("Waiting for running chats to finish, as automatic updates do.".to_owned()),
@@ -1862,15 +1645,6 @@ impl HarnessUpdateCoordinator {
             }
             None => None,
         };
-        // CLIs update themselves (and get updated by hand) between checks. One
-        // already at or past the release the check found must not be
-        // "updated" to it: at best a no-op, for an in-place release switch a
-        // silent downgrade.
-        //
-        // The wait for the lease can be long. Everything that decides what
-        // runs is read again here, with nothing able to change it under us
-        // except the world outside Zeron: who owns the install now, and what's
-        // installed now.
         let executable = match self.executable(harness) {
             Ok(executable) if self.is_checked_binary(harness, &executable) => executable,
             _ => {
@@ -1927,8 +1701,6 @@ impl HarnessUpdateCoordinator {
             intent.finish();
             return Ok(installed);
         }
-        // Zeron's own installers put each release in a folder of its own; any
-        // other updater replaces what's at the path chats run.
         let same_launcher = !matches!(plan, UpdatePlan::Registry(_) | UpdatePlan::AntigravityArchive);
         let applied = match plan {
             UpdatePlan::Command { executable, args } => {
@@ -1954,8 +1726,6 @@ impl HarnessUpdateCoordinator {
             },
             UpdatePlan::Scoop(app) => match self.begin_install(harness, &cancel) {
                 Ok(()) => {
-                    // Scoop finds its root by `SCOOP` (else `~\scoop`): a root
-                    // anywhere else is only that Scoop's when it's told.
                     let root = app.root.to_string_lossy();
                     let (program, args) = app.update_command();
                     let args: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -2075,9 +1845,6 @@ impl HarnessUpdateCoordinator {
             status.phase = HarnessUpdatePhase::Verifying
         });
         let mut unchanged = false;
-        // "Updated" means the copy chats run moved: the one at the path the
-        // update was for, asked for its version there. A second copy that
-        // turned up ahead of it on PATH is another install, not this update.
         let verified = match self.executable(harness) {
             Ok(now) if same_launcher && now != executable => {
                 let _ = self.install_changed(harness);
@@ -2145,9 +1912,6 @@ impl HarnessUpdateCoordinator {
             Err(error) => Err(format!("post-update verification failed: {error}")),
         };
         if harness == HarnessId::Antigravity && result.is_ok() {
-            // Pruned only when nothing's using it, so none of this engine's
-            // sessions can be launching the superseded server meanwhile. If
-            // chats are running it waits for a later update.
             let idle = lease.is_some() || self.inner.registry.try_update_lease(harness).is_some();
             if idle {
                 let _ = tokio::task::spawn_blocking(
@@ -2161,12 +1925,9 @@ impl HarnessUpdateCoordinator {
             .remove(&harness)
             .map(|update| update.previous_phase);
         self.inner.registry.end_update(harness);
-        // Updated was published before the operation left the active set.
-        // Wake shutdown even if it already consumed that final status frame.
         self.inner.status_tx.send_modify(|_| {});
         if let Err(error) = &result {
             match previous_phase.filter(|_| unchanged) {
-                // Nothing failed and nothing moved: where it was, with the reason.
                 Some(phase) => self.mutate(harness, |status| {
                     status.phase = phase;
                     status.error = Some(HarnessUpdateFailure {
@@ -2198,7 +1959,6 @@ impl HarnessUpdateCoordinator {
         result
     }
 
-    /// Whether `executable` is still the one the last check judged.
     fn is_checked_binary(&self, harness: HarnessId, executable: &Path) -> bool {
         let checked = lock(&self.inner.checked_binaries)
             .get(&harness)
@@ -2208,9 +1968,6 @@ impl HarnessUpdateCoordinator {
         })
     }
 
-    /// The install isn't the one a check offered an update for (reinstalled
-    /// elsewhere, PATH changed, another package manager took it over): check
-    /// it again rather than run an updater judged against the old one.
     fn install_changed(&self, harness: HarnessId) -> String {
         let coordinator = self.clone();
         tokio::spawn(async move {
@@ -2219,9 +1976,6 @@ impl HarnessUpdateCoordinator {
         "The CLI's installation changed since it was checked; checking again".into()
     }
 
-    /// Whether an updater that had no release to aim for did anything: another
-    /// version or a rewritten executable, or (Hermes, which follows Git commits
-    /// its version doesn't show) its own check no longer finding one.
     async fn untargeted_update_changed(
         &self,
         harness: HarnessId,
@@ -2241,8 +1995,6 @@ impl HarnessUpdateCoordinator {
         Ok(matches!(parse_hermes_update_check(&output)?, UpdateCheck::Current))
     }
 
-    /// Serialize the final cancellation check and installation commit with
-    /// `cancel`: once cancellation is accepted, mutation cannot begin.
     fn begin_install(&self, harness: HarnessId, cancel: &CancellationToken) -> Result<(), String> {
         let cancellations = lock(&self.inner.cancellations);
         if cancellations
@@ -2307,8 +2059,6 @@ impl HarnessUpdateCoordinator {
         let current = self.status(harness);
         let was_applicable = current.phase == HarnessUpdatePhase::Available && current.can_apply;
         {
-            // Policy selection and the installation boundary share the same
-            // lock: a queued automatic request cannot outlive opting out.
             let active = lock(&self.inner.cancellations);
             lock(&self.inner.prefs).policies.insert(harness, policy);
             if let Some(update) = active.get(&harness)
@@ -2344,8 +2094,6 @@ impl HarnessUpdateCoordinator {
     }
 
     pub fn refresh_enabled(&self) {
-        // Cancel before scheduling checks: checks intentionally skip a provider
-        // that already owns its operation slot while waiting for an active run.
         let enabled = self.inner.registry.enabled_set();
         for harness in &self.order() {
             if !enabled.contains(harness) {
@@ -2359,10 +2107,6 @@ impl HarnessUpdateCoordinator {
                 }
             }
         }
-        // Only a provider that just came on (still dormant) needs a check.
-        // Re-checking every provider on each toggle sent every row through
-        // Checking… and back, at staggered times (user report: all rows
-        // flickered through random states).
         let woken: Vec<HarnessId> = self
             .snapshot()
             .into_iter()
@@ -2393,9 +2137,6 @@ impl HarnessUpdateCoordinator {
         if let Some(worker) = worker {
             let _ = worker.await;
         }
-        // Waiting/preparing operations observe cancellation immediately;
-        // installing/verifying operations are deliberately non-interruptible
-        // and must settle before the engine tears down their environment.
         let mut status = self.watch();
         let settle = async {
             while !lock(&self.inner.cancellations).is_empty() {
@@ -2463,16 +2204,10 @@ impl HarnessUpdateCoordinator {
                     compatibility: None,
                     held_back: None,
                 });
-            // Preferences are the durable authority. Refresh the copy while
-            // holding the status lock so a check result and a policy change
-            // have one deterministic order instead of resurrecting an
-            // Available/Failed phase after Updates: Off.
             status.policy = policy;
             change(status);
             ordered_snapshot(&lock(&self.inner.order), &statuses)
         };
-        // Keep publication in the same critical section as the state change.
-        // Otherwise concurrent providers can publish full snapshots backwards.
         self.inner.status_tx.send_replace(snapshot);
     }
 
@@ -2513,7 +2248,6 @@ impl HarnessUpdateCoordinator {
         true
     }
 
-    /// The release Muse's channel (`MUSE_CHANNEL`, default stable) serves.
     async fn muse_latest(&self) -> Result<String, String> {
         let channel = std::env::var("MUSE_CHANNEL")
             .ok()
@@ -2540,7 +2274,6 @@ impl HarnessUpdateCoordinator {
             .ok_or_else(|| "Muse release manifest names no version".into())
     }
 
-    /// What Claude Code's native updater installs on `channel`.
     async fn claude_native_release(&self, channel: &str) -> Result<String, String> {
         let body = self
             .inner
@@ -2559,7 +2292,6 @@ impl HarnessUpdateCoordinator {
             .ok_or_else(|| "latest-version response contained no version".into())
     }
 
-    /// The release Cursor's install script names.
     async fn cursor_latest(&self) -> Result<String, String> {
         let script = self
             .inner
@@ -2694,8 +2426,6 @@ impl HarnessUpdateCoordinator {
         if !safe_component(&install.target) {
             return Err("Codex standalone target is invalid".into());
         }
-        // Switching `current` is the whole install, and older releases stay on
-        // disk: never point it back at one.
         if let Ok(active) = read_codex_manifest(&install.root.join("current"))
             && !version_is_newer(version, &active.version)
         {
@@ -2769,9 +2499,6 @@ impl HarnessUpdateCoordinator {
         Ok(())
     }
 
-    /// Download and validate bytes only; activation happens after cancellation
-    /// has been checked by the caller. Dropping this future closes the request
-    /// and archive file, and the install's stage guard removes partial files.
     async fn download_codex_archive(
         &self,
         harness: HarnessId,
@@ -2853,7 +2580,6 @@ impl HarnessUpdateCoordinator {
     }
 
     fn fail_check(&self, harness: HarnessId, error: String) -> Result<(), String> {
-        // Computed outside the status lock: it runs the CLIs' install probes.
         let enabled = self.inner.registry.enabled_set().contains(&harness);
         self.mutate(harness, |status| {
             if status.policy == HarnessUpdatePolicy::Off || !enabled {
@@ -2912,8 +2638,6 @@ impl HarnessUpdateCoordinator {
     }
 
     fn persist_preferences(&self) {
-        // Keep snapshot order and replacement order identical. Every writer
-        // shares this lock and temporary path, including successful updates.
         let prefs = lock(&self.inner.prefs);
         let json = match serde_json::to_string_pretty(&*prefs) {
             Ok(json) => json,
@@ -2931,7 +2655,6 @@ impl HarnessUpdateCoordinator {
     }
 }
 
-/// Only wrap pre-install work: mutation and verification remain non-interruptible.
 async fn cancellable<T>(
     cancel: &CancellationToken,
     operation: impl std::future::Future<Output = Result<T, String>>,
@@ -2943,9 +2666,6 @@ async fn cancellable<T>(
     }
 }
 
-/// A row whose last install failed (its error says so) and that still
-/// offers that update: Failed with the reason, or where it was when the
-/// updater ran but nothing moved.
 fn failed_install(status: &HarnessUpdateStatus) -> bool {
     status
         .error
@@ -2957,11 +2677,6 @@ fn failed_install(status: &HarnessUpdateStatus) -> bool {
         )
 }
 
-/// What a check leaves of a failed install: its phase and reason, while the
-/// same release is still on offer to the same installed version. A check
-/// finding nothing new mustn't turn "Failed: why" back into a plain
-/// "Available" (every view that opens re-checks a CLI the failed updater
-/// touched). Anything that moved, the install or the release, starts over.
 fn kept_install_failure(
     prior: &HarnessUpdateStatus,
     installed: &str,
@@ -3000,9 +2715,6 @@ fn safe_component(value: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_' | b'+'))
 }
 
-/// Recognize only the canonical layout produced by the official Codex
-/// standalone installer. A random executable containing "codex" in its path
-/// must remain manual rather than becoming an update target.
 #[cfg(unix)]
 fn codex_standalone_install(executable: &Path) -> Option<CodexStandaloneInstall> {
     let executable = std::fs::canonicalize(executable).ok()?;
@@ -3125,7 +2837,6 @@ fn homebrew_token_ok(token: &str) -> bool {
         && token
             .chars()
             .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '+' | '-' | '_' | '.' | '@'))
-        // brew loads a `.rb` or `.json` argument as a local package file.
         && !token.ends_with(".rb")
         && !token.ends_with(".json")
 }
@@ -3143,13 +2854,7 @@ fn homebrew_url_component(token: &str) -> String {
     encoded
 }
 
-/// `Caskroom/<token>/<version>/…` and `Cellar/<token>/<version>/{bin,libexec}/…`
-/// are Homebrew's own layout. Anything else under a Homebrew prefix is not a
-/// Homebrew-owned CLI: npm packages in `lib/node_modules`, including globals
-/// that a keg-only runtime such as `node@20` keeps inside its own keg, belong
-/// to that package manager, and upgrading the runtime would not update them.
 fn homebrew_package(path: &Path) -> Option<HomebrewPackage> {
-    // Homebrew runs only on macOS and Linux.
     if !cfg!(unix) {
         return None;
     }
@@ -3174,7 +2879,6 @@ fn homebrew_package(path: &Path) -> Option<HomebrewPackage> {
             Some(std::path::Component::Normal(_))
         )
     };
-    // The executable must live inside a versioned install of the package.
     if !is_normal(2) || !is_normal(3) {
         return None;
     }
@@ -3213,7 +2917,6 @@ fn resolve_brew(preferred: &Path) -> Result<PathBuf, String> {
     if preferred.is_file() {
         Ok(preferred.to_path_buf())
     } else {
-        // A different prefix's brew would upgrade the wrong install.
         Err(format!("Homebrew was not found at {}", preferred.display()))
     }
 }
@@ -3283,8 +2986,6 @@ fn claude_package_manager_command(path: &Path) -> Option<String> {
     if text.contains("/winget/") || text.contains("/microsoft/winget/") {
         Some("winget upgrade Anthropic.ClaudeCode".into())
     } else if text.contains("/chocolatey/") {
-        // Only administrators can write there, and `claude update` through
-        // its shim would install a second copy somewhere else.
         Some("choco upgrade claude-code".into())
     } else if canonical.starts_with("/usr/bin")
         || canonical.starts_with("/nix/store")
@@ -3296,13 +2997,9 @@ fn claude_package_manager_command(path: &Path) -> Option<String> {
     }
 }
 
-/// Claude Code's native release feed (`<feed>/stable`, `<feed>/latest`).
 const CLAUDE_RELEASES: &str = "https://downloads.claude.ai/claude-code-releases";
-/// Cursor's installer, which names the release it installs.
 const CURSOR_INSTALL: &str = "https://cursor.com/install";
 
-/// Claude Code's native install: `…/claude/versions/<version>`, which
-/// `claude update` fills from [`CLAUDE_RELEASES`].
 fn claude_native_install(executable: &Path) -> bool {
     let real = std::fs::canonicalize(executable).unwrap_or_else(|_| executable.to_path_buf());
     real.parent()
@@ -3312,7 +3009,6 @@ fn claude_native_install(executable: &Path) -> bool {
         .is_some_and(|name| name == "claude")
 }
 
-/// `https://downloads.cursor.com/lab/<release>/…` in Cursor's installer.
 fn parse_cursor_release(script: &str) -> Option<String> {
     const MARK: &str = "downloads.cursor.com/lab/";
     script.match_indices(MARK).find_map(|(at, _)| {
@@ -3327,8 +3023,6 @@ fn parse_cursor_release(script: &str) -> Option<String> {
     })
 }
 
-/// Only actual cask paths establish Homebrew ownership. An npm install
-/// under /opt/homebrew/lib/node_modules belongs to npm, not a Claude cask.
 fn claude_cask_channel(path: &Path) -> Option<&'static str> {
     let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let text = canonical
@@ -3356,19 +3050,13 @@ fn parse_claude_release_channel(output: &str) -> Option<&'static str> {
     )
 }
 
-/// `hermes update --check`'s verdict. A checkout following a branch says how
-/// far behind it is; one on a release channel (`hermes update
-/// --set-channel`) names the release instead, and may hold where it is.
 fn parse_hermes_update_check(output: &str) -> Result<UpdateCheck, String> {
     for line in output.lines() {
         let line = line.trim_start_matches(|ch: char| !ch.is_ascii_alphanumeric());
         if line == "Already up to date."
-            // A release channel: at its release, or past it.
             || line.starts_with("No newer release")
             || line.starts_with("Up to date with the latest release")
-            // Held back: `hermes update` would stay on this build.
             || line.starts_with("Holding at this build")
-            // `hermes update` would move it back to an older release.
             || line.starts_with("This checkout is newer than the selected release")
         {
             return Ok(UpdateCheck::Current);
@@ -3380,7 +3068,6 @@ fn parse_hermes_update_check(output: &str) -> Result<UpdateCheck, String> {
             return Ok(UpdateCheck::Available);
         }
     }
-    // Its own words for why it can't tell (`✗ Not a git repository…`).
     let reason = output
         .lines()
         .map(|line| line.trim_start_matches(|ch: char| !ch.is_ascii_alphanumeric()))
@@ -3394,8 +3081,6 @@ fn parse_hermes_update_check(output: &str) -> Result<UpdateCheck, String> {
     })
 }
 
-/// The version installed: an agent from the ACP registry's is its record's
-/// (Zeron installed it), every other CLI's what it says of itself.
 async fn installed_version_of(harness: HarnessId, executable: &Path, args: &[&str]) -> Result<String, String> {
     if let Some(agent) = harness.registry() {
         return zeron_harness::acp_registry::record(agent)
@@ -3437,15 +3122,12 @@ const BREW_INFO_ENV: &[(&str, &str)] = &[
     ("HOMEBREW_NO_AUTO_UPDATE", "1"),
 ];
 
-/// Unix updaters can delegate installation to npm, pip, or a shell. Own
-/// their process group as well as the leader, including on future cancellation.
 #[cfg(unix)]
 struct UpdateProcessGroup(libc::pid_t);
 
 #[cfg(unix)]
 impl Drop for UpdateProcessGroup {
     fn drop(&mut self) {
-        // SAFETY: spawn creates a private group whose ID is this child's PID.
         unsafe { libc::kill(-self.0, libc::SIGKILL) };
     }
 }
@@ -3467,17 +3149,11 @@ async fn run_command_output_env(
     run_command_output_watched(executable, args, timeout, env, &[]).await
 }
 
-/// Output that means an updater has stopped to ask something nobody will
-/// answer (its stdin is closed): stop it at once with `message` rather than
-/// wait out [`UPDATE_TIMEOUT`].
 struct Refusal {
     needle: &'static str,
     message: &'static str,
 }
 
-/// OpenCode's `upgrade` notices a copy a package manager owns (WinGet,
-/// Scoop, Chocolatey…), prints this, and asks "Install anyways?", defaulting
-/// to No. A closed stdin doesn't answer it: it waits for ever.
 const OPENCODE_REFUSALS: &[Refusal] = &[
     Refusal {
         needle: "may be managed by a package manager",
@@ -3498,7 +3174,6 @@ fn updater_refusals(harness: HarnessId) -> &'static [Refusal] {
     }
 }
 
-/// The updater printed a [`Refusal`]'s needle, or sat on a question.
 #[derive(Debug)]
 struct Refused(String);
 
@@ -3508,9 +3183,6 @@ impl std::fmt::Display for Refused {
     }
 }
 
-/// The question an updater's output ends on, when it ends on one: the last
-/// line, unfinished (no newline: it waits on the same line) or a clack-style
-/// choice, that asks yes or no.
 fn pending_question(tail: &[u8]) -> Option<String> {
     let start = tail.len().saturating_sub(4096);
     let text = String::from_utf8_lossy(&tail[start..]);
@@ -3554,8 +3226,6 @@ async fn run_command_output_watched(
             command.env(*key, *value);
         }
     }
-    // A `PATH` entry in `env` goes ahead of the composed PATH rather than
-    // replacing it (pnpm refuses to install unless its global bin is there).
     let ahead: Vec<PathBuf> = env
         .iter()
         .filter(|(key, _)| *key == "PATH")
@@ -3580,8 +3250,6 @@ async fn run_command_output_watched(
         .file_stem()
         .map(|stem| stem.to_string_lossy().into_owned())
         .unwrap_or_else(|| executable.display().to_string());
-    // Its stdin is closed: a question it prints and then waits on is never
-    // answered. Stopped once it has sat there for [`PROMPT_STALL`].
     let stalled = async {
         loop {
             tokio::time::sleep(Duration::from_secs(1)).await;
@@ -3609,8 +3277,6 @@ async fn run_command_output_watched(
         }
     })
     .await;
-    // Stop descendants before returning and releasing the execution lease,
-    // including when the leader exited but a descendant kept its pipes open.
     #[cfg(unix)]
     drop(group);
     let status = match result {
@@ -3651,8 +3317,6 @@ async fn run_command_output_watched(
             output = %last_chars(detail, 4000),
             "agent CLI command failed"
         );
-        // The full output is in the log; the reason is almost always its
-        // last line (npm's, brew's and the vendors' updaters all end there).
         let how = match output.status.code() {
             Some(code) => format!("failed (exit code {code})"),
             None => "was stopped by a signal".to_owned(),
@@ -3667,7 +3331,6 @@ async fn run_command_output_watched(
     Ok(if stdout.is_empty() { stderr } else { stdout })
 }
 
-/// `d` as a person says it: "20 seconds", "30 minutes".
 fn spoken(d: Duration) -> String {
     let secs = d.as_secs();
     match secs {
@@ -3679,12 +3342,8 @@ fn spoken(d: Duration) -> String {
     }
 }
 
-/// Updaters can print without bound (npm and Homebrew logs); keep only the
-/// last [`OUTPUT_CAP`] bytes of a stream.
 const OUTPUT_CAP: usize = 1024 * 1024;
 
-/// Read `pipe` to its end into `tail`, failing with [`Refused`] as soon as
-/// the output holds one of `refusals`' needles.
 async fn read_tail_watched(
     pipe: &mut (impl tokio::io::AsyncRead + Unpin),
     tail: &mut Vec<u8>,
@@ -3699,11 +3358,8 @@ async fn read_tail_watched(
             break;
         }
         tail.extend_from_slice(&chunk[..read]);
-        // Any output moves the clock: a question counts only while the
-        // updater says nothing more after it.
         *lock(question) =
             pending_question(tail).map(|line| (tokio::time::Instant::now(), line));
-        // Only what's new, plus enough before it for a needle split across reads.
         for refusal in refusals {
             let start = tail.len().saturating_sub(read + refusal.needle.len());
             if tail[start..]
@@ -3713,7 +3369,6 @@ async fn read_tail_watched(
                 return Err(std::io::Error::other(Refused(refusal.message.to_owned())));
             }
         }
-        // Drain in batches so a chatty updater isn't memmoved per chunk.
         if tail.len() > 2 * OUTPUT_CAP {
             tail.drain(..tail.len() - OUTPUT_CAP);
         }
@@ -3724,10 +3379,7 @@ async fn read_tail_watched(
     Ok(())
 }
 
-/// The last line of `output` that says something (not blank, not a bare
-/// progress or box-drawing line), capped for a one-line status.
 fn failure_summary(output: &str) -> Option<String> {
-    // Where to read more, not what went wrong.
     const BOILERPLATE: &[&str] = &[
         "for help, run",
         "a complete log of this run can be found in",
@@ -3748,7 +3400,6 @@ fn failure_summary(output: &str) -> Option<String> {
     Some(first_chars(line, 300).into_owned())
 }
 
-/// At most the first `max` characters of `text`, marked when cut.
 fn first_chars(text: &str, max: usize) -> std::borrow::Cow<'_, str> {
     match text.char_indices().nth(max) {
         Some((cut, _)) => format!("{}…", &text[..cut]).into(),
@@ -3756,7 +3407,6 @@ fn first_chars(text: &str, max: usize) -> std::borrow::Cow<'_, str> {
     }
 }
 
-/// At most the last `max` characters of `text`.
 fn last_chars(text: &str, max: usize) -> &str {
     let start = text
         .char_indices()
@@ -3789,9 +3439,6 @@ fn installed_version(harness: HarnessId, output: &str) -> Option<String> {
     extract_version(output)
 }
 
-/// The build Muse says it's on (`Muse Code 1.4.14 (1.4.14-R7309.1)`): what its
-/// release feed names, where the first version alone would read as older than
-/// the build it is.
 fn muse_build_version(output: &str) -> Option<String> {
     version_tokens(output).find(|version| {
         version
@@ -3800,8 +3447,6 @@ fn muse_build_version(output: &str) -> Option<String> {
     })
 }
 
-/// Update checks name the installed release before the candidate
-/// (`available: 1.0.4 -> 1.0.41`), so the release is the final version.
 fn extract_latest_version(text: &str) -> Option<String> {
     version_tokens(text).last()
 }
@@ -3814,8 +3459,6 @@ fn version_numbers(version: &str) -> Option<Vec<u64>> {
         .map(str::parse)
         .collect::<Result<_, _>>()
         .ok()?;
-    // Muse numbers its builds of one release `-R<n>[.<m>]`: later builds
-    // are newer, and a bare release is older than any of its builds.
     if let Some(revision) = version
         .split_once('-')
         .and_then(|(_, rest)| rest.split('+').next()?.strip_prefix('R'))
@@ -3830,8 +3473,6 @@ fn version_numbers(version: &str) -> Option<Vec<u64>> {
     (values.len() >= 2).then_some(values)
 }
 
-/// Muse's official launcher (a small script that downloads and runs the
-/// build for its channel) — the only Muse install that can refresh itself.
 fn is_muse_launcher(path: &Path) -> bool {
     if cfg!(windows) {
         return false;
@@ -3844,8 +3485,6 @@ fn is_muse_launcher(path: &Path) -> bool {
         })
 }
 
-/// `path`'s parts, however it's spelled (`\\` or `/`), for reading a
-/// package manager's layout on any platform.
 fn path_parts(path: &Path) -> Vec<String> {
     path.to_string_lossy()
         .split(['\\', '/'])
@@ -3854,9 +3493,6 @@ fn path_parts(path: &Path) -> Vec<String> {
         .collect()
 }
 
-/// The WinGet package that installed `executable`: WinGet unpacks a portable
-/// package to `…\WinGet\Packages\<id>_<source>\` (per user, or for the
-/// machine under Program Files), and its `Links\<cli>.exe` points there.
 fn winget_package(executable: &Path) -> Option<String> {
     if !cfg!(windows) {
         return None;
@@ -3865,7 +3501,6 @@ fn winget_package(executable: &Path) -> Option<String> {
     [executable, canonical.as_path()].into_iter().find_map(winget_id_in)
 }
 
-/// The package id in a `…/WinGet/Packages/<id>_<source>/…` path.
 fn winget_id_in(path: &Path) -> Option<String> {
     let parts = path_parts(path);
     parts.windows(3).find_map(|window| {
@@ -3874,8 +3509,6 @@ fn winget_id_in(path: &Path) -> Option<String> {
         }
         let folder = &window[2];
         let lower = folder.to_ascii_lowercase();
-        // `<id>_Microsoft.Winget.Source_8wekyb3d8bbwe`; another source's
-        // folder is `<id>_<source>` too.
         let cut = lower
             .find("_microsoft.winget.source_")
             .or_else(|| folder.rfind('_'))?;
@@ -3889,8 +3522,6 @@ fn winget_id_in(path: &Path) -> Option<String> {
     })
 }
 
-/// WinGet's own words for "there's nothing newer to install" (exit code
-/// `APPINSTALLER_CLI_ERROR_UPDATE_NOT_APPLICABLE`, `0x8A15002B`).
 fn winget_failure(id: &str, error: String) -> String {
     if error.contains("-1978335189") || error.contains("2316632107") || error.contains("0x8a15002b") {
         format!("WinGet has no newer {id} to install yet. It can update once WinGet publishes the release.")
@@ -3899,9 +3530,6 @@ fn winget_failure(id: &str, error: String) -> String {
     }
 }
 
-/// The version `winget show` reports for `id` (the release WinGet would
-/// install). Its labels are localized; only the English `Version:` line is
-/// read, and otherwise the vendor's feed stands.
 fn parse_winget_show(output: &str) -> Option<String> {
     output.lines().find_map(|line| {
         let version = line.trim().strip_prefix("Version:")?.trim();
@@ -3909,16 +3537,11 @@ fn parse_winget_show(output: &str) -> Option<String> {
     })
 }
 
-/// A Scoop app: `<scoop>/apps/<app>/<version or current>/…`, reached through
-/// its shim in `<scoop>/shims`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ScoopApp {
-    /// Scoop's root (`~/scoop`, `$SCOOP`, or `C:\ProgramData\scoop` for all users).
     root: PathBuf,
     app: String,
-    /// The root's own `scoop` command.
     scoop: PathBuf,
-    /// Installed for all users: only an administrator can update it.
     global: bool,
 }
 
@@ -3949,12 +3572,6 @@ impl ScoopApp {
         Ok(UpdatePlan::Scoop(self))
     }
 
-    /// The program and arguments that run `scoop update <app>` with this root's Scoop.
-    ///
-    /// Not through `shims\scoop.cmd`: it turns each `"` in its arguments into
-    /// `'`, and a batch file's arguments are always quoted when Zeron runs
-    /// one, so Scoop would be asked for `'update'`. The script the shim runs,
-    /// run as the shim runs it (with `-File`, which takes each argument as is).
     fn update_command(&self) -> (PathBuf, Vec<String>) {
         let script = self
             .root
@@ -3990,12 +3607,8 @@ impl ScoopApp {
         }
     }
 
-    /// The version this Scoop would install: its bucket's manifest for the
-    /// app (`scoop update` refreshes buckets first when they're stale).
     fn latest(&self) -> Result<String, String> {
         let app_dir = self.root.join("apps").join(&self.app).join("current");
-        // Scoop 0.6 writes `scoop-install.json`; older Scoop wrote
-        // `install.json`, which Scoop still reads when the other is missing.
         let receipt: serde_json::Value = ["scoop-install.json", "install.json"]
             .iter()
             .find_map(|name| std::fs::read_to_string(app_dir.join(name)).ok())
@@ -4025,9 +3638,6 @@ impl ScoopApp {
     }
 }
 
-/// The Scoop app `executable` belongs to, through its shim when that's what
-/// PATH found (`<scoop>/shims/<cli>.exe` beside a `<cli>.shim` naming the
-/// real path).
 fn scoop_app(executable: &Path) -> Option<ScoopApp> {
     if !cfg!(windows) {
         return None;
@@ -4043,7 +3653,6 @@ fn scoop_app(executable: &Path) -> Option<ScoopApp> {
         .find_map(scoop_app_in)
 }
 
-/// `path = "C:\Users\me\scoop\apps\x\current\x.exe"` in a Scoop shim.
 fn scoop_shim_target(shim: &str) -> Option<PathBuf> {
     shim.lines().find_map(|line| {
         let (key, value) = line.split_once('=')?;
@@ -4051,19 +3660,16 @@ fn scoop_shim_target(shim: &str) -> Option<PathBuf> {
     })
 }
 
-/// `<root>/apps/<app>/<version>/…` where `<root>` is a Scoop install.
 fn scoop_app_in(path: &Path) -> Option<ScoopApp> {
     let parts = path_parts(path);
     let at = parts
         .windows(3)
         .position(|w| w[0].to_ascii_lowercase().contains("scoop") && w[1].eq_ignore_ascii_case("apps"))?;
     let app = parts.get(at + 2)?.clone();
-    // Its version folder, then something inside it.
     parts.get(at + 4)?;
     if !homebrew_token_ok(&app) || app.eq_ignore_ascii_case("scoop") {
         return None;
     }
-    // The root as spelled: the ancestor that is that folder.
     let root = path
         .ancestors()
         .find(|ancestor| {
@@ -4086,8 +3692,6 @@ fn scoop_app_in(path: &Path) -> Option<ScoopApp> {
     Some(ScoopApp { root, app, scoop, global })
 }
 
-/// The Chocolatey package that installed `executable`: `…\chocolatey\lib\<pkg>\…`,
-/// or for a shim in `…\chocolatey\bin`, the package Zeron knows the CLI by.
 fn chocolatey_package(harness: HarnessId, executable: &Path) -> Option<String> {
     let canonical = std::fs::canonicalize(executable).unwrap_or_else(|_| executable.to_path_buf());
     for path in [executable, canonical.as_path()] {
@@ -4118,13 +3722,10 @@ fn chocolatey_package(harness: HarnessId, executable: &Path) -> Option<String> {
     None
 }
 
-/// Only root can update a CLI the system's package manager installed.
 const SYSTEM_PACKAGE: &str = "The system's package manager installed this copy, and only an \
                               administrator can update it. Update it with that package manager \
                               (apt, dnf, pacman, nix, snap)";
 
-/// Where a Linux distribution's packages (and nix's and snap's) put CLIs:
-/// root's to change, not the user's.
 fn system_package_path(executable: &Path) -> bool {
     if !cfg!(target_os = "linux") {
         return false;
@@ -4135,8 +3736,6 @@ fn system_package_path(executable: &Path) -> bool {
         .any(|root| canonical.starts_with(root))
 }
 
-/// The exact command that updates a system-packaged CLI, asked of the
-/// package database that owns it.
 async fn system_package_command(executable: &Path) -> Option<String> {
     let canonical = std::fs::canonicalize(executable).ok()?;
     let path = canonical.to_str()?;
@@ -4156,7 +3755,6 @@ async fn system_package_command(executable: &Path) -> Option<String> {
         run_command_output(&program, &args, Duration::from_secs(5)).await.ok()
     };
     if let Some(output) = ask("dpkg-query", vec!["-S"]).await {
-        // `claude-code: /usr/bin/claude`
         let package = output.lines().next()?.split(':').next()?.trim().to_owned();
         if homebrew_token_ok(&package) {
             return Some(format!("sudo apt install --only-upgrade {package}"));
@@ -4177,7 +3775,6 @@ async fn system_package_command(executable: &Path) -> Option<String> {
     None
 }
 
-/// The arguments that upgrade one WinGet package with nobody there to answer.
 fn winget_upgrade_args(id: &str) -> Vec<&str> {
     vec![
         "upgrade",
@@ -4191,8 +3788,6 @@ fn winget_upgrade_args(id: &str) -> Vec<&str> {
     ]
 }
 
-/// WinGet: on `PATH`, or its app execution alias in `WindowsApps` (a reparse
-/// point that only `symlink_metadata` can see).
 fn resolve_winget() -> Option<PathBuf> {
     if !cfg!(windows) {
         return None;
@@ -4223,9 +3818,6 @@ fn winget_from(
 }
 
 fn opencode_release_package(installed: &str) -> &'static str {
-    // OpenCode v2 ships as a separate CLI package. The v1 self-updater stays
-    // on the opencode-ai release line, so advertising a v2 version to it makes
-    // a successful no-op look like a failed installation at verification.
     if version_numbers(installed)
         .and_then(|numbers| numbers.first().copied())
         .is_some_and(|major| major >= 2)
@@ -4253,10 +3845,6 @@ fn version_is_newer(latest: &str, installed: &str) -> bool {
     }
 }
 
-/// The pre-release label of `version` (`2.0.0-beta.2` → `beta.2`). Only
-/// labels that read as pre-releases count: vendors also append build or
-/// commit suffixes (`1.4.0-3f2a1c`), and treating those as older than the
-/// bare release would offer the same version forever.
 fn prerelease(version: &str) -> Option<&str> {
     let version = version.trim().trim_start_matches('v');
     let label = version.split('+').next()?.split_once('-')?.1;
@@ -4269,9 +3857,6 @@ fn prerelease(version: &str) -> Option<&str> {
     .then_some(label)
 }
 
-/// Semver pre-release precedence for two versions with equal numbers: a
-/// release outranks any of its pre-releases; two pre-releases compare by
-/// dot-separated identifiers (numeric ones numerically, numbers below words).
 fn prerelease_is_newer(latest: Option<&str>, installed: Option<&str>) -> bool {
     match (latest, installed) {
         (None, Some(_)) => true,
@@ -4351,7 +3936,6 @@ mod tests {
                 .trim()
                 .parse()
                 .unwrap();
-            // The direct child must already be reaped, not merely signalled.
             assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
             tokio::time::sleep(Duration::from_millis(500)).await;
             assert!(
@@ -4540,7 +4124,6 @@ mod tests {
         let coordinator = super::HarnessUpdateCoordinator::new(temp.path(), registry);
         let mut watch = coordinator.watch();
         coordinator.start();
-        // The startup check is now blocked in the CLI's version probe.
         tokio::time::timeout(Duration::from_secs(5), async {
             while coordinator.status(HarnessId::Grok).phase != HarnessUpdatePhase::Checking
                 || !super::lock(&coordinator.inner.operation_gates).contains_key(&HarnessId::Grok)
@@ -4556,14 +4139,10 @@ mod tests {
     }
 
     #[cfg(unix)]
-    /// A Grok whose updater replaces files in place (under `node_modules`), so
-    /// that even an update someone asked for waits for running chats.
     fn automatic_fixture() -> (tempfile::TempDir, super::HarnessUpdateCoordinator) {
         cli_fixture("node_modules")
     }
 
-    /// A Grok installed in the folder `install`, inside the fixture's root, whose
-    /// update really changes what it reports.
     #[cfg(unix)]
     fn cli_fixture(install: &str) -> (tempfile::TempDir, super::HarnessUpdateCoordinator) {
         use std::os::unix::fs::PermissionsExt;
@@ -4603,18 +4182,13 @@ esac
 
     #[test]
     fn muse_is_on_the_build_it_names_not_only_its_release() {
-        // As `muse --version` prints it.
         let output = "Muse Code 1.4.14 (1.4.14-R7309.1)";
         let installed = installed_version(HarnessId::Muse, output).unwrap();
         assert_eq!(installed, "1.4.14-R7309.1");
-        // The feed's own build: nothing to update, and verification passes.
         assert!(!version_is_newer("1.4.14-R7309.1", &installed));
-        // A later build, or a later release, is an update.
         assert!(version_is_newer("1.4.14-R7310", &installed));
         assert!(version_is_newer("1.4.15", &installed));
-        // A launcher that names only its release still reads.
         assert_eq!(installed_version(HarnessId::Muse, "Muse Code 1.4.14").as_deref(), Some("1.4.14"));
-        // Only Muse goes by this: another tool's first version stands.
         assert_eq!(installed_version(HarnessId::Codex, "codex 0.155.1 (x 1.0.0-R2)").as_deref(), Some("0.155.1"));
     }
 
@@ -4776,8 +4350,6 @@ esac
                 coordinator.set_policy(HarnessId::Grok, HarnessUpdatePolicy::AutoWhenIdle);
                 None
             } else {
-                // Start explicit work under Auto, without scheduling a
-                // competing automatic task as part of fixture setup.
                 super::lock(&coordinator.inner.prefs)
                     .policies
                     .insert(HarnessId::Grok, HarnessUpdatePolicy::AutoWhenIdle);
@@ -4816,8 +4388,6 @@ esac
             if let Some(explicit) = explicit {
                 explicit.await.unwrap().unwrap();
             }
-            // Wait for every task using the operation gate before observing
-            // the installed version; no timing-based absence assertion.
             let _operation = coordinator
                 .operation_gate(HarnessId::Grok)
                 .lock_owned()
@@ -4886,7 +4456,6 @@ esac
                 },
             );
             coordinator.mutate(HarnessId::Grok, |status| status.phase = phase);
-            // Simulate a policy change before the final activation boundary.
             super::lock(&coordinator.inner.prefs)
                 .policies
                 .insert(HarnessId::Grok, HarnessUpdatePolicy::Notify);
@@ -4957,8 +4526,6 @@ esac
         }
         registry.set_enabled(HarnessId::Grok, false).unwrap();
         coordinator.refresh_enabled();
-        // The switched-off agent goes quiet; the other one isn't re-checked
-        // (every row used to cycle through Checking… on each toggle).
         assert_eq!(
             coordinator.status(HarnessId::Grok).phase,
             HarnessUpdatePhase::Dormant
@@ -5157,7 +4724,6 @@ esac
         assert!(!version_is_newer("2.0.0-beta.3", "2.0.0"));
         assert!(!version_is_newer("2.0.0-beta.3", "2.0.0-beta.3"));
         assert!(!version_is_newer("2.0.0-rc.1", "2.0.1"));
-        // A vendor build/commit suffix is the same release, not a pre-release.
         assert!(!version_is_newer("1.4.0", "1.4.0-3f2a1c"));
         assert!(!version_is_newer("1.4.0", "1.4.0+build.7"));
     }
@@ -5256,8 +4822,6 @@ esac
         )));
         let coordinator = super::HarnessUpdateCoordinator::new(temp.path(), registry);
 
-        // Preparing covers vendor commands; Downloading covers staged Codex
-        // activation. Exercise both orderings and simultaneous contenders.
         for phase in [
             HarnessUpdatePhase::Preparing,
             HarnessUpdatePhase::Downloading,
@@ -5396,8 +4960,6 @@ esac
             Some("1.0.0")
         );
         drop(run);
-        // A host restart rebuilds live state and probes again; it never replays
-        // an old update request or restores an invented Installing snapshot.
         let restarted = super::HarnessUpdateCoordinator::new(first.path(), registry);
         assert_eq!(
             restarted.status(HarnessId::ClaudeCode).phase,
@@ -5445,8 +5007,6 @@ esac
             let coordinator = coordinator.clone();
             async move { coordinator.apply(HarnessId::ClaudeCode).await }
         });
-        // The installed version is re-read before installing: a process spawn,
-        // which can take a while on a loaded machine.
         tokio::time::timeout(Duration::from_secs(10), async {
             while coordinator.status(HarnessId::ClaudeCode).phase != HarnessUpdatePhase::Installing
             {
@@ -5492,7 +5052,6 @@ esac
             tokio::task::yield_now().await;
         }
         coordinator.shutdown().await;
-        // Queued work must settle without needing the old checker to finish.
         let result = tokio::time::timeout(Duration::from_secs(1), applying)
             .await
             .unwrap()
@@ -5539,7 +5098,6 @@ esac
         ] {
             let path = std::path::Path::new(path);
             assert_eq!(super::claude_cask_channel(path).unwrap(), channel);
-            // Homebrew runs only on macOS and Linux.
             if cfg!(unix) {
                 assert_eq!(
                     super::claude_package_manager_command(path).as_deref(),
@@ -5555,8 +5113,6 @@ esac
             HarnessId::ClaudeCode,
             std::path::Path::new("/home/test/.local/bin/claude")
         ));
-        // A global npm install, with that prefix's own npm (an update needs
-        // it, and it shouldn't matter whether this machine has npm on PATH).
         let prefix = tempfile::tempdir().unwrap();
         let (modules, npm_bin) = if cfg!(windows) {
             (prefix.path().join("node_modules"), prefix.path().join("npm.cmd"))
@@ -5573,8 +5129,6 @@ esac
         assert!(super::can_apply_update(HarnessId::ClaudeCode, npm));
         assert_eq!(super::claude_cask_channel(npm), None);
         assert_eq!(super::claude_package_manager_command(npm), None);
-        // Outside the system's own folders: on Linux, /usr/bin is left to the
-        // package manager (a_system_package_is_left_to_the_system_package_manager).
         assert!(super::can_apply_update(
             HarnessId::Pi,
             std::path::Path::new("/opt/agents/bin/pi")
@@ -5675,8 +5229,6 @@ esac
             ))
             .is_none()
         );
-        // npm globals of a keg-only Node live inside the runtime's keg. Brew
-        // must never upgrade node@20 on behalf of the CLI installed with it.
         assert!(
             super::homebrew_package(std::path::Path::new(
                 "/opt/homebrew/Cellar/node@20/20.18.0/lib/node_modules/@openai/codex/bin/codex.js"
@@ -5689,7 +5241,6 @@ esac
             ))
             .is_none()
         );
-        // Formulae that vendor a Node package keep it under libexec.
         let gemini = super::homebrew_package(std::path::Path::new(
             "/usr/local/Cellar/gemini-cli/0.9.0/libexec/lib/node_modules/@google/gemini-cli/dist/index.js",
         ))
@@ -5705,14 +5256,12 @@ esac
         ] {
             assert!(super::homebrew_package(std::path::Path::new(unversioned)).is_none());
         }
-        // A leading dash would be read as a brew option.
         assert!(
             super::homebrew_package(std::path::Path::new(
                 "/opt/homebrew/Caskroom/--force/1.0.0/codex"
             ))
             .is_none()
         );
-        // brew would load these as local package files.
         for token in ["codex.rb", "codex.json"] {
             assert!(
                 super::homebrew_package(
@@ -5758,7 +5307,6 @@ esac
         );
     }
 
-    /// Serves `body` (or 404 for `None`) at every path, counting requests.
     #[cfg(unix)]
     async fn policy_server(
         body: Option<&'static str>,
@@ -5841,13 +5389,10 @@ esac
             held.message
         );
         assert!(!coordinator.automatic_update_ready(HarnessId::Grok));
-        // Fetched once per refresh window, not per check.
         coordinator.check_one(HarnessId::Grok).await.unwrap();
         assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), fetched);
         assert!(temp.path().join(super::COMPATIBILITY_CACHE).is_file());
 
-        // Offline next start: the cached policy still holds, and even an
-        // explicit update straight at the release is refused.
         let restarted =
             super::HarnessUpdateCoordinator::new(temp.path(), grok_fixture(temp.path()));
         restarted.mutate(HarnessId::Grok, |status| {
@@ -5882,10 +5427,8 @@ esac
             zeron_proto::HarnessCompatibilityStatus::Broken
         );
         assert_eq!(verdict.recommended_version.as_deref(), Some("1.0.3"));
-        // 1.0.41 isn't listed: still offered.
         assert_eq!(status.phase, HarnessUpdatePhase::Available);
 
-        // The policy is withdrawn (the file deleted): nothing is flagged.
         let (gone, _) = policy_server(None).await;
         coordinator.set_compatibility_feed(gone);
         coordinator.check_one(HarnessId::Grok).await.unwrap();
@@ -5980,7 +5523,6 @@ esac
                 .unwrap()
                 .contains("project's package manager")
         );
-        // mise installed by Homebrew must not become `brew upgrade mise`.
         assert!(!super::can_apply_update(
             HarnessId::Grok,
             std::path::Path::new("/home/u/.local/share/mise/shims/grok")
@@ -6013,14 +5555,11 @@ esac
         coordinator.shutdown().await;
     }
 
-    /// The owner a check found must still be the owner when the updater is
-    /// about to run, however long the wait for idle took.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_reinstall_during_the_idle_wait_refuses_to_run_the_updater() {
         use std::os::unix::fs::{PermissionsExt, symlink};
         let temp = tempfile::tempdir().unwrap();
-        // Under `node_modules`: an installer that waits for running chats.
         let script = |dir: &str| {
             let dir = temp.path().join(dir).join("node_modules");
             std::fs::create_dir_all(&dir).unwrap();
@@ -6045,7 +5584,6 @@ esac
             HarnessUpdatePhase::Available
         );
 
-        // A running session holds the provider, so the update waits.
         let session = registry.execution_lease(HarnessId::Grok).await;
         let apply = {
             let coordinator = coordinator.clone();
@@ -6063,8 +5601,6 @@ esac
         coordinator.shutdown().await;
     }
 
-    /// A different owner at the same path: the check's plan isn't what would
-    /// run now.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_plan_that_differs_from_the_checks_is_refused() {
@@ -6080,8 +5616,6 @@ esac
         coordinator.shutdown().await;
     }
 
-    /// Hermes follows Git commits its version doesn't show. An updater that
-    /// exits 0 and leaves it behind has not updated anything.
     #[cfg(unix)]
     #[tokio::test]
     async fn an_update_with_no_target_that_changes_nothing_is_not_updated() {
@@ -6106,9 +5640,6 @@ esac
         coordinator.shutdown().await;
     }
 
-    /// No release to compare with, and no verdict of its own (a Claude whose
-    /// channel its `doctor` won't say): a version that moved or an executable
-    /// that was rewritten is the only proof.
     #[cfg(unix)]
     #[tokio::test]
     async fn an_update_with_no_target_is_updated_only_when_the_install_moved() {
@@ -6152,10 +5683,6 @@ esac
         }
     }
 
-    /// A formula packaging an npm CLI is Homebrew's, not npm's; a global in a
-    /// Node keg is that Node's npm's; and a Cellar path with no brew beside it
-    /// proves nothing, so nothing runs (the CLI's own updater would write a
-    /// second copy).
     #[cfg(unix)]
     #[test]
     fn homebrew_owns_only_what_its_own_prefix_proves() {
@@ -6172,7 +5699,6 @@ esac
         );
         let plain = super::PlanContext::default();
 
-        // No brew at this prefix yet.
         assert!(super::update_plan(HarnessId::Opencode, &keg, plain).is_err());
         assert_eq!(
             super::manual_update_command(HarnessId::Grok, &keg, false).as_deref(),
@@ -6193,8 +5719,6 @@ esac
         assert!(matches!(plan, super::UpdatePlan::Package { .. }), "{}", plan.identity());
     }
 
-    /// A chat is running, and someone asks for the update: an installer that
-    /// keeps old files goes ahead now, without draining or holding up anyone.
     #[cfg(unix)]
     #[tokio::test]
     async fn an_update_someone_asked_for_goes_ahead_under_a_running_chat() {
@@ -6211,7 +5735,6 @@ esac
         assert_eq!(std::fs::read_to_string(temp.path().join("version")).unwrap(), "2.0.0\n");
         assert_eq!(coordinator.status(HarnessId::Grok).phase, HarnessUpdatePhase::Updated);
         assert_eq!(coordinator.status(HarnessId::Grok).wait_reason, None);
-        // The running chat was never told to wind down, and new ones can start.
         assert!(!coordinator.inner.registry.update_pending(HarnessId::Grok));
         let another = tokio::time::timeout(
             Duration::from_secs(2),
@@ -6223,7 +5746,6 @@ esac
         coordinator.shutdown().await;
     }
 
-    /// Automatic updates pick a quiet moment, whatever the installer.
     #[cfg(unix)]
     #[tokio::test]
     async fn an_automatic_update_still_waits_for_a_quiet_moment() {
@@ -6241,7 +5763,6 @@ esac
         coordinator.shutdown().await;
     }
 
-    /// An installer that replaces files waits even when asked, and its row says why.
     #[cfg(unix)]
     #[tokio::test]
     async fn an_installer_that_replaces_files_waits_and_says_why() {
@@ -6262,8 +5783,6 @@ esac
         coordinator.shutdown().await;
     }
 
-    /// The installers' verdicts, from what they were found to do to a running
-    /// process's files.
     #[cfg(unix)]
     #[test]
     fn which_installers_can_go_ahead_while_chats_run() {
@@ -6333,10 +5852,7 @@ esac
         );
         assert!(!super::can_apply_update(HarnessId::ClaudeCode, path));
     }
-    // ---- Updating through whatever owns the install ----
 
-    /// A Grok-shaped CLI whose updater fails the way npm's does (after
-    /// touching the install), for what a check does to the failure after.
     #[cfg(unix)]
     fn failing_cli_fixture() -> (tempfile::TempDir, super::HarnessUpdateCoordinator, PathBuf) {
         use std::os::unix::fs::PermissionsExt;
@@ -6369,10 +5885,6 @@ esac
         (temp, coordinator, executable)
     }
 
-    /// The reason an update failed stays on its row. Every view that opens
-    /// (`WatchHarnessUpdates`) re-checks a CLI whose binary changed, and the
-    /// failed updater had changed it: that check used to put the row back to
-    /// a bare "Available" within a second.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_failed_install_keeps_its_reason_through_the_checks_a_view_triggers() {
@@ -6384,7 +5896,6 @@ esac
         let failed = coordinator.status(HarnessId::Grok);
         assert_eq!(failed.phase, HarnessUpdatePhase::Failed);
 
-        // What a view opening does, then an explicit check.
         coordinator.recheck_changed_binaries().await;
         coordinator.check_one(HarnessId::Grok).await.unwrap();
         let after = coordinator.status(HarnessId::Grok);
@@ -6394,8 +5905,6 @@ esac
         coordinator.shutdown().await;
     }
 
-    /// Once the CLI did move (updated by hand, or by its own updater), the
-    /// old failure is gone.
     #[test]
     fn a_failure_is_kept_only_while_nothing_moved() {
         let mut prior = super::HarnessUpdateCoordinator::new(
@@ -6419,14 +5928,11 @@ esac
         assert!(super::kept_install_failure(&prior, "1.0.0", Some("2.0.0"), true).is_none());
     }
 
-    /// A device asking another to update waits at least as long as the
-    /// updater there may run.
     #[test]
     fn a_remote_update_is_waited_on_as_long_as_the_updater_runs() {
         assert!(super::APPLY_REPLY_DEADLINE > super::UPDATE_TIMEOUT);
     }
 
-    /// Hermes on a release channel says so in its own words.
     #[test]
     fn hermes_release_channel_verdicts_are_understood() {
         use super::{UpdateCheck, parse_hermes_update_check as parse};
@@ -6449,8 +5955,6 @@ esac
         assert!(error.contains("Not a git repository"), "{error}");
     }
 
-    /// An updater that asks something nobody can answer is stopped soon,
-    /// with its question as the reason, not left to its 30 minutes.
     #[cfg(unix)]
     #[tokio::test]
     async fn an_updater_sitting_on_a_question_is_stopped_with_it() {
@@ -6464,7 +5968,6 @@ esac
         .unwrap_err();
         assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
         assert!(error.contains("Proceed? (y/N)") && error.contains("nobody can answer"), "{error}");
-        // Output that only looks like a question, then more: not stopped.
         let output = super::run_command_output(
             std::path::Path::new("/bin/sh"),
             &["-c", "printf 'Continue? '; sleep 1; echo; echo done"],
@@ -6475,8 +5978,6 @@ esac
         assert!(output.ends_with("done"), "{output}");
     }
 
-    /// pnpm and bun find their global install through variables a Finder
-    /// launch doesn't have; the update hands them over.
     #[cfg(unix)]
     #[test]
     fn pnpm_and_bun_are_told_where_their_global_install_is() {
@@ -6500,7 +6001,6 @@ esac
             Some(std::fs::canonicalize(&pnpm_home).unwrap())
         );
         assert_eq!(env("npm_config_confirm_modules_purge").as_deref(), Some("false"));
-        // pnpm refuses unless its global bin is on PATH, too.
         assert_eq!(env("PATH"), env("PNPM_HOME"));
 
         let bun_bin = home.path().join("tools/bun/bin");
@@ -6520,7 +6020,6 @@ esac
         );
     }
 
-    /// A failure's line is what went wrong, not where to read more.
     #[test]
     fn a_failure_says_what_went_wrong_not_where_to_read_more() {
         assert_eq!(
@@ -6540,7 +6039,6 @@ esac
         assert_eq!(super::failure_summary("For help, run: x").as_deref(), Some("For help, run: x"));
     }
 
-    /// An updater's PATH entry goes ahead of the child's PATH.
     #[cfg(unix)]
     #[tokio::test]
     async fn an_owners_path_entry_goes_first() {
@@ -6555,8 +6053,6 @@ esac
         assert!(output.starts_with("/owner/bin:"), "{output}");
     }
 
-    /// Scoop's apps are known by their folder, and what's on offer is what
-    /// that Scoop's bucket has.
     #[test]
     fn a_scoop_app_is_known_by_its_folder_and_offers_its_buckets_release() {
         let root = tempfile::tempdir().unwrap();
@@ -6576,12 +6072,10 @@ esac
         assert_eq!(app.latest().as_deref(), Ok("2.1.320"));
         assert_eq!(app.command(), "scoop update claude-code");
         assert!(matches!(app.clone().plan(), Ok(super::UpdatePlan::Scoop(_))));
-        // A shim names the app's real path.
         assert_eq!(
             super::scoop_shim_target("path = \"C:\\Users\\me\\scoop\\apps\\x\\current\\x.exe\"\n"),
             Some(PathBuf::from("C:\\Users\\me\\scoop\\apps\\x\\current\\x.exe"))
         );
-        // For all users: an administrator's to update, with the command.
         let global = super::scoop_app_in(std::path::Path::new(
             "C:/ProgramData/scoop/apps/opencode/1.4.2/opencode.exe",
         ))
@@ -6592,8 +6086,6 @@ esac
         assert!(super::scoop_app_in(std::path::Path::new("/home/u/.local/bin/opencode")).is_none());
     }
 
-    /// Scoop 0.6 names its receipt `scoop-install.json` (older Scoop wrote
-    /// `install.json`, which it still reads): either says the bucket.
     #[test]
     fn a_scoop_receipt_is_read_under_either_name() {
         let root = tempfile::tempdir().unwrap();
@@ -6604,26 +6096,18 @@ esac
         std::fs::create_dir_all(scoop.join("buckets/main/bucket")).unwrap();
         std::fs::write(scoop.join("shims/scoop.cmd"), "").unwrap();
         std::fs::write(scoop.join("buckets/main/bucket/opencode.json"), r#"{"version":"1.19.5"}"#).unwrap();
-        // What Scoop 0.6.0 writes.
         std::fs::write(current.join("scoop-install.json"), r#"{"bucket":"main","architecture":"64bit"}"#).unwrap();
         let app = super::scoop_app_in(&current.join("opencode.exe")).unwrap();
         assert_eq!(app.latest().as_deref(), Ok("1.19.5"));
-        // The newer name wins over a stale older receipt beside it.
         std::fs::write(current.join("install.json"), r#"{"bucket":"gone","architecture":"64bit"}"#).unwrap();
         assert_eq!(app.latest().as_deref(), Ok("1.19.5"));
         std::fs::remove_file(current.join("scoop-install.json")).unwrap();
         std::fs::write(current.join("install.json"), r#"{"bucket":"main","architecture":"64bit"}"#).unwrap();
         assert_eq!(app.latest().as_deref(), Ok("1.19.5"));
-        // Installed from a pinned manifest (`scoop install opencode@1.19.0`):
-        // no bucket, and `scoop update` keeps it where it is.
         std::fs::write(current.join("scoop-install.json"), r#"{"url":"C:\\scoop\\workspace\\opencode.json","architecture":"64bit"}"#).unwrap();
         assert!(app.latest().unwrap_err().contains("which bucket"));
     }
 
-    /// Scoop's `scoop.cmd` shim turns every `"` in its arguments into `'`,
-    /// and a batch file's arguments are always quoted when Zeron runs one:
-    /// through the shim, Scoop is asked for `'update'`, which it doesn't know.
-    /// The root's own `scoop.ps1` is run instead, as the shim itself does.
     #[cfg(windows)]
     #[tokio::test]
     async fn scoop_is_asked_to_update_the_app_not_a_quoted_word() {
@@ -6635,9 +6119,7 @@ esac
         std::fs::create_dir_all(&current).unwrap();
         std::fs::create_dir_all(scoop.join("shims")).unwrap();
         let script = bin.join("scoop.ps1");
-        // Says what it was asked, and which root it was told.
         std::fs::write(&script, "Write-Output (($args -join ',') + ' in ' + $env:SCOOP)\r\n").unwrap();
-        // Scoop 0.6.0's shim, as `scoop` writes it.
         std::fs::write(
             scoop.join("shims/scoop.cmd"),
             format!(
@@ -6661,9 +6143,6 @@ esac
         assert_eq!(output, format!("update,opencode in {}", scoop.display()));
     }
 
-    /// Chocolatey's CLIs need an administrator, whichever agent: the exact
-    /// command, and never the CLI's own updater (which asks, or writes a
-    /// second copy).
     #[test]
     fn chocolatey_installs_say_the_exact_command_for_any_agent() {
         let path = std::path::Path::new("C:/ProgramData/chocolatey/lib/opencode/tools/opencode.exe");
@@ -6676,7 +6155,6 @@ esac
         assert!(why.contains("administrator") && why.contains("choco upgrade opencode -y"), "{why}");
     }
 
-    /// A distribution's package is root's: never its CLI's own updater.
     #[cfg(target_os = "linux")]
     #[test]
     fn a_system_package_is_left_to_the_system_package_manager() {
@@ -6686,9 +6164,6 @@ esac
         }
     }
 
-    /// Distributions often strip a CLI's own updater. That says nothing about
-    /// the package, so the row still says who updates it. `git` stands in:
-    /// it answers `version` like Grok, and has no `update`.
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn a_system_package_whose_own_check_fails_still_says_who_updates_it() {
@@ -6708,8 +6183,6 @@ esac
         assert!(status.manual_command.is_some());
     }
 
-    /// A tap's formula is upgraded by its full name, and only Homebrew's own
-    /// are looked up on formulae.brew.sh.
     #[cfg(unix)]
     #[test]
     fn a_taps_formula_goes_by_its_full_name() {
@@ -6727,7 +6200,6 @@ esac
         assert_eq!(super::homebrew_package(&keg.join("bin/opencode")).unwrap().tap, None);
     }
 
-    /// A brew that doesn't own the prefix it sits in doesn't get to upgrade it.
     #[cfg(unix)]
     #[tokio::test]
     async fn homebrew_proves_it_owns_the_prefix_before_it_is_trusted() {
@@ -6750,8 +6222,6 @@ esac
         coordinator.shutdown().await;
     }
 
-    /// Claude's native install is offered what its own feed has; Cursor's
-    /// release is read off its installer.
     #[cfg(unix)]
     #[test]
     fn native_installs_follow_their_own_release_feeds() {
@@ -6769,8 +6239,6 @@ esac
         assert!(matches!(provider(HarnessId::Cursor).latest, LatestSource::Cursor));
     }
 
-    /// A harness whose CLI is wherever a file says, as PATH resolution finds
-    /// a second copy that turns up ahead of the first.
     #[cfg(unix)]
     struct MovingHarness(PathBuf);
 
@@ -6808,8 +6276,6 @@ esac
         }
     }
 
-    /// An updater that writes a new copy elsewhere, which Zeron then finds
-    /// first, didn't update the copy that was asked about: not "Updated".
     #[cfg(unix)]
     #[tokio::test]
     async fn only_the_copy_that_was_updated_counts_as_updated() {
@@ -6842,8 +6308,6 @@ esac
         coordinator.shutdown().await;
     }
 
-    /// Windows: npm's `.cmd` shim is all PATH finds; its target says it's
-    /// that prefix's npm package.
     #[cfg(windows)]
     #[test]
     fn a_windows_npm_shim_belongs_to_its_prefixs_npm() {
@@ -6876,7 +6340,6 @@ mod winget_tests {
 
     const OPENCODE_WINGET_ID: &str = "SST.opencode";
 
-    // (Windows paths: only Windows reads them as paths.)
     #[cfg(windows)]
     const PACKAGE: &str = r"C:\Users\me\AppData\Local\Microsoft\WinGet\Packages\SST.opencode_Microsoft.Winget.Source_8wekyb3d8bbwe\opencode.exe";
 
@@ -6886,8 +6349,6 @@ mod winget_tests {
         assert_eq!(winget_package(Path::new(PACKAGE)).as_deref(), Some(OPENCODE_WINGET_ID));
     }
 
-    /// Any WinGet package, not only OpenCode's, read off its folder name
-    /// (`<id>_<source>`), however the path is spelled.
     #[test]
     fn a_winget_package_id_is_read_off_its_folder() {
         let id = |path: &str| winget_id_in(Path::new(path));
@@ -6947,14 +6408,11 @@ mod winget_tests {
     fn winget_upgrades_without_asking() {
         assert_eq!(
             winget_upgrade_args(OPENCODE_WINGET_ID).join(" "),
-            // `--exact`: else `--id` matches by substring, and SST.opencode
-            // also matches SST.OpenCodeDesktop ("multiple packages found").
             "upgrade --id SST.opencode --exact --silent --accept-package-agreements \
              --accept-source-agreements --disable-interactivity"
         );
     }
 
-    /// The question can arrive split across reads.
     #[tokio::test]
     async fn a_refusal_is_seen_across_reads() {
         use tokio::io::AsyncWriteExt as _;
@@ -6970,7 +6428,6 @@ mod winget_tests {
                 .write_all(b"aged by a package manager\n")
                 .await
                 .unwrap();
-            // Then waits, as the prompt does.
             tokio::time::sleep(Duration::from_secs(30)).await;
         });
         let mut tail = Vec::new();
@@ -6990,8 +6447,6 @@ mod winget_tests {
         writing.abort();
     }
 
-    /// A real process that asks and then waits: stopped at once, with a
-    /// reason, instead of at the timeout.
     #[tokio::test]
     async fn an_updater_that_asks_is_stopped_at_once() {
         let dir = tempfile::tempdir().unwrap();
@@ -7036,7 +6491,6 @@ mod winget_tests {
             error.contains("package manager that installed it"),
             "{error}"
         );
-        // Without the refusal it's the timeout that ends it.
         let error =
             run_command_output_watched(&script, &["upgrade"], Duration::from_secs(2), &[], &[])
                 .await

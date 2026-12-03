@@ -35,7 +35,6 @@ const signUp = async (...ids: string[]) => {
   for (const id of ids) await webhook("user.created", user(id));
 };
 
-/** Dev auth: the bearer is the user id. */
 const claim = (userId: string, username: unknown, extra: Record<string, unknown> = {}) =>
   SELF.fetch("https://edge.test/username", {
     method: "POST",
@@ -61,8 +60,6 @@ const readCard = (username: string) => SELF.fetch(`https://edge.test/cards/${use
 
 const directory = () => env.USER_DIRECTORY!.get(env.USER_DIRECTORY!.idFromName("users1"));
 
-/** An id whose scene differs between `from` (today's count by default) and
- * `scenes` scenes. */
 const idMovedBy = (scenes: number, prefix: string, from = CARD_SCENES): string => {
   for (let i = 0; ; i++) {
     const id = `${prefix}${i}`;
@@ -176,7 +173,6 @@ describe("claiming a username", () => {
       const insert = (username: string, userId: string) =>
         state.storage.sql.exec("INSERT INTO usernames (username, user_id, claimed_at) VALUES (?, ?, 1)", username, userId);
       expect(() => insert("dbheld", "user_db2")).toThrow(/UNIQUE/);
-      // A user's second live name, and names outside the rules.
       expect(() => insert("dbsecond", "user_db1")).toThrow(/UNIQUE/);
       expect(() => insert("DBHELD", "user_db2")).toThrow(/CHECK/);
       expect(() => insert("-dash", "user_db2")).toThrow(/CHECK/);
@@ -195,7 +191,6 @@ describe("claiming a username", () => {
     expect(res.headers.get("retry-after")).toBe("60");
     const blocked = await claim("user_limited", "limitedname");
     expect(blocked.status).toBe(429);
-    // Nobody else is held up.
     expect((await claim("user_unlimited", "limitedname")).status).toBe(200);
   });
 });
@@ -214,10 +209,8 @@ describe("deleted users", () => {
     expect(taken.status).toBe(409);
     expect(await taken.json()).toMatchObject({ error: "username_retired" });
 
-    // A late profile update changes nothing.
     await webhook("user.updated", user("user_retired", { updated_at: "2026-10-09T00:00:00.000Z" }));
     expect((await readCard("retiredname")).status).toBe(404);
-    // Nor can an operator put a name on a deleted user.
     expect((await admin("/admin/usernames/set", { userId: "user_retired", username: "otherghost" })).status).toBe(409);
   });
 });
@@ -282,7 +275,6 @@ describe("admin usernames", () => {
 
 describe("the public card", () => {
   it("exposes exactly the card's fields", async () => {
-    // After the beta, so the claim earns nothing (the V3 BETA tests below).
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(V3_BETA_CUTOFF_MS + 86_400_000);
     await webhook("user.created", user("user_public", { first_name: "Grace", last_name: "Hopper" }));
@@ -316,8 +308,6 @@ describe("the public card", () => {
     }
   });
 
-  /** The whole public contract. A field added to a card fails this test: add
-   * it here only once it's meant to be public. */
   const PUBLIC_FIELDS = ["username", "firstName", "userNumber", "joinedOn", "badges", "scene", "holo", "sky"];
   const BADGE_FIELDS = ["id", "name", "icon"];
 
@@ -328,7 +318,6 @@ describe("the public card", () => {
     await claim("user_fields", "fieldsholder");
 
     const fresh = await directory().card("fieldsholder");
-    // Twice: the first read fills the edge cache, the second is served from it.
     const first = await (await readCard("fieldsholder")).json();
     const cached = await (await readCard("fieldsholder")).json();
     const html = await (await SELF.fetch("https://edge.test/@fieldsholder")).text();
@@ -363,7 +352,6 @@ describe("the public card", () => {
     };
     for (const prefix of ["/cards/", "/@"]) {
       const names = ["neverclaimed404", "gone404", "cleared404", "released404", "renamed404", "x", "bad%20name"];
-      // Uncached and cached alike.
       for (let pass = 0; pass < 2; pass++) {
         const answers = await Promise.all(names.map((n) => answer(`${prefix}${n}`)));
         expect(answers[0]!.status).toBe(404);
@@ -377,6 +365,9 @@ describe("the public card", () => {
     await claim("user_limit_read", "limitread");
     const read = (ip: string, path = "/cards/limitread") =>
       SELF.fetch(`https://edge.test${path}`, { headers: { "cf-connecting-ip": ip } });
+    const windowMs = 60_000;
+    const left = windowMs - (Date.now() % windowMs);
+    if (left < 25_000) await new Promise((resolve) => setTimeout(resolve, left + 100));
     const statuses = [];
     for (let i = 0; i < 60; i++) statuses.push((await read("203.0.113.7", i % 2 ? "/cards/limitread" : `/@probe${i}`)).status);
     expect(statuses.filter((s) => s === 429)).toEqual([]);
@@ -387,7 +378,7 @@ describe("the public card", () => {
     expect(await blocked.json()).toEqual({ error: "rate_limited" });
     expect((await read("203.0.113.7", "/@limitread/player")).status).toBe(429);
     expect((await read("198.51.100.9")).status).toBe(200);
-  });
+  }, 90_000);
 
   it("answers 404 for a name no one holds, and for one that can't be", async () => {
     for (const path of ["/cards/nobodyatall", "/cards/x", "/cards/a%20b", "/cards/", "/cards/a/b"]) {
@@ -450,8 +441,6 @@ describe("the card's page", () => {
     const res = await SELF.fetch("https://edge.test/@xssholder");
     const html = await res.text();
     expect(html).not.toContain("<script>alert");
-    // The page's own scripts and no other: the data block and the page's
-    // module (apps/card-web/site/pages.mjs); the name can't add one.
     expect(html.match(/<script/g)).toHaveLength(2);
     expect(html.match(/<\/script>/g)).toHaveLength(2);
     expect(html).toContain('<script type="module" src="https://edge.test/card/card-page.js"></script>');
@@ -478,7 +467,6 @@ describe("a card over time", () => {
     const before = await (await readCard("earlymember")).json();
     expect(before).toMatchObject(deriveCard(early, CARD_SCENES));
 
-    // The manifest grows: new claims see more scenes, the old card doesn't.
     const grown = CARD_SCENES + 4;
     expect(await directory().claimUsername(late, "latemember", grown)).toMatchObject({ card: { scene: deriveCard(late, grown).scene } });
     expect(deriveCard(late, grown).scene).not.toBe(deriveCard(late, CARD_SCENES).scene);
@@ -517,9 +505,7 @@ describe("a card over time", () => {
     expect(Object.keys((await (await readCard("facepick")).json()) as object)).toEqual([
       "username", "firstName", "userNumber", "joinedOn", "badges", "scene", "holo", "sky"
     ]);
-    // A rename keeps the pick.
     expect(await (await admin("/admin/usernames/set", { userId: id, username: "facepick2" })).json()).toMatchObject({ scene: 2, holo: "glyph" });
-    // Null puts each back to the seed's.
     expect(await (await admin("/admin/usernames/face", { userId: id, scene: null, holo: null })).json()).toMatchObject({
       scene: seeded.scene,
       holo: seeded.holo
@@ -535,15 +521,12 @@ describe("a card over time", () => {
     const id = idMovedBy(26, "user_at20", 20);
     const fresh = idMovedBy(26, "user_at21", 20);
     await signUp(id, fresh);
-    // Claimed before the bump, stored at 20.
     await directory().claimUsername(id, "claimedat20", 20);
     const face = deriveCard(id, 20);
     expect(face.scene).not.toBe(deriveCard(id, 26).scene);
     expect(await (await readCard("claimedat20")).json()).toMatchObject(face);
-    // Today's routes pass 26; the stored 20 wins, through a rename too.
     expect(await (await claim(id, "claimedat20")).json()).toMatchObject(face);
     expect(await (await admin("/admin/usernames/set", { userId: id, username: "claimedat20b" })).json()).toMatchObject(face);
-    // A claim made now draws from all 26.
     expect(await (await claim(fresh, "claimedat21")).json()).toMatchObject(deriveCard(fresh, 26));
   });
 
@@ -588,7 +571,6 @@ describe("V3 BETA", () => {
     expect(((await (await claim("user_v3out", "v3outside")).json()) as { badges: unknown[] }).badges).toEqual([]);
     expect(await badgesOf("v3inside")).toEqual([V3]);
     expect(await badgesOf("v3outside")).toEqual([]);
-    // Dated by the claim, which the directory keeps.
     expect(await listed("user_v3in")).toMatchObject({
       firstClaimedAt: "2026-11-05T08:59:59.000Z",
       badges: [{ id: "v3-beta", grantedAt: V3_BETA_CUTOFF_MS - SECOND }]
@@ -607,13 +589,11 @@ describe("V3 BETA", () => {
     expect((await claim("user_v3keep", "keeperthree")).status).toBe(200);
     expect(await badgesOf("keeperthree")).toEqual([V3]);
     await admin("/admin/usernames/clear", { userId: "user_v3keep", release: true });
-    // The released name goes to someone else, who claims after the cutoff.
     expect((await claim("user_v3taker", "keeperthree")).status).toBe(200);
     expect(await badgesOf("keeperthree")).toEqual([]);
     expect((await claim("user_v3keep", "keeperfour")).status).toBe(200);
     expect(await badgesOf("keeperfour")).toEqual([V3]);
     expect(await listed("user_v3keep")).toMatchObject({ firstClaimedAt: new Date(V3_BETA_CUTOFF_MS - HOUR).toISOString() });
-    // And through a restart, which backfills.
     await runInDurableObject(directory(), (_instance: UserDirectory, state) => {
       expect(new UserDirectory(state, env as never).card("keeperfour")?.badges).toEqual([V3]);
     });
@@ -632,7 +612,6 @@ describe("V3 BETA", () => {
       expect(res.status).toBe(409);
       expect(await res.json()).toMatchObject({ error: "earned_badge" });
     }
-    // Granting to a listed user awards it only if they earned it.
     expect(await (await admin("/admin/badges/grant", { badgeId: "v3-beta", userIds: ["user_v3late"] })).json()).toEqual({ granted: 0 });
     expect(await badgesOf("latecomer")).toEqual([]);
     const defined = ((await (await admin("/admin/badges")).json()) as { badges: { id: string; name: string }[] }).badges;
@@ -646,16 +625,13 @@ describe("V3 BETA", () => {
     expect(await badgesOf("waivedone")).toEqual([V3]);
     const revoke = await admin("/admin/badges/revoke", { badgeId: "v3-beta", userIds: ["user_v3waived"] });
     expect(await revoke.json()).toEqual({ revoked: 1 });
-    // Read the stored grants: public cards are cached for up to a minute.
     const held = async () => (await listed("user_v3waived")).badges.map((b) => b.id);
     expect(await held()).toEqual([]);
-    // A rename (which re-runs the award) and a restart (which backfills) keep it off.
     await admin("/admin/usernames/set", { userId: "user_v3waived", username: "waivedtwo" });
     expect(await held()).toEqual([]);
     await runInDurableObject(directory(), (_instance: UserDirectory, state) => {
       expect(new UserDirectory(state, env as never).card("waivedtwo")?.badges).toEqual([]);
     });
-    // Granting lifts the waiver and awards it, dated by the claim.
     const grant = await admin("/admin/badges/grant", { badgeId: "v3-beta", userIds: ["user_v3waived"] });
     expect(await grant.json()).toEqual({ granted: 1 });
     expect(await held()).toEqual(["v3-beta"]);
@@ -691,12 +667,10 @@ describe("V3 BETA", () => {
   });
 
   it("judges names claimed before claim times were stored by their first name", async () => {
-    // Before the cutoff: the deploy that adds the column.
     at(V3_BETA_CUTOFF_MS - 2 * 86_400_000);
     const stub = env.USER_DIRECTORY!.get(env.USER_DIRECTORY!.idFromName("legacy-v3"));
     await runInDurableObject(stub, (_instance: UserDirectory, state) => {
       const sql = state.storage.sql;
-      // The directory as it was: no first claims, no V3 BETA.
       sql.exec("DELETE FROM user_badges");
       sql.exec("DELETE FROM badges");
       sql.exec("ALTER TABLE users DROP COLUMN first_claimed_at");
@@ -722,11 +696,9 @@ describe("V3 BETA", () => {
       const name = (username: string, userId: string, claimedAt: number, retired = false) =>
         sql.exec("INSERT INTO usernames (username, user_id, claimed_at, retired_at) VALUES (?, ?, ?, ?)", username, userId, claimedAt, retired ? claimedAt + 1 : null);
       name("early", "user_early", V3_BETA_CUTOFF_MS - SECOND);
-      // Renamed past the cutoff: the first, retired, name counts.
       name("typoed", "user_renamed", V3_BETA_CUTOFF_MS - HOUR, true);
       name("renamed", "user_renamed", V3_BETA_CUTOFF_MS + HOUR);
       name("oncutoff", "user_cutoff", V3_BETA_CUTOFF_MS);
-      // user_released: an operator released their only name; card_scenes stays.
       name("gonename", "user_gone", V3_BETA_CUTOFF_MS - HOUR, true);
 
       const directory = new UserDirectory(state, env as never);
@@ -737,12 +709,10 @@ describe("V3 BETA", () => {
       expect(byId.get("user_early")).toMatchObject({ firstClaimedAt: "2026-11-05T08:59:59.000Z", badges: [{ id: "v3-beta", grantedAt: V3_BETA_CUTOFF_MS - SECOND }] });
       expect(byId.get("user_renamed")).toMatchObject({ firstClaimedAt: "2026-11-05T08:00:00.000Z", badges: [{ id: "v3-beta" }] });
       expect(byId.get("user_cutoff")).toMatchObject({ firstClaimedAt: "2026-11-05T09:00:00.000Z", badges: [] });
-      // Held a name at some point before now, which is before the cutoff.
       expect(byId.get("user_released")).toMatchObject({ firstClaimedAt: new Date(Date.now()).toISOString(), badges: [{ id: "v3-beta" }] });
       expect(byId.get("user_gone")?.badges).toEqual([]);
       expect(byId.get("user_never")).toMatchObject({ firstClaimedAt: null, badges: [] });
 
-      // Again: nothing changes, nothing doubles.
       const again = new UserDirectory(state, env as never);
       expect(again.listBadges().find((b) => b.id === "v3-beta")?.holders).toBe(3);
       expect(again.list().find((u) => u.userId === "user_early")?.firstClaimedAt).toBe("2026-11-05T08:59:59.000Z");

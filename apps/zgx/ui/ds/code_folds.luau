@@ -1,34 +1,15 @@
--- Where a file folds: the regions a code editor's gutter offers, found from
--- its shape, not parsed. Indentation says most of it: a line with deeper
--- lines under it opens a region, which the next line back at its depth ends.
--- A closer there (a }, an `end`, a </div>) goes with it, so a folded function
--- reads `fn add(a, b) { ⋯ }`; a closer that opens again (`} else {`) stays
--- out, the head of a region of its own. Runs of comments and of imports fold
--- too, three lines or more, and a Markdown file folds by its headings.
---
--- `Folds.scan(text, language, comment, pause)` walks a file once, about half
--- a microsecond a line, and gives the regions in order, each `{ first, last,
--- closer }`: lines from 1, `closer` what the folded line ends with. `pause`, if
--- given, is called every few hundred lines (a coroutine yields there, so a
--- long file never holds up a frame).
-
 local M = {}
 
 export type Region = {
 	first: number,
 	last: number,
-	-- The closing line's text, trimmed, when `last` is one.
 	closer: string?,
 }
 
--- Runs shorter than this stay open: two imports aren't worth a control.
 local RUN = 3
--- How wide a tab counts, comparing depths.
 local TAB = 4
--- Lines between calls to `pause`.
 local STRIDE = 256
 
--- Words that end a block, at the start of a line.
 local WORDS: { [string]: boolean } = {
 	["end"] = true,
 	["until"] = true,
@@ -40,14 +21,11 @@ local WORDS: { [string]: boolean } = {
 	["esac"] = true,
 }
 
--- Whether a line (from its first character) closes what is open.
 local function closes(body: string): boolean
 	local b = string.byte(body, 1)
-	-- } ) ]
 	if b == 125 or b == 41 or b == 93 then
 		return true
 	end
-	-- </
 	if b == 60 and string.byte(body, 2) == 47 then
 		return true
 	end
@@ -55,7 +33,6 @@ local function closes(body: string): boolean
 	return word ~= nil and WORDS[word] == true
 end
 
--- Whether a line ends opening something, so the block goes on under it.
 local function opens(body: string): boolean
 	local last = string.match(body, "(%S)%s*$")
 	if last == "{" or last == "(" or last == "[" or last == ":" then
@@ -70,7 +47,6 @@ local function trimmed(s: string): string
 	return (string.gsub(s, "%s+$", ""))
 end
 
--- Lines an import run is made of.
 local function imports(body: string): boolean
 	local word = string.match(body, "^[%a#_]+")
 	return word == "use"
@@ -83,7 +59,6 @@ local function imports(body: string): boolean
 		or (word == "const" and string.find(body, "=%s*require%(") ~= nil)
 end
 
--- A Markdown file: each heading to the next of its level or above.
 local function headings(text: string, pause: (() -> ())?): { Region }
 	local out: { Region } = {}
 	local open: { { level: number, line: number } } = {}
@@ -127,14 +102,11 @@ function M.scan(text: string, language: string?, comment: string?, pause: (() ->
 		return headings(text, pause)
 	end
 	local out: { Region } = {}
-	-- What is open, deepest last: each a line and its depth.
 	local lines: { number } = {}
 	local depths: { number } = {}
 	local top = 0
 	local line = 0
-	-- The last line with anything on it.
 	local last = 0
-	-- The run of comments or imports going on: its kind, start, depth, end.
 	local run_kind: string? = nil
 	local run_first, run_depth, run_last = 0, 0, 0
 	local function end_run()
@@ -149,7 +121,6 @@ function M.scan(text: string, language: string?, comment: string?, pause: (() ->
 		if pause and line % STRIDE == 0 then
 			pause()
 		end
-		-- (gmatch types its second capture as optional; it always matches.)
 		if body == nil or body == "" then
 			continue
 		end
@@ -169,8 +140,6 @@ function M.scan(text: string, language: string?, comment: string?, pause: (() ->
 		if kind then
 			run_last = line
 		end
-		-- What this line is no deeper than ends here. A closer at the depth
-		-- of what it closes goes with it, unless it opens again.
 		local closer = closes(body)
 		while top > 0 and depths[top] >= depth do
 			local first = lines[top]
@@ -200,7 +169,6 @@ function M.scan(text: string, language: string?, comment: string?, pause: (() ->
 	table.sort(out, function(a: Region, b: Region): boolean
 		return a.first < b.first
 	end)
-	-- One region a line: the outer of two starting together.
 	local kept: { Region } = table.create(#out) :: { Region }
 	for _, r in out do
 		local prior = kept[#kept]

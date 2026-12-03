@@ -1,9 +1,3 @@
--- Themes as src/themes.rs lists them, for fixtures (ui/themes_fixture.luau,
--- ui/templates_fixture.luau, the gallery's Themes page): a few of Zeron's
--- built in, their seeds as crates/theme builtins.rs has them; Ledger's own
--- (a template's theme.luau, dark only); and what src/themes.rs makes of
--- tests/fixtures/themes/Harbor Night.json.
-
 local M = {}
 
 M.BUILTIN = {
@@ -27,7 +21,6 @@ M.ENTRIES = {
 	{ id = "template-ledger", name = "Ledger Ink", source = "template", template = "ledger", variants = { "template-ledger-dark" } },
 }
 
--- Ledger's theme.luau, as it's written.
 M.LEDGER_FILE = {
 	name = "Ledger Ink",
 	dark = { background = "#2e3440", raised = "#434c5e", text = "#d8dee9", muted = "#aeb6c4", faint = "#7f899b", accent = "#88c0d0", danger = "#bf616a", warning = "#ebcb8b", success = "#a3be8c", syntax = { "#616e88", "#81a1c1", "#a3be8c", "#b48ead", "#8fbcbb", "#88c0d0", "#d08770", "#d8dee9", "#aeb6c4", "#81a1c1", "#8fbcbb", "#bf616a" } },

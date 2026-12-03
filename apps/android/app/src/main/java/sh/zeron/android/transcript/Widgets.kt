@@ -80,7 +80,6 @@ import uniffi.zeron_core.Widget
 import uniffi.zeron_core.WidgetKind
 import kotlin.math.max
 
-/** Native affordances Rust positioned in the row (or one of its scrollers). */
 @Composable
 fun RowWidgets(state: TranscriptState, model: RowModel, scroller: UInt?, palette: TranscriptPalette, actions: TranscriptActions) {
     val d = model.display
@@ -139,7 +138,6 @@ private fun Widget(state: TranscriptState, model: RowModel, w: Widget, palette: 
     }
 }
 
-/** A subagent card's tap target: a wash over the painted card while pressed. */
 @Composable
 private fun SubagentCard(kind: WidgetKind.Subagent, palette: TranscriptPalette, onOpen: (String) -> Unit) {
     val interaction = remember { MutableInteractionSource() }
@@ -158,7 +156,6 @@ private fun SubagentCard(kind: WidgetKind.Subagent, palette: TranscriptPalette, 
     )
 }
 
-/** A button the app acts on (an error card's "Log in"). */
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 private fun ActionButton(label: String, palette: TranscriptPalette, onClick: () -> Unit) {
@@ -215,7 +212,6 @@ private fun CopyButton(payload: String, palette: TranscriptPalette) {
     }
 }
 
-/** Tail-of-turn indicator: the expressive loading shape + "Working…" and elapsed time. */
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 private fun WorkingIndicator(sinceMs: Long?, streaming: Boolean, palette: TranscriptPalette) {
@@ -248,12 +244,9 @@ fun elapsed(secs: Long): String = when {
     else -> "${secs / 3600}h ${(secs % 3600) / 60}m"
 }
 
-/** Desktop tool/file icons (rasterized SVGs); unknown names draw nothing. */
 @Composable
 private fun AssetIcon(name: String, tint: Color) {
     val context = LocalContext.current
-    // `brand:<harness>`: a provider's logo (a sender caption's, a switch
-    // seam's); marks with a color of their own keep it.
     if (name.startsWith("brand:")) {
         return BoxWithConstraints(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
             HarnessMark(name.removePrefix("brand:"), minOf(maxWidth, maxHeight), tint = tint)
@@ -261,12 +254,10 @@ private fun AssetIcon(name: String, tint: Color) {
     }
     when (name) {
         "square", "checkmark.square.fill" -> return TaskBox(name != "square", tint)
-        // A sender caption's chat whose provider isn't known.
         "bubble.left" -> return ZIcon(ZIcons.Chat, null, Modifier.fillMaxSize(), tint = tint)
         "arrow.triangle.branch" -> return ZIcon(ZIcons.Branch, null, Modifier.fillMaxSize(), tint = tint)
         "exclamationmark.triangle" -> return ZIcon(ZIcons.Warning, null, Modifier.fillMaxSize(), tint = tint)
         "questionmark.bubble" -> return ZIcon(ZIcons.Chat, null, Modifier.fillMaxSize(), tint = tint)
-        // Prompt chips: image attachments, skills, slash commands.
         "photo" -> return ZIcon(ZIcons.Gallery, null, Modifier.fillMaxSize(), tint = tint)
         "wand.and.stars" -> return ZIcon(ZIcons.Magic, null, Modifier.fillMaxSize(), tint = tint)
         "command" -> return ZIcon(ZIcons.Command, null, Modifier.fillMaxSize(), tint = tint)
@@ -281,7 +272,6 @@ private fun AssetIcon(name: String, tint: Color) {
     )
 }
 
-/** A markdown task checkbox: a rounded square, filled with a check when done. */
 @Composable
 private fun TaskBox(checked: Boolean, tint: Color) {
     Box(
@@ -323,7 +313,6 @@ private fun RemoteImage(reference: String, w: Widget, actions: TranscriptActions
     ) {
         image?.let { Image(it, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop) }
             ?: Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surfaceContainerHigh))
-        // Still being escorted to the host: a scrim and a wavy ring that fills with the transfer.
         val p = if (pending) progress() else null
         androidx.compose.animation.AnimatedVisibility(p != null, enter = fadeIn(), exit = fadeOut()) {
             Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.38f)), contentAlignment = Alignment.Center) {
@@ -346,7 +335,6 @@ private fun RemoteImage(reference: String, w: Widget, actions: TranscriptActions
     }
 }
 
-/** The activity rail of an expanded tool group: trunk, elbows, branches. */
 @Composable
 private fun ToolRail(r: WidgetKind.ToolRail, color: Color) {
     val d = LocalDensity.current.density
@@ -370,7 +358,6 @@ private fun ToolRail(r: WidgetKind.ToolRail, color: Color) {
     }
 }
 
-/** Shimmer over the live group's title: its runs re-drawn brighter through a moving band. */
 @Composable
 private fun Shimmer(state: TranscriptState, model: RowModel, w: Widget, palette: TranscriptPalette) {
     val d = LocalDensity.current.density

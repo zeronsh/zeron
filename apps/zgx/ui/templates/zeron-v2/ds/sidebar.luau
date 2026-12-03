@@ -1,36 +1,3 @@
--- Zeron's sidebar: what you're working on, and what needs you. New chat
--- and search at the top; pinned sessions; each project's sessions under it;
--- you at the foot.
---
--- Two densities, as Zeron's: compact (a line a session: its glyph, its
--- title, its time) and regular (a second line under the title: its agent,
--- device and branch). Collapsed, it slides away whole; its rail, if the app
--- shows one (`island = true`), floats at the window's bottom left.
---
--- One frame for all of it: every row has a leading slot (30 points, at the
--- same place at any width) for its glyph, and its words beside it.
--- Collapsing narrows the sidebar and each row to that slot, so nothing that
--- stays moves: the words slide under its edge (they keep their width, so
--- nothing re-truncates on the way), sessions fold into their project, and
--- each project's tile takes a badge for its most pressing session; a tile
--- opens its sessions beside the rail. Changing density grows each row and
--- fades its second line in under the first, on the same ease.
---
--- A session's slot says which agent it is; its corner, its state (the
--- working ring, a question waiting on you, an approval, a failure, work done
--- you haven't seen: its glyph, in its hue, its name a tooltip) or, with none, how long
--- ago it moved. Sessions in a state stand out; idle ones recede. Under the
--- pointer the corner becomes its archive button. Collapsed (no corner to
--- see), the slot says the state instead. Text that doesn't fit fades out.
---
--- `Sidebar { compact = state, collapsed = state, selected = state, pinned = { … }, projects = { … }, user = { … } }`
---
--- Its data may change: `projects` (and `pinned`) may be a state or a
--- function, read as it changes. Every row is its session's (or group's)
--- for as long as it is there: a session's state, title or time moving
--- reaches its row in place, and one coming or going moves the rest aside,
--- each row keeping its node (its hover, a menu open on it).
-
 local tree_line = require("@self/tree_line")
 local Icon = require("@self/icon")
 local Mark = require("@self/mark")
@@ -50,8 +17,6 @@ local ToggleButton = require("@self/toggle_button")
 local ContextMenu = require("@self/context_menu")
 local motion = require("@self/motion")
 local locale = require("@self/locale")
--- A session's row, its corner, its group's header and pager: shared with
--- every other list of sessions (the panel home's).
 local SessionRow = require("@self/session_row")
 local People = require("@self/people")
 local EditorMenu = require("@self/editor_menu")
@@ -60,239 +25,99 @@ export type Session = {
 	id: string,
 	title: string,
 	status: status.Kind?,
-	-- When it last moved: a time (`os.time()` seconds, shown compactly: 5m,
-	-- 3h, 1d, 2w), or text as it should read.
 	time: (number | string)?,
 	agent: Mark.Name?,
-	-- Regular's second line: where it runs and on what.
 	device: string?,
 	branch: string?,
-	-- Subagents and side chats working under it (Zeron's "● N" pill beside
-	-- its corner).
 	subagents: number?,
-	-- Its pull request: a badge beside its corner.
 	pr: PullRequest?,
-	-- When it was made (as `time`), for sorting by it.
 	created: (number | string)?,
-	-- The Activity view's (`activity` on): the shelf it's on ("working",
-	-- "asleep"; nil, the list itself), and its place there (higher, nearer
-	-- the top).
 	shelf: string?,
 	rank: number?,
-	-- An archived one's project, by its id (the rest are under theirs).
 	project: string?,
 }
 export type PullRequest = { number: number, state: ("open" | "merged" | "closed" | "draft")?, title: string? }
--- (`src`: its own artwork, a picture chosen for it or its favicon, in place
--- of its initial and hue; `emoji`: a chosen emoji, on a wash of its hue.)
--- (`icon`: a group that is no folder, the chats in none, drawn as that
--- glyph on a quiet wash in place of an initial on a hue.)
--- (`empty`: the caller's word that it has no sessions but archived ones.
--- Grouped by project first, those are listed after the rest, folded into
--- one row of their own ("21 empty projects"), closed until it's opened;
--- `details.empty_projects` off, not listed at all. A project with none at
--- all, just added, isn't: a new chat starts in it. `unused` says so, and it's
--- listed with the rest, until `details.empty_projects` is off.)
 export type Project = { id: string, name: string, hue: string?, src: string?, emoji: string?, icon: string?, empty: boolean?, unused: boolean?, sessions: { Session } }
--- You: your name, and an id your avatar is drawn from.
 export type User = { id: string?, name: string, avatar: string? }
--- How its sessions are grouped (Zeron's Organize), as a key: its levels
--- in order, outermost first ("project", "device", "project>device",
--- "device>project"), or "none", one list (ds/session_row `levels`). The
--- view's own state holds the levels as a list (`{ "project", "device" }`;
--- an old single choice, "project", reads as its one level).
 export type Organize = string
--- Which of a session's details show (Zeron's Show): its branch and where it
--- runs (regular's second line), its pull request, its harness (the agent's
--- mark leading the row), its project's icon (beside its title, where the
--- group isn't its project already).
 export type Details = {
 	branch: State<boolean>,
 	pr: State<boolean>,
 	harness: State<boolean>,
 	project_icon: State<boolean>,
 	location: State<boolean>,
-	-- The Archived shelf at the list's end (Zeron's "Show archived"), where
-	-- the caller has one.
 	archived: State<boolean>?,
-	-- A project filter over the list (Zeron's), where the caller has one.
 	project_filter: State<boolean>?,
-	-- The empty projects' fold at the end of the projects (those it says
-	-- are `empty`): listed there, or (off) not at all. On unless the caller
-	-- says.
 	empty_projects: State<boolean>?,
-	-- A folded group (or Pinned, or a section of yours) still lists its
-	-- sessions in a state (working, asking, done unseen: those whose corner
-	-- shows a glyph), each leaving as it settles. On unless the caller says.
 	keep_active: State<boolean>?,
 }
--- How grouped sessions are ordered (Zeron's Sort): the most recently
--- updated first, or the most recently made. (Pinned and sections keep the
--- order they were put in.)
 export type Sort = "updated" | "created"
--- A section of your own: its name, and its sessions (by id) in the order
--- they were put there.
 export type Section = { id: string, name: string, sessions: { string } }
--- Where sessions are put by hand, in order: pinned, and each section. A
--- session is in one place at most; put in one, it leaves its group.
 export type Places = { pinned: { string }, sections: { Section } }
--- What may change: a list as it is, or read through a state or a function.
 export type Live<T> = T | State<T> | () -> T
 export type Props = {
-	-- Compact (a line a session) or regular (two).
 	compact: State<boolean>,
-	-- Its view options (the "…" at its top opens them); each its own by
-	-- default. Its rail and it share them when given the same.
 	organize: State<any>?,
-	-- Both levels in the view menu's order (its rows' handles reorder them;
-	-- Organize is those on, in it): `{ "project", "device" }` by default.
 	organize_order: State<{ string }>?,
 	sort: State<Sort>?,
 	details: Details?,
-	-- Where sessions are put by hand (dragged, or a section made): pinned,
-	-- and custom sections. By default, `pinned`'s and none.
 	places: State<Places>?,
-	-- This device's name: first among the devices, a laptop (the rest are
-	-- remote).
 	here: Live<string?>?,
-	-- Collapsed, it goes (sliding away whole); `island = true` is its rail
-	-- instead: a floating island of its icons, shown while it's collapsed
-	-- (placed by the app over the page, at the window's bottom left).
 	collapsed: State<boolean>,
-	-- The most it may take (the window's fit, short of room): it narrows to
-	-- this before it's hidden, laying its rows out within it.
 	limit: (() -> number)?,
-	-- Whether a change of width now should follow at once, not ease (the
-	-- window being resized).
 	direct: (() -> boolean)?,
-	-- The sessions haven't been heard yet: none isn't "none" until they have.
 	loading: (() -> boolean)?,
 	island: boolean?,
-	-- Its width open (dragging its edge resizes it, 242 to 400).
 	width: State<number>?,
 	selected: State<string?>,
 	pinned: Live<{ Session }>?,
 	projects: Live<{ Project }>,
-	-- (A state or a function for an account that arrives or changes.)
 	user: Live<User>?,
-	-- Room left at its top for a title bar laid over it (the window's
-	-- buttons): it runs to the window's top edge, its hairline with it.
 	top: number?,
-	-- A new chat: from the top (no project), or a project's header (its id);
-	-- from a device's header inside a project's (or a project's inside a
-	-- device's), on that device too (its name, as the sessions have it).
 	on_new: ((project: string?, device: string?) -> ())?,
 	on_search: (() -> ())?,
-	-- Plugins' pages ("pages.add"), each a row under Search: `{ plugin, id,
-	-- title, icon? }` as a state of a list, and what choosing one does.
 	pages: State<{ any }>?,
 	on_page: ((page: any) -> ())?,
 	on_archive: ((id: string) -> ())?,
-	-- The Activity view: on, one list of what needs you (each session by its
-	-- `rank`, those on a `shelf` left out), pinned above it, and at its foot
-	-- its shelves, folded until opened: Working, Asleep (as the sessions say)
-	-- and Archived (`archived`). How it groups, sorts and sections stands
-	-- aside meanwhile. Its settings open from the view menu
-	-- (`on_activity_settings`).
 	activity: State<boolean>?,
 	on_activity_settings: (() -> ())?,
-	-- You, at its foot, chosen (your profile), and whether your profile is
-	-- open (the row shows chosen).
 	on_user: (() -> ())?,
 	user_open: (() -> boolean)?,
-	-- Settings, its button beside you: a toggle (open, it closes them), on
-	-- while they're open.
 	on_settings: (() -> ())?,
 	settings_open: (() -> boolean)?,
-	-- How its view stands, kept by the caller so a sidebar made again (the
-	-- scripts reloaded, its module replaced) comes back as it was: where its
-	-- list is scrolled, and what's folded (sections, groups, Pinned).
 	offset: State<number>?,
 	folded: State<{ [string]: boolean }>?,
-	-- The groups showing all their sessions (by group key), past the first
-	-- few a group shows ("Show N more"). Kept by the caller for as long as
-	-- it likes (the app: until it quits).
 	expanded: State<{ [string]: boolean }>?,
-	-- Written: the sessions its list shows, in its order (those folded away
-	-- left out), what ⌘1–9 and the next and previous session go by.
 	order: State<{ string }>?,
-	-- Whether the first nine of those wear their jump's keys (⌘1–⌘9) in
-	-- place of their corner: while ⌘ is held alone (the caller's to say).
 	jump_hints: (() -> boolean)?,
-	-- Archived sessions (the most recently moved first), for the Archived
-	-- shelf when `details.archived` is on; a row's Unarchive.
 	archived: Live<{ Session }>?,
-	-- Every project a session may be of, listed now or not: an archived
-	-- one's, for its row to show (its `project`).
 	known: Live<{ Project }>?,
 	on_unarchive: ((id: string) -> ())?,
-	-- A session renamed in its row (Zeron's inline rename): which one is
-	-- being renamed (a double click on its row starts it; the caller may
-	-- too), and the name it's given (trimmed, changed, not empty).
 	renaming_session: State<string?>?,
 	on_rename: ((id: string, title: string) -> ())?,
-	-- A session's card, its row rested on (its id and the row's box in the
-	-- window, to stand beside); nil, put away. (Zeron's hover card: the
-	-- caller draws it, over the window, ds.SessionCard.)
 	on_card: ((card: { id: string, x: number, y: number, w: number, h: number }?) -> ())?,
-	-- The sessions shown are a narrowed few (a filter is on): your sections
-	-- left with none of them fold away, as empty groups do.
 	narrowed: (() -> boolean)?,
-	-- A line between the top and the list (what the filter shows, and the
-	-- way back to all of it).
 	notice: Node?,
-	-- Over you at the foot, under the list (a banner of the app's).
 	tip: Node?,
-	-- A session's context menu (a secondary click on its row): its entries
-	-- (ds/context_menu's), nil for none.
 	menu: ((id: string) -> { ContextMenu.Entry }?)?,
-	-- Sessions picked out together, by id: a ⇧-click picks every one the list
-	-- shows from the session open (or where the picking began) through the
-	-- one clicked, and opens nothing. A plain click opens its session and
-	-- lets them all go. Only sessions the list shows are ever in it (one
-	-- folded away, filtered out or archived leaves it).
 	marked: State<{ [string]: boolean }>?,
-	-- The context menu of several of them, opened on any one: by their ids,
-	-- in the list's order.
 	menu_many: ((ids: { string }) -> { ContextMenu.Entry }?)?,
-	-- A project group's menu, on its header (Rename…, Remove…), by its id.
 	project_menu: ((id: string) -> { ContextMenu.Entry }?)?,
 }
 
--- Widths: Zeron's default, the inset either side, and the leading slot (a
--- compact row's height); collapsed, the slot and its insets.
 local WIDE, PAD, SLOT = 256, 8, 30
--- How far it resizes (Zeron's: 242 to 400, 256 by default).
 local MIN_W, MAX_W = 242, 400
--- A regular session row: two lines (the title's 17, a gap, the detail's 14)
--- inside a compact row's top and bottom inset.
 local TALL = 46
--- A section's title (Pinned, yours, the groups'): a short row over its
--- sessions.
 local TITLE = 24
--- How far an icon beside a name sits from its line's middle (down;
--- negative, up). An icon is taller than a name's capitals, so centred it
--- hangs below the baseline and reads low: it sits half a point up.
 local OPTICAL = -0.5
--- A flyout's rows: the default width's.
 local FLY_ROW = WIDE - PAD * 2
--- Where sessions with no device are listed, by device: its name in the data
--- (and its group's key), drawn in the locale's words (`named`).
 local UNKNOWN = "Unknown device"
--- How tall a flyout's list stands before it scrolls: eleven compact rows and
--- a little of the next, so the cut says there is more.
 local FLY_ROOM = 400
--- How everything moves: one ease.
 local SLIDE = { duration = 260, ease = "out(3)" }
 local FADE = { duration = 160 }
--- Rows moving aside for a dragged one, and closing up after it (Zeron's
--- TAB_SLIDE: 150 ms, easing out).
 local DRAG_SLIDE = { duration = 150, ease = "out(3)" }
--- How many of a group's sessions show before "Show N more" (the session
--- open, and with `keep_active` those in a state, showing past them).
 local GROUP_FIRST = 5
 
--- Which state needs you most: a project's badge shows its most pressing.
 local URGENCY: { [string]: number } = {
 	approval = 1,
 	input = 2,
@@ -306,9 +131,6 @@ local URGENCY: { [string]: number } = {
 	done = 10,
 }
 
--- Sessions as a place holds them: a list read once, or a function a part
--- reads through, so it follows them in place as they move (the rail's
--- tiles, as sessions are pinned or put in a section).
 type Sessions = { Session } | () -> { Session }
 local function listed(sessions: Sessions): { Session }
 	return if type(sessions) == "function" then sessions() else sessions
@@ -327,32 +149,22 @@ end
 local function list_gap(): number
 	return (ui.theme.get("zeron.list.gap") :: number?) or 2
 end
--- A row's words' inset from its edge, with no slot before them.
 local function words_inset(): number
 	return (ui.theme.get("space.2") :: number?) or 8
 end
 
--- A small icon button in a row's corner (shown under the pointer).
 local corner = SessionRow.corner_button
 
 return ui.component(function(props: Props): Node
 	local compact = props.compact
 	local collapsed = props.collapsed
-	-- The rail (the island instance): every row its icon alone, every
-	-- group folded into its tile.
 	local is_island = props.island == true
-	-- The rail's measure: the theme's island (the title bar's, turned): its
-	-- controls' size, its padding, the gap between its groups.
 	local im = island.metrics()
 	local RAIL_SLOT, RAIL_GROUP = im.control, im.group
 	local function railed(): boolean
 		return is_island
 	end
-	-- Its width open, and the width it shows: open, collapsed (the rail's,
-	-- or none), or between (easing as it collapses and opens; at once while
-	-- its edge is dragged).
 	local wide = props.width or ui.use_state(WIDE)
-	-- The width it lays out at: its own, or, short of room, its limit.
 	local limit = props.limit
 	local function room(): number
 		return if limit then math.min(wide:get(), limit()) else wide:get()
@@ -374,12 +186,6 @@ return ui.component(function(props: Props): Node
 	local easing: any = nil
 	local steps = 0
 	local was_folded = collapsed:peek()
-	-- Its width is where it's going (`base`, which its edge dragged or the
-	-- window resized moves at once) and, after a step (folding, coming
-	-- back, a neighbour narrowing or freeing it), what's left of the step
-	-- (`step`), easing to nothing on its own clock (Zeron's column motion,
-	-- ds/motion): it glides whatever the window does meanwhile, and is over
-	-- in its time.
 	local base = shown_w:peek()
 	local step = ui.use_state(0)
 	ui.effect(function()
@@ -387,7 +193,6 @@ return ui.component(function(props: Props): Node
 		local folded = collapsed:get()
 		local turned = folded ~= was_folded
 		was_folded = folded
-		-- (Asked every time, so the caller's answer follows what moved.)
 		local direct = props.direct ~= nil and props.direct()
 		if to == base then
 			return
@@ -408,7 +213,6 @@ return ui.component(function(props: Props): Node
 			end
 			step:set(showing - to)
 			local params = motion.column(step:peek(), 0)
-			-- (By number: a callback holding its own clip would keep both for good.)
 			steps += 1
 			local this = steps
 			params.onComplete = function()
@@ -422,7 +226,6 @@ return ui.component(function(props: Props): Node
 		end
 		shown_w:set(math.max(base + step:peek(), 0))
 	end)
-	-- (Following the step as it eases.)
 	ui.effect(function()
 		local w = math.max(base + step:get(), 0)
 		if shown_w:peek() ~= w then
@@ -430,8 +233,6 @@ return ui.component(function(props: Props): Node
 		end
 	end)
 	local selected = props.selected
-	-- The sessions picked out together (⇧-clicked), where the caller keeps
-	-- them.
 	local marked = props.marked
 	local function is_marked(id: string): boolean
 		return marked ~= nil and marked:get()[id] == true
@@ -444,8 +245,6 @@ return ui.component(function(props: Props): Node
 			marked:set({})
 		end
 	end
-	-- What can be picked, in the order the list shows it; and where the
-	-- picking began, the end every ⇧-click keeps.
 	local pickable: { string } = {}
 	local anchor: string? = nil
 	local function mark_through(id: string)
@@ -454,7 +253,6 @@ return ui.component(function(props: Props): Node
 			return
 		end
 		local from = if next(marked:peek()) ~= nil then anchor else selected:peek()
-		-- (Not in the list, a new chat's or one folded away: from here.)
 		local at = (if from then table.find(pickable, from) else nil) or to
 		anchor = pickable[at]
 		local through: { [string]: boolean } = {}
@@ -463,18 +261,13 @@ return ui.component(function(props: Props): Node
 		end
 		marked:set(through)
 	end
-	-- (Reduce motion: there at once; ds/motion.)
 	local function eased(f: () -> number, how: any): any
 		return motion.tween(ui.computed(f), how)
 	end
-	-- What shows only at full width fades with the collapse.
 	local shown_wide = eased(function(): number
 		return if collapsed:get() then 0 else 1
 	end, FADE)
-	-- Its view options: how it groups, and what a session shows.
 	local organize: State<any> = props.organize or ui.use_state({ "project" } :: any)
-	-- Both levels in the order the view menu's rows stand (one off, still
-	-- in its place): Organize is those on, in this order.
 	local organize_order: State<{ string }> = props.organize_order or ui.use_state({ "project", "device" })
 	local function full_order(v: any): { string }
 		local out = SessionRow.levels(v)
@@ -485,7 +278,6 @@ return ui.component(function(props: Props): Node
 		end
 		return out
 	end
-	-- (Organize set elsewhere, both on: the rows follow its order.)
 	ui.effect(function()
 		local on = SessionRow.levels(organize:get())
 		if #on == 2 then
@@ -495,14 +287,12 @@ return ui.component(function(props: Props): Node
 			end
 		end
 	end)
-	-- Its grouping as a key ("project>device"; "none"), followed or read.
 	local function by_now(): Organize
 		return SessionRow.organize_key(organize:get())
 	end
 	local function by_peek(): Organize
 		return SessionRow.organize_key(organize:peek())
 	end
-	-- The Activity view on (followed, or read).
 	local function act_now(): boolean
 		return props.activity ~= nil and props.activity:get() == true
 	end
@@ -518,31 +308,21 @@ return ui.component(function(props: Props): Node
 			location = ui.use_state(true),
 		}
 	local sort: State<Sort> = props.sort or ui.use_state("updated" :: Sort)
-	-- Its data as it stands (followed where it's read).
 	local function follow<T>(v: Live<T>?, empty: T): T
 		if v == nil then
 			return empty
 		elseif type(v) == "function" then
 			return (v :: any)()
 		elseif type(v) == "userdata" or (type(v) == "table" and getmetatable(v :: any) ~= nil) then
-			-- (A state, or a computed.)
 			return (v :: any):get()
 		end
-		-- (A plain value or list, as it is.)
 		return v :: any
 	end
-	-- What the data says, worked out once a change: each session's project
-	-- (for its icon and its place, grouped otherwise), every session by id
-	-- (under projects, and pinned ones outside any), every session under a
-	-- project in the projects' order, and the devices they run on (this one
-	-- first, then as they come).
 	type Index = {
 		projects: { Project },
 		project_of: { [string]: Project },
-		-- (Each project by its id, sessions or not: its tile as it is now.)
 		by_project: { [string]: Project },
 		by_id: { [string]: Session },
-		-- (The archived ones, apart: no place lists them but their shelf.)
 		archived: { [string]: Session },
 		pinned_ids: { string },
 		everything: { Session },
@@ -595,8 +375,6 @@ return ui.component(function(props: Props): Node
 		local stored = all.archived[id]
 		return all.project_of[id] or (if stored and stored.project then all.by_project[stored.project] else nil)
 	end
-	-- A project's tile as it is now (its picture chosen again): its hue,
-	-- artwork and emoji, each followed in place by the tile that shows it.
 	local function look(p: Project): (() -> string?, () -> string?, () -> string?)
 		local function now(): Project
 			return index:get().by_project[p.id] or p
@@ -611,7 +389,6 @@ return ui.component(function(props: Props): Node
 	end
 	local pinned_ids = index:peek().pinned_ids
 local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids, sections = {} } :: Places)
-	-- Where each session is put by hand: "pinned", or its section's id.
 	local function placed_in(p: Places): { [string]: string }
 		local at: { [string]: string } = {}
 		for _, id in p.pinned do
@@ -624,8 +401,6 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 		end
 		return at
 	end
-	-- Puts a session in `list` ("pinned", a section's id; nil, back in its
-	-- group) at `index` (among the rest there), out of wherever it was.
 	local function place(id: string, list: string?, index: number?)
 		local p = places:peek()
 		local function without(ids: { string }): { string }
@@ -655,7 +430,6 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 		end
 		places:set({ pinned = pinned, sections = sections })
 	end
-	-- The sections changed: `edit` takes a copy of them and returns them.
 	local function sections_edit(edit: ({ Section }) -> { Section })
 		local p = places:peek()
 		local copy: { Section } = {}
@@ -664,61 +438,37 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 		end
 		places:set({ pinned = p.pinned, sections = edit(copy) })
 	end
-	-- A session being dragged: which, from which list and where in it, and
-	-- the room it takes (its row and the gap after it). Where it would land:
-	-- a list, and where among the rest there.
 	type Drag = { id: string, list: string, index: number, h: number }
 	type Over = { list: string, index: number }
 	local drag = ui.use_state(nil :: Drag?)
 	local over = ui.use_state(nil :: Over?)
-	-- How far down its row a dragged session was grabbed: the preview keeps
-	-- that point under the pointer, and a drop lands the row where the
-	-- preview was.
 	local grab_dy = 0
-	-- A section being renamed (just made, or "Rename" chosen).
 	local renaming = ui.use_state(nil :: string?)
-	-- (The session being renamed in its row: the caller's, else its own.)
 	local session_renaming: State<string?> = props.renaming_session or ui.use_state(nil :: string?)
-	-- Each section's fold, by its id.
 	local folded = props.folded or ui.use_state({} :: { [string]: boolean })
-	-- The groups showing all their sessions, by key.
 	local expanded = props.expanded or ui.use_state({} :: { [string]: boolean })
-	-- Whether a folded place still lists its sessions in a state.
 	local keep_active: State<boolean> = details.keep_active or ui.use_state(true)
-	-- The first nine sessions the list shows, by id: their jump (⌘1–⌘9).
 	local slots = ui.use_state({} :: { [string]: number })
 	local function hinting(): boolean
 		return props.jump_hints ~= nil and props.jump_hints() and not railed()
 	end
-	-- Regular's second line: where it runs (what its group doesn't say),
-	-- then its branch, as the view shows them (ds/session_row's rule, the
-	-- panel home's lists' too).
 	local function detail(s: Session, by: Organize): string
 		local p = project_of(s.id)
 		return SessionRow.detail(if p then p.name else nil, s.device, s.branch, by, details.location:get(), details.branch:get())
 	end
-	-- A session's height: regular, two lines while it has a second to show.
 	local function session_h(s: Session, by: Organize): number
 		if compact:get() or detail(s, by) == "" then
 			return SLOT
 		end
 		return TALL
 	end
-	-- Where the pointer is (window height) as a drag moves over the list,
-	-- for scrolling it near its ends; and whether a section is being
-	-- dragged (a session's drag is `drag`).
 	local drag_y: number? = nil
 	local held = ui.use_state(false)
-	-- A session's drag starting and ending (the list's, below).
 	local start_drag: (Drag) -> ()
 	local end_drag: () -> ()
-	-- The list's scroll position, and its element.
 	local list_offset = props.offset or ui.use_state(0)
 	local list_view = ui.ref()
 
-	-- A scroll's edge fades: each as deep as there is more past it that way
-	-- (up to `depth`, 12 by default), easing out as an end comes. (`over`:
-	-- how far its content runs past its view.)
 	local function edge_fades(offset: State<number>, over: () -> number, depth: number?): () -> { number }
 		local d = depth or 12
 		return function(): { number }
@@ -727,20 +477,11 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 		end
 	end
 
-	-- How things come and go, so nothing is ever seen half cut: going, what
-	-- a place holds fades out quickly, then its place closes; coming, the
-	-- place opens, then what it holds fades in once there is room. (Each way
-	-- its own timing, so an effect plays it rather than a tween.)
 	local GO = 90
 	local COME, COME_AFTER = 180, 140
-	-- (Closing waits out the fade, so nothing is cut while it can be seen.)
 	local CLOSE, CLOSE_AFTER = 240, GO
 	local OPEN = 260
-	-- (The empty projects' fold: its tiles fly as it opens and closes, so it
-	-- moves in one stroke, quicker, its height and ink together.)
 	local FLY = 200
-	-- What fades with `shown`: away at once, back in once there is room.
-	-- (Its props, `props`, changed in place and returned.)
 	local function fades(props: ContainerProps, shown: () -> boolean): ContainerProps
 		local el: Element? = nil
 		local was = shown()
@@ -761,12 +502,6 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 		end
 		return props
 	end
-	-- A place that folds: as tall as `tall` says while `shown`, else `low`
-	-- (none, by default); what it holds fading first as it goes, last as it
-	-- comes. (`fade = false`: what it holds fades on its own.) `together`:
-	-- its fade runs with its fold (the last thing in a list, with nothing
-	-- after it to slide in its place: a quick fade first and the fold after
-	-- would read as a blink).
 	local function folds(
 		props: ContainerProps,
 		shown: () -> boolean,
@@ -778,9 +513,6 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 		local el: Element? = nil
 		local rest = low or 0
 		local fading = fade ~= false
-		-- What it was built as: it starts there, and moves only when that
-		-- changes. (Built again unseen, its rows made afresh as the list comes
-		-- back into view, it would otherwise grow from nothing as it shows.)
 		local was_on = shown()
 		local was_h = if was_on then tall() else rest
 		ui.effect(function()
@@ -826,7 +558,6 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 		end
 		return props
 	end
-	-- The rail's flyouts: one open at a time (opening one closes the rest).
 	local flyouts: { State<boolean> } = {}
 	local function show(open: State<boolean>)
 		for _, other in flyouts do
@@ -836,9 +567,6 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 		end
 		open:set(true)
 	end
-	-- A flyout's state. `hovered`: its icon's hover, put out as it closes
-	-- (the flyout took the pointer as it opened, so the icon never heard it
-	-- leave).
 	local function flyout_state(hovered: State<boolean>): State<boolean>
 		local open = ui.use_state(false)
 		table.insert(flyouts, open)
@@ -849,7 +577,6 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 		end)
 		return open
 	end
-	-- A click opens it (closing any other), or closes it.
 	local function toggle(open: State<boolean>)
 		if open:peek() then
 			open:set(false)
@@ -858,38 +585,22 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 		end
 	end
 
-	-- A row: its slot, then its words (clipped as the row narrows to its
-	-- slot, fading). `hovered` is the row's own; collapsed, the slot carries
-	-- `name` as a tooltip. `h`: a session row's height (as its density and
-	-- details make it), eased as it changes. `leads`: whether its slot shows
-	-- (with none, its words start at the row's edge: a session with its
-	-- harness hidden). `wide`: full width whatever the sidebar's (a flyout's
-	-- rows).
 	type Row = {
 		lead: Node?,
 		words: Node,
-		-- (A function for a name that changes: a section's, renamed.)
 		name: string | () -> string,
 		h: (() -> number)?,
 		leads: (() -> boolean)?,
-		-- How far in its slot and words start (a session under its group,
-		-- past the tree's gutter); its wash still runs its full width.
 		indent: (() -> number)?,
 		wide: boolean?,
-		-- Room kept beside it at its end, in points (the foot's settings
-		-- button): its wash stops short of it.
 		less: number?,
 		selected: (() -> boolean)?,
-		-- Open, but not what's selected (others are picked out): the quiet wash.
 		current: (() -> boolean)?,
 		hovered: State<boolean>?,
 		on_click: ((e: ClickEvent) -> ())?,
-		-- (What plugins place by, and what's under them: ids, never records.)
 		class: string?,
 		provide: { [string]: any }?,
-		-- Its box, read for where a session's card stands beside it.
 		ref: Ref?,
-		-- A press on it, with its count (a double click's second is 2).
 		on_press: ((e: PointerEvent) -> ())?,
 	}
 	local function row(r: Row): Node
@@ -898,9 +609,6 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 		local function narrow(): boolean
 			return not r.wide and railed()
 		end
-		-- A flyout's row: its own width. The rail's: its icon. A sidebar's:
-		-- the open width, less its insets (it keeps it as the sidebar slides
-		-- away from over it).
 		local function indent(): number
 			return if r.indent then r.indent() else 0
 		end
@@ -913,7 +621,6 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 			return room() - PAD * 2 - (r.less or 0)
 		end
 		local height = if railed() and not r.wide then RAIL_SLOT elseif r.h then eased(r.h, SLIDE) else SLOT
-		-- Its slot: the rail's own size there; closed, the words' inset.
 		local slot = if railed() and not r.wide then RAIL_SLOT else SLOT
 		local leads = r.leads
 		local function slot_w(): number
@@ -922,15 +629,11 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 			end
 			return slot
 		end
-		-- Its words. (The rail's: its icon alone; no words to keep,
-		-- invisible, over the page.)
 		local function words(): Node?
 			if railed() and not r.wide then
 				return nil
 			end
 			local box: ContainerProps = {
-				-- Its words at the open width (on the rail, clipped as it
-				-- narrows, not re-laid out).
 				w = function(): number
 					return (if r.wide then FLY_ROW else room() - PAD * 2 - indent() - (r.less or 0)) - slot_w()
 				end,
@@ -954,8 +657,6 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 				justify = "center",
 				overflow = if leads then "hidden" else nil,
 				color = "$text.secondary",
-				-- (Beside its words, centred where they read; alone on the
-				-- rail, on its box.)
 				ui.div {
 					y = if railed() and not r.wide then 0 else OPTICAL,
 					if leads
@@ -965,13 +666,11 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 			},
 			words(),
 		}
-		-- (Indented, a gutter first, inside its wash.)
 		if r.indent then
 			table.insert(content, 1, ui.div {
 				w = function(): number
 					return indent()
 				end,
-				-- (None now, none at all: no gap for it either.)
 				hidden = function(): boolean
 					return indent() <= 0
 				end,
@@ -980,9 +679,6 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 		end
 		local body: Node
 		if r.wide then
-			-- In a flyout, a menu's row, as the dropdown's: concentric with its
-			-- panel (the panel's radius less its inset), the menu's selected
-			-- fill, a wash under the pointer.
 			body = ui.row {
 				label = r.name,
 				w = width,
@@ -1006,8 +702,6 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 				table.unpack(content),
 			}
 		else
-			-- A sidebar's row: the design system's flat surface (its wash under
-			-- the pointer, its selected fill winning over hover and press).
 			body = Surface {
 				depth = "flat",
 				selected = function(): boolean
@@ -1024,9 +718,7 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 				h = height,
 				shrink = 0,
 				border = 0,
-				-- On the rail, an island's control: the title bar's corner.
 				rounded = if railed() then "$radius.md" else nil,
-				-- (The rail's doesn't clip: a tile's badge hangs past its corner.)
 				overflow = if railed() then "visible" else "hidden",
 				ui.row {
 					w = function(): number
@@ -1039,9 +731,6 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 				},
 			}
 		end
-		-- Collapsed, the slot alone shows: its name as a tooltip. (A tooltip
-		-- is a string, read as it is built: a name that changes makes the
-		-- tooltip's own empty box again, never the row.)
 		local function tip(name: string): Node
 			return ui.div {
 				absolute = true,
@@ -1067,16 +756,10 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 		}
 	end
 
-	-- A row's line, its title and a quiet note: the shared row's
-	-- (ds/session_row), so every list of sessions reads alike.
 	local line = SessionRow.line
 	local label = SessionRow.label
 	local hint = SessionRow.hint
 
-	-- A session as it stands now: `s` while there's no newer.
-	-- (Through a computed of its own: the row's bindings wake when its
-	-- session's table changes, not whenever any session's does. A caller
-	-- that keeps a session's table while it's the same keeps them asleep.)
 	local function now_of(s: Session): () -> Session
 		local last = s
 		local row = ui.computed(function(): Session
@@ -1088,19 +771,12 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 			return row:get()
 		end
 	end
-	-- A session's agent: its mark, faint unless the session asks to be seen.
-	-- (`cur`: its row's own `now_of`, where the row has one: one computed a
-	-- row, not one for each of its parts, each woken by any session's change.)
 	local function agent(s: Session, strong: () -> boolean, cur: (() -> Session)?): Node
 		return SessionRow.mark(cur or now_of(s), strong)
 	end
-	-- A session's slot: its agent; collapsed, its state (if it has one, its
-	-- corner unseen).
 	local function session_glyph(s: Session, strong: () -> boolean, row: (() -> Session)?): Node
 		local cur = row or now_of(s)
-		-- (On the rail, its state's glyph, one of its kind.)
 		return ui.div {
-			-- (Its glyph follows its state in place: ds/status.)
 			ui.show(
 				function(): boolean
 					return railed() and cur().status ~= nil
@@ -1117,11 +793,9 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 			end, agent(s, strong, cur)),
 		}
 	end
-	-- A session's corner: its state (a glyph of its kind), else its time.
 	local function standing(s: Session): Node
 		return SessionRow.standing(now_of(s))
 	end
-	-- Whether a session asks to be seen: in a state, or the one open.
 	local function active(s: Session): boolean
 		local cur = index:get().by_id[s.id] or s
 		return cur.status ~= nil
@@ -1130,40 +804,15 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 	local pr_badge = SessionRow.pr_badge
 	local subagents_pill = SessionRow.subagents
 
-	-- A session's row, as its group (`by`) shows it. In a flyout (`wide`),
-	-- full width and its agent in its slot whatever the sidebar's width, and
-	-- a pick closes it (`on_pick`).
-	-- (`list`: the sidebar's list it stands in, "pinned", a section's id or a
-	-- group's key, and `index`, where in it: draggable there.)
-	-- A group's tree, as Zeron's transcript draws its tools (transcript.rs,
-	-- `activity_rail`): a hairline trunk down from under the group's tile
-	-- (`trunk`: how far in), and at each session a rounded elbow off it
-	-- toward the row, which starts a little past the elbow's end. `last`:
-	-- the trunk ends at that one.
 	type Tree = SessionRow.Tree
 	local gutter = SessionRow.gutter
-	-- Where a session's row starts, from its gutter: its harness's mark
-	-- (14, centred in its slot); hidden, its words (its project's icon, or
-	-- its title), at their inset.
 	local function lead_at(): number
 		return if details.harness:get() then (SLOT - 14) / 2 else words_inset()
 	end
-	-- (`tree`: under a group's header, a branch off its trunk; `last`, the
-	-- trunk ending at it.)
-	-- (In the sidebar's list, `list_now` and `tree_of` follow the row as it
-	-- moves between lists, the row staying itself.)
 	type Place = { wide: boolean?, on_pick: (() -> ())?, list: string?, list_now: (() -> string)?, by_now: (() -> Organize)?, at: (() -> number)?, tree: Tree?, tree_of: (() -> Tree?)? }
-	-- A row under its group's header (`tree_of`: its tree as it stands;
-	-- nil, out of any): a branch off the group's trunk (ds/session_row).
 	local function on_tree(body: Node, now_tree: () -> Tree?): Node
 		return SessionRow.on_tree(body, now_tree, lead_at, list_gap())
 	end
-	-- A session's card (Zeron's hover card, shell/session_hover_card.rs):
-	-- the pointer resting on a row 550 ms, the caller shows its card beside
-	-- it (`on_card`, told the row's box; nil, none); within 400 ms of one
-	-- going, the next shows at once. A press, a scroll or a rename puts it
-	-- away (and the next waits its full rest); on the rail, in a flyout,
-	-- none.
 	local DWELL, WARM = 550, 400
 	local card_shown: string? = nil
 	local card_waiting: string? = nil
@@ -1218,7 +867,6 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 			card_hide()
 		end
 	end
-	-- (Scrolled, or a row being renamed: away.)
 	ui.effect(function()
 		list_offset:get()
 		session_renaming:get()
@@ -1227,9 +875,6 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 
 	local function session_row(s: Session, by: Organize, place: Place?): Node
 		local in_flyout = place ~= nil and place.wide == true
-		-- Where it stands now: whether on the Archived shelf (Unarchive under
-		-- the pointer, no drag), and how its list is grouped. A row moved to
-		-- another list (archived, brought back, dragged) keeps its node.
 		local list_now = if place then place.list_now else nil
 		local list_by = if place then place.by_now else nil
 		local on_shelf = ui.computed(function(): boolean
@@ -1240,16 +885,12 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 		end)
 		local on_pick = if place then place.on_pick else nil
 		local hovered = ui.use_state(false)
-		-- Its jump (1–9) while ⌘ is held alone and it's among the first nine
-		-- shown; nil otherwise (a flyout's and the shelf's rows have none).
 		local function jump(): number?
 			if in_flyout or not hinting() or on_shelf:get() then
 				return nil
 			end
 			return slots:get()[s.id]
 		end
-		-- Its card, as the pointer rests on it or leaves (not on the rail,
-		-- nor in a flyout).
 		local card_ref = ui.ref()
 		if not in_flyout then
 			local was = false
@@ -1266,20 +907,15 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 				card_leave(s.id)
 			end)
 		end
-		-- The session as it stands: what the row shows of it follows it.
 		local cur = now_of(s)
 		local function second_line(): boolean
 			return not compact:get() and detail(cur(), by_here:get()) ~= ""
 		end
-		-- Regular's second line: where it runs, and on what (its branch's
-		-- glyph leading while the branch shows).
 		local second = SessionRow.second_line(function(): string
 			return detail(cur(), by_here:get())
 		end, function(): boolean
 			return details.branch:get() and cur().branch ~= nil
 		end, second_line, fades)
-		-- Whether it's open, and whether it can be picked out with others (in
-		-- the list itself, off the shelf) and is.
 		local function is_open(): boolean
 			return selected:get() == s.id
 		end
@@ -1292,8 +928,6 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 		local function strong(): boolean
 			return active(s) or is_open() or picked()
 		end
-		-- Its title, or (renamed in its row) a field over it: the title
-		-- selected, ↩ or leaving it keeps a changed name, Esc keeps the old.
 		local function editing(): boolean
 			return not in_flyout and session_renaming:get() == s.id
 		end
@@ -1340,8 +974,6 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 				end,
 				on_mount = function(el)
 					draft:set(cur().title)
-					-- (At once: the press that started it is over. Not yet laid
-					-- out, a frame or two later.)
 					if el:focus() then
 						return
 					end
@@ -1362,8 +994,6 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 				return cur().title
 			end, strong, nil)
 		)
-		-- Its project's tile beside its title, while its list isn't grouped by
-		-- project (made again only for another project).
 		local function tiled(): string?
 			if not details.project_icon:get() or SessionRow.groups_by(by_here:get(), "project") then
 				return nil
@@ -1393,8 +1023,6 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 			end),
 			title,
 		}
-		-- `.session-title`: the row's title, what plugins place beside (a
-		-- badge after it stays in the row, outside the title's fade).
 		title = ui.row {
 			class = "session-title",
 			grow = 1,
@@ -1409,11 +1037,7 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 			on_press = if in_flyout
 				then nil
 				else function(e: PointerEvent)
-					-- (A press puts its card away, the next waiting its rest.)
 					card_hide(true)
-					-- (Once the click is over, as Zeron's starts on the second
-					-- click: nothing of the press left to take focus back.)
-					-- (⇧ held, it's picked out, however many clicks.)
 					if e.clicks == 2 and not e.shift and props.on_rename then
 						ui.after(0, function()
 							session_renaming:set(s.id)
@@ -1435,7 +1059,6 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 					return gutter(place.tree :: Tree)
 				end
 				else nil,
-			-- (Its slot holds its harness; hidden, the slot closes.)
 			leads = function(): boolean
 				return details.harness:get()
 			end,
@@ -1451,8 +1074,6 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 					subagents_pill(function(): number
 						return cur().subagents or 0
 					end),
-					-- Its state (or time) at rest; under the pointer, archive (on
-					-- the shelf, unarchive); ⌘ held alone, its jump's keys.
 					SessionRow.Corner {
 						cur = cur,
 						hovered = hovered,
@@ -1478,10 +1099,8 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 						),
 					}
 				),
-				-- Pulled up under the title: the line's own inset is the row's.
 				ui.div { mt = ui.raw(-8, "up a row's inset, under the title"), second },
 			},
-			-- (Some picked out: they're what's selected, the one open quieter.)
 			selected = function(): boolean
 				if markable() and any_marked() then
 					return picked()
@@ -1501,7 +1120,6 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 				end
 			end,
 		}
-		-- Its menu, on a secondary click (the app's entries).
 		if props.menu then
 			local menu, menu_many = props.menu, props.menu_many
 			body = ContextMenu {
@@ -1510,8 +1128,6 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 				w_full = true,
 				shrink = 0,
 				items = function()
-					-- (On one of several picked out, theirs. On any other, its
-					-- own, and they're let go: what it acts on is what's lit.)
 					if markable() and marked and menu_many then
 						local all = marked:peek()
 						if all[s.id] then
@@ -1533,7 +1149,6 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 				body,
 			}
 		end
-		-- Under its group's header: a branch off the group's trunk.
 		local tree = if place then place.tree else nil
 		local tree_of: (() -> Tree?)? = if place then place.tree_of else nil
 		if tree_of == nil and tree then
@@ -1549,8 +1164,6 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 		if not list then
 			return body
 		end
-		-- In the sidebar's list: dragged by its row (lifted as a card of the
-		-- menus' glass; its own place left empty as it closes up behind it).
 		local at = (place :: Place).at
 		local function dragged(): boolean
 			local d = drag:get()
@@ -1566,7 +1179,6 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 				grab_dy = e.local_y
 			end,
 			on_drag = function(): any
-				-- (Archived: it stays on its shelf.)
 				if on_shelf:peek() then
 					return nil
 				end
@@ -1603,32 +1215,21 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 		}
 	end
 
-	-- Collapsed: a group's sessions beside the rail, from its icon (`anchor`),
-	-- as the sidebar shows them (compact or regular, their states, their
-	-- badges); a pick closes it.
 	local function fly(title: string | () -> string, sessions: Sessions, by: Organize, open: State<boolean>, anchor: Node): Node
-		-- Where its list is scrolled: its own (each flyout keeps its place).
 		local offset = ui.use_state(0)
 		return ui.popover(Glass.style({
 			open = open,
 			anchor = anchor,
 			label = title,
 			placement = { side = "right", align = "start", offset = PAD + 4 },
-			-- Its rows' width, inside its inset and its border either side.
 			w = WIDE - PAD * 2 + 8 + 2,
 			p = "$space.1",
 			gap = "$zeron.list.gap",
 			rounded = "$radius.lg",
 			build = function()
-				-- Its title on a short row, so the gap under it is the rows'.
 				local function close()
 					open:set(false)
 				end
-				-- Its rows, each with the gap under it but the last: a list, as
-				-- a group can hold thousands, as tall as they are up to FLY_ROOM,
-				-- and past that it scrolls, a gesture over it staying with it.
-				-- (Its sessions as they stand, followed: one pinned or moved while
-				-- it is open comes or goes in place.)
 				type Laid = { ids: { string }, heights: { number }, total: number }
 				local laid = ui.computed(function(): Laid
 					local list = listed(sessions)
@@ -1679,7 +1280,6 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 		}, "menu"))
 	end
 
-	-- Whether the session open is one of these.
 	local function holds(sessions: Sessions): boolean
 		local id = selected:get()
 		for _, s in listed(sessions) do
@@ -1690,18 +1290,12 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 		return false
 	end
 
-	-- A section's title (wide).
-	-- `open`: the section folds (a click on its title; folded, how many it
-	-- holds at its end). Its title brightens under the pointer, no caret.
 	local function section(title: Message, open: State<boolean>?, count: (() -> number)?): Node
 		local foldable = open ~= nil
-		-- Collapsed, no title: a little space between its group and the last.
 		return ui.div(folds({
 			class = "section-header",
 			w_full = true,
 			relative = true,
-			-- (The shared section title, ds/session_row: on the sidebar's own
-			-- inset, fading with its rail.)
 			SessionRow.Section {
 				title = title,
 				open = if foldable then function(): boolean
@@ -1737,11 +1331,6 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 		end, 8, false))
 	end
 
-	-- A group's tile (a project's, a device's, pinned's): `inside` on its hue
-	-- (a palette hue's 500, inked in its 50; or `{ bg, ink }`, tokens of its
-	-- own), or the project's own artwork; and, when its sessions can't be
-	-- seen, a badge for the most pressing of them.
-	-- (`project`: a project's id, its tile then `.project-icon`.)
 	local function group_tile(hue: string | { bg: string, ink: string } | () -> string?, inside: Node, sessions: Sessions, hidden: () -> boolean, src: (string | () -> string?)?, emoji: (() -> string?)?, project: string?): Node
 		local function badge(kind: status.Kind): Node
 			return ui.div {
@@ -1761,8 +1350,6 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 				if most then ui.show(hidden, badge(most)) else nil,
 			}
 		end
-		-- Sessions that move: the badge follows the most pressing, a dot of
-		-- each kind its own.
 		return ui.div {
 			relative = true,
 			w = 18,
@@ -1773,45 +1360,22 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 			end, badge),
 		}
 	end
-	-- The chrome's own tile (pinned's, a device's, the list's): quiet, a
-	-- wash, not a hue.
 	local QUIET = { bg = "$zeron.secondary.bg", ink = "$text.secondary" }
 
-	-- A group: its name, its tile, its sessions, and (a project's) where a
-	-- new chat in it starts.
-	-- (`shows_tile`: whether its header shows its tile; a project's, as
-	-- the view shows project icons. The rail always does: its tile is all
-	-- it shows.)
-	-- (On the rail, its name and sessions are read through functions, so its
-	-- tile follows them in place; `tile` takes them so its badge does.)
 	type Group = {
 		key: string,
 		name: string | () -> string,
 		tile: (hidden: () -> boolean, sessions: Sessions?) -> Node,
 		sessions: Sessions,
 		new_in: boolean?,
-		-- A project's group: the project (a new chat in it); a device's
-		-- inside a project's, its project's too.
 		project: string?,
-		-- A device's group: the device's name; a project's inside a
-		-- device's, that device's too (a new chat in it starts there).
 		device: string?,
-		-- The project's name, for a device's group inside it (its new chat's
-		-- tooltip).
 		project_name: string?,
 		shows_tile: (() -> boolean)?,
-		-- Its second level's groups, with both levels on (its sessions all
-		-- of theirs).
 		children: { Group }?,
-		-- A project's with none but archived sessions (its `empty`), at the
-		-- top level: listed in the empty projects' fold.
 		empty: boolean?,
-		-- A project's that has never had a session (its `unused`), at the top
-		-- level: listed with the rest, unless the empty projects are off.
 		unused: boolean?,
 	}
-	-- How long ago a session moved, in seconds (its `time`: a time, or as
-	-- it reads: "now", "5m", "3h", "1d", "2w"), for the most recent first.
 	local UNIT: { [string]: number } = { m = 60, h = 3600, d = 86400, w = 604800 }
 	local function age(s: Session, made: boolean?): number
 		local t = if made then s.created or s.time else s.time
@@ -1828,7 +1392,6 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 		end
 		return math.huge
 	end
-	-- In the view's order (`sort`), leaving out those put elsewhere by hand.
 	local function ordered(sessions: { Session }, placed: { [string]: string }): { Session }
 		local order: { [string]: number } = {}
 		local sorted: { Session } = {}
@@ -1848,11 +1411,6 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 		end)
 		return sorted
 	end
--- The groups as `by` makes them (of the sessions not `placed` by hand),
-	-- and the section they stand in (its title's message's key).
-	-- Groups the most recently active first (their newest session, as the
-	-- view sorts them: updated or made), those with none after in the order
-	-- given (a project's own, a device's: this one first).
 	local function by_recency(groups: { Group }): { Group }
 		local made = sort:peek() == "created"
 		local rank: { [Group]: number } = {}
@@ -1870,22 +1428,11 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 		end)
 		return groups
 	end
-	-- The groups as `by` makes them (of the sessions not `placed` by hand),
-	-- and the section they stand in (its title's message's key). `by` is
-	-- its levels in order ("project", "device", "project>device",
-	-- "device>project"; "none", one list): its first level's groups, each
-	-- with its second level's inside (`children`), its sessions all of
-	-- theirs (the rail's flyouts, its header's count and badge).
 	local function groups_of(by: Organize, placed: { [string]: string }): ({ Group }, string)
 		local ix = index:get()
 		local everything, devices = ix.everything, ix.devices
 		local levels = SessionRow.levels(by)
-		-- One level's groups of `subset` (nil: all; at the top, projects with
-		-- none show too, where a new chat starts), their keys under `prefix`;
-		-- inside `outer`, its project or device carried (a new chat in an
-		-- inner group starts in both).
 		local function level_groups(level: string, subset: { [string]: boolean }?, prefix: string, outer: Group?): { Group }
-			-- (A device the sessions don't name is nowhere a chat can start.)
 			local outer_device = if outer and outer.device and outer.device ~= UNKNOWN then outer.device else nil
 			local groups: { Group } = {}
 			if level == "project" then
@@ -1910,15 +1457,12 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 						new_in = true,
 						project = p.id,
 						device = outer_device,
-						-- (Only at the top, and only while it holds none.)
 						empty = if subset == nil and p.empty == true and #p.sessions == 0 then true else nil,
 						unused = if subset == nil and p.unused == true and #p.sessions == 0 then true else nil,
 						shows_tile = function(): boolean
 							return details.project_icon:get()
 						end,
 						tile = function(hidden: () -> boolean, live: Sessions?): Node
-							-- (A group that isn't a folder, the chats in none, wears
-							-- its glyph on the chrome's quiet wash, not a letter.)
 							if p.icon then
 								return group_tile(QUIET, Icon { name = p.icon, size = 12 }, live or own, hidden)
 							end
@@ -1953,7 +1497,6 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 					if subset ~= nil and #on == 0 then
 						continue
 					end
-					-- (Inside a project's: a new chat in it, on this device.)
 					local in_project = outer ~= nil and outer.project ~= nil and d ~= UNKNOWN
 					table.insert(groups, {
 						key = `{prefix}device:{d}`,
@@ -1996,11 +1539,6 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 		})
 		return groups, "ds.sidebar.sessions"
 	end
-	-- Each group's fold, kept across a change of grouping (a group folded
-	-- by device stays folded, back again).
-	-- (Groups come and go with the data: each fold is one key of one
-	-- state, its own view of it made as the group is first met.)
-	-- (Beside the sections' folds, by key: `group:…`.)
 	local folded_groups = folded
 	local opened: { [string]: State<boolean> } = setmetatable({}, {
 		__index = function(t: any, key: string): any
@@ -2022,9 +1560,6 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 		end,
 	}) :: any
 
-	-- A group's name as drawn: the two the sidebar names itself (one list's,
-	-- and by device, the sessions with none's) in the locale's words; the
-	-- rest their project's or device's own.
 	local function named(key: string, name: string): string
 		if key == "all" then
 			return locale.s("ds.sidebar.sessions")
@@ -2034,9 +1569,6 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 		return name
 	end
 
-	-- A group's new chat, under the pointer in its header's corner: in its
-	-- project, and (a group with both levels' say) on its device. (`now`:
-	-- the group as it stands, its project's id followed.)
 	local function new_corner(g: Group, now: () -> Group): Node
 		local project_name = g.project_name or g.name :: string
 		local key, args = "ds.sidebar.new_chat_in", { name = project_name } :: { [string]: any }
@@ -2051,13 +1583,11 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 		end, args)
 	end
 
-	-- A group's tile on the rail, its flyout of its sessions hung off it.
 	local function group(g: Group, by: Organize): (Node, () -> number)
 		local given = g.name
 		local function name(): string
 			return named(g.key, if type(given) == "function" then given() else given)
 		end
-		-- (A section's tile on the rail has no fold of its own.)
 		local open = opened[g.key]
 		local function hidden(): boolean
 			return railed() or not open:get()
@@ -2075,7 +1605,6 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 			lead = g.tile(hidden, g.sessions),
 			leads = if railed() then nil else g.shows_tile,
 			words = line(
-				-- (Its name folds it, or opens it; folded, how many it holds.)
 				FadeText {
 					name,
 					grow = 1,
@@ -2092,7 +1621,6 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 					if g.new_in
 						then ui.show(
 							hovered,
-							-- (A project's: its name is its own.)
 							new_corner(g, function(): Group
 								return g
 							end)
@@ -2100,7 +1628,6 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 						else nil,
 				}
 			),
-			-- Collapsed, its tile stands for the session chosen in it.
 			selected = function(): boolean
 				return railed() and holds(g.sessions)
 			end,
@@ -2112,15 +1639,11 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 				end
 			end,
 		}
-		-- Collapsed: its sessions beside the rail, the flyout hung off a mark
-		-- of its own over the header's slot (not the header: a row inside a
-		-- popover wouldn't fold and fade with the rest). Wide and open, under it.
 		local anchor = ui.div {
 			w = if railed() then RAIL_SLOT else SLOT,
 			h = if railed() then RAIL_SLOT else SLOT,
 			pointer_events = "none",
 		}
-		-- (Its sessions show in its flyout, built as it opens: none here.)
 		local function tall(): number
 			return SLOT
 		end
@@ -2140,9 +1663,7 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 		}, tall
 	end
 
-	-- The top: a new chat and search, each a row (collapsed, its icon).
 	local top = ui.column {
-		-- Where plugins add beside New chat and Search.
 		hook = if is_island then "rail.actions" else "sidebar.actions",
 		id = if is_island then nil else "sidebar-actions",
 		w_full = true,
@@ -2173,8 +1694,6 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 			on_click = props.on_search,
 		},
 		if props.pages
-			-- (Each page's row follows it: a plugin renaming its page or
-			-- changing its icon shows here in place.)
 			then ui.each(props.pages, function(_: any, _i: number, now: State<any>): Node
 				local function title(): string
 					return now:get().title or ""
@@ -2204,15 +1723,8 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 			else nil,
 	}
 
-	-- The middle: pinned, your sections, then the groups, as one virtualized
-	-- list (only the rows in view are built; a fold or a drag re-lays it
-	-- out from heights it knows, building nothing offscreen). Built again,
-	-- the old fading over the new, as the view's grouping or sort changes.
 	local pins_open = opened["::pinned"]
 	local archived_open = opened["::archived"]
-	-- The Activity view's list (open until folded) and its shelves (folded
-	-- until opened: kept with the folds, `folded`, as open, as the empty
-	-- projects' fold is).
 	local activity_open = opened["::activity"]
 	local function shelf_open(key: string): State<boolean>
 		local k = `::shelf:{key}`
@@ -2230,12 +1742,9 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 			end,
 		} :: any
 	end
-	-- How many of the Archived shelf show (Zeron's: 10, then 25 more a time).
 	local SHELF_FIRST, SHELF_MORE = 10, 25
 	local shelf_shown = ui.use_state(SHELF_FIRST)
 	local groups_open = opened["::groups"]
-	-- The empty projects' fold: closed until it's opened (kept with the
-	-- folds, `folded`, as open: the one fold that starts closed).
 	local EMPTIES = "::empty_projects"
 	local empties_open: State<boolean> = {
 		get = function(_): boolean
@@ -2250,13 +1759,10 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 			folded:set(f)
 		end,
 	} :: any
-	-- Whether the empty projects are listed (in their fold) at all.
 	local function empties_shown(): boolean
 		local st = (details :: any).empty_projects :: State<boolean>?
 		return st == nil or st:get()
 	end
-	-- The sessions put in a place, in its order (any no longer known left
-	-- out).
 	local function sessions_of(ids: { string }): { Session }
 		local out: { Session } = {}
 		local by_id = index:get().by_id
@@ -2268,17 +1774,8 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 		end
 		return out
 	end
-	-- What the list animates (its folds opening and closing, a dragged row's
-	-- place closing, the gap opening where it would land), on one clock:
-	-- milliseconds, running only while something moves, at the display's
-	-- rate. An animation is where it goes from and to, when, and how long,
-	-- easing out.
 	local clock = ui.use_state(0)
-	-- (`css`: CSS `ease`, ds/motion's EASE, the column motion's curve, for
-	-- rows taking new places; else easing out.)
 	type Anim = { from: number, to: number, at: number, dur: number, delay: number, on_done: (() -> ())?, css: boolean? }
-	-- cubic-bezier(.25, .1, .25, 1) at progress `x`: its time found by
-	-- Newton's method (bisecting where the slope is flat), then its value.
 	local function css_ease(x: number): number
 		local function bez(t: number, a: number, b: number): number
 			local u = 1 - t
@@ -2312,8 +1809,6 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 	end
 	local moving: { Anim } = {}
 	local ticking: any = nil
-	-- Each frame: what has arrived is done (its `on_done` run); with nothing
-	-- left moving, the clock stops.
 	local function settle()
 		local t = clock:peek()
 		local left: { Anim } = {}
@@ -2336,9 +1831,7 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 			ticking = nil
 		end
 	end
-	-- From where `a` is now to `to`.
 	local function anim(a: Anim?, to: number, dur: number, delay: number?, on_done: (() -> ())?): Anim
-		-- (Reduce motion: where it goes, at once.)
 		if motion.reduced_now() then
 			dur, delay = 0, 0
 		end
@@ -2356,14 +1849,6 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 		return n
 	end
 
-	-- A place's fold (pinned's, a section's, the groups', a group's): open
-	-- or not, its rows' height and their ink each easing (going, the ink
-	-- fades first, then the place closes; coming, it opens, then the ink
-	-- fades in; `together`, both at once, for the last place, with nothing
-	-- after it to slide up), and whether its rows are in the list at all
-	-- (still there while it closes).
-	-- (`dur`: one duration both ways, for a fold played together; else
-	-- OPEN and CLOSE.)
 	type Fold = { key: string, is_open: () -> boolean, write: (boolean) -> (), h: Anim, o: Anim, present: boolean, together: boolean, dur: number? }
 	local shape = ui.use_state(0)
 	local folds_by: { [string]: Fold } = {}
@@ -2378,9 +1863,6 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 	end
 	local function fold_set(f: Fold, on: boolean)
 		f.write(on)
-		-- (Its rows take their places again as it starts and as it settles:
-		-- while it moves, those past what shows stand in as one; see
-		-- `build_shape`.)
 		shape:set(shape:peek() + 1)
 		local open, close = f.dur or OPEN, f.dur or CLOSE
 		if on then
@@ -2389,8 +1871,6 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 				shape:set(shape:peek() + 1)
 			end)
 			f.o = anim(f.o, 1, if f.together then open else COME, if f.together then 0 else COME_AFTER)
-			-- (Its height on the column motion's CSS ease, ds/motion: into
-			-- place with no overshoot, as it opens so it closes.)
 			f.h.css = true
 		else
 			f.o = anim(f.o, 0, if f.together then close else GO)
@@ -2403,7 +1883,6 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 			f.h.css = true
 		end
 	end
-	-- The folds, by key: pinned, the groups, each group, each section.
 	local function pinned_fold(): Fold
 		return fold_of("pinned", function(): boolean
 			return pins_open:peek()
@@ -2464,7 +1943,6 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 			folded:set(f)
 		end)
 	end
-	-- A group's sessions past its first few: shown ("Show N more") or not.
 	local function more_fold(key: string): Fold
 		return fold_of(`more:{key}`, function(): boolean
 			return expanded:peek()[key] == true
@@ -2474,9 +1952,6 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 			expanded:set(e)
 		end)
 	end
-	-- A section folded or opened from outside (the caller's `folded`: on
-	-- another device, say), or the empty projects': its fold plays as a
-	-- click's would.
 	ui.effect(function()
 		local f = folded:get()
 		for key, fold in folds_by do
@@ -2488,8 +1963,6 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 			end
 		end
 	end)
-	-- A fold as `section` takes one (its title reads it, and a click on it
-	-- sets it).
 	local function fold_switch(f: () -> Fold, st: State<boolean>): any
 		return {
 			get = function(): boolean
@@ -2504,9 +1977,6 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 		}
 	end
 
-	-- A drag's gaps (where it would land, opening; where it would have,
-	-- closing), and its own place closing behind it while it's over
-	-- somewhere that would take it.
 	type Gap = { list: string, index: number, h: number, a: Anim, closing: boolean }
 	local drag_zone: Fold? = nil
 	local gaps: { Gap } = {}
@@ -2515,10 +1985,6 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 	local function gaps_changed()
 		gaps_shape:set(gaps_shape:peek() + 1)
 	end
-	-- Rows sliding to where a drop put them, from where they stood (the
-	-- dropped one from where its preview was), by key: each eases its offset
-	-- to nothing as the list takes its new shape at once. (`slid` tells the
-	-- rows a slide began.)
 	local slides: { [string]: Anim } = {}
 	local slid = ui.use_state(0)
 	local function set_over(o: Over?)
@@ -2563,13 +2029,6 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 		leaving = anim(leaving, if o then 1 else 0, DRAG_SLIDE.duration)
 		gaps_changed()
 	end
-	-- What a drag brings into the list (Pinned's drop zone while nothing is
-	-- pinned, your sections a filter hid) opens from nothing, as a fold
-	-- does, and only once the drag has started: zgx measures where the row
-	-- was grabbed as it starts, and the preview keeps that point under the
-	-- pointer, so the list must be as it was then. (Rows that sprang down by
-	-- the zone's height as it started left the preview that far from the
-	-- pointer.) A drag that ends before then leaves nothing behind.
 	local starting: Drag? = nil
 	start_drag = function(d: Drag)
 		starting = d
@@ -2606,13 +2065,6 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 		gaps_changed()
 	end
 
-	-- The list's rows, in order: what each is, its key (rows follow their
-	-- keys; a key says what a row shows that can't change in place, so a
-	-- title whose count changes is built again), the place a drop on it
-	-- goes to ("pinned", a section's id, or "regular": back to its group),
-	-- the folds it sits in, and its height before them (with the gap after
-	-- it). A session's `index` is its place among its list's rows (the one
-	-- dragged left out).
 	type Item = {
 		kind: string,
 		key: string,
@@ -2633,16 +2085,10 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 		fold: (() -> Fold)?,
 		open: State<boolean>?,
 		gap: Gap?,
-		-- A row arriving (0 to 1) or leaving (1 to 0, kept in the list as it
-		-- was, `leaving`, until it's gone): its height and ink.
 		grow: Anim?,
 		leaving: boolean?,
-		-- Outer groups' trunks running on past it (two levels of groups).
 		through: (() -> { number })?,
-		-- A pager's own key, where it isn't its group's sessions' (an outer
-		-- group's inner groups: `{key}/groups`).
 		pkey: string?,
-		-- The empty projects' row: the projects (their tiles stack on it).
 		gs: { Group }?,
 	}
 	type Shape = { items: { Item }, at: { [string]: number }, counts: { [string]: number } }
@@ -2667,18 +2113,11 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 				end
 			end
 		end
-		-- Whether a session stays in its list with its place folded: it's in a
-		-- state (its corner a glyph), and folded places keep
-		-- those (`keep_active`).
 		local keep = keep_active:get()
-		-- (The session open shows in its group however far down it is.)
 		local open_id = selected:get()
 		local function peeks(s: Session): boolean
 			return keep and s.status ~= nil
 		end
-		-- Each session's folds in a place folding at `f` (inside `outer`): its
-		-- own, kept in the list as `f` folds when it peeks; nil, not in the
-		-- list now (folded away).
 		local function folding(outer: { Fold }, f: Fold): (s: Session) -> { Fold }?
 			local inside = table.clone(outer)
 			table.insert(inside, f)
@@ -2689,10 +2128,6 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 				return if f.present then inside else nil
 			end
 		end
-		-- A list's sessions (`list` its key, `place` where a drop on them
-		-- goes), with the gaps among them. `chain_of`: a session's folds (nil,
-		-- not in the list now), else `chain`'s. `tail`: a row follows them on
-		-- their trunk (a group's "Show N more"), so none ends it.
 		local function sessions_rows(
 			list: string,
 			all: { Session },
@@ -2713,7 +2148,6 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 				end
 			end
 			local j = 0
-			-- (Its own local: the captured one isn't narrowed in here.)
 			local moving = d
 			for i, s in sessions do
 				local dragged = moving ~= nil and moving.id == s.id
@@ -2723,8 +2157,6 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 				end
 				add({
 					kind = "session",
-					-- (By the session alone: moved to another list, a row is the
-					-- same node, as it slides from where it was let go.)
 					key = `s:{s.id}`,
 					place = place,
 					chain = chains[s.id],
@@ -2756,16 +2188,8 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 			end })
 		end
 
-		-- The list's rows as they're laid out (every place's added).
 		local function finish(): Shape
-			-- A place folding or unfolding moves only the rows that can show:
-			-- those past a list's height into it stand in as one row, so the
-			-- list (whose rows all shrink together) never finds a thousand tiny
-			-- ones in view and builds them all.
 			local t = clock:peek()
-			-- (As the list stands now, not followed: a ref's field follows its
-			-- whole box, and every frame of the sidebar's edge dragged or the
-			-- window resized would build this again, for every row.)
 			local list_now = list_view:peek()
 			local view = ((list_now and list_now.height) or 0) + 2 * SLOT
 			if view < 600 then
@@ -2781,12 +2205,6 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 				if t < f.h.at + f.h.delay + f.h.dur then
 					local kept: { Item } = {}
 					local run, inside, rest, rest_chain, rest_place = 0, false, 0, nil :: { Fold }?, nil :: string?
-					-- (A row not of `f` among them ends a run of them, and more
-					-- may follow it: a session in a state, kept as its place
-					-- folds. Each run stands in as a row of its own: its own
-					-- key, its own height. The count leads the key: a fold's key
-					-- can end in a name of the person's, like `device:mac:2`,
-					-- but never starts with a digit.)
 					local spans = 0
 					local function stand_in()
 						spans += 1
@@ -2835,10 +2253,7 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 			return { items = items, at = at, counts = counts }
 		end
 
-		-- Pinned: while it has any, or while a session is dragged (to be
-		-- pinned there).
 		local pins = sessions_of(p.pinned)
-		-- (A place there for the drag alone opens with its zone.)
 		local function zoned(chain: { Fold }, for_drag: boolean): { Fold }
 			if for_drag and drag_zone then
 				local out = { drag_zone :: Fold }
@@ -2861,9 +2276,6 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 				room(zoned({ f }, for_drag), "pinned", "pinned")
 			end
 		end
-		-- The Activity view: one list (every session not pinned, the one back
-		-- last first), then its shelves at the list's foot, each folded until
-		-- opened: Working, Asleep, Archived. No sections, no groups.
 		if act then
 			local list: { Session } = {}
 			local shelved: { [string]: { Session } } = { working = {}, asleep = {} }
@@ -2894,8 +2306,6 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 				{ key = "asleep", title = "ds.sidebar.asleep", sessions = ranked(shelved.asleep) },
 			}
 			local stored: { Session } = if props.archived then follow(props.archived, {} :: { Session }) else {}
-			-- (The room the rest leave, so the shelves stand at the foot: its
-			-- height is the list's to work out, `heights`.)
 			if #shelved.working + #shelved.asleep + #stored > 0 then
 				add({ kind = "spacer", key = "spacer", place = "regular", chain = {}, base = function(): number
 					return 0
@@ -2913,7 +2323,6 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 					end
 				end
 			end
-			-- Archived: its first few, and a row for more, as the shelf has them.
 			if #stored > 0 then
 				local af = shelf_fold("archived")
 				add({ kind = "title", key = "title:archived", place = "archived", chain = {}, title = "ds.sidebar.archived", n = #stored, fold = function(): Fold
@@ -2931,12 +2340,9 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 			end
 			return finish()
 		end
-		-- Your sections.
 		local narrow = props.narrowed ~= nil and props.narrowed()
 		for _, sec in p.sections do
 			local own = sessions_of(sec.sessions)
-			-- (Narrowed to none of its sessions: no place for it, but while a
-			-- session is dragged, which may go there.)
 			if narrow and #own == 0 and d == nil then
 				continue
 			end
@@ -2952,10 +2358,7 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 				end
 			end
 		end
-		-- The groups.
 		local all_groups, title = groups_of(by, placed)
-		-- (Projects with none but archived sessions: after the rest, in a
-		-- fold of their own; or, not shown, nowhere.)
 		local gs: { Group } = {}
 		local empties: { Group } = {}
 		local show_empties = empties_shown()
@@ -2973,19 +2376,12 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 		local count = if by == "none" then #listed(gs[1].sessions) else #gs + #empties
 		add({ kind = "title", key = "title:groups", place = "regular", chain = {}, title = title, n = count, fold = groups_fold, open = groups_open, base = title_h })
 		if gf.present then
-			-- A group's header, then what's under it: its sessions (its first
-			-- few, then "Show N more"), or with two levels on, its inner
-			-- groups', each indented a step, on its trunk. `chain`: the
-			-- header's folds; `only_peeks`: its group folded away above it,
-			-- only those in a state (and their groups) still listed;
-			-- `outer`: the trunk it hangs off (an inner group's).
 			local base = { gf }
 			local function emit_group(g: Group, chain: { Fold }, only_peeks: boolean, outer: (() -> number)?)
 				local f = group_fold(g.key)
 				add({ kind = "group", key = `group:{g.key}`, place = "regular", chain = chain, g = g, trunk = outer, base = function(): number
 					return SLOT + gap_after
 				end })
-				-- Its own trunk: down from its tile's middle, past its indent.
 				local function trunk(): number
 					local from = if outer then outer() + SessionRow.BEND + SessionRow.REACH else 0
 					return from + (if g.shows_tile == nil or g.shows_tile() then SLOT / 2 else 12.5)
@@ -2994,13 +2390,6 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 				table.insert(inside, f)
 				local open_now = f.present and not only_peeks
 				if g.children then
-					-- Its inner groups: listed while it's open; folded, those
-					-- holding a session in a state (while folds keep them).
-					-- Paged as sessions are: its first few inner groups (the most
-					-- recently active), then "Show N more" (the rest folded under
-					-- it, `more_fold` of `{key}/groups`); those holding a session
-					-- in a state, and the one holding the session open, showing
-					-- past them.
 					local spans: { { from: number, to: number } } = {}
 					local within: { [Group]: boolean } = {}
 					local past = 0
@@ -3048,9 +2437,6 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 							return SLOT + gap_after
 						end })
 					end
-					-- Its trunk ends at its last inner group's header (or its
-					-- pager, after them all); it runs on past every other inner
-					-- group's rows.
 					for i, span in spans do
 						local head = items[span.from]
 						local final = i == #spans and not paged
@@ -3069,9 +2455,6 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 					end
 					return
 				end
-				-- Its first few, then "Show N more" (the rest folded under it,
-				-- `more_fold`); the session open, and those that peek, showing
-				-- past them wherever they stand.
 				local all = listed(g.sessions)
 				local within: { [string]: boolean } = {}
 				local past = 0
@@ -3087,12 +2470,10 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 				local shown = folding(base, f)
 				sessions_rows(g.key, all, by, inside, "regular", trunk, function(sess: Session): { Fold }?
 					local c = shown(sess)
-					-- (Folded away above it: only those in a state.)
 					if only_peeks and not peeks(sess) then
 						return nil
 					end
 					if c ~= nil and c ~= base then
-						-- (Its own fold, under its outer groups' folds.)
 						c = inside
 					end
 					if c == nil or within[sess.id] then
@@ -3118,9 +2499,6 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 					emit_group(g, base, false, nil)
 				end
 			end
-			-- The empty projects: one row saying how many, its chevron
-			-- opening them under it, each a project's header as any other
-			-- (its new chat, its menu); closed, none of them in the list.
 			if #empties > 0 then
 				local ef = empties_fold()
 				add({ kind = "empties", key = "empties", place = "regular", chain = base, n = #empties, gs = empties, base = function(): number
@@ -3134,8 +2512,6 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 				end
 			end
 		end
-		-- The Archived shelf, last, while it's shown and has any: its first
-		-- few, and a row for more.
 		local shelf: { Session } = if props.archived and details.archived and details.archived:get()
 			then follow(props.archived, {} :: { Session })
 			else {}
@@ -3155,8 +2531,6 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 		return finish()
 	end
 
-	-- Each row's height now: its own, as its folds have it (a dragged one's
-	-- closing as it's held elsewhere; a gap's opening), and their sum.
 	local NONE = 0.001
 	local function row_height(it: Item, t: number, d: Drag?): number
 		local h: number
@@ -3175,9 +2549,6 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 		if it.grow then
 			h *= value(it.grow, t)
 		end
-		-- (Never quite none: zgx's list lays a row of 0 out a point tall,
-		-- so rows under a fold just closed would sit a point low a row,
-		-- then move up as it went. A hair is laid out as it is.)
 		return math.max(h, NONE)
 	end
 	local function row_ink(it: Item, t: number): number
@@ -3188,11 +2559,6 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 		return o
 	end
 
-	-- What a drag held at window height `y` would land in: walking the rows
-	-- as they stand, the one under it says. A session's row: before it or
-	-- after it, by which half; a gap: where it is; a place's title: its
-	-- first place; its foot (room, or where to drop): its last. Over the
-	-- groups, back to its group.
 	local function hover_at(sh: Shape, heights: { number }, top_y: number, y: number)
 		local cy = y - top_y + list_offset:peek()
 		local top = 0
@@ -3232,8 +2598,6 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 		end
 		set_over({ list = list, index = index })
 	end
-	-- Where a dragged section lands among yours: before or after the one
-	-- whose block (its title to its foot) it's let go over, by which half.
 	local function section_drop(sh: Shape, heights: { number }, top_y: number, y: number, moving_id: string)
 		local cy = y - top_y + list_offset:peek()
 		local top = 0
@@ -3280,9 +2644,6 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 		end)
 	end
 
-	-- Pinned on the rail: one icon (as a project's tile: a badge for the
-	-- most pressing, chosen while it holds the session open) opening them
-	-- beside it.
 	local function pin_icon(pins: Sessions): Node
 		local pin_hovered = ui.use_state(false)
 		local flyout = flyout_state(pin_hovered)
@@ -3292,12 +2653,9 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 		local pin = row {
 			name = pinned,
 			hovered = pin_hovered,
-			-- A tile as a project's (its pin where a project's initial is), but
-			-- quiet: pinned is the chrome's, not a project.
 			lead = group_tile(QUIET, Icon { name = "pin", size = 12 }, pins, function(): boolean
 				return railed()
 			end),
-			-- (No words: it's only on the rail.)
 			words = ui.div {},
 			selected = function(): boolean
 				return railed() and holds(pins)
@@ -3309,7 +2667,6 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 		return fly(pinned, pins, "none", flyout, pin)
 	end
 
-	-- What an empty place says, where a drop would go (its message's key).
 	local function drop_here(key: string): Node
 		return ui.row {
 			w_full = true,
@@ -3320,11 +2677,9 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 			ui.text { locale.t(key), text_size = "$font.size.xs", color = "$text.tertiary" },
 		}
 	end
-	-- A menu's item: its glyph and its name (`danger`, in the danger ink).
 	local function menu_item(icon: Icon.Name, name: string, pick: () -> (), danger: boolean?): Node
 		return Menu.Row { icon = icon, label = name, danger = danger, role = "menuitem", on_click = pick }
 	end
-	-- A dragged thing's card: the menus' glass, a row's height.
 	local function lifted(h: number, ...: Node): Node
 		local card: ContainerProps = {
 			w = room_now() - PAD * 2,
@@ -3339,12 +2694,6 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 		return ui.row(card)
 	end
 
-	-- A section of your own's title. A click folds it; it's renamed in place
-	-- (Enter keeps the name, Escape the old one) and dragged among the
-	-- others; under the pointer, its "…": rename, archive all, delete (its
-	-- sessions go back to their groups). Folded, how many it holds.
-	-- (`now`: the section as it stands, and how many it holds; the row is
-	-- the section's for as long as it is there, renamed or refilled.)
 	local function own_title(id: string, now: () -> (Section, number)): Node
 		local function sec_now(): Section
 			return (now())
@@ -3459,7 +2808,6 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 				drag_y = nil
 			end,
 			drag_preview = function()
-				-- (A long name fades at the card's end, as on its row.)
 				return lifted(TITLE, FadeText { sec_now().name, literal = true, grow = 1, text_size = "$font.size.xs", weight = "$font.weight.medium", color = "$text.secondary" })
 			end,
 			ui.show(
@@ -3506,8 +2854,6 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 					weight = "$font.weight.medium",
 				}
 			),
-			-- (On the line of every other section's count: its "…" stands a step
-			-- further out than words do.)
 			ui.show(function(): boolean
 				return not open() and not editing() and not hovered:get() and not menu_open:get()
 			end, ui.row {
@@ -3524,13 +2870,6 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 		}
 	end
 
-	-- A group's header in the list: its tile and name; a click folds it
-	-- (folded, how many it holds, and its tile's badge for the most pressing
-	-- of them); under the pointer, a project's new chat.
-	-- (`now`: the group as it stands; the row is the group's while it is
-	-- there, its count and badge following its sessions.)
-	-- (`tree_of`: an inner group's place on its outer group's trunk: its
-	-- header indented a step, a branch to its tile.)
 	local function group_head(g: Group, now: () -> Group, tree_of: (() -> Tree?)?): Node
 		local function sessions(): { Session }
 			return listed(now().sessions)
@@ -3540,7 +2879,6 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 		local function hidden(): boolean
 			return not open:get()
 		end
-		-- (Its name as the group now has it: a project renamed.)
 		local function name(): string
 			local n = now().name
 			return named(g.key, if type(n) == "function" then n() else n)
@@ -3558,8 +2896,6 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 					return if t then gutter(t) else 0
 				end
 				else nil,
-			-- (The shared header's words, ds/session_row: folded, how many;
-			-- a project's new chat under the pointer, in their place.)
 			words = SessionRow.header_words(
 				name,
 				function(): string
@@ -3577,7 +2913,6 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 				fold_set(group_fold(g.key), not open:peek())
 			end,
 		}
-		-- A project's: its menu on a right click (Zeron's Rename…, Remove…).
 		local project, menu = g.project, props.project_menu
 		if project and menu then
 			header = ContextMenu {
@@ -3591,8 +2926,6 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 				header,
 			}
 		end
-		-- An inner group's: off its outer group's trunk, the branch reaching
-		-- its tile (centred in its slot), or its name with no tile.
 		if tree_of then
 			header = SessionRow.on_tree(header, tree_of, function(): number
 				return if g.shows_tile == nil or g.shows_tile() then (SLOT - 18) / 2 else words_inset()
@@ -3601,47 +2934,21 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 		return header
 	end
 
-	-- The list. Its shape (which rows, in order) as the view, the places and
-	-- a drag make it; its rows' heights as they stand now (read every frame
-	-- something moves, and only then).
 	local list_total = 0
-	-- A row's height as the list lays it out (zgx's `ui.list`: a height
-	-- above 0 as it is, however small; 0 or none, a point). Where rows stood,
-	-- for their slides and glides, must be where the list put them: rows
-	-- counted otherwise start a point or two off and move back after they
-	-- land (a bounce under a fold that just closed, a dropped row's
-	-- neighbours stepping back).
 	local function laid_h(h: number?): number
 		local x = h or 0
 		return if x > 0 then x else 1
 	end
-	-- Its sessions in the list's order, as plugins under it read them.
 	local order = ui.use_state({} :: { string })
 	local live: { shape: Shape?, heights: { number } } = { shape = nil, heights = {} }
 	local function the_list(by: Organize, act: boolean?): Node
-		-- (A computed holds plain data: the shape, with its rows' functions,
-		-- is kept beside it, the computed counting its versions for what
-		-- follows it.)
 		local current: Shape = { items = {}, at = {}, counts = {} }
 		local version = 0
-		-- Its rows take new places smoothly (a session or a group going
-		-- first, rows coming or going with "Show N more"): each row that
-		-- moves glides from where it stood (the column motion's curve and
-		-- pace, ds/motion: 180 to 240 ms by how far); one arriving opens and
-		-- fades in where it lands, one leaving closes and fades where it was
-		-- (kept in the list, as it was, until it's gone). Every row stays its
-		-- node: its focus, hover and an inline rename go with it. (Reduce
-		-- motion: all of it at once.) Not while a drag holds the list (its
-		-- own slides), nor with a fold moving (its own motion).
-		-- The list as last laid out, so a new shape knows where each stood.
 		local laid: { shape: Shape?, heights: { number } } = { shape = nil, heights = {} }
 		local grows: { [string]: Anim } = {}
 		local going: { [string]: { it: Item, after: string? } } = {}
 		local pending: { [string]: number }? = nil
 		local GLIDES: { [string]: boolean } = { session = true, group = true, pager = true, empties = true }
-		-- (Folded away, it takes each new shape at once: no row glides,
-		-- comes or goes where none can see it, every frame of its motion
-		-- laying out the list again.)
 		local function quiet(): boolean
 			local away = not is_island and collapsed:peek() and shown_w:peek() <= 0
 			return drag:peek() == nil and starting == nil and not away
@@ -3662,7 +2969,6 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 			end
 			return false
 		end
-		-- Where each row of `s` stood (its top, its slide's offset with it).
 		local function stood(s: Shape, hs: { number }, t: number): { [string]: number }
 			local out: { [string]: number } = {}
 			local y = 0
@@ -3678,8 +2984,6 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 			n.css = true
 			return n
 		end
-		-- The new shape with the rows arriving and leaving: those come in
-		-- from nothing; those gone stay where they followed, closing.
 		local function reshaped(old: Shape?, hs: { number }, next: Shape): Shape
 			local t = clock:peek()
 			if old and quiet() and not folding(old) and not folding(next) then
@@ -3688,7 +2992,6 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 				for i, it in old.items do
 					local key = it.key
 					if next.at[key] then
-						-- (Back while it was going: it comes again from where it is.)
 						if going[key] then
 							going[key] = nil
 							grows[key] = ease_to(grows[key], 1, 1, nil)
@@ -3724,8 +3027,6 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 					end
 				end
 			end
-			-- Those going, each after the row it followed (one itself going,
-			-- in turn); with that row nowhere, it goes at once.
 			local items = table.clone(next.items)
 			local placed: { [string]: boolean } = {}
 			for _, it in items do
@@ -3794,7 +3095,6 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 				return current
 			end,
 		}
-		-- (The list showing now's: one crossfading out leaves it be.)
 		ui.effect(function()
 			local s = sh:get()
 			if (act == true) ~= act_peek() or (not act and by ~= by_peek()) then
@@ -3804,7 +3104,6 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 			local shown: { string } = {}
 			local picks: { string } = {}
 			for _, it in s.items do
-				-- (One leaving is gone already, for the keys.)
 				if it.kind == "session" and not it.leaving then
 					local id = (it.s :: Session).id
 					table.insert(ids, id)
@@ -3814,7 +3113,6 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 					end
 					if open then
 						table.insert(shown, id)
-						-- (The Archived shelf's aren't picked.)
 						if it.list ~= "archived" then
 							table.insert(picks, id)
 						end
@@ -3839,7 +3137,6 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 			if props.order then
 				put(props.order, shown)
 			end
-			-- (Those picked out and no longer shown are let go.)
 			local picked = if marked then marked:peek() else {}
 			if marked and next(picked) ~= nil then
 				local kept: { [string]: boolean } = {}
@@ -3853,7 +3150,6 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 					end
 				end
 			end
-			-- (Their jumps: the first nine shown, as ⌘1–9 go.)
 			local jumps: { [string]: number } = {}
 			for i = 1, math.min(#shown, 9) do
 				jumps[shown[i]] = i
@@ -3881,8 +3177,6 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 				out[i] = h
 				total += h
 			end
-			-- (Activity's shelves stand at the view's foot: the room the rest
-			-- leave fills before them, following the view's height.)
 			local fill_at = s.at["spacer"]
 			if fill_at then
 				local view = list_view.height or 0
@@ -3900,26 +3194,10 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 			local i = s.at[key]
 			return if i then s.items[i] else nil
 		end
-		-- The empty projects' row (the Archived title's own frame, no
-		-- caret: the whole row folds): "Empty", a stack of their tiles
-		-- overlapping (as many as fit, at most EMPTY_TILES: whole tiles
-		-- dropped, never the word or the count cut), and how many at the
-		-- end. Its full phrase, "21 empty projects", names it and is its
-		-- tooltip. Opened, each tile of the stack flies down to be its
-		-- project's icon in the row under it (and back up as it closes),
-		-- on the fold's own motion; the stack's tiles are made once and
-		-- follow the projects in place.
 		local EMPTY_TILES = 5
 		local EMPTY_TILE, EMPTY_OVERLAP, EMPTY_GAP = 18, 6, 1.5
-		-- What the row keeps before the stack, points: its insets, the word
-		-- (an estimate, the longer of its locales'), the space, and the
-		-- count's digits.
 		local EMPTY_FIXED = 8 * 2 + 40 + 8 + 8
 		local EMPTY_DIGIT = 7
-		-- A tile's cut: a rounded square the next one's size, and a gap round it
-		-- (params[0]: its centre and half-side as fractions of the width,
-		-- params[1]: its corner), so the tile behind is notched to the shape of
-		-- the one over it, with no shadow, whatever shows through.
 		local NOTCH = ui.layer_shader([[
 fn layer(input:LayerInput)->vec4<f32> {
  let w=input.size.x;
@@ -3942,7 +3220,6 @@ fn layer(input:LayerInput)->vec4<f32> {
 				local g = group_at(i)
 				return if g then index:get().by_project[g.project :: string] else nil
 			end
-			-- How many tiles the width keeps.
 			local function fit(): number
 				local free = room() - PAD * 2 - EMPTY_FIXED - EMPTY_DIGIT * #tostring(now().n or 0)
 				if free < EMPTY_TILE then
@@ -3953,15 +3230,11 @@ fn layer(input:LayerInput)->vec4<f32> {
 			local function shows(i: number): boolean
 				return i <= fit() and group_at(i) ~= nil
 			end
-			-- The fold's own motion (its height's progress, its ink): 0 closed,
-			-- 1 open.
 			local function flown(): number
 				return value(empties_fold().h, clock:get())
 			end
 			local stack_ref = ui.ref()
 			local STEP = EMPTY_TILE - EMPTY_OVERLAP
-			-- Where tile `i` lands, from where it stands: its project's row
-			-- icon (the rows' own tile slot, centred on its slot).
 			local function lands(i: number): (number, number)
 				local g = group_at(i)
 				local sh0 = sh:peek()
@@ -4025,9 +3298,6 @@ fn layer(input:LayerInput)->vec4<f32> {
 				end, ui.div {
 					shrink = 0,
 					ml = if i == 1 then 0 else ui.raw(-EMPTY_OVERLAP, "tiles overlap by a third"),
-					-- (Flying: down to its row's icon as the fold opens, back as
-					-- it closes; whole while it flies, it hands over to the
-					-- row's own icon, fading in under it, over the last stretch.)
 					x = function(): number
 						local p = flown()
 						return if p > 0 then p * (lands(i)) else 0
@@ -4043,7 +3313,6 @@ fn layer(input:LayerInput)->vec4<f32> {
 					opacity = function(): number
 						return 1 - math.clamp((flown() - 0.75) / 0.25, 0, 1)
 					end,
-					-- (The notch only while it sits in the stack.)
 					ui.show(function(): boolean
 						return not (i < EMPTY_TILES and shows(i + 1)) or flown() > 0
 					end, tile(i, false)),
@@ -4082,7 +3351,6 @@ fn layer(input:LayerInput)->vec4<f32> {
 					text_size = "$font.size.xs",
 					weight = "$font.weight.medium",
 				},
-				-- (Gone from the header once they've landed in the rows.)
 				ui.show(function(): boolean
 					return flown() < 1 or not empties_open:get()
 				end, ui.row {
@@ -4108,7 +3376,6 @@ fn layer(input:LayerInput)->vec4<f32> {
 				end),
 			}
 			frame.relative = true
-			-- (No folding frame round it, which would clip: its tiles fly out.)
 			return ui.div {
 				w_full = true,
 				h = TITLE,
@@ -4124,14 +3391,9 @@ fn layer(input:LayerInput)->vec4<f32> {
 				return ui.div {}
 			end
 			local node: Node
-			-- (Built once for its key: what it shows of its item that can
-			-- change, it reads from the item as it stands.)
 			local function now(): Item
 				return item_of(key) or (it :: Item)
 			end
-			-- Its place on a group's tree as the item has it now (its trunk, the
-			-- last on it, outer trunks running past it); nil, out of any.
-			-- (`last`: always, a group's pager.)
 			local function tree_at(last: boolean?): () -> Tree?
 				return function(): Tree?
 					local cur = item_of(key)
@@ -4156,7 +3418,6 @@ fn layer(input:LayerInput)->vec4<f32> {
 				end
 			end
 			if it.kind == "title" then
-				-- (Its title its message's key: the items are data.)
 				node = section(locale.t(it.title :: string), fold_switch(it.fold :: () -> Fold, it.open :: State<boolean>), function(): number
 					return now().n or 0
 				end)
@@ -4166,7 +3427,6 @@ fn layer(input:LayerInput)->vec4<f32> {
 					return cur.sec :: Section, cur.n or 0
 				end)
 			elseif it.kind == "group" then
-				-- (An inner group's header hangs off its outer group's trunk.)
 				node = group_head(it.g :: Group, function(): Group
 					return now().g :: Group
 				end, tree_at())
@@ -4187,16 +3447,11 @@ fn layer(input:LayerInput)->vec4<f32> {
 						return if now and now.by then now.by :: Organize else it.by :: Organize
 					end,
 					at = at,
-					-- Its trunk while it sits in a group that draws one.
 					tree_of = tree_at(),
 				})
 			elseif it.kind == "drop" then
 				node = drop_here(it.text :: string)
 			elseif it.kind == "pager" then
-				-- A group's "Show N more" (its rest folded under it), and once
-				-- they show, "Show less": quiet, the group's last leaf, its
-				-- chevron where its sessions' marks stand.
-				-- (A group's sessions' pager, or its inner groups': `pkey`.)
 				local gkey = it.pkey or (it.g :: Group).key
 				local function all_shown(): boolean
 					return expanded:get()[gkey] == true
@@ -4225,12 +3480,8 @@ fn layer(input:LayerInput)->vec4<f32> {
 					tree_now
 				)
 			elseif it.kind == "empties" then
-				-- The Archived row's own (a section's title: its height, its
-				-- words, its ink) with a chevron before: "Empty", the first
-				-- projects' tiles stacked, the count at its end.
 				node = empties_row(now)
 			elseif it.kind == "more" then
-				-- "Show N more": the shelf's next few.
 				node = row {
 					name = function(): string
 						return locale.s("ds.sidebar.show_more", { n = now().n or 0 })
@@ -4246,8 +3497,6 @@ fn layer(input:LayerInput)->vec4<f32> {
 			else
 				node = ui.div {}
 			end
-			-- Each row as tall as its place in the list, clipped to it (a
-			-- folding place's rows close over), its ink with its folds.
 			return ui.div {
 				w_full = true,
 				h = function(): number
@@ -4260,15 +3509,11 @@ fn layer(input:LayerInput)->vec4<f32> {
 					local a = slides[key]
 					return if a then value(a, clock:get()) else 0
 				end,
-				-- (The empty projects' row lets its tiles fly out of it.)
 				overflow = if it.kind == "empties" then "visible" else "hidden",
 				opacity = function(): number
 					local now = item_of(key)
 					local t = clock:get()
 					local o = if now then row_ink(now, t) else 1
-					-- A row making way (gliding down as another goes first)
-					-- recedes as it passes, the rising one staying whole, so
-					-- the two never read as one jumble of words.
 					slid:get()
 					local a = slides[key]
 					if a and a.css and a.from < -SLOT / 2 then
@@ -4280,7 +3525,6 @@ fn layer(input:LayerInput)->vec4<f32> {
 				node,
 			}
 		end
-		-- Where each row stands now, by key, down the list's content.
 		local function positions(): { [string]: number }
 			local out: { [string]: number } = {}
 			local s, hs = sh:peek(), heights:peek()
@@ -4291,15 +3535,11 @@ fn layer(input:LayerInput)->vec4<f32> {
 			end
 			return out
 		end
-		-- The list has its new shape: each row that moved slides there from
-		-- where it stood (`before`).
 		local function slide_from(before: { [string]: number })
 			for key, y in positions() do
 				local was = before[key]
 				if was and math.abs(was - y) > 0.5 then
 					local a = anim(still(was - y), 0, DRAG_SLIDE.duration)
-					-- (On the folds' curve: a drop's slide and the place it
-					-- leaves closing run together, one motion.)
 					a.css = true
 					a.on_done = function()
 						if slides[key] == a then
@@ -4309,13 +3549,9 @@ fn layer(input:LayerInput)->vec4<f32> {
 					slides[key] = a
 				end
 			end
-			-- (A drop's own slides: none of the list's after them.)
 			pending = nil
 			slid:set(slid:peek() + 1)
 		end
-		-- A new shape (not a drop's): each row that moved glides from where
-		-- it stood, as far as it moved taking longer (ds/motion's column
-		-- pace), on CSS `ease`.
 		ui.effect(function()
 			shaped:get()
 			local before = pending
@@ -4344,16 +3580,12 @@ fn layer(input:LayerInput)->vec4<f32> {
 		end)
 		return ui.list {
 			ref = list_view,
-			-- (Filling the box its crossfade keeps: a list is 240 tall unless
-			-- told.)
 			w_full = true,
 			h_full = true,
 			offset = list_offset,
 			heights = function(): { number }
 				return heights:get()
 			end,
-			-- (Read tracked, so rows moving with the count and heights the same
-			-- (a group, or a session in one, going first) move in the list.)
 			key = function(i: number): string
 				return sh:get().items[i].key
 			end,
@@ -4364,7 +3596,6 @@ fn layer(input:LayerInput)->vec4<f32> {
 				heights:get()
 				return math.max(0, list_total - (list_view.height or 0))
 			end),
-			-- Sessions dropped on it land where it shows; sections, among yours.
 			drop_when = function(payload: any): boolean
 				return type(payload) == "table" and (payload.session ~= nil or payload.section ~= nil)
 			end,
@@ -4394,10 +3625,6 @@ fn layer(input:LayerInput)->vec4<f32> {
 					hover_at(sh:peek(), heights:peek(), top_y, e.y)
 				end
 				local o = over:peek()
-				-- Where everything stands as it's let go, the dropped row where
-				-- its preview is; then the list's new shape, everything sliding
-				-- to it from there in one move (the drop zone's room closing
-				-- under the rows as they come up).
 				local before = positions()
 				if top_y then
 					before[`s:{payload.session}`] = e.y - top_y + list_offset:peek() - grab_dy
@@ -4420,17 +3647,13 @@ fn layer(input:LayerInput)->vec4<f32> {
 	local middle: Node = ui.presence(function(): string
 		return if act_now() then "activity" else `{by_now()}/{sort:get()}`
 	end, function(): Node
-		-- (Activity's rows say where each runs, as one list's do.)
 		local act = act_peek()
 		return the_list(if act then "none" else by_peek(), act)
 	end, REGROUP)
 
-	-- A new section of your own, at the end of yours, its name being typed.
 	local function new_section()
 		local id = `section-{os.time()}-{math.random(1, 1e6)}`
 		sections_edit(function(all: { Section }): { Section }
-			-- (Its name is the user's data from now: a string, in the words of
-			-- the moment.)
 			local fresh: Section = { id = id, name = locale.s("ds.sidebar.new_section"), sessions = {} }
 			table.insert(all, fresh)
 			return all
@@ -4438,8 +3661,6 @@ fn layer(input:LayerInput)->vec4<f32> {
 		renaming:set(id)
 	end
 
-	-- The foot: you (your avatar and your name: your profile), and beside
-	-- you settings' own button, a toggle on while they're open.
 	local foot: Node? = nil
 	if props.user then
 		local function who(): User
@@ -4452,10 +3673,7 @@ fn layer(input:LayerInput)->vec4<f32> {
 			name = name,
 			on_click = props.on_user,
 			selected = props.user_open,
-			-- (Room for settings' button beside it, and the list's gap.)
 			less = if props.on_settings then SLOT + ((ui.theme.get("zeron.list.gap") :: number?) or 2) else nil,
-			-- Your avatar: a gradient of your own, from your id (another
-			-- account, another avatar).
 			lead = ui.presence(function(): string
 				local u = who()
 				return u.id or u.name
@@ -4464,7 +3682,6 @@ fn layer(input:LayerInput)->vec4<f32> {
 					seed = seed,
 					size = 20,
 					label = who().name,
-					-- Your photo, once you have one.
 					src = function(): string?
 						return who().avatar
 					end,
@@ -4490,7 +3707,6 @@ fn layer(input:LayerInput)->vec4<f32> {
 				you,
 				ToggleButton {
 					on = on,
-					-- (ToggleButton's label is its tooltip: a string.)
 					label = locale.s("ds.sidebar.settings"),
 					icon = "settings",
 					tone = "quiet",
@@ -4498,7 +3714,6 @@ fn layer(input:LayerInput)->vec4<f32> {
 					h = SLOT,
 					rounded = "$radius.lg",
 					shrink = 0,
-					-- (Hidden on the rail, as your name is: the rail has no foot.)
 					opacity = shown_wide,
 					on_change = function()
 						on_settings()
@@ -4510,28 +3725,13 @@ fn layer(input:LayerInput)->vec4<f32> {
 		end
 	end
 
-	-- The rail: an island of the menus' glass at the window's bottom left
-	-- (as the title bar's island at its top), its icons in a column: new
-	-- chat and search, pinned, your sections, each group's tile, each
-	-- opening its flyout. It comes as the sidebar goes, and goes as it comes
-	-- back.
 	if is_island then
 		local function stack(n: number): number
 			return n * RAIL_SLOT + math.max(n - 1, 0) * im.gap
 		end
-		-- The scroll's room round its icons: enough for the badge on a tile's
-		-- corner, which its edge would otherwise cut.
 		local ROOM = 8
-		-- What scrolls under the actions: pinned (a group of its own), your
-		-- sections, then each group's tile, as the view groups them; at most
-		-- four showing, its ends fading while more runs past them.
 		local function tiles(): Node
 			local by = by_peek()
-			-- What the rail holds, as plain data: pinned (while it holds any),
-			-- your sections, then the groups as the view makes them. Each tile
-			-- is its key's for as long as it is there: a session pinned or
-			-- moved, a section renamed, its tile follows in place (its flyout
-			-- open, the rail where it was scrolled).
 			type Held = { key: string, name: string, sessions: { Session } }
 			local held = ui.computed(function(): { Held }
 				local p = places:get()
@@ -4548,8 +3748,6 @@ fn layer(input:LayerInput)->vec4<f32> {
 					table.insert(out, { key = `section:{sec.id}`, name = sec.name, sessions = own })
 				end
 				for _, g in (groups_of(by, placed_in(p))) do
-					-- (The empty projects aren't on the rail: their fold is
-					-- the list's.)
 					if not g.empty and not (g.unused and not empties_shown()) then
 						table.insert(out, { key = g.key, name = g.name :: string, sessions = listed(g.sessions) })
 					end
@@ -4577,12 +3775,9 @@ fn layer(input:LayerInput)->vec4<f32> {
 					return if h then h.sessions else {}
 				end
 			end
-			-- Each group's tile and what it says of itself, as the view makes it
-			-- (a group the data brings later, found as its tile is made).
 			local made: { [string]: Group } = {}
 			local function made_of(key: string): Group?
 				if not made[key] then
-					-- (Built untracked: this reads what stands.)
 					for _, g in (groups_of(by, {})) do
 						made[g.key] = made[g.key] or g
 					end
@@ -4591,7 +3786,6 @@ fn layer(input:LayerInput)->vec4<f32> {
 			end
 			local function tile(key: string): Node
 				if key == "pinned" then
-					-- (Pinned, a group of its own: the room after it a group's.)
 					return ui.column {
 						gap = "$zeron.island.gap",
 						items = "center",
@@ -4635,14 +3829,12 @@ fn layer(input:LayerInput)->vec4<f32> {
 					sessions = sessions(key),
 					tile = g.tile,
 					new_in = g.new_in,
-					-- (Its project and device: where its new chat starts.)
 					project = g.project,
 					device = g.device,
 					project_name = g.project_name,
 					shows_tile = g.shows_tile,
 				}, by))
 			end
-			-- How tall its tiles stand: four at most showing.
 			local function pinned_room(): number
 				local list = held:get()
 				return if list[1] and list[1].key == "pinned" then RAIL_GROUP - im.gap else 0
@@ -4655,11 +3847,6 @@ fn layer(input:LayerInput)->vec4<f32> {
 			end
 			local rail_offset = ui.use_state(0)
 			return ui.scroll {
-				-- Wider than the rail (it has no surface to overhang), so a
-				-- tile's badge isn't cut at its sides either. Its room is its
-				-- content's (a scroll clips inside its own padding, where its
-				-- edge fades would fall on nothing), so its clip and its fades
-				-- are at its edge, reaching through the room into the icons.
 				w = RAIL_SLOT + ROOM * 2,
 				h = function(): number
 					return math.min(tall(), most()) + ROOM * 2
@@ -4677,8 +3864,6 @@ fn layer(input:LayerInput)->vec4<f32> {
 						key = function(key: string): string
 							return key
 						end,
-						-- (Tiles taking new places glide there, as the list's rows
-						-- do: a group going first.)
 						animate = motion.layout({ duration = motion.BASE, ease = motion.EASE }),
 						w_full = true,
 						gap = "$zeron.island.gap",
@@ -4690,7 +3875,6 @@ fn layer(input:LayerInput)->vec4<f32> {
 		return ui.column {
 			w = island.thickness(),
 			p = "$zeron.island.pad",
-			-- (The scroll's room round its icons is part of the gap above it.)
 			gap = RAIL_GROUP - ROOM,
 			items = "center",
 			opacity = ui.tween(ui.computed(function(): number
@@ -4702,10 +3886,7 @@ fn layer(input:LayerInput)->vec4<f32> {
 			pointer_events = function()
 				return if collapsed:get() then "auto" else "none"
 			end,
-			-- New chat and search: always there.
 			top,
-			-- (Made again, the old fading over the new, as the view's grouping
-			-- changes: another set of groups.)
 			ui.presence(function(): string
 				return by_now()
 			end, tiles, {
@@ -4715,15 +3896,7 @@ fn layer(input:LayerInput)->vec4<f32> {
 		}
 	end
 
-	-- Its view options, as Zeron's: a "…" at its top right, on the title
-	-- bar's line (centred where its controls are), opening how it groups and
-	-- what its sessions show. A grouping or a sort is a choice (the menu
-	-- closes on it); what shows, toggles (it stays open, for several); then
-	-- compact, and a new section of your own.
 	local view_open = ui.use_state(false)
-	-- (The menu is built as it opens: its words, read then, are the locale's.
-	-- Each row's `label` its message's key.)
-	-- (`off`: out of reach, as what Activity stands aside from is while it's on.)
 	local function menu_row(icon: Icon.Name, name: string, on: () -> boolean, pick: () -> (), off: boolean?): Node
 		return Menu.Row { icon = icon, label = name, checked = on, on_click = pick, disabled = off }
 	end
@@ -4755,8 +3928,6 @@ fn layer(input:LayerInput)->vec4<f32> {
 	if (details :: any).empty_projects then
 		table.insert(SHOW, { key = "empty_projects", label = "ds.sidebar.view.empty_projects", icon = "inbox" })
 	end
-	-- Opens it. (A press anywhere outside it closes it, this one too, as
-	-- zgx closes any popover: toggling here would open it again.)
 	local view_trigger = IconButton {
 		icon = "more-horizontal",
 		label = locale.t("ds.sidebar.view.options"),
@@ -4770,27 +3941,15 @@ fn layer(input:LayerInput)->vec4<f32> {
 		open = view_open,
 		anchor = view_trigger,
 		label = locale.t("ds.sidebar.view.options"),
-		-- Beside the sidebar, not over it, so what it changes shows as it's
-		-- changed: past its edge as far as the rail's flyouts are (the
-		-- trigger sits its inset in from it).
 		placement = { side = "right", align = "start", offset = PAD + 4 },
 		w = "$zeron.menu.width",
 		p = 0,
 		gap = 0,
 		rounded = "$radius.lg",
 		build = function()
-			-- Its groups: how it groups, how it sorts, what shows, then compact
-			-- and a new section, rules between.
-			-- How it groups: by project, by device, both (a tree, its levels
-			-- as the rows stand: the upper one outermost), or neither
-			-- ("None"). The two rows are toggles (the menu stays open for the
-			-- next), each led by a handle: dragged past the other's middle,
-			-- or moved with ⌥↑ ⌥↓, it takes its place, and the tree with it.
 			local function levels(): { string }
 				return SessionRow.levels(organize:get())
 			end
-			-- The rows' order (both levels, on or not), and Organize as it
-			-- follows: those on, in that order.
 			local function order_now(): { string }
 				return full_order(organize_order:peek())
 			end
@@ -4816,7 +3975,6 @@ fn layer(input:LayerInput)->vec4<f32> {
 				on[level] = not on[level] or nil
 				apply(order_now(), on)
 			end
-			-- `level` to place `to` among the rows (1, 2).
 			local function move(level: string, to: number)
 				local order = order_now()
 				local from = table.find(order, level)
@@ -4833,9 +3991,6 @@ fn layer(input:LayerInput)->vec4<f32> {
 				local function name(): string
 					return locale.s(LABEL[level])
 				end
-				-- Its grip stands where the menu's rows have their glyphs, at
-				-- their size: quiet at rest, brighter under the pointer and
-				-- while it's held.
 				local hovered = ui.use_state(false)
 				local function held(): boolean
 					return dragging:get() == level
@@ -4868,24 +4023,16 @@ fn layer(input:LayerInput)->vec4<f32> {
 					checked = function(): boolean
 						return table.find(levels(), level) ~= nil
 					end,
-					-- (Held: faint where it was, its lifted copy under the pointer.)
 					opacity = function(): number
 						return if held() then 0.35 else 1
 					end,
 					on_click = function()
 						toggle(level)
 					end,
-					-- Dragged: it takes the other's place as the pointer crosses
-					-- the other's middle (as the panel's tabs do); where it shows
-					-- is where it lands.
 					on_drag = function(): any
 						dragging:set(level)
 						return { organize_level = level }
 					end,
-					-- The row lifted: as it stands in the menu (its grip, its name,
-					-- its check), its height, its width and its corner the menu
-					-- row's (concentric with the menu's), on the menu's glass and
-					-- shadow.
 					drag_preview = function()
 						local inset = (ui.theme.get("space.1") :: number?) or 4
 						local menu_w = (ui.theme.get("zeron.menu.width") :: number?) or 232
@@ -4901,7 +4048,6 @@ fn layer(input:LayerInput)->vec4<f32> {
 								return true
 							end),
 							ui.text { name(), grow = 1, text_size = "$font.size.md" },
-							-- (The menu's own check.)
 							Menu.check(function(): boolean
 								return table.find(levels(), level) ~= nil
 							end),
@@ -4927,7 +4073,6 @@ fn layer(input:LayerInput)->vec4<f32> {
 						end
 					end,
 					on_drop = function(_payload: any) end,
-					-- ⌥↑ ⌥↓: up or down a place.
 					on_key = function(e: any): boolean?
 						if e.alt and (e.key == "ArrowUp" or e.key == "ArrowDown") then
 							local here = table.find(order_now(), level) or 1
@@ -4938,7 +4083,6 @@ fn layer(input:LayerInput)->vec4<f32> {
 					end,
 				}
 			end
-			-- (The rows' list as a state, as ui.each takes one.)
 			local rows_order = ui.use_state(full_order(organize_order:peek()))
 			ui.effect(function()
 				local now = full_order(organize_order:get())
@@ -4947,7 +4091,6 @@ fn layer(input:LayerInput)->vec4<f32> {
 					rows_order:set(now)
 				end
 			end)
-			-- (Read as it opens: Activity turned on or off closes it.)
 			local act = act_peek()
 			local organize_rows: { Node } = { heading = locale.s("ds.sidebar.view.organize") } :: any
 			if act then
@@ -4971,7 +4114,6 @@ fn layer(input:LayerInput)->vec4<f32> {
 						end,
 						w_full = true,
 						gap = "$zeron.list.gap",
-						-- (Rows taking new places slide there.)
 						animate = motion.layout({ duration = motion.BASE, ease = motion.EASE }),
 					}
 				)
@@ -5001,8 +4143,6 @@ fn layer(input:LayerInput)->vec4<f32> {
 				)
 			end
 			local show_rows: { Node } = { heading = locale.s("ds.sidebar.view.show") } :: any
-			-- (Activity keeps its own: the Archived shelf always, folded; no
-			-- groups to fold or empty projects to list.)
 			local ACTIVITY_OWNS: { [string]: boolean } = { keep_active = true, empty_projects = true, archived = true }
 			for _, d in SHOW do
 				local st = (details :: any)[d.key] :: State<boolean>
@@ -5016,8 +4156,6 @@ fn layer(input:LayerInput)->vec4<f32> {
 					end, owned)
 				)
 			end
-			-- Activity: the view itself (a choice: the menu closes on it), and the
-			-- way to its settings.
 			local activity_rows: Node? = nil
 			if props.activity then
 				local on = props.activity
@@ -5058,7 +4196,6 @@ fn layer(input:LayerInput)->vec4<f32> {
 				Menu.Group(show_rows :: any),
 				Menu.Rule(),
 				Menu.Group {
-					-- Compact: its switch says; the row itself takes no click.
 					Menu.Row {
 						label = locale.s("ds.sidebar.view.compact"),
 						cursor = "default",
@@ -5070,7 +4207,6 @@ fn layer(input:LayerInput)->vec4<f32> {
 						icon = "plus",
 						label = locale.s("ds.sidebar.view.create_section"),
 						role = "menuitem",
-						-- (Activity lists no sections.)
 						disabled = act,
 						on_click = function()
 							view_open:set(false)
@@ -5082,10 +4218,6 @@ fn layer(input:LayerInput)->vec4<f32> {
 		end,
 	}, "menu"))
 
-	-- Dragging near the list's top or bottom scrolls it, as Zeron's does:
-	-- within 48 of an edge, faster the nearer, up to 12 every 16 ms. Where
-	-- a held session would land is worked out again as its list moves under
-	-- it.
 	local SCROLL_BAND, SCROLL_MAX = 48, 12
 	local function step_scroll(): boolean
 		if drag:peek() == nil and not held:peek() then
@@ -5119,15 +4251,11 @@ fn layer(input:LayerInput)->vec4<f32> {
 		end
 		return true
 	end
-	-- (A timer while something is dragged; it stops itself as the drag ends.)
 	ui.effect(function()
 		if drag:get() ~= nil or held:get() then
 			ui.every(16, step_scroll)
 		end
 	end)
-	-- Its column: the top, a notice if it has one, the list, you at the foot
-	-- (collapsed, folded away: the rail keeps to what you work in, and what
-	-- you start).
 	local body: { [any]: any } = {
 		w = function(): number
 			return room()
@@ -5142,16 +4270,12 @@ fn layer(input:LayerInput)->vec4<f32> {
 	if props.notice then
 		table.insert(body, props.notice)
 	end
-	-- (The list's region: what plugins place in the sidebar by, and its
-	-- sessions, in order, under them.)
 	table.insert(body, ui.column {
 		id = if is_island then nil else "sidebar",
 		provide = { sessions = order },
 		w_full = true,
 		grow = 1,
 		min_h = 0,
-		-- None at all yet: said so, faintly, at the list's head (Zeron's);
-		-- under projects, their groups (each with its new chat) say it.
 		ui.show(function(): boolean
 			local ix = index:get()
 			local grouped = SessionRow.levels(organize:get())[1] == "project" and #ix.projects > 0
@@ -5168,17 +4292,12 @@ fn layer(input:LayerInput)->vec4<f32> {
 		}),
 		middle,
 	})
-	-- The foot: a tip over you, a row's gap between them as between the
-	-- rows at the top, so the two read as one list.
 	local feet: { any } = {}
 	if props.tip then
 		table.insert(feet, props.tip)
 	end
 	if foot then
-		-- (The sidebar's own foot: it never folds, the rail having none, so
-		-- it's as tall as it is from the start, a reload included.)
 		table.insert(feet, ui.column {
-			-- You: out of plugins' reach.
 			hook = false,
 			w_full = true,
 			h = SLOT + PAD,
@@ -5195,8 +4314,6 @@ fn layer(input:LayerInput)->vec4<f32> {
 		w = function(): number
 			return shown_w:get()
 		end,
-		-- Folded away, out of layout and out of reach (no row to tab to),
-		-- its scroll and folds kept for when it opens.
 		hidden = function(): boolean
 			return collapsed:get() and shown_w:get() <= 0
 		end,
@@ -5205,9 +4322,6 @@ fn layer(input:LayerInput)->vec4<f32> {
 		overflow = "hidden",
 		relative = true,
 		ui.column(body),
-		-- Under a title bar laid over it, its head is the window's to move it
-		-- by (a double click zooms it), as a title bar is: under its "…" and
-		-- its edge, which keep their presses.
 		if props.top
 			then ui.div {
 				id = "sidebar-drag",
@@ -5219,13 +4333,6 @@ fn layer(input:LayerInput)->vec4<f32> {
 				window_drag = true,
 			}
 			else ui.div {},
-		-- Its view options, at its top right: on the title bar's line when one
-		-- lies over it (`TitleBar.middle`: halfway down it under its top inset,
-		-- Zeron's 38 and 4, or the window's own buttons' line), else at its
-		-- own inset. Where it stands
-		-- open, whatever its width as it folds or comes back: its edge clips
-		-- it there, as it clips the rest, so it never slides under the title
-		-- bar's controls and the window's buttons on the way.
 		ui.div {
 			absolute = true,
 			left = function(): number
@@ -5243,10 +4350,6 @@ fn layer(input:LayerInput)->vec4<f32> {
 			end,
 			view_menu,
 		},
-		-- A hairline down its right, between it and what it opens, full
-		-- height (stronger under the pointer at its edge, and as it's
-		-- dragged); collapsed, gone (the rail sits on the window as its
-		-- icons).
 		ui.div {
 			absolute = true,
 			right = 0,
@@ -5259,8 +4362,6 @@ fn layer(input:LayerInput)->vec4<f32> {
 			end,
 			opacity = shown_wide,
 		},
-		-- Its edge: dragged, it resizes (242 to 400), following the pointer at
-		-- once. (Pressed itself, so it keeps the pointer as it's dragged.)
 		ui.div {
 			absolute = true,
 			right = 0,

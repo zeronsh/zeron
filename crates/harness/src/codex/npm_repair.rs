@@ -1,33 +1,17 @@
-//! Repair a global npm install of Codex that lacks its native binary.
-//!
-//! `@openai/codex` ships the binary as an optional dependency
-//! (`@openai/codex-linux-x64` and friends). An install made without optional
-//! dependencies — some machine images — leaves a `codex` whose launcher
-//! throws "Missing optional dependency" on every start, so no Codex run can
-//! begin. Reinstalling that same version with optional dependencies fixes it.
-
 use std::path::{Path, PathBuf};
 
 use crate::process::{Command, Stdio};
 
 const MISSING: &str = "Missing optional dependency";
 const PACKAGE: &str = "@openai/codex";
-/// A `--version` (or `sudo -n true`) that takes longer than this is hung:
-/// the repair runs before a Codex spawn, which must not wait on it forever.
 const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// What [`repair`] found.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Repair {
-    /// Codex starts (or isn't installed, or fails some other way): nothing
-    /// for a reinstall to fix.
     NotNeeded,
-    /// Codex was missing its binary and starts now.
     Repaired { version: String },
 }
 
-/// Check the installed Codex and reinstall its npm package when its binary
-/// is missing. `Err` when the reinstall ran and Codex still can't start.
 pub async fn repair() -> Result<Repair, String> {
     let Some(codex) = super::resolve_codex_executable() else {
         return Ok(Repair::NotNeeded);
@@ -35,8 +19,6 @@ pub async fn repair() -> Result<Repair, String> {
     let Some(npm) = crate::adapter_install::find_npm() else {
         return Ok(Repair::NotNeeded);
     };
-    // A root-owned global prefix (a machine image's /usr/local) needs sudo;
-    // only without a password prompt.
     let sudo = (std::env::consts::OS != "windows")
         .then(|| crate::executable::find_on_paths("sudo", Vec::new()))
         .flatten();
@@ -58,8 +40,6 @@ pub(crate) async fn repair_with(
     }
     let version = installed_version(codex).unwrap_or_else(|| "latest".into());
     let spec = format!("{PACKAGE}@{version}");
-    // Reinstall into the prefix that owns this Codex, whichever npm runs it:
-    // another Node's npm would otherwise add a second copy elsewhere.
     let prefix = global_prefix(codex).map(|prefix| prefix.to_string_lossy().into_owned());
     let mut args = vec!["install", "-g"];
     if let Some(prefix) = &prefix {
@@ -123,10 +103,6 @@ async fn probe(codex: &Path) -> Probe {
     }
 }
 
-/// The version of the npm package behind `codex`: on Unix the bin entry is a
-/// symlink into `…/node_modules/@openai/codex/bin/codex.js`; on Windows it
-/// is a `codex.cmd` shim beside a `node_modules` folder holding the package
-/// (`%APPDATA%\npm\node_modules\@openai\codex`).
 fn installed_version(codex: &Path) -> Option<String> {
     let linked = std::fs::canonicalize(codex)
         .ok()
@@ -155,10 +131,6 @@ fn package_version(manifest: &Path) -> Option<String> {
         .then(|| version.to_string())
 }
 
-/// The npm prefix the package behind `codex` was installed into globally:
-/// `<prefix>/lib/node_modules/@openai/codex` (Unix) or
-/// `<prefix>/node_modules/@openai/codex` (Windows), in its plain form: npm
-/// does not take the `\\?\` verbatim paths Windows canonicalizes to.
 fn global_prefix(codex: &Path) -> Option<PathBuf> {
     let script = super::plain_executable(std::fs::canonicalize(codex).ok()?);
     if let Some(node_modules) = script
@@ -171,8 +143,6 @@ fn global_prefix(codex: &Path) -> Option<PathBuf> {
             _ => parent.to_path_buf(),
         });
     }
-    // Windows: `<prefix>\codex.cmd` is a shim file, not a link into the
-    // package, which sits beside it in `<prefix>\node_modules\@openai\codex`.
     let dir = script.parent()?;
     dir.join("node_modules")
         .join("@openai")
@@ -192,9 +162,6 @@ enum OsArg {
     Path(PathBuf),
 }
 
-/// How to launch `npm`. On Windows the discovered npm is its `npm-cli.js`
-/// (`<node root>\node_modules\npm\bin\npm-cli.js`, see
-/// `adapter_install::find_npm`), which only runs through the node beside it.
 fn npm_launch(npm: &Path) -> (PathBuf, Vec<OsArg>) {
     let script = npm
         .extension()
@@ -237,9 +204,6 @@ async fn succeeds(program: &Path, args: &[&str]) -> bool {
         .is_ok_and(|out| out.is_ok_and(|out| out.status.success()))
 }
 
-/// The crate's owned launcher: on Windows it runs `.cmd` shims without a
-/// console window flashing up from the GUI, and its job object takes npm's
-/// whole process tree down when a timed-out install is dropped.
 fn command(program: &Path) -> Command {
     let mut cmd = Command::new(program);
     cmd.stdin(Stdio::null()).kill_on_drop(true);
@@ -256,8 +220,6 @@ fn tail(text: &str) -> String {
 mod layout_tests {
     use super::*;
 
-    /// Windows npm: `%APPDATA%\npm\codex.cmd` is a shim file (not a link);
-    /// the package lives in the `node_modules` folder beside it.
     #[test]
     fn version_is_read_beside_a_windows_shim() {
         let dir = tempfile::tempdir().unwrap();
@@ -271,7 +233,6 @@ mod layout_tests {
         let shim = dir.path().join("codex.cmd");
         std::fs::write(&shim, "@ECHO off\r\nnode codex.js %*\r\n").unwrap();
         assert_eq!(installed_version(&shim).as_deref(), Some("0.164.0"));
-        // Another package's manifest is never taken for Codex's.
         std::fs::write(
             package.join("package.json"),
             r#"{"name":"evil","version":"1.0.0"}"#,
@@ -280,19 +241,15 @@ mod layout_tests {
         assert_eq!(installed_version(&shim), None);
     }
 
-    /// The same Windows layout: the shim's own folder is the global prefix
-    /// npm reinstalls into, never whatever prefix the found npm defaults to.
     #[test]
     fn a_windows_shim_folder_is_its_global_prefix() {
         let dir = tempfile::tempdir().unwrap();
         let shim = dir.path().join("codex.cmd");
         std::fs::write(&shim, "@ECHO off\r\nnode codex.js %*\r\n").unwrap();
-        // A lone shim names no package: no prefix to pin.
         assert_eq!(global_prefix(&shim), None);
         std::fs::create_dir_all(dir.path().join("node_modules/@openai/codex")).unwrap();
         let prefix = super::super::plain_executable(dir.path().canonicalize().unwrap());
         assert_eq!(global_prefix(&shim), Some(prefix.clone()));
-        // Plain form: npm takes no `\\?\` verbatim path.
         assert!(!prefix.to_string_lossy().starts_with(r"\\?\"));
     }
 
@@ -326,8 +283,6 @@ mod tests {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 
-    /// A global install laid out like npm's: `bin/codex` → the package's
-    /// launcher, which fails until the platform package "arrives".
     fn install(dir: &Path) -> PathBuf {
         let package = dir.join("lib/node_modules/@openai/codex");
         std::fs::create_dir_all(package.join("bin")).unwrap();
@@ -381,12 +336,9 @@ mod tests {
                 prefix.display()
             )
         );
-        // Healthy now: nothing more to do.
         assert_eq!(repair_with(&codex, &npm, None).await, Ok(Repair::NotNeeded));
     }
 
-    /// A shim-style install (a launcher file beside `node_modules`, as npm
-    /// lays out Windows' global prefix) reinstalls into the shim's folder.
     #[tokio::test]
     async fn a_shim_install_reinstalls_into_its_own_folder() {
         let dir = tempfile::tempdir().unwrap();
@@ -438,7 +390,6 @@ mod tests {
         let codex = install(dir.path());
         let npm = dir.path().join("npm");
         let fixed = dir.path().join("fixed");
-        // Plain npm is refused; through "sudo" (which marks itself) it works.
         script(
             &npm,
             &format!(

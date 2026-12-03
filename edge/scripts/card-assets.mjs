@@ -1,7 +1,3 @@
-// Copies the member card pages' static files into public/card: card.js,
-// card-page.js, card.css, the fonts and the scenes' art with its manifest,
-// from apps/card-web. Run before a deploy (`npm run deploy` does); public/
-// isn't committed.
 import { execFileSync } from "node:child_process";
 import { rm } from "node:fs/promises";
 import { dirname, join } from "node:path";

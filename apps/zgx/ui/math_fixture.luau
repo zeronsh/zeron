@@ -1,9 +1,3 @@
--- LaTeX math in a reply (ds/math through ds/markdown), mounted on its own
--- for tests/math_in_place.test.luau. A test host has no `math.layout`
--- (src/math.rs), so a box of the formula's size stands in for each layout:
--- what's under test is the page's side (which formulas, where, their size,
--- copy and the fallbacks), not zatex's.
-
 ui.theme.strict("warn")
 local ds = require("@ds")
 ds.setup()
@@ -16,7 +10,6 @@ stub.lay_out = function(tex: string, display: boolean?): any
 		return { error = "UnknownCommand", at = 0 }
 	end
 	local w = #tex * 0.4
-	-- An em box of the formula's width: move, three lines, close.
 	return { w = w, ascent = if display then 1.2 else 0.8, descent = 0.3, left = 0, path = { 0, 0, 0, 1, w, 0, 1, w, 1, 1, 0, 1, 4 } }
 end
 
