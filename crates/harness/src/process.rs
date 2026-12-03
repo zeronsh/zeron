@@ -582,35 +582,21 @@ fn assign(
 
 #[cfg_attr(not(unix), allow(dead_code))]
 fn exec_matches(argv: &[String], program: &str, args: &[String]) -> bool {
-    const INTERPRETERS: [&str; 10] = [
-        "node", "nodejs", "python", "python3", "ruby", "perl", "sh", "bash", "zsh", "dash",
-    ];
     let name = |path: &str| {
         std::path::Path::new(path)
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_default()
     };
-    let is_program = |arg: &String| {
-        if program.contains('/') {
-            arg == program
-                || std::fs::canonicalize(arg)
-                    .ok()
-                    .is_some_and(|real| std::fs::canonicalize(program).ok() == Some(real))
-        } else {
-            arg == program || name(arg) == program
-        }
-    };
-    let interpreter = argv.first().is_some_and(|first| {
-        let first = name(first);
-        INTERPRETERS.contains(&first.as_str()) || first.starts_with("python3.")
-    });
+    let is_program =
+        |arg: &String| arg == program || (!program.contains('/') && name(arg) == program);
+    let interpreter = argv.first().is_some_and(|first| is_interpreter(first));
     let at = if argv.first().is_some_and(is_program) {
         0
     } else if interpreter
-        && argv
-            .get(1)
-            .is_some_and(|script| script.contains('/') && is_program(script))
+        && argv.get(1).is_some_and(|script| {
+            !script.starts_with('-') && script.contains('/') && is_program(script)
+        })
     {
         1
     } else {
@@ -629,23 +615,20 @@ fn shell_exec_target(command: &str, args: &[String]) -> Option<KnownServer> {
     let script = command_string(shell, args)?;
     let commands = shell_commands(&join_continuations(script))?;
     let only = commands.len() == 1;
-    let mut words = commands.into_iter().last()?.into_iter().peekable();
-    let mut replaced = only;
-    while let Some(word) = words.peek() {
-        let assignment = word.split_once('=').is_some_and(|(name, _)| {
-            !name.is_empty()
-                && !name.starts_with(|c: char| c.is_ascii_digit())
-                && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-        });
-        if !(assignment || matches!(word.as_str(), "exec" | "command" | "env" | "nohup")) {
-            break;
+    let mut commands = commands.into_iter();
+    let last = commands.next_back()?;
+    for earlier in commands {
+        let (exec, rest) = leading_words(&earlier);
+        if exec && rest < earlier.len() {
+            return None;
         }
-        replaced |= word == "exec";
-        words.next();
     }
+    let (exec, rest) = leading_words(&last);
+    let mut words = last.into_iter().skip(rest);
     let dynamic = |word: &String| word.contains('$') || word.contains('`');
     let program = words.next()?;
-    if !replaced || program.starts_with('-') || dynamic(&program) {
+    let relative = program.contains('/') && !program.starts_with('/');
+    if !(exec || only) || relative || program.starts_with('-') || dynamic(&program) {
         return None;
     }
     let mut args = Vec::new();
@@ -658,7 +641,39 @@ fn shell_exec_target(command: &str, args: &[String]) -> Option<KnownServer> {
         }
         args.push(word);
     }
+    if is_interpreter(&program) && args.first().is_none_or(|script| script.starts_with('-')) {
+        return None;
+    }
     Some((program, args))
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
+fn leading_words(words: &[String]) -> (bool, usize) {
+    let mut exec = false;
+    for (at, word) in words.iter().enumerate() {
+        let assignment = word.split_once('=').is_some_and(|(name, _)| {
+            !name.is_empty()
+                && !name.starts_with(|c: char| c.is_ascii_digit())
+                && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        });
+        if !(assignment || matches!(word.as_str(), "exec" | "command" | "env" | "nohup")) {
+            return (exec, at);
+        }
+        exec |= word == "exec";
+    }
+    (exec, words.len())
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
+fn is_interpreter(program: &str) -> bool {
+    const INTERPRETERS: [&str; 10] = [
+        "node", "nodejs", "python", "python3", "ruby", "perl", "sh", "bash", "zsh", "dash",
+    ];
+    let name = std::path::Path::new(program)
+        .file_name()
+        .map(|name| name.to_string_lossy())
+        .unwrap_or_default();
+    INTERPRETERS.contains(&name.as_ref()) || name.starts_with("python3.")
 }
 
 #[cfg_attr(not(unix), allow(dead_code))]
@@ -1283,6 +1298,7 @@ mod unexpected_descendants_tests {
             "cd /x && \\\n  exec xcodebuildmcp \\\n    mcp",
             "exec \"xcode\\\nbuildmcp\" mcp",
             "root=\"$(pwd)\"; exec xcodebuildmcp mcp",
+            "exec 2>/dev/null; exec xcodebuildmcp mcp",
         ] {
             assert_eq!(target("/bin/sh", &["-c", script]), server, "{script:?}");
         }
@@ -1303,6 +1319,10 @@ mod unexpected_descendants_tests {
         assert_eq!(
             target("zsh", &["--emulate", "sh", "-c", "exec xcodebuildmcp mcp"]),
             server
+        );
+        assert_eq!(
+            target("sh", &["-c", "exec node /srv/mcp/server.js --stdio"]),
+            Some(("node".into(), argv(&["/srv/mcp/server.js", "--stdio"])))
         );
         assert_eq!(
             target("sh", &["-c", "exec server --label '>probe' 'a#b'"]),
@@ -1335,6 +1355,11 @@ mod unexpected_descendants_tests {
             "exec node \"$root/tools/mcp.js\"",
             "exec \"$HOME/bin/server\"",
             "exec -a name server",
+            "cd /opt/mcp && exec ./server --stdio",
+            "exec node --no-warnings \"$root/server.js\"",
+            "exec node",
+            "exec cat -u; exec sleep 60",
+            "cd / && env X=1 exec cat; exec sleep 60",
             "exec server --stdio &>/tmp/log",
             "printf '%s\\n' ${LABEL:-; exec cat #}",
             "x=\"${A:-;}\"; exec server",
@@ -1375,10 +1400,20 @@ mod unexpected_descendants_tests {
             "/opt/mcp/bin/server",
             &argv(&["--stdio"])
         ));
+        assert!(!exec_matches(
+            &argv(&["/usr/bin/server", "--stdio"]),
+            "/opt/mcp/bin/server",
+            &argv(&["--stdio"])
+        ));
+        assert!(!exec_matches(
+            &argv(&["node", "--require=./server.js", "./worker.js"]),
+            "server.js",
+            &[]
+        ));
         assert!(exec_matches(
-            &argv(&["/bin/sh", "-c", "x"]),
-            &std::fs::canonicalize("/bin/sh").unwrap().to_string_lossy(),
-            &argv(&["-c"])
+            &argv(&["node", "/srv/mcp/server.js", "--stdio"]),
+            "server.js",
+            &argv(&["--stdio"])
         ));
         assert!(!exec_matches(
             &argv(&["bun", "build", "./src/main.ts", "--watch"]),
