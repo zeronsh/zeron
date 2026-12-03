@@ -599,6 +599,12 @@ pub(crate) fn describe_exit(status: Option<std::process::ExitStatus>) -> String 
     {
         use std::os::unix::process::ExitStatusExt;
         if let Some(signal) = status.signal() {
+            #[cfg(target_os = "linux")]
+            if signal == libc::SIGKILL && crate::process::scope::take_oom_kill() {
+                return format!(
+                    "killed by signal {signal}: the system ran out of memory and systemd-oomd stopped this agent's scope"
+                );
+            }
             return format!("killed by signal {signal}");
         }
     }
