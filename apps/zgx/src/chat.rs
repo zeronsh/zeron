@@ -36,6 +36,7 @@ struct Chats {
     catalog: RefCell<Vec<Shared>>,
     catalog_state: Cell<CatalogState>,
     catalog_turn: Cell<u64>,
+    connect_turn: Cell<u64>,
     views: RefCell<Vec<Weak<View>>>,
     listening: RefCell<Vec<engine::lists::Listening>>,
     held_watch: RefCell<Option<Watch>>,
@@ -1247,6 +1248,8 @@ impl Chats {
             }
         }));
         *self.rpc.borrow_mut() = Some(rpc.clone());
+        let conn_turn = self.connect_turn.get().wrapping_add(1);
+        self.connect_turn.set(conn_turn);
         let turn = self.advance_catalog_turn();
         self.catalog_state.set(CatalogState::Looking);
         self.ask_looks.borrow_mut().clear();
@@ -1254,13 +1257,18 @@ impl Chats {
         let rpc = rpc.clone();
         engine::get().spawn(async move {
             if let Some(here) = engine::local_device(&rpc).await {
+                if rpc.is_closed() || me.connect_turn.get() != conn_turn {
+                    return;
+                }
                 *me.here.borrow_mut() = Some(here);
             }
-            if rpc.is_closed() || me.catalog_turn.get() != turn {
+            if rpc.is_closed() || me.connect_turn.get() != conn_turn {
                 return;
             }
             me.reload_remote();
-            me.load_catalog_on(rpc, turn, false).await;
+            if me.catalog_turn.get() == turn {
+                me.load_catalog_on(rpc, turn, false).await;
+            }
         });
     }
 
@@ -1535,27 +1543,23 @@ impl Chats {
         if self.catalog_turn.get() != turn || rpc.is_closed() {
             return;
         }
-        let inconclusive_harnesses = has_inconclusive_harness(&list, mock);
-        let harnesses: Vec<Json> = list
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|h| {
-                let id = h["id"].as_str().unwrap_or_default();
-                if id == "mock" {
-                    return mock;
-                }
-                h["installed"].as_bool() != Some(false) && h["enabled"].as_bool() != Some(false)
-            })
-            .cloned()
-            .collect();
-        let ids: Vec<String> = harnesses
+        let (harnesses, ids, inconclusive_harnesses) = {
+            let previous_harnesses = self.harnesses.borrow();
+            let previous_models = self.models.borrow();
+            merge_harnesses_preserving_inconclusive(
+                &previous_harnesses,
+                &previous_models,
+                list.as_array().map(Vec::as_slice).unwrap_or_default(),
+                mock,
+            )
+        };
+        let keep_ids: Vec<String> = harnesses
             .iter()
             .filter_map(|h| h["id"].as_str().map(Into::into))
             .collect();
         crate::agents::remember_icons(&harnesses);
         *self.harnesses.borrow_mut() = harnesses;
-        self.models.borrow_mut().retain(|id, _| ids.contains(id));
+        self.models.borrow_mut().retain(|id, _| keep_ids.contains(id));
         let left = Rc::new(Cell::new(ids.len()));
         let failed = Rc::new(RefCell::new(Vec::<String>::new()));
         if ids.is_empty() {
@@ -2177,11 +2181,39 @@ fn pending_failed_harnesses(
         .collect()
 }
 
-fn has_inconclusive_harness(list: &Json, mock: bool) -> bool {
-    list.as_array().into_iter().flatten().any(|h| {
+fn merge_harnesses_preserving_inconclusive(
+    previous_harnesses: &[Json],
+    previous_models: &HashMap<String, Vec<Json>>,
+    listed: &[Json],
+    mock: bool,
+) -> (Vec<Json>, Vec<String>, bool) {
+    let mut harnesses = Vec::new();
+    let mut probe_ids = Vec::new();
+    let mut inconclusive = false;
+    for h in listed {
         let id = h["id"].as_str().unwrap_or_default();
-        (mock || id != "mock") && h["probeInconclusive"].as_bool() == Some(true)
-    })
+        if id == "mock" {
+            if mock {
+                harnesses.push(h.clone());
+                probe_ids.push(id.to_owned());
+            }
+            continue;
+        }
+        if h["installed"].as_bool() != Some(false) && h["enabled"].as_bool() != Some(false) {
+            harnesses.push(h.clone());
+            probe_ids.push(id.to_owned());
+        } else if h["probeInconclusive"].as_bool() == Some(true) {
+            inconclusive = true;
+            if previous_models.get(id).is_some_and(|m| !m.is_empty())
+                && let Some(prev) = previous_harnesses
+                    .iter()
+                    .find(|p| p["id"].as_str() == Some(id))
+            {
+                harnesses.push(prev.clone());
+            }
+        }
+    }
+    (harnesses, probe_ids, inconclusive)
 }
 
 pub(crate) fn made(params: &Json) {
@@ -7363,23 +7395,56 @@ mod tests {
             vec!["claude-code".to_owned()]
         );
 
-        assert!(has_inconclusive_harness(
-            &json!([{ "id": "claude-code", "installed": false, "enabled": false, "probeInconclusive": true }]),
-            false
-        ));
-        assert!(!has_inconclusive_harness(
-            &json!([{ "id": "claude-code", "installed": false, "enabled": false }]),
-            false
-        ));
-        assert!(!has_inconclusive_harness(
-            &json!([{ "id": "mock", "installed": false, "probeInconclusive": true }]),
-            false
-        ));
+        let prev_harnesses = vec![
+            json!({ "id": "claude-code", "installed": true, "enabled": true }),
+            json!({ "id": "codex", "installed": true, "enabled": true }),
+        ];
+        let mut prev_models = HashMap::new();
+        prev_models.insert("claude-code".into(), list.clone());
+        prev_models.insert("codex".into(), vec![json!({ "id": "gpt" })]);
+        let (kept, probe_ids, inconclusive) = merge_harnesses_preserving_inconclusive(
+            &prev_harnesses,
+            &prev_models,
+            &[
+                json!({ "id": "claude-code", "installed": false, "enabled": false, "probeInconclusive": true }),
+                json!({ "id": "codex", "installed": true, "enabled": true }),
+            ],
+            false,
+        );
+        assert!(inconclusive);
+        assert_eq!(probe_ids, vec!["codex".to_owned()]);
+        assert_eq!(kept.len(), 2);
+        assert_eq!(kept[0]["id"], "claude-code");
+
+        let (conclusive_kept, conclusive_probes, still_inconclusive) =
+            merge_harnesses_preserving_inconclusive(
+                &prev_harnesses,
+                &prev_models,
+                &[
+                    json!({ "id": "claude-code", "installed": false, "enabled": false }),
+                    json!({ "id": "codex", "installed": true, "enabled": true }),
+                ],
+                false,
+            );
+        assert!(!still_inconclusive);
+        assert_eq!(conclusive_probes, vec!["codex".to_owned()]);
+        assert_eq!(conclusive_kept.len(), 1);
+        assert_eq!(conclusive_kept[0]["id"], "codex");
+
+        let (_, _, mock_inconclusive) = merge_harnesses_preserving_inconclusive(
+            &[],
+            &HashMap::new(),
+            &[json!({ "id": "mock", "installed": false, "probeInconclusive": true })],
+            false,
+        );
+        assert!(!mock_inconclusive);
 
         let chats = Chats::default();
+        let conn_before = chats.connect_turn.get();
         let before_turn = chats.advance_catalog_turn();
         let after_turn = chats.advance_catalog_turn();
         assert_ne!(before_turn, after_turn);
+        assert_eq!(chats.connect_turn.get(), conn_before);
 
         let generation = chats.remote_generation("laptop");
         chats.invalidate_remote("laptop");

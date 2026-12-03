@@ -810,28 +810,44 @@ impl HarnessRegistry {
     }
 
     pub fn descriptors(&self) -> Vec<HarnessDescriptor> {
-        let enabled = self.enabled_set();
         let disabled = self.prefs().disabled.clone();
         let slots = self.slots();
         self.order()
             .iter()
             .filter_map(|id| {
+                let shell_ready_before = zeron_harness::shell_env::has_snapshot();
                 let mut descriptor = match slots.get(id) {
                     Some(Slot::Ready(harness)) => describe(harness.as_ref()),
                     Some(Slot::Lazy {
                         descriptor,
                         installed,
                         ..
-                    }) => HarnessDescriptor {
-                        installed: installed(),
-                        ..descriptor.clone()
-                    },
+                    }) => {
+                        let mut found = installed();
+                        if !found
+                            && !shell_ready_before
+                            && zeron_harness::shell_env::has_snapshot()
+                        {
+                            found = installed();
+                        }
+                        HarnessDescriptor {
+                            installed: found,
+                            ..descriptor.clone()
+                        }
+                    }
                     None => return None,
                 };
-                descriptor.enabled = Some(enabled.contains(id));
+                if !descriptor.installed
+                    && !shell_ready_before
+                    && zeron_harness::shell_env::has_snapshot()
+                    && let Some(Slot::Ready(harness)) = slots.get(id)
+                {
+                    descriptor.installed = harness.installed();
+                }
+                let allowed = auto_enabled(*id) && !disabled.contains(id);
+                descriptor.enabled = Some(allowed && descriptor.installed);
                 descriptor.probe_inconclusive = !descriptor.installed
-                    && auto_enabled(*id)
-                    && !disabled.contains(id)
+                    && allowed
                     && zeron_harness::shell_env::probe_inconclusive();
                 descriptor.can_install = zeron_harness::install::can_install(*id);
                 if descriptor.icon.is_none()
@@ -2086,5 +2102,41 @@ mod gate_tests {
             .await
             .unwrap();
         assert!(request.env.is_empty());
+    }
+
+    #[test]
+    fn descriptors_derive_installed_and_enabled_from_one_probe() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let registry = HarnessRegistry::new();
+        let probes = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&probes);
+        registry.register_lazy(
+            HarnessDescriptor {
+                icon: None,
+                probe_inconclusive: false,
+                id: HarnessId::ClaudeCode,
+                name: "Claude Code".into(),
+                supports_steering: true,
+                steering_mode: SteeringMode::StepBoundary,
+                reasoning_levels: vec![],
+                installed: true,
+                can_install: false,
+                enabled: None,
+                access_modes: Vec::new(),
+                supports_plan: false,
+            },
+            Box::new(move || counted.fetch_add(1, Ordering::SeqCst) >= 1),
+            Box::new(|| Err(HarnessError::NotInstalled("test slot".into()))),
+        );
+        let first = registry.descriptors();
+        assert_eq!(probes.load(Ordering::SeqCst), 1);
+        assert!(!first[0].installed);
+        assert_eq!(first[0].enabled, Some(false));
+
+        let second = registry.descriptors();
+        assert_eq!(probes.load(Ordering::SeqCst), 2);
+        assert!(second[0].installed);
+        assert_eq!(second[0].enabled, Some(true));
+        assert!(!second[0].probe_inconclusive);
     }
 }

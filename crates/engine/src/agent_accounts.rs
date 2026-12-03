@@ -1097,10 +1097,28 @@ impl AgentAccounts {
     }
 
     async fn activate_claude(&self, slot: &Slot) -> Result<(), EngineError> {
-        let (live, _, target) = self.read_claude_credentials_with_target().await;
-        let credentials = compose_claude_credentials(&slot.credentials, live.as_ref());
-        self.write_claude_credentials_to(&credentials, target.as_ref())
-            .await?;
+        for attempt in 0..2 {
+            let (live, warning, source) = self.read_claude_credentials_with_source().await;
+            if let Some(warning) = warning {
+                return Err(EngineError::Other(warning));
+            }
+            let credentials = compose_claude_credentials(&slot.credentials, live.as_ref());
+            match self
+                .write_claude_credentials_for_source(&credentials, &source)
+                .await
+            {
+                Ok(()) => break,
+                Err(StoreWriteError::StoreChanged) if attempt == 0 => continue,
+                Err(StoreWriteError::StoreChanged) => {
+                    return Err(EngineError::Other(
+                        "Claude Code's credential store changed while switching — refresh and \
+                         try again."
+                            .into(),
+                    ));
+                }
+                Err(StoreWriteError::Failed(err)) => return Err(err),
+            }
+        }
         let file = &self.inner.config.claude_config_file;
         let cfg = read_json(file);
         if cfg.is_none() && file.exists() {
@@ -1228,25 +1246,43 @@ impl AgentAccounts {
         match harness {
             HarnessId::ClaudeCode => {
                 let _claude_lock = self.claude_refresh_lock().await?;
-                let (live, warning, target) = self.read_claude_credentials_with_target().await;
-                if self.live_account_key(harness, None).await.as_deref()
-                    != Some(expected_account_key)
-                {
-                    return Err(EngineError::Other(
-                        "The live login changed while it was being removed — refresh and try again."
-                            .into(),
-                    ));
-                }
-                if let Some(mut credentials) = live {
-                    if let Some(map) = credentials.as_object_mut() {
-                        map.remove("claudeAiOauth");
+                for attempt in 0..2 {
+                    let (live, warning, source) = self.read_claude_credentials_with_source().await;
+                    if self.live_account_key(harness, None).await.as_deref()
+                        != Some(expected_account_key)
+                    {
+                        return Err(EngineError::Other(
+                            "The live login changed while it was being removed — refresh and try \
+                             again."
+                                .into(),
+                        ));
                     }
-                    self.write_claude_credentials_to(&credentials, target.as_ref())
-                        .await?;
-                } else if let Some(warning) = warning {
-                    return Err(EngineError::Other(format!(
-                        "Couldn't sign Claude out: {warning}"
-                    )));
+                    if let Some(warning) = warning {
+                        return Err(EngineError::Other(format!(
+                            "Couldn't sign Claude out: {warning}"
+                        )));
+                    }
+                    if let Some(mut credentials) = live {
+                        if let Some(map) = credentials.as_object_mut() {
+                            map.remove("claudeAiOauth");
+                        }
+                        match self
+                            .write_claude_credentials_for_source(&credentials, &source)
+                            .await
+                        {
+                            Ok(()) => break,
+                            Err(StoreWriteError::StoreChanged) if attempt == 0 => continue,
+                            Err(StoreWriteError::StoreChanged) => {
+                                return Err(EngineError::Other(
+                                    "Claude Code's credential store changed while signing out — \
+                                     refresh and try again."
+                                        .into(),
+                                ));
+                            }
+                            Err(StoreWriteError::Failed(err)) => return Err(err),
+                        }
+                    }
+                    break;
                 }
                 let file = &self.inner.config.claude_config_file;
                 if let Some(mut cfg) = read_json(file)
@@ -3438,35 +3474,35 @@ impl AgentAccounts {
         (read_json(&self.inner.config.claude_creds_file()), None, None)
     }
 
-    async fn read_claude_credentials_with_target(
+    async fn read_claude_credentials_with_source(
         &self,
-    ) -> (
-        Option<serde_json::Value>,
-        Option<String>,
-        Option<KeychainItemTarget>,
-    ) {
+    ) -> (Option<serde_json::Value>, Option<String>, CredentialSource) {
         #[cfg(target_os = "macos")]
         if let Some(service) = &self.inner.config.claude_keychain_service {
             let (creds, warning, target) = keychain::read_credentials(service).await;
-            if creds.is_some() {
-                return (creds, None, target);
+            if let (Some(creds), Some(target)) = (creds, target) {
+                return (Some(creds), None, CredentialSource::Keychain(target));
             }
-            return (
-                read_json_settled(&self.inner.config.claude_creds_file()).await,
-                warning,
-                None,
-            );
+            let file_creds = read_json_settled(&self.inner.config.claude_creds_file()).await;
+            let source = if file_creds.is_some() {
+                CredentialSource::File
+            } else {
+                CredentialSource::Missing
+            };
+            return (file_creds, warning, source);
         }
-        (
-            read_json_settled(&self.inner.config.claude_creds_file()).await,
-            None,
-            None,
-        )
+        let file_creds = read_json_settled(&self.inner.config.claude_creds_file()).await;
+        let source = if file_creds.is_some() {
+            CredentialSource::File
+        } else {
+            CredentialSource::Missing
+        };
+        (file_creds, None, source)
     }
 
     #[cfg(all(test, target_os = "macos"))]
     async fn read_claude_credentials(&self) -> (Option<serde_json::Value>, Option<String>) {
-        let (creds, warning, _) = self.read_claude_credentials_with_target().await;
+        let (creds, warning, _) = self.read_claude_credentials_with_source().await;
         (creds, warning)
     }
 
@@ -3475,77 +3511,103 @@ impl AgentAccounts {
         &self,
         credentials: &serde_json::Value,
     ) -> Result<(), EngineError> {
-        self.write_claude_credentials_to(credentials, None).await
+        match self
+            .write_claude_credentials_for_source(credentials, &CredentialSource::Missing)
+            .await
+        {
+            Ok(()) => Ok(()),
+            Err(StoreWriteError::StoreChanged) => Err(EngineError::Other(
+                "Claude Code's credential store changed while updating the login — refresh and \
+                 try again."
+                    .into(),
+            )),
+            Err(StoreWriteError::Failed(err)) => Err(err),
+        }
     }
 
-    async fn write_claude_credentials_to(
+    async fn write_claude_credentials_for_source(
         &self,
         credentials: &serde_json::Value,
-        target: Option<&KeychainItemTarget>,
-    ) -> Result<(), EngineError> {
-        let _ = target;
+        source: &CredentialSource,
+    ) -> Result<(), StoreWriteError> {
+        let _ = source;
         let json = credentials.to_string();
         #[cfg(target_os = "macos")]
         if let Some(service) = &self.inner.config.claude_keychain_service {
-            if let Some(target) = target {
-                keychain::write_credentials(service, target, &json)
-                    .await
-                    .map_err(|err| {
-                        EngineError::Other(format!(
-                            "macOS Keychain wouldn't update the Claude Code login, so it can't \
-                             be switched here. Run `claude` in a terminal and sign in with \
-                             /login, then refresh. ({err})"
-                        ))
-                    })?;
-                return Ok(());
-            }
-            match keychain::lookup_target(service).await {
-                keychain::TargetLookup::Present(target) => {
-                    keychain::write_credentials(service, &target, &json)
+            match source {
+                CredentialSource::Keychain(target) => {
+                    keychain::write_credentials(service, target, &json)
                         .await
                         .map_err(|err| {
-                            EngineError::Other(format!(
+                            StoreWriteError::Failed(EngineError::Other(format!(
                                 "macOS Keychain wouldn't update the Claude Code login, so it can't \
                                  be switched here. Run `claude` in a terminal and sign in with \
                                  /login, then refresh. ({err})"
-                            ))
+                            )))
                         })?;
                     return Ok(());
                 }
-                keychain::TargetLookup::Ambiguous => {
-                    return Err(EngineError::Other(
-                        "macOS Keychain holds a Claude Code login under an unrecognized account \
-                         name, so it can't be switched safely here. Run `claude` in a terminal \
-                         and sign in with /login, then refresh."
-                            .into(),
-                    ));
-                }
-                keychain::TargetLookup::Unknown => {
-                    return Err(EngineError::Other(
-                        "macOS Keychain didn't answer for the Claude Code login — refresh and try \
-                         again."
-                            .into(),
-                    ));
-                }
-                keychain::TargetLookup::Absent => {
-                    if !self.inner.config.claude_creds_file().exists() {
-                        let default_target = keychain::default_target();
-                        match keychain::write_credentials(service, &default_target, &json).await {
-                            Ok(()) => return Ok(()),
-                            Err(err) => {
-                                tracing::warn!(error = %err, "Keychain write failed; using Claude Code's credentials file");
+                CredentialSource::File => match keychain::lookup_target(service).await {
+                    keychain::TargetLookup::Absent => {}
+                    keychain::TargetLookup::Present(_) => {
+                        return Err(StoreWriteError::StoreChanged);
+                    }
+                    keychain::TargetLookup::Ambiguous => {
+                        return Err(StoreWriteError::Failed(EngineError::Other(
+                            "macOS Keychain holds a Claude Code login under an unrecognized \
+                             account or keychain, so it can't be switched safely here. Run \
+                             `claude` in a terminal and sign in with /login, then refresh."
+                                .into(),
+                        )));
+                    }
+                    keychain::TargetLookup::Unknown => {
+                        return Err(StoreWriteError::Failed(EngineError::Other(
+                            "macOS Keychain didn't answer for the Claude Code login — refresh and \
+                             try again."
+                                .into(),
+                        )));
+                    }
+                },
+                CredentialSource::Missing => match keychain::lookup_target(service).await {
+                    keychain::TargetLookup::Present(_) => {
+                        return Err(StoreWriteError::StoreChanged);
+                    }
+                    keychain::TargetLookup::Ambiguous => {
+                        return Err(StoreWriteError::Failed(EngineError::Other(
+                            "macOS Keychain holds a Claude Code login under an unrecognized \
+                             account or keychain, so it can't be switched safely here. Run \
+                             `claude` in a terminal and sign in with /login, then refresh."
+                                .into(),
+                        )));
+                    }
+                    keychain::TargetLookup::Unknown => {
+                        return Err(StoreWriteError::Failed(EngineError::Other(
+                            "macOS Keychain didn't answer for the Claude Code login — refresh and \
+                             try again."
+                                .into(),
+                        )));
+                    }
+                    keychain::TargetLookup::Absent => {
+                        if !self.inner.config.claude_creds_file().exists() {
+                            match keychain::write_new_credentials(service, &json).await {
+                                Ok(()) => return Ok(()),
+                                Err(err) => {
+                                    tracing::warn!(error = %err, "Keychain write failed; using Claude Code's credentials file");
+                                }
                             }
                         }
                     }
-                }
+                },
             }
         }
-        std::fs::create_dir_all(&self.inner.config.claude_config_dir)?;
+        std::fs::create_dir_all(&self.inner.config.claude_config_dir)
+            .map_err(|e| StoreWriteError::Failed(e.into()))?;
         write_file_atomic(
             &self.inner.config.claude_creds_file(),
             json.as_bytes(),
             true,
         )
+        .map_err(StoreWriteError::Failed)
     }
 
     fn slots_dir(&self, harness: HarnessId) -> Result<PathBuf, EngineError> {
@@ -4134,22 +4196,18 @@ mod keychain {
         Unknown,
     }
 
-    pub(super) fn default_target() -> KeychainItemTarget {
-        KeychainItemTarget {
-            account: account(),
-            keychain: None,
-        }
-    }
-
     pub(super) async fn lookup_target(service: &str) -> TargetLookup {
         let who = account();
         let (code, stdout, _) =
             exec_code(&["find-generic-password", "-a", &who, "-s", service]).await;
         if code == Some(0) {
-            return TargetLookup::Present(KeychainItemTarget {
-                account: who,
-                keychain: parse_keychain_path(&stdout),
-            });
+            return match parse_keychain_path(&stdout) {
+                Some(keychain) => TargetLookup::Present(KeychainItemTarget {
+                    account: who,
+                    keychain,
+                }),
+                None => TargetLookup::Ambiguous,
+            };
         }
         if code != Some(ITEM_NOT_FOUND) {
             return TargetLookup::Unknown;
@@ -4244,18 +4302,16 @@ mod keychain {
                 );
             }
         };
-        let mut args = vec![
+        let (ok, stdout, _) = exec(&[
             "find-generic-password",
             "-a",
             target.account.as_str(),
             "-s",
             service,
             "-w",
-        ];
-        if let Some(kc) = target.keychain.as_deref() {
-            args.push(kc);
-        }
-        let (ok, stdout, _) = exec(&args).await;
+            target.keychain.as_str(),
+        ])
+        .await;
         if !ok {
             return (
                 None,
@@ -4282,7 +4338,7 @@ mod keychain {
         target: &KeychainItemTarget,
         json: &str,
     ) -> Result<(), EngineError> {
-        let mut args = vec![
+        let (ok, _, stderr) = exec(&[
             "add-generic-password",
             "-U",
             "-a",
@@ -4291,11 +4347,39 @@ mod keychain {
             service,
             "-w",
             json,
-        ];
-        if let Some(kc) = target.keychain.as_deref() {
-            args.push(kc);
+            target.keychain.as_str(),
+        ])
+        .await;
+        if ok {
+            Ok(())
+        } else {
+            Err(EngineError::Other(format!(
+                "Keychain write failed: {}",
+                if stderr.trim().is_empty() {
+                    "unknown error"
+                } else {
+                    stderr.trim()
+                }
+            )))
         }
-        let (ok, _, stderr) = exec(&args).await;
+    }
+
+    pub(super) async fn write_new_credentials(
+        service: &str,
+        json: &str,
+    ) -> Result<(), EngineError> {
+        let who = account();
+        let (ok, _, stderr) = exec(&[
+            "add-generic-password",
+            "-U",
+            "-a",
+            &who,
+            "-s",
+            service,
+            "-w",
+            json,
+        ])
+        .await;
         if ok {
             Ok(())
         } else {
@@ -4531,7 +4615,21 @@ struct KeychainItemTarget {
     #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
     account: String,
     #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
-    keychain: Option<String>,
+    keychain: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CredentialSource {
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    Keychain(KeychainItemTarget),
+    File,
+    Missing,
+}
+
+enum StoreWriteError {
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    StoreChanged,
+    Failed(EngineError),
 }
 
 #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
@@ -4579,7 +4677,7 @@ fn parse_keychain_item_target(stdout: &str) -> Option<KeychainItemTarget> {
     }
     Some(KeychainItemTarget {
         account: account?,
-        keychain,
+        keychain: keychain?,
     })
 }
 
@@ -6086,17 +6184,20 @@ mod tests {
         let mut config = AgentAccountsConfig::isolated(&dir.path().join("root"));
         config.claude_keychain_service = Some("Claude Code-credentials-test".into());
         let accounts = AgentAccounts::new(config.clone());
-        let (read, warning, target) = accounts.read_claude_credentials_with_target().await;
+        let (read, warning, source) = accounts.read_claude_credentials_with_source().await;
         assert!(read.is_some());
         assert!(warning.is_none());
-        let target = target.expect("selected target carried from fallback");
+        let CredentialSource::Keychain(target) = source else {
+            panic!("expected concrete Keychain target");
+        };
         assert_eq!(target.account, "legacy-user");
-        assert_eq!(target.keychain.as_deref(), Some(custom_kc.to_str().unwrap()));
+        assert_eq!(target.keychain, custom_kc.to_str().unwrap());
 
         let next = serde_json::json!({ "claudeAiOauth": { "accessToken": "at-2", "refreshToken": "rt-2" } });
         accounts
-            .write_claude_credentials_to(&next, Some(&target))
+            .write_claude_credentials_for_source(&next, &CredentialSource::Keychain(target))
             .await
+            .ok()
             .expect("writes back to exact fallback account and keychain");
         let calls = std::fs::read_to_string(&log).unwrap();
         assert!(calls.contains(&format!(
@@ -6104,6 +6205,13 @@ mod tests {
             next,
             custom_kc.display()
         )));
+
+        assert!(matches!(
+            accounts
+                .write_claude_credentials_for_source(&next, &CredentialSource::File)
+                .await,
+            Err(StoreWriteError::StoreChanged)
+        ));
 
         std::fs::write(&mode, "ambiguous").unwrap();
         let err = accounts.write_claude_credentials(&next).await.unwrap_err();
@@ -7927,8 +8035,12 @@ mod snapshot_watch_tests {
             parse_keychain_item_target(sample),
             Some(KeychainItemTarget {
                 account: "legacy-alice".into(),
-                keychain: Some("/Users/alice/Library/Keychains/login.keychain-db".into()),
+                keychain: "/Users/alice/Library/Keychains/login.keychain-db".into(),
             })
+        );
+        assert_eq!(
+            parse_keychain_item_target("    \"acct\"<blob>=\"legacy-alice\"\n"),
+            None
         );
         assert_eq!(
             parse_keychain_path(sample).as_deref(),

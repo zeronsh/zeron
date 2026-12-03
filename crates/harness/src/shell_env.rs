@@ -123,6 +123,17 @@ fn snapshot() -> Option<&'static Snapshot> {
     None
 }
 
+pub fn has_snapshot() -> bool {
+    #[cfg(unix)]
+    {
+        CACHE.get().is_some()
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
 pub fn probe_inconclusive() -> bool {
     #[cfg(unix)]
     {
@@ -407,10 +418,7 @@ mod unix {
                 Some(_) => {}
                 None => match child.try_wait() {
                     Ok(Some(_)) => exited_at = Some(Instant::now()),
-                    Ok(None) if Instant::now() >= deadline => {
-                        kill(&mut child);
-                        break;
-                    }
+                    Ok(None) if Instant::now() >= deadline => break,
                     Ok(None) => {}
                     Err(_) => break,
                 },
