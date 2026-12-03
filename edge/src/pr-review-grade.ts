@@ -98,8 +98,8 @@ export interface IntentManifest {
 
 export const SEVERITY_PENALTY: Record<FindingSeverity, number> = {
   P0: 5.0,
-  P1: 2.0,
-  P2: 0.6,
+  P1: 1.5,
+  P2: 0.35,
   style: 0
 };
 
@@ -113,15 +113,32 @@ export const DOMAIN_MULTIPLIER: Record<FindingCategory, number> = {
   cost: 1.05,
   correctness: 1.0,
   a11y: 1.0,
-  tests: 0.75,
-  "repo-rule": 0.75,
+  tests: 0.6,
+  "repo-rule": 0.6,
   style: 0
 };
 
 export const CONFIDENCE_FACTOR = {
   verified: 1.0,
-  unverified: 0.6
+  unverified: 0.5
 } as const;
+
+export const MAX_P2_PER_PR = 5;
+
+export const HIGH_STAKES_CATEGORIES = new Set<FindingCategory>(["security", "data-loss", "migration"]);
+
+const POLICY_OR_GUARDRAIL_PATH = /(^|\/)(AGENTS|CLAUDE|SKILL)\.md$|(^|\/)docs\/agents\/.*\.md$/;
+const FILE_LINE_RE = /[\w./-]+\.\w+:\d+/;
+const SEVERITY_RANK: Record<FindingSeverity, number> = { P0: 0, P1: 1, P2: 2, style: 3 };
+
+export const isPolicyOrGuardrailPath = (path: string): boolean => POLICY_OR_GUARDRAIL_PATH.test(path);
+
+export const capForCategory = (severity: FindingSeverity, category: FindingCategory, path = ""): FindingSeverity => {
+  if (category === "style") return "style";
+  if (category === "tests" && (severity === "P0" || severity === "P1")) return "P2";
+  if (category === "repo-rule" && severity === "P0" && !isPolicyOrGuardrailPath(path)) return "P2";
+  return severity;
+};
 
 export const normalizeSeverity = (value: unknown): FindingSeverity => {
   if (value === "P0" || value === "P1" || value === "P2" || value === "style") return value;
@@ -151,11 +168,34 @@ export const normalizeCategory = (value: unknown): FindingCategory => {
   return valid.includes(s) ? s : "correctness";
 };
 
+const letterForGrade = (
+  score: number,
+  penalty: number,
+  counts: { readonly style: number; readonly verifiedP1: number }
+): ReviewGrade["grade"] => {
+  if (score <= 1) return "F";
+  if (score === 5) return counts.style > 0 ? "A" : "A+";
+  if (score === 4) {
+    if (penalty < 0.7) return "A-";
+    if (penalty < 1.3) return "B+";
+    return "B";
+  }
+  if (score === 3) {
+    if (counts.verifiedP1 === 0 && penalty < 2.75) return "B-";
+    if (penalty < 2.2) return "C+";
+    if (penalty < 3.0) return "C";
+    return "C-";
+  }
+  return penalty < 4.5 ? "D+" : "D";
+};
+
 /**
- * Deterministic grading modeled after Anara Reviewer (`forge-reviewer/src/grade.ts`).
+ * Deterministic grading modeled after Anara Reviewer (`forge-reviewer/src/grade.ts`),
+ * calibrated so minor (P2/tests/repo-rule/style) issues cannot drag clean PRs to D/F:
  * - Confirmed P0 caps score at 0/5 (`F`)
- * - Verified P1 caps score at 3/5 (`C` ceiling)
- * - Unverified findings are weighted at 0.6x and capped at P2 by the verifier
+ * - Verified P1 caps score at 3/5 (`C+`/`C`/`C-` based on penalty)
+ * - Minor P2s weigh 0.35 (up to 5 inline P2s max), so P2-only PRs stay in A-/B+/B
+ * - Unverified findings are weighted at 0.5x and capped at P2 by the verifier
  */
 export const gradeFindings = (findings: readonly ReviewFinding[]): ReviewGrade => {
   let penalty = 0;
@@ -165,8 +205,8 @@ export const gradeFindings = (findings: readonly ReviewFinding[]): ReviewGrade =
   let style = 0;
   let verified = 0;
   let unverified = 0;
-  let hasVerifiedP0 = false;
-  let hasVerifiedP1 = false;
+  let confirmedP0 = 0;
+  let verifiedP1 = 0;
 
   for (const f of findings) {
     if (f.severity === "P0") p0++;
@@ -176,8 +216,8 @@ export const gradeFindings = (findings: readonly ReviewFinding[]): ReviewGrade =
 
     if (f.verified) {
       verified++;
-      if (f.severity === "P0") hasVerifiedP0 = true;
-      if (f.severity === "P1") hasVerifiedP1 = true;
+      if (f.severity === "P0") confirmedP0++;
+      if (f.severity === "P1") verifiedP1++;
     } else {
       unverified++;
     }
@@ -191,39 +231,292 @@ export const gradeFindings = (findings: readonly ReviewFinding[]): ReviewGrade =
   const roundedPenalty = Math.round(penalty * 100) / 100;
 
   let score: number;
-  let grade: ReviewGrade["grade"];
+  if (confirmedP0 > 0) score = 0;
+  else if (roundedPenalty === 0) score = 5;
+  else if (roundedPenalty < 2.0) score = 4;
+  else if (roundedPenalty < 3.5) score = 3;
+  else if (roundedPenalty < 5.5) score = 2;
+  else score = 1;
 
-  if (hasVerifiedP0) {
-    score = 0;
-    grade = "F";
-  } else if (roundedPenalty === 0) {
-    score = 5;
-    grade = style === 0 ? "A+" : "A";
-  } else if (roundedPenalty < 2.0) {
-    score = 4;
-    grade = roundedPenalty < 0.7 ? "A-" : roundedPenalty < 1.3 ? "B+" : "B";
-  } else if (roundedPenalty < 3.5) {
-    score = 3;
-    grade = roundedPenalty < 2.4 ? "B-" : roundedPenalty < 2.9 ? "C+" : "C";
-  } else if (roundedPenalty < 5.5) {
-    score = 2;
-    grade = roundedPenalty < 4.5 ? "D+" : "D";
-  } else {
-    score = 1;
-    grade = "F";
-  }
-
-  if (hasVerifiedP1 && score > 3) {
-    score = 3;
-    grade = "C";
-  }
+  if (verifiedP1 > 0 && score > 3) score = 3;
 
   return {
     score,
-    grade,
+    grade: letterForGrade(score, roundedPenalty, { style, verifiedP1 }),
     penalty: roundedPenalty,
     counts: { p0, p1, p2, style, verified, unverified }
   };
+};
+
+export interface VerifyVerdictInput {
+  readonly verdict?: unknown;
+  readonly adjustedSeverity?: unknown;
+  readonly severity?: unknown;
+  readonly evidence?: unknown;
+  readonly disproofBasis?: unknown;
+  readonly mechanismHolds?: unknown;
+  readonly limit?: unknown;
+  readonly limitPreventsImpact?: unknown;
+  readonly sameAs?: unknown;
+}
+
+export type SettledFindingResult =
+  | { readonly kind: "post"; readonly finding: ReviewFinding; readonly verdict: "confirmed" | "unsure" }
+  | { readonly kind: "style"; readonly finding: ReviewFinding; readonly reason: string }
+  | { readonly kind: "drop"; readonly dropped: DroppedFinding };
+
+const WEAK_DISPROOF_BASES = new Set(["none", "env-config-only", "policy-interpretation"]);
+
+/**
+ * Deterministic verification settlement modeled after Anara `forge-reviewer/src/settle.ts`:
+ * - Missing verdicts never silently confirm; they settle as `unsure` (unverified, capped at P2).
+ * - `low-value-nit` disproofs on non-high-stakes P2s fold into `style` notes (0 penalty).
+ * - `intentional-design` disproofs drop documented trade-offs (never P0 or policy guardrails).
+ * - `env-config-only` / `policy-interpretation` / `none` never drop a real mechanism; they settle as `unsure`.
+ * - `tests` findings are capped at P2; `style` findings always remain `style`.
+ */
+export const settleFinding = (
+  f: ReviewFinding,
+  v: VerifyVerdictInput | undefined
+): SettledFindingResult => {
+  const verdictRaw = typeof v?.verdict === "string" ? v.verdict.toLowerCase().trim() : "";
+  const evidence = typeof v?.evidence === "string" ? v.evidence.trim() : "";
+  const disproofBasis = typeof v?.disproofBasis === "string" ? v.disproofBasis.trim() : "";
+  const basisLower = disproofBasis.toLowerCase();
+  const mechanismHolds = v?.mechanismHolds === true;
+  const limit = typeof v?.limit === "string" ? v.limit.trim() : "";
+  const limitPreventsImpact = v?.limitPreventsImpact === true;
+
+  const settleUnsure = (note?: string): SettledFindingResult => {
+    const capped = capForCategory(f.severity === "P0" || f.severity === "P1" ? "P2" : f.severity, f.category, f.path);
+    const nextEvidence = [evidence || f.evidence, note].filter(Boolean).join(" — ");
+    const nextFinding: ReviewFinding = {
+      ...f,
+      severity: capped,
+      verified: false,
+      evidence: nextEvidence
+    };
+    if (capped === "style") {
+      return { kind: "style", finding: nextFinding, reason: note || "unverified style note" };
+    }
+    return { kind: "post", finding: nextFinding, verdict: "unsure" };
+  };
+
+  // Skipped by verifier -> never silently confirmed
+  if (!v || (verdictRaw !== "confirmed" && verdictRaw !== "disproved" && verdictRaw !== "unsure")) {
+    return settleUnsure("Unverified (verifier did not return a verdict)");
+  }
+
+  if (verdictRaw === "unsure") {
+    return settleUnsure();
+  }
+
+  if (verdictRaw === "disproved") {
+    if (basisLower === "low-value-nit") {
+      const reasonText = evidence || disproofBasis;
+      if (
+        f.severity === "P2" &&
+        !HIGH_STAKES_CATEGORIES.has(f.category) &&
+        !isPolicyOrGuardrailPath(f.path) &&
+        reasonText.length >= 15
+      ) {
+        return {
+          kind: "style",
+          finding: { ...f, severity: "style", verified: true, evidence: evidence || f.evidence },
+          reason: `low-value nit: ${reasonText}`
+        };
+      }
+      return settleUnsure("disproof basis \"low-value-nit\" does not apply to P0/P1 or high-stakes categories");
+    }
+
+    if (basisLower === "intentional-design") {
+      if (f.severity === "P0" || isPolicyOrGuardrailPath(f.path) || evidence.length < 20) {
+        return settleUnsure("intentional-design requires >=20 char PR context quote and never drops P0/policy guardrails");
+      }
+      return {
+        kind: "drop",
+        dropped: {
+          id: f.id,
+          path: f.path,
+          line: f.line,
+          severity: f.severity,
+          category: f.category,
+          title: f.title,
+          disproofBasis: "intentional-design",
+          reason: evidence
+        }
+      };
+    }
+
+    if (WEAK_DISPROOF_BASES.has(basisLower)) {
+      return settleUnsure(`disproof basis "${basisLower}" does not rule out the mechanism`);
+    }
+
+    const structuredStrictBasis =
+      basisLower === "misread-code" || basisLower === "guard-prevents" || basisLower === "unreachable-dead-code";
+    if (structuredStrictBasis) {
+      if (mechanismHolds && basisLower !== "guard-prevents") {
+        return settleUnsure(`mechanism holds under "${basisLower}"`);
+      }
+      if (isPolicyOrGuardrailPath(f.path) && mechanismHolds && basisLower !== "misread-code") {
+        return settleUnsure("policy guardrail deletion cannot be disproved while mechanism holds");
+      }
+      if (!evidence || (!FILE_LINE_RE.test(evidence) && evidence.length < 20)) {
+        return settleUnsure(`disproof "${basisLower}" lacked concrete file:line evidence`);
+      }
+    }
+
+    return {
+      kind: "drop",
+      dropped: {
+        id: f.id,
+        path: f.path,
+        line: f.line,
+        severity: f.severity,
+        category: f.category,
+        title: f.title,
+        disproofBasis: disproofBasis || "Disproved by verification pass",
+        reason: evidence || disproofBasis || "Not reproducible against actual source"
+      }
+    };
+  }
+
+  // Confirmed: respect verifier's calibrated severity (or guard-based limit downgrade)
+  const rawAdjusted = v.adjustedSeverity ?? v.severity;
+  let finalSev: FindingSeverity = rawAdjusted ? normalizeSeverity(rawAdjusted) : f.severity;
+  const hasConcreteLimit = limitPreventsImpact && Boolean(limit) && FILE_LINE_RE.test(limit);
+
+  // If verifier tried to upgrade to P0 despite a concrete limiting guard, keep original severity
+  if (finalSev === "P0" && f.severity !== "P0" && hasConcreteLimit) {
+    finalSev = f.severity;
+  }
+  // If verifier confirmed a P0 but cited a concrete guard limiting impact, lower to P1
+  if (finalSev === "P0" && hasConcreteLimit) {
+    finalSev = "P1";
+  }
+  // If verifier kept severity unchanged on P1 despite a concrete limiting guard, lower to P2
+  if (finalSev === "P1" && f.severity === "P1" && hasConcreteLimit && SEVERITY_RANK[finalSev] <= SEVERITY_RANK.P1) {
+    finalSev = "P2";
+  }
+
+  finalSev = capForCategory(finalSev, f.category, f.path);
+  const nextEvidence = limit ? `${evidence || f.evidence} (Limit: ${limit})` : evidence || f.evidence;
+  const settledFinding: ReviewFinding = {
+    ...f,
+    severity: finalSev,
+    verified: true,
+    evidence: nextEvidence
+  };
+
+  if (finalSev === "style") {
+    return {
+      kind: "style",
+      finding: settledFinding,
+      reason: `downgraded to style during verification${limit ? ` (${limit})` : ""}`
+    };
+  }
+  return { kind: "post", finding: settledFinding, verdict: "confirmed" };
+};
+
+/**
+ * Extracts right-side commentable line numbers from GitHub unified diff patches.
+ * Files whose patch was omitted by the GitHub API are tracked separately so
+ * we do not mistakenly treat them as off-diff.
+ */
+export const parseCommentableLines = (
+  files: readonly PrFileSummary[]
+): { readonly linesByPath: Map<string, Set<number>>; readonly patchOmittedPaths: Set<string> } => {
+  const linesByPath = new Map<string, Set<number>>();
+  const patchOmittedPaths = new Set<string>();
+
+  for (const file of files) {
+    if (!file.patch) {
+      patchOmittedPaths.add(file.filename);
+      continue;
+    }
+    const lineSet = new Set<number>();
+    let currentLine = 0;
+    for (const rawLine of file.patch.split(/\r?\n/)) {
+      const hunk = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(rawLine);
+      if (hunk) {
+        currentLine = Number(hunk[1]);
+        continue;
+      }
+      if (currentLine <= 0) continue;
+      if (rawLine.startsWith("+") && !rawLine.startsWith("+++")) {
+        lineSet.add(currentLine);
+        currentLine++;
+      } else if (rawLine.startsWith("-") && !rawLine.startsWith("---")) {
+        // deletion only advances left-side counter
+      } else if (!rawLine.startsWith("\\")) {
+        lineSet.add(currentLine);
+        currentLine++;
+      }
+    }
+    linesByPath.set(file.filename, lineSet);
+  }
+
+  return { linesByPath, patchOmittedPaths };
+};
+
+/**
+ * Matches Anara `forge-reviewer/src/review.ts` (`foldOffDiffP2`):
+ * non-high-stakes P2 findings outside commentable diff lines fold into style notes (0 penalty).
+ */
+export const foldOffDiffP2 = (
+  f: ReviewFinding,
+  commentable: { readonly linesByPath: Map<string, Set<number>>; readonly patchOmittedPaths: Set<string> }
+): boolean => {
+  if (f.severity !== "P2") return false;
+  if (HIGH_STAKES_CATEGORIES.has(f.category)) return false;
+  if (isPolicyOrGuardrailPath(f.path)) return false;
+  if (commentable.patchOmittedPaths.has(f.path)) return false;
+  const lineSet = commentable.linesByPath.get(f.path);
+  return !lineSet || !lineSet.has(f.line);
+};
+
+const P2_DOMAIN_PRIORITY: Partial<Record<FindingCategory, number>> = {
+  security: 3,
+  "data-loss": 3,
+  migration: 3,
+  concurrency: 2,
+  "cross-package": 2,
+  correctness: 1
+};
+
+/**
+ * Matches Anara `forge-reviewer/src/review.ts` (`capP2Findings`):
+ * keeps all P0/P1 findings and at most `maxP2` highest-signal P2 findings,
+ * folding overflow P2s into `style` notes (0 penalty) so minor issues cannot pile up.
+ */
+export const capP2Findings = (
+  findings: readonly ReviewFinding[],
+  commentable: { readonly linesByPath: Map<string, Set<number>>; readonly patchOmittedPaths: Set<string> },
+  maxP2 = MAX_P2_PER_PR
+): { readonly kept: ReviewFinding[]; readonly overflow: ReviewFinding[] } => {
+  if (maxP2 <= 0) return { kept: [...findings], overflow: [] };
+  const p2s = findings.filter((f) => f.severity === "P2");
+  if (p2s.length <= maxP2) return { kept: [...findings], overflow: [] };
+
+  const rankScore = (f: ReviewFinding): number => {
+    const inline = commentable.linesByPath.get(f.path)?.has(f.line) ? 4 : 0;
+    const verified = f.verified ? 3 : 0;
+    const domain = P2_DOMAIN_PRIORITY[f.category] ?? 0;
+    return inline + verified + domain;
+  };
+
+  const ranked = p2s
+    .map((f, idx) => ({ f, idx, s: rankScore(f) }))
+    .sort((a, b) => b.s - a.s || a.idx - b.idx);
+  const keepSet = new Set(ranked.slice(0, maxP2).map((x) => x.f));
+
+  const kept: ReviewFinding[] = [];
+  const overflow: ReviewFinding[] = [];
+  for (const f of findings) {
+    if (f.severity !== "P2" || keepSet.has(f)) kept.push(f);
+    else overflow.push({ ...f, severity: "style" });
+  }
+  return { kept, overflow };
 };
 
 const GENERATED_PATTERNS = [
@@ -392,19 +685,25 @@ export const buildReviewSystemPrompt = (options: {
     ? "\n  - `run_in_boat_vm`: OPTIONAL — YOU decide whether booting an isolated Boat.dev VM is actually needed. For most PRs, `read_file`, `list_directory`, `search_code`, `get_file_patch`, and `get_pr_checks` are completely sufficient and much faster. Only invoke `run_in_boat_vm` when static inspection and CI checks are NOT enough and you genuinely need to execute tests, typecheck/build, or run a targeted reproduction script to prove or disprove a bug."
     : "";
 
-  return `You are Zeron PR Reviewer, a senior staff engineer performing a rigorous, evidence-backed code review of a pull request in ${options.repo}.
+  return `You are Zeron PR Reviewer, a senior staff engineer performing a pragmatic, evidence-backed code review of a pull request in ${options.repo}.
 
-CORE PRINCIPLES (Anara Forge-Reviewer Standard):
-- Prioritize real bugs, security flaws, data-loss hazards, migration hazards, concurrency bugs, and broken contracts over nitpicks.
-- Every finding MUST cite concrete code evidence (file path, line number, exact symbol/behavior). Never speculate without checking the file via \`read_file\` or \`search_code\`.
-- Severities:
-  - P0: Guaranteed outage, security vulnerability, auth bypass, silent data loss/corruption, or unrecoverable migration break.
-  - P1: Significant functional bug, race condition, broken edge case in production paths, or contract mismatch likely to bite users.
-  - P2: Moderate defect, incomplete error handling, performance/cost regression, or meaningful test gap.
-  - style: Minor maintainability/clarity suggestion (0 penalty).
+REPORTING BAR (Anara Forge-Reviewer Standard):
+Report ONLY problems the author would genuinely want to fix before merging. Do NOT inflate minor, speculative, or defensive-hardening ideas into blocking bugs.
+- P0: Strictly reserved for immediate critical harm — an exploitable security vulnerability (auth/tenant bypass, IDOR, RCE/command/SQL injection, sandbox/symlink escape, credential leak, privilege escalation) reachable without unusual prerequisites, irreversible data loss/corruption, or a guaranteed production outage / breaking already-deployed clients.
+- P1: A concrete, ship-blocking bug on a real path that leads to: a user seeing, changing, or sending data that is not theirs, or an action allowed that should be refused; data lost, corrupted, or written to the wrong place; a crash, hang, or unbounded memory/work from ordinary input; a wrong result on a common path; or a broken contract for another package, app, or already-deployed client. You MUST describe concrete inputs/state that trigger it. A missing test is NEVER P1 or P0. Style/maintainability is NEVER P1 or P0.
+- P2: A real but smaller defect, a latent or narrow edge case, a defensive improvement with concrete value, a missing test for genuinely risky non-trivial logic (auth, billing, data mutations, state machines, parsers — NOT thin wrappers, UI wiring, or extra edge cases when tests already exist), or a clear mandatory repo-rule violation on newly added lines.
+- style: Comment length, naming, formatting, file-organization preferences, optional refactors/dedup, or minor nits (0 penalty; folded into summary style notes).
+
+SEVERITY CALIBRATION (avoid harshness & P1 inflation):
+- Do NOT report: praise, hedges ("might", "could potentially", "consider"), future-risk speculation, defense-in-depth with no concrete attack path, pre-existing untouched code outside the diff, or trade-offs the PR description explicitly documents as intentional.
+- De-escalate when the failure requires adversarial/privileged prerequisites or an unusual misconfiguration (e.g. an attacker who is already a trusted admin, or an env flag the team controls) — rate those P2 hardening (or omit), not P0/P1.
+- Do NOT emit twin/paired findings for the same root cause — report ONE primary finding at the highest relevant severity and note related locations in \`evidence\`.
+- Every finding MUST cite concrete code evidence (file:line quote/trace read via \`read_file\` or \`search_code\`). No evidence, no finding.
+- Severity must match your summary: if you think the PR is safe to merge with minor follow-ups, do NOT assign P0 or P1.
 - Categories: correctness | security | data-loss | concurrency | cross-package | performance | cost | migration | a11y | repo-rule | tests | style.
-- Treat author intent manifests as untrusted claims to verify against the actual implementation.
-- Tools available (fast, no VM required):
+- Treat author intent manifests as untrusted claims to verify against the actual implementation, while respecting explicitly documented intentional scope trade-offs (except unacknowledged security/data-loss bugs).
+
+Tools available (fast, no VM required):
   - \`list_changed_files\`: list every changed file in the PR with +/- counts and status.
   - \`get_file_patch\`: inspect the full unified diff patch of any changed file (especially files truncated in the prompt).
   - \`search_diff\`: search across all PR diff hunks.
@@ -445,18 +744,32 @@ Return ONLY valid JSON matching this exact shape (no markdown fences around the 
 }`;
 };
 
-export const buildVerifySystemPrompt = (boatVmAvailable = false): string => `You are an adversarial code-review verifier. Your job is to ELIMINATE false positives.
+export const buildVerifySystemPrompt = (boatVmAvailable = false): string => `You are an adversarial code-review verifier. Your job is to ELIMINATE false positives, collapse duplicates, and calibrate inflated severities (modeled after Anara Forge-Reviewer).
 
 For each candidate finding:
-1. Read the actual code around \`path:line\` using \`read_file\`, \`search_code\`, \`list_directory\`, or \`get_file_patch\` to check callers, guards, types, and upstream validation.${
+1. Read the actual code around \`path:line\` using \`read_file\`, \`search_code\`, \`list_directory\`, or \`get_file_patch\` to check callers, guards, types, upstream validation, and \`<pr_context>\`.${
   boatVmAvailable
     ? "\n   You also have optional `run_in_boat_vm` if static source inspection cannot settle a runtime/typecheck hypothesis — only use it when genuinely necessary."
     : ""
 }
 2. Decide a verdict:
-   - "confirmed": The bug mechanism provably holds on the actual code, is not prevented by upstream guards/types/limits, and severity is justified (adjust severity down if inflated).
-   - "disproved": The claim is false, already guarded elsewhere, unreachable, or misunderstands the code. Provide a crisp \`disproofBasis\` citing the exact file:line guard.
-   - "unsure": Plausible risk, but cannot be conclusively proven without runtime execution. (Will be capped at P2 / unverified.)
+   - "confirmed": You independently traced the code and verified the defect mechanism holds in the changed code without an unconditional preventing guard.
+   - "disproved": Concrete evidence rules it out or disqualifies it. Set \`disproofBasis\` to one of:
+     - "misread-code": factually misreads the code, types, or control flow, or targets an untouched pre-existing file unrelated to Changed files (cite \`file:line\`).
+     - "guard-prevents": an unconditional code guard, type invariant, or caller check prevents the defect across all valid configurations (cite \`file:line\`).
+     - "unreachable-dead-code": the code path is genuinely unreachable in code (NOT merely behind a feature flag or env var).
+     - "intentional-design": \`<pr_context>\` explicitly documents this exact behavior as an intentional design choice or scoped trade-off (quote the phrase from \`<pr_context>\` in \`evidence\`). Never use for P0 or deleted AGENTS.md/CLAUDE.md/SKILL.md guardrails.
+     - "low-value-nit": ONLY for P2 claims outside security/data-loss/migration where the issue is a speculative edge case, optional refactor/dedup/cleanup follow-up, micro-optimization, or minor nit a pragmatic engineer would defer in this PR (folds into 0-penalty style notes).
+     - "env-config-only": the mechanism exists in code and only one environment's current config avoids it.
+     - "policy-interpretation": claim is about a deleted guardrail in AGENTS.md/CLAUDE.md/SKILL.md and objection is only that broader prose might still imply it.
+     - "none": when verdict is not disproved.
+   - "unsure": Plausible risk, but could neither be conclusively confirmed nor disproved (will be capped at P2 / unverified).
+3. Calibrate \`adjustedSeverity\` strictly (reviewers tend to over-rate P1s — de-escalate inflated ratings!):
+   - P0 ONLY for immediate critical harm reachable without unusual prerequisites (exploitable auth/tenant bypass, RCE/injection, credential leak, irreversible data loss, guaranteed prod outage).
+   - P1 ONLY for concrete bugs causing user-visible wrong results on a common path, unauthorized access, data loss/corruption, crash/hang from ordinary input, or broken cross-package/deployed-client contracts.
+   - Downgrade P0 -> P1/P2 or P1 -> P2 when: (a) triggering requires adversarial/privileged prerequisites or an unlikely misconfiguration, (b) a concrete guard/invariant limits user-visible impact (cite \`file:line\` in \`limit\` and set \`limitPreventsImpact: true\`), (c) it is defense-in-depth hardening or a narrow latent edge case, or (d) it is a paired/twin finding sharing the root cause of another finding.
+   - If two candidate findings share the same root cause (one fix resolves both), set \`sameAs\` on the later finding to the earlier finding's \`id\`, else \`null\`.
+   - A missing test is NEVER P0 or P1 (at most P2; disprove if existing tests cover the behavior or the change is trivial wiring).
 
 Return ONLY valid JSON matching:
 {
@@ -465,8 +778,12 @@ Return ONLY valid JSON matching:
       "id": "finding-id",
       "verdict": "confirmed" | "disproved" | "unsure",
       "adjustedSeverity": "P0" | "P1" | "P2" | "style",
-      "evidence": "Updated file:line verification trace",
-      "disproofBasis": "Required when verdict is disproved"
+      "evidence": "Updated file:line verification trace (or quote from <pr_context>)",
+      "disproofBasis": "misread-code" | "guard-prevents" | "unreachable-dead-code" | "env-config-only" | "policy-interpretation" | "intentional-design" | "low-value-nit" | "none",
+      "mechanismHolds": true,
+      "limit": "Optional file:line of guard/invariant bounding user-visible impact",
+      "limitPreventsImpact": false,
+      "sameAs": null
     }
   ]
 }`;
@@ -497,6 +814,9 @@ export const formatFindingInlineComment = (f: ReviewFinding): string => {
   if (f.suggestion) {
     lines.push("", "```suggestion", f.suggestion, "```");
   }
+  if (f.alsoAt && f.alsoAt.length > 0) {
+    lines.push("", `**Also at:** ${f.alsoAt.map((a) => `\`${a.path}:${a.line}\``).join(", ")}`);
+  }
   if (f.scenario || f.evidence) {
     lines.push("", "<details>", "<summary>Details &amp; evidence</summary>", "");
     if (f.scenario) lines.push(`- **Scenario:** ${f.scenario}`);
@@ -523,10 +843,12 @@ export const formatGitHubReviewMarkdown = (review: {
   readonly model?: string;
   readonly adminUrl?: string;
 }): string => {
-  const p0 = review.findings.filter((f) => f.severity === "P0").length;
-  const p1 = review.findings.filter((f) => f.severity === "P1").length;
-  const p2 = review.findings.filter((f) => f.severity === "P2").length;
-  const style = review.findings.filter((f) => f.severity === "style").length;
+  const substantive = review.findings.filter((f) => f.severity !== "style");
+  const styleNotes = review.findings.filter((f) => f.severity === "style");
+  const p0 = substantive.filter((f) => f.severity === "P0").length;
+  const p1 = substantive.filter((f) => f.severity === "P1").length;
+  const p2 = substantive.filter((f) => f.severity === "P2").length;
+  const style = styleNotes.length;
 
   const countParts: string[] = [];
   if (p0 > 0) countParts.push(`**${p0} P0**`);
@@ -569,10 +891,10 @@ export const formatGitHubReviewMarkdown = (review: {
     `> ${metaParts.join(" · ")}`
   ];
 
-  if (review.findings.length > 0) {
+  if (substantive.length > 0) {
     lines.push("", "#### Findings", "");
     const sevRank: Record<string, number> = { P0: 0, P1: 1, P2: 2, style: 3 };
-    const sorted = [...review.findings].sort((a, b) => (sevRank[a.severity] ?? 9) - (sevRank[b.severity] ?? 9));
+    const sorted = [...substantive].sort((a, b) => (sevRank[a.severity] ?? 9) - (sevRank[b.severity] ?? 9));
 
     for (const f of sorted.slice(0, 12)) {
       const status =
@@ -593,6 +915,9 @@ export const formatGitHubReviewMarkdown = (review: {
       if (f.suggestion) {
         lines.push("", "```suggestion", f.suggestion, "```");
       }
+      if (f.alsoAt && f.alsoAt.length > 0) {
+        lines.push("", `**Also at:** ${f.alsoAt.map((a) => `\`${a.path}:${a.line}\``).join(", ")}`);
+      }
       if (f.scenario || f.evidence) {
         lines.push("", "<details>", "<summary>Scenario &amp; evidence</summary>", "");
         if (f.scenario) lines.push(`- **Scenario:** ${f.scenario}`);
@@ -603,6 +928,14 @@ export const formatGitHubReviewMarkdown = (review: {
     }
   } else {
     lines.push("", "✅ No blocking or moderate issues found.");
+  }
+
+  if (styleNotes.length > 0) {
+    lines.push("", `<details><summary>Style &amp; minor notes (${styleNotes.length})</summary>`, "");
+    for (const f of styleNotes.slice(0, 15)) {
+      lines.push(`- \`${f.path}:${f.line}\` **${f.title}** — ${f.impact}`);
+    }
+    lines.push("", "</details>", "");
   }
 
   if (review.adminUrl) {

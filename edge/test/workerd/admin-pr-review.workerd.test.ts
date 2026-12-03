@@ -11,10 +11,16 @@ import {
   extractResponseUsage
 } from "../../src/pr-review-cost";
 import {
+  capP2Findings,
   classifyPrRisk,
+  foldOffDiffP2,
+  formatGitHubReviewMarkdown,
   gradeFindings,
+  parseCommentableLines,
   parseIntentManifest,
-  trimDiffForPrompt
+  settleFinding,
+  trimDiffForPrompt,
+  type ReviewFinding
 } from "../../src/pr-review-grade";
 
 const applySql = async (db: D1Database, sql: string) => {
@@ -202,6 +208,140 @@ describe("PR Review Dashboard, Settings, ChatGPT & GitHub Connections, PrReviewe
     expect(trimmed.text).toContain("a.ts");
     expect(trimmed.text).toContain("+hello");
     expect(trimmed.includedFiles).toEqual(["a.ts"]);
+  });
+
+  it("calibrates minor issue weights and enforces Anara settle/off-diff/P2-cap precision rules", () => {
+    const mk = (over: Partial<ReviewFinding> = {}): ReviewFinding => ({
+      id: "f_1",
+      path: "edge/src/app.ts",
+      line: 12,
+      severity: "P2",
+      category: "correctness",
+      title: "Minor issue",
+      impact: "Small impact.",
+      scenario: "Edge case.",
+      fix: "Tighten check.",
+      evidence: "edge/src/app.ts:12",
+      verified: true,
+      ...over
+    });
+
+    // Five verified P2s with zero P0/P1 stay at B (4/5), never dropping to D/F
+    const fiveP2s = gradeFindings(Array.from({ length: 5 }, (_, i) => mk({ id: `p2_${i}` })));
+    expect(fiveP2s.score).toBe(4);
+    expect(fiveP2s.grade).toBe("B");
+
+    // 2 P1s (cross-package/concurrency) + 2 P2s score D+ (2/5), not F (1/5)
+    const twoP1TwoP2 = gradeFindings([
+      mk({ id: "a", severity: "P1", category: "cross-package" }),
+      mk({ id: "b", severity: "P1", category: "concurrency" }),
+      mk({ id: "c", severity: "P2", category: "correctness" }),
+      mk({ id: "d", severity: "P2", category: "concurrency" })
+    ]);
+    expect(twoP1TwoP2.score).toBe(2);
+    expect(twoP1TwoP2.grade).toBe("D+");
+
+    // settleFinding: low-value-nit folds non-high-stakes P2 to style (0 penalty), protects P1/security
+    const nitFolded = settleFinding(mk({ severity: "P2", category: "repo-rule" }), {
+      verdict: "disproved",
+      disproofBasis: "low-value-nit",
+      evidence: "Optional cleanup refactor; no behavioral bug in edge/src/app.ts:12."
+    });
+    expect(nitFolded.kind).toBe("style");
+    if (nitFolded.kind === "style") expect(nitFolded.finding.severity).toBe("style");
+
+    const protectedSec = settleFinding(mk({ severity: "P2", category: "security" }), {
+      verdict: "disproved",
+      disproofBasis: "low-value-nit",
+      evidence: "Optional cleanup refactor; no behavioral bug in edge/src/app.ts:12."
+    });
+    expect(protectedSec.kind).toBe("post");
+    if (protectedSec.kind === "post") expect(protectedSec.verdict).toBe("unsure");
+
+    // settleFinding: intentional-design drops documented trade-off, never drops P0 or AGENTS.md
+    const droppedDesign = settleFinding(mk({ severity: "P1" }), {
+      verdict: "disproved",
+      disproofBasis: "intentional-design",
+      evidence: 'PR description states: "Intentional fail-closed trade-off for v1."'
+    });
+    expect(droppedDesign.kind).toBe("drop");
+
+    const protectedP0 = settleFinding(mk({ severity: "P0", category: "security" }), {
+      verdict: "disproved",
+      disproofBasis: "intentional-design",
+      evidence: 'PR description states: "Intentional fail-closed trade-off for v1."'
+    });
+    expect(protectedP0.kind).toBe("post");
+    if (protectedP0.kind === "post") expect(protectedP0.verdict).toBe("unsure");
+
+    // settleFinding: omitted verdict never silently confirms (defaults to unsure, capped at P2, unverified)
+    const missingVerdict = settleFinding(mk({ severity: "P1" }), undefined);
+    expect(missingVerdict.kind).toBe("post");
+    if (missingVerdict.kind === "post") {
+      expect(missingVerdict.verdict).toBe("unsure");
+      expect(missingVerdict.finding.verified).toBe(false);
+      expect(missingVerdict.finding.severity).toBe("P2");
+    }
+
+    // settleFinding: tests category is capped at P2 even if confirmed as P1; guard limit lowers P1 -> P2
+    const testCap = settleFinding(mk({ severity: "P1", category: "tests" }), {
+      verdict: "confirmed",
+      adjustedSeverity: "P1",
+      evidence: "edge/src/app.ts:12"
+    });
+    expect(testCap.kind).toBe("post");
+    if (testCap.kind === "post") expect(testCap.finding.severity).toBe("P2");
+
+    const limitedP1 = settleFinding(mk({ severity: "P1", category: "correctness" }), {
+      verdict: "confirmed",
+      adjustedSeverity: "P1",
+      evidence: "edge/src/app.ts:12",
+      limit: "edge/src/guard.ts:40",
+      limitPreventsImpact: true
+    });
+    expect(limitedP1.kind).toBe("post");
+    if (limitedP1.kind === "post") expect(limitedP1.finding.severity).toBe("P2");
+
+    // parseCommentableLines + foldOffDiffP2 + capP2Findings
+    const commentable = parseCommentableLines([
+      {
+        filename: "edge/src/app.ts",
+        status: "modified",
+        additions: 3,
+        deletions: 0,
+        patch: "@@ -10,2 +10,5 @@\n const a = 1;\n+const b = 2;\n+const c = 3;\n+const d = 4;\n const e = 5;"
+      }
+    ]);
+    expect(foldOffDiffP2(mk({ line: 12 }), commentable)).toBe(false);
+    expect(foldOffDiffP2(mk({ line: 99 }), commentable)).toBe(true);
+    expect(foldOffDiffP2(mk({ line: 99, category: "security" }), commentable)).toBe(false);
+
+    const capped = capP2Findings(
+      [
+        mk({ id: "p1", severity: "P1", line: 12 }),
+        ...Array.from({ length: 7 }, (_, i) => mk({ id: `p2_${i}`, severity: "P2", line: 12 }))
+      ],
+      commentable,
+      5
+    );
+    expect(capped.kept.filter((f) => f.severity === "P1")).toHaveLength(1);
+    expect(capped.kept.filter((f) => f.severity === "P2")).toHaveLength(5);
+    expect(capped.overflow).toHaveLength(2);
+    expect(capped.overflow.every((f) => f.severity === "style")).toBe(true);
+
+    // formatGitHubReviewMarkdown collapses style notes into a details disclosure
+    const md = formatGitHubReviewMarkdown({
+      grade: "A",
+      score: 5,
+      penalty: 0,
+      summary: "Looks good overall.",
+      findings: [mk({ severity: "style", category: "style", title: "Small naming nit" })],
+      droppedCount: 1,
+      boatVmUsed: false
+    });
+    expect(md).toContain("No blocking or moderate issues found.");
+    expect(md).toContain("<details><summary>Style &amp; minor notes (1)</summary>");
+    expect(md).toContain("Small naming nit");
   });
 
   it("manages admin settings, Zeron Bot repos, encrypted ChatGPT credentials, and personal GitHub connection", async () => {
