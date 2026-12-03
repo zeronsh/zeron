@@ -267,3 +267,133 @@ async fn every_orchestration_row_id_the_engine_makes_is_one_the_edge_takes() {
         assert!(edge_takes(id), "{id}");
     }
 }
+
+/// This device's Brain dumps, as the rows say.
+fn brain_dumps(core: &crate::EngineCore) -> Vec<String> {
+    use zeron_proto::orchestration::OrchestratorKind;
+    let me = core.workspace.device_id().to_owned();
+    let chats = core.workspace.read_chats().unwrap_or_default();
+    core.orchestration
+        .state()
+        .orchestrators
+        .into_iter()
+        .filter(|o| o.kind == OrchestratorKind::BrainDump && !o.archived)
+        .filter(|o| chats.iter().any(|c| c.id == o.id && c.device_id == me))
+        .map(|o| o.id)
+        .collect()
+}
+
+/// `WatchOrchestration`'s first frame for `caller`, or why it was refused.
+async fn first_frame(core: &crate::EngineCore, caller: Caller, params: Value) -> Result<Value, String> {
+    use futures::StreamExt;
+    match with_caller(caller, core.rpc_service().handle(methods::WATCH_ORCHESTRATION, params)).await {
+        Ok(RpcReply::Stream(mut stream)) => {
+            let first = tokio::time::timeout(Duration::from_secs(5), stream.next()).await;
+            Ok(first.expect("a first frame in time").expect("a first frame"))
+        }
+        Ok(RpcReply::Value(_)) => panic!("a stream"),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+/// Capture's composer is the Brain dump's chat, and a dump is sent only
+/// from Capture: so this device's app watching orchestration (on) has its
+/// Brain dump made, and the state it's sent has it. One, however many
+/// watches, dumps at once or restarts; none while off, and none for an
+/// agent's watch (a device the person never dumps on gets none).
+#[tokio::test]
+async fn the_apps_watch_makes_this_devices_brain_dump_once_and_only_while_on() {
+    let temp = tempfile::tempdir().unwrap();
+    let assemble = || {
+        crate::EngineCore::assemble_with_profile(
+            crate::EngineProfile::local(temp.path()).unwrap(),
+            std::sync::Arc::new(HarnessRegistry::new()),
+            HarnessId::Codex,
+            None,
+        )
+        .unwrap()
+    };
+    let brain = {
+        let core = assemble();
+        let _rpc = core.rpc_service();
+        // Off: the watch refused, nothing made.
+        let before = versions(&core);
+        let error = first_frame(&core, Caller::Local, json!({"changes": true})).await.unwrap_err();
+        assert!(error.contains(OFF), "{error}");
+        assert!(brain_dumps(&core).is_empty());
+        assert_eq!(versions(&core), before, "no orchestration row written while off");
+
+        core.set_orchestrators(true).await;
+        until("on", || core.orchestration.is_on()).await;
+        // An agent's watch makes none.
+        first_frame(&core, Caller::Agent { chat: Some("c1".into()) }, json!({})).await.unwrap();
+        assert!(brain_dumps(&core).is_empty(), "an agent's watch makes none");
+
+        // The app's watch: the first frame it's sent has the Brain dump.
+        let frame = first_frame(&core, Caller::Local, json!({})).await.unwrap();
+        let sent: Vec<&str> = frame["orchestrators"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|o| o["kind"] == "brainDump")
+            .filter_map(|o| o["id"].as_str())
+            .collect();
+        let made = brain_dumps(&core);
+        assert_eq!(made.len(), 1, "{made:?}");
+        assert_eq!(sent, [made[0].as_str()], "the state the app's sent has it");
+        // A dump uses that one.
+        assert_eq!(core.rpc_service().ensure_brain_dump().unwrap(), made[0]);
+        let row = core.workspace.chat(&made[0]).unwrap().unwrap();
+        assert_eq!(row.title.as_deref(), Some(zeron_proto::orchestration::BRAIN_DUMP_TITLE));
+        // Watched again (a window's frames, a reconnect): the same one.
+        first_frame(&core, Caller::Local, json!({"changes": true})).await.unwrap();
+        first_frame(&core, Caller::Local, json!({})).await.unwrap();
+        assert_eq!(brain_dumps(&core), made);
+        core.shutdown().await;
+        made[0].clone()
+    };
+
+    // Restarted with it on: the same one, still one.
+    let core = super::on(assemble()).await;
+    let _rpc = core.rpc_service();
+    first_frame(&core, Caller::Local, json!({"changes": true})).await.unwrap();
+    assert_eq!(brain_dumps(&core), [brain.clone()]);
+    let all = core
+        .orchestration
+        .state()
+        .orchestrators
+        .into_iter()
+        .filter(|o| o.kind == zeron_proto::orchestration::OrchestratorKind::BrainDump)
+        .count();
+    assert_eq!(all, 1);
+}
+
+/// The app's watches and dumps at the same moment on a device with no Brain
+/// dump yet: one made, the one each of them gets.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn watches_and_dumps_at_once_make_one_brain_dump() {
+    let temp = tempfile::tempdir().unwrap();
+    let core = super::on(core(temp.path())).await;
+    let rpc = core.rpc_service();
+    let start = std::sync::Arc::new(std::sync::Barrier::new(8));
+    let dumps: Vec<_> = (0..8)
+        .map(|_| {
+            let (rpc, start) = (rpc.clone(), start.clone());
+            tokio::task::spawn_blocking(move || {
+                start.wait();
+                rpc.ensure_brain_dump().unwrap()
+            })
+        })
+        .collect();
+    let windows: Vec<_> = (0..4).map(|_| first_frame(&core, Caller::Local, json!({"changes": true}))).collect();
+    for frame in futures::future::join_all(windows).await {
+        frame.unwrap();
+    }
+    let mut ids = Vec::new();
+    for dump in dumps {
+        ids.push(dump.await.unwrap());
+    }
+    let made = brain_dumps(&core);
+    assert_eq!(made.len(), 1, "{made:?}");
+    assert!(ids.iter().all(|id| *id == made[0]), "{ids:?} vs {made:?}");
+}

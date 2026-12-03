@@ -2,7 +2,9 @@
 //! routes each fragment (`route`), the engine delivers each at once.
 //!
 //! The Brain dump is an orchestrator of kind `brainDump`, hosted on the
-//! device the person dumps on, created there on first use. Its chat id has
+//! device the person dumps on, created there as that device's app first
+//! watches orchestration (Capture is its composer, so it's there before the
+//! first dump), or by the first dump, whichever comes first. Its chat id has
 //! [`BRAIN_DUMP_CHAT_PREFIX`], so it never lists as a session (like the voice
 //! orchestrator's) and the chats it creates are top-level.
 
@@ -135,8 +137,12 @@ pub(crate) fn settled_state(dump: &Dump) -> DumpState {
 }
 
 impl EngineRpc {
-    /// This device's Brain dump, created here on first use. Its id.
+    /// This device's Brain dump, created here on first use. Its id. One per
+    /// device: one whose chat is on another device (the rows are the
+    /// account's) isn't this one's, and the look and the write are made
+    /// under one lock, so two callers at once make one.
     pub(crate) fn ensure_brain_dump(&self) -> Result<String, RpcError> {
+        let _one = self.orchestration().brain_dump_lock();
         let device = self.doc_host_ref().device_id().to_owned();
         let chats = self.workspace_host().read_chats().unwrap_or_default();
         let here = |id: &str| chats.iter().any(|c| c.id == id && c.device_id == device);
@@ -178,6 +184,20 @@ impl EngineRpc {
             .workspace()
             .write_orchestration(|doc| doc.upsert_orchestrator(&row));
         Ok(id)
+    }
+
+    /// A window of this device's app watches orchestration (Orchestrators
+    /// on): this device's Brain dump made now if it has none, so Capture,
+    /// whose composer is the Brain dump's chat, shows before the first dump
+    /// (which only Capture sends). Never for an agent's or another device's
+    /// watch: a device the person never dumps on gets none.
+    pub(crate) fn brain_dump_for_window(&self) {
+        if !self.orchestration_on() {
+            return;
+        }
+        if let Err(error) = self.ensure_brain_dump() {
+            tracing::warn!(%error, "orchestration: the Brain dump wasn't made for the window");
+        }
     }
 
     /// The person dumps `text`: recorded, and sent to the Brain dump as a

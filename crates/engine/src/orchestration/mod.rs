@@ -205,6 +205,10 @@ struct Inner {
     created: Mutex<CreatedBy>,
     /// The cards to work out a moment after a change (board.rs).
     board: board::Board,
+    /// Held while this device's Brain dump is looked for and made
+    /// (brain.rs `ensure_brain_dump`), so a window's watch and a dump at
+    /// once make one, not two.
+    brain_dump: Mutex<()>,
 }
 
 /// The newest request ids, oldest dropped past [`CREATED_KEPT`].
@@ -261,6 +265,7 @@ impl Orchestration {
                 progress: progress::ProgressBook::default(),
                 created: Mutex::new(CreatedBy::default()),
                 board: board::Board::default(),
+                brain_dump: Mutex::new(()),
             }),
         }
     }
@@ -485,6 +490,11 @@ impl Orchestration {
     /// is created, so a second with the same id waits for the first's).
     pub(crate) fn created(&self) -> std::sync::MutexGuard<'_, CreatedBy> {
         lock(&self.inner.created)
+    }
+
+    /// Held while this device's Brain dump is looked for and made.
+    pub(crate) fn brain_dump_lock(&self) -> std::sync::MutexGuard<'_, ()> {
+        lock(&self.inner.brain_dump)
     }
 
     pub fn orchestrator(&self, id: &str) -> Option<Orchestrator> {

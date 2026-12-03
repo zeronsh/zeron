@@ -5046,10 +5046,16 @@ impl RpcService for EngineRpc {
             // A window asks for changes (`{"changes": true}`): frames of
             // what moved, not the whole state each time.
             // (Orchestration's streams end when it goes off.)
+            // This device's app watching: its Brain dump made first, so
+            // the state it's sent has one (brain.rs).
             methods::WATCH_ORCHESTRATION => Ok(RpcReply::Stream(self.orchestration.until_off(match zeron_rpc::caller() {
                 zeron_rpc::Caller::Agent { chat } => self.orchestration.scoped_stream(chat),
-                _ if wants_changes(&params) => self.orchestration.changes_stream(),
-                _ => self.orchestration.stream(),
+                caller => {
+                    if caller.is_local() {
+                        self.brain_dump_for_window();
+                    }
+                    if wants_changes(&params) { self.orchestration.changes_stream() } else { self.orchestration.stream() }
+                }
             }))),
             methods::ORCHESTRATE => Box::pin(self.orchestrate(params)).await.map(RpcReply::Value),
             // The Scratchpad: never routes, never makes work

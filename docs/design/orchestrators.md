@@ -30,7 +30,8 @@ state each task is in, where the answer to your question went, or what's waiting
 
 - **Orchestrator** (`Orchestrator`): name, goal, rules, crewRules, notes, hue, crew policy (devices,
   max running, default harness and model), optional wake schedule, paused, archived. Kind `standard` or
-  `brainDump` (one per profile, created on first use and hidden from the session list).
+  `brainDump` (one per profile, created when that device's app first watches orchestration, so Capture
+  shows before the first dump, or by the first dump; hidden from the session list).
 - **Crew** (`CrewMember`, keyed by thread chat id): orchestrator, item, role, last report head,
   released.
 - **Work item** (`WorkItem`): the board. States: inbox, planned ("Next"), active ("Now"), blocked,
