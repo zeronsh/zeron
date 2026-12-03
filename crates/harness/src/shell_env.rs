@@ -423,22 +423,33 @@ mod unix {
                         eof = true;
                     }
                 }
+                if eof {
+                    stdout = None;
+                }
             } else {
-                std::thread::sleep(Duration::from_millis(20));
+                let wait = deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(Duration::from_millis(20));
+                if !wait.is_zero() {
+                    std::thread::sleep(wait);
+                }
             }
             let from = scanned.saturating_sub(END_MARKER.len());
             if find_subslice(&buf[from..], END_MARKER.as_bytes()).is_some() {
                 break;
             }
             scanned = buf.len();
-            if eof {
-                break;
-            }
             match exited_at {
+                Some(_) if eof => break,
                 Some(at) if at.elapsed() >= EXIT_FLUSH_GRACE => break,
                 Some(_) => {}
                 None => match child.try_wait() {
-                    Ok(Some(_)) => exited_at = Some(Instant::now()),
+                    Ok(Some(_)) => {
+                        exited_at = Some(Instant::now());
+                        if eof {
+                            break;
+                        }
+                    }
                     Ok(None) if Instant::now() >= deadline => {
                         timed_out = true;
                         break;
@@ -829,5 +840,49 @@ mod tests {
         let alive = unsafe { libc::kill(helper_pid, 0) } == 0;
         unsafe { libc::kill(helper_pid, libc::SIGKILL) };
         assert!(alive, "complete capture must not kill background helpers in shell process group");
+
+        let stuck_pid_file = dir.path().join("stuck-helper.pid");
+        let redirect_shell = dir.path().join("redirect-shell");
+        std::fs::write(
+            &redirect_shell,
+            format!(
+                "#!/bin/sh\n\
+                 sleep 10 >/dev/null 2>&1 &\n\
+                 echo $! > '{}'\n\
+                 exec >/dev/null\n\
+                 wait\n",
+                stuck_pid_file.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&redirect_shell, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let redirect_started = std::time::Instant::now();
+        let redirect_got =
+            unix::snapshot_path(&redirect_shell, std::time::Duration::from_millis(400));
+        assert!(redirect_got.is_none());
+        assert!(
+            redirect_started.elapsed() >= std::time::Duration::from_millis(350),
+            "incomplete EOF must wait for timeout instead of exiting early"
+        );
+        let stuck_pid: i32 = std::fs::read_to_string(&stuck_pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let mut still_alive = true;
+        for _ in 0..50 {
+            if unsafe { libc::kill(stuck_pid, 0) } != 0 {
+                still_alive = false;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        if still_alive {
+            unsafe { libc::kill(stuck_pid, libc::SIGKILL) };
+        }
+        assert!(
+            !still_alive,
+            "timed-out incomplete capture after EOF must kill stuck helper in shell process group"
+        );
     }
 }

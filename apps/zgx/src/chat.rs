@@ -33,6 +33,7 @@ struct Chats {
     here: RefCell<Option<String>>,
     harnesses: RefCell<Vec<Json>>,
     models: RefCell<HashMap<String, Vec<Json>>>,
+    harness_revisions: RefCell<HashMap<String, u64>>,
     catalog: RefCell<Vec<Shared>>,
     catalog_state: Cell<CatalogState>,
     catalog_turn: Cell<u64>,
@@ -1501,6 +1502,29 @@ impl Chats {
         turn
     }
 
+    fn harness_revision(&self, id: &str) -> u64 {
+        self.harness_revisions.borrow().get(id).copied().unwrap_or(0)
+    }
+
+    fn advance_harness_revision(&self, id: &str) -> u64 {
+        let mut revisions = self.harness_revisions.borrow_mut();
+        let entry = revisions.entry(id.to_owned()).or_insert(0);
+        *entry = entry.wrapping_add(1);
+        *entry
+    }
+
+    fn apply_recovered_models(&self, id: &str, expected_rev: u64, list: Vec<Json>) -> bool {
+        if list.is_empty() || self.harness_revision(id) != expected_rev {
+            return false;
+        }
+        let mut models = self.models.borrow_mut();
+        if models.get(id).is_some_and(|existing| !existing.is_empty()) {
+            return false;
+        }
+        models.insert(id.to_owned(), list);
+        true
+    }
+
     async fn load_catalog(self: &Rc<Self>, restart: bool, force: bool) {
         if !restart && self.catalog_state.get() != CatalogState::Looking {
             return;
@@ -1571,6 +1595,7 @@ impl Chats {
             return;
         }
         for id in ids {
+            let rev = self.harness_revision(&id);
             let (me, rpc, left, failed) =
                 (self.clone(), rpc.clone(), left.clone(), failed.clone());
             engine::get().spawn(async move {
@@ -1582,7 +1607,11 @@ impl Chats {
                                 .await
                         }
                     },
-                    || me.catalog_turn.get() == turn && !rpc.is_closed(),
+                    || {
+                        me.catalog_turn.get() == turn
+                            && me.harness_revision(&id) == rev
+                            && !rpc.is_closed()
+                    },
                     |wait| zgx::timer::sleep(wait),
                     MODEL_RETRIES,
                 )
@@ -1590,7 +1619,9 @@ impl Chats {
                 if me.catalog_turn.get() != turn || rpc.is_closed() {
                     return;
                 }
-                if !apply_local_models(&mut me.models.borrow_mut(), id.clone(), fetched, force) {
+                if me.harness_revision(&id) == rev
+                    && !apply_local_models(&mut me.models.borrow_mut(), id.clone(), fetched, force)
+                {
                     eprintln!("zeron-zgx: chat: {id}'s models didn't list after retries");
                     failed.borrow_mut().push(id);
                 }
@@ -1645,6 +1676,7 @@ impl Chats {
                     if me.catalog_turn.get() != turn || rpc.is_closed() {
                         return;
                     }
+                    let rev = me.harness_revision(&id);
                     match rpc
                         .call("ListModels", json!({ "harness": id, "force": false }))
                         .await
@@ -1653,17 +1685,21 @@ impl Chats {
                             if me.catalog_turn.get() != turn || rpc.is_closed() {
                                 return;
                             }
+                            if me.harness_revision(&id) != rev {
+                                continue;
+                            }
                             let list = list.as_array().cloned().unwrap_or_default();
-                            if !list.is_empty() {
-                                me.models.borrow_mut().insert(id, list);
+                            if me.apply_recovered_models(&id, rev, list) {
                                 me.publish_catalog();
-                            } else {
+                            } else if me.models.borrow().get(&id).is_none_or(Vec::is_empty) {
                                 next_failed.push(id);
                             }
                         }
                         Err(error) => {
                             eprintln!("zeron-zgx: chat: {id}'s models still didn't list: {error}");
-                            next_failed.push(id);
+                            if me.harness_revision(&id) == rev {
+                                next_failed.push(id);
+                            }
                         }
                     }
                 }
@@ -1748,6 +1784,7 @@ impl Chats {
                 return;
             };
             let turn = self.catalog_turn.get();
+            let rev = self.advance_harness_revision(harness);
             let (me, id) = (self.clone(), harness.to_owned());
             engine::get().spawn(async move {
                 let fetched = fetch_models_with_retry(
@@ -1758,12 +1795,19 @@ impl Chats {
                                 .await
                         }
                     },
-                    || me.catalog_turn.get() == turn && !rpc.is_closed(),
+                    || {
+                        me.catalog_turn.get() == turn
+                            && me.harness_revision(&id) == rev
+                            && !rpc.is_closed()
+                    },
                     |wait| zgx::timer::sleep(wait),
                     1,
                 )
                 .await;
-                if me.catalog_turn.get() != turn || rpc.is_closed() {
+                if me.catalog_turn.get() != turn
+                    || me.harness_revision(&id) != rev
+                    || rpc.is_closed()
+                {
                     return;
                 }
                 if apply_local_models(&mut me.models.borrow_mut(), id.clone(), fetched, true) {
@@ -7489,6 +7533,54 @@ mod tests {
             chats.known_remotes.borrow()["laptop"].harnesses[0]["id"],
             "claude-code"
         );
+
+        let recovery_rev = chats.harness_revision("claude-code");
+        let fresh_rev = chats.advance_harness_revision("claude-code");
+        assert_ne!(recovery_rev, fresh_rev);
+        assert!(
+            !chats.apply_recovered_models(
+                "claude-code",
+                recovery_rev,
+                vec![json!({ "id": "claude-stale-account" })],
+            ),
+            "stale recovery must not insert while account refresh is newer"
+        );
+        assert!(chats.models.borrow().get("claude-code").is_none());
+
+        assert!(apply_local_models(
+            &mut chats.models.borrow_mut(),
+            "claude-code".into(),
+            Some(vec![json!({ "id": "claude-new-account" })]),
+            true,
+        ));
+        assert!(
+            !chats.apply_recovered_models(
+                "claude-code",
+                recovery_rev,
+                vec![json!({ "id": "claude-stale-account" })],
+            ),
+            "stale recovery must not overwrite newer account models"
+        );
+        assert!(
+            !chats.apply_recovered_models(
+                "claude-code",
+                fresh_rev,
+                vec![json!({ "id": "claude-other" })],
+            ),
+            "recovery must only fill missing models"
+        );
+        assert_eq!(
+            chats.models.borrow()["claude-code"][0]["id"],
+            "claude-new-account"
+        );
+
+        let codex_rev = chats.harness_revision("codex");
+        assert!(chats.apply_recovered_models(
+            "codex",
+            codex_rev,
+            vec![json!({ "id": "gpt-recovered" })],
+        ));
+        assert_eq!(chats.models.borrow()["codex"][0]["id"], "gpt-recovered");
 
         *chats.remote.borrow_mut() = Some(Remote {
             device: "cloud-123".into(),
