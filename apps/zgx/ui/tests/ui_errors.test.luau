@@ -17,6 +17,14 @@ test("desktop UI error regressions stay error-free across tool_detail, session_t
 	end
 	expect(height_of(".diff-line [1]") > 24).to_be(true)
 	expect(height_of(".diff-line [2]") > 24).to_be(true)
+	expect(app:has('~"first-occ"')).to_be(true)
+	expect(app:has('~"second-occ"')).to_be(true)
+	app:set_state("ui_errors_git_split", true)
+	app:frames(20)
+	expect(app:error()).to_be_nil()
+	expect(app:has('~"first_hunk"')).to_be(true)
+	expect(app:has('~"first-occ"')).to_be(true)
+	expect(app:has('~"second-occ"')).to_be(true)
 
 	app:set_state("ui_errors_mark_name", nil)
 	app:frames(10)
@@ -73,6 +81,18 @@ test("desktop UI error regressions stay error-free across tool_detail, session_t
 	app:frames(20)
 	expect(app:error()).to_be_nil()
 	expect(app:has('.tool-output-text >> ~"replaced-invocation-out"')).to_be(false)
+
+	app:set_state("ui_errors_missing_mode", "edit_inline_a")
+	app:frames(20)
+	expect(app:error()).to_be_nil()
+	app:click('role:button "Edited inline.rs"')
+	app:frames(15)
+	expect(app:has('~"inline-diff-alpha"')).to_be(true)
+	app:set_state("ui_errors_missing_mode", "edit_inline_b")
+	app:frames(20)
+	expect(app:error()).to_be_nil()
+	expect(app:has('~"inline-diff-alpha"')).to_be(false)
+	expect(app:has('~"inline-diff-beta"')).to_be(false)
 
 	app:click('role:button "Ran short truncated"')
 	app:frames(20)

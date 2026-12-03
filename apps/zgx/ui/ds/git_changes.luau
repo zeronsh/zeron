@@ -41,7 +41,7 @@ function M.count(n: number): string
 	return (string.gsub(string.reverse(s), "(%d%d%d)", "%1,"):reverse():gsub("^,", ""))
 end
 
-export type Row = { key: string, kind: string, h: number, file: File?, dir: string?, index: number?, lkey: string?, label: string?, path: string?, split: boolean?, wrap: boolean? }
+export type Row = { key: string, kind: string, h: number, file: File?, dir: string?, index: number?, lkey: string?, label: string?, path: string?, entry: string?, split: boolean?, wrap: boolean? }
 
 export type ListProps = {
 	files: { File } | () -> { File },
@@ -207,6 +207,7 @@ local List = ui.component(function(props: ListProps): Node
 			table.insert(by_dir[f.dir], f)
 		end
 		local grouped = #order > 1 and not bare
+		local seen_file: { [string]: number } = {}
 		for _, dir in order do
 			if grouped then
 				table.insert(out, { key = `g:{dir}`, kind = "group", h = M.GROUP, dir = dir, index = counts[dir] })
@@ -215,15 +216,24 @@ local List = ui.component(function(props: ListProps): Node
 				continue
 			end
 			for _, f in by_dir[dir] do
-				files_by[f.path] = f
+				local base_fk = fkey(f)
+				local occ = (seen_file[base_fk] or 0) + 1
+				seen_file[base_fk] = occ
+				local fk = if occ == 1 then base_fk else `{base_fk}\0{occ}`
+				while files_by[fk] ~= nil do
+					occ += 1
+					seen_file[base_fk] = occ
+					fk = `{base_fk}\0{occ}`
+				end
+				files_by[fk] = f
 				if not bare then
-					table.insert(out, { key = `f:{fkey(f)}`, kind = "file", h = M.FILE, file = f, label = if grouped then f.name else (f.title or f.path) })
+					table.insert(out, { key = `f:{fk}`, kind = "file", h = M.FILE, file = f, entry = fk, label = if grouped then f.name else (f.title or f.path) })
 				end
 				if bare or (narrow and opened[f.path]) then
 					local lines = if props.lines then props.lines(f) or {} else {}
-					file_lines[f.path] = lines
+					file_lines[fk] = lines
 					if bare then
-						table.insert(out, { key = `t:{fkey(f)}`, kind = "pad", h = ui.theme.get("space.1") :: number })
+						table.insert(out, { key = `t:{fk}`, kind = "pad", h = ui.theme.get("space.1") :: number })
 					end
 					local wrapped = wrap:get()
 					local w = if wrapped then ":w" else ""
@@ -232,19 +242,19 @@ local List = ui.component(function(props: ListProps): Node
 						local after = props.after
 						local blocks = if after then after(f.path, lkey) else nil
 						for n, b in blocks or {} do
-							local key = `b:{fkey(f)}:{lkey}:{n}:{b.kind}`
-							table.insert(out, { key = key, kind = "block", h = BLOCK_GUESS, path = f.path, index = n, lkey = lkey })
+							local key = `b:{fk}:{lkey}:{n}:{b.kind}`
+							table.insert(out, { key = key, kind = "block", h = BLOCK_GUESS, path = f.path, entry = fk, index = n, lkey = lkey })
 						end
 					end
 					if split:get() then
 						local pairs = git.pairs(lines)
-						file_pairs[f.path] = pairs
+						file_pairs[fk] = pairs
 						for i, p in pairs do
 							if p.hunk then
-								table.insert(out, { key = `h:{fkey(f)}:s{i}`, kind = "hunk", h = M.HUNK, path = f.path, index = i, split = true })
+								table.insert(out, { key = `h:{fk}:s{i}`, kind = "hunk", h = M.HUNK, path = f.path, entry = fk, index = i, split = true })
 							else
-								local key = `p:{fkey(f)}:{i}{w}`
-								table.insert(out, { key = key, kind = "pair", h = M.LINE, path = f.path, index = i, wrap = wrapped })
+								local key = `p:{fk}:{i}{w}`
+								table.insert(out, { key = key, kind = "pair", h = M.LINE, path = f.path, entry = fk, index = i, wrap = wrapped })
 								if p.left and p.left ~= p.right then
 									blocks_after(p.left)
 								end
@@ -256,16 +266,16 @@ local List = ui.component(function(props: ListProps): Node
 					else
 						for i, l in lines do
 							if l.kind == "hunk" then
-								table.insert(out, { key = `h:{fkey(f)}:{i}`, kind = "hunk", h = M.HUNK, path = f.path, index = i })
+								table.insert(out, { key = `h:{fk}:{i}`, kind = "hunk", h = M.HUNK, path = f.path, entry = fk, index = i })
 							else
-								local key = `l:{fkey(f)}:{i}{w}`
-								table.insert(out, { key = key, kind = "line", h = M.LINE, path = f.path, index = i, wrap = wrapped })
+								local key = `l:{fk}:{i}{w}`
+								table.insert(out, { key = key, kind = "line", h = M.LINE, path = f.path, entry = fk, index = i, wrap = wrapped })
 								blocks_after(l)
 							end
 						end
 					end
 					if props.foot and (not props.foot_when or props.foot_when(f)) then
-						table.insert(out, { key = `e:{fkey(f)}`, kind = "foot", h = M.FOOT, path = f.path })
+						table.insert(out, { key = `e:{fk}`, kind = "foot", h = M.FOOT, path = f.path, entry = fk })
 					end
 				end
 			end
@@ -323,7 +333,7 @@ local List = ui.component(function(props: ListProps): Node
 		local y = 0
 		for i, r in rows:get() do
 			if r.kind == "file" then
-				tops[(r.file :: File).path] = y
+				tops[r.entry or (r.file :: File).path] = y
 			end
 			y += hs[i] or r.h
 		end
@@ -346,7 +356,7 @@ local List = ui.component(function(props: ListProps): Node
 					return node
 				end
 				local function pinned(): boolean
-					local top = file_tops:get()[f.path]
+					local top = file_tops:get()[r.entry or f.path]
 					return open:get()[f.path] == true and top ~= nil and offset:get() > top
 				end
 				local function radius(): any
@@ -438,15 +448,18 @@ local List = ui.component(function(props: ListProps): Node
 				end
 			end, props.row_class)))
 		elseif r.kind == "hunk" then
-			local line = if r.split then (file_pairs[r.path :: string] or {})[r.index or 0].hunk else (file_lines[r.path :: string] or {})[r.index or 0]
+			local entry = r.entry or r.path or ""
+			local pair = if r.split then (file_pairs[entry] or {})[r.index or 0] else nil
+			local line = if r.split then (if pair then pair.hunk else nil) else (file_lines[entry] or {})[r.index or 0]
 			if not line then
 				return ui.div { h = M.HUNK }
 			end
 			return git.hunk_row(line :: git.Line)
 		elseif r.kind == "line" or r.kind == "pair" then
-			local f = files_by[r.path :: string]
-			local lines: { git.Line } = file_lines[r.path :: string] or {}
-			local pair: git.Pair? = if r.kind == "pair" then (file_pairs[r.path :: string] or {})[r.index or 0] else nil
+			local entry = r.entry or r.path or ""
+			local f = files_by[entry]
+			local lines: { git.Line } = file_lines[entry] or {}
+			local pair: git.Pair? = if r.kind == "pair" then (file_pairs[entry] or {})[r.index or 0] else nil
 			local own: git.Line? = if r.kind == "line" then lines[r.index or 0] else nil
 			if not f or (r.kind == "pair" and not pair) or (r.kind == "line" and not own) then
 				return ui.div { h = M.LINE }
@@ -562,7 +575,7 @@ local List = ui.component(function(props: ListProps): Node
 				node,
 			}
 		elseif r.kind == "foot" then
-			local f = files_by[r.path :: string]
+			local f = files_by[r.entry or r.path or ""]
 			if not f then
 				return ui.div { h = M.FOOT }
 			end
@@ -643,7 +656,7 @@ local List = ui.component(function(props: ListProps): Node
 				row_text = function(i: number): string
 					local r = rows:peek()[i]
 					if r and r.kind == "line" then
-						local l = (file_lines[r.path :: string] or {})[r.index or 0]
+						local l = (file_lines[r.entry or r.path or ""] or {})[r.index or 0]
 						return if l then l.text else ""
 					end
 					return if r and r.file then r.file.path elseif r and r.path then r.path elseif r and r.dir then r.dir else ""

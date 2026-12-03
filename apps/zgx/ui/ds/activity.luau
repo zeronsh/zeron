@@ -293,15 +293,6 @@ local function gap_counter(): (text: string) -> number
 	end
 end
 
-local NIL_KEY: any = {}
-
-local function tuple_part(s: any): string
-	if type(s) == "string" then
-		return `1:{#s}:{s}`
-	end
-	return "0:"
-end
-
 local function fallback_identity(t: any): string?
 	if type(t.execution_key) == "string" and t.execution_key ~= "" then
 		return `exec:{#t.execution_key}:{t.execution_key}`
@@ -318,20 +309,31 @@ local function fallback_identity(t: any): string?
 	return nil
 end
 
-local function tool_sig(t: any): string
-	local has_call = type(t.call) == "string"
-	local call_head = if has_call then string.sub(t.call, 1, 64) else nil
-	local call_len = if has_call then tostring(#t.call) else nil
-	return `{tuple_part(t.id)}|{tuple_part(t.kind)}|{tuple_part(t.verb)}|{tuple_part(t.target)}|{tuple_part(call_head)}|{tuple_part(call_len)}`
-end
-
 type DirtyEntry = {
 	ref: any,
-	sig: string,
+	id: any,
+	kind: any,
+	verb: any,
+	target: any,
 	call: any,
 	out: any,
+	diff: any,
+	stats: any,
+	pictures: any,
 	key: string,
 }
+
+local function same_row_snapshot(e: DirtyEntry, t: any): boolean
+	return e.id == t.id
+		and e.kind == t.kind
+		and e.verb == t.verb
+		and e.target == t.target
+		and e.call == t.call
+		and e.out == t.output
+		and e.diff == t.diff
+		and e.stats == t.stats
+		and e.pictures == t.pictures
+end
 
 local function key_of(t: any): string
 	if type(t) ~= "table" then
@@ -792,9 +794,6 @@ return ui.component(function(props: Props): Node
 		local used_keys: { [string]: boolean } = {}
 		local assigned: { [number]: string } = {}
 		local pending: { number } = {}
-		local pending_sig: { [number]: string } = {}
-		local pending_call: { [number]: any } = {}
-		local pending_out: { [number]: any } = {}
 		for i = 1, #rows do
 			local t = rows[i]
 			if type(t.id) == "string" and t.id ~= "" and id_counts[t.id] == 1 then
@@ -816,9 +815,6 @@ return ui.component(function(props: Props): Node
 				end
 			end
 			table.insert(pending, i)
-			pending_sig[i] = tool_sig(t)
-			pending_call[i] = if type(t.call) == "string" then t.call else NIL_KEY
-			pending_out[i] = if type(t.output) == "string" then t.output else NIL_KEY
 		end
 		local next_dirty: { DirtyEntry } = {}
 		if #pending > 0 then
@@ -846,74 +842,16 @@ return ui.component(function(props: Props): Node
 					if list and #list == 1 and cur_ref_count[r] == 1 then
 						local pi = list[1]
 						local cand = prev[pi].key
-						if not prev_used[pi] and not used_keys[cand] and prev[pi].sig == pending_sig[idx] then
+						if not prev_used[pi] and not used_keys[cand] and same_row_snapshot(prev[pi], r) then
 							prev_used[pi] = true
 							used_keys[cand] = true
 							assigned[idx] = cand
 						end
 					end
 				end
-				local prev_exact: { [string]: { [any]: { [any]: { number } } } } = {}
-				local cur_exact_count: { [string]: { [any]: { [any]: number } } } = {}
-				for pi = 1, #prev do
-					if not prev_used[pi] then
-						local e = prev[pi]
-						local by_c = prev_exact[e.sig]
-						if not by_c then
-							by_c = {}
-							prev_exact[e.sig] = by_c
-						end
-						local by_o = by_c[e.call]
-						if not by_o then
-							by_o = {}
-							by_c[e.call] = by_o
-						end
-						local list = by_o[e.out]
-						if not list then
-							list = {}
-							by_o[e.out] = list
-						end
-						table.insert(list, pi)
-					end
-				end
-				for _, idx in pending do
-					if not assigned[idx] then
-						local sig, c, o = pending_sig[idx], pending_call[idx], pending_out[idx]
-						local by_c = cur_exact_count[sig]
-						if not by_c then
-							by_c = {}
-							cur_exact_count[sig] = by_c
-						end
-						local by_o = by_c[c]
-						if not by_o then
-							by_o = {}
-							by_c[c] = by_o
-						end
-						by_o[o] = (by_o[o] or 0) + 1
-					end
-				end
-				for _, idx in pending do
-					if not assigned[idx] then
-						local sig, c, o = pending_sig[idx], pending_call[idx], pending_out[idx]
-						local by_c = prev_exact[sig]
-						local by_o = if by_c then by_c[c] else nil
-						local list = if by_o then by_o[o] else nil
-						local cur_n = cur_exact_count[sig][c][o]
-						if list and cur_n >= #list then
-							for _, pi in list do
-								local cand = prev[pi].key
-								if not prev_used[pi] and not used_keys[cand] then
-									prev_used[pi] = true
-									used_keys[cand] = true
-									assigned[idx] = cand
-									break
-								end
-							end
-						end
-					end
-				end
 			end
 			for _, idx in pending do
+				local r = rows[idx]
 				local k = assigned[idx]
 				if not k then
 					repeat
@@ -924,10 +862,16 @@ return ui.component(function(props: Props): Node
 					assigned[idx] = k
 				end
 				table.insert(next_dirty, {
-					ref = rows[idx],
-					sig = pending_sig[idx],
-					call = pending_call[idx],
-					out = pending_out[idx],
+					ref = r,
+					id = r.id,
+					kind = r.kind,
+					verb = r.verb,
+					target = r.target,
+					call = r.call,
+					out = r.output,
+					diff = r.diff,
+					stats = r.stats,
+					pictures = r.pictures,
 					key = k,
 				})
 			end

@@ -24,6 +24,7 @@ local effort_value = ui.state("ui_errors_effort_value", "medium" :: string?)
 local model_open = ui.state("ui_errors_model_open", 0)
 local ask_chosen = ui.state("ui_errors_ask_chosen", {} :: { [string]: boolean })
 local git_wrap = ui.state("ui_errors_git_wrap", true)
+local git_split = ui.state("ui_errors_git_split", false)
 local each_list = ui.state("ui_errors_each_list", {
 	{ id = "row-1", label = "First row" },
 	{ id = "row-1", label = "Duplicate row" },
@@ -214,6 +215,38 @@ local function second_tools(): { any }
 			},
 		}
 	end
+	if mode == "edit_inline_a" then
+		return {
+			{
+				kind = "edit",
+				verb = "Edited",
+				target = "inline.rs",
+				diff = {
+					kind = "diff",
+					path = "inline.rs",
+					lines = {
+						{ kind = "+", new = 1, text = "inline-diff-alpha" },
+					},
+				},
+			},
+		}
+	end
+	if mode == "edit_inline_b" then
+		return {
+			{
+				kind = "edit",
+				verb = "Edited",
+				target = "inline.rs",
+				diff = {
+					kind = "diff",
+					path = "inline.rs",
+					lines = {
+						{ kind = "+", new = 1, text = "inline-diff-beta" },
+					},
+				},
+			},
+		}
+	end
 	return {
 		{
 			kind = "exec",
@@ -304,12 +337,24 @@ local Strips = ui.component(function(): Node
 	}
 end)
 
-local dup_git_file = GitChanges.file("src/dup_wrapped.luau", "modified", 1, 0)
-local dup_git_lines = {
+local dup_git_file_1 = GitChanges.file("src/dup_wrapped.luau", "modified", 1, 0)
+local dup_git_file_2 = GitChanges.file("src/dup_wrapped.luau", "modified", 1, 0)
+local dup_git_lines_1 = {
 	{
 		kind = "+",
 		new = 1,
-		text = "local repeated_wrapped_line = 'alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi'",
+		text = "first-occ alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi",
+	},
+	{
+		kind = "hunk",
+		text = "@@ -10,2 +10,2 @@ first_hunk",
+	},
+}
+local dup_git_lines_2 = {
+	{
+		kind = "+",
+		new = 1,
+		text = "second-occ alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi",
 	},
 }
 
@@ -425,14 +470,18 @@ return ui.scroll {
 		},
 		ui.div {
 			w = 260,
-			h = 180,
+			h = 240,
 			GitChanges.list {
 				id = "ui-errors-git-list",
 				bare = true,
 				wrap = git_wrap,
-				files = { dup_git_file, dup_git_file },
-				lines = function()
-					return dup_git_lines
+				split = git_split,
+				files = { dup_git_file_1, dup_git_file_2 },
+				lines = function(f: any)
+					if f == dup_git_file_1 then
+						return dup_git_lines_1
+					end
+					return dup_git_lines_2
 				end,
 			},
 		},

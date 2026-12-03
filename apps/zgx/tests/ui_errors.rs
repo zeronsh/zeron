@@ -112,6 +112,25 @@ fn tool_detail_short_truncated_execution_key_and_sparse_blob() {
         app.tree()
     );
 
+    app.host
+        .set_state("ui_errors_missing_mode", Value::from("edit_inline_a"))
+        .unwrap();
+    app.frames(20);
+    assert_eq!(app.error(), None, "mounting anonymous inline diff row errored");
+    app.click(r#"role:button "Edited inline.rs""#);
+    app.frames(15);
+    assert!(app.tree().contains("inline-diff-alpha"));
+    app.host
+        .set_state("ui_errors_missing_mode", Value::from("edit_inline_b"))
+        .unwrap();
+    app.frames(20);
+    assert_eq!(app.error(), None, "replacing anonymous inline diff row errored");
+    let tree = app.tree();
+    assert!(
+        !tree.contains("inline-diff-alpha") && !tree.contains("inline-diff-beta"),
+        "recreated anonymous inline diff row inherited previous expansion:\n{tree}"
+    );
+
     app.click(r#"role:button "Ran short truncated""#);
     app.frames(20);
     assert_eq!(app.error(), None, "short truncated output errored");
@@ -189,6 +208,21 @@ fn session_tabs_mark_install_row_dropdown_and_composer_ask() {
     assert!(
         first_diff_h > 24.0 && second_diff_h > 24.0,
         "disambiguated duplicate Git diff row should stay wrapped (first={first_diff_h}, second={second_diff_h})"
+    );
+    assert!(
+        tree.contains("first-occ") && tree.contains("second-occ"),
+        "duplicate Git file entries should each keep their own diff lines:\n{tree}"
+    );
+
+    app.host
+        .set_state("ui_errors_git_split", Value::Bool(true))
+        .unwrap();
+    app.frames(20);
+    assert_eq!(app.error(), None, "split mode on duplicate Git file entries with mismatched pair lengths errored");
+    let split_tree = app.tree();
+    assert!(
+        split_tree.contains("first_hunk") && split_tree.contains("first-occ") && split_tree.contains("second-occ"),
+        "split mode should render both duplicate Git entries' own pairs and hunks:\n{split_tree}"
     );
 
     for next in [Value::Nil, Value::from("unknown-mark"), Value::from("openai")] {
