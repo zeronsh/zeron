@@ -1,37 +1,11 @@
-/**
- * Attachment bytes in transit to a Cloud machine: `/blob/{chatId}/attachments/{uploadId}`.
- *
- * A Cloud machine may be asleep when a user sends an image, and a peer link
- * can't reach a sleeping machine. So the sender stores the bytes here first,
- * then writes the message; the machine downloads them when it wakes and
- * deletes the object once its own copy is on disk.
- *
- * Who may touch an object: the key is under the caller's own user id, so only
- * that user's bearers can name it, and a Cloud machine is admitted as its
- * session's reach allows (runner-access.ts).
- *
- * Retention: the machine's DELETE is the normal end. The bucket's lifecycle
- * rule on `attachments/` (30 days, see docs/design/cloud-attachments.md) catches
- * whatever a machine never collected. A message to a Cloud machine waits at most
- * 7 days before it expires, and a queued one for as long as its machine sleeps,
- * so an object outlives what can still want it. One that ages out anyway fails its
- * message with a retry, which uploads it again from the sender's copy.
- *
- * Quota: what a user has stored and not yet collected is capped, in bytes and in
- * files (`ATTACHMENT_QUOTA_*`). Collected, deleted and expired files free their
- * space. The check runs before each upload, so uploads racing each other can
- * pass it together.
- */
 import type { Verified } from "./auth";
 import type { Env } from "./env";
 import { json } from "./http";
 import { runnerChatGate } from "./runner-access";
 
-/** The engine's own cap on an assembled upload (uploads.rs `MAX_BYTES`). */
 export const MAX_ATTACHMENT_BYTES = 32 * 1024 * 1024;
 
 const SHA256_RE = /^[0-9a-f]{64}$/;
-/** The hex SHA-256 of the object, sent on PUT and returned on GET. */
 export const SHA256_HEADER = "x-zeron-sha256";
 
 export const attachmentKey = (userId: string, chatId: string, uploadId: string): string =>
@@ -52,8 +26,6 @@ export const quotaOf = (env: QuotaEnv) => ({
   objects: positive(env.ATTACHMENT_QUOTA_OBJECTS, DEFAULT_QUOTA_OBJECTS)
 });
 
-/** What a user has stored, `except` the key about to be replaced. Stops counting
- * once past `stopAfter` files: the answer is "over" either way. */
 const usageOf = async (
   bucket: R2Bucket,
   userId: string,
@@ -91,8 +63,6 @@ export const handleAttachmentBlob = async (
 
   switch (request.method) {
     case "PUT": {
-      // R2 needs the length up front to take a stream, and the header is the
-      // only way to refuse an oversized file before storing any of it.
       const declared = request.headers.get("content-length");
       if (declared === null) return json({ error: "length_required" }, 411);
       const length = Number(declared);
@@ -121,8 +91,6 @@ export const handleAttachmentBlob = async (
           httpMetadata: { contentType: "application/octet-stream" }
         });
       } catch (e) {
-        // A storage hiccup, or bytes that don't match their checksum: either
-        // way nothing was stored and sending the file again is the remedy.
         console.warn("attachment store failed", String(e));
         return json({ error: "store_failed" }, 503);
       }
@@ -135,7 +103,6 @@ export const handleAttachmentBlob = async (
       const headers = new Headers({
         "content-type": "application/octet-stream",
         "content-length": String(object.size),
-        // Someone's private file: nothing downstream keeps or interprets it.
         "cache-control": "private, no-store",
         "x-content-type-options": "nosniff"
       });
@@ -157,12 +124,6 @@ const MAX_TOOL_BLOB_CAS_ATTEMPTS = 4;
 const TOOL_BLOB_FRAME_PREFIX = "ZERON-BLOB-V1\n";
 const TEXT_ENCODER = new TextEncoder();
 
-/**
- * Wrap a revisioned tool sidecar body with a small revision-bearing header so
- * the revision is part of the R2 object's content bytes (and therefore its
- * content-based ETag). Two PUTs with identical payload bytes at different
- * revisions are guaranteed to produce distinct R2 ETags for atomic CAS.
- */
 const frameRevisionedBlob = (rev: string, payload: ArrayBuffer): Uint8Array => {
   const header = TEXT_ENCODER.encode(`${TOOL_BLOB_FRAME_PREFIX}rev:${rev}\n\n`);
   const framed = new Uint8Array(header.byteLength + payload.byteLength);
@@ -171,7 +132,6 @@ const frameRevisionedBlob = (rev: string, payload: ArrayBuffer): Uint8Array => {
   return framed;
 };
 
-/** Unwrap a framed R2 object back to its exact user payload bytes. */
 const unwrapRevisionedBlob = (raw: Uint8Array): Uint8Array => {
   const prefix = TEXT_ENCODER.encode(TOOL_BLOB_FRAME_PREFIX);
   if (raw.byteLength < prefix.byteLength) return raw;
@@ -186,13 +146,6 @@ const unwrapRevisionedBlob = (raw: Uint8Array): Uint8Array => {
   return raw;
 };
 
-/**
- * R2 tool-output sidecar route (`/blob/:chatId/:partId`) with atomic
- * monotonic revision enforcement (`X-Zeron-Blob-Rev`) via revision-framed R2
- * content and conditional `onlyIf` compare-and-swap so an earlier upload can
- * never overwrite a newer privacy-redaction revision even across concurrent
- * workers or identical payload bytes.
- */
 export const handleToolSidecarBlob = async (
   request: Request,
   env: Env,
@@ -238,8 +191,6 @@ export const handleToolSidecarBlob = async (
         return json({ ok: true, bytes: body.byteLength, ...(customMetadata ? { rev: customMetadata.rev } : {}) });
       }
     }
-    // Contention without verified supersession is retryable — reserve 409
-    // strictly for verified `stale: true` with an authoritative `currentRev`.
     return json({ error: "concurrent_conflict", retryable: true }, 503);
   }
   if (request.method === "GET" || request.method === "HEAD") {
@@ -248,7 +199,6 @@ export const handleToolSidecarBlob = async (
     const headers = new Headers();
     object.writeHttpMetadata(headers);
     headers.set("etag", object.httpEtag);
-    // Re-resolved tool parts overwrite their key, so short-lived caching only.
     headers.set("cache-control", "private, max-age=300");
     const isFramed = object.customMetadata?.framed === "1";
     if (request.method === "HEAD") {

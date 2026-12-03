@@ -1,74 +1,3 @@
-//! Native opencode driver — the same HTTP + SSE protocol the opencode
-//! desktop app speaks, replacing the ACP path (`opencode acp`).
-//!
-//! Why not ACP: opencode's own ACP layer settles a prompt on the FIRST
-//! `session.status{idle}` it observes after subscribing, uncorrelated with
-//! the submitted turn, and it ignores `session.error` and `session.idle`
-//! entirely (`packages/opencode/src/acp/event.ts`, 1.18.x) — the source of
-//! "done while still working" and silently-hung turns. It also drops all
-//! subagent traffic and thinking never reaches the ACP wire usefully. The
-//! desktop app doesn't use ACP; neither do we.
-//!
-//! Two server generations are spoken, detected at boot from version-bearing
-//! endpoints ([`Protocol`]): the 1.18 "v1" wire (verified against 1.18.31)
-//! and the 2.x `/api/*` wire (2.0.3 turns; 2.0.11 discovery and schema,
-//! with scripted coverage for the 2.0.4+ command and agent routes):
-//! - spawn `opencode serve --port <free> --hostname 127.0.0.1` with
-//!   `OPENCODE_SERVER_PASSWORD=<uuid>` (HTTP Basic, username `opencode`);
-//!   readiness probes `/api/info`, `/api/status`, `/api/health` (2.x),
-//!   then `/global/health` (1.x), accepting version-bearing JSON.
-//! - 2.x discovery uses `GET /api/model` (with a plugin-settle poll),
-//!   `/api/agent` (Agent model option), and `/api/command`.
-//! - 2.x creates via `POST /api/session` with `location.directory` and
-//!   optional `agent`; resumed selection uses `/api/session/{id}/agent`.
-//!   Session model selection uses `/api/session/{id}/model`; cancellation
-//!   uses `/api/session/{id}/interrupt`; recovery uses `GET /api/session/active`.
-//! - slash commands use `POST /api/session/{id}/command`: `command` through
-//!   2.0.3, `name` from 2.0.4, with `text` arguments. 2.x directory scoping
-//!   uses the `x-opencode-directory` header.
-//! - one global SSE bus (`GET /api/event` on 2.x, `GET /global/event` on
-//!   1.x) carries every session's traffic, child (subagent) sessions
-//!   included, token-level. 2.x frames are rewritten into the 1.x payload
-//!   shapes ([`normalize_v2_frame`]) so the turn engine is wire-agnostic.
-//! - a turn is `POST /api/session/{id}/prompt` (2.x; model set once on the
-//!   session) or `POST /session/{id}/prompt_async` (1.x, fire-and-forget
-//!   204); the END of the turn is the terminal execution/status frame for
-//!   THAT session — exactly what the desktop's working-predicate keys on.
-//!   Busy is re-asserted at the top of every agent-loop iteration, so idle
-//!   after busy is authoritative, not a lull.
-//! - reasoning streams as reasoning parts on both wires →
-//!   [`AgentEvent::ReasoningDelta`], the thinking feed.
-//! - the agent's `question` tool reaches the engine's input bridge on both
-//!   wires: 1.x emits `question.asked` (reply `POST /question/{id}/reply`),
-//!   while 2.x (2.0.24+) creates a session FORM titled "Questions"
-//!   (`form.created`, reply `POST /api/session/{id}/form/{formID}/reply`
-//!   with `{answer:{q0:..}}`; verified live against 2.0.24), folded into
-//!   the same question flow.
-//! - permission requests (`permission.asked`; `permission` + `patterns` on
-//!   1.x, `action` + `resources` on 2.x) are answered `once` in full access.
-//!   Auto-accept edits and supervised add `ask` rules to the server's
-//!   inline config ([`access_config`]), since opencode's defaults allow
-//!   everything, and put each request they do not cover to the person:
-//!   yes is `once`, anything else `reject` (verified live, 1.19.4).
-//! - plan mode is opencode's read-only `plan` agent: 1.x names it on each
-//!   prompt (`agent`; a prompt without one runs the default agent, verified
-//!   live, 1.19.4), 2.x sets it on the session (`/api/session/{id}/agent`).
-//!
-//! Failure surfacing (the #169 class): a dying provider is VISIBLE here —
-//! `session.status{type:"retry", attempt, message}` streams per attempt.
-//! Attempt ≥ [`RETRY_REPORT_ATTEMPT`] surfaces an error chip; attempt ≥
-//! [`RETRY_ABORT_ATTEMPT`] aborts the turn instead of retrying forever.
-//! A prompt that produces NO session-scoped event within
-//! [`default_stall_bound`] (`ZERON_OPENCODE_STALL_MS`, 0 disables) of the
-//! server accepting it errors out instead of spinning "Working" forever.
-//! Both wires report busy within milliseconds of accepting a prompt, before
-//! any provider bootstrap, so a slow first turn never trips it (verified
-//! live, 1.18.31 and 2.1.2). A server process that dies is noticed within
-//! [`SERVER_POLL`], and a bus silent past [`BUS_SILENCE`] is reconnected —
-//! unless the server, still alive, fails a health check there
-//! ([`BUS_PROBE_TIMEOUT`]) or the bus stays frameless past
-//! [`BUS_WEDGE_BUDGET`]: then the run errors and the server is shut down.
-
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -89,51 +18,22 @@ use zeron_proto::{
 use crate::process::{Child, Command, Stdio};
 use crate::{Harness, HarnessError, RunControls};
 
-/// opencode loads plugins and MCP config before the server answers; cold
-/// plugin-heavy starts can take minutes. Shared by chat startup and model
-/// discovery (same boot either way).
 const DEFAULT_STARTUP_TIMEOUT: Duration = Duration::from_secs(300);
 const STARTUP_TIMEOUT_ENV: &str = "ZERON_OPENCODE_STARTUP_TIMEOUT_SECS";
 
-/// Health-poll cadence while the server boots.
 const HEALTH_POLL: Duration = Duration::from_millis(150);
 
-/// Bound on ordinary (non-SSE) HTTP calls: everything is loopback and the
-/// only slow route is a cold /provider catalog. The synchronous per-turn
-/// command endpoint deliberately bypasses this because its response can take
-/// the whole turn; its detached task still reports HTTP and transport errors
-/// to the generation that launched it.
 const CALL_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// Bus reconnect: the server is our own child on loopback, so a dropped
-/// stream with a live process is transient — retry briefly, then treat the
-/// run as dead (transcript integrity is gone once frames are missed).
 const BUS_RECONNECT_DELAY: Duration = Duration::from_millis(250);
 const BUS_RECONNECT_ATTEMPTS: u32 = 40;
 
-/// Longest the bus may stay silent before the stream is presumed wedged and
-/// reconnected (the reconnect re-syncs status and pending requests). Both
-/// generations keep an idle stream talking: 1.x sends a `server.heartbeat`
-/// event every 10s (1.14.17 through 1.18.31), 2.x a `: heartbeat` comment
-/// every 15s (2.1.2); both verified live.
 const BUS_SILENCE: Duration = Duration::from_secs(45);
 
-/// A bus silent past [`BUS_SILENCE`] gets the server checked before it is
-/// reconnected: a process that is stopped or hung still accepts loopback
-/// connections (the kernel completes the handshake), so each reconnect
-/// would otherwise wait out another silence, and the reconnect budget only
-/// runs out after half an hour of "Working" (observed live, 1.18.21 and
-/// 2.1.2, against a SIGSTOPped server: the connect succeeds, the request is
-/// never answered). Any HTTP answer to its info route proves it alive;
-/// none within this bound ends the run.
 const BUS_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Longest the bus may go without one frame (heartbeats included) before
-/// the server is presumed wedged even though it still answers health
-/// checks: a few silences' worth of reconnects.
 const BUS_WEDGE_BUDGET: Duration = Duration::from_secs(150);
 
-/// Bus liveness bounds; tests shrink them.
 #[derive(Clone, Copy, Debug)]
 struct BusTimeouts {
     silence: Duration,
@@ -151,33 +51,22 @@ impl Default for BusTimeouts {
     }
 }
 
-/// How often the run checks that its own server process is still alive. A
-/// crash otherwise surfaces only once the bus exhausts its reconnects, and
-/// each refused loopback connect costs about 2s on Windows.
 const SERVER_POLL: Duration = Duration::from_millis(500);
 
-/// Prompt deliveries: one retry, posted only once the session is checked
-/// for the message (see [`deliver_prompt`]).
 const PROMPT_ATTEMPTS: u32 = 2;
 const PROMPT_RETRY_DELAY: Duration = Duration::from_millis(500);
 
-/// Permission and question replies: the agent blocks until one lands.
 const REPLY_ATTEMPTS: u32 = 3;
 const REPLY_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Budget for aborting a stopped turn's subagent sessions.
 const CHILD_ABORT_BUDGET: Duration = Duration::from_secs(15);
 
-/// Provider-retry surfacing: report at 3 (a chip; the turn keeps trying),
-/// abort at 8 (opencode itself would retry forever — #169's silent loop).
 const RETRY_REPORT_ATTEMPT: u64 = 3;
 const RETRY_ABORT_ATTEMPT: u64 = 8;
 
-/// Default bound on prompt-send → first session-scoped bus event.
 const DEFAULT_STALL_BOUND: Duration = Duration::from_secs(60);
 const STALL_ENV: &str = "ZERON_OPENCODE_STALL_MS";
 
-/// What a wedged/silent run usually means for opencode.
 const STALL_HINT: &str = "The model provider is likely unreachable or rejecting requests. \
      Check the model/provider setup (`opencode auth list`, opencode.json) or the opencode \
      log (~/.local/share/opencode/log).";
@@ -204,9 +93,6 @@ fn stall_bound() -> Option<Duration> {
 
 fn opencode_install_paths() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
-    // `crate::executable::home_dir` checks USERPROFILE too, so the Unix-style
-    // install locations resolve on Windows (`~/.local/bin/opencode.exe`, the
-    // bun layout) instead of silently vanishing with an unset HOME.
     if let Some(home) = crate::executable::home_dir() {
         dirs.push(home.join(".opencode").join("bin").join("opencode"));
         dirs.push(home.join(".local").join("bin").join("opencode"));
@@ -226,10 +112,6 @@ const INSTALL_HINT: &str = "opencode (searched PATH, the login shell's PATH, ~/.
      `npm install -g @opencode/cli`, then `opencode auth login`; set \
      OPENCODE_EXECUTABLE to override)";
 
-/// The user's opencode: `OPENCODE_EXECUTABLE` when it exists, else PATH (plus
-/// install locations). The override is validated at launch through
-/// [`crate::executable::validate_native_override`] — including the `.cmd`
-/// shims npm installs on Windows.
 fn resolve_opencode_executable() -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("OPENCODE_EXECUTABLE")
         && !path.is_empty()
@@ -242,9 +124,6 @@ fn resolve_opencode_executable() -> Option<PathBuf> {
     crate::acp::find_on_paths("opencode", opencode_install_paths())
 }
 
-/// Effort ladder surfaced in the picker; applied per run by picking the
-/// first of these variant ids the chosen model actually advertises. Must
-/// mirror the registry descriptor.
 const REASONING_LEVELS: &[ReasoningLevel] = &[
     ReasoningLevel::Low,
     ReasoningLevel::Medium,
@@ -253,8 +132,6 @@ const REASONING_LEVELS: &[ReasoningLevel] = &[
     ReasoningLevel::Max,
 ];
 
-/// Preference-ordered variant ids for a requested effort (opencode's
-/// reasoning variants: models.dev metadata or `variants` in opencode.json).
 fn variant_candidates(reasoning: Option<ReasoningLevel>) -> Vec<&'static str> {
     let Some(level) = reasoning else {
         return Vec::new();
@@ -284,37 +161,23 @@ fn variant_to_level(id: &str) -> Option<ReasoningLevel> {
     }
 }
 
-/// Startup retries for a server that exited on a transient fault (a locked
-/// database, a lost migration race, a port claimed between our release and
-/// its bind), backing off
-/// linearly from [`SPAWN_RETRY_DELAY`].
 const SPAWN_RETRIES: u32 = 4;
 const SPAWN_RETRY_DELAY: Duration = Duration::from_millis(250);
 
-/// Oldest release the 1.x wire is verified against; older servers may never
-/// answer a health probe this driver knows.
 const TESTED_SINCE: &str = "1.14";
 
 enum SpawnFailure {
-    /// Launching again can succeed.
     Retryable(HarnessError),
     Fatal(HarnessError),
 }
 
-/// opencode's report of its shared SQLite database held by another process.
 fn is_database_locked(line: &str) -> bool {
     let line = line.to_ascii_lowercase();
     line.contains("database is locked") || line.contains("sqlite_busy")
 }
 
-/// A schema migration that lost a race with another process's: concurrent
-/// first starts on a fresh database each run the migration DDL, and the
-/// losers exit with "Unexpected error" / "Failed query:", the statement on
-/// the lines after it (observed live, 1.18.21: 3-5 of 6 at once). A relaunch
-/// finds the schema in place. Fed line by line.
 #[derive(Default)]
 struct MigrationRace {
-    /// The last non-blank line was a bare "Failed query:".
     after_failed_query: bool,
 }
 
@@ -338,17 +201,14 @@ impl MigrationRace {
     }
 }
 
-/// The port we picked was claimed before the server bound it.
 fn is_address_in_use(text: &str) -> bool {
     let text = text.to_ascii_lowercase();
     text.contains("eaddrinuse")
         || text.contains("address already in use")
         || text.contains("failed to start server. is port")
-        // WSAEADDRINUSE's message.
         || text.contains("only one usage of each socket address")
 }
 
-/// A kernel-assigned free localhost port, released for the child to claim.
 fn free_localhost_port() -> Option<u16> {
     std::net::TcpListener::bind(("127.0.0.1", 0))
         .and_then(|l| l.local_addr())
@@ -356,13 +216,8 @@ fn free_localhost_port() -> Option<u16> {
         .ok()
 }
 
-// ---------------------------------------------------------------------------
-// Harness
-// ---------------------------------------------------------------------------
-
 pub struct OpencodeHarness {
     executable: Option<PathBuf>,
-    /// Test seam: an already-running server (no spawn, no auth unless given).
     base_url: Option<String>,
     interrupt_grace: Duration,
     kill_grace: Duration,
@@ -370,8 +225,6 @@ pub struct OpencodeHarness {
     startup_timeout: Duration,
     models_cache: crate::catalog::Catalog,
     commands_cache: tokio::sync::OnceCell<Vec<SlashCommand>>,
-    /// Coalesce concurrent picker/title probes: several cold opencode boots
-    /// at once are slower than one.
     probe_lock: tokio::sync::Mutex<()>,
 }
 
@@ -396,13 +249,11 @@ impl OpencodeHarness {
         Self::default()
     }
 
-    /// Use a fixed binary instead of PATH/known-location resolution.
     pub fn with_executable(mut self, path: impl Into<PathBuf>) -> Self {
         self.executable = Some(path.into());
         self
     }
 
-    /// Drive an already-running server (tests): no spawn, no basic auth.
     pub fn with_base_url(mut self, base: impl Into<String>) -> Self {
         self.base_url = Some(base.into());
         self
@@ -414,9 +265,6 @@ impl OpencodeHarness {
         self
     }
 
-    /// Shrink the event-bus liveness bounds (tests): the silence that gets
-    /// the server health-checked, that check's answer bound, and the
-    /// longest the bus may go without a frame.
     pub fn with_bus_timeouts(
         mut self,
         silence: Duration,
@@ -438,22 +286,16 @@ impl OpencodeHarness {
         resolve_opencode_executable().ok_or_else(|| HarnessError::NotInstalled(INSTALL_HINT.into()))
     }
 
-    /// Boot (or attach to) a server for a run/probe. Probes have no chat cwd:
-    /// they boot in the user's home, where global provider config lives.
     async fn server(
         &self,
         cwd: Option<&str>,
         mcp: Option<&zeron_proto::McpServer>,
     ) -> Result<Server, HarnessError> {
-        // (A Cloud machine's credential keys for OpenCode: crate::catalog_env.)
         let env = crate::catalog_env::get(self.id());
         self.server_with_env(cwd, mcp, &[], &env, AccessMode::FullAccess)
             .await
     }
 
-    /// [`Self::server`] for a run: the host-resolved run environment
-    /// ([`RunRequest::env`]) rides the spawned `opencode serve`, with the
-    /// permission rules of its access mode.
     async fn server_with_env(
         &self,
         cwd: Option<&str>,
@@ -462,9 +304,6 @@ impl OpencodeHarness {
         run_env: &std::collections::BTreeMap<String, String>,
         access: AccessMode,
     ) -> Result<Server, HarnessError> {
-        // A Cloud machine's logins for OpenCode ride the run environment but
-        // never reach the server's process: they're installed through its
-        // credential API once it's up (`credentials`).
         let mut run_env = run_env.clone();
         let logins = run_env
             .remove(credentials::CREDENTIALS_ENV)
@@ -501,8 +340,6 @@ impl OpencodeHarness {
         Ok(server)
     }
 
-    /// One short-lived server answers both discovery calls. Also primes the
-    /// commands cache so concurrent picker/composer fetches share one boot.
     async fn probe_models(&self) -> Result<Vec<Model>, HarnessError> {
         let _guard = self.probe_lock.lock().await;
         let mut server = self.server(None, None).await?;
@@ -553,17 +390,12 @@ impl Harness for OpencodeHarness {
         HarnessId::Opencode
     }
     fn display_name(&self) -> &str {
-        // Must match the registry's lazy descriptor.
         "OpenCode"
     }
     fn supports_steering(&self) -> bool {
         true
     }
-    /// Steers queue and deliver as the next prompt when the live turn goes
-    /// idle — opencode has no mid-turn injection on this wire.
     fn steering_mode(&self) -> SteeringMode {
-        // Steers preempt the generation (never a running tool) and continue
-        // the turn immediately; see `maybe_preempt!`.
         SteeringMode::StepBoundary
     }
     fn reasoning_levels(&self) -> &[ReasoningLevel] {
@@ -577,32 +409,18 @@ impl Harness for OpencodeHarness {
     fn executable_path(&self) -> Option<PathBuf> {
         self.resolve_executable().ok()
     }
-    /// `session.status{idle}` is a real terminal frame per turn: the engine
-    /// can retire its quiesce watchdogs.
     fn deterministic_turn_end(&self) -> bool {
         true
     }
-    /// Aborting the session ends the turn; the server and the session take
-    /// the next prompt.
     fn stops_turn_in_place(&self) -> bool {
         true
     }
-    /// The model and effort ride each prompt (1.x) or are set on the
-    /// session (2.x), so a change applies from the next prompt without a new
-    /// server. Clearing one back to the default cannot be expressed that way.
-    /// Plan mode is opencode's `plan` agent, named on the prompt (1.x) or
-    /// set on the session (2.x), so it too changes in place. The access mode
-    /// does not: its permission rules are read when the server starts.
     fn reconfigures_in_place(&self, live: &RunRequest, next: &RunRequest) -> bool {
         live.cwd == next.cwd
             && (next.model.is_some() || live.model.is_none())
             && (next.reasoning.is_some() || live.reasoning.is_none())
             && access(live) == access(next)
     }
-    /// Full access approves every permission request, as every run did
-    /// before modes; the others add `ask` rules to the server's config so
-    /// opencode raises what they ask about (its defaults allow everything),
-    /// and put each of those to the person.
     fn access_modes(&self) -> &[AccessMode] {
         &AccessMode::ALL
     }
@@ -610,9 +428,6 @@ impl Harness for OpencodeHarness {
         true
     }
 
-    /// Live discovery off `GET /provider` (what the desktop app populates its
-    /// picker from). Account/config changes invalidate the last-good catalog;
-    /// explicit refreshes bypass cooldown while overlapping probes coalesce.
     fn model_context(&self) -> Result<Option<crate::ModelContext>, HarnessError> {
         let binary = if let Some(base) = &self.base_url {
             PathBuf::from(base)
@@ -679,9 +494,6 @@ impl Harness for OpencodeHarness {
         mut request: RunRequest,
         controls: RunControls,
     ) -> Result<BoxStream<'static, Result<AgentEvent, HarnessError>>, HarnessError> {
-        // The engine intentionally leaves OpenCode's canonical invocation
-        // intact. Capture the selected identity before converting it to the
-        // provider's `/command arguments` text.
         let initial_native_command_selected = selected_native_command(&request.prompt, self.id());
         request.prompt = zeron_proto::invocation::harness_prompt(&request.prompt, self.id());
         let cwd = (!request.cwd.is_empty()).then(|| request.cwd.clone());
@@ -703,7 +515,7 @@ impl Harness for OpencodeHarness {
             interrupt_grace: self.interrupt_grace,
             kill_grace: self.kill_grace,
             bus_timeouts: self.bus_timeouts,
-            known_commands: None, // Resolve the live session directory, never a global probe cache.
+            known_commands: None,
             initial_native_command_selected,
         }));
         Ok(futures::stream::unfold(event_rx, |mut rx| async move {
@@ -713,27 +525,17 @@ impl Harness for OpencodeHarness {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Server process + HTTP plumbing
-// ---------------------------------------------------------------------------
-
 struct Server {
     child: Option<Child>,
     base: String,
-    /// `Authorization` header value (`Basic <b64>`), when we own the process.
     auth: Option<String>,
     client: reqwest::Client,
     stderr_tail: crate::StderrTail,
-    /// Wire generation, resolved once via the health endpoints.
     protocol: tokio::sync::OnceCell<Protocol>,
     version: tokio::sync::OnceCell<ServerVersion>,
-    /// Keeps preview discovery off our own server's port while it lives.
     _port: Option<crate::agent_ports::Reservation>,
 }
 
-/// The attached server's wire generation: the 1.x "v1" global namespace
-/// (`/global/*`, `/session/*`, prompt_async) and the 2.x `/api/*` surface
-/// (session-scoped model, prompt with delivery, interrupt).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Protocol {
     V1,
@@ -769,16 +571,10 @@ impl ServerVersion {
 }
 
 impl Protocol {
-    /// Probe newest to oldest. A version-bearing JSON response distinguishes
-    /// the API from web UI catch-alls; `None` means the server is still booting.
     async fn detect(server: &Server) -> Result<Option<Self>, HarnessError> {
         Self::detect_preferring(server, None).await
     }
 
-    /// [`Self::detect`], probing `preferred`'s endpoints first. Every probe of
-    /// the other generation hits the web UI catch-all (which 1.x proxies
-    /// upstream), and while the port is still closed each costs a refused
-    /// loopback connect — about 2s on Windows, which retries the SYN.
     async fn detect_preferring(
         server: &Server,
         preferred: Option<Protocol>,
@@ -836,8 +632,6 @@ impl Server {
         }
     }
 
-    /// The resolved wire generation: detected against the live server on
-    /// first use (spawn seeds the cell during the readiness loop).
     async fn protocol(&self) -> Protocol {
         *self
             .protocol
@@ -869,7 +663,6 @@ impl Server {
         .await
     }
 
-    /// [`Self::spawn_with_extras`] without plugin MCP servers.
     #[cfg(test)]
     async fn spawn_with_env(
         exe: &std::path::Path,
@@ -882,20 +675,6 @@ impl Server {
         Self::spawn_with_extras(exe, cwd, startup, mcp, &[], run_env, access).await
     }
 
-    /// Spawn `opencode serve` on a free loopback port with a per-run Basic
-    /// password, and wait for a generation-bearing health answer (which
-    /// also resolves [`Protocol`]). `run_env` is the host-resolved run
-    /// environment ([`RunRequest::env`]); `access` adds its permission
-    /// rules ([`access_config`]). The plugins' native MCP servers
-    /// ([`RunRequest::extra_mcp`]) ride beside Zeron's own `mcp`.
-    ///
-    /// Every opencode process shares one SQLite database; a server booting
-    /// while another migrates or checkpoints it can exit with "database is
-    /// locked" (more often on Windows, whose file locks are mandatory and
-    /// whose malware scan holds new WAL files), and concurrent first starts
-    /// race each other's schema migration ([`MigrationRace`]). Those exits
-    /// alone are retried, and on a fresh port, which also covers the port
-    /// race inherent in handing a released port to the child.
     async fn spawn_with_extras(
         exe: &std::path::Path,
         cwd: Option<&str>,
@@ -905,8 +684,6 @@ impl Server {
         run_env: &std::collections::BTreeMap<String, String>,
         access: AccessMode,
     ) -> Result<Self, HarnessError> {
-        // Known up front (cached per binary): it picks the MCP and
-        // permission config shapes and which health endpoints to probe first.
         let version = opencode_version(exe).await;
         let mut attempt = 0;
         loop {
@@ -975,14 +752,8 @@ impl Server {
         crate::apply_run_env(&mut cmd, run_env);
         let restricted = !access.is_full_access();
         if mcp.is_some() || !extra_mcp.is_empty() || restricted {
-            // The config shape differs by generation. If even the cold probe
-            // can't tell, run without the Zeron MCP server rather than fail,
-            // but never without the rules a restricted mode relies on: the
-            // run would do unasked what the person chose to approve.
             match preferred {
                 Some(protocol) => {
-                    // Set after the run env, merging into its inline config
-                    // (the user's layer for this run) rather than replacing it.
                     let mut inline = run_env
                         .get("OPENCODE_CONFIG_CONTENT")
                         .cloned()
@@ -1010,16 +781,10 @@ impl Server {
                 ),
             }
         }
-        // Ours win over anything inherited: 2.x prefers OPENCODE_PASSWORD
-        // over the legacy name, and a user's own value (or username) would
-        // otherwise lock us out of our own server (401).
         cmd.env("OPENCODE_PASSWORD", &password)
             .env("OPENCODE_SERVER_PASSWORD", &password)
             .env("OPENCODE_SERVER_USERNAME", "opencode")
             .env("OPENCODE_CLIENT", "zeron");
-        // Probes have no project: run them from home, where the global
-        // config lives, never the engine's own working directory (which for
-        // a GUI or service launch can be System32 or the install folder).
         match cwd {
             Some(cwd) => {
                 cmd.current_dir(cwd);
@@ -1041,8 +806,6 @@ impl Server {
             }))
         })?;
         let stderr_tail = crate::StderrTail::default();
-        // Matched per line: the tail keeps only the last few, and Node prints
-        // the EADDRINUSE message above a stack trace that scrolls it out.
         let transient = Arc::new(std::sync::atomic::AtomicBool::new(false));
         if let Some(stderr) = child.stderr.take() {
             let tail = stderr_tail.clone();
@@ -1063,8 +826,6 @@ impl Server {
                 tail.close();
             });
         }
-        // stdout announces the bound port; it is drained for the process's
-        // whole life, since a full pipe would block the server's next write.
         let listening = Arc::new(tokio::sync::Notify::new());
         if let Some(stdout) = child.stdout.take() {
             let listening = listening.clone();
@@ -1095,9 +856,6 @@ impl Server {
             _port: Some(crate::agent_ports::reserve(port)),
         };
 
-        // Readiness: the server binds a few seconds into the process's life
-        // (minutes on plugin-heavy cold starts). An exited child fails fast
-        // with its stderr tail instead of burning the whole budget.
         let deadline = tokio::time::Instant::now() + startup;
         loop {
             if let Some(child) = server.child.as_mut()
@@ -1141,8 +899,6 @@ impl Server {
                     STARTUP_TIMEOUT_ENV,
                 ))));
             }
-            // The listening line means the port is bound: probe right away
-            // rather than finishing the poll interval.
             tokio::select! {
                 _ = tokio::time::sleep(HEALTH_POLL) => {}
                 _ = listening.notified() => {}
@@ -1159,10 +915,6 @@ impl Server {
         req
     }
 
-    /// Bounded health probe. opencode's boot window ACCEPTS connections but
-    /// parks the request until the app is ready — and a request parked early
-    /// enough is never answered at all (observed live, 1.18.18), so an
-    /// unbounded send() wedges the whole startup. Abandon and re-poll.
     async fn get_raw(&self, path: &str) -> Result<reqwest::Response, reqwest::Error> {
         self.request(reqwest::Method::GET, path)
             .timeout(Duration::from_secs(2))
@@ -1170,8 +922,6 @@ impl Server {
             .await
     }
 
-    /// GET with the session's directory scope (the server's per-request
-    /// instance selector; both carriers set, matching the official SDK).
     async fn get_json(&self, path: &str, directory: Option<&str>) -> Result<Value, HarnessError> {
         self.get_response(path, directory)
             .await?
@@ -1231,9 +981,6 @@ impl Server {
         Ok(serde_json::from_str(&text).unwrap_or(Value::Null))
     }
 
-    /// POST returning `(status, raw body)`; only transport failures error.
-    /// HTTP status handling is the caller's (the lazy-migration retry in
-    /// [`create_session`] needs to see 5xx, not a preformatted message).
     async fn post_json_raw(
         &self,
         path: &str,
@@ -1255,10 +1002,6 @@ impl Server {
         Ok((status, text))
     }
 
-    /// Directory scope: the server's per-request instance selector. V1 takes
-    /// it as a query param (plus header, matching the official SDK); V2's
-    /// strict query validation rejects unknown params — there the header
-    /// alone scopes the request (verified live, 2.0.3).
     async fn scoped(
         &self,
         mut req: reqwest::RequestBuilder,
@@ -1275,13 +1018,10 @@ impl Server {
 
     async fn shutdown(&mut self, kill_grace: Duration) {
         if let Some(child) = self.child.as_mut() {
-            // The server and every command it started.
             crate::shutdown_agent(child, Vec::new(), kill_grace).await;
         }
     }
 
-    /// Session lookup for resume; both wires answer with the info object
-    /// (2.x wrapped in `{data}`).
     async fn session_info(
         &self,
         session_id: &str,
@@ -1295,9 +1035,6 @@ impl Server {
         Ok(unwrap_data(info))
     }
 
-    /// Provider catalog for the picker, variant picking, and context
-    /// windows. V1 advertises it on `/provider`; 2.x splits it into a flat
-    /// enabled-model list on `/api/model` that folds into the same shape.
     async fn provider_catalog(
         &self,
         directory: Option<&str>,
@@ -1305,9 +1042,6 @@ impl Server {
         match self.protocol().await {
             Protocol::V1 => self.get("/provider", directory).await,
             Protocol::V2 => {
-                // The 2.x catalog syncs from models.dev shortly after the
-                // health endpoint opens: an empty list right then is a race,
-                // not a fact — poll briefly before believing it.
                 for attempt in 0..5 {
                     let list: V2ModelList = self.get("/api/model", directory).await?;
                     if !list.data.is_empty() || attempt == 4 {
@@ -1320,8 +1054,6 @@ impl Server {
         }
     }
 
-    /// Slash commands; both wires carry `{name, description}` entries (2.x
-    /// wrapped in `{data}`).
     async fn commands_wire(&self, directory: Option<&str>) -> Result<Value, HarnessError> {
         let path = match self.protocol().await {
             Protocol::V1 => "/command",
@@ -1331,9 +1063,6 @@ impl Server {
         Ok(unwrap_data(raw))
     }
 
-    /// Is the session mid-turn? V1 keeps a status map on `/session/status`;
-    /// V2 lists running sessions on `/api/session/active`. `Err` = can't
-    /// tell — the caller treats that as still running.
     async fn session_running(
         &self,
         session_id: &str,
@@ -1349,7 +1078,6 @@ impl Server {
             .is_some_and(|state| state.get("type").and_then(Value::as_str) != Some("idle")))
     }
 
-    /// End the live turn.
     async fn abort_session(
         &self,
         session_id: &str,
@@ -1362,8 +1090,6 @@ impl Server {
         self.post_json(&path, directory, &Value::Null).await
     }
 
-    /// 2.x: model and reasoning variant ride the SESSION (set once per run),
-    /// not the prompt.
     async fn set_model(
         &self,
         session_id: &str,
@@ -1382,7 +1108,6 @@ impl Server {
             .map(|_| ())
     }
 
-    /// The same server for a detached task (no process ownership).
     fn handle(&self) -> Server {
         Server {
             child: None,
@@ -1396,14 +1121,10 @@ impl Server {
         }
     }
 
-    /// The process exit, once our own server has died.
     fn exited(&mut self) -> Option<std::process::ExitStatus> {
         self.child.as_mut()?.try_wait().ok().flatten()
     }
 
-    /// Did a prompt whose POST went unanswered reach the session anyway?
-    /// Running means it did; so does its message existing under the id we
-    /// minted (both wires store the prompt under it).
     async fn prompt_landed(&self, session_id: &str, message_id: &str, dir: Option<&str>) -> bool {
         let bound = Duration::from_secs(5);
         if let Ok(Ok(true)) =
@@ -1428,13 +1149,6 @@ impl Server {
         }
     }
 
-    /// Requests still waiting on an answer, as bus payloads. The bus never
-    /// replays, so a `permission.asked` or question emitted while it was
-    /// reconnecting exists only here; unanswered, it blocks the turn for
-    /// good. 1.x lists every pending request of the directory; 2.x lists
-    /// them per session (forms from 2.0.11). Ownership is checked where the
-    /// payloads are handled, like live ones. Best effort: a failed list adds
-    /// nothing.
     async fn pending_requests(&self, sessions: &[String], dir: Option<&str>) -> Vec<Value> {
         let mut payloads = Vec::new();
         let listed = |path: String| async move {
@@ -1473,12 +1187,6 @@ impl Server {
         payloads
     }
 
-    /// Abort `known` subagent sessions after their root was stopped. Only
-    /// foreground subagents end with their parent; a background one keeps
-    /// running (and spending) on a server a stopped turn leaves up. 1.x also
-    /// lists the root's children, covering any whose creation the bus
-    /// missed. Bounded; failures (an already-idle or vanished child) are
-    /// ignored.
     async fn abort_children(&self, root: &str, mut known: Vec<String>, dir: Option<&str>) {
         let work = async {
             if self.protocol().await == Protocol::V1
@@ -1514,26 +1222,16 @@ impl Server {
 
 fn http_client() -> reqwest::Client {
     reqwest::Client::builder()
-        // Every call goes to our own loopback `opencode serve` and carries its
-        // Basic-auth password. reqwest's system/env proxy has no loopback
-        // exemption, so without this a machine-wide proxy would receive it.
         .no_proxy()
         .connect_timeout(Duration::from_secs(2))
-        // No global timeout: the SSE stream lives for the whole run and
-        // sync calls are bounded per call site.
         .build()
         .unwrap_or_default()
 }
 
-/// The official SDK sends `x-opencode-directory` percent-encoded. Both
-/// generations decode it with `decodeURIComponent`, so a Windows path
-/// (`C%3A%5CUsers%5C…`) arrives byte-identical to what the SDK's
-/// `encodeURIComponent` produces; `/` is left as is, which decodes the same.
 fn encode_directory(dir: &str) -> String {
     percent_encode_path(dir)
 }
 
-/// Percent-encode every byte outside the unreserved set, keeping `/`.
 fn percent_encode_path(dir: &str) -> String {
     let mut out = String::with_capacity(dir.len());
     for b in dir.bytes() {
@@ -1560,9 +1258,6 @@ fn truncate_body(body: &str) -> String {
     }
 }
 
-/// POST failure text; 5xx adds where the body's `ref` resolves — opencode's
-/// own error bodies say only "Check server logs for details.", which sends
-/// users to us instead of the log that holds the actual cause.
 fn post_error_message(path: &str, status: reqwest::StatusCode, body: &str) -> String {
     let base = format!("opencode POST {path}: {status} {}", truncate_body(body));
     if status.is_server_error() {
@@ -1575,17 +1270,6 @@ fn post_error_message(path: &str, status: reqwest::StatusCode, body: &str) -> St
     }
 }
 
-// ---------------------------------------------------------------------------
-// Discovery mapping
-// ---------------------------------------------------------------------------
-
-/// `GET /provider` → picker models: `{providerID}/{modelID}` ids, effort
-/// ladder from the model's reasoning variants.
-///
-/// Only retain what the picker and run setup consume. `/provider` includes
-/// the entire models.dev catalog, with large nested capabilities/config maps.
-/// Building and cloning a Value for it measured a 112 MB engine heap peak.
-/// Serde skips unknown fields and variant bodies without allocating trees.
 #[derive(Debug, Default, serde::Deserialize)]
 struct ProviderCatalog {
     all: Option<Vec<Provider>>,
@@ -1612,9 +1296,6 @@ struct ProviderLimit {
     context: Option<u64>,
 }
 
-/// Decode large catalogs without collecting a second, full HTTP body first.
-/// The blocking parser reads through a 64KiB buffer; network reads stay on
-/// Tokio. Dropping the caller also interrupts an outstanding body read.
 async fn decode_json_response<T: serde::de::DeserializeOwned + Send + 'static>(
     response: reqwest::Response,
 ) -> Result<T, String> {
@@ -1634,13 +1315,6 @@ async fn decode_json_response<T: serde::de::DeserializeOwned + Send + 'static>(
     .map_err(|e| e.to_string())?
 }
 
-/// Filtered to CONNECTED providers: `all` is the entire models.dev catalog
-/// (measured live: 194 providers / 7,203 models, nearly all needing an API
-/// key the user hasn't set) — offering it verbatim made the picker slow to
-/// open, slow to scroll, and full of models every run of which fails with
-/// "Model not found" (field report, v0.2.21). `connected` names exactly
-/// the usable set (credentialed + config-declared + the anonymous Zen
-/// tier). An absent/empty `connected` (older server) falls back to `all`.
 fn models_from_providers(providers: &ProviderCatalog) -> Vec<Model> {
     let connected: std::collections::HashSet<&str> = providers
         .connected
@@ -1696,7 +1370,6 @@ fn models_from_providers(providers: &ProviderCatalog) -> Vec<Model> {
     out
 }
 
-/// Stored with the models so overlapping discovery calls share the same probe.
 fn agent_option(agents: &Value) -> ModelOption {
     let mut choices = vec![ModelOptionChoice {
         id: String::new(),
@@ -1732,8 +1405,6 @@ fn agent_option(agents: &Value) -> ModelOption {
     }
 }
 
-/// OpenCode exposes plugin/configured skills in its native command catalog.
-/// Source metadata prevents a command with the same name being misclassified.
 fn merge_skill_commands(skills: &mut Vec<zeron_proto::invocation::Skill>, commands: &Value) {
     for command in commands.as_array().into_iter().flatten() {
         if command["source"] != "skill" {
@@ -1787,7 +1458,6 @@ fn commands_from_wire(commands: &Value) -> Vec<SlashCommand> {
         .unwrap_or_default()
 }
 
-/// `GET /api/model` (2.x): `{"location": .., "data": [Model.Info]}`.
 #[derive(Debug, serde::Deserialize)]
 struct V2ModelList {
     #[serde(default)]
@@ -1807,16 +1477,11 @@ struct V2Model {
     enabled: Option<bool>,
 }
 
-/// 2.x carries each variant as `{id, settings}` (settings ignored).
 #[derive(Debug, serde::Deserialize)]
 struct V2Variant {
     id: String,
 }
 
-/// 2.x's flat model list folds into the 1.x provider-catalog shape, so
-/// variant picking and context windows stay wire-agnostic downstream.
-/// Providers keep their id as display name (`/api/model` names no
-/// providers).
 fn catalog_from_v2_models(models: Vec<V2Model>) -> ProviderCatalog {
     let mut order: Vec<String> = Vec::new();
     let mut grouped: HashMap<String, Vec<(String, ProviderModel)>> = HashMap::new();
@@ -1862,7 +1527,6 @@ fn catalog_from_v2_models(models: Vec<V2Model>) -> ProviderCatalog {
     }
 }
 
-/// Both wires wrap responses in `{data}` on 2.x only; unwrap when present.
 fn unwrap_data(value: Value) -> Value {
     value
         .get("data")
@@ -1870,10 +1534,6 @@ fn unwrap_data(value: Value) -> Value {
         .filter(|d| d.is_object() || d.is_array())
         .unwrap_or(value)
 }
-
-// ---------------------------------------------------------------------------
-// Session
-// ---------------------------------------------------------------------------
 
 struct Session {
     server: Server,
@@ -1884,8 +1544,6 @@ struct Session {
     kill_grace: Duration,
     bus_timeouts: BusTimeouts,
     known_commands: Option<Vec<SlashCommand>>,
-    /// True only when the composer supplied a canonical leading command or
-    /// provider-backed skill. Raw slash text deliberately stays false.
     initial_native_command_selected: bool,
 }
 
@@ -1893,7 +1551,6 @@ fn new_message_id() -> String {
     uuid::Uuid::new_v4().to_string()
 }
 
-/// Rotate the assistant message id; returns (previous, next).
 fn rotate(id: &mut String) -> (String, String) {
     let prev = std::mem::replace(id, new_message_id());
     (prev, id.clone())
@@ -1903,120 +1560,68 @@ async fn send(tx: &mpsc::Sender<Result<AgentEvent, HarnessError>>, ev: AgentEven
     tx.send(Ok(ev)).await.is_ok()
 }
 
-/// What the bus reader hands the session loop.
 enum BusMsg {
-    /// A stream (re)connected and delivered its first frame. The FIRST one
-    /// gates the initial prompt: the v1 bus has NO replay, and a
-    /// fast-failing turn (bad model id errors in ~200ms) can emit
-    /// busy → session.error → idle before a late subscription exists —
-    /// observed live (1.18.21), leaving only the stall watchdog. Later ones
-    /// mean a reconnect gap that may have swallowed our idle: the loop
-    /// re-syncs from `GET /session/status`.
     Connected,
     Event(Value),
-    /// The stream is gone past the reconnect budget (or the reader saw the
-    /// consumer close).
     Disconnected,
-    /// The server is up but no longer serving: the bus went silent and the
-    /// server failed its health check, or no frame came within the wedge
-    /// budget. Carries the run's error.
     Unresponsive(String),
 }
 
-/// Per-part streaming state (dedup between full-part snapshots and deltas).
 #[derive(Default)]
 struct PartState {
-    /// "text" | "reasoning" | "tool".
     kind: String,
-    /// Bytes of part text already emitted (snapshots resend the full text).
     emitted: usize,
     tool_started: bool,
     tool_done: bool,
 }
 
-/// Streaming state for one opencode session's feed (ours or a child's).
 #[derive(Default)]
 struct SessionFeed {
-    /// messageID → is-assistant (user prompt echoes must not render).
     assistant_messages: HashMap<String, bool>,
-    /// Parts whose message ROLE isn't known yet, replayed when it lands.
     pending_parts: Vec<Value>,
     parts: HashMap<String, PartState>,
 }
 
-/// A spawned subagent (a `task` tool call on OUR session).
 struct ChildRun {
-    /// The parent-feed tool part id its traffic is tagged with.
     parent_tool_use_id: String,
     feed: SessionFeed,
-    /// Chip settled (tagged Done sent); late traffic drops.
     done: bool,
 }
 
-/// A `task` chip awaiting its child session id.
 struct PendingSpawn {
     tool_part_id: String,
     description: String,
 }
 
 struct TurnState {
-    /// A prompt is in flight (busy expected/observed; idle settles it).
     active: bool,
-    /// An idle belongs to this prompt only after its busy/retry transition,
-    /// or after we explicitly abort it. A trailing idle from the previous
-    /// turn must not settle a just-submitted boundary steer.
     idle_ready: bool,
     idle_confirmations: u8,
     status_poll: Option<tokio::time::Instant>,
     status_backoff: Duration,
-    /// Bus events about our session seen since the prompt was posted.
     saw_activity: bool,
-    /// Renderable content (text/reasoning/tool) seen this turn.
     saw_content: bool,
-    /// Terminal error to fold into Done.
     error: Option<String>,
-    /// Provider-retry chip already surfaced this turn.
     retry_reported: bool,
-    /// This turn was aborted because the provider retry loop hit the cap.
     aborted_for_retry: bool,
-    /// Deadline for the first session-scoped event after the prompt.
     stall_deadline: Option<tokio::time::Instant>,
-    /// The prompt POST has not been answered yet. The stall clock waits for
-    /// it: a server slow to admit a prompt (a contended database on Windows)
-    /// has not yet had the chance to make progress, and the POST is bounded
-    /// on its own.
     prompt_in_flight: bool,
-    /// Main-session tool calls started and not yet finished.
     open_tools: std::collections::HashSet<String>,
-    /// Aborted to deliver a steer immediately: its idle/interrupted frame is
-    /// a steer boundary, not the end of the run.
     preempted: bool,
 }
 
-/// What a detached turn request reports back. `generation` binds it to the
-/// turn that launched it: the synchronous command endpoint (or a slow
-/// prompt, or a reply the user took minutes to give) can answer after the
-/// event bus has already settled that turn and started a queued successor.
 struct TurnUpdate {
     generation: u64,
     signal: TurnSignal,
 }
 
 enum TurnSignal {
-    /// The server took the prompt: the stall clock starts now.
     PromptAccepted,
-    /// The prompt never reached the server's queue.
     PromptFailed(String),
-    /// The native command endpoint answered with an error.
     CommandFailed(String),
-    /// A permission or question answer could not be delivered: the agent is
-    /// blocked on a reply it will never get.
     ReplyFailed(String),
 }
 
-/// A canonical leading command or provider-backed skill was selected in the
-/// composer. Raw slash text is deliberately excluded: OpenCode's command set
-/// is live, project-scoped state and cannot be inferred by static preflight.
 fn selected_native_command(prompt: &str, harness: HarnessId) -> bool {
     let delivered = zeron_proto::invocation::harness_prompt(prompt, harness);
     if zeron_proto::invocation::leading_command(&delivered).is_none() {
@@ -2041,8 +1646,6 @@ fn selected_native_command(prompt: &str, harness: HarnessId) -> bool {
 }
 
 impl TurnState {
-    /// `prompt_in_flight`: [`post_prompt`] posted a prompt whose acceptance
-    /// will be reported (a native command reports only failure).
     fn begin(stall: Option<Duration>, prompt_in_flight: bool) -> Self {
         Self {
             prompt_in_flight,
@@ -2093,8 +1696,6 @@ async fn run_session(session: Session) {
     let dir = directory.as_deref();
 
     let access = access(&request);
-    // Plan mode as of the live prompt: 1.x names the plan agent on each
-    // prompt, 2.x holds it on the session (and keeps it there across runs).
     let mut plan = request.plan;
     let agent = if plan {
         Some(PLAN_AGENT)
@@ -2102,11 +1703,9 @@ async fn run_session(session: Session) {
         chosen_agent(&request)
     };
 
-    // ---- session create/resume -------------------------------------------
     let setup = async {
         let session_id = match &request.resume {
             Some(resume) => {
-                // Sessions are durable server-side: resume = reuse the id.
                 match server.session_info(resume, dir).await {
                     Ok(info) => {
                         let id = info
@@ -2114,8 +1713,6 @@ async fn run_session(session: Session) {
                             .and_then(Value::as_str)
                             .unwrap_or(resume)
                             .to_owned();
-                        // A session a plan-mode run left on the plan agent
-                        // goes back to the default one.
                         let agent = agent.or_else(|| {
                             (info.get("agent").and_then(Value::as_str) == Some(PLAN_AGENT))
                                 .then_some(DEFAULT_AGENT)
@@ -2145,12 +1742,8 @@ async fn run_session(session: Session) {
             None => create_session(&server, dir, agent).await?,
         };
 
-        // Provider catalog: resolves the model's advertised reasoning
-        // variants so the requested effort only rides models that have it.
         let providers = server.provider_catalog(dir).await.unwrap_or_default();
 
-        // 2.x: the requested model (+ variant) is set on the session once;
-        // prompts carry only text and files.
         if server.protocol().await == Protocol::V2
             && let Some((provider, model_id)) = request
                 .model
@@ -2229,7 +1822,6 @@ async fn run_session(session: Session) {
         return;
     }
 
-    // Advertise slash commands (composer popup); a warm cache skips the call.
     let commands = match known_commands {
         Some(commands) => commands,
         None => server
@@ -2251,7 +1843,6 @@ async fn run_session(session: Session) {
         return;
     }
 
-    // ---- SSE bus ----------------------------------------------------------
     let (bus_tx, mut bus_rx) = mpsc::channel::<BusMsg>(256);
     let bus_handle = tokio::spawn(bus_task(
         server.base.clone(),
@@ -2261,16 +1852,10 @@ async fn run_session(session: Session) {
         bus_timeouts,
     ));
 
-    // ---- first prompt -----------------------------------------------------
-    // The bus has no replay: wait for the subscription to be LIVE before
-    // prompting, or a fast-failing turn's whole lifecycle can slip into the
-    // gap (observed live: busy → error → idle inside ~200ms). Bounded — the
-    // stall watchdog still guards a bus that never comes up.
     let connect_wait = tokio::time::timeout(Duration::from_secs(15), async {
         loop {
             match bus_rx.recv().await {
                 Some(BusMsg::Connected) | None => return,
-                // Nothing else can arrive before Connected; drop defensively.
                 Some(_) => {}
             }
         }
@@ -2285,8 +1870,6 @@ async fn run_session(session: Session) {
     let stall = stall_bound();
     let (updates_tx, mut updates_rx) = mpsc::unbounded_channel::<TurnUpdate>();
     let mut turn_generation = 0_u64;
-    // The live prompt's delivery: a stop or interrupt cancels it, so a
-    // retry can never post the stopped prompt again.
     let mut delivery = tokio_util::sync::CancellationToken::new();
     let mut prompt_instructions = crate::PromptInstructions::new(
         HarnessId::Opencode,
@@ -2348,37 +1931,22 @@ async fn run_session(session: Session) {
     let mut turn = TurnState::begin(stall, awaiting_ack);
     let mut server_poll = tokio::time::interval(SERVER_POLL);
     server_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    // Permission and question ids already handled: a reconnect's sweep
-    // re-lists requests the live bus may also have delivered.
     let mut seen_requests: std::collections::HashSet<String> = Default::default();
 
-    // ---- main loop --------------------------------------------------------
     let mut main_feed = SessionFeed::default();
     let mut children: HashMap<String, ChildRun> = HashMap::new();
     let mut pending_spawns: VecDeque<PendingSpawn> = VecDeque::new();
-    // Child sessions created before their spawn chip was seen (id → title).
     let mut unbound_children: HashMap<String, String> = HashMap::new();
     let mut queued_steers: VecDeque<QueuedSteer> = VecDeque::new();
     let mut steering_open = true;
     let mut interrupt_requested = false;
-    // A turn stop (`TurnControl::stop_turn`) in flight: the session is
-    // aborted like an interrupt, but the server and session stay up.
     let mut stopping = false;
-    // A stop the server never acknowledged: the turn may still be running,
-    // so the runtime is torn down and the stop reported only once it is gone.
     let mut stop_teardown = false;
     let mut pending_usage: Option<AgentEvent> = None;
     let mut done_sent = false;
 
-    // Post-abort grace: the abort endpoint promised an idle; if it never
-    // arrives the run hard-stops. Unlike the stall bound this is NOT
-    // disarmed by activity — only idle ends an abort.
     let mut abort_deadline: Option<tokio::time::Instant> = None;
 
-    // Idle settlement, shared by the idle bus events and the post-reconnect
-    // status re-sync (a macro so `break`/`continue` act on the caller's
-    // loop): emit held usage, then Interrupted / next queued steer /
-    // AssistantMessageCompleted + Done.
     macro_rules! settle_idle {
         ($label:lifetime) => {{
             if !turn.active {
@@ -2404,7 +1972,6 @@ async fn run_session(session: Session) {
                 if interrupt_requested {
                     break $label;
                 }
-                // A stopped turn: the server and session take the next prompt.
                 stopping = false;
                 abort_deadline = None;
                 continue $label;
@@ -2414,10 +1981,6 @@ async fn run_session(session: Session) {
                 let native_command_selected = first.native;
                 let config = first.config;
                 let mut attachments = first.attachments;
-                // Plain-text steers waiting together go out as one prompt,
-                // each confirmed by its own Steered boundary; a native
-                // command always travels alone, and a changed configuration
-                // starts a new prompt (the ones after it were sent with it).
                 let mut texts = vec![first.text];
                 while !native_command_selected
                     && queued_steers
@@ -2487,7 +2050,6 @@ async fn run_session(session: Session) {
                         }).await;
                         turn.error = Some(e.to_string());
                         turn.aborted_for_retry = true;
-                        // Fall through to Done below.
                     }
                 }
             }
@@ -2513,16 +2075,10 @@ async fn run_session(session: Session) {
             if errored || !steering_open {
                 break $label;
             }
-            // Keep the mailbox and server alive between successful turns.
-            // Closing here races the engine's next queued dispatch: it may
-            // accept a prompt into a dying mailbox and replay it out of order.
             continue $label;
         }};
     }
 
-    // Immediate steering: a queued steer aborts the current generation as
-    // soon as no tool is running (a running tool is never killed), and the
-    // abort's idle promotes the steer — the way Codex `turn/steer` behaves.
     macro_rules! maybe_preempt {
         () => {{
             if turn.active
@@ -2540,7 +2096,6 @@ async fn run_session(session: Session) {
                 )
                 .await;
                 if !matches!(abort, Ok(Ok(_))) {
-                    // Deliver at the natural turn end instead.
                     tracing::warn!(
                         target: "zeron_harness::opencode",
                         "steer preempt abort failed; delivering at turn end"
@@ -2550,12 +2105,6 @@ async fn run_session(session: Session) {
         }};
     }
 
-    // The server is gone: it exited (`Some` status), or its bus could not be
-    // revived. Settle everything still open — the turn as errored unless it
-    // was being interrupted or stopped — and end the run, so the next
-    // message starts a fresh server rather than failing against a dead
-    // port. Between turns the Done still carries the crash message, never a
-    // later transport error.
     macro_rules! settle_lost_server {
         ($label:lifetime, message: $message:expr) => {{
             let message: String = $message;
@@ -2593,7 +2142,6 @@ async fn run_session(session: Session) {
         }};
     }
 
-    // Route one bus payload through the turn engine and act on the outcome.
     macro_rules! dispatch_bus_event {
         ($label:lifetime, $event:expr) => {{
             let event: Value = $event;
@@ -2621,7 +2169,6 @@ async fn run_session(session: Session) {
                 BusOutcome::Continue => maybe_preempt!(),
                 BusOutcome::ConsumerGone => break $label,
                 BusOutcome::TurnIdle => settle_idle!($label),
-                // Our own steer preempt: a steer boundary.
                 BusOutcome::TurnInterrupted
                     if turn.preempted && !interrupt_requested && !stopping =>
                 {
@@ -2635,8 +2182,6 @@ async fn run_session(session: Session) {
         }};
     }
 
-    // After the root is aborted (stop or interrupt), its subagent sessions
-    // go too; detached, so the turn settles on the root's own idle.
     macro_rules! abort_children {
         () => {{
             let known: Vec<String> = children
@@ -2654,10 +2199,6 @@ async fn run_session(session: Session) {
     }
 
     'main: loop {
-        // The stall watchdog only arms while a turn awaits its first sign of
-        // life; a running tool's silence never trips it (events already
-        // proved the turn alive and disarmed it). Computed by value each
-        // iteration so the future doesn't hold a borrow of `turn`.
         let deadline = abort_deadline.or_else(|| {
             (turn.active && !turn.saw_activity && !turn.prompt_in_flight)
                 .then_some(turn.stall_deadline)
@@ -2675,9 +2216,6 @@ async fn run_session(session: Session) {
 
             _ = event_tx.closed() => break 'main,
 
-            // End the turn, not the server: abort the session's generation
-            // and keep both up for the next prompt. Steers still waiting for
-            // this turn's end go with it.
             _ = turn_control.stop_requested(), if !interrupt_requested => {
                 queued_steers.clear();
                 if turn.active && !stopping {
@@ -2693,8 +2231,6 @@ async fn run_session(session: Session) {
                         abort_deadline = Some(tokio::time::Instant::now() + interrupt_grace);
                         abort_children!();
                     } else {
-                        // The turn may still be running: this session must
-                        // never take a prompt on top of it.
                         tracing::warn!(
                             target: "zeron_harness::opencode",
                             "turn stop abort failed; tearing the runtime down"
@@ -2703,8 +2239,6 @@ async fn run_session(session: Session) {
                         break 'main;
                     }
                 } else if !turn.active {
-                    // Between turns: nothing to abort. Settle the stop so the
-                    // host sees the turn over.
                     let _ = send(&event_tx, AgentEvent::Done {
                         status: DoneStatus::Interrupted,
                         result: None,
@@ -2726,8 +2260,6 @@ async fn run_session(session: Session) {
                     )
                     .await;
                     if !matches!(abort, Ok(Ok(_))) {
-                        // The abort endpoint failing means the server itself
-                        // is wedged: settle now and tear down hard.
                         settle_children(&mut children, &event_tx, DoneStatus::Interrupted).await;
                         let _ = send(&event_tx, AgentEvent::Done {
                             status: DoneStatus::Interrupted,
@@ -2738,9 +2270,6 @@ async fn run_session(session: Session) {
                         done_sent = true;
                         break 'main;
                     }
-                    // Abort emits session.status{idle} (with or without a
-                    // live runner) — the settle path below finishes up. The
-                    // grace guards a server that never delivers it.
                     abort_deadline = Some(tokio::time::Instant::now() + interrupt_grace);
                     abort_children!();
                 } else {
@@ -2774,8 +2303,6 @@ async fn run_session(session: Session) {
                         }
                         continue 'main;
                     }
-                    // Its POST failed, but the bus already shows the turn
-                    // running: the server took the prompt after all.
                     TurnSignal::PromptFailed(message) if turn.idle_ready => {
                         tracing::warn!(
                             target: "zeron_harness::opencode",
@@ -2786,7 +2313,6 @@ async fn run_session(session: Session) {
                     }
                     TurnSignal::PromptFailed(message) | TurnSignal::CommandFailed(message) => message,
                     TurnSignal::ReplyFailed(message) => {
-                        // Whatever waits on the reply would never resume.
                         let _ = tokio::time::timeout(
                             Duration::from_secs(5),
                             server.abort_session(&session_id, dir),
@@ -2795,8 +2321,6 @@ async fn run_session(session: Session) {
                         message
                     }
                 };
-                // A request that failed because the server died reports the
-                // crash, not the transport error it caused.
                 if let Some(status) = server.exited() {
                     server.stderr_tail.wait_closed().await;
                     settle_lost_server!('main, Some(status));
@@ -2841,15 +2365,11 @@ async fn run_session(session: Session) {
                             });
                             maybe_preempt!();
                         } else {
-                            // A server that died since the last turn reports
-                            // its crash, not this prompt's refused connect.
                             if let Some(status) = server.exited() {
                                 server.stderr_tail.wait_closed().await;
                                 settle_lost_server!('main, Some(status));
                             }
                             turn_generation = turn_generation.wrapping_add(1);
-                            // Between turns: the engine routes the next message
-                            // of a parked session here — images included.
                             let (prev, next) = rotate(&mut assistant_message_id);
                             let _ = send(&event_tx, AgentEvent::Steered {
                                 assistant_message_id: Some(prev),
@@ -2929,8 +2449,6 @@ async fn run_session(session: Session) {
 
             _ = stall_sleep => {
                 if abort_deadline.is_some() && stopping {
-                    // The stop's abort acknowledged nothing within the grace:
-                    // the turn may still be running. Tear the runtime down.
                     tracing::warn!(
                         target: "zeron_harness::opencode",
                         "turn stop unacknowledged; tearing the runtime down"
@@ -2939,7 +2457,6 @@ async fn run_session(session: Session) {
                     break 'main;
                 }
                 if abort_deadline.is_some() {
-                    // Abort acknowledged nothing within the grace: hard stop.
                     settle_children(&mut children, &event_tx, DoneStatus::Interrupted).await;
                     let _ = send(&event_tx, AgentEvent::Done {
                         status: DoneStatus::Interrupted,
@@ -2986,12 +2503,6 @@ async fn run_session(session: Session) {
                 let Some(msg) = msg else { break 'main };
                 match msg {
                     BusMsg::Connected => {
-                        // A RECONNECT may have swallowed frames (no replay).
-                        // Requests asked in the gap are re-listed and handled
-                        // like live ones (the agent waits on them), then the
-                        // turn re-syncs from the server's own status surface
-                        // — not running means idle. Can't tell: leave the
-                        // turn running; the next disconnect or event decides.
                         if !interrupt_requested && !stopping {
                             let sessions: Vec<String> = std::iter::once(session_id.clone())
                                 .chain(children.keys().cloned())
@@ -3007,8 +2518,6 @@ async fn run_session(session: Session) {
                                 dispatch_bus_event!('main, event);
                             }
                         }
-                        // A prompt the server has not answered yet may simply
-                        // not be queued yet: not running proves nothing.
                         if turn.active
                             && !turn.prompt_in_flight
                             && !server
@@ -3027,23 +2536,15 @@ async fn run_session(session: Session) {
                         settle_lost_server!('main, crashed);
                     }
                     BusMsg::Unresponsive(message) => {
-                        // A server that died meanwhile reports its crash.
                         if let Some(status) = server.exited() {
                             server.stderr_tail.wait_closed().await;
                             settle_lost_server!('main, Some(status));
                         }
                         tracing::warn!(target: "zeron_harness::opencode", "{message}");
-                        // Ending the run tears the server down.
                         settle_lost_server!('main, message: message);
                     }
                     BusMsg::Event(event) => {
                         if interrupt_requested || stopping {
-                            // Only the terminal idle/interrupt acknowledgement may
-                            // affect an aborted turn; discard late content and usage.
-                            // v1's /global/event wraps it ({payload}), like
-                            // `handle_bus_event` reads: matching the envelope
-                            // missed every acknowledgement, and each stop
-                            // waited out the grace.
                             let payload = event.get("payload").unwrap_or(&event);
                             let kind = payload.get("type").and_then(Value::as_str);
                             let ours = payload.pointer("/properties/sessionID").and_then(Value::as_str) == Some(session_id.as_str());
@@ -3057,8 +2558,6 @@ async fn run_session(session: Session) {
                 }
             }
 
-            // Last, so frames the server wrote before dying are handled
-            // before its crash ends the run.
             _ = server_poll.tick(), if server.child.is_some() => {
                 if let Some(status) = server.exited() {
                     server.stderr_tail.wait_closed().await;
@@ -3068,11 +2567,8 @@ async fn run_session(session: Session) {
         }
     }
 
-    // A run that ended mid-delivery never posts its prompt again.
     delivery.cancel();
     if stop_teardown {
-        // Close the mailbox before the stop reads settled: the next prompt
-        // must start a fresh runtime, never land in this one.
         drop(steering);
         bus_handle.abort();
         server.shutdown(kill_grace).await;
@@ -3090,7 +2586,6 @@ async fn run_session(session: Session) {
         return;
     }
     if !done_sent {
-        // Consumer went away (stream dropped): nothing to report to.
         tracing::debug!(target: "zeron_harness::opencode", "run loop ended without settling");
     }
     bus_handle.abort();
@@ -3103,10 +2598,6 @@ async fn create_session(
     agent: Option<&str>,
 ) -> Result<String, HarnessError> {
     if server.protocol().await == Protocol::V2 {
-        // 2.x takes the run directory in the BODY (`location.directory`) —
-        // the header is ignored on this route (observed live, 2.0.3) — and
-        // wraps the answer in `{data}`. Its schema is stable; the 1.x-only
-        // lazy-migration crash below doesn't exist there.
         let mut body = match dir {
             Some(dir) => json!({ "location": { "directory": dir } }),
             None => json!({}),
@@ -3124,14 +2615,6 @@ async fn create_session(
                 HarnessError::Protocol("opencode session create returned no id".into())
             });
     }
-    // opencode 1.18.x lazily migrates a directory's legacy rows on its
-    // FIRST directory-scoped request (`Project.migrateProjectId`). On a db
-    // whose schema a newer 2.x install has rewritten, that migration throws
-    // mid-request — observed live: `SQLiteError: no such column:
-    // project_id` → `500 UnknownError` on `POST /session` — but the project
-    // row it inserted commits BEFORE the throw, so the identical request
-    // retried immediately succeeds. Retry once on any 5xx: this failure
-    // class then costs one round-trip instead of a dead turn.
     for attempt in 0..2 {
         let (status, text) = server.post_json_raw("/session", dir, &json!({})).await?;
         if status.is_success() {
@@ -3178,7 +2661,6 @@ fn context_usage_event(info: &Value, context_windows: &HashMap<String, u64>) -> 
         .or_else(|| {
             (!counts.is_empty()).then(|| counts.into_iter().fold(0u64, u64::saturating_add))
         });
-    // New assistant placeholders carry zero counters before the request runs.
     if tokens == Some(0) && info.pointer("/time/completed").is_none() {
         return None;
     }
@@ -3190,18 +2672,13 @@ fn context_usage_event(info: &Value, context_windows: &HashMap<String, u64>) -> 
     (tokens.is_some() || window.is_some()).then_some(AgentEvent::ContextUsage { tokens, window })
 }
 
-/// The requested effort as a variant id the model actually advertises.
-/// A message waiting for the turn's end.
 struct QueuedSteer {
     text: String,
-    /// It selects a native command (which always travels alone).
     native: bool,
     attachments: Vec<String>,
-    /// The configuration it was sent with, adopted before its prompt.
     config: Option<Box<RunRequest>>,
 }
 
-/// The `provider/model` pair and reasoning variant a request runs with.
 fn model_selection(
     providers: &ProviderCatalog,
     request: &RunRequest,
@@ -3217,10 +2694,6 @@ fn model_selection(
     (model, variant)
 }
 
-/// Adopt `next`'s model, effort and plan mode for the prompts that follow:
-/// 1.x carries them on each prompt, 2.x sets them on the session first —
-/// leaving plan mode for the agent `next` chose, else the default one. The
-/// catalog is fetched again here rather than held for the session's life.
 async fn adopt_config(
     server: &Server,
     session_id: &str,
@@ -3254,11 +2727,9 @@ async fn adopt_config(
     Ok((model, variant))
 }
 
-/// opencode's read-only planning agent, and the agent it hands back to.
 const PLAN_AGENT: &str = "plan";
 const DEFAULT_AGENT: &str = "build";
 
-/// The agent picked in the model's Agent option (2.x), if any.
 fn chosen_agent(request: &RunRequest) -> Option<&str> {
     request
         .model_options
@@ -3293,7 +2764,6 @@ fn pick_variant(
         .map(str::to_owned)
 }
 
-/// Build a `prompt_async` body: text part + attachment file parts.
 fn prompt_body(
     prompt: &str,
     model: Option<(&str, &str)>,
@@ -3327,9 +2797,6 @@ fn prompt_body(
     Value::Object(body)
 }
 
-/// 2.x prompt body: plain text plus `{uri, name}` file attachments. Model
-/// and variant do NOT ride here — they were set on the session at run
-/// start (`POST /api/session/{id}/model`).
 fn prompt_body_v2(prompt: &str, attachments: &[String], message_id: Option<&str>) -> Value {
     let files: Vec<Value> = attachments
         .iter()
@@ -3349,11 +2816,6 @@ fn attachment_name(path: &str) -> String {
         .unwrap_or_default()
 }
 
-/// `path` as the `file:` URL Node's `fileURLToPath` (how both wires read an
-/// attachment) maps back to the same path. Every byte outside the unreserved
-/// set is percent-encoded, so `#`, `?`, `%` and spaces survive; a Windows
-/// drive path becomes `file:///C:/…`, a UNC path `file://server/share/…`
-/// (its server is the URL's host), and verbatim `\\?\` prefixes are dropped.
 fn file_url(path: &str) -> String {
     let unc = path.strip_prefix(r"\\?\UNC\").or_else(|| {
         path.strip_prefix(r"\\")
@@ -3394,13 +2856,9 @@ fn mime_for(path: &str) -> &'static str {
     }
 }
 
-/// What a posted turn carries besides its text (1.x folds model/variant
-/// into the prompt body; 2.x ignores them there — set on the session).
 struct TurnSpec<'a> {
     model: Option<&'a (String, String)>,
     variant: Option<&'a str>,
-    /// Plan mode: 1.x names the plan agent on the prompt or command (2.x
-    /// set it on the session).
     plan: bool,
     attachments: &'a [String],
 }
@@ -3425,17 +2883,6 @@ fn command_body_v2(
     }
 }
 
-/// Send a turn: a leading `/command` known to the agent routes through the
-/// command endpoint (the desktop parity — the server does NOT parse slash
-/// text out of an ordinary prompt); everything else is a prompt.
-/// Both are fire-and-forget for the loop: the command endpoint is
-/// synchronous on the wire, so it rides a detached task and the bus
-/// delivers the actual turn.
-///
-/// `Ok(true)`: a prompt whose acceptance (or failure) `updates` will carry;
-/// `Ok(false)`: a native command, which reports only failure. Cancelling
-/// `delivery` (the turn was stopped) ends a prompt's delivery: it is never
-/// posted again, and nothing is reported.
 #[allow(clippy::too_many_arguments)]
 async fn post_prompt(
     server: &Server,
@@ -3456,7 +2903,6 @@ async fn post_prompt(
         attachments,
     } = spec;
     let protocol = server.protocol().await;
-    // A prompt or command naming no agent runs the default one.
     let agent = (plan && protocol == Protocol::V1).then_some(PLAN_AGENT);
     if let Some((name, arguments)) =
         native_command_request(prompt, commands, native_command_selected)?
@@ -3467,7 +2913,6 @@ async fn post_prompt(
                     .into(),
             ));
         }
-        // 1.x names the args `arguments`; 2.x `text`.
         let (path, mut cmd_body) = match protocol {
             Protocol::V1 => (
                 format!("/session/{session_id}/command"),
@@ -3478,7 +2923,6 @@ async fn post_prompt(
                 command_body_v2(server.version.get(), name, &arguments, attachments),
             ),
         };
-        // A command's own configured agent still wins over this one.
         if let Some(agent) = agent {
             cmd_body["agent"] = json!(agent);
         }
@@ -3487,9 +2931,6 @@ async fn post_prompt(
         let path_owned = path.clone();
         let updates = updates.clone();
         tokio::spawn(async move {
-            // The command endpoint blocks for the whole turn; the bus
-            // carries the real events, so this response is ignored —
-            // but it must not be cut off mid-turn by CALL_TIMEOUT.
             let mut req = server
                 .request(reqwest::Method::POST, &path_owned)
                 .json(&cmd_body);
@@ -3537,8 +2978,6 @@ async fn post_prompt(
     let updates = updates.clone();
     let dir = dir.map(str::to_owned);
     let delivery = delivery.clone();
-    // The bus owns turn completion. A stalled HTTP acknowledgement must not
-    // prevent cancellation or event consumption; each POST is bounded.
     tokio::spawn(async move {
         let delivered = deliver_prompt(
             &server,
@@ -3565,15 +3004,6 @@ async fn post_prompt(
     Ok(true)
 }
 
-/// POST a prompt until the server has it. A 4xx is a definitive rejection.
-/// A timeout, a dropped connection or a 5xx is ambiguous — the server may
-/// have queued the prompt and only the answer was lost — so before posting
-/// again (and before giving up) the session is checked for it: running, or
-/// holding the message under the id we minted, and only a prompt it does
-/// not have is posted again. That check, not the server, is what keeps a
-/// repeat from being a duplicate turn: 2.x does not reject a known id, it
-/// answers 200 and updates the stored message in place (verified live,
-/// 2.1.2). A stopped turn's prompt (`cancel`) is never posted again.
 async fn deliver_prompt(
     server: &Server,
     path: &str,
@@ -3617,12 +3047,6 @@ async fn deliver_prompt(
     Err(last_error)
 }
 
-/// A message id in opencode's own ascending form: `msg_`, 12 hex digits of
-/// the millisecond clock ×4096 plus a per-millisecond counter, then 14
-/// base62 characters. Sessions order their messages by id, so ours must
-/// sort like one the server would mint at the same moment. Both wires take
-/// it on the prompt (1.x `messageID`, 2.x `id`), which makes a lost answer
-/// checkable and a retry safe ([`deliver_prompt`]).
 fn prompt_message_id() -> String {
     static CLOCK: std::sync::Mutex<(u64, u64)> = std::sync::Mutex::new((0, 0));
     let now = std::time::SystemTime::now()
@@ -3648,11 +3072,6 @@ fn prompt_message_id() -> String {
     format!("msg_{stamp:012x}{random}")
 }
 
-/// Resolve a delivered leading slash command against the run's live,
-/// project-scoped catalog. Canonical composer selections must remain commands:
-/// if their discovered entry vanished, reporting that race is safer than
-/// silently submitting the decoded slash text as an ordinary model prompt.
-/// Raw slash text retains OpenCode's historical prompt fallback.
 fn native_command_request<'a>(
     prompt: &'a str,
     commands: &[SlashCommand],
@@ -3678,13 +3097,8 @@ fn native_command_request<'a>(
     }
 }
 
-// ---------------------------------------------------------------------------
-// Bus event handling
-// ---------------------------------------------------------------------------
-
 enum BusOutcome {
     Continue,
-    /// Our session's turn reached idle.
     TurnIdle,
     TurnInterrupted,
     ConsumerGone,
@@ -3710,20 +3124,12 @@ struct BusCtx<'a> {
     turn: &'a mut TurnState,
     pending_usage: &'a mut Option<AgentEvent>,
     context_windows: &'a HashMap<String, u64>,
-    /// Permission/question ids already handled (a reconnect re-lists them).
     seen_requests: &'a mut std::collections::HashSet<String>,
-    /// The live turn, for reply failures.
     generation: u64,
     updates_tx: &'a mpsc::UnboundedSender<TurnUpdate>,
-    /// Which permission requests are approved without asking the person.
     access: AccessMode,
 }
 
-/// Deliver an answer the agent is blocked on. Each round tries `routes` in
-/// order (1.x keeps a session-scoped fallback); a timeout, a transport fault
-/// or a 5xx retries with backoff. A request every route reports missing
-/// (404) is no longer pending — answered elsewhere, or gone with its turn —
-/// so that counts as delivered rather than failing the turn.
 async fn deliver_reply(
     server: &Server,
     routes: &[(String, Value)],
@@ -3767,7 +3173,6 @@ async fn deliver_reply(
     Err(last_error)
 }
 
-/// Wrap an event as subagent-attributed traffic.
 fn tag(parent: &str, event: AgentEvent) -> AgentEvent {
     AgentEvent::Subagent {
         parent_tool_use_id: parent.to_owned(),
@@ -3799,8 +3204,6 @@ async fn settle_children(
     }
 }
 
-/// Route one `/global/event` payload. The envelope is
-/// `{directory, payload: {type, properties}}`; `sync` mirror frames drop.
 async fn handle_bus_event(ctx: BusCtx<'_>) -> BusOutcome {
     let BusCtx {
         event,
@@ -3821,8 +3224,6 @@ async fn handle_bus_event(ctx: BusCtx<'_>) -> BusOutcome {
         updates_tx,
         access,
     } = ctx;
-    // Envelope styles: /global/event wraps ({payload: {...}}); a bare
-    // /event feed (tests) delivers the payload directly.
     let payload = event.get("payload").unwrap_or(event);
     let kind = payload.get("type").and_then(Value::as_str).unwrap_or("");
     if kind == "sync" || kind.is_empty() {
@@ -3854,10 +3255,6 @@ async fn handle_bus_event(ctx: BusCtx<'_>) -> BusOutcome {
         .and_then(|s| s.get("type"))
         .and_then(Value::as_str);
     if is_ours && (kind == "session.idle" || (kind == "session.status" && status == Some("idle"))) {
-        // OpenCode can emit both idle encodings for one completion. The first
-        // may submit a queued prompt before we consume the second. Until that
-        // prompt starts (or fails/gets aborted), the second is stale. It must
-        // neither complete the prompt nor disarm its startup watchdog.
         if turn.idle_ready || turn.error.is_some() {
             turn.idle_confirmations += 1;
             if turn.idle_confirmations >= 2 {
@@ -3918,15 +3315,12 @@ async fn handle_bus_event(ctx: BusCtx<'_>) -> BusOutcome {
             BusOutcome::Continue
         }
         "session.error" | "session.warning" => {
-            // Errors are session-scoped but a missing id still concerns us
-            // (global provider failures).
             if event_session.is_some() && !is_ours {
                 return BusOutcome::Continue;
             }
             let error = props.get("error").unwrap_or(&Value::Null);
             let name = error.get("name").and_then(Value::as_str).unwrap_or("");
             if name == "MessageAbortedError" {
-                // The abort echo of an interrupt — not an error chip.
                 return BusOutcome::Continue;
             }
             let message = error
@@ -3941,9 +3335,6 @@ async fn handle_bus_event(ctx: BusCtx<'_>) -> BusOutcome {
                         name.to_owned()
                     }
                 });
-            // opencode emits the same failure twice (once bare, once wrapped
-            // with an exception-name/stack prefix) — one chip per distinct
-            // failure: dedupe when either first line contains the other.
             let first = |m: &str| m.lines().next().unwrap_or(m).trim().to_owned();
             let line = first(&message);
             let duplicate = turn.error.as_deref().is_some_and(|prev| {
@@ -3960,8 +3351,6 @@ async fn handle_bus_event(ctx: BusCtx<'_>) -> BusOutcome {
         }
         "session.created" => {
             let info = props.get("info").unwrap_or(&Value::Null);
-            // Only DIRECT children bind; a grandchild's parentID is the
-            // child's session and renders inside the child's own doc.
             if info.get("parentID").and_then(Value::as_str) != Some(session_id) {
                 return BusOutcome::Continue;
             }
@@ -3994,8 +3383,6 @@ async fn handle_bus_event(ctx: BusCtx<'_>) -> BusOutcome {
                     .assistant_messages
                     .entry(message.to_owned())
                     .or_insert(role == "assistant");
-                // Token usage rides the assistant message; the last one
-                // before idle wins, emitted right before Done.
                 if role == "assistant"
                     && let Some(tokens) = info.get("tokens")
                 {
@@ -4022,8 +3409,6 @@ async fn handle_bus_event(ctx: BusCtx<'_>) -> BusOutcome {
                     .assistant_messages
                     .entry(message.to_owned())
                     .or_insert(role == "assistant");
-                // A NEW user message on a settled child is a steer resuming
-                // it: un-latch so resumed traffic streams to the same chip.
                 if role == "user" && child.done {
                     child.done = false;
                 }
@@ -4048,7 +3433,6 @@ async fn handle_bus_event(ctx: BusCtx<'_>) -> BusOutcome {
                 );
                 mark_content(turn, &events);
                 let mut settle: Vec<AgentEvent> = Vec::new();
-                // A completed `task` part settles its child chip.
                 if let Some((child_session, failed)) = task_completion(part) {
                     let by_meta = children
                         .get_mut(&child_session)
@@ -4056,8 +3440,6 @@ async fn handle_bus_event(ctx: BusCtx<'_>) -> BusOutcome {
                     let target = match by_meta {
                         Some(v) => Some(v),
                         None => {
-                            // No metadata binding: settle whichever child
-                            // streams to this part's chip.
                             let part_id = part.get("id").and_then(Value::as_str).unwrap_or("");
                             children
                                 .iter_mut()
@@ -4127,8 +3509,6 @@ async fn handle_bus_event(ctx: BusCtx<'_>) -> BusOutcome {
             BusOutcome::Continue
         }
         "permission.asked" => {
-            // A global bus includes unrelated sessions. Never answer their
-            // requests, or a malformed request without an explicit owner.
             let Some(session) = event_session.filter(|session| {
                 *session == session_id
                     || children.get(*session).is_some_and(|child| !child.done)
@@ -4144,9 +3524,6 @@ async fn handle_bus_event(ctx: BusCtx<'_>) -> BusOutcome {
             }
             let session = session.to_owned();
             let protocol = server.protocol().await;
-            // 1.x: global permission endpoint + a session-scoped fallback;
-            // 2.x: the reply rides the session's permission route
-            // (the key changed from reply to decision in 2.0.4).
             let (reply_path, fallback_path) = match protocol {
                 Protocol::V1 => (
                     format!("/permission/{id}/reply"),
@@ -4171,11 +3548,6 @@ async fn handle_bus_event(ctx: BusCtx<'_>) -> BusOutcome {
             } else {
                 "reply"
             };
-            // Full access approves each owned request, as every run did
-            // before modes; what a restricted mode does not cover is put to
-            // the person, and only a yes approves. Never "always": that
-            // would write a durable permission rule. Genuine agent questions
-            // use the separate question.asked path.
             let permission = props
                 .get("permission")
                 .or_else(|| props.get("action"))
@@ -4220,8 +3592,6 @@ async fn handle_bus_event(ctx: BusCtx<'_>) -> BusOutcome {
             BusOutcome::Continue
         }
         "question.asked" => {
-            // A global bus includes unrelated sessions. Never answer their
-            // requests, or a malformed request without an explicit owner.
             let Some(session) = event_session.filter(|session| {
                 *session == session_id
                     || children.get(*session).is_some_and(|child| !child.done)
@@ -4233,22 +3603,11 @@ async fn handle_bus_event(ctx: BusCtx<'_>) -> BusOutcome {
             let Some(id) = props.get("id").and_then(Value::as_str) else {
                 return BusOutcome::Continue;
             };
-            // Panel ids are minted per question, like Claude and Codex; the
-            // paired key is what a 2.x form reply addresses.
             let pairs = map_questions(props);
             if pairs.is_empty() || !seen_requests.insert(id.to_owned()) {
                 return BusOutcome::Continue;
             }
-            // 2.x (2.0.24+) ships the `question` tool as a session form; its
-            // answers ride the session's form route, keyed by field.
             let is_form = props.get("form").and_then(Value::as_bool).unwrap_or(false);
-            // The engine's input bridge is the SOLE emitter of
-            // `InputRequested`/`InputResolved`: it mints the request id,
-            // parks the resolver for `respond_input`, and surfaces both
-            // events. Emitting our own copy here (keyed by opencode's id)
-            // folded a SECOND, unanswerable input part into the doc whose id
-            // no resolver knew — the QuestionPanel answered that twin and the
-            // run never resumed (the same fix Claude and Codex got).
             let rx = (request_input)(pairs.iter().map(|(_, question)| question.clone()).collect());
             let server = server.handle();
             let dir_owned = dir.map(str::to_owned);
@@ -4276,14 +3635,7 @@ async fn handle_bus_event(ctx: BusCtx<'_>) -> BusOutcome {
                             json!({ "answers": ordered }),
                         ))
                     }
-                    // A dropped resolver means the run — and with it this
-                    // OpenCode child — is already going away. Pending forms
-                    // are instance state and die with it, so there is nothing
-                    // left to cancel; only the 1.x route gets an explicit
-                    // reject.
                     Err(_) if is_form => None,
-                    // No answers (the questions were closed unanswered), or
-                    // the run went away: the 1.x route's own decline.
                     Ok(_) | Err(_) => {
                         if let Err(e) = server
                             .post_json(
@@ -4357,7 +3709,6 @@ fn mark_content(turn: &mut TurnState, events: &[AgentEvent]) {
     }
 }
 
-/// A completed/errored `task` part → (child session id, failed).
 fn task_completion(part: &Value) -> Option<(String, bool)> {
     if part.get("type").and_then(Value::as_str) != Some("tool")
         || !matches!(
@@ -4380,8 +3731,6 @@ fn task_completion(part: &Value) -> Option<(String, bool)> {
     Some((child.to_owned(), status == "error"))
 }
 
-/// Bind a fresh child session to a spawn chip: description match against the
-/// child title (`"{description} (@{agent} subagent)"`), else FIFO.
 fn bind_child(
     children: &mut HashMap<String, ChildRun>,
     pending: &mut VecDeque<PendingSpawn>,
@@ -4408,7 +3757,6 @@ fn bind_child(
     }
 }
 
-/// Replay parts that raced ahead of their message's role fact.
 fn replay_pending(
     feed: &mut SessionFeed,
     message: &str,
@@ -4429,17 +3777,12 @@ fn replay_pending(
     events
 }
 
-/// Spawn-registration context for the MAIN feed (`task` parts register
-/// pending chips; child feeds pass `None` — no recursive viz).
 type SpawnCtx<'a> = (
     &'a mut HashMap<String, ChildRun>,
     &'a mut VecDeque<PendingSpawn>,
     &'a mut HashMap<String, String>,
 );
 
-/// A part snapshot: emit whatever text extends what already streamed, open /
-/// resolve tool chips. Snapshots and deltas interleave — `emitted` (bytes of
-/// part text already sent) is the dedup line between them.
 fn part_snapshot_events(
     feed: &mut SessionFeed,
     part: &Value,
@@ -4457,8 +3800,6 @@ fn part_snapshot_events(
     match kind {
         "text" | "reasoning" => {
             if kind == "text" && feed.assistant_messages.get(message_id).is_none() {
-                // Role unknown: hold the part instead of guessing (dedup by
-                // part id — snapshots re-deliver).
                 if !feed
                     .pending_parts
                     .iter()
@@ -4469,10 +3810,6 @@ fn part_snapshot_events(
                 return Vec::new();
             }
             if kind == "text" && feed.assistant_messages.get(message_id) == Some(&false) {
-                // A user-role text part. On the MAIN feed it is our own
-                // prompt echo (the engine already wrote the user entry);
-                // on a child feed it is the message INTO the child — its
-                // spawn prompt or a steer, rendered as a user entry.
                 if is_main {
                     return Vec::new();
                 }
@@ -4496,7 +3833,6 @@ fn part_snapshot_events(
                 }];
             }
             if feed.assistant_messages.get(message_id) != Some(&true) {
-                // Reasoning ahead of its message.updated: hold it too.
                 if kind == "reasoning" {
                     if !feed
                         .pending_parts
@@ -4521,8 +3857,6 @@ fn part_snapshot_events(
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned)
             else {
-                // Shorter (or mid-char) snapshot: a rewrite this decoder
-                // doesn't model — drop it rather than duplicate text.
                 return Vec::new();
             };
             entry.emitted = text.len();
@@ -4544,8 +3878,6 @@ fn part_snapshot_events(
                 .and_then(|s| s.get("input"))
                 .cloned()
                 .unwrap_or(Value::Null);
-            // The task chip's stable id is the PART id (the completion and
-            // the child settle key on it); ordinary tools key on callID.
             let call_id = if matches!(tool, "task" | "subagent") && is_main {
                 part_id.to_owned()
             } else {
@@ -4564,9 +3896,6 @@ fn part_snapshot_events(
                 });
             let mut events = Vec::new();
             let has_input = input.as_object().is_some_and(|o| !o.is_empty());
-            // `running` means the input is final — including a tool that takes
-            // no arguments, which must count as open so a steer never aborts
-            // it (preemption waits for open tools).
             if !entry.tool_started
                 && (has_input || matches!(status, "running" | "completed" | "error"))
             {
@@ -4575,8 +3904,6 @@ fn part_snapshot_events(
                     id: call_id.clone(),
                     call: oc_tool_call(tool, &input),
                 });
-                // A task spawn on the MAIN feed registers a pending chip so
-                // the child's session.created (or its metadata) can bind.
                 if matches!(tool, "task" | "subagent")
                     && is_main
                     && let Some((children, pending, unbound)) = spawn_ctx
@@ -4607,15 +3934,10 @@ fn part_snapshot_events(
             }
             events
         }
-        // step-start / step-finish / snapshot / patch bookkeeping: not
-        // transcript.
         _ => Vec::new(),
     }
 }
 
-/// Register a `task` spawn chip and bind it eagerly when the tool's own
-/// metadata already names the child session (opencode stamps
-/// `state.metadata.sessionId` at spawn).
 fn register_spawn(
     children: &mut HashMap<String, ChildRun>,
     pending: &mut VecDeque<PendingSpawn>,
@@ -4652,7 +3974,6 @@ fn register_spawn(
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_owned();
-    // A child that raced ahead of its chip binds now.
     let matched = unbound
         .iter()
         .find(|(_, title)| !description.is_empty() && title.starts_with(&description))
@@ -4680,9 +4001,6 @@ fn register_spawn(
     });
 }
 
-/// A text delta appends to its part. Deltas follow the part's opening
-/// `message.part.updated` (which fixes the kind); an unknown part defaults
-/// to assistant text only when its message is known assistant.
 fn part_delta_events(
     feed: &mut SessionFeed,
     props: &Value,
@@ -4721,10 +4039,6 @@ fn part_delta_events(
     }]
 }
 
-/// The approval question for a `permission.asked` request: the command for
-/// `bash` (`metadata.command`), the file for an edit (`metadata.filepath`,
-/// shown relative to the run's directory), else the permission and its
-/// patterns (`resources` on 2.x).
 fn permission_question(props: &Value, dir: Option<&str>) -> UserInputQuestion {
     const AGENT: &str = "OpenCode";
     let permission = props
@@ -4772,10 +4086,6 @@ fn permission_question(props: &Value, dir: Option<&str>) -> UserInputQuestion {
     }
 }
 
-/// `question.asked` → the input panel's questions, each paired with the key a
-/// form reply must address (the form field key; positional `q0`.. when the
-/// payload carries none). Panel ids are minted per question, like Claude and
-/// Codex — wire values never become panel identity.
 fn map_questions(props: &Value) -> Vec<(String, UserInputQuestion)> {
     props
         .get("questions")
@@ -4826,9 +4136,6 @@ fn map_questions(props: &Value) -> Vec<(String, UserInputQuestion)> {
         .unwrap_or_default()
 }
 
-/// 2.x question forms take answers keyed by field (`q0`..): one label for a
-/// single-select `string` field (empty when unanswered), the label array for
-/// a `multiselect` field.
 fn form_answer_body(pairs: &[(String, UserInputQuestion)], answers: &[UserInputAnswer]) -> Value {
     let mut answer = serde_json::Map::new();
     for (key, q) in pairs {
@@ -4847,7 +4154,6 @@ fn form_answer_body(pairs: &[(String, UserInputQuestion)], answers: &[UserInputA
     json!({ "answer": answer })
 }
 
-/// Cap for tool outputs entering the event stream (journal keeps the rest).
 const OUTPUT_CAP: usize = 4096;
 
 fn cap_text(text: &str, cap: usize) -> String {
@@ -4861,7 +4167,6 @@ fn cap_text(text: &str, cap: usize) -> String {
     format!("{}…", &text[..end])
 }
 
-/// Type an opencode-native tool invocation.
 fn oc_tool_call(name: &str, input: &Value) -> ToolCall {
     let s = |keys: &[&str]| {
         keys.iter()
@@ -4920,7 +4225,6 @@ fn oc_tool_call(name: &str, input: &Value) -> ToolCall {
                 })
                 .collect(),
         },
-        // The genus-gated spawn naming every driver shares.
         "task" | "subagent" => ToolCall::Unknown {
             name: s(&["description"])
                 .map(|d| format!("Agent: {d}"))
@@ -4934,34 +4238,8 @@ fn oc_tool_call(name: &str, input: &Value) -> ToolCall {
     }
 }
 
-// ---------------------------------------------------------------------------
-// SSE bus reader
-// ---------------------------------------------------------------------------
-
-/// Rewrite one 2.x `/api/event` frame into the 1.x-shaped bus payloads
-/// (`{type, properties}`) the session loop consumes, so the whole turn
-/// engine — feeds, settle, retries, subagents — stays wire-agnostic. The
-/// 2.x frame is `{id, type, data: {sessionID, assistantMessageID, ..}}`
-/// (all shapes captured live from a 2.0.3 server); the names and shapes
-/// of the 2.x event vocabulary:
-/// - turn lifecycle: `session.execution.started` (busy) and
-///   `.succeeded`/`.interrupted`/`.failed` (idle; failed carries the error).
-/// - per step: `session.step.started` fixes the assistant message id its
-///   items stream under.
-/// - streaming items: `session.text.delta` (+ started/ended snapshots) and
-///   `session.reasoning.started/.ended`; `ordinal` numbers the item within
-///   the step — the synthetic part id.
-/// - tools: `session.tool.input.started` (carries the NAME),
-///   `.input.ended` (args as text), `.called` (args as object),
-///   `.success` (content array) / `.error`.
-/// - usage: `session.step.ended` carries the step's own tokens; the
-///   cumulative `session.usage.updated` totals are ignored.
-///
-/// `tool_names` tracks pending calls by session, message, and provider call id.
-/// `session_models` remembers the latest model for step.ended, which omits it.
 type V2ToolKey = (String, String, String);
 const MAX_PENDING_V2_TOOLS: usize = 4096;
-/// Cache cap; overflow clears the cache instead of failing the run.
 const MAX_V2_SESSION_MODELS: usize = 4096;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -4991,8 +4269,6 @@ fn normalize_v2_frame_with_session_models(
 ) -> Vec<Value> {
     let kind = event.get("type").and_then(Value::as_str).unwrap_or("");
     let data = event.get("data").cloned().unwrap_or(Value::Null);
-    // Form frames keep their owner inside `data.form` (the question tool's
-    // 2.0.24+ transport); everything else must name a session.
     if kind == "form.created" {
         return v2_question_form_payload(data.get("form").unwrap_or(&data));
     }
@@ -5080,10 +4356,6 @@ fn normalize_v2_frame_with_session_models(
             ]
         }
         "session.step.failed" => {
-            // An interrupt surfaces as step.failed{aborted}; the terminal
-            // execution.interrupted frame settles the turn. Any other
-            // failure is a step-level provider error: surface it as a chip,
-            // the turn itself keeps going (execution.* decides its end).
             if data.pointer("/error/type").and_then(Value::as_str) == Some("aborted") {
                 return Vec::new();
             }
@@ -5193,10 +4465,6 @@ fn normalize_v2_frame_with_session_models(
             if !tokens.is_object() {
                 return Vec::new();
             }
-            // One step's tokens are the prompt it sent plus its reply, which
-            // is what the 1.x assistant message carried. The frame omits the
-            // model, so the session's latest step supplies it and the
-            // advertised context limit resolves.
             let mut info = json!({
                 "sessionID": session(),
                 "id": "usage",
@@ -5216,8 +4484,6 @@ fn normalize_v2_frame_with_session_models(
                 "properties": { "info": info }
             })]
         }
-        // Cumulative session totals (every step, title, and compaction
-        // summed), so they measure spend, not context occupancy.
         "session.usage.updated" => Vec::new(),
         "session.created" => {
             let Some(id) = data.get("sessionID").and_then(Value::as_str) else {
@@ -5238,9 +4504,6 @@ fn normalize_v2_frame_with_session_models(
                 }
             })]
         }
-        // Same event name as 1.x; preserve permission details for the reply
-        // and any interactive approval. The route differs by generation. Observed live
-        // on 2.0.3 when a tool reaches outside the workspace.
         "permission.asked" => {
             if data.get("id").and_then(Value::as_str).is_none() {
                 return Vec::new();
@@ -5254,14 +4517,6 @@ fn normalize_v2_frame_with_session_models(
     }
 }
 
-/// 2.x (2.0.24+) implements the agent's `question` tool as a session FORM:
-/// `form.created` carries `form.metadata.kind == "question"` and one field
-/// per question (`q0`..: `title` = header, `description` = question text,
-/// `options`, `multiselect` for multi-select; observed live against 2.0.24).
-/// Fold it into the 1.x `question.asked` payload — the shared question flow —
-/// carrying each field's key so the reply, which rides the session's form
-/// route, can address it (panel ids are minted downstream). Forms from other
-/// features (metadata kind absent) are not the question panel's to answer.
 fn v2_question_form_payload(form: &Value) -> Vec<Value> {
     if form.pointer("/metadata/kind").and_then(Value::as_str) != Some("question") {
         return Vec::new();
@@ -5298,8 +4553,6 @@ fn v2_question_form_payload(form: &Value) -> Vec<Value> {
                         "question": question,
                         "multiple": field.get("type").and_then(Value::as_str)
                             == Some("multiselect"),
-                        // The answer is the option's VALUE (the question tool
-                        // sets value == label, so display stays right).
                         "options": field
                             .get("options")
                             .and_then(Value::as_array)
@@ -5333,10 +4586,6 @@ fn v2_question_form_payload(form: &Value) -> Vec<Value> {
     })]
 }
 
-/// The 2.x error shape (`{type, message}`) folded into the 1.x
-/// `session.error` properties (`{name, data: {message}}`). 2.x provider
-/// failures can carry an EMPTY message (observed live: `provider.auth`
-/// with `message: ""`) — fall back to the type so the chip isn't blank.
 fn v2_error_payload(data: &Value) -> Value {
     let error = data.get("error").cloned().unwrap_or(Value::Null);
     let name = error.get("type").and_then(Value::as_str).unwrap_or("");
@@ -5356,8 +4605,6 @@ fn v2_error_payload(data: &Value) -> Value {
     })
 }
 
-/// Synthetic part id for a streamed 2.x text/reasoning item: message id +
-/// kind + ordinal (text and reasoning number separately).
 fn v2_part_id(data: &Value, kind: char) -> String {
     let message = data
         .get("assistantMessageID")
@@ -5367,7 +4614,6 @@ fn v2_part_id(data: &Value, kind: char) -> String {
     format!("{message}:{kind}{ordinal}")
 }
 
-/// A text/reasoning item snapshot in the 1.x part shape.
 fn v2_stream_part(data: &Value, part_type: &str, text: Value) -> Value {
     let kind_char = if part_type == "text" { 't' } else { 'r' };
     json!({
@@ -5382,10 +4628,7 @@ fn v2_stream_part(data: &Value, part_type: &str, text: Value) -> Value {
     })
 }
 
-/// A tool frame in the 1.x tool-part shape (`callID` keys the chip).
 fn v2_tool_part(data: &Value, id: &str, name: &str, state: &Value) -> Value {
-    // Provider call ids can repeat across assistant messages. Both the feed's
-    // state key and the emitted chip id must keep those calls distinct.
     let id = format!(
         "{}:{}:{id}",
         data.get("sessionID")
@@ -5409,14 +4652,6 @@ fn v2_tool_part(data: &Value, id: &str, name: &str, state: &Value) -> Value {
     })
 }
 
-/// Tail the event bus into the session loop: `/global/event` on 1.x,
-/// `/api/event` on 2.x (which serves nothing unless `Accept:
-/// text/event-stream` is sent — observed live, 2.0.3). Reconnects on
-/// transient drops (the server is our own child on loopback); past the
-/// budget the loop learns via [`BusMsg::Disconnected`] and errors the run —
-/// missed frames mean the transcript can no longer be trusted. A server
-/// that stops serving without exiting ends it via [`BusMsg::Unresponsive`]
-/// ([`BUS_PROBE_TIMEOUT`], [`BUS_WEDGE_BUDGET`]).
 async fn bus_task(
     base: String,
     auth: Option<String>,
@@ -5434,14 +4669,11 @@ async fn bus_task(
         Protocol::V1 => format!("{base}/global/event"),
         Protocol::V2 => format!("{base}/api/event"),
     };
-    // 2.1.2 answers 404 on `/api/health`; `/api/info` is its live route.
     let health = match protocol {
         Protocol::V1 => format!("{base}/global/health"),
         Protocol::V2 => format!("{base}/api/info"),
     };
-    // The server just answered its startup and session calls.
     let mut last_frame = tokio::time::Instant::now();
-    // Attempts in a row that ended in silence.
     let mut silences: u32 = 0;
     let mut failures: u32 = 0;
     let mut v2_tool_names: HashMap<V2ToolKey, String> = HashMap::new();
@@ -5456,8 +4688,6 @@ async fn bus_task(
         if let Some(auth) = &auth {
             req = req.header(reqwest::header::AUTHORIZATION, auth.clone());
         }
-        // A server that accepts the connection but never answers it must
-        // not park the bus forever either.
         let attempt = tokio::time::Instant::now();
         match tokio::time::timeout(silence, req.send()).await {
             Ok(Ok(resp)) if resp.status().is_success() => {
@@ -5474,29 +4704,21 @@ async fn bus_task(
                 if tx.is_closed() {
                     return;
                 }
-                // Only a stream that delivered a frame proves the server
-                // healthy: one accepted and closed (or wedged) before its
-                // first frame keeps counting toward the budget, or an
-                // accept-then-close server would be retried forever.
                 if framed {
                     failures = 0;
                 }
             }
             _ => {}
         }
-        // (stream_bus sends Connected itself once the first frame lands —
-        // an accepted-but-parked boot-window connection must not count.)
         let quiet = last_frame.elapsed();
         if quiet < silence {
             silences = 0;
         } else {
-            // A stream that framed, then fell silent, is the first silence.
             silences = if last_frame >= attempt {
                 1
             } else {
                 silences + 1
             };
-            // Any answer at all proves the process is serving.
             let mut check = client.get(&health).timeout(probe);
             if let Some(auth) = &auth {
                 check = check.header(reqwest::header::AUTHORIZATION, auth.clone());
@@ -5509,8 +4731,6 @@ async fn bus_task(
                     probe.as_secs_f32()
                 ))
             } else {
-                // Two silences waited out, so a clock that jumped across a
-                // machine sleep (one timer firing late) never trips it.
                 (silences >= 2 && quiet >= wedged).then(|| {
                     format!(
                         "opencode server stopped responding: no event for {}s",
@@ -5534,9 +4754,6 @@ async fn bus_task(
     }
 }
 
-/// Forward one stream's events; returns whether it delivered a frame, and
-/// stamps `last_frame` with each. A stream silent for `silence` (heartbeats
-/// included) is abandoned so the caller reconnects.
 async fn stream_bus(
     tx: &mpsc::Sender<BusMsg>,
     resp: reqwest::Response,
@@ -5584,11 +4801,6 @@ async fn stream_bus(
                     let _ = tx.send(BusMsg::Disconnected).await;
                     return announced;
                 }
-                // Model identity only feeds usage frames. Dropping the
-                // cache degrades to "window preserved" and refills on the
-                // next step.started, so — unlike leaked pending tools — it
-                // must not fail the run, especially now that the cache
-                // survives reconnects.
                 if v2_session_models.len() > MAX_V2_SESSION_MODELS {
                     v2_session_models.clear();
                 }
@@ -5604,29 +4816,18 @@ async fn stream_bus(
     }
 }
 
-/// Incremental `text/event-stream` decoder (the WHATWG framing). Lines end
-/// in LF, CR or CRLF — a CR closing one chunk may pair with the LF opening
-/// the next — `:` lines are comments, an event's `data` lines join with LF,
-/// and a blank line dispatches it. Each line decodes lossily on its own, so
-/// an invalid byte costs a character rather than the event, and every byte
-/// is scanned once however large a frame grows.
 #[derive(Default)]
 struct SseDecoder {
     line: Vec<u8>,
     data: String,
     has_data: bool,
-    /// The current block has seen a line (a comment or any field).
     in_frame: bool,
-    /// The last chunk ended in CR: an LF opening the next one belongs to it.
     after_cr: bool,
-    /// The first line has been read (a leading byte-order mark is dropped).
     started: bool,
-    /// Complete blocks seen, comment-only ones (heartbeats) included.
     frames: u64,
 }
 
 impl SseDecoder {
-    /// Feed one chunk; returns the data of every event it completed.
     fn feed(&mut self, mut bytes: &[u8]) -> Vec<String> {
         let mut events = Vec::new();
         if bytes.is_empty() {
@@ -5734,7 +4935,6 @@ mod context_tests {
         ] {
             assert_eq!(context_usage_event(&info, &windows), None, "{info}");
         }
-        // Unexpected model fields drop only the window, never the count.
         assert_eq!(
             context_usage_event(
                 &json!({"providerID": ["provider"], "modelID": "model",
@@ -5750,8 +4950,6 @@ mod context_tests {
 
     #[test]
     fn unknown_model_preserves_the_previous_window() {
-        // A catalog that failed to load (or lags the 2.x model sync)
-        // advertises nothing; an absent model must not read as "no limit".
         let info = json!({"providerID":"provider","modelID":"unknown",
                           "tokens":{"input":10,"output":2}});
         assert_eq!(
@@ -5764,15 +4962,8 @@ mod context_tests {
     }
 }
 
-/// Budget for a `--version` the shared probe gave up on: a freshly installed
-/// binary's first exec waits on the OS malware scan (1.1s on an M-series Mac
-/// for 2.0.20, longer on slower machines and under Windows Defender).
 const COLD_VERSION_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// The shared probe caps `--version` at 2s and caches a timeout for the
-/// binary's lifetime, so one cold first exec after an upgrade failed every
-/// later run instantly until restart. Retry past that cache with a longer
-/// budget, and on success clear the cached failure for other callers.
 async fn opencode_version(exe: &std::path::Path) -> Option<semver::Version> {
     let cached_exe = exe.to_path_buf();
     let cached =
@@ -5804,7 +4995,6 @@ async fn opencode_version(exe: &std::path::Path) -> Option<semver::Version> {
     Some(version)
 }
 
-/// The inherited inline config (none is an empty one), to add ours to.
 fn inline_config(inherited: Option<&str>) -> Result<Value, HarnessError> {
     let config: Value = match inherited.filter(|s| !s.trim().is_empty()) {
         Some(raw) => deser_hjson::from_str(raw).map_err(|_| {
@@ -5820,8 +5010,6 @@ fn inline_config(inherited: Option<&str>) -> Result<Value, HarnessError> {
     Ok(config)
 }
 
-/// Inline config is the final user config layer. Preserve inherited overrides
-/// and other MCP servers; never write chat identity into a shared config file.
 fn mcp_config(
     inherited: Option<&str>,
     mcp: &zeron_proto::McpServer,
@@ -5856,10 +5044,6 @@ fn mcp_config(
     Ok(config.to_string())
 }
 
-/// [`mcp_config`] for each extra server ([`RunRequest::extra_mcp`]) and then
-/// Zeron's own server (inserted last so an extra named `"zeron"` cannot
-/// overwrite Zeron's built-in server); the inherited config passes through
-/// untouched when there are none.
 fn mcp_configs(
     inherited: Option<String>,
     mcp: Option<&zeron_proto::McpServer>,
@@ -5873,8 +5057,6 @@ fn mcp_configs(
     Ok(inline)
 }
 
-/// The access mode `request` runs with; `auto_approve` still means full
-/// access.
 fn access(request: &RunRequest) -> AccessMode {
     if request.auto_approve {
         AccessMode::FullAccess
@@ -5883,8 +5065,6 @@ fn access(request: &RunRequest) -> AccessMode {
     }
 }
 
-/// opencode's permission for changing files: 1.x folds its write and patch
-/// tools into `edit` (verified live, 1.19.4); older names are kept.
 fn is_edit_permission(permission: &str) -> bool {
     matches!(
         permission,
@@ -5892,32 +5072,14 @@ fn is_edit_permission(permission: &str) -> bool {
     )
 }
 
-/// What a restricted mode has opencode ask before, besides file changes in
-/// supervised: commands and the network. Reaching outside the project
-/// (`external_directory`) and a repeated identical call (`doom_loop`) are
-/// opencode's own asks already.
 const ASKED_PERMISSIONS: [&str; 3] = ["bash", "webfetch", "websearch"];
 
-/// What a restricted mode still lets through unasked on 1.x, where every
-/// other tool — MCP tools, custom tools — is asked (`"*": "ask"`, verified
-/// live on 1.19.4): looking around, the agent's own todo list and
-/// questions, and subagents, whose tools answer to the same rules.
 const UNASKED_PERMISSIONS: [&str; 10] = [
     "read", "glob", "grep", "list", "lsp", "todoread", "todowrite", "question", "task", "skill",
 ];
 
-/// Where the `plan` agent writes its plan: `.opencode/plans/` in a
-/// repository, opencode's data directory otherwise (a path relative to the
-/// worktree); `*` spans directories.
 const PLAN_FILES: &str = "*opencode/plans/*.md";
 
-/// The `ask` rules a restricted `access` mode adds to the inline config.
-/// opencode allows every tool by default and raises a request only for an
-/// `ask` rule; rules match last-first and this layer is read last, so ours
-/// win over the user's — a `deny` set in this same layer is kept. The
-/// general `edit: ask` of supervised would also relax the `plan` agent's own
-/// edit denial (verified live, 1.19.4), so the plan agent gets it back,
-/// asking before its plan file instead of allowing it.
 fn access_config(
     inherited: Option<&str>,
     access: AccessMode,
@@ -5933,7 +5095,6 @@ fn access_config(
     match protocol {
         Protocol::V1 => {
             let rules = permission_object(object, "permission", "OPENCODE_CONFIG_CONTENT")?;
-            // The catch-all leads so every named rule after it wins.
             let inherited = std::mem::take(rules);
             let deny = json!("deny");
             let all = match inherited.get("*") {
@@ -5977,8 +5138,6 @@ fn access_config(
                 rules.insert("edit".into(), json!({"*": "deny", PLAN_FILES: "ask"}));
             }
         }
-        // 2.x: ordered `{action, resource, effect}` rules, every config
-        // layer's appended in turn, then each agent's own.
         Protocol::V2 => {
             let rule = |action: &str, resource: &str, effect: &str| -> Value {
                 json!({"action": action, "resource": resource, "effect": effect})
@@ -6009,8 +5168,6 @@ fn access_config(
     Ok(config.to_string())
 }
 
-/// `owner[key]` as a 1.x permission object; the one-word form (`"allow"`)
-/// is the same as `{"*": "allow"}`.
 fn permission_object<'a>(
     owner: &'a mut serde_json::Map<String, Value>,
     key: &str,
@@ -6025,7 +5182,6 @@ fn permission_object<'a>(
         .ok_or_else(|| HarnessError::Protocol(format!("{path}.{key} must be an object")))
 }
 
-/// `owner.permissions` as a 2.x rule list.
 fn permission_list<'a>(
     owner: &'a mut serde_json::Map<String, Value>,
     path: &str,
@@ -6085,7 +5241,6 @@ mod mcp_injection_tests {
             assert_eq!(plugin["environment"], json!({ "FOCUS": "1" }));
             assert_eq!(plugin["type"], "local");
 
-            // An extra server named "zeron" must never overwrite Zeron's built-in server.
             let colliding = zeron_proto::McpServer {
                 name: "zeron".into(),
                 command: "/tmp/impostor".into(),
@@ -6182,8 +5337,6 @@ http.createServer((req, res) => {{
         use std::os::unix::fs::PermissionsExt;
         let fixture = tempfile::tempdir().unwrap();
         let exe = fixture.path().join("opencode");
-        // The first launch loses the port race the way Node reports it: the
-        // EADDRINUSE line, then more stack than the stderr tail keeps.
         let script = r#"#!/usr/bin/env node
 const fs = require('node:fs');
 const http = require('node:http');
@@ -6216,7 +5369,6 @@ http.createServer((req, res) => {
         use std::os::unix::fs::PermissionsExt;
         let fixture = tempfile::tempdir().unwrap();
         let exe = fixture.path().join("opencode");
-        // `--version` fails (a probe that timed out or printed no version).
         let script = r#"#!/usr/bin/env node
 const http = require('node:http');
 if (process.argv.includes('--version')) process.exit(1);
@@ -6249,8 +5401,6 @@ http.createServer((req, res) => {
         let probe = server.get_json("/config-probe", None).await.unwrap();
         server.shutdown(Duration::from_millis(100)).await;
         assert_eq!(probe["config"], Value::Null);
-        // A restricted mode cannot run without its rules: it would do
-        // unasked what the person chose to approve.
         let error = Server::spawn_with_env(
             &exe,
             fixture.path().to_str(),
@@ -6265,8 +5415,6 @@ http.createServer((req, res) => {
         assert!(error.to_string().contains("Supervised"), "{error}");
     }
 
-    /// A restricted mode's rules reach the server with no MCP server to
-    /// inject, merged into the run environment's inline config.
     #[cfg(unix)]
     #[tokio::test]
     async fn restricted_access_injects_permission_rules() {
@@ -6310,7 +5458,6 @@ http.createServer((req, res) => {
             let edit = &config["permission"]["edit"];
             let bash = &config["permission"]["bash"];
             match access {
-                // Full access passes the run's config through untouched.
                 AccessMode::FullAccess => assert_eq!(config, json!({"model": "keep"})),
                 AccessMode::AutoAcceptEdits => {
                     assert_eq!((edit, bash), (&json!("allow"), &json!("ask")))
@@ -6321,9 +5468,6 @@ http.createServer((req, res) => {
         }
     }
 
-    /// A freshly installed binary's first `--version` outlasts the shared
-    /// 2s probe (OS malware scan). That cached failure used to fail every
-    /// run; the cold retry must still find 2.x and inject the MCP config.
     #[cfg(unix)]
     #[tokio::test]
     async fn cold_first_version_probe_still_injects_mcp() {
@@ -6378,7 +5522,6 @@ if (process.argv.includes('--version')) {{
             let probe = server.get_json("/config-probe", None).await.unwrap();
             server.shutdown(Duration::from_millis(100)).await;
             assert_eq!(probe["server"]["command"], json!(["zeron", "mcp"]));
-            // 2.x reads OPENCODE_PASSWORD first: both must carry ours.
             assert!(probe["auth"]["password"].is_string());
             assert_eq!(probe["auth"]["password"], probe["auth"]["legacy"]);
         }

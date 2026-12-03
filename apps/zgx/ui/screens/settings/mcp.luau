@@ -1,16 +1,4 @@
--- Settings → MCP: the MCP servers every agent gets in every chat, on any
--- provider (the engine's gateway hands them to each harness). Signed in,
--- their sign-ins are kept by Zeron Vault and follow you to your devices and
--- Cloud; signed out, they stay on this device. The page says which in its
--- line under the title; a server kept on this device alone says so on its
--- row.
---
--- Two lists, as Providers has: your servers, a row each as the Plugins
--- page's (its mark, what it's doing, its settings and its switch), then the
--- servers to add, a click each, and a custom one last. Everything that asks
--- something happens in a dialog: signing in (waiting on the browser, the
--- app a server like Slack wants first, a key), adding a custom server, and
--- a server's own settings.
+-- Settings → MCP: the MCP servers every agent gets in every chat, on any provider (the engine's gateway hands them to each harness).
 
 local ds = require("@ds")
 local ds_select = require("@ds/select")
@@ -35,14 +23,9 @@ search.index(M.ID, ui.t("settings.mcp.title"), ui.t("settings.mcp.terms"), {
 	{ key = "add", title = ui.t("settings.mcp.add.title"), terms = ui.t("settings.mcp.add.terms") },
 })
 
--- The engine's word for a server whose OAuth can't register a client
--- itself (zeron_proto::MCP_CLIENT_REQUIRED): an app's own is asked for.
 local CLIENT_REQUIRED = "mcp_client_required"
--- (What engines before it said instead.)
 local CLIENT_REQUIRED_OLD = "registration_endpoint"
 
--- The servers with a mark of their own (assets/icons/mcp, Simple Icons'
--- in each brand's colour); any other gets its initial on a hue.
 local LOGOS: { [string]: boolean } = {
 	linear = true,
 	notion = true,
@@ -75,8 +58,6 @@ local function wants_client(err: string?): boolean
 		and (string.find(err, CLIENT_REQUIRED, 1, true) ~= nil or string.find(err, CLIENT_REQUIRED_OLD, 1, true) ~= nil)
 end
 
--- What went wrong, in words for the person (the engine's own, when it's
--- nothing known, after them).
 local function friendly(err: string?): string
 	if not err or err == "" then
 		return ui.t("settings.mcp.error.generic"):get()
@@ -118,7 +99,6 @@ local function format_args(args: { string }?): string
 	return table.concat(parts, " ")
 end
 
--- Splits a shell-like argument string, keeping what's quoted together.
 local function split_args(raw: string): { string }
 	local out: { string } = {}
 	local i, len = 1, #raw
@@ -167,8 +147,6 @@ local function split_scopes(raw: string): { string }
 	return out
 end
 
--- `Name: value` (headers) or `NAME=value` (environment) lines; the first
--- that isn't one comes back second.
 local function parse_lines(raw: string, sep: string): ({ [string]: string }, string?)
 	local out: { [string]: string } = {}
 	for line in string.gmatch(raw .. "\n", "([^\n]*)\n") do
@@ -231,14 +209,6 @@ local function server_for_preset(p: mcp.Preset): mcp.Server?
 	return nil
 end
 
--- ── Accounts ───────────────────────────────────────────────────────────
--- A service can be connected more than once (work and personal): each
--- account its own server, named by the person ("Work"), which agents see as
--- one of their own (`linear_work`) beside the others. A service is a
--- preset's, else a name's, as the engine groups them
--- (crates/engine mcp_servers `assign_agent_names`).
-
--- A server's name with its account's, where it has one ("Linear · Work").
 local function full_name(s: mcp.Server): string
 	local label = s.accountLabel
 	if label and label ~= "" then
@@ -254,7 +224,6 @@ local function service_of(s: mcp.Server): string
 	return "name:" .. string.lower(trim(s.name))
 end
 
--- The service's accounts, this one among them, in the list's order.
 local function accounts_of(s: mcp.Server): { mcp.Server }
 	local key = service_of(s)
 	local out: { mcp.Server } = {}
@@ -266,14 +235,10 @@ local function accounts_of(s: mcp.Server): { mcp.Server }
 	return out
 end
 
--- Whether another account of it can be added: one with a sign-in of its own.
 local function takes_accounts(s: mcp.Server): boolean
 	return s.transport ~= "stdio" and (s.authKind == "oauth" or s.authKind == "bearer")
 end
 
--- What agents will see an account by, as the engine names it: the
--- service's slug and the account's (`linear_work`). For a preview only:
--- the engine's own (`agentName`) is what a saved server shows.
 local AGENT_NAME_MAX, SERVICE_MAX = 32, 20
 local function agent_slug(input: string, max: number): string
 	local out = string.gsub(string.lower(input), "[^%a%d]+", "_")
@@ -293,7 +258,6 @@ local function agent_preview(s: mcp.Server, label: string): string
 	return if account == "" then service else `{service}_{account}`
 end
 
--- A server's mark: its brand's on the marks' tile, else its initial.
 local function Logo(icon: string?, name: string, size: number): Node
 	if icon and LOGOS[icon] then
 		return ui.column {
@@ -322,11 +286,6 @@ local function server_logo(s: mcp.Server, size: number): Node
 	return Logo(if p then p.icon else nil, s.name, size)
 end
 
--- ── Signing in ─────────────────────────────────────────────────────────
--- One dialog for every sign-in, by step: waiting on the browser; the app
--- the server wants first (its client ID and secret, and the address to
--- allow); a key for a server that takes one; or what went wrong.
-
 local connect_open = ui.state("settings_mcp_connect_open", false)
 local connect_server = ui.state("settings_mcp_connect_server", nil :: string?)
 local connect_preset = ui.state("settings_mcp_connect_preset", nil :: string?)
@@ -336,18 +295,11 @@ local connect_busy = ui.state("settings_mcp_connect_busy", false)
 local client_id = ui.state("settings_mcp_client_id", "")
 local client_secret = ui.state("settings_mcp_client_secret", "")
 local key_value = ui.state("settings_mcp_key_value", "")
--- Adding another account (the "account" step): the account it's another of,
--- the names for the one that has none yet and for the new one, and whether
--- the sign-in under way is a further account's (its browser may still be
--- signed in as the first).
 local connect_source = ui.state("settings_mcp_connect_source", nil :: string?)
 local account_new = ui.state("settings_mcp_account_new", "")
 local connect_another = ui.state("settings_mcp_connect_another", false)
--- Whether this sign-in has been seen under way: a flow's last outcome
--- (done, from an earlier one) doesn't end the one just started.
 local armed = false
 
--- The name the dialog speaks of (a preset's before it's added).
 local function connect_name(): string
 	local s = server_by_id(connect_server:get())
 	if s then
@@ -421,9 +373,6 @@ local function upsert_preset(p: mcp.Preset, extra: { [string]: any }?): any
 	return mcp.upsert(req :: any)
 end
 
--- The server an upsert made or changed, from its reply (else the list).
--- (One named by its id; else the one that wasn't there before, never an
--- earlier account of the same preset; else the preset's.)
 local function saved_server(reply: any, id: string?, preset: string?, before: { [string]: boolean }): mcp.Server?
 	local servers: { mcp.Server } = if type(reply) == "table" and reply.servers then reply.servers else (mcp.now:peek().servers or {})
 	if id then
@@ -456,7 +405,6 @@ local function ids_now(): { [string]: boolean }
 	return out
 end
 
--- Connect, from the list of servers to add.
 local function connect(p: mcp.Preset)
 	local existing = server_for_preset(p)
 	if existing then
@@ -496,8 +444,6 @@ local function connect(p: mcp.Preset)
 	end)
 end
 
--- Another account of `s`'s service: a name for it (or none), then its
--- sign-in, as Providers' Add account.
 local function add_account(s: mcp.Server)
 	connect_server:set(nil)
 	connect_preset:set(s.preset)
@@ -511,8 +457,6 @@ local function add_account(s: mcp.Server)
 	connect_open:set(true)
 end
 
--- What's wrong with the name typed, if anything: nil when it can be used,
--- "" when there's nothing to say yet (a key still to paste).
 local function account_problem(): string?
 	local source = server_by_id(connect_source:get())
 	if not source then
@@ -531,8 +475,6 @@ local function account_problem(): string?
 	return nil
 end
 
--- The new account, made like the one it's another of (its address, its
--- kind of sign-in, where it's kept), and its sign-in started.
 local function create_account()
 	local source = server_by_id(connect_source:peek())
 	if not source or account_problem() ~= nil then
@@ -568,7 +510,6 @@ local function create_account()
 	end, settle_error)
 end
 
--- The dialog's way on, by its step.
 local function connect_confirm()
 	local step = connect_step:peek()
 	if connect_busy:peek() then
@@ -772,7 +713,6 @@ local function connect_body(step: string): Node
 					if not s then
 						return ""
 					end
-					-- (What agents will see it by, once it has a name.)
 					local typed = trim(account_new:get())
 					if typed == "" then
 						return ui.t("settings.mcp.account.name_optional"):get()
@@ -816,13 +756,11 @@ local function connect_body(step: string): Node
 end
 
 local function connect_dialog(): Node
-	-- Closed while waiting: the flow it was waiting on is cancelled.
 	ui.effect(function()
 		if not connect_open:get() then
 			cancel_waiting()
 		end
 	end)
-	-- The flow's outcome ends the wait: connected, or why not.
 	ui.effect(function()
 		local id = connect_server:get()
 		local flow = if id then mcp.auth_flows:get()[id] else nil
@@ -944,8 +882,6 @@ local function connect_dialog(): Node
 	}
 end
 
--- ── A server's settings (and a custom one's adding) ───────────────────
-
 local form_open = ui.state("settings_mcp_form_open", false)
 local editing = ui.state("settings_mcp_editing", nil :: string?)
 local form_kind = ui.state("settings_mcp_form_kind", "remote")
@@ -966,15 +902,12 @@ local form_error = ui.state("settings_mcp_form_error", "")
 local form_busy = ui.state("settings_mcp_form_busy", false)
 
 local remove_open = ui.state("settings_mcp_remove_open", false)
--- What Remove asks about: one account, or a whole service's (`ids`), and
--- what it's called.
 local remove_target = ui.state("settings_mcp_remove_target", nil :: { ids: { string }, name: string }?)
 
 local function editing_server(): mcp.Server?
 	return server_by_id(editing:get())
 end
 
--- A server added from the list: its address and sign-in are its preset's.
 local function editing_preset(): boolean
 	local s = editing_server()
 	return s ~= nil and s.preset ~= nil and s.preset ~= ""
@@ -1032,7 +965,6 @@ local function submit_form()
 	local sign_in_after = false
 	local opts: { clientId: string?, clientSecret: string? }? = nil
 	if current and current.preset and current.preset ~= "" then
-		-- (A listed server: its name and where it's kept, nothing else.)
 		req = {
 			id = current.id,
 			name = name,
@@ -1145,8 +1077,6 @@ local function form_dialog(): Node
 	local function remote(): boolean
 		return custom() and form_kind:get() == "remote"
 	end
-	-- Kept in the vault or here: a choice while there's a vault, for what
-	-- isn't a command on this computer.
 	local function syncable(): boolean
 		local s = editing_server()
 		local is_local = if s then s.transport == "stdio" else form_kind:get() == "local"
@@ -1199,7 +1129,6 @@ local function form_dialog(): Node
 				{ value = "local", label = ui.t("settings.mcp.form.kind_local") },
 			},
 		}),
-		-- A remote server: its address and how it signs in.
 		ui.show(remote, ui.column {
 			w_full = true,
 			gap = "$space.3",
@@ -1253,7 +1182,6 @@ local function form_dialog(): Node
 				mono = true,
 				w_full = true,
 			}),
-			-- Your own OAuth app, for a server that registers none itself.
 			ui.show(function(): boolean
 				return form_auth:get() == "oauth"
 			end, ui.column {
@@ -1289,7 +1217,6 @@ local function form_dialog(): Node
 				}),
 			}),
 		}),
-		-- A command on this computer: what runs, with what.
 		ui.show(function(): boolean
 			return custom() and form_kind:get() == "local"
 		end, ui.column {
@@ -1323,8 +1250,6 @@ local function form_dialog(): Node
 			},
 			label_text(ui.t("settings.mcp.form.local_note")),
 		}),
-		-- Where it's kept (signing in, more accounts and removing are the
-		-- server's card's, on the page).
 		ui.show(syncable, ds.Settings.Group {
 			ds.Settings.Row {
 				label = ui.t("settings.mcp.form.sync"),
@@ -1368,7 +1293,6 @@ local function remove_dialog(): Node
 				if not t then
 					return
 				end
-				-- (One after another: each answer is the list as it then stands.)
 				local function next(i: number)
 					local id = t.ids[i]
 					if not id then
@@ -1387,7 +1311,6 @@ local function remove_dialog(): Node
 	}
 end
 
--- Renaming an account: what it's called, here and (slugged) to agents.
 local rename_open = ui.state("settings_mcp_rename_open", false)
 local rename_id = ui.state("settings_mcp_rename_id", nil :: string?)
 local rename_value = ui.state("settings_mcp_rename_value", "")
@@ -1480,7 +1403,6 @@ local function rename_dialog(): Node
 					if not s then
 						return ""
 					end
-					-- (What it'll be: alone, a service keeps its own name.)
 					local agent = if #accounts_of(s) < 2 then (s.agentName or "") else agent_preview(s, typed)
 					return if typed == "" and #accounts_of(s) > 1
 						then ui.t("settings.mcp.rename.unnamed_hint"):get()
@@ -1501,9 +1423,6 @@ local function rename_dialog(): Node
 	}
 end
 
--- ── The page ───────────────────────────────────────────────────────────
-
--- What a server is doing, for its row.
 local function state_of(s: mcp.Server): string
 	if not s.enabled then
 		return "off"
@@ -1538,7 +1457,6 @@ local function where_of(s: mcp.Server): string
 	return host_of(s.url)
 end
 
--- An account's line: how it stands (the service's address is its card's).
 local function describe(s: mcp.Server): string
 	local st = state_of(s)
 	local line: string
@@ -1564,7 +1482,6 @@ local function describe(s: mcp.Server): string
 	return line
 end
 
--- An account's name on its row: the one it was given, else what it is.
 local function account_title(s: mcp.Server): string
 	local label = s.accountLabel
 	if label and label ~= "" then
@@ -1573,7 +1490,6 @@ local function account_title(s: mcp.Server): string
 	return if #accounts_of(s) > 1 then ui.t("settings.mcp.row.unnamed"):get() else ui.t("settings.mcp.row.your_account"):get()
 end
 
--- The ⋯ at a row's end and its menu, as Providers' accounts have.
 local MenuButton = ui.component(function(props: { label: () -> string, items: (close: () -> ()) -> { Node } }): Node
 	local open = ui.use_state(false)
 	local function close()
@@ -1605,7 +1521,6 @@ local MenuButton = ui.component(function(props: { label: () -> string, items: (c
 	}
 end)
 
--- Sign in where it's wanted; the spinner while it's under way.
 local function sign_in_control(now: State<mcp.Server>): Node
 	return ui.switch(function(): string
 		local s = now:get()
@@ -1647,7 +1562,6 @@ local AccountRow = ui.component(function(props: { now: State<mcp.Server> }): Nod
 				return account_title(now:get())
 			end :: any,
 		},
-		-- Right after its name: what agents call it, and what needs you.
 		badge = ui.row {
 			gap = "$space.1",
 			items = "center",
@@ -1733,10 +1647,6 @@ local AccountRow = ui.component(function(props: { now: State<mcp.Server> }): Nod
 	}
 end)
 
--- A service: its card, as Providers' agents are. Its head names it, says
--- where it is, and turns it on or off for agents (all its accounts); its
--- accounts follow, each its own row; then Add account, for a service that
--- signs in. One that doesn't (Context7, a command here) is its head alone.
 type Service = { key: string, servers: { mcp.Server } }
 
 local ServiceCard = ui.component(function(props: { now: State<Service> }): Node
@@ -1781,7 +1691,6 @@ local ServiceCard = ui.component(function(props: { now: State<Service> }): Node
 					return ""
 				end
 				if not signs_in() then
-					-- (No accounts below to say how it stands: said here.)
 					local st = state_of(s)
 					if st == "connected" or st == "ready" then
 						return where_of(s)
@@ -1890,11 +1799,6 @@ local ServiceCard = ui.component(function(props: { now: State<Service> }): Node
 	}
 end)
 
--- ── What agents asked for ──────────────────────────────────────────────
--- An agent can't change the servers: it asks (Zeron MCP's
--- request_mcp_change), and the request waits here for you. Allowed, it's
--- done as this page would do it, a sign-in opening as Connect's does.
-
 local function pending_requests(): { mcp.Request }
 	local out: { mcp.Request } = {}
 	for _, r in snapshot().requests or {} do
@@ -1914,7 +1818,6 @@ local function request_title(r: mcp.Request): string
 	return ui.t("settings.mcp.requests.add", { name = r.title }):get()
 end
 
--- Who asked, and why, in their words.
 local function request_line(r: mcp.Request): string
 	local chat: any = nil
 	for _, c in sessions.now:get().chats or {} do
@@ -1929,7 +1832,6 @@ local function request_line(r: mcp.Request): string
 	return if reason and reason ~= "" then ui.t("settings.mcp.requests.because", { who = who, reason = reason }):get() else who
 end
 
--- What exactly would run or be reached: shown whole before it's allowed.
 local function request_detail(r: mcp.Request): string?
 	if r.action ~= "add" then
 		return nil
@@ -2015,7 +1917,6 @@ local RequestRow = ui.component(function(props: { now: State<mcp.Request> }): No
 	}
 end)
 
--- The servers, a service's accounts together (the engine's order).
 local function services(): { Service }
 	local out: { Service } = {}
 	local at: { [string]: Service } = {}
@@ -2056,7 +1957,6 @@ function M.view(): Node
 	local servers = ui.computed(function(): { mcp.Server }
 		return snapshot().servers or {}
 	end)
-	-- The servers still to add: those of the list not added yet.
 	local to_add = ui.computed(function(): { mcp.Preset }
 		local out: { mcp.Preset } = {}
 		for _, p in snapshot().presets or {} do
@@ -2067,15 +1967,12 @@ function M.view(): Node
 		return out
 	end)
 
-	-- (Found by a search for a custom server: its dialog.)
 	ui.effect(function()
 		if search.lit:get() == "add" and not form_open:peek() and #to_add:peek() == 0 then
 			open_add()
 		end
 	end)
 
-	-- (A section with nothing in it takes no room, its search anchor's neither:
-	-- the anchor is inside what shows it, never round it.)
 	local requests = ui.computed(pending_requests)
 	local waiting = ui.show(
 		function(): boolean
@@ -2105,7 +2002,6 @@ function M.view(): Node
 			"servers",
 			ds.Settings.Section {
 				title = ui.t("settings.mcp.servers.title"),
-				-- A card a service, as Providers has an agent's.
 				ui.column {
 					w_full = true,
 					gap = "$space.3",

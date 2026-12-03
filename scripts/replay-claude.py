@@ -1,12 +1,4 @@
 #!/usr/bin/env python3
-"""Replay text/reasoning from a real Zeron Claude journal at a fixed cadence.
-
-Set CLAUDE_CODE_EXECUTABLE to this file and ZERON_REPLAY_JOURNAL to the JSONL
-captured by resource-profile.mjs. This is a deterministic adapter replay, not
-a live API run. Tool workloads must use the real harness or integration tests.
-ZERON_REPLAY_DELAY_MS defaults to 40; ZERON_REPLAY_REPEAT defaults to 1.
-No network or API calls are made. Repetition is a synthetic stress workload.
-"""
 import json
 import os
 import sys
@@ -32,8 +24,6 @@ delay = float(os.environ.get("ZERON_REPLAY_DELAY_MS", "40")) / 1000
 repeats = int(os.environ.get("ZERON_REPLAY_REPEAT", "1"))
 if repeats < 1:
     raise ValueError("ZERON_REPLAY_REPEAT must be positive")
-# The adapter keeps one CLI alive across turns. Replay each prompt so native
-# composer tests can exercise sends into an already populated transcript.
 for request in sys.stdin:
     if not request.strip():
         continue

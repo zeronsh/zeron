@@ -1,6 +1,3 @@
-//! Behavioral layout tests against the real Geist faces (ports the spirit of pretext's
-//! layout.test.ts invariants).
-
 mod common;
 
 use common::*;
@@ -18,8 +15,6 @@ fn contents(p: &Prepared) -> Vec<&str> {
     segs(p).into_iter().map(|(c, _)| c).collect()
 }
 
-// ---------------------------------------------------------------- prepare / segmentation
-
 #[test]
 fn empty_and_whitespace_only() {
     let mut fx = Fixture::new();
@@ -29,7 +24,6 @@ fn empty_and_whitespace_only() {
     let p = fx.prep("  \t\n  ");
     assert_eq!(p.text(), "");
     assert_eq!(p.line_count(100.0), 0);
-    // pre-wrap keeps whitespace-only input visible as one (zero-width) line
     let p = fx.prep_with("   ", opts(WhiteSpace::PreWrap));
     assert_eq!(p.line_count(100.0), 1);
     let l = &p.lines(100.0)[0];
@@ -73,7 +67,6 @@ fn glue_characters_do_not_break() {
     for text in ["Hello\u{A0}world", "10\u{202F}000", "foo\u{2060}bar"] {
         let p = fx.prep(text);
         assert_eq!(contents(&p), vec![text], "{text:?}");
-        // even at a tiny width the glue holds the words together (Normal overflow wrap)
         let p = fx.prep_with(
             text,
             PrepareOptions {
@@ -95,7 +88,6 @@ fn zero_width_space_is_a_break_opportunity() {
     let alpha = fx.width("alpha", fx.sans);
     assert_eq!(p.line_count(alpha + 0.1), 2);
     assert_eq!(line_texts(&p, alpha + 0.1), vec!["alpha\u{200B}", "beta"]);
-    // ZWSP itself is invisible
     assert_close(fx.width("alpha\u{200B}", fx.sans), alpha, "zwsp width");
 }
 
@@ -124,17 +116,13 @@ fn punctuation_attaches_like_uax14() {
 fn cjk_breaks_between_ideographs_with_kinsoku() {
     let mut fx = Fixture::new();
     let p = fx.prep("中文，测试。");
-    // no break before the fullwidth comma / ideographic full stop
     assert_eq!(contents(&p), vec!["中", "文，", "测", "试。"]);
     let p = fx.prep("foo 世界 bar");
     assert_eq!(contents(&p), vec!["foo", "世", "界", "bar"]);
     let w = fx.width("foo 世", fx.sans) + 0.1;
     assert_eq!(line_texts(&p, w), vec!["foo 世", "界 bar"]);
-    // Hangul syllables break per syllable only across spaces in UAX #14? No: Korean uses spaces;
-    // within a word H2/H3 × JL.. keep syllables breakable like browsers (per-syllable breaks).
     let p = fx.prep("ㅋㅋㅋ 진짜");
     assert!(p.segment_count() >= 3);
-    // astral CJK ideographs
     let p = fx.prep("𠀀𠀀");
     assert_eq!(contents(&p), vec!["𠀀", "𠀀"]);
 }
@@ -157,7 +145,6 @@ fn urls_and_paths_break_with_anywhere() {
     let path = "crates/text/src/layout.rs";
     let p = fx.prep(path);
     assert_eq!(contents(&p), vec!["crates/", "text/", "src/", "layout.rs"]);
-    // a long unbroken token splits at grapheme boundaries under overflow-wrap: anywhere
     let token = "a".repeat(200);
     let p = fx.prep(&token);
     let lines = p.lines(100.0);
@@ -172,7 +159,6 @@ fn urls_and_paths_break_with_anywhere() {
             .collect::<String>(),
         token
     );
-    // ...and overflows with overflow-wrap: normal
     let p = fx.prep_with(
         &token,
         PrepareOptions {
@@ -211,7 +197,6 @@ fn emoji_sequences_are_never_split() {
         let lines = p.lines(w);
         let got: Vec<&str> = lines.iter().map(|l| &p.text()[l.range.clone()]).collect();
         for l in &got {
-            // every line is a whole number of our clusters
             assert!(
                 seqs.iter().any(|s| l.contains(s)) || l.is_empty(),
                 "split cluster at w={w}: {got:?}"
@@ -221,7 +206,6 @@ fn emoji_sequences_are_never_split() {
             }
         }
     }
-    // at a tiny width every cluster gets its own line
     assert_eq!(p.line_count(1.0), seqs.len());
 }
 
@@ -233,8 +217,6 @@ fn soft_hyphen_breaks_with_visible_hyphen() {
     let wide = p.lines(500.0);
     assert_eq!(wide.len(), 1);
     assert!(!wide[0].hyphenated);
-    // The soft hyphen contributes nothing; segments are measured separately (like pretext), so
-    // compare against the parts rather than the kerned whole.
     let parts = fx.width("trans", fx.sans) + fx.width("atlantic", fx.sans);
     assert_close(wide[0].width, parts, "soft hyphen invisible when unused");
 
@@ -247,7 +229,6 @@ fn soft_hyphen_breaks_with_visible_hyphen() {
     assert!(lines[0].hyphenated);
     assert!(!lines[1].hyphenated);
     assert_close(lines[0].width, first, "hyphenated width includes hyphen");
-    // the hyphen must fit: one unit less and we break at the space instead
     let p2 = fx.prep_with(
         "foo trans\u{AD}atlantic",
         PrepareOptions {
@@ -268,8 +249,6 @@ fn soft_hyphen_not_chosen_when_later_space_breaks() {
     assert_eq!(line_texts(&p, w), vec!["foo trans\u{AD}atlantic", "labels"]);
     assert!(!lines[0].hyphenated);
 }
-
-// ---------------------------------------------------------------- line breaking
 
 #[test]
 fn trailing_whitespace_hangs() {
@@ -305,7 +284,6 @@ fn pre_wrap_hanging_spaces_and_hard_breaks() {
     assert_eq!(line_texts(&p, 200.0), vec!["", ""]);
     let p = fx.prep_with("a\n", o);
     assert_eq!(line_texts(&p, 200.0), vec!["a"]);
-    // leading spaces at a hard-line start are content when followed by text on the line
     let p = fx.prep_with("x\n    indented", o);
     let lines = p.lines(500.0);
     assert_eq!(&p.text()[lines[1].range.clone()], "    indented");
@@ -333,17 +311,14 @@ fn pre_wrap_tabs_advance_to_tab_stops() {
     assert_eq!(lines.len(), 1);
     assert_close(lines[0].width, stop + b, "a\\tb width (a < stop)");
     assert!(a < stop);
-    // the tab is its own fragment, positioned at a's end, spanning to the stop
     let frags = &lines[0].fragments;
     assert_eq!(frags.len(), 3);
     assert_eq!(&p.text()[frags[1].range.clone()], "\t");
     assert_close(frags[1].x, a, "tab x");
     assert_close(frags[1].x + frags[1].width, stop, "tab ends on the stop");
     assert_close(frags[2].x, stop, "b at stop");
-    // consecutive tabs are distinct stops
     let p = fx.prep_with("a\t\tb", o);
     assert_close(p.lines(500.0)[0].width, 2.0 * stop + b, "two tabs");
-    // tab stops restart after a hard break
     let p = fx.prep_with("foo\n\tbar", o);
     let lines = p.lines(500.0);
     assert_close(
@@ -351,11 +326,9 @@ fn pre_wrap_tabs_advance_to_tab_stops() {
         stop + fx.width("bar", fx.sans),
         "tab after newline",
     );
-    // a trailing tab hangs at a wrap
     let p = fx.prep_with("a\tb", o);
     let lines = line_texts(&p, stop + b - 0.1);
     assert_eq!(lines, vec!["a", "b"]);
-    // tab_size 0 renders tabs zero-width
     let p = fx.prep_with("a\tb", PrepareOptions { tab_size: 0, ..o });
     assert_close(p.lines(500.0)[0].width, a + b, "tab_size 0");
 }
@@ -374,7 +347,6 @@ fn pre_never_wraps() {
         &p.text()[lines[1].range.clone()],
         "    let x = some_long_function_name(argument_one, argument_two);"
     );
-    // trailing spaces don't hang in pre
     let p = fx.prep_with("ab  ", o);
     assert_close(
         p.lines(1.0)[0].width,
@@ -416,7 +388,6 @@ fn walk_lines_stats_and_lines_agree() {
             assert_eq!(a.width, b.width);
             assert_eq!(a.hyphenated, b.hyphenated);
         }
-        // layout_next_line resumes from any line start without hidden state
         let mut cur = Cursor::START;
         for want in &walked {
             let got = p.layout_next_line(cur, w).unwrap();
@@ -462,8 +433,6 @@ fn widths_are_monotone_in_text() {
     }
 }
 
-// ---------------------------------------------------------------- spans, fragments, offsets
-
 #[test]
 fn fragments_split_by_span_and_carry_exact_x() {
     let mut fx = Fixture::new();
@@ -501,7 +470,6 @@ fn fragments_split_by_span_and_carry_exact_x() {
         "line width is the fragment sum",
     );
 
-    // wrapped inside the code span: padding only at the span's true start/end
     let mono_w = fx.width("crates/", fx.mono);
     let lines = p.lines(fx.width("see the file", fx.sans).max(mono_w + 8.0) + 1.0);
     let code_frags: Vec<&Fragment> = lines
@@ -543,7 +511,6 @@ fn atomic_spans_are_unbreakable_units() {
         assert_eq!(chip_frags.len(), 1, "chip split at w={w}");
         assert_close(chip_frags[0].width, chip, "chip width");
     }
-    // a chip is breakable around, like an atomic inline, but glued to closing punctuation
     let text = "hi @maya, bye";
     let a = 3;
     let b = 8;
@@ -575,7 +542,6 @@ fn normalization_remaps_spans() {
     assert_eq!(&p.text()[s[2].range.clone()], " world");
     assert_eq!(s[0].range.start, 0);
     assert_eq!(s[2].range.end, p.text().len());
-    // a whitespace-only span collapses into its neighbor's space and ends up empty
     let text = "a   b";
     let spans = [
         Span::new(0..2, fx.sans),
@@ -626,7 +592,6 @@ fn min_and_max_content_width() {
     let mut fx = Fixture::new();
     let p = fx.prep("aa bbbb c");
     assert_close(p.max_content_width(), fx.width("aa bbbb c", fx.sans), "max");
-    // anywhere: min-content is the widest grapheme
     let widest = ["a", "b", "c"]
         .iter()
         .map(|g| fx.width(g, fx.sans))
@@ -644,7 +609,6 @@ fn min_and_max_content_width() {
         fx.width("bbbb", fx.sans),
         "min normal",
     );
-    // laying out at min-content never overflows
     let w = p.min_content_width();
     assert!(p.lines(w).iter().all(|l| l.width <= w + LINE_FIT_EPSILON));
     let p = fx.prep_with("wide line\nfit\nmid", opts(WhiteSpace::PreWrap));
@@ -665,11 +629,8 @@ fn hostile_widths_are_handled() {
     assert_eq!(p.line_count(0.0), "helloworld".len());
 }
 
-// ---------------------------------------------------------------- inline boxes
-
 const OBJ: &str = "\u{FFFC}";
 
-/// `parts` joined, each `(text, Some(box))` an inline-box span, others plain `fx.sans` spans.
 fn boxed(fx: &Fixture, parts: &[(&str, Option<InlineBox>)]) -> (String, Vec<Span>) {
     let mut text = String::new();
     let mut spans = Vec::new();
@@ -701,7 +662,6 @@ fn inline_box_advances_by_its_width_without_shaping() {
     spans[1] = spans[1].clone().with_padding(2.0, 3.0);
     let calls = fx.fallback_calls();
     let p = fx.prep_spans(&text, &spans, PrepareOptions::default());
-    // U+FFFC isn't in Geist: had it been measured, the fallback would have seen it.
     assert_eq!(fx.fallback_calls(), calls, "the placeholder was measured");
     assert!(p.has_inline_boxes());
     assert_eq!(
@@ -719,7 +679,6 @@ fn inline_box_advances_by_its_width_without_shaping() {
         fx.width("sum ", fx.sans) + 42.5 + fx.width(" done", fx.sans),
         "line width",
     );
-    // the placeholder text never matters
     let mut other = spans.clone();
     let text2 = text.replacen(OBJ, "WWW", 1);
     other[1].range = 4..7;
@@ -763,7 +722,6 @@ fn inline_box_breaks_as_one_unit() {
                 assert_eq!(frags.len(), 1, "box {k} split at w={w} ({wrap:?})");
                 assert_close(frags[0].width, 50.0, "box width");
             }
-            // once the box fits on a line by itself, nothing overflows under `anywhere`
             if wrap == OverflowWrap::Anywhere && w >= 50.0 {
                 for l in &lines {
                     assert!(
@@ -773,7 +731,6 @@ fn inline_box_breaks_as_one_unit() {
                     );
                 }
             }
-            // narrower, the box overflows on a line of its own
             if w < 50.0 {
                 let l = lines
                     .iter()
@@ -781,7 +738,6 @@ fn inline_box_breaks_as_one_unit() {
                 assert_eq!(&p.text()[l.unwrap().range.clone()], OBJ, "w={w}");
             }
         }
-        // "alpha beta" fits but the box doesn't: the box moves to the next line whole
         let ab = fx.width("alpha beta", fx.sans);
         let lines = p.lines(ab + 20.0);
         assert_eq!(&p.text()[lines[0].range.clone()], "alpha beta");
@@ -858,7 +814,6 @@ fn height_grows_lines_holding_tall_boxes() {
         for (l, from_range) in lines.iter().zip(ranges) {
             let ext = p.line_box_extents(l);
             assert_eq!(ext, from_range, "w={w}: fragments vs ranges");
-            // independently: max over the boxes this line's fragments hold
             let has = |k: usize| l.fragments.iter().any(|f| f.span == k);
             let held: Vec<InlineBox> = [(1, short), (3, tall), (5, deep)]
                 .into_iter()
@@ -881,7 +836,6 @@ fn height_grows_lines_holding_tall_boxes() {
         assert_close(p.height(w, lh, base), expected, &format!("height w={w}"));
         assert!(p.height(w, lh, base) > p.line_count(w) as f32 * lh);
     }
-    // all on one line: grows once, by the tallest ascent and deepest descent
     assert_close(p.height(1e6, lh, base), lh + 15.0 + 7.0, "one line");
 }
 
@@ -894,7 +848,6 @@ fn height_without_boxes_is_line_count_times_lh() {
         assert_eq!(p.height(w, 18.0, 13.0), p.line_count(w) as f32 * 18.0);
         assert!(p.lines(w).iter().all(|l| p.line_box_extents(l).is_none()));
     }
-    // a box whose span is empty (normalized away) doesn't count
     let text = "a b";
     let spans = [
         Span::new(0..1, fx.sans),

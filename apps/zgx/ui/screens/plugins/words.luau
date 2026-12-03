@@ -1,22 +1,7 @@
 --!strict
--- What a plugin asks for, in plain words: each permission's line on the
--- consent sheet and the Plugins page, and where in Zeron a selector or a
--- screen is. One place, so the sheet and the page always say the same thing.
---
---   words.permission(item, "ui.change")  { title, detail?, risky?, icon }
---   words.author(item)                    "by you" / "by @ada" / "Unknown author"
---   words.place(".session-row")          "a sidebar row"
 
 local M = {}
 
--- (Every word here is read in the locale as it's asked for: a Line's
--- `title` and `detail` are read through their messages each time, and
--- every function gives a string now, so where it's drawn in a function it
--- follows the locale.)
--- `literal`: what it names exactly as its manifest writes it (selectors,
--- modules, programs), shown under the words so a plain-words place can't
--- hide what it reaches. `items`: named things with words of their own (an
--- agent tool and its description, as agents will read it).
 export type Item = { name: string, description: string? }
 export type Line = { title: string, detail: string?, risky: boolean, icon: string, literal: { string }?, items: { Item }? }
 
@@ -24,8 +9,6 @@ local function s(key: string, args: { [string]: any }?): string
 	return ui.t(key, args):get()
 end
 
--- Where each of Zeron's named elements is, as a person would say it (the
--- host's map, src/plugins/elements.rs, says the same): its message's key.
 local ELEMENTS: { [string]: string } = {
 	["#shell"] = "plugins.words.place.window",
 	["#sidebar"] = "plugins.words.place.sidebar",
@@ -60,7 +43,6 @@ local ELEMENTS: { [string]: string } = {
 	["#panel-empty"] = "plugins.words.place.side_panel",
 }
 
--- Where a screen's first part puts it.
 local AREAS: { [string]: string } = {
 	shell = "plugins.words.place.window",
 	sidebar = "plugins.words.place.sidebar",
@@ -72,7 +54,6 @@ local AREAS: { [string]: string } = {
 	panel = "plugins.words.place.side_panel",
 }
 
--- A screen module's name, as a person would say it.
 local SCREENS: { [string]: string } = {
 	["@app/screens/shell"] = "plugins.words.place.main_window",
 	["@app/screens/shell/sidebar"] = "plugins.words.place.sidebar",
@@ -89,8 +70,6 @@ function M.place(target: string): string
 	if SCREENS[target] then
 		return s(SCREENS[target])
 	end
-	-- A selector's last part (`#a >> .b` is where .b is), then the element
-	-- it starts with (`.message.message-user` is a message).
 	local last = string.match(target, ">>%s*([^>]-)%s*$") or string.match(target, "^%s*(.-)%s*$") or target
 	if ELEMENTS[last] then
 		return s(ELEMENTS[last])
@@ -106,7 +85,6 @@ function M.place(target: string): string
 	return s("plugins.words.place.zeron")
 end
 
--- "the sidebar and the title bar": each place once, in order.
 function M.places(targets: { string }?): string
 	local seen: { [string]: boolean } = {}
 	local out: { string } = {}
@@ -126,7 +104,6 @@ function M.places(targets: { string }?): string
 	return s("plugins.words.list", { rest = table.concat(out, s("plugins.words.list_sep")), last = last })
 end
 
--- `list`'s strings, as given, at most `most` (the rest counted).
 local function literal(list: { any }?, most: number?): { string }?
 	local out: { string } = {}
 	local n = most or 12
@@ -142,10 +119,6 @@ local function literal(list: { any }?, most: number?): { string }?
 	return if #out > 0 then out else nil
 end
 
--- Programs by name, as the host rates them: one in `full` (a shell or an
--- interpreter) says it's full control of the computer, one in `anything`
--- (all of them when it gave no rating) that it can do anything you can, the
--- rest (git and gh, what's contained) by name alone.
 local function programs_said(names: { any }?, anything: any, full: any): { list: { string }, anything: boolean, full: boolean, plain: boolean }
 	local list: { string } = {}
 	local said = { list = list, anything = false, full = false, plain = false }
@@ -166,8 +139,6 @@ local function programs_said(names: { any }?, anything: any, full: any): { list:
 	return said
 end
 
--- Hosts as written ("*": any site), those in `near` (on this device or
--- your network, the host's rating) said so.
 local function hosts_said(hosts: { any }?, near: any): { list: { string }, near: boolean }
 	local list: { string } = {}
 	local any_near = false
@@ -186,9 +157,6 @@ local function hosts_said(hosts: { any }?, near: any): { list: { string }, near:
 	return { list = list, near = any_near }
 end
 
--- What of Zeron's interface it reaches, exactly as it names it: a detail
--- under its asks, never an ask of its own. `{ { title, list } }`, empty
--- when it reaches none.
 function M.details(item: any): { { title: string, list: { string } } }
 	local out = {}
 	local lists = item.ui or {}
@@ -207,7 +175,6 @@ function M.details(item: any): { { title: string, list: { string } } }
 	return out
 end
 
--- Its agent tools, each by name with what it tells agents.
 local function tool_items(list: { any }?): { Item }?
 	local out: { Item } = {}
 	for _, t in list or {} do
@@ -226,8 +193,6 @@ local function tools(item: any): string
 	return if #names > 0 then table.concat(names, ", ") else s("plugins.words.none_listed")
 end
 
--- A permission's line: its words read through their messages (`title`'s
--- key, `detail`'s key or its own words), with `args` as they are then.
 local function line(risky: boolean, icon: string, title: string, detail: (string | () -> string)?, args: (() -> { [string]: any })?, extra: { literal: { string }?, items: { Item }? }?): Line
 	return setmetatable({ risky = risky, icon = icon, literal = extra and extra.literal, items = extra and extra.items }, {
 		__index = function(_, field: string): string?
@@ -246,8 +211,6 @@ function M.permission(item: any, permission: string): Line
 	if permission == "ui.add" then
 		return line(false, "widget", "plugins.words.permission.ui_add.title")
 	elseif permission == "ui.change" then
-		-- (Where, exactly, is a detail: `M.details`. No part of Zeron's
-		-- interface is an ask of its own.)
 		return line(false, "pen", "plugins.words.permission.ui_change.title", "plugins.words.permission.ui_change.detail", function()
 			return { places = M.places(ui_lists.change) }
 		end)
@@ -280,17 +243,14 @@ function M.permission(item: any, permission: string): Line
 	elseif permission == "accounts.read" then
 		return line(false, "user-rounded", "plugins.words.permission.accounts_read.title", "plugins.words.permission.accounts_read.detail")
 	elseif permission == "accounts.switch" then
-		-- (A change to what your agents run as: always asked, said so.)
 		return line(true, "user-rounded", "plugins.words.permission.accounts_switch.title", "plugins.words.permission.accounts_switch.detail")
 	elseif permission == "accounts.pin" then
-		-- (A change to what a chat runs as: always asked, said so.)
 		return line(true, "user-rounded", "plugins.words.permission.accounts_pin.title", "plugins.words.permission.accounts_pin.detail")
 	elseif permission == "models.read" then
 		return line(false, "list", "plugins.words.permission.models_read.title", "plugins.words.permission.models_read.detail")
 	elseif permission == "models.set" then
 		return line(true, "pen", "plugins.words.permission.models_set.title", "plugins.words.permission.models_set.detail")
 	elseif permission == "messages.send" then
-		-- (What your agents are told to do, as you: always asked, said so.)
 		return line(true, "chat-round-line", "plugins.words.permission.messages_send.title", "plugins.words.permission.messages_send.detail")
 	elseif permission == "links.open" then
 		return line(false, "arrow-up-right", "plugins.words.permission.links_open.title", "plugins.words.permission.links_open.detail")
@@ -299,16 +259,12 @@ function M.permission(item: any, permission: string): Line
 	elseif permission == "compose" then
 		return line(false, "chat-round-line", "plugins.words.permission.compose.title", "plugins.words.permission.compose.detail")
 	elseif permission == "draft" then
-		-- (What you type, read as you type it: said plainly.)
 		return line(false, "pen", "plugins.words.permission.draft.title", "plugins.words.permission.draft.detail")
 	elseif permission == "network" then
-		-- The places it names (any site, with "*"), those on this device or
-		-- your network said so, and risky then.
 		local hosts = item.network_hosts
 		if type(hosts) == "table" and #hosts > 0 then
 			local any = table.find(hosts, "*") ~= nil
 			local listed = hosts_said(hosts, item.network_local)
-			-- (A host named exactly reaches where it resolves.)
 			local maybe_near = type(item.network_named) == "table" and #item.network_named > 0
 			return line(listed.near, "global", if any then "plugins.words.permission.network.title_any" else "plugins.words.permission.network.title_hosts", if maybe_near then "plugins.words.permission.network.detail_named" else nil, nil, { literal = listed.list })
 		end
@@ -324,8 +280,6 @@ function M.permission(item: any, permission: string): Line
 	elseif permission == "scene3d" then
 		return line(false, "widget", "plugins.words.permission.scene3d.title")
 	elseif permission == "tools" then
-		-- Each tool by name, with what it tells your agents (their words
-		-- reach every agent's list of tools).
 		local items = tool_items(item.tools)
 		return line(false, "magic-stick", "plugins.words.permission.tools.title", if items then nil else function(): string
 			return tools(item)
@@ -333,8 +287,6 @@ function M.permission(item: any, permission: string): Line
 	elseif permission == "devices" then
 		return line(false, "smartphone", "plugins.words.permission.devices.title")
 	elseif permission == "service" then
-		-- Its headless half, run by the engine on the device that allowed it
-		-- (another device's sheet names that one).
 		local on = (item :: any).on_device
 		return line(
 			false,
@@ -346,18 +298,12 @@ function M.permission(item: any, permission: string): Line
 			end
 		)
 	elseif permission == "commands" then
-		-- The programs its manifest names, as you: what they can do, it can.
-		-- Each by name; a shell or an interpreter says it's full control, one
-		-- that can do anything you can (any not known to be contained) says
-		-- so, and git and gh are said as what they do.
 		local names = {}
 		for _, c in item.commands or {} do
 			table.insert(names, c)
 		end
 		local on = (item :: any).on_device
 		local said = programs_said(names, item.commands_anything, item.commands_full_control)
-		-- (Only programs that can do anything: "These" is all of them. With
-		-- full control or one of git's kind among them, each row says its own.)
 		local detail = "plugins.words.permission.commands.detail"
 		if said.full or (said.anything and said.plain) then
 			detail = "plugins.words.permission.commands.detail_each"
@@ -389,9 +335,6 @@ function M.permission(item: any, permission: string): Line
 	return { title = permission, risky = true, icon = "danger-triangle" }
 end
 
--- What grew since you allowed it (the engine's `digest_diff`, of what it
--- runs, reaches and tells agents beyond its permissions' names): a line
--- each, risky where it runs or reaches more. Empty when nothing did.
 function M.diff(item: any): { Line }
 	local d = item.digest_diff
 	local out: { Line } = {}
@@ -421,9 +364,6 @@ function M.diff(item: any): { Line }
 		end
 		table.insert(out, line(true, "danger-triangle", if after == nil then "plugins.words.diff.mcp_gone" else "plugins.words.diff.mcp", nil, nil, { literal = said }))
 	end
-	-- (What of Zeron's interface it changes is never an ask: `M.details`.
-	-- A screen it replaces runs as Zeron's own code: an ask, as running
-	-- a program is.)
 	if some(d.ui_replace_added) then
 		table.insert(out, line(true, "danger-triangle", "plugins.words.diff.ui_replace", "plugins.words.permission.ui_replace.detail", function()
 			return { places = M.places(d.ui_replace_added) }
@@ -468,13 +408,10 @@ function M.diff(item: any): { Line }
 	return calm
 end
 
--- `item` as it stands on another device, `name`: lines that say where
--- it runs say there (the item itself unchanged).
 function M.on_device(item: any, name: string): any
 	return setmetatable({ on_device = name }, { __index = item })
 end
 
--- Each of `permissions`' lines, the risky ones last.
 function M.lines(item: any, permissions: { string }?): { Line }
 	local calm: { Line } = {}
 	local risky: { Line } = {}
@@ -497,14 +434,9 @@ function M.author(item: any): string
 	elseif a.kind == "verified" and a.username then
 		return s("plugins.words.author.verified", { username = a.username })
 	end
-	-- (Who made it can't be told: where it came from instead, beside the
-	-- Unverified badge.)
 	return M.from(item.source) or s("plugins.words.author.unknown")
 end
 
--- Whether Zeron can't vouch for who made it: someone else's, signed by no
--- one Zeron knows (Zeron's own and yours never). A template's item is its
--- `imported`'s author, as a plugin's is its own.
 function M.unverified(item: any): boolean
 	if type(item) ~= "table" or item.builtin or item.own then
 		return false
@@ -513,8 +445,6 @@ function M.unverified(item: any): boolean
 	return type(a) == "table" and a.kind == "unknown"
 end
 
--- Where someone else's came from, as a person reads a link
--- ("github.com/ada/clock"), or nil.
 function M.where(source: any): string?
 	if type(source) ~= "table" or type(source.url) ~= "string" or source.url == "" then
 		return nil
@@ -525,7 +455,6 @@ function M.where(source: any): string?
 	return w
 end
 
--- "From github.com/ada/clock", "From a file", or nil.
 function M.from(source: any): string?
 	local w = M.where(source)
 	if w then
@@ -536,7 +465,6 @@ function M.from(source: any): string?
 	return nil
 end
 
--- What a plugin's row says under its name.
 function M.about(item: any): string
 	if item.failed then
 		return s("plugins.words.about.failed", { reason = item.failed })
@@ -553,9 +481,6 @@ function M.about(item: any): string
 	return if item.description and item.description ~= "" then item.description else s("plugins.words.about.no_description")
 end
 
--- What one of Zeron's own is allowed, said under its description: they're
--- allowed what they ask without asking you, so it's never out of sight.
--- Nil for any other, or one that isn't working.
 function M.grants(item: any): string?
 	if not item.builtin or item.failed or (item.status ~= nil and item.status ~= "on" and item.status ~= "off") then
 		return nil
@@ -567,9 +492,6 @@ function M.grants(item: any): string?
 	return if #can > 0 then s("plugins.words.grants", { list = table.concat(can, s("plugins.words.list_sep")) }) else nil
 end
 
--- Why installing or updating failed, as the engine says it: `"<reason>:
--- <words>"` (crates/engine/src/plugins/install.rs `reason`). A reason
--- Zeron knows is said in the locale shown; anything else as it reads.
 local FAILURES: { [string]: boolean } = {
 	not_a_package = true,
 	unsigned = true,
@@ -606,15 +528,10 @@ function M.failure(message: string): string
 	return message
 end
 
--- (Inside a sentence of its own: without its full stop.)
 local function reason_words(message: string): string
 	return (string.gsub(M.failure(message), "[%.。]$", ""))
 end
 
--- A newer version found where someone else's came from, said under its
--- description: its version and what it changes in what it asks (new asks
--- are allowed in the consent window after it's updated). Nil when there's
--- none.
 function M.update(item: any): string?
 	local update = item.update
 	if type(update) ~= "table" or item.builtin then
@@ -647,11 +564,7 @@ function M.update(item: any): string?
 	return table.concat(parts, " ")
 end
 
--- A plugin's tile hue, steady per id.
 local HUES = { "indigo", "rose", "sky", "emerald", "amber", "violet", "orange", "teal" }
--- A plugin's tile, `size` points: the icon it ships (an SVG, read by the
--- host: `icon_svg`) as a glyph in the theme's ink on the quiet wash, else
--- its name's initial on its hue.
 function M.tile(p: any, size: number): Node
 	local ds = require("@ds")
 	local svg = p.icon_svg

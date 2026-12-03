@@ -1,8 +1,3 @@
-//! The laptop-side Cloud / vault RPCs through the engine's real dispatch
-//! (docs/design/cloud-device.md, "Engine changes → Laptop side"): unavailable
-//! without an edge (no network call), and acting as the user against the edge
-//! when one is configured. Never relay-forwarded.
-
 use std::sync::{Arc, Mutex};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -10,11 +5,8 @@ use zeron_engine::{EdgeConfig, EngineCore, HarnessId, default_registry};
 use zeron_proto::{CloudState, CloudStatus, CloudUsage, VaultStatus};
 use zeron_rpc::{memory_client, methods};
 
-/// Request lines (`METHOD /path`) + their Authorization headers.
 type Seen = Arc<Mutex<Vec<(String, Option<String>)>>>;
 
-/// A tiny edge: `GET /cloud/{org}` and `GET /vault/{org}` answer; everything
-/// else (the workspace's room dials included) is a 404.
 async fn mock_edge() -> (String, Seen) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
@@ -42,7 +34,6 @@ async fn mock_edge() -> (String, Seen) {
                         .map(|(_, value)| value.trim().to_string())
                 });
                 let (status, body) = if request.starts_with("GET /cloud/") {
-                    // The edge says whether the account is offered Cloud.
                     (
                         "200 OK",
                         r#"{"state":"ready","deviceId":"cloud-abc","available":true}"#,
@@ -90,7 +81,6 @@ async fn cloud_rpcs_without_an_edge_are_unavailable_and_offline() {
         .unwrap();
     assert_eq!(status.state, CloudState::Off);
     assert!(!status.available);
-    // Lifecycle calls answer the same way instead of failing.
     let enabled: CloudStatus = client
         .call_as(methods::CLOUD_ENABLE, serde_json::json!({}))
         .await
@@ -107,7 +97,6 @@ async fn cloud_rpcs_without_an_edge_are_unavailable_and_offline() {
         .unwrap();
     assert!(!vault.available);
 
-    // Credential uploads refuse before anything starts (no browser, no CLI).
     for method in [methods::VAULT_CONNECT_CODEX, methods::VAULT_CONNECT_CLAUDE] {
         let error = client
             .call(
@@ -128,7 +117,6 @@ async fn cloud_rpcs_without_an_edge_are_unavailable_and_offline() {
             .await
             .is_err()
     );
-    // Bad params are rejected as such.
     assert!(
         client
             .call(
@@ -154,8 +142,6 @@ async fn cloud_rpcs_reach_the_edge_as_the_user_and_are_never_forwarded() {
     .unwrap();
     let client = memory_client(core.rpc_service());
 
-    // A targetDeviceId is ignored: these act for THIS runtime's user only
-    // (no peer links exist here, so a forward would have failed).
     let status: CloudStatus = client
         .call_as(
             methods::CLOUD_STATUS,
@@ -184,8 +170,6 @@ async fn cloud_rpcs_reach_the_edge_as_the_user_and_are_never_forwarded() {
     core.shutdown().await;
 }
 
-/// A scripted edge: `respond(request line, body)` → (status, JSON body).
-/// Records every request line + body.
 type Requests = Arc<Mutex<Vec<(String, String)>>>;
 
 #[tokio::test]
@@ -249,7 +233,6 @@ async fn waking_on_a_size_and_the_default_size_reach_the_edge() {
         .unwrap();
     assert_eq!(woke.state, CloudState::Starting);
     assert_eq!(woke.machine.as_deref(), Some("xlarge"));
-    // A caller from before sizes (only a chat id) still wakes it as it is.
     let _: zeron_proto::CloudSession = client
         .call_as(
             methods::CLOUD_SESSION_WAKE,
@@ -336,7 +319,6 @@ async fn scripted_edge(
             tokio::spawn(async move {
                 let mut buf = Vec::new();
                 let mut chunk = vec![0u8; 16 * 1024];
-                // Read the head, then exactly content-length body bytes.
                 let (head, mut body) = loop {
                     let Ok(n) = stream.read(&mut chunk).await else {
                         return;
@@ -392,10 +374,6 @@ async fn scripted_edge(
     (url, seen)
 }
 
-/// The edge's side of Cloud sessions (and the vault's GitHub reads), enough
-/// for the engine.
-/// Whether the test edge's `GET /cloud/{org}/models` answers (a test turns it
-/// off to see the last list kept stand in).
 static MODELS_UP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
 fn cloud_edge(request: &str, body: &str) -> (u16, String) {
@@ -410,7 +388,6 @@ fn cloud_edge(request: &str, body: &str) -> (u16, String) {
                 .into(),
         );
     }
-    // The vault's accounts: one ChatGPT login, nothing else connected.
     if request.starts_with("GET /vault/") && request.contains("/accounts/") {
         if request.ends_with("/accounts/codex") {
             return (
@@ -463,7 +440,6 @@ fn cloud_edge(request: &str, body: &str) -> (u16, String) {
     (404, r#"{"error":"not_found","message":"no route"}"#.into())
 }
 
-/// `Mutate createChat` with `body`'s fields.
 async fn create(
     client: &zeron_rpc::RpcClient,
     body: serde_json::Value,
@@ -477,8 +453,6 @@ async fn create(
         .await
 }
 
-/// A project on this computer (`git` stamped by its owner, as SpacesSync
-/// would), optionally with a GitHub origin.
 async fn local_project(
     core: &EngineCore,
     client: &zeron_rpc::RpcClient,
@@ -517,8 +491,6 @@ async fn chats_run_on_cloud_get_their_own_session_machines() {
     local_project(&core, &client, dir.path(), "sp-plain", None).await;
     local_project(&core, &client, dir.path(), "sp-other", Some("someone/else")).await;
 
-    // Cloud picked in the checkout menu: the chat gets its own session
-    // machine, working in that machine's clone.
     let created = create(
         &client,
         serde_json::json!({
@@ -533,7 +505,6 @@ async fn chats_run_on_cloud_get_their_own_session_machines() {
     assert_eq!(chat.space_id.as_deref(), Some("sp-app"));
     assert_eq!(chat.cwd.as_deref(), Some("/home/user/app"));
 
-    // A second one, from the branch picked in the composer: a second machine.
     create(
         &client,
         serde_json::json!({
@@ -546,7 +517,6 @@ async fn chats_run_on_cloud_get_their_own_session_machines() {
         "cloud-s-chat-2"
     );
 
-    // A side chat an agent spawns shares its parent's machine (and files).
     create(
         &client,
         serde_json::json!({
@@ -558,8 +528,6 @@ async fn chats_run_on_cloud_get_their_own_session_machines() {
     assert_eq!(side.device_id, "cloud-s-chat-1");
     assert_eq!(side.cwd.as_deref(), Some("/home/user/app"));
 
-    // An agent naming another of the person's devices starts its chat
-    // there; naming the parent's machine, or none, it shares that machine.
     use zeron_rpc::RpcService as _;
     let rpc = core.rpc_service();
     let agent_creates = |chat_id: &str, device: Option<String>| {
@@ -603,8 +571,6 @@ async fn chats_run_on_cloud_get_their_own_session_machines() {
         "cloud-s-chat-1"
     );
 
-    // What a new machine reaches: the person's pick goes to the edge; an
-    // agent's is never taken (the account's default applies).
     let session_bodies = |chat_id: &str| -> Vec<serde_json::Value> {
         seen.lock()
             .unwrap()
@@ -638,7 +604,6 @@ async fn chats_run_on_cloud_get_their_own_session_machines() {
     .unwrap();
     assert!(session_bodies("chat-by-agent")[0].get("reach").is_none());
 
-    // Without Cloud picked, the same project runs here.
     create(
         &client,
         serde_json::json!({ "chatId": "chat-local", "spaceId": "sp-app" }),
@@ -654,8 +619,6 @@ async fn chats_run_on_cloud_get_their_own_session_machines() {
         core.workspace.device_id()
     );
 
-    // No GitHub origin, a repository Cloud doesn't reach, the edge refusing:
-    // no row, a clear error.
     for (chat_id, space_id, message) in [
         ("chat-plain", "sp-plain", "no GitHub repository"),
         ("chat-other", "sp-other", "Cloud can't reach someone/else"),
@@ -783,8 +746,6 @@ async fn catalogs_for_cloud_devices_are_answered_here() {
     });
     let client = memory_client(core.rpc_service());
 
-    // Harnesses for any Cloud device: every built-in agent, without dialing
-    // anything (no peer links exist here).
     for target in ["cloud-acct", "cloud-s-chat-1"] {
         let harnesses: Vec<serde_json::Value> = client
             .call_as(
@@ -812,9 +773,6 @@ async fn catalogs_for_cloud_devices_are_answered_here() {
         "{refused}"
     );
 
-    // A Cloud chat's composer asks its session machine for accounts: they
-    // come from the vault, the same for every machine, never by dialing the
-    // machine (which may be asleep).
     for target in ["cloud-s-chat-1", "cloud"] {
         let snapshot: serde_json::Value = client
             .call_as(
@@ -834,9 +792,6 @@ async fn catalogs_for_cloud_devices_are_answered_here() {
         assert_eq!(codex[0]["active"], true);
     }
 
-    // Models for a chat on a session machine (asleep, or gone): Cloud's, as
-    // the edge lists them, whatever this computer has installed or signed in.
-    // Nothing dials the machine.
     for (target, harness, id) in [
         ("cloud-s-chat-1", "codex", "cloud-codex"),
         ("cloud-s-chat-1", "claude-code", "cloud-opus"),
@@ -852,7 +807,6 @@ async fn catalogs_for_cloud_devices_are_answered_here() {
         let ids: Vec<&str> = models.iter().filter_map(|m| m["id"].as_str()).collect();
         assert_eq!(ids, [id], "{target} {harness}");
     }
-    // The edge out of reach: the last list read.
     MODELS_UP.store(false, std::sync::atomic::Ordering::SeqCst);
     let kept: Vec<serde_json::Value> = client
         .call_as(
@@ -871,7 +825,6 @@ async fn catalogs_for_cloud_devices_are_answered_here() {
         "no request names the machine"
     );
 
-    // The logical device has no engine: anything else fails fast.
     let folders = client
         .call_as::<serde_json::Value>(
             methods::LIST_FOLDERS,
@@ -889,9 +842,6 @@ async fn catalogs_for_cloud_devices_are_answered_here() {
     core.shutdown().await;
 }
 
-/// Settings → Providers' agent settings for Cloud are the account's, kept
-/// in its registry for every Cloud machine: read and made here for Cloud and
-/// for any of its machines, never by dialing one (made for one chat).
 #[tokio::test]
 async fn cloud_agent_settings_are_the_accounts_and_answered_here() {
     use zeron_rpc::RpcService;
@@ -906,7 +856,6 @@ async fn cloud_agent_settings_are_the_accounts_and_answered_here() {
     .unwrap();
     let client = memory_client(core.rpc_service());
 
-    // Nothing chosen yet: off for each agent Cloud runs that can hide its own.
     let got: serde_json::Value = client
         .call_as(methods::GET_ZERON_MCP_ONLY, serde_json::json!({ "targetDeviceId": "cloud" }))
         .await
@@ -915,7 +864,6 @@ async fn cloud_agent_settings_are_the_accounts_and_answered_here() {
     let supported: Vec<&str> = got["supported"].as_array().unwrap().iter().filter_map(|v| v.as_str()).collect();
     assert!(supported.contains(&"codex") && supported.contains(&"claude-code"), "{got}");
 
-    // Made for Cloud, read back from a machine of Cloud's: the same rows.
     let set: serde_json::Value = client
         .call_as(
             methods::SET_ZERON_MCP_ONLY,
@@ -938,11 +886,9 @@ async fn cloud_agent_settings_are_the_accounts_and_answered_here() {
     assert_eq!(native["off"], serde_json::json!(["claude-code"]), "{native}");
     let choices = core.workspace.cloud_agent_choices(HarnessId::Codex);
     assert_eq!(choices.zeron_mcp_only, Some(true));
-    // This computer's own settings are its own.
     let here: serde_json::Value = client.call_as(methods::GET_ZERON_MCP_ONLY, serde_json::json!({})).await.unwrap();
     assert_eq!(here["on"], serde_json::json!([]), "{here}");
 
-    // An agent that can't is refused, and nothing changes.
     let refused = client
         .call_as::<serde_json::Value>(
             methods::SET_CODE_MODE,
@@ -952,8 +898,6 @@ async fn cloud_agent_settings_are_the_accounts_and_answered_here() {
         .unwrap_err();
     assert!(refused.to_string().contains("can't change that on Cloud"), "{refused}");
 
-    // Nor from another device (a Cloud machine may reach this one, and the
-    // room takes these rows from no Cloud machine) or an agent; reading may.
     for caller in [
         zeron_rpc::Caller::Peer { device: None },
         zeron_rpc::Caller::Agent { chat: None },
@@ -980,8 +924,6 @@ async fn cloud_agent_settings_are_the_accounts_and_answered_here() {
     core.shutdown().await;
 }
 
-/// Deleting a Cloud chat deletes its machine; deleting any other chat
-/// touches no Cloud session.
 #[tokio::test]
 async fn deleting_a_cloud_chat_deletes_its_machine() {
     let (edge_url, seen) = mock_edge().await;
@@ -1038,9 +980,6 @@ async fn deleting_a_cloud_chat_deletes_its_machine() {
     core.shutdown().await;
 }
 
-/// A chat hosted by an engine that can't switch provider (a Cloud machine
-/// on an older build) keeps its provider: the switch is refused here rather
-/// than handing the new provider the old one's session id.
 #[tokio::test]
 async fn provider_switch_is_refused_for_a_host_that_cannot_switch() {
     let dir = tempfile::tempdir().unwrap();
@@ -1080,16 +1019,11 @@ async fn provider_switch_is_refused_for_a_host_that_cannot_switch() {
         .unwrap_err()
         .to_string();
     assert!(refused.contains("newer Zeron"), "{refused}");
-    // The same provider (a model or effort change) still goes through.
     switch("old-host-chat", "claude-code").await.unwrap();
-    // This engine hosts its own chats and switches them.
     switch("own-chat", "codex").await.unwrap();
     core.shutdown().await;
 }
 
-/// GitHub's logins through the engine: listed, one disconnected, one made the
-/// first new sessions try; a repository names who reaches it; and an edge from
-/// before several logins answers shapes these calls still read.
 #[tokio::test]
 async fn github_logins_are_listed_and_changed_one_at_a_time() {
     fn login(slot: &str, account: &str, active: bool) -> serde_json::Value {
@@ -1112,7 +1046,6 @@ async fn github_logins_are_listed_and_changed_one_at_a_time() {
             let accounts = [login("awork", "work-me", true), login("ahome", "home-me", false)];
             return (200, serde_json::json!({ "accounts": accounts }).to_string());
         }
-        // The vault's accounts: one ChatGPT login, nothing else connected.
     if request.starts_with("GET /vault/") && request.contains("/accounts/") {
         if request.ends_with("/accounts/codex") {
             return (
@@ -1133,7 +1066,6 @@ async fn github_logins_are_listed_and_changed_one_at_a_time() {
                     "defaultBranch": "main", "private": true, "pushedAt": 1,
                     "installationId": 100, "account": "work-me", "accounts": ["work-me", "home-me"]
                 }, {
-                    // As an old vault answers.
                     "fullName": "old/shape", "cloneUrl": "https://github.com/old/shape.git",
                     "defaultBranch": "main", "private": false, "pushedAt": 0
                 }],
@@ -1193,7 +1125,6 @@ async fn github_logins_are_listed_and_changed_one_at_a_time() {
         .unwrap();
     assert_eq!(picked["accounts"][0]["active"], true);
 
-    // A slot goes into a path: nothing but an id gets there.
     for method in [
         methods::GITHUB_ACCOUNT_FORGET,
         methods::GITHUB_ACCOUNT_ACTIVATE,
@@ -1249,10 +1180,6 @@ async fn github_logins_are_listed_and_changed_one_at_a_time() {
     core.shutdown().await;
 }
 
-/// A message that reached a Cloud chat's doc and then waited — its machine
-/// couldn't be woken — for longer than its clock gives it still goes once
-/// the person wakes the machine: it goes again, once, with its clock started
-/// now. One still within its time is left to go as it is.
 #[tokio::test]
 async fn a_message_that_waited_days_for_its_machine_goes_once_when_woken() {
     use zeron_doc::{SessionCommandEntry, SessionCommandPayload, SessionCommandStatus};
@@ -1310,7 +1237,6 @@ async fn a_message_that_waited_days_for_its_machine_goes_once_when_woken() {
     };
     for (id, message, issued_at) in [
         ("cmd-ten-days", "m-ten-days", now - 10 * DAY),
-        // Its clock runs out while the machine boots.
         ("cmd-nearly", "m-nearly", now - DAY + 10 * 60 * 1000),
         ("cmd-an-hour", "m-an-hour", now - 60 * 60 * 1000),
     ] {
@@ -1370,7 +1296,6 @@ async fn a_message_that_waited_days_for_its_machine_goes_once_when_woken() {
         "one still within its time goes as it is"
     );
 
-    // Woken again: nothing sends twice.
     wake().await;
     assert_eq!(attempts("m-ten-days").len(), 2);
     assert_eq!(attempts("m-nearly").len(), 2);

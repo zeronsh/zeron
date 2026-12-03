@@ -1,12 +1,3 @@
-//! The idle reaper must not kill a parked session's live background subagents.
-//!
-//! A background subagent routinely outlives the turn that spawned it: the
-//! parent's Done parks the session while tagged subagent traffic keeps
-//! streaming. That traffic never un-parks the chat, so the 30-minute idle
-//! reaper used to fire on the parent's park time alone, cancel the child, and
-//! stamp every still-running subagent `failed` — the "subagents die after
-//! ~20 minutes and can't be resumed" report.
-
 use std::sync::{Arc, Once};
 use std::time::Duration;
 
@@ -25,15 +16,11 @@ use zeron_proto::{
 
 const CHAT: &str = "chat-subagent-reap";
 const SPAWN: &str = "toolu_spawn";
-/// Idle-reaper window for every test in this file (process-global env knob,
-/// set once before any engine assembles).
 const IDLE_MS: u64 = 400;
 
 fn init_env() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
-        // SAFETY: called before any engine (and thus any reader of the var)
-        // exists in this test process; all tests share the one value.
         unsafe { std::env::set_var("ZERON_SESSION_IDLE_MS", IDLE_MS.to_string()) };
     });
 }
@@ -79,13 +66,9 @@ fn tagged(event: AgentEvent) -> AgentEvent {
     }
 }
 
-/// Feed-by-hand harness (see turn_quiesce.rs): the test pushes events through
-/// a channel. The stream ends when the engine cancels the run, like a reaped
-/// child's stdout closing.
 struct FeedHarness {
     main_prompt: String,
     feed: Mutex<Option<mpsc::UnboundedReceiver<AgentEvent>>>,
-    /// The main run's turn control, for a test to report background work.
     turn: Arc<std::sync::Mutex<Option<zeron_harness::TurnControl>>>,
 }
 
@@ -185,9 +168,6 @@ where
     }
 }
 
-/// A parked session: the parent spawned a background subagent and finished
-/// its turn. The returned feed pushes further (tagged) harness events; it
-/// closes when the engine reaps the run.
 struct Parked {
     core: EngineCore,
     feed: mpsc::UnboundedSender<AgentEvent>,
@@ -258,9 +238,6 @@ async fn park_after_spawn() -> Parked {
     }
 }
 
-/// A parked session's background work keeps a Cloud machine awake: it counts
-/// in the heartbeat and declines the sleep, since stopping the engine would
-/// end the work. Once it settles, the machine may sleep.
 #[tokio::test]
 async fn background_work_holds_a_machine_awake() {
     let Parked {
@@ -282,19 +259,14 @@ async fn background_work_holds_a_machine_awake() {
     core.sessions.shutdown().await;
 }
 
-/// The subagent keeps working for several idle windows, then finishes. It
-/// must finish `Done`, not be reaped mid-flight as `Failed`; once it settles,
-/// the parked session is reaped as usual, counted from its last activity.
 #[tokio::test]
 async fn reaper_spares_a_parked_session_with_a_live_subagent() {
     let Parked {
         core, feed, _dir, ..
     } = park_after_spawn().await;
 
-    // The subagent works on, well past the idle window, with the parent parked.
     let started = tokio::time::Instant::now();
     while started.elapsed() < Duration::from_millis(IDLE_MS * 4) {
-        // A reaped run drops the receiver; the chip assertion below reports it.
         let _ = feed.send(tagged(AgentEvent::TextDelta {
             text: "still digging. ".into(),
         }));
@@ -313,17 +285,12 @@ async fn reaper_spares_a_parked_session_with_a_live_subagent() {
         "the idle reaper killed a live background subagent"
     );
 
-    // Settled: nothing is using the child any more, so the ordinary window
-    // (from the subagent's last event, not the long-past park) ends it.
     wait_for(|| feed.is_closed(), "reap after the subagent settled").await;
     assert_eq!(chip_status(&core), Some(SubagentStatus::Done));
 
     core.sessions.shutdown().await;
 }
 
-/// A subagent whose terminal signal never arrives must not pin the child
-/// forever: the stretched window (8x the idle window) still reaps it, and the
-/// reap stamps the lost subagent `Failed`.
 #[tokio::test]
 async fn reaper_still_ends_a_session_whose_subagent_went_silent() {
     let Parked {
@@ -340,12 +307,10 @@ async fn reaper_still_ends_a_session_whose_subagent_went_silent() {
     )
     .await;
 
-    // Past the plain idle window, the open sink still holds the reaper off...
     tokio::time::sleep(Duration::from_millis(IDLE_MS * 3)).await;
     assert!(!feed.is_closed(), "reaped a subagent inside its window");
     assert_eq!(chip_status(&core), Some(SubagentStatus::Running));
 
-    // ...but not forever.
     wait_for(|| feed.is_closed(), "reap of the silent subagent").await;
     wait_for(
         || chip_status(&core) == Some(SubagentStatus::Failed),

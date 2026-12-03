@@ -1,18 +1,3 @@
-//! `mcp-proxy`: Zeron's MCP tools on stdio for an agent that only speaks
-//! stdio MCP, forwarded to the engine's own HTTP endpoint ([`crate::http`]).
-//!
-//! It is what an agent's run starts in place of a whole `zeron mcp` server:
-//! no async runtime, no engine client, no state beyond the calls in flight —
-//! std only, a thread per call — so it stays a couple of MB resident. Each
-//! line from the agent is POSTed on its own connection with the run's token
-//! (`ZERON_MCP_TOKEN`) to `ZERON_MCP_URL`; whatever comes back (one JSON
-//! object, or an SSE stream of progress and then the response) is written
-//! back as lines. Once the agent has initialized, a `subscriptions/listen`
-//! stream brings tool-list changes, as the stdio server sent them.
-//!
-//! A call the endpoint can't take (the engine restarted and the run's token
-//! went with it) is answered with an error, never left hanging.
-
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::{Arc, Mutex};
@@ -20,27 +5,16 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
-/// The modern revision the change stream is opened with.
 const LISTEN_VERSION: &str = "2026-07-28";
-/// Connect timeout for loopback MCP HTTP requests.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-/// Write timeout so a stalled socket cannot wedge a worker thread forever.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
-/// Handshake read timeout for `initialize` and `notifications/initialized`.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
-/// Maximum length for negotiated HTTP header values (`Mcp-Session-Id`, `MCP-Protocol-Version`).
 const MAX_HEADER_VALUE_LEN: usize = 256;
-/// Maximum byte length of a single HTTP status/header line.
 const MAX_HEADER_LINE_BYTES: usize = 16 * 1024;
-/// Maximum aggregate byte length of HTTP status + header lines.
 const MAX_HEADER_TOTAL_BYTES: usize = 64 * 1024;
-/// Maximum byte length of a chunk-size framing line.
 const MAX_CHUNK_LINE_BYTES: usize = 4 * 1024;
-/// Maximum byte length of a non-SSE JSON response body or single SSE event/line.
 const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 
-/// Reject control characters, CR/LF, NUL, or empty/oversized strings before
-/// interpolating a server-supplied value into a raw HTTP/1.1 header.
 fn is_valid_header_value(val: &str) -> bool {
     !val.is_empty()
         && val.len() <= MAX_HEADER_VALUE_LEN
@@ -51,12 +25,7 @@ fn is_valid_header_value(val: &str) -> bool {
 struct SessionSnapshot {
     session_id: Option<String>,
     protocol_version: Option<String>,
-    /// Monotonic generation incremented whenever a session is established or
-    /// replaced, so a late response from an older generation cannot roll back
-    /// `session_id`.
     generation: u64,
-    /// True once a live session returned 404 and recovery has not yet succeeded,
-    /// so later calls still attempt recovery instead of wedging without a session id.
     needs_reinit: bool,
 }
 
@@ -99,7 +68,6 @@ impl Endpoint {
         Self::parse(&url, token)
     }
 
-    /// `http://host:port/path` — loopback only.
     fn parse(url: &str, token: String) -> anyhow::Result<Self> {
         let rest = url
             .strip_prefix("http://")
@@ -126,7 +94,6 @@ impl Endpoint {
         })
     }
 
-    /// Only Zeron's own `/mcp` endpoint serves 2026 `subscriptions/listen`.
     fn should_listen_for_changes(&self) -> bool {
         self.path == "/mcp"
     }
@@ -187,11 +154,6 @@ impl Endpoint {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(body.to_owned());
     }
 
-    /// Build a replacement session privately (`initialize` + validated
-    /// `notifications/initialized`) under one absolute handshake deadline
-    /// without clearing the live session state until the full handshake
-    /// succeeds, then atomically publish it with a bumped generation and
-    /// release `reinit_lock` before callers retry.
     fn recover_expired_session(&self, expired_sid: Option<&str>) -> bool {
         let _guard = self
             .reinit_lock
@@ -199,7 +161,6 @@ impl Endpoint {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let snap = self.session_snapshot();
         if !snap.needs_reinit && snap.session_id.as_deref() != expired_sid {
-            // Another worker already recovered and published a fresh session.
             return snap.session_id.is_some();
         }
         let init_body = self
@@ -215,7 +176,6 @@ impl Endpoint {
             .and_then(|v| v.get("id").cloned());
         let deadline = std::time::Instant::now() + HANDSHAKE_TIMEOUT;
 
-        // Step 1: Send fresh `initialize` privately (no session / protocol headers, no shared mutation).
         let reply = match self.post_raw(&init_body, None, None, &[], Some(deadline)) {
             Ok(r) if r.status == 200 => r,
             _ => {
@@ -253,8 +213,6 @@ impl Endpoint {
             return false;
         }
 
-        // Step 2: Send `notifications/initialized` using ONLY the private candidate session,
-        // under the SAME absolute handshake deadline, and verify HTTP 2xx before publishing.
         let initialized_body = self
             .initialized_body
             .lock()
@@ -269,9 +227,6 @@ impl Endpoint {
             Some(deadline),
         ) {
             Ok(notif_reply) if (200..300).contains(&notif_reply.status) => {
-                // Validate the notification response body through its framing
-                // boundary (including `text/event-stream` replies with declared
-                // Content-Length or chunked framing) before publishing readiness.
                 messages_until_deadline(notif_reply, None, Some(deadline), |_| {}).is_ok()
             }
             _ => false,
@@ -281,9 +236,6 @@ impl Endpoint {
             return false;
         }
 
-        // Step 3: Atomically publish the validated replacement session with a
-        // bumped generation so slower in-flight responses from the expired
-        // session cannot overwrite it.
         let mut st = self
             .session
             .lock()
@@ -295,7 +247,6 @@ impl Endpoint {
         true
     }
 
-    /// POST `body` using the current published session headers.
     fn post(&self, body: &str, extra: &[(&str, String)]) -> std::io::Result<Reply> {
         self.post_with_deadline(body, extra, None, false)
     }
@@ -386,10 +337,6 @@ impl Endpoint {
     }
 }
 
-/// A `TcpStream` wrapper that refreshes read/write timeouts against an
-/// absolute deadline before EVERY underlying syscall so trickled or
-/// fragmented headers, chunk framing, or partial lines cannot outlast the
-/// handshake deadline.
 struct DeadlineStream {
     stream: TcpStream,
     deadline: Option<std::time::Instant>,
@@ -423,7 +370,6 @@ impl Write for DeadlineStream {
     }
 }
 
-/// Read one `\n`-terminated UTF-8 line capped at `max_bytes`.
 fn read_bounded_line<R: BufRead + ?Sized>(
     reader: &mut R,
     out: &mut String,
@@ -482,11 +428,6 @@ struct Reply {
     body: Box<dyn BufRead + Send>,
 }
 
-/// Parse an HTTP/1.x status line strictly per RFC 9112 §4:
-/// `status-line = ("HTTP/1.0" / "HTTP/1.1") SP 3DIGIT SP [ *( HTAB / SP / VCHAR / obs-text ) ]`
-/// Rejects malformed versions, non-SP delimiters (including missing trailing
-/// SP when the reason phrase is empty), non-3-digit codes, stray CR, or
-/// garbage tokens that could otherwise spoof a 2xx handshake reply.
 fn parse_http1_status_line(raw_line: &str) -> std::io::Result<u16> {
     let trimmed = raw_line
         .strip_suffix('\n')
@@ -522,15 +463,12 @@ fn parse_http1_status_line(raw_line: &str) -> std::io::Result<u16> {
             format!("HTTP status code out of range: {status}"),
         ));
     }
-    // RFC 9112 §4 requires SP after the 3-digit status-code even when the
-    // optional reason-phrase is empty.
     if bytes.len() < 4 || bytes[3] != b' ' {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             format!("missing or malformed delimiter after HTTP status code: {raw_line:?}"),
         ));
     }
-    // RFC 9112 §4 reason-phrase = 1*( HTAB / SP / VCHAR / obs-text )
     if !bytes[4..]
         .iter()
         .all(|&b| b == b'\t' || b == b' ' || (0x21..=0x7e).contains(&b) || b >= 0x80)
@@ -673,8 +611,6 @@ fn read_reply<R: Read + Send + 'static>(stream: R) -> std::io::Result<Reply> {
     })
 }
 
-/// A `Content-Length`-delimited body that returns `UnexpectedEof` if the peer
-/// closes early before sending all declared bytes.
 struct ExactLength<R> {
     inner: R,
     remaining: u64,
@@ -709,8 +645,6 @@ enum ChunkState {
     Done,
 }
 
-/// A `Transfer-Encoding: chunked` body, decoded strictly through chunk lengths,
-/// chunk-data CRLF delimiters, terminating `0\r\n` chunk, and RFC 9110 trailers.
 struct Chunked<R> {
     inner: R,
     state: ChunkState,
@@ -867,17 +801,10 @@ impl<R: BufRead> Read for Chunked<R> {
     }
 }
 
-/// Every JSON-RPC message in a reply, in order, to `each`.
 fn messages(reply: Reply, each: impl FnMut(Value)) -> std::io::Result<()> {
     messages_until_deadline(reply, None, None, each)
 }
 
-/// Like [`messages`], but:
-/// - when `stop_on_id` is `Some(id)`, stops reading an SSE stream as soon as
-///   the JSON-RPC response matching `id` (with no `method`) is delivered;
-/// - when `deadline` is `Some(dl)`, enforces `dl` across every read (via the
-///   underlying [`DeadlineStream`] and loop checks) so fragmented lines or
-///   periodic SSE keep-alives cannot extend the handshake past its deadline.
 fn messages_until_deadline(
     reply: Reply,
     stop_on_id: Option<&Value>,
@@ -886,9 +813,6 @@ fn messages_until_deadline(
 ) -> std::io::Result<()> {
     let mut body = reply.body;
     if !reply.event_stream {
-        // Accumulate raw bytes up to `MAX_BODY_BYTES` before UTF-8 decoding so
-        // multi-byte Unicode sequences split across 4 KiB read boundaries are
-        // never corrupted or rejected.
         let mut bytes = Vec::new();
         let mut buf = [0u8; 4096];
         loop {
@@ -914,8 +838,6 @@ fn messages_until_deadline(
         }
         return Ok(());
     }
-    // SSE: `data:` lines make an event; a blank line ends it; `:` lines are
-    // comments (keep-alives).
     let mut data = String::new();
     let mut line = String::new();
     loop {
@@ -972,10 +894,6 @@ fn failure(id: Value, message: String) -> Value {
     json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32603, "message": message } })
 }
 
-/// Forward one request; its reply (or an error) goes to `out`.
-/// On HTTP 404 when a tracked `Mcp-Session-Id` expired (or after an earlier
-/// recovery failure), transparently builds a replacement session privately,
-/// publishes it, and retries once.
 fn forward_request(endpoint: &Endpoint, out: &Out, id: Value, method: &str, line: &str) {
     let _ = forward_request_with_deadline(endpoint, out, id, method, line, None);
 }
@@ -996,7 +914,6 @@ fn forward_request_with_deadline(
     });
     let stop_on_id = is_initialize.then_some(&id);
 
-    // If a prior recovery failed, recover before issuing this request.
     let snap = endpoint.session_snapshot();
     if !is_initialize && snap.needs_reinit {
         let _ = endpoint.recover_expired_session(snap.session_id.as_deref());
@@ -1057,8 +974,6 @@ fn forward_request_with_deadline(
     succeeded
 }
 
-/// Tool-list changes, while the agent runs: a `subscriptions/listen`
-/// stream, reopened when it drops, until the endpoint refuses the token.
 fn listen_for_changes(endpoint: Endpoint, out: Out) {
     let body = json!({
         "jsonrpc": "2.0",
@@ -1087,7 +1002,6 @@ fn listen_for_changes(endpoint: Endpoint, out: Out) {
                     if message.get("method").and_then(Value::as_str)
                         == Some("notifications/tools/list_changed")
                     {
-                        // As the stdio server sent it: no subscription tag.
                         write_line(
                             &out,
                             &json!({ "jsonrpc": "2.0", "method": "notifications/tools/list_changed" }),
@@ -1095,7 +1009,6 @@ fn listen_for_changes(endpoint: Endpoint, out: Out) {
                     }
                 });
             }
-            // The run is over (or never was): nothing more will change.
             Ok(reply) if reply.status == 401 || reply.status == 403 => return,
             _ => {}
         }
@@ -1104,7 +1017,6 @@ fn listen_for_changes(endpoint: Endpoint, out: Out) {
     }
 }
 
-/// Run until stdin closes.
 pub fn run() -> anyhow::Result<()> {
     let endpoint = Endpoint::from_env()?;
     let out: Out = Arc::new(Mutex::new(Box::new(std::io::stdout())));
@@ -1147,10 +1059,6 @@ fn run_stdio<R: BufRead>(
         match (id, method) {
             (Some(id), Some(method)) => {
                 if method == "initialize" {
-                    // Run `initialize` synchronously under ONE absolute handshake
-                    // deadline carried through `notifications/initialized` so the
-                    // negotiated session id and protocol version are captured
-                    // before any subsequent notification or `tools/list` runs.
                     let dl = std::time::Instant::now() + handshake_timeout;
                     handshake_deadline = Some(dl);
                     endpoint.remember_init(&body);
@@ -1176,16 +1084,9 @@ fn run_stdio<R: BufRead>(
                     let dl = handshake_deadline
                         .take()
                         .unwrap_or_else(|| std::time::Instant::now() + handshake_timeout);
-                    // Send `notifications/initialized` synchronously under the same
-                    // absolute handshake deadline and REQUIRE HTTP 2xx (and clean
-                    // finite body completion) before entering the ready state or
-                    // starting the change listener.
                     let notif_res = endpoint.post_with_deadline(&body, &[], Some(dl), false);
                     let handshake_err = match notif_res {
                         Ok(reply) if (200..300).contains(&reply.status) => {
-                            // Always validate the response body through its
-                            // framing boundary (even when labeled
-                            // `text/event-stream`) before declaring readiness.
                             messages_until_deadline(reply, None, Some(dl), |_| {})
                                 .err()
                                 .map(|e| format!("reading notifications/initialized body: {e}"))
@@ -1207,13 +1108,11 @@ fn run_stdio<R: BufRead>(
                         std::thread::spawn(move || listen_for_changes(listen, out));
                     }
                 } else {
-                    // Cancels and the like: the endpoint answers 202.
                     std::thread::spawn(move || {
                         let _ = endpoint.post(&body, &[]).map(|reply| messages(reply, |_| {}));
                     });
                 }
             }
-            // A response to a server request: the endpoint sends none.
             _ => {}
         }
     }
@@ -1275,7 +1174,6 @@ mod tests {
                 let mut line = String::new();
                 let mut content_length = 0usize;
                 let mut incoming_sid = None;
-                // Request line
                 reader.read_line(&mut line).unwrap();
                 loop {
                     line.clear();
@@ -1322,7 +1220,6 @@ mod tests {
             "tok".into(),
         )
         .unwrap();
-        // Cloned endpoints share the tracked session id, as spawned threads do.
         let cloned = endpoint.clone();
 
         let r1 = endpoint.post(r#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#, &[]).unwrap();
@@ -1358,11 +1255,6 @@ mod tests {
         let seen = Arc::new(Mutex::new(Vec::<(String, Option<String>, Option<String>)>::new()));
         let recorded = seen.clone();
         let server = std::thread::spawn(move || {
-            // 1. initial initialize -> sess-old + protocolVersion 2025-06-18
-            // 2. tools/call with sess-old -> 404 Session Expired
-            // 3. replay initialize (no session id) -> sess-new
-            // 4. replay notifications/initialized with sess-new -> 202
-            // 5. retry tools/call with sess-new + MCP-Protocol-Version -> 200 OK
             for step in 0..5 {
                 let (mut stream, _) = listener.accept().unwrap();
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
@@ -1463,21 +1355,18 @@ mod tests {
         let endpoint = Endpoint::parse("http://127.0.0.1:4321/mcp/server/linear", "tok".into()).unwrap();
         endpoint.set_session_id_if_gen("sess-A".into(), 0, true);
         assert_eq!(endpoint.current_session_id().as_deref(), Some("sess-A"));
-        // Simulate a 404 recovery publishing sess-B at generation 1.
         {
             let mut st = endpoint.session.lock().unwrap();
             st.session_id = Some("sess-B".into());
             st.generation = 1;
             st.needs_reinit = false;
         }
-        // A slower response that started in generation 0 echoing sess-A MUST NOT overwrite sess-B.
         endpoint.set_session_id_if_gen("sess-A".into(), 0, false);
         assert_eq!(endpoint.current_session_id().as_deref(), Some("sess-B"));
     }
 
     #[test]
     fn initial_handshake_rejects_non_2xx_initialized_and_enforces_deadline_across_keepalives() {
-        // Case 1: notifications/initialized returns 500 -> proxy refuses ready state & returns error.
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
         let seen_methods = Arc::new(Mutex::new(Vec::<String>::new()));
@@ -1538,7 +1427,6 @@ mod tests {
             "tools/list must never be forwarded after notifications/initialized fails"
         );
 
-        // Case 2: periodic SSE keepalives during initialize cannot extend past the single deadline.
         let listener2 = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let port2 = listener2.local_addr().unwrap().port();
         let srv2 = std::thread::spawn(move || {
@@ -1598,9 +1486,6 @@ mod tests {
 
     #[test]
     fn json_reply_preserves_multibyte_unicode_split_across_4kib_boundary() {
-        // Place a 2-byte UTF-8 character (`é` = 0xC3 0xA9) and a 4-byte emoji
-        // (`🚀` = 0xF0 0x9F 0x9A 0x80) right across byte 4096 so a naive
-        // per-chunk `from_utf8` fails while whole-body decoding succeeds.
         let prefix = "a".repeat(4070);
         let payload = json!({
             "jsonrpc": "2.0",
@@ -1627,8 +1512,6 @@ mod tests {
 
     #[test]
     fn fragmented_partial_line_and_oversized_header_respect_deadline_and_caps() {
-        // Case 1: Server trickles 1 byte every 40ms with no newline -> must hit
-        // the 250ms absolute handshake deadline promptly instead of outlasting it.
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
         let srv = std::thread::spawn(move || {
@@ -1672,7 +1555,6 @@ mod tests {
         );
         let _ = srv.join();
 
-        // Case 2: Oversized single HTTP header line (> 16 KiB) is rejected.
         let huge_header = format!(
             "HTTP/1.1 200 OK\r\nX-Huge: {}\r\n\r\n",
             "x".repeat(MAX_HEADER_LINE_BYTES + 100)
@@ -1680,13 +1562,8 @@ mod tests {
         assert!(read_reply(std::io::Cursor::new(huge_header.into_bytes())).is_err());
     }
 
-    /// Finding #19 (Round 4): truncated HTTP response headers, truncated
-    /// `Content-Length` bodies, and truncated/malformed chunked framing (including
-    /// missing terminating chunk or trailers) MUST return `UnexpectedEof` /
-    /// `InvalidData` rather than cleanly completing an initialized handshake.
     #[test]
     fn truncated_http_headers_and_chunked_bodies_fail_with_unexpected_eof() {
-        // 1. Truncated status line or headers without terminating empty line.
         for bad in [
             "HTTP/1.1 200 OK",
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n",
@@ -1698,14 +1575,11 @@ mod tests {
             assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof, "{bad:?}");
         }
 
-        // 2. Truncated Content-Length body.
         let trunc_cl = b"HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\nshort".to_vec();
         let reply = read_reply(std::io::Cursor::new(trunc_cl)).unwrap();
         let err = messages(reply, |_| {}).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
 
-        // 3. Truncated chunked bodies: missing terminating `0\r\n\r\n`, mid-chunk EOF,
-        //    missing chunk CRLF, and truncated trailers.
         for bad_chunked in [
             "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n",
             "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhel",
@@ -1723,7 +1597,6 @@ mod tests {
             );
         }
 
-        // 4. Malformed chunk framing (bare LF, bad chunk delimiter, invalid trailer).
         for malformed in [
             "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\n\n",
             "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}XX0\r\n\r\n",
@@ -1738,7 +1611,6 @@ mod tests {
             );
         }
 
-        // 5. Valid chunked JSON reply with valid trailer succeeds cleanly.
         let valid = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n25\r\n{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n\r\n0\r\nX-Check: ok\r\n\r\n";
         let reply = read_reply(std::io::Cursor::new(valid.as_bytes().to_vec())).unwrap();
         let mut seen = Vec::new();
@@ -1746,7 +1618,6 @@ mod tests {
         assert_eq!(seen.len(), 1);
         assert_eq!(seen[0]["id"], 1);
 
-        // 6. Finding #8 (Round 5): invalid/conflicting framing headers MUST be rejected.
         for bad_headers in [
             "HTTP/1.1 200 OK\r\nContent-Length: abc\r\n\r\n",
             "HTTP/1.1 200 OK\r\nContent-Length: -5\r\n\r\n",
@@ -1756,7 +1627,6 @@ mod tests {
             "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n",
             "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 0\r\n\r\n",
             "HTTP/1.1 200 OK\r\nBrokenHeaderWithoutColon\r\n\r\n",
-            // Finding #10 (Round 6): strict HTTP/1.x status-line grammar.
             "GARBAGE 200 OK\r\nContent-Length: 0\r\n\r\n",
             "HTTP/2 200 OK\r\nContent-Length: 0\r\n\r\n",
             " HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n",
@@ -1778,7 +1648,6 @@ mod tests {
                 "expected InvalidData for {bad_headers:?}"
             );
         }
-        // Valid HTTP/1.0 and empty-reason HTTP/1.1 (with required trailing SP) status lines parse cleanly.
         for valid in [
             "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n",
             "HTTP/1.1 202 \r\nContent-Length: 0\r\n\r\n",
@@ -1788,9 +1657,6 @@ mod tests {
             assert!((200..300).contains(&reply.status));
         }
 
-        // 7. Finding #8 (Round 5): public startup path (`run_stdio`) MUST reject
-        //    a truncated finite `notifications/initialized` response even when
-        //    labeled `Content-Type: text/event-stream`.
         for notif_wire in [
             "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 32\r\n\r\ndata: partial",
             "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n",

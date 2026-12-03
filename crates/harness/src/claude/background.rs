@@ -1,21 +1,3 @@
-//! Claude's background shells, from the frames that describe them.
-//!
-//! `background_tasks_changed` is the authority: every task the session holds
-//! now, agents and shells alike (live-verified 2.1.312). Shells are
-//! `task_type: "local_bash"` — `Bash` with `run_in_background`, a foreground
-//! command moved to the background, and `Monitor` watches. The roster names a
-//! task and its description only, so the rest is joined in from the frames
-//! around it:
-//!
-//! - `task_started` pairs the task id with the `tool_use_id` that spawned it;
-//! - that tool_use's `input.command` is what it runs;
-//! - the tool_result says where its output goes ("Output is being written
-//!   to: <path>"), a file in the session's `tasks/` folder named after the
-//!   task id — so a task whose result never said it (one backgrounded later)
-//!   is found in the same folder.
-//!
-//! Background agents are subagents: their chips show them, not this list.
-
 use std::collections::HashMap;
 use std::path::PathBuf;
 
@@ -25,13 +7,8 @@ use zeron_proto::BackgroundTask;
 
 use super::wire::{Frame, MessageFrame, SystemFrame};
 
-/// Tool calls remembered for their command until a task claims them. A
-/// session runs many foreground commands that never become tasks.
 const MAX_COMMANDS: usize = 256;
 
-/// The roster's background agents (`task_type: "local_agent"`), oldest
-/// first: each reports back when it ends, waking the agent. Other kinds the
-/// CLI may add aren't assumed to.
 pub(super) fn agents(tasks: Option<&[Value]>) -> Vec<zeron_proto::WaitingOn> {
     tasks
         .into_iter()
@@ -52,15 +29,10 @@ pub(super) fn agents(tasks: Option<&[Value]>) -> Vec<zeron_proto::WaitingOn> {
 
 #[derive(Default)]
 pub(super) struct BackgroundShells {
-    /// Shell-capable tool_use id → its command, oldest first.
     commands: Vec<(String, String)>,
-    /// Task id → the tool_use that started it.
     spawned_by: HashMap<String, String>,
-    /// Tool_use id → the output file its result named.
     output_files: HashMap<String, PathBuf>,
-    /// The session's task-output folder, once any result named a file in it.
     tasks_dir: Option<PathBuf>,
-    /// The roster's shells, in the order they appeared.
     listed: Vec<Listed>,
 }
 
@@ -71,7 +43,6 @@ struct Listed {
 }
 
 impl BackgroundShells {
-    /// Take one frame in. True when the listed shells changed.
     pub fn observe(&mut self, frame: &Frame) -> bool {
         match frame {
             Frame::Assistant(message) => {
@@ -135,8 +106,6 @@ impl BackgroundShells {
                     system.tool_use_id.as_deref().filter(|t| !t.is_empty()),
                 ) {
                     self.spawned_by.insert(task.to_owned(), tool.to_owned());
-                    // The roster usually lists a task before its start
-                    // arrives (live 2.1.312): only now is its command known.
                     return self.listed.iter().any(|l| l.id == task);
                 }
                 false
@@ -181,7 +150,6 @@ impl BackgroundShells {
                     .collect();
                 true
             }
-            // A task's end is final: forget what joined it.
             "task_notification" => {
                 if let Some(tool) = system
                     .task_id
@@ -197,7 +165,6 @@ impl BackgroundShells {
         }
     }
 
-    /// The listed shells, oldest first.
     pub fn tasks(&self) -> Vec<BackgroundTask> {
         self.listed
             .iter()
@@ -214,7 +181,6 @@ impl BackgroundShells {
                         .clone()
                         .or_else(|| listed.description.clone())
                         .unwrap_or_else(|| "Background command".to_owned()),
-                    // Only worth a line of its own beside the command.
                     description: listed.description.clone().filter(|_| command.is_some()),
                     started_at: listed.since,
                 }
@@ -222,7 +188,6 @@ impl BackgroundShells {
             .collect()
     }
 
-    /// Where each listed shell's output can be read, when known.
     pub fn output_files(&self) -> Vec<(String, PathBuf)> {
         self.listed
             .iter()
@@ -243,7 +208,6 @@ impl BackgroundShells {
     }
 }
 
-/// A tool_result's text, whether a plain string or text blocks.
 fn result_text(content: Option<&Value>) -> Option<String> {
     match content? {
         Value::String(text) => Some(text.clone()),
@@ -258,12 +222,10 @@ fn result_text(content: Option<&Value>) -> Option<String> {
     }
 }
 
-/// The output file a background command's result names.
 fn output_file(text: &str) -> Option<PathBuf> {
     const MARKER: &str = "Output is being written to: ";
     let rest = &text[text.find(MARKER)? + MARKER.len()..];
     let path = rest.lines().next()?;
-    // The sentence ends after the path; a path itself ends `.output`.
     let path = match path.find(".output") {
         Some(end) => &path[..end + ".output".len()],
         None => path.split_whitespace().next()?.trim_end_matches('.'),
@@ -276,8 +238,6 @@ mod tests {
     use super::*;
     use crate::claude::wire::parse_frame;
 
-    /// Frames from a live 2.1.312 session: a background loop, a foreground
-    /// command alongside it, then TaskStop.
     const LIVE: &[&str] = &[
         r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_bg","name":"Bash","input":{"command":"for i in 1 2 3 4 5 6; do echo tick $i; sleep 2; done","description":"Run six-tick loop in background","run_in_background":true}}]}}"#,
         r#"{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"bn8lafmo7","run_id":"0mvryljj2-ee0442c8","task_type":"local_bash","description":"Run six-tick loop in background"}]}"#,
@@ -319,7 +279,6 @@ mod tests {
             )]
         );
 
-        // Stopped: the roster empties, and so does the list.
         assert!(feed(
             &mut shells,
             &[r#"{"type":"system","subtype":"background_tasks_changed","tasks":[]}"#]

@@ -1,26 +1,3 @@
-//! The themes Zeron's window can wear, and the one chosen for each scheme,
-//! as both the window (apps/zgx/src/themes.rs) and the engine's theme tools
-//! (crates/engine/src/plugins/themes.rs) read and write them. A theme is
-//! data: a palette for light, for dark or both. It never carries code.
-//!
-//! Three kinds are listed:
-//! - Zeron's built-in themes (`builtin_registry`): each family's first light
-//!   and first dark together, any other variant on its own;
-//! - a template's own `theme.luau`, read as data ([`crate::luau_data`]);
-//! - yours, in `<data>/theme-library.json`: VS Code themes imported, and
-//!   themes made from palettes. Only these can be changed or deleted.
-//!
-//! What's chosen is one theme for light and one for dark, in
-//! `<data>/theme-choice.json`. A slot with nothing chosen wears the running
-//! template's own theme, else Zeron's.
-//!
-//! A [`Palette`] is the shape the window's mapping (`ds/palettes`) wears, and
-//! the shape the tools take: surfaces, inks, accent and tones, code colours
-//! and, if given, the terminal's. The window keeps every palette legible,
-//! moving an ink that reads too faint toward black or white; [`legibility`]
-//! says which it moves, as the window does (checked against it by the app's
-//! tests).
-
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -34,48 +11,32 @@ use crate::{
     builtin_registry,
 };
 
-/// The schemes a theme can have, in the order its variants are listed.
 pub const SCHEMES: [&str; 2] = ["light", "dark"];
-/// Where the choice is kept, in the engine's data dir.
 pub const CHOICE_FILE: &str = "theme-choice.json";
-/// The templates folder, in the engine's data dir.
 pub const TEMPLATES_DIR: &str = "templates";
-/// A template's own theme, at its folder's root.
 pub const TEMPLATE_THEME_FILE: &str = "theme.luau";
-/// The code colours a palette carries, in order.
 pub const SYNTAX: [&str; 12] = [
     "comment", "keyword", "string", "number", "type", "function", "property", "variable",
     "punctuation", "tag", "attribute", "invalid",
 ];
-/// The terminal's sixteen colours, in order.
 pub const ANSI: [&str; 16] = [
     "black", "red", "green", "yellow", "blue", "magenta", "cyan", "white", "bright black",
     "bright red", "bright green", "bright yellow", "bright blue", "bright magenta", "bright cyan",
     "bright white",
 ];
-/// The longest name a theme takes.
 pub const MAX_NAME: usize = 80;
-/// The largest VS Code theme taken inline.
 pub const MAX_VSCODE_BYTES: usize = 1024 * 1024;
 
 const REQUIRED: [&str; 9] = [
     "background", "raised", "text", "muted", "faint", "accent", "danger", "warning", "success",
 ];
 const OPTIONAL: [&str; 3] = ["shell", "card", "terminal"];
-/// Fields a palette read back carries that say what it is, not its colours:
-/// taken as they come back and ignored.
 const LABELS: [&str; 4] = ["id", "name", "kind", "entry"];
 
-// ── Palettes ────────────────────────────────────────────────────────────────
-
-/// A scheme's colours, as the window wears them.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Palette {
-    /// The window.
     pub background: Color,
-    /// Raised things: a chip, a selected row, a menu's lift.
     pub raised: Color,
-    /// Body text, quieter text, the faintest text.
     pub text: Color,
     pub muted: Color,
     pub faint: Color,
@@ -83,18 +44,14 @@ pub struct Palette {
     pub danger: Color,
     pub warning: Color,
     pub success: Color,
-    /// The [`SYNTAX`] colours, in order.
     pub syntax: [Color; 12],
-    /// The chrome (sidebar, title bar) and a card; the window's where absent.
     pub shell: Option<Color>,
     pub card: Option<Color>,
-    /// The terminal's background and its [`ANSI`] colours.
     pub terminal: Option<Color>,
     pub ansi: Option<[Color; 16]>,
 }
 
 impl Palette {
-    /// A variant's palette.
     pub fn of(variant: &ThemeVariant) -> Self {
         let c = &variant.colors;
         Self {
@@ -115,9 +72,6 @@ impl Palette {
         }
     }
 
-    /// Read from JSON, every problem said (`at` names it: `dark`). Colours are
-    /// `#rrggbb` or `#rrggbbaa` (`#rgb` too); `id`, `name`, `kind` and
-    /// `entry` (what a palette read back carries) are ignored.
     pub fn from_json(value: &Json, at: &str) -> std::result::Result<Self, Vec<String>> {
         let Some(map) = value.as_object() else {
             return Err(vec![format!("`{at}` must be a palette: an object of colours.")]);
@@ -208,9 +162,6 @@ impl Palette {
         })
     }
 
-    /// As JSON, the window's shape and the tools': the palette's colours,
-    /// labelled with its variant's `id`, `name` and `kind` and the theme it's
-    /// under (`entry`) where given.
     pub fn to_json(&self, labels: Option<(&str, &str, &str, &str)>) -> Json {
         let hex = |c: Color| json!(c.to_string());
         let mut out = Map::new();
@@ -237,9 +188,6 @@ impl Palette {
         Json::Object(out)
     }
 
-    /// The variant this palette makes: what it doesn't say grown from it
-    /// (hairlines and washes from the text's ink, the terminal's colours
-    /// from the tones), so reading it back gives these colours again.
     pub fn variant(&self, family_id: &str, id: &str, name: &str, appearance: Appearance) -> ThemeVariant {
         let bg = self.background;
         let over = |c: Color, alpha: f32| c.with_alpha(alpha).blend_over(bg);
@@ -274,7 +222,6 @@ impl Palette {
             diff_hunk: self.accent,
         };
         let mut accent = AccentRoles::derive(self.accent, appearance, bg);
-        // (As given: the window keeps it legible as it wears it.)
         accent.primary = self.accent;
         let s = &self.syntax;
         let ansi = self.ansi.unwrap_or([
@@ -308,10 +255,6 @@ impl Palette {
     }
 }
 
-// ── Legibility: what the window moves ───────────────────────────────────────
-
-/// An ink the window moves to keep it legible: its role, the palette's
-/// colour, what's worn instead, and the contrast it's held to.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Fix {
     pub role: String,
@@ -326,8 +269,6 @@ impl Fix {
     }
 }
 
-/// Colours as `ds/palettes` does its sums: channels as numbers, rounded to a
-/// byte only when written, so the inks moved here are the window's.
 #[derive(Clone, Copy)]
 struct Ink(f64, f64, f64, f64);
 
@@ -377,8 +318,6 @@ fn least(ink: &str, unders: &[String]) -> f64 {
     unders.iter().map(|u| contrast(ink, u)).fold(f64::INFINITY, f64::min)
 }
 
-/// `c` moved toward black or white (whichever the first surface takes
-/// better) until it reads at `min` on every one of `unders`.
 fn ensure(c: &str, unders: &[String], min: f64) -> String {
     if least(c, unders) >= min {
         return c.to_string();
@@ -394,13 +333,6 @@ fn ensure(c: &str, unders: &[String], min: f64) -> String {
     target.to_string()
 }
 
-/// The inks the window moves to keep `palette` legible in `scheme`, as
-/// `ds/palettes.tokens` moves them: text on every surface (4.5:1, the
-/// faintest 3:1), fills on the window (3:1) and each tone's words on every
-/// surface (4.5:1), code's colours on the window and a card (4.5:1, comments
-/// and punctuation 3:1), a chart's colours on the window (3:1), and the
-/// terminal's sixteen ANSI colours on every surface (4.5:1; 3:1 the two that
-/// are the background's own shade).
 pub fn legibility(palette: &Palette, scheme: &str) -> Vec<Fix> {
     let dark = scheme != "light";
     let hex = |c: Color| c.to_string();
@@ -438,9 +370,6 @@ pub fn legibility(palette: &Palette, scheme: &str) -> Vec<Fix> {
             let c = ansi[if dark { i + 8 } else { i } - 1];
             fix(&format!("zeron.visual.series.{name}"), &hex(c), &window, 3.0);
         }
-        // The terminal's sixteen, on the window's surfaces as its inks: 3:1
-        // the two that are the background's own shade (black and bright
-        // black on dark, white and bright white on light), else 4.5:1.
         for (n, c) in ansi.iter().enumerate() {
             let dim = if dark { n == 0 || n == 8 } else { n == 7 || n == 15 };
             fix(&format!("terminal.ansi.{n}"), &hex(*c), &surfaces, if dim { 3.0 } else { 4.5 });
@@ -449,10 +378,6 @@ pub fn legibility(palette: &Palette, scheme: &str) -> Vec<Fix> {
     fixes
 }
 
-// ── Built in, templates' ────────────────────────────────────────────────────
-
-/// One built-in theme: its id (a family's, or a variant's own), its name and
-/// its variants (a light, a dark, or both).
 #[derive(Clone, Debug)]
 pub struct Builtin {
     pub id: String,
@@ -466,9 +391,6 @@ impl Builtin {
     }
 }
 
-/// Every built-in theme, in the shipping app's order (Zeron's first): each
-/// family's first light and first dark as one theme under the family's name,
-/// and each variant after those as a theme of its own, under its own name.
 pub fn builtin() -> Vec<Builtin> {
     let mut out = Vec::new();
     for family in &builtin_registry().families {
@@ -489,13 +411,10 @@ pub fn find_builtin(id: &str) -> Option<Builtin> {
     builtin().into_iter().find(|b| b.id == id)
 }
 
-/// Built-in theme `theme` chosen for every scheme it has.
 pub fn choice_of(theme: &Builtin) -> Choice {
     Choice { light: theme.variant(false).map(|v| v.id.clone()), dark: theme.variant(true).map(|v| v.id.clone()) }
 }
 
-/// A template's own theme: its `theme.luau` read as data (`{ name?, light?,
-/// dark? }`, each a palette), with the template's id and name.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TemplateTheme {
     pub template: String,
@@ -503,7 +422,6 @@ pub struct TemplateTheme {
     pub file: Json,
 }
 
-/// The id a template's theme is listed under.
 pub fn template_entry(template: &str) -> String {
     format!("template-{template}")
 }
@@ -512,10 +430,6 @@ fn template_variant(template: &str, scheme: &str) -> String {
     format!("template-{template}-{scheme}")
 }
 
-/// Each template's own theme in `templates` (`<data>/templates`): every
-/// folder of one (not Zeron's own, `.zeron`, nor any hidden one) with a
-/// manifest, its `theme.luau` read as data. One without a theme is listed
-/// with a null `file`.
 pub fn template_themes(templates: &Path) -> Vec<TemplateTheme> {
     let Ok(entries) = std::fs::read_dir(templates) else { return Vec::new() };
     let mut out = Vec::new();
@@ -537,8 +451,6 @@ pub fn template_themes(templates: &Path) -> Vec<TemplateTheme> {
     out
 }
 
-/// The template the window runs now (`<data>/templates/.active`), if not
-/// the default.
 pub fn running_template(templates: &Path) -> Option<String> {
     let id = read_small(&templates.join(".active"))?;
     let id = id.trim();
@@ -556,9 +468,6 @@ fn read_small(path: &Path) -> Option<String> {
     std::fs::read_to_string(path).ok()
 }
 
-/// A template's theme as listed: its palettes (each scheme its file has,
-/// named as the theme and labelled as its scheme) and its entry. None for a
-/// file with no palette.
 fn template_theme(t: &TemplateTheme) -> Option<(Vec<Json>, Json)> {
     let name = t.file["name"].as_str().filter(|n| !n.trim().is_empty()).unwrap_or(&t.name).to_string();
     let entry = template_entry(&t.template);
@@ -579,10 +488,6 @@ fn template_theme(t: &TemplateTheme) -> Option<(Vec<Json>, Json)> {
     Some((palettes, json!({ "id": entry, "name": name, "source": "template", "template": t.template, "variants": variants })))
 }
 
-// ── The choice ──────────────────────────────────────────────────────────────
-
-/// The theme chosen for each scheme: a variant's id, or none (the running
-/// template's own theme for it, else Zeron's).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Choice {
     pub light: Option<String>,
@@ -621,16 +526,12 @@ impl Choice {
     }
 }
 
-/// A variant's id as a choice keeps it: short, of the characters ids are
-/// made of.
 fn an_id(value: &str) -> Option<String> {
     let value = value.trim();
     let ok = !value.is_empty() && value.len() <= 128 && value.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
     ok.then(|| value.to_string())
 }
 
-/// What's chosen in `data_dir` (none where nothing is, or the file is
-/// unreadable).
 pub fn chosen(data_dir: &Path) -> Choice {
     let file: Json = read_small(&data_dir.join(CHOICE_FILE)).and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
     let pick = |scheme: &str| file[scheme].as_str().and_then(an_id);
@@ -642,8 +543,6 @@ pub fn save_choice(data_dir: &Path, choice: &Choice) -> Result<()> {
     write_atomically(&data_dir.join(CHOICE_FILE), &bytes).map_err(|e| anyhow!("Couldn't keep the theme: {e}"))
 }
 
-/// The slots `asked` names (`{ light?, dark? }`), changed in what's chosen:
-/// each to a variant's id, or let go for "".
 pub fn choose(data_dir: &Path, asked: &Json) -> Result<Choice> {
     let mut choice = chosen(data_dir);
     for scheme in SCHEMES {
@@ -656,8 +555,6 @@ pub fn choose(data_dir: &Path, asked: &Json) -> Result<Choice> {
     Ok(choice)
 }
 
-/// `bytes` at `path` through a file beside it renamed over it, so nothing
-/// reads half of it; nothing written when it holds them already.
 fn write_atomically(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     if std::fs::read(path).is_ok_and(|now| now == bytes) {
         return Ok(());
@@ -671,10 +568,6 @@ fn write_atomically(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     std::fs::rename(&tmp, path)
 }
 
-// ── The list ────────────────────────────────────────────────────────────────
-
-/// What the window is told: every theme (built in, the templates', then
-/// yours) and its palettes, and what's chosen.
 pub fn describe(library: &CustomThemeLibrary, templates: &[TemplateTheme], choice: &Choice, warning: Option<&str>) -> Json {
     let mut list = Vec::new();
     let mut entries = Vec::new();
@@ -719,8 +612,6 @@ fn variant_json(v: &ThemeVariant, entry: &str) -> Json {
     Palette::of(v).to_json(Some((&v.id, &v.name, kind, entry)))
 }
 
-/// The themes in `data_dir` as the window lists them: [`describe`] over the
-/// library there, the templates' own themes and what's chosen.
 pub fn describe_dir(data_dir: &Path) -> Json {
     let (library, warning) = match CustomThemeLibrary::load(data_dir) {
         Ok(library) => (library, None),
@@ -729,7 +620,6 @@ pub fn describe_dir(data_dir: &Path) -> Json {
     describe(&library, &template_themes(&data_dir.join(TEMPLATES_DIR)), &chosen(data_dir), warning.as_deref())
 }
 
-/// The words the tools say where a theme comes from.
 fn source_said(source: &str) -> &'static str {
     match source {
         "builtin" => "built in",
@@ -738,8 +628,6 @@ fn source_said(source: &str) -> &'static str {
     }
 }
 
-/// What each scheme wears now, by id: the theme chosen for it, else the
-/// running template's own, else Zeron's.
 fn worn(described: &Json, data_dir: &Path) -> BTreeMap<&'static str, (String, String)> {
     let entries = described["entries"].as_array().cloned().unwrap_or_default();
     let list = described["list"].as_array().cloned().unwrap_or_default();
@@ -759,9 +647,6 @@ fn worn(described: &Json, data_dir: &Path) -> BTreeMap<&'static str, (String, St
     out
 }
 
-/// Every theme, for an agent: each one's id, name, where it comes from,
-/// whether it can be changed, its variant for each scheme, and what each
-/// scheme wears now.
 pub fn list(data_dir: &Path) -> Json {
     let described = describe_dir(data_dir);
     let list = described["list"].as_array().cloned().unwrap_or_default();
@@ -799,10 +684,6 @@ pub fn list(data_dir: &Path) -> Json {
     out
 }
 
-/// One theme's colours, by its id (a theme's or one of its variants'): its
-/// palette for each scheme it has, in the shape [`create`] and [`update`]
-/// take, whether it can be changed, and what the window moves to keep it
-/// legible (`adjusted`).
 pub fn get(data_dir: &Path, id: &str) -> Result<Json> {
     let described = describe_dir(data_dir);
     let entries = described["entries"].as_array().cloned().unwrap_or_default();
@@ -846,9 +727,6 @@ fn scheme_fix(scheme: &str, f: Fix) -> Json {
     j
 }
 
-// ── Yours: made, changed, imported, removed ─────────────────────────────────
-
-/// A name as a theme keeps it: trimmed, one line, not too long.
 fn a_name(name: &str) -> Result<String> {
     let name = name.trim();
     if name.is_empty() {
@@ -860,7 +738,6 @@ fn a_name(name: &str) -> Result<String> {
     Ok(name.to_string())
 }
 
-/// `value` as an id: lowercase letters and digits, dashes between.
 pub fn slug(value: &str) -> String {
     let mut out = String::new();
     let mut separator = false;
@@ -878,8 +755,6 @@ pub fn slug(value: &str) -> String {
     if out.is_empty() { "theme".into() } else { out }
 }
 
-/// What saving a theme did: its id, its variants' ids by scheme, and what
-/// the window moves to keep it legible.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Saved {
     pub id: String,
@@ -894,9 +769,6 @@ impl Saved {
     }
 }
 
-/// The palettes asked for, each scheme's read and checked: every problem
-/// said at once. A scheme given null is `Some(None)` (taken away, in an
-/// update).
 type Asked = BTreeMap<&'static str, Option<Palette>>;
 
 fn palettes_asked(light: Option<&Json>, dark: Option<&Json>) -> Result<Asked> {
@@ -940,13 +812,10 @@ fn saved(entry: &crate::CustomThemeEntry) -> Saved {
     Saved { id: entry.id.clone(), name: entry.name.clone(), variants, adjusted }
 }
 
-/// A variant's name in a theme: the theme's, alone; "Light" or "Dark" beside
-/// another (the window says "Ink Light").
 fn variant_name(theme: &str, scheme: &str, alone: bool) -> String {
     if alone { theme.to_string() } else if scheme == "dark" { "Dark".into() } else { "Light".into() }
 }
 
-/// A new theme of yours from palettes (`light`, `dark`: one at least).
 pub fn create(data_dir: &Path, name: &str, light: Option<&Json>, dark: Option<&Json>) -> Result<Saved> {
     let name = a_name(name)?;
     let asked = palettes_asked(light, dark)?;
@@ -965,8 +834,6 @@ pub fn create(data_dir: &Path, name: &str, light: Option<&Json>, dark: Option<&J
     Ok(saved(library.entry(&id).expect("just made")))
 }
 
-/// A theme of yours from a VS Code colour theme (its JSON), through the
-/// shipping app's importer, named `name` or as the theme names itself.
 pub fn create_from_vscode(data_dir: &Path, name: Option<&str>, theme: &Json) -> Result<Saved> {
     let text = match theme {
         Json::String(s) => s.clone(),
@@ -995,7 +862,6 @@ pub fn create_from_vscode(data_dir: &Path, name: Option<&str>, theme: &Json) -> 
         let mut library = CustomThemeLibrary::load(data_dir)?;
         let id = library.install(compilation, &[], InstallMode::Snapshot)?;
         if let Some(entry) = library.entries.iter_mut().find(|e| e.id == id) {
-            // (Made from text, not a file of the person's.)
             entry.source = crate::CustomThemeSource::ImportedSnapshot { imported_from: None };
         }
         library.save(data_dir)?;
@@ -1005,8 +871,6 @@ pub fn create_from_vscode(data_dir: &Path, name: Option<&str>, theme: &Json) -> 
     made
 }
 
-/// What an import adds: the entry's id, its variants' ids, and those that
-/// didn't compile (a package's other variants still come in).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Imported {
     pub entry: String,
@@ -1014,15 +878,11 @@ pub struct Imported {
     pub skipped: Vec<String>,
 }
 
-/// A source's name, as the shipping app names it: the file's stem, or the
-/// extension's folder for its `package.json`.
 pub fn source_name(path: &Path) -> String {
     let path = if path.file_name().and_then(|n| n.to_str()) == Some("package.json") { path.parent().unwrap_or(path) } else { path };
     path.file_stem().and_then(|n| n.to_str()).filter(|n| !n.is_empty()).unwrap_or("Custom theme").to_owned()
 }
 
-/// `path` (a VS Code theme's `.json`, or an extension's folder) compiled and
-/// added to the library in `data_dir`, saved.
 pub fn import(data_dir: &Path, path: &Path) -> Result<Imported> {
     let name = source_name(path);
     let compilation = CustomThemeLibrary::compile(path, &format!("custom-{}", slug(&name)), &name)?;
@@ -1034,7 +894,6 @@ pub fn import(data_dir: &Path, path: &Path) -> Result<Imported> {
     Ok(Imported { entry, variants, skipped })
 }
 
-/// Refused for a theme that isn't yours.
 fn not_yours(data_dir: &Path, id: &str) -> anyhow::Error {
     let described = describe_dir(data_dir);
     let known = described["entries"].as_array().into_iter().flatten().find(|e| e["id"] == id);
@@ -1045,9 +904,6 @@ fn not_yours(data_dir: &Path, id: &str) -> anyhow::Error {
     }
 }
 
-/// Theme `id` of yours changed: renamed (`name`), and a scheme's palette
-/// given (`light`, `dark`) or taken away (null). Its ids stay, so a theme
-/// in use restyles where it's worn.
 pub fn update(data_dir: &Path, id: &str, name: Option<&str>, light: Option<&Json>, dark: Option<&Json>) -> Result<Saved> {
     let asked = palettes_asked(light, dark)?;
     let name = name.map(a_name).transpose()?;
@@ -1090,7 +946,6 @@ pub fn update(data_dir: &Path, id: &str, name: Option<&str>, light: Option<&Json
     if entry.family.variants.is_empty() {
         bail!("A theme keeps a palette for light, dark or both: this would leave it with none.");
     }
-    // Names follow: one variant alone takes the theme's; two say which.
     let alone = entry.family.variants.len() == 1;
     let made_here = |v: &ThemeVariant| v.source.format == "zeron-palette";
     for v in &mut entry.family.variants {
@@ -1103,7 +958,6 @@ pub fn update(data_dir: &Path, id: &str, name: Option<&str>, light: Option<&Json
     entry.status = CustomThemeStatus::Ready;
     let out = saved(entry);
     library.save(data_dir)?;
-    // A scheme taken away: a slot it filled goes back.
     let kept: Vec<String> = out.variants.values().cloned().collect();
     let gone: Vec<String> = asked.iter().filter(|(_, p)| p.is_none()).map(|(s, _)| format!("{id}-{s}")).collect();
     if !gone.is_empty() {
@@ -1119,8 +973,6 @@ pub fn update(data_dir: &Path, id: &str, name: Option<&str>, light: Option<&Json
     Ok(out)
 }
 
-/// Theme `id` of yours gone, and any slot one of its variants filled let go:
-/// whether it was there.
 pub fn remove(data_dir: &Path, id: &str) -> Result<bool> {
     let mut library = CustomThemeLibrary::load(data_dir)?;
     let variants: Vec<String> = library.entry(id).map(|e| e.family.variants.iter().map(|v| v.id.clone()).collect()).unwrap_or_default();
@@ -1142,13 +994,10 @@ pub fn remove(data_dir: &Path, id: &str) -> Result<bool> {
     Ok(removed)
 }
 
-/// [`remove`], for a tool: refused, saying why, for one that isn't yours.
 pub fn delete(data_dir: &Path, id: &str) -> Result<()> {
     if remove(data_dir, id)? { Ok(()) } else { Err(not_yours(data_dir, id)) }
 }
 
-/// Theme `id` of yours named `name`: its family, and a variant alone in it,
-/// take the name too.
 pub fn rename(data_dir: &Path, id: &str, name: &str) -> Result<()> {
     let name = a_name(name)?;
     let mut library = CustomThemeLibrary::load(data_dir)?;
@@ -1161,8 +1010,6 @@ pub fn rename(data_dir: &Path, id: &str, name: &str) -> Result<()> {
     library.save(data_dir)
 }
 
-/// Theme `id` (any theme's, or one of its variants') worn for `slot`:
-/// "light", "dark", or "both" (each scheme it has). What's chosen after.
 pub fn use_theme(data_dir: &Path, id: &str, slot: &str) -> Result<Json> {
     let described = describe_dir(data_dir);
     let list = described["list"].as_array().cloned().unwrap_or_default();
@@ -1205,7 +1052,6 @@ pub fn use_theme(data_dir: &Path, id: &str, slot: &str) -> Result<Json> {
     Ok(json!({ "theme": entry["id"], "name": name, "worn_for": asked.keys().collect::<Vec<_>>(), "chosen": choice.to_json() }))
 }
 
-/// Where a theme's library lives, for the window's watch.
 pub fn library_path(data_dir: &Path) -> PathBuf {
     CustomThemeLibrary::path(data_dir)
 }
@@ -1230,7 +1076,6 @@ mod tests {
         assert_eq!(p.to_json(None), given);
         let v = p.variant("custom-x", "custom-x-dark", "X", Appearance::Dark);
         assert_eq!(Palette::of(&v), p, "the variant it makes reads back the same");
-        // The fewest fields: the rest grown from them, and stable after.
         let mut least = given.clone();
         for k in ["shell", "card", "terminal", "ansi"] {
             least.as_object_mut().unwrap().remove(k);
@@ -1264,7 +1109,6 @@ mod tests {
             assert!(all.contains(said), "{said} in:\n{all}");
         }
         assert!(Palette::from_json(&json!("#000"), "light").unwrap_err()[0].contains("must be a palette"));
-        // What a palette read back carries is fine.
         let mut labelled = palette("nord");
         labelled["id"] = json!("nord");
         labelled["kind"] = json!("dark");
@@ -1282,12 +1126,10 @@ mod tests {
         let got = get(dir, "custom-ink").unwrap();
         assert_eq!((got["editable"].as_bool(), got["source"].as_str()), (Some(true), Some("yours")));
         assert_eq!(got["dark"], palette("tokyo-night"), "colours as given");
-        // Listed, under Yours.
         let listed = list(dir);
         let ink = listed["themes"].as_array().unwrap().iter().find(|t| t["id"] == "custom-ink").unwrap();
         assert_eq!(ink["variants"], json!({ "light": "custom-ink-light", "dark": "custom-ink-dark" }));
         assert_eq!(listed["wearing"]["dark"], json!({ "theme": "zeron", "variant": "zeron-dark" }));
-        // Worn for dark; its colours changed: the same id, so it restyles.
         let used = use_theme(dir, "custom-ink", "dark").unwrap();
         assert_eq!(used["chosen"], json!({ "dark": "custom-ink-dark" }));
         let mut changed = got["dark"].clone();
@@ -1299,7 +1141,6 @@ mod tests {
         assert_eq!(chosen(dir).dark.as_deref(), Some("custom-ink-dark"));
         let listed = list(dir);
         assert_eq!(listed["wearing"]["dark"], json!({ "theme": "custom-ink", "variant": "custom-ink-dark" }));
-        // Its light taken away; its dark stays; then it goes, and so does dark's choice.
         update(dir, "custom-ink", None, Some(&Json::Null), None).unwrap();
         assert!(get(dir, "custom-ink").unwrap().get("light").is_none());
         assert!(update(dir, "custom-ink", None, None, Some(&Json::Null)).is_err(), "never none");
@@ -1315,7 +1156,6 @@ mod tests {
         let err = update(dir, "gruvbox", None, Some(&palette("nord")), None).unwrap_err().to_string();
         assert!(err.contains("built in") && err.contains("create_theme"), "{err}");
         assert!(delete(dir, "dracula").unwrap_err().to_string().contains("built in"));
-        // A template's own theme.
         let t = dir.join("templates/ledger");
         std::fs::create_dir_all(&t).unwrap();
         std::fs::write(t.join("zeron-template.json"), r#"{"name":"Ledger"}"#).unwrap();
@@ -1324,7 +1164,6 @@ mod tests {
         assert!(delete(dir, "template-ledger").unwrap_err().to_string().contains("template's own"));
         let listed = list(dir);
         assert_eq!(listed["wearing"]["dark"]["theme"], "template-ledger", "nothing chosen: the running template's");
-        // A copy from a built-in's colours is yours.
         let dracula = get(dir, "dracula").unwrap();
         assert_eq!(dracula["editable"], false);
         assert!(dracula.get("light").is_none() && dracula["note"].as_str().unwrap().contains("create_theme"));

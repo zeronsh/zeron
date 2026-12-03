@@ -1,6 +1,5 @@
 import XCTest
 
-/// The iPad split shell: the phone UI with a sidebar beside the session column.
 final class IPadLayoutTests: XCTestCase {
     override func setUpWithError() throws {
         continueAfterFailure = false
@@ -24,7 +23,6 @@ final class IPadLayoutTests: XCTestCase {
     func testSidebarOpensSessionsBesideIt() {
         XCUIDevice.shared.orientation = .landscapeLeft
         let app = launch()
-        // Launch lands on the new-session page beside the sidebar.
         let input = app.textViews["composer-input"]
         XCTAssertTrue(input.waitForExistence(timeout: 10))
         snapshot(app, "ipad-draft-landscape")
@@ -38,13 +36,10 @@ final class IPadLayoutTests: XCTestCase {
         XCUIDevice.shared.orientation = .portrait
         sleep(1)
         snapshot(app, "ipad-session-portrait")
-        // Another session replaces it in the main column.
         app.cells["session-chat-deploy"].tap()
         XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label CONTAINS 'Wrangler deploy hygiene'")).firstMatch.waitForExistence(timeout: 5))
     }
 
-    /// The sidebar closes from its header; while it's away the main column
-    /// brings it back and offers New Session.
     func testSidebarHidesAndComesBack() {
         XCUIDevice.shared.orientation = .portrait
         let app = launch(["-route", "chat:chat-deploy"])
@@ -84,7 +79,6 @@ final class IPadLayoutTests: XCTestCase {
         app.buttons["sidebar-settings"].tap()
         XCTAssertTrue(app.navigationBars["Settings"].waitForExistence(timeout: 5))
         snapshot(app, "ipad-settings")
-        // Regression: action sheets on iPad need an anchor (popover) or UIKit throws.
         let signOut = app.staticTexts["Sign Out"].firstMatch
         for _ in 0..<5 where !signOut.isHittable { app.swipeUp() }
         signOut.tap()

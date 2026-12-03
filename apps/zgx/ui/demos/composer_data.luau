@@ -1,9 +1,3 @@
--- What the Composer page's states are made of: a checkout's files for `@`,
--- an agent's commands and skills for `/` and `$`, the cargo a message might
--- carry, a queue, a plan, what is running, a question and an approval, and
--- the notices. Real names from this checkout; nothing made up where the
--- real thing exists.
-
 local Composer = require("@ds/composer")
 local Cargo = require("@ds/composer_cargo")
 local Dock = require("@ds/composer_dock")
@@ -15,7 +9,6 @@ type Notice = Composer.Notice
 
 local M = {}
 
--- A time `ago` seconds before now.
 local function ago(seconds: number): number
 	return os.time() - seconds
 end
@@ -66,7 +59,6 @@ M.SKILLS = SKILLS
 local MENTIONS: Mentions.Sources = { ["@"] = FILES, ["/"] = COMMANDS, ["$"] = SKILLS }
 M.MENTIONS = MENTIONS
 
--- The cargo a message might carry.
 local IMAGE_SHELL: Cargo = { id = "c-shell", kind = "image", name = "Screenshot 2026-10-30 at 11.42.07.png", src = "assets/composer/shell.png", meta = "PNG · 868 × 617" }
 local IMAGE_TRANSCRIPT: Cargo = { id = "c-transcript", kind = "image", name = "Screenshot 2026-10-30 at 11.43.52.png", src = "assets/composer/transcript.png", meta = "PNG · 868 × 617" }
 local IMAGE_ART: Cargo = { id = "c-art", kind = "image", name = "plate-1-night.jpg", src = "assets/art/plate-1-night.jpg", meta = "JPEG · 1.2 MB" }
@@ -111,7 +103,6 @@ M.PASTED_SHORT = PASTED_SHORT
 M.ANNOTATION_1 = ANNOTATION_1
 M.ANNOTATION_2 = ANNOTATION_2
 
--- Cargo too many or too large: twenty-two files, and one over the limit.
 function M.many(): { Cargo }
 	local out: { Cargo } = { IMAGE_SHELL, IMAGE_TRANSCRIPT, FILE_DOCK, FILE_QUEUE, FILE_THEME, FILE_LOG }
 	local names = { "composer.rs", "queue.rs", "todo_panel.rs", "attachments.rs", "shell.rs", "pickers.rs", "dictation.rs", "notice.rs", "loaders.rs", "state.rs", "theme.rs", "motion.rs", "transcript.rs", "comments.rs", "sidebar.rs", "settings.rs" }
@@ -122,7 +113,6 @@ function M.many(): { Cargo }
 	return out
 end
 
--- A queue of three, the second with a picture.
 function M.queue(): { Dock.Queued }
 	return {
 		{ id = "q1", text = "Then run the full test suite and paste any failures here" },
@@ -131,7 +121,6 @@ function M.queue(): { Dock.Queued }
 	}
 end
 
--- A plan of seven, the third in progress.
 function M.todos(): { Dock.Todo }
 	return {
 		{ id = "t1", text = "Read composer_dock.rs for the tray order", state = "done" },
@@ -152,13 +141,11 @@ function M.todos_done(): { Dock.Todo }
 	return out
 end
 
--- What is running: a test run, a dev server, a subagent.
 function M.tasks(): { Dock.Task }
 	return {
 		{ id = "k1", kind = "terminal", name = "cargo test -p zeron-ui", detail = "composer::queue", since = ago(134) },
 		{ id = "k2", kind = "process", name = "vite dev", detail = ":5173", since = ago(1812) },
 		{ id = "k3", kind = "agent", name = "Reviewing the diff", detail = "14 files read", since = ago(41) },
-		-- A described command: its name, then the command itself, long.
 		{
 			id = "k4",
 			kind = "process",
@@ -169,11 +156,6 @@ function M.tasks(): { Dock.Task }
 	}
 end
 
--- A session fanning work out to subagents: `n` of them, about a third still
--- running and the rest done (every seventh failed), with titles of every
--- length, and the two processes the agent left behind: a polling loop on a
--- long command, and a dev server. Running subagents first, as the chat's
--- tray lists them, then the processes, then the finished (newest first).
 local TITLES = {
 	"scan the repo",
 	"Audit the sync engine's retry and backoff paths for races",
@@ -186,7 +168,6 @@ local TITLES = {
 	"list every caller of Dock.Task",
 	"draft the release notes",
 }
--- What to know about the chat, worst first.
 function M.alerts(): { Dock.Alert }
 	return {
 		{ id = "al1", tone = "danger", title = "github MCP server failed to start", detail = "exit 127: npx not found", action = "Retry" },
@@ -207,7 +188,6 @@ function M.subagents(n: number): { Dock.Task }
 		if i <= live then
 			local task: Dock.Task = { id = `sub{i}`, kind = "agent", name = name }
 			if i == 1 then
-				-- (One on another device, asking to run a command.)
 				task.detail, task.since, task.stops, task.state = "Codex · Build box", ago(192), true, "approval"
 				task.ask = {
 					id = "ask1",
@@ -266,7 +246,6 @@ local APPROVAL: Ask.Approval = {
 	detail = "Runs every crate's tests; about four minutes.",
 }
 
--- The notices.
 local NOTICES: { [string]: Notice } = {
 	offline = { tone = "warning", text = "Offline — messages will send when you're back online." },
 	reconnecting = { tone = "info", spinner = true, text = "Reconnecting — messages will send once the connection recovers." },
@@ -283,7 +262,6 @@ M.QUESTION_MULTI = QUESTION_MULTI
 M.APPROVAL = APPROVAL
 M.NOTICES = NOTICES
 
--- Drafts.
 M.DRAFT_SHORT = "Port the queue tray's reorder, then fold the plan when every step is done."
 M.DRAFT_MENTIONS = "Compare @queue.rs with @composer_dock.luau and $code-review the result, then /commit it once @message_queue.rs passes."
 M.DRAFT_MULTI = "Three things, in this order:\n\n1. Port the queue's rows and their **Send next** action\n2. Fold the plan tray once every step is done\n3. Capture both themes with `zgx inspect snapshot`\n\nDon't touch the footer."

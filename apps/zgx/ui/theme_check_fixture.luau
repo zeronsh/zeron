@@ -1,12 +1,3 @@
--- Themes worn one at a time, as the window wears them (ds/palettes.wear),
--- for src/themes.rs's tests. The host sets what to wear
--- (`theme_check.slots`: `{ light?, dark? }`, a palette for each scheme
--- chosen; `theme_check.kind`: the scheme showing), runs `wear`, then
--- `read`, and reads `theme_check.report`: the theme worn, the names each
--- scheme wears, every token the mapping set as the window resolves it, what
--- the mapping wrote for each, the inks it moved to stay legible, and the
--- resolved value of each of `theme_check.keys`.
-
 local ds = require("@ds")
 ds.setup()
 local palettes = require("@ds/palettes")

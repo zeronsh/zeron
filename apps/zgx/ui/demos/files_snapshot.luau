@@ -1,10 +1,6 @@
--- Written by tools/files_snapshot.py: this checkout's files, as the Files
--- demo shows them. Don't edit; run the script again.
-
 return {
 	root = "~/code/zeron",
 	name = "zeron",
-	-- A line a file: its path, its size in bytes, its git status.
 	files = [[
 .github/CODEOWNERS	959	
 .github/FUNDING.yml	16	

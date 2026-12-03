@@ -1,6 +1,3 @@
-//! Property tests: random chat-like text, random spans, random widths; every layout invariant
-//! checked at every width. Deterministic (tiny xorshift PRNG), no external dependency.
-
 mod common;
 
 use common::*;
@@ -11,7 +8,6 @@ struct Rng(u64);
 
 impl Rng {
     fn next(&mut self) -> u64 {
-        // xorshift64*
         self.0 ^= self.0 >> 12;
         self.0 ^= self.0 << 25;
         self.0 ^= self.0 >> 27;
@@ -132,7 +128,6 @@ fn random_spans(rng: &mut Rng, text: &str, styles: &[StyleId]) -> Vec<Span> {
     spans
 }
 
-/// `ZERON_TEXT_PROP_CASES` / `ZERON_TEXT_PROP_SEED` scale a run up for bug hunting.
 fn knobs(default_cases: usize, default_seed: u64) -> (usize, u64) {
     let cases = std::env::var("ZERON_TEXT_PROP_CASES")
         .ok()
@@ -159,7 +154,6 @@ fn check(p: &Prepared, w: f32, ctx: &str) {
     p.walk_lines(w, |l| walked.push(l.clone()));
     let stats = p.stats(w);
 
-    // All entry points agree.
     assert_eq!(p.line_count(w), lines.len(), "{ctx}");
     assert_eq!(stats.line_count, lines.len(), "{ctx}");
     assert_eq!(walked.len(), lines.len(), "{ctx}");
@@ -182,7 +176,6 @@ fn check(p: &Prepared, w: f32, ctx: &str) {
         assert_eq!(line.hyphenated, walk.hyphenated, "{lctx}");
         assert_eq!(walk.start, cursor, "{lctx}");
         assert!(walk.end > walk.start, "{lctx}: no progress");
-        // layout_next_line agrees from every line start
         assert_eq!(
             p.layout_next_line(walk.start, w).as_ref(),
             Some(walk),
@@ -190,7 +183,6 @@ fn check(p: &Prepared, w: f32, ctx: &str) {
         );
         cursor = walk.end;
 
-        // Lines are in order; the only bytes between lines are hanging whitespace / forced breaks.
         assert!(line.range.start >= prev_end, "{lctx}");
         assert!(
             text[prev_end..line.range.start]
@@ -201,13 +193,11 @@ fn check(p: &Prepared, w: f32, ctx: &str) {
         );
         prev_end = line.range.end;
 
-        // Never split a grapheme cluster.
         assert!(
             is_boundary(line.range.start) && is_boundary(line.range.end),
             "{lctx}"
         );
 
-        // Fragments tile the line's visible bytes in order.
         let mut at = line.range.start;
         let mut x = 0.0f32;
         for f in &line.fragments {
@@ -238,10 +228,8 @@ fn check(p: &Prepared, w: f32, ctx: &str) {
             assert!(hyphen > 0.0, "{lctx}");
         }
 
-        // Overflow only for a single unbreakable unit.
         if line.width > w + LINE_FIT_EPSILON && p.options().white_space != WhiteSpace::Pre {
             let body = text[line.range.clone()].trim_end_matches('\u{AD}');
-            // Zero-advance graphemes (WJ, ligature tails) stay with the unit before them.
             let visible = body
                 .graphemes(true)
                 .filter(|g| !g.chars().all(|c| matches!(c, '\u{200B}'..='\u{200F}' | '\u{2060}'..='\u{206F}' | '\u{FEFF}')))
@@ -321,7 +309,6 @@ fn random_paragraphs_hold_invariants() {
             check(&p, w, &ctx);
         }
 
-        // At min-content nothing overflows except units wider than it can't happen by definition.
         if opts.white_space != WhiteSpace::Pre {
             let m = p.min_content_width();
             for l in p.lines(m) {
@@ -332,11 +319,9 @@ fn random_paragraphs_hold_invariants() {
                 );
             }
         }
-        // At max-content (and wider) only forced breaks remain.
         let hard = p.line_count(f32::INFINITY);
         assert_eq!(p.line_count(p.max_content_width()), hard, "{ctx}");
 
-        // Warm prepare is identical to cold.
         let mut cold = WidthCache::new();
         let q = prepare(&fx.book, &mut cold, &text, &spans, &opts);
         for &w in &widths[..3] {
@@ -363,7 +348,6 @@ fn line_count_is_monotone_without_tabs_or_negative_spacing() {
         if p.segment_breaks()
             .any(|b| b == SegmentBreak::WhitespaceOverflow)
         {
-            // CoreText's overflow-inside-whitespace rule is not monotone (neither is CoreText).
             continue;
         }
         let mut prev = usize::MAX;

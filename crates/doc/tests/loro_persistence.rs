@@ -1,4 +1,3 @@
-//! Actual 1.13.7 persisted bytes, shared with the edge compatibility tests.
 use loro::{ExportMode, LoroDoc, ToJson};
 use serde_json::{Value, json};
 
@@ -26,7 +25,6 @@ fn legacy_snapshots_merge_updates_and_survive_new_version_persistence() {
         restored
             .import(&doc.export(ExportMode::Snapshot).unwrap())
             .unwrap();
-        // Replay after restart must be idempotent, including movable-list ops.
         restored.import(UPDATE).unwrap();
         assert_eq!(restored.get_deep_value().to_json_value(), expected);
     }

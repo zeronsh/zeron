@@ -1,10 +1,3 @@
--- The gallery's Files page: a project's tree beside the file it shows.
--- This checkout's own files, as git lists them (a snapshot taken by
--- tools/files_snapshot.py: a script reads only files the user picks), with
--- their status and, for a sample of them, their text; or fifty
--- thousand made-up files, to feel the tree at size. Opening takes a moment,
--- as reading would. A page is { id, title, about, demo }.
-
 local ds = require("@ds")
 local control = require("@ds/control")
 local FileTree = require("@ds/file_tree")
@@ -14,30 +7,19 @@ local Inline = require("@ds/inline_block")
 local snapshot = require("@demos/files_snapshot")
 
 type Doc = FileViewer.Doc
--- The snapshot's pictures' sizes (width and height) and files' text, by
--- path. (Generated data, its tables keyed by literal paths: read here by
--- any path, so typed as the maps they are, through this one cast.)
 local by_path = snapshot :: any
 local IMAGE_SIZES: { [string]: { number } } = by_path.images
 local TEXTS: { [string]: string } = by_path.texts
 
--- Which project: this checkout, or the large one.
 local source = ui.state("files_source", "checkout")
 local active = ui.state("files_active", nil :: string?)
 local reveal = ui.state("files_reveal", nil :: string?)
 local doc = ui.state("files_doc", nil :: Doc?)
--- How wide the pane is, tree and file together (0: all there is): Zeron's
--- right pane at its narrowest and its default, where the tree can't sit
--- beside the file and comes over it instead.
 local pane = ui.state("files_pane", 0)
--- Whether the tree shows beside the file: remembered, as the app would.
 local tree_shown = ui.persist("files_tree", true)
--- The file header's shape, to compare: one line, two, or the path.
 local head = ui.state("files_head", "line" :: FileViewer.Head)
--- The pane's own commands (`toggle`), for the key bound below.
 local pane_commands: { [string]: () -> () } = {}
 local pane_ref = ui.ref()
--- ⇧⌘E hides and shows the tree from anywhere while the page shows.
 ui.command {
 	id = "files.tree",
 	title = "Toggle File Tree",
@@ -50,8 +32,6 @@ ui.command {
 		end
 	end,
 }
--- What stands between the file's lines: a comment being written, and any
--- note or thread put there, and the words of each.
 type Note = { key: string, line: number, kind: string? }
 local notes = ui.state("files_notes", {} :: { Note })
 local note_draft = ui.state("files_note_draft", "")
@@ -64,9 +44,7 @@ local function drop_note(key: string)
 	end
 	notes:set(keep)
 end
--- The tree's scroll position (named, so `zgx inspect set` can drive it).
 local offset = ui.state("files_offset", 0)
--- What a picked file holds (`Open…`), outside either project.
 local picked: { path: string, text: string?, image: string? }? = nil
 
 local IMAGE = { png = true, jpg = true, jpeg = true }
@@ -77,11 +55,7 @@ local BINARY = {
 	sqlite = true, xcuserstate = true, otc = true, ttc = true, riv = true,
 }
 local LIMIT = 8 * 1024 * 1024
--- Where the gallery's own files sit in the checkout: image src paths are
--- relative to ui/.
 local UI_DIR = "apps/zgx/ui/"
--- What was renamed or moved (each `from` to `to`, in order) and made, so a
--- file keeps its text wherever it goes and a new one opens empty.
 local moves: { { from: string, to: string } } = {}
 local made: { [string]: boolean } = {}
 local function original(path: string): string
@@ -100,11 +74,8 @@ local function ext(path: string): string
 	return string.lower(string.match(path, "%.([^%./]+)$") or "")
 end
 
--- This checkout.
 local checkout = FileTree.lines(snapshot.name, snapshot.files, snapshot.root)
 
--- Fifty thousand files: eighty packages of modules, a generated folder of
--- five thousand, and a vendored one git ignores. Made in order, so no sort.
 local large_model: FileTree.Model? = nil
 local function hash(n: number): number
 	n = bit32.bxor(n, bit32.rshift(n, 16))
@@ -179,7 +150,6 @@ local function model(): FileTree.Model
 	return if source:peek() == "large" then large() else checkout
 end
 
--- A made-up file's text: a module's shape, the same each time it opens.
 local function made_up(path: string, size: number): string
 	local lines: { string } = {}
 	local seed = #path
@@ -209,8 +179,6 @@ local function made_up(path: string, size: number): string
 	return table.concat(lines, "\n")
 end
 
--- Opening a file: loading for a moment (longer for a bigger one), then
--- what it is.
 local opening = 0
 local function open(path: string?)
 	opening += 1
@@ -244,8 +212,6 @@ local function open(path: string?)
 		elseif node.gone then
 			d.state = "gone"
 		elseif IMAGE[e] and m == checkout then
-			-- The snapshot's root is a made-up place, so only the gallery's own
-			-- pictures (beside this script, under ui/) can be shown.
 			local from = original(path)
 			if string.sub(from, 1, #UI_DIR) == UI_DIR then
 				d.image = string.sub(from, #UI_DIR + 1)
@@ -283,7 +249,6 @@ local function open(path: string?)
 		doc:set(d)
 	end)
 end
--- Another project: nothing open, and its tree from the top.
 local last_source = source:peek()
 ui.effect(function()
 	local now = source:get()
@@ -293,7 +258,6 @@ ui.effect(function()
 		offset:set(0)
 	end
 end)
--- The doc follows the file the tree opens.
 local last_active: string? = nil
 ui.effect(function()
 	local a = active:get()
@@ -303,7 +267,6 @@ ui.effect(function()
 	end
 end)
 
--- A file from disk, picked: shown as it is (outside either project).
 local function open_from_disk()
 	ui.open_files({ title = "Open a File" }):after(function(files)
 		local f = files and files[1]
@@ -373,8 +336,6 @@ return {
 			end, function(key: string): Node
 				local which = string.match(key, "^[^|]*") or "checkout"
 				local m = if which == "large" then large() else checkout
-				-- The pane, in a frame: Zeron's right pane at its narrowest
-				-- and its default, or all there is.
 				return FilesPane {
 					id = "files-pane",
 					ref = pane_ref,
@@ -391,7 +352,6 @@ return {
 					self = "start",
 					h_full = true,
 					rounded = "$radius.xl",
-					-- The bars' buttons sit in the card's corners: concentric.
 					theme = { zeron = { icon_button = { radius = control.nest("$radius.xl", 1, 6) } } },
 					border = 1,
 					border_color = "$border.subtle",

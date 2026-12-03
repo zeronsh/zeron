@@ -5,8 +5,6 @@ use async_trait::async_trait;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use zeron_rpc::{RpcError, RpcReply, RpcService, memory_client, methods};
 
-/// What the fake engine saw: `AwaitBackground`'s chat per call, and whether
-/// a blocked call was dropped (cancelled).
 #[derive(Default)]
 struct Engine {
     awaited: Mutex<Vec<String>>,
@@ -70,7 +68,6 @@ fn factory(engine: Arc<Engine>) -> ToolsFactory {
     })
 }
 
-/// One raw HTTP/1.1 exchange against `path`: (status, head, body as sent — chunked or not).
 async fn exchange_path(
     port: u16,
     method: &str,
@@ -102,7 +99,6 @@ async fn exchange_path(
     (status, head.to_ascii_lowercase(), body.to_owned())
 }
 
-/// One raw HTTP/1.1 exchange against `/mcp`: (status, head, body as sent — chunked or not).
 async fn exchange(port: u16, method: &str, headers: &[(&str, String)], body: &str) -> (u16, String, String) {
     exchange_path(port, method, "/mcp", headers, body).await
 }
@@ -154,8 +150,6 @@ async fn a_request_without_the_run_s_token_is_refused() {
     let (status, ..) = exchange(port, "POST", &[accept(), ("Authorization", grant.token().into())], &init).await;
     assert_eq!(status, 401, "token without the Bearer scheme");
 
-    // A browser page (Origin) and a rebound name (Host) never get as far as
-    // the token check.
     let with_origin = [accept(), bearer(grant.token()), ("Origin", "https://evil.example".into())];
     assert_eq!(exchange(port, "POST", &with_origin, &init).await.0, 403);
     let rebound = [accept(), bearer(grant.token()), ("Host", format!("evil.example:{port}"))];
@@ -166,7 +160,6 @@ async fn a_request_without_the_run_s_token_is_refused() {
     assert!(body.contains("\"protocolVersion\""), "{body}");
     assert!(!head.contains("mcp-session-id"), "stateless: no session is minted");
 
-    // Ended runs' tokens stop working at once.
     let token = grant.token().to_owned();
     drop(grant);
     assert_eq!(server.live_grants(), 0);
@@ -198,8 +191,6 @@ async fn one_run_s_token_acts_only_as_its_own_chat() {
     assert_eq!(status, 200);
     assert_eq!(*lock(&engine.awaited), ["chat-a", "chat-b"], "each token speaks for its own run's chat");
 
-    // And underneath the tools: the engine connection a token's calls use
-    // refuses what would act on another chat, whatever the params say.
     let client = memory_client(zeron_rpc::agent_service(engine.clone(), "chat-a".into()));
     let refused = client
         .call(methods::AWAIT_BACKGROUND, json!({ "chatId": "chat-b", "taskIds": ["t"], "waiting": true }))
@@ -207,7 +198,6 @@ async fn one_run_s_token_acts_only_as_its_own_chat() {
         .unwrap_err();
     assert!(refused.to_string().contains("calling chat only"), "{refused}");
     assert_eq!(lock(&engine.awaited).len(), 2, "never reached the engine");
-    // Methods outside the agent scope stay shut, as on the agent IPC token.
     let refused = client.call(methods::STOP_ENGINE, json!({})).await.unwrap_err();
     assert!(refused.to_string().contains("isn't open to agents"), "{refused}");
 }
@@ -219,7 +209,6 @@ async fn modern_requests_are_stateless_and_header_checked() {
     let port = server.port();
     let auth = || vec![accept(), bearer(grant.token())];
 
-    // No handshake: discovery and a call each stand alone.
     let mut headers = auth();
     headers.extend(modern_headers("server/discover", None));
     let (status, _, body) = exchange(port, "POST", &headers, &modern(1, "server/discover", json!({}))).await;
@@ -239,7 +228,6 @@ async fn modern_requests_are_stateless_and_header_checked() {
     assert!(listed["result"]["ttlMs"].is_u64());
     assert_eq!(listed["result"]["_meta"][META_SERVER_INFO]["name"], "zeron");
 
-    // Headers must match the body.
     let call = modern(3, "tools/call", json!({ "name": "wait_on_background", "arguments": { "task_ids": ["t"] } }));
     for (headers, why) in [
         (modern_headers("tools/call", None), "Mcp-Name missing"),
@@ -253,14 +241,12 @@ async fn modern_requests_are_stateless_and_header_checked() {
         assert_eq!(status, 400, "{why}");
         assert!(body.contains("-32020"), "{why}: {body}");
     }
-    // Base64-sentinel names decode before comparing.
     let mut all = auth();
     all.extend(modern_headers("tools/call", Some("=?base64?d2FpdF9vbl9iYWNrZ3JvdW5k?=")));
     let (status, _, body) = exchange(port, "POST", &all, &call).await;
     assert_eq!(status, 200, "{body}");
     assert!(body.contains("\"resultType\":\"complete\""), "{body}");
 
-    // An unknown revision lists the ones served.
     let mut old = modern(4, "tools/list", json!({}));
     old = old.replace("2026-07-28", "2099-01-01");
     let mut headers = auth();
@@ -272,7 +258,6 @@ async fn modern_requests_are_stateless_and_header_checked() {
     assert!(refused["error"]["data"]["supported"].as_array().unwrap().contains(&json!("2026-07-28")));
 }
 
-/// Until no call is in flight (the cancelled one was stopped).
 async fn gone(server: &McpHttpServer) {
     for _ in 0..500 {
         if server.calls_in_flight() == 0 {
@@ -301,7 +286,6 @@ async fn a_closed_stream_cancels_its_call() {
     let read = stream.read(&mut head).await.unwrap();
     let head = String::from_utf8_lossy(&head[..read]).to_ascii_lowercase();
     assert!(head.contains("text/event-stream"), "{head}");
-    // Wait for the call to reach the engine, then hang up.
     for _ in 0..100 {
         if !lock(&engine.awaited).is_empty() {
             break;
@@ -332,12 +316,10 @@ async fn a_2025_cancel_notification_stops_its_call() {
     let (status, ..) = exchange(port, "POST", &[accept(), bearer(grant.token())], &cancel).await;
     assert_eq!(status, 202);
     gone(&server).await;
-    // The call's own stream ends without an answer.
     let (_, _, body) = pending.await.unwrap();
     assert!(!body.contains("\"result\""), "{body}");
 }
 
-/// Reads from `stream` until `text` has come, or panics.
 async fn read_until(stream: &mut tokio::net::TcpStream, text: &str) -> String {
     let mut seen = Vec::new();
     let mut chunk = [0u8; 4096];
@@ -352,8 +334,6 @@ async fn read_until(stream: &mut tokio::net::TcpStream, text: &str) -> String {
     String::from_utf8_lossy(&seen).into_owned()
 }
 
-/// A `subscriptions/listen` stream opened with `token` (`Connection:
-/// close`, so its end ends the connection), past its acknowledgement.
 async fn open_listen(port: u16, token: &str) -> tokio::net::TcpStream {
     let body = modern(1, "subscriptions/listen", json!({ "notifications": { "toolsListChanged": true } }));
     let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
@@ -366,8 +346,6 @@ async fn open_listen(port: u16, token: &str) -> tokio::net::TcpStream {
     stream
 }
 
-/// A run's listen stream ends with its token: it held the tools (and their
-/// engine connection) for as long as the client kept it open.
 #[tokio::test]
 async fn a_listen_stream_ends_when_its_run_s_token_does() {
     let server = server(Arc::default()).await;
@@ -375,7 +353,6 @@ async fn a_listen_stream_ends_when_its_run_s_token_does() {
     let mut stream = open_listen(server.port(), grant.token()).await;
     assert_eq!(server.listens_open(), 1);
     drop(grant);
-    // The stream's last chunk, then the connection closes.
     let mut rest = Vec::new();
     tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut rest))
         .await
@@ -383,7 +360,6 @@ async fn a_listen_stream_ends_when_its_run_s_token_does() {
         .unwrap();
 }
 
-/// A listen stream the client closes leaves its run's streams.
 #[tokio::test]
 async fn a_closed_listen_stream_is_let_go() {
     let server = server(Arc::default()).await;
@@ -400,8 +376,6 @@ async fn a_closed_listen_stream_is_let_go() {
     panic!("the closed listen stream is still held");
 }
 
-/// Reads from an async stream until `text` has come (no wall/virtual timeout
-/// racing paused-clock duplex I/O).
 async fn read_until_io<S: tokio::io::AsyncRead + Unpin>(stream: &mut S, text: &str) -> String {
     let mut seen = Vec::new();
     let mut chunk = [0u8; 4096];
@@ -413,7 +387,6 @@ async fn read_until_io<S: tokio::io::AsyncRead + Unpin>(stream: &mut S, text: &s
     String::from_utf8_lossy(&seen).into_owned()
 }
 
-/// A connection that never finishes its request's headers is closed.
 #[tokio::test(start_paused = true)]
 async fn a_connection_trickling_its_headers_is_closed() {
     let server = server(Arc::default()).await;
@@ -430,10 +403,6 @@ async fn a_connection_trickling_its_headers_is_closed() {
         .unwrap();
 }
 
-/// An idle keep-alive socket survives past HEADER_READ_TIMEOUT (e.g. a 60 s
-/// model think pause), while a trickled follow-up request still times out.
-/// Uses deterministic in-memory `duplex` I/O so paused-clock advancement never
-/// races OS TCP delivery.
 #[tokio::test(start_paused = true)]
 async fn idle_keep_alive_survives_past_header_timeout_but_trickled_followup_closes() {
     let server = server(Arc::default()).await;
@@ -453,15 +422,12 @@ async fn idle_keep_alive_survives_past_header_timeout_but_trickled_followup_clos
     let first = read_until_io(&mut client, "\"result\":{}").await;
     assert!(first.contains("200 OK"), "{first}");
 
-    // Sit completely idle for 6x HEADER_READ_TIMEOUT (60 s): keep-alive must stay open.
     tokio::time::sleep(HEADER_READ_TIMEOUT * 6).await;
 
     client.write_all(req.as_bytes()).await.unwrap();
     let second = read_until_io(&mut client, "\"result\":{}").await;
     assert!(second.contains("200 OK"), "{second}");
 
-    // Trickled follow-up headers must still close within HEADER_READ_TIMEOUT
-    // (well before KEEP_ALIVE_IDLE_TIMEOUT).
     client
         .write_all(format!("POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n").as_bytes())
         .await
@@ -474,9 +440,6 @@ async fn idle_keep_alive_survives_past_header_timeout_but_trickled_followup_clos
         .unwrap();
 }
 
-/// A partial follow-up request pipelined in the SAME read as the first request
-/// must still be closed at HEADER_READ_TIMEOUT rather than inheriting the
-/// 300-second keep-alive idle budget.
 #[tokio::test(start_paused = true)]
 async fn pipelined_partial_followup_header_closes_at_header_timeout() {
     let server = server(Arc::default()).await;
@@ -503,8 +466,6 @@ async fn pipelined_partial_followup_header_closes_at_header_timeout() {
         .unwrap();
 }
 
-/// Unauthenticated / rejected 4xx responses include `Connection: close` and
-/// close the socket immediately instead of occupying a keep-alive slot.
 #[tokio::test]
 async fn rejected_request_closes_connection_immediately() {
     let server = server(Arc::default()).await;
@@ -549,7 +510,6 @@ async fn grant_token_file_is_stable_private_and_removed_on_drop() {
         assert_eq!(leaf_mode, 0o700);
         let parent_mode = std::fs::metadata(&parent_dir).unwrap().permissions().mode() & 0o777;
         assert_eq!(parent_mode, 0o300);
-        // A sibling shell cannot enumerate other grants in the shared parent directory.
         let list_err = std::fs::read_dir(&parent_dir).unwrap_err();
         assert_eq!(list_err.kind(), std::io::ErrorKind::PermissionDenied);
     }
@@ -583,11 +543,9 @@ async fn uds_only_cli_grant_rejects_tcp_and_enforces_kernel_peer_identity() {
     let token = grant.token().to_owned();
     let ping = json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" }).to_string();
 
-    // 1. Even with the exact stolen token, TCP loopback replay is rejected with 403!
     let (tcp_status, _, tcp_body) = exchange(port, "POST", &[accept(), bearer(&token)], &ping).await;
     assert_eq!(tcp_status, 403, "UDS-only CLI grant must reject TCP: {tcp_body}");
 
-    // Helper to send one HTTP/1.1 request over the private Unix domain socket.
     let uds_request = |sock: std::path::PathBuf, token: String, body: String| async move {
         let mut stream = tokio::net::UnixStream::connect(&sock).await.unwrap();
         let req = format!(
@@ -600,14 +558,12 @@ async fn uds_only_cli_grant_rejects_tcp_and_enforces_kernel_peer_identity() {
         String::from_utf8_lossy(&raw).into_owned()
     };
 
-    // 2. Over UDS when peer authorizer rejects (sibling chat's PID), returns 403!
     let denied = uds_request(sock.clone(), token.clone(), ping.clone()).await;
     assert!(
         denied.starts_with("HTTP/1.1 403"),
         "wrong peer PID over UDS must be denied: {denied}"
     );
 
-    // 3. Over UDS when peer authorizer approves (owning chat's PID), succeeds!
     allow_peer.store(true, Ordering::Release);
     let allowed = uds_request(sock, token, ping).await;
     assert!(
@@ -646,14 +602,11 @@ async fn duplicate_active_jsonrpc_id_is_rejected_without_corrupting_inflight() {
     }
     assert_eq!(server.calls_in_flight(), 1);
 
-    // Second concurrent call with the exact same JSON-RPC id is rejected (400)
-    // and leaves the first call registered in `in_flight`.
     let (status, _, dup_body) = exchange(port, "POST", &[accept(), bearer(&token)], &body).await;
     assert_eq!(status, 400, "{dup_body}");
     assert!(dup_body.contains("duplicate active request id"), "{dup_body}");
     assert_eq!(server.calls_in_flight(), 1);
 
-    // Dropping the grant still aborts the surviving first call cleanly.
     drop(grant);
     tokio::time::timeout(Duration::from_secs(5), dropped_rx)
         .await
@@ -663,7 +616,6 @@ async fn duplicate_active_jsonrpc_id_is_rejected_without_corrupting_inflight() {
     assert_eq!(server.calls_in_flight(), 0);
 }
 
-/// Past the connection cap, a new connection waits until one ends.
 #[tokio::test]
 async fn connections_past_the_cap_wait_for_a_free_one() {
     let engine = Arc::<Engine>::default();
@@ -772,9 +724,6 @@ async fn external_proxy_routes_enforces_auth_and_passes_headers_and_sse() {
         format!("http://127.0.0.1:{port}/mcp/server/linear_1.0")
     );
 
-    // General run grants MUST be rejected (403) on /mcp/server/{id}, and
-    // external server grants MUST be rejected on /mcp, /mcp/pool/*, other
-    // servers, and run_file().
     let (status, ..) = exchange_path(
         port,
         "POST",
@@ -808,7 +757,6 @@ async fn external_proxy_routes_enforces_auth_and_passes_headers_and_sse() {
         "external capability must never be written to ZERON_RUN_FILE"
     );
 
-    // Auth & CSRF/DNS-rebinding enforcement on /mcp/server/{id}.
     let (status, head, _) = exchange_path(port, "POST", "/mcp/server/linear", &[], "{}").await;
     assert_eq!(status, 401, "missing bearer token");
     assert!(head.contains("www-authenticate: bearer"));
@@ -843,14 +791,12 @@ async fn external_proxy_routes_enforces_auth_and_passes_headers_and_sse() {
     .await;
     assert_eq!(status, 403, "rebound host rejected");
 
-    // Invalid server IDs -> 404.
     for bad in ["/mcp/server/", "/mcp/server/..", "/mcp/server/a/b", "/mcp/server/bad$id"] {
         let (status, ..) =
             exchange_path(port, "POST", bad, &[bearer(grant_linear.token())], "{}").await;
         assert_eq!(status, 404, "{bad}");
     }
 
-    // Disallowed HTTP method -> 405.
     let (status, head, _) = exchange_path(
         port,
         "PUT",
@@ -862,7 +808,6 @@ async fn external_proxy_routes_enforces_auth_and_passes_headers_and_sse() {
     assert_eq!(status, 405);
     assert!(head.contains("allow: get, post, delete"));
 
-    // POST, GET, DELETE succeed and pass headers through; loopback Authorization is stripped.
     let (status, head, body) = exchange_path(
         port,
         "POST",
@@ -901,7 +846,6 @@ async fn external_proxy_routes_enforces_auth_and_passes_headers_and_sse() {
     .await;
     assert_eq!(status, 200);
 
-    // SSE passthrough.
     let (status, head, body) = exchange_path(
         port,
         "POST",
@@ -918,7 +862,6 @@ async fn external_proxy_routes_enforces_auth_and_passes_headers_and_sse() {
     assert!(body.contains("data: {\"ok\":1}"), "{body}");
     assert!(body.contains("data: {\"ok\":2}"), "{body}");
 
-    // Proxy error -> 502 Bad Gateway.
     let (status, _, body) = exchange_path(
         port,
         "POST",
@@ -930,7 +873,6 @@ async fn external_proxy_routes_enforces_auth_and_passes_headers_and_sse() {
     assert_eq!(status, 502);
     assert!(body.contains("upstream unreachable"), "{body}");
 
-    // Verify recorded requests never leaked loopback Authorization header.
     let seen = lock(&proxy.seen);
     assert_eq!(seen.len(), 5);
     assert_eq!(seen[0].0, "linear-v2.0");
@@ -959,7 +901,6 @@ async fn external_proxy_returns_404_when_no_proxy_is_registered() {
     )
     .await;
     assert_eq!(status, 404);
-    // Unauthenticated still fails with 401 rather than leaking proxy absence.
     let (status, ..) = exchange_path(server.port(), "POST", "/mcp/server/linear", &[], "{}").await;
     assert_eq!(status, 401);
 }
@@ -992,8 +933,6 @@ async fn external_gateway_sse_stream_terminates_and_drops_upstream_on_grant_drop
                 tx.send(Bytes::from_static(b"event: message\ndata: {\"first\":true}\n\n"))
                     .await
                     .unwrap();
-                // Hold `tx` and `DropSignal` inside the body stream so the stream
-                // stays open indefinitely until the downstream drops it.
                 let signal = DropSignal(dropped);
                 let stream = futures::stream::unfold((rx, tx, signal), |(mut rx, tx, signal)| async move {
                     rx.recv()
@@ -1026,7 +965,6 @@ async fn external_gateway_sse_stream_terminates_and_drops_upstream_on_grant_drop
     );
     stream.write_all(req.as_bytes()).await.unwrap();
 
-    // Read headers + first SSE chunk while the stream remains open.
     let mut buf = Vec::new();
     let mut chunk = [0u8; 1024];
     while !String::from_utf8_lossy(&buf).contains("{\"first\":true}") {
@@ -1039,8 +977,6 @@ async fn external_gateway_sse_stream_terminates_and_drops_upstream_on_grant_drop
     }
     assert_eq!(server.external_streams_open(), 1);
 
-    // Revoke the grant while the SSE stream is quiet: upstream body must drop
-    // AND downstream HTTP response must reach clean EOF immediately!
     drop(grant);
     tokio::time::timeout(Duration::from_secs(5), dropped_rx)
         .await
@@ -1079,8 +1015,6 @@ async fn external_gateway_drops_upstream_on_grant_drop_even_when_downstream_is_b
                 let mut headers = HeaderMap::new();
                 headers.insert("content-type", HeaderValue::from_static("text/event-stream"));
                 let signal = DropSignal(dropped);
-                // Continuously emit 1 KiB chunks so a small downstream duplex
-                // buffer fills immediately and Hyper stops polling `RevocableBody`.
                 let stream = futures::stream::unfold(signal, |signal| async move {
                     let chunk = Bytes::from(vec![b'x'; 1024]);
                     Some((Ok::<_, std::io::Error>(Frame::data(chunk)), signal))
@@ -1113,20 +1047,15 @@ async fn external_gateway_drops_upstream_on_grant_drop_even_when_downstream_is_b
     );
     client.write_all(req.as_bytes()).await.unwrap();
 
-    // Read only the start of the response so headers are sent and the 256-byte
-    // duplex buffer immediately fills and stalls downstream writes.
     let mut head = [0u8; 32];
     let n = tokio::time::timeout(Duration::from_secs(5), client.read(&mut head))
         .await
         .expect("response started")
         .unwrap();
     assert!(n > 0);
-    // Give Hyper a brief moment to fill the duplex buffer and enter write backpressure.
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(server.external_streams_open(), 1);
 
-    // Do NOT read another byte from `client` (downstream remains completely stalled).
-    // Dropping `grant` MUST synchronously drop the upstream body via the revocation hook.
     drop(grant);
     tokio::time::timeout(Duration::from_secs(5), dropped_rx)
         .await
@@ -1163,8 +1092,6 @@ async fn chunked_request_with_pipelined_partial_header_closes_instead_of_hanging
     );
     client.write_all(pipelined.as_bytes()).await.unwrap();
 
-    // Connection must answer the chunked request with `Connection: close` and
-    // terminate cleanly WITHOUT waiting 5 minutes on the pipelined partial header.
     let mut resp = Vec::new();
     client.read_to_end(&mut resp).await.unwrap();
     let text = String::from_utf8_lossy(&resp);
@@ -1192,7 +1119,6 @@ fn sweep_dead_token_dirs_removes_stale_pids_and_preserves_live_ones() {
     std::fs::create_dir(&dead).unwrap();
     std::fs::create_dir(&unrelated).unwrap();
     std::fs::write(dead.join("grant-1"), b"tok").unwrap();
-    // Simulate a real `0300` dead grant dir.
     std::fs::set_permissions(&dead, std::fs::Permissions::from_mode(0o300)).unwrap();
 
     sweep_dead_token_dirs(base.path());
@@ -1210,12 +1136,9 @@ fn sweep_dead_token_dirs_removes_stale_pids_and_preserves_live_ones() {
 async fn child_grant_shares_parent_uds_only_restriction_immediately() {
     let server = server(Arc::default()).await;
     let parent = server.grant(origin("chat-uds-child")).unwrap();
-    // Mint child BEFORE enabling UDS-only on parent.
     let child_before = parent.child_for_exec("chat-uds-child--sub--a", "key-a").unwrap();
     assert_eq!(child_before.exec_doc_id(), Some("chat-uds-child--sub--a"));
     assert_eq!(child_before.execution_key(), Some("key-a"));
-    // Enabling UDS-only on parent immediately applies to already-minted children
-    // AND newly minted children via the shared atomic restriction.
     parent.require_uds_peer_identity().unwrap();
     let child_after = parent.child_for_exec("chat-uds-child--sub--b", "key-b").unwrap();
 
@@ -1320,9 +1243,6 @@ async fn grant_revocation_closes_observer_queue_atomically_for_mid_body_pool_cal
         .child_for_exec("chat-atomic-close--sub--1", "ek-child-1")
         .unwrap();
 
-    // Case 1: Client paused mid-body when parent run grant drops; reading the
-    // response without writing post-close bytes receives clean `HTTP/1.1 401`
-    // on both parent and child sockets (Linux and macOS).
     let body = json!({ "server": "linear", "tool": "list_issues", "arguments": {} }).to_string();
     let mut parent_stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
         .await
@@ -1344,9 +1264,6 @@ async fn grant_revocation_closes_observer_queue_atomically_for_mid_body_pool_cal
     );
     child_stream.write_all(child_head.as_bytes()).await.unwrap();
 
-    // Case 2: Second pair of mid-body sockets where the client still attempts
-    // to write the body after revocation (on BSD/macOS TCP this can surface as
-    // ConnectionReset/BrokenPipe when writing to a server-closed socket).
     let mut parent_writing = tokio::net::TcpStream::connect(("127.0.0.1", port))
         .await
         .unwrap();
@@ -1356,15 +1273,12 @@ async fn grant_revocation_closes_observer_queue_atomically_for_mid_body_pool_cal
         .unwrap();
     child_writing.write_all(child_head.as_bytes()).await.unwrap();
 
-    // Give the server tasks a moment to pass header auth and enter body collection.
     tokio::time::sleep(Duration::from_millis(40)).await;
 
-    // Revoke the parent run grant (cascading to child) and take the final drain.
     drop(grant);
     let drained_at_revoke = std::mem::take(&mut *observed.lock().unwrap());
     assert!(drained_at_revoke.is_empty());
 
-    // Case 1 sockets: read immediate 401 wire responses cleanly before closing.
     let mut parent_resp = String::new();
     let parent_read =
         tokio::time::timeout(Duration::from_secs(5), parent_stream.read_to_string(&mut parent_resp))
@@ -1384,9 +1298,6 @@ async fn grant_revocation_closes_observer_queue_atomically_for_mid_body_pool_cal
         "revoked mid-body child pool call must answer 401, got: {child_read:?} {child_resp:?}"
     );
 
-    // Case 2 sockets: attempt to finish writing the body after revocation;
-    // preserve exact I/O outcomes and require either HTTP 401 or a fail-closed
-    // transport error (ConnectionReset / BrokenPipe / ConnectionAborted / UnexpectedEof).
     for (label, stream) in [("parent-writing", &mut parent_writing), ("child-writing", &mut child_writing)] {
         let write_res = stream.write_all(body.as_bytes()).await;
         let mut resp = String::new();
@@ -1414,8 +1325,6 @@ async fn grant_revocation_closes_observer_queue_atomically_for_mid_body_pool_cal
         );
     }
 
-    // Security boundary asserted independently of transport error shape:
-    // ZERO late dispatch observations and ZERO pool executions.
     assert!(
         observed.lock().unwrap().is_empty(),
         "no dispatch observation may arrive after parent grant drop"

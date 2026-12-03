@@ -1,45 +1,29 @@
-//! Delegated work: a chat handing a turn to one of its children, and being
-//! woken with what it came to. The parent's host keeps each piece as a
-//! [`DelegatedTask`], watches the child wherever it runs, and sends the
-//! parent one message for everything that settled since it last looked.
-
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::HarnessId;
 
-/// How the parent waits for a task.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum DelegationMode {
-    /// The parent's turn goes on (and may end): Zeron wakes it with the result.
     #[default]
     Async,
-    /// A tool call of the parent's turn blocks until the child settles and
-    /// returns the result itself, so nothing is delivered.
     Wait,
 }
 
-/// When an async task's settling wakes its parent.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum CompletionWake {
-    /// As soon as it settles and the parent is idle (with whatever else
-    /// settled by then).
     #[default]
     Always,
-    /// Once every task of its cohort (those the same parent turn started) has
-    /// settled.
     SettledOnly,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum DelegatedStatus {
-    /// Sent, and not seen running yet.
     Queued,
     Running,
-    /// The child asks something.
     AwaitingInput,
     Completed,
     Failed,
@@ -52,34 +36,24 @@ impl DelegatedStatus {
     }
 }
 
-/// Where a task's result stands on its way to the parent.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum DeliveryState {
-    /// Not sent (the task may still run).
     #[default]
     Pending,
-    /// Being sent as [`DelegatedTask::delivery_message_id`].
     Delivered,
-    /// The parent has it: its wake turn started, or a tool call returned it.
     Acknowledged,
-    /// The parent isn't to have it (stopped, archived, cancelled by it, or
-    /// superseded by a later task of the same child).
     Disposed,
 }
 
-/// Whether what one parent turn started may still wake the parent.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum CohortDisposition {
     #[default]
     Open,
-    /// The person stopped or archived the parent: late results are disposed.
     Stopped,
 }
 
-/// The child's session row as the task was sent: what settles the task is the
-/// first end that moves past it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct DelegationBaseline {
@@ -87,28 +61,22 @@ pub struct DelegationBaseline {
     pub last_outcome_at: Option<DateTime<Utc>>,
 }
 
-/// A child's open question that a queued wake tells the parent about.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DelegatedInput {
     pub request_id: String,
-    /// The wake that told the parent, once sent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message_id: Option<String>,
 }
 
-/// One turn delegated to a child chat.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DelegatedTask {
     pub task_id: String,
     pub parent_chat_id: String,
-    /// The parent turn that started it (its opening message): its cohort.
     pub parent_turn_id: String,
     pub child_chat_id: String,
-    /// The device hosting the child.
     pub target_device_id: String,
-    /// The message that started the child's turn.
     pub message_id: String,
     pub harness: HarnessId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -124,14 +92,12 @@ pub struct DelegatedTask {
     pub delivery_message_id: Option<String>,
     #[serde(default)]
     pub baseline: DelegationBaseline,
-    /// Seen running since it was sent.
     #[serde(default)]
     pub saw_active: bool,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settled_at: Option<DateTime<Utc>>,
-    /// The child's final reply (or why it has none), once settled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -139,12 +105,10 @@ pub struct DelegatedTask {
 }
 
 impl DelegatedTask {
-    /// Still to settle, and still the parent's to wait for.
     pub fn is_open(&self) -> bool {
         !self.status.is_settled() && self.delivery_state != DeliveryState::Disposed
     }
 
-    /// Its parent isn't finished: the task runs, or its result is on its way.
     pub fn holds_parent(&self) -> bool {
         match self.delivery_state {
             DeliveryState::Acknowledged | DeliveryState::Disposed => false,
@@ -153,33 +117,25 @@ impl DelegatedTask {
     }
 }
 
-/// A task as the parent's tools and viewports read it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DelegatedTaskView {
     #[serde(flatten)]
     pub task: DelegatedTask,
     pub cohort: CohortDisposition,
-    /// Its device can't be reached now: what is shown is the last heard.
     pub unreachable: bool,
 }
-
-// ---- the parent's wake ------------------------------------------------------
 
 const PREFIX: &str = "[Zeron delegated ";
 const QUOTED: &str = "[Quoted Zeron delegated ";
 
-/// What a wake message says.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum WakeKind {
-    /// Tasks settled.
     Results,
-    /// A child asks something its parent may answer.
     Question,
 }
 
-/// One child a wake message is about.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WakeItem {
@@ -191,19 +147,15 @@ pub struct WakeItem {
     pub status: DelegatedStatus,
 }
 
-/// A wake message's head, as transcripts show it (a compact row, never the
-/// person's bubble).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WakeNotice {
     pub kind: WakeKind,
     pub tasks: Vec<WakeItem>,
-    /// Tasks the parent still waits on.
     #[serde(default)]
     pub open: usize,
 }
 
-/// A wake message: the notice a transcript reads, then what the agent does.
 pub fn wake_message(notice: &WakeNotice, body: &str) -> String {
     let kind = match notice.kind {
         WakeKind::Results => "results",
@@ -213,88 +165,55 @@ pub fn wake_message(notice: &WakeNotice, body: &str) -> String {
     format!("{PREFIX}{kind} {head}]\n\n{}", quote_wakes(body))
 }
 
-/// Split a wake message into its notice and the body under it. `None` for
-/// anything else.
 pub fn wake_notice(text: &str) -> Option<(WakeNotice, &str)> {
     let rest = text.strip_prefix(PREFIX)?;
     let (_, rest) = rest.split_once(' ')?;
-    // (Serialized JSON holds no raw line break, so the first is the head's.)
     let (head, body) = rest.split_once("]\n\n")?;
     Some((serde_json::from_str(head).ok()?, body))
 }
 
-/// `text` with any wake head in it marked as quoted: only Zeron wakes a chat.
 pub fn quote_wakes(text: &str) -> String {
     text.replace(PREFIX, QUOTED)
 }
 
-/// A child's words inside a wake message, where nothing in them can end the
-/// block they sit in.
 pub fn quoted_result(text: &str) -> String {
     quote_wakes(&crate::agent_messages::quote_headers(text))
         .replace("</result>", "<\\/result>")
         .replace("<result", "<\\result")
 }
 
-// ---- what a call starts -------------------------------------------------------
-
-/// One chat a Zeron call starts (or messages), as its arguments say.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Delegating {
-    /// What it's called: its title, else its prompt's first line.
     pub title: Option<String>,
-    /// The agent asked for, when one was.
     pub harness: Option<String>,
-    /// The chat messaged, as the call named it ([`DelegatingKind::Message`]).
     pub chat: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DelegatingKind {
-    /// Subagents started.
     Subagents,
-    /// A side chat or a standalone chat, or several kinds at once.
     Chats,
-    /// Messages to chats already there.
     Message,
 }
 
-/// Parsed Zeron CLI invocation from a shell `Exec` command.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ZeronCliInvocation {
-    /// `zeron tool call <tool> [<json> | --stdin]`
     ToolCall {
         tool: String,
         args: Option<serde_json::Value>,
     },
-    /// `zeron tool <subcommand>` (`list`, `schema`, …)
     ToolOther { subcommand: String },
-    /// `zeron mcp call <server> <tool> [<json> | --stdin]`
     McpCall { server: String, tool: String },
-    /// `zeron mcp <subcommand>` (`servers`, `tools`, `schema`, …)
     McpOther { subcommand: String },
-    /// An invocation of `zeron` whose subcommand or tool name cannot be
-    /// resolved statically (e.g. shell variable `$TOOL`, unknown flags, or
-    /// already-redacted `"zeron [redacted]"`). Treated conservatively so its
-    /// command payload and output tail are suppressed.
     Ambiguous,
 }
 
-/// How a shell command invokes the Zeron CLI.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ZeronCliCommand {
-    /// The command is a standalone (or stdin-fed / formatter-piped) Zeron CLI
-    /// call and can be normalized directly into a typed [`crate::ToolCall::Mcp`].
     Direct(ZeronCliInvocation),
-    /// A compound shell script containing at least one Zeron CLI invocation
-    /// alongside unrelated commands; sensitive arguments and output tails must
-    /// still be stripped before persistence.
     Embedded(Vec<ZeronCliInvocation>),
 }
 
-/// Unwrap the compact 2-tool bridge (`zeron_call`) into its canonical
-/// `(server, tool, arguments)` triple, or `None` if `call` is not `zeron_call`
-/// or does not yet carry an inner tool name.
 pub fn unwrap_compact_bridge(
     call: &crate::ToolCall,
 ) -> Option<(String, String, Option<serde_json::Value>)> {
@@ -358,9 +277,6 @@ fn unwrap_mcp<'a>(
     Some((Cow::Borrowed(tool), input.map(Cow::Borrowed)))
 }
 
-/// The Zeron tool `call` is, and its arguments (supporting direct MCP tools,
-/// the 2-tool `zeron_call` compact bridge, and `zeron tool call …` shell
-/// invocations).
 fn zeron_tool(
     call: &crate::ToolCall,
 ) -> Option<(std::borrow::Cow<'_, str>, Option<std::borrow::Cow<'_, serde_json::Value>>)> {
@@ -368,7 +284,6 @@ fn zeron_tool(
         crate::ToolCall::Mcp { server, tool, input } if server == "zeron" => {
             unwrap_mcp(tool, input.as_ref())
         }
-        // (Drivers that don't split an MCP tool's name.)
         crate::ToolCall::Unknown { name, input } => ["mcp__zeron__", "zeron__", "zeron.", "zeron/"]
             .iter()
             .find_map(|prefix| name.strip_prefix(prefix))
@@ -384,20 +299,15 @@ struct ShellToken {
     quoted: bool,
 }
 
-/// Split a shell command into unquoted segments separated by `|`, `&&`, `||`,
-/// `&`, `;`, `(`, `)`, or unquoted newlines, capturing any heredoc body lines
-/// so quoted prose inside `echo "zeron tool call ..."` is never misread as an
-/// invocation.
 struct ShellSegment {
     tokens: Vec<ShellToken>,
-    /// Separator that followed this segment (`"|"`, `"&&"`, `";"`, `"\n"`, or `""`).
     followed_by: &'static str,
 }
 
 fn tokenize_shell_segments(command: &str) -> (Vec<ShellSegment>, Vec<String>) {
     let mut segments = Vec::new();
     let mut heredocs = Vec::new();
-    let mut pending_heredocs: Vec<(String, bool)> = Vec::new(); // (delimiter, strip_tabs)
+    let mut pending_heredocs: Vec<(String, bool)> = Vec::new();
 
     let mut tokens: Vec<ShellToken> = Vec::new();
     let mut current = String::new();
@@ -491,7 +401,6 @@ fn tokenize_shell_segments(command: &str) -> (Vec<ShellSegment>, Vec<String>) {
                 i += 1;
             }
             '<' if i + 1 < len && bytes[i + 1] == b'<' && (i + 2 >= len || bytes[i + 2] != b'<') => {
-                // Heredoc operator `<<` or `<<-`.
                 flush_token(&mut tokens, &mut current, &mut in_token, &mut token_quoted);
                 i += 2;
                 let strip_tabs = if i < len && bytes[i] == b'-' {
@@ -527,7 +436,6 @@ fn tokenize_shell_segments(command: &str) -> (Vec<ShellSegment>, Vec<String>) {
                     });
                 }
                 i += 1;
-                // Consume any pending heredoc bodies on the lines that follow.
                 for (delim, strip_tabs) in std::mem::take(&mut pending_heredocs) {
                     let mut body = String::new();
                     while i < len {
@@ -622,8 +530,6 @@ fn tokenize_shell_segments(command: &str) -> (Vec<ShellSegment>, Vec<String>) {
     (segments, heredocs)
 }
 
-/// Extract command-substitution bodies (`$(...)` and `` `...` ``) that a POSIX
-/// shell would evaluate (outside single quotes).
 fn extract_command_substitutions(command: &str) -> Vec<String> {
     let mut out = Vec::new();
     let bytes = command.as_bytes();
@@ -663,7 +569,6 @@ fn extract_command_substitutions(command: &str) -> Vec<String> {
             continue;
         }
         if b == b'$' && i + 1 < len && bytes[i + 1] == b'(' {
-            // Skip arithmetic `$((...))`
             if i + 2 < len && bytes[i + 2] == b'(' {
                 i += 3;
                 continue;
@@ -816,11 +721,6 @@ fn is_non_exec_prose_command(tok: &str) -> bool {
     )
 }
 
-/// Unwrap shell keywords and standard command wrappers (`env`, `command`,
-/// `builtin`, `exec`, `nohup`, `time`, `nice`, `timeout`, `stdbuf`, `setsid`,
-/// `sudo`, `doas`, `ionice`, `caffeinate`, `xargs`).
-///
-/// Returns `(index_after_wrappers, wrapped_conservatively, inline_script_from_env_s)`.
 fn unwrap_command_wrappers(tokens: &[ShellToken]) -> (usize, bool, Option<String>) {
     let mut idx = 0;
     let mut wrapped = false;
@@ -968,7 +868,6 @@ fn unwrap_command_wrappers(tokens: &[ShellToken]) -> (usize, bool, Option<String
                         break;
                     }
                 }
-                // Consume the required duration operand.
                 if idx < tokens.len() {
                     idx += 1;
                 }
@@ -1075,8 +974,6 @@ fn unwrap_command_wrappers(tokens: &[ShellToken]) -> (usize, bool, Option<String
     (idx, wrapped, None)
 }
 
-/// Extract an inline script from a nested shell invocation (`sh -c ...`,
-/// `bash -lc ...`, `zsh -c ...`, `eval ...`, `cmd /c ...`, `pwsh -Command ...`).
 fn extract_nested_shell_script(tokens: &[ShellToken]) -> Option<String> {
     let head = tokens.first()?;
     let base = token_basename_lower(&head.text);
@@ -1164,9 +1061,6 @@ fn extract_nested_shell_script(tokens: &[ShellToken]) -> Option<String> {
     }
 }
 
-/// Parse a `zeron` invocation starting at `tokens[idx]`.
-/// Returns `(invocation, force_embedded)` where `force_embedded` is true for
-/// ambiguous calls or already-redacted commands (ensuring idempotency).
 fn parse_zeron_at(
     tokens: &[ShellToken],
     idx: usize,
@@ -1186,8 +1080,6 @@ fn parse_zeron_at(
         return Some((ZeronCliInvocation::Ambiguous, true));
     }
     if !matches!(group, "tool" | "mcp") {
-        // Leading flags or dynamic subcommand before `tool`/`mcp`
-        // (e.g. `zeron --flag tool call ...` or `zeron "$GROUP" call ...`).
         let mentions_tool_or_mcp = tokens[idx + 1..]
             .iter()
             .any(|t| matches!(t.text.as_str(), "tool" | "mcp" | "[redacted]"));
@@ -1270,10 +1162,6 @@ fn parse_zeron_at(
     }
 }
 
-/// Inspect a shell command for unquoted or wrapped `zeron tool …` /
-/// `zeron mcp …` invocations (including shell builtins, command wrappers,
-/// nested shells, and command substitutions). Never matches quoted prose
-/// inside commands such as `echo "zeron tool call …"`.
 pub fn parse_zeron_cli_command(command: &str) -> Option<ZeronCliCommand> {
     parse_zeron_cli_command_inner(command, 0)
 }
@@ -1290,8 +1178,6 @@ fn parse_zeron_cli_command_inner(command: &str, depth: u8) -> Option<ZeronCliCom
     let mut forced_embedded = false;
 
     for (seg_idx, seg) in segments.iter().enumerate() {
-        // If the previous segment piped directly into this one (`echo/printf '{...}' | zeron …`),
-        // extract its JSON payload for `--stdin` badge parsing.
         let piped_payload: Option<&str> = if seg_idx > 0 && segments[seg_idx - 1].followed_by == "|"
         {
             let prev = &segments[seg_idx - 1].tokens;
@@ -1344,10 +1230,6 @@ fn parse_zeron_cli_command_inner(command: &str, depth: u8) -> Option<ZeronCliCom
                     continue;
                 }
             }
-            // Conservative fallback for unknown command wrappers (excluding
-            // non-executing prose/search utilities like `echo`, `printf`, `rg`, `git`):
-            // if an unquoted `zeron` executable token appears followed by
-            // `tool` / `mcp` / `[redacted]`, classify conservatively as embedded.
             if !is_non_exec_prose_command(&seg.tokens[idx].text) {
                 for pos in (idx + 1)..seg.tokens.len() {
                     if !seg.tokens[pos].quoted
@@ -1363,7 +1245,6 @@ fn parse_zeron_cli_command_inner(command: &str, depth: u8) -> Option<ZeronCliCom
         }
     }
 
-    // Also inspect command substitutions (`$(...)` and `` `...` ``) outside single quotes.
     for sub in extract_command_substitutions(command) {
         if let Some(nested) = parse_zeron_cli_command_inner(&sub, depth + 1) {
             forced_embedded = true;
@@ -1382,10 +1263,6 @@ fn parse_zeron_cli_command_inner(command: &str, depth: u8) -> Option<ZeronCliCom
         return None;
     }
 
-    // A command is `Direct` when it has no shell/command wrapper, no ambiguity,
-    // exactly one Zeron CLI invocation, and every other segment is a benign
-    // wrapper (`cd … &&`, `cat`/`printf`/`echo` feeding stdin via `|`, or a
-    // read-only display filter after `|`).
     if !forced_embedded && found.len() == 1 {
         if let (Some(target_idx), inv) = &found[0]
             && !matches!(inv, ZeronCliInvocation::Ambiguous)
@@ -1396,7 +1273,6 @@ fn parse_zeron_cli_command_inner(command: &str, depth: u8) -> Option<ZeronCliCom
                     (cmd == "cd" && seg.followed_by == "&&")
                         || (matches!(cmd, "cat" | "printf" | "echo") && seg.followed_by == "|")
                 } else {
-                    // Downstream pipe formatter (`| jq …`, `| head …`, `| tail …`).
                     segments
                         .get(*target_idx)
                         .is_some_and(|s| s.followed_by == "|")
@@ -1418,16 +1294,10 @@ fn parse_zeron_cli_command_inner(command: &str, depth: u8) -> Option<ZeronCliCom
     ))
 }
 
-/// True when `command` contains any unquoted or wrapped `zeron tool …` /
-/// `zeron mcp …` invocation (used to suppress shell-output tails and redact
-/// private args).
 pub fn contains_zeron_cli_invocation(command: &str) -> bool {
     parse_zeron_cli_command(command).is_some()
 }
 
-/// Redact a compound or wrapped shell command that embeds one or more Zeron CLI
-/// calls, retaining only the safe tool names without any inline JSON, prompts,
-/// or heredoc payloads.
 pub fn redact_zeron_cli_command(invocations: &[ZeronCliInvocation]) -> String {
     let labels: Vec<String> = invocations
         .iter()
@@ -1448,8 +1318,6 @@ pub fn redact_zeron_cli_command(invocations: &[ZeronCliInvocation]) -> String {
     }
 }
 
-/// Extract `(tool, args)` from a standalone `zeron tool call <name> …` shell
-/// command.
 fn parse_zeron_cli_call(
     command: &str,
 ) -> Option<(std::borrow::Cow<'static, str>, Option<std::borrow::Cow<'static, serde_json::Value>>)> {
@@ -1462,8 +1330,6 @@ fn parse_zeron_cli_call(
     }
 }
 
-/// What a `create_chat(s)` or `send_message(s)` call starts. `None` for any
-/// other call, and until its arguments have come.
 pub fn delegating(call: &crate::ToolCall) -> Option<(DelegatingKind, Vec<Delegating>)> {
     let (tool, input) = zeron_tool(call)?;
     let input = input.as_deref()?;
@@ -1483,7 +1349,6 @@ pub fn delegating(call: &crate::ToolCall) -> Option<(DelegatingKind, Vec<Delegat
         return None;
     }
     let kind = if tool.starts_with("send") {
-        // (Named before its text: an empty recipient is arguments still coming.)
         if requests.iter().any(|args| text(args, "chat").is_none()) {
             return None;
         }
@@ -1511,8 +1376,6 @@ pub fn delegating(call: &crate::ToolCall) -> Option<(DelegatingKind, Vec<Delegat
     Some((kind, started))
 }
 
-/// The slice of a [`delegating`] call's arguments a transcript keeps: whom it
-/// starts or messages, never what it tells them. `None` for any other call.
 pub fn badge(call: &crate::ToolCall) -> Option<serde_json::Value> {
     const KEPT: [&str; 4] = ["title", "harness", "kind", "chat"];
     delegating(call)?;
@@ -1535,9 +1398,6 @@ pub fn badge(call: &crate::ToolCall) -> Option<serde_json::Value> {
     })
 }
 
-/// The chats a [`delegating`] call's result names: one per request, in order,
-/// empty where one failed. However the harness wraps an MCP result (its JSON,
-/// or its content blocks).
 pub fn result_chats(output: &str) -> Vec<String> {
     fn walk(value: &serde_json::Value, depth: u8) -> Option<Vec<String>> {
         let id = |v: &serde_json::Value| v.get("chatId").and_then(serde_json::Value::as_str).map(str::to_owned);
@@ -1567,7 +1427,6 @@ pub fn result_chats(output: &str) -> Vec<String> {
     }
     let trimmed = output.trim();
     let parsed = serde_json::from_str(trimmed).or_else(|error| {
-        // (A harness may lead or trail the JSON with words of its own.)
         match (trimmed.find('{'), trimmed.rfind('}')) {
             (Some(from), Some(to)) if from < to => serde_json::from_str(&trimmed[from..=to]),
             _ => Err(error),
@@ -1579,10 +1438,6 @@ pub fn result_chats(output: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
-// ---- blocking waits ---------------------------------------------------------
-
-/// Whether `call` is one of Zeron's tools blocking its turn on another chat:
-/// `wait_for_turn`, or a create or send asked to wait.
 pub fn is_blocking_wait(call: &crate::ToolCall) -> bool {
     let Some((tool, input)) = zeron_tool(call) else {
         return false;
@@ -1696,7 +1551,6 @@ mod tests {
         ] });
         assert_eq!(result_chats(&one.to_string()), ["c1"]);
         assert_eq!(result_chats(&many.to_string()), ["c1", ""]);
-        // As other harnesses hand an MCP result back.
         let blocks = serde_json::json!({ "content": [{ "type": "text", "text": many.to_string() }] });
         assert_eq!(result_chats(&blocks.to_string()), ["c1", ""]);
         let list = serde_json::json!([{ "type": "text", "text": one.to_string() }]);
@@ -1763,7 +1617,6 @@ mod tests {
         assert_eq!(started[0].title.as_deref(), Some("Checks"));
         assert!(!is_blocking_wait(&cli_create));
 
-        // Quoted text inside an unrelated command must NOT match as a wait or delegation.
         let quoted_echo = crate::ToolCall::Exec {
             command: r#"echo "example: /usr/local/bin/zeron tool call wait_for_turn '{\"chat\":\"c1\"}'""#.into(),
         };
@@ -1772,7 +1625,6 @@ mod tests {
             r#"echo "example: /usr/local/bin/zeron tool call wait_for_turn '{\"chat\":\"c1\"}'""#
         ));
 
-        // Heredoc `--stdin` invocation decodes delegation badge and wait flag cleanly.
         let heredoc_wait = crate::ToolCall::Exec {
             command: "cat <<'EOF' | zeron tool call create_chat --stdin\n{\"title\":\"Heredoc\",\"harness\":\"codex\",\"prompt\":\"secret\",\"wait\":true}\nEOF".into(),
         };
@@ -1784,7 +1636,6 @@ mod tests {
 
     #[test]
     fn shell_wrappers_nested_shells_and_ambiguous_zeron_calls_are_classified_conservatively() {
-        // `command` / `command -p` / `exec` / `timeout` / `nohup` / `env -u` wrappers
         for cmd in [
             r#"command zeron tool call send_message '{"chat":"c1","text":"TOP_SECRET"}'"#,
             r#"command -p zeron tool call send_message '{"chat":"c1","text":"TOP_SECRET"}'"#,
@@ -1818,7 +1669,6 @@ mod tests {
             );
         }
 
-        // Ambiguous dynamic tool name or flags must redact completely without returning None.
         for cmd in [
             r#"zeron tool call "$TOOL" '{"text":"TOP_SECRET"}'"#,
             r#"command zeron tool call "$T" '{"prompt":"TOP_SECRET"}'"#,
@@ -1839,7 +1689,6 @@ mod tests {
             );
         }
 
-        // Non-executing prose commands mentioning `zeron tool call` stay generic Exec.
         assert!(!contains_zeron_cli_invocation(
             r#"git commit -m "fix zeron tool call redaction""#
         ));

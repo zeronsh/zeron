@@ -1,4 +1,3 @@
-//! Persisted names are independent of ephemeral process/listener observations.
 use crate::discovery::{Listener, command_identity, framework};
 use zeron_preview_label::process_label;
 use anyhow::Context;
@@ -161,8 +160,6 @@ impl Catalog {
         self.0.state.lock().unwrap().routes.get(id).cloned()
     }
     pub fn by_hostname(&self, hostname: &str) -> Option<PreviewService> {
-        // Ambiguous remote aliases never pick an arbitrary machine. Local
-        // aliases retain their established meaning when a peer has the same name.
         let state = self.0.state.lock().unwrap();
         if let Some(route) = state
             .routes
@@ -299,7 +296,6 @@ impl Catalog {
             }
         });
     }
-    /// Input has already passed origin attribution and an HTTP handshake probe.
     pub fn replace_local(&self, mut observations: Vec<(PathBuf, Listener)>) -> anyhow::Result<()> {
         observations.sort_by_key(|(root, l)| {
             (
@@ -534,7 +530,6 @@ mod tests {
                 .iter()
                 .any(|s| s.hostname == "macbook.my-app-api.localhost" && s.port == 3000)
         );
-        // (Each names what listens, its program and script only.)
         assert!(
             before
                 .services

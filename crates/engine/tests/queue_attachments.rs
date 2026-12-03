@@ -1,9 +1,3 @@
-//! A queued message's files reach the agent as attachments (images as
-//! images), however the row leaves the queue: steered into the running
-//! turn, sent now, or drained when the turn ends. A row queued on another
-//! device names its files by `pending://` refs while the bytes chase it;
-//! it goes once they land, by this device's paths.
-
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -27,14 +21,10 @@ const CHAT: &str = "chat-queue-attachments";
 
 #[derive(Default)]
 struct Ledger {
-    /// Every prompt the agent read, with the files it came with.
     read: Mutex<Vec<(String, Vec<String>)>>,
-    /// Ends the turn in flight.
     release: tokio::sync::Notify,
 }
 
-/// One agent process per `run()`. A prompt containing `hold` keeps its turn
-/// running until released or stopped; steers join it as they come.
 struct Recorder {
     ledger: Arc<Ledger>,
 }
@@ -137,7 +127,6 @@ impl Harness for Recorder {
                         {
                             return;
                         }
-                        // Into the running turn, or a turn of its own.
                         let starts = !holding;
                         holding |= read(&steer.prompt, &steer.attachments);
                         if starts && !holding && !send(done(DoneStatus::Completed)).await {
@@ -212,7 +201,6 @@ async fn wait_for(mut predicate: impl FnMut() -> bool, what: &str) {
     }
 }
 
-/// What the agent read for the prompt starting `words`.
 fn read_for(rig: &Rig, words: &str) -> Option<(String, Vec<String>)> {
     rig.ledger
         .read
@@ -223,7 +211,6 @@ fn read_for(rig: &Rig, words: &str) -> Option<(String, Vec<String>)> {
         .cloned()
 }
 
-/// A picture and a file, as this device's uploads hold them.
 fn files(rig: &Rig) -> Vec<String> {
     let dir = rig.dir.path().join("files");
     std::fs::create_dir_all(&dir).unwrap();
@@ -299,7 +286,6 @@ async fn a_row_from_another_device_steers_once_its_bytes_land() {
         "says why it can't go yet: {early:?}"
     );
     assert_eq!(queued(&rig), 1, "and stays queued");
-    // The bytes land.
     let png = base64::engine::general_purpose::STANDARD.encode(b"\x89PNG\r\n\x1a\n");
     rig.core.uploads.append("up-1", &png, Some(0)).unwrap();
     let landed = rig.core.uploads.commit("up-1", "shot.png").unwrap();
@@ -329,7 +315,6 @@ async fn a_row_with_files_sent_now_or_drained_keeps_them() {
     )
     .await;
 
-    // Held for the turn's end, then drained.
     rig.core
         .sessions
         .dispatch(CHAT, HarnessId::Mock, request("hold: again"), None)
@@ -352,9 +337,6 @@ async fn a_row_with_files_sent_now_or_drained_keeps_them() {
     rig.core.sessions.shutdown().await;
 }
 
-/// Files alone, sent while a turn runs: the app's `QueueMessage` has no
-/// words to give. It goes as a run's does, and never comes back refused
-/// (2026-11-07: a screenshot said "Your message didn't send", twice).
 #[tokio::test]
 async fn files_with_no_words_queue_and_reach_the_agent() {
     let rig = rig();
@@ -387,7 +369,6 @@ async fn files_with_no_words_queue_and_reach_the_agent() {
     rig.core.sessions.shutdown().await;
 }
 
-/// Still refused: nothing at all.
 #[tokio::test]
 async fn a_message_with_no_words_and_no_files_is_refused() {
     let rig = rig();
@@ -417,8 +398,6 @@ async fn edit_lease(rig: &Rig, id: &str) -> (String, String) {
     (lease_id, base_text_hash)
 }
 
-/// An edit that clears the words of a row keeping its files leaves the row;
-/// taking the files off as well is how it goes.
 #[tokio::test]
 async fn clearing_the_words_of_a_row_with_files_keeps_it() {
     let rig = rig();
@@ -472,12 +451,8 @@ async fn clearing_the_words_of_a_row_with_files_keeps_it() {
     rig.core.sessions.shutdown().await;
 }
 
-/// Another Windows user's (or device's) path for an upload this device also
-/// holds: what reached the agent on 2026-11-07 as `C:\Users\ADMIN\…`, from a
-/// chat running as `HP MEDIA`.
 const THEIRS: &str = r"C:\Users\ADMIN\AppData\Local\Zeron\uploads\2fbd2b3b-image.png";
 
-/// The same upload committed on this device: its path here.
 async fn committed_here(rig: &Rig) -> String {
     let client = zeron_rpc::memory_client(rig.core.rpc_service());
     client
@@ -506,7 +481,6 @@ async fn a_row_naming_another_users_path_reaches_the_agent_by_this_devices_copy(
     let rig = rig();
     running(&rig).await;
     let here = committed_here(&rig).await;
-    // Steered in.
     let id = queue(&rig, "steered with it", vec![THEIRS.into()]);
     assert!(rig.core.doc_host.steer_queued_now(CHAT, &id).await.unwrap());
     wait_for(|| read_for(&rig, "steered with it").is_some(), "the steer").await;
@@ -516,7 +490,6 @@ async fn a_row_naming_another_users_path_reaches_the_agent_by_this_devices_copy(
         prompt.contains(&here) && !prompt.contains("ADMIN"),
         "got: {prompt}"
     );
-    // Drained at the turn's end.
     queue(&rig, "drained with it", vec![THEIRS.into()]);
     rig.ledger.release.notify_one();
     wait_for(|| read_for(&rig, "drained with it").is_some(), "the drain").await;
@@ -533,7 +506,6 @@ async fn a_row_naming_another_users_path_reaches_the_agent_by_this_devices_copy(
 async fn a_path_this_device_cant_place_goes_as_it_was() {
     let rig = rig();
     running(&rig).await;
-    // No copy here: nothing to rebase it to.
     let id = queue(&rig, "nothing here", vec![THEIRS.into()]);
     assert!(rig.core.doc_host.steer_queued_now(CHAT, &id).await.unwrap());
     wait_for(|| read_for(&rig, "nothing here").is_some(), "the steer").await;

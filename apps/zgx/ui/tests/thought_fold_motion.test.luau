@@ -1,11 +1,3 @@
--- A thought's "Show all N lines" (ds/activity `thought_row`), toggled in its
--- tool group: the words' clip eases its height, and the group and what
--- follows it move with it, frame for frame. The button stays where it
--- stands at rest from the next text, never under it or cut by the group:
--- its box never meets the next row's. On the chat fixture's s6 (a thought,
--- then the reply's text).
-
--- A node's box, by a pattern on its tree line: y and height.
 local function box(app: any, pattern: string): (number?, number?)
 	for line in app:tree():gmatch("[^\n]+") do
 		if line:find(pattern, 1, true) then
@@ -16,7 +8,6 @@ local function box(app: any, pattern: string): (number?, number?)
 	return nil, nil
 end
 
--- From the button's foot to the next text's top.
 local function gap(app: any): number
 	local by, bh = box(app, 'button "Show')
 	local ny = box(app, 'text "Layout is 61%')

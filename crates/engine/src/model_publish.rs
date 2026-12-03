@@ -1,19 +1,3 @@
-//! Cloud runner only: keeps the account's model catalogs current on the
-//! edge (docs/design/cloud-device.md, "Engine changes"), so every device's
-//! model picker lists each Cloud agent's real models while all of Cloud's
-//! machines sleep.
-//!
-//! An agent's models depend on the credentials it runs on (Pi lists the
-//! models of every provider it's signed in to), and on Cloud those are the
-//! vault's, handed to each run by the credential broker. So after a run's
-//! environment is prepared, the agent's credential variables become its
-//! discovery environment ([`zeron_harness::catalog_env`]), the catalog is
-//! discovered with them, and it is sent to the edge (`POST /runner/models`)
-//! with the run's credential fingerprint. At most once per (agent,
-//! fingerprint) per [`REPUBLISH_AFTER`]; a new fingerprint (another account,
-//! a new key) publishes at once. Claude Code's and Codex's lists are kept on
-//! the edge by hand, so they are never published.
-
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
@@ -23,10 +7,8 @@ use zeron_proto::{HarnessId, Model};
 
 use crate::registry::{CatalogPublisher, HarnessRegistry};
 
-/// The same catalog again after this, so a model the provider adds shows up.
 pub const REPUBLISH_AFTER: Duration = Duration::from_secs(10 * 60);
 
-/// Where a discovered catalog goes (the edge; a recorder in tests).
 #[async_trait::async_trait]
 pub trait CatalogSink: Send + Sync {
     async fn publish(
@@ -37,7 +19,6 @@ pub trait CatalogSink: Send + Sync {
     ) -> Result<(), String>;
 }
 
-/// `POST {edge}/runner/models` with the runner bearer.
 pub struct EdgeSink {
     url: String,
     tokens: Arc<dyn zeron_rpc::TokenSource>,
@@ -68,8 +49,6 @@ impl CatalogSink for EdgeSink {
             "models": models,
             "credential": credential,
         });
-        // Whose catalog it is: the edge keeps one per set of accounts, so a
-        // switch of account shows that account's models.
         if let Some(accounts) = crate::credentials::credential_accounts(credential) {
             body["accounts"] = serde_json::Value::String(accounts);
         }
@@ -83,7 +62,6 @@ impl CatalogSink for EdgeSink {
             .map_err(crate::http_error::describe_http_error)?;
         match res.status().as_u16() {
             200..=299 => Ok(()),
-            // An edge that predates the route: nothing to keep it in.
             404 => {
                 tracing::debug!("model catalogs: the edge doesn't keep them yet");
                 Ok(())
@@ -96,13 +74,10 @@ impl CatalogSink for EdgeSink {
 struct Inner {
     registry: Weak<HarnessRegistry>,
     sink: Arc<dyn CatalogSink>,
-    /// The fingerprint each agent's catalog was last published with, and when.
     published: Mutex<HashMap<HarnessId, (String, Instant)>>,
-    /// Agents whose catalog is being discovered now.
     busy: Mutex<HashSet<HarnessId>>,
 }
 
-/// The runner's [`CatalogPublisher`]. Cheap to clone.
 #[derive(Clone)]
 pub struct ModelPublisher {
     inner: Arc<Inner>,
@@ -112,8 +87,6 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// The variables of `env` that hold `harness`'s Cloud credentials: what
-/// its discovery needs, nothing else of the run's (its chat, git identity).
 pub fn credential_env(
     harness: HarnessId,
     env: &BTreeMap<String, String>,
@@ -122,16 +95,11 @@ pub fn credential_env(
         .iter()
         .filter_map(|c| match c.delivery {
             CloudDelivery::Env(names) => Some(names.to_vec()),
-            // Logins handed to an agent's own credential API (OpenCode's)
-            // ride one variable its harness installs on any server it boots,
-            // discovery's included.
             CloudDelivery::Api => Some(vec![zeron_harness::opencode::CREDENTIALS_ENV]),
-            // A file is already where discovery reads it.
             CloudDelivery::File => None,
         })
         .flatten()
         .collect();
-    // Antigravity's Gemini key is a file setting AND this variable.
     if harness == HarnessId::Antigravity {
         names.insert("GEMINI_API_KEY");
     }
@@ -141,11 +109,6 @@ pub fn credential_env(
         .collect()
 }
 
-/// The models of `harness`'s catalog its Cloud credentials can run. OpenCode
-/// lists every OpenAI model in `-flex` and `-fast` variants (OpenAI's flex
-/// and priority service tiers); a ChatGPT sign-in runs `-fast` but refuses
-/// `-flex` ("Unsupported service_tier: flex"), which only an API key takes.
-/// So with OpenAI reached through the sign-in alone, those aren't offered.
 fn usable_with(harness: HarnessId, models: Vec<Model>, env: &BTreeMap<String, String>) -> Vec<Model> {
     if harness != HarnessId::Opencode || env.contains_key("OPENAI_API_KEY") {
         return models;
@@ -164,8 +127,6 @@ fn usable_with(harness: HarnessId, models: Vec<Model>, env: &BTreeMap<String, St
         .collect()
 }
 
-/// Whether this agent's catalog is published (the edge keeps Claude Code's
-/// and Codex's by hand; registry agents don't run on Cloud).
 fn publishes(harness: HarnessId) -> bool {
     runs_on_cloud(harness) && !matches!(harness, HarnessId::ClaudeCode | HarnessId::Codex)
 }
@@ -182,9 +143,6 @@ impl ModelPublisher {
         }
     }
 
-    /// Discover `harness`'s catalog and publish it, unless the same
-    /// fingerprint was published within [`REPUBLISH_AFTER`]. `true` when it
-    /// published.
     pub async fn refresh(&self, harness: HarnessId) -> bool {
         if !lock(&self.inner.busy).insert(harness) {
             return false;
@@ -198,7 +156,6 @@ impl ModelPublisher {
         let Some(registry) = self.inner.registry.upgrade() else {
             return false;
         };
-        // Unknown (the vault out of reach) is no fingerprint to file it under.
         let Some(credential) = registry.run_credential(harness, None).await else {
             return false;
         };
@@ -211,11 +168,6 @@ impl ModelPublisher {
         {
             return false;
         }
-        // Only a list the agent gave now, with these credentials: a cached
-        // or built-in stand-in (an agent's fallback when discovery fails)
-        // would replace its real models everywhere.
-        // A run preparing the same agent meanwhile can change its discovery
-        // environment under the probe ("credentials changed"): once more.
         let mut discovered = registry.discover_catalog(harness).await;
         if discovered
             .as_ref()
@@ -255,25 +207,13 @@ impl ModelPublisher {
     }
 }
 
-/// How long after boot the first agents' catalogs are primed: the run that
-/// woke the machine goes first.
 const PRIME_AFTER: Duration = Duration::from_secs(20);
 
-/// Whether a machine can list `harness`'s models without installing
-/// anything for it first: its CLI is there, or (Cursor) it runs on an SDK its
-/// own discovery installs.
 fn discoverable_here(harness: HarnessId) -> bool {
     harness == HarnessId::Cursor || zeron_harness::install::installed(harness)
 }
 
 impl ModelPublisher {
-    /// After a boot, publish the catalog of every agent this account has
-    /// connected that the machine can list without installing anything: so
-    /// the picker shows an agent's real models before its first Cloud run,
-    /// once any machine has woken. One agent at a time; an agent with no
-    /// credential is skipped (its preparation refuses). Preparing writes the
-    /// agent's credential files and its discovery environment — what its
-    /// first run would do anyway.
     pub fn prime(&self) {
         self.prime_with(PRIME_AFTER, discoverable_here);
     }
@@ -313,10 +253,6 @@ impl ModelPublisher {
                     system_instructions: None,
                     disable_native_subagents: false,
                 };
-                // Preparing hands the publisher this agent's credentials and
-                // starts its discovery ([`CatalogPublisher::prepared`]); the
-                // next agent waits for it (a bounded wait: discovery has its
-                // own timeouts).
                 drop(registry);
                 let prepared = match inner.registry.upgrade() {
                     Some(registry) => registry.prepare_run(harness, None, &mut request).await.is_ok(),
@@ -339,7 +275,6 @@ impl CatalogPublisher for ModelPublisher {
         if !publishes(harness) {
             return;
         }
-        // Discovery runs with this run's keys from now on, whoever asks.
         zeron_harness::catalog_env::set(harness, credential_env(harness, env));
         if tokio::runtime::Handle::try_current().is_err() {
             return;
@@ -359,11 +294,8 @@ mod tests {
     use zeron_harness::{Harness, HarnessError, RunControls};
     use zeron_proto::{AgentEvent, ReasoningLevel, RunRequest, SteeringMode};
 
-    /// The catalog environment is process-wide: tests that set Muse's take
-    /// turns.
     static CATALOG_ENV: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-    /// An agent whose catalog names the key discovery ran with.
     struct KeyedAgent;
 
     #[async_trait::async_trait]
@@ -406,7 +338,6 @@ mod tests {
         }
     }
 
-    /// The run credential is the key's own generation.
     struct Fingerprint(Arc<Mutex<String>>);
 
     #[async_trait::async_trait]
@@ -471,10 +402,8 @@ mod tests {
             .prepare_run(HarnessId::Muse, None, &mut run)
             .await
             .unwrap();
-        // Only the credential variables reach discovery, never the chat's.
         let discovery = credential_env(HarnessId::Muse, &run.env);
         assert_eq!(discovery.keys().collect::<Vec<_>>(), ["META_API_KEY"]);
-        // Preparing a run publishes in the background.
         publisher.prepared(HarnessId::Muse, &run.env);
         assert_eq!(zeron_harness::catalog_env::get(HarnessId::Muse), discovery);
         for _ in 0..200 {
@@ -487,10 +416,8 @@ mod tests {
             lock(&sink.0).clone(),
             vec![(HarnessId::Muse, vec!["model-for-k1".to_string()], "meta-key:k1".to_string())]
         );
-        // The same fingerprint again: not published.
         assert!(!publisher.refresh(HarnessId::Muse).await);
 
-        // A new key: a new catalog, at once.
         *lock(&key) = "k2".into();
         let mut run = request();
         registry
@@ -515,10 +442,8 @@ mod tests {
         let sink = Arc::new(Recorder::default());
         let publisher = ModelPublisher::new(&registry, sink.clone());
         registry.set_catalog_publisher(Arc::new(publisher.clone()));
-        // Nothing here can be listed: nothing is prepared or published.
         publisher.prime_with(Duration::ZERO, |_| false).unwrap().await.unwrap();
         assert!(lock(&sink.0).is_empty());
-        // Muse can: its catalog, with the credentials a run would have.
         publisher.prime_with(Duration::ZERO, |h| h == HarnessId::Muse).unwrap().await.unwrap();
         assert_eq!(
             lock(&sink.0).clone(),
@@ -555,7 +480,6 @@ mod tests {
             ids(usable_with(HarnessId::Opencode, all(), &signed_in)),
             ["openai/gpt-5.6-sol", "openai/gpt-5.6-sol-fast", "openrouter/x-flex"]
         );
-        // An OpenAI key takes the flex tier; other agents are as listed.
         let mut keyed = signed_in.clone();
         keyed.insert("OPENAI_API_KEY".into(), "sk".into());
         assert_eq!(usable_with(HarnessId::Opencode, all(), &keyed).len(), 4);
@@ -582,7 +506,6 @@ mod tests {
             credential_env(HarnessId::Antigravity, &env).keys().collect::<Vec<_>>(),
             ["GEMINI_API_KEY"]
         );
-        // OpenCode's sign-ins ride its handoff variable into discovery too.
         let mut env = env;
         env.insert(
             zeron_harness::opencode::CREDENTIALS_ENV.to_string(),

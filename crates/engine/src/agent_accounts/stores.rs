@@ -1,73 +1,6 @@
-//! Credential stores of the agents beyond Claude Code / Codex / Cursor /
-//! Antigravity: where each CLI keeps its login, how zeron reads (and, where
-//! it's safe, swaps) it, and the sign-ins that run through the CLI itself.
-//!
-//! - **Grok** — `$GROK_HOME/auth.json` (default `~/.grok`, 0600, guarded by
-//!   an `auth.json.lock` flock): a map of `"{issuer}::{client_id}"` → OIDC
-//!   token set (`key` = access token, `refresh_token`, `expires_at`, and
-//!   identity: `user_id`, `email`, names, `subscription_tier`). One live
-//!   login; the CLI re-reads the file on every call, so a swap is live at
-//!   once. Swap = rewrite the file (under grok's lock). Add account = `grok
-//!   login --device-auth` against a throwaway `GROK_HOME`: a device code
-//!   needs no loopback, so a remote login works without a tunnel.
-//! - **Devin** — `$XDG_DATA_HOME/devin/credentials.toml` (default
-//!   `~/.local/share/devin/`; older CLIs used `~/Library/Application
-//!   Support/devin/`, `%APPDATA%\devin`): a long-lived `windsurf_api_key`
-//!   plus server urls, no identity and no refresh token. Swap = rewrite the
-//!   file (running `devin acp` processes keep the key they started with).
-//!   Add account = the ACP `authenticate` `devin-browser` method with a
-//!   throwaway `XDG_DATA_HOME`: Devin's own PKCE loopback, whose
-//!   `redirect_uri` port is reported for remote tunnelling. The identity is
-//!   learned from the usage probe and written back into the slot.
-//! - **OpenCode** — `$XDG_DATA_HOME/opencode/auth.json` (default
-//!   `~/.local/share/opencode/`): one entry PER model provider (`{type:
-//!   "oauth", access, refresh, expires, accountId?}` or `{type: "api",
-//!   key}`), re-read on every request. zeron manages the OAuth entries of
-//!   `openai` (ChatGPT) and `github-copilot`; a swap rewrites that one entry
-//!   and leaves every other provider byte-for-byte. OpenCode has no lock of
-//!   its own. API keys are `{type: "api", key}` entries ([`super::api_keys`]),
-//!   listed and switched like any login (OpenCode 2.x keeps its logins in
-//!   its own database instead: zeron says so and adds none there).
-//!   Anthropic OAuth was removed from OpenCode upstream and is not offered.
-//! - **Pi** — `$PI_CODING_AGENT_DIR/auth.json` (default `~/.pi/agent`,
-//!   0600, guarded by proper-lockfile's `auth.json.lock` DIRECTORY): the
-//!   same per-provider shape (`openai-codex`, `anthropic`, `github-copilot`),
-//!   hot-reloaded by running agents. Swap = rewrite one entry under that
-//!   lock (Pi refreshes under the same lock; a switch saves the login it
-//!   replaces with the tokens it has then, and refuses over one it can't
-//!   identify). Add account = ChatGPT and Claude (zeron's own loopback,
-//!   Claude being Pi's own Claude Pro/Max sign-in, a grant of its own) and
-//!   GitHub Copilot (device code, then pi's own Copilot exchange) — see
-//!   [`super::oauth`]; API keys as `{type: "api_key", key}` entries (see
-//!   [`super::api_keys`]). Pi's other OAuth logins (xAI, Kimi, Meta,
-//!   OpenRouter, ChatGPT-direct `openai`) aren't listed: zeron can't tell
-//!   their accounts apart yet.
-//! - **Hermes** — `$HERMES_HOME/auth.json` (default `~/.hermes`): Hermes
-//!   keeps EVERY account itself, in `credential_pool[provider]`, and picks
-//!   (fill-first by `priority`, or round-robin) and refreshes them on its
-//!   own. A running Hermes writes its in-memory pool back over the file, so
-//!   a zeron reorder would be silently undone — zeron lists the pool (each
-//!   provider's first entry by priority is that provider's "in use": a run
-//!   on one of its models fills from it first), probes usage, and adds
-//!   accounts through `hermes auth add` (device code, or an API key on its
-//!   stdin; Hermes appends to its own pool under its own lock). It never
-//!   rewrites the pool. Only entries Hermes itself would use are listed
-//!   (its `_pool_entry_is_explicit`): one it borrowed — the GitHub CLI's
-//!   token, Claude Code's login — Hermes never picks, so neither is shown.
-//!
-//! Opaque tokens (Pi's Claude login, Copilot tokens) carry no identity: a
-//! live entry is matched to its slot by token, else identified ONCE per token
-//! with a read-only profile call (`/api/oauth/profile`, GitHub `/user`). A
-//! Copilot login on a self-hosted GitHub Enterprise Server (a host zeron
-//! never sends the token to) gets a local identity instead — its host and a
-//! SHA-256 fingerprint of the token — so it still switches; its usage is
-//! skipped.
-
 use std::collections::HashSet;
 
 use super::*;
-
-// ── paths ───────────────────────────────────────────────────────────────────
 
 fn env_dir(name: &str) -> Option<PathBuf> {
     std::env::var_os(name)
@@ -83,9 +16,6 @@ pub(super) fn default_grok_home() -> PathBuf {
     env_dir("GROK_HOME").unwrap_or_else(|| home_dir().join(".grok"))
 }
 
-/// Devin 3000.x reads `$XDG_DATA_HOME/devin/credentials.toml`; older builds
-/// kept it under the platform config dir. The first existing one wins, else
-/// the current location (where a new login lands).
 pub(super) fn default_devin_credentials_file() -> PathBuf {
     let primary = xdg_data_home().join("devin").join("credentials.toml");
     if primary.exists() {
@@ -136,9 +66,6 @@ pub(super) fn default_hermes_home() -> PathBuf {
     home_dir().join(".hermes")
 }
 
-// ── naming ──────────────────────────────────────────────────────────────────
-
-/// The CLI a user would run for `harness` (named in reasons and errors).
 pub(super) fn cli_name(harness: HarnessId) -> &'static str {
     match harness {
         HarnessId::ClaudeCode => "claude",
@@ -157,7 +84,6 @@ pub(super) fn cli_name(harness: HarnessId) -> &'static str {
     }
 }
 
-/// The vendor behind a per-provider store key, for usage reasons.
 pub(super) fn upstream_vendor(store_key: &str) -> &'static str {
     match store_key {
         "openai" | "openai-codex" => "OpenAI",
@@ -169,10 +95,6 @@ pub(super) fn upstream_vendor(store_key: &str) -> &'static str {
     }
 }
 
-/// The logins `hermes auth add` can run unattended (device codes): its
-/// ChatGPT, Nous Portal and xAI flows print a page and a code, then poll.
-/// (Its Claude flow wants a pasted code; Qwen imports Qwen CLI's login;
-/// OpenRouter mints an API key; MiniMax wasn't verified.)
 pub(super) const HERMES_LOGINS: &[&str] = &["openai-codex", "nous", "xai-oauth"];
 
 pub(super) fn unsupported_login(harness: HarnessId, provider: &str) -> EngineError {
@@ -190,7 +112,6 @@ pub(super) fn unsupported_login(harness: HarnessId, provider: &str) -> EngineErr
     EngineError::Other(reason)
 }
 
-/// OpenCode ignores `auth.json` while `OPENCODE_AUTH_CONTENT` is set.
 pub(super) fn opencode_env_warning() -> Option<String> {
     std::env::var_os("OPENCODE_AUTH_CONTENT")
         .filter(|v| !v.is_empty())
@@ -211,7 +132,6 @@ fn hashed_key(secret: &str) -> String {
     crate::repos::hex(&digest)[..12].to_string()
 }
 
-/// "SUBSCRIPTION_TIER_SUPER_GROK" / "super_grok" → "Super Grok".
 fn title_words(raw: &str) -> Option<String> {
     let words: Vec<String> = raw
         .split(['_', '-', ' '])
@@ -227,9 +147,6 @@ fn title_words(raw: &str) -> Option<String> {
     (!words.is_empty()).then(|| words.join(" "))
 }
 
-// ── Grok ────────────────────────────────────────────────────────────────────
-
-/// `subscription_tier` → a plan chip ("SuperGrok Heavy"); `None` when absent.
 pub(super) fn grok_plan(tier: Option<&str>) -> Option<String> {
     let tier = tier?;
     let stem = tier
@@ -252,10 +169,6 @@ fn grok_identity(entry: &serde_json::Value) -> Option<String> {
         .or_else(|| str_field(entry, "email"))
 }
 
-/// Grok's `auth.json` → the live login. The file can hold several issuers
-/// (a legacy web login, an enterprise OIDC): prefer `auth.x.ai`, then an
-/// entry that names its user. An identity-less entry is keyed by its stable
-/// `issuer::client` map key — never the rotating access token.
 pub(super) fn parse_grok_auth(auth: serde_json::Value) -> Option<Detected> {
     let (map_key, entry) = auth
         .as_object()?
@@ -283,16 +196,9 @@ pub(super) fn parse_grok_auth(auth: serde_json::Value) -> Option<Detected> {
         auth_kind: AgentAuthKind::Oauth,
     };
     let account_key = grok_identity(entry).unwrap_or_else(|| format!("oidc:{map_key}"));
-    // The slot holds THIS issuer's token set only, keyed by its map key: a
-    // swap merges it back into the live file and leaves every other issuer's
-    // entry (and its freshly refreshed tokens) alone.
     Some(Detected::known(account_key, profile, entry.clone()).keyed(map_key))
 }
 
-// ── Devin ───────────────────────────────────────────────────────────────────
-
-/// `credentials.toml` as a JSON object, keys as the CLI wrote them (unknown
-/// keys pass through, so a swap restores them).
 pub(super) fn parse_devin_toml(text: &str) -> Option<serde_json::Value> {
     let table: toml::Table = toml::from_str(text).ok()?;
     let value = serde_json::to_value(table).ok()?;
@@ -311,8 +217,6 @@ pub(super) fn devin_api_key(credentials: &serde_json::Value) -> Option<String> {
     str_field(credentials, "windsurf_api_key").or_else(|| str_field(credentials, "devin_api_key"))
 }
 
-/// The Devin login in `credentials`: keyed by a digest of its key (the file
-/// holds no identity — the usage probe learns it).
 pub(super) fn parse_devin_credentials(credentials: serde_json::Value) -> Option<Detected> {
     let key = devin_api_key(&credentials)?;
     let mut detected = Detected::known(
@@ -330,20 +234,13 @@ pub(super) fn parse_devin_credentials(credentials: serde_json::Value) -> Option<
     Some(detected)
 }
 
-// ── per-provider stores (OpenCode, Pi) ──────────────────────────────────────
-
-/// The model provider behind a per-provider store entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Upstream {
-    /// ChatGPT OAuth (the Codex client).
     OpenAi,
-    /// Claude OAuth (the Claude Code client).
     Anthropic,
-    /// GitHub Copilot (a GitHub OAuth token).
     Copilot,
 }
 
-/// The store keys zeron manages per agent.
 pub(super) fn keyed_accounts(harness: HarnessId) -> &'static [(&'static str, Upstream)] {
     match harness {
         HarnessId::Opencode => &[
@@ -366,15 +263,11 @@ pub(super) fn upstream_of(harness: HarnessId, store_key: &str) -> Option<Upstrea
         .map(|(_, upstream)| *upstream)
 }
 
-/// An OAuth entry zeron can use: `type: "oauth"` with an access token.
 fn oauth_entry(entry: &serde_json::Value) -> bool {
     entry.get("type").and_then(|v| v.as_str()) == Some("oauth")
         && str_field(entry, "access").is_some()
 }
 
-/// A ChatGPT login entry's identity from its token claims: the access
-/// token carries `https://api.openai.com/{auth,profile}` (an `id_token`,
-/// when a fresh login still has one, carries `email` at top level).
 pub(super) fn openai_detected(
     store_key: &str,
     entry: &serde_json::Value,
@@ -411,17 +304,10 @@ pub(super) fn openai_detected(
     )
 }
 
-/// The secret an opaque entry is matched by: Copilot's GitHub token lives
-/// in `refresh` (both agents), Claude's rotating pair in `refresh`.
 fn opaque_secret(entry: &serde_json::Value) -> Option<String> {
     str_field(entry, "refresh").or_else(|| str_field(entry, "access"))
 }
 
-/// A Copilot login on a GitHub Enterprise host zeron doesn't send tokens
-/// to (self-hosted GHES): identified without the network — labelled by its
-/// host, keyed by a SHA-256 fingerprint of its GitHub token (never the token
-/// itself) — so it snapshots into a slot, switches and restores like any
-/// other. Its usage stays skipped ([`copilot_api_base`] is `None`).
 pub(super) fn local_enterprise_identity(
     store_key: &str,
     github_token: &str,
@@ -476,15 +362,8 @@ fn unresolved(store_key: &str, upstream: Upstream) -> Detected {
     }
 }
 
-// ── locks ───────────────────────────────────────────────────────────────────
-
 const LOCK_WAIT: Duration = Duration::from_secs(5);
 
-/// An exclusive lock on a sidecar lock file — `flock` on unix,
-/// `LockFileEx` on Windows (std's `File::try_lock`), the primitives the
-/// Rust CLIs' own lock crates use. Grok's `auth.json.lock` is the CLI's
-/// convention; OpenCode has none, so it gets a zeron-side one. Released
-/// when dropped (the handle closes).
 pub(super) struct FileLock(#[allow(dead_code)] std::fs::File);
 
 impl FileLock {
@@ -519,9 +398,6 @@ impl FileLock {
     }
 }
 
-/// proper-lockfile's lock: a `<file>.lock` DIRECTORY (Pi). A lock older than
-/// proper-lockfile's own staleness window (10s, refreshed while held) is a
-/// crashed holder's and is taken over.
 pub(super) struct DirLock(PathBuf);
 
 impl DirLock {
@@ -569,30 +445,13 @@ fn lock_path(file: &Path) -> PathBuf {
     file.with_file_name(name)
 }
 
-/// How a JSON credential store is guarded while zeron rewrites one entry.
 pub(super) enum StoreLock {
-    /// A `flock`/`LockFileEx` on this sidecar file.
     File(PathBuf),
-    /// proper-lockfile's lock directory.
     Dir(PathBuf),
 }
 
-/// Rounds of compare-before-write before a store that keeps changing wins.
 const MERGE_ATTEMPTS: usize = 3;
 
-/// Replace (or, with `entry` = `None`, remove) ONE entry of a JSON-object
-/// credential store, keeping every other key as it is, under `lock` — then compare-before-write: the file is read
-/// again right before the rename, and a change since the first read (an
-/// agent that writes without taking the lock — OpenCode takes none — or a
-/// CLI mid-refresh) restarts the cycle from the new contents instead of
-/// clobbering it. The replacement is staged (written and synced to its temp
-/// file) before that second read, so the unguarded window is only the
-/// comparison plus the rename. RESIDUAL RISK: a writer that ignores the lock
-/// and lands inside that window is overwritten; the entry it would have
-/// changed is re-detected (and re-snapshotted) on the next list.
-///
-/// An existing store that doesn't parse is never overwritten — writing only
-/// our entry would wipe the user's other logins.
 pub(super) fn merge_json_entry(
     file: &Path,
     key: &str,
@@ -602,9 +461,6 @@ pub(super) fn merge_json_entry(
     merge_json_entry_with(file, key, entry, lock, &mut |_| Ok(()))
 }
 
-/// [`merge_json_entry`], showing `before_write` the entry being replaced
-/// (under the lock, on the read the write is compared against); its error
-/// stops the write, the store untouched.
 pub(super) fn merge_json_entry_with(
     file: &Path,
     key: &str,
@@ -612,7 +468,6 @@ pub(super) fn merge_json_entry_with(
     lock: StoreLock,
     before_write: &mut dyn FnMut(Option<&serde_json::Value>) -> Result<(), EngineError>,
 ) -> Result<(), EngineError> {
-    // Held for its Drop (the unlock) only.
     #[allow(dead_code)]
     enum Guard {
         File(FileLock),
@@ -630,7 +485,7 @@ pub(super) fn merge_json_entry_with(
     for _ in 0..MERGE_ATTEMPTS {
         let before = read()?;
         if before.is_none() && entry.is_none() {
-            return Ok(()); // nothing to remove
+            return Ok(());
         }
         let mut store = match &before {
             Some(bytes) => serde_json::from_slice::<serde_json::Value>(bytes)
@@ -652,7 +507,7 @@ pub(super) fn merge_json_entry_with(
                 }
                 None => {
                     if map.remove(key).is_none() {
-                        return Ok(()); // already gone
+                        return Ok(());
                     }
                 }
             }
@@ -662,11 +517,9 @@ pub(super) fn merge_json_entry_with(
         if let Some(dir) = file.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        // Stage (create, write, fsync) BEFORE the final comparison, so the
-        // unguarded window is just compare + rename, not the temp-file I/O.
         let staged = stage_file_atomic(file, json.as_bytes(), true)?;
         if read()? != before {
-            drop(staged); // deletes the temp file
+            drop(staged);
             std::thread::sleep(Duration::from_millis(50));
             continue;
         }
@@ -681,39 +534,17 @@ pub(super) fn merge_json_entry_with(
     )))
 }
 
-// ── credential-defined endpoints ────────────────────────────────────────────
-
-/// Which hosts a credential-supplied endpoint may name before zeron sends
-/// that credential's secret there. A tampered or misconfigured store must
-/// never route a refresh token or API key to an arbitrary server.
 #[derive(Debug, Clone, Copy)]
 pub(super) enum HostPolicy {
-    /// The vendor's own domains (and their subdomains).
     Domains(&'static [&'static str]),
-    /// GitHub Enterprise Cloud with data residency: a single-label subdomain
-    /// of `ghe.com` (Copilot's `enterpriseUrl`). Self-hosted GHES hosts are
-    /// deliberately NOT accepted — a credential field alone never decides
-    /// where a GitHub token is sent. Such a login is identified locally
-    /// instead (see [`local_enterprise_identity`]): it lists and switches,
-    /// without usage.
     GheCom,
 }
 
-/// Grok OIDC issuers (`oidc_issuer`, refresh only).
 pub(super) const GROK_ISSUERS: HostPolicy = HostPolicy::Domains(&["x.ai"]);
-/// Devin / Windsurf / Codeium domains: its API servers and sign-in pages.
 pub(super) const DEVIN_DOMAINS: &[&str] = &["codeium.com", "windsurf.com", "devin.ai"];
-/// Devin / Windsurf API servers (`api_server_url`).
 pub(super) const DEVIN_SERVERS: HostPolicy = HostPolicy::Domains(DEVIN_DOMAINS);
-/// The Nous portal (`portal_base_url` in Hermes' pool).
 pub(super) const NOUS_PORTALS: HostPolicy = HostPolicy::Domains(&["nousresearch.com"]);
 
-/// `raw` as a base url safe to send a secret to: `https`, a DNS host the
-/// policy allows, no userinfo, port, query or fragment, and no path beyond
-/// `/`. A bare host (how OpenCode and Pi store `enterpriseUrl`) reads as
-/// `https://host` under [`HostPolicy::GheCom`]. `allow_loopback`
-/// additionally admits `http://127.0.0.1|localhost:<port>` — tests' mock
-/// servers only, never production. `None` = don't send anything.
 pub(super) fn trusted_base(
     raw: &str,
     policy: HostPolicy,
@@ -743,7 +574,6 @@ pub(super) fn trusted_base(
     if url.scheme() != "https" || url.port().is_some() {
         return None;
     }
-    // `domain()` is `None` for IP literals: a secret never goes to a bare IP.
     let host = url.domain()?.to_ascii_lowercase();
     let allowed = match policy {
         HostPolicy::Domains(domains) => host_in(&host, domains),
@@ -754,8 +584,6 @@ pub(super) fn trusted_base(
     allowed.then_some(url)
 }
 
-/// `host` is one of `domains` or a subdomain of one — on a label boundary,
-/// so `evildevin.ai` and `devin.ai.evil.example` are not `devin.ai`.
 pub(super) fn host_in(host: &str, domains: &[&str]) -> bool {
     let host = host.trim_end_matches('.').to_ascii_lowercase();
     domains
@@ -763,26 +591,16 @@ pub(super) fn host_in(host: &str, domains: &[&str]) -> bool {
         .any(|d| host == *d || host.ends_with(&format!(".{d}")))
 }
 
-/// `url` is an `https` page on one of `domains` (or a subdomain), with no
-/// userinfo and no explicit port: a sign-in page a CLI printed that is safe
-/// to open on the requesting device.
 pub(super) fn trusted_page(url: &str, domains: &[&str]) -> bool {
     reqwest::Url::parse(url).is_ok_and(|parsed| {
         parsed.scheme() == "https"
             && parsed.username().is_empty()
             && parsed.password().is_none()
             && parsed.port().is_none()
-            // `domain()` is `None` for IP literals.
             && parsed.domain().is_some_and(|host| host_in(host, domains))
     })
 }
 
-/// The REST root for a Copilot login: GitHub's, or `https://api.<tenant>.ghe.com`
-/// for a GitHub Enterprise Cloud (`*.ghe.com`) `enterpriseUrl`. Any other
-/// enterprise host — self-hosted GHES included, whose REST root would be
-/// `https://<host>/api/v3` — is `None`: zeron skips identity/usage probes
-/// rather than send the token to a host the credential file alone names
-/// (the login gets a local identity, [`local_enterprise_identity`]).
 pub(super) fn copilot_api_base(
     entry: &serde_json::Value,
     github_api: &str,
@@ -800,8 +618,6 @@ pub(super) fn copilot_api_base(
     }
 }
 
-// ── service ─────────────────────────────────────────────────────────────────
-
 impl AgentAccounts {
     fn grok_auth_file(&self) -> PathBuf {
         self.inner.config.grok_home.join("auth.json")
@@ -816,9 +632,6 @@ impl AgentAccounts {
         parse_devin_toml(&text).and_then(parse_devin_credentials)
     }
 
-    /// Put one issuer's token set (a Grok slot) into the live `auth.json`
-    /// under the CLI's own `auth.json.lock`, leaving other issuers' entries
-    /// untouched.
     pub(super) fn write_grok_entry(
         &self,
         map_key: Option<&str>,
@@ -835,8 +648,6 @@ impl AgentAccounts {
         )
     }
 
-    /// Sign grok out of one issuer's login: drop that entry from the live
-    /// `auth.json` (under grok's lock), leaving any other issuer's alone.
     pub(super) fn remove_grok_entry(&self, map_key: &str) -> Result<(), EngineError> {
         let file = self.grok_auth_file();
         merge_json_entry(&file, map_key, None, StoreLock::File(lock_path(&file)))
@@ -860,7 +671,6 @@ impl AgentAccounts {
         }
     }
 
-    /// The live entry under `store_key`, if it's an OAuth login or an API key.
     pub(super) fn live_keyed_entry(
         &self,
         harness: HarnessId,
@@ -874,9 +684,6 @@ impl AgentAccounts {
             .cloned()
     }
 
-    /// [`Self::write_keyed_entry`] for a switch: `before_write` sees the
-    /// entry being replaced, under the agent's own lock, right before the
-    /// write — and refuses it if that isn't the login the switch saved.
     pub(super) fn swap_keyed_entry(
         &self,
         harness: HarnessId,
@@ -902,11 +709,6 @@ impl AgentAccounts {
         }
     }
 
-    /// Replace ONE provider's entry in OpenCode's / Pi's store, keeping every
-    /// other key as it is (see [`merge_json_entry`]). Pi: under its own
-    /// proper-lockfile lock. OpenCode takes no lock of its own, so zeron
-    /// serialises its writers on a sidecar lock and relies on
-    /// compare-before-write against OpenCode itself.
     pub(super) fn write_keyed_entry(
         &self,
         harness: HarnessId,
@@ -917,9 +719,6 @@ impl AgentAccounts {
         merge_json_entry(&file, store_key, entry, self.keyed_lock(harness))
     }
 
-    /// The live per-provider logins of OpenCode / Pi: `(identified,
-    /// unidentified)`. An unidentified login (an opaque token whose profile
-    /// call failed) is still listed, active and unswitchable.
     pub(super) async fn detect_keyed(&self, harness: HarnessId) -> (Vec<Detected>, Vec<Detected>) {
         let mut resolved = Vec::new();
         let mut unidentified = Vec::new();
@@ -938,8 +737,6 @@ impl AgentAccounts {
                 None => unidentified.push(unresolved(store_key, upstream)),
             }
         }
-        // API keys, whichever provider: identified locally by a digest of
-        // the key, never by sending it anywhere.
         if let Some(map) = store.as_object() {
             for (store_key, entry) in map {
                 if let Some(detected) = api_keys::key_detected(harness, store_key, entry) {
@@ -950,8 +747,6 @@ impl AgentAccounts {
         (resolved, unidentified)
     }
 
-    /// The live login under ONE store key: `Some(None)` when an OAuth entry
-    /// is there but couldn't be identified, `None` when there is none.
     pub(super) async fn detect_keyed_entry(
         &self,
         harness: HarnessId,
@@ -984,9 +779,6 @@ impl AgentAccounts {
         }
     }
 
-    /// Who an opaque live entry is: the slot already holding this exact
-    /// token, else the remembered answer for it, else one read-only profile
-    /// call (cached per token, so a list doesn't re-ask).
     async fn identify_opaque(
         &self,
         harness: HarnessId,
@@ -1003,8 +795,6 @@ impl AgentAccounts {
                 Detected::known(slot.account_key, slot.profile, entry.clone()).keyed(store_key),
             );
         }
-        // A GitHub Enterprise host zeron won't send the token to (self-hosted
-        // GHES): no profile call — a local identity keeps it switchable.
         if upstream == Upstream::Copilot
             && copilot_api_base(
                 entry,
@@ -1041,7 +831,6 @@ impl AgentAccounts {
         Some(Detected::known(account_key, profile, entry.clone()).keyed(store_key))
     }
 
-    /// Claude's profile for a live access token (`user:profile` scope).
     pub(super) async fn anthropic_identity(
         &self,
         store_key: &str,
@@ -1055,7 +844,6 @@ impl AgentAccounts {
             .header("anthropic-beta", "oauth-2025-04-20")
             .send()
             .await;
-        // (The status only: never the body or the token.)
         let response = match response {
             Ok(res) if res.status().is_success() => res,
             Ok(res) => {
@@ -1090,14 +878,12 @@ impl AgentAccounts {
         ))
     }
 
-    /// The GitHub user behind a Copilot login's GitHub token.
     pub(super) async fn github_identity(
         &self,
         store_key: &str,
         github_token: &str,
         entry: &serde_json::Value,
     ) -> Option<(String, SlotProfile)> {
-        // A GitHub Enterprise host is validated before the token goes there.
         let base = copilot_api_base(
             entry,
             &self.inner.endpoints.github_api,
@@ -1135,13 +921,6 @@ impl AgentAccounts {
         ))
     }
 
-    /// Persist a fresh login as a slot, then let it take over the live login
-    /// where [`AgentAccounts::adopt_if_live`] says so: no live login yet
-    /// ("Connect" means runs work afterwards), or a re-login of the live
-    /// account (else the next list would snapshot the old, possibly revoked,
-    /// live tokens straight back over the fresh slot). Any other live login
-    /// is left alone — switching stays explicit. Under [`Inner::ops`], so a
-    /// concurrent list can't land between the two writes.
     pub(super) async fn save_new_login(
         &self,
         harness: HarnessId,
@@ -1156,13 +935,6 @@ impl AgentAccounts {
         Ok(())
     }
 
-    // ── Hermes ──────────────────────────────────────────────────────────────
-
-    /// Hermes' credential pool as rows (never persisted as slots — the pool
-    /// is Hermes' own), plus the account keys in use: each provider's first
-    /// entry by priority (fill-first, Hermes' default strategy — a model of
-    /// that provider runs on it). The active provider's rows come first, so
-    /// an app reading one "in use" for all of Hermes still finds its own.
     pub(super) fn hermes_slots(&self) -> (Vec<Slot>, HashSet<String>) {
         let mut slots = Vec::new();
         let mut active = HashSet::new();
@@ -1174,15 +946,11 @@ impl AgentAccounts {
         };
         let active_provider = str_field(&auth, "active_provider");
         let mut providers: Vec<&String> = pool.keys().collect();
-        // The provider in use first, then the rest alphabetically — stable
-        // for as long as the active provider is.
         providers.sort_by_key(|p| (Some(p.as_str()) != active_provider.as_deref(), p.as_str()));
         for provider in providers {
             let Some(entries) = pool.get(provider).and_then(|e| e.as_array()) else {
                 continue;
             };
-            // Only what Hermes itself would use: an entry it borrowed (the
-            // GitHub CLI's token, Claude Code's login) it never picks.
             let mut entries: Vec<&serde_json::Value> = entries
                 .iter()
                 .filter(|e| str_field(e, "id").is_some())
@@ -1215,10 +983,6 @@ impl AgentAccounts {
         (slots, active)
     }
 
-    // ── sign-ins through the CLI ────────────────────────────────────────────
-
-    /// A throwaway dir for one sign-in (`.login-<id>`, swept at startup),
-    /// owner-only inside an owner-only root before any CLI is spawned.
     pub(super) fn login_home(&self, login_id: &str) -> Result<PathBuf, EngineError> {
         let home = self
             .inner
@@ -1229,9 +993,6 @@ impl AgentAccounts {
         Ok(home)
     }
 
-    /// Devin's throwaway sign-in: its XDG data / config / cache homes (all
-    /// owner-only) and the recording browser's `browser-url` file, created
-    /// empty and 0600 before Devin starts.
     pub(super) fn devin_login_dirs(&self, login_id: &str) -> Result<DevinLoginDirs, EngineError> {
         let home = self.login_home(login_id)?;
         let dirs = DevinLoginDirs {
@@ -1274,9 +1035,6 @@ impl AgentAccounts {
         })
     }
 
-    /// Grok: `grok login --device-auth` into a throwaway `GROK_HOME`. It
-    /// prints a verification url + code; the login lands as that home's
-    /// `auth.json`, which the poll snapshots.
     pub(super) async fn start_grok_login(
         &self,
         requester: Option<&str>,
@@ -1314,11 +1072,6 @@ impl AgentAccounts {
         .await
     }
 
-    /// Hermes: `hermes auth add <provider> --type oauth --no-browser` — a
-    /// device code, appended to Hermes' own pool under its own lock (it
-    /// never becomes the one in use unless the pool was empty). The shared
-    /// Nous store is pointed at the throwaway dir so Hermes doesn't offer to
-    /// re-import the login already there instead of adding a new one.
     pub(super) async fn start_hermes_login(
         &self,
         provider: &str,
@@ -1354,12 +1107,6 @@ impl AgentAccounts {
         .await
     }
 
-    /// Devin: its ACP server's `devin-browser` sign-in with a throwaway
-    /// `XDG_DATA_HOME`, so the new key lands there and never replaces the
-    /// live one. Devin opens the browser itself: a recording `$BROWSER`
-    /// hands the url to the app instead (where Devin honours `$BROWSER`),
-    /// and its log is scanned as a fallback — either way the url's
-    /// `redirect_uri` port is reported so a remote login can tunnel it.
     pub(super) fn start_devin_login(
         &self,
         requester: Option<&str>,
@@ -1367,10 +1114,6 @@ impl AgentAccounts {
         self.start_devin_login_with(requester, None, None)
     }
 
-    /// [`Self::start_devin_login`]; with `capture`, the new `credentials.toml`
-    /// goes there as a `devin` vault upload (`{provider, material:
-    /// {devinCredentials}}`) instead of a slot — the throwaway dirs are
-    /// removed before the upload, and nothing on this device changes.
     pub(super) fn start_devin_login_with(
         &self,
         requester: Option<&str>,
@@ -1412,8 +1155,6 @@ impl AgentAccounts {
         let task_state = state.clone();
         let task_home = home.clone();
         let handle = tokio::spawn(async move {
-            // Where Devin opened (or logged) its page — the recording
-            // browser's file, else its log — until the sign-in ends.
             let watch_state = task_state.clone();
             let logs = data.join("devin");
             let watcher = tokio::spawn(async move {
@@ -1451,9 +1192,6 @@ impl AgentAccounts {
                         "Devin reported a successful sign-in, but saved no credentials.".to_string()
                     })
             });
-            // Off the disk before anything else (a captured key lives on
-            // only in this task's memory until the vault has it), unless
-            // the new account's models are discovered there first.
             let kept = super::SignInHome::keep(
                 HarnessId::Devin,
                 super::ShredOnDrop(task_home.clone()),
@@ -1501,7 +1239,6 @@ impl AgentAccounts {
     }
 }
 
-/// See [`AgentAccounts::devin_login_dirs`].
 pub(super) struct DevinLoginDirs {
     pub(super) home: PathBuf,
     pub(super) data: PathBuf,
@@ -1510,20 +1247,12 @@ pub(super) struct DevinLoginDirs {
     pub(super) url_file: PathBuf,
 }
 
-/// The pool sources Hermes counts as the user's own (hermes_cli/auth.py
-/// `_EXPLICIT_POOL_SOURCES`): what a Hermes sign-in or `hermes auth add`
-/// made. Anything else it found itself (`gh_cli`, `claude_code`,
-/// `qwen-cli`) is "ambient borrowed": Hermes never offers or picks it.
 const HERMES_EXPLICIT_SOURCES: &[&str] = &["device_code", "loopback_pkce", "hermes_pkce", "manual"];
 
-/// Hermes' own `_pool_entry_is_explicit`: an entry it made, or one seeded
-/// from an environment variable that still holds a key — in Hermes' `.env`
-/// (read first, as Hermes reads it) or the environment.
 pub(super) fn hermes_entry_is_explicit(entry: &serde_json::Value, hermes_home: &Path) -> bool {
     let raw = str_field(entry, "source").unwrap_or_default();
     let source = raw.trim().to_ascii_lowercase();
     if source.starts_with("env:") {
-        // (The variable as written: names are case-sensitive.)
         let var = raw.trim().get(4..).unwrap_or_default().trim();
         return !var.is_empty() && hermes_env_secret(var, hermes_home);
     }
@@ -1531,16 +1260,11 @@ pub(super) fn hermes_entry_is_explicit(entry: &serde_json::Value, hermes_home: &
         && (HERMES_EXPLICIT_SOURCES.contains(&source.as_str()) || source.starts_with("manual:"))
 }
 
-/// Whether `var` holds a key for Hermes: its `.env` first, then the
-/// environment (Hermes' `get_env_value_prefer_dotenv`).
 fn hermes_env_secret(var: &str, hermes_home: &Path) -> bool {
     let usable = |value: &str| {
         let value = value.trim().trim_matches(['"', '\'']).trim();
         !value.is_empty()
     };
-    // (Only a regular file of a sane size: no FIFO or runaway file is read
-    // while the accounts are listed; checked on the open file, so one
-    // swapped in after a check of the path is refused too.)
     let env_file = hermes_home.join(".env");
     if let Ok(text) = zeron_harness::bounded_file::read_to_string(&env_file, 1 << 20) {
         for line in text.lines() {
@@ -1556,14 +1280,12 @@ fn hermes_env_secret(var: &str, hermes_home: &Path) -> bool {
     std::env::var(var).is_ok_and(|value| usable(&value))
 }
 
-/// The label `hermes auth add` gives a key nobody named ("api-key-2").
 fn is_hermes_default_key_label(label: &str) -> bool {
     label
         .strip_prefix("api-key-")
         .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
-/// A Hermes pool entry's secret (`access_token`, an API key's too).
 fn access_key(entry: &serde_json::Value) -> Option<String> {
     str_field(entry, "access_token")
 }
@@ -1585,9 +1307,6 @@ fn hermes_profile(provider: &str, entry: &serde_json::Value, ix: usize) -> SlotP
         other => title_words(other),
     };
     let api_key = str_field(entry, "auth_type").as_deref() == Some("api_key");
-    // A key reads as Zeron's own do ([`api_keys::key_rows`]): its label
-    // only when someone named it — never Hermes' "api-key-N", never the
-    // variable an env-seeded one came from.
     let (label, plan) = if api_key {
         let source = str_field(entry, "source").unwrap_or_default();
         let from_env = source.trim().to_ascii_lowercase().starts_with("env:");
@@ -1632,12 +1351,6 @@ pub(super) fn scan_hermes_url(output: &str) -> Option<String> {
     scan_https_url(output, &["nousresearch.com", "openai.com", "x.ai"])
 }
 
-/// Devin's sign-in page — its CLI-auth page (`/auth/cli/…`) or the Windsurf
-/// editor sign-in (`/editor/signin`) — on a Devin / Windsurf / Codeium
-/// host over https, with no userinfo or explicit port. A `redirect_uri`, when
-/// present, must be a loopback `http` callback. This url is opened on the
-/// requesting device, so a CLI (or a log line) naming any other page is
-/// ignored.
 pub(super) fn devin_login_url(raw: &str) -> bool {
     let raw = raw.trim();
     if !trusted_page(raw, DEVIN_DOMAINS) {
@@ -1657,7 +1370,6 @@ pub(super) fn devin_login_url(raw: &str) -> bool {
             .all(|(_, redirect)| loopback_redirect(&redirect))
 }
 
-/// An `http://localhost|127.0.0.1|[::1]:<port>/…` callback, no userinfo.
 fn loopback_redirect(raw: &str) -> bool {
     reqwest::Url::parse(raw).is_ok_and(|url| {
         url.scheme() == "http"
@@ -1668,8 +1380,6 @@ fn loopback_redirect(raw: &str) -> bool {
     })
 }
 
-/// The page a Devin sign-in opened: the recording browser's file, else the
-/// first sign-in url in the logs under its throwaway data dir.
 pub(super) fn recorded_devin_url(url_file: &Path, logs: &Path) -> Option<String> {
     if let Ok(text) = std::fs::read_to_string(url_file)
         && let Some(url) = text.lines().map(str::trim).find(|l| devin_login_url(l))

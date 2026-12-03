@@ -1,11 +1,3 @@
-//! Opt-in real-model check that a steer takes effect IMMEDIATELY, the way
-//! Codex's `turn/steer` does: while the agent is still streaming a long
-//! answer (a long story), the composer queues a row and the user presses Steer
-//! (`QueueMessage` + `SteerQueuedMessageNow`, exactly what the UI sends).
-//! The current answer must stop early and the steer must be answered within
-//! the same live runtime — not after the long answer finishes.
-//!
-//! ZERON_TEST_HARNESS=codex cargo test -p zeron-engine --test steer_now_live -- --ignored --nocapture
 use std::{
     sync::Arc,
     time::{Duration, Instant},
@@ -161,7 +153,6 @@ async fn steer_now_interrupts_a_streaming_answer() {
         )
         .unwrap();
     let started = Instant::now();
-    // Steer once the story is visibly streaming.
     loop {
         assert!(
             started.elapsed() < Duration::from_secs(240),
@@ -178,8 +169,6 @@ async fn steer_now_interrupts_a_streaming_answer() {
     }
     let words_at_steer = assistant_text(&entries()).split_whitespace().count();
     let steer_at = Instant::now();
-    // ZERON_TEST_CLICK_GAP_MS: the UI flow of queueing every message first
-    // (Enter while busy) and then pressing Steer on each row in turn.
     if let Some(gap) = std::env::var("ZERON_TEST_CLICK_GAP_MS")
         .ok()
         .map(|g| Duration::from_millis(g.parse().unwrap()))

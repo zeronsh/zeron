@@ -1,8 +1,5 @@
 import UIKit
 
-/// Voice inside the tab bar's bottom accessory. Idle: a round waveform button
-/// beside "New session" (tap to call, hold for host and style). Live: a call
-/// strip with the orb, the call clock and mute/hang-up — tap it for the stage.
 final class VoiceAccessoryView: UIView {
     var onStart: ((UIView) -> Void)?
     var onOpen: ((UIView) -> Void)?
@@ -67,7 +64,6 @@ final class VoiceAccessoryView: UIView {
         strip.accessibilityIdentifier = "voice-live"
         strip.isAccessibilityElement = true
         strip.accessibilityTraits = .button
-        // A plain UIControl never sends .primaryActionTriggered (only buttons do).
         strip.addAction(UIAction { [weak self] _ in
             guard let self else { return }
             self.onOpen?(self.orb)
@@ -109,7 +105,6 @@ final class VoiceAccessoryView: UIView {
 
     required init?(coder: NSCoder) { fatalError() }
 
-    /// Minimized tab bar: the orb, the clock and hang-up only.
     func setInline(_ inline: Bool) {
         self.inline = inline
         title.isHidden = inline
@@ -139,15 +134,12 @@ final class VoiceAccessoryView: UIView {
     }
 }
 
-/// A plain control that dims while pressed.
 class PressableControl: UIControl {
     override var isHighlighted: Bool {
         didSet { UIView.animate(withDuration: 0.15) { self.alpha = self.isHighlighted ? 0.6 : 1 } }
     }
 }
 
-/// Voice in a navigation bar or toolbar: a waveform to start, the live orb
-/// while a call runs. Used beside an open session and in the iPad sidebar.
 @MainActor
 final class VoiceBarItem {
     let item: UIBarButtonItem
@@ -176,8 +168,6 @@ final class VoiceBarItem {
         button.tintColor = Palette.text
         button.accessibilityIdentifier = "voice-bar"
         item = UIBarButtonItem(customView: button)
-        // How it reads if a short bar folds it into ⋯ (a custom view has no
-        // title or image of its own to list).
         item.menuRepresentation = UIAction(title: "Voice", image: UIImage(systemName: "waveform")) { [weak self] _ in
             guard let self, let host = self.host else { return }
             host.openVoice(app: app, source: nil)
@@ -205,7 +195,6 @@ final class VoiceBarItem {
         shownLive = voice.live
         orb.isHidden = !voice.live
         button.setImage(voice.live ? nil : UIImage(systemName: "waveform", withConfiguration: UIImage.SymbolConfiguration(pointSize: 16, weight: .semibold)), for: .normal)
-        // Holding the live orb must not offer to change the call's host.
         button.menu = voice.live ? nil : host?.voiceMenu(app: app)
     }
 }

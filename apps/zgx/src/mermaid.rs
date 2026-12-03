@@ -1,29 +1,3 @@
-//! Mermaid diagrams for the scripts (`ds/mermaid`): the shipping app's
-//! renderer (crates/ui/src/markdown/mermaid.rs, mermaid-rs-renderer 0.3.1)
-//! in the shipping app's style, as vectors zgx draws sharp at any size.
-//!
-//!   mermaid.render { source, dark, font, colors = { background, code,
-//!                    text, secondary, tertiary, border, strong, accent } }
-//!
-//! answers `{ svg, plate_svg, plate, w, h }`: `svg` the diagram on a clear
-//! ground (it sits on its code block's fill), `plate_svg` the same on that
-//! fill (the lightbox's, over its scrim), both SVG documents with their
-//! text as outlines (zgx's own SVG drawing has no fonts), for `ui.svg`'s
-//! `src = "code:…"`, which rasterizes them at the size and pixel scale they
-//! show at; `plate` the plate as a PNG file at twice the diagram's size
-//! (less for a large one), for the lightbox's size, Copy and Reveal; `w` by
-//! `h` the diagram's own size in points. A diagram that can't be drawn
-//! rejects with a short reason. The colours are the
-//! theme's tokens as `ui.theme.get` gives them (`#rrggbbaa`), so it follows
-//! the appearance and any template's palette.
-//!
-//! The work goes on a thread of its own, one diagram at a time (the
-//! renderer can't be stopped part way); the pictures are kept on disk by a
-//! hash of the source and its style, so a diagram seen before (this run or
-//! an earlier one) answers at once, and failures are kept for this run.
-//! Text is drawn with this machine's fonts, the ones the renderer measured
-//! it with.
-
 use std::{
     collections::{HashMap, VecDeque},
     path::{Path, PathBuf},
@@ -35,32 +9,17 @@ use sha2::{Digest, Sha256};
 use zgx_script::{ScriptHost, Value};
 
 pub const ENGINE_VERSION: &str = "mermaid-rs-renderer/0.3.1";
-/// Bumped when what is drawn for the same request changes.
 const STYLE_VERSION: u32 = 2;
 pub const MAX_SOURCE_BYTES: usize = 16 * 1024;
-/// The pictures' pixel density over the diagram's own size.
 const DENSITY: f32 = 2.0;
-/// A picture's largest side and area, in pixels: past them it is drawn at a
-/// lower density.
 const MAX_SIDE: f32 = 8192.0;
 const MAX_PIXELS: f32 = 12.0 * 1024.0 * 1024.0;
-/// The largest outlined SVG handed over (zgx draws up to 4 MiB of one).
 const MAX_SVG_BYTES: usize = 3 * 1024 * 1024;
-/// The layers drawing a diagram may take, in square points. The renderer
-/// doesn't escape every value it writes, so a `style` or `classDef` in an
-/// agent's source can add elements of its own: nested opacity groups or
-/// filters ran to gigabytes and minutes from 16 KB. A layer's cost shows in
-/// usvg's tree whatever wrote it. Real diagrams stay under 150 thousand here.
 const MAX_LAYERS_AREA: f32 = 16.0 * 1024.0 * 1024.0;
-/// A filter pass's cost over a layer's (a blur's, measured).
 const FILTER_COST: f32 = 10.0;
-/// Pictures kept on disk; past this the oldest go.
 const KEEP_FILES: usize = 600;
-/// Failures remembered this run.
 const KEEP_FAILURES: usize = 256;
 
-// This backend has no cooperative cancellation. Bound inputs and serialize
-// its CPU work across diagrams (the shipping app's RENDER_LOCK).
 static RENDER_LOCK: Mutex<()> = Mutex::new(());
 
 pub fn install(host: &ScriptHost) {
@@ -78,8 +37,6 @@ pub fn install(host: &ScriptHost) {
     });
 }
 
-/// Where diagrams are kept without an engine's data dir (a fixture's run):
-/// the user's cache.
 fn cache_dir() -> PathBuf {
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let cache = if cfg!(target_os = "macos") {
@@ -90,8 +47,6 @@ fn cache_dir() -> PathBuf {
     cache.unwrap_or_else(std::env::temp_dir).join("zeron-zgx/mermaid")
 }
 
-/// `work` on a thread of its own, its answer awaited here (None only if it
-/// panicked), as images.rs's.
 async fn off_thread<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Option<T> {
     let (tx, mut rx) = zgx::task::latest();
     std::thread::spawn(move || {
@@ -100,7 +55,6 @@ async fn off_thread<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static
     rx.recv().await
 }
 
-/// A colour, opaque or not.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Rgba([f32; 4]);
 
@@ -108,7 +62,6 @@ impl Rgba {
     const BLACK: Rgba = Rgba([0., 0., 0., 1.]);
     const WHITE: Rgba = Rgba([1., 1., 1., 1.]);
 
-    /// `#rgb`, `#rrggbb` or `#rrggbbaa`.
     fn parse(text: &str) -> Option<Rgba> {
         let hex = text.trim().strip_prefix('#')?;
         let byte = |i: usize| u8::from_str_radix(hex.get(i..i + 2)?, 16).ok().map(|b| b as f32 / 255.);
@@ -127,7 +80,6 @@ impl Rgba {
         Rgba([self.0[0], self.0[1], self.0[2], self.0[3] * a])
     }
 
-    /// This over an opaque `under`: opaque.
     fn over(self, under: Rgba) -> Rgba {
         let a = self.0[3];
         let mix = |i: usize| self.0[i] * a + under.0[i] * (1. - a);
@@ -140,7 +92,6 @@ impl Rgba {
     }
 }
 
-/// The theme's colours a diagram is drawn in (from the scripts' tokens).
 #[derive(Clone, Debug)]
 pub struct Request {
     source: String,
@@ -182,7 +133,6 @@ impl Request {
         })
     }
 
-    /// Everything that decides the pictures, as a file name.
     fn key(&self) -> String {
         let mut hash = Sha256::new();
         hash.update(format!("{ENGINE_VERSION}/{STYLE_VERSION}/{DENSITY}\0"));
@@ -195,10 +145,6 @@ impl Request {
     }
 }
 
-/// Zeron's diagram style (the shipping app's `Palette`): the canvas left
-/// clear so the diagram sits on its fence body; `canvas` is that body's
-/// opaque approximation, used where the engine needs a solid mask (edge
-/// label pills, hollow markers) and as the lightbox's plate.
 #[derive(Clone, Debug)]
 pub struct Palette {
     dark: bool,
@@ -218,12 +164,8 @@ pub struct Palette {
 
 impl Palette {
     pub fn from_request(r: &Request) -> Palette {
-        // The window's ground (glass, a scrim over the desktop) as an opaque
-        // colour, and the fence body (an ink wash) over it.
         let ground = r.background.over(if r.dark { Rgba::BLACK } else { Rgba::WHITE });
         let canvas = r.code.over(ground);
-        // Nodes are cards lifted off the fence: the window's own ground in
-        // light, one ink step up in dark, where the fence is the deepest.
         let node = if r.dark { r.text.opacity(0.06).over(canvas) } else { ground };
         Palette {
             dark: r.dark,
@@ -243,8 +185,6 @@ impl Palette {
     }
 }
 
-/// This machine's fonts: what the renderer measures text with (it loads
-/// the system's), so what is drawn fits the boxes it laid out.
 fn fonts() -> Arc<usvg::fontdb::Database> {
     static FONTS: OnceLock<Arc<usvg::fontdb::Database>> = OnceLock::new();
     FONTS
@@ -256,11 +196,7 @@ fn fonts() -> Arc<usvg::fontdb::Database> {
         .clone()
 }
 
-/// The theme's sans when this machine has it (the renderer measures with
-/// the system's fonts), else common sans faces, in the order they're
-/// looked for.
 fn font_family(theme: &str) -> String {
-    // (A family the user chose is its token quoted: ds/look's font_theme.)
     let theme = theme.trim().trim_matches('"');
     let fallbacks = "Helvetica Neue, Helvetica, Arial, Liberation Sans, DejaVu Sans, Noto Sans, sans-serif";
     let installed = !theme.is_empty()
@@ -268,8 +204,6 @@ fn font_family(theme: &str) -> String {
     if installed { format!("{theme}, {fallbacks}") } else { fallbacks.to_string() }
 }
 
-/// What a request drew: the diagram as vectors, clear and on its plate,
-/// the plate as pixels, and the diagram's own size.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Drawn {
     svg: String,
@@ -284,7 +218,6 @@ fn failures() -> &'static Mutex<(HashMap<String, String>, VecDeque<String>)> {
     FAILED.get_or_init(Default::default)
 }
 
-/// The pictures for `request`, from `dir` when drawn before.
 fn draw_cached(request: &Request, dir: &Path) -> Result<Drawn, String> {
     let key = request.key();
     if let Some(why) = failures().lock().unwrap_or_else(|e| e.into_inner()).0.get(&key) {
@@ -295,7 +228,6 @@ fn draw_cached(request: &Request, dir: &Path) -> Result<Drawn, String> {
         return Ok(drawn);
     }
     let _guard = RENDER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    // (Drawn by another request for the same diagram while this one waited.)
     if let Some(drawn) = files.kept() {
         return Ok(drawn);
     }
@@ -324,8 +256,6 @@ fn draw_cached(request: &Request, dir: &Path) -> Result<Drawn, String> {
     result
 }
 
-/// A key's files: its vectors, its plate's pixels, and its size (written
-/// last, so a key with a size has the rest).
 struct Files {
     svg: PathBuf,
     plate_svg: PathBuf,
@@ -343,7 +273,6 @@ impl Files {
         }
     }
 
-    /// What was drawn for the key before, if all of it is there.
     fn kept(&self) -> Option<Drawn> {
         let text = std::fs::read_to_string(&self.size).ok()?;
         let mut parts = text.split_whitespace().map(|n| n.parse::<f32>().ok());
@@ -357,7 +286,6 @@ impl Files {
     }
 }
 
-/// Only the newest KEEP_FILES diagrams stay.
 fn prune(dir: &Path) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
     let mut sizes: Vec<(std::time::SystemTime, PathBuf)> = entries
@@ -383,7 +311,6 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     std::fs::rename(&part, path).map_err(|e| e.to_string())
 }
 
-/// A pixmap (premultiplied) as a PNG file (straight alpha).
 fn write_png(path: &Path, pixmap: &tiny_skia::Pixmap) -> Result<(), String> {
     let mut rgba = Vec::with_capacity(pixmap.data().len());
     for p in pixmap.pixels() {
@@ -402,12 +329,6 @@ fn write_png(path: &Path, pixmap: &tiny_skia::Pixmap) -> Result<(), String> {
     write_atomic(path, &bytes)
 }
 
-/// How the engine's SVG is read: this machine's fonts, and no `<image>`
-/// resolved, neither a path or URL (a file on this machine read into the
-/// picture) nor inline data. The source is an agent's, so untrusted; the
-/// shipping app's `svg_options` refuses them the same way. (zgx's own SVG
-/// drawing, which draws what this writes, resolves no paths either, and an
-/// image dropped here isn't written out.)
 fn svg_options(font: &str) -> usvg::Options<'static> {
     usvg::Options {
         font_family: font.to_string(),
@@ -420,8 +341,6 @@ fn svg_options(font: &str) -> usvg::Options<'static> {
     }
 }
 
-/// A diagram drawn: its vectors, clear and on the plate, the plate's
-/// pixels, and its own size in points.
 struct Pictures {
     svg: String,
     plate_svg: String,
@@ -430,9 +349,6 @@ struct Pictures {
     h: f32,
 }
 
-/// The engine's SVG with its text set in this machine's fonts: as SVG again
-/// with the text as outlines, clear and on the plate, and the plate drawn
-/// at DENSITY (less for a large diagram).
 fn draw(svg: &str, palette: &Palette) -> Result<Pictures, String> {
     let tree = usvg::Tree::from_str(svg, &svg_options(&palette.font)).map_err(|e| e.to_string())?;
     let (w, h) = (tree.size().width(), tree.size().height());
@@ -442,7 +358,6 @@ fn draw(svg: &str, palette: &Palette) -> Result<Pictures, String> {
     if layers_area(tree.root()) > MAX_LAYERS_AREA {
         return Err("Diagram exceeds preview complexity limit".into());
     }
-    // (Text written as the paths it was laid out to: `preserve_text` off.)
     let outlined = tree.to_string(&usvg::WriteOptions::default());
     let plate_svg = on_plate(&outlined, w, h, &palette.plate.hex());
     if plate_svg.len() > MAX_SVG_BYTES {
@@ -462,9 +377,6 @@ fn draw(svg: &str, palette: &Palette) -> Result<Pictures, String> {
     Ok(Pictures { svg: outlined, plate_svg, plate, w, h })
 }
 
-/// The area of the layers drawing `group` takes, in square points: resvg
-/// allocates and composites one for each isolated group and each pattern's
-/// tile, here and in `ui.svg`, which draws on the frame's path.
 fn layers_area(group: &usvg::Group) -> f32 {
     let mut area = 0.;
     if group.should_isolate() {
@@ -490,7 +402,6 @@ fn layers_area(group: &usvg::Group) -> f32 {
     area
 }
 
-/// `svg` with a `w` by `h` ground of `fill` under everything it draws.
 fn on_plate(svg: &str, w: f32, h: f32, fill: &str) -> String {
     let ground = format!("<rect x=\"0\" y=\"0\" width=\"{w}\" height=\"{h}\" fill=\"{fill}\"/>");
     match svg.find("<svg").and_then(|at| svg[at..].find('>').map(|end| at + end + 1)) {
@@ -499,7 +410,6 @@ fn on_plate(svg: &str, w: f32, h: f32, fill: &str) -> String {
     }
 }
 
-/// The shipping app's `mermaid::render`: the source as SVG in Zeron's style.
 pub fn render(source: &str, palette: &Palette) -> Result<String, String> {
     if source.trim().is_empty() {
         return Err("Diagram is empty".into());
@@ -513,8 +423,6 @@ pub fn render(source: &str, palette: &Palette) -> Result<String, String> {
     std::panic::catch_unwind(|| {
         let mut options = mermaid_rs_renderer::RenderOptions::default();
         options.theme = if palette.dark { mermaid_rs_renderer::Theme::dark() } else { mermaid_rs_renderer::Theme::modern() };
-        // A denser layout than the engine's default: diagrams are scaled to
-        // the reading column, so slack spacing shrinks the labels.
         options.layout.node_spacing = 36.0;
         options.layout.rank_spacing = 40.0;
         options.layout.node_padding_x = 18.0;
@@ -541,9 +449,6 @@ pub fn render(source: &str, palette: &Palette) -> Result<String, String> {
         theme.sequence_activation_fill = palette.accent_wash.clone();
         theme.sequence_activation_border = palette.accent_line.clone();
         if diagram_keyword(source) == Some("gantt") {
-            // Gantt derives its bar hues from this color; a neutral gray
-            // would turn every section red. The softened accent keeps bar
-            // labels legible in both appearances.
             theme.primary_border_color = palette.accent_line.clone();
         }
         let svg = mermaid_rs_renderer::render_with_options(source, options).map_err(|e| short(&e.to_string()))?;
@@ -556,13 +461,11 @@ pub fn render(source: &str, palette: &Palette) -> Result<String, String> {
     .unwrap_or_else(|_| Err("Diagram could not be rendered".into()))
 }
 
-/// An error's first line, kept short: it shows under the code.
 fn short(error: &str) -> String {
     let line = error.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("Diagram could not be rendered");
     if line.chars().count() > 160 { format!("{}…", line.chars().take(159).collect::<String>()) } else { line.to_string() }
 }
 
-/// The diagram type: the first word after any front matter and comments.
 fn diagram_keyword(source: &str) -> Option<&str> {
     let mut lines = source.lines().map(str::trim).filter(|line| !line.is_empty()).peekable();
     if lines.next_if_eq(&"---").is_some() {
@@ -571,12 +474,6 @@ fn diagram_keyword(source: &str) -> Option<&str> {
     lines.find(|line| !line.starts_with("%%")).and_then(|line| line.split_whitespace().next())
 }
 
-/// Finishing touches the engine's theme cannot express, applied to its
-/// pinned output (the shipping app's): a transparent canvas, softer node
-/// corners, cards for boxes the engine fills with its background, decisions
-/// in the accent and themed Gantt gridlines. Only elements still carrying
-/// the palette's own colors change, so explicit `style`/`classDef` colors
-/// survive.
 fn restyle(svg: String, palette: &Palette) -> String {
     let canvas_fill = format!(" fill=\"{}\"", palette.canvas);
     let node_fill = format!(" fill=\"{}\"", palette.node);
@@ -613,7 +510,6 @@ fn restyle(svg: String, palette: &Palette) -> String {
     out
 }
 
-/// `name="value"` pairs of a start tag, as the engine writes them.
 fn attributes(tag: &str) -> Vec<(&str, &str)> {
     let parts: Vec<_> = tag.split('"').collect();
     parts
@@ -625,7 +521,6 @@ fn attributes(tag: &str) -> Vec<(&str, &str)> {
         .collect()
 }
 
-/// A full-bleed background: a plain rectangle in the canvas color.
 fn is_canvas(tag: &str, palette: &Palette) -> bool {
     if !tag.starts_with("<rect ") {
         return false;
@@ -704,10 +599,6 @@ mod tests {
             for source in [FLOWCHART, SEQUENCE] {
                 let drawn = draw_cached(&request(source, dark), &dir).unwrap();
                 assert!(drawn.w > 50. && drawn.h > 50., "{drawn:?}");
-                // Its text as outlines, drawn by zgx's own SVG drawing (no
-                // fonts there) at 3x, as a zoomed lightbox or a dense
-                // display asks: a clear ground, and ink on it (text drawn
-                // as glyphs: more than the boxes' outlines).
                 assert!(!drawn.svg.contains("<text") && drawn.svg.contains("<path"));
                 let (pw, ph) = ((drawn.w * 3.).ceil() as u32, (drawn.h * 3.).ceil() as u32);
                 let image = zgx_gpu::assets::decode_svg(drawn.svg.as_bytes(), pw, ph).unwrap();
@@ -716,13 +607,10 @@ mod tests {
                 let inked = pixels.chunks_exact(4).filter(|p| p[3] > 200).count();
                 assert!(inked > 4000, "{inked} inked pixels");
                 let on_plate = zgx_gpu::assets::decode_svg(drawn.plate_svg.as_bytes(), pw, ph).unwrap();
-                // (Inside its edge, which a fit to whole pixels may leave
-                // part covered.)
                 let inside = ((4 * pw + 4) * 4 + 3) as usize;
                 assert_eq!(on_plate.pixels()[inside], 255, "the plate's vectors are opaque");
                 let plate = zgx_gpu::assets::decode_image(&std::fs::read(&drawn.plate).unwrap()).unwrap();
                 assert_eq!(plate.pixels()[3], 255, "the plate is opaque");
-                // Asked again: the same pictures, kept.
                 assert_eq!(draw_cached(&request(source, dark), &dir).unwrap(), drawn);
             }
         }
@@ -731,8 +619,6 @@ mod tests {
 
     #[test]
     fn an_image_in_the_svg_reads_nothing() {
-        // A picture on this machine, and the same inline: neither is read
-        // into the diagram, nor written out for zgx to read.
         let dir = scratch("image");
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("secret.png");
@@ -753,11 +639,9 @@ mod tests {
             );
             let drawn = draw(&svg, &palette).unwrap();
             assert!(!drawn.svg.contains("<image") && !drawn.svg.contains("secret") && !drawn.svg.contains("base64"), "{href}: {}", drawn.svg);
-            // Only the square is drawn: nothing red anywhere.
             let red = drawn.plate.pixels().iter().filter(|p| p.red() > 200 && p.green() < 50).count();
             assert_eq!(red, 0, "{href}");
         }
-        // And from a diagram's source, as an agent would write it.
         let source = format!("flowchart TD\n  A[\"<img src='file://{}'>\"] --> B[\"<image href='file:///etc/hostname'/>\"]", file.display());
         if let Ok(svg) = render(&source, &palette) {
             let drawn = draw(&svg, &palette).unwrap();
@@ -773,21 +657,17 @@ mod tests {
             format!("<g {attr}>").repeat(n) + "<rect width='3000' height='2000' fill='red'/>" + &"</g>".repeat(n)
         };
         let blur = "<filter id='f'><feGaussianBlur stdDeviation='50'/></filter>";
-        // As an agent would write them: out of a `style` value, a canvas wide
-        // enough to matter (these took gigabytes and minutes to draw).
         for body in [nest("opacity='.9'", 300), format!("{blur}{}", nest("filter='url(#f)'", 60))] {
             let source = format!("flowchart TD\n  A[\"{}\"]\n  style A fill:#fff\"/>{body}<rect x=\"0", "w".repeat(420));
             let svg = render(&source, &palette).unwrap();
             assert_eq!(draw(&svg, &palette).err().as_deref(), Some("Diagram exceeds preview complexity limit"));
         }
-        // A pattern's tiles, and layers inside a mask, count too.
         let doc = |body: String| format!(r##"<svg xmlns="http://www.w3.org/2000/svg" width="400" height="400">{body}</svg>"##);
         let tiles = "<pattern id='p' width='3000' height='3000' patternUnits='userSpaceOnUse'><rect width='9' height='9'/></pattern>".to_string()
             + &"<rect width='400' height='400' fill='url(#p)'/>".repeat(4);
         assert!(draw(&doc(tiles), &palette).is_err());
         let masked = format!("<mask id='m'>{}</mask><rect width='400' height='400' mask='url(#m)'/>", nest("opacity='.9'", 10));
         assert!(draw(&doc(masked), &palette).is_err());
-        // One layer the size of the diagram is ordinary.
         assert!(draw(&doc(nest("opacity='.9'", 1)), &palette).is_ok());
     }
 
@@ -805,7 +685,6 @@ mod tests {
         let bad = request("this is not a diagram", true);
         let why = draw_cached(&bad, &dir).unwrap_err();
         assert!(!why.is_empty() && !why.contains('\n'), "{why}");
-        // Remembered: the second answer is the first's.
         assert_eq!(draw_cached(&bad, &dir).unwrap_err(), why);
         assert!(draw_cached(&request(&"x".repeat(MAX_SOURCE_BYTES + 1), true), &dir).is_err());
         assert!(draw_cached(&request("  \n", true), &dir).is_err());
@@ -819,7 +698,6 @@ mod tests {
         assert!(Rgba::parse("red").is_none());
         let palette = Palette::from_request(&request(FLOWCHART, false));
         let svg = render("flowchart TD\nA[Start] --> B{Ready?}\nB --> C[End]", &palette).unwrap();
-        // The fence body shows through: no full-bleed background remains.
         assert!(!svg.contains(&format!("fill=\"{}\"/>", palette.canvas)));
         assert!(svg.contains(" rx=\"8\" ry=\"8\" "));
     }

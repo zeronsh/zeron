@@ -1,8 +1,3 @@
-//! Delegated work, end to end: a parent hands turns to children on other
-//! harnesses (and devices), ends its own turn into Waiting, and is woken once
-//! with what they came to. Its completion is marked when that is done and
-//! not before; a Stop ends the children with it; a restart loses nothing.
-
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -26,7 +21,6 @@ use zeron_proto::{
 };
 use zeron_rpc::methods;
 
-/// Gates the test opens by name, and what each agent was asked.
 #[derive(Default)]
 struct Stage {
     gates: Mutex<HashMap<String, watch::Sender<bool>>>,
@@ -49,12 +43,8 @@ impl Stage {
     }
 }
 
-/// Plays a turn: `hold NAME` waits for the gate and replies `result NAME`,
-/// `ask` and `approve` ask first, `fail` errors; anything else replies at once.
 struct Scripted {
     id: HarnessId,
-    /// Keeps its runtime between turns (else one process per turn, which
-    /// takes no steering).
     persistent: bool,
     stage: Arc<Stage>,
 }
@@ -192,7 +182,6 @@ fn fast() -> Timing {
 struct Rig {
     core: EngineCore,
     stage: Arc<Stage>,
-    /// Every distinct state the parent's row was published in.
     seen: Arc<Mutex<Vec<Session>>>,
 }
 
@@ -320,7 +309,6 @@ impl Rig {
             .map_err(|e| e.to_string())
     }
 
-    /// What create_chat's `prompt` does: recorded, then sent.
     async fn delegate(&self, child: &str, harness: HarnessId, prompt: &str, wake: &str) -> String {
         let message_id = uuid::Uuid::new_v4().to_string();
         let task = self
@@ -375,7 +363,6 @@ impl Rig {
             .collect()
     }
 
-    /// The parent's turn running on `hold main`, so its tasks are its own.
     async fn parent_working(&self) {
         self.send("parent", HarnessId::Mock, "hold main");
         self.until("the parent works", |r| r.status_of("parent") == Some(SessionStatus::Working)).await;
@@ -405,7 +392,6 @@ impl Rig {
 
     async fn finished(&self) {
         self.until("the parent finishes", |r| {
-            // (None yet, right after a restart.)
             let Some(row) = r.core.sessions.session_status("parent") else {
                 return false;
             };
@@ -414,7 +400,6 @@ impl Rig {
         .await;
     }
 
-    /// Nothing published so far read as the parent being finished.
     fn never_completed(&self) {
         for row in self.seen.lock().unwrap().iter() {
             assert!(row.last_completed_turn.is_none(), "a completion flickered: {row:?}");
@@ -423,10 +408,6 @@ impl Rig {
     }
 }
 
-/// Two children on two other harnesses (one of which takes no steering and
-/// exits after its turn), whichever kind of runtime the parent has: the
-/// parent waits without ever reading finished, one wake brings both results,
-/// and its completion is that wake turn's.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_fan_out_parks_the_parent_and_one_wake_brings_every_result() {
     for persistent in [true, false] {
@@ -455,7 +436,6 @@ async fn a_fan_out_parks_the_parent_and_one_wake_brings_every_result() {
         })
         .await;
 
-        // (Past every timer there is: it waits for as long as they run.)
         tokio::time::sleep(Duration::from_millis(500)).await;
         assert!(rig.row().waiting.is_some());
         rig.never_completed();
@@ -473,7 +453,6 @@ async fn a_fan_out_parks_the_parent_and_one_wake_brings_every_result() {
         assert!(notice.tasks.iter().all(|t| t.status == DelegatedStatus::Completed));
         assert!(body.contains("result a") && body.contains("result b"), "{body}");
         assert!(rig.tasks().await.iter().all(|t| t.task.delivery_state == DeliveryState::Acknowledged));
-        // It was never read as finished before the wake's own turn began.
         let seen = rig.seen.lock().unwrap().clone();
         let woke = seen.iter().rposition(|r| r.status == SessionStatus::Working).unwrap();
         for row in &seen[..woke] {
@@ -487,8 +466,6 @@ async fn a_fan_out_parks_the_parent_and_one_wake_brings_every_result() {
     }
 }
 
-/// A child that settles alone wakes the parent alone; its wake turn's end
-/// is held like the first, until the last child is in.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn each_result_wakes_the_parent_and_only_the_last_one_finishes_it() {
     let dir = tempfile::tempdir().unwrap();
@@ -510,7 +487,6 @@ async fn each_result_wakes_the_parent_and_only_the_last_one_finishes_it() {
     })
     .await;
     rig.never_completed();
-    // The person can write meanwhile: that turn's end is held too.
     rig.send("parent", HarnessId::Mock, "how is it going");
     rig.until("their message is answered", |r| {
         r.stage.prompts.lock().unwrap().iter().any(|p| p == "how is it going")
@@ -525,8 +501,6 @@ async fn each_result_wakes_the_parent_and_only_the_last_one_finishes_it() {
     rig.core.shutdown().await;
 }
 
-/// `completionWake: settledOnly` says it once, when every task its turn
-/// started is in.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn settled_only_waits_for_its_whole_cohort() {
     let dir = tempfile::tempdir().unwrap();
@@ -553,8 +527,6 @@ async fn settled_only_waits_for_its_whole_cohort() {
     rig.core.shutdown().await;
 }
 
-/// A Stop on a waiting parent stops what it delegated, and nothing of it
-/// comes back: the parent reads stopped, never finished.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stopping_the_parent_stops_its_children_and_disposes_their_results() {
     let dir = tempfile::tempdir().unwrap();
@@ -575,10 +547,8 @@ async fn stopping_the_parent_stops_its_children_and_disposes_their_results() {
     assert!(row.waiting.is_none());
     assert_eq!(row.last_completed_turn, None);
     assert_eq!(row.last_turn_outcome.map(|o| o.status), Some(DoneStatus::Interrupted));
-    // The other device's is asked to stop through its chat, like any Stop.
     let commands = rig.core.doc_host.open("far").unwrap().doc().read_commands().unwrap();
     assert!(commands.iter().any(|c| matches!(c.payload, SessionCommandPayload::Interrupt {})));
-    // Late results: both "finish" now, and nobody is woken.
     rig.core.workspace.record_session(&remote_row("far", Some("turn-1"), SessionStatus::Idle));
     rig.stage.open("a");
     tokio::time::sleep(Duration::from_millis(600)).await;
@@ -588,7 +558,6 @@ async fn stopping_the_parent_stops_its_children_and_disposes_their_results() {
         assert_eq!(task.task.delivery_state, DeliveryState::Disposed);
         assert_eq!(task.cohort, zeron_proto::CohortDisposition::Stopped);
     }
-    // The person's next message works as ever.
     rig.send("parent", HarnessId::Mock, "go on");
     rig.finished().await;
     rig.core.shutdown().await;
@@ -632,9 +601,6 @@ fn remote_row(chat: &str, completed: Option<&str>, status: SessionStatus) -> Ses
     }
 }
 
-/// A child on another device, across an engine restart mid-wait: the wait is
-/// back on boot, a device gone quiet is never a failure, and its result is
-/// delivered when it comes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_wait_on_another_device_survives_a_restart_and_a_quiet_spell() {
     let dir = tempfile::tempdir().unwrap();
@@ -661,7 +627,6 @@ async fn a_wait_on_another_device_survives_a_restart_and_a_quiet_spell() {
             .is_some_and(|w| w.on.len() == 1 && w.on[0].child_chat_id.as_deref() == Some("far"))
     })
     .await;
-    // Not heard from for hours.
     let mut quiet = remote_row("far", None, SessionStatus::Working);
     quiet.updated_at -= chrono::Duration::hours(6);
     rig.core.workspace.record_session(&quiet);
@@ -676,13 +641,10 @@ async fn a_wait_on_another_device_survives_a_restart_and_a_quiet_spell() {
     let (notice, body) = rig.wakes().remove(0);
     assert_eq!(notice.tasks[0].device_id, "other-device");
     assert_eq!(notice.tasks[0].status, DelegatedStatus::Completed);
-    // (Its transcript never reached this device: said so, not made up.)
     assert!(body.contains("read_chat"), "{body}");
     rig.core.shutdown().await;
 }
 
-/// A wake recorded as being sent when the engine died, and never in the
-/// chat, is sent again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_wake_lost_to_a_restart_is_sent_again() {
     let dir = tempfile::tempdir().unwrap();
@@ -748,8 +710,6 @@ async fn answer(rig: &Rig, child: &str, label: &str) {
         .unwrap();
 }
 
-/// A child's question reaches its waiting parent; answering it lets the
-/// child go on, and its result comes as any other's.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_childs_question_wakes_the_parent() {
     let dir = tempfile::tempdir().unwrap();
@@ -768,7 +728,6 @@ async fn a_childs_question_wakes_the_parent() {
         row.status == SessionStatus::Idle && row.waiting.is_some()
     })
     .await;
-    // Once is enough.
     tokio::time::sleep(Duration::from_millis(400)).await;
     assert_eq!(rig.wakes().len(), 1);
     answer(&rig, "a", "next").await;
@@ -778,8 +737,6 @@ async fn a_childs_question_wakes_the_parent() {
     rig.core.shutdown().await;
 }
 
-/// A question the person answers before the parent is asked never reaches
-/// it; an approval never does at all.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_question_answered_first_and_every_approval_stay_the_persons() {
     for (prompt, label, grace) in [
@@ -809,8 +766,6 @@ async fn a_question_answered_first_and_every_approval_stay_the_persons() {
     }
 }
 
-/// What a tool returned isn't sent again, and a cancelled task stops its
-/// child and wakes nobody: either way, with nothing left the end stands.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn acknowledged_and_cancelled_tasks_release_the_parent_without_a_wake() {
     let dir = tempfile::tempdir().unwrap();
@@ -833,7 +788,6 @@ async fn acknowledged_and_cancelled_tasks_release_the_parent_without_a_wake() {
     rig.finished().await;
     assert!(rig.wakes().is_empty());
     assert_eq!(rig.row().last_turn_outcome.map(|o| o.status), Some(DoneStatus::Completed));
-    // Nobody else's tasks, and no chat that isn't its child.
     let other = rig
         .rpc(methods::UPDATE_DELEGATED_TASK, json!({ "chatId": "a", "taskId": b, "action": "cancel" }))
         .await
@@ -848,8 +802,6 @@ async fn acknowledged_and_cancelled_tasks_release_the_parent_without_a_wake() {
     rig.core.shutdown().await;
 }
 
-/// A follow-up to a child is a task of its own: the first turn's end isn't
-/// its result, and one wake answers the last.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_follow_up_is_a_task_of_its_own() {
     let dir = tempfile::tempdir().unwrap();
@@ -875,8 +827,6 @@ async fn a_follow_up_is_a_task_of_its_own() {
     rig.core.shutdown().await;
 }
 
-/// A child cut off by the same engine stopping, which the next start picks
-/// back up: its parent isn't told it stopped, and gets its result.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_child_the_engines_stop_cut_off_goes_on_after_it() {
     let dir = tempfile::tempdir().unwrap();

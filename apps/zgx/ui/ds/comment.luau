@@ -1,17 +1,3 @@
--- Comments: what people say about a change, and where they say more. A
--- comment card (its author's face and name, when, a badge for what kind
--- of comment it is, the words, and its actions under the pointer); a
--- thread (comments one under another on a hairline, a reply at its foot);
--- and the reply composer, which rests as a one-line "Reply…" and opens
--- into a field with its buttons when touched.
---
---   CommentCard { author = { id = "ada", name = "Ada" }, at = t, body = "…" }
---   Thread { location = "ds/badge.luau:42", comments = { … }, on_reply = … }
---   ReplyComposer { value = draft, on_submit = send, on_cancel = … }
---
--- Inline in a diff, a thread sits on the quiet card; on a pull request's
--- page, plain on the page.
-
 local Button = require("@self/button")
 local material = require("@self/material")
 local IconButton = require("@self/icon_button").IconButton
@@ -25,25 +11,15 @@ local M = {}
 
 export type Comment = {
 	author: people.Who,
-	-- When it was said; none for a draft not sent yet (the code editor's).
 	at: number?,
 	body: string,
-	-- A badge after the time (a review's verdict, "Author", "Pending").
 	badge: Node?,
-	-- Yours: its edit and delete under the pointer.
 	mine: boolean?,
 	edited: boolean?,
-	-- What its corner offers under the pointer (or the keys), in place of
-	-- edit, delete and More: each drawn by the design system (`Action`), or
-	-- a node of the caller's own.
 	actions: { Action | Node }?,
-	-- Its words drawn otherwise (their markdown), in place of `body`.
 	content: Node?,
 }
 
--- One of a comment's actions: a glyph and what it's called (its tooltip,
--- under it), `danger` for what can't be taken back (delete), `role`
--- "link" for one that goes elsewhere (open on GitHub).
 export type Action = {
 	icon: Icon.Name,
 	label: string | Message,
@@ -53,12 +29,6 @@ export type Action = {
 	id: string?,
 }
 
--- A comment's actions as its corner wears them: quiet 24-point icon
--- buttons, tooltips under them, on a small flat group, a chip's fill, as
--- tall as they are: no inset, so its corner is theirs (concentric), and
--- it sits on the comment's head line. `focused(inside)` hears the keys come
--- and go, so the group shows while one of them has focus.
--- `box`: where it stands and how it shows (its caller's: a corner, a fade).
 function M.Actions(list: { Action | Node }, focused: ((inside: boolean) -> ())?, box: { [string]: any }?): Node
 	local buttons: { Node } = {}
 	for _, a in list do
@@ -121,7 +91,6 @@ M.CommentCard = ui.component(function(props: Comment & { on_edit: (() -> ())?, o
 		role = "article",
 		label = `{props.author.name}: {props.body}`,
 		w_full = true,
-		-- (Its own box: its actions sit in its corner, never the thread's.)
 		relative = true,
 		gap = "$space.3",
 		items = "start",
@@ -133,7 +102,6 @@ M.CommentCard = ui.component(function(props: Comment & { on_edit: (() -> ())?, o
 			grow = 1,
 			min_w = 0,
 			gap = "$space.1",
-			-- Who, when and what kind, wrapping in a narrow pane.
 			ui.row {
 				w_full = true,
 				min_h = size,
@@ -153,9 +121,6 @@ M.CommentCard = ui.component(function(props: Comment & { on_edit: (() -> ())?, o
 				color = "$text.primary",
 			} },
 		},
-		-- Its actions, in its own top-right corner, on its head's line: there while the pointer is on it or the keys are in them
-		-- (Tab reaches them unseen, and they show as it does). They float,
-		-- so they never take its words' room.
 		if #actions > 0
 			then M.Actions(actions, function(inside: boolean)
 				focus:set(inside)
@@ -171,22 +136,15 @@ M.CommentCard = ui.component(function(props: Comment & { on_edit: (() -> ())?, o
 	}
 end)
 
--- The reply composer: resting, a one-line prompt in the field's frame
--- (a face before it, yours); touched, it opens into a multi-line field
--- with Cancel and the way on, ⌘↵ sending, Escape folding it again.
 export type ComposerProps = {
 	value: State<string>,
 	placeholder: string?,
-	-- What assistive technology calls the field ("Reply").
 	name: string?,
-	-- Whose face goes before it.
 	me: people.Who?,
 	submit: string?,
 	on_submit: ((text: string) -> ())?,
 	on_cancel: (() -> ())?,
-	-- Open from the start (an inline comment just begun).
 	open: boolean?,
-	-- A second way on before the first (Start a review).
 	secondary: { label: string, on_click: () -> () }?,
 }
 
@@ -259,7 +217,6 @@ M.ReplyComposer = ui.component(function(props: ComposerProps): Node
 					},
 				},
 			},
-			-- Resting: a field-shaped prompt that opens it.
 			ui.row {
 				grow = 1,
 				h = 32,
@@ -285,8 +242,6 @@ M.ReplyComposer = ui.component(function(props: ComposerProps): Node
 	}
 end)
 
--- Where a comment is: a file and line, on a quiet chip, heading it. Short of
--- room its text fades at its start, so the file and line always read.
 function M.Location(text: string): Node
 	local clip, words = ui.ref(), ui.ref()
 	local function over(): boolean
@@ -318,9 +273,6 @@ function M.Location(text: string): Node
 	}
 end
 
--- A thread: comments one under another, a hairline down from the first
--- face to the last, and the reply composer at its foot. `location` heads
--- it (an inline thread's file and line), with whether it is resolved.
 export type ThreadProps = {
 	comments: { Comment },
 	location: string?,
@@ -328,11 +280,7 @@ export type ThreadProps = {
 	draft: State<string>,
 	me: people.Who?,
 	on_reply: ((text: string) -> ())?,
-	-- Asked to resolve it (true) or open it again (false), in place of
-	-- `resolved` changing here: a thread kept elsewhere (GitHub's) says so
-	-- when it has, and `resolved` follows.
 	on_resolve: ((resolve: boolean) -> ())?,
-	-- On the quiet card (inline in a diff), or plain.
 	card: boolean?,
 }
 
@@ -353,7 +301,6 @@ function M.Thread(props: ThreadProps): Node
 				then Button {
 					tone = "ghost",
 					size = "sm",
-					-- Its label on the thread's edge, its wash past it.
 					mr = ui.raw(-10, "a small button's padding"),
 					on_click = function()
 						if props.on_resolve then

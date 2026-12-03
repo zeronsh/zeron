@@ -1,26 +1,9 @@
 name: CI
 
-#   plan    which suites this change needs, and the runners they will use
-#           (scripts/ci/plan.py). A suite, or a single Windows or voice job,
-#           that already passed on the same inputs is skipped
-#           (scripts/ci/reuse.py; every job records its pass as its last step).
-#   admit   waits until every runner the run needs is free, so that once a
-#           run starts, none of its jobs queues behind another run's
-#           (scripts/ci/admit.py). Its name carries the reservation; other runs
-#           read it from there.
-#   suites  the reusable workflows, all started together once admitted.
-#
-# Repository variables (all optional):
-#   CI_BUDGET_TOTAL      hosted runners all CI runs may hold at once (20, the org limit)
-#   CI_BUDGET_MACOS      ... macOS runners (5, the org limit)
-#   CI_BUDGET_WINDOWS    ... Windows runners (10)
-#   CI_ADMISSION         off: start at once, as before
-
 on:
   push:
     branches: [main]
   workflow_dispatch:
-  # Nightly: every suite and job in full (slow tests included), nothing reused.
   schedule:
     - cron: '23 6 * * *'
 
@@ -37,7 +20,7 @@ jobs:
     permissions:
       contents: read
       pull-requests: read
-      actions: read  # earlier passes (Actions cache entries)
+      actions: read
     outputs:
       suites: ${{ steps.plan.outputs.suites }}
       reservation: ${{ steps.plan.outputs.reservation }}
@@ -47,8 +30,6 @@ jobs:
       flags: ${{ steps.plan.outputs.flags }}
       pr: ${{ steps.plan.outputs.pr }}
     steps:
-      # The Rust sources too: the fingerprints scan them for files they read from
-      # outside their packages. (~30 MB; root files such as Cargo.lock come with cone mode.)
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           sparse-checkout: |
@@ -68,13 +49,12 @@ jobs:
     name: "admit [${{ needs.plan.outputs.reservation }}]${{ needs.plan.outputs.pr != '' && format(' #{0}', needs.plan.outputs.pr) || '' }}"
     needs: plan
     runs-on: ubuntu-24.04
-    # GitHub stops a hosted job at 6 hours; admit.py lets the run start after MAX_WAIT_MINUTES.
     timeout-minutes: 330
     permissions:
       contents: read
       actions: read
-      pull-requests: read  # ci:priority / ci:lock labels and pull request heads
-      issues: read  # when ci:lock was added
+      pull-requests: read
+      issues: read
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -158,7 +138,6 @@ jobs:
     needs: [plan, admit]
     if: fromJSON(needs.plan.outputs.suites).android
     uses: ./.github/workflows/android.yml
-    # Only what android.yml uses, and only on pushes to main, which publish.
     secrets:
       ANDROID_KEYSTORE_BASE64: ${{ github.event_name == 'push' && secrets.ANDROID_KEYSTORE_BASE64 || '' }}
       ANDROID_KEYSTORE_PASSWORD: ${{ github.event_name == 'push' && secrets.ANDROID_KEYSTORE_PASSWORD || '' }}

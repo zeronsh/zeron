@@ -1,20 +1,12 @@
 import AuthenticationServices
 import UIKit
 
-/// One agent's accounts on one device — a computer or Cloud — as desktop
-/// Settings → Providers lists them: every login with its plan and usage, the
-/// one in use, switching and removing, and adding more ("Add account", per
-/// login option). A computer's sign-in runs on that computer; the phone
-/// opens the page and relays the browser's return to it. Cloud's are
-/// signed in by the phone itself and kept in Cloud's vault, which also
-/// takes an API key (as on the desktop, Cloud only).
 final class AgentAccountsViewController: UITableViewController {
     enum Target {
         case cloud(CloudStore.Agent)
         case device(id: String, name: String, harness: String, label: String)
     }
 
-    /// One account, whichever device keeps it.
     private struct Account {
         let id: String
         let title: String
@@ -24,12 +16,9 @@ final class AgentAccountsViewController: UITableViewController {
         let active: Bool
         let switchable: Bool
         let isKey: Bool
-        /// Cloud's vault provider (`claude`, `anthropic-key`, …).
         let cloudProvider: String?
     }
 
-    /// The card's rows, in order: the accounts (or why there are none),
-    /// the add rows, and the sign-in under way.
     private enum Item {
         case account(Account)
         case placeholder(String, String?)
@@ -49,13 +38,11 @@ final class AgentAccountsViewController: UITableViewController {
     private var token: AnyObject?
     var onChange: (([DeviceAccountInfo]) -> Void)?
 
-    /// A sign-in under way: which option, and what to show while it waits.
     private struct SignInState {
         let option: String
         var message: String?
     }
 
-    /// Open straight into this provider's sign-in (an error card's "Log in").
     private var signInOnAppear: Bool
 
     init(app: AppModel, target: Target, accounts: [DeviceAccountInfo]? = nil, signIn: Bool = false) {
@@ -96,10 +83,8 @@ final class AgentAccountsViewController: UITableViewController {
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        // The grouped page's grey, so the card reads as one.
         tableView.backgroundColor = Palette.background
         navigationItem.largeTitleDisplayMode = .never
-        // Shown on its own (a sheet): a way out.
         if navigationController?.viewControllers.first === self, presentingViewController != nil {
             navigationItem.rightBarButtonItem = UIBarButtonItem(systemItem: .done, primaryAction: UIAction { [weak self] _ in
                 self?.dismiss(animated: true)
@@ -124,8 +109,6 @@ final class AgentAccountsViewController: UITableViewController {
             startSignIn(option)
         }
     }
-
-    // MARK: Data
 
     private func load() {
         switch target {
@@ -158,7 +141,6 @@ final class AgentAccountsViewController: UITableViewController {
             let logins = (cloud.accounts[agent.login] ?? []).map { a in
                 let key = "\(agent.login):\(a.slot)"
                 let usage = cloud.usage[key]
-                // The live plan from the usage reply beats the sign-in's.
                 return Account(id: key, title: a.email ?? a.displayName ?? "\(agent.name) account",
                                detail: [usage?.plan ?? a.plan, a.organization].compactMap { $0 }.joined(separator: " · ").nonEmpty,
                                usage: usage?.windows ?? [],
@@ -190,8 +172,6 @@ final class AgentAccountsViewController: UITableViewController {
         let option: LoginOptionInfo?
     }
 
-    /// The list's last rows: connect the first account or add another, one
-    /// per login option; Cloud also takes an API key.
     private var addRows: [AddRow] {
         let empty = accounts.isEmpty
         var rows: [AddRow] = []
@@ -205,8 +185,6 @@ final class AgentAccountsViewController: UITableViewController {
         }
         return rows
     }
-
-    // MARK: Table
 
     private var items: [Item] {
         var items: [Item] = []
@@ -267,8 +245,6 @@ final class AgentAccountsViewController: UITableViewController {
             cell.accessibilityIdentifier = "account-\(account.id)"
             return cell
         case let .add(row):
-            // Quiet, as on the desktop: a muted plus and the label in the
-            // text color, lined up with the account names above.
             let disabled = signIn != nil || busy != nil
             let cell = UITableViewCell(style: .default, reuseIdentifier: nil)
             var c = UIListContentConfiguration.cell()
@@ -287,8 +263,6 @@ final class AgentAccountsViewController: UITableViewController {
             cell.accessibilityIdentifier = row.id
             return cell
         case .waiting:
-            // A computer's sign-in can be called off from here; a Cloud one
-            // ends with its browser sheet.
             var parts = [signIn?.message]
             if case .device = target { parts.append("Tap to cancel") }
             let detail = parts.compactMap { $0 }.joined(separator: " · ")
@@ -324,7 +298,6 @@ final class AgentAccountsViewController: UITableViewController {
     override func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
         tableView.deselectRow(at: indexPath, animated: true)
         if case .waiting = items[indexPath.row] {
-            // Cancels on the computer too (the poll loop notices).
             cancelSignIn()
             return
         }
@@ -348,8 +321,6 @@ final class AgentAccountsViewController: UITableViewController {
 
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
-        // Leaving the page ends a computer's sign-in rather than polling for
-        // ten minutes behind it.
         if isMovingFromParent || isBeingDismissed { cancelSignIn() }
     }
 
@@ -373,8 +344,6 @@ final class AgentAccountsViewController: UITableViewController {
             return UIMenu(children: actions)
         })
     }
-
-    // MARK: Actions
 
     private func activate(_ account: Account) {
         guard !account.active, account.switchable, busy == nil else { return }
@@ -477,18 +446,12 @@ final class AgentAccountsViewController: UITableViewController {
     }
 }
 
-/// Signs a computer's agent in: the computer starts the sign-in, the page
-/// opens here, and the browser's return reaches the computer through the
-/// phone (the core relays it). Device-code sign-ins finish on their own
-/// once the code is entered; Claude's paste fallback takes the code back.
 @MainActor
 final class DeviceSignIn: NSObject, ASWebAuthenticationPresentationContextProviding {
     private var session: ASWebAuthenticationSession?
     private weak var host: UIViewController?
     private var cancelled = false
 
-    /// Run to completion; the device's fresh accounts when the computer sent
-    /// them back (paste flow), `nil` to re-read them.
     func run(
         client: CoreClient,
         device: String,
@@ -537,7 +500,6 @@ final class DeviceSignIn: NSObject, ASWebAuthenticationPresentationContextProvid
                 }
                 if let note = poll.message {
                     message(note)
-                    // "Enter the code ABCD-1234 when asked": have it ready.
                     if let code = note.split(separator: " ").first(where: { $0.contains("-") && $0.count >= 7 }) {
                         UIPasteboard.general.string = String(code)
                     }
@@ -548,10 +510,6 @@ final class DeviceSignIn: NSObject, ASWebAuthenticationPresentationContextProvid
         throw CoreError.HostError(message: "The sign-in timed out.")
     }
 
-    /// The provider's page in the system auth sheet; it closes by itself
-    /// when the relayed return redirects to the app (`zeron://signed-in`).
-    /// Closing it by hand doesn't end the sign-in — a device code entered
-    /// in it still finishes on the computer.
     private func open(_ urlString: String) {
         guard let url = URL(string: urlString) else { return }
         let s = ASWebAuthenticationSession(url: url, callback: .customScheme("zeron")) { [weak self] _, _ in
@@ -591,8 +549,6 @@ final class DeviceSignIn: NSObject, ASWebAuthenticationPresentationContextProvid
     }
 }
 
-/// One account row: mark, name and plan with "In use" or Switch beside
-/// them, and the plan's usage meters across the row underneath.
 final class AccountCell: UITableViewCell {
     enum State { case inUse, switchable, fixed, busy }
 
@@ -720,7 +676,6 @@ final class AccountCell: UITableViewCell {
     }
 }
 
-/// "Session  ▓▓▓░░░  34% · 3h" (time until the window resets).
 final class UsageMeter: UIView {
     init(window: UsageWindowInfo) {
         super.init(frame: .zero)
@@ -738,7 +693,6 @@ final class UsageMeter: UIView {
         let value = UILabel()
         var text = "\(Int((fraction * 100).rounded()))%"
         if let resets = window.resetsAtMs {
-            // Until the window resets: "45m", "3h", "4d".
             let left = max(0, TimeInterval(resets) / 1000 - Date().timeIntervalSince1970)
             let span = left < 3600 ? "\(Int(left / 60))m" : left < 86_400 ? "\(Int(left / 3600))h" : "\(Int(left / 86_400))d"
             text += " · \(span)"

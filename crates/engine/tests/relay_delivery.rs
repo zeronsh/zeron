@@ -1,14 +1,3 @@
-//! Peer-relay delivery fallback (durable-by-design §Phase 3): engine A queues
-//! a command for a chat hosted on engine B, A's chat2 rows can NEVER reach an
-//! edge (none is configured — the 03:45 incident shape, rows dark while the
-//! peer link lives), so after the rows grace A relay-forwards the entry over
-//! the device-room link. B claims the client-minted id in its processed
-//! ledger before executing — so when the doc row later "arrives" (simulated
-//! by writing the same entry into B's doc), the drain dedupes it to a no-op:
-//! exactly-once across both roads.
-
-// tungstenite's `accept_hdr_async` callback signature fixes the Err type as a
-// full `Response` — its size is not ours to shrink.
 #![allow(clippy::result_large_err)]
 
 use std::collections::HashMap;
@@ -39,8 +28,6 @@ use zeron_rpc::{
 
 const CHAT: &str = "chat-relay-fallback";
 
-// Minimal in-memory device room (route-only subset of the DO semantics) —
-// same shape as device_routing.rs.
 #[derive(Default)]
 struct RelayState {
     host: Option<mpsc::UnboundedSender<Vec<u8>>>,
@@ -203,20 +190,15 @@ async fn rows_dark_command_delivers_over_the_peer_relay_exactly_once() {
     let (relay_url, _relay) = fake_device_room().await;
     let dirs = tempfile::tempdir().expect("tempdir");
 
-    // Engine B hosts its device room on the fake relay.
     let core_b = assemble(&dirs.path().join("b"), "device-b");
     let _host = core_b.start_host_relay(&relay_url);
 
-    // Engine A dials peers through the same relay — and has NO edge, so its
-    // chat2 rows can never flush (the rows-dark half of the incident shape).
     let core_a = assemble(&dirs.path().join("a"), "device-a");
     let mut link_config =
         LinkCacheConfig::new(relay_url.clone(), Arc::new(StaticToken("test-user".into())));
     link_config.probe_timeout = Duration::from_secs(5);
     core_a.set_links(LinkCache::new(link_config));
 
-    // A knows the chat is hosted on B (local registry writes), and knows B's
-    // stamped version passes the relay gate.
     core_a.workspace.upsert_device_row(&Device {
         id: "device-b".into(),
         name: "b".into(),
@@ -240,8 +222,6 @@ async fn rows_dark_command_delivers_over_the_peer_relay_exactly_once() {
         .rename_chat(CHAT, "Pre-titled")
         .expect("pre-title on B (no auto-title harness run)");
 
-    // The send: a durable local write on A. Rows go nowhere; the escort's
-    // grace elapses; the entry crosses the peer link instead.
     let command = serde_json::to_value(SessionCommandPayload::Run {
         request: RunRequest {
             mcp: None,
@@ -276,7 +256,6 @@ async fn rows_dark_command_delivers_over_the_peer_relay_exactly_once() {
         .await
         .expect("queue on A");
 
-    // B executes it — allow the 10s rows grace plus relay dial time.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     loop {
         if complete_assistant_count(&core_b) == 1 {
@@ -302,9 +281,6 @@ async fn rows_dark_command_delivers_over_the_peer_relay_exactly_once() {
         "B persisted the user message under the client-minted id"
     );
 
-    // Exactly-once: the doc row "arrives" later over chat2 sync — simulate by
-    // writing A's exact entry into B's doc, which kicks B's drain. The
-    // processed ledger must dedupe it to a no-op.
     let entry = core_a
         .doc_host
         .open(CHAT)
@@ -320,7 +296,6 @@ async fn rows_dark_command_delivers_over_the_peer_relay_exactly_once() {
         .doc()
         .queue_command(&entry)
         .expect("simulate the synced doc row");
-    // A second relay attempt (a retrying sender) must also dedupe.
     let dup = core_b
         .doc_host
         .ingest_relayed_command(CHAT, entry)

@@ -1,18 +1,3 @@
-//! Engine crash & error capture:
-//! - Installs a Rust panic hook that spools scrubbed panic details (message,
-//!   `file:line:col`, thread name, forced backtrace, engine version,
-//!   platform/arch) atomically into `<data_dir>/crash-reports/` as JSON.
-//! - Registers a zero-hot-path-overhead `tracing::error!` sink (via
-//!   `zeron_cli::set_error_log_sink`) that deduplicates and spools non-panicking
-//!   engine errors (`kind: "engine_error"`) with a strict fixed-cap ring buffer
-//!   and per-process cap.
-//! - Provides a one-shot startup uploader (`maybe_spawn_startup_upload`) for
-//!   headless / Cloud engines that runs **only** if spooled `.json` files
-//!   already exist on disk (zero tasks, zero HTTP clients, zero idle memory
-//!   when the spool directory is empty).
-//!
-//! Opt out with `ZERON_DISABLE_ERROR_REPORTING=1`.
-
 use std::{
     backtrace::Backtrace,
     cell::Cell,
@@ -33,11 +18,8 @@ const MAX_SPOOL_FILES: usize = 32;
 const MAX_SPOOL_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 const MAX_BATCH: usize = 10;
 const UPLOAD_TIMEOUT: Duration = Duration::from_secs(6);
-/// Fixed-cap ring size for `tracing::error!` dedup (zero heap memory until first error).
 const ERROR_DEDUP_SLOTS: usize = 16;
-/// Cooldown before the same `(target, location, headline)` error can spool again.
 const ERROR_DEDUP_WINDOW: Duration = Duration::from_secs(5 * 60);
-/// Hard cap on spooled `engine_error` events per engine process lifetime.
 const MAX_SESSION_ENGINE_ERRORS: usize = 20;
 
 static INSTALLED: AtomicBool = AtomicBool::new(false);
@@ -112,8 +94,6 @@ fn detect_engine_source(data_dir: &Path) -> &'static str {
     }
 }
 
-/// Install the process-wide engine panic spool hook and `tracing::error!` sink
-/// (idempotent). Spawns zero threads and allocates zero buffers at idle.
 pub fn install_panic_hook() {
     if reporting_disabled() {
         return;
@@ -201,7 +181,6 @@ fn on_tracing_error(record: &ErrorLogRecord<'_>) {
 }
 
 fn hash_error_signature(target: &str, location: Option<&str>, message: &str) -> u64 {
-    // Compact FNV-1a 64-bit hash over target + location + first line of message.
     const OFFSET: u64 = 0xcbf29ce484222325;
     const PRIME: u64 = 0x100000001b3;
     let mut h = OFFSET;
@@ -223,10 +202,6 @@ fn hash_error_signature(target: &str, location: Option<&str>, message: &str) -> 
     h
 }
 
-/// One-shot startup crash spool drain for headless / Cloud engines.
-/// Checks synchronously whether `<data_dir>/crash-reports/` contains any `.json`
-/// files; if empty (the 99.99% case), returns immediately with zero tasks,
-/// zero HTTP clients, and zero memory overhead.
 pub fn maybe_spawn_startup_upload(data_dir: PathBuf, edge_url: String) {
     if reporting_disabled() {
         return;
@@ -236,7 +211,6 @@ pub fn maybe_spawn_startup_upload(data_dir: PathBuf, edge_url: String) {
         return;
     }
     tokio::spawn(async move {
-        // Brief settle delay so Cloud sandbox networking/DNS is ready after wake.
         tokio::time::sleep(Duration::from_secs(3)).await;
         drain_spool_async(&data_dir, &crash_dir, &edge_url).await;
     });
@@ -252,7 +226,6 @@ fn has_spooled_json(crash_dir: &Path) -> bool {
 }
 
 fn resolve_upload_edge_url(data_dir: &Path, default_edge_url: &str) -> String {
-    // Cloud runners store their enrolled edge URL in `runner.json`.
     if let Ok(raw) = std::fs::read_to_string(data_dir.join("runner.json"))
         && let Ok(parsed) = serde_json::from_str::<Json>(&raw)
         && let Some(url) = parsed
@@ -267,7 +240,6 @@ fn resolve_upload_edge_url(data_dir: &Path, default_edge_url: &str) -> String {
 }
 
 fn read_optional_session_bearer(data_dir: &Path) -> Option<String> {
-    // Read-only best-effort bearer for user attribution; never rotates tokens.
     let raw = std::fs::read_to_string(data_dir.join("session.json")).ok()?;
     let parsed: Json = serde_json::from_str(&raw).ok()?;
     parsed
@@ -317,7 +289,6 @@ async fn drain_spool_async(data_dir: &Path, crash_dir: &Path, default_edge_url: 
         return;
     }
 
-    // Ephemeral HTTP client dropped immediately when this one-shot task exits.
     let Ok(client) = reqwest::Client::builder()
         .timeout(UPLOAD_TIMEOUT)
         .pool_max_idle_per_host(0)
@@ -479,7 +450,6 @@ fn truncate_utf8(input: &str, max_bytes: usize) -> String {
     input[..end].to_string()
 }
 
-/// Scrub local usernames in filesystem paths and common bearer/API secrets.
 pub fn scrub_text(input: &str) -> String {
     let mut out = scrub_path_segment(input, "/Users/", '/');
     out = scrub_path_segment(&out, "/home/", '/');
@@ -607,7 +577,6 @@ mod tests {
         assert!(!ring.should_record(sig, t0 + Duration::from_secs(30)));
         assert!(ring.should_record(sig, t0 + ERROR_DEDUP_WINDOW + Duration::from_secs(1)));
 
-        // Different errors up to the session cap are bounded.
         let mut accepted = 2;
         for i in 0..50u64 {
             if ring.should_record(1000 + i, t0) {

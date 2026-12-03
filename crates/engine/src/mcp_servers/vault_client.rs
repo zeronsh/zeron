@@ -1,17 +1,3 @@
-//! Vault Connections HTTP client & Ed25519 device enrollment/grant signing.
-//!
-//! Matches `edge/src/vault-routes.ts`, `edge/vault/src/api.ts`, and
-//! `edge/vault/src/devices.ts` verbatim:
-//! - Cloud runners reuse [`RunnerIdentity`]'s Ed25519 key & `deviceId`.
-//! - Laptops lazily load or generate an Ed25519 PKCS#8 key at
-//!   `{data_dir}/vault-device-key` (`0600`), enroll via
-//!   `POST /vault/{orgId}/devices/enroll`, and re-enroll once if a grant
-//!   returns `device_unknown` / `not_enrolled`.
-//! - Grant message format:
-//!   `"zeron-vault-grant\n{userId}\n{deviceId}\n{subject}\n{ts}"`
-//!   where `subject` is `"conn:mcp:{id}"` (single) or
-//!   `"conns:{sorted_ids.join(',')}"` (batch).
-
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -35,21 +21,17 @@ use crate::runner::{EdgeErrorBody, RunnerIdentity, write_private_atomic};
 
 const GRANT_DOMAIN: &str = "zeron-vault-grant";
 const LAPTOP_KEY_FILE: &str = "vault-device-key";
-/// Refresh cached OAuth grants when less than 60s remains before expiry.
 const GRANT_EXPIRY_SLACK_MS: i64 = 60_000;
-/// Cache static (non-expiring) grants for 5 minutes; mutations invalidate immediately.
 const STATIC_GRANT_CACHE_TTL: Duration = Duration::from_secs(300);
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Exact Ed25519 message verified by `edge/vault/src/devices.ts:grantMessage`.
 pub fn vault_grant_message(user_id: &str, device_id: &str, subject: &str, ts: i64) -> String {
     format!("{GRANT_DOMAIN}\n{user_id}\n{device_id}\n{subject}\n{ts}")
 }
 
-/// Canonical Vault connection id for an MCP server (`mcp:{id}`).
 pub fn mcp_connection_id(id: &str) -> String {
     if id.starts_with("mcp:") {
         id.to_owned()
@@ -58,7 +40,6 @@ pub fn mcp_connection_id(id: &str) -> String {
     }
 }
 
-/// Strip the `mcp:` prefix from a Vault connection id.
 pub fn strip_mcp_prefix(id: &str) -> &str {
     id.strip_prefix("mcp:").unwrap_or(id)
 }
@@ -67,17 +48,12 @@ fn encoded_mcp_connection_id(id: &str) -> String {
     format!("mcp%3A{}", strip_mcp_prefix(id))
 }
 
-/// Error returned by Vault Connections HTTP calls.
 #[derive(Debug, Clone, thiserror::Error)]
 #[error("{message}")]
 pub struct VaultClientError {
     pub code: Option<String>,
     pub status: Option<u16>,
     pub message: String,
-    /// When a `needs_reconnect` failure was atomically committed as a cache
-    /// barrier (evicting any stale grant and advancing the per-ID invalidation
-    /// epoch so delayed older batch grants cannot repopulate the cache), holds
-    /// the resulting post-barrier epoch `(global_epoch, per_id_epoch)`.
     pub committed_failure_epoch: Option<(u64, u64)>,
 }
 
@@ -106,15 +82,11 @@ impl VaultClientError {
         self.code.as_deref() == Some("needs_reconnect")
     }
 
-    /// Refused by the device's replay fence (`ts` not newer than its last):
-    /// another signer of this device's (a provider grant) got there first.
-    /// Signing again, later, goes through.
     pub fn is_stale(&self) -> bool {
         self.code.as_deref() == Some("stale")
     }
 }
 
-/// Wire type matching `VaultConnectionsView` in `edge/vault/src/api.ts`.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VaultConnectionsView {
@@ -124,7 +96,6 @@ pub struct VaultConnectionsView {
     pub connections: Vec<VaultConnectionView>,
 }
 
-/// Wire type matching `VaultConnectionView` in `edge/vault/src/api.ts`.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VaultConnectionView {
@@ -164,7 +135,6 @@ pub struct VaultConnectionView {
 }
 
 impl VaultConnectionView {
-    /// Convert a Vault connection view to a redacted [`McpServerView`].
     pub fn to_mcp_server_view(&self) -> McpServerView {
         let id = strip_mcp_prefix(&self.id).to_owned();
         let transport = match self.transport.as_str() {
@@ -219,7 +189,6 @@ impl VaultConnectionView {
     }
 }
 
-/// Wire type matching `VaultConnectionMaterial` in `edge/vault/src/api.ts`.
 #[derive(Clone, Serialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum VaultConnectionMaterial {
@@ -270,7 +239,6 @@ impl std::fmt::Debug for VaultConnectionMaterial {
     }
 }
 
-/// Wire type matching `PutConnectionRequest` in `edge/vault/src/api.ts`.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VaultPutConnectionRequest {
@@ -293,7 +261,6 @@ pub struct VaultPutConnectionRequest {
     pub account_label: Option<String>,
 }
 
-/// Wire type matching `UpdateConnectionRequest` in `edge/vault/src/api.ts`.
 #[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VaultUpdateConnectionRequest {
@@ -311,7 +278,6 @@ pub struct VaultUpdateConnectionRequest {
     pub account_label: Option<Option<String>>,
 }
 
-/// Wire type matching `ConnectionGrant` in `edge/vault/src/api.ts`.
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VaultConnectionGrant {
@@ -343,7 +309,6 @@ impl std::fmt::Debug for VaultConnectionGrant {
     }
 }
 
-/// Wire type matching `ConnectionGrantManyReply` in `edge/vault/src/api.ts`.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VaultConnectionGrantManyReply {
@@ -359,8 +324,6 @@ pub struct VaultConnectionGrantMissing {
     pub id: String,
     pub error: String,
     pub message: String,
-    /// Set when a `needs_reconnect` miss was atomically committed as a cache
-    /// barrier (evicting stale cache + advancing the per-ID epoch).
     #[serde(skip)]
     pub committed_failure_epoch: Option<(u64, u64)>,
 }
@@ -401,7 +364,6 @@ struct DeleteReply {
     deleted: bool,
 }
 
-/// Lazily loaded/generated Ed25519 keypair for a laptop/headless device.
 pub struct LaptopDeviceKey {
     device_id: String,
     key_path: PathBuf,
@@ -425,8 +387,6 @@ impl LaptopDeviceKey {
         &self.device_id
     }
 
-    /// Load `{data_dir}/vault-device-key` if present, otherwise generate a new
-    /// Ed25519 PKCS#8 keypair and persist it atomically at `0600`.
     pub fn keypair(&self) -> Result<Arc<Ed25519KeyPair>, VaultClientError> {
         let mut slot = lock(&self.key);
         if let Some(existing) = slot.as_ref() {
@@ -454,8 +414,6 @@ impl LaptopDeviceKey {
         Ok(pair)
     }
 
-    /// Generate a fresh Ed25519 keypair (e.g., after a previous key was revoked)
-    /// and atomically replace `{data_dir}/vault-device-key` at `0600`.
     pub fn rotate(&self) -> Result<Arc<Ed25519KeyPair>, VaultClientError> {
         let mut slot = lock(&self.key);
         let pair = Arc::new(self.generate_and_persist()?);
@@ -505,7 +463,6 @@ impl LaptopDeviceKey {
     }
 }
 
-/// Ed25519 signer used to authenticate Vault connection grant requests.
 #[derive(Clone)]
 pub enum VaultDeviceSigner {
     Runner(Arc<RunnerIdentity>),
@@ -561,14 +518,9 @@ impl CachedGrant {
     }
 }
 
-/// Maximum retries when the edge device replay fence answers `stale`.
 const MAX_STALE_RETRIES: usize = 3;
-/// Maximum connection IDs per `/connections/grants` batch (matches edge validator).
 const MAX_VAULT_GRANT_BATCH: usize = 100;
 
-/// Single lock-protected cache + invalidation epoch state so epoch validation
-/// and grant publication are strictly atomic (an invalidation can never slip
-/// between checking the epoch and inserting into the cache).
 #[derive(Default)]
 struct GrantCacheState {
     grants: HashMap<String, CachedGrant>,
@@ -585,7 +537,6 @@ impl GrantCacheState {
     }
 }
 
-/// Client for `/vault/{orgId}/connections/*` and laptop device enrollment.
 pub struct VaultClient {
     edge_url: String,
     org_id: String,
@@ -594,14 +545,8 @@ pub struct VaultClient {
     signer: VaultDeviceSigner,
     http: reqwest::Client,
     grant_state: Mutex<GrantCacheState>,
-    /// Per-server single-flight mutexes so concurrent callers (e.g. parallel
-    /// tool calls hitting 401 together) coalesce onto one Vault grant request.
     inflight_grants: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     enroll_lock: tokio::sync::Mutex<()>,
-    /// Held from signing a laptop grant request until its answer: the vault's
-    /// replay fence takes only a `ts` newer than the device's last. Cloud
-    /// runners share [`RunnerIdentity::lock_grant`] with `CredentialBroker`
-    /// instead so both signers stay ordered.
     grant_lock: tokio::sync::Mutex<()>,
 }
 
@@ -633,9 +578,6 @@ impl VaultClient {
         lock(&self.grant_state).epoch_for(short)
     }
 
-    /// Snapshot both `(epoch, cached_generation)` atomically under `grant_state`
-    /// so conditional `needs_reconnect` publication can detect both invalidations
-    /// and newer grants cached while a failing request was in flight.
     pub fn failure_guard_snapshot(&self, id: &str) -> ((u64, u64), Option<i64>) {
         let short = strip_mcp_prefix(id);
         let st = lock(&self.grant_state);
@@ -645,16 +587,6 @@ impl VaultClient {
         )
     }
 
-    /// Atomically commit a `needs_reconnect` failure barrier ONLY IF the cache
-    /// invalidation epoch still equals `expected_epoch` AND no newer grant has
-    /// been cached (`generation > max_generation`, or any grant when
-    /// `max_generation` is `None`).
-    ///
-    /// Evicts any stale cached grant AND advances the per-ID invalidation epoch
-    /// so any delayed older single or batch success started before this barrier
-    /// cannot repopulate the cache. Returns the post-barrier epoch so the caller
-    /// can atomically check [`Self::is_failure_barrier_current`] when publishing
-    /// `reauth_required`.
     pub fn commit_reconnect_failure_if_current(
         &self,
         id: &str,
@@ -682,9 +614,6 @@ impl VaultClient {
         Some((st.global_epoch, next_id_epoch))
     }
 
-    /// True iff `committed_epoch` (returned by [`Self::commit_reconnect_failure_if_current`])
-    /// is still the current invalidation epoch for `id` AND no subsequent
-    /// grant has populated the cache since the barrier was committed.
     pub fn is_failure_barrier_current(&self, id: &str, committed_epoch: (u64, u64)) -> bool {
         let short = strip_mcp_prefix(id);
         let st = lock(&self.grant_state);
@@ -719,7 +648,6 @@ impl VaultClient {
             .clone()
     }
 
-    /// Return the subset of `ids` whose cached grant is missing or expiring.
     pub fn uncached_ids<'a>(&self, ids: impl IntoIterator<Item = &'a str>) -> Vec<String> {
         let now = now_ms();
         let st = lock(&self.grant_state);
@@ -759,9 +687,6 @@ impl VaultClient {
             .map_err(|err| VaultClientError::other(format!("vault bearer unavailable: {err}")))
     }
 
-    /// Atomically invalidate any cached grant for `id` and advance its epoch
-    /// under the same state lock used for publication so older in-flight
-    /// responses cannot resurrect or return stale credentials.
     pub fn invalidate_grant(&self, id: &str) {
         let short = strip_mcp_prefix(id);
         {
@@ -773,7 +698,6 @@ impl VaultClient {
         self.prune_idle_inflight_locks();
     }
 
-    /// Atomically clear all cached grants and advance the global invalidation epoch.
     pub fn clear_grants(&self) {
         {
             let mut st = lock(&self.grant_state);
@@ -783,8 +707,6 @@ impl VaultClient {
         self.prune_idle_inflight_locks();
     }
 
-    /// Ensure this laptop device's Ed25519 key is enrolled with Vault.
-    /// No-op for Cloud runners (enrolled during machine provisioning).
     pub async fn ensure_enrolled(&self) -> Result<(), VaultClientError> {
         let VaultDeviceSigner::Laptop(laptop) = &self.signer else {
             return Ok(());
@@ -829,7 +751,6 @@ impl VaultClient {
         }
     }
 
-    /// `GET /vault/{orgId}/connections?kind=mcp`
     pub async fn list_connections(&self) -> Result<VaultConnectionsView, VaultClientError> {
         let bearer = self.bearer().await?;
         let url = format!("{}/connections?kind=mcp", self.base_url());
@@ -843,7 +764,6 @@ impl VaultClient {
         parse_json_response(resp).await
     }
 
-    /// `PUT /vault/{orgId}/connections/mcp%3A{id}`
     pub async fn put_connection(
         &self,
         id: &str,
@@ -864,7 +784,6 @@ impl VaultClient {
         Ok(view)
     }
 
-    /// `PATCH /vault/{orgId}/connections/mcp%3A{id}`
     pub async fn update_connection(
         &self,
         id: &str,
@@ -885,7 +804,6 @@ impl VaultClient {
         Ok(view)
     }
 
-    /// `DELETE /vault/{orgId}/connections/mcp%3A{id}`
     pub async fn delete_connection(&self, id: &str) -> Result<bool, VaultClientError> {
         let bearer = self.bearer().await?;
         let url = format!("{}/connections/{}", self.base_url(), encoded_mcp_connection_id(id));
@@ -902,7 +820,6 @@ impl VaultClient {
         Ok(reply.deleted)
     }
 
-    /// `POST /vault/{orgId}/connections/mcp%3A{id}/disconnect`
     pub async fn disconnect_auth(&self, id: &str) -> Result<VaultConnectionView, VaultClientError> {
         let bearer = self.bearer().await?;
         let url = format!(
@@ -922,9 +839,6 @@ impl VaultClient {
         Ok(view)
     }
 
-    /// `POST /vault/{orgId}/connections/grant` with in-memory expiry cache,
-    /// per-server single-flight coalescing, and automatic re-enrollment retry
-    /// on laptops.
     pub async fn grant_connection(
         &self,
         id: &str,
@@ -934,9 +848,6 @@ impl VaultClient {
             .await
     }
 
-    /// Like [`Self::grant_connection`], carrying `failed_generation` when
-    /// forcing a refresh after an upstream 401 so concurrent or cross-device
-    /// callers never double-refresh a connection that already advanced.
     pub async fn grant_connection_with_generation(
         &self,
         id: &str,
@@ -964,8 +875,6 @@ impl VaultClient {
             return Ok(hit);
         }
 
-        // Single-flight per server id: concurrent misses or 401 retries wait
-        // here, then reuse the grant fetched by the first caller.
         let gate = self.inflight_lock_for(short_id);
         let _inflight = gate.lock().await;
         if let Some(hit) = cache_hit() {
@@ -1010,9 +919,6 @@ impl VaultClient {
                 Ok(grant) => grant,
                 Err(mut err) => {
                     if err.is_needs_reconnect() {
-                        // Commit the negative failure barrier ONCE: evict any
-                        // stale grant and advance the per-ID epoch so delayed
-                        // older batch successes cannot repopulate the cache.
                         err.committed_failure_epoch = self.commit_reconnect_failure_if_current(
                             short_id,
                             start_epoch,
@@ -1023,10 +929,6 @@ impl VaultClient {
                 }
             };
 
-            // Atomically check epoch + generation under the exact same state
-            // lock used by `invalidate_grant` / `clear_grants`. Never insert
-            // AND never return a grant invalidated while in flight; return only
-            // the winning grant or retry / fail stale.
             let mut st = lock(&self.grant_state);
             if st.epoch_for(short_id) != start_epoch {
                 drop(st);
@@ -1090,10 +992,6 @@ impl VaultClient {
         parse_json_response(resp).await
     }
 
-    /// `POST /vault/{orgId}/connections/grants` for a batch of server IDs,
-    /// chunked to the edge's [`MAX_VAULT_GRANT_BATCH`] (100) limit with
-    /// epoch-checked cache insertion so late batch responses cannot undo an
-    /// intervening invalidation.
     pub async fn grant_connections(
         &self,
         ids: &[String],
@@ -1169,9 +1067,6 @@ impl VaultClient {
                         }
                     }
                 }
-                // Drop batch misses whose epoch changed or where a newer grant
-                // landed while in flight so a stale `needs_reconnect` cannot
-                // evict a newer grant or mark a reconnected server `reauth_required`.
                 for mut miss in reply.missing {
                     let short = strip_mcp_prefix(&miss.id);
                     if let Some(&(ep, start_gen)) = start_snapshots.get(short)
@@ -1323,7 +1218,6 @@ mod tests {
             .verify(msg.as_bytes(), &sig_bytes)
             .expect("Ed25519 signature must verify against raw 32-byte public key");
 
-        // Reloading from disk recovers the exact same public key.
         let reloaded = LaptopDeviceKey::new(dir.path(), "dev-laptop-1");
         assert_eq!(reloaded.public_key_b64url().unwrap(), pub_b64);
     }
@@ -1459,7 +1353,6 @@ mod tests {
             reqwest::Client::new(),
         ));
 
-        // Two concurrent 401 refreshes for failedGeneration=1 must coalesce into 1 Vault call.
         let (a, b) = tokio::join!(
             client.grant_connection_with_generation("slack", true, Some(1)),
             client.grant_connection_with_generation("slack", true, Some(1)),
@@ -1471,7 +1364,6 @@ mod tests {
         assert_eq!(state.single_grants.load(Ordering::SeqCst), 1);
         assert_eq!(*lock(&state.last_failed_gen), Some(1));
 
-        // A late 401 caller still reporting failedGeneration=1 reuses cached generation 2.
         let c = client
             .grant_connection_with_generation("slack", true, Some(1))
             .await
@@ -1479,7 +1371,6 @@ mod tests {
         assert_eq!(c.generation, 2);
         assert_eq!(state.single_grants.load(Ordering::SeqCst), 1);
 
-        // Batch prefetch populates both linear and notion in 1 call; uncached_ids drops to empty.
         assert_eq!(
             client.uncached_ids(["slack", "linear", "notion"]),
             vec!["linear".to_owned(), "notion".to_owned()]

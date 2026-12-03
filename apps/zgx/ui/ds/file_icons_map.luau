@@ -1,7 +1,3 @@
--- Written by tools/file_icons.py from Zeron's Symbols theme
--- (crates/ui/src/file-icons.json). Don't edit; run the script again.
--- Each name is an icon's path under assets/icons/files/<light|dark>/.
-
 return {
 	file = "files/document",
 	folder = "folders/folder",

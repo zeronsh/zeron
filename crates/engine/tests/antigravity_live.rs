@@ -1,12 +1,3 @@
-//! Live end-to-end verification against the real `agy_acp_server` 1.5.0 binary
-//! through Zeron's [`AcpHarness::antigravity`] and [`EngineCore`].
-//!
-//! Strictly isolates state in a temporary `GEMINI_HOME` (copying only
-//! `acp_token.json` and `settings.json` from `~/.gemini/antigravity-acp/`).
-//!
-//! Run manually:
-//! `cargo test -p zeron-engine --test antigravity_live -- --ignored --nocapture`
-
 #![cfg(unix)]
 
 use std::path::{Path, PathBuf};
@@ -25,8 +16,6 @@ use zeron_proto::{
 const CHAT: &str = "chat-agy-live";
 const DEVICE: &str = "dev-agy-live";
 
-/// Restores an environment variable on drop (including panics) so live tests
-/// run serially with `--test-threads=1` never leak temp dirs or touch `~/.gemini`.
 struct EnvGuard {
     key: &'static str,
     previous: Option<std::ffi::OsString>,
@@ -35,7 +24,6 @@ struct EnvGuard {
 impl EnvGuard {
     fn set(key: &'static str, value: impl AsRef<std::ffi::OsStr>) -> Self {
         let previous = std::env::var_os(key);
-        // SAFETY: ignored live tests are run serially with `--test-threads=1`.
         unsafe {
             std::env::set_var(key, value);
         }
@@ -45,7 +33,6 @@ impl EnvGuard {
 
 impl Drop for EnvGuard {
     fn drop(&mut self) {
-        // SAFETY: ignored live tests are run serially with `--test-threads=1`.
         unsafe {
             match &self.previous {
                 Some(v) => std::env::set_var(self.key, v),
@@ -213,7 +200,6 @@ async fn antigravity_1_5_live_e2e_discovery_steer_stop_and_corrupt_recovery() {
 
     let _gemini_guard = EnvGuard::set("GEMINI_HOME", &gemini_home);
 
-    // 1. Live model discovery: verify Neon gets XHigh while Flash gets Low/Medium/High.
     eprintln!("[1/6] Testing live model discovery...");
     let harness = AcpHarness::antigravity().with_executable(&bin);
     let models = harness
@@ -255,7 +241,6 @@ async fn antigravity_1_5_live_e2e_discovery_steer_stop_and_corrupt_recovery() {
         ]
     );
 
-    // 2. Turn 1 on gemini-4-neon + XHigh via EngineCore: remember secret code word.
     eprintln!("[2/6] Testing Turn 1 on gemini-4-neon + XHigh...");
     let core = assemble(&data_dir, &bin);
     pre_title(&core, &cwd);
@@ -309,8 +294,6 @@ async fn antigravity_1_5_live_e2e_discovery_steer_stop_and_corrupt_recovery() {
         .expect("harness session id saved after turn 1");
     eprintln!("Saved Antigravity session id: {session_id}");
 
-    // 3. Mid-turn Steer (using fast flash for quick turnaround): verify steer
-    //    lands cleanly and zero synthetic cancel chunk leaks into transcript.
     eprintln!("[3/6] Testing mid-turn Steer...");
     let before_steer = complete_assistant_count(&core);
     core.doc_host
@@ -328,7 +311,6 @@ async fn antigravity_1_5_live_e2e_discovery_steer_stop_and_corrupt_recovery() {
             },
         )
         .unwrap();
-    // Wait until streaming output has actually started before steering.
     wait_for(
         || {
             entries_now(&core)
@@ -378,7 +360,6 @@ async fn antigravity_1_5_live_e2e_discovery_steer_stop_and_corrupt_recovery() {
         "steer reply did not contain STEER-OK: {last_reply:?}"
     );
 
-    // 4. Mid-turn Stop (interrupt) + clean follow-up.
     eprintln!("[4/6] Testing mid-turn Stop + follow-up...");
     core.doc_host
         .queue_command(
@@ -425,12 +406,9 @@ async fn antigravity_1_5_live_e2e_discovery_steer_stop_and_corrupt_recovery() {
     );
     eprintln!("Stop settled cleanly without synthetic cancel noise.");
 
-    // Shut down core cleanly so SQLite files are flushed & closed before we corrupt the DB.
     core.shutdown().await;
     drop(core);
 
-    // 5. Corrupt the isolated session's SQLite DB and verify automatic recovery
-    //    with prior conversation history!
     eprintln!("[5/6] Corrupting isolated trajectory DB and testing automatic recovery...");
     let conv_dir = gemini_home.join("antigravity-acp/conversations");
     let db_path = conv_dir.join(format!("{session_id}.db"));
@@ -516,7 +494,6 @@ async fn antigravity_1_5_live_e2e_discovery_steer_stop_and_corrupt_recovery() {
         "recovered turn must replace the corrupted session id"
     );
 
-    // 6. Teardown & verify zero orphan processes for our isolated GEMINI_HOME.
     eprintln!("[6/6] Shutting down and checking for orphan processes...");
     core.shutdown().await;
     tokio::time::sleep(Duration::from_millis(500)).await;
@@ -627,7 +604,6 @@ async fn antigravity_live_neon_streams_reasoning_summaries() {
 #[tokio::test]
 #[ignore = "live verification of unified Antigravity CLI manifest install, paste-login, and token refresh"]
 async fn antigravity_live_unified_cli_install_paste_login_and_refresh() {
-    // 1. Live release manifest fetch + verified archive install into isolated ZERON_ADAPTERS_DIR.
     let tmp = tempfile::tempdir().expect("tempdir");
     let adapters_dir = tmp.path().join("adapters");
     std::fs::create_dir_all(&adapters_dir).expect("mkdir adapters");
@@ -662,7 +638,6 @@ async fn antigravity_live_unified_cli_install_paste_login_and_refresh() {
         installed_bin.display()
     );
 
-    // 2. Live paste-code login URL capture + clean cancel.
     eprintln!("[2/4] Testing live paste-code login start + cancel...");
     let login_home = tmp.path().join("paste-login-home");
     std::fs::create_dir_all(&login_home).expect("mkdir paste-login-home");
@@ -683,7 +658,6 @@ async fn antigravity_live_unified_cli_install_paste_login_and_refresh() {
     paste.cancel().await;
     eprintln!("Cancelled paste-login cleanly.");
 
-    // 3. Live isolated token refresh from an expired migrated token.
     eprintln!("[3/4] Testing live isolated OAuth token refresh...");
     let isolated_home = prepare_isolated_gemini_home(&tmp);
     zeron_harness::acp::ensure_antigravity_oauth_token(&isolated_home);
@@ -710,9 +684,6 @@ async fn antigravity_live_unified_cli_install_paste_login_and_refresh() {
     );
     eprintln!("Live isolated OAuth refresh succeeded cleanly!");
 
-    // 4. Live AgentAccounts CCPA usage probe on a unified-only slot whose
-    //    access_token is expired (proves real auto-refresh via ZERON_ADAPTERS_DIR
-    //    + live loadCodeAssist + retrieveUserQuotaSummary).
     eprintln!("[4/4] Testing live AgentAccounts usage probe with unified CLI auto-refresh...");
     let accounts_root = tmp.path().join("accounts-root");
     let config = zeron_engine::AgentAccountsConfig::isolated(&accounts_root);

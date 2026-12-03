@@ -1,11 +1,3 @@
--- Going back to a chat puts the reader exactly where they were: the same
--- message at the same height in the view, or the end if they were at the
--- end. Also when the chat comes back as the engine sends it after a while
--- away: its newest rows first, its whole history a moment later
--- (`openingTail`; the chat fixture's `tail_first` and `history`).
-
--- The first question in view (its top inside or above the view's top, its
--- foot below it) and how far below the view's top it starts.
 local function place(app: any): string
 	local top, h = 0, 0
 	local best: string? = nil
@@ -26,13 +18,10 @@ local function place(app: any): string
 	return if best then `{best} at {best_y - top}` else "nothing"
 end
 
--- Whether the last question shows (the chat at its end).
 local function at_end(app: any): boolean
 	return app:has('#transcript >> "Question number 30: how does part 30 work?"')
 end
 
--- Real time for the transcript's own waits (it notes its place 150 ms
--- after a scroll, and settles a restored place over 80 ms).
 local function settle(app: any)
 	app:wait("#never-shown", { timeout_ms = 250 })
 	app:frames(10)
@@ -73,7 +62,6 @@ end)
 test("a chat scrolled up comes back there when its newest rows come first", function()
 	local app = open()
 	app:command("tail_first")
-	-- Within the newest rows the engine sends first (the last eight turns).
 	app:scroll("#transcript", -900)
 	app:frames(20)
 	settle(app)
@@ -85,7 +73,6 @@ test("a chat scrolled up comes back there when its newest rows come first", func
 	app:frames(20)
 	settle(app)
 	expect(place(app)).to_be(before)
-	-- And it stays there.
 	app:frames(30)
 	settle(app)
 	expect(place(app)).to_be(before)
@@ -94,19 +81,16 @@ end)
 test("a chat scrolled far up comes back there once its history arrives", function()
 	local app = open()
 	app:command("tail_first")
-	-- Above the newest rows the engine sends first.
 	app:scroll("#transcript", -2400)
 	app:frames(20)
 	settle(app)
 	local before = place(app)
 	away(app)
 	back(app)
-	-- (Until the rest comes: not at the end as though it had been left there.)
 	app:command("history")
 	app:frames(20)
 	settle(app)
 	expect(place(app)).to_be(before)
-	-- Its place is kept: away and back again (the whole chat now), the same.
 	away(app)
 	back(app)
 	app:command("history")
@@ -115,9 +99,6 @@ test("a chat scrolled far up comes back there once its history arrives", functio
 	expect(place(app)).to_be(before)
 end)
 
--- Opened at its end, then all the way to its top: an offset back at the 0
--- the view was made with, so its rest is a value the rest already held
--- (`ui.debounced`'s `every`), and the place must still be noted.
 test("a chat opened at its end and scrolled to its very top comes back at its top", function()
 	local app = open()
 	expect(at_end(app)).to_be(true)

@@ -1,8 +1,3 @@
--- The composer, for tests/composer_in_place.test.luau: its notice
--- (`test_composer_notice`) and its project (`test_composer_project`), set
--- as an app would as they change. Here, beside app.luau, as a mounted
--- script loads modules from its own directory down.
-
 ui.theme.strict("warn")
 local ds = require("@ds")
 local Composer = require("@ds/composer")

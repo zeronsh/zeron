@@ -1,7 +1,3 @@
-//! A new chat's warm start (`SessionsEngine::warm_start`): its agent's
-//! runtime started before the first message, taken by that chat's first
-//! run, and stopped by every rule that ends it.
-
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -15,18 +11,12 @@ use zeron_proto::{
     SteeringMode,
 };
 
-/// What the fixtures saw.
 #[derive(Default)]
 struct Seen {
-    /// `(key, request)` of each warm launch.
     prewarms: Vec<(String, RunRequest)>,
-    /// Keys of warm launches ended unused.
     discarded: Vec<String>,
-    /// `(key, request)` of each run: the warm key it took, or "" (cold).
     runs: Vec<(String, RunRequest)>,
-    /// Prompts a warm start was handed before its run (must stay empty).
     early_prompts: Vec<String>,
-    /// Prompts titling runs were handed.
     titles: Vec<String>,
 }
 
@@ -44,7 +34,6 @@ struct WarmFixture {
     seen: Arc<Mutex<Seen>>,
     parked: Mutex<std::collections::HashMap<String, RunRequest>>,
     prewarms: bool,
-    /// How long a launch takes.
     launch: Duration,
 }
 
@@ -72,8 +61,6 @@ fn reply(prompt: &str) -> BoxStream<'static, Result<AgentEvent, HarnessError>> {
     .boxed()
 }
 
-/// What a launch bakes in (the prompt and attachments aside), as a real
-/// driver compares it.
 fn launches_alike(a: &RunRequest, b: &RunRequest) -> bool {
     a.model == b.model
         && a.reasoning == b.reasoning
@@ -287,7 +274,6 @@ impl Rig {
         client.call(method, params).await.expect(method)
     }
 
-    /// The app's WarmStart, as `chat.warm` sends it.
     async fn warm_with(&self, chat: &str, request: RunRequest, typed: bool) -> serde_json::Value {
         let mut request = serde_json::to_value(request).unwrap();
         if request["harness"].is_null() {
@@ -304,7 +290,6 @@ impl Rig {
         self.warm_with(chat, ask(model, &self.cwd()), typed).await
     }
 
-    /// The app's Enter on a new chat: createChat with the id, then its run.
     async fn send_with(&self, chat: &str, request: RunRequest) {
         let device = self.core.device_id.clone();
         self.rpc(
@@ -348,14 +333,11 @@ impl Rig {
 const CHAT: &str = "0f3b2a1c-9d4e-4c5b-8a7f-123456789abc";
 const OTHER: &str = "1f3b2a1c-9d4e-4c5b-8a7f-123456789abc";
 
-/// The message typed goes, as typed, into the warm runtime, and nothing
-/// reached that runtime before Enter.
 #[tokio::test]
 async fn enter_runs_in_the_warm_start_and_nothing_reached_it_before() {
     let rig = rig(true);
     let answer = rig.warm(CHAT, "mock-1", false).await;
     assert_eq!(answer["outcome"], "started");
-    // Nothing of the chat exists yet: no row, no transcript.
     assert!(rig.core.workspace.chat(CHAT).unwrap().is_none());
     assert_eq!(rig.core.sessions.warm_chats(), vec![CHAT.to_string()]);
     let typed = "fix the \"parser\" — 日本語 ✓\nand the lexer";
@@ -386,9 +368,6 @@ async fn the_same_ask_again_renews_it_and_never_starts_a_second() {
     assert_eq!(rig.seen.lock().unwrap().prewarms.len(), 1);
 }
 
-/// Each launch setting the person may change after the warm start (model,
-/// effort, folder, access, plan): another runtime starts in its place, the
-/// old one ends, and the send takes the new one.
 #[tokio::test]
 async fn a_changed_config_starts_another_in_its_place() {
     type Change = fn(&mut RunRequest, &std::path::Path);
@@ -429,8 +408,6 @@ async fn a_changed_config_starts_another_in_its_place() {
     }
 }
 
-/// Sent with another config than the warm start's (changed at the last
-/// moment, nothing told the engine): it is never used stale.
 #[tokio::test]
 async fn sent_with_another_config_than_warmed_it_is_not_used() {
     let rig = rig(true);
@@ -446,8 +423,6 @@ async fn sent_with_another_config_than_warmed_it_is_not_used() {
     );
 }
 
-/// Sent with another agent than the warm start's: that one ends, and the
-/// chosen agent starts its own.
 #[tokio::test]
 async fn sent_with_another_agent_ends_the_warm_start() {
     let rig = rig(true);
@@ -466,8 +441,6 @@ async fn sent_with_another_agent_ends_the_warm_start() {
     assert_eq!(seen.runs[0].1.harness, Some(HarnessId::Pi));
 }
 
-/// Enter before the warm start finished launching: the run waits for it and
-/// takes it, rather than starting a second agent beside it.
 #[tokio::test]
 async fn sending_before_it_is_ready_takes_it_once_launched() {
     let rig = Arc::new(rig_with(Options {
@@ -497,8 +470,6 @@ async fn sending_before_it_is_ready_takes_it_once_launched() {
     assert!(seen.discarded.is_empty());
 }
 
-/// A warm start asked after its chat's run started (the send went first):
-/// nothing starts, and nothing is left running.
 #[tokio::test]
 async fn an_ask_after_the_send_starts_nothing() {
     let rig = rig(true);
@@ -511,7 +482,6 @@ async fn an_ask_after_the_send_starts_nothing() {
     assert!(rig.core.sessions.warm_chats().is_empty());
 }
 
-/// Only a new chat: an existing chat (stopped or not) is never warmed.
 #[tokio::test]
 async fn an_existing_chat_is_never_warmed() {
     let rig = rig(true);
@@ -522,7 +492,6 @@ async fn an_existing_chat_is_never_warmed() {
         rig.warm(CHAT, "mock-1", true).await["outcome"],
         "unsupported"
     );
-    // (A row made without a run, too.)
     rig.rpc(
         "Mutate",
         serde_json::json!({ "op": "createChat", "chatId": OTHER, "deviceId": rig.core.device_id, "cwd": rig.cwd() }),
@@ -535,8 +504,6 @@ async fn an_existing_chat_is_never_warmed() {
     assert!(rig.seen.lock().unwrap().prewarms.is_empty());
 }
 
-/// A new chat whose run makes a worktree as it's sent has no folder to start
-/// in early.
 #[tokio::test]
 async fn a_new_worktree_starts_nothing_early() {
     let rig = rig(true);
@@ -557,18 +524,15 @@ async fn a_new_worktree_starts_nothing_early() {
 async fn a_stop_ends_it() {
     let rig = rig(true);
     rig.warm(CHAT, "mock-1", false).await;
-    // (The app's WarmStop: the draft left empty, the window closed.)
     rig.rpc("WarmStop", serde_json::json!({ "chatId": CHAT }))
         .await;
     assert!(rig.core.sessions.warm_chats().is_empty());
     let key = rig.warm_key(0);
     assert_eq!(rig.seen.lock().unwrap().discarded, vec![key]);
-    // And a run afterwards starts cold.
     rig.send(CHAT, "mock-1", "later").await;
     assert_eq!(rig.seen.lock().unwrap().runs[0].0, "");
 }
 
-/// A stop while it launches: the process it was making ends as it lands.
 #[tokio::test]
 async fn a_stop_during_its_launch_ends_what_it_made() {
     let rig = Arc::new(rig_with(Options {
@@ -601,8 +565,6 @@ async fn the_app_quitting_ends_every_one() {
     assert_eq!(rig.seen.lock().unwrap().discarded.len(), 2);
 }
 
-/// The engine restarting mid-warm: its shutdown ends the warm start, and the
-/// chat's send to the next engine starts its agent as it always did.
 #[tokio::test]
 async fn an_engine_restart_mid_warm_leaves_nothing_and_the_send_still_runs() {
     let options = Options::default();
@@ -646,9 +608,6 @@ async fn an_engine_restart_mid_warm_leaves_nothing_and_the_send_still_runs() {
     );
 }
 
-/// Opened and never typed into: gone once the open lease runs out. Typed
-/// into: kept as long as keystrokes keep coming (the composer's renewals),
-/// past both windows; then gone once they stop.
 #[tokio::test]
 async fn one_being_written_is_never_stopped_and_one_abandoned_always_is() {
     let rig = rig(true);
@@ -657,7 +616,6 @@ async fn one_being_written_is_never_stopped_and_one_abandoned_always_is() {
         .set_warm_leases(Duration::from_millis(300), Duration::from_millis(500));
     rig.warm(CHAT, "mock-1", false).await;
     rig.warm(OTHER, "mock-1", true).await;
-    // Typing into OTHER for 1.5 s: renewed every 150 ms.
     for _ in 0..10 {
         tokio::time::sleep(Duration::from_millis(150)).await;
         assert_eq!(rig.warm(OTHER, "mock-1", true).await["outcome"], "renewed");
@@ -672,7 +630,6 @@ async fn one_being_written_is_never_stopped_and_one_abandoned_always_is() {
         2,
         "never restarted"
     );
-    // Left alone: gone once its lease runs out.
     wait_for("the abandoned one stopped", || {
         rig.core.sessions.warm_chats().is_empty()
     })
@@ -690,8 +647,6 @@ async fn a_harness_that_cannot_park_is_not_warmed() {
     assert!(cold.seen.lock().unwrap().prewarms.is_empty());
 }
 
-/// A warm start is no work in progress: quitting with "keep running" never
-/// waits on it.
 #[tokio::test]
 async fn a_warm_start_is_never_work() {
     let rig = rig(true);
@@ -699,8 +654,6 @@ async fn a_warm_start_is_never_work() {
     assert!(rig.core.sessions.chats_with_work().is_empty());
 }
 
-/// Its CLI being updated: no warm start, and one made before an update was
-/// accepted is not used by the run (which waits behind the update).
 #[tokio::test]
 async fn a_cli_update_refuses_and_retires_warm_starts() {
     let rig = rig(true);
@@ -741,8 +694,6 @@ async fn a_cli_update_refuses_and_retires_warm_starts() {
     assert_eq!(rig.seen.lock().unwrap().runs[0].0, "", "its own runtime");
 }
 
-/// The account a run would use changed after the warm start (an account
-/// switch): the warm runtime, started on the old one, is not used.
 #[tokio::test]
 async fn a_changed_credential_is_never_run_on_the_old_one() {
     struct Switchable(Mutex<String>);
@@ -772,7 +723,6 @@ async fn a_changed_credential_is_never_run_on_the_old_one() {
     assert_eq!(seen.runs[0].0, "", "a runtime of its own");
 }
 
-/// The first message's attachments ride the run that takes the warm start.
 #[tokio::test]
 async fn the_first_message_s_attachments_reach_the_warm_runtime() {
     let rig = rig(true);
@@ -795,8 +745,6 @@ async fn the_first_message_s_attachments_reach_the_warm_runtime() {
     );
 }
 
-/// The chat is titled from its first message, as any new chat is; and its
-/// next message (queued behind the first turn) goes as usual.
 #[tokio::test]
 async fn a_warm_started_chat_is_titled_and_its_next_message_goes() {
     let rig = rig(true);
@@ -837,7 +785,6 @@ async fn a_warm_started_chat_is_titled_and_its_next_message_goes() {
     assert_eq!(seen.prewarms.len(), 1, "no second warm start");
 }
 
-/// At most a few at once on one engine, whatever a client asks.
 #[tokio::test]
 async fn warm_starts_are_bounded() {
     let rig = rig(true);
@@ -854,8 +801,6 @@ async fn warm_starts_are_bounded() {
     assert_eq!(rig.core.sessions.warm_chats().len(), 4);
 }
 
-/// Claude's native subagents switched off after the warm start (side chats
-/// only from then on): the warm runtime, launched with them, is not used.
 #[tokio::test]
 async fn a_switch_of_native_subagents_is_never_run_on_the_old_setting() {
     let rig = rig(true);
@@ -873,8 +818,6 @@ async fn a_switch_of_native_subagents_is_never_run_on_the_old_setting() {
     assert_eq!(seen.runs[0].0, "", "a runtime of its own");
 }
 
-/// Codex's Code Mode switched on after the warm start: the warm runtime,
-/// launched with it off, is discarded and the run starts with Code Mode on.
 #[tokio::test]
 async fn a_switch_of_code_mode_is_never_run_on_the_old_setting() {
     let rig = rig(true);

@@ -1,11 +1,3 @@
-//! The main window's title bar moves the window (ui/screens/shell): mounted
-//! headless on its fixture (ui/shell_fixture.luau), a press anywhere along
-//! the title bar's strip asks the host to move the window, as the desktop
-//! host takes it (`Ui::take_window_gesture`), and the bar's controls keep
-//! their presses. Pressed every few points across the window's width, so
-//! anything laid over the strip (an overlay that takes the pointer, a row
-//! of controls with gaps) shows as a dead zone at its place.
-
 use zgx::{
     scene::Rect,
     input::{InputEvent, Modifiers, PointerButton},
@@ -15,8 +7,6 @@ use zgx_script::{ScriptHost, testing::TestApp};
 
 const W: f32 = 1200.;
 const H: f32 = 800.;
-/// The middle of the title bar's strip (Zeron's: 38 tall, its controls
-/// centred 21 down).
 const STRIP_Y: f32 = 21.;
 
 fn mount() -> TestApp {
@@ -27,7 +17,6 @@ fn mount() -> TestApp {
     app
 }
 
-/// What a press (and release) at `(x, y)` asks of the window.
 fn press(app: &mut TestApp, x: f32, y: f32) -> Option<WindowGesture> {
     let _ = app.ui.take_window_gesture();
     let button = PointerButton::Primary;
@@ -40,7 +29,6 @@ fn press(app: &mut TestApp, x: f32, y: f32) -> Option<WindowGesture> {
     gesture
 }
 
-/// Where the bar's controls showing now are (by their targets).
 fn controls(app: &mut TestApp, targets: &[&str]) -> Vec<Rect> {
     targets
         .iter()
@@ -52,8 +40,6 @@ fn controls(app: &mut TestApp, targets: &[&str]) -> Vec<Rect> {
         .collect()
 }
 
-/// Every point across the strip, but on a control (and a point either side
-/// of one), moves the window: the dead zones, if any, by where they start.
 fn dead_zones(app: &mut TestApp, targets: &[&str]) -> Vec<f32> {
     let on = controls(app, targets);
     let mut dead = Vec::new();
@@ -68,16 +54,12 @@ fn dead_zones(app: &mut TestApp, targets: &[&str]) -> Vec<f32> {
     dead
 }
 
-/// The bar's controls (the panel's in it too), and the edges that resize the sidebar and the files
-/// beside a session (they run through the strip, and keep their presses:
-/// a press there resizes).
 const BAR: &[&str] = &[
     "role:button \"Toggle sidebar\"",
     "role:button \"Back\"",
     "role:button \"Forward\"",
     "role:button \"Sidebar view options\"",
     "role:button \"Panel\"",
-    // The chats' tabs along the bar, and the panel's Expand beside its toggle.
     "#session-tabs >> role:tab",
     "role:button \"Expand panel\"",
     "role:button \"Show session details\"",
@@ -90,12 +72,9 @@ const BAR: &[&str] = &[
 #[test]
 fn the_title_bar_moves_the_window_across_its_width() {
     let mut app = mount();
-    // (Told at the end: what follows has its own say.)
     let mut dead: Vec<(&str, Vec<f32>)> = Vec::new();
-    // A new chat (the composer risen over the page, the wallpaper's room).
     dead.push(("a new chat's strip", dead_zones(&mut app, BAR)));
 
-    // A session with its files open beside it.
     app.click("#shell-sidebar >> role:button \"Fix the build\"");
     app.frames(10);
     app.click("#titlebar >> role:button \"Panel\"");
@@ -103,32 +82,24 @@ fn the_title_bar_moves_the_window_across_its_width() {
     assert!(app.find("#panel-strip").is_some(), "the panel's tabs show in its card");
     dead.push(("a session's strip, its files open", dead_zones(&mut app, BAR)));
 
-    // The bar's controls keep their presses: no gesture, and they act.
     let files = app.bounds("#titlebar >> role:button \"Panel\"");
     let gesture = press(&mut app, files.x + files.width / 2., files.y + files.height / 2.);
     assert_eq!(gesture, None, "the files toggle keeps its press");
     app.frames(40);
     assert_eq!(app.bounds("#shell-files").width, 0., "the files toggle closed them");
 
-    // Collapsed: the sidebar folds away entirely (no rail), the page the
-    // window's width but its edges, the strip edge to edge.
     app.click("#titlebar >> role:button \"Toggle sidebar\"");
     app.frames(40);
     dead.push(("the collapsed window's strip", dead_zones(&mut app, BAR)));
     collapsed_alone(&mut app, "collapsed");
-    // The session's tab on the strip: clear of the bar's controls, on their
-    // line.
     let tab = app.bounds("#session-tabs >> role:tab \"Fix the build\"");
     let forward = app.bounds("#titlebar >> role:button \"Forward\"");
     assert!(tab.x >= forward.x + forward.width, "the tab {tab:?} runs under the controls (Forward {forward:?})");
     let mid = |b: Rect| b.y + b.height / 2.;
     assert!((mid(tab) - mid(forward)).abs() <= 1., "the tab {tab:?} isn't on the controls' line ({forward:?})");
-    // Nor after the scripts reload, or the route moves (a new chat).
     app.host.reload().expect("the reload failed");
     app.frames(40);
     collapsed_alone(&mut app, "reloaded");
-    // (A new chat, as ⌘N asks: the shortcut is the menu bar's, which a
-    // headless window hasn't.)
     assert!(app.host.run_command("shell.new_chat"));
     app.frames(40);
     collapsed_alone(&mut app, "a new chat");
@@ -137,7 +108,6 @@ fn the_title_bar_moves_the_window_across_its_width() {
     app.click("#titlebar >> role:button \"Toggle sidebar\"");
     app.frames(40);
 
-    // Settings, under the top bar: the bar's strip is still what moves the window.
     app.click("#shell-sidebar >> role:button \"Local\"");
     app.frames(30);
     assert!(app.find("#settings").is_some(), "settings opened");
@@ -146,18 +116,12 @@ fn the_title_bar_moves_the_window_across_its_width() {
     assert!(dead.is_empty(), "points on the strip that don't move the window: {dead:?}");
 }
 
-/// The window's edge round the page's card.
 const EDGE: f32 = 5.;
 
-/// Collapsed, the sidebar is gone and nothing stands in for it: no rail
-/// (screens/shell/view `rail`, off), the sidebar no wider than nothing, the
-/// page the window's width but the window's edge each side, a card, a new
-/// chat's too.
 fn collapsed_alone(app: &mut TestApp, when: &str) {
     assert!(app.find("#shell-rail").is_none(), "{when}: a rail shows");
     assert_eq!(app.bounds("#shell-sidebar").width, 0., "{when}: the sidebar still shows");
     let want = W - 2. * EDGE;
-    // (The gap round the card eases with the sidebar's motion: settled.)
     app.wait_until(|app| app.bounds("#shell-page").width == want);
     assert_eq!(app.bounds("#shell-page").width, want, "{when}: the page isn't the window's width");
 }
@@ -176,11 +140,6 @@ fn a_double_click_on_the_strip_asks_for_the_title_bars_double_click() {
     assert_eq!(last, Some(WindowGesture::DoubleClick));
 }
 
-/// How far a drag's preview stands from where it was grabbed: the row
-/// `row` pressed 40 points in from its left at its middle, the pointer
-/// moved `(dx, dy)` in steps past the drag threshold, against the row's box
-/// moved by the same. Nothing, when the preview stays under the pointer
-/// where the row was grabbed. (The drag is let go with Escape after.)
 fn preview_off(app: &mut TestApp, row: &str, dx: f32, dy: f32) -> (f32, f32) {
     let node = app.target(row).expect("the row");
     let b = app.ui.scene.borrow().hit_bounds(node);
@@ -218,20 +177,15 @@ fn assert_under_pointer(app: &mut TestApp, what: &str, title: &str) {
 #[test]
 fn a_dragged_session_stays_where_it_was_grabbed() {
     let mut app = mount();
-    // Under a project, nothing pinned yet (Pinned's drop zone comes with the
-    // drag: it once pushed the rows, and the grab, 70 points down).
     assert_under_pointer(&mut app, "a project's row", "Fix the build");
     assert_under_pointer(&mut app, "a later project's row", "Ship the release");
-    // In a section of yours.
     assert!(app.host.run_command("section"));
     app.frames(30);
     assert_under_pointer(&mut app, "a section's row", "Answer the review");
-    // Pinned.
     assert!(app.host.run_command("pin"));
     app.frames(30);
     assert_under_pointer(&mut app, "a pinned row", "Write the docs");
     assert_under_pointer(&mut app, "a project's row, with pins", "Fix the build");
-    // Down a long list, scrolled.
     assert!(app.host.run_command("many"));
     app.frames(30);
     app.scroll("#shell-sidebar >> role:button \"Ship the release\"", 1500.);
@@ -257,15 +211,12 @@ fn a_plugins_title_bar_controls_stand_on_glass_over_art() {
     app.frames(60);
     let island = "#titlebar-actions-island";
     assert!(app.opacity(island) > 0.99, "over art, holding Focus: its island");
-    // Its island is as wide as the row and the room either side of it.
     let row = app.bounds("#titlebar-actions");
     let glass = app.bounds(island);
     assert!(glass.x < row.x && glass.x + glass.width > row.x + row.width, "round the row");
-    // A session's page (no art): no island.
     assert!(app.host.run_command("art"));
     app.frames(60);
     assert!(app.opacity(island) < 0.01, "no art, no island");
-    // Over art with nothing in the row: no island (no empty glass).
     assert!(app.host.run_command("art"));
     assert!(app.host.run_command("empty"));
     app.frames(60);
@@ -275,21 +226,16 @@ fn a_plugins_title_bar_controls_stand_on_glass_over_art() {
 #[test]
 fn the_panels_edge_follows_the_pointer_at_once_and_opening_eases() {
     let mut app = mount();
-    // (Wide enough that the panel opens short of its widest: the window's
-    // fit caps it, as Zeron's does, and an edge dragged past that holds.)
     app.ui.scene.borrow_mut().resize(1600., 800.);
     app.frames(30);
     app.click("#shell-sidebar >> role:button \"Fix the build\"");
     app.frames(5);
     app.click("#titlebar >> role:button \"Panel\"");
-    // Opening eases: a couple of frames on, it's on its way, not there.
     app.frames(2);
     let opening = app.bounds("#shell-files").width;
     app.frames(60);
     let open = app.bounds("#shell-files").width;
     assert!(opening > 0. && opening < open, "opening eases ({opening} of {open})");
-    // The edge pressed and moved 50 points left, step by step: each frame
-    // the panel is as wide as the pointer says, no ease trailing it.
     let edge = app.bounds("\"Resize files\"");
     let (x, y) = (edge.x + edge.width / 2., edge.y + edge.height / 2.);
     let (button, m) = (PointerButton::Primary, Modifiers::default());
@@ -308,9 +254,6 @@ fn the_panels_edge_follows_the_pointer_at_once_and_opening_eases() {
     assert!((app.bounds("#shell-files").width - (open + 50.)).abs() < 0.5, "it stays where it was let go");
 }
 
-/// What plugins place by stands where it should: the window's root, the
-/// sidebar's list and its actions, the title bar's, settings' list and page
-/// (by id; classes and what's provided aren't in the tree).
 #[test]
 fn the_places_plugins_target_are_there() {
     let mut app = mount();
@@ -319,7 +262,6 @@ fn the_places_plugins_target_are_there() {
     }
     assert!(app.find("#sidebar-actions >> role:button \"New chat\"").is_some(), "New chat isn't in #sidebar-actions");
     assert!(app.find("#shell-sidebar >> #sidebar").is_some(), "#sidebar isn't the sidebar's");
-    // (The rail is off: none.)
     assert!(app.find("#rail").is_none(), "a rail with the rail off");
     app.click("#shell-sidebar >> role:button \"Local\"");
     app.frames(30);
@@ -328,10 +270,6 @@ fn the_places_plugins_target_are_there() {
     }
 }
 
-/// A session's card (Zeron's hover card): the pointer resting on its row,
-/// it shows after a beat, beside the row, 284 wide, with how long ago it
-/// moved, where it runs, its project and its branch: one surface over the
-/// window (no tooltip's frame around it); a press puts it away.
 #[test]
 fn a_rested_on_session_shows_its_card() {
     let mut app = mount();
@@ -348,20 +286,14 @@ fn a_rested_on_session_shows_its_card() {
     for text in ["MacBook Pro", "Atlas", "docs"] {
         assert!(shown(&mut app, text), "the card says {text:?}");
     }
-    // Beside the row, 10 to its right, 284 wide: one surface, no tooltip.
     let (x, _) = x_of(&mut app, "\"1h ago\"").unwrap();
     assert!(x > r.x + r.width + 10., "the card's text at {x} stands right of the row {r:?}");
     assert!(app.find("role:dialog \"Tooltip\"").is_none(), "no tooltip around it");
-    // A press: gone.
     app.click(row);
     app.frames(20);
     assert!(!shown(&mut app, "1h ago"), "a press puts it away");
 }
 
-/// A session renamed in its row (Zeron's inline rename): a double click on
-/// it puts a field over its title, the title selected; ↩ keeps the name
-/// typed, Esc the old one; its menu's Rename does the same, in the row, not
-/// a dialog.
 #[test]
 fn a_session_is_renamed_in_its_row() {
     let mut app = mount();
@@ -377,18 +309,15 @@ fn a_session_is_renamed_in_its_row() {
     };
     let field = "#sidebar >> role:textbox \"Session name\"";
     app.double_click("#sidebar >> role:button \"Write the docs\"");
-    // (It opens once the click is over: the next turn.)
     app.wait_until(|app| app.find(field).is_some());
     assert!(app.find(field).is_some(), "a double click opens the field");
     assert!(app.ui.input.focused() == app.target(field).ok(), "focused, to type");
-    // (Its title selected: what's typed replaces it.)
     app.ui.dispatch(zgx::input::InputEvent::Text("Write the guide".into()));
     app.key(zgx::input::Key::Enter);
     app.frames(10);
     assert!(app.find(field).is_none(), "↩ closes it");
     assert!(calls(&app).contains("rename:a2:Write the guide"), "↩ keeps it: {}", calls(&app));
     assert!(app.find("#sidebar >> role:button \"Write the guide\"").is_some(), "the row says so");
-    // Esc: the old name.
     app.double_click("#sidebar >> role:button \"Write the guide\"");
     assert!(app.wait_until(|app| app.find(field).is_some()), "open again");
     app.ui.dispatch(zgx::input::InputEvent::Text("Nope".into()));
@@ -396,7 +325,6 @@ fn a_session_is_renamed_in_its_row() {
     app.frames(10);
     assert!(app.find(field).is_none(), "Esc closes it");
     assert!(!calls(&app).contains("Nope"), "Esc keeps the old name");
-    // Its menu's Rename: the same field, in the row.
     crate::focus_tests::keys_on_row(&mut app, "#sidebar >> role:button \"Tidy the tests\"");
     app.keys("shift+F10");
     assert!(app.wait_until(|app| app.find("role:menuitem \"Rename\"").is_some()));
@@ -407,7 +335,6 @@ fn a_session_is_renamed_in_its_row() {
     assert!(app.find("role:dialog \"Rename session\"").is_none(), "not the dialog");
 }
 
-/// A click on `target` with ⇧ held.
 fn shift_click(app: &mut TestApp, target: &str) {
     let b = app.bounds(target);
     let (x, y) = (b.x + b.width / 2., b.y + b.height / 2.);
@@ -418,14 +345,12 @@ fn shift_click(app: &mut TestApp, target: &str) {
     app.ui.input.forget_clicks();
     app.frames(10);
 }
-/// A secondary click on `target`, its menu open (`item` in it).
 fn menu_on(app: &mut TestApp, target: &str, item: &str) {
     let b = app.bounds(target);
     zgx_script::driver::right_click_at(&mut app.ui, (b.x + b.width / 2., b.y + b.height / 2.));
     app.wait_until(|app| app.find(item).is_some());
     app.frames(20);
 }
-/// The fixture's state `name`, as text.
 fn state_text(app: &TestApp, name: &str) -> String {
     let own = format!("::{name}");
     app.host
@@ -435,10 +360,6 @@ fn state_text(app: &TestApp, name: &str) -> String {
         .map_or(String::new(), |(_, v)| format!("{v:?}"))
 }
 
-/// A ⇧-click picks out every session shown from the one open (where the
-/// picking began) through the one clicked, and opens nothing; a menu on one
-/// of them is all of theirs, without Rename and Copy; a plain click lets
-/// them go.
 #[test]
 fn shift_clicked_sessions_are_acted_on_together() {
     const BUILD: &str = "#sidebar >> role:button \"Fix the build\"";
@@ -448,7 +369,6 @@ fn shift_clicked_sessions_are_acted_on_together() {
     const REVIEW: &str = "#sidebar >> role:button \"Answer the review\"";
     const PIN: &str = "role:menuitem \"Pin\"";
     const RENAME: &str = "role:menuitem \"Rename\"";
-    // Those picked out, in the order the list starts in.
     let marks = |app: &TestApp| {
         let text = state_text(app, "shell_sidebar_marked");
         ["a1", "a2", "a3", "b1", "b2"].into_iter().filter(|id| text.contains(id)).collect::<Vec<_>>()
@@ -459,10 +379,8 @@ fn shift_clicked_sessions_are_acted_on_together() {
     let open = state_text(&app, "shell_selected");
     assert!(open.contains("b1"), "opened: {open}");
 
-    // From the one open, up across its group's header.
     shift_click(&mut app, BUILD);
     assert_eq!(marks(&app), ["a1", "a2", "a3", "b1"], "everything between");
-    // Again: from where it began, nearer, then the other way.
     shift_click(&mut app, TESTS);
     assert_eq!(marks(&app), ["a3", "b1"], "nearer, fewer");
     shift_click(&mut app, REVIEW);
@@ -485,7 +403,6 @@ fn shift_clicked_sessions_are_acted_on_together() {
     let places = state_text(&app, "shell_places");
     assert!(["a2", "a3", "b1"].iter().all(|id| places.contains(id)) && !places.contains("b2"), "those pinned: {places}");
 
-    // All pinned: their menu unpins them.
     menu_on(&mut app, DOCS, "role:menuitem \"Unpin\"");
     app.click("role:menuitem \"Unpin\"");
     app.wait_until(|app| !state_text(app, "shell_places").contains("a2"));
@@ -493,27 +410,23 @@ fn shift_clicked_sessions_are_acted_on_together() {
     let places = state_text(&app, "shell_places");
     assert!(!places.contains("a3") && !places.contains("b1"), "all unpinned: {places}");
 
-    // On another, its own menu; those picked out are let go.
     menu_on(&mut app, REVIEW, RENAME);
     assert!(app.find(RENAME).is_some(), "its own menu");
     assert!(marks(&app).is_empty(), "let go");
     app.key(zgx::input::Key::Escape);
     app.frames(30);
 
-    // A plain click, on the one open too, lets them go.
     shift_click(&mut app, DOCS);
     assert_eq!(marks(&app), ["a2", "a3", "b1"]);
     app.click(RELEASE);
     app.frames(10);
     assert!(marks(&app).is_empty(), "a plain click lets them go");
-    // As going anywhere else does.
     shift_click(&mut app, DOCS);
     assert!(!marks(&app).is_empty());
     app.click("#sidebar-actions >> role:button \"New chat\"");
     app.frames(20);
     assert!(marks(&app).is_empty(), "a new chat lets them go");
 
-    // With none open, from the first one ⇧-clicked; deleting says how many.
     shift_click(&mut app, TESTS);
     assert_eq!(marks(&app), ["a3"], "the first alone");
     shift_click(&mut app, REVIEW);
@@ -528,14 +441,11 @@ fn shift_clicked_sessions_are_acted_on_together() {
     assert!(app.find(DOCS).is_some(), "the rest stay");
 }
 
-/// What a folded group hides isn't between: only what the list shows is
-/// picked out.
 #[test]
 fn a_shift_click_skips_what_is_folded_away() {
     let mut app = mount();
     app.click("#sidebar >> role:button \"Answer the review\"");
     app.frames(20);
-    // Atlas folded: its working session alone still shows.
     app.click("#sidebar >> role:button \"Atlas\"");
     app.frames(60);
     assert!(app.find("#sidebar >> role:button \"Write the docs\"").is_none(), "folded:\n{}", app.tree());
@@ -545,7 +455,6 @@ fn a_shift_click_skips_what_is_folded_away() {
     assert!(!marked.contains("a2") && !marked.contains("a3"), "hidden ones left: {marked}");
 }
 
-/// Where `selector` stands now, if it's laid out and shown: its x, its width.
 fn x_of(app: &mut TestApp, selector: &str) -> Option<(f32, f32)> {
     let target = zgx_script::driver::parse(selector).ok()?;
     app.ui.prepare_frame();
@@ -556,9 +465,6 @@ fn x_of(app: &mut TestApp, selector: &str) -> Option<(f32, f32)> {
     Some((b.x, b.width))
 }
 
-/// A session's menu's Copy, as Zeron's: its folder, its harness's link and
-/// id where it has them (a Codex thread's link, `codex://threads/…`), its
-/// own id; each copied, and said so.
 #[test]
 fn a_sessions_copy_menu_copies_and_says_so() {
     let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("ui/shell_fixture.luau");
@@ -574,11 +480,9 @@ fn a_sessions_copy_menu_copies_and_says_so() {
     assert!(app.find("role:menuitem \"Codex conversation link\"").is_some(), "a Codex thread's link");
     app.frames(20);
     app.click("role:menuitem \"Codex conversation link\"");
-    // (A menu's item acts after its flash, on the clock.)
     app.wait_until(|app| !app.desktop.as_ref().unwrap().clipboard().is_empty());
     assert_eq!(app.desktop.as_ref().unwrap().clipboard(), "codex://threads/th%207%2Fa", "its id encoded, as production's");
     assert!(app.wait_until(|app| app.find("\"Codex conversation link copied\"").is_some()), "said so");
-    // Another without a harness id (a window of its own): none offered.
     let mut app = TestApp::with_desktop(|runtime| ScriptHost::new(runtime, path.clone()));
     app.ui.scene.borrow_mut().resize(W, H);
     app.frames(30);
@@ -589,7 +493,6 @@ fn a_sessions_copy_menu_copies_and_says_so() {
     app.click("role:menuitem \"Copy\"");
     assert!(app.wait_until(|app| app.find("role:menuitem \"Session ID\"").is_some()));
     assert!(app.find("role:menuitem \"Harness session ID\"").is_none(), "no harness id, none offered");
-    // Its Zeron link (every session's), as the host makes it.
     app.frames(20);
     app.click("role:menuitem \"Zeron conversation link\"");
     assert!(
@@ -600,8 +503,6 @@ fn a_sessions_copy_menu_copies_and_says_so() {
     assert!(app.wait_until(|app| app.find("\"Zeron conversation link copied\"").is_some()), "said so");
 }
 
-/// Deleting a session is asked once more (Zeron's "Delete session?"): its
-/// title in the question; Cancel keeps it, Delete deletes it.
 #[test]
 fn deleting_a_session_asks_first() {
     let mut app = mount();
@@ -621,7 +522,6 @@ fn deleting_a_session_asks_first() {
             app.host.states().into_iter().any(|(n, v)| n.ends_with("::shell_delete_open") && v == zgx_script::Value::Bool(true))
         };
         assert!(app.wait_until(|app| open(app)), "the question");
-        // (Its panel rises as it opens: pressed where it settles.)
         app.frames(60);
         app.ui.prepare_frame();
     };
@@ -630,17 +530,12 @@ fn deleting_a_session_asks_first() {
     app.click("role:dialog \"Delete session?\" >> role:button \"Cancel\"");
     app.frames(30);
     assert!(!calls(&app).contains("delete:a3"), "Cancel keeps it");
-    // (Asked again in a window of its own: a menu opened right after another
-    // closed lands late headless.)
     let mut app = mount();
     ask(&mut app);
     app.click("role:dialog \"Delete session?\" >> role:button \"Delete\"");
     assert!(app.wait_until(|app| calls(app).contains("delete:a3")), "Delete deletes it: {}", calls(&app));
 }
 
-/// The panel's edge takes the keys too (a separator): ← widens the panel a
-/// step, → narrows it, ⇧ four steps; never past what leaves the chat its
-/// least.
 #[test]
 fn the_panels_edge_resizes_from_the_keys() {
     let mut app = mount();
@@ -666,8 +561,6 @@ fn the_panels_edge_resizes_from_the_keys() {
     assert!(W - side - w(&mut app) >= 300. - 0.5, "the chat keeps its least");
 }
 
-/// A session carried from the sidebar over the chat says "Drop to mention"
-/// (Zeron's overlay), and dropped there it's a chat chip on the composer.
 #[test]
 fn a_session_dropped_on_the_chat_is_mentioned() {
     use zgx::input::{InputEvent, PointerButton};
@@ -696,7 +589,6 @@ fn a_session_dropped_on_the_chat_is_mentioned() {
     assert!(app.find("#chat-composer >> \"Write the docs\"").is_some(), "a chip for it on the composer:\n{}", app.tree());
 }
 
-/// What the shell asked of the host, in order (the fixture's `calls`).
 fn said(app: &TestApp) -> String {
     app.host.states().into_iter().find(|(n, _)| n == "calls" || n.ends_with("::calls")).map_or(String::new(), |(_, v)| match v {
         zgx_script::Value::Str(s) => s.to_string(),
@@ -704,7 +596,6 @@ fn said(app: &TestApp) -> String {
     })
 }
 
-/// A project's header's right click, as Zeron's: `item` from its menu.
 fn project_menu(app: &mut TestApp, project: &str, item: &str) {
     let head = app.bounds(&format!("#sidebar >> \"{project}\""));
     zgx_script::driver::right_click_at(&mut app.ui, (head.x + head.width / 2., head.y + head.height / 2.));
@@ -718,8 +609,6 @@ fn dialog_open(app: &TestApp, name: &str) -> bool {
     app.host.states().into_iter().any(|(n, v)| n.ends_with(&format!("::{name}")) && v == zgx_script::Value::Bool(true))
 }
 
-/// Edit project… on a project's header asks its name (filled in) and its
-/// icon, and renames it; its icon left as it was is left alone.
 #[test]
 fn a_projects_header_renames_it() {
     let mut app = mount();
@@ -734,9 +623,6 @@ fn a_projects_header_renames_it() {
     assert!(app.wait_until(|app| app.find("#sidebar >> \"Aurora\"").is_some()), "its header says so");
 }
 
-/// Remove… on a project's header asks once more, saying what goes with it
-/// (Zeron's "Remove project?": its sessions on its device); Cancel keeps it,
-/// Remove removes it.
 #[test]
 fn removing_a_project_asks_first() {
     let mut app = mount();
@@ -752,16 +638,12 @@ fn removing_a_project_asks_first() {
     app.click("role:dialog \"Remove project?\" >> role:button \"Cancel\"");
     app.frames(30);
     assert!(!said(&app).contains("delete_project"), "Cancel keeps it");
-    // (Asked again in a window of its own: a menu opened right after another
-    // closed lands late headless.)
     let mut app = mount();
     project_menu(&mut app, "Borealis", "Remove…");
     assert!(app.wait_until(|app| dialog_open(app, "shell_project_remove_open")));
     app.frames(60);
     app.click("role:dialog \"Remove project?\" >> role:button \"Remove\"");
     assert!(app.wait_until(|app| said(app).contains("delete_project:borealis")), "Remove removes it: {}", said(&app));
-    // (Its rows close where they were as they go, the sidebar's motion: a
-    // frame at a time, so its clock moves.)
     assert!(
         app.wait_until(|app| {
             app.frames(1);
@@ -771,10 +653,6 @@ fn removing_a_project_asks_first() {
     );
 }
 
-/// A tab carried near an end of its strip scrolls the strip under it, as
-/// long as it's held there; let go, it lands among the others. (Five chats
-/// composed in tabs in a window 800 wide: the top bar's strip overflows,
-/// scrolled to its end, the last tab showing.)
 #[test]
 fn a_tab_carried_near_an_end_of_its_strip_scrolls_it() {
     let mut app = mount();
@@ -795,7 +673,6 @@ fn a_tab_carried_near_an_end_of_its_strip_scrolls_it() {
     let room = app.bounds("#session-tabs-scroll");
     let first = app.bounds("#session-tab-a1").x;
     assert!(first < room.x - 1., "the strip overflows, scrolled past its start: a1 at {first}, the strip at {}", room.x);
-    // b2 carried to the strip's start and held there.
     let from = app.bounds("#session-tab-b2");
     let (x, y) = (from.x + from.width / 2., from.y + from.height / 2.);
     let button = PointerButton::Primary;
@@ -815,8 +692,6 @@ fn a_tab_carried_near_an_end_of_its_strip_scrolls_it() {
     app.ui.dispatch(InputEvent::PointerUp { x: to, y, button });
     app.ui.input.forget_clicks();
     app.frames(60);
-    // Carried off the strip, down over the page, and held there: the window
-    // keeps all its room (the tab stays its strip's, taking none of it).
     let shell = app.bounds("#shell");
     let from = app.bounds("#session-tab-a2");
     let (x, y) = (from.x + from.width / 2., from.y + from.height / 2.);

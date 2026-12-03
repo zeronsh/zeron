@@ -1,20 +1,10 @@
--- A radio group: one of a few options, each a round well beside its label
--- (a line under it saying more), the chosen one filled with the accent
--- round a dot that springs in. One Tab stop for the group; the arrows move
--- the choice, as a native group's do.
---
--- `RadioGroup { value = state, options = { { value = "merge", label = "Merge commit" }, … } }`.
--- `direction = "row"` lays them across (a few short ones).
-
 local control = require("@self/control")
 
--- (An option's words may be messages, `ui.t`, drawn as they are.)
 export type Option = { value: any, label: string | Message, description: (string | Message)?, disabled: boolean? }
 export type Props = {
 	value: State<any>,
 	options: { Option },
 	direction: ("column" | "row")?,
-	-- What assistive technology calls the group.
 	label: Label?,
 	disabled: boolean?,
 	on_change: ((value: any) -> ())?,
@@ -47,7 +37,6 @@ local Radio = ui.component(function(props: { option: Option, value: State<any>, 
 			props.on_choose(option.value)
 		end,
 		on_focus = function()
-			-- Arrowing onto an option chooses it, as a native group does.
 			if not chosen() then
 				props.on_choose(option.value)
 			end

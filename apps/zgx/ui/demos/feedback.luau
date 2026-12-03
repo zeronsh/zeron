@@ -1,5 +1,3 @@
--- Empty states and progress.
-
 local EmptyState = require("@ds/empty_state")
 local progress = require("@ds/progress")
 local Surface = require("@ds/surface")

@@ -1,14 +1,3 @@
-//! Whether this device's agents delegate in the background (Settings →
-//! General): a chat hands work to child chats, ends its turn into Waiting,
-//! and Zeron wakes it with the results ([`crate::delegation`]). Off, an agent
-//! waits for a child inside its turn, as before this existed.
-//!
-//! It changes how every agent works with others, so it's chosen for nobody
-//! who already had Zeron set up: an installation that predates it stays as it
-//! was until the person turns it on. A new one has it on from the start,
-//! unless it joins an account whose other devices don't — a new computer of
-//! someone who hasn't opted in isn't a new user.
-
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock, PoisonError};
 
@@ -17,21 +6,17 @@ use zeron_proto::capabilities::ASYNC_DELEGATION_V1;
 
 use crate::workspace_host::WorkspaceHost;
 
-/// `GetAsyncDelegation` and `SetAsyncDelegation` (`{enabled}`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AsyncDelegationStatus {
     pub enabled: bool,
-    /// The person chose it here (else it's this installation's default).
     pub chosen: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 struct Stored {
-    /// The person's own choice.
     chosen: Option<bool>,
-    /// Zeron was first set up here with this feature in it.
     new_install: bool,
 }
 
@@ -41,10 +26,7 @@ pub struct AsyncDelegation {
     workspace: OnceLock<WorkspaceHost>,
 }
 
-/// Whether nothing of Zeron's chats has been kept under `data_dir` yet. Asked
-/// before this run's store is opened.
 fn is_new_install(data_dir: &Path) -> bool {
-    // (The device id alone is made before an engine first opens its store.)
     !data_dir.join("orgs").exists()
         && !data_dir.join("profiles").join("local").join("docs.sqlite3").exists()
         && !data_dir.join("docs.sqlite3").exists()
@@ -52,7 +34,6 @@ fn is_new_install(data_dir: &Path) -> bool {
 }
 
 impl AsyncDelegation {
-    /// Opened before the docs store is, so a first run reads as one.
     pub fn open(data_dir: &Path) -> Self {
         let path = data_dir.join("async-delegation.json");
         let stored = std::fs::read(&path)
@@ -66,7 +47,6 @@ impl AsyncDelegation {
             })),
             workspace: OnceLock::new(),
         };
-        // (Recorded now: from the next boot on there is a store.)
         if stored.is_none() {
             this.persist();
         }
@@ -100,8 +80,6 @@ impl AsyncDelegation {
         self.advertise(enabled);
     }
 
-    /// The account's other computers: none yet (this is its first), or one
-    /// that has it on.
     fn account_allows(&self) -> bool {
         let Some(workspace) = self.workspace.get() else {
             return true;
@@ -111,13 +89,11 @@ impl AsyncDelegation {
             .iter()
             .filter(|d| d.id != workspace.device_id())
             .filter(|d| !zeron_proto::is_cloud_device(&d.id, &d.platform))
-            // (Phones run no agents, and say nothing of this.)
             .filter(|d| !matches!(d.platform.as_str(), "ios" | "android" | "ipados"))
             .peekable();
         others.peek().is_none() || others.any(|d| d.supports(ASYNC_DELEGATION_V1))
     }
 
-    /// Say so on this device's row, for the account's next device.
     fn advertise(&self, enabled: bool) {
         let Some(workspace) = self.workspace.get() else {
             return;
@@ -166,7 +142,6 @@ mod tests {
     #[test]
     fn a_new_install_has_it_on_and_keeps_that_once_it_has_a_store() {
         let dir = tempfile::tempdir().unwrap();
-        // (The device id and the local profile's id come before any chat.)
         std::fs::write(dir.path().join("device-id"), "d").unwrap();
         assert!(AsyncDelegation::open(dir.path()).enabled());
         std::fs::create_dir_all(dir.path().join("profiles/local")).unwrap();
@@ -224,7 +199,6 @@ mod tests {
             }
             core.workspace.upsert_device_row(&other);
             assert_eq!(core.sessions.async_delegation().enabled(), expected);
-            // A phone says nothing either way.
             let mut phone = other.clone();
             phone.id = "phone".into();
             phone.platform = "ios".into();

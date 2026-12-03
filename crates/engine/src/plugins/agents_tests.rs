@@ -1,8 +1,3 @@
-//! Plugins' agent ops and events (agents.rs), against a stand-in engine:
-//! each permission granted and refused, reads that never force a probe,
-//! switching and setting (paced, attributed, refused while busy), and
-//! events told on change only, fitted to each plugin's grants.
-
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use chrono::{TimeZone, Utc};
@@ -94,16 +89,12 @@ pub(crate) struct Host {
     pub(crate) sessions: Mutex<Vec<Session>>,
     pub(crate) forced: AtomicUsize,
     pub(crate) activations: AtomicUsize,
-    /// Messages delivered: (chat, text, attachments, how).
     pub(crate) delivered: Mutex<Vec<(String, String, Vec<String>, Delivery)>>,
     pub(crate) created: Mutex<Vec<NewChat>>,
-    /// The question each chat waits on.
     pub(crate) pending: Mutex<HashMap<String, String>>,
     pub(crate) answered: Mutex<Vec<(String, String, Vec<UserInputAnswer>)>>,
     pub(crate) sent_by: Mutex<Vec<(String, String, Json)>>,
-    /// Chats pinned to an account: (provider, chat) → account.
     pub(crate) pinned: Mutex<Vec<Pin>>,
-    /// Providers whose accounts can be pinned, and how.
     pub(crate) mechanisms: Mutex<HashMap<HarnessId, &'static str>>,
 }
 
@@ -204,13 +195,9 @@ type Told = (String, Target, String, String, Json);
 struct FakeSink {
     grants: Mutex<HashMap<String, Vec<String>>>,
     told: Mutex<Vec<Told>>,
-    /// Services that fail every event.
     failing: Mutex<HashSet<String>>,
-    /// What a service answers when asked (`run.preparing`), per plugin;
-    /// `delay` is how long it takes first.
     answers: Mutex<HashMap<String, (Result<Json, String>, Duration)>>,
     asked: Mutex<Vec<Told>>,
-    /// How many asks were in flight at once, at most.
     inflight: Arc<AtomicUsize>,
     most_inflight: Arc<AtomicUsize>,
 }
@@ -288,7 +275,6 @@ impl Fixture {
         self.told().into_iter().map(|t| t.3).collect()
     }
 
-    /// The accounts as they'd be read next, with the active one at `used`.
     fn set_used(&self, used: f32) {
         let mut s = lock(&self.host.snapshot);
         for a in s.accounts.iter_mut().filter(|a| a.active) {
@@ -313,7 +299,6 @@ async fn agents_each_op_is_refused_without_its_permission_and_answered_with_it()
         (MODELS_READ, json!({ "op": "chat_model", "chat": "c1" })),
         (MODELS_SET, json!({ "op": "set_model", "chat": "c1", "model": "sonnet" })),
     ];
-    // Allowed everything else: each op still needs its own permission.
     let all = [USAGE_READ, ACCOUNTS_READ, ACCOUNTS_SWITCH, MODELS_READ, MODELS_SET, "sessions.read"];
     for (needed, args) in ops {
         let others: Vec<&str> = all.iter().copied().filter(|p| p != needed).collect();
@@ -327,7 +312,6 @@ async fn agents_each_op_is_refused_without_its_permission_and_answered_with_it()
         fresh.grant("p", &[needed]);
         fresh.op("p", args.clone()).await.unwrap_or_else(|r| panic!("{args}: {r:?}"));
     }
-    // A plugin that isn't on here gets nothing.
     let refused = f.op("nobody", json!({ "op": "usage" })).await.unwrap_err();
     assert_eq!(refused.reason, reason::NOT_ALLOWED);
 }
@@ -394,10 +378,8 @@ async fn agents_switching_makes_the_account_active_says_who_and_isnt_paced() {
     assert_eq!((data["account"].as_str(), data["from"].as_str()), (Some("a2"), Some("a1")));
     assert_eq!(data["by"], json!({ "plugin": "p", "name": "Plugin p" }));
     assert_eq!(data["email"], "a2@example.com");
-    // The account that's active already: refused, so nothing loops.
     let again = f.op("p", json!({ "op": "switch_account", "provider": "claude-code", "account": "a2" })).await.unwrap_err();
     assert_eq!(again.reason, reason::ALREADY);
-    // Back at once: no pace.
     let back = f.op("p", json!({ "op": "switch_account", "provider": "claude-code", "account": "a1" })).await.unwrap();
     assert_eq!(back["status"], "switched");
     assert_eq!(f.host.activations.load(Ordering::SeqCst), 2);
@@ -412,11 +394,9 @@ async fn agents_a_switch_happens_at_once_or_waits_when_asked() {
     f.grant("p", &[ACCOUNTS_SWITCH]);
     *lock(&f.host.sessions) = vec![session("c1", SessionStatus::Working, None)];
     f.agents.observe_sessions(&f.host.sessions());
-    // A chat running: switched at once all the same.
     let now = f.op("p", json!({ "op": "switch_account", "provider": "claude-code", "account": "a2" })).await.unwrap();
     assert_eq!(now["status"], "switched");
     assert_eq!(f.host.activations.load(Ordering::SeqCst), 1);
-    // `when_idle`: waits for it.
     let waiting = f
         .op("p", json!({ "op": "switch_account", "provider": "claude-code", "account": "a1", "when_idle": true }))
         .await
@@ -469,7 +449,6 @@ async fn agents_setting_a_model_checks_it_against_the_catalog_and_is_told_with_b
     ] {
         assert_eq!(f.op("p", args.clone()).await.unwrap_err().reason, why, "{args}");
     }
-    // Someone else changing it (the person): told without `by`.
     f.host.set_chat_config("c1", ChatConfig { model: Some("opus".into()), ..config }).unwrap();
     f.agents.observe_chats(&f.host.chats());
     tokio::task::yield_now().await;
@@ -487,16 +466,13 @@ async fn agents_a_threshold_fires_on_crossing_only_and_again_after_it_recovers()
         Target::Window,
         &[("@1".into(), "usage.threshold".into(), json!({ "below": 10, "provider": "claude-code", "window": "Session" }))],
     );
-    // The first reading is only a baseline (50% left).
     f.agents.observe_accounts(&f.snapshot());
     assert!(f.events().is_empty());
-    // 50 → 20 → 10.5 left: still above the line.
     for used in [0.8, 0.895] {
         f.set_used(used);
         f.agents.observe_accounts(&f.snapshot());
     }
     assert!(!f.events().contains(&"usage.threshold".to_string()));
-    // 10.5 → 5 left: crossed. Told once, with the numbers.
     f.set_used(0.95);
     f.agents.observe_accounts(&f.snapshot());
     let told: Vec<Told> = f.told().into_iter().filter(|t| t.3 == "usage.threshold").collect();
@@ -505,18 +481,15 @@ async fn agents_a_threshold_fires_on_crossing_only_and_again_after_it_recovers()
     assert_eq!(told[0].4["window"], "Session");
     assert_eq!(told[0].4["account"], "a1");
     assert!(told[0].4.get("email").is_none(), "no accounts.read: no email");
-    // Lower still: no second time.
     f.set_used(0.99);
     f.agents.observe_accounts(&f.snapshot());
     assert!(!f.events().contains(&"usage.threshold".to_string()));
-    // Back over (a reset), then under again: told again.
     f.set_used(0.0);
     f.agents.observe_accounts(&f.snapshot());
     f.told();
     f.set_used(0.92);
     f.agents.observe_accounts(&f.snapshot());
     assert_eq!(f.events().iter().filter(|e| *e == "usage.threshold").count(), 1);
-    // Without usage.read, never.
     f.grant("p", &[]);
     f.set_used(0.0);
     f.agents.observe_accounts(&f.snapshot());
@@ -569,7 +542,7 @@ async fn agents_turn_events_need_sessions_read_and_say_how_the_turn_ended() {
     let step = |status, outcome| {
         f.agents.observe_sessions(&[session("c1", status, outcome)]);
     };
-    step(SessionStatus::Idle, None); // a baseline
+    step(SessionStatus::Idle, None);
     step(SessionStatus::Working, None);
     step(SessionStatus::AwaitingInput, None);
     step(SessionStatus::Working, None);
@@ -580,7 +553,6 @@ async fn agents_turn_events_need_sessions_read_and_say_how_the_turn_ended() {
     let events: Vec<&str> = told.iter().map(|t| t.3.as_str()).collect();
     assert_eq!(events, vec!["turn.started", "chat.awaiting_input", "chat.input_answered", "turn.finished"]);
     assert_eq!(told[3].4, json!({ "chat": "c1", "outcome": "completed" }), "no models.read: no provider field at all");
-    // A turn the usage limit stopped.
     step(SessionStatus::Working, None);
     f.agents.observe_problem("c1", "Claude usage limit reached — try again after the limit resets.");
     step(SessionStatus::Idle, Some(DoneStatus::Errored));
@@ -614,14 +586,12 @@ async fn agents_a_failing_service_listener_stays_and_its_row_says_so() {
     let told = f.told();
     let to_service = told.iter().filter(|t| t.1 == Target::Service).count();
     assert_eq!(to_service, 4, "told every change, failing or not: {told:?}");
-    // Its window is told each time, to say so in its row in Settings → Plugins.
     let said: Vec<&Told> = told.iter().filter(|t| t.1 == Target::Window).collect();
     assert_eq!(said.len(), 4, "{told:?}");
     assert_eq!((said[0].2.as_str(), said[0].3.as_str()), ("@notice", "plugin.notice"));
     let notices = f.agents.notices("p");
     let last = notices.last().unwrap();
     assert!(last.contains("usage.changed") && last.contains("4 times in a row"), "{notices:?}");
-    // Hearing one again starts the count over.
     lock(&f.sink.failing).remove("p");
     f.set_used(0.95);
     f.agents.observe_accounts(&f.snapshot());
@@ -643,7 +613,6 @@ async fn agents_a_plugin_answering_its_own_changes_is_stopped_after_16() {
     let f = Fixture::new();
     f.grant("p", &[ACCOUNTS_SWITCH, ACCOUNTS_READ]);
     f.agents.observe_accounts(&f.snapshot());
-    // It hears its own switches, and answers each with another.
     f.agents.listen("p", Target::Window, &[("@1".into(), "account.switched".into(), json!({}))]);
     let mut to = ["a2", "a1"].into_iter().cycle();
     for hop in 1..=LOOP_HOPS {
@@ -657,8 +626,6 @@ async fn agents_a_plugin_answering_its_own_changes_is_stopped_after_16() {
     assert_eq!(stopped.reason, reason::LOOP);
     assert_eq!(f.host.activations.load(Ordering::SeqCst), LOOP_HOPS as usize);
     assert!(f.agents.notices("p").last().unwrap().contains("Stopped a loop"));
-    // The listener stays, and the next change (the one refused, made again)
-    // starts over.
     let next = f.op("p", json!({ "op": "switch_account", "provider": "claude-code", "account": "a2" })).await;
     assert_eq!(next.unwrap()["status"], "switched");
 }
@@ -667,7 +634,6 @@ async fn agents_a_plugin_answering_its_own_changes_is_stopped_after_16() {
 async fn agents_many_changes_not_set_off_by_their_own_never_count_as_a_loop() {
     let f = Fixture::new();
     f.grant("p", &[ACCOUNTS_SWITCH]);
-    // It doesn't listen for its own switches: however many, no loop.
     f.agents.observe_accounts(&f.snapshot());
     let mut to = ["a2", "a1"].into_iter().cycle();
     for hop in 0..(LOOP_HOPS * 3) {
@@ -688,10 +654,7 @@ async fn agents_events_go_only_to_listeners_that_match() {
     assert!(f.events().is_empty(), "a codex listener hears nothing of claude-code");
 }
 
-// ── Messages (`messages.send`) ──────────────────────────────────────────────
-
 impl Fixture {
-    /// Chat c1's turn as this device sees it, told to `agents`.
     fn turn(&self, status: SessionStatus) {
         let outcome = (status == SessionStatus::Idle).then_some(DoneStatus::Completed);
         let list = vec![session("c1", status, outcome)];
@@ -714,7 +677,6 @@ async fn messages_each_op_needs_messages_send() {
     for args in &ops {
         let f = Fixture::new();
         lock(&f.host.pending).insert("c1".into(), "r1".into());
-        // Everything else, never messages.send: refused, and nothing sent.
         f.grant("p", &[USAGE_READ, ACCOUNTS_READ, ACCOUNTS_SWITCH, MODELS_READ, MODELS_SET, "sessions.read", "files.read"]);
         let refused = f.op("p", args.clone()).await.unwrap_err();
         assert_eq!(refused.reason, reason::NOT_ALLOWED, "{args}");
@@ -733,10 +695,8 @@ async fn messages_go_as_the_composer_sends_them() {
     let f = Fixture::new();
     f.grant("p", &[MESSAGES_SEND]);
     f.turn(SessionStatus::Idle);
-    // Nothing running: a turn of its own, whatever the mode.
     let sent = f.op("p", json!({ "op": "send_message", "chat": "c1", "text": " go on ", "mode": "queue" })).await.unwrap();
     assert_eq!((sent["delivery"].as_str(), sent["chat"].as_str()), (Some("run"), Some("c1")));
-    // Running: queued for its end by default, or steering it.
     f.turn(SessionStatus::Working);
     let queued = f.op("p", json!({ "op": "send_message", "chat": "c1", "text": "next" })).await.unwrap();
     assert_eq!(queued["delivery"], "queue");
@@ -744,7 +704,6 @@ async fn messages_go_as_the_composer_sends_them() {
     assert_eq!(steered["delivery"], "steer");
     let d = f.delivered();
     assert_eq!(d.iter().map(|x| (x.1.as_str(), x.3)).collect::<Vec<_>>(), [("go on", Delivery::Run), ("next", Delivery::Queue), ("also", Delivery::Steer)]);
-    // Waiting on an answer: a steer is refused (answer it, or queue).
     f.turn(SessionStatus::AwaitingInput);
     let refused = f.op("p", json!({ "op": "send_message", "chat": "c1", "text": "x", "mode": "steer" })).await.unwrap_err();
     assert_eq!(refused.reason, reason::BAD_CALL);
@@ -752,7 +711,6 @@ async fn messages_go_as_the_composer_sends_them() {
         (json!({ "op": "send_message", "chat": "c1", "text": "  " }), reason::BAD_CALL),
         (json!({ "op": "send_message", "chat": "zz", "text": "x" }), reason::NOT_FOUND),
         (json!({ "op": "send_message", "chat": "c1", "text": "x", "mode": "shout" }), reason::BAD_CALL),
-        // A file attached names it: that needs files.read too.
         (json!({ "op": "send_message", "chat": "c1", "text": "x", "attachments": ["/etc/hosts"] }), reason::NOT_ALLOWED),
     ] {
         assert_eq!(f.op("p", args.clone()).await.unwrap_err().reason, why, "{args}");
@@ -797,11 +755,9 @@ async fn messages_turns_a_plugin_set_off_carry_its_by() {
     let told = f.told();
     let by: Vec<(&str, Option<&str>)> = told.iter().map(|t| (t.3.as_str(), t.4["by"]["plugin"].as_str())).collect();
     assert_eq!(by, [("turn.started", Some("p")), ("chat.awaiting_input", Some("p")), ("turn.finished", Some("p"))]);
-    // The person's next turn is theirs: no by.
     f.turn(SessionStatus::Working);
     f.turn(SessionStatus::Idle);
     assert!(f.told().iter().all(|t| t.4.get("by").is_none()));
-    // Queued behind a running turn: the turn after it is the plugin's.
     f.turn(SessionStatus::Working);
     f.op("p", json!({ "op": "send_message", "chat": "c1", "text": "after" })).await.unwrap();
     f.turn(SessionStatus::Idle);
@@ -819,7 +775,6 @@ async fn messages_a_plugin_sending_on_its_own_turns_end_is_stopped_after_16() {
     f.grant("p", &[MESSAGES_SEND, "sessions.read"]);
     f.agents.listen("p", Target::Window, &[("@1".into(), "turn.finished".into(), json!({}))]);
     f.turn(SessionStatus::Idle);
-    // Its first send, then one on each of its own turns' end.
     for hop in 1..=LOOP_HOPS {
         let sent = f.op("p", json!({ "op": "send_message", "chat": "c1", "text": "continue" })).await;
         assert_eq!(sent.unwrap()["status"], "sent", "hop {hop}");
@@ -839,18 +794,14 @@ async fn messages_a_send_not_set_off_by_its_own_last_starts_the_count_over() {
     f.agents.listen("p", Target::Window, &[("@1".into(), "turn.finished".into(), json!({}))]);
     f.turn(SessionStatus::Idle);
     let send = || f.op("p", json!({ "op": "send_message", "chat": "c1", "text": "continue" }));
-    // Ten of its own in a row.
     for _ in 0..10 {
         send().await.unwrap();
         f.turn(SessionStatus::Working);
         f.turn(SessionStatus::Idle);
     }
-    // A turn of the person's ends (no `by`), and it sends on that: not set
-    // off by its own, so it counts from one again...
     f.turn(SessionStatus::Working);
     f.turn(SessionStatus::Idle);
     send().await.unwrap();
-    // ...so 15 more of its own make 16 in a row, and only the next is stopped.
     for hop in 2..=LOOP_HOPS {
         f.turn(SessionStatus::Working);
         f.turn(SessionStatus::Idle);
@@ -911,13 +862,10 @@ async fn messages_a_question_is_answered_as_respond_to_input_answers_it() {
             UserInputAnswer { question_id: "q2".into(), labels: vec!["Later".into()] },
         ]
     );
-    // A request named is answered as named; no answers is a bad call.
     f.op("p", json!({ "op": "answer", "chat": "c1", "request": "r9", "answers": { "q1": ["A", "B"] } })).await.unwrap();
     assert_eq!(lock(&f.host.answered)[1].1, "r9");
     assert_eq!(f.op("p", json!({ "op": "answer", "chat": "c1", "answers": {} })).await.unwrap_err().reason, reason::BAD_CALL);
 }
-
-// ── Pinning a chat to an account ───────────────────────────────────────────
 
 const PIN: &[&str] = &[ACCOUNTS_PIN, ACCOUNTS_READ, SESSIONS_READ];
 
@@ -974,11 +922,9 @@ async fn a_pin_runs_a_chat_on_a_saved_account_says_who_and_shows_in_pins() {
     assert!(data.get("chat").is_none(), "a chat's id needs sessions.read: {data}");
     let pins = f.op("p", json!({ "op": "pins" })).await.unwrap();
     assert_eq!(pins, json!([{ "provider": "claude-code", "account": "a2", "chat": "c1", "since": 7 }]));
-    // Without sessions.read the rows are counted, not named.
     f.grant("q", &[ACCOUNTS_READ]);
     assert_eq!(f.op("q", json!({ "op": "pins" })).await.unwrap(), json!([{ "provider": "claude-code", "account": "a2", "since": 7 }]));
     assert_eq!(f.agents.status("p")["actions"][0]["op"], "pin_account");
-    // Moving it says where it was; the same again is refused so nothing loops.
     f.op("p", pin("c1", "a1")).await.unwrap();
     assert_eq!(f.told().last().unwrap().4["from"], "a2");
     assert_eq!(f.op("p", pin("c1", "a1")).await.unwrap_err().reason, reason::ALREADY);
@@ -1007,14 +953,12 @@ async fn a_pin_is_taken_back_with_no_account() {
 async fn a_pin_is_refused_for_what_cant_be_pinned() {
     let f = Fixture::new();
     f.grant("p", PIN);
-    // No provider mechanism on this device.
     assert_eq!(f.op("p", pin("c1", "a2")).await.unwrap_err().reason, reason::FAILED);
     f.pinning();
     assert_eq!(f.op("p", pin("c1", "zz")).await.unwrap_err().reason, reason::NOT_FOUND);
     assert_eq!(f.op("p", pin("nope", "a2")).await.unwrap_err().reason, reason::NOT_FOUND);
     assert_eq!(f.op("p", json!({ "op": "pin_account", "chat": "c1", "account": "a2" })).await.unwrap_err().reason, reason::BAD_CALL);
     assert_eq!(f.op("p", json!({ "op": "pin_account", "provider": "claude-code", "account": "a2" })).await.unwrap_err().reason, reason::BAD_CALL);
-    // An API key bills per token: spreading over it saves nothing.
     lock(&f.host.snapshot).accounts[1].auth_kind = Some(zeron_proto::AgentAuthKind::ApiKey);
     let refused = f.op("p", pin("c1", "a2")).await.unwrap_err();
     assert_eq!(refused.reason, reason::FAILED);
@@ -1050,14 +994,12 @@ async fn account_rows_say_whether_they_can_be_pinned_and_whether_they_are_usable
     f.pinning();
     lock(&f.host.snapshot).accounts[1].usage_error = Some("Sign in again".into());
     lock(&f.host.snapshot).accounts[0].usage_windows[0] = window("Session", 1.0, 4_000_000_000);
-    // A full window whose reset has passed is stale, not a limit.
     lock(&f.host.snapshot).accounts[1].usage_windows[0] = window("Session", 1.0, 1_000);
     let rows = f.op("p", json!({ "op": "accounts" })).await.unwrap();
     assert_eq!(rows[0]["pinnable"], true);
     assert_eq!(rows[0]["mechanism"], "env");
     assert_eq!(rows[0]["signed_out"], false);
     assert_eq!(rows[1]["signed_out"], true);
-    // A window that's full and hasn't reset says when it will (usage.read).
     let usage = f.op("p", json!({ "op": "usage" })).await.unwrap();
     assert_eq!(usage[0]["limited_until"], 4_000_000_000_000_i64);
     assert!(usage[1].get("limited_until").is_none());
@@ -1098,9 +1040,7 @@ async fn the_pre_run_hook_takes_the_listeners_account_and_pins_the_chat() {
     assert_eq!(asked.len(), 1);
     assert_eq!(asked[0].3, "run.preparing");
     assert_eq!((asked[0].4["provider"].as_str(), asked[0].4["chat"].as_str()), (Some("claude-code"), Some("c1")));
-    // Told as any pin: with who made it.
     assert_eq!(f.agents.status("p")["actions"][0]["op"], "pin_account");
-    // A chat that has its pin isn't asked again.
     assert_eq!(f.agents.preparing(HarnessId::ClaudeCode, "c1").await, None);
     assert_eq!(lock(&f.sink.asked).len(), 1);
 }
@@ -1125,7 +1065,6 @@ async fn the_pre_run_hook_ignores_what_it_cant_use() {
     f.pinning().grant("p", PIN);
     f.agents.observe_accounts(&f.snapshot());
     f.hook("p");
-    // An error, an account that isn't there, a bare nothing: no pin.
     for answer in [Err("boom".to_string()), Ok(json!({ "account": "zz" })), Ok(Json::Null), Ok(json!({ "account": 4 }))] {
         f.answer("p", answer, Duration::ZERO);
         let chat = format!("c{}", lock(&f.sink.asked).len() + 10);
@@ -1133,7 +1072,6 @@ async fn the_pre_run_hook_ignores_what_it_cant_use() {
         assert_eq!(f.agents.preparing(HarnessId::ClaudeCode, &chat).await, None);
     }
     assert!(lock(&f.host.pinned).is_empty());
-    // A plugin that wasn't allowed accounts.pin is never asked.
     let g = Fixture::new();
     g.pinning().grant("p", &[ACCOUNTS_READ]);
     g.agents.observe_accounts(&g.snapshot());
@@ -1141,7 +1079,6 @@ async fn the_pre_run_hook_ignores_what_it_cant_use() {
     g.answer("p", Ok(json!({ "account": "a2" })), Duration::ZERO);
     assert_eq!(g.agents.preparing(HarnessId::ClaudeCode, "c1").await, None);
     assert!(lock(&g.sink.asked).is_empty());
-    // Nor is one asked about a provider with no mechanism here.
     let h = Fixture::new();
     h.grant("p", PIN);
     h.hook("p");
@@ -1201,7 +1138,6 @@ async fn with_nobody_listening_the_pre_run_hook_reads_nothing_and_waits_for_no_o
     assert_eq!(f.agents.preparing(HarnessId::ClaudeCode, "c1").await, None);
     assert!(lock(&f.sink.asked).is_empty());
     assert_eq!(f.host.forced.load(Ordering::SeqCst), 0);
-    // It isn't remembered as passed on: a listener that arrives later is asked.
     f.agents.observe_accounts(&f.snapshot());
     f.hook("p");
     f.answer("p", Ok(json!({ "account": "a2" })), Duration::ZERO);

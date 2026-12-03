@@ -1,20 +1,3 @@
-/**
- * Cross-user Cloud billing (metering.ts has the per-user half):
- *
- * - `runCloudCron` (hourly `scheduled`, `17 * * * *`): walk the CloudIndex
- *   and poke every CloudAccount to reconcile against its providers' meters —
- *   a backstop for the DOs' own hourly alarms. Once a day (the 00:17 UTC
- *   run) also list every sandbox on every configured provider and flag any
- *   that no user owns as an `orphan` (billed to us; usually a crashed
- *   provision). When a month is over and every
- *   user's rows for it are closed, write the month's export to R2 at
- *   `usage/{YYYY-MM}.json` (once; re-writing is an idempotent overwrite).
- *
- * - `GET /admin/cloud/usage?month=YYYY-MM[&format=csv]`: the operator
- *   export, guarded by the `ADMIN_TOKEN` secret (constant-time compare; the
- *   route does not exist — 404 — when the secret is unset). Routed before
- *   the user-bearer gate: the admin token is not a JWT.
- */
 import type { Env } from "../env";
 import { json, jsonError } from "../http";
 import type { CloudBillingRow } from "./cloud-account";
@@ -38,7 +21,6 @@ type BillingEnv = Pick<Env, "CLOUD_ACCOUNTS" | "CLOUD_INDEX" | "BLOBS" | "ADMIN_
 export interface UsageExport {
   readonly month: string;
   readonly generatedAt: number;
-  /** The month is over and every user's figure is final. */
   readonly closed: boolean;
   readonly totals: {
     readonly seconds: number;
@@ -50,8 +32,6 @@ export interface UsageExport {
   readonly orphans: readonly CloudOrphan[];
 }
 
-/** A sandbox younger than this may simply not be registered yet (the
- * create → register window), so it is not an orphan. */
 const ORPHAN_MIN_AGE_MS = 60 * 60_000;
 const FANOUT = 20;
 
@@ -78,7 +58,6 @@ export const buildUsageExport = async (env: BillingEnv, month: string, now: numb
   const entries = index && env.CLOUD_ACCOUNTS ? await index.entries() : [];
   const rows = await mapLimit(entries, FANOUT, async (entry): Promise<CloudBillingRow> => {
     const row = await deviceStub(env, entry.orgId, entry.userId).billingUsage(month, now);
-    // A deleted device's DO has forgotten its id; the index has not.
     return { ...row, orgId: entry.orgId, userId: entry.userId, deviceId: row.deviceId ?? entry.deviceId };
   });
   const users = rows.filter((row) => row.sandboxes.length > 0);
@@ -107,7 +86,6 @@ const csvField = (value: unknown): string => {
   return /[",\n]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
 };
 
-/** One line per (user, sandbox), then one per orphan. */
 export const usageCsv = (data: UsageExport): string => {
   const header = [
     "kind", "month", "orgId", "userId", "deviceId", "provider", "sandboxId", "sandboxType",
@@ -135,19 +113,13 @@ export const usageCsv = (data: UsageExport): string => {
   return `${lines.join("\n")}\n`;
 };
 
-/** Whether the request carries the operator's `ADMIN_TOKEN` bearer. */
 export const adminAuthorized = async (request: Request, adminToken: string): Promise<boolean> => {
-  // Header only (never `?token=`: query strings end up in logs).
   const header = request.headers.get("authorization") ?? "";
   const token = header.toLowerCase().startsWith("bearer ") ? header.slice(7).trim() : "";
-  // Compare digests so neither the content nor the length leaks via timing.
   const [given, expected] = await Promise.all([sha256B64url(token), sha256B64url(adminToken)]);
   return token !== "" && constantTimeEqual(given, expected);
 };
 
-/** `/admin/cloud/usage`, `/admin/cloud/credits`, `/admin/cloud/machine`,
- * `/admin/cloud/limits` and `/admin/cloud/wakes` — undefined when not one of
- * them. */
 export const handleAdminRoute = async (
   request: Request,
   env: BillingEnv,
@@ -187,10 +159,6 @@ const ADMIN_PATHS = new Set([
   "/admin/cloud/wakes"
 ]);
 
-/** `GET /admin/cloud/wakes?orgId&userId`: one user's recent wakes, each with
- * when every stage happened (wake.ts, `WakeTiming`), to compare before and
- * after a change. The same lines go to the Worker's logs as `cloud.wake_timing`
- * for numbers across users. */
 const listWakes = async (request: Request, env: BillingEnv, url: URL): Promise<Response> => {
   if (request.method !== "GET") return jsonError(405, "method_not_allowed", "GET only.");
   if (!env.CLOUD_ACCOUNTS) return jsonError(503, "unavailable", "Cloud is not configured.");
@@ -200,8 +168,6 @@ const listWakes = async (request: Request, env: BillingEnv, url: URL): Promise<R
     return jsonError(400, "bad_request", "Expected ?orgId=&userId=.");
   }
   const entries = await deviceStub(env, orgId, userId).wakeTimings();
-  // A wake is written when its machine is up and again with its engine's
-  // report: the later entry has everything the earlier one did.
   const wakes = new Map<string, unknown>();
   for (const { at, chatId, sandboxId, detail } of entries) {
     const timing = JSON.parse(detail ?? "{}") as { requestedAt?: number };
@@ -210,22 +176,14 @@ const listWakes = async (request: Request, env: BillingEnv, url: URL): Promise<R
   return json({ wakes: [...wakes.values()] });
 };
 
-/** "No limit" for an account: high enough never to bind, still a number
- * (the status view reports it, and JSON has no Infinity). */
 export const UNLIMITED = 1000;
 
-/** A cap from the admin body: a positive integer, `"unlimited"`, `null`
- * (back to the server default) or absent (unchanged). `false` = invalid. */
 const parseCap = (raw: unknown): number | null | undefined | false => {
   if (raw === undefined || raw === null) return raw;
   if (raw === "unlimited") return UNLIMITED;
   return typeof raw === "number" && Number.isInteger(raw) && raw > 0 && raw <= UNLIMITED ? raw : false;
 };
 
-/** `POST /admin/cloud/limits {orgId, userId, maxAwake?, maxSessions?}`: an
- * account's caps on machines awake at once and Cloud chats kept — a number,
- * `"unlimited"`, or `null` for the server's default. Answers the caps now in
- * effect. */
 const setLimits = async (request: Request, env: BillingEnv): Promise<Response> => {
   if (request.method !== "POST") return jsonError(405, "method_not_allowed", "POST only.");
   if (!env.CLOUD_ACCOUNTS) return jsonError(503, "unavailable", "Cloud is not configured.");
@@ -251,9 +209,6 @@ const setLimits = async (request: Request, env: BillingEnv): Promise<Response> =
   return json(await deviceStub(env, orgId, userId).setLimits({ maxAwake, maxSessions }));
 };
 
-/** `POST /admin/cloud/machine {orgId, userId, machine}`: the machine size a
- * user's new Cloud sessions start on (`small` · `default` · `large` ·
- * `xlarge`; `null` = the server's `CLOUD_MACHINE`). Answers the size set. */
 const setMachine = async (request: Request, env: BillingEnv): Promise<Response> => {
   if (request.method !== "POST") return jsonError(405, "method_not_allowed", "POST only.");
   if (!env.CLOUD_ACCOUNTS) return jsonError(503, "unavailable", "Cloud is not configured.");
@@ -277,8 +232,6 @@ const setMachine = async (request: Request, env: BillingEnv): Promise<Response> 
   return json(await deviceStub(env, orgId, userId).setMachine(machine));
 };
 
-/** `POST /admin/cloud/credits {orgId, userId, credits, reason}`: add credits
- * to a user's Cloud (negative corrects). Answers the new balance. */
 const grantCredits = async (request: Request, env: BillingEnv): Promise<Response> => {
   if (request.method !== "POST") return jsonError(405, "method_not_allowed", "POST only.");
   if (!env.CLOUD_ACCOUNTS) return jsonError(503, "unavailable", "Cloud is not configured.");
@@ -305,7 +258,6 @@ const grantCredits = async (request: Request, env: BillingEnv): Promise<Response
   return json(await deviceStub(env, orgId, userId).grantCredits(credits, reason));
 };
 
-/** A provider's sandboxes that no user's CloudAccount ever registered. */
 export const findOrphans = (
   sandboxes: readonly ListedSandbox[],
   known: ReadonlySet<string>,
@@ -316,8 +268,6 @@ export const findOrphans = (
     .filter((s) => s.createdAt === undefined || now - s.createdAt >= ORPHAN_MIN_AGE_MS)
     .map((s) => ({ sandboxId: s.sandboxId, state: s.state }));
 
-/** Daily: every configured provider's sandboxes vs. the index. Returns
- * `provider/sandboxId` of every orphan found this scan. */
 export const scanOrphans = async (env: BillingEnv, now: number): Promise<string[]> => {
   const index = cloudIndexStub(env);
   if (!index) return [];
@@ -335,9 +285,6 @@ export const scanOrphans = async (env: BillingEnv, now: number): Promise<string[
   return found.map((o) => `${o.provider}/${o.sandboxId}`);
 };
 
-/** Write `usage/{month}.json` once every figure in it is final. Idempotent:
- * a month already exported is skipped (re-writing would be an identical
- * overwrite anyway). Returns whether this call wrote it. */
 export const exportMonth = async (env: BillingEnv, month: string, now: number): Promise<boolean> => {
   const index = cloudIndexStub(env);
   if (!index || !monthClosable(month, now) || (await index.exportedAt(month)) !== undefined) return false;
@@ -350,8 +297,6 @@ export const exportMonth = async (env: BillingEnv, month: string, now: number): 
   return true;
 };
 
-/** The last three ended months: the one that just closed, plus stragglers
- * whose rows closed late (a reconcile that failed around month end). */
 export const writeClosedExports = async (env: BillingEnv, now: number): Promise<string[]> => {
   const written: string[] = [];
   let month = previousMonth(monthKey(now));

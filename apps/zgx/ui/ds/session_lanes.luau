@@ -1,23 +1,4 @@
 --!strict
--- A session's lanes, as the shipping app's details card lists them
--- (crates/ui shell/session_lanes.rs): its side chats and its subagents.
---
--- Side chats, newest first. With none yet, "New side chat" and "Fork chat"
--- are its two rows; once there are some, they're icon buttons on its
--- heading. Subagents (only when there are any), under a rule: the running
--- ones first, then those not yet heard from, and the finished ones folded
--- into one row, "{n} finished", that opens them. Each list shows 8 rows,
--- then "Show N more" (10 at a time). A row: its state (a spinner working, a
--- check done, a dot otherwise), its agent's mark, its title and how long
--- ago. What's folded and how far a list is shown start again for another
--- session.
---
---   SessionLanes {
---     session = function() return id end,      -- whose lanes (resets the folds)
---     side = function() return { Child } end,  -- { id, title, status?, agent?, updated }
---     subagents = function() return { Sub } end, -- { ref, title, status?, agent?, at? }
---     on_new = fn, on_fork = fn, on_open_side = fn(child), on_open_subagent = fn(sub),
---   }
 
 local Icon = require("@self/icon")
 local material = require("@self/material")
@@ -40,9 +21,7 @@ export type Props = {
 	w: number?,
 }
 
--- Rows a list shows at first, and how many more each "Show more" adds.
 local FIRST, PAGE = 8, 10
--- The card's corner and its inset: its rows' corner nests inside both.
 local CARD_RADIUS = "$radius.xl"
 local INSET = "$space.1"
 
@@ -50,7 +29,6 @@ local function row_radius(): any
 	return ui.raw(control.nest(CARD_RADIUS, 1, INSET), "a row's corner, nested in the card's")
 end
 
--- A lane's state, as a mark: working spins, done is a check, the rest a dot.
 local function mark(kind: () -> string?): Node
 	return ui.switch(function(): string
 		local k = kind()
@@ -62,7 +40,6 @@ local function mark(kind: () -> string?): Node
 	})
 end
 
--- One lane's row: what it is, whose, its title and when.
 local function lane(props: {
 	label: () -> string,
 	name: () -> string,
@@ -117,7 +94,6 @@ local function lane(props: {
 	}
 end
 
--- An action row (a lane list with nothing in it yet).
 local function action(icon: Icon.Name, words: Message, on_click: () -> ()): Node
 	local hovered = ui.use_state(false)
 	return ui.button {
@@ -158,7 +134,6 @@ return ui.component(function(props: Props): Node
 	local side_shown = ui.use_state(FIRST)
 	local subs_shown = ui.use_state(FIRST)
 	local finished_open = ui.use_state(false)
-	-- Another session: its lists from the top, its finished folded.
 	ui.effect(function()
 		props.session()
 		side_shown:set(FIRST)
@@ -174,8 +149,6 @@ return ui.component(function(props: Props): Node
 		end
 		return out
 	end)
-	-- Subagents: running first (oldest spawn first), then not yet heard
-	-- from; the finished (done or failed), newest first, folded apart.
 	local split = ui.computed(function(): { active: { Sub }, finished: { Sub } }
 		local running, quiet, finished = {}, {}, {}
 		for _, s in props.subagents() do

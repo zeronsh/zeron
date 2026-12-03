@@ -1,6 +1,4 @@
--- Settings → Voice: dictation, as the shipping app's page has it (crates/ui
--- dictation/model.rs): turning it on downloads the speech model the first time,
--- then the microphone, the shortcut, and the model to remove.
+-- Settings → Voice: dictation, as the shipping app's page has it (crates/ui dictation/model.rs): turning it on downloads the speech model the first time, then the
 
 local host = require("@app/screens/settings/host")
 local ds = require("@ds")
@@ -26,12 +24,8 @@ search.index(M.ID, ui.t("settings.voice.title"), ui.t("settings.voice.terms"), {
 	{ key = "model", title = ui.t("settings.voice.model.title") },
 })
 
--- The models on offer, as the host lists them: { id, name, size,
--- languages, installed }, the default first.
 local models = ui.state("settings_voice_models", {} :: { any })
--- This computer's processor runs them (x86-64 without AVX2 doesn't).
 local supported = ui.state("settings_voice_supported", true)
--- The chosen one (its first when the saved one isn't offered).
 local function chosen(): any?
 	local list, want = models:get(), prefs.dictation_model:get()
 	for _, m in list do
@@ -71,28 +65,20 @@ end
 local function mb(bytes: number): string
 	return string.format("%.0f", bytes / 1e6)
 end
--- A model's size: "740 MB", "1.8 GB".
 local function weight(bytes: number): string
 	return if bytes >= 1e9
 		then ui.t("settings.voice.model.gb", { n = string.format("%.1f", bytes / 1e9) }):get()
 		else ui.t("settings.voice.model.mb", { n = mb(bytes) }):get()
 end
 
--- The model downloading, by id ("" none), and whether the switch asked
--- for it (dictation turning on for the first time).
 local fetching = ui.state("settings_voice_fetching", "")
 local switching = ui.state("settings_voice_switching", false)
--- The switch says what's so: on with the model in use here, or on its way
--- because the switch asked. (Another model downloading leaves it be.)
 ui.effect(function()
 	local now = (prefs.dictation:get() and installed:get()) or (switching:get() and fetching:get() ~= "")
 	if on:peek() ~= now then
 		on:set(now)
 	end
 end)
--- A download ending: that model in use and dictation on when it arrived,
--- why not when it didn't; what's on disk asked again either way (a stopped
--- download may have left files to resume from, or to remove).
 ui.effect(function()
 	local s = dictation.state:get()
 	local id = fetching:peek()
@@ -137,8 +123,6 @@ local function flip(want: boolean)
 		download(m.id, true)
 	end
 end
--- Removing the model in use hands over to another downloaded one, if any;
--- else dictation goes off, as with no model at all.
 local function remove(id: string)
 	host.call("dictation.call", { op = "remove", model = id }):after(function()
 		local list = table.clone(models:peek())
@@ -177,24 +161,18 @@ local function microphones(): { any }
 		table.insert(options, { value = d.id, label = d.name })
 		listed = listed or d.id == saved
 	end
-	-- (Unplugged, it stays chosen and the system's records: back when it's back.)
 	if not listed then
 		table.insert(options, { value = saved, label = ui.t("settings.voice.disconnected"):get() })
 	end
 	return options
 end
 
--- A model's line: its size, how many languages it speaks, and whether it's
--- slow here (on the CPU).
 local function about(m: any): string
 	if not supported:get() then
 		return ui.t("settings.voice.model.unsupported"):get()
 	end
 	return ui.t(if m.slow then "settings.voice.model.about_slow" else "settings.voice.model.about", { size = weight(m.size), n = #(m.languages or {}) }):get()
 end
--- What a model's row offers (`m`: the model as it is now): Cancel while it
--- downloads; else Download (or resume) when it isn't all here, and Remove
--- whenever any of it is.
 local function model_action(m: () -> any?): Node
 	local function getting(): boolean
 		local now = m()
@@ -220,7 +198,6 @@ local function model_action(m: () -> any?): Node
 		}),
 	}
 end
--- A model's line while it downloads: how far.
 local function progress(m: any): string?
 	local s = dictation.state:get()
 	if fetching:get() ~= m.id or s.phase ~= "downloading" then
@@ -229,8 +206,6 @@ local function progress(m: any): string?
 	return ui.t("settings.voice.model.downloading", { done = weight(s.bytes or 0), total = weight(s.total or m.size) }):get()
 end
 
--- How long the model in use stays ready after a dictation, what that holds,
--- and what the wait is otherwise.
 local function holds(): string
 	local m = chosen()
 	return if m and m.memory then weight(m.memory) else ""
@@ -239,7 +214,6 @@ local function name(): string
 	local m = chosen()
 	return if m then m.name else ""
 end
--- Seconds (prefs.dictation_keep): 0 released at once, -1 while Zeron is open.
 local keep_choices = {
 	{ value = 0, key = "settings.voice.keep.instant" },
 	{ value = 15, key = "settings.voice.keep.s15" },
@@ -272,10 +246,6 @@ local function keep_row(): Node
 	})
 end
 
--- Its makers' marks, round, at Providers' size, overlapping as faces in a
--- stack do (each cut where the next sits: ds/people), the base model's
--- maker behind.
--- Marks that are round already, their own disc: drawn whole, no tile.
 local ROUND = { moondream = true }
 local function marks(list: { string }, size: number): Node
 	local overlap = math.floor(size * 0.3)
@@ -310,7 +280,6 @@ end
 local function lead(m: () -> any): Node?
 	local list = m().marks or {}
 	if #list == 0 then return nil end
-	-- As wide as two overlapping marks, on every row: the names line up.
 	local size = 32
 	return ui.row {
 		w = ui.raw(2 * size - math.floor(size * 0.3), "two overlapping marks, on every row"),
@@ -319,7 +288,6 @@ local function lead(m: () -> any): Node?
 	}
 end
 
--- A row a model, the one in use marked.
 local function model_rows(): Node
 	return search.anchor("model", ds.Settings.Section {
 		title = ui.t("settings.voice.model.title"),
@@ -368,7 +336,6 @@ function M.view(): Node
 					end,
 					control = ds.Switch { value = on, label = ui.t("settings.voice.dictation.label"), on_change = flip },
 				}),
-				-- (Stays put while it's off, dimmed and out of reach.)
 				search.anchor(
 					"microphone",
 					ui.div {

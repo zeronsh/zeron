@@ -1,19 +1,3 @@
-//! Terminals on a chat's host: the engine's PTY sessions, carried by the hub
-//! every viewer runs (`zeron_term_link::remote`, the desktop engine's too):
-//!
-//! - **Direct when it can be.** A terminal starts on a direct WebRTC link to
-//!   its host when one is up, else on the relay while pairing runs beside it,
-//!   then moves onto the direct link mid-stream — and back to the relay if
-//!   the link dies — resuming after the last output it showed: no gap, no
-//!   repeat. A network change or the app coming back to the foreground
-//!   re-pairs at once ([`Client::network_path_changed`], [`Client::on_foreground`]).
-//! - **No keystroke lost or doubled.** Input is numbered and held until the
-//!   host acknowledges it; whichever path takes over replays what's pending
-//!   and the host applies each number once. Writes never wait on the network.
-//! - **The stream outlives the network.** When every path drops, it resumes
-//!   from the last sequence seen (the host keeps a replay window and the
-//!   shell outlives its viewers).
-
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
@@ -29,48 +13,31 @@ use crate::client::{Client, ClientInner};
 use crate::error::{ClientError, Result};
 use crate::live::b64;
 
-/// An open terminal and where it runs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TerminalInfo {
     pub id: String,
     pub device_id: String,
     pub cwd: String,
-    /// Shell basename (`zsh`, `bash`, …).
     pub shell: String,
-    /// The host answers the terminal's queries (device attributes, cursor
-    /// position…) itself. A host from before that leaves them to the
-    /// viewer, which then writes its emulator's answers back.
     pub host_replies: bool,
 }
 
-/// The host takes at most this much input per write (`MAX_INPUT_BYTES`).
 const MAX_WRITE: usize = 64 * 1024;
 
-/// What a link reports as it runs.
 #[derive(Debug, Clone, PartialEq)]
 pub enum TerminalUpdate {
-    /// The output stream is (re)attached.
     Connected,
-    /// The path carrying the terminal now.
     Path(TerminalPath),
-    /// PTY output, raw bytes (not necessarily valid UTF-8).
     Output(Vec<u8>),
-    /// The shell exited; the stream is over.
     Exited { code: i32, signal: Option<String> },
-    /// Every path dropped; the next attempt is `retry_in_ms` away (or
-    /// sooner: the network coming back, the app back in front).
     Reconnecting { retry_in_ms: u64 },
-    /// The host no longer has this terminal (it exited long ago, or the
-    /// host restarted).
     Gone,
 }
 
-/// Receives a link's updates on the client runtime.
 pub trait TerminalSink: Send + Sync {
     fn update(&self, update: TerminalUpdate);
 }
 
-/// The relay path: host RPCs over the device relay (or the demo host).
 struct ClientRelay(Weak<ClientInner>);
 
 fn rpc_error(error: ClientError) -> RpcError {
@@ -114,7 +81,6 @@ impl Relay for ClientRelay {
     }
 }
 
-/// The paths for a terminal on `inner`'s client.
 fn paths(inner: &Arc<ClientInner>) -> (Arc<dyn Relay>, Option<Arc<dyn Direct>>) {
     let relay: Arc<dyn Relay> = Arc::new(ClientRelay(Arc::downgrade(inner)));
     let direct = inner
@@ -124,9 +90,6 @@ fn paths(inner: &Arc<ClientInner>) -> (Arc<dyn Relay>, Option<Arc<dyn Direct>>) 
     (relay, direct)
 }
 
-/// One attached terminal. Dropping it detaches (the shell keeps running on
-/// the host); [`TerminalLink::close`] ends it — the close goes out even if
-/// the link is dropped right after.
 pub struct TerminalLink {
     info: TerminalInfo,
     inner: Weak<ClientInner>,
@@ -134,8 +97,6 @@ pub struct TerminalLink {
     stream: CancellationToken,
 }
 
-/// Writes the terminal's own query answers back (hosts without host
-/// replies). Doesn't keep the link alive.
 #[derive(Clone)]
 pub struct TerminalReplies {
     info: TerminalInfo,
@@ -151,9 +112,7 @@ impl TerminalReplies {
     }
 }
 
-/// Queue input for the host, in typed order, never waiting on the network.
 fn write(inner: &Arc<ClientInner>, relay: &Arc<dyn Relay>, info: &TerminalInfo, bytes: Vec<u8>) {
-    // The hub spawns its relay writer on first use.
     let _runtime = crate::runtime::handle().enter();
     for chunk in bytes.chunks(MAX_WRITE).filter(|c| !c.is_empty()) {
         let _ = inner.remote_terminals.send(
@@ -170,14 +129,12 @@ impl TerminalLink {
         &self.info
     }
 
-    /// Bytes for the shell (typed keys, a paste). Queued in order.
     pub fn write(&self, bytes: Vec<u8>) {
         if let Some(inner) = self.inner.upgrade() {
             write(&inner, &self.relay, &self.info, bytes);
         }
     }
 
-    /// The viewport's grid size changed.
     pub fn resize(&self, cols: u16, rows: u16) {
         let Some(inner) = self.inner.upgrade() else {
             return;
@@ -194,7 +151,6 @@ impl TerminalLink {
         );
     }
 
-    /// End the shell on the host. The stream reports the exit when it lands.
     pub fn close(&self) {
         let (relay, info, weak) = (self.relay.clone(), self.info.clone(), self.inner.clone());
         crate::runtime::shared().spawn(async move {
@@ -217,7 +173,6 @@ impl TerminalLink {
         });
     }
 
-    /// For answering the terminal's queries when the host doesn't.
     pub fn replies(&self) -> TerminalReplies {
         TerminalReplies {
             info: self.info.clone(),
@@ -228,16 +183,12 @@ impl TerminalLink {
 }
 
 impl Drop for TerminalLink {
-    /// Detach: the output stream stops (the shell keeps running on the host).
     fn drop(&mut self) {
         self.stream.cancel();
     }
 }
 
 impl Client {
-    /// Open a shell for `chat_id` on its host, in the chat's working folder.
-    /// Pairing with the host starts alongside, so the terminal's stream
-    /// usually begins on the direct link.
     pub async fn open_terminal(&self, chat_id: &str, cols: u16, rows: u16) -> Result<TerminalInfo> {
         let device_id = self.chat_host(chat_id)?;
         if let Some(direct) = self.inner.live().and_then(|live| live.direct()) {
@@ -262,8 +213,6 @@ impl Client {
         })
     }
 
-    /// Attach to an open terminal: replays everything after `after_seq`
-    /// (0 = the host's whole replay window), then follows live output.
     pub fn attach_terminal(
         &self,
         info: TerminalInfo,
@@ -292,7 +241,6 @@ impl Client {
         }
     }
 
-    /// The device hosting `chat_id`.
     pub(crate) fn chat_host(&self, chat_id: &str) -> Result<String> {
         self.inner
             .workspace
@@ -302,9 +250,6 @@ impl Client {
     }
 }
 
-/// Follow the terminal over the hub, resubscribing from the last sequence
-/// whenever every path drops (0.4s → 5s, cut short by the network coming
-/// back or the app returning to the foreground).
 async fn follow(
     weak: Weak<ClientInner>,
     relay: Arc<dyn Relay>,

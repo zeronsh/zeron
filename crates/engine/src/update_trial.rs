@@ -1,7 +1,3 @@
-//! The engine's side of an update ([`zeron_update::transaction`]): settle what an
-//! earlier start left before anything opens the data directory, and as a new
-//! version on trial, prove it's ready before it's allowed to stay.
-
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -10,24 +6,12 @@ use zeron_update::transaction;
 
 use crate::{EngineConfig, EngineCore, InstanceLock};
 
-/// How long a predecessor gets to let go of the data directory.
 const HANDOFF: Duration = Duration::from_secs(60);
-/// How long a new version gets to reach Zeron's servers. A box nobody can reach
-/// is as stranded as one that doesn't start, and there's no point sitting
-/// through the whole deadline to find out.
 const EDGE_PROOF: Duration = Duration::from_secs(3 * 60);
-/// Still running a moment after being ready: catches a failure just after
-/// startup, before it can't be undone.
 const SETTLE: Duration = Duration::from_secs(5);
-/// Long enough for the old version's watchdog to have gone.
 const TIDY_AFTER: Duration = Duration::from_secs(2);
-/// A trial that gives up. Not zero: a service restarted only on failure has to
-/// start the old version.
 const TRIAL_FAILED_EXIT: i32 = 75;
 
-/// Before anything else in an engine's start. May not return: it's where the old
-/// version hands this process over to the new one. An error means the databases
-/// aren't safe to open yet.
 pub(crate) fn boot(data_dir: &Path) -> anyhow::Result<()> {
     transaction::boot(data_dir, &transaction::BootOptions::for_this_process(), || {
         let deadline = std::time::Instant::now() + HANDOFF;
@@ -41,10 +25,6 @@ pub(crate) fn boot(data_dir: &Path) -> anyhow::Result<()> {
     })
 }
 
-/// An engine that didn't come through [`boot`] (the app embedding one when it
-/// can't start its helper) mustn't open databases a trial has changed or a restore
-/// is part way through. [`boot`]'s own starts never get here in those states, apart
-/// from the trial itself.
 pub(crate) fn refuse_mid_update(data_dir: &Path) -> Result<(), crate::EngineError> {
     use transaction::Phase;
     let mid_update = transaction::read(data_dir)
@@ -57,15 +37,12 @@ pub(crate) fn refuse_mid_update(data_dir: &Path) -> Result<(), crate::EngineErro
     Ok(())
 }
 
-/// Give up on this trial: the old version takes it from here.
 fn fail(data_dir: &Path, why: &str) -> ! {
     tracing::error!(%why, "update trial failed");
     transaction::note_trial_failure(data_dir, why);
     std::process::exit(TRIAL_FAILED_EXIT)
 }
 
-/// Answering on the port with the data calls open, through the same front door
-/// clients use.
 async fn answers_on_its_port(port: u16, data_dir: &Path) -> Result<(), String> {
     let client = zeron_rpc::connect_ipc(port, Some(data_dir))
         .await
@@ -79,8 +56,6 @@ async fn answers_on_its_port(port: u16, data_dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Whether the servers answer at all. If they don't, the network is the problem
-/// and a new version can't be blamed for not reaching them.
 async fn edge_answers(edge_url: &str) -> bool {
     let url = format!("{}/releases/latest.txt", edge_url.trim_end_matches('/'));
     let Ok(client) = reqwest::Client::builder()
@@ -102,9 +77,6 @@ struct Proof {
 }
 
 impl Proof {
-    /// Its databases open and read (migrations included: assembly ran them), it
-    /// serves clients, and a signed-in device is back on Zeron's servers, so
-    /// other devices can reach it. Sessions wait until after this.
     async fn run(&self) -> Result<(), String> {
         self.workspace
             .read_chats()
@@ -133,8 +105,6 @@ impl Proof {
     }
 }
 
-/// On a new version's trial, once it's assembled and serving: prove it's ready,
-/// commit, and only then start what can't be undone. Does nothing otherwise.
 pub(crate) fn prove_and_commit(core: &EngineCore, config: &EngineConfig) {
     let Some(trial) = transaction::current_trial() else {
         return;
@@ -163,10 +133,8 @@ pub(crate) fn prove_and_commit(core: &EngineCore, config: &EngineConfig) {
         tracing::info!(version = %trial.target, "update committed");
         if let Some(updater) = &updater {
             updater.refresh_update_report();
-            // What's on offer has changed: this is the version it was comparing with.
             updater.check_now();
         }
-        // What every other start does during assembly.
         match tokio::task::spawn_blocking(move || sessions.recover_stale()).await {
             Ok(Ok(0)) => {}
             Ok(Ok(recovered)) => tracing::info!(recovered, "stale sessions recovered after the update"),
@@ -180,7 +148,6 @@ pub(crate) fn prove_and_commit(core: &EngineCore, config: &EngineConfig) {
     });
 }
 
-/// A trial with no profile to open: answering on its port is all it can prove.
 pub(crate) fn commit_without_a_profile(config: &EngineConfig) {
     if !transaction::in_trial() {
         return;

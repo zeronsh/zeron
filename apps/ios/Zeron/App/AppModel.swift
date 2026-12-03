@@ -2,27 +2,20 @@ import Network
 import Security
 import UIKit
 
-/// App-wide state owner: holds the Rust `CoreClient`, maps its snapshots
-/// into view models, and fans change notifications out to screens. All
-/// members are main-thread; core events hop here through `ListenerBridge`.
 final class AppModel {
     struct FrontPage: Equatable {
         var folders: [FolderRowVM] = []
         var sessions: [SessionRowVM] = []
         var sectionSessions: [String: [SessionRowVM]] = [:]
-        /// `sessions` grouped by repository project, groups in recency order.
         var projectGroups: [ProjectGroupVM] = []
     }
 
     struct ProjectGroupVM: Equatable {
-        /// Section id: `project:<group key>` (`home:<device>` without a project).
         let id: String
         var name: String
         var sessions: [SessionRowVM]
     }
 
-    /// The Sessions page groups its unsectioned sessions by project
-    /// (the desktop sidebar's "By project"). Local to this phone.
     var groupByProject: Bool {
         get { UserDefaults.standard.bool(forKey: "groupByProject") }
         set {
@@ -32,9 +25,6 @@ final class AppModel {
         }
     }
 
-    /// Activity: the Sessions page as one list of the chats that need you,
-    /// Working, Asleep and Archived folded at its foot (the desktop
-    /// sidebar's Activity view). Local to this phone; off by default.
     var activityOn: Bool {
         get { UserDefaults.standard.bool(forKey: ActivityList.Keys.on) }
         set {
@@ -44,8 +34,6 @@ final class AppModel {
         }
     }
 
-    /// Activity folds chats under way (working, or waiting on work that
-    /// will wake them) into Working.
     var activityWorkingShelf: Bool {
         get { UserDefaults.standard.object(forKey: ActivityList.Keys.workingShelf) as? Bool ?? true }
         set {
@@ -55,7 +43,6 @@ final class AppModel {
         }
     }
 
-    /// Days a chat may sit idle before Activity archives it (0: never).
     var activityArchiveAfter: Int {
         get { UserDefaults.standard.integer(forKey: ActivityList.Keys.archiveAfter) }
         set {
@@ -65,19 +52,14 @@ final class AppModel {
         }
     }
 
-    /// A view setting changed: redraw, and sweep at once rather than a
-    /// minute on.
     private func settingsChanged() {
         lastSweep = nil
         refreshWorkspace()
         observers.values.forEach { $0() }
     }
 
-    /// Chats on screen now (a session page): never archived for being idle.
     var openChatIds = Set<String>()
     private var lastSweep: Date?
-    /// The archived chats the last sweep saw (nil until the first: it only
-    /// looks).
     private var sweptArchived: Set<String>?
 
     struct LiveCounts: Equatable {
@@ -86,15 +68,12 @@ final class AppModel {
     }
 
     @MainActor lazy var voice = RemoteVoiceController(app: self)
-    /// Every chat's terminals (shells on their hosts).
     @MainActor lazy var terminals = TerminalStore(app: self)
-    /// Cloud for this account (status, GitHub, agent logins, billing).
     @MainActor lazy var cloud = CloudStore(app: self)
     private(set) var client: CoreClient?
     private(set) var frontPage = FrontPage()
     private(set) var archived: [SessionRowVM] = []
     private(set) var connectivity: Connectivity?
-    /// Front-page sessions that are working / waiting on the user.
     private(set) var live = LiveCounts()
     private var rows: [String: SessionRow] = [:]
     private var rawProjects: [ProjectView] = []
@@ -102,24 +81,17 @@ final class AppModel {
     private var workspaceRevision: UInt64 = 0
     private var observers: [UUID: () -> Void] = [:]
     private var sessionObservers: [String: [UUID: () -> Void]] = [:]
-    /// Told on every workspace rebuild, changed rows or not (a chat a
-    /// transcript names may not be in any list).
     private var workspaceObservers: [UUID: () -> Void] = [:]
     private lazy var bridge = ListenerBridge(app: self)
     private var refreshScheduled = false
     private var clock: Timer?
     private let path = NWPathMonitor()
-    /// The network path's shape last seen (interfaces in order), so only a
-    /// real change re-pairs direct connections.
     private var pathShape: String?
 
     var onSignedIn: (() -> Void)?
     var onSignOut: (() -> Void)?
-    /// The new-session page's options (project, host, branch, model,
-    /// effort), kept across launches.
     var lastDraft: NewSessionDraft = {
         var d = !AppModel.persistsNewSession ? NewSessionDraft() : UserDefaults.standard.data(forKey: "newSessionDraft").flatMap { try? JSONDecoder().decode(NewSessionDraft.self, from: $0) } ?? NewSessionDraft()
-        // `-harness mock`: live-stack tests must never start a real agent.
         let args = ProcessInfo.processInfo.arguments
         if let i = args.firstIndex(of: "-harness"), i + 1 < args.count { d.harness = args[i + 1] }
         return d
@@ -130,12 +102,9 @@ final class AppModel {
         }
     }
 
-    /// The demo (and the UI tests on it) keep the new-session page in memory
-    /// only: one run's leftovers must not seed the next.
     private static let persistsNewSession = !ProcessInfo.processInfo.arguments.contains("-demo")
     private var volatileNewSessionText = ""
 
-    /// What was typed on the new-session page when it was closed unsent.
     var newSessionText: String {
         get { Self.persistsNewSession ? Drafts.load(Self.newSessionDraftKey) : volatileNewSessionText }
         set {
@@ -143,7 +112,6 @@ final class AppModel {
         }
     }
 
-    /// Images staged there (this launch only).
     var newSessionImages: [StagedImage] = []
 
     private static let newSessionDraftKey = "new-session"
@@ -152,20 +120,13 @@ final class AppModel {
     var isDemo: Bool { client?.isDemo() ?? false }
 
     init() {
-        // Online/offline + interface changes cut sync backoff short.
         path.pathUpdateHandler = { [weak self] p in
-            // What a direct connection's path depends on: the interfaces in
-            // use and their order (Wi-Fi first, or cellular), and whether
-            // there's a route at all. Re-delivered paths with the same shape
-            // must not tear down a healthy direct link.
             let shape = p.status == .satisfied
                 ? p.availableInterfaces.map { "\($0.type)/\($0.name)" }.joined(separator: ",") + (p.isExpensive ? "!" : "")
                 : ""
             DispatchQueue.main.async {
                 guard let self else { return }
                 #if DEBUG
-                // A simulator shares its Mac's network, so a rig plays airplane mode
-                // with this and an edge URL it can take away.
                 if ProcessInfo.processInfo.arguments.contains("-network-offline") {
                     self.client?.setNetworkOnline(online: false)
                     return
@@ -181,8 +142,6 @@ final class AppModel {
         path.start(queue: DispatchQueue(label: "sh.zeron.path"))
         let args = ProcessInfo.processInfo.arguments
         #if DEBUG
-        // Test hooks (never in release builds): wipe the Keychain, or run
-        // against a local dev stack.
         if args.contains("-signedout") {
             Credentials.clearStored()
         }
@@ -192,16 +151,12 @@ final class AppModel {
         }
         #endif
         if args.contains("-demo") {
-            // The demo (and its UI tests) start Activity as asked (`-activity
-            // on`), off otherwise: one run's choice must not seed the next.
             let i = args.firstIndex(of: "-activity")
             let on = i.map { $0 + 1 < args.count && args[$0 + 1] == "on" } ?? false
             UserDefaults.standard.set(on, forKey: ActivityList.Keys.on)
             for key in [ActivityList.Keys.workingShelf, ActivityList.Keys.archiveAfter, ActivityList.Keys.unarchived, ActivityList.Keys.openShelves] {
                 UserDefaults.standard.removeObject(forKey: key)
             }
-            // A test that says how Activity starts says how the list folds
-            // too: nothing folded.
             if i != nil { UserDefaults.standard.removeObject(forKey: "collapsedSections") }
         }
         if args.contains("-demo") || args.contains("-route") && Credentials.stored() == nil {
@@ -222,14 +177,10 @@ final class AppModel {
         )
     }
 
-    // MARK: Lifecycle
-
     private static var coreDir: URL {
         FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("core", isDirectory: true)
     }
 
-    /// Local docs belong to one identity: another account/org starts from an
-    /// empty store (it must never see — or sync — the last one's cache).
     private static func claimCoreDir(for credentials: Credentials) {
         let owner: String
         switch credentials {
@@ -249,8 +200,6 @@ final class AppModel {
         let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         let dir = credentials.isDemo ? support.appendingPathComponent("demo", isDirectory: true) : Self.coreDir
         if !credentials.isDemo { Self.claimCoreDir(for: credentials) }
-        // `-fresh-demo`: the demo from its fixtures alone, none of an earlier
-        // run's writes (sleeps, archives) carried over.
         if credentials.isDemo, ProcessInfo.processInfo.arguments.contains("-fresh-demo") {
             try? FileManager.default.removeItem(at: dir)
         }
@@ -266,14 +215,11 @@ final class AppModel {
         )
         do {
             client = try CoreClient(config: config, credentials: credentials, listener: bridge)
-            // Only real accounts persist; dev bearers come from launch args
-            // (and would be rejected by the production edge next launch).
             if case .workOs = credentials { Credentials.store(credentials) }
             refreshWorkspace()
             client?.preloadSessions()
             backfillProfile()
             clock?.invalidate()
-            // Relative times ("4m") and 45s staleness age without events.
             clock = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in self?.refreshWorkspace() }
             return true
         } catch {
@@ -283,10 +229,6 @@ final class AppModel {
         }
     }
 
-    /// Whether this build follows relayed chats (docs/design/relay-mobile.md). The
-    /// room's answer decides the rest, so an edge with the flag off changes nothing.
-    /// `-no-relay-layer` behaves as a shipped build does, for testing an old phone in
-    /// an account of new devices.
     static var runsRelayLayer: Bool {
         #if DEBUG
         if ProcessInfo.processInfo.arguments.contains("-no-relay-layer") { return false }
@@ -294,7 +236,6 @@ final class AppModel {
         return true
     }
 
-    /// `-edge <url>` points at a local `wrangler dev` edge; otherwise production.
     static var edgeURL: String {
         #if DEBUG
         if let edge = Endpoints.debugOverride("-edge", key: "debugEdgeURL") { return edge }
@@ -309,7 +250,6 @@ final class AppModel {
         return id
     }
 
-    /// WorkOS code → tokens → org (the first, or the only one) → client.
     func signIn(code: String, chooseOrg: @escaping ([AuthOrg]) async -> AuthOrg?) async throws {
         let edge = Self.edgeURL
         let exchange = try await authExchangeCode(edgeUrl: edge, code: code)
@@ -325,16 +265,12 @@ final class AppModel {
         await MainActor.run { onSignedIn?() }
     }
 
-    /// The user signing out: this device forgets the account's local docs.
     @MainActor func signOut() {
         voice.stop()
         forgetOnSignOut = true
         onSignOut?()
     }
 
-    /// Set only by a sign-out the user asked for. An expired session keeps its
-    /// store (the outbox may hold unsent messages); the `.owner` marker still
-    /// keeps a different account out of it.
     private var forgetOnSignOut = false
 
     @MainActor func signOutLocally() {
@@ -350,7 +286,6 @@ final class AppModel {
         if forgetOnSignOut { try? FileManager.default.removeItem(at: Self.coreDir) }
         cloud.reset()
         forgetOnSignOut = false
-        // Nothing of the account stays in memory.
         frontPage = FrontPage()
         archived = []
         rows = [:]
@@ -380,8 +315,6 @@ final class AppModel {
     }
 
     func didEnterBackground() {
-        // Give the already-durable room outbox and host wake time to reach
-        // the edge when the user leaves immediately after tapping Send.
         endDeliveryBackgroundTask()
         if client != nil, !isDemo,
            Date().timeIntervalSince(lastDeliveryActivity) < 120 || rows.values.contains(where: { $0.sendState == .sending || $0.sendState == .queued }) {
@@ -400,10 +333,6 @@ final class AppModel {
         refreshWorkspace()
     }
 
-    /// Pull to refresh: redial the registry and rooms and re-probe health (the
-    /// same resync as returning to the foreground), then report back once the
-    /// workspace has updated — at least `minimum` so the spinner doesn't
-    /// flicker, at most `maximum` if nothing changes.
     func refresh(minimum: TimeInterval = 0.6, maximum: TimeInterval = 3, completion: @escaping () -> Void) {
         let started = Date()
         var finished = false
@@ -415,7 +344,6 @@ final class AppModel {
             let wait = max(0, minimum - Date().timeIntervalSince(started))
             DispatchQueue.main.asyncAfter(deadline: .now() + wait, execute: completion)
         }
-        // A reconnecting/offline blip from the redial isn't the resync landing.
         token = observe { [weak self] in
             if let state = self?.connectivity?.state, state == .reconnecting || state == .offline { return }
             finish()
@@ -428,8 +356,6 @@ final class AppModel {
         }
     }
 
-    // MARK: Observation
-
     @discardableResult
     func observe(_ handler: @escaping () -> Void) -> AnyObject {
         let id = UUID()
@@ -437,7 +363,6 @@ final class AppModel {
         return Token { [weak self] in self?.observers[id] = nil }
     }
 
-    /// Every workspace rebuild (`WorkspaceChanged`), whatever changed.
     func observeWorkspace(_ handler: @escaping () -> Void) -> AnyObject {
         let id = UUID()
         workspaceObservers[id] = handler
@@ -472,7 +397,6 @@ final class AppModel {
         }
     }
 
-    /// Coalesce bursts of registry frames into one rebuild per runloop turn.
     private func scheduleRefresh() {
         guard !refreshScheduled else { return }
         refreshScheduled = true
@@ -482,8 +406,6 @@ final class AppModel {
         }
     }
 
-    /// Something outside the registry stream changed the workspace (a Cloud
-    /// project written here): rebuild now rather than on the next frame.
     func workspaceDidChange() { refreshWorkspace() }
 
     private func refreshWorkspace() {
@@ -509,7 +431,6 @@ final class AppModel {
         page.sessions = ws.front.recent.map(vm)
         page.projectGroups = Self.projectGroups(ws.front.recent, page.sessions, projects: ws.projects)
         rawProjects = ws.projects
-        // Sessions reachable only through their project still resolve by id.
         for p in ws.projects {
             for r in p.sessions where all[r.id] == nil { all[r.id] = r }
         }
@@ -520,11 +441,8 @@ final class AppModel {
             if row.status == .working { counts.working += 1 }
             if row.status == .awaiting { counts.awaiting += 1 }
         }
-        // A row's own content (its model, say) counts even when the lists
-        // don't show it: open sessions read their chips from it.
         let rowsChanged = all.count != rows.count || all.contains { rows[$0.key]?.revision != $0.value.revision }
         rows = all
-        // Devices coming and going (Settings, host pickers) count as changes.
         let hosts = hostOptions
         let changed = rowsChanged || page != frontPage || archivedVMs != archived || counts != live || hosts != lastHosts
         lastHosts = hosts
@@ -537,12 +455,6 @@ final class AppModel {
         sweepIdle(pinsReady: ws.pinsReady)
     }
 
-    /// Activity's auto-archive, at most once a minute: each chat idle longer
-    /// than the days set goes to Archived. Never one that's pinned, open now,
-    /// asleep, woken, under way or needing you; nothing until the pins are
-    /// known (or a pinned chat could look unpinned). A chat brought back
-    /// from Archived counts as just moved, so being old doesn't send it
-    /// straight back. (As the desktop's sweep: screens/shell/activity.)
     private func sweepIdle(pinsReady: Bool, now: Date = Date()) {
         if let last = lastSweep, now.timeIntervalSince(last) < 60 { return }
         guard pinsReady else { return }
@@ -576,9 +488,6 @@ final class AppModel {
         }
     }
 
-    /// Like the desktop's project grouping: checkouts of one repository
-    /// share a group (named for its representative), project-less sessions
-    /// group per device. Groups and rows keep the incoming recency order.
     private static func projectGroups(_ rows: [SessionRow], _ vms: [SessionRowVM], projects: [ProjectView]) -> [ProjectGroupVM] {
         let byId = Dictionary(projects.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
         var groups: [ProjectGroupVM] = []
@@ -606,8 +515,6 @@ final class AppModel {
 
     static func status(_ i: ChatIndicator) -> SessionRowVM.Status {
         switch i {
-        // Waiting is drawn exactly as Working (`SessionRowVM.waiting` tells
-        // them apart).
         case .working, .waiting: .working
         case .awaitingInput: .awaiting
         case .errored: .errored
@@ -622,7 +529,6 @@ final class AppModel {
             title: r.title,
             projectName: r.project?.name ?? r.deviceName ?? "No project",
             hasProject: r.project != nil,
-            // Project-less sessions tone like the desktop's "home" tile.
             colorIndex: Int(r.project?.colorIndex ?? projectColorIndex(spacePath: "home")),
             harness: r.harness,
             branch: r.branch,
@@ -668,8 +574,6 @@ final class AppModel {
     }
 
 
-    // MARK: Writes
-
     private func attempt(_ what: String, _ body: () throws -> Void) {
         do { try body() } catch { NSLog("\(what) failed: \(error)") }
     }
@@ -685,7 +589,6 @@ final class AppModel {
     }
     func unarchive(_ id: String) { attempt("unarchive") { try client?.unarchiveSession(chatId: id) } }
 
-    /// Activity's Sleep: asleep until `until`, on every device.
     func sleep(_ id: String, until: Date) {
         do {
             try client?.sleepSession(chatId: id, untilMs: Int64((until.timeIntervalSince1970 * 1000).rounded()))
@@ -695,7 +598,6 @@ final class AppModel {
         }
     }
 
-    /// Activity's Wake: awake now.
     func wake(_ id: String) {
         do {
             try client?.sleepSession(chatId: id, untilMs: nil)
@@ -705,8 +607,6 @@ final class AppModel {
         }
     }
 
-    /// Stop waiting on the background process its agent said it waits on
-    /// (asked of the chat's host): its turn then reads as finished.
     func stopWaiting(_ id: String) {
         guard let client else { return }
         Task { @MainActor in
@@ -723,17 +623,14 @@ final class AppModel {
         let window = UIApplication.shared.connectedScenes.compactMap { ($0 as? UIWindowScene)?.keyWindow }.first
         Toast.show(text, in: window)
     }
-    /// Permanently: the row on every device (a Cloud chat's machine too).
     func delete(_ id: String) { attempt("delete") { try client?.deleteSession(chatId: id) } }
     func move(_ id: String, toSection section: String?) { attempt("assign") { try client?.assignSection(chatId: id, sectionId: section) } }
     func movePin(_ id: String, after: String?, before: String?) {
         attempt("move pin") { try client?.movePin(chatId: id, after: after, before: before) }
     }
-    /// Pin between neighbours (`nil` at either end), as a drop into Pinned does.
     func pin(_ id: String, after: String?, before: String?) {
         attempt("pin") { try client?.pinSessionAt(chatId: id, after: after, before: before) }
     }
-    /// Move into a section between its members (`nil` at either end).
     func place(_ id: String, inSection section: String, after: String?, before: String?) {
         attempt("assign") { try client?.placeSession(chatId: id, sectionId: section, after: after, before: before) }
     }
@@ -742,8 +639,6 @@ final class AppModel {
     func createSection(_ name: String) { attempt("section") { _ = try client?.createSection(name: name) } }
     func rename(_ id: String, _ title: String) { attempt("rename") { try client?.renameSession(chatId: id, title: title) } }
     func markSeen(_ id: String) { attempt("seen") { try client?.markSeen(chatId: id) } }
-
-    // MARK: Sessions
 
     func sessionSource(_ chatId: String) -> SessionSource? {
         guard let client else { return nil }
@@ -756,25 +651,15 @@ final class AppModel {
         }
     }
 
-    // MARK: Companions (side chats, subagents)
-
-    /// A session's side chats, newest first (the chats its agent delegated
-    /// to are its subagents, not side chats).
     func sideChats(of chatId: String) -> [SessionRowVM] {
         (client?.childSessions(parentId: chatId) ?? []).filter { !$0.archived && !$0.delegated }.map(Self.vm)
     }
 
-    /// A session's subagents: those its agent spawned (its open transcript),
-    /// then the chats it delegated to.
     func sessionSubagents(_ chatId: String) -> [SubagentRow] {
         guard let client, !chatId.contains("--sub--") else { return [] }
         return (client.session(chatId: chatId) ?? (try? client.openSession(chatId: chatId)))?.subagents() ?? []
     }
 
-    /// Side chats started here that nothing has been sent in yet: closed
-    /// unused, they go (the desktop only writes one at its first send).
-    /// Kept across launches, so one left open when the app was killed goes
-    /// too.
     private(set) var freshSideChats = Set(UserDefaults.standard.stringArray(forKey: "freshSideChats") ?? []) {
         didSet { UserDefaults.standard.set(Array(freshSideChats), forKey: "freshSideChats") }
     }
@@ -783,8 +668,6 @@ final class AppModel {
         freshSideChats.remove(id)
     }
 
-    /// Fresh side chats nobody has open: empty a minute on, they go; one
-    /// that got a message (from any device) is just a side chat now.
     private func sweepFreshSideChats() {
         let now = Int64(Date().timeIntervalSince1970 * 1000)
         for id in freshSideChats {
@@ -798,7 +681,6 @@ final class AppModel {
         }
     }
 
-    /// A fresh side chat under `parentId`; nil when it couldn't be made.
     func createSideChat(parentId: String) -> String? {
         do {
             let id = try client?.createSideChat(parentId: parentId)
@@ -811,7 +693,6 @@ final class AppModel {
         }
     }
 
-    /// Fork `sourceId` into a side chat (its host copies the conversation).
     func forkSideChat(sourceId: String) async throws -> String {
         guard let client else { throw CoreError.Closed }
         let id = try await client.forkSideChat(sourceId: sourceId)
@@ -819,9 +700,6 @@ final class AppModel {
         return id
     }
 
-    // MARK: New session
-
-    /// Who's signed in, by name (never the WorkOS user / org ids).
     var accountName: String {
         if isDemo { return "Demo" }
         guard client != nil else { return "Signed out" }
@@ -835,8 +713,6 @@ final class AppModel {
         return [p.name != nil ? p.email : nil, p.orgName].compactMap { $0 }.joined(separator: " · ").nonEmpty ?? "Zeron account"
     }
 
-    /// Logins from before profiles were saved: recover the org name (the
-    /// user's name comes back at the next sign-in).
     private func backfillProfile() {
         guard case let .workOs(_, orgId, tokens)? = Credentials.stored(), AccountProfile.load().orgName == nil else { return }
         let edge = Self.edgeURL
@@ -852,8 +728,6 @@ final class AppModel {
     }
 
     @MainActor var projectOptions: [ProjectOption] {
-        // A Cloud project runs only on Cloud: hidden when this account isn't
-        // offered Cloud (or no longer is).
         rawProjects.filter { !$0.isCloud || isDemo || cloud.available }.map { ProjectOption(id: $0.id, name: $0.name, path: $0.path, device: $0.deviceId, deviceName: $0.deviceName ?? deviceName($0.deviceId), online: $0.deviceOnline, git: $0.gitDetected, groupKey: $0.groupKey, groupName: $0.groupName, colorIndex: Int($0.colorIndex), isCloud: $0.isCloud, githubRepo: $0.githubRepo) }
     }
 
@@ -861,7 +735,6 @@ final class AppModel {
         (client?.executionDevices() ?? []).map { HostOption(id: $0.id, name: $0.name, online: $0.online) }
     }
 
-    /// A device's name; never its id.
     func deviceName(_ id: String) -> String {
         client?.devices().first { $0.id == id }?.name ?? "Unknown device"
     }
@@ -877,20 +750,14 @@ final class AppModel {
         return out
     }
 
-    /// A Cloud chat created whose first message didn't go out yet.
     private var unsentCloudChat: (key: String, chatId: String)?
 
-    /// The agents Cloud runs: every built-in one (mirrors
-    /// `zeron_proto::CLOUD_HARNESSES`).
     static let cloudHarnesses = [
         "claude-code", "codex", "cursor", "devin", "grok", "hermes", "fx", "pi", "opencode", "antigravity", "muse",
     ]
 
-    /// Cloud's models, as the edge lists them (no computer or Cloud machine
-    /// is asked).
     func cloudModels() async -> [ModelChoice] {
         guard let client else { return [] }
-        // One request per agent, all at once; the list keeps the agents' order.
         let lists = await withTaskGroup(of: (Int, [ModelChoice]).self) { group in
             for (i, h) in Self.cloudHarnesses.enumerated() {
                 group.addTask {
@@ -934,19 +801,11 @@ final class AppModel {
         return refs.sorted { $0.current && !$1.current }.map(\.name)
     }
 
-    /// A session on its own Cloud machine in `draft.projectId` (a Cloud
-    /// project, or any project whose repository Cloud reaches): the edge
-    /// mints the machine, then the first message is sent as usual — it
-    /// waits in the chat until the machine is up.
     @MainActor
     func createCloudSession(draft: NewSessionDraft, text: String, images: [StagedImage]) async throws -> String {
         guard let client, let spaceId = draft.projectId else { throw CoreError.Closed }
         let config = ChatConfig(harness: draft.harness, model: draft.model, reasoning: draft.effort, modelOptions: [:], sandbox: .workspaceWrite)
-        // A retry after a failed first send reuses that chat (and machine)
-        // instead of starting a second one.
         let chatId: String
-        // Only while nothing the chat was made with changed (its project,
-        // branch, provider, model): otherwise that's a different chat.
         let key = "\(spaceId)|\(draft.branch ?? "")|\(draft.harness)|\(draft.model ?? "")"
         if let unsent = unsentCloudChat, unsent.key == key, client.sessionRow(chatId: unsent.chatId) != nil {
             chatId = unsent.chatId
@@ -962,21 +821,15 @@ final class AppModel {
         return chatId
     }
 
-    /// Branches of a Cloud project's repository (GitHub's, through Cloud).
     func cloudBranches(repo: String) async -> [String] {
         (try? await client?.githubBranches(repo: repo)) ?? []
     }
 
-    /// The worktree a new session starts in. Only a git project can make one:
-    /// the pick outlives a switch to a plain folder (where its chip is hidden)
-    /// and the host would refuse the run, so there it's left for the next git
-    /// project rather than sent.
     static func worktreeSpec(draft: NewSessionDraft, project: ProjectView?) -> WorktreeSpec? {
         guard draft.worktree, let project, project.gitDetected else { return nil }
         return WorktreeSpec(repoPath: project.path, base: draft.branch ?? "HEAD", spaceId: project.id)
     }
 
-    /// Create the chat, open it, and send the first message.
     func createSession(draft: NewSessionDraft, text: String, images: [StagedImage]) -> String? {
         guard let client else { return nil }
         let target: SessionTarget
@@ -1007,7 +860,6 @@ extension StagedImage {
     var outgoing: OutgoingAttachment { OutgoingAttachment(name: name, mimeType: "image/jpeg", data: data) }
 }
 
-/// Core events arrive on Rust runtime threads; hop to main.
 private final class ListenerBridge: ClientListener, @unchecked Sendable {
     weak var app: AppModel?
 
@@ -1017,8 +869,6 @@ private final class ListenerBridge: ClientListener, @unchecked Sendable {
         DispatchQueue.main.async { [weak self] in self?.app?.handle(event) }
     }
 }
-
-// MARK: - Credential persistence (Keychain)
 
 extension Credentials {
     var isDemo: Bool {
@@ -1105,8 +955,6 @@ enum Keychain {
     }
 }
 
-/// Display identity of the signed-in account (Keychain, next to the
-/// credentials): the client itself only knows ids.
 struct AccountProfile: Codable {
     var name: String?
     var email: String?

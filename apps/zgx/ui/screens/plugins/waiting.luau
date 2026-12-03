@@ -1,49 +1,29 @@
 --!strict
--- What's waiting for you to allow it, said in the window's corner: a plugin
--- (new, or changed since you allowed it) and someone else's template.
---
--- Each notice follows the host's lists, never an event: it's up while the
--- plugin waits and goes however that ends, wherever you decided. Loading the
--- scripts again, or launching, asks the same and shows the same. Put away
--- with its ×, it stays away, this run and the next, until that plugin changes;
--- the Plugins page (or the Templates page) still has its Review.
---
--- Review only opens the consent window (the host's, on its own, which alone
--- can allow anything: src/plugins/consent.rs). Nothing here allows anything.
 
 local toast = require("@ds/toast")
 local plugins = require("@app/screens/plugins/state")
 local templates = require("@app/screens/templates/state")
 local mcp = require("@account/mcp")
 
--- What you put away, by the notice's key (a plugin's holds its hash, so a
--- changed one speaks again).
 local dismissed = ui.persist("dismissed", {} :: { [string]: boolean })
 
--- (Wrapped so each calls what the module holds as it's pressed.)
 toast.action("plugins.review", function(id: string)
 	plugins.review(id)
 end)
 toast.action("templates.review", function(name: string)
 	templates.review(name)
 end)
--- (What an agent asked of the MCP servers: answered in Settings → MCP.)
 toast.action("mcp.review", function(_id: string)
 	require("@app/screens/shell/route").settings("mcp")
 end)
 
 type Kind = {
-	-- Which toasts are this kind's (`toast.sync`).
 	group: string,
-	-- How its notices' keys start.
 	prefix: string,
-	-- Whether its list can be believed yet.
 	ready: () -> boolean,
-	-- What's waiting now: `{ key, name, value }`.
 	waiting: () -> { any },
 	review: string,
 	body: Message?,
-	-- Its notice's title, when not "… is waiting for you".
 	title: ((it: any) -> Message)?,
 }
 
@@ -74,7 +54,6 @@ local KINDS: { Kind } = {
 		waiting = function(): { any }
 			local out = {}
 			for _, p in templates.pending:get() do
-				-- (Not one whose window opened as it came: you've just seen it.)
 				if not p.here then
 					table.insert(out, { key = `template:{p.pending}`, name = p.name, value = p.pending })
 				end
@@ -112,7 +91,6 @@ local KINDS: { Kind } = {
 	},
 }
 
--- What each kind's notices are now, from what's waiting and not put away.
 local function notices(kind: Kind, left: { any }): { toast.Toast }
 	local out: { toast.Toast } = {}
 	for _, it in left do
@@ -145,8 +123,6 @@ for _, kind in KINDS do
 	end)
 end
 
--- What you put away with its ×: remembered. What isn't waiting any more is
--- forgotten (allowed, then changed again, it speaks again).
 ui.effect(function()
 	local put = toast.put_away:get()
 	local before = dismissed:peek()
@@ -159,7 +135,6 @@ ui.effect(function()
 				end
 			end
 		else
-			-- (Its list not known yet: it keeps what it had.)
 			for key in before do
 				if string.sub(key, 1, #kind.prefix) == kind.prefix then
 					after[key] = true

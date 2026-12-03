@@ -182,7 +182,6 @@ export function App() {
     return issues().find((item) => item.id === id) ?? null;
   });
 
-  // Handle browser back/forward navigation across admin pages
   onSettled(() => {
     const onPopState = () => {
       setActivePage(resolveAdminPage(window.location.pathname));
@@ -191,7 +190,6 @@ export function App() {
     return () => window.removeEventListener("popstate", onPopState);
   });
 
-  // Initial /api/me check
   onSettled(() => {
     let active = true;
     fetchMe()
@@ -215,7 +213,6 @@ export function App() {
     };
   });
 
-  // Debounce searchDraft -> filters.q
   createEffect(
     () => searchDraft(),
     (draft) => {
@@ -227,7 +224,6 @@ export function App() {
     },
   );
 
-  // Sync URL query params without polluting browser history
   createEffect(
     () => ({ f: filters(), id: selectedId(), authed: isAuthenticated(), page: activePage() }),
     ({ f, id, authed, page }) => {
@@ -253,7 +249,6 @@ export function App() {
     },
   );
 
-  // Load summary stats when range or refreshTick changes
   createEffect(
     () => ({
       authed: isAuthenticated(),
@@ -280,7 +275,6 @@ export function App() {
     },
   );
 
-  // Load issue ledger when filters or refreshTick changes
   createEffect(
     () => ({
       authed: isAuthenticated(),
@@ -320,7 +314,6 @@ export function App() {
     },
   );
 
-  // Load inspected issue detail when selectedId or refreshTick changes
   createEffect(
     () => ({
       authed: isAuthenticated(),
@@ -426,12 +419,10 @@ export function App() {
     rowEl?.scrollIntoView({ block: "nearest" });
   };
 
-  // Global keyboard shortcuts (Linear / Sentry cadence)
   onSettled(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (!isAuthenticated()) return;
 
-      // ⌘K / Ctrl+K toggles command menu from anywhere
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
         setShortcutsOpen(false);
@@ -492,7 +483,6 @@ export function App() {
     return () => window.removeEventListener("keydown", onKeyDown);
   });
 
-  // Contextual sub-navigation rendered under Errors in AppShell
   const errorsSubNav = createMemo<ShellSubNavItem[]>(() => {
     const s = stats();
     const curStatus = filters().status;

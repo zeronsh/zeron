@@ -1,18 +1,3 @@
--- An emoji picker: a search over every emoji (by name and keyword, in
--- English and Chinese), what you picked lately, then each kind in turn
--- (smileys, people, nature, food, travel, activities, objects, symbols,
--- flags) in one grid that scrolls, its tabs following the scroll and
--- jumping to a kind. People and hands take the skin tone chosen beside the
--- search. At its foot, the emoji under the pointer (or the one chosen) and
--- its name, large enough to see.
---
---   EmojiPicker { value = chosen, on_pick = function(e) … end,
---     recents = ui.persist("emoji_recents", {}), tone = ui.persist("emoji_tone", 0) }
---
--- Enter in the search picks its first match. The catalog (ds/emoji_data,
--- Unicode's emoji-test with CLDR keywords) is read the first time a picker
--- is made.
-
 local data = require("@self/emoji_data")
 local locale = require("@self/locale")
 local Icon = require("@self/icon")
@@ -20,22 +5,16 @@ local SearchField = require("@self/search_field")
 local Rail = require("@self/rail")
 
 export type Props = {
-	-- The emoji chosen now (ringed in the grid, shown at the foot).
 	value: State<string?>?,
 	on_pick: (emoji: string) -> (),
-	-- What was picked lately, most recent first (the picker adds to it).
 	recents: State<{ string }>?,
-	-- The skin tone: 0 none (the yellow), 1 to 5 light to dark.
 	tone: State<number>?,
-	-- Emoji across a row, and how tall the grid stands.
 	columns: number?,
 	height: number?,
 	autofocus: boolean?,
 	id: string?,
 }
 
--- A cell (the emoji's square), the type size of its glyph, a kind's
--- heading, and how many recents are kept (two rows' worth at most).
 local CELL = 38
 local GLYPH = 24
 local HEAD = 28
@@ -54,15 +33,11 @@ local KINDS: { { id: string, icon: Icon.Name } } = {
 	{ id = "flags", icon = "flag" },
 }
 
--- The skin tones' modifiers (U+1F3FB..U+1F3FF), and the hand that shows
--- the one chosen.
 local TONES = { 0x1F3FB, 0x1F3FC, 0x1F3FD, 0x1F3FE, 0x1F3FF }
 local HAND = "✋"
 
 type Entry = { e: string, name: string, words: string, tone: boolean, kind: string }
 
--- The catalog, read once for every picker: each kind's emoji, every one by
--- its emoji (a recent's name), and what a search reads.
 local catalog: { kinds: { { id: string, list: { Entry } } }, by: { [string]: Entry }, all: { Entry } }? = nil
 local function read(): typeof(catalog :: any)
 	if catalog then
@@ -92,8 +67,6 @@ local function read(): typeof(catalog :: any)
 	return out
 end
 
--- An emoji in a tone: the modifier after its first code point (a
--- presentation selector there goes: the modifier implies it).
 local function toned(entry: Entry, tone: number): string
 	if tone < 1 or tone > 5 or not entry.tone then
 		return entry.e
@@ -111,13 +84,10 @@ local function toned(entry: Entry, tone: number): string
 	return utf8.char(table.unpack(out))
 end
 
--- The words a name is shown in: its first letter up ("Grinning face").
 local function title(name: string): string
 	return (string.gsub(name, "^%l", string.upper))
 end
 
--- The emoji a search finds, best first: a name starting with it, then a
--- word of the name or a keyword starting with it, then any that hold it.
 local function search(query: string): { Entry }
 	local q = string.lower((string.gsub(query, "^%s*(.-)%s*$", "%1")))
 	local first, word, any = {}, {}, {}
@@ -152,8 +122,6 @@ return ui.component(function(props: Props): Node
 	local toning = ui.use_state(false)
 	local offset = ui.use_state(0)
 	local seen = ui.use_state(props.height or 232)
-	-- A cell's side: the grid's width shared by its columns (CELL until it
-	-- has one), so a row fills it edge to edge.
 	local cell_side = ui.use_state(CELL)
 
 	local function pick(entry: Entry)
@@ -169,9 +137,6 @@ return ui.component(function(props: Props): Node
 		props.on_pick(e)
 	end
 
-	-- The grid as rows: each kind's heading, then its emoji a row at a
-	-- time; a search's matches under one heading. A row's key says what it
-	-- holds (and in which tone), so a row whose emoji change is made anew.
 	local rows = ui.computed(function(): { Row }
 		local out: { Row } = {}
 		local t = tone:get()
@@ -224,7 +189,6 @@ return ui.component(function(props: Props): Node
 		end
 		return sum
 	end)
-	-- Where each kind's heading starts, for the tabs.
 	local tops = ui.computed(function(): { [string]: number }
 		local out: { [string]: number } = {}
 		local y = 0
@@ -237,8 +201,6 @@ return ui.component(function(props: Props): Node
 		end
 		return out
 	end)
-	-- The kind the grid shows now: the last whose heading is at or above
-	-- its top.
 	local function current(): string?
 		local at = offset:get() + 1
 		local best, best_y = nil, -1
@@ -356,7 +318,6 @@ return ui.component(function(props: Props): Node
 		Rail { offset = offset, extent = function(): number
 			return total:get()
 		end, view = seen, id = if props.id then `{props.id}-rail` else nil },
-		-- Nothing found: says so, where the grid was.
 		ui.show(function(): boolean
 			return #rows:get() == 0
 		end, ui.column {
@@ -373,8 +334,6 @@ return ui.component(function(props: Props): Node
 		}),
 	}
 
-	-- The tabs: a kind's glyph each, the one the grid shows lit; a click
-	-- scrolls to it. (Away while searching: the matches are one list.)
 	local tabs: { Node } = {}
 	for _, k in KINDS do
 		local function lit(): boolean
@@ -414,8 +373,6 @@ return ui.component(function(props: Props): Node
 		)
 	end
 
-	-- The tone: a hand in it beside the search; pressed, the six to choose
-	-- from in the search's place.
 	local function hand(t: number): string
 		return toned({ e = HAND, name = "", words = "", tone = true, kind = "" }, t)
 	end
@@ -510,8 +467,6 @@ return ui.component(function(props: Props): Node
 		},
 	})
 
-	-- The foot: the emoji under the pointer, else the one chosen, and its
-	-- name.
 	local function featured(): (string?, string?)
 		local h = hovered:get()
 		local cat = read()
@@ -520,7 +475,6 @@ return ui.component(function(props: Props): Node
 		end
 		local v = value:get()
 		if v then
-			-- (A toned one's name is its base's.)
 			for _, entry in cat.all do
 				if entry.e == v or toned(entry, tone:get()) == v then
 					return v, title(entry.name)

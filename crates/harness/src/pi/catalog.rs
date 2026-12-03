@@ -23,8 +23,6 @@ pub(super) async fn models(process: &mut Process) -> Result<Vec<Model>, HarnessE
     for model in data["models"].as_array().into_iter().flatten() {
         let provider = string(model, "provider");
         let id = string(model, "id");
-        // Pi can list a model it then refuses (an extension that hides it a
-        // moment after startup). Skip that model; a broken process aborts.
         if let Err(error) = process
             .try_query(
                 json!({"type":"set_model","provider":provider,"modelId":id}),
@@ -62,9 +60,6 @@ pub(super) async fn models(process: &mut Process) -> Result<Vec<Model>, HarnessE
         _ => Ok(result),
     }
 }
-/// A Pi provider's name as people say it. Pi reports only its id
-/// (`openai-codex`); a provider not listed here reads as its id in words
-/// (`foo-bar` → `Foo Bar`).
 pub(crate) fn provider_name(id: &str) -> String {
     let known = match id {
         "openai-codex" => "Codex",
@@ -196,7 +191,6 @@ mod tests {
         assert_eq!(provider_name("openai-codex"), "Codex");
         assert_eq!(provider_name("opencode"), "OpenCode");
         assert_eq!(provider_name("github-copilot"), "Copilot");
-        // Unknown: the id in words, never empty.
         assert_eq!(provider_name("my-local_llm"), "My Local Llm");
         assert_eq!(provider_name("ollama"), "Ollama");
     }

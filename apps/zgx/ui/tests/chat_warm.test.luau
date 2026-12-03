@@ -1,12 +1,3 @@
--- A new chat's agent started while its first message is still being written
--- (screens/chat/warm): only by the person's own new chat or keys, never a
--- page merely shown or an existing chat; the send takes it, under its id;
--- and leaving, clearing or writing elsewhere ends it. Never for a chat on
--- another device, on Cloud, or in a worktree made as it's sent. On
--- ui/chat_fixture.luau, which notes `warm:<new|chat>:<open|typed>`,
--- `warm_ask:<id>|<model>|<cwd>|<device>`, `warm_taken:<id>`, `unwarm:…` and
--- `warm_cleared:…`.
-
 local BOX = 'role:textbox "Message"'
 
 local function settle(app: any)
@@ -24,7 +15,6 @@ local function fresh(): any
 	return app
 end
 
--- The ids warm starts were asked under, in order.
 local function warm_ids(app: any): { string }
 	local ids = {}
 	for id in string.gmatch(calls(app), "warm_ask:([%w%-]+)|") do
@@ -55,13 +45,10 @@ local function pick(app: any, row: string, option: string)
 	settle(app)
 end
 
--- A new chat in the project's own folder (a new worktree is made as a chat
--- is sent: nothing to start in before).
 local function local_checkout(app: any)
 	app:command("go_home")
 	settle(app)
 	pick(app, "Checkout", "Local checkout Work in")
-	-- (A chat shown between, so the next new chat is an arrival.)
 	app:command("go_s2")
 	settle(app)
 end
@@ -96,12 +83,9 @@ test("typing into a new chat warms it, and the send goes into that agent, as typ
 	expect(#ids).to_be(1)
 	app:key("Enter")
 	settle(app)
-	-- (Made with the warm start's id, not one of its own, and its message
-	-- what was typed.)
 	expect(calls(app)).to_contain(`warm_taken:{ids[1]}`)
 	expect(calls(app)).to_contain(`send:{ids[1]}:Fix the parser`)
 	expect(calls(app)).never.to_contain("unwarm:")
-	-- One agent for the whole draft: renewed, never restarted per key.
 	expect(#warm_ids(app)).to_be(1)
 end)
 
@@ -158,7 +142,6 @@ test("a cleared draft is handed to the host to stop, and typing again asks again
 	local before = count(app, "warm_ask:")
 	app:type(BOX, "y")
 	settle(app)
-	-- (The host may have stopped it meanwhile: asked again at once.)
 	expect(count(app, "warm_ask:") > before).to_be(true)
 end)
 
@@ -179,7 +162,6 @@ test("a change of model while it waits starts another with it", function()
 	end
 	expect(models[first]).to_be(true)
 	expect(models[other]).to_be(true)
-	-- (The same id: one new chat, its agent replaced.)
 	expect(#warm_ids(app)).to_be(1)
 end)
 
@@ -200,7 +182,6 @@ test("a new chat that will run on another device starts nothing early", function
 	pick(app, "Checkout", "Local checkout Work in")
 	app:type(BOX, "On the box")
 	settle(app)
-	-- (Typed into a local checkout there: only the device keeps it cold.)
 	expect(calls(app)).to_contain("refs:/srv/borealis:box")
 	expect(calls(app)).never.to_contain("warm_ask:")
 end)

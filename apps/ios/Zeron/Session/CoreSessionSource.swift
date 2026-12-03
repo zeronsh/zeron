@@ -1,7 +1,5 @@
 import UIKit
 
-/// A live session backed by the Rust core. The transcript flows Rust→Rust
-/// (`TranscriptView.attach`); this maps the composer-facing state.
 final class CoreSessionSource: SessionSource {
     private(set) var chrome = SessionChrome()
     var onChange: (() -> Void)?
@@ -14,18 +12,11 @@ final class CoreSessionSource: SessionSource {
     private var hostDevice = "" {
         didSet { if hostDevice != oldValue { connectVisuals() } }
     }
-    /// Between turns, on a host that switches providers, the model menu
-    /// offers the other providers too.
     private var canSwitchProvider = false
     private var hostSwitchesProviders = false
     private var turnRunning = false
-    /// The host's providers, read ahead: a menu whose top level waits on the
-    /// host doesn't open until it answers.
     private var hostHarnesses: [HarnessInfo] = []
     private var harnessesDevice = ""
-    /// What a chat with no model of its own runs: its host's default (the
-    /// catalog's first model), by "device|harness". Seeded from the built-in
-    /// list so the chip never shows a bare provider name, then the host's.
     private var defaultModels: [String: ModelPickerRow] = [:]
     private var defaultModelsLoading: Set<String> = []
     private weak var engine: TranscriptView?
@@ -47,7 +38,6 @@ final class CoreSessionSource: SessionSource {
         handle.setViewAttached(attached: true)
     }
 
-    /// Agent visuals load their scripts from the chat's host device.
     private func connectVisuals() {
         guard let engine, !hostDevice.isEmpty else { return }
         engine.setVisualSource(client: client, deviceId: hostDevice, pixelScale: Float(max(2, UITraitCollection.current.displayScale)))
@@ -72,8 +62,6 @@ final class CoreSessionSource: SessionSource {
         hostDevice = c.host.deviceId
         hostSwitchesProviders = c.host.capabilities.providerSwitch
         turnRunning = c.live.turnRunning
-        // Not mid-turn, and not while a message is still on its way (its
-        // turn is about to start on the current provider).
         let sendPending = c.sendState == .sending || c.sendState == .queued
         canSwitchProvider = hostSwitchesProviders && !turnRunning && !sendPending
         if canSwitchProvider, harnessesDevice != hostDevice {
@@ -83,7 +71,6 @@ final class CoreSessionSource: SessionSource {
                 guard let self else { return }
                 let list = await self.client.listHarnesses(deviceId: device)
                 guard self.hostDevice == device else { return }
-                // Nothing back (offline, slow): ask again on the next refresh.
                 guard !list.isEmpty else {
                     self.harnessesDevice = ""
                     return
@@ -95,7 +82,6 @@ final class CoreSessionSource: SessionSource {
         var next = SessionChrome()
         next.title = c.title
         let project = row?.project?.name ?? "No project"
-        // A Cloud chat's machine is "Cloud", not its own device name.
         let hostName = row?.isCloud == true ? row?.deviceName : c.host.name
         next.subtitle = hostName.map { "\(project) @ \($0)" } ?? project
         next.running = c.live.turnRunning && c.live.canInterrupt
@@ -131,13 +117,8 @@ final class CoreSessionSource: SessionSource {
         } else if c.sendState == .failed {
             next.banner = .notDelivered
         } else if app?.connectivity?.state == .offline, c.sendState != nil {
-            // This phone has no network: it can't know whether the host is there, and
-            // the send waits on the network first. Saying the host is offline blamed it.
             next.banner = .offline
         } else if c.sendState == .queued {
-            // A Cloud chat's message waits for its machine to start, wake or
-            // update first — the transcript's setup step says so (the core
-            // follows the machine's stage), as on the desktop.
             if row?.isCloud != true {
                 next.banner = .failed("\(c.host.name ?? "Host") is offline — will send when it's back")
             }
@@ -149,7 +130,6 @@ final class CoreSessionSource: SessionSource {
             next.banner = .reconnecting(in: max(1, Int((retry - Int64(Date().timeIntervalSince1970 * 1000)) / 1000)))
         }
         next.uploadProgress = c.transferProgress
-        // Working state is shown at the transcript tail (layout engine), not here.
         if let input = c.openInput {
             next.questions = (input.requestId, input.questions.map {
                 SessionChrome.Question(id: $0.id, header: $0.header, text: $0.question, options: $0.options, multiSelect: $0.multiSelect, prefill: $0.prefill, multiline: $0.multiline)
@@ -177,7 +157,6 @@ final class CoreSessionSource: SessionSource {
         }
     }
 
-    /// False when the core refused the message (it stays in the composer).
     @discardableResult
     func send(text: String, images: [StagedImage], mode: DeliveryMode) -> Bool {
         do {
@@ -188,7 +167,6 @@ final class CoreSessionSource: SessionSource {
             sendFailure = nil
             return true
         } catch {
-            // Kept across refreshes (which rebuild the chrome) until the next send.
             sendFailure = "Couldn't send: \(error)"
             refresh()
             return false
@@ -207,20 +185,16 @@ final class CoreSessionSource: SessionSource {
 
     func queueAction(_ id: String, _ action: QueueAction) {
         switch action {
-        // Steers text into the live turn (never interrupts it); only
-        // attachment rows stop the turn to send.
         case .sendNow: Task { _ = try? await handle.deliverQueuedNow(id: id) }
         case .remove: Task { _ = try? await handle.removeQueued(id: id) }
         case .moveUp: _ = try? handle.moveQueuedBy(id: id, delta: -1)
         case .moveDown: _ = try? handle.moveQueuedBy(id: id, delta: 1)
-        case .edit: break // Driven by the view: beginEdit / finishEdit.
+        case .edit: break
         }
     }
 
     private var lease: QueueEditLease?
     private var renewal: Task<Void, Never>?
-    /// The row as it was when the edit began: the composer only edits its
-    /// visible text, the rest (Appshot context, attachment trailer) rides along.
     private var editBase: (raw: String, visible: String)?
 
     func beginEdit(_ id: String) async -> String? {
@@ -248,20 +222,15 @@ final class CoreSessionSource: SessionSource {
         self.lease = nil
         var body = text
         if let edited = text, let base {
-            // Unchanged: release the row as it was (a commit would drop what
-            // the composer never showed).
             body = edited == base.visible ? nil : Self.replacingVisible(in: base.raw, visible: base.visible, with: edited)
         }
         _ = await handle.finishQueuedEdit(lease: lease, action: body == nil ? .cancel : .commit, text: body)
     }
 
-    /// The row's raw text with its visible part replaced, keeping the hidden
-    /// context after it. Blank edits stay blank (the host removes the row).
     static func replacingVisible(in raw: String, visible: String, with edited: String) -> String {
         if edited.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || raw == visible { return edited }
         let body = raw.drop(while: \.isWhitespace)
         if body.hasPrefix(visible) { return edited + body.dropFirst(visible.count) }
-        // Attachment-only rows show a placeholder: all of the raw text is context.
         return body.isEmpty ? edited : edited + "\n\n" + body
     }
 
@@ -274,7 +243,6 @@ final class CoreSessionSource: SessionSource {
         let harness = row.harness ?? "claude-code"
         switch id {
         case "model":
-            // The picker sheet takes the tap (see `modelPicker`).
             return nil
         case "effort":
             return UIMenu(title: "Reasoning effort", children: [UIDeferredMenuElement { [weak self] done in
@@ -315,7 +283,6 @@ final class CoreSessionSource: SessionSource {
             }
         }
         #if DEBUG
-        // Screenshots: `-all-providers` offers every agent there is.
         if ProcessInfo.processInfo.arguments.contains("-all-providers") {
             tabs = [tabs[0]] + ["claude-code", "codex", "opencode", "cursor", "devin", "grok", "hermes", "fx", "pi", "antigravity", "muse"]
                 .filter { $0 != harness }
@@ -327,17 +294,13 @@ final class CoreSessionSource: SessionSource {
             : hostSwitchesProviders ? nil
             : "This computer needs a newer Zeron to switch provider."
         let host = row.isCloud ? (name: "Cloud", symbol: "cloud") : (name: app?.deviceName(hostDevice) ?? "This computer", symbol: "desktopcomputer")
-        // No model of its own: it runs the default, so that's the one ticked.
         let current = row.model ?? defaultModel(for: row)?.id
         return ModelPickerViewController.sheet(tabs: tabs, harness: harness, model: current, host: host, note: note) { [weak self] pickedHarness, model in
             guard let self else { return }
-            // Re-checked at the pick: a turn may have started since the
-            // sheet opened with other providers' tabs.
             if pickedHarness != (self.app?.row(self.chatId)?.harness ?? harness), !self.canSwitchProvider { return }
             self.setConfig {
                 if pickedHarness != $0.harness {
                     $0.harness = pickedHarness
-                    // The old provider's effort and options don't carry over.
                     $0.reasoning = nil
                     $0.modelOptions = [:]
                 }
@@ -346,8 +309,6 @@ final class CoreSessionSource: SessionSource {
         }
     }
 
-    /// The chat's provider, where it runs: Cloud's account for a Cloud chat,
-    /// else the computer hosting it.
     func signInTarget() -> AgentAccountsViewController.Target? {
         guard let row = app?.row(chatId) else { return nil }
         let harness = row.harness ?? "claude-code"
@@ -358,9 +319,6 @@ final class CoreSessionSource: SessionSource {
         return .device(id: hostDevice, name: app.deviceName(hostDevice), harness: harness, label: row.harnessLabel ?? HarnessNames.label(harness))
     }
 
-    /// The model a chat without one runs: the host's default for its
-    /// provider. The built-in list answers at once; the host's (or Cloud's)
-    /// own list replaces it when it arrives.
     private func defaultModel(for row: SessionRow) -> ModelPickerRow? {
         let harness = row.harness ?? "claude-code"
         let key = "\(hostDevice)|\(harness)"
@@ -380,11 +338,7 @@ final class CoreSessionSource: SessionSource {
         return defaultModels[key]
     }
 
-    /// The providers a chat on this host can move to: Cloud runs Claude
-    /// Code and Codex; a computer, the agents it offers.
     private func providers(cloud: Bool) -> [HarnessInfo] {
-        // A computer offers what it reports; until it has, only the current
-        // provider (a built-in guess could offer one it doesn't have).
         cloud
             ? fallbackHarnesses().filter { AppModel.cloudHarnesses.contains($0.id) }
             : hostHarnesses.filter(\.offered)
@@ -412,8 +366,6 @@ final class CoreSessionSource: SessionSource {
     }
 
     func loadImage(_ reference: String, into view: UIImageView) {
-        // Claim the view first: a slower load for a row it used to show
-        // must not land on top of this one.
         view.accessibilityIdentifier = reference
         if let hit = Self.images.object(forKey: reference as NSString) {
             view.image = hit

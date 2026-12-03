@@ -1,44 +1,8 @@
-//! ACP harness: spawns an Agent Client Protocol agent (JSON-RPC 2.0 over
-//! stdio, protocol v1) and maps its session updates onto [`AgentEvent`]s.
-//!
-//! KEPT ONLY for agents built ground-up on ACP: Grok ([`AcpHarness::grok`],
-//! `grok agent stdio`), Devin ([`AcpHarness::devin`], `devin acp`) and Hermes
-//! ([`AcpHarness::hermes`], `hermes acp`), fx ([`AcpHarness::fx`],
-//! `fx acp`) and Antigravity
-//! ([`AcpHarness::antigravity`], Google's `agy_acp_server`, installed from its
-//! pinned release archive). Pi, Claude, Codex and Cursor use native drivers
-//! ([`crate::ClaudeHarness`], [`crate::CodexHarness`], [`crate::CursorHarness`])
-//! after adapter-mediated ACP kept manufacturing done-status bugs the native
-//! wires don't have (turn-hold bookkeeping vs the CLI's own eager result).
-//!
-//! - `initialize` (protocolVersion 1, fs/terminal capabilities declined) →
-//!   `session/new`, or `session/load` with a fresh-session fallback when
-//!   resuming; replayed history during a load is dropped (the doc already
-//!   holds it).
-//! - `session/prompt` owns the turn: its response's `stopReason` ends the
-//!   turn (`cancelled` → Interrupted, `refusal` → Errored, else Completed).
-//! - `session/update` notifications normalize per [`normalize::map_update`].
-//! - Permission requests auto-accept with the agent's preferred allow option
-//!   in full access; an agent that honors other access modes (Antigravity)
-//!   is kept in its asking session mode and each permission is decided per
-//!   [`permission`]. Question-shaped requests block on the engine's input
-//!   bridge.
-//! - Steering: agents advertising `_session/steering` get mid-turn injection;
-//!   others queue steers and deliver them as the next `session/prompt` at the
-//!   turn boundary. The session stays parked between turns while the
-//!   steering mailbox lives.
-//! - Turn stop ([`crate::TurnControl::stop_turn`]): `session/cancel` settles
-//!   the prompt `cancelled`; the agent and its session take the next prompt.
-//! - Interrupt: `session/cancel`, escalating SIGTERM → SIGKILL; the stream
-//!   always ends with `Done { status: Interrupted }`.
-
 mod antigravity_eligibility;
 mod antigravity_paths;
 mod ccpa_thoughts;
 mod devin_models;
 mod hermes_names;
-/// How long Hermes's model names may take to read before the list goes
-/// out with ids.
 const HERMES_NAMING_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 mod normalize;
 mod permission;
@@ -78,118 +42,50 @@ use subagent_devin::DevinTracker;
 
 const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(120);
 const DEFAULT_MODEL_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(10);
-// The one-file server unpacks on launch. A local cold probe took 1.903s, but
-// slower disks need substantially more headroom than the generic 10s budget.
 const ANTIGRAVITY_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(90);
-/// Bound on one session control call (model / config option switch).
 const CONTROL_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
-/// `session/load`'s own budget, on top of the handshake's: it replays the
-/// whole transcript, which on a long chat takes far longer than the rest of
-/// setup. Past it the run errors and keeps the session for the next message:
-/// a slow load is no reason to give up the conversation's context.
 const SESSION_LOAD_TIMEOUT: Duration = Duration::from_secs(90);
-/// A stopped turn normally settles `cancelled` within moments. An agent still
-/// holding the prompt past this is wedged on the cancel (a tool that ignores
-/// it, a dead model stream): the turn is closed as stopped and the process
-/// retired, and the next message restores the session in a fresh one.
 const DEFAULT_STOP_TIMEOUT: Duration = Duration::from_secs(12);
 
-/// Per-agent configuration: which binary to spawn and what to tell the picker.
 struct AcpAgentSpec {
     id: HarnessId,
     display_name: &'static str,
-    /// Binary name searched on PATH (and platform install dirs).
     executable: &'static str,
-    /// Env var overriding executable resolution (tests, custom installs).
     env_override: &'static str,
-    /// Arguments that put the binary in ACP-serving mode.
     args: &'static [&'static str],
-    /// Pinned npm package (`name@version`) installed ONCE into the managed
-    /// adapters dir when the binary isn't already present — the launch then
-    /// spawns `node <entry>` directly, keeping npm (and every way a user's
-    /// npm state can break) out of chat turns. See [`crate::adapter_install`].
     npm_package: Option<&'static str>,
-    /// pinned release archive for this platform, installed once into the
-    /// managed adapters dir when the binary isn't already present. See
-    /// [`crate::archive_install`].
     archive: Option<crate::archive_install::ArchivePin>,
-    /// Extra install locations to probe after PATH.
     extra_paths: fn() -> Vec<PathBuf>,
-    /// The agent's own CLI binary (`claude`, `codex`, …) — what "installed"
-    /// means to the user. Distinct from `executable` where the spawned adapter
-    /// wraps the CLI (third-party ACP adapters), and the npx
-    /// fallback deliberately doesn't count: npx can fetch an adapter on
-    /// demand, but an absent CLI still means no logins/config to drive.
     cli_executable: &'static str,
-    /// Extra install locations probed for [`Self::cli_executable`].
     cli_extra_paths: fn() -> Vec<PathBuf>,
-    /// Search summary + install hint for the NotInstalled error.
     install_hint: &'static str,
     models: fn() -> Vec<Model>,
     steering_mode: SteeringMode,
-    /// Effort ladder surfaced in the picker; applied per session via the
-    /// `thought_level` config option (must mirror the registry descriptor).
     reasoning_levels: &'static [ReasoningLevel],
-    /// Transform applied to the initial prompt and every steer — Claude's
-    /// Ultrathink is a prompt-prefix convention, not an effort flag.
     prompt_transform: fn(Option<ReasoningLevel>, &str) -> String,
-    /// Preference-ordered `thought_level` value ids for the run's reasoning
-    /// (per-agent clamping, e.g. Claude xhigh→max off the xhigh family). The
-    /// first value the agent actually advertises wins.
     effort_values: fn(Option<ReasoningLevel>, Option<&str>) -> Vec<&'static str>,
-    /// Levels appended to a DISCOVERED model's non-empty ladder: modes the
-    /// wire can't advertise because they aren't `thought_level` values.
     ladder_extras: &'static [ReasoningLevel],
-    /// The agent emits `_x.ai/session/prompt_complete` (Grok): treat it as
-    /// the AUTHORITATIVE turn end — grok's `session/prompt` RPC can hang
-    /// silently after the turn really finished (field reports: total silent
-    /// non-response on some machines). The prompt response stays as the
-    /// fallback; whichever lands first settles the turn, exactly once.
     prompt_complete_extension: bool,
-    /// Bound on prompt-send → FIRST sign of life on the wire. `None`
-    /// disables. Grok's healthy runs acknowledge a prompt within
-    /// milliseconds (queue bookkeeping precedes any model work), so total
-    /// silence past this window is a wedged agent (a stale shared leader,
-    /// a dead update check) — surface a visible error chip instead of
-    /// indefinite Working.
     prompt_stall: Option<Duration>,
-    /// Agent-specific advice appended to the stall error chip: what a wedge
-    /// usually means for THIS agent and what the user can check.
     stall_hint: &'static str,
-    /// the agent advertises every effort as its own model id (`…-low`,
-    /// `…-high`) instead of a `thought_level` option: discovered variants fold
-    /// into one row with a ladder, and a run sends the variant for its level.
     effort_in_model_id: bool,
-    /// auth method to sign in with when `session/new` answers auth_required —
-    /// for agents that expect the client to pick one before the first session.
     auth_method: Option<&'static str>,
-    /// folders of `<skill>/SKILL.md` the agent loads itself but never
-    /// advertises, listed as slash commands alongside its own.
     skill_dirs: fn() -> Vec<PathBuf>,
-    /// advertised commands the picker leaves out.
     hidden_commands: &'static [&'static str],
-    /// A prompt cancelled before it produced anything vanishes from the
-    /// agent's history (Grok, verified live); preemption re-sends its text.
     drops_unstarted_cancelled_prompt: bool,
-    /// The access modes the agent honors. Beyond full access an agent must
-    /// have a session mode that asks before acting (see [`ASKING_MODES`]):
-    /// one that approves on its own never sends the permission to decide.
     access_modes: &'static [AccessMode],
 }
 
-/// Only full access: the agent decides its own approvals.
 const FULL_ACCESS_ONLY: &[AccessMode] = &[AccessMode::FullAccess];
 
 fn identity_transform(_reasoning: Option<ReasoningLevel>, text: &str) -> String {
     text.to_owned()
 }
 
-/// PATH + login-shell + extra dirs + node-version-manager scan for a binary.
 pub(crate) fn find_on_paths(exe: &str, extra: Vec<PathBuf>) -> Option<PathBuf> {
     crate::executable::find_on_paths(exe, extra)
 }
 
-/// Generic effort ladder for agents without their own clamping rules.
 fn default_effort_values(
     reasoning: Option<ReasoningLevel>,
     _model: Option<&str>,
@@ -210,8 +106,6 @@ fn default_effort_values(
     }
 }
 
-/// Devin's `thought_level` also offers `none` ("No Thinking"), which the
-/// catalog maps to Zeron's lowest level.
 fn devin_effort_values(
     reasoning: Option<ReasoningLevel>,
     model: Option<&str>,
@@ -234,11 +128,6 @@ fn grok_install_paths() -> Vec<PathBuf> {
     dirs
 }
 
-/// Whether the agent exits promptly once its stdin closes, which Windows'
-/// teardown waits for (see [`crate::shutdown_child`]). Measured against the
-/// installed CLIs: Hermes keeps running after EOF, and Grok takes over 2s
-/// to go (on SIGTERM it takes a fifth of a second); Devin exits within a
-/// quarter second.
 fn exits_on_stdin_eof(id: HarnessId) -> bool {
     !matches!(id, HarnessId::Grok | HarnessId::Hermes)
 }
@@ -249,13 +138,6 @@ fn grok_spec() -> AcpAgentSpec {
         display_name: "Grok",
         executable: "grok",
         env_override: "GROK_EXECUTABLE",
-        // Flag placement verified against grok 1.0.4: `--no-auto-update` is
-        // TOP-LEVEL (before the subcommand) and kills the launch-time update
-        // check (a silent multi-second network stall); `--no-leader` lives on
-        // the `agent` subcommand and starts a fresh agent even when
-        // `[cli] use_leader` is set — leader mode ATTACHES `agent stdio` to a
-        // shared process via ~/.grok/leader.sock, so a wedged/stale leader
-        // (the user's TUI) reads as total silent non-response in zeron.
         args: &["--no-auto-update", "agent", "--no-leader", "stdio"],
         npm_package: Some("@xai-official/grok@1.0.4"),
         archive: None,
@@ -282,11 +164,7 @@ fn grok_spec() -> AcpAgentSpec {
                 options: Vec::new(),
             }]
         },
-        // No `_session/steering` extension: a steer preempts the generation
-        // (waiting out running tools) and continues the turn — immediate.
         steering_mode: SteeringMode::StepBoundary,
-        // Grok Build's advertised efforts (default high); applied through the
-        // session's `thought_level` config option.
         reasoning_levels: &[
             ReasoningLevel::Low,
             ReasoningLevel::Medium,
@@ -295,8 +173,6 @@ fn grok_spec() -> AcpAgentSpec {
         prompt_transform: identity_transform,
         effort_values: default_effort_values,
         ladder_extras: &[],
-        // Verified live (1.0.4): the notification fires with the echoed
-        // `_meta.promptId`, just ahead of the RPC response.
         prompt_complete_extension: true,
         prompt_stall: Some(Duration::from_secs(30)),
         stall_hint: "The agent process is likely wedged — a stale shared leader \
@@ -307,13 +183,6 @@ fn grok_spec() -> AcpAgentSpec {
         skill_dirs: Vec::new,
         hidden_commands: &[],
         drops_unstarted_cancelled_prompt: true,
-        // Grok Build's own Auto permission mode (`_meta.autoMode` on the
-        // session, see `with_permission_meta`): its safety classifier lets
-        // safe actions through and what it escalates is asked of the person
-        // (see `run_initialize_params`). Full access is `_meta.yoloMode`,
-        // always-approve. Grok advertises no session mode or config option
-        // for either, and without one a session follows the user's own
-        // `[ui] permission_mode`, so both are always sent.
         access_modes: &[AccessMode::Auto, AccessMode::FullAccess],
     }
 }
@@ -321,8 +190,6 @@ fn grok_spec() -> AcpAgentSpec {
 fn devin_install_paths() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     if let Some(home) = crate::executable::home_dir() {
-        // The official installer's launcher symlink (the binary lives below
-        // ~/.local/share/devin/cli/_versions).
         dirs.push(home.join(".local").join("bin").join("devin"));
     }
     dirs.push(PathBuf::from("/opt/homebrew/bin/devin"));
@@ -337,7 +204,6 @@ fn devin_spec() -> AcpAgentSpec {
         executable: "devin",
         env_override: "DEVIN_EXECUTABLE",
         args: &["acp"],
-        // Native ACP server — no adapter package in between.
         npm_package: None,
         archive: None,
         extra_paths: devin_install_paths,
@@ -348,8 +214,6 @@ fn devin_spec() -> AcpAgentSpec {
              `curl -fsSL https://cli.devin.ai/install.sh | bash` or \
              `brew install --cask devin-cli`, then `devin auth login`; set \
              DEVIN_EXECUTABLE to override)",
-        // Fallback metadata only: discovery uses `devin models list`, grouped
-        // into one model per family with effort levels (see `devin_models`).
         models: || {
             vec![
                 Model {
@@ -381,11 +245,7 @@ fn devin_spec() -> AcpAgentSpec {
                 },
             ]
         },
-        // No `_session/steering` extension: a steer preempts the generation
-        // (waiting out running tools) and continues the turn — immediate.
         steering_mode: SteeringMode::StepBoundary,
-        // Effort levels are per model (catalog groups, see `devin_models`)
-        // and applied through the session's `thought_level` option.
         reasoning_levels: &[],
         prompt_transform: identity_transform,
         effort_values: devin_effort_values,
@@ -398,19 +258,13 @@ fn devin_spec() -> AcpAgentSpec {
         skill_dirs: Vec::new,
         hidden_commands: &[],
         drops_unstarted_cancelled_prompt: false,
-        // Only Devin's `bypass` mode value is known; which of its others
-        // asks before every command and edit is not.
         access_modes: FULL_ACCESS_ONLY,
     }
 }
 
-/// The spec every registry agent shares: nothing about the agent beyond its
-/// id and name, its launch read from its record each time (an update moves
-/// it), its models and sign-in from its own handshake.
 fn registry_spec(agent: zeron_proto::RegistryAgent, name: &str) -> AcpAgentSpec {
     AcpAgentSpec {
         id: HarnessId::Registry(agent),
-        // (Interned with the agent's id: bounded by the agents ever added.)
         display_name: Box::leak(name.to_owned().into_boxed_str()),
         executable: agent.registry_id(),
         env_override: "",
@@ -422,8 +276,6 @@ fn registry_spec(agent: zeron_proto::RegistryAgent, name: &str) -> AcpAgentSpec 
         cli_extra_paths: Vec::new,
         install_hint: "Add it again from Settings → Providers → Add an agent.",
         models: Vec::new,
-        // Steers wait for the turn's end: what an unknown agent does with a
-        // cancel mid-turn isn't known.
         steering_mode: SteeringMode::TurnBoundary,
         reasoning_levels: &[],
         prompt_transform: identity_transform,
@@ -496,7 +348,6 @@ fn hermes_spec() -> AcpAgentSpec {
         executable: "hermes",
         env_override: "HERMES_EXECUTABLE",
         args: &["acp"],
-        // Python/uv install — no npm fallback exists.
         npm_package: None,
         archive: None,
         extra_paths: hermes_install_paths,
@@ -508,10 +359,6 @@ fn hermes_spec() -> AcpAgentSpec {
              `curl -fsSL https://hermes-agent.nousresearch.com/install.sh | bash`, then \
              `cd ~/.hermes/hermes-agent && uv pip install -e '.[acp]'` for the ACP \
              server; set HERMES_EXECUTABLE to override)",
-        // Hermes derives its model list from the providers the user has
-        // authenticated (`hermes model`); these are the Nous flagships every
-        // portal account gets. Ids the agent doesn't advertise are skipped by
-        // the config-option set, falling back to the agent's own default.
         models: || {
             vec![
                 Model {
@@ -534,10 +381,7 @@ fn hermes_spec() -> AcpAgentSpec {
                 },
             ]
         },
-        // No `_session/steering` extension: steers deliver at turn boundaries.
         steering_mode: SteeringMode::TurnBoundary,
-        // Hermes exposes no effort config over ACP today (hybrid reasoning is
-        // model-internal); revisit when the adapter advertises a ladder.
         reasoning_levels: &[],
         prompt_transform: identity_transform,
         effort_values: default_effort_values,
@@ -550,14 +394,10 @@ fn hermes_spec() -> AcpAgentSpec {
         skill_dirs: Vec::new,
         hidden_commands: &[],
         drops_unstarted_cancelled_prompt: false,
-        // Hermes advertises no session mode, and nothing shows it asking
-        // before every command and edit.
         access_modes: FULL_ACCESS_ONLY,
     }
 }
 
-/// Google's unified Antigravity CLI (`antigravity` / `antigravity.exe`) builds,
-/// pinned as an offline/fallback release; `None` on unsupported targets.
 fn antigravity_archive() -> Option<crate::archive_install::ArchivePin> {
     let (url, entry, sha512) = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
         (
@@ -627,8 +467,6 @@ fn antigravity_archive() -> Option<crate::archive_install::ArchivePin> {
     })
 }
 
-/// Legacy standalone `agy_acp_server` 1.5.0 pin, kept trusted so existing
-/// installs keep launching until updated and are pruned once superseded.
 fn antigravity_legacy_1_5_0_archive() -> Option<crate::archive_install::ArchivePin> {
     let (url, entry, sha512) = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
         (
@@ -678,7 +516,6 @@ fn antigravity_legacy_1_5_0_archive() -> Option<crate::archive_install::ArchiveP
     })
 }
 
-/// Legacy standalone `agy_acp_server` 1.2.1 pin, kept trusted for upgrades/pruning.
 fn antigravity_previous_archive() -> Option<crate::archive_install::ArchivePin> {
     let (url, entry, sha512) = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
         (
@@ -773,20 +610,13 @@ fn antigravity_legacy_archive() -> Option<crate::archive_install::ArchivePin> {
 
 const ANTIGRAVITY_ARCHIVE_NAME: &str = "antigravity-acp";
 
-/// Google's unified Antigravity CLI release manifest endpoint, serving
-/// `<target>.json` (`{ version, url, sha512 }`) per platform.
 pub const ANTIGRAVITY_MANIFEST_BASE_URL: &str =
     "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests";
 
-/// install marker for a release proven by google's code signature, which has
-/// no digest in zeron's source to record instead.
 const ANTIGRAVITY_SIGNED_MARKER: &str = "google-code-signature";
 
-/// install marker prefix for a Google-hosted unified CLI release verified by
-/// its manifest SHA-512 digest on platforms without OS code-signature verification.
 const ANTIGRAVITY_SHA512_MARKER_PREFIX: &str = "manifest-sha512:";
 
-/// Legacy install marker prefix kept trusted for pre-unified-CLI Linux installs.
 const ANTIGRAVITY_SHA256_MARKER_PREFIX: &str = "registry-sha256:";
 
 fn is_sha512_hex(value: &str) -> bool {
@@ -833,8 +663,6 @@ fn antigravity_legacy_entry() -> &'static str {
     }
 }
 
-/// Whether `executable` is Google's unified Antigravity CLI (`antigravity`,
-/// `agy`, or `cli_*`) rather than the legacy standalone `agy_acp_server`.
 pub fn is_unified_antigravity_cli(executable: &Path) -> bool {
     let Some(name) = executable.to_str().and_then(|s| s.rsplit(['/', '\\']).next()) else {
         return false;
@@ -877,9 +705,6 @@ fn antigravity_manifest_target() -> Option<&'static str> {
     })
 }
 
-/// completed installs whose marker proves their origin: a digest pinned by
-/// this or an earlier build, google's verified code signature (macOS/Windows),
-/// or the manifest's verified SHA-512 (or legacy SHA-256) digest (Linux).
 fn trusted_antigravity_installs() -> Vec<(semver::Version, PathBuf)> {
     let pins: Vec<_> = [
         antigravity_archive(),
@@ -924,23 +749,18 @@ fn newest_antigravity_install() -> Option<(semver::Version, PathBuf)> {
         .max_by(|(left, _), (right, _)| left.cmp(right))
 }
 
-/// whether `executable` is the server zeron installed and may replace.
 pub fn is_managed_antigravity_server(executable: &Path) -> bool {
     newest_antigravity_install().is_some_and(|(_, entry)| entry == executable)
 }
 
-/// the manifest's current release for this platform.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AntigravityRelease {
     pub version: String,
-    /// `None` when the manifest has no usable google-hosted artifact here.
     archive_url: Option<String>,
-    /// lowercase hex SHA-512 published by Google's CLI manifest for `archive_url`.
     sha512: Option<String>,
 }
 
 impl AntigravityRelease {
-    /// whether zeron can prove this release's origin before installing it.
     pub fn installable(&self) -> bool {
         antigravity_archive().is_some_and(|pin| pin.version == self.version)
             || (self.archive_url.is_some()
@@ -972,7 +792,6 @@ pub fn antigravity_release(manifest: &Value) -> Option<AntigravityRelease> {
     })
 }
 
-/// fetch the current Antigravity CLI release manifest for this platform.
 pub async fn fetch_antigravity_release(
     client: &reqwest::Client,
 ) -> Result<AntigravityRelease, String> {
@@ -1020,7 +839,6 @@ fn is_google_release_url(url: &str) -> bool {
     })
 }
 
-/// install `release` beside earlier ones; launches switch to it once complete.
 pub async fn install_antigravity_release(
     release: &AntigravityRelease,
 ) -> Result<PathBuf, HarnessError> {
@@ -1058,9 +876,6 @@ pub async fn install_antigravity_release(
         if crate::code_signature::SUPPORTED {
             crate::code_signature::verify_google_signed(&dir).await?;
         }
-        // a signature or manifest digest proves what was fetched, not that it
-        // is the release the manifest named; the install directory, and so
-        // launch order, is keyed by that name.
         confirm_reported_version(&dir.join(antigravity_entry()), &expected).await
     })
     .await
@@ -1101,14 +916,10 @@ async fn confirm_reported_version(server: &Path, expected: &str) -> Result<(), H
     }
 }
 
-/// the release version from `--version` output: either the legacy
-/// `agy_acp_server` `Build label:` line (ignoring branch revisions) or the
-/// unified `antigravity` CLI's standalone semver line (e.g. `1.5.15`).
 pub fn antigravity_build_version(output: &str) -> Option<String> {
     if let Some(version) = output
         .lines()
         .find_map(|line| line.trim().strip_prefix("Build label: "))
-        // 1.1.1 prefixed its label with the target name; 1.2.1 dropped it.
         .map(|label| label.trim_start_matches("agy_acp_server_"))
         .filter(|version| semver::Version::parse(version).is_ok())
     {
@@ -1122,9 +933,6 @@ pub fn antigravity_build_version(output: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// remove trusted installs older than the one launches resolve to. a version
-/// still running (in any process, including another zeron) is kept, and on
-/// failure to inspect processes nothing is removed.
 pub fn prune_superseded_antigravity_installs() {
     let Some((newest, _)) = newest_antigravity_install() else {
         return;
@@ -1146,8 +954,6 @@ pub fn prune_superseded_antigravity_installs() {
         }) {
             continue;
         }
-        // windows also refuses to rename a directory holding a running
-        // image, which covers processes the scan could not open.
         let trash = adapters.join(format!(
             ".trash-{ANTIGRAVITY_ARCHIVE_NAME}-{version}-{}",
             std::process::id()
@@ -1177,7 +983,6 @@ pub(crate) fn running_command_lines() -> Option<Vec<String>> {
     )
 }
 
-/// the image path of every process this user can inspect.
 #[cfg(windows)]
 pub(crate) fn running_command_lines() -> Option<Vec<String>> {
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
@@ -1190,7 +995,6 @@ pub(crate) fn running_command_lines() -> Option<Vec<String>> {
         QueryFullProcessImageNameW,
     };
 
-    // SAFETY: the snapshot and every process handle are closed below.
     unsafe {
         let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
         if snapshot == INVALID_HANDLE_VALUE {
@@ -1230,9 +1034,6 @@ pub(crate) fn running_command_lines() -> Option<Vec<String>> {
     None
 }
 
-/// how a process may name files under `dir`: as zeron spawned it, and in its
-/// canonical form, which windows reports for images even when the adapters
-/// directory was reached through an 8.3 short name such as `RUNNER~1`.
 fn install_path_prefixes(dir: &Path) -> Vec<String> {
     let with_separator = |path: &Path| {
         let path = path.display().to_string();
@@ -1247,7 +1048,6 @@ fn install_path_prefixes(dir: &Path) -> Vec<String> {
     prefixes
 }
 
-/// windows paths compare case-insensitively.
 fn comparable_path(path: &str) -> String {
     if cfg!(windows) {
         path.to_lowercase()
@@ -1283,12 +1083,10 @@ fn select_antigravity_install_target(
     fallback.map(AntigravityInstallTarget::Fallback)
 }
 
-/// Whether the listing device supports Zeron's managed Antigravity archive install.
 pub fn can_install(harness: HarnessId) -> bool {
     harness == HarnessId::Antigravity && antigravity_manifest_target().is_some()
 }
 
-/// Only an explicit Settings action may call this installer.
 pub async fn install_harness(harness: HarnessId) -> Result<(), HarnessError> {
     if harness != HarnessId::Antigravity || antigravity_manifest_target().is_none() {
         return Err(HarnessError::NotInstalled(
@@ -1333,9 +1131,6 @@ pub async fn install_harness(harness: HarnessId) -> Result<(), HarnessError> {
     }
 }
 
-/// User-global skill folders the server loads (`resolve_skills_paths`).
-/// Shared discovery adds project `.gemini/skills` and `.agents/skills` using
-/// the selected session's cwd.
 pub(crate) fn antigravity_skill_dirs() -> Vec<PathBuf> {
     antigravity_paths::home()
         .map(|home| {
@@ -1347,15 +1142,10 @@ pub(crate) fn antigravity_skill_dirs() -> Vec<PathBuf> {
         .unwrap_or_default()
 }
 
-/// the pinned server keeps accepting `vertex-ai` for the method its
-/// `initialize` advertises as `agent-platform`, so a settings file saved under
-/// the old name still has to resolve.
 const ANTIGRAVITY_AUTH_ALIASES: &[(&str, &str)] = &[("vertex-ai", "agent-platform")];
 
 struct ConfiguredAuthMethod {
-    /// what the settings file holds, so an error names what the user wrote.
     configured: String,
-    /// the id `initialize` advertises for it.
     canonical: String,
 }
 
@@ -1409,15 +1199,10 @@ fn configured_auth_method_in(path: &Path) -> Result<Option<ConfiguredAuthMethod>
         .map(ConfiguredAuthMethod::new))
 }
 
-/// Antigravity's `GEMINI_HOME`, resolved exactly as a launch resolves it —
-/// the directory whose `antigravity-acp/` holds its settings and tokens.
 pub fn antigravity_home() -> Result<PathBuf, HarnessError> {
     antigravity_paths::home()
 }
 
-/// The Antigravity home a sign-in signs in to, whose settings name its method:
-/// `env`'s `GEMINI_HOME` (the last one, as the child sees it) — a home of its
-/// own, a throwaway one, never takes this computer's choice — else `live`.
 fn signs_in_to(env: &[(String, std::ffi::OsString)], live: Option<&Path>) -> Option<PathBuf> {
     env.iter()
         .rev()
@@ -1426,19 +1211,12 @@ fn signs_in_to(env: &[(String, std::ffi::OsString)], live: Option<&Path>) -> Opt
         .or_else(|| live.map(Path::to_path_buf))
 }
 
-/// Value set on `SSH_CONNECTION` so the unified Antigravity CLI stores and
-/// reads OAuth tokens from `<gemini-dir>/antigravity-acp/antigravity-oauth-token`
-/// instead of the OS keyring.
 pub const ANTIGRAVITY_SSH_FILE_STORAGE_VALUE: &str = "127.0.0.1 0 127.0.0.1 0";
 
-/// The Google OAuth token file Google's unified Antigravity CLI keeps under
-/// `home` when using file-backed credential storage.
 pub fn antigravity_oauth_token_file(home: &Path) -> PathBuf {
     home.join("antigravity-acp").join("antigravity-oauth-token")
 }
 
-/// The legacy Google login file (`acp_token.json`) written by older
-/// `agy_acp_server` builds (`AGY_ACP_FORCE_FILE_STORAGE`).
 pub fn antigravity_token_file(home: &Path) -> PathBuf {
     home.join("antigravity-acp").join("acp_token.json")
 }
@@ -1450,11 +1228,6 @@ fn json_has_nonempty_str(value: &Value, pointer: &str) -> bool {
         .is_some_and(|s| !s.is_empty())
 }
 
-/// Whether Zeron's Antigravity runs read their login from `home`'s token file
-/// rather than the Keychain: once either `antigravity-oauth-token` or legacy
-/// `acp_token.json` holds a Google login (a refresh token), as a sign-in
-/// through Zeron leaves it. Without one the CLI keeps its own default, so a
-/// Keychain login made elsewhere still runs.
 pub fn antigravity_reads_token_file(home: &Path) -> bool {
     let has_unified = std::fs::read(antigravity_oauth_token_file(home))
         .ok()
@@ -1469,11 +1242,6 @@ pub fn antigravity_reads_token_file(home: &Path) -> bool {
         .is_some_and(|token| json_has_nonempty_str(&token, "/refresh_token"))
 }
 
-/// Zero-friction migration from legacy `acp_token.json` to the unified CLI's
-/// `antigravity-oauth-token`. If `antigravity-oauth-token` does not yet hold
-/// a token and `acp_token.json` carries a non-empty `refresh_token`, writes a
-/// valid `consumer` OAuth token file with an expired placeholder access token
-/// so the unified CLI auto-refreshes it on first boot without re-login.
 pub fn ensure_antigravity_oauth_token(home: &Path) {
     let dest = antigravity_oauth_token_file(home);
     let already_populated = std::fs::read(&dest)
@@ -1536,9 +1304,6 @@ fn write_private_file(path: &Path, contents: &[u8]) -> std::io::Result<()> {
     file.flush()
 }
 
-/// The auth method Antigravity's server saved in `settings.json` (it records
-/// every successful `authenticate`), canonicalized the way sign-in reads it.
-/// `None` when nothing is saved or the file can't be read.
 pub fn antigravity_saved_auth_method(home: &Path) -> Option<String> {
     configured_auth_method_in(&home.join("antigravity-acp").join("settings.json"))
         .ok()
@@ -1546,14 +1311,6 @@ pub fn antigravity_saved_auth_method(home: &Path) -> Option<String> {
         .map(|method| method.canonical)
 }
 
-/// Whether Antigravity's local conversation SQLite DB currently records an
-/// active (`PENDING` = 1 or `RUNNING` = 2) background task step (such as a
-/// `schedule` timer/cron or background command, all of which populate
-/// `task_details` and emit no open ACP `tool_call` frame while sleeping).
-///
-/// Checked only on the rare occasion that Antigravity's prompt-stall deadline
-/// elapses with zero wire or CCPA activity; missing DBs or schema differences
-/// fail closed (`false`) so genuinely wedged runs still settle.
 async fn antigravity_has_active_background_task(
     run_env: &std::collections::BTreeMap<String, String>,
     session_id: &str,
@@ -1592,8 +1349,6 @@ fn antigravity_db_has_active_background_task(db_path: &Path) -> bool {
         return false;
     };
     let _ = conn.busy_timeout(Duration::from_millis(200));
-    // CortexStepStatus::PENDING (1) / RUNNING (2) on steps that carry
-    // background `task_details` (timers, crons, background commands).
     conn.query_row(
         "SELECT 1 FROM steps WHERE status IN (1, 2) \
          AND task_details IS NOT NULL AND length(task_details) > 0 LIMIT 1",
@@ -1630,8 +1385,6 @@ fn sign_in_auth_method(
     )))
 }
 
-/// one command per `<dir>/<skill>/SKILL.md`, in folder order and
-/// alphabetically within each folder; the first folder wins a repeated name.
 fn skill_commands(dirs: &[PathBuf]) -> Vec<SlashCommand> {
     let mut commands: Vec<SlashCommand> = Vec::new();
     for dir in dirs {
@@ -1664,8 +1417,6 @@ fn skill_commands(dirs: &[PathBuf]) -> Vec<SlashCommand> {
     commands
 }
 
-/// `name` and `description` from a `SKILL.md` YAML frontmatter block,
-/// including folded (`>`) or literal (`|`) multi-line descriptions.
 fn skill_frontmatter(text: &str) -> Option<(String, String)> {
     let body = text.trim_start().strip_prefix("---")?;
     let end = body.find("\n---")?;
@@ -1692,8 +1443,6 @@ fn skill_frontmatter(text: &str) -> Option<(String, String)> {
     Some((name, field("description").unwrap_or_default()))
 }
 
-/// skill descriptions are model-facing paragraphs; a picker row only has room
-/// for the opening sentence.
 fn first_sentence(text: &str) -> String {
     let text = text.trim();
     match text.find(". ") {
@@ -1702,8 +1451,6 @@ fn first_sentence(text: &str) -> String {
     }
 }
 
-/// the registry launches linux builds with an empty `--uid`, which keeps a
-/// root-started server running as the invoking user.
 const ANTIGRAVITY_LINUX_ARGS: &[&str] = &["--uid="];
 
 fn antigravity_spec() -> AcpAgentSpec {
@@ -1746,83 +1493,45 @@ fn antigravity_spec() -> AcpAgentSpec {
                 },
             ]
         },
-        // Step-boundary preemption verified on agy_acp_server 1.5.0: cancelling
-        // mid-text, mid-tool, immediately on tool completion, and before any
-        // output settles `cancelled` and answers the follow-up cleanly.
         steering_mode: SteeringMode::StepBoundary,
         reasoning_levels: &[],
         prompt_transform: identity_transform,
         effort_values: default_effort_values,
         ladder_extras: &[],
         prompt_complete_extension: false,
-        // Generous bound (30s past CCPA's own 300s HTTP timeout) so silent
-        // xhigh thinking never false-positives while wedged turns still settle.
         prompt_stall: Some(Duration::from_secs(330)),
         stall_hint: "Antigravity stopped responding. Send your message again to resume.",
         effort_in_model_id: true,
-        // the personal oauth method is only the first-run default; sign-in
-        // preserves any method already selected in antigravity's settings.
         auth_method: Some("oauth-personal"),
         skill_dirs: antigravity_skill_dirs,
         hidden_commands: &[],
         drops_unstarted_cancelled_prompt: false,
-        // agy_acp_server's mode select is default / auto_edit / yolo: full
-        // access runs `yolo`, the others stay in `default`, which asks, and
-        // each permission is decided here. No plan mode is advertised.
         access_modes: &AccessMode::ALL,
     }
 }
 
-/// how long a sign-in may wait on the browser: the antigravity server gives
-/// its loopback redirect 300s, plus room for the token exchange.
 const SIGN_IN_TIMEOUT: Duration = Duration::from_secs(330);
-/// sign-out is local credential removal; this bound covers the server's cold
-/// start.
 const SIGN_OUT_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// How [`AcpHarness::sign_in_with`] runs the agent's own sign-in.
 #[derive(Debug, Clone, Default)]
 pub struct SignInOptions {
-    /// `$BROWSER` for the agent: a no-op keeps it from opening a second tab
-    /// when the caller opens the reported url itself; a recording script
-    /// captures a url the agent never prints.
     pub browser: Option<PathBuf>,
-    /// The `authenticate` method, overriding the spec's default — Devin has
-    /// no default (`devin-browser` is its browser sign-in).
     pub method: Option<String>,
-    /// Extra environment. A throwaway data home (`XDG_DATA_HOME`, …) lands a
-    /// NEW login there, leaving the live one untouched.
     pub env: Vec<(String, std::ffi::OsString)>,
-    /// Which printed urls are the sign-in page. `None` = the first url the
-    /// agent prints (Antigravity prints nothing else); a filter keeps a url
-    /// in some unrelated handshake field from being announced instead.
     pub url_filter: Option<fn(&str) -> bool>,
 }
 
-/// milestones of [`AcpHarness::sign_in`] a caller can surface.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SignInProgress {
-    /// the server is being downloaded before sign-in can start.
-    /// the agent is waiting on the user at this sign-in url.
     OpenBrowser(String),
-    /// a line the sign-in printed (where a device code to type in shows);
-    /// raw, for the caller to scan and redact, never to show as it is.
     Output(String),
 }
 
-/// How a registry agent's sign-in fails when it needs typed input: this,
-/// then the command to run in a terminal on the agent's device.
 pub const NEEDS_TERMINAL: &str = "needs a terminal: ";
 
-/// A sign-in method an agent offers in `initialize`'s `authMethods`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum AuthMethod {
-    /// `authenticate` with this id: the agent signs in itself.
     Agent(String),
-    /// A command run in a terminal: the agent's own launch with these
-    /// arguments after it (`type: "terminal"`), or, as the older
-    /// `_meta["terminal-auth"]` gives it, a `command` of its own with these
-    /// arguments alone (Kimi's `kimi login`).
     Terminal {
         command: Option<String>,
         args: Vec<String>,
@@ -1830,21 +1539,16 @@ enum AuthMethod {
     },
 }
 
-/// A registry agent's sign-in as it says it is
-/// ([`AcpHarness::registry_sign_in_state`]).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RegistrySignIn {
     pub signed_in: bool,
-    /// Who it's signed in as, when it says.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub account: Option<String>,
-    /// It offers ACP's `logout`.
     pub can_sign_out: bool,
     pub methods: Vec<AuthMethodInfo>,
 }
 
-/// One way an agent offers to sign in (`initialize`'s `authMethods`).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AuthMethodInfo {
@@ -1852,20 +1556,13 @@ pub struct AuthMethodInfo {
     pub name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
-    /// "agent" (it signs in itself), "terminal" (a command, typed into) or
-    /// "env_var" (a key it reads from its environment).
     pub kind: String,
-    /// The environment variable(s) an `env_var` method reads.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub vars: Vec<String>,
-    /// Where to get the key, when the agent says.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub link: Option<String>,
 }
 
-/// The methods `initialize` offers, each with its kind. (A method without a
-/// `type` is the agent's own; one with `_meta["terminal-auth"]` a terminal
-/// one.)
 fn auth_methods(initialized: &Value) -> Vec<AuthMethodInfo> {
     initialized
         .get("authMethods")
@@ -1883,9 +1580,6 @@ fn auth_methods(initialized: &Value) -> Vec<AuthMethodInfo> {
                 return None;
             }
             let description = m.get("description").and_then(Value::as_str);
-            // An agent method that says it's a key read from the environment
-            // (Factory Droid's "…set in the FACTORY_API_KEY environment
-            // variable"): a key to paste, as an `env_var` method is.
             let named_var = (kind == "agent").then(|| description.and_then(env_var_named)).flatten();
             let kind = if named_var.is_some() { "env_var" } else { kind };
             let vars = match m.get("vars").and_then(Value::as_array) {
@@ -1918,8 +1612,6 @@ fn auth_methods(initialized: &Value) -> Vec<AuthMethodInfo> {
         .collect()
 }
 
-/// The environment variable a method's description says it reads a key
-/// from (`FOO_API_KEY`, `FOO_TOKEN`), when it says "environment variable".
 fn env_var_named(description: &str) -> Option<String> {
     let lower = description.to_ascii_lowercase();
     if !(lower.contains("environment variable") || lower.contains("env var")) {
@@ -1937,8 +1629,6 @@ fn env_var_named(description: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// Who an agent says it's signed in as, in a `_meta` it sends: an email,
-/// else an account or user name, at most a level down.
 fn account_in(meta: Option<&Value>) -> Option<String> {
     fn find(value: &Value, depth: u8) -> Option<String> {
         let object = value.as_object()?;
@@ -1960,9 +1650,6 @@ fn account_in(meta: Option<&Value>) -> Option<String> {
     find(meta?, 1)
 }
 
-/// The method `wanted` names, else the first the agent runs itself, else the
-/// first run as a command. (A method without a `type` is the agent's own;
-/// `env_var` methods, gone from the protocol, are passed over.)
 fn choose_auth_method(initialized: &Value, wanted: Option<&str>) -> Option<AuthMethod> {
     let methods: Vec<&Value> = initialized
         .get("authMethods")
@@ -1976,8 +1663,6 @@ fn choose_auth_method(initialized: &Value, wanted: Option<&str>) -> Option<AuthM
             .and_then(Value::as_str)
             .or_else(|| m.pointer("/_meta/terminal-auth").map(|_| "terminal"))
             .unwrap_or("agent");
-        // (A key it reads from its environment isn't signed in this way:
-        // it's pasted, and kept in the agent's environment.)
         let reads_a_key = m.get("description").and_then(Value::as_str).and_then(env_var_named).is_some();
         match kind {
             "agent" if reads_a_key && wanted.is_none() => None,
@@ -2022,9 +1707,6 @@ fn choose_auth_method(initialized: &Value, wanted: Option<&str>) -> Option<AuthM
         .cloned()
 }
 
-/// The system's openers (`open`, `xdg-open`) as a sign-in sees them: a web
-/// address goes to `url_file` (beside it, the sign-in's own owner-only
-/// folder) instead of a browser here; anything else goes to the real one.
 #[cfg(unix)]
 fn login_openers(url_file: &Path) -> Option<PathBuf> {
     use std::os::unix::fs::PermissionsExt;
@@ -2049,7 +1731,6 @@ fn login_openers(_url_file: &Path) -> Option<PathBuf> {
     None
 }
 
-/// `dir` first on the child's PATH (as composed for it, else this process's).
 fn prepend_path(cmd: &mut Command, dir: &Path) {
     let current = cmd
         .as_std()
@@ -2065,8 +1746,6 @@ fn prepend_path(cmd: &mut Command, dir: &Path) {
     }
 }
 
-/// Whether an ACP error says the agent isn't signed in: the protocol's
-/// `auth_required` (-32000), or its words.
 fn still_signed_out(error: &HarnessError) -> bool {
     let text = error.to_string().to_ascii_lowercase();
     text.contains("-32000")
@@ -2076,7 +1755,6 @@ fn still_signed_out(error: &HarnessError) -> bool {
         || text.contains("please log in")
 }
 
-/// Each line `stream` prints, reported (and any page in it opened).
 async fn report_lines(
     stream: impl tokio::io::AsyncRead + Unpin,
     on_progress: std::sync::Arc<dyn Fn(SignInProgress) + Send + Sync>,
@@ -2095,7 +1773,6 @@ async fn report_lines(
     }
 }
 
-/// A word as a POSIX shell reads it back.
 fn shell_quote(word: &str) -> String {
     if !word.is_empty()
         && word
@@ -2120,11 +1797,6 @@ fn sign_in_url(line: &str) -> Option<String> {
     reqwest::Url::parse(url).ok().map(|url| url.to_string())
 }
 
-/// Background-install managed npm adapters for agents whose CLI is present
-/// on this device, so a first chat never pays (or trips over) an npm run.
-/// Skips agents whose adapter is already resolvable; failures are logged and
-/// retried on the next daemon start or blocking launch. A no-op outside a
-/// tokio runtime. Archive-distributed servers require explicit installation.
 pub fn prewarm_managed_adapters() {
     let Ok(handle) = tokio::runtime::Handle::try_current() else {
         return;
@@ -2158,8 +1830,6 @@ pub fn prewarm_managed_adapters() {
     }
 }
 
-/// A resolved launch: a concrete program, or a managed npm adapter that may
-/// still need installing (see [`AcpHarness::resolve_program`]).
 enum Launch {
     Program(PathBuf, Vec<String>),
     Managed {
@@ -2173,43 +1843,23 @@ enum Launch {
     },
 }
 
-/// The ACP harness. Construct with [`AcpHarness::grok`]; tests point it at a
-/// fake agent with [`AcpHarness::with_executable`].
 pub struct AcpHarness {
     spec: AcpAgentSpec,
     executable: Option<PathBuf>,
-    /// Override of the agent's on-disk sessions root (grok's
-    /// `~/.grok/sessions`), where subagent transcripts are tailed from.
     sessions_root: Option<PathBuf>,
-    /// Grace between `session/cancel` and SIGTERM.
     interrupt_grace: Duration,
-    /// Grace between SIGTERM and SIGKILL.
     kill_grace: Duration,
-    /// Bound on the initialize → session handshake; a hang past it errors the
-    /// run instead of spinning "Working" forever.
     handshake_timeout: Duration,
-    /// How long a stopped turn may take to settle before the runtime is
-    /// retired (see [`DEFAULT_STOP_TIMEOUT`]).
     stop_timeout: Duration,
-    /// `session/load`'s own budget (see [`SESSION_LOAD_TIMEOUT`]).
     session_load_timeout: Duration,
-    /// Bound on the initialize → session/new probe used to populate the model
-    /// picker. OpenCode shares this with its real startup budget because both
-    /// paths wait for the same plugin-heavy boot.
     model_discovery_timeout: Duration,
-    /// Discovery result cache: the advertised commands survive across calls.
     commands: tokio::sync::OnceCell<Vec<SlashCommand>>,
-    /// Retain successful catalogs per credential/binary context through outages.
     models_cache: crate::catalog::Catalog,
     workspace_commands: crate::skills::CommandDiscovery,
     devin_models: std::sync::Arc<devin_models::Catalog>,
-    /// Agents started before their chat's first message ([`Harness::prewarm`]),
-    /// by key: launched, their handshake left to the run.
     warm: std::sync::Mutex<std::collections::HashMap<String, WarmAgent>>,
 }
 
-/// A parked warm start: the agent process and what it was launched with
-/// (its folder, MCP server, environment, and access mode: all `spawn_agent` takes).
 struct WarmAgent {
     cwd: String,
     mcp: Option<zeron_proto::McpServer>,
@@ -2218,7 +1868,6 @@ struct WarmAgent {
     spawned: Spawned,
 }
 
-/// Active `antigravity acp --login` paste-code sign-in process.
 pub struct AntigravityPasteLogin {
     child: crate::process::Child,
     stdin: Option<ChildStdin>,
@@ -2228,13 +1877,10 @@ pub struct AntigravityPasteLogin {
 }
 
 impl AntigravityPasteLogin {
-    /// The Google OAuth URL printed by `antigravity acp --login`.
     pub fn url(&self) -> &str {
         &self.url
     }
 
-    /// Submit the pasted authorization code (or full callback URL) and wait
-    /// for the CLI to finish exchanging and persisting the OAuth token.
     pub async fn complete(mut self, code: &str) -> Result<(), HarnessError> {
         use tokio::io::AsyncWriteExt;
         let trimmed = code.trim();
@@ -2279,27 +1925,23 @@ impl AntigravityPasteLogin {
         }
     }
 
-    /// Abort an abandoned paste-code login cleanly.
     pub async fn cancel(mut self) {
         drop(self.stdin.take());
         shutdown_child(&mut self.child, self.kill_grace).await;
     }
 }
 
-/// Per-child resources whose lifetimes match the spawned ACP subprocess.
 struct ChildGuards {
     _scratch: Option<ScratchDir>,
     thoughts_proxy: Option<ccpa_thoughts::ThoughtsProxy>,
 }
 
-/// What `spawn_agent` hands a run.
 type Spawned = (ChildGuards, Child, crate::StderrTail, CancellationToken);
 
 fn lock_warm<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// End a warm start no message reached.
 async fn retire_warm(warm: WarmAgent, kill_grace: Duration) {
     let (guards, mut child, _, _) = warm.spawned;
     drop(child.stdin.take());
@@ -2307,13 +1949,11 @@ async fn retire_warm(warm: WarmAgent, kill_grace: Duration) {
     drop(guards);
 }
 
-/// [`retire_warm`], in the background.
 fn spawn_retire(warm: WarmAgent, kill_grace: Duration) {
     match tokio::runtime::Handle::try_current() {
         Ok(handle) => {
             handle.spawn(retire_warm(warm, kill_grace));
         }
-        // (No runtime: the child is killed on drop.)
         Err(_) => drop(warm),
     }
 }
@@ -2326,9 +1966,6 @@ impl AcpHarness {
             sessions_root: None,
             interrupt_grace: Duration::from_secs(2),
             kill_grace: Duration::from_secs(3),
-            // Generous: the handshake is local work for every agent
-            // (session/load replays from disk), so a hang past this is a
-            // wedged agent, not a slow one.
             handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
             stop_timeout: DEFAULT_STOP_TIMEOUT,
             session_load_timeout: SESSION_LOAD_TIMEOUT,
@@ -2341,8 +1978,6 @@ impl AcpHarness {
         }
     }
 
-    /// Resolve access before launching. Auto must never become full access
-    /// just because an agent cannot honor it.
     fn access_for(&self, request: &RunRequest) -> Option<AccessMode> {
         if request.auto_approve {
             Some(AccessMode::FullAccess)
@@ -2351,42 +1986,31 @@ impl AcpHarness {
         }
     }
 
-    /// Devin (`devin acp`) — Cognition's native ACP server.
     pub fn devin() -> Self {
         Self::with_spec(devin_spec())
     }
 
-    /// Grok Build (`grok agent stdio`) — xAI's native ACP agent.
     pub fn grok() -> Self {
         Self::with_spec(grok_spec())
     }
 
-    /// fx native ACP server.
     pub fn fx() -> Self {
         Self::with_spec(fx_spec())
     }
 
-    /// Hermes Agent (`hermes acp`) — Nous Research's native ACP server.
     pub fn hermes() -> Self {
         Self::with_spec(hermes_spec())
     }
 
-    /// An agent added from the ACP registry, launched from its record
-    /// ([`crate::acp_registry`]): the generic harness, the same for every
-    /// registry agent. `name` is how it's shown.
     pub fn registry(agent: zeron_proto::RegistryAgent, name: &str) -> Self {
         Self::with_spec(registry_spec(agent, name))
     }
 
-    /// Google Antigravity over its unified CLI (`antigravity acp`) or legacy
-    /// `agy_acp_server`.
     pub fn antigravity() -> Self {
         Self::with_spec(antigravity_spec())
             .with_model_discovery_timeout(ANTIGRAVITY_DISCOVERY_TIMEOUT)
     }
 
-    /// Whether this Antigravity harness currently resolves to Google's unified
-    /// `antigravity` CLI (as opposed to a legacy `agy_acp_server` or test fixture).
     pub fn uses_unified_antigravity_cli(&self) -> bool {
         self.spec.id == HarnessId::Antigravity
             && self
@@ -2394,10 +2018,6 @@ impl AcpHarness {
                 .is_some_and(|path| is_unified_antigravity_cli(&path))
     }
 
-    /// Start Google's unified Antigravity CLI OAuth sign-in in file-storage
-    /// paste-code mode (`antigravity acp --login`), writing credentials to
-    /// `<gemini_home>/antigravity-acp/antigravity-oauth-token` without touching
-    /// the OS keyring.
     pub async fn start_antigravity_paste_login(
         &self,
         gemini_home: &Path,
@@ -2491,10 +2111,6 @@ impl AcpHarness {
         })
     }
 
-    /// Refresh a unified Antigravity CLI OAuth token JSON by booting an
-    /// isolated headless `antigravity acp` session in a temporary `GEMINI_HOME`
-    /// and reading back the refreshed `antigravity-oauth-token`. Never touches
-    /// the user's live `~/.gemini` directory or OS keyring.
     pub async fn refresh_antigravity_oauth_token(
         &self,
         token_json: &Value,
@@ -2595,8 +2211,6 @@ impl AcpHarness {
         }
     }
 
-    /// sign the agent out with acp `logout`, clearing the credentials its
-    /// sign-in stored.
     pub async fn sign_out(&self) -> Result<(), HarnessError> {
         let home = std::env::var("HOME").ok();
         let (_guards, mut child, _stderr, sign_in_prompted) = self
@@ -2645,10 +2259,6 @@ impl AcpHarness {
         }
     }
 
-    /// run the agent's own sign-in outside any chat: install the server if
-    /// needed, then `authenticate` with the spec's method. The server opens
-    /// the sign-in page through `browser` (`$BROWSER`), so a caller that opens
-    /// the reported url itself can pass a no-op to avoid a second tab.
     pub async fn sign_in(
         &self,
         browser: Option<PathBuf>,
@@ -2664,8 +2274,6 @@ impl AcpHarness {
         .await
     }
 
-    /// [`Self::sign_in`] with an explicit method, extra environment and url
-    /// filter (see [`SignInOptions`]).
     pub async fn sign_in_with(
         &self,
         options: SignInOptions,
@@ -2736,7 +2344,6 @@ impl AcpHarness {
             tokio::spawn(async move {
                 let mut lines = crate::lossy_lines::lossy_lines(stderr);
                 while let Ok(Some(line)) = lines.next_line().await {
-                    // Sign-in output carries authorize urls and device codes.
                     tracing::debug!(
                         target: "zeron_harness::acp",
                         "sign-in stderr: {}",
@@ -2794,16 +2401,6 @@ impl AcpHarness {
         }
     }
 
-    /// A registry agent's own sign-in, the same for every one: what its
-    /// `initialize` offers (`authMethods`), the one `method` names, else
-    /// the first `agent` method (the agent signs in itself, through
-    /// `authenticate`), else the first `terminal` one (its command run here
-    /// with the method's arguments, no terminal attached). Either way the
-    /// browser is the caller's (`$BROWSER`, captured), its page reported as
-    /// [`SignInProgress::OpenBrowser`], and every line it prints as
-    /// [`SignInProgress::Output`] (a device code). A terminal method that
-    /// stops for typed input fails with [`NEEDS_TERMINAL`] and the command
-    /// to run in a terminal instead.
     pub async fn sign_in_registry(
         &self,
         options: SignInOptions,
@@ -2816,10 +2413,6 @@ impl AcpHarness {
         let on_progress: std::sync::Arc<dyn Fn(SignInProgress) + Send + Sync> =
             std::sync::Arc::new(on_progress);
         let (exe, args) = self.resolve_program(false).await?;
-        // A page the agent opens however it opens one: `$BROWSER`, or the
-        // system's opener (macOS `open`, `xdg-open`, as npm's `open` and
-        // most CLIs call it), recorded where the caller reads it, never
-        // opened here (the app opens it on the device the person is at).
         let openers = env
             .iter()
             .find(|(k, _)| k == "ZERON_LOGIN_URL_FILE")
@@ -2846,7 +2439,6 @@ impl AcpHarness {
             }
             cmd
         };
-        // What it offers.
         let mut cmd = command(&[], &[]);
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -2877,11 +2469,8 @@ impl AcpHarness {
             }
         };
         let mut params = initialize_params(self.spec.id);
-        // Terminal methods are offered only to a client that says it runs
-        // them: as the protocol now says it, and as older agents read it.
         params["clientCapabilities"]["auth"] = json!({ "terminal": true });
         params["clientCapabilities"]["_meta"]["terminal-auth"] = json!(true);
-        // A page it asks to have opened (`elicitation/create`, `url` mode).
         params["clientCapabilities"]["elicitation"] = json!({ "url": {} });
         let initialized = match tokio::time::timeout(self.handshake_timeout, client.request("initialize", params)).await {
             Ok(Ok(initialized)) => initialized,
@@ -2902,10 +2491,6 @@ impl AcpHarness {
             shutdown_child(&mut child, self.kill_grace).await;
             return Err(HarnessError::Protocol(format!("{display_name} offers no sign-in")));
         };
-        // How it signs in through its own command, if it does: a terminal
-        // method, else, for an agent that says it signs in in a terminal
-        // (`agentCapabilities._meta["terminal-auth"]`), its own CLI with no
-        // ACP arguments (Factory Droid's `droid`, whose `/login` is there).
         let terminal_method = choose_auth_method(&initialized, None)
             .into_iter()
             .chain(
@@ -2921,7 +2506,6 @@ impl AcpHarness {
             .pointer("/agentCapabilities/_meta/terminal-auth")
             .is_some_and(|v| v.as_bool() == Some(true) || v.is_object());
         let own_cli = || -> Vec<String> {
-            // The launch less the registry's ACP arguments at its end.
             let acp_args = self
                 .spec
                 .id
@@ -2934,11 +2518,6 @@ impl AcpHarness {
         };
         match chosen {
             AuthMethod::Agent(id) => {
-                // ACP's own order: a session first, and `authenticate` only
-                // when it answers auth_required. Signed in already: done.
-                // Some agents start their sign-in there (Factory Droid mints
-                // its device code in that answer, and its `authenticate`
-                // then opens the page and waits for the pairing).
                 let home = std::env::var("HOME").unwrap_or_else(|_| "/".into());
                 let can_log_out = initialized.pointer("/agentCapabilities/auth/logout").is_some();
                 let pages = on_progress.clone();
@@ -2964,8 +2543,6 @@ impl AcpHarness {
                             shutdown_child(&mut child, self.kill_grace).await;
                             return Ok(());
                         }
-                        // What it said (a device code to type in) is the
-                        // sign-in's to show.
                         Ok(Err(error)) if still_signed_out(&error) => {
                             for line in error.to_string().lines().filter(|l| !l.trim().is_empty()) {
                                 on_progress(SignInProgress::Output(line.trim().to_owned()));
@@ -2988,8 +2565,6 @@ impl AcpHarness {
                             SIGN_IN_TIMEOUT.as_secs() / 60
                         ))),
                     };
-                    // Signed in only if a session starts: some agents answer
-                    // `authenticate` at once and sign nothing in.
                     verified = match result {
                         Ok(()) => {
                             let probe = request_draining_with(
@@ -3002,19 +2577,11 @@ impl AcpHarness {
                             );
                             match tokio::time::timeout(self.model_discovery_timeout * 3, probe).await {
                                 Ok(Err(error)) if still_signed_out(&error) => Err(error),
-                                // Started, or failed for another reason than
-                                // sign-in (its models, its network): signed in.
                                 _ => Ok(()),
                             }
                         }
                         Err(error) => Err(error),
                     };
-                    // Still signed out: credentials it holds and rejects
-                    // ("Authentication failed") keep some agents from starting
-                    // a new sign-in at all (Factory Droid mints no code then,
-                    // and its `authenticate` does nothing). Once, those go
-                    // (ACP's `logout`, offered as `auth.logout`), and the
-                    // sign-in starts over.
                     let rejected = matches!(&verified, Err(error) if still_signed_out(error));
                     if !(rejected && can_log_out && round == 0) {
                         break;
@@ -3058,11 +2625,6 @@ impl AcpHarness {
         }
     }
 
-    /// Whether a registry agent is signed in, asked without signing it in:
-    /// `initialize`, then a session (ACP's own test; one refused with
-    /// `auth_required` is signed out). Who it's signed in as, when it says
-    /// (an email or account in its `_meta`), and the ways it offers to
-    /// sign in. Errs when it can't tell (it didn't start, it timed out).
     pub async fn registry_sign_in_state(&self) -> Result<RegistrySignIn, HarnessError> {
         let (mut child, client, mut incoming, initialized) = self.start_registry().await?;
         let home = std::env::var("HOME").unwrap_or_else(|_| "/".into());
@@ -3101,7 +2663,6 @@ impl AcpHarness {
         })
     }
 
-    /// Signs a registry agent out (ACP's `logout`, where it offers one).
     pub async fn sign_out_registry(&self) -> Result<(), HarnessError> {
         let (mut child, client, mut incoming, initialized) = self.start_registry().await?;
         let display_name = self.spec.display_name;
@@ -3119,8 +2680,6 @@ impl AcpHarness {
         outcome
     }
 
-    /// A registry agent started and initialized as a sign-in client
-    /// (terminal sign-ins offered), its output discarded.
     async fn start_registry(&self) -> Result<(crate::process::Child, RpcClient, mpsc::Receiver<Incoming>, Value), HarnessError> {
         let display_name = self.spec.display_name;
         let (exe, args) = self.resolve_program(false).await?;
@@ -3163,9 +2722,6 @@ impl AcpHarness {
         }
     }
 
-    /// A terminal method run headless: a login that only needs the browser
-    /// finishes; one that stops for typed input meets the end of its input
-    /// and fails, handed to a terminal with its command ([`NEEDS_TERMINAL`]).
     async fn terminal_sign_in(
         &self,
         method: AuthMethod,
@@ -3178,9 +2734,6 @@ impl AcpHarness {
         let AuthMethod::Terminal { command: own, args: extra, env: extra_env } = method else {
             return Err(HarnessError::Protocol("not a terminal sign-in".into()));
         };
-        // Its own command (the older `_meta` form): that program with these
-        // arguments alone; a bare name is the agent's (its install) or on
-        // PATH. Else the agent's launch with these arguments after it.
         let (mut cmd, line): (Command, Vec<String>) = match own {
             Some(program) => {
                 let path = PathBuf::from(&program);
@@ -3198,7 +2751,6 @@ impl AcpHarness {
                 if let Some(home) = std::env::var_os("HOME") {
                     replaced.current_dir(home);
                 }
-                // (The environment the agent's own launch gets, kept.)
                 self.registry_environment(&mut replaced);
                 for (key, value) in cmd.as_std().get_envs() {
                     if let Some(value) = value {
@@ -3253,58 +2805,46 @@ impl AcpHarness {
         Err(HarnessError::Protocol(format!("{NEEDS_TERMINAL}{line}")))
     }
 
-    /// Use a fixed agent binary instead of PATH/known-location resolution.
     pub fn with_executable(mut self, path: impl Into<PathBuf>) -> Self {
         self.executable = Some(path.into());
         self
     }
 
-    /// Test seam: tail subagent transcripts from this sessions root instead
-    /// of the agent's real one (`~/.grok/sessions`).
     #[doc(hidden)]
     pub fn with_sessions_root(mut self, root: impl Into<PathBuf>) -> Self {
         self.sessions_root = Some(root.into());
         self
     }
 
-    /// Tune the interrupt→SIGTERM→SIGKILL escalation timing.
     pub fn with_graces(mut self, interrupt_grace: Duration, kill_grace: Duration) -> Self {
         self.interrupt_grace = interrupt_grace;
         self.kill_grace = kill_grace;
         self
     }
 
-    /// Tune the handshake bound (tests shrink it; default 120s).
     pub fn with_handshake_timeout(mut self, timeout: Duration) -> Self {
         self.handshake_timeout = timeout;
         self
     }
 
-    /// Tune the turn-stop bound (tests shrink it; default 12s).
     #[doc(hidden)]
     pub fn with_stop_timeout(mut self, timeout: Duration) -> Self {
         self.stop_timeout = timeout;
         self
     }
 
-    /// Tune the `session/load` bound (tests shrink it; default 90s).
     #[doc(hidden)]
     pub fn with_session_load_timeout(mut self, timeout: Duration) -> Self {
         self.session_load_timeout = timeout;
         self
     }
 
-    /// Tune the model-probe bound (tests shrink it; OpenCode defaults to the
-    /// same five-minute, environment-overridable budget as its real startup).
     #[doc(hidden)]
     pub fn with_model_discovery_timeout(mut self, timeout: Duration) -> Self {
         self.model_discovery_timeout = timeout;
         self
     }
 
-    /// Test seam: the program `run` would spawn (the adapter binary, or —
-    /// for a managed npm adapter — its installed entry, else npm as the
-    /// installer that would run first).
     #[doc(hidden)]
     pub fn launch_program(&self) -> Result<PathBuf, HarnessError> {
         match self.resolve_launch()? {
@@ -3320,9 +2860,6 @@ impl AcpHarness {
         }
     }
 
-    /// Resolve what to spawn: an explicit/installed adapter binary, or the
-    /// managed install of the spec's pinned npm package. `NotInstalled` only
-    /// when neither the binary nor the machinery to install it (npm) exists.
     fn find_server(&self) -> Option<PathBuf> {
         find_on_paths(self.spec.executable, (self.spec.extra_paths)()).or_else(|| {
             if self.spec.id == HarnessId::Antigravity {
@@ -3370,9 +2907,6 @@ impl AcpHarness {
                 Launch::Program(program, args)
             });
         }
-        // For Antigravity, prefer Zeron's managed install before falling back
-        // to legacy `agy_acp_server` on PATH (and never pick up an IDE wrapper
-        // named `antigravity` from PATH unless explicitly overridden).
         if self.spec.id == HarnessId::Antigravity {
             if let Some(entry) = self.installed_archive_entry() {
                 let args = self.antigravity_launch_args(&entry, &spec_args);
@@ -3411,12 +2945,6 @@ impl AcpHarness {
         Err(HarnessError::NotInstalled(self.spec.install_hint.into()))
     }
 
-    /// Resolve to a concrete (program, args), running the managed install if
-    /// it hasn't completed yet. `block_on_install: false` (discovery paths)
-    /// never waits on npm: it kicks the install in the background and errors
-    /// out, so a picker open falls back to the static catalog instead of
-    /// stalling for however long a 500MB dependency tree takes to land.
-    /// Resolve the server, optionally waiting for its managed installation.
     #[doc(hidden)]
     pub async fn resolve_program(
         &self,
@@ -3469,11 +2997,6 @@ impl AcpHarness {
         }
     }
 
-    /// The agent's own CLI running `args` (`grok login`, `hermes auth add`),
-    /// resolved exactly as a launch resolves it — the env override, PATH, the
-    /// login shell, install dirs, the managed npm install — minus the ACP
-    /// server arguments. Only meaningful for agents whose server IS their CLI
-    /// (Grok, Devin, Hermes); Pi's server is a separate adapter.
     pub async fn cli_command(&self, args: &[&str]) -> Result<Command, HarnessError> {
         let (exe, mut launch_args) = self.resolve_program(false).await?;
         let prefix = launch_args.len().saturating_sub(self.spec.args.len());
@@ -3496,7 +3019,6 @@ impl AcpHarness {
         }
     }
 
-    /// A registry agent's environment, as its registry entry gives it.
     fn registry_environment(&self, cmd: &mut Command) {
         if let (HarnessId::Registry(agent), None) = (self.spec.id, &self.executable)
             && let Ok((_, _, env)) = crate::acp_registry::launch(agent)
@@ -3563,8 +3085,6 @@ impl AcpHarness {
                 Ok(browser) => {
                     cmd.env("BROWSER", browser);
                 }
-                // an unsuppressed browser only matters if the server asks
-                // for sign-in, which the prompt watchers then stop.
                 Err(error) => {
                     tracing::warn!(%error, "Antigravity browser suppression is unavailable")
                 }
@@ -3630,11 +3150,6 @@ impl AcpHarness {
         Ok((guards, child, stderr_tail, sign_in_prompted))
     }
 
-    /// Short-lived discovery run for [`Harness::commands`]: initialize, scan
-    /// the response, then try one unauthenticated `session/new` and wait
-    /// briefly for `available_commands_update`. Best-effort — an agent that
-    /// refuses sessions before login still surfaces whatever the handshake
-    /// advertised.
     async fn discover_commands(
         &self,
         cwd: Option<&std::path::Path>,
@@ -3672,8 +3187,6 @@ impl AcpHarness {
                     .request("session/new", json!({ "cwd": cwd, "mcpServers": [] }))
                     .await;
                 if session.is_ok() {
-                    // The update usually arrives within milliseconds of the
-                    // session response; 2s bounds a quiet agent.
                     let deadline = tokio::time::sleep(Duration::from_secs(2));
                     tokio::pin!(deadline);
                     loop {
@@ -3714,13 +3227,7 @@ impl AcpHarness {
         }
     }
 
-    /// One short-lived probe for the agent's real model list: initialize →
-    /// `session/new`, then read the response's first-class `models`
-    /// (SessionModelState) with the `model` config option as fallback. The
-    /// wire is the source of truth — the spec's static catalog only enriches
-    /// matching entries and names the pick when the agent advertises nothing.
     async fn discover_models(&self) -> Result<Vec<Model>, HarnessError> {
-        // (A Cloud machine's credential keys for this agent: crate::catalog_env.)
         let env = crate::catalog_env::get(self.id());
         let (_guards, mut child, stderr_tail, sign_in_prompted) = self
             .spawn_agent(None, false, &[], None, &env, false, None)
@@ -3734,9 +3241,6 @@ impl AcpHarness {
                 return Err(HarnessError::Protocol("agent child has no stdio".into()));
             }
         };
-        // Nothing here reads the incoming channel, yet the reader blocks on
-        // it once full — before parsing the session/new response — and a
-        // server request left unanswered can stall the agent. Drain it.
         let drain = tokio::spawn(drain_discovery_incoming(client.clone(), incoming));
         let discovery = async {
             client
@@ -3750,13 +3254,10 @@ impl AcpHarness {
             if self.spec.id == HarnessId::Hermes {
                 hermes_names::fold_context_variants(&mut models);
                 hermes_names::keep_runnable(&mut models);
-                // (What a chat naming no model runs: `run`'s choice too.)
                 let active = hermes_names::active_provider().await;
                 let chosen = hermes_names::chosen_for_none(&session, active.as_deref());
                 hermes_names::mark_default(&mut models, chosen.as_deref());
             }
-            // Prompt-convention modes (Claude Ultrathink) extend any real
-            // ladder — never an effort-less model's empty one.
             for model in &mut models {
                 if !model.reasoning_levels.is_empty() {
                     for extra in self.spec.ladder_extras {
@@ -3776,13 +3277,8 @@ impl AcpHarness {
         let result = tokio::time::timeout(self.model_discovery_timeout, discovery).await;
         drain.abort();
         client.close_stdin_for_teardown();
-        // Hermes's names come from a file, read on a blocking thread while
-        // the agent shuts down: neither waits on the other, and no async
-        // worker is held by file reads.
         let result = match result {
             Ok(Ok(models)) if self.spec.id == HarnessId::Hermes => {
-                // (Named within a few seconds, or kept as they are: a slow
-                // disk never holds up the model list.)
                 let unnamed = models.clone();
                 let naming = tokio::task::spawn_blocking(move || {
                     let mut models = models;
@@ -3824,7 +3320,6 @@ impl AcpHarness {
     }
 }
 
-/// Map an advertised `thought_level` value id onto zeron's ladder.
 fn reasoning_from_value(value: &str) -> Option<ReasoningLevel> {
     match norm_id(value).as_str() {
         "minimal" => Some(ReasoningLevel::Minimal),
@@ -3840,17 +3335,6 @@ fn reasoning_from_value(value: &str) -> Option<ReasoningLevel> {
     }
 }
 
-/// Derive the model list a `session/new` response advertises. The `model`
-/// config option's choices come FIRST, the legacy first-class `models` state
-/// is only a fallback: the org adapters enumerate one `availableModels` entry
-/// per model × effort combination on that deprecated surface (Zed dropped it
-/// entirely), while their `configOptions` carry base model ids with effort as
-/// a separate `thought_level` option. `[1m]`-suffixed long-context variants
-/// collapse into the base model's Context Window trait, matching the static
-/// catalogs. Traits come off the wire too — every select/boolean config
-/// option outside mode/model/thought_level becomes a `ModelOption` — so
-/// unmatched models keep fast mode etc.; the catalog only enriches matched
-/// ids with label/description/per-model ladders.
 fn models_from_session(session_response: &Value, catalog: &[Model]) -> Vec<Model> {
     let mut models = models_from_session_wire(session_response, catalog);
     for model in &mut models {
@@ -3859,12 +3343,6 @@ fn models_from_session(session_response: &Value, catalog: &[Model]) -> Vec<Model
     models
 }
 
-/// A model an agent names `<provider>:<model>` and labels
-/// `<Provider> · <model>` (Hermes: `anthropic:claude-fable-5.1`, "Anthropic ·
-/// claude-fable-5.1"): its label is the model, and its provider rides on
-/// `provider`, named as people say it (`openai-codex` → Codex, as for Pi and
-/// OpenCode), else as the agent wrote it. The picker shows it beside the
-/// name, like every agent that reaches models through several providers.
 fn split_provider_label(model: &mut Model) {
     if model.provider.is_some() {
         return;
@@ -3880,8 +3358,6 @@ fn split_provider_label(model: &mut Model) {
         return;
     }
     let known = crate::pi::provider_name(pid);
-    // (A name the map only spelled out from the id reads worse than the
-    // agent's own: keep the agent's then.)
     let spelled = pid
         .split(['-', '_'])
         .filter(|w| !w.is_empty())
@@ -3925,12 +3401,6 @@ fn models_from_session_wire(session_response: &Value, catalog: &[Model]) -> Vec<
         .iter()
         .filter_map(trait_from_config_option)
         .collect();
-    // agy_acp_server 1.5+ exposes grouped model families in `configOptions[model]`
-    // alongside only the *current* model's `thought_level` options (e.g. flash's
-    // low/medium/high), while `models.availableModels` still lists every concrete
-    // `<family>-<level>` variant. Recover each family's exact ladder from those
-    // variants so models with extra levels (Neon/Hydrogen XHigh) keep them in the
-    // picker instead of inheriting the default model's narrower ladder.
     let wire_variant_levels: std::collections::HashMap<String, Vec<ReasoningLevel>> =
         session_response
             .get("models")
@@ -3957,12 +3427,6 @@ fn models_from_session_wire(session_response: &Value, catalog: &[Model]) -> Vec<
             .unwrap_or_default();
 
     let exact = |id: &str| catalog.iter().find(|m| norm_id(&m.id) == norm_id(id));
-    // Family-alias catalog row: the claude adapter advertises bare aliases
-    // (`opus`, `sonnet`, `haiku`) meaning "the current generation" — match
-    // them to the first (flagship-ordered) catalog row of that family so
-    // the picker shows the curated label/ladder ("Opus 5.5") instead of the
-    // terse alias. Alphabetic-only ids ONLY: versioned ids
-    // (`gpt-5.2-codex`) must never fuzzy-match a foreign row.
     let alias = |id: &str| {
         let norm = norm_id(id);
         (!norm.is_empty() && norm.chars().all(|c| c.is_ascii_alphabetic()))
@@ -3977,8 +3441,6 @@ fn models_from_session_wire(session_response: &Value, catalog: &[Model]) -> Vec<
         let exact = exact(id);
         let aliased = if exact.is_none() { alias(id) } else { None };
         let known = exact.or(aliased);
-        // The wire name wins for real ids; an ALIAS row's terse wire name
-        // ("Opus") loses to the curated family label/description.
         Model {
             default: false,
             id: id.to_owned(),
@@ -4019,11 +3481,6 @@ fn models_from_session_wire(session_response: &Value, catalog: &[Model]) -> Vec<
             .iter()
             .filter_map(|o| o.get("value").and_then(Value::as_str))
             .collect();
-        // `default` is an ALIAS row (Claude Code's "Default (recommended)"),
-        // duplicating whichever real model the CLI resolves it to — dropped
-        // whenever a real row exists (it read as clutter in the picker, user
-        // request). Send-side, a chat that saved `default` still matches the
-        // advertised value exactly.
         let has_real = raw_ids.iter().any(|id| norm_id(id) != "default");
         return model_select
             .iter()
@@ -4036,17 +3493,9 @@ fn models_from_session_wire(session_response: &Value, catalog: &[Model]) -> Vec<
                 let description = o.get("description").and_then(Value::as_str);
                 let mut options = wire_options.clone();
                 if let Some(base) = strip_context_hint(id) {
-                    // A 1M variant with its bare base advertised too folds
-                    // into THAT row's Context Window trait (added below).
                     if raw_ids.contains(&base) {
                         return None;
                     }
-                    // Orphan 1M variant (`opus[1m]` with no bare `opus` —
-                    // the CLI pins the 1M window): present it AS the base
-                    // model with the trait defaulting to 1M, instead of a
-                    // one-off "Opus (1M context)" row (user request). The
-                    // send path recomposes the advertised id via
-                    // `pick_model_value`'s compose/family fallback.
                     let mut window = crate::claude::catalog::context_window();
                     window.default_choice = "1m".into();
                     options.push(window);
@@ -4069,8 +3518,6 @@ fn models_from_session_wire(session_response: &Value, catalog: &[Model]) -> Vec<
             .collect();
     }
 
-    // Legacy fallback for agents predating session config options. The
-    // catalog's own option sets apply here — nothing arrives on the wire.
     session_response
         .get("models")
         .and_then(|m| m.get("availableModels"))
@@ -4090,14 +3537,6 @@ fn models_from_session_wire(session_response: &Value, catalog: &[Model]) -> Vec<
         .collect()
 }
 
-/// A session config option surfaced as a Traits-dropdown section. Mode is
-/// zeron's own (set from the run's access mode), model rides the model rows,
-/// and thought_level is the Reasoning ladder — everything else the agent
-/// advertises (fast mode, collaboration mode, agent persona, …) passes
-/// through. `currentValue` doubles as the default: it is the state the
-/// session opens in. Booleans render as an off/on select, mirroring the
-/// catalogs (zeron never declares the boolean config capability, so adapters
-/// send selects, but handle the shape defensively).
 fn trait_from_config_option(option: &Value) -> Option<ModelOption> {
     if matches!(
         option.get("category").and_then(Value::as_str),
@@ -4169,17 +3608,11 @@ impl Harness for AcpHarness {
         self.spec.display_name
     }
     fn authoritative_prompt_end(&self) -> bool {
-        // ACP session/prompt owns the turn until its response. The engine's
-        // quiet watchdog must not park a still-pending model request either.
         true
     }
-    /// `session/cancel` settles the prompt `cancelled`; the agent process
-    /// and its session take the next `session/prompt`.
     fn stops_turn_in_place(&self) -> bool {
         true
     }
-    /// The default comparison plus the access the run resolves to: it
-    /// ignores `auto_approve`, which makes a run full access.
     fn same_runtime(&self, live: &RunRequest, next: &RunRequest) -> bool {
         live.model == next.model
             && live.reasoning == next.reasoning
@@ -4189,15 +3622,7 @@ impl Harness for AcpHarness {
             && live.plan == next.plan
             && self.access_for(live) == self.access_for(next)
     }
-    /// The session's model, effort and model options are selected over the
-    /// protocol (`session/set_model`, `session/set_config_option`), so a
-    /// change applies between turns without a new agent. Clearing one back
-    /// to the agent's default cannot be expressed that way, and neither can
-    /// a change of access mode: the permissions the agent asks for follow
-    /// the session mode chosen at launch, so a new mode gets a new agent.
     fn reconfigures_in_place(&self, live: &RunRequest, next: &RunRequest) -> bool {
-        // `access_for` below: for Grok an Auto/Full change is a different
-        // `_meta` on the session, so it gets a new agent like any mode.
         live.cwd == next.cwd
             && self.access_for(next).is_some()
             && self.access_for(live) == self.access_for(next)
@@ -4218,20 +3643,11 @@ impl Harness for AcpHarness {
     fn reasoning_levels(&self) -> &[ReasoningLevel] {
         self.spec.reasoning_levels
     }
-    /// Per agent (see `AcpAgentSpec::access_modes`). None of them advertises
-    /// a plan session mode, so plan mode is not offered.
     fn access_modes(&self) -> &[AccessMode] {
         self.spec.access_modes
     }
 
-    /// The agent's own CLI, not the adapter: `claude` counts as installed even
-    /// when `claude-agent-acp` would arrive via npx, and an npx-reachable
-    /// adapter does NOT count when the CLI itself is missing. Explicit
-    /// executables (tests, `*_EXECUTABLE` overrides) always count.
     fn installed(&self) -> bool {
-        // Overrides go through the same validation as `resolve_launch`, so an
-        // override that points at nothing reports not-installed instead of an
-        // agent that shows up in the composer and then fails to launch.
         if let Some(p) = &self.executable {
             return crate::executable::validate_native_override(p).is_ok();
         }
@@ -4264,7 +3680,6 @@ impl Harness for AcpHarness {
                 Launch::Managed { .. } => None,
             };
         }
-        // Version checks and updates target the agent CLI when its transport differs.
         if self.spec.executable == self.spec.cli_executable {
             if let Some(path) = &self.executable {
                 return Some(path.clone());
@@ -4276,12 +3691,8 @@ impl Harness for AcpHarness {
         find_on_paths(self.spec.cli_executable, (self.spec.cli_extra_paths)())
     }
 
-    /// Devin refreshes through its native catalog command on each request.
-    /// Other ACP agents use a fresh session probe, with the spec's static
-    /// catalog as fallback when they advertise nothing or probing fails.
     fn model_context(&self) -> Result<Option<crate::ModelContext>, HarnessError> {
         let binary = match self.resolve_launch()? {
-            // (A registry agent's own entry, not the Node.js that runs it.)
             Launch::Program(_, _) if let Some(path) = self.executable_path().filter(|_| self.spec.id.registry().is_some()) => path,
             Launch::Program(path, _) => path,
             Launch::Managed { pin, bin_name, .. } => {
@@ -4409,10 +3820,6 @@ impl Harness for AcpHarness {
         self.run_spawned(request, controls, None).await
     }
 
-    /// An ACP agent asks no model anything until `session/prompt`: launched
-    /// early, its process's own startup is done by the first message (the
-    /// handshake, `initialize` and `session/new`, stays the run's: an agent's
-    /// sign-in prompt belongs to a run the person sees).
     fn prewarms(&self) -> bool {
         true
     }
@@ -4420,7 +3827,6 @@ impl Harness for AcpHarness {
     async fn prewarm(&self, key: &str, request: RunRequest) -> Result<(), HarnessError> {
         self.discard_warm(key).await;
         let access = self.access_for(&request);
-        // (Never an install on the way: a warm start only uses what's there.)
         let spawned = self
             .spawn_agent(
                 Some(&request.cwd),
@@ -4612,10 +4018,6 @@ impl AcpHarness {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Session
-// ---------------------------------------------------------------------------
-
 struct Session {
     child: Child,
     guards: ChildGuards,
@@ -4624,24 +4026,18 @@ struct Session {
     event_tx: mpsc::Sender<Result<AgentEvent, HarnessError>>,
     controls: RunControls,
     request: RunRequest,
-    /// The run's access mode as this agent honors it (`access_for`).
     access: AccessMode,
     harness: HarnessId,
     agent_name: &'static str,
     prompt_complete_extension: bool,
-    /// Steers preempt the generation (descriptor: mid-turn steering).
     preempt_steers: bool,
-    /// Devin: the requested model's catalog group (see `devin_models`).
     devin_selection: Option<devin_models::Selection>,
-    /// Devin: the catalog a later model switch selects its group from.
     devin_catalog: Option<DevinCatalog>,
-    /// See `AcpAgentSpec::drops_unstarted_cancelled_prompt`.
     resend_unstarted: bool,
     prompt_stall: Option<Duration>,
     stall_hint: &'static str,
     effort_in_model_id: bool,
     auth_method: Option<&'static str>,
-    /// Sessions-root override for the subagent transcript tail (tests).
     sessions_root: Option<PathBuf>,
     prompt_transform: fn(Option<ReasoningLevel>, &str) -> String,
     effort_values: fn(Option<ReasoningLevel>, Option<&str>) -> Vec<&'static str>,
@@ -4654,7 +4050,6 @@ struct Session {
     sign_in_prompted: CancellationToken,
 }
 
-/// Devin's model catalog, for selecting a model's group on the live session.
 struct DevinCatalog {
     catalog: std::sync::Arc<devin_models::Catalog>,
     exe: PathBuf,
@@ -4673,14 +4068,11 @@ impl DevinCatalog {
     }
 }
 
-/// How a session selects a run's model, effort, model options and session
-/// mode.
 #[derive(Clone, Copy)]
 struct ConfigRules {
     harness: HarnessId,
     effort_in_model_id: bool,
     effort_values: fn(Option<ReasoningLevel>, Option<&str>) -> Vec<&'static str>,
-    /// Fixed for the agent's life (see `reconfigures_in_place`).
     access: AccessMode,
 }
 
@@ -4690,16 +4082,8 @@ fn initialize_params(harness: HarnessId) -> Value {
         "terminal": false,
     });
     if harness == HarnessId::Devin {
-        // Devin otherwise exposes only the parent's run_subagent call. This
-        // unlocks lifecycle tags plus every nested message, thought, and tool
-        // update, all of which DevinTracker can route. Do not advertise the
-        // separate subagentControl extension: Zeron has no matching UI yet.
         capabilities["_meta"] = json!({ "cognition.ai/subagentSupport": true });
     }
-    // No `_meta.clientType` here. Grok's is added only for an Auto run, by
-    // `run_initialize_params`: a client type that can show a prompt turns
-    // the actions its Auto-mode classifier blocks into permission requests,
-    // which full access must never see.
     json!({
         "protocolVersion": 1,
         "clientInfo": {
@@ -4707,21 +4091,10 @@ fn initialize_params(harness: HarnessId) -> Value {
             "title": "Zeron",
             "version": env!("CARGO_PKG_VERSION"),
         },
-        // Declined: agents fall back to their own fs/terminal access, which
-        // is what zeron wants — the working tree is the source of truth for
-        // the diff pane, and commands belong to the agent's own sandbox.
         "clientCapabilities": capabilities,
     })
 }
 
-/// `initialize` params for a run under `access`. Grok in Auto is told its
-/// client is an `extension`: a client type that can show a prompt is what
-/// turns the actions its classifier blocks into `session/request_permission`
-/// (carrying `_meta.autoReview` with the verdict and why) instead of a
-/// refusal. Only Auto: in full access nothing is asked, and any other client
-/// type is not wanted there. Verified on grok 1.0.89: with no client type
-/// or `cli` a blocked action is a failed tool call ("Auto mode blocked this
-/// action"), never a request.
 fn run_initialize_params(harness: HarnessId, access: AccessMode) -> Value {
     let mut params = initialize_params(harness);
     if harness == HarnessId::Grok && access == AccessMode::Auto {
@@ -4730,13 +4103,6 @@ fn run_initialize_params(harness: HarnessId, access: AccessMode) -> Value {
     params
 }
 
-/// Grok Build's permission mode for a session, set on `session/new`,
-/// `session/load` and `session/resume` alike so a restored session keeps the
-/// run's mode (without it the user's `[ui] permission_mode` applies). Auto is
-/// `autoMode`, which on a load also takes a session that was in always-approve
-/// back to auto, provided the same request does not write `yoloMode`; full
-/// access is `yoloMode`. Merged into any `_meta` already on the params. Other
-/// agents' params are untouched.
 fn with_permission_meta(harness: HarnessId, access: AccessMode, mut params: Value) -> Value {
     let meta = match (harness, access) {
         (HarnessId::Grok, AccessMode::Auto) => json!({ "autoMode": true }),
@@ -4750,9 +4116,6 @@ fn with_permission_meta(harness: HarnessId, access: AccessMode, mut params: Valu
     params
 }
 
-/// `session/cancel` params. Grok treats a cancel carrying a user gesture as
-/// a barrier against its stale background-task wake prompts until the next
-/// real prompt; a bare cancel lets them restart the stopped work.
 fn cancel_params(harness: HarnessId, session_id: &str) -> Value {
     let mut params = json!({ "sessionId": session_id });
     if harness == HarnessId::Grok {
@@ -4761,28 +4124,17 @@ fn cancel_params(harness: HarnessId, session_id: &str) -> Value {
     params
 }
 
-/// `session/new` `mcpServers` for an injected server: ACP spells a stdio
-/// server as name/command/args plus `[{name, value}]` env pairs. Empty when
-/// the host injected nothing — the user's own servers come from the agent's
-/// config, never from here.
 #[cfg(test)]
 fn acp_mcp_servers(mcp: Option<&zeron_proto::McpServer>) -> Vec<Value> {
     acp_session_mcp_servers(mcp, &[], false)
 }
 
-/// Whether the agent takes HTTP MCP servers in `session/new`
-/// (`agentCapabilities.mcpCapabilities.http`).
 fn takes_http_mcp(init: &Value) -> bool {
     init.pointer("/agentCapabilities/mcpCapabilities/http")
         .and_then(Value::as_bool)
         == Some(true)
 }
 
-/// [`acp_mcp_servers`] plus the plugins' native servers
-/// ([`RunRequest::extra_mcp`]), Zeron's own first. With `http` (the agent
-/// takes HTTP servers), Zeron's own is the engine's endpoint
-/// (`{type: "http", name, url, headers: [{name, value}]}`) and no process
-/// starts; otherwise its stdio command — the engine's `mcp-proxy`.
 fn acp_session_mcp_servers(
     mcp: Option<&zeron_proto::McpServer>,
     extras: &[zeron_proto::McpServer],
@@ -4812,8 +4164,6 @@ fn acp_session_mcp_servers(
         .collect()
 }
 
-/// `initialize._meta.steering.supported` — the `_session/steering` extension
-/// both org-maintained adapters advertise (not part of the v1 spec).
 fn steering_supported(init: &Value) -> bool {
     init.get("_meta")
         .and_then(|m| m.get("steering"))
@@ -4822,9 +4172,6 @@ fn steering_supported(init: &Value) -> bool {
         .unwrap_or(false)
 }
 
-/// Depth-limited scan for an `availableCommands` array anywhere in a response
-/// (agents differ on where the handshake advertises them: top level, inside
-/// `agentCapabilities`, or `_meta`).
 fn scan_available_commands(value: &Value) -> Vec<SlashCommand> {
     fn scan(value: &Value, depth: u8) -> Option<&Value> {
         if depth == 0 {
@@ -4843,7 +4190,6 @@ fn new_message_id() -> String {
     uuid::Uuid::new_v4().to_string()
 }
 
-/// Rotate the assistant message id; returns (previous, next).
 fn rotate(id: &mut String) -> (String, String) {
     let prev = std::mem::replace(id, new_message_id());
     (prev, id.clone())
@@ -4853,8 +4199,6 @@ async fn send(tx: &mpsc::Sender<Result<AgentEvent, HarnessError>>, ev: AgentEven
     tx.send(Ok(ev)).await.is_ok()
 }
 
-/// Normalize an option/model-option id for matching across naming styles
-/// (`fastMode` == `fast_mode` == `fast-mode`).
 fn norm_id(id: &str) -> String {
     id.chars()
         .filter(|c| c.is_ascii_alphanumeric())
@@ -4862,21 +4206,14 @@ fn norm_id(id: &str) -> String {
         .to_ascii_lowercase()
 }
 
-/// Whether a model id carries the 1M-context hint, in either spelling: the
-/// display form `opus[1m]` or the SDK-id form `claude-opus-4-6-1m`.
 fn context_hint_1m(id: &str) -> bool {
     id.contains("[1m]") || id.ends_with("-1m")
 }
 
-/// The id with a trailing long-context hint removed; `None` when it carries
-/// none.
 fn strip_context_hint(id: &str) -> Option<&str> {
     id.strip_suffix("[1m]").or_else(|| id.strip_suffix("-1m"))
 }
 
-/// A wire display name with its trailing parenthetical removed
-/// ("Opus (1M context)" → "Opus") — a folded base row must not keep the
-/// variant tag.
 fn strip_trailing_parenthetical(name: &str) -> &str {
     match name.rfind(" (") {
         Some(at) if name.ends_with(')') => name[..at].trim_end(),
@@ -4884,16 +4221,7 @@ fn strip_trailing_parenthetical(name: &str) -> &str {
     }
 }
 
-/// Pick the advertised model value for a requested model id. Agents differ in
-/// what they advertise: full ids (`claude-opus-5`), SDK aliases
-/// (`opus`, `sonnet`, `haiku` — the claude adapter), and long-context
-/// variants in either hint spelling. Exact match first (with the 1M compose
-/// when the run selects the 1M window), then a family-token fallback that
-/// prefers a variant matching the requested context window.
 fn pick_model_value(requested: &str, available: &[&str], window: Option<&str>) -> Option<String> {
-    // The chosen window's variant when the agent lists one: `<model>[1m]` /
-    // `<model>-1m` (Claude), `<model>-900k` (Hermes's Codex variants). The
-    // default window has none, and runs the model itself.
     if let Some(window) = window
         .map(str::to_ascii_lowercase)
         .filter(|w| !w.is_empty())
@@ -4911,7 +4239,6 @@ fn pick_model_value(requested: &str, available: &[&str], window: Option<&str>) -
     if available.contains(&requested) {
         return Some(requested.to_owned());
     }
-    // Family fallback: "claude-opus-5" → "opus" matches "opus[1m]".
     let family = ["fable", "opus", "sonnet", "haiku", "gpt"]
         .into_iter()
         .find(|f| norm_id(requested).contains(f))?;
@@ -4926,14 +4253,6 @@ fn pick_model_value(requested: &str, available: &[&str], window: Option<&str>) -
         .map(|v| (**v).to_owned())
 }
 
-/// Pick a first-class ACP model switch when the session uses the legacy
-/// `models` state instead of a category=model config option. Grok Build 1.0.5
-/// has exactly this shape and accepts the selected id through
-/// `session/set_model`; treating its advertised models as config options makes
-/// the picker look functional while every selection is silently ignored.
-///
-/// Config options remain preferred when present: org adapters can expose a
-/// legacy `models` matrix alongside the canonical base-model config option.
 fn first_class_model_change(
     session_response: &Value,
     requested: Option<&str>,
@@ -5032,8 +4351,6 @@ fn config_option_category<'a>(session_response: &'a Value, config_id: &str) -> O
         .and_then(Value::as_str)
 }
 
-/// Session mode values that approve everything themselves, the agent's own
-/// full access.
 const NO_PROMPT_MODES: [&str; 7] = [
     "bypassPermissions",
     "bypass_permissions",
@@ -5044,24 +4361,8 @@ const NO_PROMPT_MODES: [&str; 7] = [
     "full-access",
 ];
 
-/// Session mode values that ask before acting, for a run that is not in full
-/// access: Antigravity's `default` (its others are `auto_edit` and `yolo`).
 const ASKING_MODES: [&str; 1] = ["default"];
 
-/// The `session/set_config_option` calls a session response's `configOptions`
-/// warrant for this run:
-/// - the requested model (category `model`; a `contextWindow: "1m"` model
-///   option composes the `<model>[1m]` id first, the CLI's own convention),
-/// - the effort (category `thought_level`, first advertised value from the
-///   spec's preference list),
-/// - the session mode (category `mode`) for `access`: the no-prompts mode in
-///   full access, an asking mode otherwise,
-/// - any remaining `model_options` matched by normalized id — selects take
-///   the choice id, booleans take `on`/`true` truthiness (fastMode, thinking).
-///
-/// Matched against advertised values and skipped when already current. Pure
-/// so it's testable; the returned value is the request's flattened `value`
-/// payload (select: `{"value": id}`, boolean: `{"type":"boolean","value": b}`).
 fn config_option_sets(
     session_response: &Value,
     model: Option<&str>,
@@ -5097,22 +4398,12 @@ fn config_option_sets(
             ("select", Some("model")) => model
                 .and_then(|m| pick_model_value(m, &available, window))
                 .map(Value::String),
-            // Full access: unattended parity with the retired custom
-            // adapters (claude bypassPermissions / codex approvalPolicy
-            // never): pick the no-prompts mode when the agent offers one.
-            // claude-agent-acp calls it `bypassPermissions`, codex-acp
-            // `agent-full-access` (approvalPolicy "never" +
-            // danger-full-access sandbox), Devin `bypass`. Cursor instead
-            // exposes agent/plan/ask — those arrive as a Traits "Mode" option
-            // and win when the run selected one.
             ("select", Some("mode")) if access.is_full_access() => model_options
                 .get("mode")
                 .and_then(Value::as_str)
                 .filter(|c| available.contains(c))
                 .or_else(|| NO_PROMPT_MODES.into_iter().find(|v| available.contains(v)))
                 .map(|v| Value::String(v.to_owned())),
-            // Any other mode keeps the agent asking, whatever else was
-            // picked: its permissions are decided per tool call.
             ("select", Some("mode")) => ASKING_MODES
                 .into_iter()
                 .find(|v| available.contains(v))
@@ -5121,8 +4412,6 @@ fn config_option_sets(
                 .iter()
                 .find(|c| available.contains(*c))
                 .map(|c| Value::String((*c).to_owned())),
-            // Everything else: best-effort match against the run's
-            // model-option selections by normalized id.
             _ => model_options.iter().find_map(|(opt_id, choice)| {
                 if norm_id(opt_id) != norm_id(config_id) || opt_id == "contextWindow" {
                     return None;
@@ -5156,11 +4445,6 @@ fn config_option_sets(
     sets
 }
 
-/// Per-agent subagent correlation: Devin maps tagged ACP updates inline
-/// (`cognition.ai/subagent_*` lifecycle on ordinary `session/update`s),
-/// Grok tails child transcripts from disk (inert for agents that never
-/// emit its `subagent_*` extension). Both produce the same
-/// [`AgentEvent::Subagent`] contract.
 enum SubagentObserver {
     Devin(DevinTracker),
     Grok(SubagentTracker),
@@ -5182,12 +4466,6 @@ impl SubagentObserver {
     }
 }
 
-/// The events of one notification, session-filtered. `session/update` maps
-/// per [`map_update`]; `_x.ai/session_notification` is grok's extension
-/// channel — same `{sessionId, update}` envelope, but its updates (the
-/// `subagent_*` lifecycle) render nothing directly. The subagent tracker sees
-/// both first (spawn/finished correlation + transcript tails); its tagged
-/// events flow from its own tasks, not this return value.
 fn session_update_events(
     method: &str,
     params: &Value,
@@ -5214,12 +4492,8 @@ fn session_update_events(
     }
 }
 
-/// Per-turn token usage from a settled `session/prompt` response, when the
-/// adapter attaches it (tolerant of both field spellings; absent → nothing).
 fn usage_from_response(res: &Result<Value, HarnessError>) -> Option<AgentEvent> {
     let resp = res.as_ref().ok()?;
-    // Grok settles usage on the response `_meta` (inputTokens/outputTokens —
-    // verified live, 1.0.4); adapters used a first-class `usage` object.
     let usage = resp.get("usage").or_else(|| resp.get("_meta"))?;
     let count = |keys: &[&str]| {
         keys.iter()
@@ -5234,7 +4508,6 @@ fn usage_from_response(res: &Result<Value, HarnessError>) -> Option<AgentEvent> 
     })
 }
 
-/// Map a finished `session/prompt` result to the run's terminal status.
 fn stop_outcome(
     res: &Result<Value, HarnessError>,
     interrupted: bool,
@@ -5253,18 +4526,12 @@ fn stop_outcome(
                 DoneStatus::Errored,
                 Some("The agent refused to continue.".to_owned()),
             ),
-            // end_turn / max_tokens / max_turn_requests: the turn ended;
-            // partial output is already in the doc.
             _ => (DoneStatus::Completed, None),
         },
         Err(e) => (DoneStatus::Errored, Some(e.to_string())),
     }
 }
 
-/// One turn: `session/prompt` whose response (the `stopReason`) ends it.
-/// `prompt_id` (agents with the prompt-complete extension) rides `_meta` so
-/// the `_x.ai/session/prompt_complete` notification can be matched exactly —
-/// grok echoes it back (verified live, 1.0.4).
 fn prompt_turn(
     client: RpcClient,
     session_id: String,
@@ -5278,14 +4545,9 @@ fn prompt_turn(
     if let Some(id) = prompt_id {
         params["_meta"] = json!({ "promptId": id, "requestId": id });
     }
-    // Written now, not on first poll: a steer's `session/cancel` issued in
-    // the same loop iteration must reach the agent after this prompt.
     client.request_now("session/prompt", params)
 }
 
-/// A message bound for the agent: its text plus the image blocks inlined
-/// with it — empty unless the agent advertises `promptCapabilities.image`;
-/// the image paths also ride the text as refs either way.
 #[derive(Clone, Default)]
 struct PromptInput {
     text: String,
@@ -5321,7 +4583,6 @@ impl PromptInput {
             .collect()
     }
 
-    /// Several queued messages delivered as one prompt.
     fn join(prompts: impl IntoIterator<Item = PromptInput>) -> Self {
         let mut texts = Vec::new();
         let mut images = Vec::new();
@@ -5339,12 +4600,6 @@ impl PromptInput {
     }
 }
 
-/// Answer a server→client request with full access. Permission requests are
-/// auto-accepted with the agent's preferred allow option — parity with the
-/// claude harness's bypassPermissions and the codex harness's approvalPolicy
-/// "never". Everything else (fs, terminal, elicitation) was declined at
-/// initialize, so a stray request gets method-not-found rather than wedging
-/// the agent.
 fn handle_server_request(
     client: &RpcClient,
     id: Value,
@@ -5381,13 +4636,6 @@ type RequestInputFn = Box<
         + Sync,
 >;
 
-/// A permission request is a QUESTION (not a tool permission) when any of
-/// its options lacks an allow/reject kind — that's how the agent relays
-/// user-facing choices (Claude's AskUserQuestion arrives this way through
-/// the adapter). Every option carrying an allow/reject kind means a real
-/// tool permission, which auto-accepts (unattended parity); kinds may
-/// legitimately repeat — codex sends two `allow_always` options ("Allow for
-/// Session" and a prefix-rule amendment) on every exec approval.
 fn is_user_question(options: &[Value]) -> bool {
     options.iter().any(|option| {
         !matches!(
@@ -5397,13 +4645,8 @@ fn is_user_question(options: &[Value]) -> bool {
     })
 }
 
-/// Question-shaped permission requests still waiting on the user. ACP
-/// requires the client to answer every pending permission request
-/// `cancelled` once it cancels the prompt, so a stop or interrupt answers
-/// them here instead of leaving the agent waiting on a dialog nobody sees.
 #[derive(Default)]
 struct PendingQuestions {
-    /// Ids not yet answered; whoever removes an id answers it, exactly once.
     unanswered: std::sync::Arc<std::sync::Mutex<Vec<Value>>>,
     tasks: tokio::task::JoinSet<()>,
 }
@@ -5430,7 +4673,6 @@ impl PendingQuestions {
         });
     }
 
-    /// Answer every waiting question `cancelled` and drop its dialog.
     fn cancel_all(&mut self, client: &RpcClient) {
         self.tasks.abort_all();
         for id in std::mem::take(&mut *self.lock()) {
@@ -5438,7 +4680,6 @@ impl PendingQuestions {
         }
     }
 
-    /// Whether no user question or permission dialog is awaiting an answer.
     fn is_empty(&self) -> bool {
         self.lock().is_empty()
     }
@@ -5450,9 +4691,6 @@ impl PendingQuestions {
     }
 }
 
-/// [`handle_server_request`] where no one can be asked (setup, a control
-/// call). A run that is not in full access is allowed only what its mode
-/// covers; any other permission is refused, never allowed silently.
 fn handle_server_request_unattended(
     client: &RpcClient,
     id: Value,
@@ -5477,13 +4715,6 @@ fn permission_options(params: &Value) -> Vec<Value> {
         .unwrap_or_default()
 }
 
-/// The live-run request handler: in full access tool permissions
-/// auto-accept like [`handle_server_request`]; otherwise what the run's
-/// mode does not cover is asked of the person (see [`permission`]).
-/// Question-shaped requests block on the engine's input bridge, answered
-/// with the option whose name matches the chosen label. Either waits in a
-/// subtask so the message loop keeps flowing, and a dropped resolver
-/// degrades to a refusal or `cancelled` — never a silent allow.
 #[allow(clippy::too_many_arguments)]
 fn handle_server_request_live(
     client: &RpcClient,
@@ -5496,11 +4727,6 @@ fn handle_server_request_live(
     access: AccessMode,
     agent_name: &str,
 ) -> Vec<AgentEvent> {
-    // A request for another session is refused. Not confirmed on grok
-    // 1.0.89 whether a subagent's Auto-mode escalation is ever forwarded over
-    // ACP (a probe saw none; the spawn itself escalated on the parent), so if
-    // one is, it is refused here rather than asked about; accepting the ids
-    // `GrokSubagentTracker` knows is the fix.
     if params
         .get("sessionId")
         .and_then(Value::as_str)
@@ -5580,8 +4806,6 @@ fn handle_server_request_live(
     Vec::new()
 }
 
-/// Where an agent that signs in from settings sends a signed-out run: the
-/// provider's Accounts section, whose connect flow is the same for every agent.
 fn not_signed_in(agent_name: &str) -> String {
     format!(
         "{agent_name} isn't signed in. Open Settings → Providers → {agent_name} and connect an account."
@@ -5625,9 +4849,6 @@ fn noop_browser() -> Result<String, HarnessError> {
     )
 }
 
-/// python's `webbrowser` splits `BROWSER` on `:` and then shell-splits each
-/// entry. hosts without `true` (nixos, minimal containers) fall back to
-/// zeron's own `--noop-browser` mode.
 #[cfg(any(not(windows), test))]
 fn unix_noop_browser(
     candidates: &[&Path],
@@ -5666,12 +4887,6 @@ fn windows_noop_browser(executable: &Path) -> Result<String, HarnessError> {
     Ok(format!("\"{executable}\" --noop-browser %s"))
 }
 
-/// How a resumed run restores its session: `session/load` replays the whole
-/// transcript, `session/resume` only reattaches it. Each is used only when
-/// advertised; Antigravity prefers resume because its load replays every
-/// tool call, which on a long chat outlasts the handshake. An agent
-/// declaring neither still gets a load attempt — a method-not-found refusal
-/// falls back to a fresh session (see [`session_unrestorable`]).
 fn restore_method(init: &Value, harness: HarnessId) -> &'static str {
     let capabilities = &init["agentCapabilities"];
     let load = capabilities["loadSession"].as_bool() == Some(true);
@@ -5683,10 +4898,6 @@ fn restore_method(init: &Value, harness: HarnessId) -> &'static str {
     }
 }
 
-/// Corrupted SQLite trajectory/checkpoint errors returned by Antigravity's
-/// `localharness_external` when a session DB was torn mid-write (e.g. a kill
-/// mid-turn). Narrow to explicit trajectory/SQLite corruption phrases so
-/// transient network/auth/MCP errors remain retryable.
 fn antigravity_session_corrupt(message: &str) -> bool {
     [
         "failed to setup trajectory",
@@ -5710,11 +4921,6 @@ fn resume_suggests_load(harness: HarnessId, error: &HarnessError) -> bool {
         )
 }
 
-/// `agy_acp_server` catches `AntigravityCancelledError` on `session/cancel`
-/// and emits its exception message as an `agent_message_chunk` right before
-/// settling `stopReason: "cancelled"`. Suppress that synthetic chunk whenever
-/// a stop, steer-preempt, or interrupt is in flight so it never pollutes the
-/// assistant's transcript.
 fn is_synthetic_cancel_chunk(harness: HarnessId, event: &AgentEvent) -> bool {
     harness == HarnessId::Antigravity
         && matches!(
@@ -5724,18 +4930,6 @@ fn is_synthetic_cancel_chunk(harness: HarnessId, event: &AgentEvent) -> bool {
         )
 }
 
-/// Whether a failed restore means the agent no longer has a usable session, so
-/// starting fresh loses nothing a retry would recover: ACP's
-/// resource-not-found code, no restore method at all, a message that names the
-/// session as missing ("Session not found" from Devin), or a corrupted
-/// Antigravity trajectory database. A bare "not found" is not enough: a missing
-/// MCP server command or model fails a load in the same words while the session
-/// is fine. Grok is the one exception: for an unknown session its only answer
-/// is a generic "Path not found." (FS_NOT_FOUND, verified on 1.0.46), and a
-/// missing working directory cannot be the cause there — the agent was started
-/// in it. Anything else — the load timing out, the agent exiting or its pipe
-/// closing before an answer, any other refusal — keeps the session for the
-/// next message.
 fn session_unrestorable(harness: HarnessId, error: &HarnessError) -> bool {
     let HarnessError::Protocol(message) = error else {
         return false;
@@ -5750,13 +4944,6 @@ fn session_unrestorable(harness: HarnessId, error: &HarnessError) -> bool {
         || (harness == HarnessId::Antigravity && antigravity_session_corrupt(&message))
 }
 
-/// `session/new`, or for a resumed run the advertised restore with a visible
-/// fallback to a fresh session when the agent no longer has it (see
-/// [`session_unrestorable`]); any other restore failure errors the run and
-/// keeps the session. auth_required propagates so setup can sign in and
-/// retry. Returns `(session_id, response, recovered_prompt)` where
-/// `recovered_prompt` is populated from `turn_control` when falling back to a
-/// fresh session so the agent receives the prior conversation history.
 #[allow(clippy::too_many_arguments)]
 async fn open_session(
     client: &RpcClient,
@@ -5803,12 +4990,6 @@ async fn open_session(
         } else {
             request_draining(client, incoming, access, method, restore.clone()).await
         };
-        // Antigravity's unified CLI returns a generic `-32603: Failed to read
-        // session <id>; retry, or load it with session/load` from
-        // `session/resume` for both missing and corrupt trajectory DBs (as well
-        // as sessions needing full replay). Follow its hint with `session/load`
-        // so healthy sessions still restore while missing (-32002) and corrupt
-        // ("file is not a database") sessions report their exact cause.
         if method == "session/resume"
             && can_load
             && let Err(ref e) = restored
@@ -5835,14 +5016,11 @@ async fn open_session(
         match restored {
             Ok(response) => return Ok((resume.clone(), response, None)),
             Err(e) if is_auth_required(&e) => return Err(e),
-            // A slow or interrupted restore is retried by the next message;
-            // starting fresh would replace the stored session for good.
             Err(e) if !session_unrestorable(harness, &e) => {
                 return Err(HarnessError::Protocol(format!(
                     "{agent_name} could not restore session {resume}; the next message tries again: {e}"
                 )));
             }
-            // A missing/corrupted session falls back to a fresh one.
             Err(e) => {
                 tracing::debug!(
                     target: "zeron_harness::acp",
@@ -5877,11 +5055,6 @@ async fn open_session(
     Ok((session_id, new, recovered_prompt))
 }
 
-/// The sign-in a run may perform on its own after auth_required: the method
-/// the agent itself names as its default (`_meta.defaultAuthMethodId` — Grok's
-/// `cached_token`, which re-reads its stored login). Not just any advertised
-/// method: the others open a browser sign-in nobody is watching. `Err` names
-/// the kind of a method that cannot run here at all (terminal, env var).
 fn run_auth_method(init: &Value) -> Result<Option<String>, String> {
     let Some(default) = init["_meta"]["defaultAuthMethodId"].as_str() else {
         return Ok(None);
@@ -5898,8 +5071,6 @@ fn run_auth_method(init: &Value) -> Result<Option<String>, String> {
     }
 }
 
-/// Answer auth_required once from the run itself (see [`run_auth_method`]),
-/// so a login the agent can restore by itself does not fail the chat.
 async fn authenticate_for_run(
     client: &RpcClient,
     incoming: &mut mpsc::Receiver<Incoming>,
@@ -5934,7 +5105,6 @@ fn signed_out(agent_name: &str, error: &HarnessError) -> String {
     format!("{agent_name} isn't signed in: {error}")
 }
 
-/// acp reserves -32000 for auth_required.
 fn is_auth_required(error: &HarnessError) -> bool {
     matches!(error, HarnessError::Protocol(message) if message.contains("(code -32000)"))
 }
@@ -5944,27 +5114,16 @@ const EFFORT_SUFFIXES: [(&str, &str, ReasoningLevel); 6] = [
     ("-low", " (Low)", ReasoningLevel::Low),
     ("-medium", " (Medium)", ReasoningLevel::Medium),
     ("-high", " (High)", ReasoningLevel::High),
-    // Gemini 4 Neon and Hydrogen: agy_acp_server 1.2 labeled "(XHigh)",
-    // 1.5+ labels "(Extra High)" with the same `-xhigh` variant id suffix.
     ("-xhigh", " (Extra High)", ReasoningLevel::XHigh),
     ("-xhigh", " (XHigh)", ReasoningLevel::XHigh),
 ];
 
-/// one picker row: either a single advertised model, or the effort variants
-/// of one model with the id the agent advertises for each level.
 struct EffortGroup<'a> {
     id: String,
     label: &'a str,
     variants: Vec<(ReasoningLevel, &'a str)>,
 }
 
-/// group advertised `(id, name)` choices by their display name. antigravity
-/// names every effort variant "<model> (Low|Medium|High)", but its ids don't
-/// always follow (a signed-in account pairs `gemini-3.1-pro-low` with
-/// `gemini-pro-agent` for High), so the name is the only reliable key. A
-/// group's id is a variant id minus its level suffix, falling back to the
-/// first variant's id; ids come from the wire alone, so discovery and run
-/// time derive the same one.
 fn effort_groups<'a>(
     choices: impl IntoIterator<Item = (&'a str, &'a str)>,
 ) -> Vec<EffortGroup<'a>> {
@@ -6009,8 +5168,6 @@ fn effort_groups<'a>(
     groups
 }
 
-/// fold effort variants into one row whose ladder lists the levels offered;
-/// models without a level in their name pass through.
 fn group_effort_variants(models: Vec<Model>) -> Vec<Model> {
     let groups = effort_groups(models.iter().map(|m| (m.id.as_str(), m.label.as_str())));
     groups
@@ -6024,7 +5181,6 @@ fn group_effort_variants(models: Vec<Model>) -> Vec<Model> {
                 default: false,
                 id: group.id.clone(),
                 label: group.label.to_owned(),
-                // variant descriptions only restate their thinking level
                 provider: first.provider.clone(),
                 description: None,
                 reasoning_levels: group.variants.iter().map(|(level, _)| *level).collect(),
@@ -6034,17 +5190,6 @@ fn group_effort_variants(models: Vec<Model>) -> Vec<Model> {
         .collect()
 }
 
-/// Resolve `(model, reasoning)` against an effort-variant agent's advertised
-/// `configOptions[model]`:
-/// - Direct hit on an advertised choice passes through untouched.
-/// - On 1.2.x servers (suffixed choices like `gemini-4-neon-xhigh`), maps a
-///   grouped family id (`gemini-4-neon` + `XHigh`) to the matching advertised
-///   variant id (or the family's strongest level).
-/// - On 1.5+ servers (grouped choices like `gemini-4-neon` + a separate
-///   `thought_level` option), maps a saved legacy variant id
-///   (`gemini-4-neon-xhigh`, or an alias listed in `models.availableModels`
-///   such as `gemini-pro-agent`) back to its advertised family id and infers
-///   its effort level when `reasoning` is unset.
 fn resolve_effort_model(
     session_response: &Value,
     model: &str,
@@ -6096,7 +5241,6 @@ fn resolve_effort_model(
             .unwrap_or_else(|| model.to_owned());
         return (resolved, reasoning);
     }
-    // Legacy saved variant id against a 1.5+ grouped `configOptions[model]`.
     if let Some((base, level)) = EFFORT_SUFFIXES.iter().find_map(|(id_suffix, _, level)| {
         model
             .strip_suffix(id_suffix)
@@ -6126,9 +5270,6 @@ fn resolve_effort_model(
     (model.to_owned(), reasoning)
 }
 
-/// the advertised variant id for a grouped model: the picked level when the
-/// model offers it, else its strongest level. Ids the agent already
-/// advertises (chats saved with a full variant id) pass through untouched.
 #[cfg(test)]
 fn effort_variant_id(
     session_response: &Value,
@@ -6138,10 +5279,6 @@ fn effort_variant_id(
     resolve_effort_model(session_response, model, reasoning).0
 }
 
-/// Await a setup request while draining incoming messages, so a `session/load`
-/// whose replay outruns the incoming channel's capacity can't deadlock the
-/// reader. Replayed `session/update`s are dropped (the doc already holds the
-/// history); server requests are answered unattended under `access`.
 async fn request_draining(
     client: &RpcClient,
     incoming: &mut mpsc::Receiver<Incoming>,
@@ -6152,10 +5289,6 @@ async fn request_draining(
     request_draining_with(client, incoming, access, method, params, None).await
 }
 
-/// A sign-in's page an agent asks for (ACP's `elicitation/create`, its `url`
-/// mode): a web page, reported to `on_page` and accepted (the person asked
-/// to sign in; the page is the app's to open, as any sign-in page); anything
-/// else declined.
 fn answer_elicitation(client: &RpcClient, id: &Value, params: &Value, on_page: &(dyn Fn(String) + Send + Sync)) {
     let url = params
         .get("url")
@@ -6175,8 +5308,6 @@ fn answer_elicitation(client: &RpcClient, id: &Value, params: &Value, on_page: &
     }
 }
 
-/// [`request_draining`], answering the agent's page requests
-/// (`elicitation/create`) with `on_page` when given.
 async fn request_draining_with(
     client: &RpcClient,
     incoming: &mut mpsc::Receiver<Incoming>,
@@ -6239,15 +5370,9 @@ async fn request_draining_with(
             },
         }
     };
-    // Responses resolve through the pending map, not the incoming queue, so
-    // replay updates the reader forwarded BEFORE the response line may still
-    // sit in the buffer — flush them now or they'd leak into the live turn.
     while let Ok(inc) = incoming.try_recv() {
         handle_incoming(inc);
     }
-    // Keep config refreshes even when they race the session response. They
-    // are session state, not replayed transcript, and dropping them can lose
-    // the only notification advertising a newly released Devin model.
     res.map(|mut response| {
         let id = response
             .get("sessionId")
@@ -6279,8 +5404,6 @@ async fn request_draining_with(
     })
 }
 
-/// Discard a probe's notifications and refuse its server requests, like
-/// command discovery does, until the probe drops the receiver's task.
 async fn drain_discovery_incoming(client: RpcClient, mut incoming: mpsc::Receiver<Incoming>) {
     while let Some(inc) = incoming.recv().await {
         if let Incoming::Request { id, .. } = inc {
@@ -6289,9 +5412,6 @@ async fn drain_discovery_incoming(client: RpcClient, mut incoming: mpsc::Receive
     }
 }
 
-/// [`request_draining`] for a session control call (`set_model`,
-/// `set_config_option`): the session loop is blocked while one waits, so an
-/// agent that never answers must not hold off the run's stop or interrupt.
 async fn control_request(
     client: &RpcClient,
     incoming: &mut mpsc::Receiver<Incoming>,
@@ -6320,7 +5440,6 @@ fn prompt_like_request(
     Box::pin(async move { client.request(method, params).await })
 }
 
-/// Track tools to avoid prompting into an unowned self-continued turn.
 fn track_open_tools(ev: &AgentEvent, open_tools: &mut std::collections::HashSet<String>) {
     match ev {
         AgentEvent::ToolCall { id, .. } => {
@@ -6333,9 +5452,6 @@ fn track_open_tools(ev: &AgentEvent, open_tools: &mut std::collections::HashSet<
     }
 }
 
-/// A mid-turn `_session/steering` call. `idleBehavior: promptRequired`
-/// covers the turn-ended race: the agent hands the text back instead of
-/// firing an untracked turn.
 fn steering_call_future(
     client: &RpcClient,
     session_id: &str,
@@ -6349,12 +5465,6 @@ fn steering_call_future(
     prompt_like_request(client.clone(), "_session/steering", params)
 }
 
-/// The per-run event loop: one task multiplexing agent messages, the pending
-/// turn, the steering mailbox, the interrupt token, and consumer liveness.
-/// Select `request`'s model, effort and model options on the session —
-/// at its start, and again when a later message changes them. Returns the
-/// session's options as they stand afterwards, which the next switch
-/// compares against.
 async fn select_session_config(
     client: &RpcClient,
     incoming: &mut mpsc::Receiver<Incoming>,
@@ -6364,9 +5474,6 @@ async fn select_session_config(
     request: &RunRequest,
     devin_selection: Option<devin_models::Selection>,
 ) -> Result<Value, HarnessError> {
-    // Devin selects one advertised member of the requested model's group;
-    // effort and speed baked into a saved id apply unless the run chose
-    // its own.
     let mut request = request.clone();
     if rules.harness == HarnessId::Devin
         && let Some(model) = request.model.clone()
@@ -6393,8 +5500,6 @@ async fn select_session_config(
         }
     }
     if rules.harness == HarnessId::Fx {
-        // fx can report ask while retaining a saved automatic policy. Always
-        // write it before prompting, including after session/load.
         control_request(
             client,
             incoming,
@@ -6413,8 +5518,6 @@ async fn select_session_config(
             )
             .await?;
         }
-        // Both provider and model carry category=model. Only the model
-        // selector should participate in model discovery/selection.
         if let Some(options) = session_response
             .get_mut("configOptions")
             .and_then(Value::as_array_mut)
@@ -6429,12 +5532,6 @@ async fn select_session_config(
             }
         }
     }
-    // ACP has had two model-selection surfaces. Newer config-option agents
-    // use category=model below; Grok Build currently advertises only the
-    // first-class `models` state and requires `session/set_model`. Other
-    // ACP clients follow the same split. Unlike the best-effort auxiliary options,
-    // an explicit model switch is strict: prompting with a different
-    // model than the picker shows is worse than surfacing the RPC error.
     let requested_model: Option<String> = match request.model.as_deref() {
         Some(model) if rules.effort_in_model_id => {
             let (resolved, inferred_reasoning) =
@@ -6444,9 +5541,6 @@ async fn select_session_config(
         }
         model => model.map(str::to_owned),
     };
-    // Asked for none, Hermes runs its config's default, unless it can't run
-    // that (its stock OpenRouter default under a ChatGPT login): then the
-    // model its picker marks (`hermes_names::chosen_for_none`).
     let requested_model = match requested_model {
         None if rules.harness == HarnessId::Hermes => {
             let active = hermes_names::active_provider().await;
@@ -6476,15 +5570,10 @@ async fn select_session_config(
         .map_err(|error| {
             HarnessError::Protocol(format!("agent rejected model switch to {model}: {error}"))
         })?;
-        // The next switch compares against the model now current.
         if let Some(models) = session_response.get_mut("models") {
             models["currentModelId"] = Value::String(model);
         }
     }
-    // Apply the run's model + effort + model options through the
-    // session's advertised config options. Best-effort for effort and
-    // traits: a rejected auxiliary set is logged and the agent default
-    // runs.
     let efforts = (rules.effort_values)(request.reasoning, request.model.as_deref());
     let mut options_snapshot = session_response;
     let mut sets = config_option_sets(
@@ -6494,12 +5583,6 @@ async fn select_session_config(
         &request.model_options,
         rules.access,
     );
-    // Devin's and Antigravity 1.5+'s effort/speed choices depend on the
-    // selected model: switch the model first, then choose them from the
-    // updated `configOptions` it returns (e.g. flash lacks `xhigh`, which
-    // only appears after switching to Neon or Hydrogen). Keep any mode switch
-    // computed from the initial session state so a model-switch response that
-    // omits or resets `mode.currentValue` can never skip leaving YOLO.
     let deferred = matches!(rules.harness, HarnessId::Devin | HarnessId::Antigravity)
         && sets
             .iter()
@@ -6543,7 +5626,6 @@ async fn select_session_config(
                                 options.iter_mut().find(|o| o["id"] == config_id.as_str())
                             })
                     {
-                        // The next switch compares against the value now set.
                         option["currentValue"] = value.clone();
                     }
                 }
@@ -6559,8 +5641,6 @@ async fn select_session_config(
                             requested_model.as_deref().unwrap_or_default()
                         )));
                     }
-                    // Left in a mode that approves on its own, a run that
-                    // asks would never see a permission: it must not start.
                     if !rules.access.is_full_access()
                         && config_option_category(&options_snapshot, &config_id) == Some("mode")
                     {
@@ -6600,7 +5680,6 @@ async fn select_session_config(
 
 async fn run_session(session: Session) {
     let Session {
-        // Locals drop in reverse binding order: reap the child before cleanup.
         guards,
         mut child,
         client,
@@ -6647,7 +5726,6 @@ async fn run_session(session: Session) {
         access,
     };
 
-    // ---- handshake + session (interruptible) ------------------------------
     let setup = async {
         let init = client
             .request("initialize", run_initialize_params(harness, access))
@@ -6657,8 +5735,6 @@ async fn run_session(session: Session) {
         let inline_images =
             init["agentCapabilities"]["promptCapabilities"]["image"].as_bool() == Some(true);
 
-        // auth_required gets one sign-in and retry; agents that sign in
-        // from Settings never start a sign-in mid-chat and point there.
         let mut authenticated = false;
         let (session_id, session_response, recovered_prompt) = loop {
             match open_session(
@@ -6726,7 +5802,6 @@ async fn run_session(session: Session) {
     } else {
         handshake_timeout
     };
-    // Scoped: the setup future borrows `incoming` until it is dropped.
     let res = {
         let setup = unless_sign_in_prompted(setup, &sign_in_prompted, agent_name);
         tokio::pin!(setup);
@@ -6735,10 +5810,6 @@ async fn run_session(session: Session) {
         loop {
             tokio::select! {
                 res = &mut setup => break res,
-                // A hung handshake (agent waiting on a login it can never get, a
-                // wedged adapter) used to spin "Working" forever — the false
-                // "thinking for 2+ minutes then nothing" class of report. Bound it
-                // and say what was reached.
                 _ = &mut handshake_deadline => {
                     break Err(HarnessError::Protocol(format!(
                         "{agent_name} did not complete the ACP handshake within {}s \
@@ -6747,9 +5818,6 @@ async fn run_session(session: Session) {
                         setup_budget.as_secs()
                     )));
                 }
-                // A crash mid-handshake must not sit out the whole bound: a
-                // descendant holding stdout open keeps the requests pending. Same
-                // short drain as the main loop for frames already written.
                 status = child.wait(), if setup_exit.is_none() => {
                     setup_exit = Some(status.ok());
                     child.request_group_shutdown();
@@ -6788,14 +5856,6 @@ async fn run_session(session: Session) {
     ) = match res {
         Ok(v) => v,
         Err(e) => {
-            // A child that dies before the handshake used to surface only
-            // the RPC-side symptom ("transport closed") — its exit status
-            // and stderr, both already in hand, were dropped, leaving
-            // startup crashes undiagnosable (user report). When the child
-            // is already gone, give the reader task a beat to drain the
-            // pipe, then append the crash text; the Done carrying it is
-            // journaled, so the cause survives for later inspection. A
-            // still-live child (the timeout) contributes its stderr tail.
             let exited = match setup_exit {
                 Some(status) => Some(status),
                 None => match child.try_wait() {
@@ -6825,8 +5885,6 @@ async fn run_session(session: Session) {
                     status: DoneStatus::Errored,
                     result: None,
                     error: Some(error),
-                    // A resumed run that never got going still owns the
-                    // session it was restoring; the next message retries it.
                     session_id: request.resume.clone(),
                 }))
                 .await;
@@ -6868,9 +5926,6 @@ async fn run_session(session: Session) {
         return;
     }
 
-    // Subagent correlation + transcript tails: Devin carries nested updates
-    // on ACP itself; everything else gets the Grok tracker (inert without
-    // Grok's subagent lifecycle extension).
     let mut subagents = if harness == HarnessId::Devin {
         SubagentObserver::Devin(DevinTracker::default())
     } else {
@@ -6881,15 +5936,9 @@ async fn run_session(session: Session) {
         ))
     };
 
-    // ---- main loop --------------------------------------------------------
-    // Prompt-completion settlement state (the prompt-complete extension):
-    // one prompt is outstanding at a time, identified by `current_prompt_id`;
-    // settled ids are remembered so a STALE `prompt_complete` (a late replay
-    // of an already-settled prompt) can never settle a newer turn.
     let mut prompt_seq: u64 = 1;
     let mut current_prompt_id = prompt_complete_extension.then(|| format!("zeron-p{prompt_seq}"));
     let mut completed_prompts: VecDeque<String> = VecDeque::new();
-    // `ZERON_ACP_PROMPT_STALL_MS` overrides the spec's bound; 0 disables.
     let prompt_stall: Option<Duration> = match std::env::var("ZERON_ACP_PROMPT_STALL_MS")
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
@@ -6904,9 +5953,6 @@ async fn run_session(session: Session) {
         .thoughts_proxy
         .as_ref()
         .map(ccpa_thoughts::ThoughtsProxy::subscribe_activity);
-    // The prompt in flight (re-sent by a preempt when the agent drops an
-    // unstarted cancelled prompt). When an unrestorable resumed session fell
-    // back to a fresh one, send the host's transcript-wrapped recovery prompt.
     let mut prompt_instructions = crate::PromptInstructions::new(
         harness,
         request.system_instructions.as_deref(),
@@ -6934,37 +5980,18 @@ async fn run_session(session: Session) {
             current_prompt_id.clone(),
         )
     });
-    // Steers waiting for the turn boundary (agents without the extension, or
-    // extension steers that lost the turn-end race).
     let mut queued_steers: VecDeque<PromptInput> = VecDeque::new();
-    // The in-flight `_session/steering` call (text + response future), plus
-    // followers awaiting their turn. Polled from the main select so the loop
-    // keeps draining `incoming` while the agent responds — awaiting inline
-    // deadlocks against a full incoming channel when the agent floods
-    // updates (the reader blocks on the channel and never parses the
-    // steering response).
     let mut steering_call: Option<(PromptInput, BoxFuture<'static, Result<Value, HarnessError>>)> =
         None;
     let mut steer_backlog: VecDeque<PromptInput> = VecDeque::new();
     let mut steering_open = true;
-    // Immediate steering for agents without a mid-turn steering extension:
-    // a steer cancels the current generation (never a running tool — it
-    // waits for open tools to finish) and the cancelled turn continues as the
-    // steer's prompt in the same session, the way Codex `turn/steer` behaves.
     let mut preempt_pending = false;
     let mut preempt_sent = false;
-    // When a steer-preempt cancel goes unanswered (bound by `stop_timeout`).
     let mut preempt_deadline: Option<tokio::time::Instant> = None;
-    // The prompt (`prompt_seq`) that last showed progress (text, thought,
-    // tool or plan). Pi and Devin keep a prompt cancelled before that in
-    // their history; Grok drops it, so its preempt re-sends the text.
     let mut progress_seq: u64 = 0;
     let mut interrupted = false;
     let mut interrupt_sent = false;
-    // A turn stop (`TurnControl::stop_turn`) in flight: `session/cancel`
-    // ends the prompt and the session stays up for the next one.
     let mut stopping = false;
-    // When a stop in flight gives up on the agent (see DEFAULT_STOP_TIMEOUT).
     let mut stop_deadline: Option<tokio::time::Instant> = None;
     let mut questions = PendingQuestions::default();
     let mut done_current = false;
@@ -6972,50 +5999,15 @@ async fn run_session(session: Session) {
     let mut escalation_target = None;
     let mut escalation_deadline = None;
     let mut escalation_signal = Signal::Term;
-    // Starved-turn recovery (2026-08-12 stuck-Working incident): a
-    // `session/prompt` sent while the agent runs a SELF-CONTINUED turn (a
-    // background-task re-invocation no prompt started) starves —
-    // claude-agent-acp does not track turns it did not start, so the merged
-    // turn's result is never attributed to the pending prompt (reproduced
-    // against 0.66.0; the prompt's TEXT still reaches the model, queued by
-    // the CLI). The tell is protocol evidence, not timing: a steering call
-    // answered `promptRequired`/`noRunningTurn` while OUR prompt is
-    // outstanding means the adapter has no turn that could ever settle it.
-    // A short grace covers the true turn-end race (its response lands within
-    // milliseconds); past it, the dead prompt is closed out with a Done and
-    // the queued steer is promoted to a fresh turn.
     const STARVE_GRACE: Duration = Duration::from_secs(2);
     let mut starve_deadline: Option<tokio::time::Instant> = None;
-    // Silence is not a turn boundary: completed tools, text, and usage may
-    // all precede a slow model request. Keep the prompt future alive until
-    // its response (or an authoritative completion extension) arrives.
-    // ZERON_ACP_QUIET_SETTLE_MS is intentionally no longer honored (#296).
     let mut last_update_at = tokio::time::Instant::now();
     let mut open_tools: std::collections::HashSet<String> = std::collections::HashSet::new();
-    // PREVENTION, ahead of all the recovery above: never send a
-    // `session/prompt` into a session that is visibly mid SELF-CONTINUED
-    // turn — that prompt's reply is what the adapter drops (the verified
-    // starve). Visibly busy = an open tool call, or stream traffic within
-    // BUSY_RECENT, with no prompt of ours outstanding. The discipline is
-    // Zed's, verified against the real adapter: `session/cancel` the
-    // unowned turn, give it CANCEL_FLUSH to die and drain, then prompt.
-    // This makes the interactive path starve-free; the settle layers below
-    // remain for the notification race a client cannot see coming.
     const BUSY_RECENT: Duration = Duration::from_secs(3);
     const CANCEL_FLUSH: Duration = Duration::from_secs(2);
     let mut cancel_flush_deadline: Option<tokio::time::Instant> = None;
-    // When our last prompt settled. Only traffic arriving past it (and past
-    // the settled turn's own trailing frames) is an unowned turn: counting
-    // the tail of our own turn as "busy" cancelled an idle session for every
-    // prompt sent within BUSY_RECENT of the last one — and an idle-session
-    // cancel is not harmless (Hermes 0.20 fails the next prompt with an
-    // internal error).
     const OWN_TAIL: Duration = Duration::from_millis(500);
     let mut prompt_settled_at: Option<tokio::time::Instant> = None;
-    // Messages that change the model, effort or options: the session takes a
-    // change only between turns, so one sent mid-turn waits here — and the
-    // messages after it in the mailbox wait behind it — until the session is
-    // quiet. `released` hands the next one to the steering branch.
     let mut deferred: VecDeque<crate::SteerMessage> = VecDeque::new();
     let mut released: Option<crate::SteerMessage> = None;
     macro_rules! quiet {
@@ -7051,8 +6043,6 @@ async fn run_session(session: Session) {
                 escalation_deadline = None;
                 child_exit = Some(status.ok());
                 child.request_group_shutdown();
-                // Descendants can hold stdout open after an adapter crash.
-                // Drain already-written frames, but never wait on them forever.
                 exit_drain_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(200));
             },
             _ = tokio::time::sleep_until(exit_drain_deadline.unwrap_or_else(tokio::time::Instant::now)),
@@ -7069,8 +6059,6 @@ async fn run_session(session: Session) {
                     prompt_instructions.acknowledge_sent(true);
                 }
                 prompt_settled_at = Some(tokio::time::Instant::now());
-                // The settled prompt's tool calls are over with it; a tool
-                // still reported open would read as an unowned turn.
                 open_tools.clear();
                 starve_deadline = None;
                 prompt_stall_deadline = None;
@@ -7080,18 +6068,6 @@ async fn run_session(session: Session) {
                         completed_prompts.pop_front();
                     }
                 }
-                // Settle an in-flight `_session/steering` call BEFORE closing
-                // the turn: its response rides the same stdout as the prompt
-                // response, so by now it is (nearly always) already parsed —
-                // the select just hadn't polled it yet. Deciding it here keeps
-                // the ordering deterministic: an injection that landed in this
-                // turn emits its Steered boundary now, ahead of the drained
-                // tail and the Done (a Steered AFTER Done re-armed the
-                // consumer with no next turn — the stranded-Working bug); a
-                // rejected/unsettled call redelivers as the next turn. The
-                // timeout guards the flooded-incoming edge (reader blocked on
-                // a full channel never parses the response): past it the call
-                // is abandoned and the steer redelivered.
                 if let Some((text, mut fut)) = steering_call.take() {
                     let outcome = match tokio::time::timeout(
                         Duration::from_millis(1000),
@@ -7107,7 +6083,6 @@ async fn run_session(session: Session) {
                         Ok(Err(_)) | Err(_) => "promptRequired".to_owned(),
                     };
                     if interrupted || stopping {
-                        // Winding down; abandoned like any queued steer.
                     } else if outcome != "promptRequired" {
                         prompt_instructions.acknowledge_sent(text.instructions_attached);
                         let (prev, next) = rotate(&mut assistant_message_id);
@@ -7125,15 +6100,10 @@ async fn run_session(session: Session) {
                     } else {
                         queued_steers.push_back(text);
                     }
-                    // Followers waiting on the settled call have no live turn
-                    // to inject into anymore: boundary delivery.
                     while let Some(next_text) = steer_backlog.pop_front() {
                         queued_steers.push_back(next_text);
                     }
                 }
-                // Updates streamed before the prompt response are already
-                // queued in stdout order — fold them into the turn before
-                // closing it (responses bypass the incoming queue).
                 let mut consumer_gone = false;
                 while let Ok(inc) = incoming.try_recv() {
                     match inc {
@@ -7189,15 +6159,11 @@ async fn run_session(session: Session) {
                 {
                     break 'main;
                 }
-                // Per-turn token usage, when the adapter settles the prompt
-                // with it (claude-agent-acp and codex-acp both do).
                 if let Some(usage) = usage_from_response(&res)
                     && !send(&event_tx, usage).await
                 {
                     break 'main;
                 }
-                // A steer preempted this turn: the session lives on and the
-                // steers continue it below, so there is no turn end to report.
                 let stopped = std::mem::take(&mut stopping);
                 let preempted = std::mem::take(&mut preempt_sent)
                     && !interrupted
@@ -7234,10 +6200,6 @@ async fn run_session(session: Session) {
                         break 'main;
                     }
                 }
-                // Persistent session: queued steers become the next prompt —
-                // all of them at once, each confirmed by its own Steered
-                // boundary; otherwise stay alive for the mailbox — the caller
-                // owns teardown (mirrors the codex harness).
                 if !queued_steers.is_empty() {
                     let mut prompts = Vec::with_capacity(queued_steers.len() + 1);
                     if preempted && resend_unstarted && progress_seq != prompt_seq {
@@ -7284,14 +6246,6 @@ async fn run_session(session: Session) {
                         continue;
                     }
                     last_update_at = tokio::time::Instant::now();
-                    // Wire traffic is a sign of life for the prompt-stall
-                    // watchdog — EXCEPT session boilerplate: opencode emits
-                    // available_commands_update right after session/new on
-                    // every session, including ones whose provider is down
-                    // (where it then retries the provider stream forever
-                    // with nothing further on the wire — verified live,
-                    // 1.18.18). One such frame must not disarm the watchdog
-                    // for the whole turn; only turn progress counts.
                     let boilerplate = method == "session/update"
                         && matches!(
                             params
@@ -7319,17 +6273,6 @@ async fn run_session(session: Session) {
                             _ => {}
                         }
                     }
-                    // `_x.ai/session/prompt_complete` — the AUTHORITATIVE
-                    // turn end for agents advertising it (grok): the
-                    // `session/prompt` RPC can hang after the turn really
-                    // finished. Settle through the SAME response arm by
-                    // swapping the in-flight future for the synthesized
-                    // response; the abandoned RPC future drains in the
-                    // background and its late result is discarded. Guards:
-                    // session match, an outstanding prompt, and an exact
-                    // prompt-id match (a stale replay of an already-settled
-                    // prompt must never settle a newer turn; grok echoes the
-                    // `_meta.promptId` we mint — verified live, 1.0.4).
                     if prompt_complete_extension
                         && method == "_x.ai/session/prompt_complete"
                         && !interrupted
@@ -7360,8 +6303,6 @@ async fn run_session(session: Session) {
                             }));
                         }
                     }
-                    // Other notifications (other sessions, agent noise) are
-                    // tolerated by design.
                     let events =
                         session_update_events(&method, &params, &session_id, &mut subagents);
                     let mut saw_turn_progress = false;
@@ -7382,8 +6323,6 @@ async fn run_session(session: Session) {
                             break 'main;
                         }
                     }
-                    // Only genuine non-boilerplate turn progress for the active
-                    // prompt proves the provider accepted its instructions.
                     if turn.is_some()
                         && !boilerplate
                         && saw_turn_progress
@@ -7392,10 +6331,6 @@ async fn run_session(session: Session) {
                     {
                         prompt_instructions.acknowledge_sent(true);
                     }
-                    // Antigravity keeps a sliding stall watchdog across the whole
-                    // turn whenever no local tool or user question is open, so a
-                    // post-tool wedge cannot spin Working forever while long tool
-                    // executions and permission prompts remain unpenalized.
                     if harness == HarnessId::Antigravity && !boilerplate && turn.is_some() {
                         prompt_stall_deadline = if open_tools.is_empty() && questions.is_empty() {
                             prompt_stall.map(|d| tokio::time::Instant::now() + d)
@@ -7403,8 +6338,6 @@ async fn run_session(session: Session) {
                             None
                         };
                     }
-                    // A waiting steer preempts once no tool is open and the
-                    // agent is generating again.
                     if preempt_pending
                         && !preempt_sent
                         && turn.is_some()
@@ -7432,14 +6365,6 @@ async fn run_session(session: Session) {
                     }
                 }
                 Some(Incoming::Eof) | None => {
-                    // The turn ends via a request RESPONSE, which races EOF
-                    // through a different channel than notifications: an agent
-                    // exiting right after its final response must read as a
-                    // clean finish, not a crash. The response (if any) is
-                    // already resolved by the reader before it sends Eof.
-                    // Only a RESOLVED response is a clean finish; a request
-                    // failed by the reader's EOF cleanup falls through to the
-                    // crash-message bookkeeping below (stderr tail intact).
                     if let Some(mut fut) = turn.take()
                         && let Ok(res @ Ok(_)) =
                             tokio::time::timeout(Duration::from_millis(50), &mut fut).await
@@ -7491,33 +6416,14 @@ async fn run_session(session: Session) {
                             target: "zeron_harness::acp",
                             "_session/steering failed (redelivering): {e}"
                         );
-                        // Failed calls redeliver like a lost turn-end race.
                         "promptRequired".to_owned()
                     }
                 };
                 if interrupted || stopping {
-                    // The run is winding down, or its turn stopping: the
-                    // steer is abandoned like any queued steer.
                 } else if outcome != "promptRequired" {
                     prompt_instructions.acknowledge_sent(text.instructions_attached);
-                    // Injected into a live turn → a Steered boundary. But if
-                    // the turn ended while the call was in flight, the
-                    // injection was consumed by THAT turn — its output
-                    // already streamed and the turn's Done already closed the
-                    // segment. Emitting Steered after that Done re-armed the
-                    // consumer (parked session → Working) with no next turn
-                    // and no Done ever coming — the stranded-Working /
-                    // eternal-timer bug. Post-turn: nothing left to do.
                     if turn.is_some() {
-                        // The injection proves the turn is LIVE: any settle
-                        // deadline armed by an earlier noRunningTurn reply
-                        // is no longer valid.
                         starve_deadline = None;
-                        // Pre-injection updates can still sit in `incoming`
-                        // (responses bypass that queue): drain them into the
-                        // CURRENT segment first, or text the agent streamed
-                        // before the injection landed folds after the split —
-                        // the transcript attributes it to the reply-to-steer.
                         let mut consumer_gone = false;
                         while let Ok(inc) = incoming.try_recv() {
                             match inc {
@@ -7578,13 +6484,6 @@ async fn run_session(session: Session) {
                         }
                     }
                 } else if turn.is_some() {
-                    // Raced the turn end: redeliver at the boundary the
-                    // loop is about to hit. `noRunningTurn` is stronger —
-                    // the adapter says nothing is running while our prompt
-                    // is still outstanding: the starved-turn signature. Arm
-                    // the grace deadline; if the prompt's response does not
-                    // land first, the recovery arm below settles the dead
-                    // turn and promotes this steer.
                     if res
                         .as_ref()
                         .ok()
@@ -7602,9 +6501,6 @@ async fn run_session(session: Session) {
                     }
                     queued_steers.push_back(text);
                 } else {
-                    // The turn ended while the call was in flight and its
-                    // boundary already passed — the steer becomes the next
-                    // turn directly.
                     let (prev, next) = rotate(&mut assistant_message_id);
                     if !send(
                         &event_tx,
@@ -7639,15 +6535,10 @@ async fn run_session(session: Session) {
                         steering_call = Some((next_text, fut));
                         break;
                     }
-                    // No live turn to inject into: boundary delivery.
                     queued_steers.push_back(next_text);
                 }
             },
 
-            // Busy-session cancel flushed (see BUSY_RECENT/CANCEL_FLUSH
-            // above): the unowned self-continued turn had its cancel and a
-            // drain window; the queued steer becomes a fresh prompt on a
-            // now-idle agent.
             _ = tokio::time::sleep_until(
                 cancel_flush_deadline.unwrap_or_else(tokio::time::Instant::now)
             ), if cancel_flush_deadline.is_some() && !interrupted => {
@@ -7683,15 +6574,10 @@ async fn run_session(session: Session) {
                         current_prompt_id.clone(),
                     ));
                 } else if turn.is_none() && !steering_open {
-                    // Mailbox closed while the flush waited: nothing left.
                     break 'main;
                 }
             },
 
-            // Explicit noRunningTurn from the steering extension proves
-            // the adapter has no running turn. After a grace for its racing
-            // response, recover the stranded prompt. Silence, tool results,
-            // and usage updates must never arm this recovery.
             _ = tokio::time::sleep_until(
                 starve_deadline.unwrap_or_else(tokio::time::Instant::now)
             ), if starve_deadline.is_some() && turn.is_some() && !interrupted => {
@@ -7701,8 +6587,6 @@ async fn run_session(session: Session) {
                     "prompt response missing past turn-end evidence; settling \
                      the dead turn (and promoting any queued steer)"
                 );
-                // Drop the dead future: a response that somehow arrives later
-                // resolves a closed channel harmlessly.
                 turn = None;
                 stop_deadline = None;
                 let (prev, _next) = rotate(&mut assistant_message_id);
@@ -7761,8 +6645,6 @@ async fn run_session(session: Session) {
                         current_prompt_id.clone(),
                     ));
                 } else if !steering_open {
-                    // Mirror the normal turn-settled exit: mailbox closed
-                    // and nothing left to run — the session is over.
                     break 'main;
                 }
             },
@@ -7791,8 +6673,6 @@ async fn run_session(session: Session) {
                             }
                             _ => None,
                         };
-                        // Awaited inline, so a stop or an interrupt must
-                        // still get through while the agent answers.
                         let applied = tokio::select! {
                             res = select_session_config(
                                 &client,
@@ -7812,12 +6692,8 @@ async fn run_session(session: Session) {
                         };
                         let Some(applied) = applied else {
                             if interrupted {
-                                // Idle between turns, like the interrupt arm.
                                 break 'main;
                             }
-                            // The stopped message never started its turn;
-                            // whatever it already switched is re-compared
-                            // against the old snapshot on the next change.
                             deferred.clear();
                             released = None;
                             done_current = true;
@@ -7839,7 +6715,6 @@ async fn run_session(session: Session) {
                                 request.model_options = next.model_options.clone();
                             }
                             Err(e) => {
-                                // The message cannot run as it was sent.
                                 let (prev, next) = rotate(&mut assistant_message_id);
                                 let message = e.to_string();
                                 done_current = true;
@@ -7861,9 +6736,6 @@ async fn run_session(session: Session) {
                             }
                         }
                     }
-                    // Same transform as the initial prompt: Claude's
-                    // Ultrathink prefix rides every steer too, plus any
-                    // deferred `<zeron_cli>` instructions if turn 1 was a command.
                     let (delivered, steer_instructions_attached) = prompt_instructions.prepare(
                         &msg.prompt,
                         crate::starts_with_slash_command(&msg.prompt),
@@ -7876,8 +6748,6 @@ async fn run_session(session: Session) {
                     )
                     .await;
                     if turn.is_none() && cancel_flush_deadline.is_some() {
-                        // A busy-session cancel is already in flight: this
-                        // steer lines up behind it and dispatches at flush.
                         queued_steers.push_back(prompt);
                     } else if turn.is_none()
                         && (!open_tools.is_empty()
@@ -7885,9 +6755,6 @@ async fn run_session(session: Session) {
                                 && prompt_settled_at
                                     .is_none_or(|settled| last_update_at > settled + OWN_TAIL)))
                     {
-                        // Mid self-continued turn (see BUSY_RECENT above):
-                        // cancel it rather than prompt into the starve.
-                        //
                         tracing::info!(
                             target: "zeron_harness::acp",
                             "steer into a self-continuing session; cancelling \
@@ -7898,7 +6765,6 @@ async fn run_session(session: Session) {
                         cancel_flush_deadline =
                             Some(tokio::time::Instant::now() + CANCEL_FLUSH);
                     } else if turn.is_none() {
-                        // Idle between turns: a steer is simply the next turn.
                         let (prev, next) = rotate(&mut assistant_message_id);
                         if !send(
                             &event_tx,
@@ -7927,10 +6793,6 @@ async fn run_session(session: Session) {
                         current_prompt_id.clone(),
                     ));
                     } else if steer_ext {
-                        // Mid-turn injection via the `_session/steering`
-                        // extension: start the call, resolved by its own
-                        // select branch. One call in flight at a time;
-                        // followers wait in the backlog.
                         if steering_call.is_some() {
                             steer_backlog.push_back(prompt);
                         } else {
@@ -7938,8 +6800,6 @@ async fn run_session(session: Session) {
                             steering_call = Some((prompt, fut));
                         }
                     } else {
-                        // No extension: preempt the generation and continue
-                        // the turn with this steer (see `preempt_pending`).
                         queued_steers.push_back(prompt);
                         preempt_pending = preempt_steers;
                         if preempt_pending
@@ -7960,16 +6820,9 @@ async fn run_session(session: Session) {
                 }
             },
 
-            // End the prompt in flight, not the agent: `session/cancel`
-            // settles it `cancelled` and the session takes the next prompt
-            // (background work the agent holds keeps running). Steers still
-            // waiting for this turn's end go with it.
             _ = turn_control.stop_requested(), if !interrupted => {
                 queued_steers.clear();
                 steer_backlog.clear();
-                // A steer still in flight goes with the turn too: its answer
-                // (promptRequired, once the turn is cancelled) would queue it
-                // again and run the cancelled message after all.
                 steering_call = None;
                 deferred.clear();
                 released = None;
@@ -7983,8 +6836,6 @@ async fn run_session(session: Session) {
                     }
                     questions.cancel_all(&client);
                 } else {
-                    // Between turns: nothing to cancel. Settle the stop so the
-                    // host sees the turn over.
                     done_current = true;
                     if !send(&event_tx, AgentEvent::Done {
                         status: DoneStatus::Interrupted,
@@ -8003,23 +6854,15 @@ async fn run_session(session: Session) {
                 if turn.is_some() {
                     client.notify("session/cancel", Some(cancel_params(harness, &session_id)));
                     questions.cancel_all(&client);
-                    // Escalate if the agent doesn't wind down (stopReason
-                    // "cancelled") within the grace periods.
                     if let Some(pid) = crate::process::signal_target(&child) {
                         escalation_target = Some(pid);
                         escalation_deadline = Some(tokio::time::Instant::now() + interrupt_grace);
                     }
                 } else {
-                    // Idle between turns: nothing to cancel — the terminal
-                    // bookkeeping below still guarantees Done { Interrupted }.
                     break 'main;
                 }
             },
 
-            // The stop's cancel went unanswered: the agent is wedged on it
-            // (the stall watchdog is off once traffic arrived; only an
-            // interrupt escalates). Close the turn as stopped and retire the
-            // process; the next message restores the session in a fresh one.
             _ = tokio::time::sleep_until(stop_deadline.unwrap_or_else(tokio::time::Instant::now)),
                 if stop_deadline.is_some() && !interrupted =>
             {
@@ -8036,18 +6879,11 @@ async fn run_session(session: Session) {
                         AgentEvent::AssistantMessageCompleted { assistant_message_id: prev },
                     )
                     .await;
-                    // Wind down like an interrupt: open subagents settle
-                    // Interrupted, then the terminal bookkeeping sends the
-                    // turn's Done { Interrupted }.
                     interrupted = true;
                     break 'main;
                 }
             },
 
-            // A steer's preempt cancel went unanswered: retire the wedged
-            // process with Done { Errored } (NOT Interrupted!) so the engine
-            // re-dispatches the unconfirmed steer in a fresh process once
-            // `child.shutdown` finishes reaping this one.
             _ = tokio::time::sleep_until(preempt_deadline.unwrap_or_else(tokio::time::Instant::now)),
                 if preempt_deadline.is_some() && !interrupted && !stopping =>
             {
@@ -8081,10 +6917,6 @@ async fn run_session(session: Session) {
                 }
             },
 
-            // Antigravity CCPA liveness heartbeat: any LLM request start or
-            // streaming SSE chunk through the loopback thoughts proxy (including
-            // subagents, workflows, and post-timer wakeups) proves the server is
-            // actively working even while ACP stdout is quiet.
             changed = async {
                 match ccpa_activity.as_mut() {
                     Some(rx) => rx.changed().await,
@@ -8103,11 +6935,6 @@ async fn run_session(session: Session) {
                 }
             },
 
-            // Prompt-stall watchdog: a prompt was sent and NOTHING has come
-            // back on the wire at all (or for Antigravity, total silence past
-            // the bound with no open tools, user questions, CCPA HTTP activity,
-            // or active background tasks). Surface a visible error instead of
-            // indefinite Working.
             _ = tokio::time::sleep_until(
                 prompt_stall_deadline.unwrap_or_else(tokio::time::Instant::now),
             ), if prompt_stall_deadline.is_some()
@@ -8162,12 +6989,8 @@ async fn run_session(session: Session) {
                 break 'main;
             },
 
-            // Keep escalation in the owner task: it cannot outlive child.wait()
-            // or signal a pid after the child has been reaped.
             _ = tokio::time::sleep_until(escalation_deadline.unwrap_or_else(tokio::time::Instant::now)),
                 if escalation_deadline.is_some() => {
-                // Once signal escalation starts, a late prompt response no longer
-                // owns this turn (including any usage attached to that response).
                 turn = None;
                 if let Some(target) = &escalation_target {
                     send_signal(target, escalation_signal);
@@ -8185,8 +7008,6 @@ async fn run_session(session: Session) {
         }
     }
 
-    // A vanished Devin process cannot send subagent_completed. Settle every
-    // open nested transcript before the parent's terminal Done.
     let subagent_status = if interrupted {
         DoneStatus::Interrupted
     } else {
@@ -8198,8 +7019,6 @@ async fn run_session(session: Session) {
         }
     }
 
-    // Terminal bookkeeping: never end the stream without a Done unless the
-    // consumer already hung up.
     if !event_tx.is_closed() {
         if interrupted && !done_after_interrupt {
             let _ = event_tx
@@ -8211,7 +7030,6 @@ async fn run_session(session: Session) {
                 }))
                 .await;
         } else if !interrupted && !done_current {
-            // A child killed mid-turn must not read as a silent success.
             let status = match child_exit {
                 Some(status) => status,
                 None => tokio::time::timeout(Duration::from_millis(200), child.wait())
@@ -8363,8 +7181,6 @@ mod tests {
         (home, path)
     }
 
-    /// Zeron's Antigravity reads the token file once it holds a Google login
-    /// (a sign-in through Zeron), and the Keychain otherwise.
     #[test]
     fn antigravity_reads_its_token_file_once_it_holds_a_google_login() {
         let home = tempfile::tempdir().unwrap();
@@ -8378,7 +7194,6 @@ mod tests {
         std::fs::write(&file, r#"{"refresh_token":"grt","client_id":"c"}"#).unwrap();
         assert!(antigravity_reads_token_file(home.path()));
 
-        // Zero-friction migration from legacy acp_token.json to antigravity-oauth-token.
         ensure_antigravity_oauth_token(home.path());
         let migrated: Value = serde_json::from_slice(
             &std::fs::read(antigravity_oauth_token_file(home.path())).unwrap(),
@@ -8388,14 +7203,10 @@ mod tests {
         assert_eq!(migrated["token"]["refresh_token"], "grt");
         assert_eq!(migrated["token"]["access_token"], "expired");
 
-        // Deleting legacy file leaves unified file recognized.
         std::fs::remove_file(&file).unwrap();
         assert!(antigravity_reads_token_file(home.path()));
     }
 
-    /// A sign-in into a home of its own reads that home's method, never this
-    /// computer's (a live home set to Gemini Enterprise would otherwise turn
-    /// a Google sign-in into an Enterprise one).
     #[test]
     fn a_sign_in_into_its_own_home_reads_that_homes_method() {
         let live = Path::new("/live/.gemini");
@@ -8652,8 +7463,6 @@ mod tests {
         );
     }
 
-    /// runs in a child process, since installs resolve through the
-    /// process-wide `ZERON_ADAPTERS_DIR`.
     #[cfg(any(unix, windows))]
     #[test]
     fn antigravity_launches_the_newest_trusted_install_and_prunes_the_rest() {
@@ -8702,7 +7511,6 @@ mod tests {
         assert_eq!(harness.executable_path(), Some(legacy_server.clone()));
         assert!(is_managed_antigravity_server(&legacy_server));
         assert!(!harness.uses_unified_antigravity_cli());
-        // Earlier pinned legacy builds stay trusted until superseded.
         if let Some(previous) = antigravity_previous_archive() {
             let previous_server = install_entry(previous.version, previous.sha512, previous.entry);
             assert_eq!(harness.executable_path(), Some(previous_server));
@@ -8773,7 +7581,6 @@ mod tests {
 
         running.kill().unwrap();
         running.wait().unwrap();
-        // windows can hold an exited image's mapping for a moment
         for _ in 0..50 {
             prune_superseded_antigravity_installs();
             if !legacy_server.exists() {
@@ -8791,15 +7598,12 @@ mod tests {
         assert!(leftovers.is_empty(), "{leftovers:?}");
     }
 
-    /// downloads google's real archive. run with
-    /// `ZERON_TEST_AGY_LIVE_SIGNED=1 ZERON_ADAPTERS_DIR=<empty dir>`.
     #[tokio::test]
     async fn antigravity_live_release_is_refused_when_it_misreports_its_version() {
         if std::env::var_os("ZERON_TEST_AGY_LIVE_SIGNED").is_none() {
             return;
         }
         let pin = antigravity_archive().unwrap();
-        // google's signed archive, listed under a version it does not contain
         let release = AntigravityRelease {
             version: "9.9.9".into(),
             archive_url: Some(pin.url.to_owned()),
@@ -8960,7 +7764,6 @@ mod tests {
             restore_method(&init(true, false), HarnessId::Antigravity),
             "session/load"
         );
-        // Undeclared: a load attempt, whose refusal starts fresh.
         assert_eq!(
             restore_method(&json!({}), HarnessId::Hermes),
             "session/load"
@@ -8970,16 +7773,13 @@ mod tests {
     #[test]
     fn only_a_missing_session_is_unrestorable() {
         let error = |message: &str| HarnessError::Protocol(format!("session/load: {message}"));
-        // Grok 1.0.46's answer for an unknown session id.
         let grok_missing = r#"Path not found. (code -32603): {"detail":"No such file or directory (os error 2)","code":"FS_NOT_FOUND"}"#;
         assert!(session_unrestorable(HarnessId::Grok, &error(grok_missing)));
-        // From another agent the same words say nothing about the session.
         assert!(!session_unrestorable(
             HarnessId::Devin,
             &error(grok_missing)
         ));
         for missing in [
-            // Devin 3000.11 for an unknown session id.
             r#"Session not found (code -32016): {"cognition.ai/errorKind":"session_not_found"}"#,
             "Resource not found (code -32002)",
             "Method not found (code -32601)",
@@ -8997,7 +7797,6 @@ mod tests {
             "agent exited during setup",
             "session store is locked (code -32603)",
             "Invalid params (code -32602)",
-            // A load fails in these words while the session is fine.
             "MCP server command not found: zeron (code -32603)",
             "model not found: grok-9 (code -32603)",
             "Path not found. (code -32603)",
@@ -9010,7 +7809,6 @@ mod tests {
 
     #[test]
     fn a_run_signs_in_only_with_the_agents_own_default_method() {
-        // Grok 1.0.46's initialize.
         let grok = json!({
             "authMethods": [
                 { "id": "cached_token", "name": "cached_token" },
@@ -9019,12 +7817,10 @@ mod tests {
             "_meta": { "defaultAuthMethodId": "cached_token" },
         });
         assert_eq!(run_auth_method(&grok), Ok(Some("cached_token".into())));
-        // Devin advertises only a browser login and names no default.
         let devin = json!({
             "authMethods": [{ "id": "devin-browser", "name": "Log in with browser" }],
         });
         assert_eq!(run_auth_method(&devin), Ok(None));
-        // A default that is not advertised is not trusted either.
         let stale = json!({ "authMethods": [], "_meta": { "defaultAuthMethodId": "gone" } });
         assert_eq!(run_auth_method(&stale), Ok(None));
         for (kind, named) in [("terminal", "terminal"), ("env_var", "env var")] {
@@ -9046,8 +7842,6 @@ mod tests {
             cancel_params(HarnessId::Devin, "s"),
             json!({ "sessionId": "s" })
         );
-        // No client type: it would turn Grok's classifier denials into
-        // permission requests (see `initialize_params`).
         assert!(initialize_params(HarnessId::Grok).get("_meta").is_none());
         assert!(initialize_params(HarnessId::Hermes).get("_meta").is_none());
     }
@@ -9085,17 +7879,13 @@ mod tests {
         assert_eq!(auto["_meta"], json!({ "autoMode": true }));
         let full = with_permission_meta(HarnessId::Grok, AccessMode::FullAccess, base.clone());
         assert_eq!(full["_meta"], json!({ "yoloMode": true }));
-        // An Auto restore never writes `yoloMode` (see the resume-only
-        // integration test for the restore requests themselves).
         assert!(auto["_meta"].get("yoloMode").is_none());
-        // Merged with an existing `_meta`, not replacing it.
         let merged = with_permission_meta(
             HarnessId::Grok,
             AccessMode::Auto,
             json!({ "cwd": "/w", "_meta": { "other": 1 } }),
         );
         assert_eq!(merged["_meta"], json!({ "other": 1, "autoMode": true }));
-        // Everything else is byte-for-byte unchanged.
         for harness in [HarnessId::Devin, HarnessId::Hermes, HarnessId::Codex] {
             for access in [AccessMode::Auto, AccessMode::FullAccess] {
                 assert_eq!(with_permission_meta(harness, access, base.clone()), base);
@@ -9167,8 +7957,6 @@ mod tests {
         });
         let no_opts = serde_json::Map::new();
         let full = AccessMode::FullAccess;
-        // Model switch + effort preference list; fastMode untouched without a
-        // model-option selection.
         assert_eq!(
             config_option_sets(
                 &response,
@@ -9182,13 +7970,10 @@ mod tests {
                 ("effort".to_owned(), json!({ "value": "medium" })),
             ]
         );
-        // Effort preference order: first ADVERTISED candidate wins.
         assert_eq!(
             config_option_sets(&response, None, &["xhigh", "max"], &no_opts, full),
             vec![("effort".to_owned(), json!({ "value": "max" }))]
         );
-        // contextWindow=1m composes the [1m] model id; fastMode=on matches the
-        // boolean option across naming styles (fastMode vs fast_mode).
         let mut opts = serde_json::Map::new();
         opts.insert("contextWindow".into(), json!("1m"));
         opts.insert("fastMode".into(), json!("on"));
@@ -9202,7 +7987,6 @@ mod tests {
                 ),
             ]
         );
-        // Already-current values and unadvertised models set nothing.
         assert_eq!(
             config_option_sets(
                 &response,
@@ -9217,7 +8001,6 @@ mod tests {
             config_option_sets(&response, Some("gpt-5.6-sol"), &[], &no_opts, full),
             Vec::new()
         );
-        // No configOptions advertised → nothing to set.
         assert_eq!(
             config_option_sets(
                 &json!({"sessionId": "s"}),
@@ -9280,8 +8063,6 @@ mod tests {
 
     #[test]
     fn models_prefer_the_model_config_option_over_legacy_available_models() {
-        // codex-acp shape: the legacy models state enumerates model × effort,
-        // the config options carry base ids + a separate thought_level select.
         let response = json!({
             "sessionId": "s-1",
             "models": {
@@ -9342,17 +8123,13 @@ mod tests {
             ],
         });
         let models = models_from_session(&response, &crate::codex::catalog::static_models());
-        // Two base models — never one row per effort variant.
         assert_eq!(
             models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
             vec!["gpt-5.6-sol", "gpt-5.6-terra"]
         );
-        // Catalog match keeps the curated per-model ladder; wire wins on
-        // label/description.
         assert_eq!(models[0].label, "GPT-5.6-Sol");
         assert_eq!(models[0].description.as_deref(), Some("Frontier"));
         assert!(models[0].reasoning_levels.contains(&ReasoningLevel::Ultra));
-        // Wire config options become traits; mode/model/thought_level do not.
         assert_eq!(
             models[0]
                 .options
@@ -9426,10 +8203,6 @@ mod tests {
         );
     }
 
-    /// Hermes names a model `<provider>:<model>` and labels it `<Provider> ·
-    /// <model>`: the picker gets the model as its name and the provider
-    /// apart, named as people say it; a provider the map doesn't know keeps
-    /// the agent's own wording. A label without the shape stays as it is.
     #[test]
     fn a_provider_glued_to_a_models_label_rides_apart() {
         let response = json!({
@@ -9477,7 +8250,6 @@ mod tests {
                     "options": [
                         { "value": "claude-sonnet-5", "name": "Sonnet 5" },
                         { "value": "claude-sonnet-5[1m]", "name": "Sonnet 5 (1M)" },
-                        // SDK-id hint spelling collapses too.
                         { "value": "claude-opus-4-6", "name": "Opus 4.6" },
                         { "value": "claude-opus-4-6-1m", "name": "Opus 4.6 (1M)" },
                         { "value": "claude-haiku-4-5", "name": "Haiku 4.5" },
@@ -9497,12 +8269,6 @@ mod tests {
 
     #[test]
     fn default_alias_drops_and_orphan_1m_variants_fold_to_their_base() {
-        // The real claude adapter advertises a `default` alias row plus
-        // `opus[1m]` with NO bare `opus` (the CLI pins the 1M window).
-        // Both made the picker read like a settings dump (user report):
-        // `default` duplicates a real model, and the orphan 1M variant now
-        // presents AS its base model with the Context Window trait pinned
-        // to 1M.
         let response = json!({
             "sessionId": "s-1",
             "configOptions": [{
@@ -9524,8 +8290,6 @@ mod tests {
             models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
             vec!["opus", "claude-fable-5", "sonnet", "haiku"]
         );
-        // The folded rows keep a de-parenthesized wire name (no catalog
-        // here) and carry the 1M-pinned window trait.
         assert_eq!(models[0].label, "Opus");
         let window = models[0].options.iter().find(|o| o.id == "contextWindow");
         assert_eq!(window.map(|o| o.default_choice.as_str()), Some("1m"));
@@ -9535,16 +8299,12 @@ mod tests {
                 .iter()
                 .any(|o| o.id == "contextWindow" && o.default_choice == "1m")
         );
-        // The bare aliases stay untouched.
         assert!(models[2].options.is_empty());
         assert!(models[3].options.is_empty());
     }
 
     #[test]
     fn claude_aliases_enrich_from_the_curated_catalog() {
-        // Same wire shape, WITH the claude catalog: bare aliases pick up the
-        // flagship row's curated label/description/ladder, versioned ids
-        // keep their wire name.
         let response = json!({
             "sessionId": "s-1",
             "configOptions": [{
@@ -9566,15 +8326,12 @@ mod tests {
             models.iter().map(|m| m.label.as_str()).collect::<Vec<_>>(),
             vec!["Opus 5.5", "Fable 5.2", "Sonnet 5.5", "Haiku 5.5"]
         );
-        // The alias rows carry the catalog's per-model ladders.
         assert!(
             models[1]
                 .reasoning_levels
                 .contains(&ReasoningLevel::Ultracode)
         );
-        // Haiku 5.5, unlike Haiku 4.5, takes an effort.
         assert!(models[3].reasoning_levels.contains(&ReasoningLevel::XHigh));
-        // Versioned ids never fuzzy-match: a foreign id passes through.
         let foreign = json!({
             "sessionId": "s-1",
             "configOptions": [{
@@ -9599,16 +8356,12 @@ mod tests {
         });
         let models = models_from_session(&response, &crate::codex::catalog::static_models());
         assert_eq!(models.len(), 2);
-        // Catalog-matched id keeps the curated options on the legacy path…
         assert!(models[0].options.iter().any(|o| o.id == "serviceTier"));
-        // …unknown ids get none.
         assert!(models[1].options.is_empty());
     }
 
     #[test]
     fn codex_exec_approval_options_are_not_a_question() {
-        // codex-acp's real exec-approval shape: two allow_always entries (the
-        // session allow + a prefix-rule amendment). Must auto-accept.
         let options = vec![
             json!({ "optionId": "allow_once", "name": "Allow Once", "kind": "allow_once" }),
             json!({ "optionId": "allow_always", "name": "Allow for Session", "kind": "allow_always" }),
@@ -9616,7 +8369,6 @@ mod tests {
             json!({ "optionId": "reject", "name": "Reject", "kind": "reject_once" }),
         ];
         assert!(!is_user_question(&options));
-        // AskUserQuestion relays choices without allow/reject kinds.
         let question = vec![
             json!({ "optionId": "a", "name": "Blue" }),
             json!({ "optionId": "b", "name": "Green" }),
@@ -9655,7 +8407,6 @@ mod tests {
 
     #[test]
     fn mode_config_option_keeps_a_run_that_asks_in_the_asking_mode() {
-        // agy_acp_server's mode select.
         let antigravity = |current: &str| {
             json!({
                 "sessionId": "agy-1",
@@ -9673,7 +8424,6 @@ mod tests {
             })
         };
         let mut opts = serde_json::Map::new();
-        // A saved Traits pick never overrides the access mode.
         opts.insert("mode".into(), json!("yolo"));
         let sets =
             |current, access| config_option_sets(&antigravity(current), None, &[], &opts, access);
@@ -9733,9 +8483,6 @@ mod tests {
         );
     }
 
-    /// agy_acp_server 1.2.1 signed in on a Cloud machine (wire capture): the
-    /// Gemini 4 family beside 3.8 Flash, each in its own efforts, and the
-    /// session opening on 3.8 Flash. Every family reaches the picker.
     #[test]
     fn antigravity_1_2_lists_every_gemini_4_family() {
         let names = [
@@ -9774,15 +8521,10 @@ mod tests {
                 ("gemini-3.8-flash".to_owned(), vec![Low, Medium, High]),
             ]
         );
-        // A pick of XHigh runs that variant; one a model lacks, its strongest.
         assert_eq!(effort_variant_id(&live, "gemini-4-neon", Some(XHigh)), "gemini-4-neon-xhigh");
         assert_eq!(effort_variant_id(&live, "gemini-4-carbon", Some(XHigh)), "gemini-4-carbon-high");
     }
 
-    /// the pinned server fetches a signed-in account's flash list
-    /// dynamically, so a newer flagship than the static catalog knows about can
-    /// arrive on the wire; it has to reach the picker on its own merits rather
-    /// than be filtered down to the ids we happen to have curated.
     #[test]
     fn antigravity_surfaces_a_newer_flash_the_live_catalog_advertises() {
         let live = json!({
@@ -9841,9 +8583,6 @@ mod tests {
         );
     }
 
-    /// the offline list is what an unreachable or signed-out server falls back
-    /// to, so it stays at what the pinned archive itself bundles. a newer
-    /// flash belongs here only once that pin advertises it.
     #[test]
     fn antigravity_static_fallback_stays_on_the_pinned_servers_models() {
         let fallback: Vec<(String, Vec<ReasoningLevel>)> = (antigravity_spec().models)()
@@ -10276,8 +9015,6 @@ mod mcp_injection_tests {
         assert_eq!(acp_session_mcp_servers(None, &[extra], false).len(), 1);
     }
 
-    /// An agent that takes HTTP servers gets the engine's endpoint for
-    /// Zeron's own (no process); one that doesn't gets the stdio proxy.
     #[test]
     fn zeron_s_server_is_http_only_where_the_agent_takes_it() {
         let zeron = zeron_proto::McpServer {
@@ -10328,7 +9065,6 @@ mod mcp_injection_tests {
             preview_paths: Vec::new(),
             image_payloads: Vec::new(),
         }));
-        // Empty deltas and non-progress events must NOT acknowledge.
         assert!(!is_turn_progress_event(&AgentEvent::TextDelta {
             text: String::new(),
         }));
@@ -10341,10 +9077,6 @@ mod mcp_injection_tests {
     }
 }
 
-/// True only when an emitted [`AgentEvent`] represents genuine active-turn
-/// execution progress (non-empty text/reasoning or tool execution), so empty
-/// or boilerplate session notifications never prematurely acknowledge prompt
-/// instructions.
 fn is_turn_progress_event(ev: &AgentEvent) -> bool {
     match ev {
         AgentEvent::TextDelta { text } | AgentEvent::ReasoningDelta { text } => !text.is_empty(),

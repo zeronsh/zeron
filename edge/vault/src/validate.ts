@@ -1,8 +1,3 @@
-/**
- * Shape checks for everything that crosses the service binding. The main
- * Worker is trusted to have VERIFIED the caller, not to have validated every
- * field of a client-supplied body, so the vault re-checks types and bounds.
- */
 import {
   CONNECTION_ID_RE,
   VAULT_PROVIDERS,
@@ -17,9 +12,7 @@ import {
 import { ID_RE } from "./env";
 import { isRepoFullName } from "./providers/github-app";
 
-/** More devices than any one user plausibly owns; bounds row size. */
 const MAX_AUTHORIZED_DEVICES = 32;
-/** An Ed25519 signature is 64 bytes = 86 base64url chars. */
 const MAX_SIG_CHARS = 128;
 const MAX_BATCH_CONNECTIONS = 100;
 
@@ -41,7 +34,6 @@ export const isCaller = (value: unknown): value is VaultCaller => {
   return caller.kind === "runner" && isId(caller.deviceId);
 };
 
-/** Deduplicated device list, or undefined when malformed. */
 export const parseDeviceList = (value: unknown): string[] | undefined => {
   if (!Array.isArray(value) || value.length > MAX_AUTHORIZED_DEVICES) return undefined;
   if (!value.every(isId)) return undefined;
@@ -65,11 +57,8 @@ export const isGrantRequest = (value: unknown): value is GrantRequest => {
   );
 };
 
-/** The most providers one batch may name: every provider but `github`. */
 export const MAX_BATCH_PROVIDERS = VAULT_PROVIDERS.length - 1;
 
-/** A batch names providers sorted and distinct (so the signed list has one
- * spelling), never `github` (its grants need a repository). */
 export const isGrantManyRequest = (value: unknown): value is GrantManyRequest => {
   if (typeof value !== "object" || value === null) return false;
   const request = value as Partial<GrantManyRequest>;
@@ -132,5 +121,4 @@ export const isConnectionGrantManyRequest = (value: unknown): value is Connectio
   );
 };
 
-/** Flow ids are 16 random bytes, base64url. */
 export const isFlowId = (value: unknown): value is string => typeof value === "string" && /^[A-Za-z0-9_-]{22}$/.test(value);

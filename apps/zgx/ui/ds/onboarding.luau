@@ -1,17 +1,3 @@
--- Onboarding's building blocks: a hero (a screen's opening, centred),
--- a step header (where in the flow this is, and what it asks), and option
--- cards (a choice made by picking a card: one of them, or several).
---
---   Hero { title = "Welcome to Zeron", body = "…", art = Mark { … }, …actions }
---   StepHeader { step = 2, count = 4, title = "Which agents do you use?", body = "…" }
---   OptionCards { value = state, options = { { value = "claude", title = "Claude", mark = "claude" }, … } }
---   OptionCards { value = list_state, multiple = true, options = … }
---
--- An option card is a quiet card with a hairline edge; under the pointer
--- it washes; chosen, it wears the accent's ring inside its edge (a ring,
--- never a fill or a shadow), and its corner mark (a radio's dot, or a
--- check for several) fills.
-
 local Icon = require("@self/icon")
 local Mark = require("@self/mark")
 local Steps = require("@self/steps")
@@ -20,15 +6,11 @@ local control = require("@self/control")
 
 local M = {}
 
--- (Words here may be messages, `ui.t`, drawn as they are.)
 export type HeroProps = {
 	title: string | Message,
 	body: (string | Message)?,
-	-- Over the title: a mark, an illustration.
 	art: Node?,
-	-- A small line over the title ("Step 1", "Welcome back").
 	eyebrow: (string | Message)?,
-	-- Under the actions: a quiet line (terms, a sign-in link).
 	foot: Node?,
 	[number]: Child,
 }
@@ -109,15 +91,11 @@ export type Option = {
 	description: (string | Message)?,
 	icon: Icon.Name?,
 	mark: Mark.Name?,
-	-- Anything in the glyph's place.
 	art: Node?,
-	-- A small badge at the title's end ("Recommended").
 	badge: Node?,
 	disabled: boolean?,
 }
 
--- One card. `on` says whether it is chosen; `round` draws a radio's dot,
--- else a check.
 local Card = ui.component(function(props: { option: Option, on: () -> boolean, round: boolean, pick: () -> (), layout: string }): Node
 	local o = props.option
 	local hovered = ui.use_state(false)
@@ -141,7 +119,6 @@ local Card = ui.component(function(props: { option: Option, on: () -> boolean, r
 			Icon { name = o.icon, size = 18 },
 		}
 	end
-	-- The corner mark: empty, then filled with the accent.
 	local mark = ui.row {
 		w = 16,
 		h = 16,
@@ -223,7 +200,6 @@ local Card = ui.component(function(props: { option: Option, on: () -> boolean, r
 			end
 			return false
 		end,
-		-- Chosen: the accent's ring, two points, over the edge, easing in.
 		ui.div {
 			absolute = true,
 			left = -1,
@@ -245,11 +221,9 @@ local Card = ui.component(function(props: { option: Option, on: () -> boolean, r
 end)
 
 export type CardsProps = {
-	-- One chosen (a value), or several (`multiple`: a list of values).
 	value: State<any>,
 	options: { Option },
 	multiple: boolean?,
-	-- How many across (a grid of tiles), or 1 for a list of wide rows.
 	columns: number?,
 	label: Label?,
 	on_change: ((value: any) -> ())?,

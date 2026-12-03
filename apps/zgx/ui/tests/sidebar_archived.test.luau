@@ -1,9 +1,3 @@
--- An archived session on the Archived shelf reads as it did in the list:
--- its project's icon, its place on regular's second line, its card. A row
--- is its session's wherever it's listed, so archived and brought back (by
--- its own button, again and again) it follows: the button it offers, its
--- icon. On ui/shell_fixture.luau ("Old experiment", Atlas's, archived).
-
 local SIDE = "#shell-sidebar"
 local ACTIVITY = "screens/shell/activity.luau::shell_sidebar_activity"
 local SHOWN = "screens/shell/sidebar.luau::shell_sidebar_show_archived"
@@ -24,7 +18,6 @@ local function open(activity: boolean): any
 	end
 	return app
 end
--- The button in its corner, under the pointer.
 local function press(app: any, name: string)
 	app:hover(OLD)
 	app:frames(20)
@@ -58,7 +51,6 @@ test("on the shelf it has its project's icon, and keeps it brought back", functi
 	expect(app:has(`{OLD} >> "A"`)).to_be(true)
 	press(app, "Unarchive")
 	expect(app:has(`{OLD} >> "A"`)).to_be(true)
-	-- (Grouped by project, its group's icon is enough; on the shelf, its own.)
 	app = open(false)
 	expect(app:has(`{OLD} >> "A"`)).to_be(true)
 	press(app, "Unarchive")

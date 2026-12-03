@@ -74,7 +74,6 @@ export function AppShell(props: AppShellProps) {
       try {
         window.localStorage.setItem(COLLAPSE_STORAGE_KEY, next ? "1" : "0");
       } catch {
-        // Ignore storage errors in restricted contexts
       }
       return next;
     });
@@ -103,7 +102,6 @@ export function AppShell(props: AppShellProps) {
         class={{ "app-rail": true, "mobile-open": props.mobileOpen }}
         aria-label="Admin navigation"
       >
-        {/* Brand header */}
         <div class="rail-header">
           <button
             type="button"
@@ -146,7 +144,6 @@ export function AppShell(props: AppShellProps) {
           </Tooltip>
         </div>
 
-        {/* Command / Quick Jump trigger */}
         <div class="rail-search-wrap">
           <Show
             when={!collapsed()}
@@ -184,7 +181,6 @@ export function AppShell(props: AppShellProps) {
           </Show>
         </div>
 
-        {/* Expandable navigation groups */}
         <nav class="rail-nav" aria-label="Primary sections">
           <For each={ADMIN_NAV_GROUPS}>
             {(group) => (
@@ -255,7 +251,6 @@ export function AppShell(props: AppShellProps) {
                           </Tooltip>
                         </Show>
 
-                        {/* Contextual sub-views nested under active page */}
                         <Show
                           when={
                             !collapsed() &&
@@ -298,7 +293,6 @@ export function AppShell(props: AppShellProps) {
           </For>
         </nav>
 
-        {/* Clean anchored account footer — no double borders, no cramped kbd box */}
         <div class="rail-footer">
           <Menu
             onAction={(val) => {
@@ -365,7 +359,6 @@ export function AppShell(props: AppShellProps) {
         </div>
       </aside>
 
-      {/* Main Page Frame & Lifted Window Surface */}
       <main class="page-frame">
         <div class="page-surface">
           <Show when={props.banner}>{props.banner}</Show>

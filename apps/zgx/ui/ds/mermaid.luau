@@ -1,19 +1,3 @@
--- A ```mermaid fence drawn as its diagram, as Zeron's transcript draws it
--- (crates/ui markdown/render.rs `render_code_block`, transcript.rs
--- `diagram_media`): the host draws it (src/mermaid.rs, `mermaid.render`,
--- the shipping app's renderer in its style) in the theme's colours, off the
--- window's thread; until it has, and while the fence is still being
--- written, the fence shows as the code it is. One that can't be drawn stays
--- code, with why under it.
---
--- Drawn, it sits in the code block's own frame: its own size, never wider
--- than the column (scaled down to it, never up), Show source / Show
--- diagram and Copy in the strip, and a click looks at it whole in the
--- lightbox, on the fence's fill.
---
---   Mermaid.Diagram { text = b.text, lang = b.lang, code = function() return CodeBlock { … } end,
---     writing = function() return Mermaid.writing(source(), b.text) end }
-
 local control = require("@self/control")
 local Icon = require("@self/icon")
 local IconButton = require("@self/icon_button").IconButton
@@ -22,24 +6,13 @@ local locale = require("@self/locale")
 
 local M = {}
 
--- What the host drew: the diagram as SVG on a clear ground, the same on
--- the fence's fill (the lightbox's), both drawn by `ui.svg` at the size and
--- pixel scale they show at, so sharp at any zoom; the fill's as a PNG file
--- (the lightbox's size, Copy and Reveal); and the diagram's own size in
--- points.
 export type Drawn = { svg: string, plate_svg: string, plate: string, w: number, h: number }
 type Result = Drawn | { error: string }
 
--- The host's drawing, a promise of a `Drawn` (a test's host has none and
--- puts its own here).
 M.render = function(arg: { [string]: any }): any
 	return ui.call("mermaid.render", arg)
 end
 
--- Whether a fence holding `code` is still being written at the end of
--- `source` (a reply streaming in): its last line is the code's last, or
--- the fence's opening line, and no fence has closed it. Only the text's
--- end is read, so asking as each word arrives costs nothing.
 function M.writing(source: string, code: string): boolean
 	local last = string.match(string.sub(source, -512), "([^\n]*)%s*$") or ""
 	last = string.match(last, "^%s*(.-)%s*$") or ""
@@ -51,17 +24,14 @@ function M.writing(source: string, code: string): boolean
 	if mine ~= "" and last == mine then
 		return true
 	end
-	-- (Nothing in it yet: its opening line is the text's last.)
 	return mine == "" and (string.match(last, "^```+%s*[%w_-]+") ~= nil or string.match(last, "^~~~+%s*[%w_-]+") ~= nil)
 end
 
--- A token's colour now (tracked), as `#rrggbbaa`.
 local function color(token: string): string?
 	local v = ui.theme.get(token)
 	return if type(v) == "string" then v else nil
 end
 
--- Light ink is a dark theme's (a template's palette included).
 local function is_dark(ink: string): boolean
 	local r, g, b = string.match(ink, "^#(%x%x)(%x%x)(%x%x)")
 	if not r then
@@ -71,8 +41,6 @@ local function is_dark(ink: string): boolean
 	return l > 128
 end
 
--- What a diagram is drawn in: the theme now (read tracked, so a change of
--- appearance or palette draws it again), and the key it's kept by.
 local function style(): ({ [string]: any }, string)
 	ui.theme.current:get()
 	local text = color("text.primary") or "#ededefff"
@@ -103,9 +71,6 @@ local function style(): ({ [string]: any }, string)
 	return { dark = dark, font = if type(font) == "string" then font else "", colors = colors }, key
 end
 
--- What's been drawn (or failed), by source and style: a diagram scrolled
--- back, or drawn again in a reply rebuilt, shows at once. (Bounded: the
--- host keeps every one on disk anyway.)
 local kept: { [string]: Result } = {}
 local kept_count = 0
 local function keep(key: string, r: Result)
@@ -118,8 +83,6 @@ local function keep(key: string, r: Result)
 	kept[key] = r
 end
 
--- A rejection's words (the host's error, its message as a string; or what
--- a stub gave).
 local function reason(err: any): string
 	local why = if type(err) == "table" then err.message or err.error elseif err ~= nil then tostring(err) else nil
 	return if type(why) == "string" and why ~= "" then why else "Diagram could not be rendered"
@@ -130,14 +93,10 @@ local serial = 0
 export type Props = {
 	text: string,
 	lang: string?,
-	-- The fence as code (markdown's code block): while it's written, while
-	-- it's drawn, and when it can't be.
 	code: () -> Node,
-	-- Whether the fence is still being written (see `writing`).
 	writing: (() -> boolean)?,
 }
 
--- The strip's buttons: ds/markdown's code block's, concentric with its frame.
 local function strip_button(props: { [string]: any }): Node
 	props.rounded = ui.raw(control.nest("$radius.xl", 1, 5), "concentric with the code block, as its Copy")
 	props.size = "sm"
@@ -148,16 +107,11 @@ M.Diagram = ui.component(function(props: Props): Node
 	local text = string.gsub(string.gsub(props.text, "\n$", ""), "\t", "    ")
 	local lang = if props.lang and props.lang ~= "" then props.lang else "mermaid"
 	serial += 1
-	-- The thumbnails' group the lightbox grows from (one each).
 	local group = `mermaid:{serial}`
 	local result = ui.use_state(nil :: Result?)
 	local source = ui.use_state(false)
 	local copied = ui.use_state(false)
-	-- What to draw, by its key ("" while the fence is being written): its
-	-- request kept beside it.
 	local asks: { [string]: { [string]: any } } = {}
-	-- (Once its fence has closed it stays closed: the text is no longer
-	-- read as it grows.)
 	local closed = props.writing == nil
 	local want = ui.computed(function(): string
 		if not closed then
@@ -187,8 +141,6 @@ M.Diagram = ui.component(function(props: Props): Node
 			result:set(had)
 			return
 		end
-		-- (Until it's drawn, the last drawing stays: another appearance's,
-		-- swapped in place; the first time, the code.)
 		local ok, promise = pcall(M.render, asks[k])
 		if not ok or promise == nil then
 			local r = { error = reason(promise) }
@@ -234,7 +186,6 @@ M.Diagram = ui.component(function(props: Props): Node
 			Lightbox.open({ { src = d.plate, path = d.plate, svg = d.plate_svg, name = locale.s("ds.mermaid.name") } }, 1, group)
 		end
 	end
-	-- The diagram as the thumbnail the lightbox grows from and goes back to.
 	local function thumb(p: { [any]: any }): { [any]: any }
 		for k, v in Lightbox.source(group, 1, 0) do
 			p[k] = v
@@ -242,8 +193,6 @@ M.Diagram = ui.component(function(props: Props): Node
 		return p
 	end
 
-	-- The frame, as ds/markdown's code block's: its strip (the fence's tag,
-	-- the toggle, Copy) over the diagram or its source.
 	local function frame(showing_source: boolean): Node
 		return ui.column {
 			class = `md-code lang-mermaid md-mermaid`,
@@ -326,8 +275,6 @@ M.Diagram = ui.component(function(props: Props): Node
 					items = "center",
 					px = "$space.4",
 					pb = "$space.4",
-					-- Its own size, never wider than the column: scaled down
-					-- to it, never up.
 					ui.div(thumb({
 						class = "mermaid-diagram",
 						w_full = true,
@@ -351,9 +298,6 @@ M.Diagram = ui.component(function(props: Props): Node
 							end
 							return nil
 						end,
-						-- (Vectors: drawn at the size and pixel scale it
-						-- shows at, so a zoomed window or a dense display
-						-- keeps it sharp.)
 						ui.svg {
 							src = function(): string
 								local d = drawn()
@@ -368,8 +312,6 @@ M.Diagram = ui.component(function(props: Props): Node
 		}
 	end
 
-	-- One of: the code (being written, or not drawn yet), the code with why
-	-- it can't be drawn, the diagram, or its source in the diagram's frame.
 	return ui.presence(function(): string
 		if want:get() == "" then
 			return "code"

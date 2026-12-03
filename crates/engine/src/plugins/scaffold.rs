@@ -1,10 +1,7 @@
-//! A new plugin's files (contract "Scaffold").
-
 use std::path::Path;
 
 use super::manifest::MANIFEST_FILE;
 
-/// The plugin SDK, kept by the app side.
 pub const SDK: &str = include_str!("../../../../apps/zgx/plugins-sdk/zeron.luau");
 
 pub fn init_luau(id: &str, name: &str) -> String {
@@ -31,7 +28,6 @@ pub fn init_luau(id: &str, name: &str) -> String {
     )
 }
 
-/// The plugin's English words (`locales/en.json`), what `zeron.t` shows.
 pub fn english(name: &str) -> serde_json::Value {
     serde_json::json!({
         "hello": {
@@ -57,7 +53,6 @@ pub fn manifest(
     })
 }
 
-/// Write the folder's files (not yet signed). Fails if the folder exists.
 pub fn write(
     dir: &Path,
     id: &str,

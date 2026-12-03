@@ -1,5 +1,3 @@
-//! A failed refresh is not a new catalog. Keep the last successful response
-//! for the same credential context, coalesce callers, and respect rate limits.
 use crate::{CatalogFailure, CatalogFailureCode, HarnessError, ModelCatalog};
 use std::{
     future::Future,
@@ -38,8 +36,6 @@ impl Catalog {
             .map(|r| r.models)
     }
 
-    /// The last successful catalog for `key`, without refreshing or waiting:
-    /// `None` when cold, for another credential, or while a refresh holds it.
     pub(crate) fn cached_for(&self, key: [u8; 32]) -> Option<Vec<Model>> {
         let state = self.state.try_lock().ok()?;
         if state.context != Some(key) {
@@ -111,8 +107,6 @@ impl Catalog {
                     }
                     Err(e) => error = e.into(),
                 }
-                // Repeating a rate-limited or unauthenticated call cannot heal
-                // it. A subsequent login changes the context and bypasses cooldown.
                 if !error.code.allows_stale() || needs_cooldown(&error.message) {
                     break;
                 }
@@ -127,7 +121,6 @@ impl Catalog {
                     message: "Harness model discovery timed out".into(),
                 })
             });
-        // Never publish a response from a login that changed during the request.
         if context()? != key {
             *state = State::default();
             return Err(HarnessError::Protocol(

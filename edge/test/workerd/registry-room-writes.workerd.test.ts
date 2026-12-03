@@ -3,10 +3,6 @@ import { describe, expect, it } from "vitest";
 import { AUTH_USER_HEADER } from "../../src/env";
 import type { Op, Row } from "../../src/registry-core";
 
-/** What a RegistryRoom push costs in billed SQLite rows, measured against the
- * real runtime: every statement's `rowsWritten` (which counts index entries),
- * plus `setAlarm`, which Cloudflare bills as a row. */
-
 const H = { [AUTH_USER_HEADER]: "user" };
 const room = (name: string) => env.REGISTRY_ROOMS.get(env.REGISTRY_ROOMS.idFromName(`reg1/org/${name}`));
 
@@ -14,7 +10,6 @@ class Meter {
   statements: Array<{ sql: string; rows: number }> = [];
   alarms = 0;
   settle = () => {};
-  /** Billed rows since the last reset. */
   total(): number {
     this.settle();
     return this.statements.reduce((sum, s) => sum + s.rows, 0) + this.alarms;
@@ -26,8 +21,6 @@ class Meter {
   }
 }
 
-/** Wrap this object's storage so every write lands in the meter (beneath the
- * room's own meter, so the two can be compared). */
 const meter = async (name: string): Promise<Meter> => {
   const taken = new Meter();
   await runInDurableObject(room(name), (_instance, state) => {
@@ -57,7 +50,6 @@ const meter = async (name: string): Promise<Meter> => {
 
 let tick = 0;
 const hlc = (ms = Date.now()) => `${String(ms).padStart(13, "0")}-${String(++tick % 1_000_000).padStart(6, "0")}-mac`;
-/** The host's session row as a turn streams: only `updatedAt` moves. */
 const heartbeat = (chat = "c1"): Op => ({
   kind: "sessions",
   id: chat,
@@ -105,8 +97,6 @@ const meta = (name: string, key: string) =>
 const evict = (name: string) =>
   runInDurableObject(room(name), (_instance, state) => state.abort("simulated eviction")).catch(() => {});
 
-/** A room as the release before this one left it mid-life: the seq stored
- * per push, the backup marked with no deadline, push counts stored. */
 const seedLegacyRoom = async (name: string) => {
   await push(name, [chat("c1"), heartbeat()]);
   await push(name, [heartbeat()]);
@@ -121,7 +111,6 @@ const seedLegacyRoom = async (name: string) => {
       sql.exec("INSERT INTO meta (key, value) VALUES (?, ?)", key, value);
     }
   });
-  // A fresh object: nothing this release keeps in memory.
   await evict(name);
 };
 
@@ -129,7 +118,6 @@ describe("rows written per registry push", () => {
   it("a push that moves one row writes that row and its seq index entry", async () => {
     const name = crypto.randomUUID();
     const taken = await meter(name);
-    // The first push pays one-off setup (backup mark, flush alarm).
     await push(name, [chat("c1"), heartbeat()]);
     taken.reset();
     const pushes = 50;
@@ -145,10 +133,8 @@ describe("rows written per registry push", () => {
     const taken = await meter(name);
     await push(name, [chat("c1"), heartbeat()]);
     taken.reset();
-    // The end of a turn: preview and status together.
     await push(name, [chat("c1", { lastMessagePreview: "done", lastMessageAt: Date.now() }), heartbeat()]);
     expect(taken.total()).toBe(4);
-    // A replay changes nothing and writes nothing.
     taken.reset();
     const replay = await push(name, [{ ...heartbeat(), hlc: "0000000000001-000000-mac" }]);
     expect(replay.applied).toBe(0);
@@ -159,14 +145,12 @@ describe("rows written per registry push", () => {
     const name = crypto.randomUUID();
     const taken = await meter(name);
     await push(name, [chat("c1"), heartbeat()]);
-    await runDurableObjectAlarm(room(name)); // the first flush also inserts the meta keys
+    await runDurableObjectAlarm(room(name));
     taken.reset();
-    // A full cycle: pushes, the alarm they arm, the flush, re-arming for the backup.
     const pushes = 50;
     for (let i = 0; i < pushes; i++) await push(name, [heartbeat()]);
     await runDurableObjectAlarm(room(name));
     expect(taken.total() - 2 * pushes).toBe(4);
-    // Nothing changed since: the next run stores nothing, only re-arms the backup.
     taken.reset();
     await runDurableObjectAlarm(room(name));
     taken.settle();
@@ -190,7 +174,6 @@ describe("a cheaper push is no weaker a push", () => {
     const name = crypto.randomUUID();
     expect((await push(name, [chat("c1")])).seq).toBe(1);
     expect((await push(name, [heartbeat()])).seq).toBe(2);
-    // The stored copy is deliberately behind: no flush has run.
     expect(await meta(name, "seq")).toBeUndefined();
     await evict(name);
     const all = await pull(name, 0);
@@ -234,7 +217,6 @@ describe("a cheaper push is no weaker a push", () => {
       state.storage.sql.exec("UPDATE meta SET value = '1' WHERE key = 'backupDue'");
     });
     await runDurableObjectAlarm(room(name));
-    // The floor alone holds the head, with no stored copy to lean on.
     await runInDurableObject(room(name), (_instance, state) => {
       state.storage.sql.exec("DELETE FROM meta WHERE key = 'seq'");
     });
@@ -269,7 +251,6 @@ describe("a cheaper push is no weaker a push", () => {
     });
     expect(response.status).toBe(400);
     expect(taken.total()).toBe(1);
-    // The rejection survives eviction: it's what an incident is debugged by.
     await evict(name);
     expect((await stats(name)).pushOutcomes.mac).toMatchObject({ ok: 1, rejected: 1 });
   });
@@ -287,7 +268,6 @@ describe("a cheaper push is no weaker a push", () => {
     await push(name, [heartbeat()]);
     const taken = await meter(name);
     await push(name, [done("t2")]);
-    // The session row (2) and the log (1).
     expect(taken.total()).toBe(3);
     await evict(name);
     expect((await stats(name)).pushLog.map(e => [e.chatId, e.category])).toEqual([
@@ -303,7 +283,6 @@ describe("a room from the release before", () => {
     await seedLegacyRoom(name);
     const taken = await meter(name);
     expect((await push(name, [heartbeat()])).seq).toBe(3);
-    // The one-off deadline for the backup the old release marked.
     expect(taken.statements.map(s => s.sql.split(" (")[0])).toContain("INSERT INTO meta");
     taken.reset();
     for (let i = 0; i < 10; i++) await push(name, [heartbeat()]);
@@ -320,7 +299,6 @@ describe("a room from the release before", () => {
 });
 
 describe("rolling back past this release", () => {
-  /** What the previous release's applyPushBatch computes. */
   const oldNextSeq = async (name: string) => Number((await meta(name, "seq")) ?? "0") + 1;
 
   it("the alarm brings the stored seq current, so older code can't stamp below a cursor", async () => {

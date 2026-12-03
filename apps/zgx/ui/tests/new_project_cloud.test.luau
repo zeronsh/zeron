@@ -1,12 +1,3 @@
--- New project and Cloud: Cloud's sessions' machines are never devices (not
--- in New project, Settings → Devices or a new chat's Work in); Cloud is one
--- row instead, whose page lists the GitHub repositories Cloud can open, by
--- owner, searchable, one picked a Cloud project landing in a new chat on
--- Cloud; without GitHub, with no repository and when the read fails, the
--- page says so. A step of the palette shows what it is (its title at the
--- head) and never ⌘K's scope tabs, which come back at ⌘K's root. On the
--- shell in ui/shell_fixture.luau, Cloud answered by ui/cloud_stub.luau.
-
 local LIST = "#palette-list"
 
 local function open(cloud_on: boolean?): any
@@ -41,7 +32,6 @@ local function new_project(app: any)
 	app:frames(20)
 end
 
--- The labels of the rows listed, in order.
 local function rows(app: any): { string }
 	local out = {}
 	for line in app:tree(LIST):gmatch("[^\n]+") do
@@ -64,10 +54,8 @@ test("Cloud's machines are never devices: New project lists one Cloud row instea
 	expect(listed).to_contain("MacBook Pro")
 	expect(listed).to_contain("devbox")
 	expect(listed).never.to_contain("Cloud session")
-	-- One Cloud, last.
 	local list = rows(app)
 	expect(list[#list]).to_contain("Cloud")
-	-- Nor in Settings → Devices.
 	app:key("Escape")
 	app:frames(10)
 	app:command("shell.settings")
@@ -90,13 +78,11 @@ test("Cloud lists the repositories by owner, newest push first; search narrows t
 	new_project(app)
 	choose(app, "Cloud")
 	expect(cloud_calls(app)).to_contain("cloud.repos")
-	-- acme's newest push is newest: its two first, newest first; then octo's.
 	local list = rows(app)
 	expect(list[1]).to_contain("acme/atlas")
 	expect(list[2]).to_contain("acme/site")
 	expect(list[3]).to_contain("octo/tools")
 	expect(shows(app, "Private")).to_be(true)
-	-- Owners head their repositories.
 	expect(shows(app, "acme")).to_be(true)
 	expect(shows(app, "octo")).to_be(true)
 	app:type('role:textbox "Search"', "tools")
@@ -119,7 +105,6 @@ test("a repository picked is a Cloud project, and a new chat there runs on Cloud
 	expect(app:wait('#shell-sidebar >> ~"site"', { timeout_ms = 2000 })).to_be(true)
 	app:frames(20)
 	expect(app:state("shell_project")).to_be("new1")
-	-- Its new chat works in it on Cloud.
 	expect(app:state("chat_device")).to_be("cloud")
 end)
 
@@ -146,20 +131,16 @@ test("with no repository chosen, Cloud's page says so; a read that fails says wh
 	app:frames(20)
 	app:command("cloud_stub.repos_fail")
 	choose(app, "Cloud")
-	-- (Its title in the note's capitals; the line under it as written.)
 	expect(app:wait('~"Go back and pick Cloud to try again."', { timeout_ms = 2000 })).to_be(true)
 	expect(app:tree("#shell-add-project"):lower():find("couldn't load your repositories", 1, true) ~= nil).to_be(true)
 end)
 
 test("a step shows what it is, never ⌘K's scope tabs, and Esc gives ⌘K its tabs back", function()
 	local app = open()
-	-- New project on its own: its title heads it, no tabs, no Next scope.
 	new_project(app)
 	expect(app:has('role:button "All"')).to_be(false)
 	expect(app:has('"Next scope"')).to_be(false)
 	expect(app:has('"New project"')).to_be(true)
-	-- Tab cycles no scope: it opens the row's page, as it does on any page,
-	-- and the head says where it is.
 	app:key("Tab")
 	app:frames(20)
 	expect(table.concat(rows(app), "|")).to_contain("Home")
@@ -169,7 +150,6 @@ test("a step shows what it is, never ⌘K's scope tabs, and Esc gives ⌘K its t
 	app:frames(20)
 	app:key("Escape")
 	app:frames(20)
-	-- ⌘K's root has its tabs; its New project page doesn't, its crumb says it.
 	app:command("shell.palette")
 	app:frames(20)
 	expect(app:has('role:button "All"')).to_be(true)

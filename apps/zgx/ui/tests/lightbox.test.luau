@@ -1,12 +1,3 @@
--- The lightbox (ds/lightbox) over a message's thumbnails and the composer's
--- chips (ui/lightbox_fixture.luau, a 900 by 600 window): a thumbnail or a
--- chip opens its picture fitted, its thumbnail lifted out; Escape closes it
--- and focus comes back to the thumbnail; ← → go through the set, holding at
--- its ends; zoom walks its steps, fits and goes to its own size; panning
--- never brings the picture's edges inside the window; a click on the
--- picture leaves it open and Close closes it; a small picture is never
--- enlarged to fit.
-
 local function open_box(): any
 	local app = mount("lightbox_fixture.luau")
 	app:resize(900, 600)
@@ -15,7 +6,6 @@ local function open_box(): any
 	return app
 end
 
--- The open stage's view: { s, cx, cy, fitted, w, h, fit, win_w, win_h }.
 local function view(app: any): any
 	app:command("test.lightbox_view")
 	return app:state("test_lightbox_view")
@@ -49,8 +39,6 @@ test("a thumbnail opens its picture fitted, its thumbnail lifted out; Escape clo
 	local v = view(app)
 	expect(v).never.to_be_nil()
 	expect(v.fitted).to_be(true)
-	-- 2100 by 700 in 900 less 2 × 40 across: fitted by its width, never
-	-- past its own size.
 	expect(near(v.s, v.fit)).to_be(true)
 	expect(v.s < 1).to_be(true)
 	expect(lifted(app)).to_be("m1:3")
@@ -80,7 +68,6 @@ test("a composer chip opens the chips' pictures; ← → go through them, holdin
 	app:key("ArrowRight")
 	app:frames(30)
 	expect(shows(app, "2 of 2")).to_be(true)
-	-- Another picture: fitted afresh (520 by 1800 in 600 less 40 and 72 down).
 	local v = view(app)
 	expect(v.fitted).to_be(true)
 	expect(near(v.s, (600 - 40 - 72) / 1800)).to_be(true)
@@ -100,8 +87,6 @@ test("zooming a picture: ⌘1 is its own size, ⌘+ ⌘− walk the steps, ⌘0 
 	expect(v.fitted).to_be(false)
 	expect(near(v.s, 1)).to_be(true)
 	expect(shows(app, "100%")).to_be(true)
-	-- 2100 by 700 at its own size in a 900 by 600 window: its middle may go
-	-- from 900 − 1050 to 1050 across and 600 − 350 to 350 down.
 	app:scroll('"Image viewer"', 5000)
 	app:frames(5)
 	v = view(app)
@@ -128,7 +113,6 @@ test("zooming a picture: ⌘1 is its own size, ⌘+ ⌘− walk the steps, ⌘0 
 	v = view(app)
 	expect(v.fitted).to_be(true)
 	expect(near(v.s, v.fit)).to_be(true)
-	-- Fitted, it fits whole: nothing to pan.
 	local cy = v.cy
 	app:scroll('"Image viewer"', 400)
 	app:frames(5)
@@ -139,14 +123,9 @@ test("a click on the picture doesn't close it; its Close does, focus back on the
 	local app = open_box()
 	app:click('"Open night.jpg"')
 	app:frames(90)
-	-- (The stage's middle is on the picture. A click beside it closes: the
-	-- harness reaches nodes, not points, so that is checked in the gallery.)
 	app:click('"Image night.jpg"')
 	app:frames(30)
 	expect(app:state("ds/lightbox.luau::open")).never.to_be_nil()
-	-- (Its controls fade after 1.6 s of a still pointer, and the test's
-	-- time is its frames': the pointer moved over the picture brings them
-	-- back, as a person's does.)
 	app:hover('"Image night.jpg"')
 	app:frames(5)
 	app:click('role:button "Close"')
@@ -173,7 +152,6 @@ test("with motion reduced (Zeron's own setting), it opens and closes as a short 
 	app:frames(2)
 	local v = view(app)
 	expect(v.morphing).to_be(false)
-	-- (A crossfade of at most ds/motion's 120 ms: done within a few frames.)
 	app:frames(20)
 	v = view(app)
 	expect(v.alpha).to_be(1)
@@ -197,7 +175,6 @@ test("with motion as it is, it grows out of the thumbnail", function()
 	expect(view(app).morphing).to_be(false)
 end)
 
--- The picture's box (its laid-out width and height) in the stage, by name.
 local function picture_box(app: any, name: string): (number, number)
 	for line in app:tree():gmatch("[^\n]+") do
 		if line:find(`img "{name}"`, 1, true) then
@@ -210,7 +187,6 @@ end
 
 test("a picture is never stretched or squeezed as it grows from its thumbnail and goes back, even when its size was said wrong", function()
 	local app = open_box()
-	-- 868 by 617, said as 400 by 400.
 	local want = 868 / 617
 	app:click('"Open stale.png"')
 	local seen = 0
@@ -240,9 +216,6 @@ test("zooming never leaves a frame without the picture: what the window showed i
 	app:frames(90)
 	local before = view(app)
 	expect(before.fitted).to_be(true)
-	-- In, step by step, and back out: through every frame of each motion,
-	-- a picture of what showed is under the picture, scaled with it, its
-	-- corner on the picture's.
 	for _, keys in { "cmd+=", "cmd+=", "cmd+-", "cmd+0" } do
 		app:key(keys)
 		for _ = 1, 20 do

@@ -1,10 +1,3 @@
-//! Loopback MCP Gateway implementing [`zeron_mcp::http::ExternalMcpProxy`].
-//!
-//! Forwards authenticated `/mcp/server/{server_id}` requests to the configured
-//! upstream remote MCP server with managed credentials injected by the engine,
-//! streaming responses (including SSE) with zero buffering and performing one
-//! automatic token refresh + retry on upstream `401 Unauthorized`.
-
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -21,7 +14,6 @@ use zeron_mcp::http::{ExternalMcpProxy, ExternalProxyRequest, ExternalProxyRespo
 
 use super::{McpServers, ResolvedUpstream};
 
-/// Safe client headers forwarded to upstream MCP servers.
 const FORWARDED_CLIENT_HEADERS: [&str; 7] = [
     "content-type",
     "accept",
@@ -32,10 +24,6 @@ const FORWARDED_CLIENT_HEADERS: [&str; 7] = [
     "last-event-id",
 ];
 
-/// `Authorization: bearer …` (a token endpoint's own `token_type`, kept as
-/// it said it) as `Bearer …`. The scheme is case-insensitive (RFC 9110), but
-/// servers that match `Bearer ` exactly (Linear's) take the lower-case one for
-/// no credential at all and answer 401.
 pub(super) fn canonical_bearer(value: &str) -> std::borrow::Cow<'_, str> {
     match value.split_once(' ') {
         Some((scheme, token)) if scheme.eq_ignore_ascii_case("bearer") && scheme != "Bearer" => {
@@ -45,8 +33,6 @@ pub(super) fn canonical_bearer(value: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
-/// A URL's origin alone, with nothing of its path or query (where some
-/// services put a key).
 pub(super) fn url_origin(url: &str) -> Option<String> {
     let origin = reqwest::Url::parse(url).ok()?.origin();
     origin.is_tuple().then(|| origin.ascii_serialization())
@@ -67,22 +53,14 @@ fn is_hop_by_hop(name: &str) -> bool {
     )
 }
 
-/// Loopback gateway forwarding external MCP traffic with managed credentials.
 pub struct McpGateway {
     servers: Arc<McpServers>,
-    /// Dedicated HTTP client with no overall request timeout so long-lived SSE
-    /// streams (`GET /mcp/server/{id}` or streaming `POST`) never time out.
-    /// Fails closed if client construction fails so the same-origin redirect
-    /// policy is never silently discarded.
     http: Result<reqwest::Client, String>,
 }
 
 impl McpGateway {
     pub fn new(servers: Arc<McpServers>) -> Self {
         let http = reqwest::Client::builder()
-            // A server's credentials go to that server: a redirect off its
-            // origin isn't followed with them (reqwest keeps custom headers,
-            // an `X-Api-Key`, on one).
             .redirect(reqwest::redirect::Policy::custom(|attempt| {
                 let same = attempt
                     .previous()
@@ -117,7 +95,6 @@ impl McpGateway {
             }
         }
 
-        // Injected auth / custom headers always override client headers.
         for (name, value) in &upstream.headers {
             let value = if name.eq_ignore_ascii_case("authorization") {
                 canonical_bearer(value)
@@ -134,8 +111,6 @@ impl McpGateway {
         builder
             .send()
             .await
-            // (Without its URL, which a key may be in: this is logged and
-            // answered to the agent.)
             .map_err(|e| format!("upstream MCP request failed: {}", e.without_url()))
     }
 }
@@ -171,11 +146,6 @@ impl ExternalMcpProxy for McpGateway {
                 .send_upstream(&upstream, &req.method, &req.headers, &req.body)
                 .await?;
 
-            // If upstream returns 401 for an OAuth server, force a single
-            // generation-aware refresh and retry once ONLY if the immutable
-            // target binding (config_revision, vault_config_revision, url,
-            // origin, transport) is unchanged so an edited or replaced account
-            // at the same URL cannot receive the retried request.
             if resp.status() == reqwest::StatusCode::UNAUTHORIZED && upstream.is_oauth {
                 tracing::debug!(
                     server_id = %req.server_id,
@@ -219,9 +189,6 @@ impl ExternalMcpProxy for McpGateway {
             }
 
             if !resp.status().is_success() {
-                // What the upstream said of the credential (never the
-                // credential): its WWW-Authenticate, and the shape of what
-                // was sent.
                 let challenge = resp
                     .headers()
                     .get(reqwest::header::WWW_AUTHENTICATE)
@@ -244,14 +211,9 @@ impl ExternalMcpProxy for McpGateway {
                     challenge = %challenge,
                     auth_scheme = %scheme,
                     token_len,
-                    // (Its origin: a key may be in the rest of it.)
                     origin = %url_origin(&upstream.url).unwrap_or_default(),
                     "mcp gateway: upstream answered with an error"
                 );
-                // Never forward raw upstream 401 + WWW-Authenticate to an agent
-                // harness: harnesses interpret 401 on 127.0.0.1 as a broken
-                // client-side OAuth challenge instead of asking the user to
-                // re-authenticate in Zeron.
                 if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
                     return Err(format!(
                         "MCP server '{}' rejected its credentials (HTTP 401); sign in again in Zeron (Settings → MCP)",
@@ -275,9 +237,6 @@ impl ExternalMcpProxy for McpGateway {
                 }
             }
 
-            // Stream upstream bytes directly into ExternalProxyResponse with zero
-            // buffering. Propagate mid-stream transport errors so hyper aborts
-            // the chunked response instead of sending a misleading clean EOF.
             let stream = resp.bytes_stream().map(|chunk| match chunk {
                 Ok(bytes) => Ok(Frame::data(bytes)),
                 Err(err) => {
@@ -305,7 +264,6 @@ mod tests {
         assert_eq!(canonical_bearer("bearer abc.def"), "Bearer abc.def");
         assert_eq!(canonical_bearer("BEARER abc"), "Bearer abc");
         assert_eq!(canonical_bearer("Bearer abc"), "Bearer abc");
-        // Another scheme, or no scheme, stays as it is.
         assert_eq!(canonical_bearer("Basic dXNlcjpwYXNz"), "Basic dXNlcjpwYXNz");
         assert_eq!(canonical_bearer("token-only"), "token-only");
     }

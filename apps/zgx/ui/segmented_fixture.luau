@@ -1,8 +1,3 @@
--- Segmented controls in a column that stretches its children, at several
--- widths: filling (a dialog's three equal choices), fixed segments, and
--- segments as wide as their labels. What tests/segmented.test.luau measures:
--- the thumb's inset from its track, the same on every side.
-
 ui.theme.strict("warn")
 local ds = require("@ds")
 ds.setup()
@@ -11,8 +6,6 @@ local three = { { value = "a", label = "Default" }, { value = "b", label = "Emoj
 local two = { { value = "light", label = "Light" }, { value = "dark", label = "Dark" } }
 
 local function stretched(w: number, child: Node): Node
-	-- (A column stretches what's in it: the case that left room past the
-	-- last segment.)
 	return ui.column { w = w, items = "stretch", child }
 end
 

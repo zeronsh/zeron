@@ -1,14 +1,3 @@
-/**
- * Error & crash telemetry ingest (`POST /telemetry/errors`), normalization,
- * fingerprinting, D1 persistence, FTS5 query building, and retention cleanup.
- *
- * Clients (desktop `apps/zgx`, `zeron-engine`, mobile, Cloud runners) post
- * single events or batches (`{ events: [...] }`, up to 20 per request).
- * A WorkOS/runner bearer is optional: signed-in errors are attributed to the
- * verified JWT's `userId` / `orgId` (never trusting client-claimed ids) and
- * enriched with email from `USER_DIRECTORY`; pre-login or stale-token crashes
- * are still captured with their `installId`.
- */
 import { authenticate } from "./auth";
 import type { Env } from "./env";
 import { readCapped } from "./read-capped";
@@ -128,8 +117,6 @@ const clampStr = (value: unknown, max: number): string | null => {
   return trimmed.length > max ? trimmed.slice(0, max) : trimmed;
 };
 
-/** Strip home-directory usernames and obvious secrets/tokens as a belt-and-suspenders
- * defense in case an unredacted client sends raw paths or headers. */
 export const scrubText = (input: string): string =>
   input
     .replace(/\/Users\/[^/\s"'`<>]+/g, "/Users/<redacted>")
@@ -138,8 +125,6 @@ export const scrubText = (input: string): string =>
     .replace(/\b(Bearer\s+)[A-Za-z0-9._~+/=-]{12,}/gi, "$1<redacted>")
     .replace(/\b(sk_(?:live|test)_[A-Za-z0-9]{12,}|gh[pousr]_[A-Za-z0-9]{12,}|eyJ[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{10,})\b/g, "<redacted>");
 
-/** Normalize volatile tokens (UUIDs, hex pointers, timestamps, large ints, temp paths)
- * so recurring instances of the same crash group into one issue. */
 export const normalizeMessageForFingerprint = (message: string): string => {
   const firstLine = message.split(/\r?\n/, 1)[0] ?? "";
   return firstLine
@@ -153,23 +138,17 @@ export const normalizeMessageForFingerprint = (message: string): string => {
     .slice(0, 240);
 };
 
-/** Extract the first meaningful application frame from a Rust or Luau stack trace
- * when no explicit `location` was supplied. */
 export const primaryLocationFromStack = (stack: string | null): string | null => {
   if (!stack) return null;
   for (const rawLine of stack.split(/\r?\n/)) {
     const line = rawLine.trim();
     if (!line) continue;
-    // Rust backtrace `at crates/.../foo.rs:123:45` or `at apps/.../foo.rs:123`
     const rustAt = line.match(/\bat\s+((?:apps|crates|src)\/[^\s:]+\.rs:\d+)/);
     if (rustAt) return rustAt[1]!;
-    // zgx checkout `.../crates/zgx.../src/foo.rs:123`
     const zgxAt = line.match(/(crates\/zgx[^/\s]*\/src\/[^\s:]+\.rs:\d+)/);
     if (zgxAt) return zgxAt[1]!;
-    // Luau frame `ui/.../foo.luau:123`
     const luauAt = line.match(/([A-Za-z0-9_./-]+\.luau:\d+)/);
     if (luauAt) return luauAt[1]!;
-    // JS/TS Worker frame `at foo (src/bar.ts:12:3)` or `at index.js:12:3`
     const jsAt = line.match(/\bat\s+(?:[^(]+\()?(?:file:\/\/\/[^\s)]*\/)?([A-Za-z0-9_./-]+\.(?:[cm]?[jt]sx?):\d+)/);
     if (jsAt) return jsAt[1]!;
   }
@@ -195,9 +174,6 @@ export const computeFingerprint = (kind: ErrorKind, source: ErrorSource, message
 export const issueIdFromFingerprint = async (fingerprint: string): Promise<string> =>
   `err_${(await sha256Hex(fingerprint)).slice(0, 16)}`;
 
-/** Build a safe SQLite FTS5 MATCH expression from free-text user input.
- * Every whitespace-separated token is quoted and given a prefix wildcard so
- * punctuation like `:`, `-`, `/`, `@`, `.` never triggers an FTS5 syntax error. */
 export const buildFtsQuery = (raw: string): string | null => {
   const tokens = raw
     .trim()
@@ -242,7 +218,6 @@ const normalizeContext = (raw: unknown): string | null => {
 const resolveTimestamp = (raw: unknown, nowMs: number): number => {
   let ts = nowMs;
   if (typeof raw === "number" && Number.isFinite(raw)) {
-    // Accept epoch seconds or epoch milliseconds.
     ts = raw < 10_000_000_000 ? Math.floor(raw * 1000) : Math.floor(raw);
   } else if (typeof raw === "string") {
     const parsed = Date.parse(raw);
@@ -321,9 +296,6 @@ export const normalizeEvent = async (
   };
 };
 
-/** Persist a normalized batch of events to D1, grouping into issues, tracking
- * per-issue affected users, and auto-reopening resolved issues that regress on
- * a different app version. */
 export const recordErrorEvents = async (db: D1Database, events: readonly NormalizedErrorEvent[]): Promise<void> => {
   if (events.length === 0) return;
   const statements: D1PreparedStatement[] = [];
@@ -357,7 +329,6 @@ export const recordErrorEvents = async (db: D1Database, events: readonly Normali
                THEN 'open'
                ELSE error_issues.status
              END`
-            // Note: SQLite doesn't support virtual excluded columns; use excluded.last_version directly.
             .replace(/excluded\.app_version_check/g, "excluded.last_version")
         )
         .bind(
@@ -442,8 +413,6 @@ export const recordErrorEvents = async (db: D1Database, events: readonly Normali
   await db.batch(statements);
 };
 
-/** `POST /telemetry/errors` — pre-bearer ingest endpoint (optional WorkOS/runner
- * JWT, IP rate-limited, body-capped). Returns `undefined` for non-matching paths. */
 export const handleErrorIngest = async (
   request: Request,
   env: Env,
@@ -478,8 +447,6 @@ export const handleErrorIngest = async (
     return json({ error: "too_many_events", max: MAX_BATCH_EVENTS }, 400);
   }
 
-  // Optional auth: if a valid bearer is present, attribute the event to that
-  // verified user; if absent or expired, still accept the report anonymously.
   const verified = await authenticate(env, request).catch(() => undefined);
   let userEmail: string | null = null;
   if (verified?.userId) {
@@ -491,7 +458,6 @@ export const handleErrorIngest = async (
         const profiles = await directory.profiles([verified.userId]);
         userEmail = profiles[verified.userId]?.email ?? null;
       } catch {
-        // Non-fatal: still record the event with userId.
       }
     }
   }
@@ -529,9 +495,6 @@ export const handleErrorIngest = async (
   );
 };
 
-/** Daily retention cleanup: prune raw `error_events` older than `ERROR_RETENTION_DAYS`
- * (default 90). Issue summaries remain in `error_issues`. Safe to call from hourly cron
- * (only deletes at UTC hour 0 unless `force` is true). */
 export const runErrorRetentionCron = async (
   env: Pick<Env, "ERRORS_DB" | "ERROR_RETENTION_DAYS">,
   nowMs: number,
@@ -563,9 +526,6 @@ export interface WorkerErrorContext {
   readonly host?: string;
 }
 
-/** Capture an unhandled Worker or Cron exception directly into `ERRORS_DB`.
- * Never throws; intended for `ctx.waitUntil(...)` inside top-level `catch`
- * blocks so normal requests pay zero overhead. */
 export const captureWorkerError = async (
   env: Pick<Env, "ERRORS_DB">,
   err: unknown,

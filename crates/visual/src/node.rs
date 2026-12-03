@@ -1,27 +1,16 @@
-//! The element tree a visual's view function returns, parsed from the tagged
-//! tables `ui.*` constructors build. The tree is plain data: the desktop
-//! renders it with native elements, and handlers are indexes into the
-//! render's handler list.
-
 use mlua::{Function, Table, Value};
 
 use crate::VisualError;
 use crate::style::{Align, Color, Justify, TextSize, Token, Weight};
 
-/// A Lua function a node calls back (an event handler or a draw function),
-/// valid until the next render.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct HandlerId(pub u32);
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Node {
     pub kind: NodeKind,
-    /// Fixed width in design pixels, inside a row or grid.
     pub width: Option<f32>,
-    /// Takes the row's spare width.
     pub grow: bool,
-    /// The script's stable name for this node, so view-local state (a
-    /// chart's hover, a scene's camera) survives the tree changing shape.
     pub key: Option<String>,
 }
 
@@ -41,14 +30,11 @@ pub enum NodeKind {
         children: Vec<Node>,
     },
     Text(Text),
-    /// A hairline divider.
     Rule,
     Space(f32),
-    /// A headline figure over a short label.
     Stat {
         value: String,
         label: String,
-        /// A short change note beside the figure ("+12%").
         delta: Option<String>,
         tone: Option<Color>,
     },
@@ -94,8 +80,6 @@ pub struct Stack {
     pub align: Align,
     pub justify: Justify,
     pub wrap: bool,
-    /// The hover wash, the only fill a visual has: for rows the reader can
-    /// click or scan.
     pub hover: bool,
     pub on_click: Option<HandlerId>,
     pub children: Vec<Node>,
@@ -127,7 +111,6 @@ pub struct Span {
 pub struct Table_ {
     pub columns: Vec<Column>,
     pub rows: Vec<Vec<Node>>,
-    /// Rows take the hover wash.
     pub hover: bool,
 }
 
@@ -196,7 +179,6 @@ pub enum ChartKind {
 pub struct Chart {
     pub kind: ChartKind,
     pub height: f32,
-    /// Category labels (bar, line, area), one per value.
     pub x: Vec<String>,
     pub series: Vec<Series>,
     pub stacked: bool,
@@ -204,7 +186,6 @@ pub struct Chart {
     pub y_min: Option<f64>,
     pub y_max: Option<f64>,
     pub format: NumberFormat,
-    /// Scatter x axis format.
     pub x_format: NumberFormat,
     pub legend: bool,
 }
@@ -213,9 +194,7 @@ pub struct Chart {
 pub struct Series {
     pub name: String,
     pub color: Color,
-    /// One value per category; `nil` leaves a gap.
     pub values: Vec<Option<f64>>,
-    /// Scatter points.
     pub points: Vec<(f64, f64)>,
 }
 
@@ -233,36 +212,26 @@ pub struct SceneNode {
     pub draw: HandlerId,
     pub animate: bool,
     pub orbit: bool,
-    /// Turntable speed in radians per second while the reader isn't dragging.
     pub spin: f32,
     pub yaw: f32,
     pub pitch: f32,
     pub zoom: f32,
 }
 
-/// A fragment shader the desktop runs on the GPU (see [`crate::shader`]).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ShaderNode {
     pub height: f32,
-    /// GLSL defining `mainImage`: the image pass.
     pub code: String,
-    /// Buffer passes, run in order before the image (`iChannel0`-`3`).
     pub buffers: Vec<String>,
-    /// Named number inputs, in slot order.
     pub inputs: Vec<(String, f32)>,
-    /// Advance `iTime` every frame (on by default).
     pub animate: bool,
-    /// Dragging orbits `iCamera` (otherwise it only moves `iMouse`).
     pub orbit: bool,
     pub spin: f32,
     pub yaw: f32,
     pub pitch: f32,
     pub zoom: f32,
-    /// How the output sits on the chat.
     pub blend: crate::shader::Blend,
-    /// Bloom strength on bright output (0 off).
     pub bloom: f32,
-    /// Image assets every pass samples as `iTexture0`-`3`.
     pub textures: Vec<String>,
 }
 
@@ -272,18 +241,13 @@ const MAX_NODES: usize = 4000;
 const MAX_DEPTH: usize = 48;
 const MAX_TEXT: usize = 8000;
 
-/// Builds a [`Node`] tree from a view's return value, collecting the
-/// functions it references.
 pub(crate) struct Parser {
     pub handlers: Vec<Function>,
     nodes: usize,
 }
 
-/// Field names every node accepts.
 const COMMON: [&str; 4] = ["__kind", "width", "grow", "key"];
 
-/// Props that exist in web styling but not here, with the reason, so the
-/// agent learns the rule from the error.
 fn forbidden(prop: &str) -> Option<&'static str> {
     Some(match prop {
         "background" | "bg" | "fill" | "shadow" | "border" | "padding" | "radius" | "blur"
@@ -330,8 +294,6 @@ impl Parser {
         })
     }
 
-    /// Children may be nodes, strings (plain text), nested lists of either
-    /// (from a map), or nil/false (conditional rendering).
     fn children_into(
         &mut self,
         value: Value,
@@ -493,7 +455,6 @@ impl Parser {
                     "bloom",
                     "buffers",
                     "textures",
-                    // Before `blend`: true kept the alpha, false was opaque.
                     "transparent",
                 ])?;
                 let code = match props.table.raw_get::<Value>("code")? {
@@ -563,8 +524,6 @@ impl Parser {
                         crate::shader::MAX_INPUTS
                     )));
                 }
-                // Slots follow the names, so a shader compiled for one set of
-                // values serves every other.
                 inputs.sort_by(|a, b| a.0.cmp(&b.0));
                 let camera: Option<Table> = props.get("camera")?;
                 let (mut yaw, mut pitch, mut zoom) = (0.0, 0.0, 1.0);
@@ -783,7 +742,6 @@ impl Parser {
                         key: None,
                     },
                 };
-                // Numbers right-align when the script didn't say otherwise.
                 if numeric
                     && let Some(column) = columns.get_mut(cells.len())
                     && column.align == Align::Start
@@ -924,8 +882,6 @@ impl Props<'_> {
         VisualError::script(format!("ui.{} {message}", self.kind))
     }
 
-    /// Reject props the node doesn't know, so a typo or a web-style prop
-    /// fails at `show_visual` time instead of being silently ignored.
     fn allow(&self, known: &[&str]) -> Result<(), VisualError> {
         for pair in self.table.pairs::<Value, Value>() {
             let (key, _) = pair?;
@@ -981,7 +937,6 @@ impl Props<'_> {
             .ok_or_else(|| self.error(&format!("needs {name}")))
     }
 
-    /// A string or a number (formatted as Lua prints it).
     fn text_value(&self, name: &str) -> Result<Option<String>, VisualError> {
         self.string(name)
     }
@@ -1035,7 +990,6 @@ impl Props<'_> {
     }
 }
 
-/// A color: a token name, or a `ui.color` / `ui.mix` table.
 pub(crate) fn parse_color(value: Value) -> Result<Option<Color>, VisualError> {
     Ok(match value {
         Value::Nil => None,

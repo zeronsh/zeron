@@ -1,16 +1,10 @@
-// Extracted from Bezel 6141af9c16f7353cdf36003f7404e0a94566a163; MIT. See THIRD_PARTY_NOTICES.md.
-//! Morph: dotted outline cycling circle → triangle → square — "shaping".
-
 use crate::engine::{
     core::{Dot, Frame},
     profiles::{MAX_MORPH_DOTS, ModeOpts},
 };
 use std::f32::consts::PI;
 
-/// Outline resolution used to re-parameterise the blended shape by arc length.
 const M_SAMPLES: usize = 160;
-/// Largest vertex count across the shipped polygons (square, incl. the
-/// repeated closing vertex).
 const MAX_VERTS: usize = 8;
 
 const TRIANGLE: [(f32, f32); 3] = [(0.0, -0.26), (0.24, 0.16), (-0.24, 0.16)];
@@ -25,10 +19,6 @@ fn circle_path(f: f32) -> (f32, f32) {
     (a.cos() * 0.24, a.sin() * 0.24)
 }
 
-/// Arc-length parameterisation of a closed polygon.
-///
-/// Used to be a `Box<dyn Fn>` built three times per frame; now it is a plain
-/// stack value with fixed-capacity length table.
 struct PolyPath {
     verts: &'static [(f32, f32)],
     lengths: [f32; MAX_VERTS],
@@ -59,7 +49,6 @@ impl PolyPath {
         let v = self.verts.len();
         let mut target = f * self.total;
         let mut i = 0;
-        // Bounds check first: `i` can never leave `0..v`.
         while i < v - 1 && target > self.lengths[i] {
             target -= self.lengths[i];
             i += 1;
@@ -118,7 +107,6 @@ pub fn draw_morph_into(size: f32, t: f32, o: &ModeOpts, out: &mut Frame) {
     let p_a = &cycle[k];
     let p_b = &cycle[(k + 1) % k_len];
 
-    // Fixed-size stack scratch — no per-frame heap traffic.
     let mut pts = [(0.0f32, 0.0f32); M_SAMPLES];
     let mut lengths = [0.0f32; M_SAMPLES];
     let inv_samples = 1.0 / M_SAMPLES as f32;
@@ -153,7 +141,6 @@ pub fn draw_morph_into(size: f32, t: f32, o: &ModeOpts, out: &mut Frame) {
     let inv_n = 1.0 / n as f32;
     for k2 in 0..n {
         let target = k2 as f32 * inv_n * total;
-        // Bounds check first: `seg` can never leave `0..M_SAMPLES`.
         while seg < M_SAMPLES - 1 && acc + lengths[seg] < target {
             acc += lengths[seg];
             seg += 1;

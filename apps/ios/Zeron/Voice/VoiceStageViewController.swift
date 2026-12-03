@@ -1,10 +1,6 @@
 import AVKit
 import UIKit
 
-/// The full-screen call (desktop `voice_stage.rs`): the session's orb over the
-/// wallpaper, the live caption, and the call controls. Swipe down to get back
-/// to the app; the call continues until End. Held to the ear it behaves like a
-/// phone call — screen off, audio in the earpiece.
 final class VoiceStageViewController: UIViewController {
     private let app: AppModel
     private var voice: RemoteVoiceController { app.voice }
@@ -16,13 +12,10 @@ final class VoiceStageViewController: UIViewController {
     private let host = UILabel()
     private let status = UILabel()
     private let caption = UILabel()
-    /// The previous speaker turn, fading out over the new caption.
     private let previousCaption = UILabel()
-    /// Streamed words veil in as on desktop (`zeron-veil` through the core).
     private let captionFader = CaptionFader(maxChars: 160)
     private var captionLink: CADisplayLink?
     private var captionSource: (item: String?, text: String, user: Bool) = (nil, "", false)
-    /// The caption holds an end-of-call message instead of the utterance.
     private var captionShowsMessage = false
     private lazy var minimize = Glass.circleButton(symbol: "chevron.down", size: 44, pointSize: 16, action: UIAction { [weak self] _ in
         self?.dismiss(animated: true)
@@ -132,8 +125,6 @@ final class VoiceStageViewController: UIViewController {
 
         let side = orb.widthAnchor.constraint(equalToConstant: 340)
         side.priority = .defaultHigh
-        // Controls and text keep to the safe area, which needn't be
-        // symmetric (landscape, the iPhone Duo's camera edge).
         let safe = view.safeAreaLayoutGuide
         NSLayoutConstraint.activate([
             minimize.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 8),
@@ -181,7 +172,6 @@ final class VoiceStageViewController: UIViewController {
         view.addGestureRecognizer(swipe)
 
         token = voice.observe { [weak self] in self?.refresh() }
-        // The veil colors are resolved per appearance.
         registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (self: VoiceStageViewController, _) in
             if !self.captionShowsMessage { self.paintCaption() }
         }
@@ -198,7 +188,6 @@ final class VoiceStageViewController: UIViewController {
     private func refresh() {
         let voice = self.voice
         guard voice.live || voice.endReason != nil else {
-            // Hung up (here or elsewhere): the stage has nothing left to show.
             if presentingViewController != nil, !isBeingDismissed { dismiss(animated: true) }
             return
         }
@@ -239,7 +228,6 @@ final class VoiceStageViewController: UIViewController {
             shownMuted = voice.muted
             var config = mute.configuration
             config?.image = UIImage(systemName: voice.muted ? "mic.slash.fill" : "mic.fill", withConfiguration: UIImage.SymbolConfiguration(pointSize: 20, weight: .semibold))
-            // Inverted plate while muted, like the desktop call bar.
             config?.baseBackgroundColor = voice.muted ? Palette.text : Palette.controlFill
             config?.baseForegroundColor = voice.muted ? Palette.background : Palette.text
             mute.configuration = config
@@ -261,8 +249,6 @@ final class VoiceStageViewController: UIViewController {
         if !voice.start() { voice.dismissEndReason() }
     }
 
-    /// The tail of the utterance, its newest words fading in and the previous
-    /// turn fading out; repaints every display frame until settled.
     private func paintCaption() {
         let frame = captionFader.frame(item: captionSource.item, text: captionSource.text, reducedMotion: UIAccessibility.isReduceMotionEnabled)
         let color = (captionSource.user ? Palette.tertiary : Palette.secondary).resolvedColor(with: traitCollection)
@@ -327,7 +313,6 @@ final class VoiceStageViewController: UIViewController {
         return button
     }
 
-    /// The system route picker (speaker, AirPods, car) in a call-button well.
     private static func well(_ picker: AVRoutePickerView) -> UIView {
         let well = UIView()
         well.backgroundColor = Palette.controlFill
@@ -348,11 +333,7 @@ final class VoiceStageViewController: UIViewController {
     }
 }
 
-// MARK: - Entry points
-
 extension UIViewController {
-    /// The voice control in a bar: open the live call, start one on the
-    /// default host, or let the user pick a host.
     func openVoice(app: AppModel, source: UIView?) {
         let voice = app.voice
         if voice.live || voice.start() {
@@ -367,7 +348,6 @@ extension UIViewController {
         guard !(host is VoiceStageViewController) else { return }
         let stage = VoiceStageViewController(app: app)
         if let source, source.window != nil, !UIAccessibility.isReduceMotionEnabled {
-            // The orb blooms out of the bar, like the desktop footer orb.
             stage.preferredTransition = .zoom { [weak source] _ in source }
         }
         host.present(stage, animated: true)
@@ -402,7 +382,6 @@ extension UIViewController {
         (presentedViewController ?? self).present(nav, animated: true)
     }
 
-    /// Long-press menu of a voice control: host and style for the next call.
     func voiceMenu(app: AppModel) -> UIMenu {
         UIMenu(children: [UIDeferredMenuElement.uncached { [weak self] completion in
             let voice = app.voice
@@ -427,7 +406,6 @@ extension UIViewController {
     }
 }
 
-/// CADisplayLink retains its target; the proxy keeps the stage releasable.
 private final class CaptionLinkProxy: NSObject {
     weak var stage: VoiceStageViewController?
     init(_ stage: VoiceStageViewController) { self.stage = stage }

@@ -1,11 +1,3 @@
--- Appshots (screens/chat/appshots), with the host's capture stubbed: a
--- capture the host publishes (`appshots.captured`) lands on the open
--- session's composer as a chip saying its app, opens in the lightbox, and
--- goes with the next send as a picture and its context; never sent on its
--- own; a capture that would pass 96 MB of staged Appshots says so; a
--- failure says why; and one taken in is never taken twice. On the chat page
--- of ui/chat_fixture.luau. Settings → Appshots reads the host's state.
-
 local function settle(app: any)
 	app:frames(30)
 end
@@ -24,7 +16,6 @@ local function capture(app: any, shot: any)
 		app = "Safari",
 		bundle = "com.apple.Safari",
 		title = "Release notes",
-		-- (A real picture: headless, nothing asks whether a file is there.)
 		path = SHOT,
 		bytes = 1024,
 	}
@@ -88,7 +79,6 @@ test("a capture taken in is never taken twice (a reload keeps what was taken)", 
 	capture(app, { title = "Once only" })
 	local once = app:count('#chat-composer >> ~"Once only"')
 	expect(once > 0).to_be(true)
-	-- The same capture published again (as a reload re-reads the host's).
 	app:set_state("appshots.captured", { n = n, shot = { id = "again", app = "Safari", title = "Once only", path = SHOT } })
 	settle(app)
 	expect(app:count('#chat-composer >> ~"Once only"')).to_be(once)
@@ -108,7 +98,6 @@ test("a capture's chip opens its picture in the lightbox", function()
 	expect(app:state("ds/lightbox.luau::open")).to_be_nil()
 end)
 
--- Settings → Appshots, over the host's state as it publishes it.
 local function settings(state: any): any
 	local app = mount("shell_fixture.luau")
 	app:resize(1200, 900)
@@ -129,8 +118,6 @@ test("Settings → Appshots says what each permission needs, and nothing once gr
 	for _, words in { "Capture Appshots", "Capture sound", "Global shortcut", "Destination", "Window capture", "Application text", "Allow window capture", "Enable text capture", "Check again", "macOS asks for these for the app that opened Zeron" } do
 		expect(if page:find(words, 1, true) then words else `missing: {words}`).to_be(words)
 	end
-	-- (The keys as this platform writes them: ⌃⌥Space on macOS, where
-	-- Appshots are, Ctrl+Alt+Space where the page is only a fixture's.)
 	expect(page:find("⌃⌥Space", 1, true) ~= nil or page:find("Ctrl+Alt+Space", 1, true) ~= nil).to_be(true)
 	app:set_state("appshots.state", { platform = true, enabled = true, shortcut_ready = true, capture = "ready", text = "ready" })
 	app:frames(20)
@@ -151,7 +138,6 @@ test("Settings → Appshots records a new shortcut, and Escape keeps the old one
 	expect(app:state("appshots_shortcut")).to_be(before)
 	app:click('#settings-page >> role:button ~"Change shortcut"')
 	app:frames(10)
-	-- (⌘ itself: `meta`, which `cmd` is only on a Mac; Ctrl elsewhere.)
 	app:key("meta+shift+k")
 	app:frames(10)
 	expect(app:state("appshots_shortcut")).to_be("shift+cmd+k")

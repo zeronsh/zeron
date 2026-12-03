@@ -1,14 +1,5 @@
-//! Built-in catalog of official remote MCP server presets.
-
 use zeron_proto::{McpAuthKind, McpPreset, McpTransport};
 
-/// Predefined catalog of popular official remote MCP servers.
-///
-/// Every one signs in with no app of the person's own: its OAuth server
-/// registers Zeron's client itself (RFC 7591), each checked on 2026-11-23 by
-/// registering a client as `oauth::register_dynamic_client` does. Servers
-/// that need an app of your own (Slack, GitHub, Figma) are added as custom
-/// servers with one.
 pub fn default_presets() -> Vec<McpPreset> {
     vec![
         McpPreset {
@@ -179,11 +170,6 @@ mod tests {
         }
         let context7 = presets.iter().find(|p| p.id == "context7").unwrap();
         assert_eq!(context7.auth_kind, McpAuthKind::None);
-        // (Slack's MCP takes only a Marketplace-published or internal Slack
-        // app's own client: not offered here, added as a custom server with
-        // one's own app instead. Every preset signs in without one.)
-        // Nor GitHub's (its OAuth has no client registration) or Figma's
-        // (registration refused to all but its approved clients).
         for gone in ["slack", "github", "figma"] {
             assert!(presets.iter().all(|p| p.id != gone), "{gone} needs its own app");
         }

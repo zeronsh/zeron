@@ -1,13 +1,3 @@
-//! Fast-path, std-only stateless CLI for coding agents (`zeron mcp …` and
-//! `zeron tool …`).
-//!
-//! Invoked at the top of `main()` before clap, tokio, or engine initialization
-//! (just like [`crate::proxy`]): ~2 ms startup, ~2 MB transient RSS, zero
-//! persistent child processes. Every invocation authenticates to the engine's
-//! loopback [`crate::http::McpHttpServer`] using the run-scoped `ZERON_MCP_URL`
-//! and `ZERON_MCP_TOKEN_FILE` (`0600` file, deleted and revoked when the run
-//! ends) so calls automatically act as the calling chat.
-
 use std::io::{BufRead, BufReader, IsTerminal, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::time::Duration;
@@ -20,15 +10,10 @@ use crate::pool::{
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
-/// `wait_for_turn` / long tool calls may legitimately run up to an hour.
 const READ_TIMEOUT: Duration = Duration::from_secs(3700);
-/// Hard memory cap on HTTP responses read by the stateless CLI.
 const MAX_CLI_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
-/// Hard byte cap on HTTP status line + headers.
 const MAX_CLI_HEADER_BYTES: usize = 64 * 1024;
-/// Hard byte cap on aggregate HTTP chunked trailer lines.
 const MAX_CLI_TRAILER_BYTES: usize = 64 * 1024;
-/// Hard byte cap on any single HTTP header or chunk-size line.
 const MAX_CLI_LINE_BYTES: usize = 16 * 1024;
 const SUMMARY_MAX_CHARS: usize = 140;
 
@@ -55,11 +40,6 @@ Usage:
   zeron tool schema <name> [--json]
   zeron tool call <name> [<json_args>] [--stdin] [--json]";
 
-/// Check process argv and handle fast-path agent CLI commands before clap or
-/// tokio initializes. Uses `args_os()` so unrelated invocations carrying
-/// non-UTF-8 paths never panic; returns `None` for every non-fast-path command
-/// so the regular CLI (including `zeron mcp` stdio server and `zeron mcp
-/// list|add|…` admin commands) runs untouched.
 pub fn try_fast_path() -> Option<anyhow::Result<()>> {
     let mut os_args = std::env::args_os().skip(1);
     let first = os_args.next()?;
@@ -126,8 +106,6 @@ fn wants_help(args: &[String]) -> bool {
     false
 }
 
-/// Entrypoint for `zeron mcp servers|tools|schema|call …` (also callable from
-/// clap dispatch if routed through a wrapper binary).
 pub fn run_mcp_command(args: &[String]) -> anyhow::Result<()> {
     let mut stdout = std::io::stdout().lock();
     let mut stderr = std::io::stderr().lock();
@@ -139,7 +117,6 @@ pub fn run_mcp_command(args: &[String]) -> anyhow::Result<()> {
     exec_mcp(&endpoint, args, None, &mut stdout, &mut stderr)
 }
 
-/// Entrypoint for `zeron tool list|schema|call …`.
 pub fn run_tool_command(args: &[String]) -> anyhow::Result<()> {
     let mut stdout = std::io::stdout().lock();
     let mut stderr = std::io::stderr().lock();
@@ -241,7 +218,6 @@ impl ClientEndpoint {
             Some(slash) => (&rest[..slash], &rest[slash..]),
             None => (rest, "/mcp"),
         };
-        // Strip any query string from authority when there is no `/` before `?`.
         let authority = authority.split('?').next().unwrap_or(authority);
         let (host, port) = authority
             .rsplit_once(':')
@@ -325,9 +301,6 @@ impl ClientEndpoint {
     }
 }
 
-/// Incremental SSE event parser that feeds arbitrary decoded byte chunks,
-/// handles both `\r\n` and `\n` line endings, and returns the matching
-/// JSON-RPC response immediately without waiting for stream EOF.
 struct SseStreamMatcher<'a> {
     expected_id: Option<&'a Value>,
     line_buf: Vec<u8>,
@@ -466,9 +439,6 @@ fn decode_http_payload(
     }
 }
 
-/// Incremental SSE event parser handling both `\r\n` and `\n` line endings and
-/// selecting the JSON-RPC response matching `expected_id` (or last valid
-/// response object when `expected_id` is `None`).
 fn parse_sse_response(raw: &str, expected_id: Option<&Value>) -> anyhow::Result<Option<Value>> {
     let mut data = String::new();
     let mut fallback: Option<Value> = None;
@@ -481,7 +451,6 @@ fn parse_sse_response(raw: &str, expected_id: Option<&Value>) -> anyhow::Result<
         let val: Value = serde_json::from_str(&payload)
             .map_err(|err| anyhow::anyhow!("malformed JSON in SSE event: {err}"))?;
         if val.get("method").is_some() {
-            // Server notification (e.g. progress): skip.
             return Ok(None);
         }
         if let Some(exp) = expected_id {
@@ -501,7 +470,6 @@ fn parse_sse_response(raw: &str, expected_id: Option<&Value>) -> anyhow::Result<
                 return Ok(Some(found));
             }
         } else if line.starts_with(':') {
-            // Keep-alive comment.
         } else if let Some(rest) = line.strip_prefix("data:") {
             if !data.is_empty() {
                 data.push('\n');
@@ -543,9 +511,6 @@ fn read_token_from_env() -> anyhow::Result<String> {
     );
 }
 
-/// Read one `\n`-terminated line up to `max_bytes` from `reader`. Returns
-/// `Ok(None)` on clean EOF at the start of a line, or an error if the line
-/// exceeds `max_bytes` or is invalid UTF-8.
 fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> anyhow::Result<Option<String>> {
     let mut bytes = Vec::new();
     loop {
@@ -687,9 +652,6 @@ fn read_http_response_value<R: Read>(
     let mut reader = BufReader::new(stream);
     let (status, content_length, chunked, is_sse) = read_http_response_headers(&mut reader)?;
 
-    // For successful SSE streams, feed decoded bytes incrementally into the
-    // event matcher so a complete JSON-RPC reply returns immediately even if
-    // the server keeps the SSE stream open.
     if is_sse && (200..300).contains(&status) {
         let mut matcher = SseStreamMatcher::new(expected_id);
         if chunked {
@@ -715,9 +677,6 @@ fn read_http_response_value<R: Read>(
                     consume_chunked_trailers(&mut reader)?;
                     break;
                 }
-                // Stream bounded slices from the current chunk directly into the
-                // SSE matcher so a matching event returns immediately without
-                // waiting for the rest of a large or slow chunk.
                 let mut remaining = size;
                 while remaining > 0 {
                     let want = remaining.min(buf.len());
@@ -1301,9 +1260,6 @@ fn exec_tool(
     }
 }
 
-/// Resolve relative local file paths for `show_image` and `show_visual`
-/// against the invoking shell's working directory before sending them to the
-/// engine (whose process cwd may differ from the shell's cwd).
 fn resolve_cli_relative_tool_paths(tool: &str, arguments: &mut Value) {
     let Ok(cwd) = std::env::current_dir() else {
         return;
@@ -1585,12 +1541,10 @@ mod tests {
             let mut out = Vec::new();
             let mut err = Vec::new();
 
-            // 1. zeron mcp servers
             exec_mcp(&ep, &["servers".into()], Some(""), &mut out, &mut err).unwrap();
             let text = String::from_utf8(out).unwrap();
             assert!(text.contains("slack (connected, http, 2 tools) — Slack [Work]"), "{text}");
 
-            // 2. zeron mcp tools --search send
             let mut out = Vec::new();
             exec_mcp(
                 &ep,
@@ -1604,7 +1558,6 @@ mod tests {
             assert!(text.contains("slack_send_message"), "{text}");
             assert!(!text.contains("slack_add_reaction"), "{text}");
 
-            // 3. zeron mcp schema slack slack_send_message
             let mut out = Vec::new();
             exec_mcp(
                 &ep,
@@ -1617,7 +1570,6 @@ mod tests {
             let text = String::from_utf8(out).unwrap();
             assert!(text.contains("\"channel\""), "{text}");
 
-            // 4. zeron mcp call slack slack_send_message '{"channel":"C9"}'
             let mut out = Vec::new();
             exec_mcp(
                 &ep,
@@ -1634,7 +1586,6 @@ mod tests {
             .unwrap();
             assert_eq!(String::from_utf8(out).unwrap().trim(), "sent to C9");
 
-            // 5. zeron mcp call with isError fails with non-zero error
             let mut out = Vec::new();
             let mut err = Vec::new();
             assert!(
@@ -1650,7 +1601,6 @@ mod tests {
             assert_eq!(String::from_utf8_lossy(&err).trim(), "boom");
             err.clear();
 
-            // 6. zeron tool list --search whoami & zeron tool call whoami
             let mut out = Vec::new();
             exec_tool(
                 &ep,
@@ -1671,7 +1621,6 @@ mod tests {
         .await
         .unwrap();
 
-        // Dropping the run's Grant revokes the token immediately (401).
         drop(grant);
         assert!(!token_file.exists());
         tokio::task::spawn_blocking(move || {
@@ -1687,7 +1636,6 @@ mod tests {
 
     #[tokio::test]
     async fn run_file_and_compact_bridge_expose_two_mcp_tools_while_cli_keeps_full_catalog() {
-        // Env var name must never match Codex's default `*KEY*`/`*SECRET*`/`*TOKEN*` filter.
         let env_name = zeron_proto::McpServer::RUN_FILE_ENV;
         assert!(!env_name.contains("KEY"));
         assert!(!env_name.contains("SECRET"));
@@ -1721,12 +1669,10 @@ mod tests {
             })
             .unwrap();
 
-        // Memoized 0600 run file holds loopback url + token, removed on drop.
         let run_file = grant.run_file().unwrap();
         assert_eq!(run_file, grant.run_file().unwrap());
         let endpoint = ClientEndpoint::from_run_file(run_file.to_str().unwrap()).unwrap();
 
-        // 1. Standard MCP client (no X-Zeron-Cli header) sees ONLY 2 compact bridge tools.
         let ep_for_mcp = endpoint.clone();
         tokio::task::spawn_blocking(move || {
             let post_mcp = |payload: Value| -> Value {
@@ -1757,8 +1703,6 @@ mod tests {
                 "compact bridge should stay tiny (<1.8 KB), got {serialized_len} bytes"
             );
 
-            // 2. zeron_discover lists Zeron tools + externalServers, fetches show_visual guide,
-            //    and routes external MCP discovery when `server` is provided.
             let discover_zeron = post_mcp(json!({
                 "jsonrpc": "2.0", "id": 2, "method": "tools/call",
                 "params": { "name": "zeron_discover", "arguments": { "search": "whoami" } }
@@ -1784,7 +1728,6 @@ mod tests {
                 "{discover_visual}"
             );
 
-            // 3. zeron_call invokes Zeron tools (`whoami`) and external MCP tools (`slack`).
             let call_whoami = post_mcp(json!({
                 "jsonrpc": "2.0", "id": 4, "method": "tools/call",
                 "params": { "name": "zeron_call", "arguments": { "tool": "whoami" } }
@@ -1812,7 +1755,6 @@ mod tests {
                     .contains("sent to C7")
             );
 
-            // 4. Native external image content blocks pass through `zeron_call` without flattening.
             let call_img = post_mcp(json!({
                 "jsonrpc": "2.0", "id": 6, "method": "tools/call",
                 "params": {
@@ -1824,9 +1766,6 @@ mod tests {
             assert_eq!(call_img["result"]["content"][0]["type"], "image");
             assert_eq!(call_img["result"]["content"][0]["mimeType"], "image/png");
 
-            // 5. Stateless CLI (`X-Zeron-Cli: 1`) on the SAME compact_bridge grant
-            //    still gets the full Zeron tool list via `zeron tool list`, and
-            //    `zeron tool schema show_visual --json` includes the guide.
             let mut out = Vec::new();
             let mut err = Vec::new();
             exec_tool(&ep_for_mcp, &["list".into()], Some(""), &mut out, &mut err).unwrap();
@@ -1855,8 +1794,6 @@ mod tests {
         .await
         .unwrap();
 
-        // Restricted compact bridge (`access != FullAccess`) MUST refuse external calls
-        // on `zeron_call(mcp)`, `mcp_call`, AND `/mcp/pool/call` (403).
         let restricted = server
             .grant(Origin {
                 chat_id: Some("chat-restricted".into()),
@@ -1913,32 +1850,25 @@ mod tests {
 
     #[test]
     fn strict_http_parser_rejects_truncation_and_parses_crlf_sse() {
-        // Truncated Content-Length fails instead of returning partial payload.
         let truncated = b"HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\n{\"ok\":true}";
         assert!(read_http_response(&truncated[..]).is_err());
 
-        // Truncated chunked stream without terminating 0 chunk fails.
         let bad_chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\n{\"a\"\r\n";
         assert!(read_http_response(&bad_chunked[..]).is_err());
 
-        // Bad chunk terminator fails.
         let bad_crlf = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}XX0\r\n\r\n";
         assert!(read_http_response(&bad_crlf[..]).is_err());
 
-        // Valid CRLF SSE stream selects matching JSON-RPC id and skips notifications.
         let sse = "event: message\r\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}\r\n\r\n\
                    event: message\r\ndata: {\"jsonrpc\":\"2.0\",\"id\":\"req-9\",\"result\":{\"ok\":true}}\r\n\r\n";
         let decoded = decode_http_payload(200, true, sse, Some(&json!("req-9"))).unwrap();
         assert_eq!(decoded["result"]["ok"], true);
 
-        // Invalid JSON on HTTP 200 fails instead of returning empty success.
         assert!(decode_http_payload(200, false, "not json", None).is_err());
 
-        // Truncated trailer section (EOF before terminating empty line) fails.
         let truncated_trailer = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\nX-Trailer: val\r\n";
         assert!(read_http_response(&truncated_trailer[..]).is_err());
 
-        // Oversized trailer section (> 64 KiB) fails.
         let mut huge_trailers = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n".to_vec();
         for _ in 0..80 {
             huge_trailers.extend_from_slice(format!("X-T: {}\r\n", "a".repeat(1000)).as_bytes());
@@ -1946,7 +1876,6 @@ mod tests {
         huge_trailers.extend_from_slice(b"\r\n");
         assert!(read_http_response(&huge_trailers[..]).is_err());
 
-        // Bare-LF trailer terminator and malformed trailer field lines are rejected.
         let bare_lf_trailer = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n\n";
         assert!(read_http_response(&bare_lf_trailer[..]).is_err());
         let bare_lf_field = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\nX-T: 1\n\r\n";
@@ -1955,7 +1884,6 @@ mod tests {
         assert!(read_http_response(&invalid_trailer[..]).is_err());
         let bad_name_trailer = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\nBad Name: val\r\n\r\n";
         assert!(read_http_response(&bad_name_trailer[..]).is_err());
-        // Valid CRLF trailer succeeds.
         let valid_trailer = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\nX-Digest: sha256=abc\r\n\r\n";
         assert_eq!(read_http_response(&valid_trailer[..]).unwrap().2, "{}");
     }
@@ -1968,16 +1896,11 @@ mod tests {
         let srv = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
             let event = "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":\"req-open\",\"result\":{\"ok\":42}}\n\n";
-            // Declare a large 4096-byte chunk (`1000`) but only send the small
-            // SSE event and stall before completing the rest of the chunk so we
-            // verify streaming mid-chunk matching without waiting for chunk end.
             let resp = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n1000\r\n{event}",
             );
             stream.write_all(resp.as_bytes()).unwrap();
             stream.flush().unwrap();
-            // Intentionally keep the TCP stream open (never sending the rest of
-            // the 4096-byte chunk, `0\r\n\r\n`, or EOF) until the client returns.
             let _ = done_rx.recv_timeout(Duration::from_secs(5));
         });
         let stream = TcpStream::connect(("127.0.0.1", port)).unwrap();

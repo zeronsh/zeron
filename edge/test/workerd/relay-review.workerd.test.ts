@@ -11,9 +11,8 @@ const enableRelay = (name: string) =>
     target.env = { ...target.env, CHAT_RELAY_LAYER: "1" };
   });
 
-// postcard VersionVector: count, then (peer varint, zigzag counter varint)
-const VV_PEER1_AT_10 = "AQEU"; // {1: 10}
-const VV_PEER1_AT_3 = "AQEG"; // {1: 3}
+const VV_PEER1_AT_10 = "AQEU";
+const VV_PEER1_AT_3 = "AQEG";
 
 const post = (name: string, query: string, frontier: string, fill: number) =>
   room(name).fetch(`https://chat/checkpoint?${query}`, {
@@ -26,11 +25,9 @@ describe("relay checkpoints", () => {
   it("a non-relay checkpoint can't replace a relay-era one with less", async () => {
     const name = crypto.randomUUID();
     await enableRelay(name);
-    // A Cloud host's relay-era checkpoint: all the room holds of its relayed ops.
     const cloud = await post(name, "seqCovered=0&atFloor=1", VV_PEER1_AT_10, 9);
     await cloud.arrayBuffer();
     expect(cloud.status).toBe(200);
-    // A viewer behind it posts an ordinary checkpoint (durable-rejection / threshold).
     const viewer = await post(name, "seqCovered=0", VV_PEER1_AT_3, 3);
     await viewer.arrayBuffer();
     const held = await room(name).fetch("https://chat/checkpoint", { headers: { [AUTH_USER_HEADER]: user } });

@@ -1,9 +1,3 @@
-/**
- * SSRF validation for remote HTTPS URLs stored in `VaultConnections` (both MCP
- * server URLs and OAuth `tokenEndpoint` URLs fetched server-side during token
- * refresh).
- */
-
 const MAX_URL_LENGTH = 2048;
 const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
 const DNS_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
@@ -26,7 +20,6 @@ export class UnsafeUrlError extends Error {
 }
 
 export interface SafeHttpsUrlOptions {
-  /** Allow non-443 HTTPS ports (default false — tokenEndpoint must use default/443). */
   readonly allowCustomPort?: boolean;
 }
 
@@ -37,8 +30,6 @@ const isIpv4Like = (host: string): boolean => {
   return parts.length >= 1 && parts.length <= 4 && parts.every((part) => IPV4_PART_RE.test(part));
 };
 
-/** Extract the raw host before WHATWG URL normalization, for defense-in-depth
- * against non-canonical decimal/hex/octal IPv4 spellings. */
 const extractRawHost = (raw: string): string | undefined => {
   const match = /^https:\/\/([^/?#]+)/i.exec(raw);
   if (!match) return undefined;
@@ -50,11 +41,6 @@ const extractRawHost = (raw: string): string | undefined => {
   return colon === -1 ? authority : authority.slice(0, colon);
 };
 
-/**
- * Validate a remote HTTPS URL for safe server-side / remote connection use.
- * Throws `UnsafeUrlError` if the URL is invalid or points at a forbidden host,
- * IP literal, embedded credential, non-HTTPS scheme, or disallowed port.
- */
 export const assertSafeHttpsUrl = (raw: string, label: string, options?: SafeHttpsUrlOptions): URL => {
   if (typeof raw !== "string" || raw.length === 0 || raw.length > MAX_URL_LENGTH) {
     throw new UnsafeUrlError(`${label} must be a non-empty URL string`);
@@ -98,7 +84,6 @@ export const assertSafeHttpsUrl = (raw: string, label: string, options?: SafeHtt
     }
   }
 
-  // Reject leading dots, consecutive dots, or multiple trailing dots.
   if (normalizedHost.startsWith(".") || normalizedHost.includes("..")) {
     throw new UnsafeUrlError(`${label} has an invalid hostname`);
   }

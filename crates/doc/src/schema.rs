@@ -1,20 +1,3 @@
-//! Session doc schema over `loro` — Rust port of `packages/session-doc/src/schema.ts`.
-//!
-//! Container layout (MUST stay shape-compatible with the TS edge/tail materializer):
-//! - `meta`:     LoroMap  { chatId: string, schemaVersion: number }         (host-only writer)
-//! - `messages`: LoroList of LoroMap {
-//!   id, role, parts: LoroList<part map>, createdAt, deviceId, status?,
-//!   continuationOf?, durationMs? }
-//! - `commands`: LoroList of LoroMap {
-//!   id, kind, payload(json), issuedBy, issuedAt, basedOn?, expiresAt?, status, resolution? }
-//! - `queue`:    LoroMovableList of LoroMap {
-//!   id, text, attachments?, issuedBy, issuedAt, editedAt? }        (any device writes)
-//!
-//! Part maps: { id, kind: "text"|"reasoning"|"tool"|"input"|"error"|"image", text?: LoroText,
-//! reasoning?: LoroText, call?: json, isError?, questions?: json, resolved?, message? }.
-//! Text bodies are **LoroText** so streaming appends RLE-merge (1.03x oplog overhead vs
-//! 125x for whole-value rewrites).
-
 use loro::{ExportMode, LoroDoc, LoroError, LoroList, LoroMap, LoroText, LoroValue, ToJson};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -23,7 +6,6 @@ use crate::commands::{SessionCommandEntry, SessionCommandStatus};
 use crate::constants::{SESSION_SCHEMA_VERSION, TAIL_MESSAGE_COUNT};
 use crate::parts::{MessagePart, MessageStatus, SubagentStatus};
 
-/// The plugins' sends a chat keeps a record of (`SessionDoc::sent_by`).
 pub const SENT_BY_KEPT: usize = 200;
 
 #[derive(Debug, thiserror::Error)]
@@ -44,29 +26,22 @@ pub enum MessageRole {
     System,
 }
 
-/// One entry in the doc's `messages` list (`SessionMessageEntry` in TS).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionMessageEntry {
     pub id: String,
     pub role: MessageRole,
     pub parts: Vec<MessagePart>,
-    /// Epoch millis.
     pub created_at: i64,
     pub device_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<MessageStatus>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub continuation_of: Option<String>,
-    /// Wall-clock length of this assistant turn, stamped when the segment
-    /// finishes. Absent on user rows, live streams, and docs written before
-    /// the field existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<i64>,
 }
 
-/// The doc-resident flat part map (`DocMessagePart` in TS). Distinct from the app-layer
-/// [`MessagePart`]: input parts key on their request id, error parts store `message`.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct DocPartJson {
@@ -80,10 +55,6 @@ struct DocPartJson {
     mime_type: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     text: Option<String>,
-    /// Thinking body for `kind: "reasoning"` (additive). Deliberately NOT the
-    /// `text` field: old readers' unknown-kind fallback renders `text` as
-    /// prose, so reasoning riding `text` would leak raw thinking into old
-    /// transcripts; on this field they degrade to an invisible empty part.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     reasoning: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -94,87 +65,58 @@ struct DocPartJson {
     questions: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     resolved: Option<bool>,
-    /// What an input part's questions were answered (additive): presence is
-    /// the record — `[]` when they closed unanswered.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     answers: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     message: Option<String>,
-    /// Fork seam (`kind: "fork"`, additive): the chat the history above was
-    /// copied from, and its title at the time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     source_chat_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     source_title: Option<String>,
-    /// Provider switch seam (`kind: "switch"`, additive): display names of
-    /// the provider before and after.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     from_provider: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     to_provider: Option<String>,
-    /// Harness slugs of the same two providers, for their logos.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     from_harness: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     to_harness: Option<String>,
-    /// Tool output summary (additive — absent on old rows and old writers;
-    /// pre-strip writers stored up to 4KB of capped output here).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     output: Option<String>,
-    /// Capped inline tool diff (additive; pre-strip writers only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     diff: Option<serde_json::Value>,
-    /// Sidecar key of the full output (additive, docs/chat2-sync.md A1).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     output_ref: Option<String>,
-    /// Full-output byte length (additive).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     output_bytes: Option<u64>,
-    /// Sidecar key of the full diff JSON (additive).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     diff_ref: Option<String>,
-    /// Per-file diff stats (additive).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     diff_stats: Option<serde_json::Value>,
-    /// Subagent doc/blob ref carried by a spawn chip (additive).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     subagent_ref: Option<String>,
-    /// Subagent lifecycle ("running"/"done"/"failed", additive).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     subagent_status: Option<String>,
-    /// One-line live tail of the subagent's output (additive).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     subagent_tail: Option<String>,
-    /// Uploads copies of images embedded in a tool result (additive).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     preview_paths: Option<Vec<String>>,
-    /// A command's exit status (additive; command tools only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     exit_code: Option<i32>,
-    /// `output` is the END of a longer command output (additive; written
-    /// only when true): the UI says earlier output was trimmed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     output_truncated: Option<bool>,
-    /// Lines in the whole command output (additive; only with
-    /// `outputTruncated`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     output_lines: Option<u64>,
-    /// The agent's own reviewer's verdict on the call (additive; Auto).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     review: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     chats: Option<Vec<String>>,
-    /// True when authenticated CLI privacy suppression applies to this tool
-    /// part (additive; older readers ignore it).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     privacy_suppressed: Option<bool>,
-    /// Host-minted unique execution key binding this tool part to its exact
-    /// journal exchange and output-release policy record (additive).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     execution_key: Option<String>,
 }
 
-/// App parts → doc part json (mirror of `toDocParts`).
 fn to_doc_part(part: &MessagePart) -> Result<DocPartJson, DocError> {
     Ok(match part {
         MessagePart::Image {
@@ -190,7 +132,6 @@ fn to_doc_part(part: &MessagePart) -> Result<DocPartJson, DocError> {
             mime_type: Some(mime_type.clone()),
             ..Default::default()
         },
-        // The script path and title ride `path` and `name`.
         MessagePart::Visual { id, path, title } => DocPartJson {
             id: id.clone(),
             kind: "visual".into(),
@@ -236,8 +177,6 @@ fn to_doc_part(part: &MessagePart) -> Result<DocPartJson, DocError> {
             id: id.clone(),
             kind: "tool".into(),
             call: Some(serde_json::to_value(call)?),
-            // TS shape parity: `isError` is written only once the tool result arrived;
-            // its presence IS the resolution marker.
             is_error: if *resolved { Some(*is_error) } else { None },
             output: output.clone(),
             diff: diff.as_ref().map(serde_json::to_value).transpose()?,
@@ -314,7 +253,6 @@ fn to_doc_part(part: &MessagePart) -> Result<DocPartJson, DocError> {
     })
 }
 
-/// Doc part json → app part (mirror of `fromDocParts`; malformed degrades to empty text).
 fn from_doc_part(p: DocPartJson) -> MessagePart {
     match p.kind.as_str() {
         "image" => image_part(p.id, p.path, p.name, p.mime_type),
@@ -431,31 +369,20 @@ fn image_part(
     }
 }
 
-/// One provider's own session in a chat that changed provider (see
-/// [`SessionDoc::provider_sessions`]).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProviderSessionMark {
     pub session_id: String,
-    /// Where the provider created the session; resume is cwd-gated.
     #[serde(default)]
     pub cwd: String,
-    /// The last transcript entry this session has seen. Everything after it
-    /// ran elsewhere and is owed to the session when the chat comes back.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seen: Option<String>,
 }
 
-/// A list's items as last read, by their containers
-/// ([`SessionDoc::read_entries_cached`]): `None` for one that didn't parse.
 pub struct ListCache<T> {
-    /// Each item, and roughly what it holds in bytes.
     items: std::collections::HashMap<loro::ContainerID, (Option<T>, usize)>,
-    /// All items' bytes, roughly (the engine's memory budget counts them).
     bytes: usize,
-    /// The doc's version (state frontiers) the items were read at.
     read_at: Option<loro::Frontiers>,
-    /// Items read from the doc (not the cache), all told.
     pub reads: usize,
 }
 
@@ -473,7 +400,6 @@ impl<T> ListCache<T> {
     }
 }
 
-/// Roughly what a value holds once parsed, in bytes.
 fn json_bytes(value: &serde_json::Value) -> usize {
     use serde_json::Value;
     match value {
@@ -484,22 +410,12 @@ fn json_bytes(value: &serde_json::Value) -> usize {
     }
 }
 
-/// Transcript entries as last read ([`SessionDoc::read_entries_cached`]).
 pub type EntryCache = ListCache<std::sync::Arc<SessionMessageEntry>>;
 
-/// The items of a root list (`messages`, `commands`) changed since a cache
-/// was filled, from the doc's change events.
 #[derive(Default, Debug)]
 pub struct EntryChanges {
     pub ids: std::collections::HashSet<loro::ContainerID>,
-    /// Anything may have changed: read every entry again.
     pub all: bool,
-    /// The doc's version the latest observed change brought it to: every
-    /// change up to it is in `ids`. Exact for changes made through
-    /// [`SessionDoc::commit`] and its imports, which hold the doc's change
-    /// lock until their events are delivered, so no other change is in
-    /// flight when the callback reads the version. (Loro itself delivers a
-    /// local commit's events after releasing its own lock.)
     pub at: Option<loro::Frontiers>,
 }
 
@@ -508,15 +424,10 @@ impl EntryChanges {
         Self { ids: Default::default(), all: true, at: None }
     }
 
-    /// Note the entries `event` touched. A change inside an entry has the
-    /// entry's map second on its path; one to the list itself (an entry
-    /// added, moved or removed) needs nothing: the list is walked on read,
-    /// and an entry the cache hasn't seen is read then.
     pub fn observe(&mut self, event: &loro::event::DiffEvent<'_>) {
         self.observe_list(event, "messages");
     }
 
-    /// [`Self::observe`] for the root list `root`.
     pub fn observe_list(&mut self, event: &loro::event::DiffEvent<'_>, root: &str) {
         if self.all {
             return;
@@ -534,11 +445,6 @@ impl EntryChanges {
     }
 }
 
-/// One change at a time, through to its events: held by every
-/// [`SessionDoc`] commit and import while Loro applies the change and
-/// delivers its events (a local commit delivers them after releasing Loro's
-/// own lock, so Loro alone doesn't keep two changes apart). Reentrant: a
-/// subscriber may write.
 #[derive(Default)]
 struct ChangeLock {
     owner: std::sync::Mutex<(Option<std::thread::ThreadId>, usize)>,
@@ -548,16 +454,9 @@ struct ChangeLock {
 struct ChangeGuard<'a>(&'a ChangeLock);
 
 thread_local! {
-    /// The docs this thread is importing into (by address): Loro holds a
-    /// doc's transaction lock until its import's events are delivered, so a
-    /// read of THAT doc from one of them mustn't ask Loro for its pending
-    /// transaction (it would wait on that lock, held by this very thread).
-    /// None can be pending then: Loro stops the transaction for the import.
-    /// Any other doc is asked as ever.
     static IMPORTING: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// Marks this thread as importing into a doc while it lives.
 struct Importing(usize);
 
 impl Importing {
@@ -613,24 +512,14 @@ impl Drop for ChangeGuard<'_> {
     }
 }
 
-/// A session doc handle: typed access over a LoroDoc with the schema above.
 pub struct SessionDoc {
     doc: LoroDoc,
-    /// See `queue_row_guard` (queue.rs).
     pub(crate) queue_rows: std::sync::Mutex<()>,
-    /// [`Self::read_entries`]' entries as last read, and the ones the doc's
-    /// change events say changed since: a read costs what changed, not a
-    /// long chat's every entry.
     entry_cache: std::sync::Mutex<EntryCache>,
     entry_changes: std::sync::Arc<std::sync::Mutex<EntryChanges>>,
-    /// The same for [`Self::read_commands`] (the drain reads it every pass).
     command_cache: std::sync::Mutex<ListCache<SessionCommandEntry>>,
     command_changes: std::sync::Arc<std::sync::Mutex<EntryChanges>>,
-    /// Whether read entries are kept (`set_keep_read_cache`): off, every
-    /// read reads them all and keeps nothing.
     keep_entries: std::sync::atomic::AtomicBool,
-    /// The kept entries' and commands' bytes, roughly: read without the
-    /// caches' locks (the engine's eviction weighs every open chat).
     entry_bytes: std::sync::atomic::AtomicUsize,
     command_bytes: std::sync::atomic::AtomicUsize,
     change: ChangeLock,
@@ -638,13 +527,10 @@ pub struct SessionDoc {
 }
 
 impl SessionDoc {
-    /// Wrap an existing doc (e.g. imported from a snapshot).
     pub fn from_doc(doc: LoroDoc) -> Self {
         let entry_changes = std::sync::Arc::new(std::sync::Mutex::new(EntryChanges::all()));
         let command_changes = std::sync::Arc::new(std::sync::Mutex::new(EntryChanges::all()));
         let (entries, commands) = (entry_changes.clone(), command_changes.clone());
-        // (A clone of the doc in its own subscriber: the subscription is
-        // dropped with this `SessionDoc`, and the clone with it.)
         let events_doc = doc.clone();
         let _entry_events = doc.subscribe_root(std::sync::Arc::new(move |event| {
             let at = events_doc.state_frontiers();
@@ -671,7 +557,6 @@ impl SessionDoc {
         }
     }
 
-    /// Create + initialize a fresh doc for `chat_id` (host-only).
     pub fn init(chat_id: &str) -> Result<Self, DocError> {
         let doc = LoroDoc::new();
         let meta = doc.get_map("meta");
@@ -685,34 +570,27 @@ impl SessionDoc {
         &self.doc
     }
 
-    /// Commit, holding the change lock until the commit's events are
-    /// delivered (see [`ChangeLock`]). Every write to the doc commits so.
     pub fn commit(&self) {
         let _change = self.change.lock();
         LoroDoc::commit(&self.doc);
     }
 
-    /// [`LoroDoc::import`], under the change lock.
     pub fn import(&self, bytes: &[u8]) -> Result<loro::ImportStatus, LoroError> {
         let _change = self.change.lock();
         let _importing = Importing::start(self);
         self.doc.import(bytes)
     }
 
-    /// [`LoroDoc::import_with`], under the change lock.
     pub fn import_with(&self, bytes: &[u8], origin: &str) -> Result<loro::ImportStatus, LoroError> {
         let _change = self.change.lock();
         let _importing = Importing::start(self);
         self.doc.import_with(bytes, origin)
     }
 
-    /// Changes made but not yet committed (none while this thread imports,
-    /// where asking would wait on a lock this thread holds).
     fn pending_changes(&self) -> usize {
         if Importing::here(self) { 0 } else { self.doc.get_pending_txn_len() }
     }
 
-    /// A single atomic value prevents tokens and capacity from tearing on sync.
     pub fn context_usage(&self) -> Option<zeron_proto::ContextUsage> {
         let loro::ValueOrContainer::Value(LoroValue::String(value)) =
             self.doc.get_map("meta").get("contextUsage")?
@@ -747,8 +625,6 @@ impl SessionDoc {
         Ok(())
     }
 
-    /// The provider session that received a fork's copied history — a side
-    /// chat's bootstrap is owed to any other session it continues in.
     pub fn fork_history_session(&self) -> Option<String> {
         match self.doc.get_map("meta").get("forkHistorySession") {
             Some(loro::ValueOrContainer::Value(LoroValue::String(s))) => Some(s.to_string()),
@@ -766,10 +642,6 @@ impl SessionDoc {
         Ok(())
     }
 
-    /// Whether this chat has ever changed provider. Its transcript then holds
-    /// turns the current provider session never saw, so a fresh session is
-    /// owed the history. A cheap meta read: the warm-send path checks it on
-    /// every message, and must not decode the transcript to do so.
     pub fn provider_switched(&self) -> bool {
         matches!(
             self.doc.get_map("meta").get("providerSwitched"),
@@ -777,10 +649,6 @@ impl SessionDoc {
         )
     }
 
-    /// Who sent each message a plugin sent, by the message's (or queued
-    /// row's) id: `{ plugin, name, kind, at }`. Kept beside the transcript,
-    /// never in it (nothing shows it), the newest [`SENT_BY_KEPT`]. One
-    /// atomic value so a synced reader never sees half a record.
     pub fn sent_by(&self) -> BTreeMap<String, serde_json::Value> {
         let Some(loro::ValueOrContainer::Value(LoroValue::String(value))) = self.doc.get_map("meta").get("sentBy")
         else {
@@ -793,7 +661,6 @@ impl SessionDoc {
         let mut all = self.sent_by();
         all.insert(id.to_owned(), by);
         while all.len() > SENT_BY_KEPT {
-            // The oldest (by its `at`) goes first.
             let oldest = all
                 .iter()
                 .min_by_key(|(_, v)| v.get("at").and_then(serde_json::Value::as_i64).unwrap_or(0))
@@ -818,11 +685,6 @@ impl SessionDoc {
         Ok(())
     }
 
-    /// Each provider's own session in a chat that changed provider, keyed by
-    /// harness slug. Switching back resumes that session and hands it only
-    /// the turns after its `seen` entry, so its native history (and the
-    /// provider's prompt cache over it) stays intact. One atomic value so a
-    /// synced reader never sees half a record.
     pub fn provider_sessions(&self) -> BTreeMap<String, ProviderSessionMark> {
         let Some(loro::ValueOrContainer::Value(LoroValue::String(value))) =
             self.doc.get_map("meta").get("providerSessions")
@@ -860,8 +722,6 @@ impl SessionDoc {
         }
     }
 
-    /// Insert a complete message entry (user/system messages, command-side inserts).
-    /// Streaming assistant entries go through [`SegmentWriter`].
     pub fn push_message(&self, entry: &SessionMessageEntry) -> Result<(), DocError> {
         let messages = self.doc.get_list("messages");
         let map = messages.push_container(LoroMap::new())?;
@@ -874,8 +734,6 @@ impl SessionDoc {
         Ok(())
     }
 
-    /// [`push_message`](Self::push_message), but inserted before the last
-    /// `from_end` entries of the messages list (clamped to its start).
     pub fn insert_message_before_last(&self, from_end: usize, entry: &SessionMessageEntry) -> Result<(), DocError> {
         let messages = self.doc.get_list("messages");
         let at = messages.len().saturating_sub(from_end);
@@ -889,23 +747,10 @@ impl SessionDoc {
         Ok(())
     }
 
-    /// Read all entries (continuations NOT joined — see `join_continuation_entries`).
-    ///
-    /// Malformed entries are SKIPPED, not fatal: a torn intermediate state
-    /// (an entry map imported before the update that fills its fields) or a
-    /// peer on a newer schema must degrade to a missing row, never blank the
-    /// whole transcript — one bad entry took down every publish for the chat
-    /// (2026-07-31, "missing field `id`" during a multi-update import).
-    ///
-    /// Only the entries changed since the last read are read from the doc
-    /// ([`Self::read_entries_cached`]); [`Self::read_entries_whole`] reads
-    /// them all.
     pub fn read_entries(&self) -> Result<Vec<SessionMessageEntry>, DocError> {
         Ok(self.read_entries_shared()?.iter().map(|e| (**e).clone()).collect())
     }
 
-    /// [`Self::read_entries`], each entry shared with the cache rather than
-    /// copied: what a long chat's every commit reads.
     pub fn read_entries_shared(
         &self,
     ) -> Result<Vec<std::sync::Arc<SessionMessageEntry>>, DocError> {
@@ -918,9 +763,6 @@ impl SessionDoc {
         Ok(read)
     }
 
-    /// Whether read entries are kept between reads. The engine keeps them
-    /// for a chat someone is showing (its every commit reads them), and not
-    /// for one nobody is, so its transcript isn't held for nothing.
     pub fn set_keep_read_cache(&self, keep: bool) {
         self.keep_entries.store(keep, std::sync::atomic::Ordering::Release);
         if !keep {
@@ -928,7 +770,6 @@ impl SessionDoc {
         }
     }
 
-    /// Lets go of the kept entries: the next read reads them all.
     pub fn forget_cached_entries(&self) {
         let mut cache = self.entry_cache.lock().unwrap_or_else(|e| e.into_inner());
         cache.clear();
@@ -936,34 +777,24 @@ impl SessionDoc {
         self.entry_changes.lock().unwrap_or_else(|e| e.into_inner()).all = true;
     }
 
-    /// What the kept entries and commands hold, roughly, in bytes.
     pub fn cached_bytes(&self) -> usize {
         self.entry_bytes.load(std::sync::atomic::Ordering::Relaxed)
             + self.command_bytes.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Entries this doc's [`Self::read_entries`] has read from the doc (not
-    /// its cache), all told.
     pub fn entries_read(&self) -> usize {
         self.entry_cache.lock().unwrap_or_else(|e| e.into_inner()).reads
     }
 
-    /// Lets go of the entries [`Self::read_entries`] keeps: the next read
-    /// reads them all again. For a chat nobody is showing, whose reads are
-    /// rare, so its transcript isn't held twice for nothing.
     pub fn drop_read_cache(&self) {
         self.forget_cached_entries();
     }
 
-    /// Entries [`Self::read_entries`] keeps now.
     pub fn entries_cached(&self) -> usize {
         self.entry_cache.lock().unwrap_or_else(|e| e.into_inner()).items.len()
     }
 
-    /// Every entry, read from the doc whole (no cache).
     pub fn read_entries_whole(&self) -> Result<Vec<SessionMessageEntry>, DocError> {
-        // Materialize only the messages container — a whole-doc deep value
-        // here also serialized the commands ledger on every 120ms commit tick.
         let messages = self
             .doc
             .get_list("messages")
@@ -986,13 +817,6 @@ impl SessionDoc {
             .collect())
     }
 
-    /// [`Self::read_entries`], paying only for the entries `changed` names
-    /// (and any `cache` hasn't seen): the rest come from `cache`, which this
-    /// leaves holding every entry read. A commit in a long chat then costs
-    /// the entries it touched, not the transcript.
-    ///
-    /// `changed` must name every entry changed since `cache` was filled (see
-    /// [`EntryChanges::observe`]); `changed.all` refills it whole.
     pub fn read_entries_cached(
         &self,
         cache: &mut EntryCache,
@@ -1004,15 +828,6 @@ impl SessionDoc {
         })
     }
 
-    /// Root list `root`'s items, each parsed by `parse` from its deep value:
-    /// those `changes` names, and those `cache` hasn't seen, read from the
-    /// doc; the rest from `cache`, which is left holding them all (`keep`).
-    ///
-    /// The cache is trusted only for a doc whose every change up to now has
-    /// been observed: no transaction pending, and either nothing changed
-    /// since the cache was read or the latest observed change reached the
-    /// doc's present version. A change landing during the read reads again;
-    /// one that keeps landing gets a whole read (Loro's, in one go).
     fn read_list_cached<T: Clone>(
         &self,
         root: &str,
@@ -1022,9 +837,6 @@ impl SessionDoc {
         parse: impl Fn(serde_json::Value) -> Option<T>,
     ) -> Vec<T> {
         for _ in 0..3 {
-            // (Under the change lock: no change is between applying and
-            // delivering its events, so `changes` holds every change up to
-            // `now`.)
             let (now, changed) = {
                 let _change = self.change.lock();
                 (
@@ -1050,7 +862,6 @@ impl SessionDoc {
                 cache.read_at = keep.then_some(now);
                 return out;
             }
-            // (It changed while being read: again, all of it.)
             cache.clear();
             changes.lock().unwrap_or_else(|e| e.into_inner()).all = true;
         }
@@ -1099,8 +910,6 @@ impl SessionDoc {
                     }
                     copy
                 }
-                // (A plain value, not a container: never written so; read
-                // as the whole read does.)
                 other => parse(other.to_json_value()),
             };
             out.extend(parsed);
@@ -1124,10 +933,6 @@ impl SessionDoc {
         }
     }
 
-    /// Read a bounded suffix directly from the containers, without expanding
-    /// the full messages tree. For first paint only: the full watch must follow.
-    /// Limits count parts rather than joined messages (one turn can have tens
-    /// of thousands of parts). Never truncate a part's text or persisted data.
     pub fn read_opening_tail(
         &self,
         max_parts: usize,
@@ -1162,8 +967,6 @@ impl SessionDoc {
             }
         }
         entries.reverse();
-        // Preserve the joined id even when the first included segment's root
-        // is outside the window, so its text rows survive the full reset.
         if let Some(first) = entries.first_mut()
             && let Some(root) = first.continuation_of.take()
         {
@@ -1172,17 +975,6 @@ impl SessionDoc {
         Ok(join_continuation_entries(entries))
     }
 
-    /// The transcript's newest entries, each WHOLE and as [`Self::read_entries`]
-    /// then [`join_continuation_entries`] give it, read from their containers
-    /// without reading the rest of the list: up to `max_entries`, and only
-    /// while the parts read stay within `max_parts` (one turn can have tens of
-    /// thousands; none is read in part). A continuation comes only with its
-    /// root (read on past `max_entries` to find it, a little way); one whose
-    /// root lies further back is left out, as is an entry that can't be read.
-    ///
-    /// Unlike [`Self::read_opening_tail`], nothing here is cut short: a reader
-    /// may take these entries for the transcript's own. What's left out comes
-    /// with the whole read that must follow.
     pub fn read_newest_entries(
         &self,
         max_entries: usize,
@@ -1190,7 +982,6 @@ impl SessionDoc {
     ) -> Result<Vec<SessionMessageEntry>, DocError> {
         use loro::{Container, ValueOrContainer};
         let messages = self.doc.get_list("messages");
-        // How far back a continuation's root is looked for.
         let reach = max_entries.saturating_mul(4).max(max_entries + 16);
         let mut parts_read = 0usize;
         let mut entries = Vec::new();
@@ -1229,20 +1020,11 @@ impl SessionDoc {
             entries.push(entry);
         }
         entries.reverse();
-        // (A continuation without its root here would show as an entry of
-        // its own; the whole read joins it into its root.)
         entries.retain(|e| e.continuation_of.as_ref().is_none_or(|root| roots.contains(root)));
         Ok(join_continuation_entries(entries))
     }
 
-    /// Read the commands ledger.
-    ///
-    /// Same skip-not-fail policy as `read_entries`: any device can append
-    /// here, and one malformed entry must not wedge command draining for the
-    /// chat forever (an unparseable command can't be executed anyway).
     pub fn read_commands(&self) -> Result<Vec<SessionCommandEntry>, DocError> {
-        // Each command read from the doc once, then again only when it
-        // changes (`read_entries`' cache, for the ledger).
         let mut cache = self.command_cache.lock().unwrap_or_else(|e| e.into_inner());
         let read = self.read_list_cached("commands", &mut cache, &self.command_changes, true, |value| {
             match serde_json::from_value(value) {
@@ -1257,10 +1039,7 @@ impl SessionDoc {
         Ok(read)
     }
 
-    /// Every command, read from the doc whole (no cache).
     pub fn read_commands_whole(&self) -> Result<Vec<SessionCommandEntry>, DocError> {
-        // Container-scoped for the same reason as `read_entries`: the drain
-        // loop runs this per tick and must not pay for the transcript.
         let commands = self
             .doc
             .get_list("commands")
@@ -1279,7 +1058,6 @@ impl SessionDoc {
             .collect())
     }
 
-    /// Append a command entry (rule 1: own entries only, append-only).
     pub fn queue_command(&self, entry: &SessionCommandEntry) -> Result<(), DocError> {
         let commands = self.doc.get_list("commands");
         let map = commands.push_container(LoroMap::new())?;
@@ -1315,7 +1093,6 @@ impl SessionDoc {
         Ok(())
     }
 
-    /// Rule 2: host (or the issuing composer, for `cancelled`) writes an outcome.
     pub fn set_command_status(
         &self,
         command_id: &str,
@@ -1349,9 +1126,6 @@ impl SessionDoc {
         Err(DocError::Schema(format!("command {command_id} not found")))
     }
 
-    /// Stamp a terminal status on an existing message entry by id (recovery:
-    /// abandoned `streaming` entries from a dead run are stamped `aborted`).
-    /// Returns `false` when no entry with that id exists.
     pub fn set_message_status(
         &self,
         message_id: &str,
@@ -1376,9 +1150,6 @@ impl SessionDoc {
         Ok(false)
     }
 
-    /// Append an error part to an existing entry (crash recovery: the aborted
-    /// entry must SAY why it ended — "Run interrupted by engine restart…" —
-    /// not just truncate silently). Returns `false` when no entry matches.
     pub fn append_error_part(
         &self,
         message_id: &str,
@@ -1404,7 +1175,6 @@ impl SessionDoc {
             else {
                 continue;
             };
-            // Idempotent per part id (recovery may re-run on a crash loop).
             for j in 0..parts.len() {
                 if let Some(loro::ValueOrContainer::Container(loro::Container::Map(part))) =
                     parts.get(j)
@@ -1429,12 +1199,6 @@ impl SessionDoc {
         Ok(false)
     }
 
-    /// Mark the input part carrying `request_id` resolved with `answers`,
-    /// wherever it lives (input parts store the request id as their part
-    /// id). The live-run path resolves through the entry fold; this direct
-    /// write is for answers to a question whose run already died — no fold
-    /// owns the entry anymore. Empty `answers` record the questions closed
-    /// unanswered. Returns `false` when no such part exists.
     pub fn resolve_input(
         &self,
         request_id: &str,
@@ -1480,11 +1244,6 @@ impl SessionDoc {
         Ok(false)
     }
 
-    /// Update a subagent SPAWN CHIP (a tool part) in place, wherever it
-    /// lives: `resolved`-style stamping for the eager-done world, where the
-    /// chip's entry is usually already finished by the time the background
-    /// subagent produces its lifecycle. Searched from the NEWEST entry back
-    /// (the chip belongs to a recent turn). `None` fields are left as-is.
     pub fn update_subagent_chip(
         &self,
         part_id: &str,
@@ -1492,10 +1251,6 @@ impl SessionDoc {
         status: Option<&str>,
         tail: Option<&str>,
     ) -> Result<bool, DocError> {
-        // Genus gate: subagent lifecycle only ever lands on a SPAWN call.
-        // Mis-keyed tagged traffic (a driver bug — claude's background shells
-        // settled through the subagent subtype, 2026-08-20) must not decorate
-        // an ordinary chip with a ref to a doc it never had.
         let Some(part) = self.newest_tool_part(part_id).filter(is_spawn_part) else {
             return Ok(false);
         };
@@ -1512,15 +1267,11 @@ impl SessionDoc {
         Ok(true)
     }
 
-    /// Whether `part_id` is one of this doc's subagent SPAWN chips, the only
-    /// part a subagent doc may hang off (same lookup and gate as
-    /// [`Self::update_subagent_chip`]).
     pub fn has_subagent_spawn(&self, part_id: &str) -> bool {
         self.newest_tool_part(part_id)
             .is_some_and(|part| is_spawn_part(&part))
     }
 
-    /// The tool part with this id, searched from the NEWEST entry back.
     fn newest_tool_part(&self, part_id: &str) -> Option<LoroMap> {
         let messages = self.doc.get_list("messages");
         for i in (0..messages.len()).rev() {
@@ -1556,10 +1307,6 @@ impl SessionDoc {
         None
     }
 
-    /// Redact previously committed `Tool` parts matching any host
-    /// `execution_key` in `execution_keys` in place (replacing raw command
-    /// arguments with `"zeron [redacted]"`, marking `privacySuppressed = true`,
-    /// and stripping output/exit/diff fields). Commits once if any part changed.
     pub fn suppress_tool_parts_by_execution_keys(
         &self,
         execution_keys: &[&str],
@@ -1636,21 +1383,17 @@ impl SessionDoc {
         Ok(mutated)
     }
 
-    /// Export a snapshot (persistence) — `ExportMode::Snapshot`.
     pub fn export_snapshot(&self) -> Result<Vec<u8>, DocError> {
         self.export(ExportMode::Snapshot)
             .map_err(|e| DocError::Schema(e.to_string()))
     }
 
-    /// [`LoroDoc::export`], under the change lock: an export commits what's
-    /// pending first, and that commit's events are delivered under it too.
     pub fn export(&self, mode: ExportMode<'_>) -> Result<Vec<u8>, loro::LoroEncodeError> {
         let _change = self.change.lock();
         self.doc.export(mode)
     }
 }
 
-/// A tool part whose call is a subagent spawn ([`zeron_proto::ToolCall::is_subagent_spawn`]).
 fn is_spawn_part(part: &LoroMap) -> bool {
     part.get("call")
         .and_then(|v| match v {
@@ -1693,7 +1436,6 @@ fn status_str(status: MessageStatus) -> &'static str {
     }
 }
 
-/// Append one part map to a parts list; text bodies become LoroText containers.
 fn push_part(parts: &LoroList, part: &MessagePart) -> Result<(), DocError> {
     let map = parts.push_container(LoroMap::new())?;
     let doc_part = to_doc_part(part)?;
@@ -1704,8 +1446,6 @@ fn push_part(parts: &LoroList, part: &MessagePart) -> Result<(), DocError> {
         t.insert(0, text)?;
     }
     if let Some(reasoning) = &doc_part.reasoning {
-        // LoroText like `text`: reasoning streams token by token, and
-        // whole-value rewrites cost ~125x the oplog of a text append.
         let t = map.insert_container("reasoning", LoroText::new())?;
         t.insert(0, reasoning)?;
     }
@@ -1811,10 +1551,6 @@ fn push_part(parts: &LoroList, part: &MessagePart) -> Result<(), DocError> {
     Ok(())
 }
 
-/// Decode ONE `messages` entry map's deep JSON value (same strict-then-salvage
-/// policy as [`SessionDoc::read_entries`]). The per-entry seam for viewers
-/// that keep an incremental transcript mirror: they re-decode only the entry
-/// maps a commit touched instead of materializing the whole list.
 pub fn decode_entry_json(v: serde_json::Value) -> Result<SessionMessageEntry, DocError> {
     entry_from_json(v)
 }
@@ -1847,20 +1583,10 @@ fn entry_from_json(v: serde_json::Value) -> Result<SessionMessageEntry, DocError
             continuation_of: raw.continuation_of,
             duration_ms: raw.duration_ms,
         }),
-        // 2026-08-10 incident rule: a missing field must cost AT MOST what
-        // the field carried — never the entry, never the transcript. Rooms
-        // merge writes from every device and app version; one bad writer
-        // (or one mangled export) blanking whole sessions for every reader
-        // is exactly what tonight looked like.
         Err(strict_err) => salvage_entry(v, strict_err),
     }
 }
 
-/// Field-level salvage for entries the strict shape rejects. Missing
-/// identity/attribution fields get deterministic stand-ins (content-hashed
-/// id, so repeated reads and continuation joins stay stable); parts are
-/// salvaged individually — a part missing `kind` is inferred from its
-/// content shape, and only truly contentless parts are dropped.
 fn salvage_entry(
     v: serde_json::Value,
     strict_err: serde_json::Error,
@@ -1914,9 +1640,6 @@ fn salvage_entry(
     })
 }
 
-/// Salvage one part whose strict `DocPartJson` parse failed: infer the kind
-/// from the content shape (`text` → text part, parseable `call` → tool
-/// part). `None` only when nothing renderable survives.
 fn salvage_part(part: &serde_json::Value, entry_id: &str, ix: usize) -> Option<MessagePart> {
     let obj = part.as_object()?;
     let id = obj
@@ -2011,9 +1734,6 @@ fn salvage_part(part: &serde_json::Value, entry_id: &str, ix: usize) -> Option<M
     None
 }
 
-/// [`join_continuation_entries`] over shared entries: an entry without
-/// continuations stays the same shared entry (nothing copied); a root that
-/// has some is joined into a new one.
 pub fn join_continuation_shared(
     entries: Vec<std::sync::Arc<SessionMessageEntry>>,
 ) -> Vec<std::sync::Arc<SessionMessageEntry>> {
@@ -2033,7 +1753,6 @@ pub fn join_continuation_shared(
                         root.duration_ms = entry.duration_ms;
                     }
                 } else {
-                    // Orphan continuation — surface as its own entry rather than dropping.
                     out.push(entry);
                 }
             }
@@ -2046,8 +1765,6 @@ pub fn join_continuation_shared(
     out
 }
 
-/// Render-time continuation join at the entry level (`joinContinuations` in TS):
-/// concatenate continuation entries' parts onto their root, in list order.
 pub fn join_continuation_entries(entries: Vec<SessionMessageEntry>) -> Vec<SessionMessageEntry> {
     if !entries.iter().any(|e| e.continuation_of.is_some()) {
         return entries;
@@ -2063,7 +1780,6 @@ pub fn join_continuation_entries(entries: Vec<SessionMessageEntry>) -> Vec<Sessi
                         out[at].duration_ms = entry.duration_ms;
                     }
                 } else {
-                    // Orphan continuation — surface as its own entry rather than dropping.
                     out.push(entry);
                 }
             }
@@ -2076,31 +1792,15 @@ pub fn join_continuation_entries(entries: Vec<SessionMessageEntry>) -> Vec<Sessi
     out
 }
 
-/// Incremental streaming writer for one assistant entry.
-///
-/// Port of zeron's `DocSegmentWriter` diff discipline: called with the *folded* parts of the
-/// live segment (from `fold_event_into_parts`) at each commit tick, it diffs against what's in
-/// the doc and writes only the delta:
-/// - trailing text growth → `LoroText` append (RLE-merged),
-/// - new parts → pushed,
-/// - tool call refresh / resolution / input resolution → in-place map updates.
-///
-/// Invariant relied upon: the fold only ever APPENDS parts or grows the trailing text; earlier
-/// text never mutates. Tool/input parts may update fields in place.
 pub struct SegmentWriter<'a> {
     doc: &'a SessionDoc,
-    /// Index of this entry in the `messages` list.
     entry_index: usize,
-    /// Mirror of what we've written so far (part id → app part).
     written: Vec<MessagePart>,
     created_at: i64,
-    /// What `durationMs` counts from: `created_at`, or an earlier moment the
-    /// turn really began ([`Self::count_duration_from`]).
     duration_from: i64,
 }
 
 impl<'a> SegmentWriter<'a> {
-    /// Begin a streaming assistant entry: pushes the entry with `status: streaming`, no parts.
     pub fn begin(
         doc: &'a SessionDoc,
         entry_id: &str,
@@ -2134,20 +1834,12 @@ impl<'a> SegmentWriter<'a> {
         })
     }
 
-    /// Count this entry's `durationMs` from `started_at` (ms) rather than its
-    /// `createdAt` — never from a later moment. A Cloud machine's setup entry
-    /// opens the turn of the message that brought the machine up, and that
-    /// turn began at the send: starting the machine is part of the work.
     pub fn count_duration_from(&mut self, started_at: i64) {
         if started_at > 0 && started_at < self.duration_from {
             self.duration_from = started_at;
         }
     }
 
-    /// Reattach to a streaming entry a prior [`Self::begin`] pushed on the
-    /// same doc, with the caller-held mirror of what was already written —
-    /// the seam that lets a sink hold `(entry_index, written)` between
-    /// coalesced flushes instead of a doc-borrowing writer.
     pub fn resume(doc: &'a SessionDoc, entry_index: usize, written: Vec<MessagePart>) -> Self {
         let created_at = match doc.doc.get_list("messages").get(entry_index) {
             Some(loro::ValueOrContainer::Container(loro::Container::Map(map))) => {
@@ -2167,7 +1859,6 @@ impl<'a> SegmentWriter<'a> {
         }
     }
 
-    /// The state a later [`Self::resume`] needs.
     pub fn into_state(self) -> (usize, Vec<MessagePart>) {
         (self.entry_index, self.written)
     }
@@ -2189,7 +1880,6 @@ impl<'a> SegmentWriter<'a> {
         }
     }
 
-    /// Diff `folded` (the full folded segment so far) into the doc.
     pub fn sync(&mut self, folded: &[MessagePart]) -> Result<(), DocError> {
         let parts = self.parts_list()?;
         let mut dirty = false;
@@ -2203,8 +1893,6 @@ impl<'a> SegmentWriter<'a> {
                 }
                 Some(prev) if prev == part => {}
                 Some(prev) => {
-                    // Trailing growth of a text-bodied part appends into its
-                    // LoroText container instead of rewriting the map value.
                     let grown = match (prev, part) {
                         (
                             MessagePart::Text { text: old, .. },
@@ -2238,9 +1926,6 @@ impl<'a> SegmentWriter<'a> {
                             }
                         }
                         None => {
-                            // Field-level update (tool refresh/resolve, input resolve, or a
-                            // non-append text rewrite, which the fold shouldn't produce —
-                            // rewrite the part map fields defensively).
                             let part_map = part_map_at(&parts, i)?;
                             update_part_fields(&part_map, part)?;
                             dirty = true;
@@ -2257,15 +1942,10 @@ impl<'a> SegmentWriter<'a> {
         Ok(())
     }
 
-    /// Finish the stream: sync final parts, stamp a terminal status, and
-    /// record how long the turn ran (`now - createdAt`).
     pub fn finish(self, folded: &[MessagePart], status: MessageStatus) -> Result<(), DocError> {
         self.finish_returning_state(folded, status).map(|_| ())
     }
 
-    /// Like [`Self::finish`], returning `(entry_index, written)` so the caller
-    /// can re-attach with [`Self::resume`] to reveal withheld parts once
-    /// run-level privacy provenance settles.
     pub fn finish_returning_state(
         mut self,
         folded: &[MessagePart],
@@ -2293,7 +1973,6 @@ fn part_map_at(parts: &LoroList, index: usize) -> Result<LoroMap, DocError> {
     }
 }
 
-/// In-place field refresh for tool/input parts (and defensive text rewrite).
 fn update_part_fields(map: &LoroMap, part: &MessagePart) -> Result<(), DocError> {
     let doc_part = to_doc_part(part)?;
     for (key, value) in [
@@ -2401,14 +2080,12 @@ fn update_part_fields(map: &LoroMap, part: &MessagePart) -> Result<(), DocError>
         map.insert("executionKey", execution_key.as_str())?;
     }
     if let Some(text) = &doc_part.text {
-        // Defensive path only — the fold never rewrites earlier text.
         if let Some(loro::ValueOrContainer::Container(loro::Container::Text(t))) = map.get("text") {
             t.update(text, Default::default())
                 .map_err(|e| DocError::Schema(e.to_string()))?;
         }
     }
     if let Some(reasoning) = &doc_part.reasoning {
-        // Same defensive rewrite for the reasoning body.
         if let Some(loro::ValueOrContainer::Container(loro::Container::Text(t))) =
             map.get("reasoning")
         {
@@ -2423,7 +2100,6 @@ pub(crate) fn loro_value_from_json(v: &serde_json::Value) -> LoroValue {
     LoroValue::from(v.clone())
 }
 
-/// Tail sidecar shape (`SessionTail` in TS).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionTail {
@@ -2434,7 +2110,6 @@ pub struct SessionTail {
     pub updated_at: i64,
 }
 
-/// Materialize the last-N joined messages (`materializeTail` in TS).
 pub fn materialize_tail(
     doc: &SessionDoc,
     now: i64,
@@ -2460,22 +2135,11 @@ pub fn materialize_tail(
 mod tests {
     use super::*;
 
-    /// A read on one thread while another commits never mixes the new list
-    /// with old cached contents: whenever the doc stood still around a
-    /// cached read and a whole read, they're the same.
-    ///
-    /// The writer works in rounds and waits for the reader between them, so
-    /// every round gives the reader a still moment to compare (no clock
-    /// decides how many), while its reads during the next round's commits
-    /// still land in the window the slow subscriber opens.
     #[test]
     fn cached_reads_stay_whole_while_another_thread_commits() {
         use std::sync::atomic::{AtomicU64, Ordering};
         use std::sync::{Arc, Barrier};
         const ROUNDS: u64 = 300;
-        // A slow subscriber ahead of the doc's own: each change's events
-        // reach the cache's observer only after the change already shows,
-        // the window a reader on another thread can fall into.
         let loro = LoroDoc::new();
         let _slow = loro.subscribe_root(Arc::new(|_| std::thread::sleep(std::time::Duration::from_millis(3))));
         let doc = Arc::new(SessionDoc::from_doc(loro));
@@ -2492,14 +2156,12 @@ mod tests {
         for i in 0..200 {
             doc.push_message(&entry(&format!("row-{i}"))).unwrap();
         }
-        // The last round the writer finished; it then waits at `next`.
         let finished = Arc::new(AtomicU64::new(0));
         let next = Arc::new(Barrier::new(2));
         let writer = {
             let (doc, finished, next) = (doc.clone(), finished.clone(), next.clone());
             std::thread::spawn(move || {
                 for n in 1..=ROUNDS {
-                    // Earlier rows changed in place, and rows added.
                     let at = format!("row-{}", n % 200);
                     doc.append_error_part(&at, &format!("{at}-note-{n}"), "again").unwrap();
                     let status = if n % 2 == 0 { MessageStatus::Aborted } else { MessageStatus::Complete };
@@ -2512,15 +2174,10 @@ mod tests {
                 }
             })
         };
-        // Comparisons while the writer was still committing: the ones in
-        // the race (the rest check the doc at rest).
         let mut mid_round = 0;
         for n in 1..=ROUNDS {
             loop {
-                // (Seen before the reads: the writer is waiting all through them.)
                 let paused = finished.load(Ordering::Acquire) == n;
-                // A writer that failed never finishes the round: its error,
-                // not a reader spinning forever.
                 if !paused && writer.is_finished() {
                     writer.join().expect("the writer failed");
                     panic!("the writer stopped before round {n}");
@@ -2545,9 +2202,6 @@ mod tests {
         assert_eq!(doc.read_entries().unwrap(), doc.read_entries_whole().unwrap());
     }
 
-    /// While importing into one doc, a read of ANOTHER doc still sees its
-    /// uncommitted changes (only the importing doc's pending check is
-    /// skipped; this thread doesn't hold the other's lock).
     #[test]
     fn a_read_of_another_doc_during_an_import_still_checks_its_pending_changes() {
         use std::sync::{Arc, Mutex, OnceLock};
@@ -2566,11 +2220,9 @@ mod tests {
             b.push_message(&entry(&format!("b-{i}"))).unwrap();
         }
         assert_eq!(b.read_entries().unwrap().len(), 5);
-        // B changed, not yet committed: shows in a whole read.
         let row = b.doc().get_list("messages").get(2).unwrap().into_container().unwrap().into_map().unwrap();
         row.insert("status", "aborted").unwrap();
         assert!(b.doc().get_pending_txn_len() > 0);
-        // A read of B from inside an import's events into A.
         let seen: Arc<Mutex<Option<bool>>> = Arc::default();
         let target: Arc<OnceLock<Arc<SessionDoc>>> = Arc::default();
         let a_raw = LoroDoc::new();
@@ -2595,14 +2247,6 @@ mod tests {
         assert_eq!(b.read_entries().unwrap(), b.read_entries_whole().unwrap());
     }
 
-    /// A local commit on one thread overlapping an import on another (the
-    /// harness writing while the room delivers). Loro delivers a local
-    /// commit's events after releasing its own lock, so an import can land
-    /// while they're on their way: its rows already show, its events come
-    /// later. A read in that gap must not trust the cache. Made to happen:
-    /// a subscriber ahead of the cache's own starts the import while the
-    /// commit's events are delivered, and reads when the import's events
-    /// start (before the cache has heard of it).
     #[test]
     fn a_read_between_an_overlapping_import_and_its_events_is_whole() {
         use std::sync::{Arc, Mutex, OnceLock};
@@ -2633,13 +2277,10 @@ mod tests {
                             let doc = doc.clone();
                             *importer.lock().unwrap() =
                                 Some(std::thread::spawn(move || drop(doc.import(&bytes).unwrap())));
-                            // (Time for the import to land, if it can.)
                             std::thread::sleep(std::time::Duration::from_millis(20));
                         }
                     }
                     loro::EventTriggerKind::Import => {
-                        // A reader on another thread, in the gap: the
-                        // import shows, its events aren't through yet.
                         let (doc, seen) = (doc.clone(), seen.clone());
                         *reader.lock().unwrap() = Some(std::thread::spawn(move || {
                             let cached = doc.read_entries().unwrap();
@@ -2655,7 +2296,6 @@ mod tests {
         for i in 0..20 {
             doc.push_message(&entry(&format!("row-{i}"))).unwrap();
         }
-        // Another device's edit to an earlier row, as the room brings it.
         let remote = SessionDoc::from_doc(LoroDoc::new());
         remote.doc().set_peer_id(7).unwrap();
         remote.import(&doc.export_snapshot().unwrap()).unwrap();
@@ -2664,7 +2304,6 @@ mod tests {
         *update.lock().unwrap() = Some(remote.doc().export(ExportMode::updates(&before)).unwrap());
         assert_eq!(doc.read_entries().unwrap().len(), 20);
         let _ = shared.set(doc.clone());
-        // The local commit, during whose events the import comes.
         doc.set_message_status("row-11", MessageStatus::Aborted).unwrap();
         importer.lock().unwrap().take().unwrap().join().unwrap();
         reader.lock().unwrap().take().unwrap().join().unwrap();
@@ -2672,10 +2311,6 @@ mod tests {
         assert_eq!(doc.read_entries().unwrap(), doc.read_entries_whole().unwrap());
     }
 
-    /// The doc's own cached reads never go stale, however the doc moves:
-    /// undo, revert, checkout and back, a fork, queue changes, and two
-    /// devices editing the same earlier entry at once, each importing the
-    /// other's. Checked against a whole read after every step.
     #[test]
     fn cached_reads_follow_undo_revert_checkout_fork_and_concurrent_edits() {
         use crate::queue::QueuedMessage;
@@ -2699,7 +2334,6 @@ mod tests {
         }
         same(&a, "first rows");
 
-        // Queue rows come and go; the transcript stays as it was.
         let row = |id: &str| QueuedMessage {
             id: id.into(),
             text: "later".into(),
@@ -2717,7 +2351,6 @@ mod tests {
         a.remove_queued("q1").unwrap();
         same(&a, "queue row removed");
 
-        // Undo: an earlier entry's change, then a new entry, undone.
         let mut undo = loro::UndoManager::new(a.doc());
         a.append_error_part("row-4", "row-4-note", "stopped").unwrap();
         same(&a, "earlier entry changed");
@@ -2730,7 +2363,6 @@ mod tests {
         undo.redo().unwrap();
         same(&a, "redo");
 
-        // Revert to an earlier version, as a new change.
         let before = a.doc().state_frontiers();
         a.set_message_status("row-2", MessageStatus::Aborted).unwrap();
         a.push_message(&entry("reverted", "soon gone")).unwrap();
@@ -2738,7 +2370,6 @@ mod tests {
         a.doc().revert_to(&before).unwrap();
         same(&a, "revert");
 
-        // Checkout to the past and back.
         let now = a.doc().state_frontiers();
         a.doc().checkout(&before).unwrap();
         same(&a, "checkout");
@@ -2746,13 +2377,10 @@ mod tests {
         assert_eq!(a.doc().state_frontiers(), now);
         same(&a, "back to latest");
 
-        // A fork reads as its source.
         let fork = SessionDoc::from_doc(a.doc().fork());
         assert_eq!(fork.read_entries().unwrap(), a.read_entries().unwrap());
         same(&fork, "fork");
 
-        // Two devices edit the same earlier entry at once, each importing
-        // the other's; both read as whole, and the same.
         let b = SessionDoc::from_doc(LoroDoc::new());
         b.doc().import(&a.export_snapshot().unwrap()).unwrap();
         same(&b, "b joined");
@@ -2773,8 +2401,6 @@ mod tests {
         assert_eq!(a.read_entries().unwrap(), b.read_entries().unwrap());
     }
 
-    /// Every kind of transcript change, local or imported, reads the same
-    /// through the entry cache as whole, and re-reads only what it touched.
     #[test]
     fn cached_entries_match_a_whole_read_and_read_only_what_changed() {
         use std::sync::{Arc, Mutex};
@@ -2820,7 +2446,6 @@ mod tests {
         assert_eq!(check(&doc, "first read"), 50);
         assert_eq!(check(&doc, "nothing"), 0);
 
-        // A reply streaming: text growing, a tool call, then finished.
         let mut writer = SegmentWriter::begin(&doc, "reply", "dev", 2).unwrap();
         assert_eq!(check(&doc, "reply begun"), 1);
         let mut folded = vec![MessagePart::Text { id: "t".into(), text: "Hel".into() }];
@@ -2832,7 +2457,6 @@ mod tests {
         writer.finish(&folded, MessageStatus::Complete).unwrap();
         assert_eq!(check(&doc, "reply finished"), 1);
 
-        // A continuation, a row put before the last, and an old row changed.
         doc.push_message(&entry("reply-2", Some("reply"))).unwrap();
         assert_eq!(check(&doc, "continuation"), 1);
         doc.push_message(&entry("reply-3", Some("reply"))).unwrap();
@@ -2844,7 +2468,6 @@ mod tests {
         doc.set_message_status("row-7", MessageStatus::Aborted).unwrap();
         assert_eq!(check(&doc, "old row status"), 1);
 
-        // Another device's edits, imported: one old row, one new.
         let other = SessionDoc::from_doc(LoroDoc::new());
         other.doc().import(&doc.export_snapshot().unwrap()).unwrap();
         let version = doc.doc().oplog_vv();
@@ -2855,7 +2478,6 @@ mod tests {
             .unwrap();
         assert_eq!(check(&doc, "import"), 2);
 
-        // Commands queued and settled: the ledger's cache follows them.
         use crate::commands::{SessionCommandPayload, SessionCommandStatus};
         for n in 0..3 {
             doc.queue_command(&SessionCommandEntry {
@@ -2874,7 +2496,6 @@ mod tests {
         doc.set_command_status("c1", SessionCommandStatus::Applied, Some("done")).unwrap();
         assert_eq!(check(&doc, "a command settled"), 0);
 
-        // A row removed.
         doc.doc().get_list("messages").delete(5, 1).unwrap();
         doc.doc().commit();
         assert_eq!(check(&doc, "removal"), 0);
@@ -2915,7 +2536,6 @@ mod tests {
         doc.mark_sent_by("m1", by.clone()).unwrap();
         assert_eq!(doc.sent_by().get("m1"), Some(&by));
         assert!(doc.read_entries().unwrap().is_empty(), "no entry of its own");
-        // Kept to the newest SENT_BY_KEPT.
         for i in 0..(SENT_BY_KEPT + 5) {
             doc.mark_sent_by(&format!("n{i}"), serde_json::json!({ "plugin": "relay", "at": 10 + i })).unwrap();
         }
@@ -2992,8 +2612,6 @@ mod tests {
         );
     }
 
-    /// The newest entries, whole and joined as the whole read joins them:
-    /// a continuation with its root, or not at all; never an entry in part.
     #[test]
     fn newest_entries_are_whole_and_joined_as_the_whole_read_joins_them() {
         let doc = SessionDoc::init("tail").unwrap();
@@ -3015,23 +2633,16 @@ mod tests {
         for i in 0..10 {
             push(&format!("e{i}"), 2, None);
         }
-        // A turn in three segments, a prompt between its second and third.
         push("turn", 3, None);
         push("turn-1", 3, Some("turn"));
         push("prompt", 1, None);
         push("turn-2", 3, Some("turn"));
         let whole = join_continuation_entries(doc.read_entries().unwrap());
         let newest = |entries, parts| doc.read_newest_entries(entries, parts).unwrap();
-        // Everything: the whole read's entries.
         assert_eq!(newest(100, 1_000), whole);
-        // Two entries asked for: read on back to the turn's root, so it
-        // comes joined (the whole read's turn, then the prompt).
         assert_eq!(newest(2, 1_000), whole[whole.len() - 2..]);
-        // Too few parts to reach its root: the segments are left out.
         assert_eq!(newest(2, 7).iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), ["prompt"]);
-        // The newest alone more than the parts allowed: nothing.
         assert!(newest(1, 2).is_empty());
-        // A segment whose root is gone shows as the whole read shows it.
         push("orphan", 1, Some("nowhere"));
         let whole = join_continuation_entries(doc.read_entries().unwrap());
         assert_eq!(whole.last().unwrap().id, "orphan");
@@ -3155,8 +2766,6 @@ mod tests {
             .unwrap()
             .as_millis() as i64;
         let doc = SessionDoc::init("c1").unwrap();
-        // The entry opens 5s ago; its turn began a minute ago (the send that
-        // had to wait for a Cloud machine). A later moment never shortens it.
         let mut w = SegmentWriter::begin(&doc, "e1", "dev", now - 5_000).unwrap();
         w.count_duration_from(now - 60_000);
         w.count_duration_from(now - 1_000);
@@ -3171,7 +2780,6 @@ mod tests {
     fn todo_status_survives_the_doc_and_refreshes_in_place() {
         use zeron_proto::{TodoItem, TodoStatus};
         let todo = |items: Vec<TodoItem>| MessagePart::Tool {
-            // The ACP/Codex plan reuses one id for every update.
             id: zeron_proto::LIVE_PLAN_TOOL_ID.into(),
             call: ToolCall::Todo { items },
             is_error: false,
@@ -3202,7 +2810,6 @@ mod tests {
         ]);
         w.sync(std::slice::from_ref(&first)).unwrap();
         assert_eq!(doc.read_entries().unwrap()[0].parts, vec![first]);
-        // The next plan update rewrites the same part, in-progress moved on.
         let second = todo(vec![
             TodoItem::new("read", TodoStatus::Completed),
             TodoItem::new("fix", TodoStatus::InProgress),
@@ -3214,7 +2821,6 @@ mod tests {
 
     #[test]
     fn legacy_todo_part_without_status_still_reads() {
-        // Written by a build that only knew `done`.
         let part: DocPartJson = serde_json::from_value(serde_json::json!({
             "id": "t", "kind": "tool", "isError": false,
             "call": { "kind": "todo", "items": [
@@ -3235,9 +2841,6 @@ mod tests {
 
     #[test]
     fn segment_sync_persists_subagent_chip_fields_on_live_parts() {
-        // The eager-done world's OTHER path: the chip mutates while its
-        // segment still streams (codex fan-outs) — update_part_fields must
-        // carry the chip fields or SegmentWriter::sync drops them silently.
         let doc = SessionDoc::init("c1").unwrap();
         let mut w = SegmentWriter::begin(&doc, "e1", "dev", 1).unwrap();
         let mut part = MessagePart::Tool {
@@ -3297,10 +2900,6 @@ mod tests {
 
     #[test]
     fn update_subagent_chip_refuses_non_spawn_parts() {
-        // The genus gate at the doc boundary: whatever id a driver keys its
-        // tagged traffic to, subagent lifecycle only ever lands on a SPAWN
-        // call (claude's background shells settled through the subagent
-        // subtype and turned Run chips into dead spawn links, 2026-08-20).
         let doc = SessionDoc::init("c1").unwrap();
         let mut w = SegmentWriter::begin(&doc, "e1", "dev", 1).unwrap();
         let tool = |id: &str, call: zeron_proto::ToolCall| MessagePart::Tool {
@@ -3342,7 +2941,6 @@ mod tests {
             ),
         ];
         w.sync(&parts).unwrap();
-        // The engine asks the same question before it opens a subagent doc.
         assert!(doc.has_subagent_spawn("toolu_spawn"));
         assert!(!doc.has_subagent_spawn("toolu_bash"));
         assert!(!doc.has_subagent_spawn("toolu_elsewhere"));
@@ -3400,7 +2998,6 @@ mod tests {
             parts: vec![input("r1"), input("r2")],
             created_at: 1,
             device_id: "dev-a".into(),
-            // The orphan case: the run died and recovery stamped the entry.
             status: Some(MessageStatus::Aborted),
             continuation_of: None,
             duration_ms: None,
@@ -3412,7 +3009,6 @@ mod tests {
         }];
         assert!(!doc.resolve_input("nope", &picked).unwrap());
         assert!(doc.resolve_input("r1", &picked).unwrap());
-        // Closed without an answer records an empty list, not nothing.
         assert!(doc.resolve_input("r2", &[]).unwrap());
         let entries = doc.read_entries().unwrap();
         assert!(matches!(
@@ -3450,8 +3046,6 @@ mod tests {
         })
         .unwrap();
         assert_eq!(doc.read_entries().unwrap()[0].parts[0], answered);
-        // A part map written before answers were recorded has no `answers`
-        // key at all.
         let legacy = from_doc_part(DocPartJson {
             id: "r0".into(),
             kind: "input".into(),
@@ -3488,7 +3082,6 @@ mod tests {
         a.push_message(&user_entry("m-a", "from a")).unwrap();
         b.push_message(&user_entry("m-b", "from b")).unwrap();
 
-        // Cross-import updates.
         let a_update = a
             .doc()
             .export(ExportMode::updates(&b.doc().oplog_vv()))
@@ -3503,7 +3096,7 @@ mod tests {
         let ea = a.read_entries().unwrap();
         let eb = b.read_entries().unwrap();
         assert_eq!(ea, eb);
-        assert_eq!(ea.len(), 2); // one insert from each peer, converged in the same order
+        assert_eq!(ea.len(), 2);
     }
 
     #[test]
@@ -3601,10 +3194,6 @@ mod tests {
         }
     }
 
-    /// Reasoning streams like text: LoroText appends into the `reasoning`
-    /// field (not `text` — old readers' unknown-kind fallback renders `text`
-    /// as prose), interleaving with text/tool parts, and round-trips through
-    /// the doc read path.
     #[test]
     fn segment_writer_streams_reasoning_incrementally() {
         let doc = SessionDoc::init("chat-r").unwrap();
@@ -3649,9 +3238,6 @@ mod tests {
             other => panic!("unexpected {other:?}"),
         }
 
-        // Old-reader degradation contract: the raw doc part carries NO
-        // `text` field, so a pre-reasoning client's fallback renders an
-        // empty (invisible) text part, never the thinking body.
         let value = doc.doc.get_deep_value().to_json_value();
         let part = &value["messages"][0]["parts"][0];
         assert_eq!(part["kind"], "reasoning");
@@ -3659,10 +3245,6 @@ mod tests {
         assert!(part.get("text").is_none(), "{part:?}");
     }
 
-    /// The ToolResult resolution path goes through `update_part_fields` —
-    /// the stripped output summary, sidecar refs, and diff stats must survive
-    /// the doc round trip (regression: output/diff were silently dropped
-    /// there while `to_doc_part` carried them).
     #[test]
     fn segment_writer_round_trips_stripped_tool_fields() {
         let doc = SessionDoc::init("chat-2").unwrap();
@@ -3712,11 +3294,6 @@ mod tests {
                 diff_stats,
                 ..
             } => {
-                // One-liner chips: the fold drops outputs entirely (journal
-                // only), so even a direct apply_sidecar_refs call has no
-                // output to key — diff stats still get their ref (this test
-                // calls apply_sidecar_refs directly; the live fold no longer
-                // does).
                 assert_eq!(output.as_deref(), None);
                 assert_eq!(output_ref.as_deref(), None);
                 assert_eq!(*output_bytes, None);
@@ -3730,9 +3307,6 @@ mod tests {
         }
     }
 
-    /// A command's tail, exit code and trimmed flag land in the doc on its
-    /// result (an in-place update of the part pushed with its call) and read
-    /// back as written.
     #[test]
     fn a_command_tail_round_trips_through_the_doc() {
         let doc = SessionDoc::init("chat-4").unwrap();
@@ -3784,7 +3358,6 @@ mod tests {
             }
             other => panic!("unexpected {other:?}"),
         }
-        // And from a fresh replica of the doc's bytes (what a client reads).
         let snapshot = doc.export_snapshot().unwrap();
         let replica = loro::LoroDoc::new();
         replica.import(&snapshot).unwrap();
@@ -3800,8 +3373,6 @@ mod tests {
         ));
     }
 
-    /// A reviewer's verdict lands after its call was written: the call's
-    /// entry takes it in place, and a later verdict replaces the first.
     #[test]
     fn a_review_round_trips_through_the_doc() {
         use zeron_proto::{ToolReview, ToolReviewStatus};
@@ -3854,8 +3425,6 @@ mod tests {
         }
     }
 
-    /// Old pre-strip docs carry inline `output`/`diff` — they must still read
-    /// back (schema changes are serde-additive ONLY; old readers, old docs).
     #[test]
     fn pre_strip_doc_parts_still_round_trip() {
         let doc = SessionDoc::init("chat-3").unwrap();
@@ -3968,14 +3537,8 @@ mod tests {
         assert_eq!(tail.chat_id, "chat-1");
     }
 
-    /// 2026-08-10 incident: entries/parts missing strict fields must salvage
-    /// field-by-field — a fresh reader importing a room's merged doc must
-    /// never render a BLANK transcript because some writer (old app version,
-    /// other-platform client, mangled export) omitted metadata.
     #[test]
     fn malformed_entries_salvage_instead_of_vanishing() {
-        // Entry missing `id` + `deviceId`; one part missing `kind` but
-        // carrying text; one part contentless (dropped).
         let v = serde_json::json!({
             "role": "assistant",
             "createdAt": 123,
@@ -4004,7 +3567,6 @@ mod tests {
             other => panic!("unexpected {other:?}"),
         }
 
-        // Tool part missing `kind` but with a parseable call salvages as Tool.
         let v = serde_json::json!({
             "role": "assistant",
             "createdAt": 1,
@@ -4016,11 +3578,9 @@ mod tests {
             MessagePart::Tool { resolved: true, .. }
         ));
 
-        // Only non-objects are truly unsalvageable.
         assert!(entry_from_json(serde_json::json!("garbage")).is_err());
         assert!(entry_from_json(serde_json::json!(42)).is_err());
 
-        // Well-formed entries take the strict path unchanged.
         let v = serde_json::json!({
             "id": "m1", "role": "user", "createdAt": 5, "deviceId": "d",
             "parts": [ { "id": "p", "kind": "text", "text": "hi" } ]
@@ -4046,7 +3606,6 @@ mod context_usage_tests {
             .unwrap();
         assert_eq!(replica.context_usage(), host.context_usage());
         let version = host.doc().oplog_vv();
-        // Compaction is a replacement, not an accumulating counter. Zero capacity is invalid.
         host.update_context_usage(Some(0), Some(0)).unwrap();
         replica
             .doc()

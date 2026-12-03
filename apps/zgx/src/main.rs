@@ -1,30 +1,3 @@
-//! Zeron's interface in zgx, starting with onboarding: the intro plays over
-//! the desktop (zgx's `agents_intro`), then setup opens in a window of its
-//! own.
-//!
-//! The hand-off is seamless: once the intro's way in shows, setup's window
-//! opens hidden (out of Mission Control too) and builds its interface; the
-//! click shows it under the scene, opaque there, so its first frame and
-//! macOS's opening play before anything uncovers it. Over it the intro
-//! decodes setup's first screen (sign-in) out of characters, the scene
-//! closes around it, and that screen fades onto the window, which draws the
-//! same: setup holds it to the intro's frame until the host tells it the
-//! window is its own (`onboarding.arrived`).
-//!
-//! The interface is Luau under `ui/`, read from the source tree and
-//! reloaded as it is saved, keeping its state. This host only makes the
-//! windows, registers the fonts and answers the scripts' actions.
-//!
-//! Once setup is finished and the account is signed in, a launch opens the
-//! main window instead (sessions, chats, files: `ui/screens/shell`), and so
-//! does finishing setup; signed out, or new, it is setup again.
-//!
-//! Run: cargo run --release -- [intro | onboarding | main | gallery] [--inspect]
-//! `ZERON_ZGX_STEP=<step>` starts onboarding at a step (signin, appearance,
-//! username, card, org, invite, github, providers, done).
-//! `ZERON_ZGX_REPLAY=1` shows every page, as if none were finished.
-//! `--inspect` (or `ZGX_INSPECT_SOCKET=1`) serves devtools to `zgx inspect`.
-
 #![cfg_attr(all(windows, feature = "beta"), windows_subsystem = "windows")]
 
 mod about;
@@ -128,10 +101,8 @@ mod picker_settle_tests;
 mod fit_tests;
 #[cfg(test)]
 mod access_mode_tests;
-// (Unix only: it reads thread CPU time through libc.)
 #[cfg(all(test, unix))]
 mod slide_bench_tests;
-// (Unix only: it reads thread CPU time through libc.)
 #[cfg(all(test, unix))]
 mod activity_cost_tests;
 #[cfg(all(test, unix))]
@@ -160,11 +131,8 @@ use zgx_desktop::{
 };
 use zgx_script::{ScriptHost, Shared, Value};
 
-/// Where `ui.persist` keeps its files: the Zeron app's (the beta), apart from
-/// development builds', which are staging's.
 const APP_ID: &str = if cfg!(feature = "beta") { "zeron" } else { "zeron-zgx" };
 
-/// Setup's window, in points: room for a step and its footer, no more.
 const ONBOARDING_SIZE: (f64, f64) = (680., 500.);
 
 #[derive(Clone)]
@@ -173,20 +141,13 @@ enum Screen {
     Onboarding,
     Main,
     Gallery,
-    /// A fixture under ui/ (development).
     Fixture(String),
 }
 
-/// Room for open files. An app the Finder starts is given 256, which its pictures,
-/// scripts, sockets and file watches can use up, and then nothing can be opened:
-/// no icon, no lazily loaded screen, no template. (A shell usually gives far more,
-/// so a build started from one never shows it.)
 #[cfg(unix)]
 fn raise_open_files() {
-    // macOS refuses more than this however high the hard limit reads (`OPEN_MAX`).
     const WANTED: libc::rlim_t = 10_240;
     let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
-    // SAFETY: `limit` is a valid rlimit for each call to read or write.
     unsafe {
         if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) != 0 || limit.rlim_cur >= WANTED {
             return;
@@ -201,56 +162,22 @@ fn raise_open_files() {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(unix)]
     raise_open_files();
-    // A terminal tab's bridge (src/terminal.rs): this binary, run by zgx's
-    // terminal, passing a shell's bytes to and from the engine.
     let argv: Vec<String> = std::env::args().collect();
     if argv.get(1).map(String::as_str) == Some("terminal-bridge") {
         std::process::exit(terminal::bridge(&argv[2..]));
     }
-    // This launch as it started, for Reload Zeron (src/relaunch.rs), before
-    // anything below sets a variable; started by one, the launch it
-    // replaces waited out first.
     relaunch::remember();
-    // No type check after each reload unless asked (`ZGX_CHECK=1`): a debug
-    // zgx host runs `luau-lsp analyze` over the whole app on every reload,
-    // on a thread of its own that a newer reload doesn't stop. With several
-    // chats saving under ui/ that piled up hundreds of luau-lsp processes
-    // (Nov 1). `zgx check ui` is the check; run it on purpose.
     if std::env::var_os("ZGX_CHECK").is_none() {
-        // SAFETY: first thing in main, before any thread is started.
         unsafe { std::env::set_var("ZGX_CHECK", "0") };
     }
-    // The browser tab's pages on Linux (zgx-desktop's `webkitgtk`) are drawn
-    // in GTK 3 offscreen windows, which can't make a GL context. Where
-    // WebKitGTK (2.42 and later) shares a page's frames as GPU buffers
-    // (DMA-BUF: a GPU it can render with, as on NVIDIA), it needs one in
-    // this process to show them and aborts the app without it ("GDK is not
-    // able to create a GL context"). Shared memory instead: the web process
-    // still renders, and its frames come back as pixels zgx copies anyway.
     #[cfg(target_os = "linux")]
     if std::env::var_os("WEBKIT_DMABUF_RENDERER_FORCE_SHM").is_none() {
-        // SAFETY: first thing in main, before any thread is started.
         unsafe { std::env::set_var("WEBKIT_DMABUF_RENDERER_FORCE_SHM", "1") };
     }
-    // `zeron`'s command line (crates/cli), as the Zeron app's: help,
-    // `--version`, `update`, `daemon` here; `headless`, `login`, `status`,
-    // `plugin` and the engine's other subcommands in the engine helper beside
-    // this app (which doesn't link the engine), with the same arguments. A
-    // development build keeps its own launch words (intro, gallery, a
-    // fixture, --inspect) and its bare launch, which would otherwise log as
-    // the Zeron app does (in ~/.zeron).
     let mut open_url = None;
-    // (This app's own version for crates/update, before `zeron update` or
-    // the app's updater compares releases with it: a beta's isn't the
-    // workspace's.)
     zeron_update::set_app_version(about::APP_VERSION);
-    // The Zeron app's updater follows the channel on record on every
-    // platform, a stable build's too (crates/update `follows_channels`).
     #[cfg(feature = "beta")]
     zeron_update::set_app_follows_channels();
-    // On Windows this app's engine is a whole Zeron `zeron.exe`, in this
-    // version's folder (scripts/package-windows.ps1), which an older updater
-    // may not have brought: bring it in first (src/windows_install.rs).
     #[cfg(all(windows, feature = "beta"))]
     {
         windows_install::complete_if_needed(&argv)?;
@@ -263,13 +190,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if cfg!(feature = "beta") || !dev_launch(&argv[1..]) {
         match zeron_cli::run(about::APP_VERSION, zeron_cli::Engines::Helper) {
             zeron_cli::Launch::Done(result) => {
-                // (Its error is `main`'s: "Error: …", exit status 1.)
                 return result.map_err(Into::into);
             }
             zeron_cli::Launch::Window { open_url: url, safe_mode } => {
                 open_url = url;
-                // Zeron's own interface (src/plugins/preview.rs safe mode):
-                // as Alt (⌥) held as it opens.
                 if safe_mode {
                     plugins::ask_zeron_template();
                 }
@@ -293,11 +217,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "main" => screen = Screen::Main,
             "gallery" => screen = Screen::Gallery,
             "--inspect" => inspect = true,
-            // Zeron's own template, whatever was in use (src/plugins/live.rs):
-            // for one that breaks before its window can switch back.
             "--zeron-template" | "--safe-mode" => plugins::ask_zeron_template(),
-            // (Development: a fixture under ui/ in a window of its own, as
-            // the gallery's; with `ZERON_ZGX_DEV_PLUGINS`, plugins in it.)
             other if other.starts_with("fixture=") && other.ends_with(".luau") => {
                 screen = Screen::Fixture(other["fixture=".len()..].to_string());
             }
@@ -309,22 +229,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
     }
-    // (`ZGX_INSPECT_SOCKET=1`: debug builds alone, src/dev.rs.)
     inspect |= dev::inspect_asked();
     if inspect {
-        // Devtools label every node with the script line that made it, and
-        // turn the layout warnings on as they start. Asked for from the
-        // first load, the scripts record those lines as they first mount;
-        // otherwise zgx loads them all a second time just after the first
-        // frame, so the window comes up twice (focus, scroll and anything
-        // still loading lost on every launch). Nothing else changes: the
-        // warnings were on under devtools already.
         if std::env::var_os("ZGX_LAYOUT_WARNINGS").is_none() {
-            // SAFETY: no other thread runs yet (arguments only, above).
             unsafe { std::env::set_var("ZGX_LAYOUT_WARNINGS", "1") };
         }
     }
-    // Where a launch opens (`opening`). Asking for `intro` still plays it.
     if matches!(screen, Screen::Intro) && !asked_for_intro {
         let session = auth::session_exists();
         match opening(session, session && finished_setup_before(), welcomed(), onboarded()) {
@@ -335,14 +245,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    // The scripts this launch runs, compiled on a worker while AppKit, the
-    // GPU and the window are set up (zgx's `compile_ahead`): the first load's
-    // requires find them compiled. (After the last `set_var` above: it
-    // starts a thread.)
     compile_ahead(&screen);
-    // The engine, if none is running, started as the launch begins (on a
-    // thread of its own), not once the first window is up: it's ready about
-    // when the window is.
     if matches!(screen, Screen::Intro | Screen::Onboarding | Screen::Main) {
         engine::start_ahead();
     }
@@ -351,8 +254,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for font in fonts() {
         application = application.font(font?);
     }
-    // The Zeron app's links (`zeron://`: a clicked banner, a chat's link),
-    // delivered to the app as Zeron.app's are (src/links.rs).
     if cfg!(feature = "beta") {
         application = application
             .application_id("sh.zeron.app")?
@@ -364,7 +265,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             });
     }
-    // A clicked banner: Zeron forward on its chat (src/links.rs).
     links::take_banner_clicks();
     let options = match screen {
         Screen::Intro => intro_window(),
@@ -380,31 +280,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Screen::Gallery => open(cx, "gallery.luau", inspect),
             Screen::Fixture(entry) => open(cx, entry, inspect),
         }
-        // Launched on a link (`zeron <url>`).
         if let Some(url) = &open_url {
             links::open(url);
         }
     })?;
-    // Quitting with "Keep Zeron running after you quit" off: the engine
-    // stops once its work is done, asking first about any still running
-    // (src/quit_prompt.rs). (Not for a relaunch: the app is coming back.)
     if !relaunch::asked() {
         quit_prompt::after_quit();
     }
-    // Quitting: no speech model left loaded (Metal's device, a C++ static,
-    // aborts the app at exit if one is; zeron_voice also does this at exit,
-    // for a quit that never comes back here, as macOS's ⌘Q).
     zeron_voice::release_models();
-    // Quitting: an update downloaded and never restarted for installs now,
-    // so the next launch is on it (src/about.rs).
     about::install_on_quit();
-    // Reload Zeron: the windows closed, a fresh launch in this one's place.
     relaunch::after_quit();
     Ok(())
 }
 
-/// Whether `args` are a development launch's own words (a screen, a
-/// fixture, devtools), or none: not `zeron`'s command line.
 fn dev_launch(args: &[String]) -> bool {
     args.iter().all(|arg| {
         matches!(arg.as_str(), "intro" | "onboarding" | "main" | "gallery" | "--inspect" | "--zeron-template" | "--safe-mode")
@@ -412,11 +300,6 @@ fn dev_launch(args: &[String]) -> bool {
     })
 }
 
-/// What `screen` loads first, compiled ahead with the design system it
-/// lends (`ds`): the intro, then setup's `app.luau` it leads to; setup; the
-/// main window's `app.luau` in `.live` as the last launch laid it (laid
-/// again as the window opens: a file that changes then compiles at its
-/// require, as before), else ui/'s; the gallery or a fixture.
 fn compile_ahead(screen: &Screen) {
     let ui = ui_dir();
     let ahead = |dir: &std::path::Path, entry: &str| {
@@ -440,29 +323,17 @@ fn compile_ahead(screen: &Screen) {
     }
 }
 
-/// The intro: a transparent, frameless window over the whole display, above
-/// other windows, letting the pointer through until the script asks for it.
 fn intro(cx: &mut WindowContext, inspect: bool) {
     cx.window.set_pointer_passthrough(true);
     let host = script_host(cx, "intro.luau");
     host.shared("onboarding.width", ONBOARDING_SIZE.0);
     host.shared("onboarding.height", ONBOARDING_SIZE.1);
-    // Setup's window's corner radius, which the card ends on: the window
-    // reports it once it exists.
     let radius = host.shared("onboarding.radius", 0.);
-    // The intro's copy of setup's screen is never the window: it holds the
-    // frame the window holds until `done`.
     host.shared("onboarding.arrived", false);
-    // Setup's window is made hidden (`prepare`): the intro may ask for it at
-    // launch, over the desktop.
     host.shared("onboarding.prepare_hidden", true);
     let setup: Rc<RefCell<Option<WindowHandle>>> = Rc::default();
-    // Setup's `onboarding.arrived`, set once the window is its own.
     let arrival: Rc<RefCell<Option<Shared>>> = Rc::default();
-    // Setup's `onboarding.epoch`: when the way in was taken, which its card
-    // wall reckons its drift from, as the intro's copy of it does.
     let epoch: Rc<RefCell<Option<Shared>>> = Rc::default();
-    // What the hand-off does with the two windows (src/intro_handoff.rs).
     let setup_active: Rc<RefCell<Option<Signal<bool>>>> = Rc::default();
     let handoff = Rc::new(Handoff::new(intro_handoff::HostWindows {
         intro: cx.window.clone(),
@@ -482,11 +353,6 @@ fn intro(cx: &mut WindowContext, inspect: bool) {
         window.set_pointer_passthrough(false);
         interactive.interactive();
     });
-    // `prepare { x, y, w, h }`: setup's window at that rect (points from the
-    // overlay's top left, where the intro draws its screen over it), once,
-    // made hidden (its screen built and its first frame drawn meanwhile, so
-    // the intro can ask for it at launch, over the desktop) until `reveal`
-    // shows it whole.
     let (prepared, windows, opened) = (handoff.clone(), cx.windows.clone(), setup.clone());
     let (bounds, viewport) = (cx.window_info.bounds.clone(), cx.viewport.clone());
     let (arriving, epoch_slot) = (arrival.clone(), epoch.clone());
@@ -504,8 +370,6 @@ fn intro(cx: &mut WindowContext, inspect: bool) {
                 position: Some((origin.0 + px(at("x")) as i32, origin.1 + px(at("y")) as i32)),
                 size: (px(at("w")) as u32, px(at("h")) as u32),
             }),
-            // Not a window yet, to the user or to Mission Control: shown by
-            // `reveal`, under the scene.
             visible: false,
             ..onboarding_window()
         };
@@ -514,19 +378,14 @@ fn intro(cx: &mut WindowContext, inspect: bool) {
         let handle = windows.open(options, move |cx| {
             *setup_active.borrow_mut() = Some(cx.ui.observe_window_active());
             radius.set(cx.window_info.corner_radius.with_untracked(|r| *r).into());
-            // Devtools are one socket a process: the intro keeps them (run
-            // `onboarding` to inspect setup).
             let host = script_host(cx, "app.luau");
             *arriving.borrow_mut() = Some(host.shared("onboarding.arrived", false));
             *epoch_slot.borrow_mut() = Some(host.shared("onboarding.epoch", 0.));
             serve(cx, host, "app.luau", false);
-            // Keys stay with the intro until it hands over.
             prepared.prepared();
         });
         *opened.borrow_mut() = Some(handle);
     });
-    // The way in taken (at `ui.now()`'s time, the argument): setup's window
-    // shows, under the scene's picture, its card wall reckoned from then.
     let shown = handoff.clone();
     host.action("reveal", move |at| {
         if let (Some(epoch), Some(at)) = (&*epoch.borrow(), at.as_f64()) {
@@ -534,7 +393,6 @@ fn intro(cx: &mut WindowContext, inspect: bool) {
         }
         shown.reveal();
     });
-    // The card has faded over setup's window: it takes over.
     host.action("done", move |_| {
         if let Some(arrived) = &*arrival.borrow() {
             arrived.set(Value::Bool(true));
@@ -544,14 +402,9 @@ fn intro(cx: &mut WindowContext, inspect: bool) {
     serve(cx, host, "intro.luau", inspect);
 }
 
-/// The script `entry` under `ui/` in the window.
 fn open(cx: &mut WindowContext, entry: &str, inspect: bool) {
     let host = script_host(cx, entry);
-    // (Development: `ZERON_ZGX_DEV_PLUGINS` loads plugin folders into a
-    // fixture's window, no engine. src/plugins `dev_plugins`.)
     plugins::dev_plugins(&host);
-    // (Development: `ZERON_ZGX_HOST_TOASTS=1` lays the host's toasts over a
-    // fixture, a template in preview and a notice of each kind.)
     let chrome = plugins::host_bar::dev_toasts(cx);
     let floor = chrome.is_some().then(|| host.shared("toast_floor", 16.));
     serve_with(cx, host, entry, inspect, chrome, menu_bar::Role::Bar);
@@ -560,13 +413,7 @@ fn open(cx: &mut WindowContext, entry: &str, inspect: bool) {
     }
 }
 
-/// The main window: app.luau as the shell (`window` = "main"), where setup
-/// is app.luau as onboarding.
 fn open_main(cx: &mut WindowContext, inspect: bool) {
-    // The active template laid over Zeron's own, in `<data>/templates/.live/`
-    // (src/plugins/live.rs): the host's file is fixed as it's made, so it's
-    // that folder's, whichever template is in use.
-    // (A beta: the sidebar as it was in the app it replaces.)
     if cfg!(feature = "beta") {
         let from = engine::data_dir().map(|dir| dir.join("ui-settings.json"));
         let state = zgx_script::app_data_dir(APP_ID).map(|dir| dir.join("script-state").join("app.luau"));
@@ -576,23 +423,15 @@ fn open_main(cx: &mut WindowContext, inspect: bool) {
     zgx::profile::mark("templates laid");
     let host = script_host_at(cx, live, "app.luau");
     host.shared("window", "main");
-    // Plugins and your templates (src/plugins): the main window's alone.
     plugins::install(cx, &host);
-    // The host's own toasts over it (a template in preview, a switch you
-    // didn't make, signing keys, safe mode at launch).
     let chrome = plugins::host_bar::view(cx, host.shared("zeron.locale", "en").signal());
-    // Where the app's toasts stand, over the host's (host_bar.rs `follow`).
     let floor = host.shared("toast_floor", 16.);
     let view = serve_with(cx, host, "app.luau", inspect, Some(chrome), menu_bar::Role::Bar);
     plugins::host_bar::follow(floor);
-    // What zgx reports of the window's elements, for plugins' places.
     plugins::set_view(view);
-    // Launch's allocator peak handed back once it has settled (src/heap.rs).
     heap::install(cx);
 }
 
-/// Where finishing setup on this Mac is remembered: a launch signed in
-/// opens the main window once it's there.
 fn onboarded_marker() -> Option<PathBuf> {
     zgx_script::app_data_dir(APP_ID).map(|dir| dir.join("onboarded"))
 }
@@ -601,10 +440,8 @@ fn onboarded() -> bool {
     onboarded_marker().is_some_and(|path| path.is_file()) || (cfg!(feature = "beta") && finished_in_zeron_app())
 }
 
-/// This launch welcomes someone who already had Zeron to this interface.
 static WELCOME: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Where that welcome having been seen on this computer is remembered.
 fn welcomed_marker() -> Option<PathBuf> {
     zgx_script::app_data_dir(APP_ID).map(|dir| dir.join("welcomed"))
 }
@@ -613,31 +450,18 @@ fn welcomed() -> bool {
     welcomed_marker().is_some_and(|path| path.is_file())
 }
 
-/// Whether someone signed in had finished setup, here or in the Zeron app.
 fn finished_setup_before() -> bool {
     onboarded_marker().is_some_and(|path| path.is_file()) || finished_in_zeron_app()
 }
 
-/// Where a launch that asked for no screen opens.
 #[derive(Debug, PartialEq, Eq)]
 enum Opening {
-    /// The intro, then setup from its start.
     Intro,
-    /// The intro, then their username and card only (`welcome_due`).
     Welcome,
-    /// Setup at once, where sign-in leads (src/auth.rs).
     Setup,
-    /// The main window.
     Main,
 }
 
-/// Where a launch opens: signed in on an earlier run, no intro, setup at once
-/// (the first launch of this interface by someone who finished setup before
-/// is the exception: the intro, then their username and card, once), or the
-/// main window once setup was finished on this computer. Setup finished
-/// without an account opens the main window too: it works without one
-/// (screens/shell), and only the session was asked here before, so whoever
-/// went on without signing in saw the intro and setup on every launch.
 fn opening(session: bool, finished_before: bool, welcomed: bool, onboarded: bool) -> Opening {
     if session && welcome_due(finished_before, welcomed) {
         Opening::Welcome
@@ -650,16 +474,10 @@ fn opening(session: bool, finished_before: bool, welcomed: bool, onboarded: bool
     }
 }
 
-/// Whether someone signed in gets the welcome: they'd finished setup before and
-/// haven't seen it. (Mid-way through their first setup, they carry on with that.)
 fn welcome_due(finished_before: bool, welcomed: bool) -> bool {
     finished_before && !welcomed
 }
 
-/// Whether setup was finished in the Zeron app's own interface before this
-/// one replaced it (its `onboardingCompleted` in the data dir's
-/// ui-settings.json, crates/ui settings.rs): someone who has used Zeron isn't
-/// walked through it again.
 fn finished_in_zeron_app() -> bool {
     engine::data_dir()
         .and_then(|dir| std::fs::read(dir.join("ui-settings.json")).ok())
@@ -667,47 +485,30 @@ fn finished_in_zeron_app() -> bool {
         .is_some_and(|settings| settings["onboardingCompleted"].as_bool() == Some(true))
 }
 
-/// How long a window's scripts get to load; zgx's 500 ms is too short for
-/// `app.luau` on a slow machine (#1561).
 const LOAD_BUDGET: Duration = Duration::from_secs(5);
 
 fn script_limits() -> zgx_script::Limits {
     zgx_script::Limits { load: LOAD_BUDGET, ..Default::default() }
 }
 
-/// A host for the script `entry` under `ui/`, with what every window gives
-/// its scripts.
 fn script_host(cx: &mut WindowContext, entry: &str) -> ScriptHost {
     script_host_at(cx, ui_dir().join(entry), entry)
 }
 
-/// `script_host`, its script at `path` (the main window's, in its template's
-/// folder).
 fn script_host_at(cx: &mut WindowContext, path: PathBuf, entry: &str) -> ScriptHost {
-    // Zeron's design system, lent to the window's plugins (`@ds`).
     let lent = path.clone();
-    // A long chat's heap, past 32 MB, collected aiming for 150% of what's in
-    // use rather than Luau's double: its rows' nodes, which the collector
-    // can't see the size of, go sooner (zgx #1837, the carry it replaces).
     let host = plugins::lend_design_system(
         ScriptHost::new(&cx.ui.runtime, path).app_id(APP_ID).large_heap_goal(150).limits(script_limits()),
         &lent,
     );
     errors::attach_host(&host, entry);
-    // The network, for `ui.fetch` and remote images: the app's scripts, and
-    // plugins granted "network" (zgx's own transport; a plugin without the
-    // grant reaches none).
     zgx_run::install_fetcher(&host);
     host.window_chrome(
         cx.window_info.titlebar_area.clone(),
         cx.window_info.controls.clone(),
     );
     host.window_zoom(&cx.ui);
-    // `ui.window.size` (the lightbox fills the window with it).
     host.window_size(cx.viewport.clone());
-    // `ui.window.full_screen` and its transition (macOS's animation, going
-    // in or out, and how long it takes): the title bar's controls slide
-    // over to where the traffic lights were, in step with it.
     {
         let transition = cx.full_screen_transition.clone();
         host.window_full_screen(cx.window_info.fullscreen.clone(), move || {
@@ -717,45 +518,29 @@ fn script_host_at(cx: &mut WindowContext, path: PathBuf, entry: &str) -> ScriptH
             })
         });
     }
-    // The platform the window is on ("macos", "linux", "windows"): what the
-    // window's own buttons are (ds/title_bar: macOS's traffic lights).
     host.shared("platform", std::env::consts::OS);
     if let Ok(step) = std::env::var("ZERON_ZGX_STEP") {
         host.shared("onboarding.start", step.as_str());
     }
-    // Their username and card only (`welcome_due`).
     if WELCOME.load(std::sync::atomic::Ordering::Relaxed) {
         host.shared("onboarding.welcome", true);
     }
-    // Every page again, whatever the account and this Mac have finished.
     if std::env::var_os("ZERON_ZGX_REPLAY").is_some() {
         host.shared("onboarding.replay", true);
     }
-    // ds/transcript's trace (`ZERON_ZGX_TRACE_TRANSCRIPT=1`): the hover lane
-    // and the rows' heights as they change, a line each on stdout.
     if std::env::var("ZERON_ZGX_TRACE_TRANSCRIPT").is_ok_and(|v| v == "1") {
         host.shared("trace.transcript", true);
     }
-    // How much the desktop blurs behind the glass (`window.blur`), for the
-    // glass's tint (ds/material).
     desktop_blur::install(cx, &host);
     let window = cx.window.clone();
     host.action("close", move |_| window.close());
-    // Full screen, entered or left (`ui.invoke("window.full_screen", on)`),
-    // as the green button does: macOS animates it, and `ui.window`'s
-    // full_screen and its transition say so (a fixture drives the title
-    // bar's slide with it).
     let window = cx.window.clone();
     host.action("window.full_screen", move |on| window.set_fullscreen(matches!(on, Value::Bool(true))));
-    // Reload Zeron: the app quits and starts again, the same launch
-    // (src/relaunch.rs).
     let windows = cx.windows.clone();
     host.action("app.relaunch", move |_| relaunch::ask(|| windows.quit()));
-    // Setup finished: remembered, and the main window opens in its place.
     let (window, windows) = (cx.window.clone(), cx.windows.clone());
     let left = std::cell::Cell::new(false);
     host.action("app.open_main", move |_| {
-        // (Once a window, as `app.onboard`: no second main window.)
         if left.replace(true) {
             return;
         }
@@ -766,7 +551,6 @@ fn script_host_at(cx: &mut WindowContext, path: PathBuf, entry: &str) -> ScriptH
                 eprintln!("zeron-zgx: setup's end wasn't remembered: {error}");
             }
         }
-        // (Through setup in this interface, however they came: no welcome after.)
         if let Some(path) = welcomed_marker() {
             let _ = path.parent().map(std::fs::create_dir_all);
             if let Err(error) = std::fs::write(&path, b"") {
@@ -776,24 +560,17 @@ fn script_host_at(cx: &mut WindowContext, path: PathBuf, entry: &str) -> ScriptH
         windows.open(main_window(), move |cx| open_main(cx, false));
         window.close();
     });
-    // Signed out in the main window: setup again, in its window.
     let (window, windows) = (cx.window.clone(), cx.windows.clone());
     let left = std::cell::Cell::new(false);
     host.action("app.onboard", move |_| {
-        // (Once a window: asked again before it has closed, no second setup.)
         if left.replace(true) {
             return;
         }
-        // (Whoever signs in next is someone else's first run, not this welcome.)
         WELCOME.store(false, std::sync::atomic::Ordering::Relaxed);
         windows.open(onboarding_window(), move |cx| open(cx, "app.luau", false));
         window.close();
     });
-    // A web page in the browser (a post's draft on X, a link's Open), or a
-    // `mailto:` in the mail app: what a link's `href` opens. Anything else
-    // is ignored.
     host.action("open_url", |url| {
-        // A link carries out what a preview put in it.
         if plugins::preview::current().is_some() {
             plugins::host_bar::links_need_keeping();
             return;
@@ -806,9 +583,6 @@ fn script_host_at(cx: &mut WindowContext, path: PathBuf, entry: &str) -> ScriptH
             eprintln!("zeron-zgx: the browser didn't open: {error}");
         }
     });
-    // Scripts can't reach the text selection (zgx gives Luau no API for it):
-    // `read_selection` puts it in the shared state `selection`, and
-    // `clear_selection` ends it.
     let selection = host.shared("selection", Value::Nil);
     let ui = cx.ui.downgrade();
     host.action("read_selection", move |_| {
@@ -822,10 +596,6 @@ fn script_host_at(cx: &mut WindowContext, path: PathBuf, entry: &str) -> ScriptH
             ui.clear_text_selection();
         }
     });
-    // `appearance(dark)`: the windows' own chrome (the traffic lights, the
-    // title bar's material; Windows' caption buttons and Mica) in the
-    // theme's appearance, `true` dark, `false` light, nil the system's. zgx
-    // themes the content only.
     let window = cx.window.clone();
     host.action("appearance", move |value| {
         set_appearance(
@@ -836,70 +606,39 @@ fn script_host_at(cx: &mut WindowContext, path: PathBuf, entry: &str) -> ScriptH
             },
         )
     });
-    // Whether the system asks for no transparency (Windows' Transparency
-    // effects off): every glass solid (src/transparency.rs).
     transparency::install(cx, &host);
-    // LaTeX math laid out for `ds/math` (src/math.rs): every window.
     math::install(&host);
-    // Mermaid diagrams drawn for `ds/mermaid` (src/mermaid.rs).
     mermaid::install(&host);
-    // A slider's detents tapped under the trackpad (src/haptics.rs).
     haptics::install(&host);
-    // The engine's account (src/auth.rs), this Mac's agents (src/agents.rs)
-    // and GitHub for Cloud (src/github.rs): every window but the intro's.
     if entry != "intro.luau" {
         auth::install(cx, &host);
         agents::install(&host);
         mcp::install(&host);
         acp_registry::install(cx, &host);
         github::install(cx, &host);
-        // Cloud and Billing (src/cloud.rs): Settings' pages, the new chat's
-        // Cloud choice.
         cloud::install(cx, &host);
-        // The sessions behind the main window (src/sessions.rs).
         sessions::install(cx, &host);
-        // What there is to update, on every device (src/updates.rs).
         updates::install(&host);
-        // Adding a project, removing one (src/projects.rs).
         projects::install(&host);
-        // A session's files (src/files.rs): the files pane and editor.
         files::install(cx, &host);
-        // The composer's `/` commands and `$` skills, from the engine.
         completion::install(&host);
-        // What a tool row opens to: its whole output or diff, fetched.
         tool_details::install(&host);
-        // Appshots: the frontmost window, captured on its shortcut.
         appshots::install(cx, &host);
-        // The panel's terminal tabs (src/terminal.rs).
         terminal::install(cx, &host);
-        // The panel's home: run actions, the branch's totals (src/session_home.rs).
         session_home::install(&host);
         engine_update::install(cx, &host);
-        // A chat: its transcript, sending, approvals (src/chat.rs).
         chat::install(cx, &host);
-        // Holding to dictate, and Settings → Voice (src/dictation.rs).
         dictation::install(cx, &host);
-        // Agent visuals in a transcript (src/visuals.rs).
         visuals::install(cx, &host);
-        // Settings' account, organization and engine calls (src/settings.rs).
         settings::install(cx, &host);
-        // The installed fonts, for Settings → Appearance's font pickers
-        // (src/fonts.rs).
         fonts::install(&host);
-        // Settings → About & updates: versions and the engine's updater
-        // (src/about.rs).
         about::install(cx, &host);
-        // `zeron://` links the system handed the app (src/links.rs).
         links::install(&host);
-        // Your imported VS Code themes (src/themes.rs).
         themes::install(cx, &host);
     }
     host
 }
 
-/// The selection for scripts: its text, and its first and last lines as they
-/// show, in the window's points (`top`, `bottom`). Either is missing while the
-/// row holding that end is scrolled away. Nil with nothing selected.
 fn selected(ui: &Ui) -> Value {
     if !ui.has_text_selection() {
         return Value::Nil;
@@ -941,15 +680,10 @@ fn selected(ui: &Ui) -> Value {
     Value::record(fields)
 }
 
-/// Every window's native appearance: dark, light, or (`None`) the system's.
 #[cfg(target_os = "macos")]
 fn set_appearance(_window: &zgx_desktop::WindowHandle, dark: Option<bool>) {
     use objc2::{class, msg_send, runtime::AnyObject};
     use objc2_foundation::NSString;
-    // SAFETY: `+[NSApplication sharedApplication]` and `+[NSAppearance
-    // appearanceNamed:]` return objects AppKit keeps (unretained, used at
-    // once); `-[NSApplication setAppearance:]` takes one or nil. On the main
-    // thread, as every host action runs.
     unsafe {
         let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
         let appearance: *mut AnyObject = match dark {
@@ -967,20 +701,12 @@ fn set_appearance(_window: &zgx_desktop::WindowHandle, dark: Option<bool>) {
     }
 }
 
-/// The window's own chrome in the theme's appearance, or (`None`) the
-/// system's: Windows' caption buttons (zgx's, which follow the window's
-/// theme, not zgx's) and its Mica, and Linux's dark or light variant. Per
-/// window: there's no app-wide one.
 #[cfg(not(target_os = "macos"))]
 fn set_appearance(window: &zgx_desktop::WindowHandle, dark: Option<bool>) {
     use zgx::theme::Appearance;
     window.set_theme(dark.map(|dark| if dark { Appearance::Dark } else { Appearance::Light }));
 }
 
-/// What a menu over selected text does (zgx keeps its own menu's actions from
-/// scripts): `copy_selection`, as rich text and plain; `look_up_selection`;
-/// `select_all`, in the region the selection is in. The platform they go
-/// through is the caller's to fill in.
 fn selection_platform(cx: &mut WindowContext, host: &ScriptHost) -> Rc<RefCell<Option<PlatformService>>> {
     let platform: Rc<RefCell<Option<PlatformService>>> = Rc::default();
     let (ui, service) = (cx.ui.downgrade(), platform.clone());
@@ -1006,22 +732,14 @@ fn selection_platform(cx: &mut WindowContext, host: &ScriptHost) -> Rc<RefCell<O
     platform
 }
 
-/// Loads `host`'s scripts into the window, reloading them as they change,
-/// with devtools when asked.
 fn serve(cx: &mut WindowContext, host: ScriptHost, entry: &str, inspect: bool) -> zgx::compose::ViewHandle {
     serve_with(cx, host, entry, inspect, None, menu_bar::Role::Bar)
 }
 
-/// `serve`, for a sheet in a window of its own (a plugin's or a template's
-/// consent): its commands, if any, are never the app's menu bar, which
-/// stays the window's that has it (src/menu_bar.rs).
 fn serve_sheet(cx: &mut WindowContext, host: ScriptHost, entry: &str, inspect: bool) -> zgx::compose::ViewHandle {
     serve_with(cx, host, entry, inspect, None, menu_bar::Role::Sheet)
 }
 
-/// `serve`, with what the host draws above the scripts' view (`chrome`: the
-/// main window's own bar, src/plugins/host_bar.rs), outside anything the
-/// scripts build.
 fn serve_with(
     cx: &mut WindowContext,
     host: ScriptHost,
@@ -1031,29 +749,17 @@ fn serve_with(
     role: menu_bar::Role,
 ) -> zgx::compose::ViewHandle {
     let _ = host.reload();
-    // (The scripts' garbage is collected as the window goes idle, by zgx
-    // itself: `zgx::idle`. The app once looked for quiet twice a second.)
     cx.tasks.spawn(host.watch(Duration::from_millis(250)));
     if inspect {
         zgx_script::inspect::prepare();
     }
-    // A press travels 6 points before it's a drag, so a click that wavers
-    // stays a click (a tab's above all). On macOS only: it gives no setting
-    // (zgx's own is 4); elsewhere zgx follows the system's.
     #[cfg(target_os = "macos")]
     cx.ui.input.set_drag_threshold(6.);
-    // The platform, which the selection's Copy and Look Up go through, is
-    // found as the view mounts.
     let platform = selection_platform(cx, &host);
-    // An editor's menu (ds/editor_menu): Cut, Copy, Paste, Select All, Look Up.
     editor_menu::install(&host, cx.ui.downgrade(), platform.clone());
-    // A picture copied or shown in Finder (the lightbox's).
     images::install(&host, platform.clone());
-    // A picture pasted into the composer, written out to send.
     pasted::install(&host, platform.clone());
-    // A page's icon, for the panel's browser tab.
     favicons::install(&host);
-    // The project's dev servers, for the browser tab's start page.
     previews::install(&host);
     let looks_up = host.shared("looks_up", false);
     let view = host.view();
@@ -1088,10 +794,6 @@ fn serve_with(
         None
     };
     let commands = serve_commands(cx, &host, role);
-    // Reload interface: every script evaluated again and the window's
-    // interface mounted anew, as a save under ui/ does (state kept), on the
-    // next turn rather than inside the command that asks. (The host is held
-    // only while the window is open.)
     let reloading: Rc<RefCell<Option<ScriptHost>>> = Rc::new(RefCell::new(Some(host.clone())));
     let (slot, tasks) = (reloading.clone(), cx.tasks.clone());
     host.action("app.reload_interface", move |_| {
@@ -1105,8 +807,6 @@ fn serve_with(
             }
         });
     });
-    // A menu item from the command palette (`run_menu_command`), on the next
-    // turn rather than inside the script that asks.
     let (slot, tasks) = (reloading.clone(), cx.tasks.clone());
     host.action("app.run_menu_command", move |id| {
         let Value::Str(id) = id else { return };
@@ -1118,11 +818,6 @@ fn serve_with(
             }
         });
     });
-    // The window's corner radius as it is now, for the scripts' cards to stay
-    // concentric with it (`window.corner_radius`, ui/ds/tokens.luau): on
-    // Windows 11 8, square while maximized or in full screen (Windows rounds
-    // neither), and on Windows 10 (0 from zgx). Windows' alone: macOS's cards
-    // keep their own corner, and zgx knows no other platform's (it says 0).
     let corner = cfg!(windows).then(|| {
         let info = &cx.window_info;
         let (radius, fullscreen, bounds) = (info.corner_radius.clone(), info.fullscreen.clone(), info.bounds.clone());
@@ -1136,10 +831,6 @@ fn serve_with(
     cx.on_closed(move || {
         reloading.borrow_mut().take();
         if let Some((host, devtools, commands, corner)) = keep.borrow_mut().take() {
-            // The scripts' last word before what they saved is written: a
-            // save still waiting on a timer (the new chat's draft,
-            // ui/screens/chat/shared.luau) goes now, as no timer fires
-            // after this. (Read at once: setting it runs what follows it.)
             host.shared("app.closing", Value::Bool(false))
                 .set(Value::Bool(true));
             host.save();
@@ -1151,9 +842,6 @@ fn serve_with(
     handle
 }
 
-/// Whether a window at `bounds` fills its monitor's work area (the screen less
-/// the taskbar): maximized, as a frameless window's client is then (winit
-/// fits it to the work area), within a pixel.
 #[cfg(windows)]
 fn fills_work_area(bounds: &zgx_desktop::WindowBounds) -> bool {
     use windows_sys::Win32::{
@@ -1163,8 +851,6 @@ fn fills_work_area(bounds: &zgx_desktop::WindowBounds) -> bool {
     let Some((x, y)) = bounds.position else { return false };
     let (w, h) = (bounds.size.0 as i32, bounds.size.1 as i32);
     let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
-    // SAFETY: the monitor nearest the window's middle (always one, by the
-    // flag), and a MONITORINFO sized as the call asks.
     let found = unsafe { GetMonitorInfoW(MonitorFromPoint(POINT { x: x + w / 2, y: y + h / 2 }, MONITOR_DEFAULTTONEAREST), &mut info) } != 0;
     let work = info.rcWork;
     found && ((work.right - work.left) - w).abs() <= 1 && ((work.bottom - work.top) - h).abs() <= 1
@@ -1174,25 +860,12 @@ fn fills_work_area(_bounds: &zgx_desktop::WindowBounds) -> bool {
     false
 }
 
-/// The scripts' commands as the app's menu bar while this window has it
-/// (src/menu_bar.rs: one bar for the whole app, the last opened window's
-/// that has one; a sheet never takes it), and each item it shows chosen
-/// here run in this window's scripts; and the bar's items listed for the
-/// command palette. Keep what it returns while the window lives: dropped,
-/// the bar is the next window's again.
 fn serve_commands(cx: &mut WindowContext, host: &ScriptHost, role: menu_bar::Role) -> (menu_bar::Served, Option<zgx::reactive::Effect>) {
-    // The host's own items follow a template going in and out of preview.
     let preview = cx.ui.runtime.signal(plugins::preview::current());
     let heard = preview.clone();
     plugins::preview::on_change(move |now| {
         heard.set(now.cloned());
     });
-    // What the menus hold, for the command palette (`app.menu_commands`):
-    // where the system draws no menu bar (Windows, Linux: zgx's drawn one
-    // isn't mounted, src/plugins/host_bar.rs) the palette is how a pointer
-    // reaches each item. The bar `menu_bar` makes of this window's commands;
-    // their shortcuts are zgx's key bindings still. (A sheet's bar is the
-    // window's under it: nothing of its own to list.)
     let listing = (role == menu_bar::Role::Bar).then(|| {
         let listed = host.shared("app.menu_commands", Value::List(Rc::from([])));
         let (commands, reserved, from, preview) = (host.commands(), host.reserved_keys(), host.clone(), preview.clone());
@@ -1206,15 +879,10 @@ fn serve_commands(cx: &mut WindowContext, host: &ScriptHost, role: menu_bar::Rol
     let served = menu_bar::of(&cx.windows).serve(&cx.ui.runtime, host, preview, role);
     let run = host.clone();
     cx.on_menu_action(move |action| {
-        // The host's own items (no script's: `zeron.` is the host's, and the
-        // bar leaves the scripts' out): a way back from any template, and
-        // keeping the one in preview, from any window.
         if action.0.starts_with(menu_bar::HOST_COMMANDS) {
             plugins::host_command(&action.0);
             return;
         }
-        // A sheet's bar is the window's under it: its items aren't the
-        // sheet's to run.
         if role == menu_bar::Role::Sheet {
             return;
         }
@@ -1225,10 +893,6 @@ fn serve_commands(cx: &mut WindowContext, host: &ScriptHost, role: menu_bar::Rol
     (served, listing)
 }
 
-/// Every item of the menus (`bar`), in their order, for the command
-/// palette: `{ id, title, menu, key }`, `key` as the scripts wrote it where
-/// the item has its shortcut (`all`'s). Not the host's Keep: that's the
-/// preview toast's, never a script's to run.
 fn palette_commands(bar: &[zgx_desktop::AppMenu], all: &[zgx_script::Command]) -> Value {
     fn walk(menu: &str, entries: &[zgx_desktop::AppMenuEntry], all: &[zgx_script::Command], out: &mut Vec<Value>) {
         for entry in entries {
@@ -1236,7 +900,6 @@ fn palette_commands(bar: &[zgx_desktop::AppMenu], all: &[zgx_script::Command]) -
                 zgx_desktop::AppMenuEntry::Item { label, action, accelerator, .. } if action.0 != plugins::KEEP_TEMPLATE => {
                     let key = accelerator.as_ref().and_then(|_| match all.iter().find(|c| c.id == action.0) {
                         Some(command) => command.key.clone(),
-                        // The host's own way back has its key too.
                         None => (action.0 == plugins::USE_ZERON_TEMPLATE).then(|| menu_bar::DEFAULT_INTERFACE_KEY.to_string()),
                     });
                     let mut fields = vec![("id", Value::from(action.0.as_str())), ("title", Value::from(label.as_str())), ("menu", Value::from(menu))];
@@ -1257,10 +920,6 @@ fn palette_commands(bar: &[zgx_desktop::AppMenu], all: &[zgx_script::Command]) -
     Value::List(out.into())
 }
 
-/// A menu item run from the command palette (`app.run_menu_command`, the
-/// id `palette_commands` gave it), on the next turn, as its menu item would:
-/// the host's way back to Zeron v3, or a script's command. A plugin's waits
-/// until a template in preview is kept, as the host's dangerous actions do.
 fn run_menu_command(host: &ScriptHost, id: &str) {
     if id.starts_with(menu_bar::HOST_COMMANDS) {
         if id == plugins::USE_ZERON_TEMPLATE {
@@ -1288,21 +947,10 @@ fn intro_window() -> WindowOptions {
     }
 }
 
-/// The glass under Zeron's window: the under-window blur alone, untinted
-/// (`plain`), which the theme's frost (`glass.tint`, Zeron's `glass` at
-/// 0.80) tints, on every platform. On Windows that's the acrylic accent's
-/// blur of what's behind the window (zgx #1495), gpui's `Blurred`, as the
-/// shipping app's: the frost values are that app's, made for it. The
-/// material's own backdrop there is Mica, which blurs nothing (solid under
-/// the frost); Acrylic, a transient material's, adds the system's tint
-/// under it and goes solid whenever the window isn't active. With
-/// Transparency effects off, plain glass goes solid (zgx #1496).
 fn zeron_glass() -> Glass {
     Glass::new(GlassMaterial::UnderWindowBackground).plain()
 }
 
-/// Zeron's window: an inset title bar over the colourless under-window
-/// blur, which the theme's `background` tints (the shipping app's glass).
 fn zeron_window(width: f64, height: f64) -> WindowOptions {
     WindowOptions {
         title: "Zeron".into(),
@@ -1311,17 +959,11 @@ fn zeron_window(width: f64, height: f64) -> WindowOptions {
         decorations: cfg!(target_os = "macos"),
         titlebar: Titlebar::Inset,
         glass: Some(zeron_glass()),
-        // (Windows: the caption buttons keep to the title row at any zoom,
-        // the bar's whole 38, as Zeron's: shell.rs
-        // `render_windows_caption_controls`, `Theme::TITLEBAR_HEIGHT`.)
         caption_height: Some(38.),
         ..Default::default()
     }
 }
 
-/// Setup: a fixed size, placed by the intro's hand-off (or the platform),
-/// on the glass as every window is; its frame (ds.Onboarding.Frame) covers
-/// it with its own colour when the app is opaque.
 fn onboarding_window() -> WindowOptions {
     WindowOptions {
         resizable: false,
@@ -1329,7 +971,6 @@ fn onboarding_window() -> WindowOptions {
     }
 }
 
-/// The main window: resizable, its frame kept across launches.
 fn main_window() -> WindowOptions {
     placed(WindowOptions {
         min_size: Some((760., 500.)),
@@ -1338,10 +979,6 @@ fn main_window() -> WindowOptions {
     })
 }
 
-/// A window put where `ZERON_ZGX_FRAME` says (`x,y,w,h,scale`: its corner
-/// and size in physical pixels, and the display's scale), its frame neither
-/// read from nor kept for the person's own window: scripts/smoke.sh's small
-/// corner window.
 fn placed(mut options: WindowOptions) -> WindowOptions {
     let Some(frame) = std::env::var("ZERON_ZGX_FRAME").ok() else {
         return options;
@@ -1367,10 +1004,6 @@ fn gallery_window() -> WindowOptions {
     }
 }
 
-/// The scripts: this folder's `ui/`, or `ZERON_ZGX_UI` (scripts/smoke.sh's
-/// frozen copy, which other saves under ui/ can't reload mid-run), or, in
-/// an installed Zeron app (the beta), the copy packaged with it (with
-/// `plugins-builtin` beside it).
 fn ui_dir() -> PathBuf {
     match dev::smoke_switch("ZERON_ZGX_UI") {
         Some(dir) if !dir.is_empty() => PathBuf::from(dir),
@@ -1378,10 +1011,6 @@ fn ui_dir() -> PathBuf {
     }
 }
 
-/// The packaged scripts of the install this executable runs from, if any:
-/// `Contents/Resources/ui` of a macOS bundle, `ui` beside it on Linux (the
-/// tarball's, scripts/package-linux.sh), `beta\<version>\ui` beside it on
-/// Windows (scripts/package-windows.ps1).
 fn bundled_ui() -> Option<PathBuf> {
     static BUNDLED: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
     BUNDLED
@@ -1400,7 +1029,6 @@ fn bundled_ui() -> Option<PathBuf> {
         .clone()
 }
 
-/// This version's own folder beside the executable on Windows.
 fn windows_version_files(dir: &std::path::Path) -> Option<PathBuf> {
     #[cfg(windows)]
     return Some(zeron_update::windows::version_files(dir, about::APP_VERSION));
@@ -1411,8 +1039,6 @@ fn windows_version_files(dir: &std::path::Path) -> Option<PathBuf> {
     }
 }
 
-/// Geist (the iOS app's, copied into `fonts/` so this folder builds on its
-/// own) for the interface, Instrument Serif (zeron.sh's) for display type.
 fn fonts() -> impl Iterator<Item = Result<FontData, Box<dyn std::error::Error>>> {
     [
         &include_bytes!("../fonts/Geist.ttf")[..],
@@ -1431,9 +1057,6 @@ fn fonts() -> impl Iterator<Item = Result<FontData, Box<dyn std::error::Error>>>
 
 #[cfg(test)]
 mod glass_tests {
-    /// The window's glass is the under-window blur alone on every
-    /// platform: on Windows, the acrylic accent's blur the shipping app's
-    /// frost was made for, not Mica, which blurs nothing.
     #[test]
     fn the_window_s_glass_is_plain_everywhere() {
         let glass = super::zeron_glass();
@@ -1444,8 +1067,6 @@ mod glass_tests {
 
 #[cfg(test)]
 mod welcome_tests {
-    /// Someone who'd finished setup gets it once; someone new, or mid-way through
-    /// their first setup, doesn't.
     #[test]
     fn the_welcome_is_for_who_had_finished_setup_and_only_once() {
         assert!(super::welcome_due(true, false));
@@ -1453,12 +1074,9 @@ mod welcome_tests {
         assert!(!super::welcome_due(false, false));
     }
 
-    /// Setup finished without an account opens the main window on the next
-    /// launch, as it does signed in; the intro is for whoever hasn't finished it.
     #[test]
     fn setup_finished_without_an_account_opens_the_main_window() {
         use super::{Opening, opening};
-        // (session, finished before, welcomed, onboarded here)
         assert_eq!(opening(false, false, false, true), Opening::Main);
         assert_eq!(opening(false, false, false, false), Opening::Intro);
         assert_eq!(opening(true, false, false, true), Opening::Main);

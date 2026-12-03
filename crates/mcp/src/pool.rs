@@ -1,9 +1,3 @@
-//! Shared wire types and trait for the engine-hosted external MCP client pool.
-//!
-//! `zeron-mcp` depends only on this narrow trait; the concrete pool lives in
-//! `zeron-engine` (`crates/engine/src/mcp_servers/pool.rs`) so all chats and
-//! stateless CLI invocations share one upstream connection per MCP server.
-
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
@@ -13,7 +7,6 @@ use std::sync::{Arc, Mutex};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// Boxed `Send` future returned by [`ExternalMcpPool`] methods.
 pub type PoolFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 
 #[derive(Default)]
@@ -23,21 +16,12 @@ struct RevocationState {
     hooks: HashMap<u64, Box<dyn FnOnce() + Send>>,
 }
 
-/// Synchronous revocation coordinator shared between a run's [`crate::http::Grant`]
-/// and downstream operations (queued stdio writes, live gateway upstream bodies).
-///
-/// [`Self::revoke`] runs synchronously inside `Grant::drop`, transitioning
-/// `revoked = true` under the state mutex (serializing against writer start
-/// transitions via [`Self::try_start_while_live`]) and immediately executing
-/// all registered cleanup hooks without waiting for Tokio abort polling.
 #[derive(Default)]
 pub struct GrantRevocation {
     revoked: AtomicBool,
     state: Mutex<RevocationState>,
 }
 
-/// RAII guard that removes a registered hook from [`GrantRevocation`] when an
-/// operation completes normally before revocation.
 pub struct RevocationHookGuard {
     revocation: Arc<GrantRevocation>,
     id: u64,
@@ -63,9 +47,6 @@ impl GrantRevocation {
         self.revoked.load(Ordering::Acquire)
     }
 
-    /// Register a synchronous cancellation hook invoked immediately on
-    /// [`Self::revoke`]. Returns `None` if already revoked (without invoking
-    /// `hook`, so callers can reject work before enqueuing).
     pub fn register(
         self: &Arc<Self>,
         hook: impl FnOnce() + Send + 'static,
@@ -86,10 +67,6 @@ impl GrantRevocation {
         })
     }
 
-    /// Serialize an irreversible start transition (e.g. a stdio writer moving a
-    /// queued frame to `WRITE_STARTED`) against [`Self::revoke`]. Returns
-    /// `false` if revocation already won; otherwise executes `transition` under
-    /// the revocation lock and returns its result.
     pub fn try_start_while_live(&self, transition: impl FnOnce() -> bool) -> bool {
         let st = self
             .state
@@ -101,8 +78,6 @@ impl GrantRevocation {
         transition()
     }
 
-    /// Mark revoked under the state mutex and synchronously run all registered
-    /// cancellation hooks.
     pub fn revoke(&self) {
         let hooks: Vec<Box<dyn FnOnce() + Send>> = {
             let mut st = self
@@ -122,21 +97,10 @@ impl GrantRevocation {
     }
 }
 
-/// Isolation scope for pooled external MCP server sessions.
-///
-/// The pool shares HTTP transport clients and read-only tool catalogs across
-/// chats, while stateful logical sessions (stdio child processes, legacy SSE
-/// streams, and HTTP sessions with `Mcp-Session-Id`) are scoped per chat so
-/// unrelated chats never collide on browser tabs, DB transactions, or working
-/// directories.
 #[derive(Clone, Default)]
 pub struct SessionScope {
-    /// Originating chat id (`None` for standalone terminal CLI sessions).
     pub chat_id: Option<String>,
-    /// Trusted workspace working directory for launching pooled stdio servers.
     pub cwd: Option<String>,
-    /// Synchronous revocation handle of the calling grant, when invoked under a
-    /// run grant (serialized against stdio writer start transitions).
     pub revocation: Option<Arc<GrantRevocation>>,
 }
 
@@ -185,7 +149,6 @@ impl SessionScope {
         }
     }
 
-    /// Stable slot partition key for stateful upstream sessions.
     pub fn partition_key(&self) -> &str {
         self.chat_id
             .as_deref()
@@ -194,7 +157,6 @@ impl SessionScope {
     }
 }
 
-/// Summary of one configured external MCP server in the pool.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct PooledServerInfo {
@@ -212,7 +174,6 @@ pub struct PooledServerInfo {
     pub error: Option<String>,
 }
 
-/// Compact one-line summary of one external MCP tool (for low-token discovery).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct PooledToolSummary {
@@ -221,7 +182,6 @@ pub struct PooledToolSummary {
     pub description: String,
 }
 
-/// Full schema for one external MCP tool (fetched on demand right before calling).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct PooledToolSchema {
@@ -231,7 +191,6 @@ pub struct PooledToolSchema {
     pub input_schema: Value,
 }
 
-/// Result of executing one tool on a pooled external MCP server.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct PooledCallResult {
@@ -242,8 +201,6 @@ pub struct PooledCallResult {
     pub is_error: bool,
 }
 
-/// Collapse a multi-line MCP tool description into a compact single-line
-/// summary bounded at `max_chars` characters.
 pub fn summarize_description(raw: &str, max_chars: usize) -> String {
     let first_line = raw
         .lines()
@@ -275,17 +232,11 @@ pub fn summarize_description(raw: &str, max_chars: usize) -> String {
     collapsed.trim_end().to_owned()
 }
 
-/// Engine-hosted pool of shared upstream external MCP server clients.
 pub trait ExternalMcpPool: Send + Sync {
-    /// Snapshot of configured external MCP servers (enabled or not, ready or not).
     fn list_servers(&self) -> PoolFuture<Vec<PooledServerInfo>>;
 
-    /// Synchronous snapshot of agent names for enabled, ready external servers
-    /// (used to build compact `initialize` / `server/discover` instructions).
     fn ready_server_names(&self) -> Vec<String>;
 
-    /// List tools across one server (or every ready server when `server` is
-    /// `None`), optionally filtered by case-insensitive `search`.
     fn list_tools(
         &self,
         scope: &SessionScope,
@@ -294,7 +245,6 @@ pub trait ExternalMcpPool: Send + Sync {
         refresh: bool,
     ) -> PoolFuture<Result<Vec<PooledToolSummary>, String>>;
 
-    /// Retrieve the full description and JSON input schema for one tool.
     fn tool_schema(
         &self,
         scope: &SessionScope,
@@ -302,7 +252,6 @@ pub trait ExternalMcpPool: Send + Sync {
         tool: String,
     ) -> PoolFuture<Result<PooledToolSchema, String>>;
 
-    /// Execute `tool` on `server` with `arguments`.
     fn call_tool(
         &self,
         scope: &SessionScope,

@@ -1,6 +1,3 @@
-//! Synchronous pipe handles adapted by Tokio's blocking file I/O. These are not
-//! std::process::ChildStdout handles, whose public conversion requires overlapped
-//! handles. All local handles stay non-inheritable, including during launch.
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::windows::io::{BorrowedHandle, FromRawHandle, OwnedHandle};
@@ -56,7 +53,6 @@ impl Stdio {
                 if unsafe { CreatePipe(&mut read, &mut write, std::ptr::null(), 0) } == 0 {
                     return Err(io::Error::last_os_error());
                 }
-                // SAFETY: successful CreatePipe returns two newly owned handles.
                 let (read, write) = unsafe {
                     (
                         OwnedHandle::from_raw_handle(read),

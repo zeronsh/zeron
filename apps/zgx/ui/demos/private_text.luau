@@ -1,7 +1,3 @@
--- The gallery's Private text page: email addresses, hidden, blurred, for
--- screen sharing (Settings → General → Hide email addresses), each one shown
--- by a click. The switch here is the app's own setting.
-
 local ds = require("@ds")
 
 local PEOPLE = {

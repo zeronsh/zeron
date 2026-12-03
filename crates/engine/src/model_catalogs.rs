@@ -1,4 +1,3 @@
-//! Persist only successful live catalogs, partitioned by credential/binary context.
 use serde::{Deserialize, Serialize};
 use std::{
     path::{Path, PathBuf},
@@ -10,10 +9,6 @@ use zeron_harness::{
 };
 use zeron_proto::Model;
 
-/// The saved catalog's shape. 2: models name their provider (`provider`),
-/// and an agent's `<Provider> · <model>` label is split into the two; a
-/// catalog an older engine saved has neither, so it's fetched again rather
-/// than shown as it was.
 const SCHEMA: u32 = 3;
 
 #[derive(Serialize, Deserialize)]
@@ -79,8 +74,6 @@ fn unchanged(harness: &dyn Harness, context: &ModelContext) -> bool {
         .is_some_and(|now| now.hash == context.hash)
 }
 
-// Both the request and any background refresh retain the execution lease so
-// cancellation or an early disk-cache response cannot race a binary update.
 pub(crate) async fn list_with_lease(
     root: &Path,
     harness: Arc<dyn Harness>,
@@ -111,8 +104,6 @@ async fn list_inner(
     force: bool,
     lease: Option<Arc<tokio::sync::OwnedRwLockReadGuard<()>>>,
 ) -> Result<Vec<Model>, HarnessError> {
-    // Applied to what is served, never to what is saved: the disk copy stays
-    // the CLI's own answer, so a later list (or none) re-applies cleanly.
     let hosted = crate::hosted_models::HostedModels::shared(root);
     let overlay = |catalog: ModelCatalog, cli: Option<&str>| {
         let source = if catalog.source == "static" {
@@ -134,7 +125,6 @@ async fn list_inner(
     };
     let path = location(root, harness.as_ref(), &context);
     let disk = read(&path, &context);
-    // The refresh owns its lifetime; returning disk early must not cancel it.
     let mut refresh = tokio::spawn({
         let harness = harness.clone();
         let context = context.clone();
@@ -151,8 +141,6 @@ async fn list_inner(
                 let code = CatalogFailure::classify(error);
                 tracing::warn!(%code, %error, "Model discovery failed");
                 if !code.allows_stale() {
-                    // A revoked credential must not be resurrected from disk on
-                    // the next outage, even if its file contents did not change.
                     if let Err(error) = std::fs::remove_file(&path)
                         && error.kind() != std::io::ErrorKind::NotFound
                     {
@@ -170,9 +158,6 @@ async fn list_inner(
             result
         }
     });
-    // A kept catalog answers at once while the refresh runs on, unless the
-    // caller asked for this one (`force`: a sign-in just changed what the
-    // agent lists, and the kept one is the last account's).
     let result = if disk.is_some() && !force {
         tokio::time::timeout(Duration::from_millis(100), &mut refresh)
             .await
@@ -188,7 +173,6 @@ async fn list_inner(
     let catalog = match result {
         Some(Ok(Ok(catalog))) if !catalog.models.is_empty() => catalog,
         Some(Ok(Err(error))) if !CatalogFailure::classify(&error).allows_stale() => {
-            // Claude intentionally offers its manifest even while logged out.
             if harness.id() == zeron_proto::HarnessId::ClaudeCode
                 && CatalogFailure::classify(&error) == CatalogFailureCode::AuthRequired
             {
@@ -334,7 +318,6 @@ mod tests {
         probe.delay.store(true, SeqCst);
         let gate = Arc::new(tokio::sync::RwLock::new(()));
         let lease = Arc::new(gate.clone().read_owned().await);
-        // (Unforced: the kept catalog answers while the probe runs on.)
         list_with_lease(dir.path(), probe, false, Some(lease))
             .await
             .unwrap();
@@ -427,7 +410,6 @@ mod tests {
             models()
         );
         assert!(probe.forced.load(SeqCst));
-        // A fresh harness instance represents an engine restart (no memory cache).
         let restarted = Probe::new();
         restarted.fail.store(true, SeqCst);
         assert_eq!(
@@ -455,8 +437,6 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(250)).await;
         assert_eq!(read(&path, &context), Some(models()));
     }
-    /// Asked for this one (a sign-in just changed what the agent lists), a
-    /// slow probe is waited for: the kept catalog is the last account's.
     #[tokio::test]
     async fn a_forced_list_waits_for_the_probe_over_the_kept_one() {
         let dir = tempfile::tempdir().unwrap();

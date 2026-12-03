@@ -1,40 +1,15 @@
--- The main window's shell on its own, with sessions made up here and no
--- engine: what tests/shell_*.test.luau drive. The host's calls
--- (@account/sessions) are stubbed to change this data as the engine would;
--- `ui.command`s stand in for what the engine does on its own (a session
--- starting to work, finishing, renamed on another device, a new one
--- arriving, many at once). Here, beside app.luau, as a mounted script loads
--- modules from its own directory down.
-
 ui.theme.strict("warn")
 local ds = require("@ds")
 ds.setup()
--- Addresses plain to start (hiding is the app's default): the tests read
--- them, and private_text's turn hiding on themselves.
 ds.PrivateText.hidden:set(false)
 local sessions = require("@account/sessions")
--- (Its start as it is, a new chat: not the launch's jump to the latest
--- session, which its tests drive themselves.)
 require("@app/screens/shell/route").launched:set(true)
--- (The sidebar these tests were written on: grouped by project, Activity
--- off, empty projects listed. The app opens with Activity, by project then
--- device and no empty projects (tests/sidebar_defaults.test.luau); a test
--- of those views turns them on itself. Each set once, to what it stays: a
--- reload runs this again, and a value set and then changed back here moves
--- the sidebar still showing (its list crossfading out takes the keyboard
--- from its row before the reload can keep it there).)
 require("@app/screens/shell/activity").on:set(false)
 local sidebar_options = require("@app/screens/shell/sidebar").options
 sidebar_options.organize:set("project")
 sidebar_options.details.empty_projects:set(true)
 local actions = require("@screens/onboarding/actions")
 local store = require("@app/screens/chat/store")
--- The host's chats, as the engine has them: one record a chat (its session,
--- its messages, its reply streaming), shown by every view watching it: the
--- window's open chat (screens/chat/store) and each lane (a split's chats).
--- A test changes a chat by setting `fixture.chats` (`{ [id]: { session?,
--- messages?, draft? } }`); what's watched is kept in `split_lanes`. A chat
--- with no record shows its own words, "This is <id>", in a lane.
 local lanes = require("@app/screens/chat/lanes")
 local split_lanes = ui.state("split_lanes", {} :: { [string]: string })
 local fixture_chats = ui.shared("fixture.chats", {} :: { [string]: any })
@@ -43,8 +18,6 @@ local function project(view: any, id: string, lane: boolean)
 	local c = fixture_chats:peek()[id]
 	if not c then
 		if lane then
-			-- (Asked again for the chat it has, as a reload asks, it keeps
-			-- what it has, as the host does.)
 			local first = view.messages:peek()[1]
 			if not (first and first.id == `{id}-m`) then
 				view.messages:set({ { id = `{id}-m`, role = "assistant", text = `This is {id}` } })
@@ -63,7 +36,6 @@ stub_lanes.watch = function(slot: string, id: string?)
 		project(lanes.view(slot), id, true)
 	end
 end
--- (The window's open chat: in place of the store's, below.)
 local function open_store(id: string?)
 	open_chat:set(id or "")
 	if id then
@@ -82,8 +54,6 @@ ui.effect(function()
 		project(store, id, false)
 	end
 end)
--- Settings' host calls, answered as the host would (settings_stub.luau).
--- (Answered at once, as the host's calls do a beat later.)
 local function answered(value: any): any
 	return {
 		after = function(_, ok: (any) -> ())
@@ -93,8 +63,6 @@ local function answered(value: any): any
 		end,
 	}
 end
--- (A terminal's host and zgx's terminal, stood in for: an engine terminal
--- a number, its view a column saying which, as ui/panel_fixture's.)
 local tapi = require("@app/screens/panel/terminal_api") :: any
 local terms = ui.state("fixture_terms", 0)
 local term_sessions: { [string]: any } = {}
@@ -130,15 +98,10 @@ end
 tapi.view = function(props: any): Node
 	return ui.column { grow = 1, label = "Terminal", ui.text { `terminal {props.label}`, literal = true } }
 end
--- (Before Settings' stand-ins, which put theirs over these: the
--- registry's sign-in terminal, every other one as here.)
 require("./settings_stub")
 
--- No window chrome to restyle headless, and no chat to open (the chat
--- page's own fixture drives that).
 local stub_actions = actions :: any
 stub_actions.apply_scheme = function() end
--- (Its look set by hand, for captures in either scheme.)
 for _, scheme in { "light", "dark" } do
 	ui.command {
 		id = `fixture.{scheme}`,
@@ -150,11 +113,8 @@ for _, scheme in { "light", "dark" } do
 		end,
 	}
 end
--- (A headless host draws no WebP: a new chat on no picture.)
 local appearance = require("@app/screens/shell/appearance")
 appearance.wallpaper:set("none")
--- A wallpaper chosen, for what stands over a new chat's art (v2's
--- title-bar island): its picture needn't draw.
 ui.command {
 	id = "fixture.wallpaper",
 	title = "Fixture: a wallpaper",
@@ -164,8 +124,6 @@ ui.command {
 		appearance.choose("image")
 	end,
 }
--- The files pane's host calls (its own fixture drives them): a folder of
--- one file, a beat later, as the host settles.
 local files_api = require("@app/screens/files/api") :: any
 local function settle(value: any): any
 	return {
@@ -190,12 +148,10 @@ end
 files_api.read = function(): any
 	return settle({ text = "# Atlas", rev = "r1", kind = "text" })
 end
--- (Watching answers whether what was read is still current: nothing kept.)
 files_api.watch = function(): any
 	return settle(nil)
 end
 files_api.unwatch = function() end
--- (What's in the files: one line found, for anything.)
 files_api.search_content = function(): any
 	return settle({
 		matches = { { path = "README.md", line = 1, column = 3, text = "# Atlas", ranges = { { from = 2, to = 7 } } } },
@@ -203,7 +159,6 @@ files_api.search_content = function(): any
 		indexing = false,
 	})
 end
--- (The workspace's search: what's found for anything, best first.)
 files_api.search = function(): any
 	return settle({
 		{ path = "README.md", dir = false },
@@ -213,15 +168,11 @@ files_api.search = function(): any
 end
 local chat_store = store :: any
 for name, f in chat_store do
-	-- (A sent prompt's id is the store's own: its row is keyed by it.)
 	if type(f) == "function" and name ~= "new_id" then
 		chat_store[name] = function() end
 	end
 end
--- (Its open chat shown as the host's chats have it, above.)
 chat_store.open = open_store
--- A message sent, answered as the host would (taken); each kept in
--- `fixture_sent`, for a test to read.
 local sent = ui.state("fixture_sent", {} :: { any })
 chat_store.send = function(req: any): any
 	local now = table.clone(sent:peek())
@@ -245,7 +196,6 @@ local HOUR = 3600
 local DAY = 24 * HOUR
 local NOW = os.time()
 
--- The registry icons the app has heard of (src/agents.rs `agent_icons`).
 ui.shared("agent_icons", {} :: { [string]: string }):set({
 	["acp.factory-droid"] = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><path fill="currentColor" d="M8 1l2 5 5 2-5 2-2 5-2-5-5-2 5-2z"/></svg>',
 })
@@ -273,9 +223,7 @@ local model = {
 	places = { pinned = {}, sections = {} } :: any,
 }
 
--- (`fixture.sessions_loading`: an engine that hasn't answered yet, nothing heard.)
 local unheard = false
--- (`fixture.engine_offline`: no engine to ask, nothing heard.)
 local no_engine = false
 local function publish()
 	local chats = {}
@@ -300,7 +248,6 @@ local function publish()
 		places = { pinned = table.clone(model.places.pinned), sections = sections },
 		places_ready = true,
 		connection = (model :: any).connection,
-		-- Side chats, by their session (`side_chats`).
 		children = (model :: any).children,
 	} :: any)
 end
@@ -314,7 +261,6 @@ local function find(id: string): any
 	return nil
 end
 
--- What the shell asked of the host, in order (`calls`).
 local said: { string } = {}
 local calls = ui.state("calls", "")
 local function note(what: string)
@@ -322,12 +268,10 @@ local function note(what: string)
 	calls:set(table.concat(said, ","))
 end
 
--- An engine that answers a place when told (`hold_echo`, then `echo`).
 local holding = false
 local held: any = nil
 local stub = sessions :: any
 stub.place = function(p: any)
-	-- (The same places again is nothing: the host sends only changes.)
 	local before = model.places
 	local same = #before.pinned == #p.pinned and #before.sections == #p.sections
 	if same then
@@ -343,13 +287,10 @@ stub.place = function(p: any)
 		return
 	end
 	note(`place:{table.concat(p.pinned, "+")}`)
-	-- (Held: the engine answers when told, `echo`, as a real one answers a
-	-- beat later.)
 	if holding then
 		held = p
 		return
 	end
-	-- (A section's fold is the host's: kept.)
 	for _, s in p.sections do
 		for _, o in before.sections do
 			if o.id == s.id then
@@ -380,7 +321,6 @@ stub.unarchive = function(id: string)
 	end
 	publish()
 end
--- (`archived_delete_fails`: the host refuses those it names.)
 local refused: { [string]: boolean } = {}
 stub.delete = function(id: string): any
 	note(`delete:{id}`)
@@ -410,11 +350,9 @@ stub.delete = function(id: string): any
 		end,
 	}
 end
--- What a delete takes with it, as the host counts it (`tidy_side_chats`).
 stub.deleted_with = function(id: string): any
 	return settle(((model :: any).deleted_with or {})[id] or { subagents = 0, sides = 0 })
 end
--- (A link as the host makes it: its workspace hashed there.)
 stub.link = function(id: string): any
 	note(`link:{id}`)
 	return {
@@ -437,7 +375,6 @@ stub.rename = function(id: string, title: string)
 	find(id).title = title
 	publish()
 end
--- Sleep, as the engine keeps it: until a time (none, awake).
 stub.sleep = function(id: string, until_at: number?): any
 	note(`sleep:{id}:{tostring(until_at)}`)
 	local c = find(id)
@@ -452,8 +389,6 @@ stub.sleep = function(id: string, until_at: number?): any
 		end
 	end }
 end
--- Stop waiting: the processes it waited on no longer hold it; with nothing
--- else to wait on, its turn's end stands (finished, unseen).
 stub.stop_waiting = function(id: string): any
 	note(`stop_waiting:{id}`)
 	local c = find(id)
@@ -496,12 +431,7 @@ stub.rename_project = function(id: string, name: string)
 	end
 	publish()
 end
--- (`fixture.icons_outdated`: refused as an engine from before project
--- icons refuses it.)
 local icons_refused: string? = nil
--- Cloud's machines among the devices, as the engine lists them: two
--- sessions' (their platform, id and capability say Cloud's), never a device
--- to pick.
 ui.command {
 	id = "fixture.sessions_loading",
 	title = "Fixture: an engine that hasn't answered, no chats heard",
@@ -533,10 +463,6 @@ ui.command {
 		publish()
 	end,
 }
--- Cloud chats' machines, each with its own copy of the repository's
--- project (as the engine stamps them, one repository identity), as Wing's
--- beta.5 had them: zeronsh/zeron on three, acme/app on a fourth, and a
--- clone of zeronsh/zeron on this Mac too.
 ui.command {
 	id = "fixture.cloud_projects",
 	title = "Fixture: Cloud machines, each with a copy of a repository's project",
@@ -590,13 +516,7 @@ stub.set_project_icon = function(id: string, icon: any): any
 	}
 end
 
--- Adding a project (@account/projects), as the engine answers: each
--- device's home a folder of three (one a repository, one hidden), a drive,
--- and the project made arriving a beat after the answer, as the engine
--- tells the sessions.
 local projects_stub = require("@account/projects") :: any
--- How long the engine takes to answer (`fixture.slow_folders`: as a real
--- one listing a big folder, long enough for a page's loading rows to show).
 local answer_ms = 0
 ui.command {
 	id = "fixture.slow_folders",
@@ -639,8 +559,6 @@ projects_stub.folders = function(device: string, path: string?): any
 			},
 		})
 	end
-	-- (A system folder: one folder, and one a link to a folder, which the
-	-- engine lists as no folder.)
 	if at == "/var" then
 		return answer({
 			path = at,
@@ -648,7 +566,6 @@ projects_stub.folders = function(device: string, path: string?): any
 			entries = { { name = "folders", is_dir = true, is_repo = false }, { name = "run", is_dir = false, is_repo = false } },
 		})
 	end
-	-- (A drive with a project in it already.)
 	if at == "/work" then
 		return answer({ path = at, truncated = false, entries = { { name = "atlas", is_dir = true, is_repo = true } } })
 	end
@@ -658,8 +575,6 @@ projects_stub.drives = function(device: string): any
 	note(`drives:{device}`)
 	return answer({ { name = "Work", path = "/work" } })
 end
--- (Home's index: still scanning at a query's first ask, then two found,
--- one of them a folder Home lists already.)
 local searched: { [string]: number } = {}
 projects_stub.search_home = function(device: string, query: string): any
 	note(`search_home:{device}:{query}`)
@@ -686,7 +601,6 @@ projects_stub.clone = function(device: string, url: string, parent: string): any
 end
 local made = 0
 projects_stub.create = function(device: string, path: string, git: boolean, repo: string?): any
-	-- (A Cloud project's repository after it.)
 	note(`create:{device}:{path}:{tostring(git)}{if repo then `:{repo}` else ""}`)
 	made += 1
 	local id = `new{made}`
@@ -697,9 +611,6 @@ projects_stub.create = function(device: string, path: string, git: boolean, repo
 	end)
 	return answer(id)
 end
--- A project's icon (@account/projects): no repository artwork here (the
--- initials show), a picture's size as the host reads it, the upload
--- answered with an edge URL, and that URL's file the picture itself.
 local uploaded: { [string]: string } = {}
 projects_stub.artwork = function(_p: any, done: (string?) -> ())
 	ui.after(0, function()
@@ -708,7 +619,6 @@ projects_stub.artwork = function(_p: any, done: (string?) -> ())
 end
 projects_stub.picture_size = function(path: string): any
 	note(`picture_size:{path}`)
-	-- (The captures' photo, at its own size.)
 	if string.find(path, "plate-3-sunrise", 1, true) then
 		return answer({ w = 2100, h = 700 })
 	end
@@ -719,7 +629,6 @@ projects_stub.upload_icon = function(path: string, crop: any): any
 	if string.find(path, "offline", 1, true) then
 		return answer({ refused = { message = "offline" } })
 	end
-	-- (An edge without images of yours, as production's before its deploy.)
 	if string.find(path, "unavailable", 1, true) then
 		return answer({ refused = { message = "unavailable" } })
 	end
@@ -749,8 +658,6 @@ projects_stub.delete = function(id: string): any
 	publish()
 	return answer(nil)
 end
--- Settings → Devices' Remove and Projects' rename, as the engine answers:
--- this device and one online refused, in the host's words.
 stub.remove_device = function(id: string): any
 	note(`remove_device:{id}`)
 	for i, d in model.devices do
@@ -771,12 +678,10 @@ stub.rename_project_or_say = function(id: string, name: string): any
 	stub.rename_project(id, name)
 	return answer(nil)
 end
--- (Settings → Projects' Show in Finder.)
 files_api.reveal = function(target: any, path: string): any
 	note(`reveal:{target.space or target.chat or ""}:{target.root or ""}:{path}`)
 	return settle(nil)
 end
--- A session's turn stopped (Remove project stops those running first).
 stub.stop = function(id: string): any
 	note(`stop:{id}`)
 	local c = find(id)
@@ -797,7 +702,6 @@ ui.command {
 		publish()
 	end,
 }
--- Sessions running in projects: two of Atlas's, and Solo's only one.
 ui.command {
 	id = "fixture.running_projects",
 	title = "Fixture: Atlas busy twice, and Solo's one session running",
@@ -842,8 +746,6 @@ ui.command {
 		publish()
 	end,
 }
--- More computers, as a long-lived account has: an old laptop not seen in
--- weeks, and a desktop on today; and a project on each.
 ui.command {
 	id = "fixture.more_devices",
 	title = "Fixture: an old laptop and a desktop too",
@@ -865,9 +767,6 @@ ui.command {
 	end,
 }
 
--- What opens tabs in the panel, as plugins, links and the panel home do:
--- each its own tab (a PR from the GitHub plugin's board, a file, a page, a
--- terminal), named by a count.
 local opened_tabs = ui.state("fixture_opened_tabs", 0)
 local function panel_screen(): any
 	return require("@app/screens/panel")
@@ -900,8 +799,6 @@ for _, source in { "pr", "file", "url", "terminal" } do
 	}
 end
 
--- What changes on the engine's side.
--- The engine's Waiting: Write the docs ends its turn waiting on its tests.
 ui.command {
 	id = "wait_on_tests",
 	title = "Write the docs waits on its tests",
@@ -920,8 +817,6 @@ ui.command {
 		act.on:set(true)
 	end,
 }
--- Write the docs delegated, ended its turn and waits: two subagents, one on
--- another device.
 ui.command {
 	id = "delegate",
 	title = "Write the docs waits on its subagents",
@@ -936,7 +831,6 @@ ui.command {
 		publish()
 	end,
 }
--- One of them asks to be allowed something (the chat's host says which).
 ui.command {
 	id = "delegate_asks",
 	title = "A subagent of Write the docs asks for approval",
@@ -949,7 +843,6 @@ ui.command {
 		ui.shared("chat.asks", {} :: { [string]: string }):set({ k1 = "approval" })
 	end,
 }
--- Put to sleep for two hours and a minute (its corner: "3h").
 ui.command {
 	id = "sleep_a3",
 	title = "Tidy the tests sleeps",
@@ -957,7 +850,6 @@ ui.command {
 		stub.sleep("a3", os.time() + 2 * 3600 + 60)
 	end,
 }
--- Woken from sleep (its time came), not looked at since.
 ui.command {
 	id = "woke",
 	title = "Tidy the tests woke from sleep",
@@ -994,8 +886,6 @@ ui.command {
 		publish()
 	end,
 }
--- The engine's connection, as the host says it (`connection_<word>`:
--- unsaved, offline, reconnecting; `connection_fine`, healthy).
 for _, word in { "unsaved", "offline", "reconnecting", "fine" } do
 	ui.command {
 		id = `connection_{word}`,
@@ -1006,10 +896,6 @@ for _, word in { "unsaved", "offline", "reconnecting", "fine" } do
 		end,
 	}
 end
--- Archived over the days (Settings → Archived): 37, by when each last
--- moved (today, yesterday, this week, earlier; anchored to today's start,
--- so a run near midnight groups them the same), two on Cloud machines of
--- their own.
 local function day_start(at: number): number
 	local d = os.date("*t", at) :: any
 	d.hour, d.min, d.sec = 0, 0, 0
@@ -1050,7 +936,6 @@ ui.command {
 		publish()
 	end,
 }
--- One archived session, on a Cloud machine of its own.
 ui.command {
 	id = "archived_one_cloud",
 	title = "Archived: one session, on Cloud",
@@ -1067,7 +952,6 @@ ui.command {
 		publish()
 	end,
 }
--- Restored elsewhere (another device): the first archived session.
 ui.command {
 	id = "archived_restored_elsewhere",
 	title = "Archived: the first restored on another device",
@@ -1104,9 +988,6 @@ ui.command {
 		publish()
 	end,
 }
--- Thousands archived (Settings → Archived builds what it shows): `Chat <n>`,
--- each seventh with no project nor a device still known, so nothing under
--- its name. (Kept across a reload, as the host's sessions are.)
 local thousands = ui.state("fixture_archive_thousands", false)
 local function archive_thousands()
 	for i = 1, 2000 do
@@ -1134,7 +1015,6 @@ ui.command {
 		archive_thousands()
 	end,
 }
--- Subagents running under Fix the build (`subagents_<n>`).
 for _, n in { 0, 3, 120 } do
 	ui.command {
 		id = `subagents_{n}`,
@@ -1170,8 +1050,6 @@ ui.command {
 		publish()
 	end,
 }
--- A session on an agent from the ACP registry, named by its harness alone
--- (its icon among `agent_icons`).
 ui.command {
 	id = "registry_session",
 	title = "A session on Factory Droid",
@@ -1180,10 +1058,6 @@ ui.command {
 		publish()
 	end,
 }
--- A message in a chat that's running: the third most recent comes to the
--- top, as the engine's list says once a reply moves (src/slide_bench_tests.rs
--- sends one every two seconds). Its time by a count, not the clock, so every
--- run moves the same rows at the same frames.
 local messages = 0
 ui.command {
 	id = "message",
@@ -1222,10 +1096,6 @@ ui.command {
 		publish()
 	end,
 }
--- Five hundred repositories on this computer and fifteen hundred sessions in
--- them, three each on branches of their own (`r<i>-<k>`): fifty touched in
--- the last day, four hundred and fifty in the last fortnight, the rest
--- older (GitHub's watch at scale: examples_tests' github_scale).
 ui.command {
 	id = "scale",
 	title = "Five hundred repositories, fifteen hundred sessions",
@@ -1242,7 +1112,6 @@ ui.command {
 		publish()
 	end,
 }
--- One of them, out of sight and old, starts working (the active tier).
 ui.command {
 	id = "scale_work",
 	title = "An old session starts working",
@@ -1253,9 +1122,6 @@ ui.command {
 		publish()
 	end,
 }
--- A plugin's page open (route `plugin`, a page of its own with a panel of
--- its own; no plugin draws it here): its panel's width beside a session's
--- (tests/panel_widths).
 ui.command {
 	id = "plugin_page",
 	title = "A plugin's page",
@@ -1263,9 +1129,6 @@ ui.command {
 		require("@app/screens/shell/route").plugin_page("fixture", "board")
 	end,
 }
--- Six more projects on this computer, a session each, older than Atlas's (Proj 1
--- the newest): by device then project, MacBook Pro holds seven project
--- groups, its first five then "Show 2 more" (tests/sidebar_tree).
 ui.command {
 	id = "many_projects",
 	title = "Six more projects on this computer",
@@ -1277,10 +1140,6 @@ ui.command {
 		publish()
 	end,
 }
--- Three more projects on this computer: Cobalt and Dune with every session
--- archived (empty: folded into the sidebar's "2 empty projects"), and Ember,
--- just added, with none at all (not empty: a new chat is about to start
--- in it) (tests/sidebar_empty_projects).
 ui.command {
 	id = "empty_projects",
 	title = "Two projects with only archived sessions, one just added",
@@ -1293,8 +1152,6 @@ ui.command {
 		publish()
 	end,
 }
--- Sixty projects with every session archived (Gone 1…60): the fold opened
--- is a long run of headers, built only as they show.
 ui.command {
 	id = "many_empty_projects",
 	title = "Sixty projects with only archived sessions",
@@ -1306,8 +1163,6 @@ ui.command {
 		publish()
 	end,
 }
--- Links clicked in a chat: a pull request's, an issue's, another site's
--- (tests/plugin_links).
 for id, url in {
 	click_pr_link = "https://github.com/acme/atlas/pull/12/files",
 	click_issue_link = "https://github.com/acme/atlas/issues/12",
@@ -1321,7 +1176,6 @@ for id, url in {
 		end,
 	}
 end
--- Atlas cloned on the devbox too, with a session there (tests/sidebar_repository).
 ui.command {
 	id = "atlas_cloned_on_box",
 	title = "Atlas is cloned on devbox",
@@ -1336,7 +1190,6 @@ ui.command {
 		publish()
 	end,
 }
--- A chat beside each of the five, to compose tabs from (tests/session_tabs).
 ui.command {
 	id = "partner_chats",
 	title = "Five more chats",
@@ -1347,8 +1200,6 @@ ui.command {
 		publish()
 	end,
 }
--- Two chats' titles long enough that each one's tab is as wide as its title may
--- go (tests/session_tabs).
 ui.command {
 	id = "long_titles",
 	title = "Two chats with long titles",
@@ -1358,7 +1209,6 @@ ui.command {
 		publish()
 	end,
 }
--- A session starts in Cobalt (another device's, say): it has one again.
 ui.command {
 	id = "cobalt_arrives",
 	title = "A session starts in Cobalt",
@@ -1367,7 +1217,6 @@ ui.command {
 		publish()
 	end,
 }
--- Proj 6's session (its oldest group) asks you something.
 ui.command {
 	id = "proj6_asks",
 	title = "Work in Proj 6 waits on you",
@@ -1376,9 +1225,6 @@ ui.command {
 		publish()
 	end,
 }
--- Atlas on two devices: a session of it on devbox, so
--- by project then device Atlas holds two device groups (tests/
--- sidebar_tree).
 ui.command {
 	id = "atlas_on_box",
 	title = "Atlas has a session on devbox",
@@ -1387,9 +1233,6 @@ ui.command {
 		publish()
 	end,
 }
--- Atlas's folder on devbox too, a project of its own there (the same
--- repository on another computer): a new chat in Atlas on devbox starts in
--- it (tests/sidebar_device_new_chat).
 ui.command {
 	id = "atlas_twin_on_box",
 	title = "Atlas has a folder on devbox too",
@@ -1398,9 +1241,6 @@ ui.command {
 		publish()
 	end,
 }
--- Fix the build's side chats, on this computer as Tidy the tests is (no branch):
--- the panel home's rows to set beside the sidebar's (tests/
--- sidebar_panel_parity). One moved last and made first, one the other way.
 ui.command {
 	id = "side_chats",
 	title = "Fix the build has two side chats",
@@ -1414,10 +1254,6 @@ ui.command {
 		publish()
 	end,
 }
--- Tidy the tests' side chats, one with a side chat of its own, and a Cloud
--- delegate (a computer's chat keeps that one when it's deleted): what its
--- delete says goes with it, as the host counts it (tests/
--- sidebar_delete_children; the counting is src/sessions.rs `deleted_with`).
 ui.command {
 	id = "tidy_side_chats",
 	title = "Tidy the tests has three side chats",
@@ -1436,7 +1272,6 @@ ui.command {
 		publish()
 	end,
 }
--- And a subagent of its own besides.
 ui.command {
 	id = "tidy_subagent",
 	title = "Tidy the tests has a subagent",
@@ -1451,8 +1286,6 @@ ui.command {
 		publish()
 	end,
 }
--- Atlas crowded: six more sessions under its three, older than them
--- ("Atlas 1" the newest), so it shows its first five and "Show 4 more".
 ui.command {
 	id = "crowd_atlas",
 	title = "Six more sessions in Atlas",
@@ -1463,7 +1296,6 @@ ui.command {
 		publish()
 	end,
 }
--- Atlas's oldest asks you something (past its first five).
 ui.command {
 	id = "atlas_asks",
 	title = "Atlas 6 waits on you",
@@ -1480,9 +1312,6 @@ ui.command {
 		publish()
 	end,
 }
--- Atlas taller than the list: fifty more sessions under its three, older
--- than them, "Atlas 45" working among the last of them (far past the
--- list's foot, idle ones before it and after).
 ui.command {
 	id = "tall_atlas",
 	title = "Fifty more sessions in Atlas, one near its foot working",
@@ -1493,7 +1322,6 @@ ui.command {
 		publish()
 	end,
 }
--- Answer the review moves (Borealis, on devbox, the newest).
 ui.command {
 	id = "borealis_moves",
 	title = "Answer the review moves",
@@ -1502,7 +1330,6 @@ ui.command {
 		publish()
 	end,
 }
--- The chat page says what an agent asks (`chat.asks`): an approval.
 local asks = ui.shared("chat.asks", {} :: { [string]: string })
 ui.command {
 	id = "ask",
@@ -1513,9 +1340,6 @@ ui.command {
 		asks:set({ a2 = "approval" })
 	end,
 }
--- A plugin narrowing the sidebar (`sidebar.filter`): to working sessions,
--- and to nonsense (a plugin's mistake, read as none). The host names the
--- plugin allowed to (`sidebar.filter_by`), as src/plugins does.
 local sidebar_filter = ui.shared("sidebar.filter", nil :: any)
 local sidebar_filter_by = ui.shared("sidebar.filter_by", nil :: any)
 ui.command {
@@ -1533,7 +1357,6 @@ ui.command {
 		sidebar_filter:set({ statuses = "working", by = 7 })
 	end,
 }
--- The engine reconnecting: the sessions not there yet, then back.
 ui.command {
 	id = "reconnect",
 	title = "The sessions go loading, then arrive",
@@ -1542,7 +1365,6 @@ ui.command {
 		ui.after(0, publish)
 	end,
 }
--- Write the docs pinned (on another device).
 ui.command {
 	id = "pin",
 	title = "Write the docs pinned",
@@ -1551,7 +1373,6 @@ ui.command {
 		publish()
 	end,
 }
--- A section made, and folded on another device.
 ui.command {
 	id = "section",
 	title = "A section of yours",
@@ -1560,7 +1381,6 @@ ui.command {
 		publish()
 	end,
 }
--- A section named longer than the sidebar is wide.
 ui.command {
 	id = "long_section",
 	title = "A section with a long name",
@@ -1651,15 +1471,12 @@ ui.command {
 	end,
 }
 
--- Edit project, opened on each kind of icon, and projects wearing icons
--- of their own (an emoji, a picture), for captures.
 local function editor(): any
 	return require("@app/screens/shell/project_editor")
 end
 ui.command { id = "fixture.edit_project", title = "Fixture: edit project", menu = "Fixture", run = function()
 	editor().open("borealis")
 end }
--- (Each copy of Atlas after `atlas_cloned_on_box`: tests/project_default.)
 ui.command { id = "fixture.edit_project_atlas", title = "Fixture: edit Atlas", menu = "Fixture", run = function()
 	editor().open("atlas")
 end }
@@ -1693,16 +1510,12 @@ end }
 
 publish()
 
--- The plugins screen (what plugins ask of the shell: a tab in a panel, a
--- link), as the app loads it beside the shell: on for the tests that need
--- it (`shell_fixture.plugins`), so the rest stay as they are.
 local plugins_on = ui.state("shell_fixture.plugins", false)
 ui.effect(function()
 	if plugins_on:get() then
 		require("@app/screens/plugins")
 	end
 end)
--- The theme, for captures (as ui/chat_fixture.luau's).
 ui.command { id = "theme_light", title = "Light theme", run = function() ui.theme.follow_system(false); ui.theme.current:set("zeron-light") end }
 ui.command { id = "theme_dark", title = "Dark theme", run = function() ui.theme.follow_system(false); ui.theme.current:set("zeron-dark") end }
 local shell = require("@app/screens/shell")

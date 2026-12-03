@@ -1,5 +1,3 @@
-//! Durable composer references. Only canonical links created by completion are
-//! decoded; ordinary slash/dollar text remains ordinary prompt text.
 use serde::{Deserialize, Serialize};
 use std::ops::Range;
 
@@ -13,22 +11,18 @@ fn escape_label(label: &str) -> String {
         .replace('`', "\\`")
 }
 
-/// Native catalog entries may have no local skill file (for example plugin-provided commands).
 pub fn native_skill_identity(path: &str) -> bool {
     path.starts_with("opencode-skill:") || path.starts_with("harness-skill:")
 }
 
-/// Catalog names must survive canonical link decoding without changing identity.
 pub fn valid_invocation_name(name: &str) -> bool {
     !name.is_empty() && !name.chars().any(|c| c.is_control() || c.is_whitespace())
 }
 
-/// Spaces and Unicode are valid in local paths and native skill identities.
 pub fn valid_skill_path(path: &str) -> bool {
     !path.is_empty() && !path.chars().any(char::is_control)
 }
 
-/// Advertised native commands use the same grammar as selected skill commands.
 pub fn valid_skill_command_name(name: &str) -> bool {
     !name.is_empty()
         && name
@@ -50,7 +44,6 @@ pub struct Skill {
     pub path: String,
     pub description: String,
     pub enabled: bool,
-    /// A provider-advertised slash invocation for this skill, when available.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command: Option<SkillCommand>,
 }
@@ -93,8 +86,6 @@ impl Invocation {
         let label = escape_label(self.name());
         format!("[{}{label}]({INVOCATION_SCHEME}{payload})", self.prefix())
     }
-    /// Skills retain their selected identity as an ordinary Markdown file
-    /// reference. Commands stay in place so provider prefix semantics survive.
     pub fn prompt_text(&self) -> String {
         match self {
             Self::Command { name } => format!("/{name}"),
@@ -134,7 +125,6 @@ pub fn invocation_links(text: &str) -> Vec<(Range<usize>, Invocation)> {
             }
             _ => {}
         }
-        // Links in image alt text are descriptions, never active selections.
         if image_depth > 0 {
             continue;
         }
@@ -168,8 +158,6 @@ pub fn invocation_links(text: &str) -> Vec<(Range<usize>, Invocation)> {
             continue;
         }
         let canonical = invocation.link();
-        // Older transcripts did not escape label backticks. Accept an old
-        // token only when Markdown still identifies the complete link.
         let source = &text[start..end];
         if (canonical == source || canonical.replace("\\`", "`") == source)
             && links
@@ -182,9 +170,6 @@ pub fn invocation_links(text: &str) -> Vec<(Range<usize>, Invocation)> {
     links
 }
 
-/// Reject a provider-native skill when its canonical identity has no portable
-/// file behind it. File-backed skills remain usable as readable references on
-/// another harness; native-only catalog entries cannot be represented there.
 pub fn validate_harness_invocations(text: &str, harness: crate::HarnessId) -> Result<(), String> {
     for (_, invocation) in invocation_links(text) {
         if let Invocation::Skill {
@@ -204,10 +189,7 @@ pub fn validate_harness_invocations(text: &str, harness: crate::HarnessId) -> Re
     Ok(())
 }
 
-/// Keep selected skill identity intact until Codex builds native input blocks.
-/// Other providers receive readable Markdown and their advertised command text.
 pub fn harness_prompt(text: &str, harness: crate::HarnessId) -> String {
-    // Browser annotations become plain text blocks for every provider.
     let text = crate::annotation::annotation_prompt(&crate::file_mentions::file_mention_prompt(
         &crate::attachment_mentions::attachment_mention_prompt(
             &crate::chat_mentions::chat_mention_prompt(text),
@@ -229,8 +211,6 @@ pub fn harness_prompt(text: &str, harness: crate::HarnessId) -> String {
                     .trim_matches([' ', '\t', '\r', '\n'])
                     .is_empty() =>
             {
-                // The catalog supplies the provider's canonical command, regardless
-                // of whether the user selected the skill through $ or /.
                 result.push_str(&format!("/{}", command.name));
             }
             Invocation::Skill {
@@ -241,8 +221,6 @@ pub fn harness_prompt(text: &str, harness: crate::HarnessId) -> String {
                 result.push_str(&format!("Use the skill /{}", command.name));
             }
             Invocation::Skill { .. } => {
-                // Inline invocations and file-only providers need explicit intent;
-                // a dollar token by itself has no universal provider semantics.
                 result.push_str("Use the skill ");
                 result.push_str(&invocation.prompt_text());
             }
@@ -269,8 +247,6 @@ pub fn invocation_prompt(text: &str) -> String {
     result
 }
 
-/// Native commands allow leading blank lines and paragraph indentation, but
-/// indented code and non-ASCII whitespace remain ordinary prompt text.
 pub fn leading_command(text: &str) -> Option<(&str, &str)> {
     let trimmed = text.trim_start_matches([' ', '\t', '\r', '\n']);
     let indent = text[..text.len() - trimmed.len()]
@@ -583,7 +559,7 @@ mod tests {
     fn mixed_canonical_labels_preserve_all_ascii_punctuation() {
         for punctuation in (b'!'..=b'~').filter(u8::is_ascii_punctuation) {
             if punctuation == b'\\' || punctuation == b'/' {
-                continue; // A separator is not part of a local basename.
+                continue;
             }
             let punctuation = punctuation as char;
             let skill = skill(&format!("review{punctuation}ui"), "/repo/SKILL.md");

@@ -1,12 +1,6 @@
-//! The `zeron` binary answers with the shared command line (`zeron_cli`):
-//! every subcommand's help as the library renders it, and its version. The
-//! zgx interface runs the same checks against its own binary
-//! (apps/zgx/tests/cli.rs), so the two can't drift apart.
-
 use std::path::PathBuf;
 use std::process::Command;
 
-/// The binary under the name people type: clap names it after argv[0].
 fn zeron(dir: &std::path::Path) -> PathBuf {
     let link = dir.join("zeron");
     #[cfg(unix)]

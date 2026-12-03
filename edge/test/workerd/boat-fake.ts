@@ -1,20 +1,3 @@
-/**
- * A fake Boat API for the workerd tier, installed as Miniflare's
- * `outboundService` (it runs in Node, in the vitest process). Everything the
- * Worker, the CloudDevice DO and the Workflows fetch from `https://boat.test`
- * lands here; any other host fails loudly.
- *
- * Lifecycle: create → `provisioning`, which turns `idle` on the next GET;
- * stop → `archiving` → `archived` on the next GET; resume → `provisioning`.
- * Usage is a deterministic function of the queried window (`rate` billable
- * seconds per wall second), with `running` mirroring the machine state.
- *
- * Test controls (plain HTTP from inside the tests):
- *   GET  https://boat.test/__state            sandboxes + call log
- *   POST https://boat.test/__fail             {sandboxId?, op, status, code, message?, action?, times?}
- *   POST https://boat.test/__set              {sandboxId, rate?, state?, runningReads?, quiesceExit?, dataExpiredAt?, stoppedAt?, hydrated?, error?, healthReason?, stallResumes?}
- *   POST https://boat.test/__extra            {id, state, createdAt}: a sandbox nobody created via the API
- */
 import { Response, type Request } from "miniflare";
 
 interface FakeSandbox {
@@ -25,23 +8,15 @@ interface FakeSandbox {
   env: Record<string, string>;
   ttlSeconds: number | null;
   deleted: boolean;
-  /** Billable seconds per wall-clock second of a usage window. */
   rate: number;
-  /** Usage reads that still report `running: true` after a stop (meter lag). */
   runningReads: number;
-  /** Exit status of `zeron quiesce` (75 = the engine is busy). */
   quiesceExit?: number;
   dataExpiredAt?: string | null;
   stoppedAt?: string | null;
   hydrated?: boolean;
   error?: string | null;
   healthReason?: string | null;
-  /** As real Boat answers a resume that doesn't fit: accepted, then the sandbox
-   * reads `error` with this text. A resume on another type gets past it. */
   resumeFails?: string;
-  /** The next this-many resumes stick in `provisioning` (no command runs, the
-   * state never moves) until the sandbox is stopped: seen on real Boat for
-   * 7 to 11 minutes. */
   stallResumes?: number;
   stuck?: boolean;
 }
@@ -119,7 +94,6 @@ export const createBoatFake = () => {
     const text = request.method === "GET" || request.method === "HEAD" ? "" : await request.text();
     const body = text ? JSON.parse(text) : undefined;
 
-    // ── test controls ──
     if (url.pathname === "/__state") {
       return reply(200, { sandboxes: [...sandboxes.values()], calls });
     }
@@ -138,7 +112,6 @@ export const createBoatFake = () => {
       return reply(200, { ok: true });
     }
 
-    // ── the API ──
     if (request.headers.get("authorization") !== "Bearer test-boat-key") return error(401, "unauthorized");
     const path = url.pathname.replace(/^\/api\/v1/, "");
     const m = /^\/sandboxes(?:\/(bx_[a-z0-9]+))?(?:\/([a-z]+))?$/.exec(path);
@@ -214,7 +187,6 @@ export const createBoatFake = () => {
           return error(409, "sandbox_running_stop_first", "Stop it first.");
         }
         if (sandbox.resumeFails && (body?.type === undefined || body.type === sandbox.type)) {
-          // Seen on real Boat: asking again on the same type right after.
           if (sandbox.state === "error") return error(409, "resume_failed", "Agent resume already in progress");
           sandbox.state = "error";
           sandbox.error = sandbox.resumeFails;
@@ -233,12 +205,9 @@ export const createBoatFake = () => {
       case "POST commands": {
         if (sandbox.state === "error") return error(409, "sandbox_not_running", "No machine to run that on.");
         if (sandbox.stuck) return error(409, "sandbox_not_ready", "Sandbox is still provisioning.");
-        // Boat holds a command sent during start-up until the machine can run
-        // it, so one that ran means the machine is up.
         if (sandbox.state === "provisioning") sandbox.state = "idle";
         const quiesce = typeof body?.command === "string" && body.command.includes(" quiesce");
         const exitCode = quiesce ? (sandbox.quiesceExit ?? 0) : 0;
-        // As Boat answers a command that ran but failed: ok, not success.
         return reply(200, { ok: true, type: "command.finished", success: exitCode === 0, exitCode, stdout: "ok", stderr: exitCode === 0 ? "" : "busy: a turn is in flight", timedOut: false });
       }
       case "GET usage": {
