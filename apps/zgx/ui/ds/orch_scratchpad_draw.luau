@@ -27,6 +27,7 @@ local IconButton = require("@self/icon_button").IconButton
 local Sync = require("@self/orch_scratchpad_sync")
 local locale = require("@self/locale")
 local material = require("@self/material")
+local look = require("@self/look")
 
 local M = {}
 
@@ -396,14 +397,16 @@ local function smooth_path(pts: { Point }): any
 	return path:line(last.x, last.y)
 end
 
--- A label on the canvas: its lines centred on (`cx`, `cy`).
+-- A label on the canvas: its lines centred on (`cx`, `cy`). (Words here
+-- are in the interface's font, by its family: a canvas takes no token.)
 local function label(c: any, text: string, cx: number, cy: number, ink: string)
 	local lines = string.split(text, "\n")
 	local lh = LABEL * 1.3
 	local top = cy - (#lines * lh) / 2 + lh / 2
+	local font = look.interface_family()
 	for i, line in lines do
 		local y = top + (i - 1) * lh
-		c:text(line, cx, y, { size = LABEL, color = ink, align = "center", baseline = "middle" })
+		c:text(line, cx, y, { size = LABEL, font = font, color = ink, align = "center", baseline = "middle" })
 	end
 end
 
@@ -462,8 +465,9 @@ function M.draw_shape(c: any, s: Shape, hide_text: boolean?)
 		end
 	elseif s.kind == "text" then
 		local lines = string.split(text, "\n")
+		local font = look.interface_family()
 		for i, line in lines do
-			c:text(line, s.x or 0, (s.y or 0) + (i - 1) * LABEL * 1.3, { size = LABEL, color = ink, baseline = "top" })
+			c:text(line, s.x or 0, (s.y or 0) + (i - 1) * LABEL * 1.3, { size = LABEL, font = font, color = ink, baseline = "top" })
 		end
 	end
 end

@@ -37,6 +37,7 @@ local ContextUsage = require("@self/context_usage")
 local MachineHead = require("@self/orch_machine_head")
 local Ref = require("@self/orch_ref")
 local trace = require("@self/orch_perf_trace")
+local look = require("@self/look")
 
 local M = {}
 
@@ -489,6 +490,9 @@ M.View = ui.component(function(props: {
 			return if near and not lit then a * 0.18 else a
 		end
 		local dark = is_dark()
+		-- (Its words in the interface's font, measured in it too: a canvas
+		-- takes a family, not a token. Tracked: another font, drawn again.)
+		local font = look.interface_family()
 		local world = props.world()
 		local loads = world.loads or {}
 		local here = world.here
@@ -606,10 +610,11 @@ M.View = ui.component(function(props: {
 			return total
 		end
 
-		-- What the layout is made from: the view, the pointer, the theme, and
+		-- What the layout is made from: the view, the pointer, the theme and
+		-- its font (what the names are measured in), and
 		-- every mark (where, its name, its state) and machine (its kind, its
 		-- load). The same, the layout stands.
-		local key_parts: { any } = { w, h, v.x, v.y, z, over or "", layout_z, graph_gen, kit.ink("text.primary"), locale.s("ds.orch.map.idle"), here or "" }
+		local key_parts: { any } = { w, h, v.x, v.y, z, over or "", layout_z, graph_gen, kit.ink("text.primary"), locale.s("ds.orch.map.idle"), here or "", font }
 		for _, n in graph.nodes do
 			table.insert(key_parts, n.id)
 			table.insert(key_parts, n.x)
@@ -698,8 +703,8 @@ M.View = ui.component(function(props: {
 			-- name, its load), the rim broken behind it; at the top, else where
 			-- it clears what's round it.
 			local retab = false
-			local TAB_NAME = { size = 13.5, weight = 600 }
-			local TAB_LOAD = { size = 11, tabular = true }
+			local TAB_NAME = { size = 13.5, weight = 600, font = font }
+			local TAB_LOAD = { size = 11, tabular = true, font = font }
 			local TAB_H = 24
 			for _, n in graph.nodes do
 				if n.kind ~= "device" then
@@ -729,7 +734,7 @@ M.View = ui.component(function(props: {
 				-- zoom it was fitted at, so a person's zoom — a view's change,
 				-- not the web's — never moves anything.)
 				local was = ((n :: any).tab_w or 0) + ((n :: any).idle_w or 0)
-				;(n :: any).idle_w = if next(isl.members) == nil then c:measure_text(locale.s("ds.orch.map.idle"), { size = 11 }) / layout_z else 0
+				;(n :: any).idle_w = if next(isl.members) == nil then c:measure_text(locale.s("ds.orch.map.idle"), { size = 11, font = font }) / layout_z else 0
 				;(n :: any).tab_w = tw / layout_z
 				-- (A web opened where it settled had room for its tabs then:
 				-- their first measure moves nothing.)
@@ -1175,7 +1180,7 @@ M.View = ui.component(function(props: {
 			for _, n in graph.nodes do
 				if n.kind == "orchestrator" or n.kind == "brain" then
 					-- (Under the machines' names: lighter, so a machine leads.)
-					place(n, forms_of(n.title, 24), { size = 12.5, weight = 500, color = ink(if dark then 0.86 else 0.84, lit_of(n.id)) }, true, true)
+					place(n, forms_of(n.title, 24), { size = 12.5, weight = 500, font = font, color = ink(if dark then 0.86 else 0.84, lit_of(n.id)) }, true, true)
 				end
 			end
 			for pass = 1, 2 do
@@ -1252,7 +1257,7 @@ M.View = ui.component(function(props: {
 					local lit_here = near ~= nil and near[n.id] == true
 					if (pass == 1) == (busy or lit_here) then
 						local a = if busy then (if dark then 0.76 else 0.82) else (if dark then 0.52 else 0.64)
-						place(n, forms_of(n.title, 22), { size = 12, color = ink(a, lit_of(n.id)) }, busy or lit_here, lit_here)
+						place(n, forms_of(n.title, 22), { size = 12, font = font, color = ink(a, lit_of(n.id)) }, busy or lit_here, lit_here)
 					end
 				end
 			end
@@ -1709,18 +1714,18 @@ M.View = ui.component(function(props: {
 				c:circle(gx + 7, cy - 6, 2.5, kit.ink("zeron.tone.info.ink", dim(1, lit)))
 			end
 			local nx = x0 + 8 + 14 + 6
-			c:text(rim.title, nx, cy, { size = 13.5, weight = 600, color = ink(if dark then 0.95 else 0.9, lit), baseline = "middle" })
+			c:text(rim.title, nx, cy, { size = 13.5, weight = 600, font = font, color = ink(if dark then 0.95 else 0.9, lit), baseline = "middle" })
 			if rim.load ~= "" then
 				local l = (loads :: any)[rim.n.device or ""]
 				local f = if l and l.cpu then l.cpu else 0
 				-- (Its figure amber past 80%: the one sign a machine is full.)
 				local paint = if f > 0.8 then kit.ink(string.sub(ContextUsage.ink(f), 2), dim(0.9, lit)) else ink(if dark then 0.5 else 0.5, lit)
-				c:text(rim.load, nx + rim.name_w + 10, cy, { size = 11, tabular = true, color = paint, baseline = "middle" })
+				c:text(rim.load, nx + rim.name_w + 10, cy, { size = 11, tabular = true, font = font, color = paint, baseline = "middle" })
 			end
 			-- A machine with nothing at work says so, quietly, inside.
 			if rim.empty then
 				-- (One line: the island is sized for it.)
-				c:text(locale.s("ds.orch.map.idle"), rim.x, rim.y + 6, { size = 11, color = ink(if dark then 0.4 else 0.42, lit), align = "center", baseline = "middle" })
+				c:text(locale.s("ds.orch.map.idle"), rim.x, rim.y + 6, { size = 11, font = font, color = ink(if dark then 0.4 else 0.42, lit), align = "center", baseline = "middle" })
 			end
 		end
 		for _, l in labels do

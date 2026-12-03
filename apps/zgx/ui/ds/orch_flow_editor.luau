@@ -65,6 +65,7 @@ local badge = require("@self/badge")
 local Toolbar = require("@self/toolbar")
 local Sheet = require("@self/dialog").Sheet
 local Dialog = require("@self/dialog").Dialog
+local look = require("@self/look")
 
 local M = {}
 
@@ -426,6 +427,9 @@ M.Editor = ui.component(function(props: Props): Node
 		local ink = hue_ink()
 		local bad = faulty:get()
 		local r = run_now:get()
+		-- (Its words in the interface's font, and measured in it: a canvas
+		-- takes a family, not a token.)
+		local font = look.interface_family()
 		local at_id = if r and LIVE[r.state or ""] then r.at else nil
 		local done = (r and r.done) or {}
 		-- Connections first, under the cards.
@@ -454,10 +458,11 @@ M.Editor = ui.component(function(props: Props): Node
 				local label = edge_label(e)
 				if label then
 					local lx, ly = at(p, 0.5)
-					local tw = c:measure_text(label, { size = 11 })
+					local tw = c:measure_text(label, { size = 11, font = font })
 					c:fill(ui.path():rect(lx - tw / 2 - 6, ly - 9, tw + 12, 18, 9), "$background")
 					c:stroke(ui.path():rect(lx - tw / 2 - 6, ly - 9, tw + 12, 18, 9), color, 1)
-					c:text(label, lx - tw / 2, ly, { size = 11, color = if on then ink else "$text.secondary", baseline = "middle" })
+					local paint = if on then ink else "$text.secondary"
+					c:text(label, lx - tw / 2, ly, { size = 11, font = font, color = paint, baseline = "middle" })
 				end
 			end
 		end
@@ -480,26 +485,26 @@ M.Editor = ui.component(function(props: Props): Node
 			local tx = n.x + 38
 			local name = n.name
 			local room = W - 50
-			if c:measure_text(name, { size = 13 }) > room then
-				while #name > 1 and c:measure_text(name .. "…", { size = 13 }) > room do
+			if c:measure_text(name, { size = 13, font = font }) > room then
+				while #name > 1 and c:measure_text(name .. "…", { size = 13, font = font }) > room do
 					name = string.sub(name, 1, (utf8.offset(name, -1) or #name) - 1)
 				end
 				name ..= "…"
 			end
 			if h == H then
-				c:text(name, tx, n.y + 20, { size = 13, color = "$text.primary", baseline = "middle" })
-				c:text(model_line(n), tx, n.y + 38, { size = 11, color = "$text.secondary", baseline = "middle" })
+				c:text(name, tx, n.y + 20, { size = 13, font = font, color = "$text.primary", baseline = "middle" })
+				c:text(model_line(n), tx, n.y + 38, { size = 11, font = font, color = "$text.secondary", baseline = "middle" })
 				local brief = first_line(n.instructions)
 				local brief_room = W - 24
-				if c:measure_text(brief, { size = 11 }) > brief_room then
-					while #brief > 1 and c:measure_text(brief .. "…", { size = 11 }) > brief_room do
+				if c:measure_text(brief, { size = 11, font = font }) > brief_room then
+					while #brief > 1 and c:measure_text(brief .. "…", { size = 11, font = font }) > brief_room do
 						brief = string.sub(brief, 1, (utf8.offset(brief, -1) or #brief) - 1)
 					end
 					brief ..= "…"
 				end
-				c:text(brief, n.x + 12, n.y + 58, { size = 11, color = "$text.tertiary", baseline = "middle" })
+				c:text(brief, n.x + 12, n.y + 58, { size = 11, font = font, color = "$text.tertiary", baseline = "middle" })
 			else
-				c:text(name, tx, n.y + h / 2, { size = 13, color = "$text.primary", baseline = "middle" })
+				c:text(name, tx, n.y + h / 2, { size = 13, font = font, color = "$text.primary", baseline = "middle" })
 			end
 			-- The step a run is at, ringed (its hue; waiting on you, the
 			-- input's); a step it has done, ticked.

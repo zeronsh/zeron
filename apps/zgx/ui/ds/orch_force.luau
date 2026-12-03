@@ -37,6 +37,7 @@ local Visibility = require("@self/orch_map_visibility")
 local labels = require("@self/orch_force_labels")
 local draw = require("@self/orch_force_draw")
 local fpal = require("@self/orch_force_palette")
+local look = require("@self/look")
 
 local M = {}
 
@@ -247,6 +248,9 @@ local function name_opts(hub: boolean, k: number): any
 	o.size = (if hub then M_HUB.size else M_NAME.size) * k
 	return o
 end
+-- (Each drawn or measured in the interface's font: its `font` set as the
+-- field draws, halos and measures alike, so a name's box is its text's.)
+local FONTED: { any } = { T_NAME, T_HUB, T_FOLD, T_NAME_HALO, T_HUB_HALO, M_NAME_S, M_HUB_S }
 local DASH = { dash = { 4, 4 } }
 local ROUND = { cap = "round" :: "round", join = "round" :: "round" }
 
@@ -1010,6 +1014,26 @@ M.View = ui.component(function(props: {
 	local names_ms = 0
 	-- (Each text's width, kept: measured once.)
 	local name_widths: { [string]: number } = {}
+	-- The font the names are measured and drawn in: the interface's, read
+	-- as the field draws (so it draws again once one's chosen, or the
+	-- theme's changes). Another: every width measured again, every name
+	-- placed afresh.
+	local names_font: string? = nil
+	local function fonted()
+		local f = look.interface_family()
+		if f == names_font then
+			return
+		end
+		for _, t in FONTED do
+			t.font = f
+		end
+		if names_font ~= nil then
+			table.clear(name_widths)
+			table.clear(labs_by_id)
+			names_dirty = true
+		end
+		names_font = f
+	end
 	-- A slice of the threads' names (NAME_SLICE seconds); another frame for
 	-- the rest, till all are placed.
 	-- (Defined with the view, below.)
@@ -1281,6 +1305,7 @@ M.View = ui.component(function(props: {
 		end
 		local b = cull:get()
 		local still = settled:peek()
+		fonted()
 		make(c)
 		if names_dirty and made_version == version:peek() and settled:peek() and not names_job then
 			place_names(c)

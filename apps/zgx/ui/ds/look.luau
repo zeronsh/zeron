@@ -144,6 +144,20 @@ function M.code_family(): string
 	return if type(own) == "string" and own ~= "" then own else "mono"
 end
 
+-- The interface's family by its name, the same way: for a canvas's text,
+-- whose `font` is a family, never a `$token` (without one it's the
+-- system's sans-serif, not the interface's). Tracked: a canvas drawing
+-- with it draws again once it changes. (The one chosen read here, not
+-- through `ui.theme.get`: that's the theme's own, not the window's.)
+function M.interface_family(): string
+	local chosen = M.interface_font:get()
+	if chosen ~= "" then
+		return chosen
+	end
+	local own = ui.theme.get("font.sans")
+	return if type(own) == "string" and own ~= "" then own else "sans"
+end
+
 -- "Accent colour throughout" (Settings → Appearance): the accent in more
 -- places, as the shipping app has it: links, the working dot and its icon,
 -- a find's matches, @file tokens in the composer, and the conversation's

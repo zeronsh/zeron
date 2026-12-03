@@ -21,6 +21,7 @@ local locale = require("@self/locale")
 local hue = require("@self/orch_hue")
 local kit = require("@self/orch_map_kit")
 local MachineHead = require("@self/orch_machine_head")
+local look = require("@self/look")
 
 local TOP_H = 34
 local AXIS_H = 34
@@ -197,7 +198,9 @@ M.View = ui.component(function(props: {
 			c:line(x, axis_y, x, axis_y + (if is_major then 5 else 3), kit.ink("text.primary", if is_major then 0.3 else 0.16), 1)
 			if is_major then
 				local label = if ago_s == 0 then locale.s("ds.orch.map.now") else `−{ago_s // 60}m`
-				c:text(label, x, axis_y + 8, { size = 10, color = kit.ink("text.primary", 0.42), align = if ago_s == 0 then "end" else "center", baseline = "top", tabular = true })
+				-- (In the interface's font, a canvas's by its family: its
+				-- digits tabular, not mono.)
+				c:text(label, x, axis_y + 8, { size = 10, font = look.interface_family(), color = kit.ink("text.primary", 0.42), align = if ago_s == 0 then "end" else "center", baseline = "top", tabular = true })
 			end
 			t -= step
 		end
