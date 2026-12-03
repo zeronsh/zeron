@@ -1,7 +1,3 @@
-//! AcpHarness durability cases against `tests/fixtures/fake-hardened-acp.py`:
-//! stops the agent never settles, dialogs a stop must answer, crashes during
-//! the handshake, sign-in retries and session restore.
-
 #![cfg(unix)]
 
 use std::path::PathBuf;
@@ -62,7 +58,6 @@ struct Run {
     steer: mpsc::Sender<SteerMessage>,
     turn: TurnControl,
     _interrupt: CancellationToken,
-    /// Held so a question dialog stays open until the test drops it.
     _answers: mpsc::UnboundedReceiver<oneshot::Sender<Vec<zeron_proto::UserInputAnswer>>>,
 }
 
@@ -74,7 +69,6 @@ impl Run {
             .map(|event| event.expect("stream event"))
     }
 
-    /// Events up to and including the next Done.
     async fn until_done(&mut self) -> Vec<AgentEvent> {
         let mut events = Vec::new();
         loop {
@@ -98,7 +92,6 @@ impl Run {
     }
 }
 
-/// A run whose question dialogs are never answered by the user.
 async fn start(harness: &AcpHarness, req: RunRequest) -> Run {
     let (steer, steer_rx) = mpsc::channel(8);
     let (answer_tx, answers) = mpsc::unbounded_channel();
@@ -146,8 +139,6 @@ fn texts(events: &[AgentEvent]) -> Vec<String> {
         .collect()
 }
 
-/// An agent that never settles a stopped turn: the stop closes the turn
-/// Interrupted at its deadline and retires the process, ending the stream.
 #[tokio::test]
 async fn a_stop_the_agent_never_settles_closes_the_turn_at_its_deadline() {
     let harness = harness().with_stop_timeout(Duration::from_millis(500));
@@ -168,8 +159,6 @@ async fn a_stop_the_agent_never_settles_closes_the_turn_at_its_deadline() {
     );
 }
 
-/// ACP requires every pending permission request to be answered `cancelled`
-/// once the prompt is cancelled; the agent here waits on exactly that.
 #[tokio::test]
 async fn a_stop_answers_an_open_question_cancelled() {
     let mut run = start(&harness(), request("question")).await;
@@ -181,8 +170,6 @@ async fn a_stop_answers_an_open_question_cancelled() {
     assert_eq!(done_of(&events), (DoneStatus::Interrupted, None));
 }
 
-/// Grok's cancel carries the user gesture; the fixture settles a gesture-less
-/// cancel as a refusal. Its initialize asserts no client type is declared.
 #[tokio::test]
 async fn grok_cancel_carries_its_meta_and_initialize_names_no_client_type() {
     let mut run = start(&harness(), request("grok-meta")).await;
@@ -192,7 +179,6 @@ async fn grok_cancel_carries_its_meta_and_initialize_names_no_client_type() {
     assert_eq!(done_of(&events), (DoneStatus::Interrupted, None));
 }
 
-/// A config switch the agent never answers must not hold off a stop.
 #[tokio::test]
 async fn a_stop_gets_through_an_unanswered_config_switch() {
     let mut run = start(&harness(), request("config-hang")).await;
@@ -219,8 +205,6 @@ async fn a_stop_gets_through_an_unanswered_config_switch() {
     );
 }
 
-/// The adapter dies mid-handshake while a detached descendant holds stdout
-/// open: the crash surfaces at once, not after the 120s handshake bound.
 #[tokio::test]
 async fn a_crash_during_the_handshake_reports_without_waiting_for_eof() {
     let started = std::time::Instant::now();
@@ -238,8 +222,6 @@ async fn a_crash_during_the_handshake_reports_without_waiting_for_eof() {
     );
 }
 
-/// auth_required on session/new: the run authenticates with the agent's own
-/// default method once and retries.
 #[tokio::test]
 async fn auth_required_signs_in_with_the_default_method_and_retries() {
     let mut run = start(&harness(), request("auth")).await;
@@ -262,8 +244,6 @@ async fn a_terminal_only_sign_in_is_refused_with_a_clear_message() {
     );
 }
 
-/// An agent advertising session/resume but not loadSession is restored with
-/// resume, not a load it never offered.
 #[tokio::test]
 async fn resume_uses_the_advertised_restore_method() {
     let mut req = request("resume");
@@ -281,8 +261,6 @@ async fn resume_uses_the_advertised_restore_method() {
     assert_eq!(texts(&events), ["resumed old-session"]);
 }
 
-/// An agent advertising image prompts gets attachments as image blocks, on
-/// the first prompt and on later messages alike.
 #[tokio::test]
 async fn attachments_inline_as_image_blocks_when_advertised() {
     let dir = tempfile::tempdir().unwrap();
@@ -305,7 +283,6 @@ async fn attachments_inline_as_image_blocks_when_advertised() {
     assert_eq!(texts(&events), ["text image/png image/png"]);
 }
 
-/// Without the capability the prompt stays a single text block.
 #[tokio::test]
 async fn attachments_stay_path_refs_without_the_image_capability() {
     let dir = tempfile::tempdir().unwrap();

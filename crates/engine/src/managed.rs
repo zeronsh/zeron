@@ -1,22 +1,3 @@
-//! The desktop app's background engine: started by the app when nothing
-//! serves its port, it outlives the app's window — close or quit the app and
-//! sessions keep running — and shows up as its own process ("Zeron Engine"
-//! in Activity Monitor, `zeron-engine` elsewhere).
-//!
-//! It is started as a detached child of the app rather than through a
-//! service manager. On macOS that keeps privacy permissions (Files &
-//! Folders, Screen Recording, Microphone) attributed to the app, as they
-//! were with the in-process engine, and needs no background-item approval;
-//! everywhere it works the same way. Nothing restarts it behind the app's
-//! back: the app starts it again the next time it opens (or when its
-//! connection drops). After an app update it restarts into the new version
-//! once nothing is running — on macOS only while the app runs, by stopping
-//! so the app starts the new one as its child; elsewhere by relaunching
-//! itself. An update asked of it (`ApplyUpdate`, from any device) it carries
-//! out itself, app or no app: on macOS it stops, then becomes the new
-//! version in the same process. It only stops when it will, and if the new
-//! version still doesn't start it becomes the installed one again.
-
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::sync::Arc;
@@ -27,19 +8,13 @@ use zeron_rpc::{RpcError, RpcReply, RpcService, methods};
 
 use crate::{Engine, EngineConfig, InstanceLock, WorkspaceScope, deferred, desktop_notify};
 
-// Starting the engine helper is shared with the command line and the zgx
-// app, which don't link the engine (crates/launch).
 pub use zeron_launch::{
     APP_ENV, ENGINE_EXECUTABLES, ENGINE_SUBCOMMAND, MANAGED_ENV, app_path, engine_command,
     reap, spawn_detached,
 };
 
-/// How long a restarting engine waits for its predecessor to let go of the
-/// data directory.
 const HANDOFF: Duration = Duration::from_secs(60);
 
-/// Start the background engine for `config`, detached from the app
-/// ([`zeron_launch::launch`]).
 pub fn launch(config: &EngineConfig, app_exe: &Path) -> std::io::Result<Child> {
     zeron_launch::launch(
         &zeron_launch::LaunchConfig {
@@ -54,9 +29,6 @@ pub fn launch(config: &EngineConfig, app_exe: &Path) -> std::io::Result<Child> {
     )
 }
 
-/// IPC-only lifecycle control: `StopEngine` ends the background engine (the
-/// app's sign-out and workspace switches restart it on the new profile), and
-/// whether it outlives its app ([`crate::keep_running`]).
 struct ManagedRpc {
     inner: Arc<dyn RpcService>,
     stop_tx: tokio::sync::mpsc::UnboundedSender<()>,
@@ -87,8 +59,6 @@ impl ManagedRpc {
 impl RpcService for ManagedRpc {
     async fn handle(&self, method: &str, params: serde_json::Value) -> Result<RpcReply, RpcError> {
         use crate::keep_running as keep;
-        // This device's app (or command line) is here again after asking
-        // the engine to stop with it: it keeps running.
         if zeron_rpc::caller().is_local()
             && !matches!(method, methods::APP_QUITTING | methods::QUIT_CHECK)
             && self.quit.disarm()
@@ -98,7 +68,6 @@ impl RpcService for ManagedRpc {
         match method {
             methods::STOP_ENGINE => {
                 let stop_tx = self.stop_tx.clone();
-                // Let the reply reach the client before the server is aborted.
                 tokio::spawn(async move {
                     tokio::time::sleep(Duration::from_millis(500)).await;
                     let _ = stop_tx.send(());
@@ -132,7 +101,6 @@ impl RpcService for ManagedRpc {
                 if stop_work
                     && let (Some(sessions), Some(doc_host)) = (self.sessions().await, self.doc_host().await)
                 {
-                    // The person's own Stop, on each chat still working.
                     for chat in sessions.chats_with_work() {
                         match doc_host.queue_command(
                             &chat,
@@ -143,9 +111,6 @@ impl RpcService for ManagedRpc {
                         }
                     }
                 }
-                // A new chat's warm start is never work: it goes with the app
-                // (ended in the background: one waits out a login refresh in
-                // flight, which the app's quit must not).
                 if let Some(sessions) = self.sessions().await {
                     tokio::spawn(async move { sessions.warm_stop_all().await });
                 }
@@ -158,9 +123,6 @@ impl RpcService for ManagedRpc {
     }
 }
 
-/// Once the app quit with "Keep Zeron running after you quit" off
-/// ([`crate::keep_running`]): until nothing is pending (or there's no
-/// runtime to have any).
 async fn stop_after_quit(
     runtime: Arc<tokio::sync::Mutex<Option<crate::EngineRuntime>>>,
     quit: crate::keep_running::QuitWhenIdle,
@@ -182,8 +144,6 @@ async fn stop_after_quit(
     .await;
 }
 
-/// Take the data directory, waiting out a predecessor that is still
-/// draining (a restart into a new version starts the replacement first).
 async fn acquire_lock(data_dir: &Path) -> anyhow::Result<InstanceLock> {
     let deadline = std::time::Instant::now() + HANDOFF;
     loop {
@@ -195,10 +155,6 @@ async fn acquire_lock(data_dir: &Path) -> anyhow::Result<InstanceLock> {
     }
 }
 
-/// The executable a relaunch runs: this one's name where the installation
-/// now keeps it — not this process's own image, which an update leaves
-/// behind (a Linux install's previous version directory; Windows renames the
-/// running image aside).
 fn installed_executable(exe: &Path, install: &zeron_update::InstallKind) -> PathBuf {
     let name = exe.file_name().unwrap_or_default();
     match install {
@@ -212,12 +168,6 @@ fn installed_executable(exe: &Path, install: &zeron_update::InstallKind) -> Path
     }
 }
 
-/// The binary agents launch as their Zeron MCP server: this process's own
-/// image while it is still there, else the installation's current copy. An
-/// image an update replaced, or a sandbox moved aside, names a path the
-/// agent's next spawn of the server can't run (Linux even reports a deleted
-/// one as `"<path> (deleted)"`), and an agent whose server won't start has
-/// no Zeron tools for the rest of its session.
 pub(crate) fn mcp_executable() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     let raw = exe.to_string_lossy();
@@ -234,33 +184,15 @@ pub(crate) fn mcp_executable() -> Option<PathBuf> {
     installed.exists().then_some(installed)
 }
 
-/// Marker line identifying a Zeron-owned Unix CLI shim script.
 #[cfg(unix)]
 const UNIX_SHIM_HEADER: &str = "#!/bin/sh\n# zeron-managed-cli-shim\n";
-/// Marker line identifying a Zeron-owned Windows CLI shim script.
 #[cfg(any(windows, test))]
 const WINDOWS_CMD_HEADER: &str = "@echo off\r\n@rem zeron-managed-cli-shim\r\n";
-/// Marker header identifying a Zeron-owned Windows `zeron.exe` hardlink with
-/// SHA-256 content verification (`sha256=<hex>\ntarget=<path>\n`).
 #[cfg(any(windows, test))]
 const WINDOWS_EXE_MARKER_HEADER: &str = "zeron-managed-exe-v2\n";
-/// Legacy v1 marker header (`zeron-managed-exe-v1\n<target>\n`); only accepted
-/// for upgrade when kernel file identity proves `zeron.exe` is still a hardlink
-/// to `<target>`.
 #[cfg(any(windows, test))]
 const WINDOWS_EXE_MARKER_V1_HEADER: &str = "zeron-managed-exe-v1\n";
 
-/// Ensure `{data_dir}/cli-shim/zeron` (or a native `zeron.exe` / atomic
-/// `zeron.cmd` on Windows) launches the running engine executable
-/// (`mcp_executable`) and return `{data_dir}/cli-shim` so every agent shell can
-/// invoke `zeron mcp …` / `zeron tool …` directly on `PATH`, including inside
-/// macOS `.app` bundles where the engine binary is named `Zeron Engine`.
-///
-/// Uses an engine-owned `cli-shim` subdirectory, verifies destination ownership
-/// before replacing anything, writes atomically via a unique `create_new` temp
-/// file + rename, and on Unix writes a small exec wrapper script rather than a
-/// symlink (so directory walkers never follow into the host executable and an
-/// unexpected symlink is never overwritten).
 pub(crate) fn ensure_cli_shim(data_dir: &Path) -> Option<PathBuf> {
     let exe = mcp_executable()?;
     install_cli_shim_for(data_dir, &exe)
@@ -401,8 +333,6 @@ fn install_cli_shim_for(data_dir: &Path, exe: &Path) -> Option<PathBuf> {
     Some(bin_dir)
 }
 
-/// Acquire an exclusive OS lock file (`{bin_dir}/.zeron-shim.lock`) to
-/// serialize concurrent Zeron CLI shim installers across processes/threads.
 fn acquire_shim_install_lock(bin_dir: &Path) -> Option<std::fs::File> {
     let lock_path = bin_dir.join(".zeron-shim.lock");
     match std::fs::symlink_metadata(&lock_path) {
@@ -461,8 +391,6 @@ enum ExistingWindowsCmd {
     Unrecognized,
 }
 
-/// Open a regular (non-symlink) file for live verification and optional
-/// handle-based mutation without allowing concurrent writers on Windows.
 #[cfg(any(windows, test))]
 fn open_regular_for_verify(path: &Path, for_delete: bool) -> std::io::Result<std::fs::File> {
     let meta = std::fs::symlink_metadata(path)?;
@@ -504,9 +432,6 @@ fn open_regular_for_verify(path: &Path, for_delete: bool) -> std::io::Result<std
         } else {
             FILE_READ_DATA | FILE_READ_ATTRIBUTES
         };
-        // Omit `FILE_SHARE_WRITE` so no concurrent writer can mutate the file
-        // while we verify and operate on this handle; `FILE_FLAG_OPEN_REPARSE_POINT`
-        // prevents silently traversing a symlink/junction.
         opts.access_mode(access)
             .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
@@ -597,7 +522,6 @@ mod win_handle_ops {
     use std::os::windows::io::AsRawHandle as _;
     use std::path::Path;
 
-    // Win32 `FILE_INFO_BY_HANDLE_CLASS` values.
     const FILE_BASIC_INFO_CLASS: u32 = 0;
     const FILE_RENAME_INFO_CLASS: u32 = 3;
     const FILE_DISPOSITION_INFO_CLASS: u32 = 4;
@@ -698,9 +622,6 @@ mod win_handle_ops {
         Some((info.volume_serial_number, info.file_id))
     }
 
-    /// Mark an already-verified open handle for deletion on close without
-    /// looking up its pathname again. Uses POSIX-unlink semantics when
-    /// supported so the directory entry disappears immediately upon close.
     pub(super) fn dispose_open_handle(file: std::fs::File) -> bool {
         let mut ex = FileDispositionInfoEx {
             flags: FILE_DISPOSITION_DELETE | FILE_DISPOSITION_POSIX_SEMANTICS,
@@ -730,9 +651,6 @@ mod win_handle_ops {
         ok != 0
     }
 
-    /// Rename an already-verified open handle to `target` with
-    /// `ReplaceIfExists = FALSE` so no unrelated file at `target` can ever be
-    /// overwritten.
     pub(super) fn rename_open_handle_no_replace(file: &std::fs::File, target: &Path) -> bool {
         let wide: Vec<u16> = target.as_os_str().encode_wide().collect();
         if wide.is_empty() {
@@ -759,7 +677,7 @@ mod win_handle_ops {
         let base_ptr = storage.as_mut_ptr().cast::<u8>();
         unsafe {
             let hdr = base_ptr.cast::<FileRenameInfoHeader>();
-            (*hdr).flags = 0; // ReplaceIfExists = FALSE
+            (*hdr).flags = 0;
             (*hdr).root_directory = std::ptr::null_mut();
             (*hdr).file_name_length = name_len_u32;
             let dst_name = base_ptr.add(name_offset).cast::<u16>();
@@ -780,8 +698,6 @@ fn win_file_basic_attributes(file: &std::fs::File) -> Option<u32> {
     win_handle_ops::file_basic_attributes(file)
 }
 
-/// True iff two ALREADY-OPEN handles refer to the exact same underlying file on
-/// disk (keeping both handles live simultaneously across the comparison).
 #[cfg(any(windows, test))]
 fn same_open_file_identity(file_a: &std::fs::File, file_b: &std::fs::File) -> bool {
     #[cfg(unix)]
@@ -815,10 +731,6 @@ fn same_open_file_identity(file_a: &std::fs::File, file_b: &std::fs::File) -> bo
     }
 }
 
-/// True iff `a` and `b` are both regular (non-symlink) files referring to the
-/// exact same underlying file on disk. Both handles are kept open
-/// simultaneously while querying file identity so neither inode nor file ID can
-/// be recycled between opening `a` and `b`.
 #[cfg(any(windows, test))]
 fn same_file_identity(a: &Path, b: &Path) -> bool {
     let Ok(file_a) = open_regular_for_verify(a, false) else {
@@ -832,7 +744,6 @@ fn same_file_identity(a: &Path, b: &Path) -> bool {
     same
 }
 
-/// Remove an already-verified open handle without pathname TOCTOU.
 #[cfg(any(windows, test))]
 fn remove_verified_handle(file: std::fs::File, expected_path: &Path) -> bool {
     #[cfg(windows)]
@@ -853,8 +764,6 @@ fn remove_verified_handle(file: std::fs::File, expected_path: &Path) -> bool {
     }
 }
 
-/// Replace an already-verified managed `zeron.exe` handle with a hardlink to
-/// `new_exe` without ever deleting or overwriting a concurrently swapped file.
 #[cfg(any(windows, test))]
 fn replace_verified_windows_exe(
     bin_dir: &Path,
@@ -866,17 +775,13 @@ fn replace_verified_windows_exe(
     {
         let nonce = uuid::Uuid::new_v4().simple();
         let aside = bin_dir.join(format!(".zeron-old-{}-{nonce}.tmp", std::process::id()));
-        // 1. Move ONLY the verified open handle aside (no-replace).
         if !win_handle_ops::rename_open_handle_no_replace(&verified_old, &aside) {
             return false;
         }
-        // 2. Publish the new hardlink with no-replace semantics (fails if
-        //    anything raced into `exe_shim`).
         if std::fs::hard_link(new_exe, exe_shim).is_ok() {
             let _ = win_handle_ops::dispose_open_handle(verified_old);
             return true;
         }
-        // 3. Roll back the verified handle if hard_link failed.
         let _ = win_handle_ops::rename_open_handle_no_replace(&verified_old, exe_shim);
         false
     }
@@ -990,8 +895,6 @@ fn inspect_windows_exe_shim(
     let Some(actual_sha256) = hash_open_file_sha256_hex(&mut file) else {
         return ExistingWindowsExe::Unrecognized;
     };
-    // Self-heal an interrupted install where `zeron.exe` is already a hardlink
-    // to `current_exe`: compare both ALREADY-OPEN handles simultaneously.
     if let Ok(cur_file) = open_regular_for_verify(current_exe, false)
         && same_open_file_identity(&file, &cur_file)
     {
@@ -1013,9 +916,6 @@ fn inspect_windows_exe_shim(
                 already_current: false,
             }
         }
-        // Upgrade legitimate v1 shims ONLY when kernel file-identity across two
-        // simultaneously open handles proves `exe_shim` is still a hardlink to
-        // the recorded v1 target binary (rejecting any foreign binary).
         Some(WindowsExeMarker::V1 { target }) => {
             if let Ok(target_file) = open_regular_for_verify(Path::new(&target), false)
                 && same_open_file_identity(&file, &target_file)
@@ -1064,11 +964,6 @@ fn write_atomic_regular_file(bin_dir: &Path, prefix: &str, dest: &Path, content:
     true
 }
 
-/// Install a Zeron-owned Windows CLI shim (`zeron.exe` hardlink preferred,
-/// else atomic `zeron.cmd`) serialized under `.zeron-shim.lock`, verifying
-/// ownership through open non-write-shared handles, using handle-based
-/// mutation / no-replace publication, and declining CLI-only if an unrecognized
-/// `zeron.exe` would shadow `zeron.cmd`.
 #[cfg(any(windows, test))]
 fn install_windows_cli_shim(bin_dir: &Path, exe: &Path, is_real_zeron_exe: bool) -> bool {
     let Some(_install_lock) = acquire_shim_install_lock(bin_dir) else {
@@ -1079,9 +974,6 @@ fn install_windows_cli_shim(bin_dir: &Path, exe: &Path, is_real_zeron_exe: bool)
     let marker = bin_dir.join(".zeron-managed-exe");
 
     let exe_state = inspect_windows_exe_shim(&exe_shim, &marker, exe);
-    // On Windows PATHEXT resolves `.exe` ahead of `.cmd`. An unrecognized
-    // `zeron.exe` (or symlink/dir or missing/untrusted marker) cannot be
-    // replaced and would shadow any fallback `zeron.cmd` -> decline CLI-only.
     if matches!(exe_state, ExistingWindowsExe::Unrecognized) {
         tracing::warn!(
             path = %exe_shim.display(),
@@ -1091,7 +983,6 @@ fn install_windows_cli_shim(bin_dir: &Path, exe: &Path, is_real_zeron_exe: bool)
     }
 
     if is_real_zeron_exe {
-        // Also ensure marker itself isn't an unrecognized symlink/directory before writing it.
         let marker_safe = match std::fs::symlink_metadata(&marker) {
             Ok(meta) => meta.file_type().is_file(),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
@@ -1110,8 +1001,6 @@ fn install_windows_cli_shim(bin_dir: &Path, exe: &Path, is_real_zeron_exe: bool)
                     already_current: true,
                     ..
                 } => {
-                    // Already hardlinked to `exe` (verified via simultaneous open handles);
-                    // just ensure the clean v2 marker is published without mutating `zeron.exe`.
                     drop(file);
                     if !write_atomic_regular_file(
                         bin_dir,
@@ -1129,9 +1018,6 @@ fn install_windows_cli_shim(bin_dir: &Path, exe: &Path, is_real_zeron_exe: bool)
                     return true;
                 }
                 ExistingWindowsExe::Missing => {
-                    // Publish v2 marker first, then create `zeron.exe` with
-                    // no-replace `hard_link` so a concurrent foreign file can
-                    // never be overwritten.
                     if !write_atomic_regular_file(
                         bin_dir,
                         ".zeron-marker",
@@ -1153,9 +1039,6 @@ fn install_windows_cli_shim(bin_dir: &Path, exe: &Path, is_real_zeron_exe: bool)
                         return true;
                     }
                     let _ = std::fs::remove_file(&marker);
-                    // Fall through to `.cmd` ONLY if `zeron.exe` still doesn't exist
-                    // (e.g. cross-volume hardlink unsupported); if a foreign file
-                    // appeared (`AlreadyExists`), refuse immediately.
                     if std::fs::symlink_metadata(&exe_shim).is_ok() {
                         return false;
                     }
@@ -1165,9 +1048,6 @@ fn install_windows_cli_shim(bin_dir: &Path, exe: &Path, is_real_zeron_exe: bool)
                     sha256: previous_sha256,
                     already_current: false,
                 } => {
-                    // Crash-safe write-ahead marker publication using the SHA-256
-                    // already computed from `verified_old` (NEVER re-hashed by
-                    // pathname), followed by verified-handle replacement.
                     let staging_marker_body = if previous_sha256 != exe_sha256 {
                         format!(
                             "{WINDOWS_EXE_MARKER_HEADER}sha256={exe_sha256}\nprevious_sha256={previous_sha256}\ntarget={}\n",
@@ -1204,8 +1084,6 @@ fn install_windows_cli_shim(bin_dir: &Path, exe: &Path, is_real_zeron_exe: bool)
                         }
                         return true;
                     }
-                    // Replacement failed (e.g. cross-volume hardlink unsupported):
-                    // re-inspect before deciding whether `.cmd` fallback is safe.
                     let retry_state = inspect_windows_exe_shim(&exe_shim, &marker, exe);
                     return install_windows_cmd_fallback(bin_dir, exe, &exe_shim, &cmd_shim, &marker, retry_state);
                 }
@@ -1234,9 +1112,6 @@ fn install_windows_cmd_fallback(
     marker: &Path,
     exe_state: ExistingWindowsExe,
 ) -> bool {
-    // Fallback to managed `zeron.cmd`. If a previously managed `zeron.exe`
-    // exists, remove THAT EXACT verified handle first so it cannot shadow
-    // `zeron.cmd` and cannot unlink an unrelated file.
     match exe_state {
         ExistingWindowsExe::Unrecognized => return false,
         ExistingWindowsExe::Managed { file, .. } => {
@@ -1281,16 +1156,6 @@ fn install_windows_cmd_fallback(
     }
 }
 
-/// The app was moved to the Trash or uninstalled: once nothing is running,
-/// stop — an engine left running from a deleted app would keep the Trash
-/// from emptying ("in use") with no app left to quit it. Updates keep the
-/// installed path, so they never trigger this.
-///
-/// Told by file-system events on the installation (its folder and the one
-/// holding it), not by looking every half minute: they also tell the updater
-/// a newer version may be installed (`Updater::follow_installs`), so neither
-/// wakes the engine while nothing changes. Should the folders not be
-/// watched, it looks every half minute, as before.
 fn stop_when_uninstalled(
     runtime: &crate::EngineRuntime,
     stop: tokio::sync::mpsc::UnboundedSender<()>,
@@ -1307,7 +1172,6 @@ fn stop_when_uninstalled(
     let root = install_root(&install, &installed);
     tokio::spawn(async move {
         let (tx, mut changed) = tokio::sync::mpsc::unbounded_channel::<()>();
-        // (Held here: with no watch at all, waiting on `changed` still waits.)
         let _keep = tx.clone();
         let watched = match root.clone() {
             Some(root) => tokio::task::spawn_blocking(move || {
@@ -1338,9 +1202,6 @@ fn stop_when_uninstalled(
                     }
                 }
                 let gone = !installed.exists();
-                // Gone but busy, or unwatched: look again in a while (on the
-                // beat grid, with the sockets' pings: `zeron_sync::wake`).
-                // Watched and there: until the installation changes.
                 if gone || !live() {
                     tokio::select! {
                         () = tokio::time::sleep_until(zeron_sync::wake::next_beat(CHECK)) => {}
@@ -1349,7 +1210,6 @@ fn stop_when_uninstalled(
                 } else if changed.recv().await.is_none() {
                     return;
                 }
-                // A burst (a bundle replaced) is one look.
                 while let Ok(Some(())) =
                     tokio::time::timeout(Duration::from_millis(500), changed.recv()).await
                 {
@@ -1366,9 +1226,6 @@ fn stop_when_uninstalled(
     });
 }
 
-/// The folder an installation lives in (a macOS app's bundle, a managed
-/// install's root), whose changes (and its own going) say it was updated or
-/// removed.
 fn install_root(install: &zeron_update::InstallKind, installed: &Path) -> Option<PathBuf> {
     match install {
         zeron_update::InstallKind::Managed { app_root } => Some(app_root.clone()),
@@ -1377,15 +1234,6 @@ fn install_root(install: &zeron_update::InstallKind, installed: &Path) -> Option
     }
 }
 
-/// Whether the app that starts this engine runs now. On macOS an engine
-/// the app starts is its child and attributed to it — Keychain and privacy
-/// permissions included. One this engine relaunched itself (orphaned when
-/// this one exits) was found outside the user's Keychain after an update:
-/// Claude Code reported "Not logged in" and sign-ins failed until the app
-/// started the engine again. So on macOS a restart into a new version only
-/// happens while the app runs, and leaves the start to it (its reconnect
-/// starts the engine when the port goes quiet); until then this engine keeps
-/// serving — the running image outlives the update on disk.
 #[cfg(target_os = "macos")]
 fn app_starts_engine() -> bool {
     let Some(bundle) = std::env::var_os(APP_ENV).map(PathBuf::from) else {
@@ -1394,22 +1242,18 @@ fn app_starts_engine() -> bool {
     app_running(&bundle.join("Contents").join("MacOS"))
 }
 
-/// A process runs from `dir` (the bundle's `Contents/MacOS`) that isn't one
-/// of the engine's own executables: the app.
 #[cfg(target_os = "macos")]
 fn app_running(dir: &Path) -> bool {
     use std::os::unix::ffi::OsStrExt as _;
     let dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
     let mut pids = vec![0 as libc::pid_t; 8192];
     let bytes = (pids.len() * std::mem::size_of::<libc::pid_t>()) as libc::c_int;
-    // SAFETY: the buffer is `bytes` long; the call writes at most that.
     let count = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), bytes) };
     let mut path = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
     for &pid in pids.iter().take(count.max(0) as usize) {
         if pid <= 0 {
             continue;
         }
-        // SAFETY: `path` is PROC_PIDPATHINFO_MAXSIZE bytes, as the call needs.
         let len = unsafe { libc::proc_pidpath(pid, path.as_mut_ptr().cast(), path.len() as u32) };
         if len <= 0 {
             continue;
@@ -1426,8 +1270,6 @@ fn app_running(dir: &Path) -> bool {
     false
 }
 
-/// Relaunch this engine with its own arguments and environment; the new one
-/// waits for this one to release the data directory.
 fn relaunch_self() -> anyhow::Result<()> {
     let exe = installed_executable(&std::env::current_exe()?, &zeron_update::detect_install());
     let mut command = Command::new(exe);
@@ -1438,13 +1280,6 @@ fn relaunch_self() -> anyhow::Result<()> {
 }
 
 impl Engine {
-    /// Run as the desktop app's background engine until stopped: serves the
-    /// app over the IPC port at once (identity and sign-in before the profile
-    /// is open, so a session still picking an organization waits for the
-    /// app's onboarding instead of a terminal prompt), posts desktop banners,
-    /// and restarts into a newer installed version once nothing is running.
-    /// Ends on `StopEngine`, SIGTERM/ctrl-c, or — for a synced workspace —
-    /// sign-out, after draining.
     pub async fn run_managed(self) -> anyhow::Result<()> {
         let config = self.config;
         tracing::info!(data_dir = %config.data_dir.display(), port = config.ipc_port, "background engine starting");
@@ -1464,8 +1299,6 @@ impl Engine {
             runtime: engine.runtime.clone(),
             quit: quit.clone(),
         });
-        // The app is waiting on this port; bind as soon as the data dir is
-        // ours, retrying while a predecessor's listener closes.
         let server = {
             let deadline = std::time::Instant::now() + HANDOFF;
             loop {
@@ -1479,9 +1312,6 @@ impl Engine {
 
         let restart_stop = stop_tx.clone();
         let stopped_for_update = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        // macOS: the new version is only ever started by the app (see
-        // `app_starts_engine`), so the restart waits for the app to run and
-        // this engine keeps serving the old version until then.
         #[cfg(target_os = "macos")]
         zeron_update::set_managed_restart_ready(app_starts_engine);
         zeron_update::set_managed_restart(managed_restart(
@@ -1491,9 +1321,6 @@ impl Engine {
             stopped_for_update.clone(),
         ));
         let uninstalled_stop = stop_tx.clone();
-        // Signed in with no organization chosen, there's no profile to open
-        // (maybe for a long while), and so nothing a trial could migrate:
-        // answering on the port is all it can prove.
         if !engine.profile_is_resolved {
             crate::update_trial::commit_without_a_profile(&config);
         }
@@ -1514,8 +1341,6 @@ impl Engine {
         let mut auth_state = engine.auth.watch_state();
         let mut assembly = engine.state();
         let synced = engine.workspace_scope == WorkspaceScope::Synced;
-        // The stop came through `stop_rx` (a restart, `StopEngine`), not a
-        // signal or a sign-out: only then may an update bring it back.
         let mut stop_requested = false;
         let outcome = tokio::select! {
             result = crate::shutdown_signal() => result.map_err(anyhow::Error::from),
@@ -1530,7 +1355,6 @@ impl Engine {
             }
             _ = crate::wait_for_signed_out(&mut auth_state), if synced => {
                 tracing::info!("signed out; stopping the synced background engine");
-                // A brief reply window for the SignOut RPC itself.
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 Ok(())
             }
@@ -1544,23 +1368,12 @@ impl Engine {
         tracing::info!("background engine shutting down");
         server.abort();
         boot.abort();
-        // Before the data dir is released (with the runtime): no refresh may
-        // be mid-exchange when the next engine takes over the session file.
         engine.refresh_task.abort();
         engine.auth.quiesce_refresh(Duration::from_secs(10)).await;
         let runtime = engine.runtime.lock().await.take();
-        // The app signs out, then stops the engine: the StopEngine may land
-        // before the auth watcher does, so the runtime's shutdown decides
-        // revival from the auth state, not from the branch that fired.
         if let Some(runtime) = runtime {
             runtime.shutdown().await;
         }
-        // macOS: the engine never starts its successor as a new process, so an
-        // update asked of it happens here, in this one, with the data directory
-        // let go. Without an update this does nothing. (Elsewhere a relaunch has
-        // already started the process that does this on its way up.)
-        // Only a stop through `stop_rx` carries an update out: one by signal or
-        // sign-out stays a stop, and the next start settles any record.
         #[cfg(target_os = "macos")]
         {
             let booted = if stop_requested {
@@ -1568,10 +1381,6 @@ impl Engine {
             } else {
                 Ok(())
             };
-            // Still here after stopping for an update: nothing was handed over
-            // and, the app closed, nothing would start an engine again. Become
-            // the installed engine instead — the same process, so macOS still
-            // attributes it to the app.
             let for_update = stopped_for_update.load(std::sync::atomic::Ordering::SeqCst);
             if comes_back(for_update, stop_requested) {
                 if let Err(err) = &booted {
@@ -1593,15 +1402,6 @@ impl Engine {
     }
 }
 
-/// The restart the updater asks of the background engine, both for an
-/// `ApplyUpdate` (which records the update) and to follow a newer app the app
-/// installed itself (`SupersededRestart`; no record).
-///
-/// macOS, with an update in progress: once stopped this process becomes the
-/// new version itself (the `boot` after shutdown), app or no app. It stops
-/// only if it will; otherwise it refuses, and the update is reported failed
-/// with this engine still serving. With no update in progress: stop, and the
-/// app starts the newer engine as its child, as always. Elsewhere: relaunch.
 fn managed_restart(
     data_dir: PathBuf,
     exe: impl Fn() -> Option<PathBuf> + Send + Sync + 'static,
@@ -1617,9 +1417,6 @@ fn managed_restart(
                     exe.as_deref().is_some_and(|exe| step(&data_dir, exe))
                 };
                 if here(transaction::superseded_from) {
-                    // The app installed a newer version since the update was
-                    // asked for: follow it as below; the next start's boot
-                    // settles the record.
                     tracing::info!("restarting into a newer app: the app starts the new engine");
                 } else {
                     stop_for_update(here(transaction::starts_from))?;
@@ -1627,8 +1424,6 @@ fn managed_restart(
                     tracing::info!("restarting into the update: this engine becomes the new one");
                 }
             } else {
-                // Not flagged: the app starts the new engine, and a backstop
-                // here would race it for the data directory and the port.
                 tracing::info!("restarting into the update: the app starts the new engine");
             }
         } else {
@@ -1639,15 +1434,11 @@ fn managed_restart(
     }
 }
 
-/// After stopping for an update, whether this engine brings itself back
-/// rather than exit: only when it was that stop, not a signal or a sign-out
-/// that won the race.
 #[cfg(target_os = "macos")]
 fn comes_back(stopped_for_update: bool, stop_requested: bool) -> bool {
     stopped_for_update && stop_requested
 }
 
-/// Stop for an update only when this engine carries it out once stopped.
 fn stop_for_update(starts_here: bool) -> anyhow::Result<()> {
     anyhow::ensure!(
         starts_here,
@@ -1656,28 +1447,13 @@ fn stop_for_update(starts_here: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// What an engine does when an update it stopped for didn't start.
 #[cfg(target_os = "macos")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AfterFailedUpdate {
-    /// Become the installed engine.
     Exec,
-    /// Exit: another engine has the data directory or the update in hand.
     LeaveIt,
 }
 
-/// After an update this engine stopped for didn't start.
-///
-/// - The data directory is free: a request still waiting is failed (and
-///   checked to be) or the record is already finished, and this engine comes
-///   back. A trial or restore in progress belongs to another process: leave it.
-/// - It's held, stamped with this process's pid: this engine's own lock,
-///   kept by something of its core still alive after shutdown (flock is per
-///   open file, so it blocks its owner too). Come back without touching the
-///   record: the exec closes that close-on-exec file, freeing the lock, and
-///   the fresh start's boot carries the update out.
-/// - Held by another engine (the app started one, maybe mid-backup for this
-///   very update): that engine is up and the record is its business.
 #[cfg(target_os = "macos")]
 fn after_a_failed_update(data_dir: &Path) -> AfterFailedUpdate {
     use zeron_update::transaction::{self, Phase};
@@ -1711,16 +1487,12 @@ fn after_a_failed_update(data_dir: &Path) -> AfterFailedUpdate {
     after
 }
 
-/// The data directory's lock file names this process as its holder (every
-/// engine stamps its pid on taking the lock).
 #[cfg(target_os = "macos")]
 fn stamped_by_this_process(data_dir: &Path) -> bool {
     std::fs::read_to_string(data_dir.join("engine.lock"))
         .is_ok_and(|holder| holder.trim() == std::process::id().to_string())
 }
 
-/// Become the installed engine with the same arguments: the same process, so
-/// macOS still attributes it to the app. Returns only if that couldn't start.
 #[cfg(target_os = "macos")]
 fn exec_installed() -> std::io::Error {
     use std::os::unix::process::CommandExt as _;
@@ -1762,8 +1534,6 @@ mod tests {
         );
     }
 
-    /// `/Applications`-like folder with the installed `Zeron.app` at 1.0.0
-    /// (its engine executable included) and a data directory.
     #[cfg(target_os = "macos")]
     struct MacInstall {
         _root: tempfile::TempDir,
@@ -1791,7 +1561,6 @@ mod tests {
             Self { _root: root, data, bundle, engine }
         }
 
-        /// What `ApplyUpdate` records: 1.0.0 → 2.0.0, into a bundle beside.
         fn request_update(&self) {
             let incoming = self.bundle.with_file_name(".Zeron.app.new-next");
             std::fs::create_dir_all(incoming.join("Contents/MacOS")).unwrap();
@@ -1808,9 +1577,6 @@ mod tests {
             .unwrap();
         }
 
-        /// The background engine's restart, as the updater calls it, run from
-        /// `exe`: whether it went ahead, whether it stopped the engine, and
-        /// whether it flagged the stop as one for an update.
         fn restart_from(&self, exe: &Path) -> (bool, bool, bool) {
             let (stop, mut stopped) = tokio::sync::mpsc::unbounded_channel();
             let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1826,11 +1592,6 @@ mod tests {
         }
     }
 
-    /// The app installed a newer bundle itself ("Restart to update",
-    /// install-on-quit): no update record. The engine still stops for
-    /// `SupersededRestart`, unflagged, so the app starts the new engine — the
-    /// review of #1345 caught the gate refusing this, which left the new app
-    /// on the old engine after every local update.
     #[cfg(target_os = "macos")]
     #[test]
     fn a_newer_app_installed_by_the_app_still_stops_the_engine() {
@@ -1841,9 +1602,6 @@ mod tests {
         }
     }
 
-    /// `ApplyUpdate`, with this engine the installed one (from its bundle, or
-    /// from an earlier update's renamed incoming one): it stops, flagged, and
-    /// becomes the new version after shutdown.
     #[cfg(target_os = "macos")]
     #[test]
     fn an_update_this_engine_carries_out_stops_it_flagged() {
@@ -1855,8 +1613,6 @@ mod tests {
         }
     }
 
-    /// `ApplyUpdate` this engine wouldn't carry out once stopped (not the
-    /// installation's): it refuses and keeps serving, and the update fails.
     #[cfg(target_os = "macos")]
     #[test]
     fn an_update_this_engine_cant_start_never_stops_it() {
@@ -1868,9 +1624,6 @@ mod tests {
         assert!(refused.contains("kept running"), "{refused}");
     }
 
-    /// The backstop only touches the record with the data directory held:
-    /// another engine holding it (the app's, maybe backing up for this very
-    /// update) keeps the record, and this one doesn't come back over it.
     #[cfg(target_os = "macos")]
     #[test]
     fn the_backstop_leaves_another_engines_update_alone() {
@@ -1878,7 +1631,6 @@ mod tests {
         let install = MacInstall::new();
         install.request_update();
         let other = InstanceLock::acquire(&install.data).unwrap();
-        // Another engine's stamp (a lock held here stands in for its flock).
         std::fs::write(install.data.join("engine.lock"), "999999").unwrap();
         assert_eq!(after_a_failed_update(&install.data), AfterFailedUpdate::LeaveIt);
         assert_eq!(transaction::read(&install.data).unwrap().phase, Phase::Requested);
@@ -1887,10 +1639,6 @@ mod tests {
         assert_eq!(transaction::read(&install.data).unwrap().phase, Phase::Failed);
     }
 
-    /// Second review of #1345: the engine's own lock, still held after
-    /// shutdown by something of its core, blocks it like another engine's
-    /// (flock is per open file). It still comes back — the exec frees that
-    /// lock — and leaves the record for the fresh start to carry out.
     #[cfg(target_os = "macos")]
     #[test]
     fn a_leaked_lock_of_its_own_still_comes_back() {
@@ -1903,9 +1651,6 @@ mod tests {
         drop(leaked);
     }
 
-    /// A trial or restore under way belongs to another process (its
-    /// watchdog's to settle): the data directory free or not, it isn't
-    /// overwritten and this engine doesn't come back over it.
     #[cfg(target_os = "macos")]
     #[test]
     fn another_process_trial_is_left_alone() {
@@ -1926,10 +1671,6 @@ mod tests {
         }
     }
 
-    /// Second review of #1345: the app installed a newer version itself
-    /// while an update was recorded. Following it (`SupersededRestart`, which
-    /// doesn't try a version twice) must stop the engine, unflagged — the app
-    /// starts the new one and its boot settles the record.
     #[cfg(target_os = "macos")]
     #[test]
     fn a_newer_app_installed_during_an_update_still_stops_the_engine() {
@@ -1943,8 +1684,6 @@ mod tests {
         assert_eq!(install.restart_from(&install.engine), (true, true, false));
     }
 
-    /// A signal or a sign-out that wins the race against the update's own
-    /// stop is a stop: the engine doesn't bring itself back.
     #[cfg(target_os = "macos")]
     #[test]
     fn only_the_updates_own_stop_brings_it_back() {
@@ -1954,16 +1693,12 @@ mod tests {
         assert!(!comes_back(false, false));
     }
 
-    /// The app is found by where it runs from — its bundle's `Contents/MacOS`
-    /// — and never mistaken for the engine's own executables there.
     #[cfg(target_os = "macos")]
     #[test]
     fn the_running_app_is_found_in_its_bundle() {
         let dir = tempfile::tempdir().unwrap();
         let macos = dir.path().join("Bundle").join("Contents").join("MacOS");
         std::fs::create_dir_all(&macos).unwrap();
-        // A program of our own (copies of system binaries are killed on
-        // launch): it just waits.
         let source = dir.path().join("wait.c");
         std::fs::write(
             &source,
@@ -2014,10 +1749,8 @@ mod tests {
         assert!(body.starts_with(UNIX_SHIM_HEADER));
         assert!(body.contains("Zeron Engine"));
 
-        // Re-running with the same exe succeeds idempotently.
         assert_eq!(install_cli_shim_for(dir.path(), &fake_exe), Some(bin_dir.clone()));
 
-        // Replacing with an unrelated file must be refused without overwriting.
         std::fs::write(&shim, "#!/bin/sh\necho user-owned\n").unwrap();
         assert!(install_cli_shim_for(dir.path(), &fake_exe).is_none());
         assert_eq!(
@@ -2025,7 +1758,6 @@ mod tests {
             "#!/bin/sh\necho user-owned\n"
         );
 
-        // Replacing with a symlink must be refused without overwriting.
         std::fs::remove_file(&shim).unwrap();
         std::os::unix::fs::symlink(&fake_exe, &shim).unwrap();
         assert!(install_cli_shim_for(dir.path(), &fake_exe).is_none());
@@ -2044,7 +1776,6 @@ mod tests {
         let cmd_shim = bin_dir.join("zeron.cmd");
         let marker = bin_dir.join(".zeron-managed-exe");
 
-        // 1. Native hardlink install must NOT delete an unrelated user-owned `zeron.cmd`.
         std::fs::write(&cmd_shim, "@echo off\r\necho user-owned\r\n").unwrap();
         assert!(install_windows_cli_shim(&bin_dir, &fake_exe, true));
         assert!(exe_shim.is_file());
@@ -2059,12 +1790,10 @@ mod tests {
             "unrelated zeron.cmd must never be deleted"
         );
 
-        // 2. Managed `zeron.cmd` IS cleaned up when native `zeron.exe` succeeds.
         std::fs::write(&cmd_shim, format!("{WINDOWS_CMD_HEADER}\"old.exe\" %*\r\n")).unwrap();
         assert!(install_windows_cli_shim(&bin_dir, &fake_exe, true));
         assert!(!cmd_shim.exists(), "managed zeron.cmd should be removed");
 
-        // 3. Fallback to `.cmd` removes a previously managed `zeron.exe` so it won't shadow `.cmd`.
         assert!(install_windows_cli_shim(&bin_dir, &fake_exe, false));
         assert!(!exe_shim.exists(), "stale managed zeron.exe must not shadow zeron.cmd");
         assert!(
@@ -2073,8 +1802,6 @@ mod tests {
                 .starts_with(WINDOWS_CMD_HEADER)
         );
 
-        // 4. An unrecognized `zeron.exe` (missing or untrusted marker) must NOT be
-        //    overwritten AND must cause both native and `.cmd` fallback to decline.
         std::fs::remove_file(&cmd_shim).unwrap();
         std::fs::write(&exe_shim, b"foreign-exe").unwrap();
         std::fs::write(&marker, "not-a-valid-header\n").unwrap();
@@ -2083,7 +1810,6 @@ mod tests {
         assert_eq!(std::fs::read(&exe_shim).unwrap(), b"foreign-exe");
         assert!(!cmd_shim.exists(), "must not install shadowed zeron.cmd");
 
-        // 5. On Unix, a symlinked marker cannot forge ownership of `zeron.exe`.
         #[cfg(unix)]
         {
             let real_marker = dir.path().join("elsewhere-marker");
@@ -2099,16 +1825,11 @@ mod tests {
             assert_eq!(std::fs::read(&exe_shim).unwrap(), b"foreign-exe");
         }
 
-        // 6. Finding #22: replacing a previously managed `zeron.exe` with an
-        //    unrelated binary while leaving a valid v2 marker intact MUST be
-        //    rejected (SHA-256 mismatch) without overwriting `zeron.exe` or
-        //    writing a shadowed `zeron.cmd`.
         let _ = std::fs::remove_file(&exe_shim);
         let _ = std::fs::remove_file(&marker);
         let _ = std::fs::remove_file(&cmd_shim);
         assert!(install_windows_cli_shim(&bin_dir, &fake_exe, true));
         assert!(marker.is_file());
-        // Replace `zeron.exe` with unrelated bytes while leaving the valid marker untouched.
         std::fs::remove_file(&exe_shim).unwrap();
         std::fs::write(&exe_shim, b"MZ-unrelated-user-binary").unwrap();
         assert!(
@@ -2126,9 +1847,6 @@ mod tests {
         );
         assert!(!cmd_shim.exists(), "must not write shadowed zeron.cmd");
 
-        // 7. Finding #22 (Round 4): legitimate v1 hardlink shim upgrades cleanly
-        //    to v2 when file identity proves it is hardlinked to the v1 target,
-        //    while a foreign executable beside a v1 marker is still refused.
         let old_exe = dir.path().join("zeron-old.exe");
         let new_exe = dir.path().join("zeron-new.exe");
         std::fs::write(&old_exe, b"MZ-old-zeron-binary").unwrap();
@@ -2136,7 +1854,6 @@ mod tests {
         std::fs::remove_file(&exe_shim).unwrap();
         std::fs::remove_file(&marker).unwrap();
 
-        // 7a. Legitimate v1 hardlink to `old_exe` upgrades to `new_exe` + v2 marker.
         std::fs::hard_link(&old_exe, &exe_shim).unwrap();
         std::fs::write(
             &marker,
@@ -2155,7 +1872,6 @@ mod tests {
             "marker must be upgraded to v2"
         );
 
-        // 7b. Foreign binary (not hardlinked to `old_exe`) beside a v1 marker MUST be refused.
         std::fs::remove_file(&exe_shim).unwrap();
         std::fs::write(&exe_shim, b"MZ-foreign-beside-v1").unwrap();
         std::fs::write(
@@ -2169,10 +1885,6 @@ mod tests {
         );
         assert_eq!(std::fs::read(&exe_shim).unwrap(), b"MZ-foreign-beside-v1");
 
-        // 8. Interrupted install recovery:
-        //    8a. If `zeron.exe` is already hardlinked to `current_exe` (e.g. an
-        //        earlier build crashed after rename before writing the marker),
-        //        next launch recovers and writes the v2 marker.
         std::fs::remove_file(&exe_shim).unwrap();
         std::fs::remove_file(&marker).unwrap();
         std::fs::hard_link(&new_exe, &exe_shim).unwrap();
@@ -2193,9 +1905,6 @@ mod tests {
             "finalized v2 marker must drop previous_sha256"
         );
 
-        //    8b. Write-ahead staging marker recovers cleanly even if a THIRD
-        //        version launches next after a crash before or after rename,
-        //        while still refusing a foreign executable.
         let v3_exe = dir.path().join("zeron-v3.exe");
         std::fs::write(&v3_exe, b"MZ-v3-zeron-binary").unwrap();
         let old_sha = file_sha256_hex(&old_exe).unwrap();
@@ -2216,7 +1925,6 @@ mod tests {
         );
         assert!(same_file_identity(&exe_shim, &v3_exe));
 
-        // Foreign executable beside a staging marker is still refused.
         std::fs::remove_file(&exe_shim).unwrap();
         std::fs::write(&exe_shim, b"MZ-foreign-beside-staging").unwrap();
         std::fs::write(
@@ -2233,14 +1941,10 @@ mod tests {
         );
         assert_eq!(std::fs::read(&exe_shim).unwrap(), b"MZ-foreign-beside-staging");
 
-        // 9. Finding #8 (Round 6): verified handle refuses removal/replacement
-        //    if the file at `exe_shim` was concurrently swapped after inspection,
-        //    and concurrent installers serialize cleanly under `.zeron-shim.lock`.
         std::fs::remove_file(&exe_shim).unwrap();
         std::fs::remove_file(&marker).unwrap();
         assert!(install_windows_cli_shim(&bin_dir, &v3_exe, true));
         let verified_handle = open_regular_for_verify(&exe_shim, true).unwrap();
-        // Swap `exe_shim` to a foreign file while holding the old verified handle.
         let foreign_tmp = dir.path().join("foreign-swap.exe");
         std::fs::write(&foreign_tmp, b"MZ-swapped-foreign").unwrap();
         std::fs::rename(&foreign_tmp, &exe_shim).unwrap();

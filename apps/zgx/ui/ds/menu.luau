@@ -1,28 +1,3 @@
--- A menu's pieces: one row, heading, rule and group for every menu in
--- the app (the sidebar's view and section menus, the dropdown, the
--- composer's panels, the context menu), so they are one design.
---
--- A panel (`Menu.Panel`, the menus' glass) holds groups (`Menu.Group`:
--- its rows inset from the panel's edge, the list's gap between them, a
--- `heading` over them if it has one) with rules between them, edge to edge
--- (`Menu.Rule`). A row (`Menu.Row`) is compact and full width: a glyph in
--- its box (kept empty without one, so every name lines up), its name
--- (fading at its end if it runs long), and at its end its keys, a check
--- while it is on, or a chevron to a submenu.
---
---   Menu.Panel { w = 232,
---     Menu.Group { heading = "Sort",
---       Menu.Row { icon = "clock-circle", label = "Last updated", checked = by_updated, on_click = … },
---     },
---     Menu.Rule {},
---     Menu.Group { Menu.Row { icon = "trash-bin-minimalistic", label = "Delete", danger = true, on_click = … } },
---   }
---
--- A row washes under the pointer. A menu that moves a highlight with the
--- keys passes `lit` (a function) instead: the wash then follows it alone,
--- so the pointer's and the keys' never disagree. Other props go to the
--- row (its role, its handlers, a `bg` of its own).
-
 local Icon = require("@self/icon")
 local FadeText = require("@self/fade_text")
 local Kbd = require("@self/kbd")
@@ -32,13 +7,9 @@ local M = {}
 
 export type RowProps = {
 	icon: (Icon.Name | () -> Icon.Name)?,
-	-- In the glyph's place: anything a line high (a tile, a mark).
 	lead: Node?,
-	-- No glyph box at all (a menu with no glyphs anywhere).
 	bare: boolean?,
-	-- (A message, `ui.t`, too: its name and what it's called.)
 	label: (string | Message | () -> string)?,
-	-- A line under the name; the row grows to hold it.
 	description: (string | Message)?,
 	shortcut: string?,
 	checked: (State<boolean> | () -> boolean)?,
@@ -46,7 +17,6 @@ export type RowProps = {
 	danger: boolean?,
 	disabled: boolean?,
 	lit: (() -> boolean)?,
-	-- Anything else at the row's end, before its keys or check.
 	trail: { Node }?,
 	[any]: any,
 }
@@ -66,8 +36,6 @@ local OWN = {
 	trail = true,
 }
 
--- The box a row's glyph sits in (a tile's size): every name starts at the
--- same place, with a glyph or without.
 function M.glyph(name: Icon.Name | () -> Icon.Name, ink: string?): Node
 	return ui.div {
 		w = "$zeron.menu.glyph.box",
@@ -84,10 +52,8 @@ local function empty_glyph(): Node
 	return ui.div { w = "$zeron.menu.glyph.box", h = "$zeron.menu.glyph.box", shrink = 0 }
 end
 
--- A glyph's box, empty: a row without a glyph among rows with them.
 M.glyph_space = empty_glyph
 
--- A check at a row's end while `on`.
 function M.check(on: State<boolean> | () -> boolean): Node
 	return ui.div {
 		w = 14,
@@ -98,20 +64,14 @@ function M.check(on: State<boolean> | () -> boolean): Node
 	}
 end
 
--- A row's chevron to its submenu.
 function M.chevron(): Node
 	return ui.div { shrink = 0, color = "$text.tertiary", Icon { name = "alt-arrow-right", size = 14 } }
 end
 
--- A row's corner: concentric with the panel, through its edge and its
--- group's inset (the token ds/tokens makes of them).
 function M.row_radius(): string
 	return "$zeron.menu.row_radius"
 end
 
--- A row's look without its content: for a row built by hand (a
--- dropdown's trigger, a context menu's submenu item) that should still be
--- a menu row. `tall`: it grows past a row (a description under it).
 function M.look(props: { [any]: any }, tall: boolean?): { [any]: any }
 	props.w_full = true
 	props.px = "$space.2"
@@ -136,11 +96,6 @@ function M.look(props: { [any]: any }, tall: boolean?): { [any]: any }
 	return props
 end
 
--- What a `ui.menu_item` row needs to light as zgx's own items do, for a menu
--- with rows of its own look: one highlight, the keys' and the pointer's
--- alike (the row under the pointer takes the focus, so the keys go on from
--- it), a press on it. `lit` holds the lit row's place in the menu, `els` the
--- rows' elements; added to `props`, which it returns.
 function M.lights(props: { [any]: any }, i: number, lit: State<number>, els: { any }): { [any]: any }
 	local enabled = not props.disabled
 	props.bg = function()
@@ -164,8 +119,6 @@ function M.lights(props: { [any]: any }, i: number, lit: State<number>, els: { a
 	props.on_hover = function(inside: boolean)
 		if inside and enabled and els[i] then
 			els[i]:focus()
-			-- (Set here too: zgx skips this row's `on_focus`, its listener being
-			-- the one running.)
 			lit:set(i)
 		end
 	end
@@ -223,7 +176,6 @@ function M.Row(props: RowProps): Node
 	elseif not props.bare then
 		table.insert(p, empty_glyph())
 	end
-	-- Its name: the children given, or its label.
 	local own = 0
 	for i, c in ipairs(props :: any) do
 		own = i
@@ -267,10 +219,6 @@ function M.Row(props: RowProps): Node
 	return ui.row(p)
 end
 
--- A group's title, over its rows: small, quiet, a short row of its own so
--- the gap under it is the rows'. `first`: it opens its list, so it has no
--- room over it of its own (the list's inset is that room): the space over
--- a list's first line is its inset whatever that line is, as under its last.
 function M.Heading(props: { [any]: any }): Node
 	local first = props.first == true
 	return ui.row {
@@ -290,13 +238,10 @@ function M.Heading(props: { [any]: any }): Node
 	}
 end
 
--- A rule between groups, edge to edge (the groups inset themselves).
 function M.Rule(_props: { [any]: any }?): Node
 	return ui.div { h = 1, w_full = true, shrink = 0, bg = "$border.subtle", aria_hidden = true }
 end
 
--- A group of rows: inset from the panel's edge, the list's gap between
--- them, a `heading` over them if it has one.
 function M.Group(props: { heading: (string | Message)?, [any]: any }): Node
 	local p = table.clone(props) :: any
 	local heading = p.heading
@@ -313,16 +258,6 @@ function M.Group(props: { heading: (string | Message)?, [any]: any }): Node
 	return ui.column(p)
 end
 
--- A menu's list that scrolls: its lines (rows, headings) in a scroll inset
--- from the panel's edge as a group is, the list's gap between them. `h` is
--- the scroll's height, `M.list_height` of what it holds: its lines' own,
--- up to whole rows (a scroll isn't as tall as its content of itself), so
--- the space over the first line and under the last is the inset alone,
--- whatever it holds (a line, a full list scrolled, nothing at all).
--- `before`: lines over the scroll in the same inset (a heading, what an
--- empty or loading list says). `id` names the list; other props go to the
--- scroll (its role, its label, its `offset`: a list whose highlight the
--- keys move keeps it in view with `M.reveal`).
 function M.List(props: { lines: Node, h: any, before: { Node }?, [any]: any }): Node
 	local scroll: { [any]: any } = { w_full = true, overscroll = "contain" }
 	for k, v in props do
@@ -339,8 +274,6 @@ function M.List(props: { lines: Node, h: any, before: { Node }?, [any]: any }): 
 	return ui.column(col)
 end
 
--- A line's height there: a row's `row`, a heading's the theme's (a first
--- one's without the room over it).
 local function line_height(line: string, i: number, row: number): number
 	if line == "heading" then
 		local heading = (ui.theme.get("zeron.menu.heading") :: number?) or 24
@@ -353,10 +286,6 @@ local function list_gap(): number
 	return (ui.theme.get("zeron.list.gap") :: number?) or 2
 end
 
--- How tall a list's lines stand, up to its first `rows` rows (with the
--- headings among them): a list's scroll's height, whole rows and nothing
--- under them. `lines` in order, each `"heading"` or `"row"`; `row` a row's
--- height. (A first heading's as `M.Heading` lays it: no room over it.)
 function M.list_height(lines: { string }, rows: number, row: number): number
 	local h, n, any = 0, 0, false
 	local gap = list_gap()
@@ -376,12 +305,6 @@ function M.list_height(lines: { string }, rows: number, row: number): number
 	return h
 end
 
--- Scroll a list (its scroll's `offset`) as little as brings its line `at`
--- into view whole, with the heading over it if one is (going up, a
--- section's first row shows under its name). `lines`, `rows` and `row` as
--- `M.list_height` takes them: the view is the height it gives. A list the
--- keys move a highlight through calls it as they move it (not as the
--- pointer does: a row it's over is in view, and the wheel is its own).
 function M.reveal(offset: State<number>, lines: { string }, at: number, rows: number, row: number)
 	if not lines[at] then
 		return
@@ -399,7 +322,6 @@ function M.reveal(offset: State<number>, lines: { string }, at: number, rows: nu
 		y += line_height(lines[i], i, row)
 	end
 	local view = M.list_height(lines, rows, row)
-	-- (A heading and its row taller than the view: the row.)
 	top = math.max(top, y - view)
 	local o = offset:peek()
 	if top < o then
@@ -409,7 +331,6 @@ function M.reveal(offset: State<number>, lines: { string }, at: number, rows: nu
 	end
 end
 
--- A panel of the menus' glass, its groups and rules edge to edge.
 function M.Panel(props: ContainerProps): Node
 	local p = table.clone(props)
 	p.p = p.p or 0
@@ -418,21 +339,12 @@ function M.Panel(props: ContainerProps): Node
 	return ui.column(p)
 end
 
--- The panel's props for zgx's own popovers (`ui.popover`, `ui.submenu`):
--- the glass and the edge-to-edge layout, added to `props`.
 function M.panel(props: { [any]: any }): { [any]: any }
 	props.p = props.p or 0
 	props.gap = props.gap or 0
 	return glass.style(props, "menu")
 end
 
--- Submenu hover-intent corridor (safe polygon):
--- How long the pointer may cross sibling triggers or parent rows toward an
--- open submenu before the hovered row takes over (or the submenu closes),
--- the short grace for crossing the gap when not tracking a corridor, how far
--- past the submenu's edges the corridor reaches, the apex half-band that
--- absorbs slight wrist curvature without delaying straight vertical moves,
--- and the horizontal step that counts as advancing or reversing.
 local CORRIDOR_GRACE = 300
 local CORRIDOR_CLOSE = 150
 local CORRIDOR_SLACK = 12
@@ -468,11 +380,6 @@ export type Corridor = {
 	cleanup: (self: Corridor) -> (),
 }
 
--- Whether the pointer at `p`, having last moved on the open submenu's trigger
--- at `o`, is still heading for the submenu `b` (`left`: opened to its left):
--- inside the trapezoid from `[o.y - CORRIDOR_APEX, o.y + CORRIDOR_APEX]` at
--- `o.x` to `[b.y - CORRIDOR_SLACK, b.y + b.height + CORRIDOR_SLACK]` at `b`'s
--- near edge. Straight vertical moves (`advance <= 0`) immediately return false.
 function M.toward(o: Point, p: Point, b: Element, left: boolean): boolean
 	local bx, by, bw, bh = b.x, b.y, b.width, b.height
 	if not (bx and by and bw and bh) then
@@ -493,10 +400,6 @@ function M.toward(o: Point, p: Point, b: Element, left: boolean): boolean
 	return p.y >= top and p.y <= bottom
 end
 
--- Coordinates a parent panel's hover-opened submenus so moving diagonally
--- from an active trigger toward its open submenu across sibling triggers,
--- parent rows, or the gap between panels keeps the submenu open, while
--- straight-down moves, reversals, or pauses hand over promptly.
 function M.corridor(): Corridor
 	local items: { CorridorItem } = {}
 	local active: CorridorItem? = nil
@@ -669,8 +572,6 @@ function M.corridor(): Corridor
 			activate(item)
 			return
 		end
-		-- Another submenu is open: wait for this trigger's pointer move if we
-		-- have an origin and submenu bounds to test the corridor against.
 		if origin and cur.panel then
 			return
 		end
@@ -729,8 +630,6 @@ function M.corridor(): Corridor
 		if live_active() == item then
 			stop_grace()
 			stop_close()
-			-- Once inside the submenu, leaving it later should not reuse the
-			-- trigger's old cone origin.
 			origin = nil
 		end
 	end

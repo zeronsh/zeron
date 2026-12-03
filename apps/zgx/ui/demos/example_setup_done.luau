@@ -1,14 +1,3 @@
--- Setup's ending for this device (onboarding.rs render_done): what was set
--- up, a line each (the look, sync, GitHub when you're signed in, the
--- agents), and the way into Zeron. Not a numbered step, so no dots. With
--- no project yet, the way on is adding one (a project is a folder on one
--- of your devices) and I'll do this later stands beside it; with projects
--- already (synced from another device), it's simply Start using Zeron.
--- Anything skipped says where it waits ("Not yet · Settings → Cloud").
---
--- Each line keeps its place whatever it says; signed out, GitHub's line
--- isn't there at all, as GitHub isn't a step then.
-
 local ds = require("@ds")
 local kit = require("@demos/example_kit")
 local setup = require("@demos/setup_parts")
@@ -22,7 +11,6 @@ local function projects(): boolean
 	return shown:get() == "projects"
 end
 
--- A line of the summary (ds.Onboarding.Fact, the app's own step's).
 local function fact(label: string, value: () -> string): Node
 	return ds.Onboarding.Fact { label = label, value = value }
 end

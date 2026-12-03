@@ -1,16 +1,3 @@
--- A toggle button: an icon button that stays on. The same square, sizes,
--- inks and tooltip as `IconButton`, so a row of them beside icon buttons
--- reads as one bar (the find bar's Aa, whole word and pattern beside its
--- arrows and close). On, it holds a selection's flat wash (the sidebar's
--- chosen row's) and the full ink; under the pointer it keeps that wash, so
--- on never looks like off being hovered.
---
--- `ToggleButton { on = state, label = "Match Case", text = "Aa" }`, or
--- `icon = "wrap-text"` for a glyph. `text` is a short mark set in the mono
--- face at the glyph's weight, sized to sit like a 14-point glyph. A click
--- flips `on`; `on_change(v)` hears it. `size`, `tone`, `tooltip` and
--- `tooltip_side` are `IconButton`'s.
-
 local Icon = require("@self/icon")
 local icon_button = require("@self/icon_button")
 
@@ -39,7 +26,6 @@ local recipe = ui.variants {
 		},
 		on = { [true] = {}, [false] = {} },
 	},
-	-- On wins over either tone, and over hover and press.
 	compound = {
 		{
 			on = true,
@@ -54,7 +40,6 @@ local recipe = ui.variants {
 
 export type Props = Merge<ContainerProps, {
 	on: State<boolean>,
-	-- (Its tooltip a plain name's or a message's only.)
 	label: Label,
 	icon: (Icon.Name | () -> Icon.Name)?,
 	text: string?,
@@ -74,8 +59,6 @@ return function(props: Props): Node
 	if props.tooltip == false then
 		p.tooltip = nil
 	elseif props.tooltip == nil then
-		-- (A tooltip is a string, read as it is built: a message's text in
-		-- the locale then.)
 		local label: any = props.label
 		p.tooltip = if type(label) == "string" then label elseif typeof(label) == "MessageUd" then label:get() else nil
 	end

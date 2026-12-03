@@ -1,5 +1,3 @@
-//! The host around the VM: lifecycle, retries, ops' permissions.
-
 use super::*;
 use serde_json::json;
 
@@ -45,7 +43,6 @@ fn quick() -> Config {
 }
 
 impl Rig {
-    /// A version of plugin `svc` (its own snapshot folder), allowed `allowed`.
     fn plan(&self, version: &str, source: &str, allowed: &[&str]) -> Plan {
         let dir = self.dir.path().join(format!("snap-{version}"));
         std::fs::create_dir_all(&dir).unwrap();
@@ -123,13 +120,10 @@ async fn it_starts_on_the_first_call_and_stops_when_idle() {
     assert_eq!(r.ask(&plan, "version", json!({})).await.unwrap(), json!("v1"));
     assert_eq!(r.starts(), 1, "one VM serves both calls");
     until("idle stop", || !r.running()).await;
-    // And the next call starts it again.
     assert_eq!(r.ask(&plan, "version", json!({})).await.unwrap(), json!("v1"));
     assert_eq!(r.starts(), 2);
 }
 
-/// Stopped and with no timers, a service's looker sleeps until it is
-/// needed again: nothing wakes the engine for it each tick.
 #[tokio::test]
 async fn a_stopped_service_without_timers_is_not_looked_at() {
     let r = rig(quick());
@@ -141,10 +135,8 @@ async fn a_stopped_service_without_timers_is_not_looked_at() {
     until("idle stop", || !r.running()).await;
     let looks = || r.services.slot("svc").looks.load(Ordering::SeqCst);
     let before = looks();
-    // Ten ticks.
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(looks(), before, "looked at with nothing to do");
-    // A call starts it again, and it still stops when idle.
     assert_eq!(
         r.ask(&plan, "version", json!({})).await.unwrap(),
         json!("v1")
@@ -170,10 +162,8 @@ async fn an_update_swaps_after_the_new_version_loads() {
     let r = rig(Config::default());
     let v1 = r.plan("1.0.0", V1, &["service"]);
     r.services.sync(vec![v1.clone()]);
-    // (A first sight loads it once; with no timers, it stops again.)
     until("discovered", || r.starts() == 1 && !r.running()).await;
     assert_eq!(r.ask(&v1, "version", json!({})).await.unwrap(), json!("v1"));
-    // A slow call on v1, then the update lands mid-call.
     let slow = {
         let (services, v1) = (r.services.clone(), v1.clone());
         tokio::spawn(async move {
@@ -187,7 +177,6 @@ async fn an_update_swaps_after_the_new_version_loads() {
     r.services.sync(vec![v2.clone()]);
     until("v2 loaded", || r.services.status("svc")["version"] == "2.0.0").await;
     assert_eq!(r.ask(&v2, "version", json!({})).await.unwrap(), json!("v2"));
-    // v1 finished the call it had.
     assert_eq!(slow.await.unwrap().unwrap(), json!("slow v1"));
 }
 
@@ -261,7 +250,6 @@ async fn an_unsafe_method_is_not_run_again() {
     let plan = r.plan("1.0.0", FLAKY, &["service"]);
     let refused = r.ask(&plan, "unsafe", json!({})).await.unwrap_err();
     assert_eq!(refused.reason, reason::INTERRUPTED, "{refused:?}");
-    // The next call is the plugin's to make; it gets a fresh VM.
     assert_eq!(r.ask(&plan, "unsafe", json!({})).await.unwrap(), json!("unsafe ran"));
 }
 
@@ -282,11 +270,9 @@ async fn commands_are_enforced_inside_the_service() {
     let r = rig(Config::default());
     let allowed = r.plan("1.0.0", V1, &["service", "commands"]);
     assert_eq!(r.ask(&allowed, "echo", json!({ "word": "hi" })).await.unwrap(), json!("hi\n"));
-    // Not named in its manifest's "commands".
     let refused = r.ask(&allowed, "ls", json!({})).await.unwrap_err();
     assert_eq!(refused.reason, reason::FAILED);
     assert!(refused.message.contains("doesn't run \"ls\""), "{refused:?}");
-    // Named, but this device didn't allow "commands".
     let r = rig(Config::default());
     let plan = r.plan("1.0.0", V1, &["service"]);
     let refused = r.ask(&plan, "echo", json!({ "word": "hi" })).await.unwrap_err();
@@ -303,7 +289,6 @@ async fn emits_and_notifications_go_through_the_host() {
         &[("svc".to_string(), "pinged".to_string(), json!({ "n": 3 }))]
     );
     assert_eq!(lock(&r.hooks.notified).as_slice(), &["Svc: Pinged".to_string()]);
-    // Without "notifications", refused.
     let r = rig(Config::default());
     let plan = r.plan("1.0.0", V1, &["service"]);
     let refused = r.ask(&plan, "ping", json!({ "n": 1 })).await.unwrap_err();
@@ -326,14 +311,11 @@ async fn a_timer_starts_a_stopped_service() {
     r.services.sync(vec![plan.clone()]);
     until("discovered", || r.starts() == 1).await;
     until("idle", || !r.running()).await;
-    // Make the timer due now (its period is 30 s at least).
     {
         let slot = r.services.slot("svc");
         let mut st = lock(&slot.state);
         assert_eq!(st.timers.len(), 1);
         st.timers[0].due = Instant::now();
-        // (Its looker sleeps until the timer it knew was due: told, as
-        // whatever changes its timers tells it.)
         slot.wake.notify_one();
     }
     until("timer ran", || r.starts() == 2).await;
@@ -360,8 +342,6 @@ zeron.serve("unwatch", function()
 end)
 "#;
 
-/// What the service told windows of the folder, past the watch going live
-/// (its first "anything may have changed").
 fn told(r: &Rig) -> Vec<Json> {
     lock(&r.hooks.emitted)
         .iter()
@@ -379,10 +359,8 @@ async fn a_watch_tells_a_burst_of_changes_once_and_reads_are_not_changes() {
     let plan = r.plan("1.0.0", WATCHER, &["service", "files.read"]);
     let path = folder.path().display().to_string();
     assert_eq!(r.ask(&plan, "watch", json!({ "folder": path, "quiet": 150 })).await.unwrap(), json!(true));
-    // As it goes live: anything may have changed, once.
     until("live", || told(&r).len() == 1).await;
     assert_eq!(told(&r)[0]["all"], json!(true));
-    // A burst of writes: told once, after it's quiet, with each path.
     for i in 0..5 {
         std::fs::write(folder.path().join("src/a.rs"), format!("a{i}")).unwrap();
         std::fs::write(folder.path().join(format!("b{i}.txt")), "b").unwrap();
@@ -393,14 +371,12 @@ async fn a_watch_tells_a_burst_of_changes_once_and_reads_are_not_changes() {
     assert!(paths.contains(&"src/a.rs") && paths.contains(&"b4.txt"), "{paths:?}");
     tokio::time::sleep(Duration::from_millis(600)).await;
     assert_eq!(told(&r).len(), 2, "one burst, told once: {:?}", told(&r));
-    // Reads (as `git status` reads the tree) aren't changes.
     for _ in 0..5 {
         let _ = std::fs::read_to_string(folder.path().join("src/a.rs")).unwrap();
         let _ = std::fs::read_dir(folder.path().join("src")).unwrap().count();
     }
     tokio::time::sleep(Duration::from_millis(600)).await;
     assert_eq!(told(&r).len(), 2, "reads were told as changes: {:?}", told(&r));
-    // Stopped: nothing more.
     r.ask(&plan, "unwatch", json!({})).await.unwrap();
     std::fs::write(folder.path().join("src/a.rs"), "after").unwrap();
     tokio::time::sleep(Duration::from_millis(600)).await;
@@ -422,12 +398,8 @@ async fn a_watch_needs_files_read_and_a_folder() {
     assert!(refused.message.contains("no folder"), "{refused:?}");
 }
 
-/// R5: a plugin file that is Luau bytecode (unvalidated by Luau, so it could
-/// corrupt the engine) is refused, by `require` and as the entry.
 #[tokio::test]
 async fn a_bytecode_file_is_refused() {
-    // A real compiled chunk whose bytes happen to be UTF-8 (as a source's
-    // must): before R5 it ran.
     let bytecode = ["return 7", "return nil", "return {}", "return 'x'"]
         .iter()
         .find_map(|source| {
@@ -464,7 +436,6 @@ zeron.serve("get", function(args)
 end)
 "#;
 
-/// A server on this device answering 200 (or a redirect to `to`) to anyone.
 async fn local_server(to: Option<String>) -> u16 {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -486,9 +457,6 @@ async fn local_server(to: Option<String>) -> u16 {
     port
 }
 
-/// R15: "network" is the internet. A plugin's fetch never reaches this
-/// device, your network or instance metadata (by address, by a name that
-/// resolves there, or by a redirect), unless its manifest names the host.
 #[tokio::test]
 async fn fetch_never_reaches_this_device_or_metadata_unless_named() {
     let port = local_server(None).await;
@@ -506,7 +474,6 @@ async fn fetch_never_reaches_this_device_or_metadata_unless_named() {
         assert!(refused.is_err(), "{url} was reached: {refused:?}");
     }
 
-    // Named: that host and port, and nothing it redirects to.
     let redirects = local_server(Some(format!("http://127.0.0.1:{port}/"))).await;
     let r = rig(Config::default());
     let mut named = r.plan("1.0.0", FETCHER, &["service", "network"]);
@@ -517,7 +484,6 @@ async fn fetch_never_reaches_this_device_or_metadata_unless_named() {
     assert!(other.is_err(), "a port it didn't name: {other:?}");
     let redirected = r.ask(&named, "get", json!({ "url": format!("http://127.0.0.1:{redirects}/") })).await;
     assert!(redirected.is_err(), "followed a redirect to a host it didn't name: {redirected:?}");
-    // Never Host, and credentials only to a named host.
     let host = r.ask(&named, "get", json!({ "url": format!("http://localhost:{port}/"), "headers": { "Host": "x" } })).await;
     assert!(host.is_err(), "{host:?}");
     let r = rig(Config::default());

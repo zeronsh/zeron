@@ -1,110 +1,3 @@
-//! Credential broker — Cloud runner only (docs/design/cloud-device.md,
-//! "Engine changes"). Laptops never construct one: their agents use the
-//! CLIs' own logins, unchanged.
-//!
-//! Right before a harness spawn the host asks the broker to fill
-//! [`RunRequest::env`] (serde-skipped, so nothing here can reach the session
-//! doc, the journal, or the wire):
-//!
-//! - **Codex**: a `codex` vault grant (ChatGPT tokens) becomes a managed
-//!   `CODEX_HOME` at `{data_dir}/cloud/codex-home` whose `auth.json` holds the
-//!   access token with an EMPTY refresh token (the vault is the only
-//!   refresher; deleting the field instead makes codex reject the file).
-//!   Else an `openai-key` grant becomes `{"OPENAI_API_KEY": key}` there.
-//!   Else nothing — codex runs on whatever native login the sandbox has.
-//!
-//!   Why a file and not the app-server's `chatgptAuthTokens` login: codex
-//!   0.159 does expose `account/login/start {type: "chatgptAuthTokens"}` and
-//!   the `account/chatgptAuthTokens/refresh` server request, but both are
-//!   marked "[UNSTABLE] FOR OPENAI INTERNAL USE ONLY - DO NOT USE" in its own
-//!   schema. The file path needs no private API and is sufficient: ChatGPT
-//!   access tokens live for days, every spawn re-grants (rewriting the file
-//!   when the grant changed), the background refresher rewrites it ~10 min
-//!   before expiry while a grant is cached, and a long-lived app-server that
-//!   hits a 401 reloads `auth.json` from disk before attempting its own
-//!   refresh ("Reloading auth for account …" in codex's auth recovery), so it
-//!   picks up the rewritten token.
-//! - **Claude Code** (only ever the unmodified CLI, only on the user's own
-//!   Cloud device): (1) a `claude` vault grant (the user's subscription
-//!   sign-in) is written as `claudeAiOauth` into the CLI's own
-//!   `.credentials.json` (`$CLAUDE_CONFIG_DIR` or `~/.claude`; 0600, atomic,
-//!   sibling keys such as `mcpOAuth` preserved) with an EMPTY refresh token —
-//!   the vault owns the refresh token and this engine never sees one — and
-//!   rewritten by the background refresher ~10 min before `expiresAt`;
-//!   (2) else a native sandbox login (`claude auth login` wrote a real refresh
-//!   token) is left alone; (3) else an `anthropic-key` grant (the user's own
-//!   API key) becomes `ANTHROPIC_API_KEY`; else the run fails with Claude's
-//!   own not-logged-in error. A native login the grant displaces is backed up
-//!   (`{data_dir}/cloud/claude-native-credentials.json`) and restored when the
-//!   grant goes away.
-//! - **GitHub**: a `github` grant — a one-hour GitHub App installation token
-//!   for the session repository (the user's own GitHub token never leaves the
-//!   vault; the vault keeps a session on the login it started with, and a grant
-//!   names that login as `account`) — becomes a git credential store at
-//!   `{data_dir}/cloud/git-credentials` (0600) wired once via
-//!   `git config --global credential.https://github.com.helper`, and
-//!   `~/.config/gh/hosts.yml` for `gh` (only when absent or already
-//!   Zeron-managed). Refreshed in the background ~10 min before expiry. Never
-//!   `GH_TOKEN`/`GITHUB_TOKEN`: a run's environment is fixed at spawn, `gh`
-//!   prefers it over hosts.yml, and the token expires within the hour, so a
-//!   warm session's `gh` would start failing while `git push` kept working.
-//!   Pushes and pull requests therefore act as the App.
-//!
-//! - **Every other agent** runs on the vault credentials
-//!   [`zeron_proto::providers::cloud_credentials`] lists for it, asked for in
-//!   one signed round trip (`POST /vault/{orgId}/grants`; one provider at a
-//!   time from an edge that predates it). Within one account group the first
-//!   credential granted is used (a sign-in before a key); separate groups
-//!   are all used. Keys go in the run's environment (`CURSOR_API_KEY`,
-//!   `XAI_API_KEY`, `META_API_KEY`, `OPENROUTER_API_KEY`, …). Sign-ins go
-//!   where the agent's own CLI keeps them, never with a refresh token, and
-//!   are rewritten ahead of expiry like Claude's:
-//!   - Grok: an entry of `$GROK_HOME/auth.json` (`~/.grok`) keyed by its
-//!     `{issuer}::{client_id}` scope, `refresh_token` empty, under grok's
-//!     `auth.json.lock` flock. A login of the sandbox's own (a real refresh
-//!     token) is left alone and used instead.
-//!   - Pi's ChatGPT: the `openai-codex` entry of
-//!     `$PI_CODING_AGENT_DIR/auth.json` (`~/.pi/agent`) from the `codex`
-//!     grant Codex runs on (`refresh` empty), under Pi's proper-lockfile
-//!     lock; Pi's other providers' entries are never touched.
-//!   - Devin: `$XDG_DATA_HOME/devin/credentials.toml` (0600). A file the
-//!     broker didn't write (its SHA-256 is kept beside the managed files) is
-//!     the sandbox's own login and stays.
-//!   - Pi's Claude: the `anthropic` entry beside it, from the `claude` grant
-//!     Claude Code runs on.
-//!   - Hermes: its ChatGPT (`codex`), Nous and xAI logins as records of
-//!     `$HERMES_HOME/auth.json` (`providers.<id>`), under Hermes' own
-//!     `auth.lock`, with a fresh `last_refresh` (Hermes adopts a record
-//!     written under its lock only when it's newer than its own); its shared
-//!     Nous store is pointed at an empty one of the machine's. The xAI token
-//!     is replaced while more than 75 minutes remain: Hermes would start its
-//!     own refresh an hour ahead.
-//!   - Antigravity: on its Google login, `acp_token.json` holding the access
-//!     token (refresh fields present but empty) and `auth.type = oauth-personal`,
-//!     plus a loopback CCPA reverse proxy (`AGY_ACP_CCPA_BASE_URL`) that injects
-//!     live vault tokens on every CCPA request (and retries once on 401) while
-//!     writing a far-future `expiry` in `acp_token.json` so `agy_acp_server`'s
-//!     in-memory credentials never expire mid-turn. On the key: `GEMINI_API_KEY`,
-//!     and `auth.type = gemini-api-key` in its `settings.json` (only when absent
-//!     or plain JSON).
-//!   - Muse: its whole `auth.json` document as the vault holds it (refresh
-//!     tokens empty), with `TBH_CREDENTIAL_BACKEND=file`; a file the broker
-//!     didn't write (its SHA-256 is kept) is Muse's own and stays.
-//!   - OpenCode: its sign-ins (ChatGPT, Copilot) go in one run variable,
-//!     [`zeron_harness::opencode::CREDENTIALS_ENV`], which its harness
-//!     installs through OpenCode's credential API on every server it boots
-//!     (2.x keeps logins in its database), and never passes on.
-//!
-//!   A missing CLI is installed the first time a run needs it (once per
-//!   agent; a failure is retried after a while). With no credential at all
-//!   and no login of the sandbox's own, the run fails saying where to sign
-//!   in or add a key.
-//!
-//! Grants are cached per provider until 5 min before expiry; a network failure
-//! falls back to a cached, still-unexpired grant. A 4xx (`not_authorized`,
-//! `not_found`, `needs_reconnect`, revoked, kill switch) means "not connected":
-//! the cache entry and any file it backed are dropped.
-
 mod antigravity_proxy;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -123,22 +16,15 @@ use zeron_proto::{GithubRepo, HarnessId, RunRequest, VaultProvider};
 use crate::http_error::describe_http_error;
 use crate::runner::{EdgeErrorBody, RunnerIdentity, write_private_atomic};
 
-/// The one error every "no GitHub grant" path reports. The
-/// `github_not_connected:` prefix is the machine-readable code (RPC errors
-/// carry only a message); the rest is user-facing.
 pub const GITHUB_NOT_CONNECTED: &str =
     "github_not_connected: GitHub isn't connected for this device — connect it in Settings → Cloud";
 
-/// Refusals that mean this session's own GitHub login can't serve it (the
-/// vault's messages): it stays on that login, so a run says so rather than
-/// working on with no way to push.
 const GITHUB_SESSION_REFUSALS: [&str; 3] = [
     "github_account_needs_reconnect:",
     "github_account_disconnected:",
     "github_account_no_access:",
 ];
 
-/// The words for the user, when `reason` is such a refusal.
 pub fn github_session_refusal(reason: &str) -> Option<String> {
     GITHUB_SESSION_REFUSALS.iter().find_map(|prefix| {
         let at = reason.find(prefix)?;
@@ -146,40 +32,21 @@ pub fn github_session_refusal(reason: &str) -> Option<String> {
     })
 }
 
-/// A Cloud run of a provider with no login anywhere on the device.
 pub const CODEX_NOT_SIGNED_IN: &str = "Codex isn't signed in on Cloud. Sign in with ChatGPT, pick an \
      account or add an OpenAI API key in Settings → Providers → Cloud, then send again.";
 pub const CLAUDE_NOT_SIGNED_IN: &str = "Claude Code isn't signed in on Cloud. Sign in with Claude, pick an \
      account or add an Anthropic API key in Settings → Providers → Cloud, then send again.";
 
-/// A spawn uses a cached grant only while it has at least this much life left.
 const GRANT_SLACK: Duration = Duration::from_secs(5 * 60);
-/// The background refresher re-grants this far ahead of expiry.
 const REFRESH_AHEAD: Duration = Duration::from_secs(10 * 60);
-/// A "not connected" answer is reused this long before asking again.
 const MISSING_TTL: Duration = Duration::from_secs(30);
-/// A run re-asks the vault for a grant older than this, so switching the
-/// account in Settings → Providers takes effect on the next turn (grants
-/// otherwise live until shortly before they expire — hours).
 const RUN_REVALIDATE: Duration = Duration::from_secs(30);
-/// Background refresher cadence (wall-clock re-evaluation; sandboxes stop
-/// and resume, which tokio's monotonic timers do not see).
 const REFRESH_TICK: Duration = Duration::from_secs(60);
-/// How often the refresher looks for a GitHub grant that isn't there yet.
 const GITHUB_PROBE_EVERY: Duration = Duration::from_secs(5 * 60);
-/// Offline fallback only for grants that are still valid this much longer.
 const OFFLINE_MIN_VALIDITY: Duration = Duration::from_secs(30);
-/// Antigravity reads its token once per connection and, past it, starts an
-/// interactive browser sign-in: a run starts on one with at least this much
-/// life (the vault refreshes Google tokens with less left).
 const ANTIGRAVITY_MIN_LIFE: Duration = Duration::from_secs(50 * 60);
-/// Hermes refreshes an xAI token an hour before it expires (when it lives
-/// longer than 45 minutes) and can't — the refresh token is the vault's — so
-/// the machine replaces it while more than this is left.
 const XAI_OAUTH_AHEAD: Duration = Duration::from_secs(75 * 60);
 
-/// The life a cached grant of `provider` must still have for a run to start
-/// on it, else the vault is asked again.
 fn run_min_validity(provider: VaultProvider) -> Duration {
     match provider {
         VaultProvider::Antigravity => ANTIGRAVITY_MIN_LIFE,
@@ -188,8 +55,6 @@ fn run_min_validity(provider: VaultProvider) -> Duration {
     }
 }
 
-/// How far ahead of expiry the background refresher replaces `provider`'s
-/// file (what the agent itself would otherwise try to refresh, and can't).
 fn refresh_ahead(provider: VaultProvider) -> Duration {
     match provider {
         VaultProvider::Antigravity => ANTIGRAVITY_MIN_LIFE,
@@ -201,24 +66,20 @@ const GITHUB_MAX_PAGES: usize = 10;
 const HOSTS_MARKER: &str =
     "# Managed by Zeron Cloud (GitHub grant) — delete this line to manage gh yourself.";
 
-/// `{data_dir}/cloud/codex-home` — the managed `CODEX_HOME`.
 pub fn managed_codex_home(data_dir: &Path) -> PathBuf {
     data_dir.join("cloud").join("codex-home")
 }
 
-/// `{data_dir}/cloud/git-credentials` — the git credential store.
 pub fn git_credentials_path(data_dir: &Path) -> PathBuf {
     data_dir.join("cloud").join("git-credentials")
 }
 
-/// A vault grant (`POST /vault/{orgId}/grant` reply). `Debug` redacts secrets.
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Grant {
     #[serde(default)]
     pub provider: String,
     pub access_token: String,
-    /// Unix ms.
     pub expires_at: i64,
     #[serde(default)]
     pub account_id: Option<String>,
@@ -226,27 +87,18 @@ pub struct Grant {
     pub id_token: Option<String>,
     #[serde(default)]
     pub account: Option<String>,
-    /// Claude: OAuth scopes of the access token.
     #[serde(default)]
     pub scopes: Option<Vec<String>>,
-    /// Claude: `pro` / `max` / … as Claude Code records it.
     #[serde(default)]
     pub subscription_type: Option<String>,
-    /// Non-secret fields the agent's credential file needs beside the token:
-    /// Grok's entry identity and `scope`, Devin's server urls.
     #[serde(default)]
     pub settings: BTreeMap<String, String>,
     #[serde(default)]
     pub generation: i64,
-    /// The vault account it comes from (an older vault names none).
     #[serde(default)]
     pub slot: Option<String>,
 }
 
-/// One login's part of a credential fingerprint
-/// ([`CredentialBroker::credential`]): `provider@slot:generation`, the
-/// account it comes from and its version (`provider:generation` from a vault
-/// that names no account).
 fn credential_part(provider: &str, grant: &Grant) -> String {
     match &grant.slot {
         Some(slot) => format!("{provider}@{slot}:{}", grant.generation),
@@ -254,11 +106,6 @@ fn credential_part(provider: &str, grant: &Grant) -> String {
     }
 }
 
-/// The accounts a credential fingerprint was made with (`provider@slot`,
-/// sorted, joined by `,`), without their versions: whose models a catalog
-/// discovered with it are, the same after a token refresh, another after a
-/// switch of account. `None` for one that names no account: a machine's own
-/// login, none at all, or an older vault's grant.
 pub fn credential_accounts(credential: &str) -> Option<String> {
     let mut accounts = credential
         .split(',')
@@ -289,13 +136,10 @@ impl Grant {
     }
 }
 
-/// What a grant request resolved to.
 #[derive(Debug, Clone)]
 pub enum GrantOutcome {
     Granted(Grant),
-    /// The vault holds no usable connection of this provider for this device.
     NotConnected(String),
-    /// The vault could not be reached and no cached grant is still valid.
     Unavailable(String),
 }
 
@@ -304,66 +148,35 @@ enum Cached {
     Missing { at: Instant, reason: String },
 }
 
-/// Filesystem + endpoint knobs (env-resolved in production, explicit in tests).
 #[derive(Debug, Clone)]
 pub struct BrokerConfig {
-    /// Engine data dir (`{data_dir}/cloud/…` holds the managed files).
     pub data_dir: PathBuf,
-    /// The sandbox user's home: `git config --global` and `~/.config/gh`.
     pub home: PathBuf,
-    /// GitHub REST base (`https://api.github.com`).
     pub github_api: String,
-    /// Claude Code's config dir (`$CLAUDE_CONFIG_DIR` or `~/.claude`) —
-    /// holds `.credentials.json`.
     pub claude_config_dir: PathBuf,
-    /// Claude Code's state file (`~/.claude.json`, or
-    /// `$CLAUDE_CONFIG_DIR/.claude.json`).
     pub claude_config_file: PathBuf,
-    /// Whether the engine's own environment already carries a Claude login
-    /// the CLI inherits (`ANTHROPIC_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN`, …).
     pub claude_env_login: bool,
-    /// Whether the engine's own environment carries an OpenAI / Codex API
-    /// key the CLI inherits.
     pub codex_env_login: bool,
-    /// The session repository as `owner/name`: `github` grants are minted
-    /// for its owner's App installation. `None` = no GitHub grant at all.
     pub github_repo: Option<String>,
-    /// Where the other agents keep their logins.
     pub agents: AgentPaths,
-    /// Credential variables (a [`CloudDelivery::Env`] name) the engine's own
-    /// environment already sets: the agents that read one have a login of
-    /// the machine's own.
     pub env_logins: BTreeSet<String>,
-    /// Install an agent's missing CLI before its first run (off in tests).
     pub install_missing: bool,
 }
 
-/// Where each agent beyond Claude Code and Codex keeps its login on this
-/// machine (every path its CLI's own default unless its env var moves it).
 #[derive(Debug, Clone)]
 pub struct AgentPaths {
-    /// `$GROK_HOME` (`~/.grok`): `auth.json`.
     pub grok_home: PathBuf,
-    /// `$PI_CODING_AGENT_DIR` (`~/.pi/agent`): `auth.json`.
     pub pi_agent_dir: PathBuf,
-    /// `$XDG_DATA_HOME/devin`: `credentials.toml`.
     pub devin_dir: PathBuf,
-    /// Antigravity's `GEMINI_HOME`: `antigravity-acp/{settings,acp_token}.json`.
     pub antigravity_home: Option<PathBuf>,
-    /// `$XDG_DATA_HOME/opencode`.
     pub opencode_dir: PathBuf,
-    /// `$HERMES_HOME` (`~/.hermes`).
     pub hermes_home: PathBuf,
-    /// `$XDG_CONFIG_HOME/muse`.
     pub muse_dir: PathBuf,
-    /// Muse's login: `$MUSE_AUTH_PATH`, else `{muse_dir}/auth.json`.
     pub muse_auth_file: PathBuf,
-    /// The Cursor SDK's saved login (`~/.cursor/sdk/auth.json`).
     pub cursor_sdk_auth: PathBuf,
 }
 
 impl AgentPaths {
-    /// Every agent's default under `home`, no environment consulted.
     pub fn under(home: &Path) -> Self {
         let data = home.join(".local").join("share");
         Self {
@@ -379,7 +192,6 @@ impl AgentPaths {
         }
     }
 
-    /// As the agents resolve them in this process's environment.
     pub fn detect(home: &Path) -> Self {
         let env = |name: &str| {
             std::env::var_os(name)
@@ -404,7 +216,6 @@ impl AgentPaths {
     }
 }
 
-/// Every credential variable any agent reads on Cloud.
 fn credential_env_names() -> BTreeSet<&'static str> {
     HarnessId::ALL
         .iter()
@@ -468,26 +279,16 @@ struct Inner {
     tokens: Arc<dyn zeron_rpc::TokenSource>,
     http: reqwest::Client,
     cache: Mutex<HashMap<VaultProvider, Cached>>,
-    /// Serializes writes of the managed files.
     files: tokio::sync::Mutex<FileState>,
-    /// The user's git identity, looked up once per GitHub login.
     git_identity: tokio::sync::Mutex<Option<(String, GitIdentity)>>,
     refresher: Mutex<Option<tokio::task::JoinHandle<()>>>,
-    /// Whether this machine's Codex CLI can start ([`CredentialBroker::ensure_codex_starts`]).
     codex_check: tokio::sync::Mutex<CodexCheck>,
-    /// Per agent: whether its CLI is installed ([`CredentialBroker::ensure_installed`]).
     installs: Mutex<HashMap<HarnessId, Arc<tokio::sync::Mutex<InstallCheck>>>>,
-    /// Per account: when its usage was last reported, and what it said
-    /// ([`CredentialBroker::report_usage`]).
     usage_reported: Mutex<HashMap<String, (Instant, String)>>,
-    /// Lazy loopback CCPA auth reverse proxy for Antigravity vault runs.
     antigravity_proxy: Mutex<Option<antigravity_proxy::AntigravityProxy>>,
-    /// Serializes lazy startup of [`Self::antigravity_proxy`].
     antigravity_proxy_init: tokio::sync::Mutex<()>,
 }
 
-/// An agent's install check: done once it passes; a failed install is
-/// retried after [`INSTALL_RETRY`], and until then runs say why.
 #[derive(Default)]
 enum InstallCheck {
     #[default]
@@ -498,9 +299,6 @@ enum InstallCheck {
 
 const INSTALL_RETRY: Duration = Duration::from_secs(10 * 60);
 
-/// The Codex install check: done once it passes; a failed repair is retried
-/// after [`CODEX_REPAIR_RETRY`] (a network blip mid-install must not leave
-/// Codex broken until the machine restarts).
 #[derive(Default)]
 enum CodexCheck {
     #[default]
@@ -515,7 +313,6 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// The runner's credential broker. Cheap to clone.
 #[derive(Clone)]
 pub struct CredentialBroker {
     inner: Arc<Inner>,
@@ -550,9 +347,6 @@ impl CredentialBroker {
         &self.inner.config
     }
 
-    /// Start the background refresher (idempotent): primes the GitHub grant
-    /// so terminals can `git push` right after boot, then keeps the GitHub
-    /// files and any cached Codex grant fresh ahead of expiry.
     pub fn start(&self) {
         let mut slot = lock(&self.inner.refresher);
         if slot.is_some() || tokio::runtime::Handle::try_current().is_err() {
@@ -575,10 +369,6 @@ impl CredentialBroker {
         }));
     }
 
-    /// What the first run after a boot asks for: fetched now, beside the
-    /// engine's boot, so a machine woken by a message doesn't make that run
-    /// wait on one round trip after another. A grant it finds cached within
-    /// [`RUN_REVALIDATE`] is used as it is.
     async fn prime_for_first_run(&self) {
         if let Some(grant) = self.github_grant().await {
             let _ = self.git_identity(&grant).await;
@@ -591,10 +381,6 @@ impl CredentialBroker {
         }
     }
 
-    /// ChatGPT's usage, read here with this machine's grant (ChatGPT answers
-    /// a machine, never the vault's Cloudflare servers) and reported as its
-    /// account's ([`Self::report_usage`]): a device's Cloud card shows it
-    /// before any ChatGPT run.
     async fn report_codex_usage(&self, grant: &Grant) {
         let reply = self
             .inner
@@ -659,11 +445,6 @@ impl CredentialBroker {
         }
     }
 
-    /// Fetch a live Antigravity access token for the loopback CCPA proxy.
-    /// Uses [`GRANT_SLACK`] (5m) rather than [`ANTIGRAVITY_MIN_LIFE`] (50m) so
-    /// ongoing requests reuse valid cached tokens and transparently refresh
-    /// ahead of real Google expiry. When `force_refresh` is true (after an
-    /// upstream 401), bypasses the cache once to ask the vault directly.
     async fn antigravity_proxy_grant(&self, force_refresh: bool) -> GrantOutcome {
         if !force_refresh {
             return self
@@ -675,16 +456,10 @@ impl CredentialBroker {
         self.record(VaultProvider::Antigravity, fetched)
     }
 
-    // -- grants -------------------------------------------------------------
-
-    /// A grant valid for at least 5 more minutes (cached or fresh).
     pub async fn grant(&self, provider: VaultProvider) -> GrantOutcome {
         self.grant_within(provider, GRANT_SLACK, None).await
     }
 
-    /// [`Self::grant`] for a run about to start: a cached grant older than
-    /// [`RUN_REVALIDATE`] is checked with the vault first, so the run uses
-    /// the provider's active account as it is now.
     async fn grant_for_run(&self, provider: VaultProvider) -> GrantOutcome {
         self.grant_within(provider, run_min_validity(provider), Some(RUN_REVALIDATE))
             .await
@@ -707,10 +482,6 @@ impl CredentialBroker {
         self.record(provider, fetched)
     }
 
-    /// Grants for a run of an agent that takes several providers: each one
-    /// cached within [`RUN_REVALIDATE`] as it is, the rest in ONE signed
-    /// request (`POST /vault/{orgId}/grants`), else one at a time from an
-    /// edge that predates it. Never `github`.
     async fn grants_for_run(
         &self,
         providers: &[VaultProvider],
@@ -748,8 +519,6 @@ impl CredentialBroker {
         }
         let fetched = match self.fetch_many(&wanted).await {
             Some(fetched) => fetched,
-            // An edge without the batch route: one at a time (the gate is
-            // held, so the timestamps stay ordered).
             None => {
                 let mut one_by_one = HashMap::new();
                 for &provider in &wanted {
@@ -770,8 +539,6 @@ impl CredentialBroker {
         out
     }
 
-    /// `POST /vault/{orgId}/grants` for `providers`. `None` when the edge
-    /// doesn't have the route (404): the caller asks one at a time.
     async fn fetch_many(
         &self,
         providers: &[VaultProvider],
@@ -830,9 +597,6 @@ impl CredentialBroker {
         ))
     }
 
-    /// Cache what the vault answered for `provider` (a grant, or that it has
-    /// none), falling back to a still-valid cached grant when it couldn't be
-    /// reached.
     fn record(&self, provider: VaultProvider, fetched: GrantOutcome) -> GrantOutcome {
         match fetched {
             GrantOutcome::Granted(grant) => {
@@ -863,8 +627,6 @@ impl CredentialBroker {
                 GrantOutcome::NotConnected(reason)
             }
             GrantOutcome::Unavailable(reason) => {
-                // Offline fallback: a cached grant that is still valid keeps
-                // working while the vault is unreachable.
                 if let Some(Cached::Granted { grant, .. }) = lock(&self.inner.cache).get(&provider)
                     && grant.remaining_ms() > OFFLINE_MIN_VALIDITY.as_millis() as i64
                 {
@@ -906,8 +668,6 @@ impl CredentialBroker {
     }
 
     async fn fetch(&self, provider: VaultProvider) -> GrantOutcome {
-        // A GitHub grant is for the session repository's owner: without one
-        // there is nothing to ask for.
         let repo = match provider {
             VaultProvider::Github => match self.inner.config.github_repo.as_deref() {
                 Some(repo) => Some(repo),
@@ -951,8 +711,6 @@ impl CredentialBroker {
                 };
             }
             let body = EdgeErrorBody::read(res).await;
-            // Replay fence (per device, across providers): our clock lagged
-            // the last accepted ts (e.g. a restart). One retry, fresh ts.
             if body.error == "stale" && attempt == 0 {
                 continue;
             }
@@ -961,23 +719,11 @@ impl CredentialBroker {
         GrantOutcome::Unavailable("vault grant timestamp refused".into())
     }
 
-    // -- run environment ----------------------------------------------------
-
-    /// Fill `request.env` for a spawn of `harness` on this Cloud device.
-    /// `Err` when the provider has no login here at all: the run fails at
-    /// once, saying where to sign in, instead of the CLI retrying without
-    /// credentials.
     pub async fn prepare(
         &self,
         harness: HarnessId,
         request: &mut RunRequest,
     ) -> Result<(), String> {
-        // GitHub: the credential store and hosts.yml (refreshed in place),
-        // never the run's environment (fixed at spawn, outlived by the token).
-        // The user's identity does go in the environment: it outranks any
-        // git config, so an agent that sets one of its own (the App's bot,
-        // which its token belongs to) still commits as the user. Asked again
-        // before a run, so a login disconnected since the last one stops it.
         match self.grant_for_run(VaultProvider::Github).await {
             GrantOutcome::Granted(grant) => {
                 self.sync_github_files(&grant).await;
@@ -1024,10 +770,6 @@ impl CredentialBroker {
         Ok(())
     }
 
-    /// Hand `harness` the credentials it runs on (see the module docs): per
-    /// account group the first one granted, a key in the environment, a
-    /// sign-in in the agent's own file. `Err` when it has none at all and no
-    /// login of the machine's own.
     async fn prepare_agent(
         &self,
         harness: HarnessId,
@@ -1086,8 +828,6 @@ impl CredentialBroker {
                 }
             }
         }
-        // Every OpenCode run says what Cloud hands it (none = remove ours):
-        // its harness installs them through OpenCode's credential API.
         if cloud_credentials(harness)
             .iter()
             .any(|c| c.delivery == CloudDelivery::Api)
@@ -1098,8 +838,6 @@ impl CredentialBroker {
             );
         }
         match harness {
-            // Hermes merges a shared Nous store over its own: an empty one
-            // of the machine's, so a stale copy never wins over the vault's.
             HarnessId::Hermes => {
                 let shared = hermes_shared_dir(&self.inner.config.data_dir);
                 if private_dir(&shared).is_ok() {
@@ -1109,7 +847,6 @@ impl CredentialBroker {
                     );
                 }
             }
-            // Muse's login is the file the broker writes, never a keyring.
             HarnessId::Muse => {
                 request
                     .env
@@ -1126,10 +863,6 @@ impl CredentialBroker {
         Ok(())
     }
 
-    /// What a run of `harness` uses now: per group, the first credential
-    /// the vault grants (a group a login of the machine's own fills counts as
-    /// filled); which managed files lost their grant; and whether the vault
-    /// couldn't be reached for any of them.
     async fn plan(&self, harness: HarnessId) -> AgentPlan {
         let credentials = cloud_credentials(harness);
         let providers: Vec<VaultProvider> = credentials.iter().map(|c| c.vault).collect();
@@ -1145,7 +878,6 @@ impl CredentialBroker {
                     if credential.delivery == CloudDelivery::File
                         && self.native_file_login(harness, credential.vault, grant)
                     {
-                        // The machine's own login wins; it's not ours to replace.
                         filled.insert(credential.group);
                         plan.native = true;
                         continue;
@@ -1154,8 +886,6 @@ impl CredentialBroker {
                     plan.use_grants.push((*credential, grant.clone()));
                 }
                 Some(GrantOutcome::NotConnected(_)) => {
-                    // (An OpenCode login the vault stopped granting is
-                    // removed by its harness: it's no longer handed over.)
                     if credential.delivery == CloudDelivery::File {
                         plan.cleared_files.push(credential.vault);
                     }
@@ -1166,11 +896,6 @@ impl CredentialBroker {
         plan
     }
 
-    /// Which credential a run of `harness` would use now, in [`Self::prepare`]'s
-    /// order: the vault login, the sandbox's own, the vault API key. Keyed by
-    /// the grant's generation, so another account (or a refreshed token) reads
-    /// as different. `None` while the vault can't be reached: unknown is not
-    /// a change.
     pub async fn credential(&self, harness: HarnessId) -> Option<String> {
         let (login, key, native) = match harness {
             HarnessId::Codex => (
@@ -1190,10 +915,6 @@ impl CredentialBroker {
                     .iter()
                     .map(|(c, g)| {
                         let mut id = credential_part(c.vault.as_str(), g);
-                        // Antigravity reads its token once per connection: a
-                        // session must not outlive it, so one whose token is
-                        // nearing its end reads as another credential and is
-                        // replaced at its next turn.
                         if c.vault == VaultProvider::Antigravity
                             && g.remaining_ms() < ANTIGRAVITY_MIN_LIFE.as_millis() as i64
                         {
@@ -1236,9 +957,6 @@ impl CredentialBroker {
         }
     }
 
-    /// Before the first Codex run: a machine image whose global npm Codex
-    /// lacks its native binary (an optional dependency) fails every spawn,
-    /// so reinstall it once. Later runs wait on a repair in progress.
     async fn ensure_codex_starts(&self) {
         let mut check = self.inner.codex_check.lock().await;
         match *check {
@@ -1259,8 +977,6 @@ impl CredentialBroker {
         };
     }
 
-    /// A Codex login the sandbox has on its own (`codex login` inside it, or
-    /// an API key in the engine's environment).
     fn codex_native_login(&self) -> bool {
         self.inner
             .config
@@ -1271,8 +987,6 @@ impl CredentialBroker {
             || self.inner.config.codex_env_login
     }
 
-    /// Whether Claude Code has anything to sign in with: the vault's login in
-    /// its credential file, or its own.
     fn claude_has_login(&self) -> bool {
         self.claude_native_login()
             || read_json(&self.claude_credentials_file()).is_some_and(|value| {
@@ -1282,12 +996,10 @@ impl CredentialBroker {
             })
     }
 
-    /// The GitHub token (files synced), or `None` when not connected/unreachable.
     pub async fn github_token(&self) -> Option<String> {
         self.github_grant().await.map(|grant| grant.access_token)
     }
 
-    /// The GitHub grant, its files synced (or cleared when not connected).
     async fn github_grant(&self) -> Option<Grant> {
         match self.grant(VaultProvider::Github).await {
             GrantOutcome::Granted(grant) => {
@@ -1302,10 +1014,6 @@ impl CredentialBroker {
         }
     }
 
-    /// Make sure git can authenticate to github.com before a clone (no-op
-    /// without a grant: public repositories still clone). `Err` carries why
-    /// there is no grant (e.g. the App isn't installed on the owner), for a
-    /// clone that then fails.
     pub async fn ensure_git_credentials(&self) -> Result<(), String> {
         match self.grant(VaultProvider::Github).await {
             GrantOutcome::Granted(grant) => {
@@ -1320,7 +1028,6 @@ impl CredentialBroker {
         }
     }
 
-    /// The managed `CODEX_HOME` when a Codex credential is available.
     pub async fn codex_home(&self) -> Option<PathBuf> {
         let home = managed_codex_home(&self.inner.config.data_dir);
         let auth_file = home.join("auth.json");
@@ -1331,8 +1038,6 @@ impl CredentialBroker {
                     .await
                     .then_some(home);
             }
-            // Offline with nothing cached: the last written file may still
-            // hold a valid token; codex reports its own error otherwise.
             GrantOutcome::Unavailable(_) => {
                 return auth_file.exists().then_some(home);
             }
@@ -1345,7 +1050,6 @@ impl CredentialBroker {
                 .then_some(home),
             GrantOutcome::Unavailable(_) => auth_file.exists().then_some(home),
             GrantOutcome::NotConnected(_) => {
-                // Revoked/disconnected: never leave a stale credential behind.
                 let _files = self.inner.files.lock().await;
                 if auth_file.exists() {
                     let _ = std::fs::remove_file(&auth_file);
@@ -1356,9 +1060,6 @@ impl CredentialBroker {
         }
     }
 
-    /// Resolve Claude Code's credential for a spawn (see the module docs).
-    /// Returns the `ANTHROPIC_API_KEY` to inject, if that is the resolution;
-    /// a subscription grant goes to the CLI's own credential file instead.
     pub async fn prepare_claude(&self) -> Option<String> {
         match self.grant_for_run(VaultProvider::Claude).await {
             GrantOutcome::Granted(grant) => {
@@ -1367,8 +1068,6 @@ impl CredentialBroker {
                 }
             }
             GrantOutcome::NotConnected(_) => self.clear_claude_credentials().await,
-            // Keep whatever is on disk (the last managed token may still be
-            // valid); fall through to the other sources.
             GrantOutcome::Unavailable(_) => {}
         }
         if self.claude_native_login() {
@@ -1388,18 +1087,12 @@ impl CredentialBroker {
         claude_native_backup(&self.inner.config)
     }
 
-    /// The unmodified CLI's own login (`claude auth login` inside the sandbox
-    /// writes `.credentials.json` with a real refresh token), or an inherited
-    /// env login. A vault-managed login (empty refresh token) is not native.
     fn claude_native_login(&self) -> bool {
         self.inner.config.claude_env_login
             || read_json(&self.claude_credentials_file())
                 .is_some_and(|value| is_native_claude_oauth(&value["claudeAiOauth"]))
     }
 
-    /// Write the grant as `claudeAiOauth` (empty refresh token), preserving
-    /// sibling keys; back up a native login it displaces. Returns whether the
-    /// file now holds the grant.
     async fn write_claude_credentials(&self, grant: &Grant) -> bool {
         let _files = self.inner.files.lock().await;
         let path = self.claude_credentials_file();
@@ -1463,16 +1156,11 @@ impl CredentialBroker {
         }
     }
 
-    /// The `claude` grant went away: drop a vault-managed `claudeAiOauth`
-    /// (restoring a backed-up native login), never a native one.
     async fn clear_claude_credentials(&self) {
         let _files = self.inner.files.lock().await;
         clear_managed_claude(&self.inner.config);
     }
 
-    /// Write `auth.json` (0600, atomic) into the managed home when its
-    /// credential differs from `desired`; seeds `config.toml` once. Returns
-    /// whether the home is usable.
     async fn write_codex_auth(&self, home: &Path, desired: Value) -> bool {
         let _files = self.inner.files.lock().await;
         if let Err(err) = private_dir(home) {
@@ -1509,15 +1197,11 @@ impl CredentialBroker {
         }
     }
 
-    // -- GitHub files -------------------------------------------------------
-
     async fn sync_github_files(&self, grant: &Grant) {
         let mut files = self.inner.files.lock().await;
         let config = &self.inner.config;
         let store = git_credentials_path(&config.data_dir);
         let line = format!("https://x-access-token:{}@github.com\n", grant.access_token);
-        // Rewritten when it differs (a new token, or git's own `erase` after
-        // a rejected push emptied the store).
         if std::fs::read_to_string(&store).ok().as_deref() != Some(line.as_str())
             && let Err(err) = store
                 .parent()
@@ -1533,12 +1217,6 @@ impl CredentialBroker {
         write_gh_hosts(&config.home, grant);
     }
 
-    /// The user's git identity from the grant's GitHub login: their name and
-    /// GitHub noreply address (`{id}+{login}@users.noreply.github.com`,
-    /// which ties a commit to their account whatever their email settings).
-    /// Looked up once per login; `None` until GitHub answers. Also stamped as
-    /// the machine's global git identity for the user's own terminals, unless
-    /// they set their own.
     async fn git_identity(&self, grant: &Grant) -> Option<GitIdentity> {
         let login = grant
             .account
@@ -1588,9 +1266,6 @@ impl CredentialBroker {
         }
     }
 
-    /// One background pass (the refresher runs it every minute): GitHub
-    /// (probed every few minutes when absent, re-granted ~10 min before
-    /// expiry) plus any cached Claude / Codex grant nearing expiry.
     pub async fn refresh_due(&self) {
         let github_due = match self.cached_grant(VaultProvider::Github) {
             Some(grant) => grant.remaining_ms() <= REFRESH_AHEAD.as_millis() as i64,
@@ -1618,16 +1293,12 @@ impl CredentialBroker {
         if let Some(grant) = self.cached_grant(VaultProvider::Claude)
             && grant.remaining_ms() <= REFRESH_AHEAD.as_millis() as i64
         {
-            // Claude Code access tokens live hours, not days: keep the file
-            // ahead of expiry for long-lived sessions and terminals.
             match self
                 .grant_within(VaultProvider::Claude, REFRESH_AHEAD, None)
                 .await
             {
                 GrantOutcome::Granted(grant) => {
                     self.write_claude_credentials(&grant).await;
-                    // Pi's Claude runs on the same login: its entry too,
-                    // when the broker wrote it.
                     if pi_entry_managed(&self.inner.config.agents.pi_agent_dir, PI_CLAUDE_ENTRY) {
                         self.write_agent_file(HarnessId::Pi, VaultProvider::Claude, &grant)
                             .await;
@@ -1655,13 +1326,10 @@ impl CredentialBroker {
                         codex_chatgpt_auth_json(&grant, chrono::Utc::now()),
                     )
                     .await;
-                    // Pi's ChatGPT runs on the same login: keep its entry
-                    // fresh too, when the broker wrote it.
                     if pi_codex_managed(&self.inner.config.agents.pi_agent_dir) {
                         self.write_agent_file(HarnessId::Pi, VaultProvider::Codex, &grant)
                             .await;
                     }
-                    // And Hermes' ChatGPT, the same way.
                     if hermes_record_managed(&self.inner.config.agents.hermes_home, VaultProvider::Codex) {
                         self.write_agent_file(HarnessId::Hermes, VaultProvider::Codex, &grant)
                             .await;
@@ -1700,8 +1368,6 @@ impl CredentialBroker {
                 GrantOutcome::Unavailable(_) => {}
             }
         }
-        // Logins the agent itself would refresh ahead of expiry, and can't
-        // (no refresh token): replaced before it tries.
         for (harness, provider) in [
             (HarnessId::Hermes, VaultProvider::XaiOauth),
             (HarnessId::Hermes, VaultProvider::Nous),
@@ -1726,12 +1392,6 @@ impl CredentialBroker {
         }
     }
 
-    // -- GitHub repositories ------------------------------------------------
-
-    /// `ListGithubRepos`: repositories the device's GitHub grant (an App
-    /// installation token) can see — the installation's repositories —
-    /// filtered by `query` (case-insensitive substring of `owner/name`),
-    /// newest push first.
     pub async fn list_github_repos(&self, query: Option<&str>) -> Result<Vec<GithubRepo>, String> {
         let token = match self.grant(VaultProvider::Github).await {
             GrantOutcome::Granted(grant) => {
@@ -1748,8 +1408,6 @@ impl CredentialBroker {
             {
                 Ok(repos) => repos,
                 Err(GithubError::Unauthorized) => {
-                    // The grant is dead on GitHub's side: drop it so the next
-                    // call re-grants instead of reusing it until expiry.
                     lock(&self.inner.cache).remove(&VaultProvider::Github);
                     return Err(
                     "GitHub rejected this device's token — reconnect GitHub in Settings → Cloud"
@@ -1762,23 +1420,15 @@ impl CredentialBroker {
     }
 }
 
-/// What a run of an agent beyond Claude Code / Codex uses ([`CredentialBroker::plan`]).
 #[derive(Default)]
 struct AgentPlan {
-    /// The credentials handed over, one per account group.
     use_grants: Vec<(zeron_proto::providers::CloudCredential, Grant)>,
-    /// File credentials the vault no longer grants: their managed files go.
     cleared_files: Vec<VaultProvider>,
-    /// A group was filled by a login of the machine's own.
     native: bool,
-    /// The vault couldn't be reached for at least one credential.
     unavailable: bool,
 }
 
 impl CredentialBroker {
-    /// Install `harness`'s CLI before its first run on this machine, once
-    /// (concurrent runs wait on the same install). Claude Code and Codex come
-    /// with the machine; Cursor runs on an SDK the harness installs itself.
     async fn ensure_installed(&self, harness: HarnessId) -> Result<(), String> {
         if !self.inner.config.install_missing
             || matches!(
@@ -1841,7 +1491,6 @@ impl CredentialBroker {
         }
     }
 
-    /// Write the file a sign-in of `vault` goes to for `harness`.
     async fn write_agent_file(&self, harness: HarnessId, vault: VaultProvider, grant: &Grant) {
         let _files = self.inner.files.lock().await;
         let agents = self.inner.config.agents.clone();
@@ -1884,7 +1533,6 @@ impl CredentialBroker {
         }
     }
 
-    /// The vault no longer grants `vault`: drop what the broker wrote for it.
     async fn clear_agent_file(&self, harness: HarnessId, vault: VaultProvider) {
         let _files = self.inner.files.lock().await;
         let agents = self.inner.config.agents.clone();
@@ -1911,8 +1559,6 @@ impl CredentialBroker {
         .await;
     }
 
-    /// Whether a login of the machine's own already fills what a `vault`
-    /// grant would write for `harness` (it stays, and is used).
     fn native_file_login(&self, harness: HarnessId, vault: VaultProvider, grant: &Grant) -> bool {
         let agents = &self.inner.config.agents;
         match (harness, vault) {
@@ -1946,9 +1592,6 @@ impl CredentialBroker {
         }
     }
 
-    /// Whether `harness` has a login of the machine's own (its CLI's own
-    /// sign-in, or a key in the engine's environment). Conservative: where
-    /// that can't be told, yes (the agent then reports its own error).
     fn agent_native_login(&self, harness: HarnessId) -> bool {
         let config = &self.inner.config;
         let in_env = cloud_credentials(harness).iter().any(|c| match c.delivery {
@@ -1981,8 +1624,6 @@ impl CredentialBroker {
     }
 }
 
-/// The run's error for `harness` with no credential anywhere: where to
-/// sign in, or which key to add.
 pub fn not_signed_in(harness: HarnessId) -> String {
     use zeron_proto::providers::{cloud_key_providers, cloud_login_options, provider_name};
     let name = provider_name(harness);
@@ -2008,7 +1649,6 @@ pub fn not_signed_in(harness: HarnessId) -> String {
         [a, b, c] => Some(format!("add {} {a}, {b} or {c} API key", article(a))),
         _ => Some("add an API key for one of its providers".to_string()),
     };
-    // "A", "A or B", "A, B or C".
     let either = |words: &[&str]| match words {
         [] => String::new(),
         [one] => (*one).to_string(),
@@ -2030,16 +1670,8 @@ pub fn not_signed_in(harness: HarnessId) -> String {
     )
 }
 
-// ---------------------------------------------------------------------------
-// Other agents' credential files
-// ---------------------------------------------------------------------------
-
 const STORE_LOCK_WAIT: Duration = Duration::from_secs(5);
 
-/// How an agent guards its JSON credential store: grok's `auth.json.lock`
-/// flock, or proper-lockfile's `auth.json.lock` directory (Pi). The same
-/// conventions the agents' own CLIs take (agent_accounts' stores lock them
-/// alike).
 enum StoreGuard {
     Flock(#[allow(dead_code)] std::fs::File),
     Dir(PathBuf),
@@ -2086,8 +1718,6 @@ fn flock(path: &Path) -> Result<StoreGuard, String> {
     }
 }
 
-/// proper-lockfile's lock: a directory; one older than its staleness window
-/// is a crashed holder's and is taken over.
 fn dir_lock(path: &Path) -> Result<StoreGuard, String> {
     if let Some(dir) = path.parent() {
         private_dir(dir).map_err(|e| e.to_string())?;
@@ -2116,10 +1746,6 @@ fn dir_lock(path: &Path) -> Result<StoreGuard, String> {
     }
 }
 
-/// Change a JSON-object credential store under its lock: `change` edits
-/// the map and says whether it changed anything; only then is it written
-/// (0600, atomic). A store that exists but isn't a JSON object is never
-/// touched — it may hold the user's other logins.
 fn update_json_store(
     file: &Path,
     guard: impl FnOnce(&Path) -> Result<StoreGuard, String>,
@@ -2128,8 +1754,6 @@ fn update_json_store(
     update_json_store_at(file, &lock_file_of(file), guard, change)
 }
 
-/// [`update_json_store`] under a lock file the agent names itself (Hermes'
-/// `auth.lock`, beside its `auth.json`).
 fn update_json_store_at(
     file: &Path,
     lock: &Path,
@@ -2157,14 +1781,10 @@ fn update_json_store_at(
     write_private_atomic(file, &bytes).map_err(|e| e.to_string())
 }
 
-/// A token field that is there and not empty: a login whose CLI refreshes
-/// it itself (the broker writes its own with an empty one).
 fn has_refresh(entry: &Value, field: &str) -> bool {
     entry[field].as_str().is_some_and(|t| !t.trim().is_empty())
 }
 
-/// An entry the broker wrote: the refresh field there and EMPTY (a login
-/// with no refresh field at all is some other kind of the agent's own).
 fn is_managed(entry: &Value, field: &str) -> bool {
     entry[field].as_str() == Some("")
 }
@@ -2175,9 +1795,6 @@ fn rfc3339_ms(ms: i64) -> String {
         .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
 }
 
-// -- Grok ---------------------------------------------------------------------
-
-/// The `{issuer}::{client_id}` key a Grok grant's entry lives under.
 fn grok_scope(grant: &Grant) -> Option<String> {
     if let Some(scope) = grant.settings.get("scope").filter(|s| s.contains("::")) {
         return Some(scope.clone());
@@ -2187,8 +1804,6 @@ fn grok_scope(grant: &Grant) -> Option<String> {
     Some(format!("{issuer}::{client}"))
 }
 
-/// The `auth.json` entry for a Grok grant: its identity fields, the access
-/// token as `key`, an EMPTY `refresh_token` (the vault is the refresher).
 fn grok_entry(grant: &Grant) -> Value {
     let mut entry = serde_json::Map::new();
     for (key, value) in &grant.settings {
@@ -2209,7 +1824,6 @@ fn grok_auth_file(grok_home: &Path) -> PathBuf {
     grok_home.join("auth.json")
 }
 
-/// Whether grok has a login of its own (for `scope`, or any).
 fn grok_native(grok_home: &Path, scope: Option<&str>) -> bool {
     let Some(Value::Object(map)) = read_json(&grok_auth_file(grok_home)) else {
         return false;
@@ -2219,8 +1833,6 @@ fn grok_native(grok_home: &Path, scope: Option<&str>) -> bool {
         .any(|(_, entry)| has_refresh(entry, "refresh_token"))
 }
 
-/// Put the grant's entry in grok's `auth.json`; other issuers' entries stay,
-/// and an earlier managed entry under another scope goes (one Cloud login).
 fn write_grok_entry(grok_home: &Path, grant: &Grant) -> Result<(), String> {
     let scope = grok_scope(grant).ok_or("the Grok grant names no scope")?;
     let desired = grok_entry(grant);
@@ -2248,7 +1860,6 @@ fn write_grok_entry(grok_home: &Path, grant: &Grant) -> Result<(), String> {
     })
 }
 
-/// Drop every entry the broker wrote (an empty refresh token).
 fn clear_grok_managed(grok_home: &Path) {
     let file = grok_auth_file(grok_home);
     if !file.exists() {
@@ -2264,15 +1875,12 @@ fn clear_grok_managed(grok_home: &Path) {
     }
 }
 
-// -- Pi -----------------------------------------------------------------------
-
 const PI_CODEX_ENTRY: &str = "openai-codex";
 
 fn pi_auth_file(pi_dir: &Path) -> PathBuf {
     pi_dir.join("auth.json")
 }
 
-/// Pi's ChatGPT entry from a `codex` grant: `refresh` EMPTY.
 fn pi_codex_entry(grant: &Grant) -> Value {
     let account_id = grant.account_id.clone().or_else(|| {
         jwt_payload(&grant.access_token)?["https://api.openai.com/auth"]["chatgpt_account_id"]
@@ -2299,8 +1907,6 @@ fn pi_codex_managed(pi_dir: &Path) -> bool {
     pi_entry_managed(pi_dir, PI_CODEX_ENTRY)
 }
 
-/// Pi's Claude entry (`anthropic`): Pi's own Claude Pro/Max login shape,
-/// from the `claude` grant Claude Code runs on, `refresh` EMPTY.
 const PI_CLAUDE_ENTRY: &str = "anthropic";
 
 fn pi_claude_entry(grant: &Grant) -> Value {
@@ -2312,17 +1918,14 @@ fn pi_claude_entry(grant: &Grant) -> Value {
     })
 }
 
-/// Pi's own login under `name` (a real refresh token).
 fn pi_entry_native(pi_dir: &Path, name: &str) -> bool {
     read_json(&pi_auth_file(pi_dir)).is_some_and(|v| has_refresh(&v[name], "refresh"))
 }
 
-/// The broker's own entry under `name` (an empty refresh token).
 fn pi_entry_managed(pi_dir: &Path, name: &str) -> bool {
     read_json(&pi_auth_file(pi_dir)).is_some_and(|v| is_managed(&v[name], "refresh"))
 }
 
-/// Any login of Pi's own: an entry the broker didn't write.
 fn pi_native(pi_dir: &Path) -> bool {
     let Some(Value::Object(map)) = read_json(&pi_auth_file(pi_dir)) else {
         return false;
@@ -2334,8 +1937,6 @@ fn write_pi_codex(pi_dir: &Path, grant: &Grant) -> Result<(), String> {
     write_pi_entry(pi_dir, PI_CODEX_ENTRY, pi_codex_entry(grant))
 }
 
-/// Put `desired` under `name` in Pi's `auth.json`, under Pi's lock; Pi's own
-/// login there, and every other entry, stays.
 fn write_pi_entry(pi_dir: &Path, name: &str, desired: Value) -> Result<(), String> {
     update_json_store(&pi_auth_file(pi_dir), dir_lock, |map| {
         match map.get(name) {
@@ -2370,24 +1971,18 @@ fn clear_pi_entry(pi_dir: &Path, name: &str) {
     }
 }
 
-// -- Hermes -------------------------------------------------------------------
-
 fn hermes_auth_file(home: &Path) -> PathBuf {
     home.join("auth.json")
 }
 
-/// `$HERMES_HOME/auth.lock`: the lock every Hermes writer takes.
 fn hermes_lock(home: &Path) -> PathBuf {
     home.join("auth.lock")
 }
 
-/// `{data_dir}/cloud/hermes-shared`: Hermes' shared Nous store on Cloud,
-/// kept empty (the vault's login is the one).
 fn hermes_shared_dir(data_dir: &Path) -> PathBuf {
     data_dir.join("cloud").join("hermes-shared")
 }
 
-/// Hermes' provider id for a vault login.
 fn hermes_id(vault: VaultProvider) -> Option<&'static str> {
     match vault {
         VaultProvider::Codex => Some("openai-codex"),
@@ -2397,8 +1992,6 @@ fn hermes_id(vault: VaultProvider) -> Option<&'static str> {
     }
 }
 
-/// A provider record's refresh token: Nous keeps it at the top, ChatGPT and
-/// xAI under `tokens`.
 fn hermes_refresh(record: &Value) -> Option<&str> {
     record["tokens"]["refresh_token"]
         .as_str()
@@ -2418,19 +2011,15 @@ fn hermes_record_of(home: &Path, vault: VaultProvider) -> Option<Value> {
     record.is_object().then_some(record)
 }
 
-/// Hermes' own login for `vault`'s provider (a real refresh token).
 fn hermes_record_native(home: &Path, vault: VaultProvider) -> bool {
     hermes_record_of(home, vault)
         .is_some_and(|r| hermes_refresh(&r).is_some_and(|t| !t.trim().is_empty()))
 }
 
-/// The broker's record for `vault`'s provider (an empty refresh token).
 fn hermes_record_managed(home: &Path, vault: VaultProvider) -> bool {
     hermes_record_of(home, vault).is_some_and(|r| hermes_refresh(&r) == Some(""))
 }
 
-/// Any login of Hermes' own: a provider record with a refresh token, or a
-/// pool entry that isn't one the broker's records (or keys) became.
 fn hermes_native(home: &Path) -> bool {
     let Some(auth) = read_json(&hermes_auth_file(home)) else {
         return false;
@@ -2454,9 +2043,6 @@ fn iso_utc(ms: i64) -> String {
         .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
 }
 
-/// Hermes' provider record for a vault grant: the access token, an EMPTY
-/// refresh token, and a fresh `last_refresh` (Hermes adopts a record written
-/// under its lock only when it's newer than the one it holds).
 fn hermes_record(vault: VaultProvider, grant: &Grant, now: chrono::DateTime<chrono::Utc>) -> Option<Value> {
     let now_iso = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     let expires_in = ((grant.expires_at - now.timestamp_millis()) / 1000).max(0);
@@ -2519,9 +2105,6 @@ fn hermes_record(vault: VaultProvider, grant: &Grant, now: chrono::DateTime<chro
     })
 }
 
-/// Put the grant's record in Hermes' `auth.json` under `auth.lock`: Hermes'
-/// own login for the provider, and every other provider and pool entry,
-/// stay. Unchanged when it already holds this access token.
 fn write_hermes(
     home: &Path,
     vault: VaultProvider,
@@ -2546,10 +2129,6 @@ fn write_hermes(
             providers[id] = record;
             changed = true;
         }
-        // Hermes runs on its `active_provider` (what `hermes model` and
-        // `hermes auth add` set): without one it reports no provider
-        // connected, whatever logins it holds. One that names nothing
-        // Hermes holds is no choice either.
         let held = |name: &str| map.get("providers").and_then(|p| p.get(name)).is_some();
         let chosen = map
             .get("active_provider")
@@ -2567,7 +2146,6 @@ fn write_hermes(
     })
 }
 
-/// Drop the broker's record for `vault`'s provider (never Hermes' own).
 fn clear_hermes(home: &Path, vault: VaultProvider) {
     let Some(id) = hermes_id(vault) else { return };
     let file = hermes_auth_file(home);
@@ -2594,13 +2172,10 @@ fn clear_hermes(home: &Path, vault: VaultProvider) {
     }
 }
 
-// -- Devin --------------------------------------------------------------------
-
 fn devin_file(devin_dir: &Path) -> PathBuf {
     devin_dir.join("credentials.toml")
 }
 
-/// `{data_dir}/cloud/devin-credentials.sha256`: what the broker last wrote.
 fn devin_record(data_dir: &Path) -> PathBuf {
     data_dir.join("cloud").join("devin-credentials.sha256")
 }
@@ -2610,7 +2185,6 @@ fn sha256_hex(bytes: &[u8]) -> String {
     format!("{:x}", sha2::Sha256::digest(bytes))
 }
 
-/// The file is there and isn't what the broker wrote: Devin's own login.
 fn devin_native(devin_dir: &Path, record: &Path) -> bool {
     let Ok(bytes) = std::fs::read(devin_file(devin_dir)) else {
         return false;
@@ -2622,8 +2196,6 @@ fn devin_native(devin_dir: &Path, record: &Path) -> bool {
         != Some(sha256_hex(&bytes).as_str())
 }
 
-/// `credentials.toml` for a Devin grant: the key as `windsurf_api_key` and
-/// the grant's other (non-secret) fields as they were.
 fn devin_toml(grant: &Grant) -> Result<String, String> {
     let mut table = toml::Table::new();
     for (key, value) in &grant.settings {
@@ -2651,14 +2223,11 @@ fn write_devin(devin_dir: &Path, record: &Path, grant: &Grant) -> Result<(), Str
     if let Some(dir) = record.parent() {
         private_dir(dir).map_err(|e| e.to_string())?;
     }
-    // The record first: a crash between the two leaves a file that reads as
-    // ours (the old one is then replaced on the next run), never the reverse.
     write_private_atomic(record, sha256_hex(text.as_bytes()).as_bytes())
         .map_err(|e| e.to_string())?;
     write_private_atomic(&file, text.as_bytes()).map_err(|e| e.to_string())
 }
 
-/// Remove the file only when it's still exactly what the broker wrote.
 fn clear_devin(devin_dir: &Path, record: &Path) {
     let file = devin_file(devin_dir);
     if file.exists() && !devin_native(devin_dir, record) {
@@ -2669,8 +2238,6 @@ fn clear_devin(devin_dir: &Path, record: &Path) {
         let _ = std::fs::remove_file(record);
     }
 }
-
-// -- Antigravity --------------------------------------------------------------
 
 fn antigravity_token_file(home: &Path) -> PathBuf {
     home.join("antigravity-acp").join("acp_token.json")
@@ -2696,8 +2263,6 @@ fn is_managed_oauth_token(doc: &Value) -> bool {
             .is_some()
 }
 
-/// Antigravity's own Google login: either token file holding a refresh token
-/// (the broker writes its own with an empty/absent one), or a business sign-in.
 fn antigravity_token_exists(home: &Path) -> bool {
     let business = home.join("antigravity-acp").join("acp_business_token.json");
     business.is_file()
@@ -2707,17 +2272,10 @@ fn antigravity_token_exists(home: &Path) -> bool {
             .is_some_and(|token| has_nested_refresh(&token))
 }
 
-/// Make Antigravity sign in with `GEMINI_API_KEY`.
 fn write_antigravity_key_method(home: &Path) -> Result<(), String> {
     write_antigravity_method(home, "gemini-api-key")
 }
 
-/// Legacy `acp_token.json` for an `antigravity` grant: the access token and its
-/// expiry (naive UTC, as google-auth reads it), the client and project, and
-/// the keys a refresh would need there but EMPTY (google-auth requires them
-/// present; the vault refreshes). When `proxied` is true, writes a far-future
-/// expiry so `agy_acp_server`'s in-memory `Credentials.valid` never trips
-/// mid-turn while the loopback proxy injects fresh vault tokens on every call.
 fn antigravity_token_json(grant: &Grant, proxied: bool) -> Value {
     let expiry = if proxied {
         antigravity_proxy::PROXIED_TOKEN_EXPIRY.to_owned()
@@ -2743,10 +2301,6 @@ fn antigravity_token_json(grant: &Grant, proxied: bool) -> Value {
     })
 }
 
-/// Unified CLI `antigravity-oauth-token` for an `antigravity` grant: access
-/// token + RFC3339 UTC expiry and `"auth_method": "consumer"`, with NO refresh
-/// token (the vault refreshes, and when `proxied` is true the far-future expiry
-/// keeps the CLI from attempting an interactive login mid-turn).
 fn antigravity_oauth_token_json(grant: &Grant, proxied: bool) -> Value {
     let expiry = if proxied {
         antigravity_proxy::PROXIED_TOKEN_EXPIRY_RFC3339.to_owned()
@@ -2766,9 +2320,6 @@ fn antigravity_oauth_token_json(grant: &Grant, proxied: bool) -> Value {
     })
 }
 
-/// Antigravity on the vault's Google login: writes both the unified CLI's
-/// `antigravity-oauth-token` and legacy `acp_token.json` (unless one of
-/// Antigravity's own is there) and the personal sign-in method.
 fn write_antigravity_login(home: &Path, grant: &Grant, proxied: bool) -> Result<(), String> {
     if antigravity_token_exists(home) {
         return Ok(());
@@ -2794,7 +2345,6 @@ fn write_antigravity_login(home: &Path, grant: &Grant, proxied: bool) -> Result<
     write_antigravity_method(home, "oauth-personal")
 }
 
-/// Drop the broker's token files (never one of Antigravity's own).
 fn clear_antigravity_login(home: &Path) {
     let mut removed = false;
     let legacy = antigravity_token_file(home);
@@ -2812,8 +2362,6 @@ fn clear_antigravity_login(home: &Path) {
     }
 }
 
-/// `auth.type` in Antigravity's `settings.json`, set when the file is absent
-/// or plain JSON (anything else is the user's, and left alone).
 fn write_antigravity_method(home: &Path, method: &str) -> Result<(), String> {
     let file = home.join("antigravity-acp").join("settings.json");
     let mut value = match read_json_guarded(&file) {
@@ -2835,15 +2383,10 @@ fn write_antigravity_method(home: &Path, method: &str) -> Result<(), String> {
     write_private_atomic(&file, &bytes).map_err(|e| e.to_string())
 }
 
-// -- Muse ---------------------------------------------------------------------
-
-/// `{data_dir}/cloud/muse-auth.sha256`: what the broker last wrote.
 fn muse_record(data_dir: &Path) -> PathBuf {
     data_dir.join("cloud").join("muse-auth.sha256")
 }
 
-/// A file at `file` the broker didn't write (`record` holds the SHA-256 of
-/// what it did): the agent's own login.
 fn foreign_file(file: &Path, record: &Path) -> bool {
     let Ok(bytes) = std::fs::read(file) else {
         return false;
@@ -2859,8 +2402,6 @@ fn muse_native(file: &Path, record: &Path) -> bool {
     foreign_file(file, record)
 }
 
-/// Every `refresh_token` string in `value`, emptied (the vault already did;
-/// the machine never writes one either way).
 fn blank_refresh_tokens(value: &mut Value) {
     match value {
         Value::Object(map) => {
@@ -2877,8 +2418,6 @@ fn blank_refresh_tokens(value: &mut Value) {
     }
 }
 
-/// Muse's `auth.json` for a `muse` grant: the document the vault holds,
-/// refresh tokens emptied.
 fn muse_document(grant: &Grant) -> Result<String, String> {
     let raw = grant
         .settings
@@ -2906,7 +2445,6 @@ fn write_muse(file: &Path, record: &Path, grant: &Grant) -> Result<(), String> {
     if let Some(dir) = record.parent() {
         private_dir(dir).map_err(|e| e.to_string())?;
     }
-    // The record first, as Devin's.
     write_private_atomic(record, sha256_hex(text.as_bytes()).as_bytes())
         .map_err(|e| e.to_string())?;
     write_private_atomic(file, text.as_bytes()).map_err(|e| e.to_string())
@@ -2922,12 +2460,6 @@ fn clear_muse(file: &Path, record: &Path) {
     }
 }
 
-// -- OpenCode -----------------------------------------------------------------
-
-/// OpenCode's `Credential.Value` for a vault login it takes through its
-/// credential API (its harness adds the sign-in method): ChatGPT with an
-/// EMPTY refresh token; Copilot as OpenCode keeps it — the GitHub token
-/// (which doesn't rotate) in both fields, exchanged by OpenCode itself.
 fn opencode_value(vault: VaultProvider, grant: &Grant) -> Option<Value> {
     match vault {
         VaultProvider::Codex => {
@@ -2958,7 +2490,6 @@ fn opencode_value(vault: VaultProvider, grant: &Grant) -> Option<Value> {
     }
 }
 
-/// `POST /vault/{orgId}/grants` reply.
 #[derive(Deserialize)]
 struct GrantsReply {
     #[serde(default)]
@@ -2977,8 +2508,6 @@ struct MissingGrant {
 }
 
 impl GrantsReply {
-    /// One outcome per asked provider: its grant, why it has none, or (named
-    /// nowhere in the reply) unavailable.
     fn outcomes(self, providers: &[VaultProvider]) -> HashMap<VaultProvider, GrantOutcome> {
         let mut out = HashMap::new();
         for grant in self.grants {
@@ -2993,7 +2522,6 @@ impl GrantsReply {
             let Some(provider) = VaultProvider::parse(&missing.provider) else {
                 continue;
             };
-            // The status a single grant would have answered with.
             let status = match missing.error.as_str() {
                 "upstream" => 502,
                 "unavailable" => 503,
@@ -3010,11 +2538,6 @@ impl GrantsReply {
     }
 }
 
-/// Vault failure → outcome. Only transient failures (502 `upstream`, 503
-/// `unavailable`, 408/429, and the runner bearer itself being refused) keep a
-/// cached grant alive; 403 (`device_unknown`/`device_revoked`/
-/// `not_authorized`/`forbidden`/`disabled`), 409 `needs_reconnect`, a bad
-/// signature, and either kill switch (`disabled`, even as a 503) drop it.
 fn classify_grant_failure(status: u16, body: &EdgeErrorBody) -> GrantOutcome {
     let detail = body.describe();
     let error = body.error.as_str();
@@ -3053,20 +2576,12 @@ impl crate::registry::RunEnvironment for CredentialBroker {
     }
 }
 
-/// ChatGPT's usage view (`/wham/usage`), as Codex reads it.
 const CODEX_USAGE_URL: &str = "https://chatgpt.com/backend-api/wham/usage";
 
-/// How soon the same account's usage is reported again: the same figures
-/// within a minute, or any at all within ten seconds, aren't.
 const USAGE_REPORT_SAME: Duration = Duration::from_secs(60);
 const USAGE_REPORT_GAP: Duration = Duration::from_secs(10);
 
 impl CredentialBroker {
-    /// A run's subscription usage (`AgentEvent::PlanUsage`), kept on the edge
-    /// as its account's (`POST /runner/usage`): where a device's Cloud card
-    /// reads it when the vault can't ask the provider itself (ChatGPT turns
-    /// Cloudflare's servers away). Only a run on one account's subscription
-    /// (`credential_accounts`); best effort.
     pub async fn report_usage(
         &self,
         credential: &str,
@@ -3099,8 +2614,6 @@ impl CredentialBroker {
     }
 }
 
-/// What [`CredentialBroker::report_usage`] sends: `{accounts, windows,
-/// planLabel?}`, for a run on exactly one account's subscription.
 fn usage_report(
     credential: &str,
     windows: &[zeron_proto::AgentUsageWindow],
@@ -3117,13 +2630,6 @@ fn usage_report(
     Some(body)
 }
 
-// ---------------------------------------------------------------------------
-// Codex auth.json
-// ---------------------------------------------------------------------------
-
-/// The `auth.json` codex reads for a ChatGPT login. `refresh_token` MUST be
-/// present and empty: the vault is the only refresher, and codex rejects a
-/// token set without the field.
 pub fn codex_chatgpt_auth_json(grant: &Grant, now: chrono::DateTime<chrono::Utc>) -> Value {
     let access_claims = jwt_payload(&grant.access_token).unwrap_or(Value::Null);
     let account_id = grant.account_id.clone().or_else(|| {
@@ -3148,20 +2654,15 @@ pub fn codex_chatgpt_auth_json(grant: &Grant, now: chrono::DateTime<chrono::Utc>
     })
 }
 
-/// `auth.json` for the user's own OpenAI API key.
 pub fn codex_api_key_auth_json(key: &str) -> Value {
     json!({ "OPENAI_API_KEY": key })
 }
 
-/// Same credential (ignoring `last_refresh`, which we restamp).
 fn same_codex_credential(current: &Value, desired: &Value) -> bool {
     current.get("OPENAI_API_KEY") == desired.get("OPENAI_API_KEY")
         && current.get("tokens") == desired.get("tokens")
 }
 
-/// codex parses `id_token` (unverified) for the account's email, plan and
-/// workspace; an empty one reads as signed out. When the vault has none, mint
-/// an unsigned stand-in from the access token's own claims.
 fn synthesize_id_token(access_claims: &Value, account_id: Option<&str>, grant: &Grant) -> String {
     let mut auth = access_claims["https://api.openai.com/auth"].clone();
     if !auth.is_object() {
@@ -3193,8 +2694,6 @@ fn jwt_payload(token: &str) -> Option<Value> {
     serde_json::from_slice(&bytes).ok()
 }
 
-/// Seed the managed home's `config.toml` once: a copy of the user's
-/// `~/.codex/config.toml` when present, pinned to file-based credentials.
 fn seed_codex_config(home: &Path, user_config: &Path) {
     let path = home.join("config.toml");
     if path.exists() {
@@ -3203,8 +2702,6 @@ fn seed_codex_config(home: &Path, user_config: &Path) {
     let user = std::fs::read_to_string(user_config).unwrap_or_default();
     let mut seeded = String::new();
     if !user.contains("cli_auth_credentials_store") {
-        // Top-level key first (before any [table]): the managed auth.json is
-        // the credential, never a keyring entry.
         seeded.push_str("cli_auth_credentials_store = \"file\"\n");
     }
     seeded.push_str(&user);
@@ -3212,10 +2709,6 @@ fn seed_codex_config(home: &Path, user_config: &Path) {
         tracing::warn!(error = %err, "credentials: failed to seed the managed codex config.toml");
     }
 }
-
-// ---------------------------------------------------------------------------
-// Claude Code credentials
-// ---------------------------------------------------------------------------
 
 fn claude_credentials_file(config: &BrokerConfig) -> PathBuf {
     config.claude_config_dir.join(".credentials.json")
@@ -3228,8 +2721,6 @@ fn claude_native_backup(config: &BrokerConfig) -> PathBuf {
         .join("claude-native-credentials.json")
 }
 
-/// Drop a vault-managed `claudeAiOauth` (empty refresh token), restoring a
-/// backed-up native login if one was displaced; a native login is untouched.
 fn clear_managed_claude(config: &BrokerConfig) {
     let path = claude_credentials_file(config);
     let Ok(Some(mut value)) = read_json_guarded(&path) else {
@@ -3265,9 +2756,6 @@ fn clear_managed_claude(config: &BrokerConfig) {
     }
 }
 
-/// Scrub every credential file a broker manages — a copied (forked /
-/// template) runner identity is being discarded. User files, repositories,
-/// and a native Claude login (real refresh token) are left alone.
 pub fn discard_managed_credentials(config: &BrokerConfig) {
     let codex = managed_codex_home(&config.data_dir);
     if codex.exists() {
@@ -3300,8 +2788,6 @@ pub fn discard_managed_credentials(config: &BrokerConfig) {
     clear_muse(&agents.muse_auth_file, &muse_record(&config.data_dir));
 }
 
-/// `claudeAiOauth` for a vault grant. `refreshToken` is present and EMPTY:
-/// the refresh token never leaves the vault.
 pub fn claude_oauth_json(grant: &Grant) -> Value {
     json!({
         "accessToken": grant.access_token,
@@ -3312,7 +2798,6 @@ pub fn claude_oauth_json(grant: &Grant) -> Value {
     })
 }
 
-/// A login written by the CLI itself carries a real refresh token.
 fn is_native_claude_oauth(oauth: &Value) -> bool {
     oauth["refreshToken"]
         .as_str()
@@ -3323,8 +2808,6 @@ fn read_json(path: &Path) -> Option<Value> {
     serde_json::from_slice(&std::fs::read(path).ok()?).ok()
 }
 
-/// `Ok(None)` = missing; `Err` = present but not a JSON object (never
-/// overwrite a file we can't parse — it may hold the user's own state).
 fn read_json_guarded(path: &Path) -> Result<Option<Value>, ()> {
     match std::fs::read(path) {
         Ok(raw) => match serde_json::from_slice::<Value>(&raw) {
@@ -3336,9 +2819,6 @@ fn read_json_guarded(path: &Path) -> Result<Option<Value>, ()> {
     }
 }
 
-/// Claude Code's first-run flow (theme picker, login prompt) must not block a
-/// headless sandbox: mark onboarding complete in its state file, touching
-/// nothing else (the same merge discipline as an account switch).
 fn ensure_claude_onboarded(file: &Path) {
     let Ok(existing) = read_json_guarded(file) else {
         return;
@@ -3359,17 +2839,6 @@ fn ensure_claude_onboarded(file: &Path) {
     }
 }
 
-// ---------------------------------------------------------------------------
-// git + gh
-// ---------------------------------------------------------------------------
-
-/// `git config --global credential.https://github.com.helper "store --file=…"`
-/// (only when it differs). `HOME` is pinned so the "global" config is the
-/// broker's home. Returns whether the helper is in place.
-/// Wire the store as git's helper for github.com. An empty helper comes
-/// first: it resets the helper list, so a helper from the system config
-/// (Apple git's `osxkeychain`, a distro's libsecret or cache) never also
-/// stores — or prompts to store — the short-lived App token.
 async fn configure_git_helper(home: &Path, store: &Path) -> bool {
     let key = "credential.https://github.com.helper";
     let value = format!("store --file=\"{}\"", store.display());
@@ -3440,8 +2909,6 @@ fn is_managed_hosts(path: &Path) -> bool {
         .is_some_and(|raw| raw.lines().next() == Some(HOSTS_MARKER))
 }
 
-/// `~/.config/gh/hosts.yml` for interactive terminals — written only when
-/// absent or already Zeron-managed (a user's own `gh auth login` wins).
 fn write_gh_hosts(home: &Path, grant: &Grant) {
     let path = gh_hosts_path(home);
     if path.exists() && !is_managed_hosts(&path) {
@@ -3470,7 +2937,6 @@ fn write_gh_hosts(home: &Path, grant: &Grant) {
     }
 }
 
-/// Who a Cloud machine's commits are by: the signed-in GitHub user.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct GitIdentity {
     pub name: String,
@@ -3478,8 +2944,6 @@ pub(crate) struct GitIdentity {
 }
 
 impl GitIdentity {
-    /// From `GET /users/{login}`: the profile name (else the login) and the
-    /// noreply address keyed by the account id.
     fn from_user(login: &str, user: &Value) -> Option<Self> {
         let id = user["id"].as_u64()?;
         let login = user["login"]
@@ -3513,17 +2977,7 @@ fn is_github_login(login: &str) -> bool {
         && login.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
 }
 
-/// The machine's global git identity, for the user's own terminals: set
-/// when there is none, or when it's a bot's (an agent that configured the
-/// App it pushes as). An identity the user chose stays.
 async fn configure_git_identity(home: &Path, identity: &GitIdentity) {
-    // `git config --global` writes $XDG_CONFIG_HOME/git/config when that file
-    // exists. An XDG_CONFIG_HOME outside `home` belongs to another home (this
-    // process's own, when `home` is a sandbox or a test directory), so `home`'s is
-    // used instead; otherwise the identity lands in that other user's config.
-    // When `home` is this process's own, its XDG_CONFIG_HOME is the user's
-    // wherever it lives: replacing it would hide an identity kept there, and
-    // ~/.gitconfig (which wins over it) would get the machine's.
     let own_home = std::env::var_os("HOME").is_some_and(|own| Path::new(&own) == home);
     let xdg_config = std::env::var_os("XDG_CONFIG_HOME")
         .map(std::path::PathBuf::from)
@@ -3558,7 +3012,6 @@ async fn configure_git_identity(home: &Path, identity: &GitIdentity) {
     }
 }
 
-/// `dir` created and made owner-only (0700 on Unix).
 fn private_dir(dir: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;
     #[cfg(unix)]
@@ -3568,10 +3021,6 @@ fn private_dir(dir: &Path) -> std::io::Result<()> {
     }
     Ok(())
 }
-
-// ---------------------------------------------------------------------------
-// GitHub REST
-// ---------------------------------------------------------------------------
 
 enum GithubError {
     Unauthorized,
@@ -3609,7 +3058,6 @@ async fn github_get(http: &reqwest::Client, url: &str, token: &str) -> Result<Va
     })
 }
 
-/// Paginate `{url}&page=N` (100 per page) collecting `items(reply)`.
 async fn github_pages(
     http: &reqwest::Client,
     url: &str,
@@ -3629,7 +3077,6 @@ async fn github_pages(
     Ok(out)
 }
 
-/// An installation token sees exactly its installation's repositories.
 async fn fetch_github_repos(
     http: &reqwest::Client,
     api: &str,
@@ -3677,8 +3124,6 @@ fn parse_github_repo(value: &Value) -> Option<GithubRepo> {
     })
 }
 
-/// Dedupe by `owner/name`, keep `query` matches (case-insensitive substring),
-/// newest push first.
 pub fn filter_and_sort_repos(repos: Vec<GithubRepo>, query: Option<&str>) -> Vec<GithubRepo> {
     let needle = query
         .map(|q| q.trim().to_lowercase())
@@ -3709,7 +3154,6 @@ mod tests {
     async fn the_machine_identity_never_overrides_the_users_own() {
         let home = tempfile::tempdir().unwrap();
         let git = |args: &[&str]| {
-            // XDG_CONFIG_HOME too: with the developer's set, `--global` is their real config.
             let out = std::process::Command::new("git")
                 .args(args)
                 .env("HOME", home.path())
@@ -3723,7 +3167,6 @@ mod tests {
             name: "Octo Cat".into(),
             email: "583231+octo@users.noreply.github.com".into(),
         };
-        // A bot identity an agent configured is replaced.
         git(&[
             "config",
             "--global",
@@ -3732,7 +3175,6 @@ mod tests {
         ]);
         configure_git_identity(home.path(), &user).await;
         assert_eq!(git(&["config", "--global", "user.email"]), user.email);
-        // One the user chose stays.
         git(&["config", "--global", "user.email", "me@example.com"]);
         configure_git_identity(home.path(), &user).await;
         assert_eq!(git(&["config", "--global", "user.email"]), "me@example.com");
@@ -3767,8 +3209,6 @@ mod tests {
         }
     }
 
-    /// A run's usage goes as its one account's; a run on several (Pi on a
-    /// ChatGPT and a Claude login) or none says nothing.
     #[test]
     fn a_runs_usage_is_its_one_accounts() {
         let windows = vec![zeron_proto::AgentUsageWindow { label: "5h".into(), used_fraction: 0.25, resets_at: None }];
@@ -3782,10 +3222,6 @@ mod tests {
         assert!(usage_report("codex:7", &windows, None).is_none(), "an older vault names no account");
     }
 
-    /// A fingerprint names each login's account and version; the accounts
-    /// alone say whose catalog it is: the same across a token refresh (or
-    /// Antigravity's nearing expiry), another after a switch of account, and
-    /// none where it names no account.
     #[test]
     fn a_fingerprints_accounts_drop_their_versions() {
         let mut g = grant("at");
@@ -3813,7 +3249,6 @@ mod tests {
         assert_eq!(tokens["access_token"], "at-1");
         assert_eq!(tokens["id_token"], "h.p.s");
         assert_eq!(tokens["account_id"], "acct_1");
-        // Present AND empty — deleting the field breaks codex.
         assert_eq!(tokens.get("refresh_token"), Some(&json!("")));
         assert!(
             value["last_refresh"]
@@ -3892,7 +3327,6 @@ mod tests {
         assert!(not_connected(409, "needs_reconnect"));
         assert!(not_connected(404, "not_found"));
         assert!(not_connected(401, "bad_signature"));
-        // The global kill switch drops cached grants too.
         assert!(not_connected(503, "disabled"));
         assert!(unavailable(502, "upstream"));
         assert!(unavailable(503, "unavailable"));
@@ -3981,7 +3415,6 @@ mod tests {
         );
         assert!(pi_entry_managed(dir.path(), PI_CLAUDE_ENTRY));
         assert!(!pi_native(dir.path()), "only the broker's entry is there");
-        // Pi's own Claude login (a real refresh token) is never replaced.
         std::fs::write(
             dir.path().join("auth.json"),
             r#"{"anthropic":{"type":"oauth","access":"own","refresh":"rt","expires":1}}"#,
@@ -3993,7 +3426,6 @@ mod tests {
         let auth = read_json(&dir.path().join("auth.json")).unwrap();
         assert_eq!(auth["anthropic"]["access"], "own");
         assert!(pi_native(dir.path()));
-        // The lock directory is gone once written.
         assert!(!dir.path().join("auth.json.lock").exists());
     }
 
@@ -4007,16 +3439,13 @@ mod tests {
         )
         .unwrap();
         let now = chrono::Utc::now();
-        // ChatGPT, from the codex grant.
         write_hermes(home, VaultProvider::Codex, &grant("chatgpt-at"), now).unwrap();
-        // xAI: lifetime, endpoint and id token from the grant's settings.
         let mut xai = grant("xai-at");
         xai.settings = BTreeMap::from([
             ("token_endpoint".to_string(), "https://auth.x.ai/oauth2/token".to_string()),
             ("id_token".to_string(), "i.d.t".to_string()),
         ]);
         write_hermes(home, VaultProvider::XaiOauth, &xai, now).unwrap();
-        // Nous: the record's non-token fields from the settings.
         let mut nous = grant("nous-at");
         nous.settings = BTreeMap::from([
             ("portal_base_url".to_string(), "https://portal.nousresearch.com".to_string()),
@@ -4046,20 +3475,14 @@ mod tests {
         assert_eq!(providers["nous"]["client_id"], "hermes-cli");
         assert_eq!(providers["nous"]["portal_base_url"], "https://portal.nousresearch.com");
         assert!(!auth.to_string().contains("must-not-leak"));
-        // Everything of Hermes' own stays.
         assert_eq!(providers["anthropic"]["tokens"]["refresh_token"], "own-rt");
-        // Its active provider named nothing it held: the first login written
-        // is the one Hermes runs on (without one it says none is connected).
         assert_eq!(auth["active_provider"], "openai-codex");
         assert_eq!(auth["credential_pool"]["openrouter"][0]["id"], "x");
         assert_eq!(auth["updated_at"], iso);
         assert!(hermes_record_managed(home, VaultProvider::Nous));
-        // The same token again: no write (Hermes keeps what it adopted).
         let before = std::fs::read(home.join("auth.json")).unwrap();
         write_hermes(home, VaultProvider::Codex, &grant("chatgpt-at"), now + chrono::Duration::minutes(5)).unwrap();
         assert_eq!(std::fs::read(home.join("auth.json")).unwrap(), before);
-        // A native record (a real refresh token) is never replaced, and
-        // counts as Hermes' own login.
         assert!(hermes_native(home));
         clear_hermes(home, VaultProvider::Codex);
         clear_hermes(home, VaultProvider::XaiOauth);
@@ -4069,7 +3492,6 @@ mod tests {
         assert!(auth["providers"].get("nous").is_none());
         assert!(auth.get("active_provider").is_none(), "it named a login now gone");
         assert_eq!(auth["providers"]["anthropic"]["tokens"]["access_token"], "own");
-        // Written under Hermes' own lock file.
         assert!(home.join("auth.lock").exists());
     }
 
@@ -4158,18 +3580,15 @@ mod tests {
         assert!(proxied_oauth["token"].get("refresh_token").is_none());
         let settings = read_json(&home.join("antigravity-acp/settings.json")).unwrap();
         assert_eq!(settings["auth"]["type"], "oauth-personal");
-        // The broker's files aren't Antigravity's own login.
         assert!(!antigravity_token_exists(home));
         clear_antigravity_login(home);
         assert!(!antigravity_token_file(home).exists());
         assert!(!antigravity_oauth_token_file(home).exists());
-        // Antigravity's own legacy file (with a refresh token) stays, and is used.
         std::fs::write(antigravity_token_file(home), r#"{"refresh_token":"1//own"}"#).unwrap();
         assert!(antigravity_token_exists(home));
         write_antigravity_login(home, &g, true).unwrap();
         clear_antigravity_login(home);
         assert_eq!(read_json(&antigravity_token_file(home)).unwrap()["refresh_token"], "1//own");
-        // Antigravity's own unified CLI file (with nested refresh_token) also stays.
         std::fs::remove_file(antigravity_token_file(home)).unwrap();
         std::fs::write(
             antigravity_oauth_token_file(home),
@@ -4206,7 +3625,6 @@ mod tests {
         assert!(!muse_native(&file, &record));
         clear_muse(&file, &record);
         assert!(!file.exists() && !record.exists());
-        // A login Muse wrote itself stays.
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         std::fs::write(&file, r#"{"providers":{"meta":{"access_token":"own"}}}"#).unwrap();
         assert!(muse_native(&file, &record));
@@ -4324,7 +3742,6 @@ mod tests {
         assert!(seeded.starts_with("cli_auth_credentials_store = \"file\"\n"));
         assert!(seeded.contains("[mcp_servers.x]"));
         assert!(seeded.parse::<toml::Table>().is_ok(), "{seeded}");
-        // Kept afterwards (never clobbered).
         std::fs::write(home.join("config.toml"), "model = \"mine\"\n").unwrap();
         seed_codex_config(&home, &user);
         assert_eq!(

@@ -1,8 +1,6 @@
 import CoreText
 import UIKit
 
-/// The bundled faces. Rust measures the exact bytes CoreText draws with, so
-/// measurement and rendering share one source of truth.
 enum Fonts {
     static let files: [(FaceRole, String)] = [
         (.sans, "Geist"),
@@ -45,7 +43,6 @@ enum Fonts {
         let centi: Int
     }
 
-    /// Thread-safe: the Rust layout thread calls through `PlatformMeasurer`.
     static func ctFont(_ face: FaceRole, size: Float) -> CTFont {
         let key = FontKey(face: face, centi: Int((size * 100).rounded()))
         lock.lock()
@@ -65,25 +62,11 @@ enum Fonts {
         ctFont(face, size: Float(size)) as UIFont
     }
 
-    /// The core's math faces, by table index (0 Fira Math, 1 STIX Two Math,
-    /// …, whichever face the setting picks; glyph ids index these exact
-    /// bytes), each at `mathReferenceSize`. Loaded when a row model first
-    /// names its index (models build on the prefetch queue, so drawing never
-    /// pays the copy) — a face nobody picks is never copied out of the core — and
-    /// kept; a failed load is remembered as nil so it's never retried. Never
-    /// registered: they're drawn by glyph id, not by name. Glyphs draw at any
-    /// size by scaling the context — no per-size fonts, since shrunk formulas
-    /// make sizes continuous (and iOS doesn't hint, so a scaled glyph paints
-    /// the same as a sized one).
     private static let mathLock = NSLock()
     nonisolated(unsafe) private static var mathFonts: [UInt8: CTFont?] = [:]
 
-    /// The size `mathFont` fonts are made at; scale by `size / this` to draw.
     static let mathReferenceSize: CGFloat = 16
 
-    /// Math font `index` at `mathReferenceSize` (nil: unknown face).
-    /// Thread-safe: row models resolve glyph fonts on the prefetch queue (and
-    /// on main for a row needed before its prefetch lands).
     static func mathFont(_ index: UInt8) -> CTFont? {
         mathLock.lock()
         defer { mathLock.unlock() }
@@ -98,7 +81,6 @@ enum Fonts {
     }
 }
 
-/// CoreText as ground truth for glyphs the bundled faces don't cover.
 final class CoreTextMeasurer: PlatformMeasurer {
     func measure(face: FaceRole, size: Float, ligatures: Bool, text: String) -> Float {
         let attrs: [NSAttributedString.Key: Any] = [
@@ -109,8 +91,6 @@ final class CoreTextMeasurer: PlatformMeasurer {
         return Float(CTLineGetTypographicBounds(line, nil, nil, nil))
     }
 
-    /// Per-scalar advances of `text` laid out as one CoreText line (fallback
-    /// font + kerning chosen in context), folded from UTF-16 glyph indices.
     func measureRun(face: FaceRole, size: Float, ligatures: Bool, text: String) -> [Float] {
         let attrs: [NSAttributedString.Key: Any] = [
             .font: Fonts.ctFont(face, size: size),
@@ -142,7 +122,6 @@ final class CoreTextMeasurer: PlatformMeasurer {
     }
 }
 
-/// One process-wide text system shared by every transcript.
 enum TextEngine {
     static let shared = TextSystem(faces: Fonts.faceData, measurer: CoreTextMeasurer())
 }

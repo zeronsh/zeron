@@ -1,4 +1,3 @@
-//! Real native Pi, isolated settings, and a local provider (no network/API spend).
 #![cfg(unix)]
 use futures::StreamExt;
 use std::{os::unix::fs::PermissionsExt, time::Duration};
@@ -180,9 +179,6 @@ async fn real_pi_mock_lifecycle() {
             assert_eq!(text, format!("MOCK:{prompt}"));
         }
     }
-    // Unsaved extension entries are not equivalent to an empty conversation, so
-    // the UUID is not recreated. Pi has no public RPC to restore them; the chat
-    // continues in a new session and says so instead of failing every message.
     let (_, steering) = mpsc::channel(1);
     let controls = RunControls {
         realtime: None,
@@ -325,8 +321,6 @@ async fn real_pi_steering_bursts_share_the_next_model_call() {
     let snapshot = wait_probe_lines(&calls, 2).await;
     assert_eq!(snapshot.len(), 2);
     assert_eq!(snapshot[1], serde_json::json!(burst));
-    // Anything arriving after the next call began belongs to the following
-    // step, rather than being claimed as part of the already-running call.
     let late = vec!["late-1", "late-2", "late-3"];
     for prompt in &late {
         tx.send(SteerMessage::text(*prompt)).await.unwrap();

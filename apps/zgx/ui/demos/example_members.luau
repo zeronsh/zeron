@@ -1,6 +1,3 @@
--- Settings: members. Who's in the organization, who's been asked, and what
--- each can do, with seats counted and the ways out asked twice.
-
 local ds = require("@ds")
 local kit = require("@demos/example_kit")
 
@@ -29,7 +26,6 @@ local ROLES = {
 	{ value = "viewer", label = "Viewer" },
 }
 
--- The members the search finds.
 local found = ui.computed(function(): { Member }
 	local q = string.lower(query:get())
 	local out: { Member } = {}
@@ -62,7 +58,6 @@ local function row(m: Member): Node
 	}
 end
 
--- A pending invitation: who, and the ways to send it again or take it back.
 local function invitation(i: any): Node
 	return ds.Settings.Row {
 		label = i.email,
@@ -91,8 +86,6 @@ return {
 			if key == "nobody" then
 				return ds.EmptyState { icon = "search", title = "No one by that name", body = "Check the spelling, or invite them.", size = "sm", action = { label = "Invite someone", on_click = function() inviting:set(true) end } }
 			end
-			-- Those the search finds, each row its member's as the search
-			-- narrows and widens.
 			return ds.Settings.Each(found, row, {
 				key = function(m: any): string
 					return m.id
@@ -130,7 +123,6 @@ return {
 				ds.Settings.Page {
 					title = "Members",
 					description = "Everyone in Halcyon Labs, and what they can do here.",
-					-- The search beside the one action, over the list it filters.
 					trail = ui.row {
 						gap = "$space.2",
 						items = "center",
@@ -146,7 +138,6 @@ return {
 							return if #found:get() > 0 then "found" else "nobody"
 						end, body, { w_full = true, enter = { opacity = { 0, 1 }, duration = 120 }, exit = { opacity = 0, duration = 60 }, mode = "wait" }),
 					},
-					-- Invitations hold seats, so the seats stand at the head of them.
 					ds.Settings.Section {
 						title = "Invitations",
 						ds.Settings.Group {

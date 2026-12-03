@@ -1,10 +1,3 @@
-//! `ui.scene` 3D: the draw function gets a scene object whose methods add
-//! world-space geometry (y up). Zeron frames the camera on the geometry,
-//! orbits it on drag, shades faces with one soft light, and projects
-//! everything to depth-sorted 2D polygons that the desktop paints like any
-//! other vector shape, so a 3D view stays transparent over glass and uses the
-//! theme's colors.
-
 use std::sync::Arc;
 
 use mlua::{Function, Table, UserData, UserDataMethods, Value};
@@ -13,7 +6,6 @@ use crate::draw::lua_error;
 use crate::node::{parse_color, value_text};
 use crate::style::{Color, TextSize, Token};
 
-/// Faces a scene may draw (glTF models bring many).
 pub const MAX_FACES: usize = 500_000;
 const MAX_ITEMS: usize = 20_000;
 
@@ -22,25 +14,16 @@ pub type V3 = [f32; 3];
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Face {
     pub(crate) v: [V3; 4],
-    /// 3 or 4 corners.
     pub(crate) n: u8,
     pub(crate) normal: V3,
-    /// Per-corner normals of a curved solid (spheres, cylinder sides), so it
-    /// shades smoothly instead of faceted.
     pub(crate) normals: Option<[V3; 4]>,
     pub(crate) color: Color,
-    /// Closed solids cull faces turned away from the camera; open surfaces
-    /// and meshes light both sides.
     pub(crate) two_sided: bool,
     pub(crate) material: Material,
-    /// Texture coordinates per corner, for a textured face.
     pub(crate) uvs: Option<[[f32; 2]; 4]>,
-    /// Index into the scene's textures.
     pub(crate) texture: Option<u32>,
 }
 
-/// An image a scene samples: an asset still encoded (PNG, JPEG, HDR), or
-/// pixels a model brought already decoded.
 #[derive(Debug, Clone, PartialEq)]
 pub enum TextureData {
     Encoded(Arc<[u8]>),
@@ -51,39 +34,28 @@ pub enum TextureData {
     },
 }
 
-/// One texture a scene uses; `key` names it stably across frames (so a
-/// renderer decodes and uploads it once).
 #[derive(Debug, Clone, PartialEq)]
 pub struct TextureSource {
     pub key: String,
     pub data: TextureData,
 }
 
-/// An environment map: an equirectangular image the scene reflects and
-/// glass shows when nothing stands behind it.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Environment {
     pub texture: u32,
     pub intensity: f32,
-    /// Whether the scene stands in front of the map (else the chat shows
-    /// behind it, and the map only lights and reflects).
     pub background: bool,
 }
 
-/// A camera-facing image (a flare, a glint, a soft glow), drawn as added
-/// light.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Sprite {
     pub at: V3,
-    /// Pixels across.
     pub size: f32,
     pub texture: Option<u32>,
     pub color: Color,
     pub glow: f32,
 }
 
-/// The degrees `{x, y, z}` (or one number, about y) as a rotation, applied
-/// about x, then y, then z.
 fn rotation_of(value: Value) -> mlua::Result<[V3; 3]> {
     let [x, y, z] = match value {
         Value::Nil => return Ok([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]),
@@ -93,7 +65,6 @@ fn rotation_of(value: Value) -> mlua::Result<[V3; 3]> {
     }
     .map(f32::to_radians);
     let (sx, cx, sy, cy, sz, cz) = (x.sin(), x.cos(), y.sin(), y.cos(), z.sin(), z.cos());
-    // Rows of Rz * Ry * Rx.
     Ok([
         [cz * cy, cz * sy * sx - sz * cx, cz * sy * cx + sz * sx],
         [sz * cy, sz * sy * sx + cz * cx, sz * sy * cx - cz * sx],
@@ -105,17 +76,11 @@ fn rotate(m: &[V3; 3], v: V3) -> V3 {
     [dot(m[0], v), dot(m[1], v), dot(m[2], v)]
 }
 
-/// How a surface takes light. `glass` lets light through (refracting by
-/// `ior`, splitting into colors by `dispersion`); `glow` emits light of the
-/// surface's own color, which blooms.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Material {
-    /// 0 is a mirror finish, 1 fully matte.
     pub roughness: f32,
-    /// 0 is a dielectric (plastic, wood), 1 a metal.
     pub metalness: f32,
     pub glow: f32,
-    /// 0 opaque to 1 clear glass.
     pub glass: f32,
     pub ior: f32,
     pub dispersion: f32,
@@ -134,11 +99,9 @@ impl Default for Material {
     }
 }
 
-/// A face as the GPU renderer reads it.
 pub struct FaceView<'a> {
     pub corners: &'a [V3],
     pub normal: V3,
-    /// Per-corner normals of a curved solid.
     pub normals: Option<&'a [V3]>,
     pub color: Color,
     pub two_sided: bool,
@@ -147,18 +110,14 @@ pub struct FaceView<'a> {
     pub texture: Option<u32>,
 }
 
-/// The framed orbit camera, for a renderer that does its own projection.
 #[derive(Debug, Clone, Copy)]
 pub struct CameraFrame {
     pub eye: V3,
     pub right: V3,
     pub up: V3,
-    /// Into the screen.
     pub forward: V3,
-    /// Pixels per unit at unit depth, for the canvas the frame was made for.
     pub focal: f32,
     pub near: f32,
-    /// The geometry's center and bounding radius.
     pub center: V3,
     pub radius: f32,
 }
@@ -187,7 +146,6 @@ pub(crate) struct Label3 {
     pub(crate) size: TextSize,
 }
 
-/// The geometry one draw call produced.
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct Scene {
     pub(crate) faces: Vec<Face>,
@@ -195,9 +153,7 @@ pub struct Scene {
     pub(crate) points: Vec<Point3>,
     pub(crate) labels: Vec<Label3>,
     pub time: f64,
-    /// The material the primitive being added gives its faces.
     pub(crate) material: Material,
-    /// The texture the primitive being added gives its faces.
     pub(crate) texture: Option<u32>,
     pub(crate) textures: Vec<TextureSource>,
     pub(crate) environment: Option<Environment>,
@@ -205,7 +161,6 @@ pub struct Scene {
     pub(crate) assets: crate::assets::Assets,
 }
 
-/// The camera a scene is seen through: framed on its geometry and orbited.
 pub(crate) struct View {
     pub(crate) eye: V3,
     right: V3,
@@ -216,20 +171,16 @@ pub(crate) struct View {
     cx: f32,
     cy: f32,
     pub(crate) center: V3,
-    /// The geometry's bounding radius.
     pub(crate) radius: f32,
-    /// The soft key light the painter shades with, from the upper left.
     pub(crate) light: V3,
 }
 
 impl View {
-    /// World to view space: x right, y up, z into the screen.
     pub(crate) fn view(&self, p: V3) -> V3 {
         let d = sub(p, self.eye);
         [dot(d, self.right), dot(d, self.up), dot(d, self.forward)]
     }
 
-    /// View space to canvas pixels.
     pub(crate) fn screen(&self, v: V3) -> [f32; 2] {
         [
             self.cx + self.focal * v[0] / v[2],
@@ -238,7 +189,6 @@ impl View {
     }
 }
 
-/// The orbit camera: angles in radians around the geometry's center.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Camera {
     pub yaw: f32,
@@ -246,13 +196,11 @@ pub struct Camera {
     pub zoom: f32,
 }
 
-/// One painted primitive, in canvas pixels.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Prim {
     Face {
         points: Vec<[f32; 2]>,
         color: Color,
-        /// Lighting, 0 (unlit) to 1 (facing the light).
         shade: f32,
     },
     Line {
@@ -276,9 +224,7 @@ pub enum Prim {
 
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct Projection {
-    /// Back to front; labels last.
     pub prims: Vec<Prim>,
-    /// Hover hints: screen position, radius, text.
     pub hints: Vec<([f32; 2], f32, String)>,
 }
 
@@ -318,7 +264,6 @@ impl Scene {
         }
     }
 
-    /// A scene whose draw may use `assets` (textures, models).
     pub fn with_assets(time: f64, assets: crate::assets::Assets) -> Self {
         Self {
             time,
@@ -327,7 +272,6 @@ impl Scene {
         }
     }
 
-    /// The texture keyed `key`, registered once; its index.
     fn texture_index(&mut self, key: String, data: impl FnOnce() -> TextureData) -> u32 {
         if let Some(i) = self.textures.iter().position(|t| t.key == key) {
             return i as u32;
@@ -336,13 +280,11 @@ impl Scene {
         (self.textures.len() - 1) as u32
     }
 
-    /// The asset `name` as a texture.
     fn asset_texture(&mut self, name: &str) -> mlua::Result<u32> {
         let bytes = self.assets.require(name).map_err(lua_error)?;
         Ok(self.texture_index(format!("asset:{name}"), || TextureData::Encoded(bytes)))
     }
 
-    /// The asset `name` parsed as a glTF model, once per visual.
     fn model(&self, name: &str) -> mlua::Result<Arc<crate::model::Model>> {
         let bytes = self.assets.require(name).map_err(lua_error)?;
         let mut models = self
@@ -359,7 +301,6 @@ impl Scene {
         Ok(model)
     }
 
-    /// Give the face just added its texture coordinates.
     fn uv_last(&mut self, uvs: &[[f32; 2]]) {
         if let Some(face) = self.faces.last_mut() {
             let mut out = [[0.0; 2]; 4];
@@ -400,7 +341,6 @@ impl Scene {
             sub(corners[corners.len() - 1], corners[0]),
         ));
         if corners.len() == 4 {
-            // A non-planar quad: average both diagonals' normals.
             normal = normalize(cross(
                 sub(corners[2], corners[0]),
                 sub(corners[3], corners[1]),
@@ -427,7 +367,6 @@ impl Scene {
         Ok(())
     }
 
-    /// A face of a curved solid, shaded from the surface's own normals.
     pub(crate) fn smooth_face(
         &mut self,
         corners: &[V3],
@@ -514,18 +453,12 @@ impl Scene {
         lo[0].is_finite().then_some((lo, hi))
     }
 
-    /// The camera framed on this geometry and orbited to `camera`, for a
-    /// canvas `width` by `height`.
     pub(crate) fn view_for(&self, camera: Camera, width: f32, height: f32) -> Option<View> {
         let (lo, hi) = self.bounds()?;
         let target = scale(add(lo, hi), 0.5);
         let half = scale(sub(hi, lo), 0.5);
         let radius = dot(half, half).sqrt().max(1e-3);
         let pitch = camera.pitch.clamp(-1.52, 1.52);
-        // Fit the geometry's extent as the turntable sees it: the footprint's
-        // radius sideways, and its height plus the tilted footprint
-        // vertically. Neither depends on yaw, so a spinning scene keeps its
-        // size.
         let footprint = half[0].hypot(half[2]).max(1e-3);
         let tall = (half[1] * pitch.cos().abs() + footprint * pitch.sin().abs()).max(1e-3);
         let distance = radius * 4.0;
@@ -547,7 +480,6 @@ impl Scene {
             * (width / 2.0 / footprint).min(height / 2.0 / tall)
             * distance
             * camera.zoom.max(0.05);
-        // A soft key light from the upper left, in front of the geometry.
         let light = normalize(add(
             add(scale(right, -0.45), scale(up, 0.8)),
             scale(forward, -0.55),
@@ -567,7 +499,6 @@ impl Scene {
         })
     }
 
-    /// The camera framed on this geometry, for the GPU renderer.
     pub fn camera_frame(&self, camera: Camera, width: f32, height: f32) -> Option<CameraFrame> {
         let view = self.view_for(camera, width, height)?;
         Some(CameraFrame {
@@ -595,17 +526,14 @@ impl Scene {
         })
     }
 
-    /// Lines: ends, color, width in pixels.
     pub fn line_views(&self) -> impl Iterator<Item = (V3, V3, Color, f32)> + '_ {
         self.lines.iter().map(|l| (l.a, l.b, l.color, l.width))
     }
 
-    /// Points: center, radius in pixels, color.
     pub fn point_views(&self) -> impl Iterator<Item = (V3, f32, Color)> + '_ {
         self.points.iter().map(|p| (p.at, p.radius, p.color))
     }
 
-    /// Frame the geometry, orbit to `camera`, light, cull, and depth-sort.
     pub fn project(&self, camera: Camera, width: f32, height: f32) -> Projection {
         let Some(setup) = self.view_for(camera, width, height) else {
             return Projection::default();
@@ -712,13 +640,10 @@ fn v3(value: Value, what: &str) -> mlua::Result<V3> {
     }
 }
 
-/// A primitive's material options: roughness, metal, glow, glass (true or
-/// 0-1), ior, dispersion.
 fn material_of(options: &Table) -> mlua::Result<Material> {
     material_over(Material::default(), options)
 }
 
-/// `base` with whichever material options `options` sets.
 fn material_over(mut m: Material, options: &Table) -> mlua::Result<Material> {
     let number = |key: &str| options.raw_get::<Option<f32>>(key);
     if let Some(v) = number("roughness")? {
@@ -748,7 +673,6 @@ fn material_over(mut m: Material, options: &Table) -> mlua::Result<Material> {
     Ok(m)
 }
 
-/// A primitive's `texture = "asset name"`, registered with the scene.
 fn texture_of(scene: &mut Scene, options: &Table) -> mlua::Result<Option<u32>> {
     match options.raw_get::<Option<String>>("texture")? {
         Some(name) => scene.asset_texture(&name).map(Some),
@@ -760,8 +684,6 @@ fn color_of(options: &Table, default: Token) -> mlua::Result<Color> {
     Ok(scene_color(options.raw_get::<Value>("color")?)?.unwrap_or(Color::token(default)))
 }
 
-/// A scene color: a theme token like everywhere else, or, for physical
-/// materials, `"#rrggbb"`.
 pub(crate) fn scene_color(value: Value) -> mlua::Result<Option<Color>> {
     if let Value::String(s) = &value {
         let text = s.to_string_lossy();
@@ -781,7 +703,6 @@ pub(crate) fn scene_color(value: Value) -> mlua::Result<Option<Color>> {
     parse_color(value).map_err(|e| lua_error(e.to_string()))
 }
 
-/// A ramp through `colors` (a list of tokens) at `t` in 0..1.
 fn ramp(colors: &[Color], t: f32) -> Color {
     match colors.len() {
         0 => Color::token(Token::Accent),
@@ -970,7 +891,6 @@ impl UserData for Scene {
             s.polygon(&top, color, Some([0.0, h.signum(), 0.0]), false)?;
             s.polygon(&bottom, color, Some([0.0, -h.signum(), 0.0]), false)
         });
-        // A height field: y = f(x, z) over a grid, or `values` rows.
         methods.add_method_mut("surface", |_, s, o: Table| {
             s.material = material_of(&o)?;
             s.texture = texture_of(s, &o)?;
@@ -1101,7 +1021,6 @@ impl UserData for Scene {
                                 .copied()
                                 .unwrap_or([0.0; 2])
                         };
-                        // Fan it, so every triangle keeps its own coordinates.
                         for k in 1..corners.len() - 1 {
                             s.face(&[corners[0], corners[k], corners[k + 1]], color, None, true)?;
                             s.uv_last(&[uv(0), uv(k), uv(k + 1)]);
@@ -1203,10 +1122,6 @@ impl UserData for Scene {
                 Ok(())
             },
         );
-        // A glTF model from the visual's assets: placed at `at`, turned by
-        // `rotate` (degrees), scaled by `scale`, or centered and sized so its
-        // longest side is `fit`. Its own materials and textures apply; any
-        // material option or `color` given here overrides them.
         methods.add_method_mut("model", |_, s, o: Table| {
             let name = o
                 .raw_get::<Option<String>>("asset")?
@@ -1239,7 +1154,6 @@ impl UserData for Scene {
                     rotate(&turn, [p[0] * size[0], p[1] * size[1], p[2] * size[2]]),
                 )
             };
-            // Normals scale inversely, so a squashed model still shades right.
             let orient = |n: V3| {
                 rotate(
                     &turn,
@@ -1280,8 +1194,6 @@ impl UserData for Scene {
             s.texture = None;
             Ok(())
         });
-        // An environment map (an equirectangular image asset, ideally HDR):
-        // what metal and glass reflect, and the light around the scene.
         methods.add_method_mut("environment", |_, s, o: Table| {
             let name = o
                 .raw_get::<Option<String>>("asset")?
@@ -1297,8 +1209,6 @@ impl UserData for Scene {
             });
             Ok(())
         });
-        // A camera-facing glow (a flare, a glint), `size` pixels across: an
-        // image asset, or a soft round light without one.
         methods.add_method_mut("sprite", |_, s, (at, o): (Value, Option<Table>)| {
             s.check_items()?;
             let (at, o) = options_form(at, o)?;
@@ -1331,7 +1241,6 @@ impl UserData for Scene {
             s.sprites.push(sprite);
             Ok(())
         });
-        // A floor grid on y = 0 in hairlines.
         methods.add_method_mut("grid", |_, s, o: Option<Table>| {
             let (size, step, y) = match &o {
                 Some(o) => (
@@ -1368,7 +1277,6 @@ impl UserData for Scene {
             }
             Ok(())
         });
-        // x/y/z axes from the origin, with optional names.
         methods.add_method_mut("axes", |_, s, o: Option<Table>| {
             let size = match &o {
                 Some(o) => o.raw_get::<Option<f32>>("size")?.unwrap_or(1.0),
@@ -1410,7 +1318,6 @@ impl UserData for Scene {
     }
 }
 
-/// `s:point(at, options)` or `s:point { at = ..., ... }`.
 fn options_form(at: Value, o: Option<Table>) -> mlua::Result<(Value, Option<Table>)> {
     if let Value::Table(t) = &at
         && o.is_none()
@@ -1479,7 +1386,6 @@ mod tests {
             400.0,
             300.0,
         );
-        // Looking down -z from +z: only the +z face is drawn.
         assert_eq!(projection.prims.len(), 1);
         let Prim::Face { points, shade, .. } = &projection.prims[0] else {
             panic!()
@@ -1491,7 +1397,6 @@ mod tests {
             );
         }
         assert!(*shade > 0.35);
-        // From behind, the other face.
         let behind = cube().project(
             Camera {
                 yaw: std::f32::consts::PI,

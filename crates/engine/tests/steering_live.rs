@@ -1,5 +1,3 @@
-//! Opt-in real-model checks through the production queue and command executor.
-//! ZERON_TEST_HARNESS=claude ZERON_TEST_MODEL=claude-haiku-4-5 cargo test -p zeron-engine --test steering_live -- --ignored --nocapture
 use std::{sync::Arc, time::Duration};
 use zeron_doc::{MessageRole, SessionCommandPayload};
 use zeron_engine::{EngineCore, HarnessRegistry};
@@ -85,11 +83,6 @@ async fn rapid_steers_preserve_children_context_and_held_queue() {
         .unwrap();
     println!("{name}: workspace {}", dir.path().display());
     let secret = uuid::Uuid::new_v4().to_string();
-    // Codex cleans up background jobs on normal tool completion, including in
-    // a no-steering baseline. Check its child during the active tool; other
-    // providers additionally keep a background job alive across tool completion.
-    // Antigravity does the same: its shell reaps background jobs when the
-    // command finishes (verified with no steering at all, 2/2 runs).
     let background_seconds = if matches!(name.as_str(), "codex" | "antigravity") {
         4
     } else {
@@ -119,7 +112,6 @@ async fn rapid_steers_preserve_children_context_and_held_queue() {
             .map(|(events, _)| events)
     );
     println!("{name}: initial shell started; injecting steers and queue");
-    // Exercise the UI promotion path once, and the MCP command path in a burst.
     let first = core.doc_host.queue_message("audit", "Follow-up 0: write ONLY the original test token into followup-0, and append 0 as a line to receipts. Keep earlier work running. Reply DONE.", vec![]).unwrap();
     assert!(
         core.doc_host
@@ -130,13 +122,10 @@ async fn rapid_steers_preserve_children_context_and_held_queue() {
     for i in 1..burst {
         core.doc_host.queue_command("audit", SessionCommandPayload::Steer { prompt: format!("Follow-up {i}: write ONLY the original test token into followup-{i}, and append {i} as a line to receipts. Keep earlier work running. Execute once. Reply DONE."), message_id: Some(format!("steer-{i}")) }).unwrap();
     }
-    // Regular queued messages must remain held until the steered work finishes.
     for i in 0..2 {
         core.doc_host.queue_message("audit", &format!("Queued request {i}: append {i} as a line to queued-receipts, write ONLY the original test token into queued-{i}, then reply DONE. Execute once."), vec![]).unwrap();
     }
     let doc = core.doc_host.open("audit").unwrap();
-    // Turn-boundary agents also hold the steers in the queue until the turn
-    // ends; the two ordinary rows must be held either way.
     assert_eq!(
         doc.doc()
             .read_queue()

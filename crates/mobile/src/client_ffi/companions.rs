@@ -1,7 +1,3 @@
-//! A session's companions over FFI: its subagents (read off the transcript)
-//! and side chats (child chats: start a fresh one, or fork this one).
-//! Terminals live in `crate::terminal`.
-
 use std::sync::Arc;
 
 use zeron_client as zc;
@@ -17,30 +13,18 @@ pub enum SubagentState {
     Failed,
 }
 
-/// One subagent of a session: one its agent spawned in its own runtime, or a
-/// chat it delegated to (`chat_id`), on any device and provider, opened,
-/// stopped and answered as any chat is.
 #[derive(Debug, Clone, PartialEq, uniffi::Record)]
 pub struct SubagentRow {
-    /// The spawn's tool part id; a delegated chat's id.
     pub id: String,
-    /// A delegated chat: its id (open it with `open_session`; it stops and
-    /// answers through its own handle).
     pub chat_id: Option<String>,
-    /// A delegated chat's device, when it isn't the parent's.
     pub device_name: Option<String>,
-    /// A delegated chat's wire harness (`codex`), for its mark.
     pub harness: Option<String>,
-    /// A delegated chat asks the person something (its own handle's
-    /// `open_input`).
     pub asks: bool,
-    /// The child's transcript doc (`None` until the host binds one).
     pub doc_id: Option<String>,
     pub title: String,
     pub model: Option<String>,
     pub kind: Option<String>,
     pub state: SubagentState,
-    /// Its latest output line while it works.
     pub tail: Option<String>,
     pub started_at_ms: i64,
 }
@@ -74,9 +58,6 @@ impl From<zc::SubagentInfo> for SubagentRow {
 
 #[uniffi::export]
 impl SessionHandle {
-    /// This session's subagents: those its agent spawned, in transcript
-    /// order, then the chats it delegated to, oldest first (pull after
-    /// `SessionChanged` or `WorkspaceChanged`).
     pub fn subagents(&self) -> Vec<SubagentRow> {
         self.inner
             .subagents()
@@ -88,14 +69,10 @@ impl SessionHandle {
 
 #[uniffi::export]
 impl CoreClient {
-    /// A fresh side chat under `parent_id` (its host, folder and agent).
-    /// Returns its id.
     pub fn create_side_chat(&self, parent_id: String) -> CoreResult<String> {
         Ok(self.client.create_side_chat(&parent_id)?)
     }
 
-    /// Fork `source_id` through its latest completed reply into a side chat
-    /// (the source's host copies the conversation). Returns the fork's id.
     pub async fn fork_side_chat(&self, source_id: String) -> CoreResult<String> {
         let client = self.client.clone();
         zc::runtime::run(async move { client.fork_side_chat(&source_id).await })
@@ -104,7 +81,6 @@ impl CoreClient {
     }
 }
 
-/// Keeps a subagent transcript followed (see `TranscriptView::attach_subagent`).
 pub(crate) struct SubagentFollow(#[allow(dead_code)] pub(crate) zc::SubagentWatch);
 
 pub(crate) fn follow_subagent(

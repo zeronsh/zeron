@@ -1,10 +1,3 @@
--- The composer takes the keys as a chat is arrived at: back from Settings
--- (any page, with Escape), a sidebar or Activity row, Back and Forward, ⌘N,
--- the palette opening a chat, a split's pane taking the focus. Not over a
--- field given the keys after (a rename). And the `/` list, hidden while
--- Settings stood over the page, shows again. On the shell in
--- ui/shell_fixture.luau.
-
 local BOX = 'role:textbox "Message"'
 local SIDE = "#shell-sidebar"
 
@@ -39,7 +32,6 @@ local function shown(app: any): boolean
 	return false
 end
 
--- (The keys given back to the window first: Escape in the composer.)
 local function away(app: any)
 	app:click(`#chat-composer >> {BOX}`)
 	app:key("Escape")
@@ -186,10 +178,6 @@ test("a rename's field opened on another chat keeps the keys", function()
 	expect(has_keys(app)).to_be(false)
 end)
 
--- ⌘N and a key typed straight after it, before any frame: in ⌘N's own
--- handling the new chat's composer has the keys and its draft is the new
--- chat's (empty), so the key is the new chat's; the chat left keeps its draft
--- as it was. Whether the composer had the keys before ⌘N or not.
 test("a key typed straight after ⌘N goes to the new chat, never the one left", function()
 	for _, had_keys in { true, false } do
 		local app = shell()
@@ -199,7 +187,6 @@ test("a key typed straight after ⌘N goes to the new chat, never the one left",
 			away(app)
 		end
 		app:command("shell.new_chat")
-		-- (No frame yet, no timer run: what ⌘N's handling did, alone.)
 		expect(`{had_keys}: {has_keys(app)}`).to_be(`{had_keys}: true`)
 		expect(`{had_keys}: {app:text(BOX)}`).to_be(`{had_keys}: `)
 		expect(app:state("shell_route_path")).never.to_contain("/session/")
@@ -212,7 +199,6 @@ test("a key typed straight after ⌘N goes to the new chat, never the one left",
 		app:command("shell.new_chat")
 		settle(app)
 		expect(`{had_keys}: {app:text(BOX)}`).to_be(`{had_keys}: xy`)
-		-- (A new chat's draft is kept across launches: emptied for the next.)
 		app:fill(BOX, "")
 		settle(app)
 	end

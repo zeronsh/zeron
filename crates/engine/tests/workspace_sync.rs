@@ -1,12 +1,3 @@
-//! M4a integration: two `EngineCore`s (distinct data dirs + device ids) sharing one
-//! per-org workspace doc.
-//!
-//! The in-memory bridge below stands in for the edge room: it cross-imports Loro
-//! updates (`export(updates)`) between the two engines' workspace docs on a timer,
-//! which is exactly what `RoomClient` + the SessionRoom DO do over the wire. A live
-//! variant against a real edge runs behind `#[ignore]` (ZERON_EDGE_WS, like
-//! zeron-sync's edge_convergence test).
-
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -25,8 +16,6 @@ use zeron_rpc::methods;
 
 const VIEWER: &str = "viewer-device";
 
-/// Scripted harness: emits SessionStarted + text + Done with a per-event delay (so
-/// `Working` is observable across the bridge).
 struct ScriptedHarness {
     id: HarnessId,
     text: &'static str,
@@ -109,16 +98,12 @@ fn registry() -> Arc<HarnessRegistry> {
     Arc::new(registry)
 }
 
-/// Assemble an engine with a fixed device id under its own data dir (offline).
 fn assemble(dir: &std::path::Path, device_id: &str) -> EngineCore {
     std::fs::create_dir_all(dir).expect("create data dir");
     std::fs::write(dir.join("device-id"), device_id).expect("write device id");
     EngineCore::assemble(dir, registry(), HarnessId::Mock, None).expect("engine core assembles")
 }
 
-/// The in-process room: an in-memory registry server speaking the DO's JSON
-/// WS protocol (what the RegistryRoom DO does over the wire), with both
-/// engines' hosts wired to it via the test seam.
 async fn bridge(
     a: &EngineCore,
     b: &EngineCore,
@@ -168,7 +153,6 @@ fn run_request(prompt: &str) -> RunRequest {
     }
 }
 
-/// Queue a run command into a chat doc the way a remote viewer would (ledger rule 1).
 fn queue_run(core: &EngineCore, chat_id: &str, command_id: &str, message_id: &str) {
     queue_run_with(
         core,
@@ -214,7 +198,6 @@ async fn two_engines_share_a_workspace() {
     let b = assemble(dir_b.path(), "dev-b");
     let link = bridge(&a, &b).await;
 
-    // Device rows from BOTH engines appear on both sides.
     for core in [&a, &b] {
         wait_for(
             || {
@@ -232,8 +215,6 @@ async fn two_engines_share_a_workspace() {
         .await;
     }
 
-    // CreateSpace + CreateChat on A (Mutate over the real RPC surface), hosted
-    // by dev-a via the space.
     let client_a = zeron_rpc::memory_client(a.rpc_service());
     let client_b = zeron_rpc::memory_client(b.rpc_service());
     client_a
@@ -254,7 +235,6 @@ async fn two_engines_share_a_workspace() {
         )
         .await
         .expect("create chat");
-    // The space row crosses to B alongside the chat row.
     wait_for(
         || {
             b.workspace
@@ -272,7 +252,6 @@ async fn two_engines_share_a_workspace() {
     )
     .await;
 
-    // Run on A: B's workspace view shows the session Working, then Idle.
     queue_run(&a, "chat-1", "cmd-run-1", "m-1");
     let b_status = |wanted: SessionStatus| {
         let ws = b.workspace.clone();
@@ -286,8 +265,6 @@ async fn two_engines_share_a_workspace() {
     wait_for(b_status(SessionStatus::Working), "Working on B").await;
     wait_for(b_status(SessionStatus::Idle), "Idle on B").await;
 
-    // Sidebar freshness crossed too: the chat row's preview settles on the
-    // assistant's final text (first-120-chars policy).
     wait_for(
         || {
             b.workspace
@@ -302,7 +279,6 @@ async fn two_engines_share_a_workspace() {
     )
     .await;
 
-    // Rename + archive from B (LWW from any device) become visible on A.
     client_b
         .call(
             methods::MUTATE,
@@ -329,8 +305,6 @@ async fn two_engines_share_a_workspace() {
     )
     .await;
 
-    // A project's picture from B (whole, LWW) shows on A; a bad one is
-    // refused and changes nothing.
     client_b
         .call(
             methods::MUTATE,
@@ -362,7 +336,6 @@ async fn two_engines_share_a_workspace() {
     let kept = b.workspace.read_spaces().unwrap().into_iter().find(|s| s.id == "space-1").unwrap();
     assert_eq!(kept.icon.and_then(|i| i.emoji).as_deref(), Some("🚀"));
 
-    // Device rename from B visible on A.
     client_b
         .call(
             methods::MUTATE,
@@ -395,7 +368,6 @@ async fn claim_on_first_command_creates_the_chat_row() {
     let b = assemble(dir_b.path(), "dev-b");
     let link = bridge(&a, &b).await;
 
-    // No CreateChat: the first run command claims the chat under A's device id.
     queue_run(&a, "chat-claimed", "cmd-claim-1", "m-1");
     wait_for(
         || {
@@ -445,7 +417,6 @@ async fn projectless_claim_syncs_after_offline_creation_and_survives_viewer_rest
     let row = b.workspace.chat("projectless-offline").unwrap().unwrap();
     assert_eq!(row.device_id, "dev-a");
     assert_eq!(row.space_id, None);
-    // The claim gives the new chat its own scratch folder, not `~`.
     assert!(zeron_proto::projectless::is_scratch_cwd(
         row.cwd.as_deref().unwrap()
     ));
@@ -464,17 +435,12 @@ async fn projectless_claim_syncs_after_offline_creation_and_survives_viewer_rest
     b.shutdown().await;
 }
 
-/// A first command whose cwd is a linked WORKTREE must attribute the chat to
-/// the parent checkout's space — claiming at the worktree path minted a
-/// phantom sidebar space named after the worktree folder.
 #[tokio::test]
 async fn claim_resolves_a_worktree_cwd_to_the_repo_root_space() {
     let dir = tempfile::tempdir().unwrap();
     let core = assemble(dir.path(), "dev-a");
     let client = zeron_rpc::memory_client(core.rpc_service());
 
-    // A checkout with a linked worktree — fs layout only; the claim path
-    // reads `.git` without spawning git.
     let repo = tempfile::tempdir().unwrap();
     let root = repo.path().join("proj");
     let wt = repo.path().join("clever-ember");
@@ -489,8 +455,6 @@ async fn claim_resolves_a_worktree_cwd_to_the_repo_root_space() {
     )
     .unwrap();
 
-    // The project's space already exists (the normal state — sessions are
-    // created FROM a space).
     client
         .call(
             methods::MUTATE,
@@ -527,9 +491,6 @@ async fn claim_resolves_a_worktree_cwd_to_the_repo_root_space() {
     core.shutdown().await;
 }
 
-/// The claimed row records the harness the run actually dispatched on (the
-/// request carries the picked harness) — without it the sidebar renders no
-/// harness glyph and later dispatches silently fall back to the default.
 #[tokio::test]
 async fn claimed_chat_row_records_the_run_harness() {
     let dir = tempfile::tempdir().unwrap();
@@ -560,9 +521,6 @@ async fn non_host_engine_leaves_remote_chats_commands_alone() {
     let dir_a = tempfile::tempdir().unwrap();
     let a = assemble(dir_a.path(), "dev-a");
 
-    // The workspace says dev-b hosts this chat (via its dev-b space); a run
-    // command in A's local copy of the session doc must NOT execute on A
-    // (is_host gating).
     a.workspace
         .create_space("space-remote", "dev-b", "/tmp/remote", None, false)
         .expect("create remote space row");
@@ -593,7 +551,7 @@ async fn non_host_engine_leaves_remote_chats_commands_alone() {
 #[tokio::test]
 async fn chat_config_selects_the_run_harness() {
     let dir_a = tempfile::tempdir().unwrap();
-    let a = assemble(dir_a.path(), "dev-a"); // default harness = Mock ("Hello")
+    let a = assemble(dir_a.path(), "dev-a");
 
     a.workspace
         .create_space("space-cfg", "dev-a", "/tmp/cfg", None, false)
@@ -617,7 +575,6 @@ async fn chat_config_selects_the_run_harness() {
         .expect("create configured chat");
     queue_run(&a, "chat-cfg", "cmd-cfg-1", "m-1");
 
-    // The configured harness (Cursor, "From cursor") ran — not the default Mock.
     let handle = a.doc_host.open("chat-cfg").expect("open chat");
     wait_for(
         || {
@@ -634,12 +591,6 @@ async fn chat_config_selects_the_run_harness() {
     a.shutdown().await;
 }
 
-/// Live-edge variant: the same convergence through a real workspace room. Requires
-/// the TS edge (`wrangler dev` in `edge/` with AUTH_MODE=dev):
-///
-/// ```sh
-/// ZERON_EDGE_WS=ws://127.0.0.1:8787 cargo test -p zeron-engine -- --ignored
-/// ```
 #[tokio::test]
 #[ignore = "requires a live edge: set ZERON_EDGE_WS (e.g. ws://127.0.0.1:8787)"]
 async fn two_engines_converge_through_a_real_workspace_room() {
@@ -652,7 +603,6 @@ async fn two_engines_converge_through_a_real_workspace_room() {
     let assemble_live = |dir: &std::path::Path, device_id: &str, user: &str| {
         std::fs::create_dir_all(dir).expect("create data dir");
         std::fs::write(dir.join("device-id"), device_id).expect("write device id");
-        // Dev-mode bearer `user@org` carries the org claim the workspace route checks.
         let edge = Some(EdgeConfig::with_static_token(
             base.clone(),
             format!("{user}@{org}"),
@@ -661,14 +611,11 @@ async fn two_engines_converge_through_a_real_workspace_room() {
             .expect("engine core assembles")
     };
 
-    // Workspace docs are per-user (`ws3/{org}/{user}`): convergence is across
-    // ONE user's devices — two engines, same user, different device ids.
     let dir_a = tempfile::tempdir().unwrap();
     let dir_b = tempfile::tempdir().unwrap();
     let a = assemble_live(dir_a.path(), "dev-live-a", "alice");
     let b = assemble_live(dir_b.path(), "dev-live-b", "alice");
 
-    // Both device rows converge through the real room.
     for core in [&a, &b] {
         wait_for(
             || {
@@ -686,7 +633,6 @@ async fn two_engines_converge_through_a_real_workspace_room() {
         .await;
     }
 
-    // A rename from B lands on A.
     b.workspace
         .rename_device("dev-live-a", "renamed by b")
         .expect("rename");
@@ -711,8 +657,6 @@ async fn legacy_workspace_doc_migrates_instantly_on_first_boot() {
     use zeron_proto::{Chat, Device, Session, Space};
 
     let dir_a = tempfile::tempdir().unwrap();
-    // Seed the identity-scoped store with a LEGACY Loro workspace snapshot —
-    // what an updated engine finds on its first boot after the registry change.
     let org_dir = dir_a.path().join("orgs").join("dev-org").join("dev-user");
     {
         let store = zeron_sync::DocsStore::open(&org_dir).expect("open store");
@@ -791,8 +735,6 @@ async fn legacy_workspace_doc_migrates_instantly_on_first_boot() {
             .expect("save legacy snapshot");
     }
 
-    // Boot: migration is instant — the full sidebar state is readable before
-    // any server contact.
     let a = assemble(dir_a.path(), "dev-a");
     let chats = a.workspace.read_chats().expect("chats");
     assert_eq!(chats.len(), 1);
@@ -802,13 +744,10 @@ async fn legacy_workspace_doc_migrates_instantly_on_first_boot() {
     let spaces = a.workspace.read_spaces().expect("spaces");
     assert_eq!(spaces.len(), 1);
     assert!(spaces[0].git_detected);
-    // The boot-time device upsert kept the LEGACY user-set name (LWW row
-    // exists), not the hostname.
     let devices = a.workspace.read_devices().expect("devices");
     assert_eq!(devices.len(), 1);
     assert_eq!(devices[0].name, "old laptop");
 
-    // A second (fresh) device converges through the room from the migrated seed.
     let dir_b = tempfile::tempdir().unwrap();
     let b = assemble(dir_b.path(), "dev-b");
     let link = bridge(&a, &b).await;
@@ -824,7 +763,6 @@ async fn legacy_workspace_doc_migrates_instantly_on_first_boot() {
     )
     .await;
 
-    // A live rename beats the migrated (historical-HLC) title everywhere.
     b.workspace
         .rename_chat("chat-legacy", "renamed live")
         .expect("rename");
@@ -844,7 +782,6 @@ async fn legacy_workspace_doc_migrates_instantly_on_first_boot() {
     a.shutdown().await;
     b.shutdown().await;
 
-    // The registry snapshot now exists; the legacy snapshot is kept for rollback.
     let store = zeron_sync::DocsStore::open(&org_dir).expect("reopen store");
     assert!(
         store
@@ -867,7 +804,6 @@ async fn a_cloud_project_names_its_repository() {
     let dir = tempfile::tempdir().unwrap();
     let a = assemble(dir.path(), "dev-a");
 
-    // Only the logical Cloud device takes a repository at create.
     assert!(
         a.workspace
             .create_cloud_space("space-x", "dev-a", "/home/user/app", None, "acme/app")
@@ -876,7 +812,6 @@ async fn a_cloud_project_names_its_repository() {
     a.workspace
         .create_cloud_space("space-c", "cloud-acct", "/home/user/app", None, "acme/app")
         .expect("create Cloud project");
-    // The same repository on Cloud again is the same project.
     a.workspace
         .create_cloud_space(
             "space-d",
@@ -903,9 +838,6 @@ async fn a_cloud_project_names_its_repository() {
     a.shutdown().await;
 }
 
-/// A Cloud project and a full clone of the same repository are one project:
-/// the Cloud row takes the clone's commit identity, whether it was created
-/// before the clone was known (healed) or after (stamped).
 #[tokio::test]
 async fn cloud_projects_group_with_a_full_clone_of_their_repository() {
     let dir = tempfile::tempdir().unwrap();
@@ -934,7 +866,6 @@ async fn cloud_projects_group_with_a_full_clone_of_their_repository() {
             .and_then(|s| s.repository_id)
     };
 
-    // Healed: the clone's identity, never the other way round.
     assert_eq!(
         a.workspace
             .align_cloud_spaces("acme/app", "commit:root1")
@@ -956,7 +887,6 @@ async fn cloud_projects_group_with_a_full_clone_of_their_repository() {
     );
     assert_eq!(repo_of("cloud-early").as_deref(), Some("commit:root1"));
 
-    // Stamped: a Cloud project created once the clone is known.
     a.workspace
         .create_cloud_space(
             "cloud-late",
@@ -984,7 +914,6 @@ fn git(cwd: &std::path::Path, args: &[&str]) {
     assert!(output.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&output.stderr));
 }
 
-/// What a project shows on `core`: its name, and its icon's emoji.
 fn project_look(core: &EngineCore, id: &str) -> Option<(String, Option<String>)> {
     let space = core.workspace.read_spaces().ok()?.into_iter().find(|s| s.id == id)?;
     Some((space.display_name().to_owned(), space.icon.and_then(|icon| icon.emoji)))
@@ -1001,8 +930,6 @@ async fn a_repositorys_name_and_icon_are_the_same_on_every_device() {
     let b = assemble(dir_b.path(), "dev-b");
     let link = bridge(&a, &b).await;
 
-    // Real clones, stamped by each engine itself; and beside them, histories
-    // with nothing safe to match (`local:`), which stay their own.
     let folders = tempfile::tempdir().unwrap();
     let folder = |name: &str| folders.path().join(name);
     std::fs::create_dir_all(folder("flint")).unwrap();
@@ -1036,7 +963,6 @@ async fn a_repositorys_name_and_icon_are_the_same_on_every_device() {
     )
     .await;
 
-    // Renamed on A, over the RPC surface every app uses; icon set on B.
     let client_a = zeron_rpc::memory_client(a.rpc_service());
     let client_b = zeron_rpc::memory_client(b.rpc_service());
     client_a
@@ -1066,7 +992,6 @@ async fn a_repositorys_name_and_icon_are_the_same_on_every_device() {
     wait_for(|| project_look(&b, "scratch-a").is_some_and(|l| l.0 == "Mine"), "the local rename").await;
     assert_eq!(project_look(&a, "scratch-b"), Some(("scratch".to_owned(), None)));
 
-    // A third device, added later, inherits both once it knows what it holds.
     let c = assemble(dir_c.path(), "dev-c");
     c.workspace.connect_registry_url(&link.url());
     c.workspace.create_space("copy-c", "dev-c", &path("flint-three"), None, true).unwrap();
@@ -1079,10 +1004,6 @@ async fn a_repositorys_name_and_icon_are_the_same_on_every_device() {
     c.shutdown().await;
 }
 
-/// Settings → Devices' Remove: another device, gone from the account on
-/// every device, its chats kept. Never this device (its engine writes the row
-/// back at boot), never one of Cloud's, never one online now (its engine is
-/// running, maybe with live chats, which would drop out from under it).
 #[tokio::test]
 async fn remove_device_retires_an_away_device_everywhere_and_refuses_the_rest() {
     let dir_a = tempfile::tempdir().unwrap();
@@ -1099,8 +1020,6 @@ async fn remove_device_retires_an_away_device_everywhere_and_refuses_the_rest() 
         cursor_sdk_version: None,
         capabilities,
     };
-    // An old computer that hasn't opened Zeron in a long while, with a chat
-    // of its own; and a Cloud session's machine.
     b.workspace.upsert_device_row(&device("dev-old", "linux", Vec::new()));
     b.workspace.upsert_device_row(&device(
         "sess-machine",
@@ -1130,11 +1049,9 @@ async fn remove_device_retires_an_away_device_everywhere_and_refuses_the_rest() 
         let params = serde_json::json!({ "op": "removeDevice", "deviceId": id });
         async move { client.call(methods::MUTATE, params).await.map_err(|e| e.to_string()) }
     };
-    // This device, and Cloud's: refused, nothing written.
     assert!(remove("dev-b").await.unwrap_err().contains("this_device"));
     assert!(remove("sess-machine").await.unwrap_err().contains("cloud_device"));
     assert!(remove("cloud-acct").await.unwrap_err().contains("cloud_device"));
-    // A, beating in the room now: online, refused.
     wait_for(
         || b.workspace.peer_liveness("dev-a") == zeron_rpc::PeerLiveness::Live,
         "A's presence on B",
@@ -1150,7 +1067,6 @@ async fn remove_device_retires_an_away_device_everywhere_and_refuses_the_rest() 
     assert!(ids(&b).contains(&"dev-b".to_string()));
     assert!(ids(&b).contains(&"sess-machine".to_string()));
 
-    // The old computer: gone on both, never dialed again, its chat kept.
     remove("dev-old").await.expect("remove the old computer");
     wait_for(|| !ids(&a).contains(&"dev-old".to_string()), "the old computer gone on A").await;
     assert!(!ids(&b).contains(&"dev-old".to_string()));
@@ -1158,7 +1074,6 @@ async fn remove_device_retires_an_away_device_everywhere_and_refuses_the_rest() 
         assert_eq!(core.workspace.peer_liveness("dev-old"), zeron_rpc::PeerLiveness::Dark);
         assert!(core.workspace.chat("old-chat").ok().flatten().is_some());
     }
-    // Again: already gone, nothing to do.
     remove("dev-old").await.expect("removing it again is a no-op");
 
     drop(link);

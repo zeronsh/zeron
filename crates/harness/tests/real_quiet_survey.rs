@@ -1,11 +1,3 @@
-//! Production-settings survey: real multi-tool turns must settle exactly
-//! once with no orphaned output. Silent gaps are measured for diagnostics;
-//! silence is never proof that an ACP prompt has completed (#296).
-//!
-//! SURVEY_RUNS=3 cargo test -p zeron-harness --test real_quiet_survey -- --ignored --nocapture
-//! Uninstalled/unauthenticated agents are skipped. For mandatory live Pi
-//! regression coverage with an injected delay, use real_acp_lifecycle.rs.
-
 use std::time::Duration;
 
 use futures::StreamExt;
@@ -140,8 +132,6 @@ async fn probe_once(harness: Box<dyn Harness>) -> ProbeOutcome {
     let first_done_idx = events
         .iter()
         .position(|(_, e)| matches!(e, AgentEvent::Done { .. }));
-    // Max silent gap while the turn is live: consecutive-event gaps from the
-    // first event through the first Done (post-Done observation excluded).
     let live_end = first_done_idx.unwrap_or(events.len().saturating_sub(1));
     let max_gap = events[..=live_end.min(events.len().saturating_sub(1))]
         .windows(2)

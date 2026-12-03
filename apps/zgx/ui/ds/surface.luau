@@ -1,9 +1,3 @@
--- Surfaces: what content sits in when it doesn't sit straight on the glass.
--- `Surface { kind = "raised", … }`. Depth is the theme's to say (lighter and
--- lit in dark, whiter and lined in light): the kinds only name it through
--- tokens. Selection (`selected = true`, or a state or function choosing it)
--- is its own fill, ring, highlight and lift; hover is a wash.
-
 local recipe = ui.variants {
 	base = {
 		rounded = "$radius.lg",
@@ -12,7 +6,6 @@ local recipe = ui.variants {
 	},
 	variants = {
 		kind = {
-			-- Flat on the window's glass.
 			plain = {},
 			raised = {
 				bg = "$surface.raised",
@@ -25,7 +18,6 @@ local recipe = ui.variants {
 				border_color = "$zeron.well.edge",
 				inset_shadow = "$zeron.well.inset",
 			},
-			-- Floating over other content: popovers, sheets.
 			overlay = {
 				bg = "$surface.overlay",
 				border_color = "$border",
@@ -39,14 +31,9 @@ local recipe = ui.variants {
 			[false] = {},
 		},
 		selected = { [true] = {}, [false] = {} },
-		-- Open while others are what's selected (flat, below).
 		current = { [true] = {}, [false] = {} },
-		-- How a selection stands: raised (lit, lifted, ringed) for cards and
-		-- options, flat (the wash alone) for rows in a sidebar or list.
 		depth = { raised = {}, flat = {} },
 	},
-	-- Selected wins over any kind and over hover and press (a wash under the
-	-- selected fill would dim it in light).
 	compound = {
 		{
 			selected = true,
@@ -65,7 +52,6 @@ local recipe = ui.variants {
 			hover = { bg = "$zeron.selected.flat.bg" },
 			active = { bg = "$zeron.selected.flat.bg" },
 		},
-		-- Open, not selected: the hover wash, held.
 		{ current = true, selected = false, depth = "flat", bg = "$hover" },
 	},
 	defaults = { kind = "plain", interactive = false, selected = false, current = false, depth = "raised" },

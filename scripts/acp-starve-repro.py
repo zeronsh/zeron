@@ -1,29 +1,4 @@
 #!/usr/bin/env python3
-"""Reproduce the 2026-08-12 stuck-Working incident against the real claude-agent-acp.
-
-Evidence script for the upstream report: a session/prompt sent while the
-Claude CLI runs a SELF-CONTINUED turn (background-task re-invocation) never
-gets its response from @agentclientprotocol/claude-agent-acp@0.66.0, because
-the adapter does not track turns it did not start (steering answers
-`promptRequired`/`noRunningTurn` while the CLI is visibly busy). Zeron-side
-mitigations: engine turn-quiesce watchdog + harness starved-turn recovery.
-
-Needs an authenticated claude CLI; costs a few small prompts.
-
-Speaks newline-delimited JSON-RPC 2.0 over the adapter's stdio, mirroring
-zeron's harness. Timeline (mirrors the 2026-08-12 incident):
-
-  1. initialize + session/new
-  2. prompt#1: agent starts a background task (sleep) and ends its turn
-     -> expect response#1 (stopReason) while the task is still running
-  3. the task exits -> the CLI self-continues (a turn no prompt started);
-     the agent is instructed to run a FOREGROUND sleep in that turn
-  4. while that self-continued turn is busy, send prompt#2 ("what about now")
-  5. watch whether response#2 EVER arrives
-
-Every frame in both directions is logged with a monotonic timestamp to
-/tmp/acp_repro/frames.log. Auto-approves any session/request_permission.
-"""
 
 import json
 import os
@@ -56,8 +31,8 @@ proc = subprocess.Popen(
 )
 
 next_id = 0
-pending = {}          # id -> description
-responses = {}        # id -> (t, payload)
+pending = {}
+responses = {}
 lock = threading.Lock()
 session_id = None
 notif_count = 0
@@ -132,7 +107,6 @@ def wait_response(rid, timeout):
     return None
 
 
-# ---- 1. initialize + session/new -------------------------------------------
 rid = send_request(
     "initialize",
     {
@@ -153,7 +127,6 @@ assert resp, "session/new timed out"
 session_id = resp[1]["result"]["sessionId"]
 print(f"session: {session_id}")
 
-# ---- 2. prompt#1: background task, end turn ---------------------------------
 PROMPT1 = (
     "Use the Bash tool exactly twice, then stop.\n"
     "First call: run the command `sleep 8; echo task-finished` with "
@@ -173,11 +146,9 @@ print(f"prompt#1 response: {json.dumps(resp1[1].get('result')) if resp1 else 'NE
 if not resp1:
     sys.exit(1)
 
-# ---- 3. wait for self-continuation (task notification fires ~8s in) ---------
 print("waiting 16s for the background task to exit and the CLI to self-continue...")
 time.sleep(16)
 
-# ---- 4. prompt#2 while the self-continued turn is busy ----------------------
 rid2 = send_request(
     "session/prompt",
     {"sessionId": session_id, "prompt": [{"type": "text", "text": "what about now"}]},

@@ -1,40 +1,3 @@
-//! Shell commands for agents, on this device or another of the person's
-//! (Zeron MCP's `run_command` & co., forwarded by `targetDeviceId`): what an
-//! agent's own shell tool does on its machine, on any of them. Owned by the
-//! engine ([`crate::EngineCore`]) like its terminals, and shut down with it.
-//!
-//! - [`Commands::run`] (`RunCommand`): one command run to its end. Its
-//!   output and exit code come back, and the folder it ended in (`cwd`, from
-//!   a POSIX shell), so an agent's `cd` carries over to its next command.
-//! - [`Commands::start`] (`RunCommand {background}`): one left running (a dev
-//!   server, a watcher, a long build), read with [`Commands::read`], stopped
-//!   with [`Commands::stop`], listed with [`Commands::list`] and watched with
-//!   [`Commands::watch`] (`WatchBackgroundCommands`: how the chat's host
-//!   keeps its background band current, wherever the command runs).
-//!
-//! No PTY and no session. The user's shell runs the command (`-c`;
-//! PowerShell or cmd on Windows) with the PATH and variables their login
-//! shell sets, captured once per process ([`zeron_harness::compose_user_path`]),
-//! and empty stdin, so a prompt for input ends instead of hanging. Each runs
-//! as an owned process ([`zeron_harness::process::owned`]): a process group
-//! (Job Object on Windows) of its own, without the markers of a Claude
-//! session Zeron may itself run in. What it costs is bounded:
-//!
-//! - **Memory**: a run keeps at most [`HEAD`] + [`TAIL`] bytes of output (its
-//!   start and end); a background command its newest [`RING`] bytes. What's
-//!   left out is counted, not kept. At most [`MAX_ENDED`] ended background
-//!   commands are remembered, none for longer than [`KEEP_ENDED`].
-//! - **Processes**: when a command ends, so does everything it started. At
-//!   its timeout, on a stop, when the chat that started it is archived or
-//!   deleted ([`Commands::follow_chats`]), and at engine shutdown, its group
-//!   is asked to stop and killed after [`GRACE`]; a call abandoned mid-run
-//!   kills it at once.
-//! - **Concurrency**: at most [`MAX_RUNNING`] runs and [`MAX_BACKGROUND`]
-//!   background commands at once per device; past that, refused, not queued.
-//!
-//! Running commands count as work ([`Commands::running`]): a Cloud machine
-//! stays awake for them, and an update waits for them.
-
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
@@ -48,17 +11,11 @@ use zeron_harness::process::{Command, Stdio, owned};
 
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(120);
 pub const MAX_TIMEOUT: Duration = Duration::from_secs(600);
-/// Output a run keeps from its start, and from its end.
 const HEAD: usize = 16 * 1024;
 const TAIL: usize = 48 * 1024;
-/// Output a background command keeps (its newest), and the most one read
-/// returns.
 const RING: usize = 128 * 1024;
 const MAX_READ: usize = 48 * 1024;
-/// How long output is still read once a shell has exited: a process that
-/// left the group (`setsid`) may hold the pipes open for good.
 const DRAIN: Duration = Duration::from_millis(250);
-/// Between asking a command's processes to stop and killing them.
 pub const GRACE: Duration = Duration::from_secs(2);
 pub const MAX_RUNNING: usize = 16;
 pub const MAX_BACKGROUND: usize = 32;
@@ -71,7 +28,6 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// This engine's agents' commands. Cheap to clone (shared state).
 #[derive(Clone)]
 pub struct Commands {
     inner: Arc<Inner>,
@@ -82,10 +38,7 @@ struct Inner {
     kind: ShellKind,
     running: Semaphore,
     background: Mutex<HashMap<String, Arc<Background>>>,
-    /// Bumped when a background command starts, ends or is forgotten.
     changes: watch::Sender<u64>,
-    /// Commands shown on chats hosted here, followed wherever they run: one
-    /// task per (chat, device), `None` being this one ([`Commands::show`]).
     followers: Mutex<HashMap<(String, Option<String>), tokio::task::AbortHandle>>,
 }
 
@@ -95,21 +48,15 @@ impl Default for Commands {
     }
 }
 
-/// How one run ended.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RunOutcome {
-    /// `None` when it was killed (timed out, or by a signal).
     pub exit_code: Option<i32>,
-    /// Stdout and stderr together, in the order they arrived. When it was
-    /// too long, its start and end with a line saying how much was left out.
     pub output: String,
-    /// Bytes of output left out of the middle.
     #[serde(skip_serializing_if = "is_zero")]
     pub omitted_bytes: u64,
     pub timed_out: bool,
     pub duration_ms: u64,
-    /// The folder it ended in (a POSIX shell's `pwd`), when it finished.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
 }
@@ -118,44 +65,30 @@ fn is_zero(n: &u64) -> bool {
     *n == 0
 }
 
-/// A background command, as [`Commands::start`], [`Commands::read`],
-/// [`Commands::stop`] and [`Commands::list`] say it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CommandStatus {
     pub id: String,
     pub command: String,
     pub cwd: String,
-    /// `running`, `exited` (on its own) or `stopped` (stopped, or its chat
-    /// went away, or the engine shut down).
     pub status: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub exit_code: Option<i32>,
     pub duration_ms: u64,
-    /// [`Commands::read`]: output since the last read.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub output: Option<String>,
-    /// [`Commands::read`]: bytes of that output no longer kept.
     #[serde(skip_serializing_if = "is_zero")]
     pub omitted_bytes: u64,
 }
 
-/// A background command its agent's chat shows with its runtime's own
-/// background processes (`Session::background_tasks`), followed by the
-/// chat's host wherever the command runs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommandTask {
-    /// Where it runs; `None`: the chat's host itself.
     pub device: Option<String>,
-    /// Its id there (`cmd-…`).
     pub id: String,
-    /// As shown: `cmd-…@device` for one elsewhere, the id its agent was given.
     pub task: zeron_proto::BackgroundTask,
 }
 
 impl CommandTask {
-    /// A task id that names a command (`cmd-…`, `cmd-…@device`): its id and
-    /// device. `None` for a runtime's own task.
     pub fn parse(task_id: &str) -> Option<(String, Option<String>)> {
         if !task_id.starts_with("cmd-") {
             return None;
@@ -171,8 +104,6 @@ struct Background {
     id: String,
     command: String,
     cwd: String,
-    /// The chat that started it: it stops when that chat is archived or
-    /// deleted ([`Commands::follow_chats`]).
     chat: Option<String>,
     started: Instant,
     output: Mutex<Ring>,
@@ -218,7 +149,6 @@ impl Background {
         }
     }
 
-    /// Ask it to stop, and wait (a bounded while) until it has.
     async fn stop(&self) {
         self.stop.notify_one();
         let mut end = self.end.subscribe();
@@ -240,7 +170,6 @@ impl Commands {
         }
     }
 
-    /// Commands running now, run or background: work in progress.
     pub fn running(&self) -> usize {
         let background = lock(&self.inner.background)
             .values()
@@ -249,7 +178,6 @@ impl Commands {
         MAX_RUNNING - self.inner.running.available_permits() + background
     }
 
-    /// Run `command` in `cwd` to its end, for at most `timeout`.
     pub async fn run(
         &self,
         cwd: &str,
@@ -266,9 +194,6 @@ impl Commands {
         })?;
         let timeout = timeout.min(MAX_TIMEOUT);
         let started = Instant::now();
-        // Where it ends up, written by the shell as it exits: a closed file
-        // (Windows refuses a second writer while it's open here), removed
-        // when this run is done.
         let ended_in = self
             .inner
             .kind
@@ -293,7 +218,6 @@ impl Commands {
         let mut output = Capped::default();
         let deadline = tokio::time::Instant::now() + timeout;
         let mut status = None;
-        // Until the shell exits (or time is up), taking output as it comes.
         let timed_out = loop {
             tokio::select! {
                 exited = child.wait() => {
@@ -311,7 +235,6 @@ impl Commands {
         for reader in readers {
             reader.abort();
         }
-        // Everything it started goes with it.
         drop(child);
 
         let cwd = ended_in
@@ -334,7 +257,6 @@ impl Commands {
         })
     }
 
-    /// Start `command` in `cwd` and leave it running, for `chat`.
     pub fn start(
         &self,
         cwd: &str,
@@ -408,13 +330,10 @@ impl Commands {
         })
     }
 
-    /// A background command's output since it was last read, and how it stands.
     pub fn read(&self, id: &str) -> Result<CommandStatus, String> {
         Ok(self.get(id)?.status(true))
     }
 
-    /// The newest output a background command printed, for a person
-    /// looking: what its agent reads next stays as it was.
     pub fn tail(&self, id: &str) -> Result<zeron_proto::BackgroundTaskOutput, String> {
         let command = self.get(id)?;
         let ring = lock(&command.output);
@@ -426,8 +345,6 @@ impl Commands {
         })
     }
 
-    /// Stop a background command and everything it started; its output since
-    /// the last read comes back.
     pub async fn stop(&self, id: &str) -> Result<CommandStatus, String> {
         let command = self.get(id)?;
         if command.ended().is_none() {
@@ -436,7 +353,6 @@ impl Commands {
         Ok(command.status(true))
     }
 
-    /// The background commands `chat` started here (every one, without a chat).
     pub fn list(&self, chat: Option<&str>) -> Vec<CommandStatus> {
         let mut commands = lock(&self.inner.background);
         if forget_ended(&mut commands) {
@@ -451,8 +367,6 @@ impl Commands {
         listed.into_iter().map(|(_, status)| status).collect()
     }
 
-    /// [`Self::list`] for `chat` now, and again each time a background
-    /// command starts or ends (`WatchBackgroundCommands`).
     pub fn watch(&self, chat: String) -> BoxStream<'static, serde_json::Value> {
         let changes = self.inner.changes.subscribe();
         let commands = Arc::downgrade(&self.inner);
@@ -477,9 +391,6 @@ impl Commands {
         .boxed()
     }
 
-    /// Show `task` on `chat`'s session row, and make sure something follows
-    /// the commands of `chat` on `task.device`: `follow` starts that task
-    /// when nothing does yet. The follower ends through [`Self::followed`].
     pub fn show(
         &self,
         sessions: &crate::sessions::SessionsEngine,
@@ -495,8 +406,6 @@ impl Commands {
             .or_insert_with(|| follow().abort_handle());
     }
 
-    /// A follower's check before it ends: true while `chat` still shows
-    /// commands on `device` (it goes on); otherwise it's forgotten (false).
     pub fn followed(
         &self,
         sessions: &crate::sessions::SessionsEngine,
@@ -511,17 +420,10 @@ impl Commands {
         false
     }
 
-    /// Stop background commands whose chat is archived or deleted, as
-    /// `chats` (this engine's) change and as commands start (one started
-    /// for a chat already archived, or deleted before the chats next change,
-    /// is caught too). A chat counts as deleted only once these chats have
-    /// shown it, so one not synced here yet isn't taken as gone. Ends with
-    /// the engine.
     pub fn follow_chats(&self, mut chats: watch::Receiver<Vec<zeron_proto::Chat>>) {
         let inner: Weak<Inner> = Arc::downgrade(&self.inner);
         let mut started = self.inner.changes.subscribe();
         tokio::spawn(async move {
-            // Commands whose chat these chats have shown.
             let mut seen = std::collections::HashSet::<String>::new();
             loop {
                 let Some(live) = inner.upgrade() else { return };
@@ -566,8 +468,6 @@ impl Commands {
         });
     }
 
-    /// Stop every background command (and what it started) and every
-    /// follower: the engine is going.
     pub async fn shutdown(&self) {
         for (_, follower) in lock(&self.inner.followers).drain() {
             follower.abort();
@@ -581,23 +481,14 @@ impl Commands {
     }
 }
 
-/// What the user's shell is, for how a command is handed to it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ShellKind {
-    /// sh, bash, zsh, …: `-c`, and it says where it ended (`trap … EXIT`).
     Posix,
-    /// PowerShell 7 or Windows PowerShell: `-EncodedCommand` (no quoting to
-    /// get wrong), a native command's exit code passed on, and where it
-    /// ended.
     PowerShell,
-    /// cmd.exe, on a Windows without PowerShell: `/D /S /C`.
     Cmd,
-    /// Any other Unix shell (fish, …): `-c`.
     Other,
 }
 
-/// The longest PowerShell command line Windows takes (32 767 characters),
-/// with room for the shell's path and flags.
 const MAX_ENCODED_COMMAND: usize = 32_000;
 
 impl ShellKind {
@@ -625,10 +516,6 @@ impl ShellKind {
         matches!(self, Self::Posix | Self::PowerShell)
     }
 
-    /// `command` as this shell runs it; with `says_folder`, it also writes
-    /// the folder it ended in to the file [`FOLDER_FILE_ENV`] names (in
-    /// PowerShell, not after an `exit`). The path is never in the script,
-    /// so nothing in it needs quoting.
     fn script(self, command: &str, says_folder: bool) -> String {
         match (self, says_folder) {
             (Self::Posix, true) => format!(
@@ -642,8 +529,6 @@ impl ShellKind {
                 } else {
                     String::new()
                 };
-                // Out in UTF-8 (as it's read back), without progress bars;
-                // a failure exits with a native command's own code, else 1.
                 format!(
                     "$ProgressPreference = 'SilentlyContinue'\n\
                      try {{ [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 }} catch {{}}\n\
@@ -683,22 +568,14 @@ impl ShellKind {
                 .chain([encoded])
                 .collect()
             }
-            // `/S`: cmd strips the quotes around the command itself.
             Self::Cmd => vec!["/D".into(), "/S".into(), "/C".into(), script.into()],
             Self::Posix | Self::Other => vec!["-c".into(), script.into()],
         })
     }
 }
 
-/// The variable naming the file a command writes the folder it ended in to
-/// ([`ShellKind::script`]).
 const FOLDER_FILE_ENV: &str = "ZERON_COMMAND_FOLDER_FILE";
 
-/// Start the shell on `script` in `cwd` as an owned process. Zeron's own
-/// variables (its edge token, a Cloud machine's enrollment code, its ports)
-/// stay out of the command's environment, as for an agent installer
-/// (crates/harness/src/install.rs): a command that prints its environment
-/// must not put them in the transcript.
 fn spawn(
     shell: &str,
     kind: ShellKind,
@@ -723,7 +600,6 @@ fn spawn(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        // Nothing waits on a pager or a password prompt.
         .env("PAGER", "cat")
         .env("GIT_PAGER", "cat")
         .env("GIT_TERMINAL_PROMPT", "0");
@@ -735,7 +611,6 @@ fn spawn(
     Ok(owned::Child::new(child))
 }
 
-/// Stdout and stderr, read into `to` as they come.
 fn pumps(
     child: &mut owned::Child,
     to: tokio::sync::mpsc::Sender<Vec<u8>>,
@@ -764,7 +639,6 @@ async fn pump(mut from: impl AsyncRead + Unpin, to: tokio::sync::mpsc::Sender<Ve
     }
 }
 
-/// What's still in the pipes once the shell has exited, for at most [`DRAIN`].
 async fn drain(chunks: &mut tokio::sync::mpsc::Receiver<Vec<u8>>, mut take: impl FnMut(&[u8])) {
     let until = tokio::time::Instant::now() + DRAIN;
     loop {
@@ -778,8 +652,6 @@ async fn drain(chunks: &mut tokio::sync::mpsc::Receiver<Vec<u8>>, mut take: impl
     }
 }
 
-/// Ended commands past [`KEEP_ENDED`], and the oldest past [`MAX_ENDED`];
-/// whether any went.
 fn forget_ended(commands: &mut HashMap<String, Arc<Background>>) -> bool {
     let before = commands.len();
     commands.retain(|_, c| c.ended().is_none_or(|end| end.at.elapsed() < KEEP_ENDED));
@@ -796,8 +668,6 @@ fn forget_ended(commands: &mut HashMap<String, Arc<Background>>) -> bool {
     commands.len() != before
 }
 
-/// A run's output within [`HEAD`] + [`TAIL`] bytes: the first bytes, the
-/// last bytes, and a count of the rest.
 #[derive(Default)]
 struct Capped {
     head: Vec<u8>,
@@ -840,11 +710,9 @@ impl Capped {
     }
 }
 
-/// A background command's newest [`RING`] bytes, and how far a reader got.
 #[derive(Default)]
 struct Ring {
     bytes: VecDeque<u8>,
-    /// Bytes ever written, and ever read (or passed over).
     written: u64,
     read: u64,
 }
@@ -858,8 +726,6 @@ impl Ring {
         self.bytes.extend(bytes);
     }
 
-    /// What's unread (its newest [`MAX_READ`] bytes), and how much unread
-    /// output was lost or left out.
     fn read(&mut self) -> (String, u64) {
         let kept_from = self.written - self.bytes.len() as u64;
         let from = self
@@ -907,14 +773,12 @@ mod tests {
         );
         assert!(!ran.timed_out);
         assert_eq!(run("false", DEFAULT_TIMEOUT).await.exit_code, Some(1));
-        // No input to wait for: a prompt reads end of input.
         assert_eq!(
             run("read line; echo \"got [$line]\"", DEFAULT_TIMEOUT)
                 .await
                 .output,
             "got []\n"
         );
-        // Not a nested Claude session's child.
         let ran = run("echo \"[${CLAUDECODE:-}]\"", DEFAULT_TIMEOUT).await;
         assert_eq!(ran.output, "[]\n");
     }
@@ -943,7 +807,6 @@ mod tests {
                 Some(here.join("sub")),
                 "{shell}"
             );
-            // An `exit` keeps its code and still says where it ended.
             let ran = commands
                 .run(
                     dir.path().to_str().unwrap(),
@@ -1050,7 +913,6 @@ mod tests {
             seen.contains("ready")
         })
         .await;
-        // A person looking doesn't take what the agent reads next.
         assert!(commands.tail(&id).unwrap().text.contains("ready"));
         assert_eq!(commands.read(&id).unwrap().output.as_deref(), Some(""));
         assert_eq!(commands.list(Some("chat-a")).len(), 1);
@@ -1113,7 +975,6 @@ mod tests {
             chat("archived", false),
             chat("deleted", false),
         ]);
-        // Let the first list land before the second replaces it.
         tokio::time::sleep(Duration::from_millis(200)).await;
         chats.send_replace(vec![chat("kept", false), chat("archived", true)]);
         for id in [&archived, &deleted] {
@@ -1146,8 +1007,6 @@ mod tests {
             watch::channel(vec![chat("archived", true), chat("short-lived", false)]);
         commands.follow_chats(watched);
         tokio::time::sleep(Duration::from_millis(50)).await;
-        // Archived before its command started: stopped without the chats
-        // changing again.
         let archived = commands
             .start("/tmp", "sleep 30", Some("archived"))
             .unwrap()
@@ -1158,7 +1017,6 @@ mod tests {
                 .is_ok_and(|c| c.status == "stopped")
         })
         .await;
-        // Seen as its command starts, then deleted: stopped.
         let short = commands
             .start("/tmp", "sleep 30", Some("short-lived"))
             .unwrap()
@@ -1174,7 +1032,6 @@ mod tests {
 
     #[tokio::test]
     async fn zerons_own_variables_stay_out_of_a_command() {
-        // SAFETY: a name no other test reads or writes.
         unsafe { std::env::set_var("ZERON_TEST_SECRET_9F3A", "leaked") };
         let ran = run("echo \"[${ZERON_TEST_SECRET_9F3A:-}]\"", DEFAULT_TIMEOUT).await;
         assert_eq!(ran.output, "[]\n");
@@ -1242,7 +1099,6 @@ mod tests {
             ShellKind::of(r"C:\Windows\system32\cmd.exe"),
             ShellKind::Cmd
         );
-        // PowerShell takes it encoded (UTF-16LE base64): no quoting to break.
         let args = ShellKind::PowerShell.args("echo \"it's\"").unwrap();
         assert_eq!(
             args[..4],
@@ -1267,8 +1123,6 @@ mod tests {
                 .args(&"x".repeat(MAX_ENCODED_COMMAND))
                 .is_err()
         );
-        // Its script passes a failure's code on, and says where it ended to
-        // the file the environment names: no path in it to quote.
         let script = ShellKind::PowerShell.script("git status", true);
         assert!(script.contains("\ngit status\n$__zeronOk = $?"), "{script}");
         assert!(
@@ -1285,8 +1139,6 @@ mod tests {
     }
 }
 
-/// The same guarantees through Windows' own shell (PowerShell, as
-/// [`crate::terminals::selected_shell`] picks it), run by Windows CI.
 #[cfg(all(test, windows))]
 mod windows_tests {
     use super::*;
@@ -1309,7 +1161,6 @@ mod windows_tests {
             .unwrap();
         assert_eq!(ran.exit_code, Some(3), "{ran:?}");
         assert!(ran.output.contains("it's \"quoted\""), "{ran:?}");
-        // A native command's own code, not PowerShell's 1.
         let ran = commands
             .run(&here(), "cmd /c exit 5", DEFAULT_TIMEOUT)
             .await

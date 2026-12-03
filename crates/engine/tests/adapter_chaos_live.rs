@@ -1,23 +1,3 @@
-//! Opt-in adapter chaos suite against the REAL agent CLIs: the races and edge
-//! shapes where turn-end detection and runtime survival break, each checked
-//! against hard invariants rather than happy-path output.
-//!
-//! ZERON_TEST_HARNESS=claude ZERON_TEST_MODEL=claude-sonnet-5-5 \
-//! ZERON_TEST_OTHER_MODEL=claude-haiku-4-5 ZERON_CHAOS_ROUNDS=3 \
-//!   cargo test -p zeron-engine --test adapter_chaos_live -- --ignored --nocapture
-//!
-//! `ZERON_CHAOS_ONLY=<scenario>` runs one scenario. Invariants, per chat:
-//! - Never "done" early: no agent output after a Done unless a new user turn
-//!   began first (a steer boundary or a fresh process); no Idle→Working flip
-//!   the user did not cause; every requested sentinel present at the end.
-//! - Never stuck: every scenario settles Idle.
-//! - Every routed message is delivered (one steer boundary each).
-//! - One process for the chat's life, except after the user's Stop.
-//! - Nothing the agent started outlives a Stop.
-//!
-//! `ZERON_TEST_HARNESS`: claude | codex | cursor | opencode | grok | devin |
-//! pi | hermes | antigravity. `restart_durability` covers quitting and
-//! force-killing the app mid-turn (same environment variables).
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -38,31 +18,22 @@ struct Suite {
     other_model: Option<String>,
     cwd: String,
     dir: tempfile::TempDir,
-    /// Unique per harness so parallel suites never count each other's work.
     sleep_base: u32,
 }
 
-/// What one scenario did and saw.
 struct Chat<'a> {
     suite: &'a Suite,
     id: String,
     sends: Arc<Mutex<Vec<Instant>>>,
-    /// (when, status, last_completed_turn) at every observed change.
     timeline: Arc<Mutex<Vec<(Instant, SessionStatus, Option<String>)>>>,
     sentinels: Vec<String>,
-    /// Every message sent: each must start a steer boundary or a process.
     runs_sent: usize,
-    /// User Stops, and agent deaths this scenario caused: each may cost a
-    /// process.
     stops: usize,
-    /// The scenario kills the agent: its turn may end errored.
     allow_errored: bool,
     monitor: tokio::task::JoinHandle<()>,
     errors: Vec<String>,
 }
 
-/// The selected harness: its id, a fresh driver, and a probe-marker base
-/// unique to it (so parallel suites never count each other's work).
 fn harness(name: &str) -> (HarnessId, Arc<dyn Harness>, u32) {
     match name {
         "claude" => (HarnessId::ClaudeCode, Arc::new(ClaudeHarness::new()), 270),
@@ -87,8 +58,6 @@ fn engine(dir: &std::path::Path, name: &str) -> EngineCore {
     let registry = HarnessRegistry::new();
     registry.register(harness);
     let core = EngineCore::assemble(&dir.join("engine"), Arc::new(registry), id, None).unwrap();
-    // No port here: a turn revived on boot (restart_durability's reboot)
-    // goes on at once rather than waiting out `ipc_port_ready`'s limit.
     core.sessions.set_no_ipc_port();
     core
 }
@@ -140,8 +109,6 @@ impl Suite {
         }
     }
 
-    /// A probe command: sleeps `secs`, tagged with a marker unique to this
-    /// suite and slot so it can be found in the process table.
     fn probe(&self, slot: u32, secs: u32) -> String {
         format!(
             "python3 -c 'import time; zq{}=1; time.sleep({secs})'",
@@ -153,7 +120,6 @@ impl Suite {
         format!("zq{}=1", self.sleep_base + slot)
     }
 
-    /// Processes still running one of this suite's probe commands.
     fn probes_alive(&self) -> usize {
         let pattern = format!("zq{}[0-9]=1", self.sleep_base / 10);
         std::process::Command::new("pgrep")
@@ -174,9 +140,6 @@ impl Suite {
             .status();
     }
 
-    /// SIGKILL every agent process this test runs, whole trees (an agent
-    /// crash: OOM, `killall`). Only the current scenario's chat holds one:
-    /// each scenario retires its chat's runtime when it ends.
     fn crash_agents(&self) -> usize {
         let mut tree = descendants(std::process::id());
         tree.reverse();
@@ -288,7 +251,6 @@ impl Chat<'_> {
         })
     }
 
-    /// The user's send, through the durable command plane like every client.
     fn send(&mut self, request: RunRequest) {
         self.runs_sent += 1;
         self.sends.lock().unwrap().push(Instant::now());
@@ -345,7 +307,6 @@ impl Chat<'_> {
         .await
     }
 
-    /// Settled: Idle, and every sentinel asked for so far has arrived.
     async fn settled(&mut self, secs: u64) -> bool {
         let sentinels = self.sentinels.clone();
         self.until(
@@ -361,14 +322,11 @@ impl Chat<'_> {
         .await
     }
 
-    /// Check every invariant; returns the violations.
     async fn verdict(mut self) -> Vec<String> {
-        // Let trailing frames land before judging.
         tokio::time::sleep(Duration::from_millis(1500)).await;
         self.monitor.abort();
         let events = self.events();
 
-        // Done followed by agent output with no new user turn in between.
         let mut after_done = None;
         for (i, e) in events.iter().enumerate() {
             match e {
@@ -392,9 +350,6 @@ impl Chat<'_> {
             }
         }
 
-        // A completion ping followed by more work with no user action in
-        // between. (An Idle without a ping is a handoff — a turn-boundary
-        // agent taking the message held for its turn end — not "done".)
         let sends = self.sends.lock().unwrap().clone();
         let timeline = self.timeline.lock().unwrap().clone();
         let mut idle_since: Option<Instant> = None;
@@ -408,8 +363,6 @@ impl Chat<'_> {
                 SessionStatus::Idle if pinged => idle_since = Some(*at),
                 SessionStatus::Idle => {}
                 SessionStatus::Working | SessionStatus::AwaitingInput => {
-                    // A send queued just before the turn ended reaches the
-                    // agent just after: allow the command plane's latency.
                     if let Some(idle) = idle_since.take()
                         && !sends
                             .iter()
@@ -425,7 +378,6 @@ impl Chat<'_> {
             }
         }
 
-        // Every sentinel arrived; nothing stuck.
         let text = self.text();
         for s in &self.sentinels {
             if !text.contains(s.as_str()) {
@@ -437,8 +389,6 @@ impl Chat<'_> {
                 .push(format!("ended {:?}, not Idle", self.status()));
         }
 
-        // Every message delivered (a steer boundary, or the process it
-        // started); one process except after Stops.
         let steered = events
             .iter()
             .filter(|e| matches!(e, AgentEvent::Steered { .. }))
@@ -490,8 +440,6 @@ impl Chat<'_> {
     }
 }
 
-/// A unique, word-like token to ask the agent to echo. Random hex reads as a
-/// secret or an injection to some models (Grok declines to repeat it).
 fn sentinel_token(tag: &str) -> String {
     const WORDS: &[&str] = &[
         "CEDAR", "MANGO", "RIVER", "TULIP", "OTTER", "MAPLE", "COMET", "BISON", "LEMON", "WALNUT",
@@ -502,7 +450,6 @@ fn sentinel_token(tag: &str) -> String {
     format!("{word}{}{}", 100 + (id >> 8) % 900, tag.to_uppercase())
 }
 
-/// Every process below `root`, parents before children.
 fn descendants(root: u32) -> Vec<u32> {
     let mut out = Vec::new();
     let mut frontier = vec![root];
@@ -525,8 +472,6 @@ fn descendants(root: u32) -> Vec<u32> {
     out
 }
 
-/// The answer to every question an approval or ask raises: an allowing
-/// option where one is offered, else the first.
 fn answer_all(questions: &[zeron_proto::UserInputQuestion]) -> Vec<zeron_proto::UserInputAnswer> {
     questions
         .iter()
@@ -570,7 +515,6 @@ const ESSAY: &str = "Write a 500-word essay about rivers. Do not use any tools."
 async fn scenario(suite: &Suite, name: &str, round: usize) -> Vec<String> {
     let mut chat = suite.chat(name, round);
     match name {
-        // Three messages within a second while the reply streams.
         "rapid_steers" => {
             chat.say(ESSAY);
             if chat.streaming("the essay to stream").await {
@@ -594,7 +538,6 @@ async fn scenario(suite: &Suite, name: &str, round: usize) -> Vec<String> {
                 }
             }
         }
-        // A steer while a foreground command runs.
         "steer_during_tool" => {
             let first = chat.sentinel("TA");
             chat.say(&format!(
@@ -613,7 +556,6 @@ async fn scenario(suite: &Suite, name: &str, round: usize) -> Vec<String> {
                 chat.settled(240).await;
             }
         }
-        // A send landing right as the reply finishes.
         "boundary_race" => {
             let first = chat.sentinel("BA");
             chat.say(&format!(
@@ -631,18 +573,15 @@ async fn scenario(suite: &Suite, name: &str, round: usize) -> Vec<String> {
                 ));
                 chat.settled(180).await;
             }
-            // And a send right after Idle.
             let third = chat.sentinel("BC");
             chat.say(&format!(
                 "Just say hi to my cat {third} in one short sentence."
             ));
             chat.settled(180).await;
         }
-        // Stop the instant after sending, then send again at once.
         "stop_races" => {
             chat.say(ESSAY);
             chat.stop();
-            // The Stop may cancel this message before its agent even starts.
             chat.runs_sent -= 1;
             chat.until(60, "the instant stop to settle", |c| {
                 c.status() == Some(SessionStatus::Idle)
@@ -653,7 +592,6 @@ async fn scenario(suite: &Suite, name: &str, round: usize) -> Vec<String> {
                 "Just say hi to my cat {token} in one short sentence."
             ));
             chat.settled(180).await;
-            // Stop mid-command, and send immediately after the Stop.
             chat.say(&format!(
                 "Run this exact shell command in the FOREGROUND and wait for it: {} . Then reply FINISHED.",
                 suite.probe(2, 300)
@@ -680,7 +618,6 @@ async fn scenario(suite: &Suite, name: &str, round: usize) -> Vec<String> {
                 }
             }
         }
-        // An image sent while the agent works.
         "image_mid_turn" => {
             chat.say(ESSAY);
             if chat.streaming("the essay to stream").await {
@@ -693,7 +630,6 @@ async fn scenario(suite: &Suite, name: &str, round: usize) -> Vec<String> {
                 chat.settled(240).await;
             }
         }
-        // Another model chosen for a message sent mid-turn.
         "model_switch_mid_turn" => {
             let Some(other) = suite.other_model.clone() else {
                 return Vec::new();
@@ -717,7 +653,6 @@ async fn scenario(suite: &Suite, name: &str, round: usize) -> Vec<String> {
                 }
             }
         }
-        // Long silent reasoning must not read as a dead turn.
         "long_reasoning" => {
             let token = chat.sentinel("LR");
             let mut request = suite.request(&format!(
@@ -727,7 +662,6 @@ async fn scenario(suite: &Suite, name: &str, round: usize) -> Vec<String> {
             chat.send(request);
             chat.settled(600).await;
         }
-        // A steer while a subagent works.
         "subagent_steer" => {
             let delegate = match suite.id {
                 HarnessId::Codex => "Spawn one subagent (spawn_agent) and wait for it",
@@ -756,7 +690,6 @@ async fn scenario(suite: &Suite, name: &str, round: usize) -> Vec<String> {
                 chat.settled(300).await;
             }
         }
-        // The agent asks; the answer resumes the same turn, which ends once.
         "question" => {
             if suite.id != HarnessId::ClaudeCode {
                 return Vec::new();
@@ -797,8 +730,6 @@ async fn scenario(suite: &Suite, name: &str, round: usize) -> Vec<String> {
                 }
             }
         }
-        // A steer, then Stop at once: both cancelled, the work killed, and
-        // the next message runs.
         "steer_then_stop" => {
             chat.say(&format!(
                 "Run this exact shell command in the FOREGROUND and wait for it: {} . Then reply FINISHED.",
@@ -829,20 +760,15 @@ async fn scenario(suite: &Suite, name: &str, round: usize) -> Vec<String> {
                     "Just say hi to my cat {token} in one short sentence."
                 ));
                 chat.settled(180).await;
-                // The cancelled steer must not have run in the new process.
                 chat.runs_sent -= 1;
             }
         }
-        // Several messages queued at once on an idle chat: every one runs,
-        // in the order sent.
         "burst_idle" => {
             let first = chat.sentinel("BU");
             chat.say(&format!(
                 "Just say hi to my cat {first} in one short sentence."
             ));
             if chat.settled(180).await {
-                // However the agent takes them — one turn each, or together —
-                // every message must reach it.
                 let words = ["ALPHA", "BRAVO", "CHARLIE"];
                 for word in words {
                     chat.say(&format!("Remember the word {word}. Reply only OK."));
@@ -863,8 +789,6 @@ async fn scenario(suite: &Suite, name: &str, round: usize) -> Vec<String> {
                 }
             }
         }
-        // Stop on an idle chat holding no work: nothing to stop, and the
-        // agent must not be torn down for it.
         "idle_stop" => {
             let first = chat.sentinel("IA");
             chat.say(&format!(
@@ -881,7 +805,6 @@ async fn scenario(suite: &Suite, name: &str, round: usize) -> Vec<String> {
                 chat.settled(180).await;
             }
         }
-        // A long foreground command with no output: silence is not the end.
         "silent_command" => {
             let token = chat.sentinel("SC");
             chat.say(&format!(
@@ -890,8 +813,6 @@ async fn scenario(suite: &Suite, name: &str, round: usize) -> Vec<String> {
             ));
             chat.settled(420).await;
         }
-        // The agent dies mid-command (OOM, `killall`): the turn must end,
-        // visibly, and the next message resumes the same conversation.
         "crash_recovery" => {
             let word = format!("PELICAN{}", &uuid::Uuid::new_v4().simple().to_string()[..4])
                 .to_uppercase();
@@ -944,8 +865,6 @@ async fn scenario(suite: &Suite, name: &str, round: usize) -> Vec<String> {
                 }
             }
         }
-        // Two chats on the same harness at once: each gets its own replies
-        // and its own steer.
         "concurrent_chats" => {
             let mut other = suite.chat(&format!("{name}-b"), round);
             chat.say(ESSAY);
@@ -973,8 +892,6 @@ async fn scenario(suite: &Suite, name: &str, round: usize) -> Vec<String> {
                 chat.errors.push(format!("chat B: {e}"));
             }
         }
-        // Approvals on: every permission the agent asks for is answered,
-        // and the turn carries on to its end.
         "approval" => {
             let token = chat.sentinel("AP");
             let mut request = suite.request(&format!(
@@ -1019,8 +936,6 @@ async fn scenario(suite: &Suite, name: &str, round: usize) -> Vec<String> {
     }
     let id = chat.id.clone();
     let errors = chat.verdict().await;
-    // Retire the chat's runtime: a later crash scenario kills every agent
-    // this test runs.
     let _ = suite.core.sessions.terminate(&id).await;
     suite.kill_probes();
     errors
@@ -1136,8 +1051,6 @@ fn completed_of(core: &EngineCore) -> usize {
         .unwrap_or(0)
 }
 
-/// Send `prompt` and wait for its turn to complete; returns the reply text.
-/// No reply token is demanded: some agents (Grok) refuse to echo one.
 async fn ask(core: &EngineCore, name: &str, cwd: &str, prompt: &str, what: &str) -> String {
     let (done, said) = (completed_of(core), text_of(core).len());
     send_to(core, restart_request(name, cwd, prompt));
@@ -1151,8 +1064,6 @@ async fn ask(core: &EngineCore, name: &str, cwd: &str, prompt: &str, what: &str)
     text_of(core)[said..].to_owned()
 }
 
-/// A completed turn after recovery's "— resuming" marker: the force-killed
-/// turn was picked back up and ran to its end.
 fn resumed_to_end(core: &EngineCore) -> bool {
     core.sessions
         .subscribe(RESTART_CHAT, 0)
@@ -1222,8 +1133,6 @@ async fn wait_for(secs: u64, what: &str, mut predicate: impl FnMut() -> bool) {
     }
 }
 
-/// What the engine holds for the restart chat: journal events (text
-/// folded away) and the transcript's entries.
 fn dump(core: &EngineCore) -> String {
     let events: Vec<String> = core
         .sessions
@@ -1264,10 +1173,6 @@ fn probe_alive(marker: &str) -> bool {
         .is_ok_and(|o| !o.stdout.is_empty())
 }
 
-/// Quitting the app mid-turn, and the app being force-killed mid-turn: after
-/// the restart nothing reads as still running, the force-killed turn is
-/// picked back up and finishes, and the conversation carries on with its
-/// context.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "uses real model quota; select harness and inexpensive model explicitly"]
 async fn restart_durability() {
@@ -1283,7 +1188,6 @@ async fn restart_durability() {
     let cwd = dir.path().to_str().unwrap().to_owned();
     let word = format!("HERON{}", &uuid::Uuid::new_v4().simple().to_string()[..4]).to_uppercase();
 
-    // 1. A conversation with something to remember.
     let core = engine(dir.path(), &name);
     core.workspace
         .create_space("space", &core.device_id, &cwd, None, false)
@@ -1316,7 +1220,6 @@ async fn restart_durability() {
     println!("{name}: opening turn done");
 
     if std::env::var_os("ZERON_RESTART_ONLY_FORCE_KILL").is_none() {
-        // 2. Quit the app mid-command.
         let marker = format!("zr{}=1", base + 7);
         send_to(
             &core,
@@ -1337,7 +1240,6 @@ async fn restart_durability() {
         .await;
         println!("{name}: quit mid-command; its work ended");
 
-        // 3. Restart: nothing stuck, context intact.
         let core = engine(dir.path(), &name);
         wait_for(60, "the quit turn to read as ended", || {
             status_of(&core) != Some(SessionStatus::Working)
@@ -1363,8 +1265,6 @@ async fn restart_durability() {
         drop(core);
     }
 
-    // 4. Force-kill the app mid-command (a separate process: this one is the
-    // app here), then restart: the interrupted turn is resumed and finishes.
     let crash_marker = format!("zr{}=1", base + 8);
     let mut child = tokio::process::Command::new(std::env::current_exe().unwrap())
         .args(["crash_phase", "--exact", "--ignored", "--nocapture"])
@@ -1397,8 +1297,6 @@ async fn restart_durability() {
         .args(["-9", &format!("-{pgid}")])
         .status();
     let _ = child.wait().await;
-    // Whatever the agent left behind outlives a force-kill; clear it so the
-    // resumed run's own command is what we see.
     let _ = std::process::Command::new("pkill")
         .args(["-9", "-f", &crash_marker])
         .status();
@@ -1437,8 +1335,6 @@ async fn restart_durability() {
         .status();
 }
 
-/// `restart_durability`'s app process: starts the command, reports, and
-/// waits to be killed. Does nothing unless launched by that test.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "launched by restart_durability"]
 async fn crash_phase() {

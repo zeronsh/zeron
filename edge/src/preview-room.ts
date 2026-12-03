@@ -10,25 +10,15 @@ type Attachment = {
   lastSeen: number;
   budgetAt: number;
   messages: number;
-  /** A Cloud machine: publishes its own services, answers who contacted it. */
   publisher?: boolean;
-  /** Publisher only: the devices that signaled it (the only ones it may answer). */
   peers?: string[];
 };
 
-/** Set by the Worker for runner bearers (stripped from every request first). */
 export const PREVIEW_PUBLISHER_HEADER = "x-zeron-preview-publisher";
-/** Set by the Worker when a user's device joins to finish a provider sign-in. */
 export const PREVIEW_SIGN_IN_HEADER = "x-zeron-preview-sign-in";
-/** Devices one user keeps in the room at once. */
 const DEVICE_LIMIT = 16;
-/** A sign-in's callback rides this room, so it gets in past
- * DEVICE_LIMIT (a user's idle Cloud machines and phones fill it) up to
- * this ceiling, which only bounds the object's resources. */
 const SIGN_IN_DEVICE_LIMIT = 64;
 
-/** Whether a device may join a room holding `connected` sockets. Its own
- * reconnect replaces its old socket and always gets in. */
 export function previewAdmits(connected: number, reconnecting: boolean, signIn: boolean): boolean {
   return reconnecting || connected < (signIn ? SIGN_IN_DEVICE_LIMIT : DEVICE_LIMIT);
 }
@@ -65,8 +55,6 @@ export function previewSignal(value: unknown): object | undefined {
   return { kind: s.kind, session: s.session, sdp: { type: desc.type, sdp: desc.sdp } };
 }
 
-/** One authenticated user's devices in one organization. Only presence, service
- * metadata and SDP/ICE coordination live here; binary preview frames are rejected. */
 export class PreviewRoom {
   constructor(private state: DurableObjectState, _env: Env) {
     state.storage.sql.exec("CREATE TABLE IF NOT EXISTS preview_catalog (device TEXT PRIMARY KEY, services TEXT NOT NULL)");
@@ -97,7 +85,6 @@ export class PreviewRoom {
       ...(publisher ? { publisher, peers: [] } : {})
     } satisfies Attachment);
     this.broadcast({ type: "catalog", device, services: [] }, server);
-    // A publisher never receives the other devices' services.
     for (const other of publisher ? [] : this.sockets()) {
       const peer = this.info(other).device;
       if (peer && peer !== device) this.send(server, { type: "catalog", device: peer, services: this.catalog(peer) });
@@ -124,9 +111,6 @@ export class PreviewRoom {
     } else if (value.type === "signal" && typeof value.to === "string" && ID.test(value.to) && value.to !== info.device) {
       const signal = previewSignal(value.signal) as { kind?: string } | undefined;
       if (!signal) { ws.close(1008, "Invalid preview signaling"); return; }
-      // A publisher only responds to a device that contacted it (an offer or
-      // answer, whichever the pairing order asks of it); it never starts a
-      // pairing (a user's computer proxies its localhost services).
       if (info.publisher && (signal.kind === "connect" || !(info.peers ?? []).includes(value.to))) {
         ws.close(1008, "A Cloud machine only answers preview requests");
         return;
@@ -148,8 +132,6 @@ export class PreviewRoom {
     for (const ws of this.sockets()) {
       const info = this.info(ws);
       const pong = this.state.getWebSocketAutoResponseTimestamp(ws)?.getTime() ?? 0;
-      // Periodic reconnect obtains a fresh access token. A half-open device
-      // disappears promptly, including after this object hibernates.
       if (now - Math.max(info.lastSeen, pong) > 45000 || now - info.connected > 15 * 60000) {
         await this.remove(ws); ws.close(1000, "Refresh device presence");
       }
@@ -163,7 +145,6 @@ export class PreviewRoom {
   private sockets(): WebSocket[] { return this.state.getWebSockets().filter(ws => this.info(ws)?.device); }
   private info(ws: WebSocket): Attachment { return ws.deserializeAttachment() as Attachment; }
   private send(ws: WebSocket, value: object): void { try { ws.send(JSON.stringify(value)); } catch { ws.close(1011, "Signaling disconnected"); } }
-  /** To every device but `except`, never to a publisher (it sees no one's services or presence). */
   private broadcast(value: object, except: WebSocket): void {
     for (const ws of this.sockets()) if (ws !== except && !this.info(ws).publisher) this.send(ws, value);
   }

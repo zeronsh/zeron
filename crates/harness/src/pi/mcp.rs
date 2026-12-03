@@ -1,17 +1,8 @@
-//! Load the existing Zeron delegation tools into this Pi process only.
-//!
-//! Each MCP attachment's configuration (including any scoped gateway bearer
-//! token or server environment) is written to its own owner-only (`0600`) file
-//! inside the run's private (`0700`) scratch directory and referenced directly
-//! by its own generated extension module — NEVER placed into Pi's process
-//! environment, so neither sibling MCP attachments nor Pi's shell tools inherit
-//! other attachments' credentials.
 use std::io::Write as _;
 use std::path::Path;
 
 use crate::{HarnessError, process::Command, scratch::ScratchDir};
 
-/// Sentinel in `mcp.mjs` replaced with each attachment's private JSON config path.
 const CONFIG_FILE_SENTINEL: &str = "const CONFIG_FILE = null;";
 
 fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
@@ -55,9 +46,6 @@ fn write_attachment(
     Ok(extension)
 }
 
-/// Configure Zeron's own server plus any native external/plugin servers
-/// ([`zeron_proto::RunRequest::extra_mcp`]) as private per-attachment Pi
-/// extensions. Returns `None` when there is no server at all.
 pub(super) fn configure_all(
     cmd: &mut Command,
     mcp: Option<&zeron_proto::McpServer>,
@@ -119,7 +107,6 @@ mod tests {
             .collect();
         assert_eq!(args.iter().filter(|a| *a == "--extension").count(), 2);
 
-        // Pi's process environment MUST NOT carry any attachment configs or bearer tokens.
         for (k, v) in cmd.as_std().get_envs() {
             let key = k.to_string_lossy();
             let val = v.map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
@@ -128,7 +115,6 @@ mod tests {
             assert!(!val.contains("tok-linear-secret"), "token leaked into env {key}");
         }
 
-        // Each attachment has its own 0600 JSON config file and its extension points ONLY to it.
         let cfg0_path = scratch.path().join("zeron-mcp.json");
         let cfg1_path = scratch.path().join("zeron-mcp-1.json");
         assert_eq!(std::fs::metadata(&cfg0_path).unwrap().permissions().mode() & 0o777, 0o600);

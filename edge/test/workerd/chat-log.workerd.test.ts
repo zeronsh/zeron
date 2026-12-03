@@ -14,10 +14,6 @@ import {
   seqFloor
 } from "../../src/chat-log";
 
-/** chat2 log model (docs/chat2-sync.md B) against real DO SQLite — the same
- * runtime whose ~2MB value cap sank s2's unchunked whale rows. chat2 rows are
- * capped at 1MB by design, so the platform cap must never be reachable. */
-
 const inRoom = <T>(name: string, fn: (sql: SqlStorage) => T): Promise<T> => {
   const stub = env.TEST_LOG.get(env.TEST_LOG.idFromName(`chat-${name}`));
   return runInDurableObject(stub, (_instance, state) => {
@@ -58,7 +54,6 @@ describe("chat2 log on real DO SQLite", () => {
   it("batchId replay dedupes to the original seq without appending", async () => {
     await inRoom("dedupe", (sql) => {
       appendRow(sql, "dev-a", "b1", bytesOf(10, 1), 10);
-      // The reconnect re-push path: same batch, same bytes, later clock.
       const replay = appendRow(sql, "dev-a", "b1", bytesOf(10, 1), 99);
       expect(replay).toEqual({ ok: true, seq: 1, dup: true });
       expect(headSeq(sql)).toBe(1);
@@ -76,8 +71,6 @@ describe("chat2 log on real DO SQLite", () => {
         ok: false,
         error: "empty"
       });
-      // A max-size row must actually fit in real SQLite (the cap's headroom
-      // claim, proven on the platform rather than assumed).
       expect(appendRow(sql, "d", "max", bytesOf(MAX_ROW_BYTES, 4), 10).ok).toBe(true);
       expect(sameBytes([...rowsAfter(sql, 0)][0]!.bytes, bytesOf(MAX_ROW_BYTES, 4))).toBe(true);
     });
@@ -89,7 +82,6 @@ describe("chat2 log on real DO SQLite", () => {
       appendRow(sql, "dev-b", "b2", bytesOf(8, 2), 11);
       appendRow(sql, "dev-a", "b3", bytesOf(8, 3), 12);
       expect([...rowsAfter(sql, 1)].map((r) => r.seq)).toEqual([2, 3]);
-      // A reconnecting dev-a never re-downloads its own offline writes.
       expect([...rowsAfter(sql, 0, "dev-a")].map((r) => r.batchId)).toEqual(["b2"]);
     });
   });
@@ -118,29 +110,21 @@ describe("chat2 log on real DO SQLite", () => {
       const blobs = createBlobStore(sql);
       for (let i = 1; i <= 4; i++) appendRow(sql, "dev-a", `b${i}`, bytesOf(50, i), i);
       expect(commitCheckpoint(sql, blobs, 3, bytesOf(4, 1), bytesOf(100, 1), 1000).ok).toBe(true);
-      // Regressing the floor (a stale device posting an old rebuild) is
-      // rejected — the dumb replacement for s2's VV-monotonic R2 guard.
       expect(commitCheckpoint(sql, blobs, 2, bytesOf(4, 2), bytesOf(100, 2), 2000)).toEqual({
         ok: false,
         error: "floor_regression"
       });
-      // Claiming rows that don't exist yet is rejected.
       expect(commitCheckpoint(sql, blobs, 99, bytesOf(4, 3), bytesOf(100, 3), 3000)).toEqual({
         ok: false,
         error: "ahead_of_head"
       });
-      // A rejected commit must not clobber the stored blob (the guard runs
-      // BEFORE the write).
       expect(sameBytes(blobs.get(CHECKPOINT_BLOB), bytesOf(100, 1))).toBe(true);
-      // Same-floor re-post (the benign two-identical-rebuilds race in M5) wins.
       expect(commitCheckpoint(sql, blobs, 3, bytesOf(4, 4), bytesOf(100, 4), 4000).ok).toBe(true);
       expect(sameBytes(blobs.get(CHECKPOINT_BLOB), bytesOf(100, 4))).toBe(true);
     });
   });
 
   it("a churn cycle stays bounded: push → checkpoint → push never accumulates", async () => {
-    // The exit criterion shape from the plan (churn_stays_bounded): N rounds
-    // of streaming with periodic checkpoints leave rows ≤ one round's worth.
     await inRoom("churn", (sql) => {
       const blobs = createBlobStore(sql);
       let pushed = 0;

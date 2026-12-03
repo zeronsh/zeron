@@ -1,8 +1,3 @@
-//! File → icon asset, resolved exactly like the desktop (`ui/src/file_icons.rs`,
-//! same bundled VS Code-theme manifest): exact basename, then the longest
-//! compound extension, then the generic document. Returns the asset name the
-//! platform bundles (`fileicon-files-rust`).
-
 use std::collections::HashMap;
 use std::sync::LazyLock;
 
@@ -61,7 +56,6 @@ fn resolve(name: &str) -> &'static str {
     MANIFEST.file.as_deref().and_then(definition_asset).unwrap_or("files/document.svg")
 }
 
-/// Asset name for a file path's icon: `fileicon-files-<name>`.
 pub(crate) fn file_icon_asset(path: &str) -> String {
     let asset = resolve(&basename(path).to_ascii_lowercase());
     format!("fileicon-{}", asset.trim_end_matches(".svg").replace('/', "-"))

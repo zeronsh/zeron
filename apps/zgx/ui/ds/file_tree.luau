@@ -1,51 +1,6 @@
--- A project's files as a tree: Zeron's file panel (crates/ui/src/files),
--- and a step past it.
---
--- One virtualized list, however many files: only the rows in view are
--- built, and a folder opening or closing re-lays it out from heights it
--- knows (as the sidebar's list does). A folder folds smoothly: its rows
--- grow in under it, their ink after them; closing, the ink goes first. A
--- folder of ten thousand moves only the rows that can show; the rest stand
--- in as one.
---
--- Each row: a chevron (folders), the file's icon (Zeron's Symbols set), its
--- name fading out where it doesn't fit, and at its end its git status: a
--- letter in the status's hue (M, A, U, R, D, C), its name in the same ink;
--- a folder, a dot for the most pressing thing inside it. What git ignores
--- recedes. Under each folder, a hairline guide runs down from its chevron
--- and turns into its last row with a rounded elbow (the sidebar's tree);
--- the guide of the folder you're in is firmer. Scrolled deep, the folders
--- you're inside stay at the top, each pushed up by the next as its rows
--- end; a click on one goes back to it.
---
--- Filtering keeps each match's folders around it, open, the matched
--- letters marked. The keys: ↑ ↓ (⇧ extends), ← closes or goes to the
--- folder, → opens or goes in (⌥ for everything inside), Home, End, Page
--- Up/Down, ↵ opens, F2 renames, ⌘⌫ moves to the Trash, ⌘A, Esc, and typing
--- a name's first letters jumps to it. Click, ⌘-click and ⇧-click select;
--- rows drag (onto a folder, or a file's folder; held over a closed one, it
--- opens; near an edge, the list scrolls), and out of the window as files.
--- A secondary click, the Menu key or ⇧F10 opens a row's menu.
---
--- `FileTree { model = FileTree.lines(name, text), active = state }`. The
--- model is built once (`FileTree.lines`, or `FileTree.model` with `add`
--- and `finish` for one made in code) and kept by the tree, which changes
--- it as files are renamed, moved, made or deleted (each asks its handler
--- first: one that returns a message refuses, and the message shows; an
--- empty one refuses quietly, for a handler that asks first).
---
--- A project too big to read whole loads a folder as it opens: its folders
--- are made `loaded = false` (`FileTree.sync` puts a folder's entries in,
--- `FileTree.place` a path found elsewhere, `FileTree.drop` one gone), the
--- tree asks for one as it opens (`on_expand`), and a `revision` state
--- moved after any change outside tells it to lay out again, keeping its
--- folds, selection and scroll.
-
 local control = require("@self/control")
 local token = require("@self/token")
--- (Reduce motion: what travels lands at once.)
 local motion = require("@self/motion")
--- A filter match's weight in a span (which takes a number, not a token).
 local MATCH_WEIGHT: number = (ui.theme.get("font.weight.medium") :: number?) or 500
 local Icon = require("@self/icon")
 local FileIcon = require("@self/file_icons")
@@ -61,8 +16,6 @@ local EditorMenu = require("@self/editor_menu")
 
 export type Status = "modified" | "added" | "untracked" | "renamed" | "deleted" | "conflict" | "ignored"
 
--- A file or folder. `kids`: a folder's, sorted (folders first, then by
--- name); `roll`: the most pressing status in it and under it.
 export type Entry = {
 	name: string,
 	lower: string,
@@ -76,12 +29,10 @@ export type Entry = {
 	ignored: boolean?,
 	size: number?,
 	gone: boolean?,
-	-- A folder whose entries aren't read yet (false): opening it asks.
 	loaded: boolean?,
 }
 export type Model = {
 	name: string,
-	-- Where it is on disk (a copied path is absolute under it).
 	root: string?,
 	nodes: { Entry },
 	top: { number },
@@ -89,44 +40,26 @@ export type Model = {
 	files: number,
 }
 
--- Geometry: a row (its wash a point in from each edge, so washes never
--- touch unless they're one selection), its inset from the panel's edge,
--- each level's indent (Zeron's), the chevron's slot and the icon.
 local ROW = 26
 local PAD_PANE = 8
--- A 28 control's room in the 40 head band.
 local BAND_ROOM_PANE = 6
--- Floating (`float`, a panel of its own over something): one inset all
--- round, so the rows' washes, the filter and the tools are concentric with
--- the panel's corner (FLOAT_CORNER less its edge and a row's corner).
 local FLOAT_CORNER = "$radius.xl"
--- The soft edge where a head slides under a control laid over it.
 local HEAD_FADE = 12
 local INSET = 4
 local INDENT = 14
 local CHEV = 16
 local ICON = 16
--- The elbow's radius (the sidebar's).
 local BEND = 6
--- At most this many folders stay at the top as you scroll inside them.
 local MAX_STICKY = 4
--- Folding: going, the ink fades first, then the rows close; coming, they
--- open, then the ink fades in (the sidebar's rhythm, a beat quicker: a tree
--- folds often).
 local GO = 70
 local CLOSE, CLOSE_AFTER = 180, 40
 local OPEN = 200
 local COME, COME_AFTER = 140, 70
--- Typing: letters within this long make one name (the context menu's).
 local TYPEAHEAD = 750
--- A drag near an edge scrolls: the band, and the fastest step a frame.
 local SCROLL_BAND, SCROLL_MAX = 28, 14
 
--- Which status matters most: a folder shows its most pressing.
 local RANK: { [string]: number } = { untracked = 1, added = 2, modified = 3, renamed = 4, deleted = 5, conflict = 6 }
 local LETTER: { [string]: string } = { modified = "M", added = "A", untracked = "U", renamed = "R", deleted = "D", conflict = "C" }
--- Each status's name, and what a folder holding it says: their keys, read
--- where they're drawn (a tooltip as a string, as it's built).
 local SAID: { [string]: string } = {
 	modified = "ds.file_tree.status.modified",
 	added = "ds.file_tree.status.added",
@@ -144,15 +77,12 @@ local HOLDS: { [string]: string } = {
 	conflict = "ds.file_tree.holds.conflict",
 }
 
--- The model.
-
 local M = {}
 
 function M.model(name: string, root: string?): Model
 	return { name = name, root = root, nodes = {}, top = {}, by_path = {}, files = 0 }
 end
 
--- A file or folder under `parent` (0: the top), its index.
 function M.add(m: Model, parent: number, name: string, dir: boolean, status: Status?, size: number?): number
 	local p = if parent > 0 then m.nodes[parent] else nil
 	local path = if p then p.path .. "/" .. name else name
@@ -197,7 +127,6 @@ local function before(m: Model): (number, number) -> boolean
 	end
 end
 
--- Each folder's most pressing status, from its files up.
 local function roll_up(m: Model)
 	local nodes = m.nodes
 	local rank: { number } = table.create(#nodes, 0)
@@ -223,7 +152,6 @@ local function roll_up(m: Model)
 	end
 end
 
--- Sorts each folder (unless made in order: `sorted`) and rolls statuses up.
 function M.finish(m: Model, sorted: boolean?): Model
 	if not sorted then
 		local cmp = before(m)
@@ -238,8 +166,6 @@ function M.finish(m: Model, sorted: boolean?): Model
 	return m
 end
 
--- A model from lines of `path<TAB>size<TAB>status` (a path ending in `/`
--- is a folder; folders on the way are made).
 function M.lines(name: string, text: string, root: string?): Model
 	local m = M.model(name, root)
 	local function folder(path: string): number
@@ -275,8 +201,6 @@ function M.lines(name: string, text: string, root: string?): Model
 			end
 		end
 	end
-	-- (A folder marked ignored after its files were added: theirs too; and
-	-- a folder holding nothing but what's ignored is ignored itself.)
 	for _, n in m.nodes do
 		if n.parent > 0 and m.nodes[n.parent].ignored then
 			n.ignored = true
@@ -300,8 +224,6 @@ function M.lines(name: string, text: string, root: string?): Model
 	return M.finish(m)
 end
 
--- Its changes: each keeps `path`, `depth`, `by_path` and the rolled
--- statuses true.
 local function repath(m: Model, id: number)
 	local n = m.nodes[id]
 	local p = if n.parent > 0 then m.nodes[n.parent] else nil
@@ -352,7 +274,6 @@ local function forget(m: Model, id: number)
 	end
 end
 
--- Whether `id` is `under` or inside it.
 local function within(m: Model, id: number, under: number): boolean
 	local i = id
 	while i > 0 do
@@ -364,14 +285,8 @@ local function within(m: Model, id: number, under: number): boolean
 	return false
 end
 
--- Changes from outside (a lazily read project): each keeps the model as
--- `finish` leaves it. Tell the tree with its `revision`.
-
 export type Listed = { name: string, dir: boolean, size: number?, ignored: boolean? }
 
--- A folder's entries as read (`path` "" for the top): what's new added in
--- order, what's gone forgotten, sizes brought up to date, the folder marked
--- loaded. Answers whether anything changed.
 function M.sync(m: Model, path: string, entries: { Listed }): boolean
 	local parent = if path == "" then 0 else m.by_path[path]
 	if not parent then
@@ -403,8 +318,6 @@ function M.sync(m: Model, path: string, entries: { Listed }): boolean
 				changed = true
 			end
 		else
-			-- (Added at the end, and the folder sorted once: a first reading
-			-- of thousands stays linear-ish.)
 			local new = M.add(m, parent, e.name, e.dir, if e.ignored then "ignored" else nil, e.size)
 			if e.dir then
 				m.nodes[new].loaded = false
@@ -426,12 +339,6 @@ function M.sync(m: Model, path: string, entries: { Listed }): boolean
 	return changed
 end
 
--- Git's statuses for the whole folder, `{ [path] = status }` (paths from
--- the top; absent, clean): each file read so far marked, and each folder
--- marked with the most pressing status under it, read or not (a folder not
--- opened yet still shows what changed inside it), as the shipping app
--- rolls them up (crates/ui/src/files/git_status.rs). What git ignores keeps
--- its own mark. Answers whether anything changed.
 function M.statuses(m: Model, map: { [string]: string }): boolean
 	local nodes = m.nodes
 	local rank: { [number]: number } = {}
@@ -442,7 +349,6 @@ function M.statuses(m: Model, map: { [string]: string }): boolean
 			if id then
 				rank[id] = math.max(rank[id] or 0, r)
 			end
-			-- (Each folder on its way, as far as it's known.)
 			local dir = path
 			while true do
 				local cut = string.find(dir, "/[^/]*$")
@@ -478,8 +384,6 @@ function M.statuses(m: Model, map: { [string]: string }): boolean
 	return changed
 end
 
--- A path found elsewhere (a search), with the folders on its way: each made
--- unread if it's new. Answers its index.
 function M.place(m: Model, path: string, dir: boolean, size: number?): number
 	local id = m.by_path[path]
 	if id then
@@ -496,7 +400,6 @@ function M.place(m: Model, path: string, dir: boolean, size: number?): number
 	return new
 end
 
--- A path gone, and everything in it. Answers whether it was there.
 function M.drop(m: Model, path: string): boolean
 	local id = m.by_path[path]
 	if not id then
@@ -507,7 +410,6 @@ function M.drop(m: Model, path: string): boolean
 	return true
 end
 
--- What's wrong with `name` for a file in `parent` (nil: nothing).
 local function name_problem(m: Model, parent: number, name: string, self_id: number?): string?
 	if name == "" or string.match(name, "^%s*$") then
 		return locale.s("ds.file_tree.name_needed")
@@ -528,8 +430,6 @@ local function name_problem(m: Model, parent: number, name: string, self_id: num
 	return nil
 end
 
--- A query against a name: where it matched (a run of letters, or the
--- letters in order), or nil.
 local function matched(lower: string, q: string): { number }?
 	local s = string.find(lower, q, 1, true)
 	if s then
@@ -553,70 +453,33 @@ local function matched(lower: string, q: string): { number }?
 	return out
 end
 
--- The component.
-
 export type Props = {
 	model: Model,
-	-- The file shown: a click or ↵ sets it; set elsewhere, the tree shows
-	-- it (its folders opened, scrolled to, selected).
 	active: State<string?>?,
-	-- The filter, and whether its field shows at the top (true).
 	filter: State<string>?,
 	search: boolean?,
-	-- Whether what git ignores shows (dimmed); true by default.
 	show_ignored: State<boolean>?,
-	-- Set a path: shown, as `active` changing would, then set back to nil.
 	reveal: State<string?>?,
-	-- Its scroll position (its own by default), to keep or drive it.
 	offset: State<number>?,
 	on_open: ((path: string) -> ())?,
-	-- A file opened beside the one showing (a tab of its own): its row
-	-- menu's Open in New Tab, a middle click, ⌘↵. Absent, none of them.
 	on_open_new: ((path: string) -> ())?,
-	-- A file or folder (each of the selection) carried with the next
-	-- message: its row menu's Add to Chat. `paths` from the top, `root` the
-	-- folder's own. Absent, no such item.
 	on_add_to_chat: ((paths: { string }, root: string?) -> ())?,
 	on_rename: ((from: string, to: string) -> string?)?,
 	on_move: ((paths: { string }, into: string) -> string?)?,
 	on_create: ((path: string, dir: boolean) -> string?)?,
-	-- (`confirmed`: asked already, as the row menu's Delete does; ⌘⌫ doesn't.)
 	on_delete: ((paths: { string }, confirmed: boolean) -> string?)?,
-	-- Deleting puts files in the Trash (true, by default) or ends them for
-	-- good (false): what its menu and question say.
 	trash: boolean?,
-	-- Whether Reveal in Finder applies now (the files are on this machine).
 	openable: (() -> boolean)?,
-	-- A floating panel's tree (FLOAT_CORNER, a hairline edge): its rows,
-	-- filter and tools one inset in all round, concentric with that
-	-- corner; its head as tall as the filter and that inset either side.
 	float: boolean?,
-	-- How much of its head's start is under a control laid over it (a
-	-- pane's toggle) as it slides: cut there, fading out as it passes
-	-- under, so the control never has the head's words behind it.
 	head_cut: (() -> number)?,
-	-- Entries others add to a row's menu (plugins'), asked for as it opens.
 	more_menu: ((path: string, kind: "file" | "folder") -> { ContextMenu.Entry })?,
-	-- Whether its top is still being read (a lazily read model): its empty
-	-- words wait.
 	loading: (() -> boolean)?,
-	-- Declared hooks for plugins (zgx's `hook`): its tools in the head.
 	hooks: { tools: string? }?,
 	on_reveal: ((path: string) -> ())?,
-	-- Its head (the filter and its tools) as a pane's band (ds/files_pane):
-	-- its height, with a hairline under it that the file's header beside
-	-- it carries on; and room kept at its start for a control laid over the
-	-- pane (the tree's toggle), in points or a function of them. Without
-	-- `head`, the head keeps its own shape: a row with a little air under.
 	head: number?,
 	lead: (number | () -> number)?,
-	-- A lazily read model: a folder not read yet (`loaded = false`) opening,
-	-- by hand or as kept from before; and a state moved after the model is
-	-- changed outside (`FileTree.sync`, `place`, `drop`).
 	on_expand: ((path: string) -> ())?,
 	revision: State<number>?,
-	-- The open folders' paths, if the caller keeps them (its own by
-	-- default): a tree made again for the same files opens as it was.
 	folds: State<{ string }>?,
 	[any]: any,
 }
@@ -652,12 +515,9 @@ local BOX_KEYS = {
 	children = true,
 }
 
--- A floating tree's one inset: its panel's corner less its edge and a
--- row's corner.
 function M.float_inset(): number
 	return control.nest(FLOAT_CORNER, 1, "$radius.md")
 end
--- Its head's height, floating: the filter's and that inset either side.
 function M.float_head(): number
 	return (ui.theme.get("zeron.icon_button.lg") :: number? or 28) + 2 * M.float_inset()
 end
@@ -673,30 +533,21 @@ local function component(props: Props): Node
 	local filter = props.filter or ui.use_state("")
 	local show_ignored = props.show_ignored or ui.use_state(true)
 
-	-- What changes the rows: the model (renamed, moved, made, deleted), the
-	-- folds, a fold starting or settling.
 	local version = ui.use_state(0)
 	local narrow_reset: () -> () = function() end
 	local function changed()
 		narrow_reset()
 		version:set(version:peek() + 1)
 	end
-	-- Open folders, by index (and, while filtering, those closed by hand:
-	-- a filter opens every folder holding a match).
 	local expanded: { [number]: boolean } = {}
 	local closed_in_filter: { [number]: boolean } = {}
-	-- (Kept by path too, so the folds outlive the script being saved.)
 	local kept_open = props.folds or ui.use_state({} :: { string })
-	-- A folder opening that isn't read yet asks for its entries.
-	-- (Asked at once, never from a timer: one made while the rows are laid
-	-- out belongs to that layout, and goes with the next.)
 	local function wants_entries(id: number)
 		local n = nodes[id]
 		if n and n.dir and n.loaded == false and props.on_expand then
 			props.on_expand(n.path)
 		end
 	end
-	-- (And in a lazily read model, those found as their folders are read.)
 	local function restore_kept(): boolean
 		local any = false
 		for _, path in kept_open:peek() do
@@ -724,7 +575,6 @@ local function component(props: Props): Node
 					table.insert(out, nodes[id].path)
 				end
 			end
-			-- (Kept ones not read yet stay kept, for when they are.)
 			for _, path in kept_open:peek() do
 				if not m.by_path[path] and props.on_expand then
 					table.insert(out, path)
@@ -733,8 +583,6 @@ local function component(props: Props): Node
 			kept_open:set(out)
 		end)
 	end
-	-- Selection: by index, the row the keys move from (`cursor`) and where a
-	-- ⇧ range runs from (`anchor`).
 	local selected: { [number]: boolean } = {}
 	local sel_v = ui.use_state(0)
 	local cursor = ui.use_state(0)
@@ -743,13 +591,10 @@ local function component(props: Props): Node
 	local hover_id = ui.use_state(0)
 	local renaming = ui.use_state(0)
 	local rename_error = ui.use_state("")
-	-- A file being made: its index, removed again if it's let go unnamed.
 	local creating = 0
-	-- Where a drag would land (a folder's index; -1, the top; 0, nowhere).
 	local drop_at = ui.use_state(0)
 	local dragging = ui.use_state(false)
 	local drag_y: number? = nil
-	-- A note at the foot (what was typed, a path copied), fading.
 	local note = ui.use_state("")
 	local note_v = 0
 
@@ -758,9 +603,6 @@ local function component(props: Props): Node
 	local root_ref = ui.ref()
 	local row_refs: { [number]: any } = {}
 
-	-- The filter the rows follow: at once, or in a big tree a beat after
-	-- typing pauses (each letter there lays out thousands of rows), so the
-	-- field never waits on them.
 	local applied = ui.use_state(filter:peek())
 	local BIG = 20000
 	local typed_v = 0
@@ -792,8 +634,6 @@ local function component(props: Props): Node
 		end)
 	end
 
-	-- Folds animate on one clock (milliseconds), running only while one
-	-- moves, as the sidebar's do.
 	local clock = ui.use_state(0)
 	type Anim = { from: number, to: number, at: number, dur: number, delay: number }
 	local function value(a: Anim, t: number): number
@@ -844,7 +684,6 @@ local function component(props: Props): Node
 		end
 	end
 
-	-- A folder's state, as the rows see it (still there while it closes).
 	local function is_open(id: number): boolean
 		if folds[id] then
 			return true
@@ -854,7 +693,6 @@ local function component(props: Props): Node
 		end
 		return expanded[id] == true
 	end
-	-- Opened or closed by hand (what a filter or a click says).
 	local function wants_open(id: number): boolean
 		if filtering() then
 			return not closed_in_filter[id]
@@ -900,7 +738,6 @@ local function component(props: Props): Node
 		end
 		changed()
 	end
-	-- Everything inside it opened or closed (⌥), it with them.
 	local function set_open_deep(id: number, on: boolean)
 		local function walk(i: number)
 			local n = nodes[i]
@@ -935,14 +772,11 @@ local function component(props: Props): Node
 		changed()
 	end
 
-	-- The filter: each match and the folders holding it.
 	local keep: { [number]: boolean } = {}
 	local hits: { [number]: boolean } = {}
 	local match_count = ui.use_state(0)
-	-- (A query typed on from the last only tests the last one's matches.)
 	type Narrow = { q: string, mode: string, ids: { number } }
 	local narrow: Narrow? = nil
-	-- What the rows mark: the query and how it matched.
 	local marking: { q: string, mode: string } = { q = "", mode = "literal" }
 	narrow_reset = function()
 		narrow = nil
@@ -962,7 +796,6 @@ local function component(props: Props): Node
 		if was and string.sub(lq, 1, #was.q) == was.q and (was.mode == "path") == by_path then
 			from = was.ids
 		end
-		-- (Where it matched is worked out as a row shows, not here.)
 		local function test(i: number, mode: string): boolean
 			local n = nodes[i]
 			if n.parent < 0 then
@@ -995,14 +828,12 @@ local function component(props: Props): Node
 				end
 			end
 		end
-		-- Letters in a row first; only with none anywhere, letters in order.
 		local mode = if by_path then "path" else "literal"
 		if was and from and was.mode == "fuzzy" then
 			mode = "fuzzy"
 		end
 		scan(mode)
 		if #found == 0 and mode == "literal" then
-			-- (Letters in order aren't among the last's runs: all again.)
 			mode = "fuzzy"
 			from = nil
 			scan(mode)
@@ -1022,13 +853,9 @@ local function component(props: Props): Node
 		match_count:set(count)
 	end
 
-	-- The rows: which entries show, in order. While a fold moves, its rows
-	-- past what can show stand in as one (`rest`), so the list never finds a
-	-- thousand tiny rows in view and builds them all.
 	type Shape = {
 		ids: { number },
 		index: { [number]: number },
-		-- The row after each folder's last (its rows run to it).
 		ends: { [number]: number },
 		rest: { [number]: number },
 		chain: { [number]: { Fold } },
@@ -1041,7 +868,6 @@ local function component(props: Props): Node
 		local q = applied:get()
 		show_ignored:get()
 		version:get()
-		-- Changed outside: kept folds found again, the filter run again.
 		local rev = if props.revision then props.revision:get() else 0
 		if rev ~= last_revision then
 			last_revision = rev
@@ -1071,7 +897,6 @@ local function component(props: Props): Node
 			end
 			return true
 		end
-		-- How many rows a folder's open insides would make.
 		local function count(kids: { number }): number
 			local c = 0
 			for _, k in kids do
@@ -1132,9 +957,6 @@ local function component(props: Props): Node
 		walk(m.top, nil, nil)
 		return s
 	end
-	-- Changed outside: kept folds found as their folders come in, opened
-	-- (an effect: opening asks for entries, which mustn't happen while the
-	-- rows are laid out).
 	if props.revision then
 		local rev_state = props.revision
 		ui.effect(function()
@@ -1154,13 +976,6 @@ local function component(props: Props): Node
 		shaped:get()
 		return current
 	end
-	-- Made again with a scroll kept from before (`offset` the caller's) over
-	-- a model still being read: the list can't go there until the rows
-	-- are in, and would settle at the top. So the place is held and gone
-	-- back to as rows come, until it's reached or the list is scrolled by
-	-- hand (a long while passing too: then the rows there are, are what
-	-- there is). Never by the clock alone in the ordinary case: a slow
-	-- machine reads folders slowly.
 	local wanted: number? = if props.offset and list_offset:peek() > 0 then list_offset:peek() else nil
 	if wanted then
 		ui.after(10000, function()
@@ -1202,8 +1017,6 @@ local function component(props: Props): Node
 		end
 		return hs
 	end)
-	-- Where row `i` starts, and the row at `y` (rows are ROW tall but for
-	-- those moving).
 	local function top_of(i: number): number
 		local s, hs = shape_peek(), heights:peek()
 		local y = (i - 1) * ROW
@@ -1235,7 +1048,6 @@ local function component(props: Props): Node
 		return top_of(#s.ids + 1)
 	end
 
-	-- Selection.
 	local function select_only(id: number)
 		selected = if id > 0 then { [id] = true } else {}
 		anchor = id
@@ -1268,7 +1080,6 @@ local function component(props: Props): Node
 		sel_v:get()
 		return selected[id] == true
 	end
-	-- What an action takes: the selection, if `id` is in it; else `id`.
 	local function targets(id: number): { number }
 		if selected[id] then
 			local out: { number } = {}
@@ -1292,8 +1103,6 @@ local function component(props: Props): Node
 		return if m.root then m.root .. "/" .. path else path
 	end
 
-	-- How many folders stand at the top over row `i` (as many of its own
-	-- as can), so a row brought into view isn't under them.
 	local function stack_over(i: number): number
 		local id = shape_peek().ids[i] or 0
 		local d = if id > 0 then nodes[id].depth else 0
@@ -1316,7 +1125,6 @@ local function component(props: Props): Node
 			list_offset:set(math.clamp(top + ROW - view, 0, most))
 		end
 	end
-	-- (A row scrolled to is built a frame later: it's waited for.)
 	local function focus_row(id: number, tries: number?)
 		ui.after(0, function()
 			local r = row_refs[id]
@@ -1344,8 +1152,6 @@ local function component(props: Props): Node
 		focus_row(id)
 	end
 
-	-- Shows a path: its folders opened (still: no fold to wait for), scrolled
-	-- to the middle, selected.
 	local function reveal(path: string)
 		local id = m.by_path[path]
 		if not id then
@@ -1369,16 +1175,12 @@ local function component(props: Props): Node
 				local view = list_view.height or 0
 				local top = top_of(i)
 				local o = list_offset:peek()
-				-- (Only if it doesn't show already.)
 				if top < o + stack_over(i) * ROW or top + ROW > o + view then
 					scroll_into_view(i, true)
 				end
 			end
 		end)
 	end
-	-- (Made again with its folds and scroll kept by the caller, the file
-	-- open is where it was left: not revealed again, which would scroll
-	-- away from there.)
 	local opened_here: string? = if props.folds and props.offset then active:peek() else nil
 	ui.effect(function()
 		local a = active:get()
@@ -1413,7 +1215,6 @@ local function component(props: Props): Node
 		end
 	end
 
-	-- A file in a tab of its own (the one showing stays).
 	local function open_new(id: number)
 		local n = nodes[id]
 		local open = props.on_open_new
@@ -1423,7 +1224,6 @@ local function component(props: Props): Node
 		open(n.path)
 	end
 
-	-- Changes, each asking its handler first.
 	local function apply_rename(id: number, name: string): string?
 		local n = nodes[id]
 		local problem = name_problem(m, n.parent, name, id)
@@ -1516,7 +1316,6 @@ local function component(props: Props): Node
 		focus_row(id)
 	end
 	local function create(dir: boolean, near: number)
-		-- In the folder clicked (or the file's), opened.
 		local parent = 0
 		if near > 0 then
 			parent = if nodes[near].dir then near else nodes[near].parent
@@ -1526,7 +1325,6 @@ local function component(props: Props): Node
 		end
 		drop_created()
 		local id = M.add(m, parent, "", dir)
-		-- (First among its kind while it's named.)
 		detach(m, id)
 		local list = siblings(m, parent)
 		local at = 1
@@ -1545,7 +1343,6 @@ local function component(props: Props): Node
 		start_rename(id)
 	end
 	local function move(ids: { number }, into: number): string?
-		-- (`into` 0: the top.)
 		for _, id in ids do
 			if into > 0 and within(m, into, id) then
 				return locale.s("ds.file_tree.into_itself")
@@ -1603,7 +1400,6 @@ local function component(props: Props): Node
 				return
 			end
 		end
-		-- The row after them takes the cursor.
 		local s = shape_peek()
 		local last = 0
 		for _, id in ids do
@@ -1625,7 +1421,6 @@ local function component(props: Props): Node
 		say(what)
 	end
 
-	-- A row's menu (the selection's, if it's in it).
 	local function menu_for(id: number): { ContextMenu.Entry }
 		if not selected[id] then
 			select_only(id)
@@ -1676,8 +1471,6 @@ local function component(props: Props): Node
 			end })
 			add({ separator = true })
 		end
-		-- (The shipping app's first: the file, or each of the selection,
-		-- carried with the next message.)
 		if props.on_add_to_chat then
 			add({ label = locale.s("ds.file_tree.add_to_chat"), icon = "chat-round-line", on_select = function()
 				(props.on_add_to_chat :: (paths: { string }, root: string?) -> ())(paths, m.root)
@@ -1713,8 +1506,6 @@ local function component(props: Props): Node
 				start_rename(id)
 			end })
 		end
-		-- What others add (plugins), asked for as it opens: after a rule,
-		-- before Delete.
 		if not many and props.more_menu then
 			local extra = props.more_menu(n.path, if n.dir then "folder" else "file")
 			if #extra > 0 then
@@ -1744,7 +1535,6 @@ local function component(props: Props): Node
 		})
 		return entries
 	end
-	-- The empty list's menu.
 	local function area_menu(): { ContextMenu.Entry }
 		return {
 			{ label = locale.s("ds.file_tree.new_file"), icon = "document-add", on_select = function()
@@ -1772,7 +1562,6 @@ local function component(props: Props): Node
 		}
 	end
 
-	-- The keys.
 	local typed, typed_at = "", 0
 	local function visible_ids(): { number }
 		return shape_peek().ids
@@ -1801,8 +1590,6 @@ local function component(props: Props): Node
 		local ids = visible_ids()
 		local s = shape_peek()
 		local from = s.index[cursor:peek()] or 0
-		-- The same letter again steps through those it starts; more letters
-		-- stay on the row while it still matches.
 		local same = string.rep(string.sub(typed, 1, 1), #typed) == typed
 		local start = if same or not again then from + 1 else math.max(from, 1)
 		local q = if same then string.sub(typed, 1, 1) else typed
@@ -1895,8 +1682,6 @@ local function component(props: Props): Node
 			elseif id > 0 and #targets(id) > 1 then
 				select_only(id)
 			else
-				-- (Nothing of its own to undo: Esc goes on, to what holds the
-				-- tree — a floating one closes.)
 				return nil
 			end
 		elseif #k == 1 and not e.cmd and not e.ctrl and not e.alt and k ~= " " then
@@ -1907,15 +1692,12 @@ local function component(props: Props): Node
 		return true
 	end
 
-	-- A row.
 	local function guides(id: number): Node
 		local n = nodes[id]
 		local d = n.depth
 		if d == 0 then
 			return ui.div {}
 		end
-		-- Whether each of its folders' guides runs on past it: so while a
-		-- row on the way down isn't its folder's last.
 		local function last_kid(i: number): boolean
 			local p = nodes[i].parent
 			local list = siblings(m, p)
@@ -1967,7 +1749,6 @@ local function component(props: Props): Node
 		local n = nodes[id]
 		local text_ref, clip_ref = ui.ref(), ui.ref()
 		local function ink(): string
-			-- (Its status can change with nothing else: git's, newly heard.)
 			if props.revision then
 				props.revision:get()
 			end
@@ -1988,8 +1769,6 @@ local function component(props: Props): Node
 			local run, run_on = "", false
 			local function flush()
 				if run ~= "" then
-					-- (A span's weight takes a number, not a token: the theme's
-					-- medium, read as a number.)
 					spans[#spans + 1] = if run_on
 						then ui.span { run, literal = true, color = "$zeron.match.ink", bg = "$zeron.match.wash", weight = MATCH_WEIGHT }
 						else ui.span { run, literal = true }
@@ -2020,7 +1799,6 @@ local function component(props: Props): Node
 				color = ink,
 			}
 		end
-		-- Fading where it doesn't fit (FadeText's way, for runs too).
 		return ui.row {
 			ref = clip_ref,
 			grow = 1,
@@ -2034,7 +1812,6 @@ local function component(props: Props): Node
 			inner,
 		}
 	end
-	-- Its git status at its end: a file's letter, a folder's dot.
 	local function status_node(id: number): Node?
 		local n = nodes[id]
 		if n.dir then
@@ -2043,7 +1820,6 @@ local function component(props: Props): Node
 				return nil
 			end
 			return ui.div {
-				-- (Said, as it's shown: what's inside it.)
 				role = "img",
 				label = locale.t(HOLDS[r]),
 				w = 16,
@@ -2090,7 +1866,6 @@ local function component(props: Props): Node
 			Icon { name = "alt-arrow-right", size = 12 },
 		}
 	end
-	-- The inline field a name is typed into (renaming, or a new file).
 	local function rename_field(id: number): Node
 		local n = nodes[id]
 		local text = ui.use_state(n.name)
@@ -2120,7 +1895,6 @@ local function component(props: Props): Node
 				on_mount = function(el)
 					ui.after(0, function()
 						el:focus()
-						-- The name without its extension, as Finder selects it.
 						local dot = string.find(n.name, "%.[^%.]*$")
 						local stop = if dot and dot > 1 and not n.dir then dot - 1 else #n.name
 						el:set_selection(0, utf8.len(string.sub(n.name, 1, stop)) or stop)
@@ -2141,7 +1915,6 @@ local function component(props: Props): Node
 					if renaming:peek() ~= id then
 						return
 					end
-					-- Left: kept if it's fine, else let go.
 					local t = text:peek()
 					if t ~= n.name and name_problem(m, n.parent, t, id) == nil then
 						end_rename(true, t)
@@ -2153,9 +1926,7 @@ local function component(props: Props): Node
 		}
 	end
 
-	-- The rows' drag: what it carries, and where it can land.
 	local function drop_target(id: number): number
-		-- A file's folder; the top is -1.
 		if id <= 0 then
 			return -1
 		end
@@ -2180,7 +1951,6 @@ local function component(props: Props): Node
 		end
 		return true
 	end
-	-- Whether row `id` is inside where a drag would land (its rows washed).
 	local function in_drop(id: number): boolean
 		local d = drop_at:get()
 		if d <= 0 then
@@ -2203,7 +1973,6 @@ local function component(props: Props): Node
 		local function strong(): boolean
 			return sel() or active:get() == n.path
 		end
-		-- Its neighbours' selection, so one selection's washes run together.
 		local function sel_at(i: number): boolean
 			local s = shape()
 			local other = s.ids[i]
@@ -2215,10 +1984,6 @@ local function component(props: Props): Node
 		local function joined_down(): boolean
 			return sel() and sel_at(index:get() + 1)
 		end
-		-- A row's wash: square-cornered, the look the user chose (Nov 1) over
-		-- the sidebar's rounded rows, and edge to edge, the pane's whole
-		-- width (its words keep their inset); a selection's rows run
-		-- together, their gaps closed.
 		local wash = ui.div {
 			absolute = true,
 			left = 0,
@@ -2262,14 +2027,11 @@ local function component(props: Props): Node
 				if n.dir then chevron(id) else ui.div { w = CHEV, shrink = 0 },
 				FileIcon { name = n.name, dir = n.dir, size = ICON },
 			},
-			-- (The field is built only while it's renamed.)
 			ui.presence(function(): string
 				return if renaming:get() == id then "rename" else "name"
 			end, function(mode: string): Node
 				return if mode == "rename" then rename_field(id) else name_node(id, strong)
 			end, { grow = 1, min_w = 0, h_full = true, items = "center" }),
-			-- Its git mark, as it stands (a status newly heard swaps it; nothing
-			-- else does).
 			ui.show(function(): boolean
 				return renaming:get() ~= id
 			end, ui.presence(function(): string
@@ -2293,8 +2055,6 @@ local function component(props: Props): Node
 			focusable = true,
 			role = "treeitem",
 			label = n.name,
-			-- (What plugins place by, and what's under them: the row's file,
-			-- as a token: its path is "files.read"'s, ds/token.)
 			class = "file-row",
 			provide = { file = token.file(n.path) },
 			focus = { border = 0 },
@@ -2326,7 +2086,6 @@ local function component(props: Props): Node
 					select_only(id)
 				end
 			end,
-			-- (A middle click: a file in a tab of its own.)
 			on_aux_click = function(e)
 				if e.button == "middle" and renaming:peek() ~= id then
 					open_new(id)
@@ -2343,21 +2102,17 @@ local function component(props: Props): Node
 					open_file(id)
 				end
 			end,
-			-- Dragged: the selection, if it's in it.
 			on_drag = function()
 				if renaming:peek() == id then
 					return nil
 				end
 				dragging:set(true)
-				-- (Its paths too, for a drop elsewhere: the chat mentions them.)
 				local ids = targets(id)
 				return { tree_files = ids, paths = paths_of(ids), root = m.root }
 			end,
 			drag_preview = function(payload: any)
 				local count = #payload.tree_files
 				local first = nodes[payload.tree_files[1]]
-				-- A card of the menus' glass, a row's corner (the sidebar's
-				-- dragged rows are the same thing).
 				local card: ContainerProps = {
 					h = ROW,
 					px = "$space.2",
@@ -2409,7 +2164,6 @@ local function component(props: Props): Node
 					say(problem)
 				end
 			end,
-			-- Held over a closed folder, it opens.
 			on_drag_spring = if n.dir
 				then function(): boolean
 					if not wants_open(id) then
@@ -2456,8 +2210,6 @@ local function component(props: Props): Node
 		}
 	end
 
-	-- The folders kept at the top: those whose rows have scrolled under
-	-- the stack, outermost first; each pushed up as its last row passes.
 	type Stuck = { id: number, row: number, y: number }
 	local stuck = ui.computed(function(): { Stuck }
 		local s = shape()
@@ -2471,7 +2223,6 @@ local function component(props: Props): Node
 		while #chain < MAX_STICKY do
 			local r = row_at(o + #chain * ROW)
 			local id = s.ids[r]
-			-- (A rest row: the row before it says where it is.)
 			while id == 0 and r > 1 do
 				r -= 1
 				id = s.ids[r]
@@ -2479,7 +2230,6 @@ local function component(props: Props): Node
 			if id <= 0 then
 				break
 			end
-			-- Its folders, outermost first.
 			local up: { number } = {}
 			local p = nodes[id].parent
 			while p > 0 do
@@ -2502,8 +2252,6 @@ local function component(props: Props): Node
 		end
 		return out
 	end)
-	-- (A folder's row in the stack is its own for as long as it stays
-	-- there: `k`, its place in the stack, read as the stack stands.)
 	local function stuck_row(id: number): Node
 		local function k_of(): number
 			for k, st in stuck:get() do
@@ -2514,7 +2262,6 @@ local function component(props: Props): Node
 			return 0
 		end
 		local n = nodes[id]
-		-- (Edge to edge as a row's wash is; its words where the row's are.)
 		local x0 = PAD + INSET + n.depth * INDENT
 		return ui.div {
 			absolute = true,
@@ -2525,9 +2272,6 @@ local function component(props: Props): Node
 				local st = stuck:get()[k_of()]
 				return if st then st.y else -ROW
 			end,
-			-- No fill: the rows are cut away under the stack (the list's clip),
-			-- so the panel's own surface shows, whatever it is. One pushed up
-			-- under the one above it is cut where that one ends.
 			clip_inset = function(): { number }
 				local st = stuck:get()
 				local k = k_of()
@@ -2544,7 +2288,6 @@ local function component(props: Props): Node
 				end
 				go_to(id)
 			end,
-			-- (Square, as the rows' washes.)
 			hover = { bg = "$hover" },
 			ui.row {
 				absolute = true,
@@ -2574,9 +2317,6 @@ local function component(props: Props): Node
 			},
 		}
 	end
-	-- The stack: each folder's row keyed by the folder, deepest first (one
-	-- pushed up slides under those above it), so a folder joining or leaving
-	-- as the list scrolls leaves the rest where they are.
 	local stack_ids = ui.computed(function(): { number }
 		local st = stuck:get()
 		local out: { number } = {}
@@ -2596,7 +2336,6 @@ local function component(props: Props): Node
 				return id
 			end,
 		}),
-		-- Under the stack, a hairline where the rows pass under it.
 		ui.show(
 			function(): boolean
 				return #stuck:get() > 0
@@ -2616,7 +2355,6 @@ local function component(props: Props): Node
 		),
 	}
 
-	-- A drag near the list's top or bottom scrolls it.
 	local function step_scroll(): boolean
 		local view = list_view:peek()
 		local y = drag_y
@@ -2643,7 +2381,6 @@ local function component(props: Props): Node
 		end
 	end)
 
-	-- Where the stack at the top ends: the rows are cut away above it.
 	local function stack_bottom(): number
 		local st = stuck:get()
 		local last = st[#st]
@@ -2652,8 +2389,6 @@ local function component(props: Props): Node
 	local list = ui.list {
 		ref = list_view,
 		clip_inset = function(): { number }
-			-- (Past the hairline under the stack too: a guide running on under
-			-- it would cross it, and the two faint inks would add up.)
 			local bottom = stack_bottom()
 			return { if bottom > 0 then bottom + 1 else 0, 0, 0, 0 }
 		end,
@@ -2661,14 +2396,10 @@ local function component(props: Props): Node
 		grow = 1,
 		h = 0,
 		offset = list_offset,
-		-- (Scrolled by hand: a place being held from before is let go.)
 		on_wheel = function(): boolean?
 			wanted = nil
 			return nil
 		end,
-		-- (Its scrollbar is the rail over it, below: the engine's bar is the
-		-- list's own child, so its fades and its clip under the stack would
-		-- take the bar with the rows.)
 		overscan = 4,
 		heights = function(): { number }
 			return heights:get()
@@ -2696,7 +2427,6 @@ local function component(props: Props): Node
 			local top_fade = if #stuck:get() > 0 then 0 else math.min(o, 12)
 			return { top_fade, math.min(math.max(0, over - o), 12) }
 		end,
-		-- Dropped past the rows: the top.
 		drop_when = function(payload: any): boolean
 			return can_drop(payload, -1)
 		end,
@@ -2708,7 +2438,6 @@ local function component(props: Props): Node
 			end
 		end,
 		on_drop = function(payload: any)
-			-- (Only past the rows: over one that refused, nothing.)
 			local here = drop_at:peek()
 			drop_at:set(0)
 			if here ~= -1 then
@@ -2721,11 +2450,7 @@ local function component(props: Props): Node
 		end,
 	}
 
-	-- The filter at the top.
 	local filter_ref = ui.ref()
-	-- Beside it, the tree's own actions: quiet until touched, a step
-	-- firmer while what they toggle is on.
-	-- (`key`: its name's message; the tooltip a string, read as it's built.)
 	local function tool(key: string, icon: Icon.Name | () -> Icon.Name, on_click: () -> (), on: (() -> boolean)?): Node
 		local button: IconButtonModule.Props = {
 			label = locale.t(key),
@@ -2735,39 +2460,28 @@ local function component(props: Props): Node
 			tone = (function(): string
 				return if on and on() then "normal" else "quiet"
 			end) :: any,
-			-- (Its tooltip under it: above is the pane's edge.)
 			tooltip_side = "bottom",
 			on_click = on_click,
 		}
 		if floating then
-			-- (By the panel's corner: concentric with it.)
 			button.rounded = ui.raw(control.nest(FLOAT_CORNER, 1, BAND_ROOM), "concentric with the floating panel's corner")
 		end
 		return IconButton(button)
 	end
-	-- Room kept at the head's start for a control laid over the pane.
 	local function lead(): number
 		local l = props.lead
 		return if type(l) == "function" then l() else (l or 0)
 	end
 	local as_band = props.head ~= nil
 	local field = ui.row {
-		-- (The files' part of the pane's band: what plugins place by.)
 		id = "files-header",
 		w_full = true,
 		h = props.head or 32,
-		-- The list's own inset, so the field and the rows' washes share
-		-- their edges, on both sides; at its start, the room kept.
 		pl = function(): any
 			return ui.raw(PAD + lead(), "the list's inset, past the room kept for the pane's control")
 		end,
-		-- (In the 40 band, as far from the end as from its top and foot.)
 		pr = ui.raw(if as_band then BAND_ROOM else PAD, "as far from the end as the field is from the band's top and foot"),
-		-- As a band, the hairline the file's header carries on runs under
-		-- it; on its own, a little air under instead.
 		pb = if as_band then nil else "$space.1",
-		-- (Cut under a control as it slides, the hairline stays whole: the
-		-- box round it draws it then.)
 		border_sides = if as_band and not props.head_cut then { 0, 0, 1, 0 } else nil,
 		border_color = "$border.subtle",
 		gap = "$space.1",
@@ -2776,8 +2490,6 @@ local function component(props: Props): Node
 		ui.row {
 			grow = 1,
 			min_w = 0,
-			-- (As tall as the tools beside it; on its own, the row less its
-			-- air.)
 			h = if as_band then "$zeron.icon_button.lg" else nil,
 			h_full = if as_band then nil else true,
 			px = "$space.2",
@@ -2811,7 +2523,6 @@ local function component(props: Props): Node
 						end
 						return true
 					elseif e.key == "ArrowDown" or e.key == "Enter" then
-						-- Into the rows: the first match.
 						local s = shape_peek()
 						for _, id in s.ids do
 							if id > 0 and (applied:peek() == "" or (hits[id] and not nodes[id].dir)) then
@@ -2844,8 +2555,6 @@ local function component(props: Props): Node
 					color = "$text.tertiary",
 					tabular = true,
 				},
-				-- (Smaller than an icon button's least: it sits inside the
-				-- field, beside its count.)
 				IconButton {
 					label = locale.t("ds.file_tree.clear_filter"),
 					tooltip = locale.s("common.clear"),
@@ -2864,7 +2573,6 @@ local function component(props: Props): Node
 				Kbd { text = "/", tone = "quiet" },
 			}),
 		},
-		-- Its tools, a pair.
 		ui.row {
 			hook = if props.hooks then props.hooks.tools else nil,
 			gap = "$zeron.space.hair",
@@ -2881,9 +2589,7 @@ local function component(props: Props): Node
 		},
 	}
 
-	-- With nothing to show: why, and the way out.
 	local empty = ui.show(function(): boolean
-		-- (Nothing said while the top is still being read.)
 		return #shape().ids == 0 and not (props.loading and props.loading())
 	end, ui.column {
 		absolute = true,
@@ -2924,7 +2630,6 @@ local function component(props: Props): Node
 		}),
 	})
 
-	-- A name refused, under the field (over the rows below it).
 	local rename_err = ui.show(function(): boolean
 		return renaming:get() > 0 and rename_error:get() ~= ""
 	end, ui.div {
@@ -2953,22 +2658,17 @@ local function component(props: Props): Node
 		end, text_size = "$font.size.sm", color = "$danger", literal = true, wrap = true },
 	})
 
-	-- The note at the foot: what's being typed, or what was just done.
 	local foot_note = ui.div {
 		absolute = true,
 		left = 0,
 		right = 0,
-		-- (Insets take points, not spacing tokens.)
 		bottom = 8,
 		items = "center",
 		pointer_events = "none",
-		-- One note while there is something to say, its words following what
-		-- is typed (keeping the last as it fades).
 		ui.presence(function(): string?
 			return if note:get() == "" then nil else "note"
 		end, function(): Node
 			local said = note:peek()
-			-- The menus' glass, with a closer shadow: a note, not a panel.
 			local note_props = glass.style({
 				h = 22,
 				px = "$space.2",
@@ -2994,7 +2694,6 @@ local function component(props: Props): Node
 		}),
 	}
 
-	-- The box: other props are its own.
 	local box: { [any]: any } = {}
 	for k, v in props do
 		if not BOX_KEYS[k] then
@@ -3002,11 +2701,6 @@ local function component(props: Props): Node
 		end
 	end
 	box.ref = root_ref
-	-- Under a control laid over the pane (its toggle) as the tree slides:
-	-- the head goes on sliding but is cut where that control's room ends,
-	-- fading out as it passes under it, so the control reads alone. (A
-	-- window over the head whose start stays at the cut, the head inside
-	-- it put back where it would be.)
 	local head_node: Node? = if props.search ~= false then field else nil
 	if head_node and props.head_cut then
 		local head_cut = props.head_cut
@@ -3065,7 +2759,6 @@ local function component(props: Props): Node
 			id = "file-tree",
 			role = "tree",
 			label = m.name,
-			-- One Tab stop: Tab lands on the row last moved to.
 			focus_group = "vertical",
 			on_key = function(e): boolean?
 				if (e.key == "/" or (e.cmd and e.key == "f")) and not e.editing then
@@ -3082,7 +2775,6 @@ local function component(props: Props): Node
 			empty,
 			rename_err,
 			foot_note,
-			-- The scrollbar, over all of it, never faded.
 			Rail {
 				id = "file-tree-rail",
 				offset = list_offset,

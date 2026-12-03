@@ -1,6 +1,5 @@
 /target
 **/*.rs.bk
-# Local-only scratch space — holds signing/notary credentials, never commit.
 /ignore/
 *.pdb
 .DS_Store
@@ -11,7 +10,6 @@ node_modules
 build/
 edge/dist/
 apps/admin-web/dist/
-# the card and admin pages' static files, copied in by edge scripts
 edge/public/
 .agents
 .claude

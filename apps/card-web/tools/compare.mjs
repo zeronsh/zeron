@@ -1,7 +1,3 @@
-// Compares two PNGs of the same size: `node tools/compare.mjs a.png b.png
-// [out.png] [--crop x,y,w,h]` prints the difference (mean absolute error
-// per channel, the share of pixels off by more than 8 and 32 of 255, PSNR)
-// and writes a side-by-side: A, B, and the difference amplified four times.
 import { readFile, writeFile } from "node:fs/promises";
 import { PNG } from "pngjs";
 
@@ -20,7 +16,6 @@ export function compare(a, b) {
   const diff = new PNG({ width: a.width, height: a.height });
   for (let i = 0; i < n; i++) {
     const o = i * 4;
-    // Over an opaque page both are opaque; compare the colour as shown.
     let m = 0;
     for (let c = 0; c < 3; c++) {
       const d = Math.abs(a.data[o + c] - b.data[o + c]);

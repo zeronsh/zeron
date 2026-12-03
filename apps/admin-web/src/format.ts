@@ -95,10 +95,6 @@ function classifyFrame(text: string): boolean {
   return false;
 }
 
-/**
- * Parse Rust backtraces, Luau stack traces, and JS/generic stack traces into
- * structured frames so operators can toggle between app frames and full trace.
- */
 export function parseStackTrace(stack: string | null | undefined): StackFrame[] {
   if (!stack) return [];
   const rawLines = stack.replace(/\r\n/g, "\n").split("\n");
@@ -109,9 +105,6 @@ export function parseStackTrace(stack: string | null | undefined): StackFrame[] 
     const trimmed = line.trim();
     if (!trimmed) continue;
 
-    // Rust backtrace pair:
-    //   "  12: zeron::crash::install::h81f2a..."
-    //   "             at ./apps/zeron/src/crash.rs:42:9"
     const rustNum = /^(\d+):\s+(.+)$/.exec(trimmed);
     if (rustNum) {
       const symbol = rustNum[2]!.trim();
@@ -133,7 +126,6 @@ export function parseStackTrace(stack: string | null | undefined): StackFrame[] 
       continue;
     }
 
-    // JS / Luau style: "at fnName (path/file.ts:12:4)" or "ui/foo.luau:42 function bar"
     const jsAt = /^at\s+(.+?)\s+\((.+)\)$/.exec(trimmed);
     if (jsAt) {
       const symbol = jsAt[1]!.trim();

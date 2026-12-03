@@ -1,11 +1,3 @@
-//! antigravity refuses an account google hasn't cleared for it with a bare
-//! "request failed (code 403): Verify your account to continue." in the reply
-//! — no link, and no hint that the gemini web app on the same account works
-//! because it doesn't ask. google's code assist says why, and where to verify,
-//! in `loadCodeAssist`'s `ineligibleTiers` (`VALIDATION_REQUIRED`, with a
-//! `validationUrl`): so a turn whose reply says so is followed by an error that
-//! does, asked with the token antigravity runs on.
-
 use std::path::Path;
 use std::time::Duration;
 
@@ -16,20 +8,16 @@ use zeron_proto::AgentEvent;
 
 use crate::HarnessError;
 
-/// what antigravity's reply says when google wants the account verified.
 const REFUSAL: &str = "Verify your account to continue";
 
 const LOAD_CODE_ASSIST: &str = "https://cloudcode-pa.googleapis.com/v1internal:loadCodeAssist";
 
-/// why google won't run antigravity on the account, and where it's fixed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Ineligible {
     pub reason: String,
     pub url: String,
 }
 
-/// the first tier `loadCodeAssist` names the account ineligible for that a
-/// visit to google fixes (`validationUrl`).
 pub(crate) fn ineligible(reply: &Value) -> Option<Ineligible> {
     reply.get("ineligibleTiers")?.as_array()?.iter().find_map(|tier| {
         let url = tier.get("validationUrl")?.as_str()?.trim();
@@ -47,7 +35,6 @@ pub(crate) fn ineligible(reply: &Value) -> Option<Ineligible> {
     })
 }
 
-/// the error a refused turn gets: google's own reason and its link.
 pub(crate) fn message(ineligible: &Ineligible) -> String {
     format!(
         "Google hasn't cleared this account for Antigravity yet (Gemini on the web doesn't ask): {} \
@@ -57,10 +44,6 @@ pub(crate) fn message(ineligible: &Ineligible) -> String {
     )
 }
 
-/// the access token antigravity runs on, when it keeps it as a file in
-/// `home` (a cloud machine's, a sign-in zeron made): checks the unified CLI's
-/// `antigravity-oauth-token` (`token.access_token`) first, then falls back to
-/// legacy `acp_token.json`'s `token`.
 fn token_in(home: &Path) -> Option<String> {
     let dir = home.join("antigravity-acp");
     if let Ok(bytes) = std::fs::read(dir.join("antigravity-oauth-token"))
@@ -97,8 +80,6 @@ async fn ask(token: &str) -> Option<Ineligible> {
     ineligible(&reply)
 }
 
-/// `events`, with an error after any turn whose reply says google wants the
-/// account verified, naming why and where (`home`: antigravity's home).
 pub(crate) fn explain_refusals(
     events: BoxStream<'static, Result<AgentEvent, HarnessError>>,
     home: Option<std::path::PathBuf>,
@@ -112,7 +93,6 @@ pub(crate) fn explain_refusals(
                 let mut out = vec![];
                 match &event {
                     Ok(AgentEvent::TextDelta { text }) => {
-                        // (only enough of the turn to find the refusal in.)
                         if turn_text.len() < 4096 {
                             turn_text.push_str(text);
                         }
@@ -145,8 +125,6 @@ pub(crate) fn explain_refusals(
 mod tests {
     use super::*;
 
-    /// `loadCodeAssist` for an account google wants verified (live reply,
-    /// shortened): the free tier ineligible, with its reason and link.
     #[test]
     fn google_names_why_and_where() {
         let reply = serde_json::json!({
@@ -169,8 +147,6 @@ mod tests {
         assert_eq!(ineligible(&no_link), None, "nothing to send the person to");
     }
 
-    /// a turn without the refusal passes as it came; antigravity keeping its
-    /// token where zeron can't read it (the keychain) adds nothing either.
     #[tokio::test]
     async fn only_a_refused_turn_with_a_readable_token_is_explained() {
         let done = || Ok(AgentEvent::Done { status: zeron_proto::DoneStatus::Completed, result: None, error: None, session_id: None });

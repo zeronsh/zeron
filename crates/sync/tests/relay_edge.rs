@@ -1,14 +1,3 @@
-//! The relay layer end to end: real `ChatClient`s, real sockets, real Loro docs
-//! and a real ChatRoom Durable Object under `wrangler dev`, with an old client
-//! (no relay layer at all) in the mix.
-//!
-//! Ignored by default, because it needs the edge running:
-//!
-//! ```sh
-//! (cd edge && npx wrangler dev --port 27640 --var AUTH_MODE:dev --var CHAT_RELAY_LAYER:1)
-//! ZERON_EDGE_WS=ws://127.0.0.1:27640 cargo test -p zeron-sync --test relay_edge -- --ignored
-//! ```
-
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -152,7 +141,6 @@ struct Peer {
 }
 
 impl Peer {
-    /// A device running the relay layer.
     async fn relay(chat: &str, name: &str, host: bool) -> Self {
         let sink = Arc::new(Sink { doc: LoroDoc::new(), cursor: AtomicU64::new(0) });
         Self::relay_with(chat, name, host, sink).await
@@ -182,7 +170,6 @@ impl Peer {
         Self { name: name.into(), sink, client, relay: Some(relay), sent }
     }
 
-    /// A client from before the layer: never asks for it, reads and writes rows.
     async fn old(chat: &str, name: &str) -> Self {
         let sink = Arc::new(Sink { doc: LoroDoc::new(), cursor: AtomicU64::new(0) });
         let http = Arc::new(Http { chat: chat.into(), device: name.into() });
@@ -209,13 +196,11 @@ impl Peer {
         bytes
     }
 
-    /// A host relaying a commit: no row, no outbox.
     fn stream(&self, text: &str) {
         let bytes = self.commit(text);
         self.relay.as_ref().expect("relay").local_update(bytes, true);
     }
 
-    /// A commit through the durable path: the queue, or an old client's rows.
     fn send(&self, text: &str) {
         self.client.enqueue_update(self.commit(text));
     }
@@ -232,7 +217,6 @@ impl Peer {
         }
     }
 
-    /// Post what a host owes: a checkpoint at the floor, which prunes nothing.
     async fn post_checkpoint(&self, chat: &str, floor: u64) {
         use base64::Engine as _;
         let snapshot = self.sink.doc.export(ExportMode::Snapshot).unwrap();
@@ -302,7 +286,6 @@ async fn two_devices_and_a_host_with_nothing_stored() {
         peer.caught_up().await;
     }
     assert!(host.client.relay_room(), "run the edge with CHAT_RELAY_LAYER=1");
-    // (Caught up includes a socket's answer: the queue has been read.)
     tokio::time::sleep(Duration::from_millis(200)).await;
     for i in 0..100 {
         host.stream(&format!("chunk {i} "));
@@ -323,7 +306,6 @@ async fn a_late_joiner_catches_up_from_the_host_through_the_room() {
     let chat = chat_id();
     let host = Peer::relay(&chat, "host", true).await;
     host.caught_up().await;
-    // Large enough to take several sync windows.
     let mut text = String::new();
     for i in 0..400_000u64 {
         text.push_str(&format!("{:x}", i.wrapping_mul(0x9E3779B97F4A7C15)));
@@ -348,7 +330,6 @@ async fn a_message_to_an_offline_host_is_held_then_deleted() {
     phone.send("sent while the host slept");
     until("the queue to hold it", async || stats(&chat).await["relayQueue"] == 1).await;
     assert_eq!(phone.client.stats().pending_pushes, 0, "acked means durable");
-    // Hung up, so only the room has it.
     drop(phone);
 
     let host = Peer::relay(&chat, "host", true).await;
@@ -372,7 +353,6 @@ async fn a_reconnecting_viewer_recovers_what_it_missed() {
     tokio::time::sleep(Duration::from_millis(200)).await;
     host.stream("one ");
     converged(&[&host, &viewer]).await;
-    // Drop the viewer's socket: a redial gets a fresh session.
     let doc = viewer.sink.clone();
     viewer.client.shutdown().await;
     for i in 0..20 {
@@ -398,7 +378,6 @@ async fn the_host_going_offline_mid_stream_loses_nothing() {
     let doc = host.sink.clone();
     let sent = host.sink.doc.oplog_vv();
     host.client.shutdown().await;
-    // Work on both sides, unreachable from each other.
     let body = doc.doc.get_text("body");
     body.insert(body.len_unicode(), "written offline ").unwrap();
     doc.doc.commit();
@@ -422,7 +401,6 @@ async fn an_old_client_joining_is_healed_by_the_downgrade_rule() {
     host.caught_up().await;
     viewer.caught_up().await;
     tokio::time::sleep(Duration::from_millis(200)).await;
-    // Relayed, so in no stored row an old client could read.
     host.stream("relayed before the old client came back ");
     viewer.send("queued too ");
     converged(&[&host, &viewer]).await;
@@ -442,12 +420,9 @@ async fn an_old_client_joining_is_healed_by_the_downgrade_rule() {
     assert_eq!(event, RelayEvent::LegacyPeer);
     assert_eq!(old.body(), "", "nothing stored yet: it can't see relayed ops");
 
-    // The rule, in order: mode first (new commits are rows), then a checkpoint
-    // exported after that, at the floor, so it prunes nothing.
     host.client.enqueue_update(host.commit("stored after the switch "));
     host.post_checkpoint(&chat, 0).await;
     host.client.enqueue_update(host.commit("and more after the checkpoint "));
-    // The old client's redial reads the checkpoint, as any reader does.
     old.client.redial();
     converged(&[&host, &old]).await;
     assert!(old.body().contains("relayed before the old client came back"));
@@ -508,12 +483,9 @@ async fn a_stored_row_that_depends_on_relayed_ops_doesnt_wedge_its_reader() {
     tokio::time::sleep(Duration::from_millis(200)).await;
     host.stream("relayed only ");
     converged(&[&host, &viewer]).await;
-    // The viewer's message goes to stored rows and depends on what was relayed,
-    // as one sent over the HTTPS fallback does.
     viewer.client.set_queue_pushes(false);
     viewer.send("stored, on top of it");
     until("the row to land", async || stats(&chat).await["rowCount"] == 1).await;
-    // A reader that missed the relayed ops reads that row first.
     let late = Peer::relay(&chat, "late", false).await;
     converged(&[&host, &viewer, &late]).await;
     assert_eq!(late.body(), host.body());
@@ -531,7 +503,6 @@ async fn a_wake_counts_as_read_only_once_the_queue_has_been() {
     phone.send("wake me");
     until("the queue to hold it", async || stats(&chat).await["relayQueue"] == 1).await;
     let host = Peer::relay(&chat, "host", true).await;
-    // Reporting caught up means the message is in the doc.
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         if host.client.caught_up() {

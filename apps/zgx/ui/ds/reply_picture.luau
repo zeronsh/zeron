@@ -1,48 +1,3 @@
--- The pictures a reply shows: those it names in Markdown (`![alt](path)`)
--- and those an agent shows (`show_image`, a generated image). Zeron's
--- reply image row (crates/ui/src/reply_images.rs) is the behaviour; the
--- look is the design system's.
---
--- One alone (`Single`) takes its own shape: as wide as the reading column
--- at most, 420 tall at most, never past its own size. A long page shows its
--- top, cut to half as wide as it is tall and fading out at its foot; a long
--- strip its middle, five times as wide as it is tall. A small one (an icon)
--- sits at its own size in the middle of a 64-point tile, never blown up.
---
--- Several in a row (`Run`, pictures with nothing between them) sit on a
--- tray: a quiet wash with a 16 corner, each picture 4 in from its edge and
--- from the next, so each picture's corner is the tray's less that inset
--- (12, concentric). They lay out in justified rows (up to three a row, as
--- the column allows), each row as tall as fills the tray's width, so they
--- read as one set.
---
--- While a picture comes, its frame holds its place, still and quiet: at the
--- size it will be when that's known (each picture's size is kept once
--- read, from the file's header alone: `ui.image_size`), otherwise the
--- column's width at a screenshot's shape (16:10), which is where most land.
--- When it comes it fades in, and a frame that has to change size eases to
--- it (both at once with Reduce motion). A picture that was already here
--- when its reply was drawn (a reload, a chat opened again, a reply being
--- written) shows at once: nothing replays.
---
--- One that can't be read is a quiet line of its own: what it was and why,
--- a link to its path where the reply's links open (Zeron keeps the link).
--- It is read again on Zeron's backoff (screens/chat/reply_images).
---
--- Under the pointer (or with focus), Copy and, for a file on this Mac, Show
--- in Finder sit at its top right, each a small glass square 6 in from the
--- corner (its corner the frame's less 6). A secondary click has Open, Copy
--- Image, Copy Path and Show in Finder. A click, or Enter, opens it in the
--- lightbox, growing out of it, among the reply's other pictures (← →).
---
--- The reading is the caller's (`pictures`, screens/chat/reply_images): each
--- asks for its file once, and what it is is kept there.
---
---   ReplyPicture.Single { pictures = p, src = "shots/run.png", alt = "Run",
---     group = "reply:42", set = function() return …the reply's… end }
---   ReplyPicture.Run { pictures = p, items = function() return { { src, alt }, … } end,
---     group = "reply:42", set = … }
-
 local Icon = require("@self/icon")
 local IconButton = require("@self/icon_button").IconButton
 local Lightbox = require("@self/lightbox")
@@ -52,7 +7,6 @@ local glass = require("@self/glass")
 local Motion = require("@self/motion")
 local locale = require("@self/locale")
 local toast = require("@self/toast")
--- (By the alias the shell sets its opener on: one instance per path.)
 local Links = require("@ds/links")
 
 local M = {}
@@ -70,19 +24,13 @@ export type Pictures = {
 	resolve: (src: string) -> Picture?,
 	fetch: (src: string) -> (),
 }
--- A picture as the reply wrote it: its `src` (a path) and its name (`alt`,
--- or a generated image's file name).
 export type Entry = { src: string, alt: string }
 export type Props = {
 	pictures: Pictures,
 	src: string,
 	alt: string,
-	-- Its reply's lightbox group, and the reply's pictures in order, read
-	-- as it opens.
 	group: string,
 	set: () -> { Entry },
-	-- What opens a link (a picture that can't be shown is one to its path),
-	-- and its context menu's entries (ds/markdown's `link_menu`).
 	open_link: ((target: string) -> ())?,
 	link_menu: ((target: string) -> { Links.Entry }?)?,
 }
@@ -100,10 +48,6 @@ local function n(token: string, fallback: number): number
 	return if type(v) == "number" then v else fallback
 end
 
--- The measures, the theme's (zeron.prose.picture): the widest and tallest,
--- a placeholder's shape, the corner, a small one's tile, how long or wide
--- before it's cut, the tray's inset and corner, a run's tallest row, and
--- the controls' inset from the corner.
 local function measures(): { [string]: number }
 	return {
 		W = n("zeron.prose.picture.w", 660),
@@ -128,12 +72,6 @@ local function name_of(e: Entry): string
 	return string.match(e.src, "([^/\\]+)$") or e.src
 end
 
--- Pictures' sizes in pixels, by the file shown, the truest first: as it
--- decoded where it's drawn (`on_load`), else its file's header now
--- (`ui.image_size`, no decode). Never kept by path alone: a path can be
--- written over with another picture (an agent's screenshot taken again),
--- and a size kept from before would stretch the new one. Nil for a file
--- that isn't there or isn't a picture.
 local DECODED = ui.state("reply_picture_decoded", {} :: { [string]: { w: number, h: number } })
 local function size_of(file: string?): (number?, number?)
 	if not file or file == "" then
@@ -150,7 +88,6 @@ local function size_of(file: string?): (number?, number?)
 	return w, h
 end
 
--- What `file` drew at: put right where its header said otherwise.
 local function decoded(file: string, s: { w: number, h: number })
 	if file == "" or s.w <= 0 or s.h <= 0 then
 		return
@@ -161,22 +98,16 @@ local function decoded(file: string, s: { w: number, h: number })
 	end
 end
 
--- Files that couldn't be drawn (gone since they were kept, or not a
--- picture after all), with why: as `ui.image`'s `on_error` tells it.
 local BROKEN = ui.state("reply_picture_broken", {} :: { [string]: string })
 
 export type Fit = {
 	w: number,
 	h: number,
-	-- How the picture sits in its frame: filling it ("none"), its top
-	-- ("top", a long page), its middle ("middle", a long strip), or at its
-	-- own size in the middle ("small", the picture `pw` by `ph`).
 	crop: "none" | "top" | "middle" | "small",
 	pw: number?,
 	ph: number?,
 }
 
--- A picture of `nw` by `nh` pixels alone, in at most `maxw` by `maxh`.
 function M.fit(nw: number, nh: number, maxw: number, maxh: number): Fit
 	local m = measures()
 	local a = nw / nh
@@ -190,7 +121,6 @@ function M.fit(nw: number, nh: number, maxw: number, maxh: number): Fit
 	local k = math.min(1, maxw / fw, maxh / fh)
 	fw, fh = fw * k, fh * k
 	if fw < m.MIN or fh < m.MIN then
-		-- Small: whole, at its own size (or the column's), in a tile.
 		local k2 = math.min(1, maxw / nw, maxh / nh)
 		local pw, ph = nw * k2, nh * k2
 		return { w = math.max(pw, m.MIN), h = math.max(ph, m.MIN), crop = "small", pw = pw, ph = ph }
@@ -198,9 +128,6 @@ function M.fit(nw: number, nh: number, maxw: number, maxh: number): Fit
 	return { w = fw, h = fh, crop = crop }
 end
 
--- How a run lays out in `inner` points: each picture's place (by its
--- `src`), and the size it takes. `aspects` are the pictures' shapes in
--- order (nil: not known yet).
 export type Place = { x: number, y: number, w: number, h: number, crop: "none" | "top" | "small", pw: number?, ph: number? }
 function M.layout(list: { { src: string, w: number?, h: number? } }, inner: number): ({ [string]: Place }, number, number)
 	local m = measures()
@@ -226,12 +153,9 @@ function M.layout(list: { { src: string, w: number?, h: number? } }, inner: numb
 		end
 		local raw = (inner - gap * (k - 1)) / sum
 		local h = math.min(raw, m.ROW)
-		-- (A shorter last row is never taller than the rows above it.)
 		if first_h and k < per then
 			h = math.min(h, first_h)
 		end
-		-- (Whether the row spans the tray: its last picture then ends on
-		-- the edge.)
 		local spans = h >= raw
 		h = math.floor(h)
 		first_h = first_h or h
@@ -239,8 +163,6 @@ function M.layout(list: { { src: string, w: number?, h: number? } }, inner: numb
 		for i = at, at + k - 1 do
 			local it = list[i]
 			local w = math.floor(shapes[i] * h)
-			-- (A full row's last picture takes what's left, so the row ends
-			-- on the tray's edge.)
 			if i == at + k - 1 and spans then
 				w = math.max(1, math.floor(inner - x))
 			end
@@ -263,8 +185,6 @@ function M.layout(list: { { src: string, w: number?, h: number? } }, inner: numb
 	return places, widest, math.max(0, y - gap)
 end
 
--- The picture to the clipboard (`image.copy`, decoded off the main thread
--- by the host), the path, Finder: as the lightbox's.
 local function copy_image(file: string)
 	local ok, promise = pcall(ui.call, "image.copy", { path = file })
 	if ok and promise then
@@ -290,8 +210,6 @@ local function reveal(path: string)
 	end
 end
 
--- What a picture is now: as its reader says, or as one that can't be
--- shown (not one to draw, or its kept copy gone).
 local function now_of(pictures: Pictures, src: string): Picture
 	local p = pictures.resolve(src) or { state = "failed", error = locale.s("ds.reply_picture.not_a_picture") }
 	local broken = if p.state == "ready" and p.src then BROKEN:get()[p.src] else nil
@@ -301,7 +219,6 @@ local function now_of(pictures: Pictures, src: string): Picture
 	return p
 end
 
--- Asked for once as it's drawn, and again when a failed read is due.
 local function follow(pictures: Pictures, src: string)
 	ui.effect(function()
 		pictures.fetch(src)
@@ -316,7 +233,6 @@ local function follow(pictures: Pictures, src: string)
 	end)
 end
 
--- The lightbox, opened on `src` among `set`'s pictures that are shown.
 local function open_among(pictures: Pictures, set: () -> { Entry }, src: string, group: string)
 	local items: { Lightbox.Item } = {}
 	local at = 1
@@ -342,7 +258,6 @@ local function open_among(pictures: Pictures, set: () -> { Entry }, src: string,
 	end
 end
 
--- One of the controls at the top right: a small glass square.
 local function control_button(icon: Icon.Name, label: any, radius: number, on_click: () -> (), focus: (boolean) -> ()): Node
 	return ui.div(glass.style({
 		rounded = ui.raw(radius, "concentric: the frame's corner less the controls' inset"),
@@ -362,10 +277,6 @@ local function control_button(icon: Icon.Name, label: any, radius: number, on_cl
 	}, "island"))
 end
 
--- A picture's frame, with what's in it while it comes, once it's here, and
--- its controls. `size()` is the frame's (`fixed`: the caller places it, as
--- a run's tile; otherwise it scales down with the column, keeping its
--- shape). `crop()` says how the picture sits.
 type FrameProps = {
 	pictures: Pictures,
 	entry: Entry,
@@ -374,10 +285,7 @@ type FrameProps = {
 	size: () -> (number, number),
 	crop: () -> Fit,
 	fixed: boolean,
-	-- (A run's tile: its place.)
 	place: (() -> Place)?,
-	-- A thumbnail (`Thumbs`): too small for the controls over it; its
-	-- menu and the lightbox have them.
 	thumb: boolean?,
 }
 
@@ -403,7 +311,6 @@ local Frame = ui.component(function(props: FrameProps): Node
 	local function focus(on: boolean)
 		focused:set(math.max(0, focused:peek() + (if on then 1 else -1)))
 	end
-	-- Its controls show over a frame big enough to hold them.
 	local function roomy(): boolean
 		local b = box:get()
 		return b.w >= 120 and b.h >= 72
@@ -418,18 +325,15 @@ local Frame = ui.component(function(props: FrameProps): Node
 		end
 	end
 
-	-- Its file couldn't be drawn: the picture is one that can't be shown.
 	local function broke(why: any)
 		local f = file()
 		if f ~= "" and not BROKEN:peek()[f] then
 			BROKEN:set_key(f, if string.find(tostring(why), "No such file", 1, true) then "" else M.plain(tostring(why)) or "")
 		end
 	end
-	-- Its pixels' size as drawn: the frame and the lightbox follow it.
 	local function landed(sz: { w: number, h: number })
 		decoded(file(), sz)
 	end
-	-- The picture, as `crop` says (a real swap: which way it sits).
 	local alpha = Motion.tween(ui.computed(function(): number
 		return if ready() then 1 else 0
 	end), { duration = 200, ease = Motion.EASE })
@@ -437,7 +341,6 @@ local Frame = ui.component(function(props: FrameProps): Node
 		return props.crop().crop
 	end, function(crop: string): Node
 		if crop == "top" then
-			-- A long page: its top, fading out at the foot.
 			return ui.div {
 				w_full = true,
 				h_full = true,
@@ -453,8 +356,6 @@ local Frame = ui.component(function(props: FrameProps): Node
 						local w, h = size_of(file())
 						return if w and h then w / h else 1
 					end,
-					-- (Covered, never stretched, should its box and its
-					-- pixels ever disagree.)
 					fit = "cover",
 				},
 			}
@@ -515,7 +416,6 @@ local Frame = ui.component(function(props: FrameProps): Node
 			box:set({ w = s.w, h = s.h })
 		end,
 		picture,
-		-- Coming: the frame alone, a faint picture glyph in its middle.
 		ui.show(
 			function(): boolean
 				return not ready()
@@ -534,7 +434,6 @@ local Frame = ui.component(function(props: FrameProps): Node
 				Icon { name = "gallery", size = 20 },
 			}
 		),
-		-- Its controls, top right.
 		ui.row {
 			absolute = true,
 			top = m.CONTROL,
@@ -572,11 +471,9 @@ local Frame = ui.component(function(props: FrameProps): Node
 			return place().h
 		end
 	else
-		-- (Sized by the box round it, which scales down with the column.)
 		frame.w_full = true
 		frame.h_full = true
 	end
-	-- The lightbox's thumbnail: it grows from here and goes back here.
 	for k, v in Lightbox.source(props.group, src, m.R) do
 		frame[k] = v
 	end
@@ -585,8 +482,6 @@ local Frame = ui.component(function(props: FrameProps): Node
 		open = open_menu,
 		ring = "$zeron.prose.picture.radius",
 		label = locale.t("ds.reply_picture.actions"),
-		-- Alone: its own shape, as wide as it is (no wider than the
-		-- column, its height following), easing to a new size.
 		max_w = if props.fixed then nil else "100%",
 		w = if props.fixed then nil else Motion.tween(ui.computed(function(): number
 			local w = props.size()
@@ -624,20 +519,15 @@ local Frame = ui.component(function(props: FrameProps): Node
 	}
 end)
 
--- What a reason says, plainly: its first line, without where in a script
--- or a file it was raised (`visual:2: `, `/a/b.rs:10:4: `) or a stack;
--- nil when nothing plain is left.
 function M.plain(reason: string?): string?
 	if type(reason) ~= "string" then
 		return nil
 	end
 	local line = string.match(reason, "^%s*([^\n]*)") or ""
-	-- (Every `place:line:` or `place:line:col:` in it.)
 	line = string.gsub(line, "[%w_%./%-@%[%]\"]+:%d+:%d*:?%s*", "")
 	line = string.gsub(line, "^[Ee]rror:%s*", "")
 	line = string.gsub(line, "^runtime error:%s*", "")
 	line = string.match(line, "^%s*(.-)%s*$") or ""
-	-- (A script's own fault, in a script's words: none of the reader's.)
 	local lower = string.lower(line)
 	for _, said in { "traceback", "attempt to", " nil", "stack", "panicked", "::" } do
 		if string.find(lower, said, 1, true) then
@@ -654,20 +544,13 @@ function M.plain(reason: string?): string?
 end
 
 export type LineProps = {
-	-- Its glyph and its words (short, human: "Couldn't show this image").
 	icon: Icon.Name?,
 	words: string | () -> string,
-	-- Why, in plain words (`M.plain`): its tooltip.
 	reason: string?,
-	-- Where it's a link (a reply's picture that can't be shown opens its
-	-- path, as Zeron keeps it a link): what a click does, and its menu.
 	on_click: (() -> ())?,
 	context_menu: ((e: PointerEvent) -> { Node }?)?,
 }
 
--- Something a reply meant to show that can't be: a quiet caption line in
--- the reply's flow, a small glyph and a few words in the tertiary ink,
--- the prose's small size, no frame or chrome; why, on hover.
 function M.Line(props: LineProps): Node
 	local click = props.on_click
 	local words = props.words
@@ -700,8 +583,6 @@ function M.Line(props: LineProps): Node
 	}
 end
 
--- A reply's picture that can't be shown: its line, a link to its path
--- where links open. Read again when its retry is due.
 local Missing = ui.component(function(props: { pictures: Pictures, entry: Entry, open_link: ((target: string) -> ())?, link_menu: ((target: string) -> { Links.Entry }?)? }): Node
 	local e = props.entry
 	local open = props.open_link
@@ -728,7 +609,6 @@ local Missing = ui.component(function(props: { pictures: Pictures, entry: Entry,
 	}
 end)
 
--- One picture alone.
 function M.Single(props: Props): Node
 	return ui.component(function(): Node
 		local pictures = props.pictures
@@ -770,9 +650,6 @@ function M.Single(props: Props): Node
 	end)({})
 end
 
--- A thumbnail's size for a picture of `nw` by `nh` pixels: its own shape,
--- at most the theme's thumbnail (zeron.prose.picture.thumb), never larger
--- than it is; a screenshot's shape while its size isn't known.
 function M.thumb_fit(nw: number?, nh: number?): (number, number)
 	local m = measures()
 	if not nw or not nh or nw <= 0 or nh <= 0 then
@@ -782,9 +659,6 @@ function M.thumb_fit(nw: number?, nh: number?): (number, number)
 	return math.max(1, math.floor(nw * k)), math.max(1, math.floor(nh * k))
 end
 
--- Pictures as small thumbnails in a row (wrapping), each its own shape and
--- opening in the lightbox among the others: a tool's result pictures,
--- under its row, where the full size would crowd the work.
 function M.Thumbs(props: RunProps): Node
 	return ui.component(function(): Node
 		local pictures = props.pictures
@@ -851,7 +725,6 @@ function M.Thumbs(props: RunProps): Node
 	end)({})
 end
 
--- Pictures in a row, on a tray.
 function M.Run(props: RunProps): Node
 	return ui.component(function(): Node
 		local m = measures()

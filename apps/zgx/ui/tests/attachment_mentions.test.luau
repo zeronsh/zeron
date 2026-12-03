@@ -1,12 +1,3 @@
--- What a prompt's words say of what it carries (ds/attachment_mentions, the
--- proto's attachment_mentions.rs): a picture by its number in the draft,
--- `[Image N](zeron-image:N)`, a file by its name and number,
--- `[name](zeron-attachment:N)`; the engine gives an agent the plain label.
--- The words in words alone first, then on the chat page (ui/chat_fixture):
--- an `@` mention goes as its link, a picture up as `Image N`, a mention of
--- what's no longer attached as its plain label; the sent message, and the
--- same after a relaunch, shows each as its chip.
-
 local AM = require("@ds/attachment_mentions")
 
 local NNBSP = "\u{202F}"
@@ -75,7 +66,6 @@ test("words: friendly_name cleans macOS screenshot dates and pasted_name formats
 	expect(AM.friendly_name("shell.png")).to_be("shell.png")
 	expect(AM.friendly_name("notes (draft) [v2] \u{1F4DD}.md")).to_be("notes (draft) [v2] \u{1F4DD}.md")
 
-	-- Fixed timestamp so formatting and deduplication are deterministic regardless of timezone.
 	local t0 = 1700000000
 	local first = AM.pasted_name({}, t0)
 	expect(string.match(first, "^Clipboard %d+%.%d%d%.%d%d [AP]M%.png$") ~= nil).to_be(true)
@@ -99,7 +89,6 @@ local function chat(): any
 	return app
 end
 
--- The draft's `@` list in Attachments, its row by name, taken.
 local function mention(app: any, query: string)
 	app:type(BOX, `@{query}`)
 	settle(app)
@@ -124,7 +113,6 @@ test("a picture with a screenshot's name, mentioned, goes with its cleaned scree
 	local calls = app:state("calls")
 	expect(calls).to_contain("send:s2:what is [Screenshot 1.10.14 PM.png](zeron-attachment:1)")
 	expect(calls).to_contain("attname:Screenshot 1.10.14 PM.png")
-	-- The sent message: the chip, its cleaned label.
 	local tree = app:tree("#transcript")
 	expect(tree).to_contain("what is Screenshot 1.10.14 PM.png")
 	expect(tree).never.to_contain("zeron-attachment")
@@ -177,8 +165,6 @@ test("removing an attachment deletes inline chips mentioning it; one typed by ha
 	settle(app)
 	expect(app:wait('~"and mine"', { timeout_ms = 2000 })).to_be(true)
 	local said = sent(app)
-	-- Deleting the attachment removes inline chips mentioning it; a bogus
-	-- link typed by hand is still demoted to its plain words.
 	expect(said).never.to_contain("Screenshot 1.10.14 PM.png")
 	expect(said).to_contain("and mine")
 	expect(said).never.to_contain("zeron-image")
@@ -190,7 +176,6 @@ test("an Appshot mentioned goes by its window title with image extension", funct
 	app:set_state("appshots.captured", { n = 1, shot = { id = "a1", app = "Safari", bundle = "com.apple.Safari", title = "Release notes", path = "assets/composer/shell.png", bytes = 1024 } })
 	settle(app)
 	app:type(BOX, "look ")
-	-- (By its window's title, its name.)
 	mention(app, "Release")
 	app:key("Enter")
 	settle(app)
@@ -209,11 +194,6 @@ test("after a relaunch, read back with its uploads' names, the message shows its
 	expect(tree).never.to_contain("zeron-")
 end)
 
--- A file tab and a saved side chat's tab dragged from the panel into the
--- composer (ui/panel_context_fixture): each is what the draft carries, the
--- file numbered as anything attached; `@` offers both under Attachments,
--- and each goes as its mention: the file's link by its number, the chat's
--- Zeron chat mention. The sent message shows both as chips.
 test("dragged in from the panel, a file and a side chat are mentioned as what's attached", function()
 	local app = mount("panel_context_fixture.luau")
 	app:resize(1400, 900)
@@ -232,7 +212,6 @@ test("dragged in from the panel, a file and a side chat are mentioned as what's 
 	app:command("context.snapshot")
 	local cargo = app:state("context.snapshot").main
 	expect(cargo[1].mention).to_be(1)
-	-- In @'s Attachments (Tab to it: All, Files, Chats, Attachments).
 	local function pick(query: string)
 		app:type(field, `@{query}`)
 		app:frames(20)
@@ -253,12 +232,8 @@ test("dragged in from the panel, a file and a side chat are mentioned as what's 
 	local text = sent[#sent].text
 	expect(text).to_contain(AM.link(1, "notes.md"))
 	expect(text).to_contain("[Look into the flake](zeron-chat:s1)")
-	-- What an agent reads: the file's name.
 	expect(AM.prompt(text)).to_contain("see notes.md")
-	-- The sent message: both chips, no link left as words.
 	expect(app:error()).to_be_nil()
-	-- The sent message, as the chat page draws it (the shell's page here
-	-- draws no transcript): the same words, its file and chat with it.
 	local page = mount("chat_fixture.luau")
 	page:resize(1000, 800)
 	page:command("go_s2")

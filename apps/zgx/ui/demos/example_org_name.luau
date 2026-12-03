@@ -1,8 +1,3 @@
--- Setup, step one: naming the organization. The name is the whole screen:
--- one field, the address it makes on the line under it (checked a beat
--- after the typing stops: being checked, free, or taken), and the way on
--- under that. Nothing else to look at.
-
 local ds = require("@ds")
 local kit = require("@demos/example_kit")
 
@@ -11,7 +6,6 @@ local shown = ui.state("ex_org_state", "ready")
 local check = ui.state("ex_org_check", "free")
 local failed = ui.state("ex_org_failed", false)
 
--- Addresses already spoken for.
 local TAKEN = { halcyon = true, acme = true }
 
 local function slug(s: string): string
@@ -73,7 +67,6 @@ return {
 			state = shown,
 			w = 680,
 			h = 500,
-			-- The first step: nothing before it to go back to, so no Back.
 			kit.step {
 				step = 1,
 				count = 3,
@@ -92,9 +85,6 @@ return {
 				},
 				kit.form {
 					title = "Name your organization",
-					-- Gone wrong, the line under the title says so, in the
-					-- danger's ink, and the button offers another go: nothing
-					-- else moves.
 					body = function()
 						return if failed:get()
 							then `Couldn't create {name:get()}. Nothing was saved.`

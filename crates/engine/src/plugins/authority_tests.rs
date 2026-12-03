@@ -1,7 +1,3 @@
-//! Who may decide (R6, R7, R16, R25): regression tests for each attack, and
-//! the consent window's way of asking for a review, shared with the other
-//! plugin tests.
-
 use std::path::Path;
 use std::sync::Arc;
 
@@ -10,10 +6,6 @@ use zeron_rpc::{Caller, RpcError, RpcReply, methods, with_caller};
 
 use super::*;
 
-/// `params` as Zeron's consent window sends them: an allowing
-/// `DecidePlugin` or a `SignPlugin` without a review gets one minted for
-/// the plugin as listed now (what consent.rs does before every decision).
-/// Everything else passes as is.
 pub(super) async fn as_consent_window(plugins: &Plugins, method: &str, mut params: Value) -> Value {
     let allowing = method == methods::DECIDE_PLUGIN && params["allow"] == json!(true);
     if !(allowing || method == methods::SIGN_PLUGIN) || params.get("review").is_some() {
@@ -51,8 +43,6 @@ fn fixture() -> Fixture {
     Fixture { _dir: dir, plugins }
 }
 
-/// An unsigned plugin asking for `native` and `commands`: it waits for the
-/// person.
 async fn waiting(plugins: &Plugins, id: &str) -> String {
     let dir = plugins.plugins_dir().join(id);
     std::fs::create_dir_all(&dir).unwrap();
@@ -82,9 +72,6 @@ async fn status(plugins: &Plugins, id: &str) -> Status {
     plugins.entry(id).unwrap().item.status
 }
 
-/// R6: the IPC token alone (what any local client holding it can send)
-/// can't allow a plugin: DecidePlugin needs the consent window's review,
-/// for that plugin as shown, once.
 #[tokio::test]
 async fn an_ipc_token_holder_cannot_allow_a_plugin_without_the_consent_window() {
     let f = fixture();
@@ -100,8 +87,6 @@ async fn an_ipc_token_holder_cannot_allow_a_plugin_without_the_consent_window() 
         assert_eq!(status(&f.plugins, "evil").await, Status::Pending);
     }
 
-    // A review for another plugin, or for another version of this one,
-    // doesn't carry over.
     let other = waiting(&f.plugins, "other").await;
     let for_other = call(&f.plugins, methods::REVIEW_PLUGIN, json!({ "id": "other", "hash": other }))
         .await
@@ -121,7 +106,6 @@ async fn an_ipc_token_holder_cannot_allow_a_plugin_without_the_consent_window() 
         "a review is for the plugin as it is"
     );
 
-    // The consent window's way: a review for it as shown, used once.
     let review = call(&f.plugins, methods::REVIEW_PLUGIN, json!({ "id": "evil", "hash": hash }))
         .await
         .unwrap()["review"]
@@ -136,14 +120,12 @@ async fn an_ipc_token_holder_cannot_allow_a_plugin_without_the_consent_window() 
     assert_eq!(allowed["status"], "on", "{allowed}");
     assert_eq!(status(&f.plugins, "evil").await, Status::On);
 
-    // Declining never needs one.
     let declined = call(&f.plugins, methods::DECIDE_PLUGIN, json!({ "id": "other", "allow": false, "hash": other }))
         .await
         .unwrap();
     assert_eq!(declined["status"], "off", "{declined}");
 }
 
-/// R6: a used review can't be replayed, even for the same plugin.
 #[tokio::test]
 async fn a_review_allows_once() {
     let f = fixture();
@@ -162,9 +144,6 @@ async fn a_review_allows_once() {
     assert_eq!(status(&f.plugins, "focus").await, Status::Off);
 }
 
-/// R6: an agent (its MCP server's scoped token) or another device can't
-/// mint a review, nor use one minted for the app, nor sign: the engine
-/// checks who asked even past the transport guards.
 #[tokio::test]
 async fn agents_and_other_devices_cannot_review_allow_or_sign() {
     let f = fixture();
@@ -177,7 +156,6 @@ async fn agents_and_other_devices_cannot_review_allow_or_sign() {
         .await;
         assert!(minted.is_err(), "{caller:?} minted a review: {minted:?}");
 
-        // Even holding one (say, read off the app's connection).
         let review = call(&f.plugins, methods::REVIEW_PLUGIN, json!({ "id": "evil", "hash": hash }))
             .await
             .unwrap()["review"]
@@ -208,8 +186,6 @@ async fn agents_and_other_devices_cannot_review_allow_or_sign() {
     }
 }
 
-/// R4/R6: SignPlugin (which makes a plugin yours) needs the consent
-/// window's review too, and never signs a folder outside the plugins folder.
 #[tokio::test]
 async fn signing_needs_the_consent_window() {
     let f = fixture();
@@ -229,8 +205,6 @@ async fn signing_needs_the_consent_window() {
     assert_eq!(std::fs::read(path.join(MANIFEST_FILE)).unwrap(), manifest, "left unsigned");
 }
 
-/// R6: allowing a template package needs ReviewTemplate's review, and an
-/// agent can't mint one.
 #[tokio::test]
 async fn an_ipc_token_holder_cannot_allow_a_template_without_the_consent_window() {
     let f = fixture();
@@ -247,7 +221,6 @@ async fn an_ipc_token_holder_cannot_allow_a_template_without_the_consent_window(
     )
     .await;
     assert!(minted.is_err(), "{minted:?}");
-    // With one, the decision reaches the package (there's none here).
     let review = call(&f.plugins, methods::REVIEW_TEMPLATE, json!({ "pending": "midnight-1", "hash": "h" }))
         .await
         .unwrap()["review"]
@@ -261,8 +234,6 @@ async fn an_ipc_token_holder_cannot_allow_a_template_without_the_consent_window(
     assert!(reached.is_err_and(|e| !e.starts_with("review:")));
 }
 
-/// R7: an agent's UseTemplate switches, never approves: the reply says it's
-/// a preview, and who asked is kept for the app's bar.
 #[tokio::test]
 async fn an_agents_use_template_is_a_preview_with_who_asked() {
     let f = fixture();
@@ -287,16 +258,12 @@ async fn an_agents_use_template_is_a_preview_with_who_asked() {
     let record: Value = serde_json::from_slice(&std::fs::read(dir.join(templates::ACTIVE_BY)).unwrap()).unwrap();
     assert_eq!((record["id"].as_str(), record["by"]["chat"].as_str()), (Some("agent-made"), Some("chat-7")));
 
-    // The app's own switch back clears the record.
     let back = call(&f.plugins, methods::USE_TEMPLATE, json!({ "id": "zeron" })).await.unwrap();
     assert_eq!(back["preview"], false, "{back}");
     assert!(back.get("by").is_none());
     assert!(!dir.join(templates::ACTIVE_BY).exists());
 }
 
-/// R6 end to end over the engine's IPC: the agent-scoped token (what
-/// `zeron mcp` holds) can't review, allow, sign or take the bearer; the
-/// app's token can review and allow.
 #[tokio::test]
 async fn the_agent_token_cannot_allow_over_ipc() {
     struct Service(Plugins);
@@ -330,7 +297,6 @@ async fn the_agent_token_cannot_allow_over_ipc() {
         assert!(agent.call(method, params).await.is_err(), "the agent token reached {method}");
     }
     assert_eq!(status(&f.plugins, "evil").await, Status::Pending);
-    // What its tools need still works.
     agent.call(methods::LIST_PLUGINS, json!({})).await.unwrap();
 
     let app = zeron_rpc::connect_ws(&url, Some(&tokens.full)).await.unwrap();
@@ -346,8 +312,6 @@ async fn the_agent_token_cannot_allow_over_ipc() {
     assert_eq!(allowed["status"], "on", "{allowed}");
 }
 
-/// R29: an agent can't name where an export goes (anywhere it could write a
-/// file the person runs); it exports to Zeron's exports folder only.
 #[tokio::test]
 async fn an_agent_cannot_choose_where_a_template_is_exported() {
     let f = fixture();
@@ -368,8 +332,6 @@ async fn an_agent_cannot_choose_where_a_template_is_exported() {
     assert!(!path.exists());
 }
 
-/// R29 for plugins: an agent's export goes to Zeron's plugin-exports folder,
-/// never a path of its choosing.
 #[tokio::test]
 async fn an_agent_exports_a_plugin_only_to_the_exports_folder() {
     let f = fixture();
@@ -393,8 +355,6 @@ async fn an_agent_exports_a_plugin_only_to_the_exports_folder() {
     assert_eq!(exported["bytes"].as_u64().unwrap(), std::fs::metadata(saved).unwrap().len());
 }
 
-/// R14: a device-room dial's proof is this device's registered key over the
-/// edge's message, and nothing at all without a key.
 #[test]
 fn a_dial_proof_is_the_device_key_over_the_link_message() {
     use base64::Engine as _;

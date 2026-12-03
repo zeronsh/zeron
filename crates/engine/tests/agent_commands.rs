@@ -1,5 +1,3 @@
-//! Zeron MCP's command tools against a real engine: what an agent runs,
-//! leaves in the background, reads and stops, with real processes.
 #![cfg(unix)]
 
 use std::sync::Arc;
@@ -28,7 +26,6 @@ async fn an_agent_runs_commands_as_its_own_shell_tool_would() {
     std::fs::create_dir(work.path().join("app")).unwrap();
     let app = std::fs::canonicalize(work.path().join("app")).unwrap();
 
-    // Output and exit code; cd carries over to the next command.
     let ran = tools
         .call(
             "run_command",
@@ -47,7 +44,6 @@ async fn an_agent_runs_commands_as_its_own_shell_tool_would() {
         .unwrap();
     assert_eq!(ran["output"].as_str().map(str::trim), app.to_str(), "{ran}");
 
-    // A server left running: read as it goes, then stopped.
     let started = tools
         .call(
             "run_command",

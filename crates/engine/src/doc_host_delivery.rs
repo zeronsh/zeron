@@ -1,17 +1,6 @@
-//! Durable host discovery for desktop senders. The chat2 outbox already
-//! recovers rows on restart; a separate receipt recovers the host wake even
-//! when those rows have been acknowledged and their room is cold.
-
 use super::*;
 
 impl DocHost {
-    /// Deliver every durable remote-wake job, at most eight chats at a time.
-    /// A pass runs when the jobs change (the store's signal), when a
-    /// delivery ends (its chat may still owe a wake: the 12 s yield below),
-    /// or once the workspace is wired. Nothing else wakes it: with no job
-    /// pending, an idle engine never reads the table. Passes stay
-    /// [`SYNC_PASS_SPACING`] apart, so a job a delivery can't settle (a
-    /// store read failing) retries at that pace rather than spinning.
     pub(super) fn spawn_remote_wake_delivery(&self) {
         if self.inner.config.edge.is_none() {
             return;
@@ -46,11 +35,6 @@ impl DocHost {
                 }
                 let Some(inner) = weak.upgrade() else { return };
                 let host = DocHost { inner };
-                // Page through the jobs until eight deliveries run or the
-                // table ends; a full house resumes after `after` once one
-                // ends, so stalled chats can't hold later ones off. A pass
-                // that started mid-table goes round once from the top: a
-                // chat behind the cursor (its delivery yielded) is owed too.
                 let mut wrapped = after.is_empty();
                 while host.workspace().is_some()
                     && host.inner.config.edge.is_some()
@@ -69,8 +53,6 @@ impl DocHost {
                             let mut capped = false;
                             for chat in page {
                                 if active.len() >= 8 {
-                                    // Keep `after` here: the next pass goes on
-                                    // past the eight, not back to them.
                                     capped = true;
                                     break;
                                 }
@@ -80,8 +62,6 @@ impl DocHost {
                                 }
                                 let weak = weak.clone();
                                 tasks.spawn(async move {
-                                    // Yield stalled obligations so eight dead peers cannot
-                                    // indefinitely block later chats on healthy hosts.
                                     let _ = tokio::time::timeout(
                                         std::time::Duration::from_secs(12),
                                         deliver(weak, &chat),
@@ -103,8 +83,6 @@ impl DocHost {
                         }
                         Err(err) => {
                             tracing::warn!(%err, "remote wake discovery failed");
-                            // Retried on the next pass; a failed read wakes
-                            // nothing, so ask for one.
                             after.clear();
                             kick.notify_one();
                             break;
@@ -118,9 +96,6 @@ impl DocHost {
 }
 
 async fn deliver(weak: std::sync::Weak<DocHostInner>, chat: &str) {
-    /// Out of Cloud credits (402): the edge won't start or wake the
-    /// machine until credits are added. The message stays queued and the
-    /// wake is retried this rarely, so adding credits delivers it.
     const AWAITING_CREDITS: std::time::Duration = std::time::Duration::from_secs(60);
     let mut backoff = std::time::Duration::from_millis(500);
     let mut awaiting_credits = false;
@@ -137,8 +112,6 @@ async fn deliver(weak: std::sync::Weak<DocHostInner>, chat: &str) {
             return;
         }
         let Some(target) = host.remote_host_for(chat) else {
-            // Registry loading can precede a restored remote row. Only
-            // retire deleted/local targets after registry catch-up.
             if host
                 .workspace()
                 .is_some_and(|w| w.sync_status().is_some_and(|s| s.synced))
@@ -173,9 +146,6 @@ async fn deliver(weak: std::sync::Weak<DocHostInner>, chat: &str) {
                 awaiting_credits = false;
                 true
             }
-            // Another owner's device (403) or a chat id its room refuses
-            // (400): no retry can change that, so the wake is settled.
-            // Unclaimed (404: not connected yet) and 5xx retry.
             Ok(response) if matches!(response.status().as_u16(), 400 | 403) => {
                 tracing::warn!(%chat, device = %target, status = response.status().as_u16(), "remote host wake refused; not retrying");
                 true
@@ -285,9 +255,6 @@ mod tests {
         server.await.unwrap();
     }
 
-    /// An idle synced host reads nothing and runs no dispatch pass: both
-    /// sync loops wait on events, not a clock. Ten idle minutes on a paused
-    /// clock would be 6,000 passes of each with a standing 100 ms tick.
     #[tokio::test(start_paused = true)]
     async fn an_idle_host_never_wakes_its_sync_loops() {
         let dir = tempfile::tempdir().unwrap();
@@ -313,7 +280,6 @@ mod tests {
             DocHostConfig {
                 device_id: "here".into(),
                 default_harness: HarnessId::Mock,
-                // Nothing listens: no connection can succeed or matter.
                 edge: Some(EdgeConfig::with_static_token("http://127.0.0.1:9", "test")),
             },
         );
@@ -330,9 +296,6 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_secs(600)).await;
         assert_eq!(counts(&host), settled, "an idle host woke its sync loops");
 
-        // A durable job wakes both at once; once it is handled they rest
-        // again. (Reconciliation waits for registry truth, which this
-        // edge-less registry never reports: no pass polls for it.)
         host.enqueue_wakeup("*").unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(250)).await;
         let woken = counts(&host);
@@ -341,16 +304,9 @@ mod tests {
         assert!(store.reconciliation_progress().unwrap().is_some());
         tokio::time::sleep(std::time::Duration::from_secs(600)).await;
         assert_eq!(counts(&host), woken, "pending reconciliation is no reason to poll");
-        // (No chat is opened here: its join would dial through the process-
-        // wide sync budget, which would keep this paused clock's far-future
-        // dial time and stall every later test's dials. Opens are covered by
-        // the live-transport tests in doc_host_sync_tests.)
         host.shutdown_workers().await;
     }
 
-    /// Eight hosts that never answer hold every delivery slot; the ninth
-    /// chat's wake must still go out once their deliveries yield (12 s),
-    /// not wait behind the same eight forever.
     #[tokio::test(start_paused = true)]
     async fn eight_dead_hosts_cannot_starve_a_ninth_chat() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -376,7 +332,7 @@ mod tests {
                         .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
                         .await;
                 } else {
-                    held.push(stream); // a dead host: never answers
+                    held.push(stream);
                 }
             }
         });
@@ -401,8 +357,6 @@ mod tests {
                 .unwrap();
         }
         workspace.create_chat("b", None, Some("alive"), None, None).unwrap();
-        // All nine owed before delivery starts: its first pass fills every
-        // slot with the dead hosts (they sort first).
         for chat in (0..8).map(|n| format!("a{n}")).chain(["b".to_string()]) {
             store.schedule_sync_job(&chat, "remote-wake").unwrap();
         }
@@ -488,10 +442,6 @@ mod tests {
             default_harness: HarnessId::Mock,
             edge: Some(EdgeConfig::with_static_token(&edge, "test")),
         };
-        // The send's row reached the room (acked) before its host wake goes
-        // out. Done before the host starts: a pending row is real sync work,
-        // and the dispatcher (which wakes on outbox writes) would admit the
-        // chat and join this test edge, which answers nudges only.
         store
             .enqueue_chat_update("outgoing", "acked-row", b"command bytes")
             .unwrap();

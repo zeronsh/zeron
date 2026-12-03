@@ -88,7 +88,6 @@ describe("grantMany", () => {
     expect((await vault().grantMany(ctx.caller, await batch(ctx.device, ctx.userId, ["xai-key"], ["xai-key"], ts))).ok).toBe(true);
     const replay = await vault().grantMany(ctx.caller, await batch(ctx.device, ctx.userId, ["xai-key"], ["xai-key"], ts));
     expect(replay.ok ? "ok" : replay.error).toBe("stale");
-    // The fence is the device's, shared with single grants.
     const single = await vault().grant(ctx.caller, await signedGrant(ctx.device, ctx.userId, "xai-key", ts));
     expect(single.ok ? "ok" : single.error).toBe("stale");
   });
@@ -109,7 +108,6 @@ describe("grantMany", () => {
 describe("grok in the vault", () => {
   it("refreshes at xAI once due, persisting the rotated refresh token first", async () => {
     const ctx = await setup();
-    // Ten minutes left: inside the 30-minute margin an upload is held to.
     await put(ctx, "grok", grokMaterial("xai-access-1", "xai-refresh-1", Date.now() + 10 * 60_000));
     let refreshes = 0;
     const upstream = mockUpstream({
@@ -125,7 +123,6 @@ describe("grok in the vault", () => {
     const grant = value(await vault().grant(ctx.caller, await signedGrant(ctx.device, ctx.userId, "grok")));
     expect(grant.accessToken).toBe("xai-access-2");
     expect(grant.expiresAt).toBeGreaterThan(Date.now() + 50 * 60_000);
-    // Fresh now: no second refresh.
     value(await vault().grant(ctx.caller, await signedGrant(ctx.device, ctx.userId, "grok")));
     expect(upstream.count(TOKEN_URL)).toBe(1);
   });
@@ -217,7 +214,6 @@ describe("Hermes, Antigravity and Muse sign-ins", () => {
     expect(by.nous?.settings?.portal_base_url).toBe("https://portal.nousresearch.com");
     expect(JSON.parse(by.muse!.settings!.document!).providers.meta.refresh_token).toBe("");
     expect(upstream.count("https://oauth2.googleapis.com/token")).toBe(1);
-    // Nothing a machine gets holds a refresh token.
     expect(JSON.stringify(reply)).not.toMatch(/nous-rt|xai-rt|google-rt|meta-rt/);
   });
 
@@ -245,10 +241,8 @@ describe("Hermes, Antigravity and Muse sign-ins", () => {
     const asked = upstream.calls.find((c) => c.url === ANTIGRAVITY_USAGE_URL)!;
     expect(new Headers(asked.init?.headers).get("authorization")).toBe("Bearer ya29.fresh");
     expect(new Headers(asked.init?.headers).get("user-agent")).toBe(ANTIGRAVITY_USER_AGENT);
-    // The login's own project, not the one loadCodeAssist would pick.
     expect(JSON.parse(String(asked.init?.body))).toEqual({ project: "proj-1" });
 
-    // Refused by Google: an upstream failure, the login left connected.
     tier = () => json({ error: { code: 403 } }, 403);
     const refused = await vault().accountUsage(ctx.caller, "antigravity", slot);
     expect(!refused.ok && refused.error).toBe("upstream");

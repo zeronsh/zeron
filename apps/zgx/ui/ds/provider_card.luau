@@ -1,23 +1,3 @@
--- An agent on a device and the accounts it signs in with, as Settings →
--- Providers draws it and setup's Your agents embeds it: one card each. The
--- agent, its version, its settings and its switch on the first row; its
--- accounts under it, each with its plan, the one in use marked, its two
--- meters (the session and the week, the windows the providers report) and
--- its actions; what Codex banks for an account, the row after it; and at
--- the foot the way to add one (or the sign-in that is under way or went
--- wrong, in its place). Also the pieces round the cards: an agent still to
--- install, the cards' shape while a device is checked, and a device that
--- couldn't be.
---
---   ProviderCard.Card { provider = { id, name, mark, version, latest? }, accounts = { … } | fn, enabled = state, … }
---
--- A card is built once and changes in place (`CardProps` says how); a list
--- of them is a keyed `ui.each` with row state, as setup's Your agents is.
---
--- It only shows: the page round it holds the agents, their accounts and
--- sign-ins (the engine's, once the app speaks to it), and says what each
--- action does.
-
 local Settings = require("@self/settings")
 local Button = require("@self/button")
 local IconButton = require("@self/icon_button").IconButton
@@ -42,50 +22,27 @@ local locale = require("@self/locale")
 
 local M = {}
 
--- (`mark`: ds.Mark's name for an agent Zeron drives itself; `icon`: an
--- agent from the ACP registry's one-ink SVG, in its place.)
 export type Provider = { id: string, name: string, mark: string?, icon: string?, version: string?, latest: string? }
--- A reset Codex banked for an account: what it's called, what it starts
--- over (`scope`), and when it expires (a day's words, or seconds since the
--- epoch).
 export type Reset = { id: string, title: string, scope: string?, expires: (string | number)? }
--- How an account's last reset went: "using", "reset" (its limits started
--- over), "nothing" (no window needed it: still banked), "gone" (no longer
--- available) or "failed" (`why`: mismatch, signed_out, missing, offline or
--- failed).
 export type ResetWord = { state: string, why: string? }
 export type Account = {
-	-- What keys its row (the email, without one).
 	id: string?,
 	email: string,
 	plan: string,
 	session: number,
 	week: number,
 	resets_at: string?,
-	-- What Codex banks for it (a Codex account alone): how many and which,
-	-- the soonest to expire first, and how its last reset went.
 	banked: number?,
 	resets: { Reset }?,
 	reset: ResetWord?,
-	-- When each window starts over (seconds since the epoch), if known.
 	session_resets: number?,
 	week_resets: number?,
-	-- (A grouped card's:) whether it's the one in use in its group, and
-	-- whether it can be put in use.
 	active: boolean?,
 	switchable: boolean?,
-	-- An API key, not an account: no plan, no meters, its provider's mark
-	-- for a face (`provider`, the agent's id for it).
 	key: boolean?,
 	provider: string?,
 }
 
--- One model provider's accounts of an agent that keeps a login per
--- provider (Pi, OpenCode, Hermes): the provider (`name`), its accounts (one
--- in use: its `active`), who Zeron signs you in to for it (`login`) and who
--- issues the API key it adds (`key`) — neither: `hint` says how the agent
--- adds one — and whether its accounts are the agent's own to choose
--- (`read_only`, Hermes' pool).
 export type AccountGroup = {
 	id: string,
 	name: string,
@@ -96,10 +53,6 @@ export type AccountGroup = {
 	read_only: boolean?,
 }
 
--- When a window starts over, in this Mac's time, as the shipping app says
--- it (settings/accounts.rs format_reset): a clock time within 22 hours
--- ("resets 3:45 PM"), a weekday within a week ("resets Thu"), else the
--- day ("resets Sep 14").
 function M.reset_words(at: number?, now: number?): string?
 	local when = M.when_words(at, now)
 	if not when then
@@ -108,7 +61,6 @@ function M.reset_words(at: number?, now: number?): string?
 	return locale.s("ds.provider_card.resets_at", { when = when })
 end
 
--- The same time, bare ("3:45 PM", "Thu", "Sep 14").
 function M.when_words(at: number?, now: number?): string?
 	if not at then
 		return nil
@@ -117,15 +69,10 @@ function M.when_words(at: number?, now: number?): string?
 	return if left < 22 * 3600 then locale.clock(at) elseif left < 7 * 86400 then locale.weekday(at) else locale.month_day(at)
 end
 
--- How far along a plan's window is: the accent until it nears its limit,
--- amber past four fifths, red at the limit (Zeron's thresholds).
 local function level(fraction: number): string
 	return if fraction >= 0.95 then "danger" elseif fraction >= 0.8 then "warning" else "accent"
 end
 
--- One window's meter: its name, the bar, the percent, on one line. Fixed
--- widths, held, so the meters line up down the list. (`label`: its name's
--- message's key.)
 local METER = { label = 52, bar = 88, percent = 34 }
 
 local function meter(label: string, fraction: () -> number): Node
@@ -166,8 +113,6 @@ local function meter(label: string, fraction: () -> number): Node
 	}
 end
 
--- A round lead for a row that isn't a person: a plus (add an account), the
--- ring of a sign-in under way, the danger's glyph for one that failed.
 function M.disc(inside: Node, tone: string?): Node
 	return ui.row {
 		w = 32,
@@ -182,9 +127,6 @@ function M.disc(inside: Node, tone: string?): Node
 	}
 end
 
--- What the card knows of a provider an API key is for, by the agent's own
--- id for the provider: its mark (one set, one ink) and the shape its keys start
--- with (the field's placeholder).
 local KEY_PROVIDERS: { [string]: { mark: string, shape: string } } = {
 	anthropic = { mark = "provider-anthropic", shape = "sk-ant-…" },
 	openai = { mark = "provider-openai", shape = "sk-…" },
@@ -196,117 +138,51 @@ local KEY_PROVIDERS: { [string]: { mark: string, shape: string } } = {
 	deepseek = { mark = "provider-deepseek", shape = "sk-…" },
 }
 
--- What a card's page does with it (setup's step and Settings share the
--- card): `settings`, whether the agent's settings open from it (Settings
--- only, `on_settings`); `on_add`, what Add account starts (a sign-in);
--- `settle`, what a sign-in's row does when it's cancelled, dismissed or
--- tried again (the foot it should show next: "idle" or "waiting"); an
--- account's actions (switch to it, a banked reset, remove it).
---
--- A card stands while what it shows changes: its version, its accounts
--- (keyed by `id`, else `email`: one arriving or going changes that row
--- alone, and an account's plan and meters change in place), the account in
--- use, its foot and its switch. Give them as functions (or the switch's
--- state) and the card is never built again, so a button just pressed keeps
--- its place and focus, and the page round it its scroll. Plain values show
--- as they are (the gallery's).
 export type CardProps = {
-	-- The agent: its id, name and mark, fixed for the card.
 	provider: Provider,
-	-- Its version and a newer one, as they stand (else `provider`'s).
 	version: (() -> string?)?,
 	latest: (() -> string?)?,
 	accounts: { Account } | () -> { Account },
-	-- "idle" (the way to add one), "waiting", "code" (a code to paste
-	-- back, Claude's when it can't finish in the browser) or "failed".
 	foot: (string | () -> string)?,
 	enabled: State<boolean>,
-	-- An agent nothing here switches or updates (Cloud's: on every Cloud
-	-- machine, its accounts alone managed here): no switch, no Update.
 	fixed: boolean?,
-	-- The account in use, by its email.
 	active: () -> string?,
 	settings: boolean?,
 	on_settings: (() -> ())?,
-	-- Update takes the newer version (`latest`); `updating`, one being
-	-- taken, says so in the button's place.
 	on_update: (() -> ())?,
 	updating: (() -> boolean)?,
 	on_add: (() -> ())?,
-	-- The code pasted back ("code"), to finish the sign-in with.
 	on_code: ((code: string) -> ())?,
 	settle: (next: string) -> (),
 	on_switch: ((a: Account) -> ())?,
-	-- A Codex account's banked resets: use one (the page's dialog asks
-	-- which: ResetsDialog), and forget how the last went. Without
-	-- `on_reset` the card shows none of it (setup's Your agents).
 	on_reset: ((a: Account) -> ())?,
 	on_dismiss_reset: ((a: Account) -> ())?,
 	on_remove: ((a: Account) -> ())?,
-	-- An agent that signs in on its own and keeps no accounts Zeron can
-	-- list (one from the ACP registry): its foot is a sign-in, not "Connect
-	-- an account".
 	sign_in_only: boolean?,
-	-- What a sign-in under way says to do (a device code to type in), or
-	-- why one failed, in the agent's own words: in the row's line, in place
-	-- of the usual one.
 	login_note: (() -> string?)?,
-	-- A sign-in that failed for want of typed input: whether it can be run
-	-- in a terminal instead (`terminal`), and what does so.
 	terminal: (() -> boolean)?,
 	on_terminal: (() -> ())?,
-	-- A sign-in under way that opened a page (where its code is confirmed):
-	-- whether there is one, and what opens it again.
 	login_page: (() -> boolean)?,
 	on_open_page: (() -> ())?,
-	-- A device code the sign-in under way showed, to check on that page:
-	-- said plainly in the row.
 	login_code: (() -> string?)?,
-	-- An agent that signs in on its own (`sign_in_only`), as it says it is:
-	-- signed in (nil until it's said), as whom when it says, and signing it
-	-- out where it offers that.
 	signed_in: (() -> boolean?)?,
 	signed_in_as: (() -> string?)?,
 	can_sign_out: (() -> boolean)?,
 	signing_out: (() -> boolean)?,
 	on_sign_out: (() -> ())?,
-	-- The ways it offers to sign in (once it's said): the first it signs in
-	-- itself is the sign-in row; any other is a row of its own, by that
-	-- method (`on_sign_in_with`), and one that reads a key from its
-	-- environment (kind "env_var") takes the key here (`on_key`).
 	login_methods: (() -> { LoginMethod })?,
 	on_sign_in_with: ((method: string) -> ())?,
 	on_key: ((var: string, value: string) -> ())?,
-	-- An agent that keeps a login per model provider: its accounts by
-	-- provider, as they stand (`accounts` then only finds one by id). Each
-	-- group with accounts is headed by its provider, the one in use marked
-	-- in it alone, and ends in its own add row ("Add ChatGPT account");
-	-- a provider with none yet is a Connect row at the card's foot. A
-	-- sign-in shows in the row of its provider (`login_for`), started by
-	-- `on_add_to`.
 	groups: (() -> { AccountGroup })?,
 	login_for: (() -> string?)?,
 	on_add_to: ((provider: string) -> ())?,
-	-- An API key for one of its providers, checked and kept by the agent's
-	-- device (a promise; rejecting with why not), whether keys can be typed
-	-- here (the agent is on this device: a key never travels), and a key
-	-- asked for from elsewhere (a provider id: its field opens).
 	on_add_key: ((provider: string, key: string, name: string?) -> any)?,
-	-- An API key's name changed (empty: its default): a promise.
 	on_rename: ((a: Account, name: string) -> any)?,
 	keys_here: (() -> boolean)?,
-	-- Where an added key is kept, said under its field (nil: on this Mac,
-	-- in the agent's own settings); one kept elsewhere (Cloud's vault)
-	-- takes no name.
 	keys_kept: (() -> string)?,
 	key_request: (() -> string?)?,
 	key_request_seen: (() -> ())?,
-	-- How the agent signs in where it's shown, when that differs from its
-	-- own way (Cloud's: "On Cloud, Muse Code uses a Meta API key…"): a row
-	-- under its head.
 	note: (() -> string?)?,
-	-- Whether Add account (a sign-in) is offered at all: an agent that runs
-	-- on API keys alone there has no foot to add with (nil: it is).
 	can_add: (() -> boolean)?,
 }
 
@@ -323,8 +199,6 @@ local function key(a: Account): string
 	return a.id or a.email
 end
 
--- What an account banks, as its rows read it: whether it does (a Codex
--- account, on a page that uses resets), how many, and how the last went.
 local function banks(c: CardProps, a: Account): boolean
 	return c.on_reset ~= nil and (a.banked ~= nil or a.resets ~= nil)
 end
@@ -335,15 +209,11 @@ local function word(a: Account): string?
 	return if a.reset then a.reset.state else nil
 end
 
--- An account's actions, behind the ⋯ at its end: switch to it, use a
--- banked reset (Codex), or remove it. `account` is its row's state: each
--- action takes the account as it stands.
 local Actions = ui.component(function(p: { card: CardProps, account: State<Account>, rename: ((a: Account) -> ())? }): Node
 	local c, account = p.card, p.account
 	local open = ui.use_state(false)
 	local trigger = IconButton {
 		icon = "more-horizontal",
-		-- (Not the address: it may be hidden on screen.)
 		label = locale.t("ds.provider_card.account_actions"),
 		tooltip = locale.s("ds.provider_card.account_actions"),
 		size = "md",
@@ -352,7 +222,6 @@ local Actions = ui.component(function(p: { card: CardProps, account: State<Accou
 			open:set(not open:peek())
 		end,
 	}
-	-- (The menu places its anchor: the button is not added again.)
 	return ui.row {
 		shrink = 0,
 		ui.menu(Menu.panel {
@@ -364,7 +233,6 @@ local Actions = ui.component(function(p: { card: CardProps, account: State<Accou
 				w_full = true,
 				p = "$space.1",
 				gap = "$zeron.list.gap",
-				-- (An API key goes by a name it's given: changed here.)
 				ui.show(function(): boolean
 					return p.rename ~= nil and account:get().key == true
 				end, Menu.Row {
@@ -377,8 +245,6 @@ local Actions = ui.component(function(p: { card: CardProps, account: State<Accou
 						end
 					end,
 				}),
-				-- (Only to one that can be put in use and isn't already: a
-				-- switch the agent can't take is never offered.)
 				ui.show(function(): boolean
 					local a = account:get()
 					return a.switchable ~= false and a.active ~= true
@@ -421,13 +287,7 @@ local Actions = ui.component(function(p: { card: CardProps, account: State<Accou
 	}
 end)
 
--- An account: who, on what plan (and when a used-up window comes back),
--- the one in use marked, its two meters and its actions at the end. Every
--- account row has the same shape; what Codex banks for one is the row
--- after it. Read from its row's state, so it changes in place.
 local function account(c: CardProps, row: State<Account>, group: { read_only: boolean?, rename: ((a: Account) -> ())? }?): Node
-	-- (Its limits just started over: the data has its windows at 0 until a
-	-- probe says more.)
 	local function reset(): boolean
 		local a = row:get()
 		return banks(c, a) and word(a) == "reset"
@@ -445,7 +305,6 @@ local function account(c: CardProps, row: State<Account>, group: { read_only: bo
 		elseif a.resets_at then
 			return locale.s("ds.provider_card.limit_reached_at", { plan = a.plan, at = a.resets_at })
 		end
-		-- A window used up: when it starts over (the later, if both are).
 		local at: number? = nil
 		if a.week >= 1 and a.week_resets then
 			at = a.week_resets
@@ -460,7 +319,6 @@ local function account(c: CardProps, row: State<Account>, group: { read_only: bo
 		end
 		return a.plan
 	end
-	-- Both windows' resets, over the meters (the shipping app's tooltip).
 	local function resets(): string?
 		local a = row:get()
 		local parts: { string } = {}
@@ -477,11 +335,8 @@ local function account(c: CardProps, row: State<Account>, group: { read_only: bo
 	end
 	return Settings.Row {
 		label = email,
-		-- (A key's name is no address: shown as it is.)
 		private_label = row:peek().key ~= true,
 		description = detail,
-		-- (The face is the address's: a new one only if the address changes.
-		-- An API key has no face: its provider's mark, in the add rows' well.)
 		lead = if row:peek().key == true
 			then M.disc(
 				if KEY_PROVIDERS[row:peek().provider or ""]
@@ -491,7 +346,6 @@ local function account(c: CardProps, row: State<Account>, group: { read_only: bo
 			else ui.presence(email, function(e: string): Node
 				return Avatar { seed = e, size = 32, label = locale.t("ds.provider_card.account") }
 			end),
-		-- (In a group, the one in use there: each group has its own.)
 		badge = ui.show(function()
 			if group then
 				return row:get().active == true
@@ -501,12 +355,10 @@ local function account(c: CardProps, row: State<Account>, group: { read_only: bo
 		control = ui.row {
 			gap = "$space.3",
 			items = "center",
-			-- (An API key has no plan, so no windows: no meters for it.)
 			ui.show(function(): boolean
 				return row:get().key ~= true
 			end, ui.column {
 				gap = "$zeron.space.hair",
-				-- (Labels alone where no reset is known, as the shipping app.)
 				tooltip = Tooltip {
 					function(): string
 						return resets() or locale.s("ds.provider_card.windows")
@@ -515,8 +367,6 @@ local function account(c: CardProps, row: State<Account>, group: { read_only: bo
 				meter("ds.provider_card.session", session),
 				meter("ds.provider_card.week", week),
 			}),
-			-- (The agent's own to choose, Hermes' pool: nothing to do here —
-			-- its place kept, so the meters line up with every other card's.)
 			if group and group.read_only
 				then ui.div { w = ui.raw(24, "the actions button's width"), shrink = 0, aria_hidden = true }
 				else Actions { card = c, account = row, rename = if group then group.rename else nil },
@@ -524,7 +374,6 @@ local function account(c: CardProps, row: State<Account>, group: { read_only: bo
 	}
 end
 
--- Why a reset couldn't be used, said on its row.
 local WHY: { [string]: string } = {
 	mismatch = "ds.provider_card.reset_why.mismatch",
 	signed_out = "ds.provider_card.reset_why.signed_out",
@@ -533,24 +382,15 @@ local WHY: { [string]: string } = {
 	failed = "ds.provider_card.reset_why.failed",
 }
 
--- What Codex banks for an account, the row after it: how many resets, and,
--- once a limit is hit, the one button that spends one now instead of
--- waiting. Then, in the same row, the reset under way and how it went: the
--- count left (the account's line says its limits started over), still
--- banked (no window needed it), no longer there, or why it couldn't be
--- used, with another go. Only Codex accounts have one.
 local function banked(c: CardProps, row: State<Account>): Node
 	local function state(): string?
 		return word(row:get())
 	end
-	-- A window used up (the account's line says "Limit reached"), a reset
-	-- to spend, and none under way or just used.
 	local function at_limit(): boolean
 		local a = row:get()
 		local s = word(a)
 		return s ~= "using" and s ~= "reset" and s ~= "failed" and count(a) > 0 and math.max(a.session, a.week) >= 1
 	end
-	-- When the used-up window starts over, bare (the later, if both are).
 	local function until_when(): string?
 		local a = row:get()
 		if a.resets_at then
@@ -559,8 +399,6 @@ local function banked(c: CardProps, row: State<Account>): Node
 		local at = if a.week >= 1 and a.week_resets then a.week_resets elseif a.session >= 1 and a.session_resets then a.session_resets else nil
 		return M.when_words(at)
 	end
-	-- Which disc leads: a reset under way, one that failed, a limit hit,
-	-- or the plain one.
 	local function lead(): string
 		local s = state()
 		if s == "using" then
@@ -610,8 +448,6 @@ local function banked(c: CardProps, row: State<Account>): Node
 			end
 			return M.disc(Icon { name = "refresh", size = 16 }, if kind == "warning" then "warning" else nil)
 		end),
-		-- (Each button stands while it shows: one just pressed keeps its
-		-- place.)
 		control = ui.row {
 			gap = "$space.2",
 			items = "center",
@@ -636,14 +472,10 @@ local function banked(c: CardProps, row: State<Account>): Node
 	}
 end
 
--- A rule between rows, as Settings.Group draws one: an account row brings
--- its own, so the rows a list adds and takes away keep theirs.
 local function rule(): Node
 	return ui.div { h = 1, w_full = true, shrink = 0, bg = "$zeron.settings.rule", aria_hidden = true }
 end
 
--- A key an agent reads from its environment, pasted: kept in its
--- environment on its device (`on_key`), never shown again.
 local function key_row(provider: Provider, method: LoginMethod, c: CardProps): Node
 	return ui.component(function(): Node
 		local open = ui.use_state(false)
@@ -728,10 +560,6 @@ local function key_row(provider: Provider, method: LoginMethod, c: CardProps): N
 	end)()
 end
 
--- An agent that signs in on its own, by the ways it offers: `first` (its
--- sign-in row) for the first it signs in itself, then a row for each
--- other way (by its name), a key for one that reads a key. (Rebuilt only
--- when the ways it offers change.)
 local function method_rows(provider: Provider, c: CardProps, first: Node): Node
 	local function methods(): { LoginMethod }
 		return if c.login_methods then c.login_methods() else {}
@@ -781,8 +609,6 @@ local function method_rows(provider: Provider, c: CardProps, first: Node): Node
 	end)
 end
 
--- The card's foot: connect the first account, or add another (Zeron's
--- labels), leading into the sign-in.
 local function add(provider: Provider, empty: () -> boolean, on_add: (() -> ())?, sign_in_only: boolean?, c: CardProps?): Node
 	if sign_in_only then
 		local function sign_in(): Node
@@ -801,8 +627,6 @@ local function add(provider: Provider, empty: () -> boolean, on_add: (() -> ())?
 			return sign_in()
 		end
 		local card = c :: CardProps
-		-- Signed in, as it says (it was before you asked, or a sign-in just
-		-- finished): who as, and the way out.
 		return ui.presence(function(): string
 			return if (card.signed_in :: any)() == true then "in" else "out"
 		end, function(state: string): Node
@@ -845,8 +669,6 @@ local function add(provider: Provider, empty: () -> boolean, on_add: (() -> ())?
 	}
 end
 
--- A sign-in under way, in the row the account will take: the browser has
--- the rest of it.
 local function waiting(provider: Provider, settle: (next: string) -> (), note: (() -> string?)?, c: CardProps?): Node
 	local function page(): boolean
 		return c ~= nil and c.login_page ~= nil and c.login_page()
@@ -856,8 +678,6 @@ local function waiting(provider: Provider, settle: (next: string) -> (), note: (
 	end
 	return Settings.Row {
 		label = locale.t("ds.provider_card.signing_in_to", { name = provider.name }),
-		-- (With a code, the line says what to do with it; the code is said
-		-- on its own, beside the buttons.)
 		description = if note
 			then function(): string
 				if code() then
@@ -891,7 +711,6 @@ local function waiting(provider: Provider, settle: (next: string) -> (), note: (
 					settle("idle")
 				end,
 			},
-			-- (A tab closed, a browser that didn't come forward.)
 			ui.show(page, Button {
 				locale.t("ds.provider_card.open_page"),
 				tone = "secondary",
@@ -906,8 +725,6 @@ local function waiting(provider: Provider, settle: (next: string) -> (), note: (
 	}
 end
 
--- A sign-in the browser can't finish on its own: the page it opened
--- shows a code once you've signed in, pasted back here.
 local function code_row(provider: Provider, settle: (next: string) -> (), on_code: ((code: string) -> ())?): Node
 	return ui.component(function(): Node
 		local code = ui.use_state("")
@@ -962,7 +779,6 @@ local function code_row(provider: Provider, settle: (next: string) -> (), on_cod
 	end)()
 end
 
--- A sign-in that failed, in the same row: what happened, and another go.
 local function failed(provider: Provider, settle: (next: string) -> (), note: (() -> string?)?, c: CardProps?): Node
 	local function terminal(): boolean
 		return c ~= nil and c.terminal ~= nil and c.terminal()
@@ -997,7 +813,6 @@ local function failed(provider: Provider, settle: (next: string) -> (), note: ((
 					settle("waiting")
 				end,
 			}),
-			-- (It asks for typed input: its sign-in, in a terminal.)
 			ui.show(terminal, Button {
 				locale.t("ds.provider_card.open_terminal"),
 				tone = "secondary",
@@ -1012,21 +827,6 @@ local function failed(provider: Provider, settle: (next: string) -> (), note: ((
 	}
 end
 
--- ── An agent with a login per model provider ─────────────────────────────
---
--- The same card as every other agent's: its accounts a row each (the same
--- row, rules and "In use"), then its add rows at the foot. Only the order
--- and the foot differ: a provider's accounts stand together (the plan line
--- says whose each is: "ChatGPT Plus", "Claude Max", "OpenRouter API key"),
--- each provider with its own one in use; and the foot has an add row per
--- provider Zeron signs in to ("Add ChatGPT account", "Add Claude account")
--- and one "Add API key" (its menu says for which provider, where there's a
--- choice). A sign-in under way, or a key being pasted, takes its add row's
--- place, as Claude Code's does.
-
--- The foot's add row for one provider's sign-in, or that sign-in in its
--- place while it's under way (keyed by provider: each stands as the others
--- change).
 local function login_row(c: CardProps, group: State<AccountGroup>, kind: () -> string): Node
 	local first = group:peek()
 	local id = first.id
@@ -1063,12 +863,6 @@ local function login_row(c: CardProps, group: State<AccountGroup>, kind: () -> s
 end
 
 
--- Adding an API key, in a dialog, as the app's other dialogs ask: its title,
--- one quiet line, the provider (a select, each with its mark), the key
--- (masked, its reveal, where it's kept under it), Cancel and Save. Save waits for something typed; while the
--- provider checks the key it spins and the inputs hold still; a refused key
--- says why under the field and the dialog stays, the key as typed. The
--- typed key lives in the dialog alone and is cleared as it closes.
 local function key_dialog(c: CardProps, open: State<boolean>, choice: State<string>, keyed: () -> { AccountGroup }): Node
 	return ui.component(function(): Node
 		local key = ui.use_state("")
@@ -1076,7 +870,6 @@ local function key_dialog(c: CardProps, open: State<boolean>, choice: State<stri
 		local busy = ui.use_state(false)
 		local why = ui.use_state("")
 		local input = ui.ref()
-		-- Closed (saved, cancelled, dismissed): nothing typed is kept.
 		ui.effect(function()
 			if not open:get() then
 				key:set("")
@@ -1142,7 +935,6 @@ local function key_dialog(c: CardProps, open: State<boolean>, choice: State<stri
 		return Dialog {
 			open = open,
 			title = locale.t("ds.provider_card.key_title"),
-			-- (A key being checked is kept once it passes: the dialog waits.)
 			hold = function(): boolean
 				return busy:get()
 			end,
@@ -1196,7 +988,6 @@ local function key_dialog(c: CardProps, open: State<boolean>, choice: State<stri
 								then c.keys_kept()
 								else locale.s("ds.provider_card.key_kept", { agent = c.provider.name })
 						end,
-						-- Why the key wasn't kept, in the provider's words.
 						error = function(): string?
 							local w = why:get()
 							return if w == "" then nil else w
@@ -1212,9 +1003,6 @@ local function key_dialog(c: CardProps, open: State<boolean>, choice: State<stri
 							return nil
 						end,
 					},
-					-- What to call it (it has no address of its own): left
-					-- blank, its provider and last four. (Cloud's vault keeps
-					-- no names.)
 					if c.keys_kept then nil else TextField {
 						value = name,
 						label = locale.t("ds.provider_card.key_name_optional"),
@@ -1238,9 +1026,6 @@ local function key_dialog(c: CardProps, open: State<boolean>, choice: State<stri
 	end)()
 end
 
--- Renaming an API key, in the same dialog style: its name alone (no key
--- asked again), blank for its default. A refusal (a name holding part of
--- the key) says why under the field.
 local function rename_dialog(c: CardProps, open: State<boolean>, target: State<Account?>): Node
 	return ui.component(function(): Node
 		local name = ui.use_state("")
@@ -1248,7 +1033,6 @@ local function rename_dialog(c: CardProps, open: State<boolean>, target: State<A
 		local why = ui.use_state("")
 		ui.effect(function()
 			if open:get() then
-				-- (Its name, if it has one: an unnamed key's title is no name.)
 				local a = target:peek() :: any
 				name:set(if a and a.named then a.email else "")
 				why:set("")
@@ -1275,7 +1059,6 @@ local function rename_dialog(c: CardProps, open: State<boolean>, target: State<A
 		return Dialog {
 			open = open,
 			title = locale.t("ds.provider_card.rename_title"),
-			-- Which key: its provider, and its last four where its title has them.
 			body = function(): string
 				local a = target:get() :: any
 				if not a then
@@ -1326,8 +1109,6 @@ local function rename_dialog(c: CardProps, open: State<boolean>, target: State<A
 	end)()
 end
 
--- The foot's "Add API key" (none while another device is shown: a key is
--- typed on the device that runs the agent), opening the key dialog.
 local function key_row_foot(c: CardProps, keyed: () -> { AccountGroup }, open_keys: (provider: string?) -> ()): Node
 	local function keys_here(): boolean
 		return c.keys_here == nil or c.keys_here()
@@ -1348,8 +1129,6 @@ local function key_row_foot(c: CardProps, keyed: () -> { AccountGroup }, open_ke
 	})
 end
 
--- An agent with a login per model provider: its accounts, a provider's
--- together, then the foot's add rows.
 local function grouped(c: CardProps, kind: () -> string): Node
 	return ui.component(function(): Node
 		local keys_open = ui.use_state(false)
@@ -1372,8 +1151,6 @@ local function grouped(c: CardProps, kind: () -> string): Node
 			end
 			return out
 		end
-		-- The key dialog, on `provider`, else on the first provider with no
-		-- key yet (else the first).
 		local function open_keys(provider: string?)
 			local list = keyed()
 			local want: string? = provider
@@ -1400,8 +1177,6 @@ local function grouped(c: CardProps, kind: () -> string): Node
 			key_choice:set(if found then want :: string elseif list[1] then list[1].id else "")
 			keys_open:set(true)
 		end
-		-- Every account, a provider's together, each knowing whether its
-		-- provider's are the agent's own to choose (Hermes' pool).
 		local placed = ui.computed(function(): { Account }
 			local out = {}
 			for _, g in groups() do
@@ -1422,8 +1197,6 @@ local function grouped(c: CardProps, kind: () -> string): Node
 			end
 			return out
 		end)
-		-- A key asked for from elsewhere (the model picker): the dialog, open
-		-- on its provider.
 		ui.effect(function()
 			local want = if c.key_request then c.key_request() else nil
 			if want and want ~= "" then
@@ -1456,7 +1229,6 @@ local function grouped(c: CardProps, kind: () -> string): Node
 	end)()
 end
 
--- An installed agent's card.
 function M.Card(c: CardProps): Node
 	local provider = c.provider
 	local function accounts(): { Account }
@@ -1469,8 +1241,6 @@ function M.Card(c: CardProps): Node
 	local function latest(): string?
 		return if c.latest then c.latest() else provider.latest
 	end
-	-- The agent's row: (its version, as the agent reports it; none yet,
-	-- nothing said).
 	local head = Settings.Row {
 		label = provider.name,
 		description = function()
@@ -1508,23 +1278,17 @@ function M.Card(c: CardProps): Node
 			if c.fixed then nil else Switch { value = c.enabled, label = locale.t("ds.provider_card.enabled", { name = provider.name }) :: any },
 		},
 	}
-	-- Its accounts, a row each, keyed: one arriving or going is that row
-	-- alone, and the rest change in place. Each brings the rule above it
-	-- (and above what Codex banks for it).
 	local list = ui.each(ui.computed(accounts), function(_a: Account, _i: number, row: State<Account>): Node
 		return ui.column {
 			w_full = true,
 			rule(),
 			account(c, row),
-			-- (None banked: no row, unless how the last went is still said.)
 			ui.show(function()
 				local a = row:get()
 				return banks(c, a) and (count(a) > 0 or word(a) ~= nil)
 			end, ui.column { w_full = true, rule(), banked(c, row) }),
 		}
 	end, { key = key })
-	-- The foot: the way to add one, or the sign-in in its place, swapped
-	-- as the sign-in starts and ends (the card round it stays).
 	local function foot(kind: string?): Node
 		if kind == "waiting" then
 			return waiting(provider, c.settle, c.login_note, c)
@@ -1543,8 +1307,6 @@ function M.Card(c: CardProps): Node
 		else function()
 			return (given :: string?) or "idle"
 		end
-	-- An agent with a login per model provider: its accounts, a provider's
-	-- together, and its add rows at the foot.
 	local note = if c.note
 		then ui.show(function(): boolean
 			return (c.note :: any)() ~= nil
@@ -1574,9 +1336,6 @@ function M.Card(c: CardProps): Node
 	}
 end
 
--- An agent not on the device: its mark and name, and Install (Zeron's
--- own installer), or, while `installing` says so, the install under way in
--- the button's place; one Zeron can't install (`manual`) says so instead.
 function M.InstallRow(p: { name: string, mark: string, manual: boolean? }, installing: (() -> boolean)?, on_install: (() -> ())?): Node
 	local function busy(): boolean
 		return installing ~= nil and installing()
@@ -1605,7 +1364,6 @@ function M.InstallRow(p: { name: string, mark: string, manual: boolean? }, insta
 	}
 end
 
--- What shows while a device is checked for agents: the cards' shape.
 function M.Loading(): Node
 	return Settings.Group {
 		skeleton.Row { trail = 40 },
@@ -1615,7 +1373,6 @@ function M.Loading(): Node
 	}
 end
 
--- A device that couldn't be checked: what still works, and another go.
 function M.Unavailable(where: () -> string, retry: () -> ()): Node
 	return Callout {
 		tone = "danger",
@@ -1629,14 +1386,6 @@ function M.Unavailable(where: () -> string, retry: () -> ()): Node
 	}
 end
 
--- Using one of an account's banked resets, in a dialog: which (the soonest
--- to expire first, chosen as it opens), what it does, and the one button
--- that spends it. Codex's own rule, said once: a reset is spent only if a
--- window needed it. How it goes lands on the account's row.
---
---   ResetsDialog { open = state, account = fn, choice = state, on_use = fn(account, reset_id) }
---
--- `account`, the account it's for as it stands (nil: none).
 export type ResetsDialogProps = {
 	open: State<boolean>,
 	account: () -> Account?,
@@ -1657,8 +1406,6 @@ function M.ResetsDialog(p: ResetsDialogProps): Node
 		local a = p.account()
 		return if a then a.resets or {} else {}
 	end
-	-- Opening, the soonest is chosen; while open, the one chosen stays
-	-- unless it's gone from the list.
 	local was_open = p.open:peek()
 	ui.effect(function()
 		local open, list = p.open:get(), resets()
@@ -1681,8 +1428,6 @@ function M.ResetsDialog(p: ResetsDialogProps): Node
 			p.choice:set(next)
 		end
 	end)
-	-- The choices, made as it opens from the resets then (a reset gone
-	-- since is Codex's to say: "no longer available", on the row).
 	local function choices(): Node
 		local list = resets()
 		if #list == 0 then
@@ -1708,7 +1453,6 @@ function M.ResetsDialog(p: ResetsDialogProps): Node
 	return Dialog {
 		open = p.open,
 		title = locale.t("ds.provider_card.resets_title"),
-		-- (The address only while addresses show.)
 		body = function(): string
 			local a = p.account()
 			if not a or PrivateText.hidden:get() then

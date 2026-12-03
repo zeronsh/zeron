@@ -1,22 +1,3 @@
-//! What the app's elements give plugins of a file or a reply's block, as
-//! ids: a file's row gives `file = <token>`, never its path; a code block
-//! `code = <token>`, never its source. zgx copies whatever an element
-//! provides into any plugin VM that asks (`ui.use_context`), whatever it
-//! was allowed, so what's provided is only ever an id, and a plugin finds
-//! what's behind it here, through its own function, holding only what its
-//! records say it may read:
-//!
-//! - `plugin.<id>.file(token)`: `{ path, name }` with "files.read"
-//!   (`files_read` in its records), else nothing;
-//! - `plugin.<id>.block(token)`: a block's `{ lang, source }` (or a
-//!   formula's TeX) with "messages.read", or for a plugin allowed to change
-//!   how those blocks show (`blocks_read`), else nothing.
-//!
-//! The app's scripts make tokens with `zeron.file_token(path)` and
-//! `zeron.block_token(value)` (`ui.call_sync`), which no plugin reaches
-//! (never exposed). A token is a keyed hash, its key this run's own: the
-//! same file the same token, all run long; nothing in it says the path.
-
 use std::{
     cell::RefCell,
     collections::{HashMap, VecDeque},
@@ -25,13 +6,9 @@ use std::{
 
 use zgx_script::{ScriptHost, Shared, Value};
 
-/// How much is remembered, by weight (a file one each, a block its
-/// bytes: a block streaming in is a new one with each part), the oldest
-/// going first.
 const FILES: usize = 50_000;
 const BLOCKS: usize = 16 << 20;
 
-/// Tokens made, oldest first, and what each stands for and weighs.
 struct Bounded {
     map: HashMap<String, (Value, usize)>,
     order: VecDeque<String>,
@@ -75,7 +52,6 @@ thread_local! {
     };
 }
 
-/// The token for the file at `path`.
 pub fn file(path: &str) -> String {
     TOKENS.with(|t| {
         let token = format!("f{:016x}", t.key.hash_one(("file", path)));
@@ -84,7 +60,6 @@ pub fn file(path: &str) -> String {
     })
 }
 
-/// The token for a block's `value` (`{ lang, source }`, or TeX).
 pub fn block(value: &Value) -> String {
     TOKENS.with(|t| {
         let json = value.to_json();
@@ -94,18 +69,14 @@ pub fn block(value: &Value) -> String {
     })
 }
 
-/// The path behind a file's token, if it's one made this run.
 pub fn path_of(token: &str) -> Option<String> {
     TOKENS.with(|t| t.files.borrow().get(token).map(crate::auth::text))
 }
 
-/// The block behind a block's token.
 pub fn block_of(token: &str) -> Option<Value> {
     TOKENS.with(|t| t.blocks.borrow().get(token).cloned())
 }
 
-/// The app's: making tokens (`zeron.file_token`, `zeron.block_token`).
-/// Never exposed, so no plugin calls them.
 pub fn install(host: &ScriptHost) {
     host.function("zeron.file_token", |path: Value| match path {
         Value::Str(path) => Value::from(file(&path).as_str()),
@@ -117,8 +88,6 @@ pub fn install(host: &ScriptHost) {
     });
 }
 
-/// Plugin `id`'s: finding what's behind a token, as far as `records` (its
-/// `plugin.<id>.records`) says it may read.
 pub fn serve(host: &ScriptHost, id: &str, records: &Shared) {
     let may = |records: &Shared, key: &str| records.signal().with_untracked(|r| r.field(key).is_some_and(Value::truthy));
     let r = records.clone();

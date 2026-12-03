@@ -1,17 +1,7 @@
--- Settings → Providers, in the pieces its pages share: the agents on a
--- device and the accounts they sign in with (one card each), the agents
--- still to install, every agent that speaks the Agent Client Protocol (the
--- registry) and the pages that add one, each agent's own settings dialog,
--- and the resets Codex banks for an account. The agents, their order and
--- what each can do are Zeron's (crates/proto/src/providers.rs,
--- settings/accounts.rs, settings/harnesses.rs); the registry is the real
--- one (cdn.agentclientprotocol.com, 43 agents on Oct 30 2026).
-
 local ds = require("@ds")
 
 local M = {}
 
--- Whose agents the page shows: one of your devices, or Cloud.
 M.DEVICES = {
 	{ value = "mac", label = "Mara's MacBook Pro", icon = "laptop" },
 	{ value = "box", label = "build-box-02", icon = "remote-server" },
@@ -27,14 +17,10 @@ function M.device_name(): string
 	return "this device"
 end
 
--- Which of the page's views shows: the agents, the registry, one agent of
--- it, or a form for one of your own.
 M.view = ui.state("ex_pv_view", "agents")
--- Adding an agent from the registry: not yet, under way, done, or failed.
 M.adding = ui.state("ex_pv_adding", "idle")
 M.query = ui.state("ex_pv_query", "")
 
--- Each installed agent's switch, and the account it runs as.
 M.enabled = {
 	claude = ui.state("ex_pv_on_claude", true),
 	codex = ui.state("ex_pv_on_codex", true),
@@ -45,21 +31,13 @@ M.active = {
 	claude = ui.state("ex_pv_active_claude", "mara@halcyon.dev"),
 	codex = ui.state("ex_pv_active_codex", "mara@halcyon.dev"),
 }
--- A sign-in under way (Codex) and one that failed (Grok), each shown in
--- the row where the account will be.
 M.codex_login = ui.state("ex_pv_codex_login", "waiting")
 M.grok_login = ui.state("ex_pv_grok_login", "failed")
 M.removing = ui.state("ex_pv_removing", false)
--- Codex's banked resets for the account at its limit: still banked, one
--- being used, used, kept (no window needed it), failed (Codex answered for
--- another account), or none banked. (Being chosen is `reset_open`.)
 M.codex_reset = ui.state("ex_pv_codex_reset", "banked")
 M.reset_open = ui.state("ex_pv_reset_open", false)
 M.reset_choice = ui.state("ex_pv_reset_choice", "c1")
 
--- The agents on this Mac, in Zeron's order, with the version each reports.
--- An agent: its name and mark, the version on this Mac (and a newer one
--- out), or that Zeron can't install it (`manual`).
 export type Agent = { id: string, name: string, mark: string, version: string?, latest: string?, manual: boolean? }
 
 local INSTALLED: { Agent } = {
@@ -69,8 +47,6 @@ local INSTALLED: { Agent } = {
 	{ id = "grok", name = "Grok", mark = "grok", version = "1.4.0" },
 }
 M.INSTALLED = INSTALLED
--- The rest of Zeron's own providers, not on this Mac. Antigravity has no
--- installer Zeron can run.
 local MORE: { Agent } = {
 	{ id = "antigravity", name = "Antigravity", mark = "antigravity", manual = true },
 	{ id = "devin", name = "Devin", mark = "devin" },
@@ -80,9 +56,6 @@ local MORE: { Agent } = {
 	{ id = "muse", name = "Muse Code", mark = "muse" },
 }
 M.MORE = MORE
--- Who each agent is signed in as: a plan, and how much of its session and
--- week are used (the two windows the providers report). Codex banks
--- resets for an account; the one at its limit has two.
 M.ACCOUNTS = {
 	claude = {
 		{ email = "mara@halcyon.dev", plan = "Max 20x", session = 0.62, week = 0.31 },
@@ -105,9 +78,6 @@ M.ACCOUNTS = {
 	grok = {},
 }
 
--- Every agent in the registry (its id, name, who makes it, its version,
--- how it installs, its license, what it says of itself), as published. The
--- ones Zeron drives itself are built in.
 export type Entry = { id: string, name: string, by: string, version: string, kind: string, license: string, about: string, builtin: boolean?, icon: boolean?, source: string? }
 local REGISTRY: { Entry } = {
 	{ id = "agoragentic-acp", name = "Agoragentic", by = "ACRE", version = "1.3.0", kind = "npx", license = "MIT", about = "An agent marketplace: browse, invoke and pay for agent services." },
@@ -165,8 +135,6 @@ function M.entry(id: string): Entry?
 	return nil
 end
 
--- What adding an agent takes on the device, as an outcome: what it runs
--- with and whether the device has it (Mara's Mac has Node.js, not uv).
 function M.needs(e: Entry): string
 	local where = M.device_name()
 	if e.kind == "npx" then
@@ -177,9 +145,6 @@ function M.needs(e: Entry): string
 	return `Downloads a build for {where}.`
 end
 
--- An agent's icon on the marks' white tile (the registry draws its icons
--- in one ink), Zeron's own mark for the agents it drives itself, or its
--- initial on a tile of its own when it has none.
 local MARKS: { [string]: string } = {
 	["claude-acp"] = "claude",
 	["codex-acp"] = "openai",
@@ -194,7 +159,6 @@ function M.registry_tile(e: Entry, size: number): Node
 	if MARKS[e.id] then
 		return ds.Mark { name = MARKS[e.id] :: any, size = size }
 	end
-	-- (In the agent's colours, as the app draws it: ds.AgentMark.)
 	return ds.AgentMark {
 		label = e.name,
 		seed = e.id,
@@ -203,32 +167,20 @@ function M.registry_tile(e: Entry, size: number): Node
 	}
 end
 
--- The cards and their pieces are ds.ProviderCard (setup's Your agents
--- shows them too); this page holds the agents, their accounts and their
--- sign-ins.
 local Card = ds.ProviderCard
 M.disc = Card.disc
 
--- What a card's page does with it: whether the agent's settings open from
--- it (Settings only), what Add account starts, and what a sign-in's row
--- does when it's cancelled, dismissed or tried again.
 export type CardOptions = {
 	settings: boolean?,
 	on_add: (() -> ())?,
 	settle: ((next: string) -> ())?,
 }
 
--- Each agent's own settings, in a dialog from its card. The rows are the
--- ones Zeron keeps per agent (settings/completion.rs, delegation.rs,
--- harnesses.rs): how skills complete in the composer, whether the agent
--- delegates to subagents of its own, and how its updates are taken. They
--- apply as they are changed, so the dialog only needs a way out.
 local POLICIES = {
 	{ value = "notify", label = "Notify" },
 	{ value = "auto", label = "Auto when idle" },
 	{ value = "off", label = "Off" },
 }
--- (Short, so each row keeps its control beside it in the dialog's width.)
 local POLICY_NOTE = {
 	notify = "Only when you choose Update.",
 	auto = "On its own, once no chat runs on it.",
@@ -280,20 +232,16 @@ function M.settings_dialog(provider: any): Node
 	}
 end
 
--- Codex's account as its banked resets stand (the card follows it in
--- place): as the engine's data has it after each outcome.
 function M.codex_accounts(): { any }
 	local a: any = table.clone(M.ACCOUNTS.codex[1])
 	local s = M.codex_reset:get()
 	if s == "used" then
-		-- The soonest spent; the windows start over until usage says more.
 		a.session, a.week = 0, 0
 		a.resets = { a.resets[2] }
 		a.reset = { state = "reset" }
 	elseif s == "using" then
 		a.reset = { state = "using" }
 	elseif s == "kept" then
-		-- The session had started over on its own: nothing to reset.
 		a.session, a.resets_at = 0.08, nil
 		a.reset = { state = "nothing" }
 	elseif s == "failed" then
@@ -304,8 +252,6 @@ function M.codex_accounts(): { any }
 	return { a }
 end
 
--- Codex's banked resets, chosen and used in one dialog (ds.ProviderCard's,
--- the app's own).
 function M.resets_dialog(): Node
 	return ds.ProviderCard.ResetsDialog {
 		open = M.reset_open,
@@ -319,9 +265,6 @@ function M.resets_dialog(): Node
 	}
 end
 
--- An installed agent's card, as its sign-in stands (`foot`), on this
--- page's data: who is signed in, the account in use, Codex's resets.
--- `foot` a value, or a function the card's foot follows in place.
 function M.card(provider: any, foot: (string | () -> string)?, opts: CardOptions?): Node
 	local o: CardOptions = opts or {}
 	return Card.Card {
@@ -360,9 +303,6 @@ function M.card(provider: any, foot: (string | () -> string)?, opts: CardOptions
 	}
 end
 
--- The installed agents' cards, and the one for Codex and Grok in the state
--- their sign-in is in: the foot follows it in place (the cards are built
--- once).
 function M.cards(): Node
 	local cards: { Node } = {}
 	for _, p in M.INSTALLED do
@@ -374,8 +314,6 @@ function M.cards(): Node
 	return ui.column { w_full = true, gap = "$space.4", table.unpack(cards) }
 end
 
--- The agents still to install: Zeron's own, a click each; then every other
--- agent there is, a page away.
 M.install_row = Card.InstallRow
 M.loading = Card.Loading
 M.unavailable = Card.Unavailable
@@ -400,10 +338,6 @@ function M.more(): Node
 	}
 end
 
--- Where the add pages stand, over their title: the way back to the list.
--- The way back from a page under Providers: the page it came from, as a
--- quiet link led by a chevron, over the title. (A breadcrumb trail ending
--- in the page's own name said the title twice.)
 local function back(label: string, to: string): Node
 	return ui.row {
 		self = "start",
@@ -422,8 +356,6 @@ local function back(label: string, to: string): Node
 	}
 end
 
--- The registry: every agent, searched, each a row that opens it; the ones
--- Zeron drives itself say so and stay put. Last, one of your own.
 function M.registry_page(): Node
 	local function rows(): Node
 		local q = string.lower(M.query:get())
@@ -487,12 +419,9 @@ function M.registry_page(): Node
 	})
 end
 
--- A page under Providers: where it stands, over its title, at the page's
--- own measure.
 function M.sub_page(where: Node, page: Node): Node
 	return ui.column {
 		w_full = true,
-		-- (A theme number, read as it is built: max_w takes points.)
 		max_w = ui.theme.get("zeron.settings.measure") :: number?,
 		gap = "$space.4",
 		where,
@@ -500,9 +429,6 @@ function M.sub_page(where: Node, page: Node): Node
 	}
 end
 
--- One agent of the registry, before it is added: what it is, where it is
--- from, what adding it takes, and the one button; then adding, added, or
--- the failure, in the same place.
 function M.agent_page(e: Entry): Node
 	local where = M.device_name()
 	local facts: { any } = {
@@ -573,8 +499,6 @@ function M.agent_page(e: Entry): Node
 	})
 end
 
--- One of your own: a name, how to run it, and what it needs from the
--- environment; all of it stays on the device.
 local own_name = ui.state("ex_pv_own_name", "")
 local own_command = ui.state("ex_pv_own_command", "")
 local own_env = ui.state("ex_pv_own_env", "")
@@ -616,7 +540,6 @@ function M.own_page(): Node
 	})
 end
 
--- The page in whichever view it is in.
 function M.page_for(view: string): Node
 	if view == "add" then
 		return M.registry_page()
@@ -631,8 +554,6 @@ function M.page_for(view: string): Node
 	return ui.div {}
 end
 
--- The dialogs the pages share: every agent's settings, the resets, the
--- account removal.
 function M.dialogs(): { Node }
 	local out: { Node } = {}
 	for _, p in M.INSTALLED do

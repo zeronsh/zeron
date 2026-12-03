@@ -1,34 +1,3 @@
-//! No agent outlives its engine, whatever way the engine dies.
-//!
-//! A clean shutdown already tears every agent down (`owned::Child`,
-//! `shutdown_child`). An engine that is SIGKILLed or crashes runs none of
-//! that, and its agents are adopted by init and keep running: a bench that
-//! killed its engine found five `claude --print` still running eight
-//! minutes later. Per OS:
-//!
-//! - **Windows:** each agent is created inside its own Job Object with
-//!   `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, whose only handle the engine holds
-//!   (`process::windows`), so the kernel ends the job, descendants included,
-//!   when the engine dies. Nothing to add here.
-//! - **Linux:** `PR_SET_PDEATHSIG(SIGTERM)` on each agent ([`spawn`]): the
-//!   kernel signals it the moment the engine dies. SIGTERM, not SIGKILL:
-//!   Claude Code saves an in-flight login refresh on SIGTERM, and a SIGKILL
-//!   mid-refresh loses the rotated refresh token, which logs the user out.
-//!   The death signal follows the *thread* that forked, not the process, so
-//!   agents are forked from one thread that lives as long as the process: a
-//!   runtime's blocking-pool thread that retires would take its agents with it.
-//! - **macOS, and the backstop everywhere on Unix:** there is no kernel
-//!   equivalent. The engine records each agent it starts in its data dir
-//!   (`agent-processes/<engine pid>-<engine start>.json`) and the next engine
-//!   on that data dir ends what is left ([`sweep`]): only a process that is
-//!   provably the one recorded (same pid and start time, still running what
-//!   was launched), that
-//!   init has adopted, and whose engine is gone, and only once no Claude
-//!   login refresh is in flight for it.
-//!
-//! The ledger is per process, not per engine: every data dir this process
-//! serves gets the whole list. A dir's engine lock means no other live
-//! engine writes there, and a ledger whose engine still runs is never swept.
 use std::path::{Path, PathBuf};
 #[cfg(unix)]
 use std::sync::Mutex;
@@ -39,30 +8,18 @@ use serde::{Deserialize, Serialize};
 
 use super::{Child, Command};
 
-/// The folder inside a data dir where each engine process keeps its ledger.
 pub const LEDGER_DIR: &str = "agent-processes";
 
-/// One agent as recorded at its start.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Record {
     pub pid: i32,
-    /// When it started, as the process table reports it: tells it apart
-    /// from an unrelated process that later gets the same pid.
     pub start: u64,
-    /// The image it ran at launch.
     pub exe: PathBuf,
-    /// The program it was launched as: for a `#!` script (or `/bin/sh`,
-    /// which macOS runs as bash) the image is the interpreter, and the
-    /// script shows in its arguments instead.
     #[serde(default)]
     pub program: String,
-    /// Its process group (its own pid when it leads one).
     pub pgid: i32,
-    /// Its working directory (the chat's worktree, for a chat's run).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<PathBuf>,
-    /// Claude Code's config dir as the agent sees it: where a refresh of
-    /// its login (or of a Claude it runs) takes its lock.
     pub claude_config: PathBuf,
 }
 
@@ -80,16 +37,10 @@ struct Ledger {
     agents: Vec<Record>,
 }
 
-/// The data dirs this process serves, and the agents it started.
 #[cfg(unix)]
 struct State {
     dirs: Vec<PathBuf>,
     agents: Vec<Record>,
-    /// Live `(pid, start_time, origin)` tuples recorded for every spawned agent
-    /// with `ZERON_ORIGIN`, independent of whether a ledger dir is configured.
-    /// Used to verify kernel-authenticated UDS `SO_PEERCRED` / `LOCAL_PEERPID`
-    /// callers strictly descend from the owning chat's recorded process birth
-    /// identity.
     active_origins: Vec<(i32, u64, String)>,
 }
 
@@ -107,8 +58,6 @@ fn state() -> std::sync::MutexGuard<'static, State> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// Start an agent CLI (or a process that runs one), so that it dies with
-/// this engine: see the module docs.
 pub fn spawn(command: &mut Command) -> std::io::Result<Child> {
     #[cfg(unix)]
     {
@@ -144,8 +93,6 @@ fn env_of(command: &Command, name: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// The Claude config dir `command` will run with: its own environment over
-/// this process's.
 #[cfg(unix)]
 fn claude_config_of(command: &Command) -> PathBuf {
     let var = |name: &str| match command
@@ -162,7 +109,6 @@ fn claude_config_of(command: &Command) -> PathBuf {
     )
 }
 
-/// This process, as its ledger names it.
 #[cfg(unix)]
 fn this_engine() -> Option<Engine> {
     static ENGINE: std::sync::OnceLock<Option<Engine>> = std::sync::OnceLock::new();
@@ -186,7 +132,6 @@ fn record(
     origin: Option<String>,
 ) {
     let mut state = state();
-    // SAFETY: getpgid only inspects our own, unreaped child.
     let pgid = unsafe { libc::getpgid(pid) };
     let start = super::proc_table::start_time(pid);
     if let Some(origin) = origin {
@@ -201,7 +146,6 @@ fn record(
         }
     }
     if state.dirs.is_empty() {
-        // No engine in this process keeps a ledger (a CLI, a test).
         return;
     }
     let (Some(start), Some(exe)) = (start, super::proc_table::exe(pid)) else {
@@ -224,7 +168,6 @@ fn record(
     write_ledgers(&mut state);
 }
 
-/// Drop the record of an agent that has exited.
 pub(crate) fn forget(pid: u32) {
     #[cfg(unix)]
     {
@@ -240,14 +183,6 @@ pub(crate) fn forget(pid: u32) {
     let _ = pid;
 }
 
-/// Verify that a kernel-authenticated peer process (`SO_PEERCRED` /
-/// `LOCAL_PEERPID`) strictly descends from a live agent spawned for `chat_id`
-/// with a matching recorded process birth time, preventing a sibling chat or
-/// same-session process group manipulation from replaying another chat's
-/// bearer file.
-///
-/// Fails closed whenever no live agent with a recorded birth identity exists
-/// for `chat_id` (in-process test fixtures inject an explicit test authorizer).
 #[cfg(unix)]
 pub fn authorize_peer_pid_for_chat(peer_pid: u32, chat_id: &str) -> bool {
     let expected_origin = zeron_proto::chat_origin(chat_id);
@@ -279,9 +214,6 @@ pub fn authorize_peer_pid_for_chat(peer_pid: u32, chat_id: &str) -> bool {
         by_pid.insert(entry.pid, (entry.ppid, entry.start));
     }
 
-    // Walk strictly up the kernel parent chain (`ppid`) verifying recorded
-    // process birth identity (`start`). Never accept process-group (`pgid`)
-    // membership, which can be altered within the same OS session.
     let mut cur = peer_i32;
     let mut hops = 0usize;
     while cur > 1 && hops < 64 {
@@ -312,8 +244,6 @@ pub fn authorize_peer_pid_for_chat(peer_pid: u32, chat_id: &str) -> bool {
     false
 }
 
-/// Rewrite this process's ledger in every data dir it serves, without the
-/// agents that have exited since.
 #[cfg(unix)]
 fn write_ledgers(state: &mut State) {
     let Some(engine) = this_engine() else {
@@ -337,9 +267,6 @@ fn write_ledgers(state: &mut State) {
     }
 }
 
-/// Write (or, empty, remove) a ledger in one step: never a torn file. Not
-/// synced to disk: it is on an agent's launch path, and a power loss ends
-/// every agent anyway.
 #[cfg(unix)]
 fn write_ledger(path: &Path, ledger: &Ledger) -> std::io::Result<()> {
     if ledger.agents.is_empty() {
@@ -364,16 +291,12 @@ fn write_ledger(path: &Path, ledger: &Ledger) -> std::io::Result<()> {
     written
 }
 
-/// While held, the agents this process starts are recorded in `data_dir`.
-/// Held by the engine that owns that data dir.
 #[must_use]
 pub struct Attachment {
     #[cfg_attr(not(unix), allow(dead_code))]
     dir: PathBuf,
 }
 
-/// Record this process's agents in `data_dir` from now on (see the module
-/// docs). Call it with the data dir's engine lock held.
 pub fn attach(data_dir: &Path) -> Attachment {
     let dir = data_dir.to_path_buf();
     #[cfg(unix)]
@@ -395,8 +318,6 @@ impl Drop for Attachment {
             if let Some(index) = state.dirs.iter().position(|dir| *dir == self.dir) {
                 state.dirs.remove(index);
             }
-            // Its agents may outlive it (torn down after its engine); a
-            // ledger still listing them stays for the next engine to check.
             state
                 .agents
                 .retain(|agent| super::still_same(agent.pid, Some(agent.start)));
@@ -410,49 +331,30 @@ impl Drop for Attachment {
     }
 }
 
-/// What the sweep made of one recorded agent.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Verdict {
-    /// Provably the recorded agent, orphaned: ended.
     End,
-    /// No longer running.
     Gone,
-    /// Its pid now belongs to a process that started at another time.
     Reused,
-    /// Its pid runs another image.
     OtherExecutable,
-    /// Its engine still runs (or is still its parent): the engine's to end.
     NotOrphaned,
-    /// A Claude login refresh is in flight: wait, never signal it now.
     LoginRefreshing,
 }
 
-/// A recorded pid as the process table describes it now.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Observed {
     pub start: Option<u64>,
     pub exe: Option<PathBuf>,
-    /// Its arguments (empty when they can't be read).
     pub argv: Vec<String>,
     pub ppid: Option<i32>,
 }
 
-/// The engine that recorded an agent, as things stand now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Recorder {
     pub pid: i32,
-    /// Still running (same pid and start time).
     pub alive: bool,
 }
 
-/// Whether the sweep may end `record`, given the process now at its pid
-/// (`None`: no live process), the engine that recorded it, and whether a
-/// Claude login refresh is in flight in its config dir.
-///
-/// Orphaned means its engine is gone and it was adopted: by init (ppid 1)
-/// or, on Linux, by a subreaper (`systemd --user`, a container's init),
-/// whose pid can be anything. While its engine runs, the agent is that
-/// engine's, whoever its parent.
 pub fn judge(
     record: &Record,
     now: Option<&Observed>,
@@ -479,8 +381,6 @@ pub fn judge(
     Verdict::End
 }
 
-/// Whether `argv` runs `program`: as itself, or as the script an
-/// interpreter (`sh`, `env node`) runs.
 fn launched_as(argv: &[String], program: &str) -> bool {
     if program.is_empty() {
         return false;
@@ -509,16 +409,11 @@ fn observe(pid: i32) -> Option<Observed> {
     })
 }
 
-/// SIGTERM, then SIGKILL after this long.
 #[cfg(unix)]
 const GRACE: Duration = Duration::from_secs(5);
-/// The longest the sweep waits out a login refresh before leaving the
-/// agent for the next engine start.
 #[cfg(unix)]
 const LOGIN_WAIT: Duration = Duration::from_secs(300);
 
-/// [`sweep`] on a thread of its own: the engine starts without waiting
-/// for it.
 pub fn sweep_in_background(data_dir: &Path) {
     #[cfg(unix)]
     {
@@ -546,9 +441,6 @@ pub fn sweep_in_background(data_dir: &Path) {
     let _ = data_dir;
 }
 
-/// End the agents a dead engine left running on `data_dir` (see the
-/// module docs) and return what was decided for each, by pid. Ledgers of a
-/// live engine, this one included, are left alone.
 pub async fn sweep(data_dir: &Path) -> Vec<(i32, Verdict)> {
     #[cfg(unix)]
     {
@@ -568,7 +460,6 @@ pub async fn sweep(data_dir: &Path) -> Vec<(i32, Verdict)> {
                 continue;
             }
             if name.ends_with(".json.tmp") {
-                // A dead engine's half-written ledger: the one it replaced was swept.
                 let _ = std::fs::remove_file(&path);
                 continue;
             }
@@ -588,7 +479,6 @@ pub async fn sweep(data_dir: &Path) -> Vec<(i32, Verdict)> {
                 }
             };
             if super::still_same(ledger.engine.pid, Some(ledger.engine.start)) {
-                // Its engine still runs (somehow, on this data dir): its agents are its own.
                 continue;
             }
             let engine = ledger.engine;
@@ -627,9 +517,6 @@ pub async fn sweep(data_dir: &Path) -> Vec<(i32, Verdict)> {
     }
 }
 
-/// End one recorded agent and everything it started, if [`judge`] allows:
-/// SIGTERM, then SIGKILL after [`GRACE`]. A login refresh in flight is
-/// waited out first (up to [`LOGIN_WAIT`]; then it is left for later).
 #[cfg(unix)]
 async fn end(record: &Record, engine: Engine) -> Verdict {
     let deadline = tokio::time::Instant::now() + LOGIN_WAIT;
@@ -648,14 +535,11 @@ async fn end(record: &Record, engine: Engine) -> Verdict {
                 crate::claude::refresh_lock::settle(&record.claude_config, left).await;
             }
             Verdict::End => {
-                // What it started, while it is still there to trace them
-                // from (shells in groups and sessions of their own).
                 let mut tree = vec![super::Tracked {
                     pid: record.pid,
                     start: Some(record.start),
                 }];
                 tree.extend(super::descendants(record.pid as u32).await);
-                // A refresh may have begun meanwhile.
                 if crate::claude::refresh_lock::refresh_in_flight(&record.claude_config) {
                     continue;
                 }
@@ -667,8 +551,6 @@ async fn end(record: &Record, engine: Engine) -> Verdict {
     }
 }
 
-/// Linux: agents get `PR_SET_PDEATHSIG`, forked from a thread that lives as
-/// long as the process.
 #[cfg(target_os = "linux")]
 mod linux {
     use super::{Child, Command};
@@ -688,7 +570,6 @@ mod linux {
                 std::thread::Builder::new()
                     .name("zeron-agent-spawner".into())
                     .spawn(move || {
-                        // Never returns: the sender lives in a static.
                         for mut job in jobs {
                             let entered = job.runtime.as_ref().map(|runtime| runtime.enter());
                             let spawned = job.command.spawn();
@@ -710,14 +591,11 @@ mod linux {
             return command.spawn();
         };
         let engine = std::process::id() as libc::pid_t;
-        // SAFETY: prctl and getppid are async-signal-safe, and nothing here
-        // allocates.
         unsafe {
             command.pre_exec(move || {
                 if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) == -1 {
                     return Err(std::io::Error::last_os_error());
                 }
-                // The engine died before the death signal was armed.
                 if libc::getppid() != engine {
                     return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
                 }
@@ -767,7 +645,6 @@ mod tests {
         }
     }
 
-    /// The engine that recorded it, gone.
     const DEAD: Recorder = Recorder {
         pid: 900,
         alive: false,
@@ -790,7 +667,6 @@ mod tests {
             ..orphan()
         };
         assert_eq!(judge(&record(), Some(&now), DEAD, false), Verdict::Reused);
-        // A start time that can't be read proves nothing either.
         let unknown = Observed {
             start: None,
             ..orphan()
@@ -823,8 +699,6 @@ mod tests {
         );
     }
 
-    /// A script's interpreter changed image after launch (`env` became
-    /// node, macOS `/bin/sh` became bash): the script it runs still names it.
     #[test]
     fn a_script_is_known_by_its_arguments() {
         let now = Observed {
@@ -833,7 +707,6 @@ mod tests {
             ..orphan()
         };
         assert_eq!(judge(&record(), Some(&now), DEAD, false), Verdict::End);
-        // Not a mention further down its arguments.
         let mention = Observed {
             exe: Some("/usr/bin/grep".into()),
             argv: vec!["grep".into(), "-r".into(), "x".into(), record().program],
@@ -845,8 +718,6 @@ mod tests {
         );
     }
 
-    /// While its engine runs, an agent is that engine's: whoever its parent
-    /// is, init included.
     #[test]
     fn an_agent_of_a_live_engine_is_left_alone() {
         let alive = Recorder {
@@ -865,7 +736,6 @@ mod tests {
             judge(&record(), Some(&orphan()), alive, false),
             Verdict::NotOrphaned
         );
-        // Its parent unknown: not provably orphaned.
         let unknown = Observed {
             ppid: None,
             ..orphan()
@@ -876,8 +746,6 @@ mod tests {
         );
     }
 
-    /// Adopted by a subreaper rather than init (Linux `systemd --user`): its
-    /// ppid isn't 1, but its engine is gone.
     #[test]
     fn an_agent_adopted_by_a_subreaper_is_still_an_orphan() {
         let adopted = Observed {
@@ -893,7 +761,6 @@ mod tests {
             judge(&record(), Some(&orphan()), DEAD, true),
             Verdict::LoginRefreshing
         );
-        // Never a reason to end something that isn't ours.
         let reused = Observed {
             start: Some(1),
             ..orphan()
@@ -911,9 +778,6 @@ mod tests {
         assert_eq!(claude_config_of(&command), PathBuf::from("/tmp/secure"));
     }
 
-    /// The death signal is armed on Linux: an agent of a process that is
-    /// SIGKILLed gets SIGTERM from the kernel, even one forked while the
-    /// caller ran on a thread that has since exited.
     #[cfg(target_os = "linux")]
     #[test]
     fn linux_agents_get_the_engines_death_signal() {
@@ -932,7 +796,6 @@ mod tests {
                 .unwrap();
                 println!("agent {}", child.id().unwrap());
                 std::mem::forget(child);
-                // Let the blocking thread retire: the agent must survive it.
                 tokio::time::sleep(Duration::from_secs(600)).await;
             });
             return;
@@ -955,13 +818,10 @@ mod tests {
                 std::io::BufRead::read_line(&mut out, &mut line).unwrap() > 0,
                 "engine exited"
             );
-            // (After the harness's own "test … " on the same line.)
             if let Some((_, pid)) = line.trim().rsplit_once("agent ") {
                 break pid.parse::<i32>().unwrap();
             }
         };
-        // Past tokio's 10 s blocking-thread keep-alive: the thread that
-        // asked for the spawn is gone, the agent is not.
         std::thread::sleep(Duration::from_secs(12));
         assert!(
             observe(agent).is_some(),
@@ -972,7 +832,6 @@ mod tests {
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         while observe(agent).is_some() {
             if std::time::Instant::now() > deadline {
-                // SAFETY: the test's own sleep.
                 unsafe { libc::kill(agent, libc::SIGKILL) };
                 panic!("agent outlived its engine");
             }
@@ -983,15 +842,11 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn authorize_peer_pid_isolates_simultaneous_chats() {
-        // Unknown chats (or empty registry) always fail closed.
         assert!(!authorize_peer_pid_for_chat(
             std::process::id(),
             "peer-chat-unregistered"
         ));
 
-        // Use `sleep 30 & wait` instead of `sleep 30` so POSIX shells (notably
-        // macOS `/bin/sh`) cannot optimize away the child via implicit `exec`,
-        // keeping the shell parent alive at `pid_a` with a genuine descendant.
         let mut cmd_a = Command::new("/bin/sh");
         cmd_a
             .args(["-c", "sleep 30 & wait"])
@@ -1008,7 +863,6 @@ mod tests {
         let mut child_b = crate::process::owned::Child::new(spawn(&mut cmd_b).unwrap());
         let pid_b = child_b.id().unwrap();
 
-        // Wait briefly for `sh` to spawn its `sleep 30` descendant.
         let mut desc_a = Vec::new();
         for _ in 0..40 {
             desc_a = super::super::descendants(pid_a).await;
@@ -1029,12 +883,9 @@ mod tests {
             "descendant must genuinely report chat-a shell as its kernel parent"
         );
 
-        // Spawn an unrelated sibling placed directly into chat-a's process group
-        // without descending from chat-a; pgid matching MUST NOT authorize it.
         let mut cmd_pgid_spoof = std::process::Command::new("sleep");
         cmd_pgid_spoof.arg("30");
         let target_pgid = pid_a as libc::pid_t;
-        // SAFETY: setpgid is async-signal-safe and targets the freshly forked child.
         unsafe {
             use std::os::unix::process::CommandExt as _;
             cmd_pgid_spoof.pre_exec(move || {
@@ -1046,7 +897,6 @@ mod tests {
         }
         let mut pgid_spoof = cmd_pgid_spoof.spawn().unwrap();
         let spoof_pid = pgid_spoof.id();
-        // Verify the sibling genuinely joined chat-a's process group.
         let spoof_pgid = unsafe { libc::getpgid(spoof_pid as libc::pid_t) };
         assert_eq!(
             spoof_pgid, target_pgid,
@@ -1063,7 +913,6 @@ mod tests {
         assert!(!authorize_peer_pid_for_chat(std::process::id(), "peer-chat-a"));
         assert!(!authorize_peer_pid_for_chat(pid_a, "peer-chat-unregistered"));
 
-        // Mismatched recorded birth time (simulating PID reuse) must be denied.
         {
             let mut st = state();
             for entry in &mut st.active_origins {

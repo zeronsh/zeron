@@ -1,17 +1,3 @@
-//! Managed external MCP server coordinator.
-//!
-//! Coordinates:
-//! - Built-in official remote MCP server presets ([`presets`])
-//! - Local-only atomic `0600` store ([`local_store`])
-//! - Vault Connections client + Ed25519 device enrollment/grant signing ([`vault_client`])
-//! - Standards-compliant OAuth 2.1 + PKCE `S256` + RFC 7591 DCR client ([`oauth`])
-//! - Loopback MCP Gateway implementing [`zeron_mcp::http::ExternalMcpProxy`] ([`gateway`])
-//! - All 10 managed MCP server RPC methods (`WatchMcpServers`, `ListMcpServers`,
-//!   `UpsertMcpServer`, `SetMcpServerEnabled`, `DeleteMcpServer`, `StartMcpAuth`,
-//!   `PollMcpAuth`, `CancelMcpAuth`, `DisconnectMcpAuth`, `RefreshMcpServers`)
-//! - Agent run `extra_mcp` stamping (dual-transport HTTP + `mcp-proxy` fallback
-//!   for remote servers, direct stdio for local stdio servers).
-
 pub mod gateway;
 pub mod local_store;
 pub mod oauth;
@@ -52,17 +38,13 @@ use self::vault_client::{
 const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 const RESERVED_SERVER_ID: &str = "zeron";
 const MAX_SERVER_ID_LEN: usize = 64;
-/// The longest account name (it rides into agents' tool names, slugged).
 const MAX_ACCOUNT_LABEL_LEN: usize = 40;
-/// The longest name agents see a server by: their tool names are
-/// `mcp__{name}__{tool}` and some cap those at 64.
 const MAX_AGENT_NAME_LEN: usize = 32;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// RPC methods handled by [`McpServers`].
 pub fn handles(method: &str) -> bool {
     matches!(
         method,
@@ -82,7 +64,6 @@ pub fn handles(method: &str) -> bool {
     )
 }
 
-/// Resolved upstream target and auth headers for [`McpGateway`] and [`pool::McpClientPool`].
 #[derive(Clone)]
 pub struct ResolvedUpstream {
     pub url: String,
@@ -91,9 +72,6 @@ pub struct ResolvedUpstream {
     pub is_oauth: bool,
     pub generation: Option<i64>,
     pub config_revision: u64,
-    /// Authoritative Vault account/configuration revision returned on both Vault
-    /// lists and grants (stays constant across ordinary OAuth token refreshes,
-    /// advances on `put`/account replacement/config edit/disconnect).
     pub vault_config_revision: Option<i64>,
 }
 
@@ -111,8 +89,6 @@ impl std::fmt::Debug for ResolvedUpstream {
     }
 }
 
-/// In-memory OAuth client override remembered between `UpsertMcpServer` and
-/// `StartMcpAuth` for Vault-backed servers (before tokens exist).
 #[derive(Clone, Default)]
 struct OAuthClientOverride {
     client_id: Option<String>,
@@ -124,8 +100,6 @@ struct VaultState {
     client: Option<Arc<VaultClient>>,
     disabled: bool,
     connections: Vec<VaultConnectionView>,
-    /// Per-server monotonic local revision, updated atomically under the same
-    /// mutex as `connections` whenever a connection changes config/account.
     config_revisions: HashMap<String, u64>,
 }
 
@@ -144,13 +118,9 @@ impl VaultState {
     }
 }
 
-/// How old the vault's connection list may be when a run starts before it's
-/// listed again (see [`McpServers::refresh_for_run`]).
 const RUN_REFRESH_AGE: Duration = Duration::from_secs(30);
-/// The longest a run waits for that listing.
 const RUN_REFRESH_WAIT: Duration = Duration::from_secs(3);
 
-/// Coordinator for managed external MCP servers across Local and Vault storage.
 pub struct McpServers {
     scope: WorkspaceScope,
     org_id: String,
@@ -165,41 +135,18 @@ pub struct McpServers {
     oauth_overrides: Mutex<HashMap<String, OAuthClientOverride>>,
     http: reqwest::Client,
     snapshot_tx: watch::Sender<McpServersSnapshot>,
-    /// When the vault's connections were last listed: a run on this device
-    /// lists them again once this is older than [`RUN_REFRESH_AGE`], so a
-    /// server added, removed or switched on another device reaches it.
     vault_listed_at: Mutex<Option<Instant>>,
-    /// One listing at a time for runs starting together.
     run_refresh: tokio::sync::Mutex<()>,
-    /// Failure backoff for `refresh_for_run` list/transport errors so repeated
-    /// queued runs don't each stall for `RUN_REFRESH_WAIT` while Vault is slow
-    /// or unreachable.
     vault_prefetch_backoff: Mutex<Option<Instant>>,
     vault_prefetch_failures: std::sync::atomic::AtomicU32,
-    /// Per-connection backoff for transient batch grant misses so a single
-    /// failing server does not get re-fetched on every run while healthy
-    /// servers remain immediately usable.
     vault_grant_backoff: Mutex<HashMap<String, (u32, Instant)>>,
-    /// Changes agents asked for, waiting for the person here (`requests`).
     requests: Mutex<Vec<zeron_proto::McpRequestView>>,
-    /// Those being answered now (`requests`).
     answering: Mutex<std::collections::HashSet<String>>,
-    /// This device's windows following the servers: who a request can ask.
     windows: Arc<std::sync::atomic::AtomicUsize>,
-    /// Shared upstream MCP client pool (lazily created once per engine).
     pool: std::sync::OnceLock<Arc<pool::McpClientPool>>,
 }
 
 impl McpServers {
-    /// Construct the MCP servers manager for `profile` + `data_dir`.
-    ///
-    /// - In [`WorkspaceScope::Local`], stores all servers in
-    ///   `{profile.store_root}/mcp-servers.json` and never talks to Vault.
-    /// - In [`WorkspaceScope::Synced`] / [`WorkspaceScope::Development`],
-    ///   stores stdio and `local_only` servers in
-    ///   `{data_dir}/mcp-local-servers.json` and configures a lazy laptop
-    ///   [`VaultClient`] when `edge` is provided (Cloud runners switch to their
-    ///   [`crate::runner::RunnerIdentity`] when [`Self::attach_auth`] runs).
     pub fn new(
         profile: &EngineProfile,
         data_dir: &Path,
@@ -267,8 +214,6 @@ impl McpServers {
         manager
     }
 
-    /// Construct a manager with an explicit [`VaultClient`] (for tests or
-    /// custom wiring).
     pub fn with_vault_client(
         profile: &EngineProfile,
         data_dir: &Path,
@@ -312,10 +257,6 @@ impl McpServers {
         manager
     }
 
-    /// Wire [`Auth`] once attached to [`crate::EngineCore`]: Cloud runners use
-    /// their enrolled [`crate::runner::RunnerIdentity`] for Vault grant signing;
-    /// signed-in desktop/headless runtimes ensure a laptop [`VaultClient`] is
-    /// configured and trigger a best-effort Vault refresh.
     pub fn attach_auth(self: &Arc<Self>, auth: Auth) {
         if self.scope == WorkspaceScope::Local {
             return;
@@ -370,21 +311,16 @@ impl McpServers {
         }
     }
 
-    /// Build the [`zeron_mcp::http::ExternalMcpProxy`] gateway backed by this
-    /// manager.
     pub fn gateway(self: &Arc<Self>) -> Arc<dyn zeron_mcp::http::ExternalMcpProxy> {
         Arc::new(McpGateway::new(self.clone()))
     }
 
-    /// Return (creating once) the engine-hosted [`pool::McpClientPool`] sharing
-    /// one upstream client per configured external MCP server.
     pub fn pool(self: &Arc<Self>) -> Arc<pool::McpClientPool> {
         self.pool
             .get_or_init(|| pool::McpClientPool::new(self))
             .clone()
     }
 
-    /// Trait-object handle to [`Self::pool`] for `zeron-mcp`.
     pub fn external_pool(self: &Arc<Self>) -> Arc<dyn zeron_mcp::ExternalMcpPool> {
         self.pool()
     }
@@ -393,9 +329,6 @@ impl McpServers {
         self.local_store.get(id)
     }
 
-    /// Current monotonic configuration revision for a local or Vault-backed
-    /// MCP server, used by [`pool::McpClientPool`] to verify session bindings
-    /// and detect races between connect and configuration edits.
     pub(super) fn config_revision(&self, id: &str) -> Option<u64> {
         if let Some(local) = self.local_store.get(id) {
             return Some(local.config_revision);
@@ -415,18 +348,14 @@ impl McpServers {
         }
     }
 
-    /// Subscribe to live [`McpServersSnapshot`] updates.
     pub fn watch_snapshot(&self) -> watch::Receiver<McpServersSnapshot> {
         self.snapshot_tx.subscribe()
     }
 
-    /// Current [`McpServersSnapshot`].
     pub fn snapshot(&self) -> McpServersSnapshot {
         self.build_snapshot()
     }
 
-    /// Cancel any pending interactive OAuth flows and close pooled MCP
-    /// sessions (including shared local stdio child processes) on shutdown.
     pub fn shutdown(&self) {
         self.oauth_flows.shutdown();
         if let Some(pool) = self.pool.get() {
@@ -460,13 +389,6 @@ impl McpServers {
         });
     }
 
-    /// Before a run: the vault's connections listed again if the last
-    /// listing is older than [`RUN_REFRESH_AGE`] (another device may have
-    /// added, removed or switched a server since), and any uncached ready
-    /// Vault connections batch-prefetched in ONE round trip (`grant_connections`)
-    /// so every MCP server is warm before the first call. Enforces ONE total
-    /// [`RUN_REFRESH_WAIT`] deadline including lock wait, coalesces concurrent
-    /// callers, and backs off repeated failures so queued runs launch promptly.
     pub async fn refresh_for_run(&self) {
         if self.vault_client_raw().is_none() {
             return;
@@ -569,8 +491,6 @@ impl McpServers {
                             if !unchanged {
                                 continue;
                             }
-                            // Back off transient per-connection misses independently
-                            // while preserving all successful grants in the batch.
                             let mut backoff = lock(&self.vault_grant_backoff);
                             let entry = backoff
                                 .entry(short.to_owned())
@@ -627,11 +547,6 @@ impl McpServers {
         Some(client.uncached_ids(ready_ids.iter().map(String::as_str)))
     }
 
-    /// Refresh Vault-backed MCP connections (best-effort when offline),
-    /// invalidating cached grants and pool sessions for any connection that
-    /// changed origin/URL/transport/auth/account/enabled state or Vault
-    /// `config_revision`, while preserving healthy sessions across ordinary
-    /// OAuth token refreshes, and republish the merged snapshot.
     pub async fn refresh(&self) -> McpServersSnapshot {
         let _ = self.refresh_inner().await;
         self.publish_snapshot()
@@ -664,11 +579,6 @@ impl McpServers {
                             match new_map.get(id) {
                                 None => changed_ids.push(id.clone()),
                                 Some(new) => {
-                                    // Ordinary OAuth token refreshes advance `generation`
-                                    // and `updated_at` while keeping `config_revision`
-                                    // constant, so healthy sessions are never retired by
-                                    // routine token renewal. Same-URL account replacement,
-                                    // config edits, or disconnect advance `config_revision`.
                                     let revision_changed =
                                         if old.config_revision > 0 || new.config_revision > 0 {
                                             old.config_revision != new.config_revision
@@ -756,7 +666,6 @@ impl McpServers {
             }
         }
 
-        // A service's accounts together, by their names.
         servers.sort_by(|a, b| {
             a.name
                 .to_ascii_lowercase()
@@ -829,11 +738,6 @@ impl McpServers {
             .cloned()
     }
 
-    /// Atomically verify `(config_revision, committed_failure_epoch)` under
-    /// `self.vault` + `vault.grant_state` before publishing `reauth_required`.
-    /// The negative cache barrier (eviction + per-ID epoch advance) was already
-    /// committed once inside `VaultClient`, so neither a delayed older batch
-    /// success nor an intervening reconnect can race status publication.
     fn mark_vault_reauth_required_if_current(
         &self,
         vault: &VaultClient,
@@ -868,7 +772,6 @@ impl McpServers {
         updated
     }
 
-    /// Resolve upstream URL and auth headers for [`McpGateway`] / [`pool::McpClientPool`].
     pub async fn resolve_upstream(
         &self,
         server_id: &str,
@@ -878,8 +781,6 @@ impl McpServers {
             .await
     }
 
-    /// Like [`Self::resolve_upstream`], passing `failed_generation` on a 401
-    /// retry so already-refreshed grants aren't refreshed twice.
     pub async fn resolve_upstream_with_generation(
         &self,
         server_id: &str,
@@ -945,9 +846,6 @@ impl McpServers {
                 .await
             {
                 Ok(grant) => {
-                    // Re-verify config revision, invalidation epoch, enabled state,
-                    // device authorization, and Vault account/config revision before
-                    // pairing `grant` with `config_revision`.
                     let (current_rev, current_conn, current_epoch) = {
                         let state = lock(&self.vault);
                         let rev = state.config_revision(short_id);
@@ -1026,19 +924,6 @@ impl McpServers {
         unreachable!("loop returns on resolve or retry exhaustion")
     }
 
-    /// Construct [`McpServer`] entries to stamp into `RunRequest.extra_mcp`
-    /// for an agent run, minting one narrowly scoped external-gateway [`Grant`]
-    /// per remote managed server so each native MCP attachment can reach ONLY
-    /// its own `/mcp/server/{id}` route (never `/mcp`, `/mcp/pool/*`, or any
-    /// other external server) and works over loopback TCP even on Unix CLI-only
-    /// runs.
-    ///
-    /// - Remote (`Http` / `Sse`) servers that are enabled and ready (`Connected`
-    ///   or `auth_kind == None`) get dual-transport configs pointing at the
-    ///   loopback MCP Gateway (`endpoint.server_url(&id)`) with a server-scoped
-    ///   bearer token AND fallback `mcp-proxy` stdio command.
-    /// - Local (`Stdio`) servers that are enabled get direct stdio configs.
-    /// - Never emits a server named `"zeron"`.
     pub fn extra_mcp_servers(
         &self,
         endpoint: Option<&zeron_mcp::http::McpHttpServer>,
@@ -1047,11 +932,6 @@ impl McpServers {
         self.build_extra_mcp_servers(endpoint, origin, true)
     }
 
-    /// Construct the exact same logical [`McpServer`] entries for digest
-    /// calculation (e.g. `expected_extra_mcp_key`) WITHOUT minting any grants.
-    /// Ephemeral gateway bearer tokens are replaced by an empty placeholder
-    /// (which `extra_mcp_digest` ignores), so warm-start and parked-session
-    /// digests match the stamped run identically.
     pub fn extra_mcp_server_descriptors(
         &self,
         endpoint: Option<&zeron_mcp::http::McpHttpServer>,
@@ -1073,7 +953,6 @@ impl McpServers {
         let proxy_cmd = crate::managed::mcp_executable()
             .and_then(|p| p.to_str().map(str::to_owned))
             .unwrap_or_default();
-        // Each by the name agents know it by (`linear_work`), reached by its id.
         let agent_names: HashMap<String, String> = self
             .build_snapshot()
             .servers
@@ -1121,7 +1000,6 @@ impl McpServers {
                 }
             };
 
-        // 1. Vault-backed remote servers (always HTTP/SSE).
         let vault_views: Vec<McpServerView> = {
             let state = lock(&self.vault);
             if state.client.is_some() && !state.disabled {
@@ -1150,7 +1028,6 @@ impl McpServers {
             }
         }
 
-        // 2. Local servers (both Stdio and local-only Http/Sse).
         for server in self.local_store.list_raw() {
             if !server.enabled {
                 continue;
@@ -1190,9 +1067,6 @@ impl McpServers {
         }
 
         if mint_grants {
-            // What each run gets, and what it can't (no endpoint or origin: a
-            // remote server can't reach its gateway), so a missing tool is
-            // explained in the log.
             let names: Vec<&str> = out.iter().map(|s| s.name.as_str()).collect();
             tracing::info!(
                 servers = ?names,
@@ -1204,7 +1078,6 @@ impl McpServers {
         (out, grants)
     }
 
-    /// Dispatch any of the 10 managed MCP server RPC methods.
     pub async fn handle_rpc(
         self: &Arc<Self>,
         method: &str,
@@ -1299,8 +1172,6 @@ impl McpServers {
         }
     }
 
-    /// The snapshot, followed by `caller`; this device's own window counted
-    /// while it does (it's whom a request asks).
     fn watch_stream(&self, caller: zeron_rpc::Caller) -> BoxStream<'static, Value> {
         let rx = self.snapshot_tx.subscribe();
         let window = caller.is_local().then(|| Window::open(&self.windows));
@@ -1317,7 +1188,6 @@ impl McpServers {
         ))
     }
 
-    /// Create or update an MCP server in Vault or Local storage.
     pub async fn upsert_server(
         &self,
         req: UpsertMcpServerRequest,
@@ -1396,8 +1266,6 @@ impl McpServers {
                     return Err("MCP server URL must use http:// or https://".into());
                 }
 
-                // Moved to another origin: a sign-in under way was to the old
-                // one, as was the app (client) the person gave for it.
                 let was = self
                     .get_vault_cached(&id)
                     .map(|c| c.url)
@@ -1407,8 +1275,6 @@ impl McpServers {
                     lock(&self.oauth_overrides).remove(&id);
                 }
 
-                // Decide storage: Vault when available, not marked local_only,
-                // and URL is HTTPS (Vault rejects non-HTTPS URLs).
                 let vault = if !req.local_only && scheme == "https" {
                     self.vault_client()
                 } else {
@@ -1418,15 +1284,12 @@ impl McpServers {
                 if let Some(vault) = vault {
                     self.upsert_vault_server(&vault, &id, name, &raw_url, req)
                         .await?;
-                    // If the server previously lived in local_store, remove the local copy.
                     let _ = self.local_store.delete(&id);
                     self.invalidate_pool_server(&id);
                     return Ok(self.publish_snapshot());
                 }
 
                 self.upsert_local_remote_server(&id, name, &raw_url, req)?;
-                // If it previously lived in Vault and caller switched it to local_only,
-                // remove from Vault best-effort.
                 if let Some(vault) = self.vault_client()
                     && self.get_vault_cached(&id).is_some()
                 {
@@ -1458,7 +1321,6 @@ impl McpServers {
             McpAuthKind::Bearer | McpAuthKind::Headers => "headers",
         };
 
-        // Remember custom OAuth client overrides for a subsequent StartMcpAuth.
         if req.auth_kind == McpAuthKind::OAuth {
             let has_override = req.oauth_client_id.as_deref().is_some_and(|s| !s.trim().is_empty())
                 || req.oauth_client_secret.as_deref().is_some_and(|s| !s.is_empty())
@@ -1479,9 +1341,6 @@ impl McpServers {
 
         let new_material = build_vault_static_material(&req)?;
 
-        // Vault PUT clears stored envelope when `material` is omitted. If we
-        // are updating an existing Vault server with the same authKind and no
-        // new credentials were provided, use PATCH to preserve existing tokens!
         if let Some(existing) = self.get_vault_cached(id)
             && existing.auth_kind == target_vault_auth_kind
             && new_material.is_none()
@@ -1552,8 +1411,6 @@ impl McpServers {
     ) -> Result<(), String> {
         let label = requested_account_label(&req)?;
         let existing = self.local_store.get(id);
-        // (What it was given is for where it was: moved to another origin,
-        // it's asked for again.)
         let same_place = existing.as_ref().is_some_and(|e| {
             let origin = e.url.as_deref().and_then(gateway::url_origin);
             origin.is_some() && origin == gateway::url_origin(url)
@@ -1648,7 +1505,6 @@ impl McpServers {
             oauth_client_secret,
             oauth_scopes,
             enabled,
-            // (The person's name for the account: kept whatever its sign-in.)
             account_label: match label {
                 Some(set) => set,
                 None => existing.as_ref().and_then(|e| e.account_label.clone()),
@@ -1715,7 +1571,6 @@ impl McpServers {
         Err("could not allocate a unique MCP server id".into())
     }
 
-    /// Enable or disable an MCP server by id.
     pub async fn set_server_enabled(
         &self,
         id: &str,
@@ -1743,7 +1598,6 @@ impl McpServers {
         Err(format!("MCP server '{id}' not found"))
     }
 
-    /// Delete an MCP server by id.
     pub async fn delete_server(&self, id: &str) -> Result<McpServersSnapshot, String> {
         let id = strip_mcp_prefix(id.trim());
         self.oauth_flows.cancel_for_server(id);
@@ -1772,7 +1626,6 @@ impl McpServers {
         Ok(self.publish_snapshot())
     }
 
-    /// Disconnect stored credentials for an MCP server while keeping its config.
     pub async fn disconnect_auth(&self, id: &str) -> Result<McpServersSnapshot, String> {
         let id = strip_mcp_prefix(id.trim());
         self.oauth_flows.cancel_for_server(id);
@@ -1791,7 +1644,6 @@ impl McpServers {
         Err(format!("MCP server '{id}' not found"))
     }
 
-    /// Start an interactive OAuth 2.1 + PKCE + DCR flow for server `req.id`.
     pub async fn start_auth(
         self: &Arc<Self>,
         req: StartMcpAuthRequest,
@@ -1957,7 +1809,6 @@ impl McpServers {
     }
 }
 
-/// A window of this device's following the servers, while it does.
 struct Window(Arc<std::sync::atomic::AtomicUsize>);
 
 impl Window {
@@ -1973,10 +1824,6 @@ impl Drop for Window {
     }
 }
 
-/// The snapshot as `caller` may have it. This device's own app sees it
-/// whole. An agent or another device sees where a server is, never a key
-/// its address or its command's arguments may hold; and another device none
-/// of what agents asked for here, which only a window here answers.
 fn shown_to(caller: &zeron_rpc::Caller, mut snapshot: McpServersSnapshot) -> McpServersSnapshot {
     if caller.is_local() {
         return snapshot;
@@ -2109,8 +1956,6 @@ fn validate_server_id(id: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// `input` as a part of an agent-facing server name: lower-case ASCII
-/// letters and digits, `_` between words, at most `max` long.
 fn agent_slug(input: &str, max: usize) -> String {
     let mut out = String::new();
     for ch in input.chars() {
@@ -2128,12 +1973,6 @@ fn agent_slug(input: &str, max: usize) -> String {
     out
 }
 
-/// Each server's `agent_name`, the name agents see it by, from the list as
-/// sorted (a service's accounts together). A service is a preset's, else a
-/// name's: two custom servers of one name are two accounts of it. One
-/// account goes by the service's name (`linear`); several by it and each's
-/// account name (`linear_work`), or its place among them when it has none
-/// (`linear_2`). Never `zeron` (Zeron's own server), never two alike.
 fn assign_agent_names(servers: &mut [McpServerView]) {
     const SERVICE_MAX: usize = 20;
     let service = |v: &McpServerView| {
@@ -2193,8 +2032,6 @@ fn assign_agent_names(servers: &mut [McpServerView]) {
     }
 }
 
-/// The account name a request asks for: `None` to keep the one there is,
-/// `Some(None)` to clear it, `Some(Some(name))` to set it.
 fn requested_account_label(req: &UpsertMcpServerRequest) -> Result<Option<Option<String>>, String> {
     let Some(raw) = req.account_label.as_deref() else {
         return Ok(None);
@@ -2285,7 +2122,6 @@ mod tests {
         assert!(!rx.borrow().vault_available);
         assert_eq!(rx.borrow().presets.len(), 10);
 
-        // Upsert bearer remote server via RPC
         let reply = mgr
             .handle_rpc(
                 methods::UPSERT_MCP_SERVER,
@@ -2309,14 +2145,11 @@ mod tests {
         assert_eq!(view.id, "linear");
         assert_eq!(view.status, McpServerStatus::Connected);
         assert_eq!(view.header_keys, vec!["Authorization".to_owned()]);
-        // Never leak bearer token in serialized snapshot
         assert!(!serde_json::to_string(&snap).unwrap().contains("lin_secret_tok"));
 
-        // Watch notified
         rx.changed().await.unwrap();
         assert_eq!(rx.borrow().servers.len(), 1);
 
-        // Disable
         let _ = mgr
             .handle_rpc(
                 methods::SET_MCP_SERVER_ENABLED,
@@ -2326,7 +2159,6 @@ mod tests {
             .unwrap();
         assert_eq!(mgr.snapshot().servers[0].status, McpServerStatus::Disabled);
 
-        // Disconnect auth
         let _ = mgr
             .handle_rpc(
                 methods::SET_MCP_SERVER_ENABLED,
@@ -2343,7 +2175,6 @@ mod tests {
             .unwrap();
         assert_eq!(mgr.snapshot().servers[0].status, McpServerStatus::NeedsAuth);
 
-        // Delete
         let _ = mgr
             .handle_rpc(
                 methods::DELETE_MCP_SERVER,
@@ -2353,7 +2184,6 @@ mod tests {
             .unwrap();
         assert!(mgr.snapshot().servers.is_empty());
 
-        // Reject reserved "zeron" id
         let err = mgr
             .handle_rpc(
                 methods::UPSERT_MCP_SERVER,
@@ -2373,7 +2203,6 @@ mod tests {
     async fn extra_mcp_servers_stamps_dual_transport_remote_and_stdio_and_skips_unready() {
         let (_dir, mgr) = local_manager();
 
-        // 1. Enabled connected remote (no-auth)
         mgr.upsert_server(UpsertMcpServerRequest {
             id: Some("context7".into()),
             name: "Context7".into(),
@@ -2385,7 +2214,6 @@ mod tests {
         .await
         .unwrap();
 
-        // 2. Enabled OAuth remote WITHOUT tokens yet -> should be skipped
         mgr.upsert_server(UpsertMcpServerRequest {
             id: Some("slack".into()),
             name: "Slack".into(),
@@ -2397,7 +2225,6 @@ mod tests {
         .await
         .unwrap();
 
-        // 3. Disabled remote -> should be skipped
         mgr.upsert_server(UpsertMcpServerRequest {
             id: Some("disabled-srv".into()),
             name: "Disabled".into(),
@@ -2410,7 +2237,6 @@ mod tests {
         .await
         .unwrap();
 
-        // 4. Enabled stdio server -> direct stdio config
         mgr.upsert_server(UpsertMcpServerRequest {
             id: Some("local-tool".into()),
             name: "Local Tool".into(),
@@ -2461,7 +2287,6 @@ mod tests {
         );
         assert_eq!(remote.args, vec![crate::sessions::MCP_PROXY_SUBCOMMAND.to_owned()]);
 
-        // (By its name, as agents see it: "Local Tool".)
         let stdio = extra.iter().find(|s| s.name == "local_tool").unwrap();
         assert!(stdio.http.is_none());
         assert_eq!(stdio.command, "/usr/bin/my-mcp");
@@ -2516,8 +2341,6 @@ mod tests {
         Some((path, headers))
     }
 
-    /// A server's credentials go to its own origin: not on a redirect off
-    /// it, nor to where it's moved.
     #[tokio::test]
     async fn credentials_stay_with_the_server_they_were_given_for() {
         let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
@@ -2572,11 +2395,9 @@ mod tests {
                 .as_u16()
         };
         assert_eq!(send().await, 307, "the redirect off it is answered, not followed");
-        // One on its own origin is, with its key.
         mgr.upsert_server(upsert(format!("{base}/mcp"), BTreeMap::new())).await.unwrap();
         assert_eq!(send().await, 200);
         assert_eq!(*seen.lock().unwrap(), [format!("{base}/away the-key"), format!("{base}/mcp the-key"), format!("{base}/mcp/ the-key")]);
-        // Moved: the key isn't sent there, its name and state are kept.
         mgr.set_server_enabled("keyed", false).await.unwrap();
         mgr.upsert_server(upsert(format!("{other}/moved"), BTreeMap::new())).await.unwrap();
         let stored = mgr.local_store.get("keyed").unwrap();
@@ -2668,7 +2489,6 @@ mod tests {
         })
         .await
         .unwrap();
-        // Seed a non-expiring (by clock) but upstream-rejected access token + refresh token
         mgr.local_store
             .set_oauth_tokens(
                 "mock-oauth",
@@ -2689,7 +2509,6 @@ mod tests {
 
         let gateway = mgr.gateway();
 
-        // 1. JSON POST: hits stale token -> 401 -> refreshes once -> retries -> 200 OK
         let mut headers = hyper::HeaderMap::new();
         headers.insert("content-type", "application/json".parse().unwrap());
         headers.insert("accept", "application/json".parse().unwrap());
@@ -2712,7 +2531,6 @@ mod tests {
         assert_eq!(refresh_calls.load(Ordering::SeqCst), 1);
         assert_eq!(mcp_calls.load(Ordering::SeqCst), 2);
 
-        // 2. SSE GET: uses refreshed token directly (no extra refresh) and streams SSE
         let mut sse_headers = hyper::HeaderMap::new();
         sse_headers.insert("accept", "text/event-stream".parse().unwrap());
         let sse_resp = gateway
@@ -2734,7 +2552,6 @@ mod tests {
         assert_eq!(refresh_calls.load(Ordering::SeqCst), 1);
         assert_eq!(mcp_calls.load(Ordering::SeqCst), 3);
 
-        // Also verify real HTTP routing through McpHttpServer::bind_with_external
         let factory: ToolsFactory = Arc::new(|origin| {
             let client = zeron_rpc::memory_client(Arc::new(NoopRpc));
             Arc::new(zeron_mcp::Tools::new(Arc::new(
@@ -2750,7 +2567,6 @@ mod tests {
             .unwrap();
         let client = reqwest::Client::new();
 
-        // Missing grant token -> 401
         let unauth = client
             .post(ep.server_url("mock-oauth"))
             .header("content-type", "application/json")
@@ -2760,7 +2576,6 @@ mod tests {
             .unwrap();
         assert_eq!(unauth.status(), reqwest::StatusCode::UNAUTHORIZED);
 
-        // General run grant -> 403 on external gateway
         let general_refused = client
             .post(ep.server_url("mock-oauth"))
             .bearer_auth(run_grant.token())
@@ -2771,7 +2586,6 @@ mod tests {
             .unwrap();
         assert_eq!(general_refused.status(), reqwest::StatusCode::FORBIDDEN);
 
-        // Server-scoped gateway grant token -> proxied through McpGateway -> upstream 200 OK
         let ok = client
             .post(ep.server_url("mock-oauth"))
             .bearer_auth(scoped_grant.token())
@@ -2789,7 +2603,6 @@ mod tests {
         let ok_text = ok.text().await.unwrap();
         assert!(ok_text.contains("\"tools\":[]"));
 
-        // Also verify watch stream emits initial snapshot
         let RpcReply::Stream(mut stream) = mgr
             .handle_rpc(methods::WATCH_MCP_SERVERS, serde_json::json!({}))
             .await
@@ -2985,7 +2798,6 @@ mod tests {
         assert!(mgr.snapshot().vault_available);
         assert_eq!(mgr.snapshot().storage, McpStorage::Vault);
 
-        // 1. Create bearer server -> PUT to Vault
         mgr.upsert_server(UpsertMcpServerRequest {
             id: Some("linear".into()),
             name: "Linear".into(),
@@ -3000,7 +2812,6 @@ mod tests {
         .unwrap();
         assert_eq!(put_count.load(Ordering::SeqCst), 1);
 
-        // 2. Rename without re-sending bearer token -> PATCH (preserves stored Vault material!)
         mgr.upsert_server(UpsertMcpServerRequest {
             id: Some("linear".into()),
             name: "Linear Prod".into(),
@@ -3017,7 +2828,6 @@ mod tests {
         assert_eq!(patch_count.load(Ordering::SeqCst), 1);
         assert_eq!(mgr.snapshot().servers[0].name, "Linear Prod");
 
-        // 3. Resolve upstream -> lazily enrolls laptop Ed25519 key + verifies Ed25519 grant signature
         let upstream = mgr.resolve_upstream("linear", false).await.unwrap();
         assert_eq!(upstream.url, "https://mcp.linear.app/mcp");
         assert_eq!(
@@ -3091,9 +2901,6 @@ mod tests {
         assert!(names.iter().all(|(_, n)| n.len() <= MAX_AGENT_NAME_LEN && !n.is_empty()));
     }
 
-    /// An account's name is the person's: kept through updates that don't
-    /// name it and through a change of sign-in, cleared only when asked, and
-    /// what agents tell two accounts apart by.
     #[tokio::test]
     async fn account_names_are_kept_and_tell_accounts_apart() {
         let (_dir, mgr) = local_manager();
@@ -3114,25 +2921,21 @@ mod tests {
             mgr.snapshot().servers.into_iter().find(|s| s.id == id).map(|s| s.agent_name).unwrap()
         };
 
-        // The first account: its service's name.
         mgr.upsert_server(linear(None, None)).await.unwrap();
         assert_eq!(agent_of(&mgr, "linear"), "linear");
 
-        // Another, named, and the first named too: each by its own.
         mgr.upsert_server(linear(Some("linear"), Some(" Work "))).await.unwrap();
         mgr.upsert_server(linear(None, Some("Personal"))).await.unwrap();
         assert_eq!(label_of(&mgr, "linear").as_deref(), Some("Work"));
         assert_eq!(agent_of(&mgr, "linear"), "linear_work");
         assert_eq!(agent_of(&mgr, "linear-2"), "linear_personal");
 
-        // An update that doesn't name it keeps the name, even with a new sign-in.
         let mut keyed = linear(Some("linear"), None);
         keyed.auth_kind = McpAuthKind::Bearer;
         keyed.bearer_token = Some("tok".into());
         mgr.upsert_server(keyed).await.unwrap();
         assert_eq!(label_of(&mgr, "linear").as_deref(), Some("Work"));
 
-        // Cleared when asked; refused when it can't be a name.
         let mut cleared = linear(Some("linear-2"), Some(""));
         cleared.enabled = Some(true);
         mgr.upsert_server(cleared).await.unwrap();
@@ -3140,7 +2943,6 @@ mod tests {
         assert!(mgr.upsert_server(linear(Some("linear-2"), Some("two\nlines"))).await.is_err());
         assert!(mgr.upsert_server(linear(Some("linear-2"), Some(&"x".repeat(41)))).await.is_err());
 
-        // A run gets each account by the name agents know it by, reached by its id.
         let factory: ToolsFactory = Arc::new(|origin| {
             let client = zeron_rpc::memory_client(Arc::new(NoopRpc));
             Arc::new(zeron_mcp::Tools::new(Arc::new(
@@ -3154,16 +2956,12 @@ mod tests {
         let route = |name: &str| {
             extra.iter().find(|s| s.name == name).and_then(|s| s.http.as_ref()).map(|h| h.url.clone())
         };
-        // (The keyed one has no key stored in this local test: only Personal is ready.)
         assert_eq!(route("linear_personal"), Some(ep.server_url("linear-2")));
     }
 
-    /// A run lists the vault's servers again once its list is stale, and only
-    /// then: a server connected on another device reaches this one's runs.
     #[tokio::test]
     async fn runs_relist_the_vaults_servers_once_stale() {
         let lists = Arc::new(AtomicUsize::new(0));
-        // The vault's servers: Linear, then Context7 too (added elsewhere).
         let with_context7 = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
@@ -3222,19 +3020,16 @@ mod tests {
             out
         };
 
-        // A run with no list yet: listed (the start's own listing may be it).
         mgr.refresh_for_run().await;
         assert_eq!(names(&mgr), ["linear"]);
         let listed = lists.load(Ordering::SeqCst);
         assert!(listed >= 1);
 
-        // Another run within the age: no listing.
         with_context7.store(true, Ordering::SeqCst);
         mgr.refresh_for_run().await;
         assert_eq!(lists.load(Ordering::SeqCst), listed);
         assert_eq!(names(&mgr), ["linear"]);
 
-        // Past the age: listed again, and Context7 (added elsewhere) is there.
         *lock(&mgr.vault_listed_at) = Some(Instant::now() - RUN_REFRESH_AGE - Duration::from_secs(1));
         mgr.refresh_for_run().await;
         assert_eq!(lists.load(Ordering::SeqCst), listed + 1);
@@ -3243,9 +3038,6 @@ mod tests {
         server_task.abort();
     }
 
-    /// Finding #6: invalidating a Vault grant while a single-grant fetch is in
-    /// flight must never resurrect the stale grant into cache or return it to
-    /// the caller.
     #[tokio::test]
     async fn vault_invalidation_mid_grant_never_resurrects_or_returns_stale_grant() {
         let entered = Arc::new(tokio::sync::Notify::new());
@@ -3318,7 +3110,6 @@ mod tests {
                 .await
         });
 
-        // Wait until attempt 1 is in flight at the mock Vault, invalidate, then release.
         entered.notified().await;
         vault.invalidate_grant("linear");
         release.notify_one();
@@ -3330,19 +3121,15 @@ mod tests {
             Some("Bearer fresh-token")
         );
         assert_eq!(grant_calls.load(Ordering::SeqCst), 2);
-        // Cached grant must also be the fresh generation, never the invalidated one.
         let cached = vault.cached_grant("linear").expect("fresh grant cached");
         assert_eq!(cached.generation, 2);
 
         server_task.abort();
     }
 
-    /// Finding #7: removing this laptop from `authorizedDevices` or bumping
-    /// `generation` on a same-label update must invalidate cached grants and
-    /// refuse returning stale credentials.
     #[tokio::test]
     async fn vault_device_deauthorization_and_generation_change_invalidate_cached_grant() {
-        let mode = Arc::new(AtomicUsize::new(0)); // 0=auth gen1, 1=auth gen2, 2=deauthorized gen2
+        let mode = Arc::new(AtomicUsize::new(0));
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
         let mode_s = mode.clone();
@@ -3427,7 +3214,6 @@ mod tests {
             Some("Bearer tok-g1")
         );
 
-        // Same accountLabel, same updatedAt, same url, bumped generation -> must invalidate & refetch.
         mode.store(1, Ordering::SeqCst);
         mgr.refresh().await;
         assert!(
@@ -3441,7 +3227,6 @@ mod tests {
             Some("Bearer tok-g2")
         );
 
-        // Remove this laptop from authorizedDevices while keeping enabled=true, status=connected, same label & updatedAt.
         mode.store(2, Ordering::SeqCst);
         mgr.refresh().await;
         assert!(
@@ -3457,9 +3242,6 @@ mod tests {
         server_task.abort();
     }
 
-    /// Finding #8: if a server's URL/config changes while the native gateway is
-    /// handling an upstream 401 refresh, the gateway must abort with a
-    /// configuration-change error instead of replaying the request to the new URL.
     #[tokio::test]
     async fn gateway_401_retry_rejects_redirect_after_connection_target_change() {
         let orig_calls = Arc::new(AtomicUsize::new(0));
@@ -3549,7 +3331,6 @@ mod tests {
             .await
         });
 
-        // Wait until the 401 refresh is in progress, then move the server URL to /moved.
         refresh_entered.notified().await;
         mgr.local_store
             .upsert(local_store::LocalMcpServer {
@@ -3584,9 +3365,6 @@ mod tests {
         server_task.abort();
     }
 
-    /// Finding #29: an HTTP-200 Vault batch with one healthy grant and one
-    /// transient failure must keep the healthy server cached and back off ONLY
-    /// the transiently failing connection.
     #[tokio::test]
     async fn vault_partial_batch_failure_backs_off_only_failing_connection() {
         let batch_calls = Arc::new(AtomicUsize::new(0));
@@ -3687,7 +3465,6 @@ mod tests {
         assert!(vault.cached_grant("healthy").is_some(), "healthy grant stays cached");
         assert!(vault.cached_grant("flaky").is_none());
 
-        // Subsequent queued run immediately after must NOT repeat the batch for `flaky`.
         mgr.refresh_for_run().await;
         assert_eq!(
             batch_calls.load(Ordering::SeqCst),
@@ -3698,15 +3475,10 @@ mod tests {
         server_task.abort();
     }
 
-    /// Findings #7–8: a Vault 401 retry must abort when `configRevision` changed
-    /// (same-URL account replacement before the next list refresh), while an
-    /// ordinary OAuth token refresh keeps `configRevision` constant so both
-    /// 401 retry and subsequent list refreshes preserve the healthy session.
     #[tokio::test]
     async fn vault_config_revision_blocks_same_url_account_replacement_and_preserves_oauth_refresh() {
         use zeron_mcp::http::{ExternalMcpProxy as _, ExternalProxyRequest};
 
-        // Upstream MCP server returning 401 on `at-v1` and 200 on `at-v2` / `at-replaced`.
         let upstream_calls = Arc::new(AtomicUsize::new(0));
         let upstream_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let upstream_url = format!(
@@ -3733,9 +3505,6 @@ mod tests {
             }
         });
 
-        // Mock Vault serving two connections at the SAME upstream URL:
-        // - `mcp:replaced`: 401 forceRefresh bumps BOTH generation (1->2) AND configRevision (1->2)
-        // - `mcp:refreshed`: 401 forceRefresh bumps generation (1->2) while keeping configRevision == 1
         let list_generation = Arc::new(std::sync::atomic::AtomicI64::new(1));
         let list_updated = Arc::new(std::sync::atomic::AtomicI64::new(1_700_000_000_000));
         let vault_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
@@ -3844,8 +3613,6 @@ mod tests {
         mgr.refresh().await;
         let gateway = gateway::McpGateway::new(mgr.clone());
 
-        // 1. Same-URL account replacement (configRevision 1 -> 2) MUST abort replay
-        //    even BEFORE the next list refresh, sending only the initial request.
         let err = gateway
             .forward(ExternalProxyRequest {
                 server_id: "replaced".into(),
@@ -3863,8 +3630,6 @@ mod tests {
             "must never replay body to replacement account at the same URL"
         );
 
-        // 2. Ordinary OAuth refresh (generation 1 -> 2, configRevision stays 1)
-        //    retries cleanly and succeeds.
         let rev_before = mgr.config_revision("refreshed").unwrap();
         let ok_resp = gateway
             .forward(ExternalProxyRequest {
@@ -3878,9 +3643,6 @@ mod tests {
         assert_eq!(ok_resp.status, hyper::StatusCode::OK);
         assert_eq!(upstream_calls.load(Ordering::SeqCst), 3);
 
-        // 3. Subsequent Vault list observing the refreshed generation & updatedAt
-        //    (with unchanged configRevision == 1) must NOT bump local config_revision
-        //    or evict the refreshed grant.
         list_generation.store(2, Ordering::SeqCst);
         list_updated.store(1_700_000_005_000, Ordering::SeqCst);
         mgr.refresh().await;
@@ -3899,10 +3661,6 @@ mod tests {
         vault_task.abort();
     }
 
-    /// Finding #6: a genuine single-grant `needs_reconnect` must mark the server
-    /// `ReauthRequired` (without breaking its own epoch check), while a late
-    /// failure after a newer grant is cached must neither evict that grant nor
-    /// overwrite `Connected` with `ReauthRequired`.
     #[tokio::test]
     async fn vault_needs_reconnect_marks_reauth_and_ignores_stale_failure_after_newer_grant() {
         let return_reauth = Arc::new(std::sync::atomic::AtomicBool::new(true));
@@ -3992,15 +3750,11 @@ mod tests {
         let mgr = McpServers::with_vault_client(&profile, dir.path(), "dev-1", Some(vault.clone()));
         mgr.refresh().await;
 
-        // 1. Genuine single-grant `needs_reconnect` MUST mark status `ReauthRequired`.
         let err = mgr.resolve_upstream("svc", false).await.unwrap_err();
         assert!(err.contains("revoked"), "{err}");
         let view = mgr.snapshot().servers.into_iter().find(|s| s.id == "svc").unwrap();
         assert_eq!(view.status, McpServerStatus::ReauthRequired);
 
-        // 2. Reconnect succeeds with a fresh grant (`generation: 2`), then a stale
-        //    failure barrier captured before the newer grant MUST NOT evict it or
-        //    mark the server `ReauthRequired`.
         return_reauth.store(false, Ordering::SeqCst);
         let stale_rev = mgr.config_revision("svc").unwrap();
         let (stale_ep, stale_gen) = vault.failure_guard_snapshot("svc");
@@ -4033,10 +3787,6 @@ mod tests {
         server_task.abort();
     }
 
-    /// Finding #6 (Round 4): a delayed batch `grant_connections` success started
-    /// before a single-grant `needs_reconnect` failure MUST NOT repopulate the
-    /// grant cache after the failure barrier is committed and `ReauthRequired`
-    /// is published.
     #[tokio::test]
     async fn delayed_batch_success_cannot_repopulate_cache_after_reconnect_failure() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -4091,10 +3841,6 @@ mod tests {
                             .to_string(),
                         )
                     } else if first.contains("/connections/grants") {
-                        // Send HTTP 200 headers immediately (so signing order
-                        // lock releases as on a real network), then hold the
-                        // JSON body until the single-grant `needs_reconnect`
-                        // failure has committed its barrier!
                         let body = serde_json::json!({
                             "grants": [{
                                 "id": "mcp:svc",
@@ -4155,21 +3901,17 @@ mod tests {
         let mgr = McpServers::with_vault_client(&profile, dir.path(), "dev-1", Some(vault.clone()));
         mgr.refresh().await;
 
-        // 1. Start a batch grant request (which blocks on the mock server).
         let vault_batch = vault.clone();
         let batch_handle =
             tokio::spawn(async move { vault_batch.grant_connections(&["svc".into()]).await });
         batch_started.notified().await;
 
-        // 2. While the batch is in flight, a single-grant lookup fails with
-        //    `needs_reconnect` -> commits failure barrier and publishes `ReauthRequired`.
         let err = mgr.resolve_upstream("svc", false).await.unwrap_err();
         assert!(err.contains("revoked"), "{err}");
         let view = mgr.snapshot().servers.into_iter().find(|s| s.id == "svc").unwrap();
         assert_eq!(view.status, McpServerStatus::ReauthRequired);
         assert!(vault.cached_grant("svc").is_none());
 
-        // 3. Release the delayed batch success; it MUST NOT repopulate the cache!
         release_batch.notify_one();
         let reply = batch_handle.await.unwrap().unwrap();
         assert!(

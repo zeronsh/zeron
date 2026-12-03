@@ -1,4 +1,3 @@
-//! Convert device-rate mono capture to the model's 16 kHz input on the worker.
 use anyhow::{Result, ensure};
 use rubato::{FftFixedInOut, Resampler};
 
@@ -20,8 +19,6 @@ pub(crate) fn for_model(samples: Vec<f32>, rate: u32) -> Result<Vec<f32>> {
     let mut output = resampler.output_buffer_allocate(true);
     let mut converted = Vec::with_capacity(length + delay + resampler.output_frames_max());
     let mut offset = 0;
-    // Zero padding also flushes the filter tail. Remove its delay so short
-    // utterances keep both their beginning and end and retain their duration.
     while converted.len() < length + delay {
         input[0].fill(0.0);
         let end = (offset + chunk).min(samples.len());
@@ -53,8 +50,6 @@ mod tests {
         for rate in [8_000, 16_000, 24_000, 44_100, 48_000, 96_000] {
             let converted = for_model(tone(rate, 1_000.0), rate).unwrap();
             assert_eq!(converted.len(), MODEL_RATE as usize, "{rate}");
-            // FFT filtering can leave a fractional-sample phase offset at
-            // noninteger ratios. Assert frequency and amplitude, not phase.
             let steady = &converted[1000..15000];
             let cycles = steady
                 .windows(2)

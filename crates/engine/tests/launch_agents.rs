@@ -1,12 +1,3 @@
-//! An engine that starts over chats whose agents were parked idle starts no
-//! agent for them: each is resumed when its next message comes (ademark A5,
-//! "seeded state, just launched, no agent running"). Only a turn that was
-//! cut off mid-way is real work, and that one is picked back up.
-//!
-//! The harness is a persistent agent per `run()` (a spawn): it answers a
-//! prompt and stays up, parked, for the next one; a prompt with `hold` stays
-//! in flight.
-
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -26,7 +17,6 @@ use zeron_proto::{
 #[derive(Default)]
 struct Ledger {
     spawns: AtomicUsize,
-    /// Each spawn: its chat's first prompt and its `resume`.
     runs: Mutex<Vec<(String, Option<String>)>>,
 }
 
@@ -182,7 +172,6 @@ async fn wait_for(mut predicate: impl FnMut() -> bool, what: &str) {
 
 const SEEDED: [&str; 5] = ["seed-0", "seed-1", "seed-2", "seed-3", "seed-4"];
 
-/// Five chats, each with a finished turn and its agent parked.
 async fn seed(core: &EngineCore, ledger: &Ledger) {
     for chat in SEEDED {
         core.sessions
@@ -206,7 +195,6 @@ async fn seed(core: &EngineCore, ledger: &Ledger) {
     );
 }
 
-/// Launch: recover, then three minutes with nothing sent.
 async fn launch(dir: &std::path::Path) -> (EngineCore, Arc<Ledger>) {
     let ledger = Arc::new(Ledger::default());
     let core = assemble(dir, &ledger);
@@ -215,7 +203,6 @@ async fn launch(dir: &std::path::Path) -> (EngineCore, Arc<Ledger>) {
     (core, ledger)
 }
 
-/// The next message, once launched: one agent, resuming the chat's session.
 async fn next_message_resumes(core: &EngineCore, ledger: &Ledger) {
     core.sessions
         .dispatch("seed-2", HarnessId::Mock, request("next message"), None)
@@ -263,17 +250,12 @@ async fn parked_agents_are_not_restarted_after_a_shutdown() {
 #[test]
 fn parked_agents_are_not_restarted_after_a_crash() {
     let tmp = tempfile::tempdir().unwrap();
-    // The engine dies with its agents parked: its runtime goes without a
-    // shutdown, as a kill -9 leaves it (journals open, nothing closed).
     let seeding = tokio::runtime::Runtime::new().unwrap();
     seeding.block_on(async {
         let ledger = Arc::new(Ledger::default());
         let core = assemble(tmp.path(), &ledger);
         seed(&core, &ledger).await;
-        // Let the debounced doc saves land, as minutes of rest would.
         tokio::time::sleep(Duration::from_millis(1500)).await;
-        // Gone without its shutdown (its data dir let go, as a dead
-        // process's is).
         drop(core);
     });
     seeding.shutdown_background();

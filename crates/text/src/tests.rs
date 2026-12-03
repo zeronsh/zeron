@@ -1,5 +1,3 @@
-//! Unit tests for the analysis internals (normalization, span repair, break mapping, tabs).
-
 use crate::analysis::{
     BRK_ALLOWED, BRK_MANDATORY, BRK_SOFT_HYPHEN, RawSeg, break_opportunities, normalize,
     repair_spans, segments,
@@ -18,7 +16,6 @@ fn ranges(spans: &[Span]) -> Vec<std::ops::Range<usize>> {
 
 #[test]
 fn normal_collapse_assigns_space_to_the_span_where_the_run_starts() {
-    // "ab" | "  " | "cd"
     let text = "ab  cd";
     let (out, spans) = normalize(
         text,
@@ -74,7 +71,6 @@ fn untouched_text_is_copied_verbatim() {
 fn repair_spans_makes_a_contiguous_cover() {
     let text = "héllo";
     assert!(repair_spans(text, &[span(0..6, 0)]).is_none());
-    // gap, overlap, mid-char end, short cover
     let fixed = repair_spans(text, &[span(1..2, 0), span(1..4, 1)]).unwrap();
     assert_eq!(ranges(&fixed), vec![0..3, 3..6]);
     let fixed = repair_spans(text, &[span(0..9, 0), span(9..12, 1)]).unwrap();
@@ -83,8 +79,6 @@ fn repair_spans_makes_a_contiguous_cover() {
 
 #[test]
 fn atomic_spans_map_breaks_back_through_u_fffc() {
-    // "go @al.ice now": the chip's internal '.' would otherwise be irrelevant, but its trailing
-    // text must not be separated from following closing punctuation.
     let text = "go @al.ice, now";
     let a = 3;
     let b = 10;
@@ -167,7 +161,6 @@ fn segments_split_hang_and_classify_breaks() {
                 end: shy_end,
                 brk: BRK_SOFT_HYPHEN
             },
-            // "bar " then "\t\n" folds into bar's hang
             RawSeg {
                 start: shy_end,
                 content_end: shy_end + 3,
@@ -188,10 +181,9 @@ fn segments_split_hang_and_classify_breaks() {
 
 #[test]
 fn tab_stops() {
-    // stop 20, tab_size 4 => half a space is 2.5
     assert_eq!(tab_advance(20.0, 0.0, 4), 20.0);
     assert_eq!(tab_advance(20.0, 5.0, 4), 15.0);
-    assert_eq!(tab_advance(20.0, 18.0, 4), 22.0); // 2 < 2.5: skip to the following stop
+    assert_eq!(tab_advance(20.0, 18.0, 4), 22.0);
     assert_eq!(tab_advance(20.0, 20.0, 4), 20.0);
     assert_eq!(tab_advance(0.0, 7.0, 0), 0.0);
 }
@@ -222,19 +214,15 @@ fn scripts(text: &str, foreign: impl Fn(char) -> bool) -> Vec<&str> {
 #[test]
 fn script_runs_resolve_neutrals_like_icu() {
     let none = |_| false;
-    // Single real script: one run, no work.
     assert_eq!(scripts("naïve café", none), ["naïve café"]);
-    // Neutrals join the run they follow; leading neutrals join the first real script.
     assert_eq!(
         scripts("\"abc русский\" def", none),
         ["\"abc ", "русский\" ", "def"]
     );
-    // A closing bracket takes its opening bracket's script.
     assert_eq!(
         scripts("abc (русский) def", none),
         ["abc (", "русский", ") def"]
     );
-    // Text in a fallback font ends the run: the quote after it starts fresh with `q`.
     let greek_foreign = |c: char| ('\u{370}'..='\u{3FF}').contains(&c);
     assert_eq!(scripts("λ \"qu Ελλ \"q", greek_foreign), ["λ \"qu Ελλ \"q"]);
 }
@@ -246,10 +234,8 @@ fn apple_quote_and_sa_tailoring() {
         break_opportunities(t, &[span(0..t.len(), 0)], WhiteSpace::Normal, out);
         out.iter().map(|b| b.0 as usize).collect::<Vec<_>>()
     };
-    // “ opens (no break after it), ” closes (break after it before a letter).
     let t = "a,“b”c";
     assert_eq!(brk(t, &mut out), vec![2, t.find('c').unwrap(), t.len()]);
-    // SA runs: dictionary breaks inside, ordinary rules at the edges (no break before `!`).
     let t = "ภาษาไทย!";
     let b = brk(t, &mut out);
     assert_eq!(b, vec![t.find('ไ').unwrap(), t.len()]);

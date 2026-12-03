@@ -35,8 +35,6 @@ if (process.argv[2] === 'server') {
     process.stdout.write(JSON.stringify({jsonrpc:'2.0', id:msg.id, result})+'\n');
   });
 } else {
-  // Pollute the host process env with unrelated secrets & sibling credentials
-  // to prove the bridge child environment allowlist strips all of them.
   process.env.SIBLING_GATEWAY_TOKEN = 'secret-sibling-token';
   process.env.ANTHROPIC_API_KEY = 'sk-ant-secret';
   process.env.ZERON_MCP_RUN_FILE = '/tmp/should-not-leak';
@@ -66,11 +64,8 @@ if (process.argv[2] === 'server') {
       writeFileSync(extPath, source, { mode: 0o600 });
 
       const { default: extension, loadPrivateConfig } = await import(pathToFileURL(extPath).href);
-      // Config file must be unlinked immediately on extension import before any turn runs.
       assert.equal(existsSync(cfgPath), false, 'private config file must be unlinked on module load');
 
-      // Finding #3 (Round 4): non-ENOENT unlink failure MUST fail attachment load
-      // rather than continuing with credentials left on disk; ENOENT is tolerated.
       if (idx === 1) {
         const stuckPath = join(dir, 'stuck-config.json');
         writeFileSync(stuckPath, JSON.stringify({ name: 'zeron', command: 'echo', args: [], env: {} }), { mode: 0o600 });
@@ -117,7 +112,6 @@ if (process.argv[2] === 'server') {
         await assert.rejects(waiting,/cancelled/);
         await assert.rejects(tool.execute('call',{mode:'crash'}),/exited/);
         assert.equal(handlers.message_end, undefined, "native RPC reports provider failures directly");
-        // Restarting the session must reuse in-memory config even though cfgPath is already unlinked.
         await handlers.session_start();
         assert.equal((await tools.zeron_whoami.execute('call',{})).content[0].text,chat);
       } finally { handlers.session_shutdown(); }

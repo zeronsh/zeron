@@ -1,15 +1,3 @@
-//! Mobile / thin-client Rust crash capture (`crates/client`, shared by iOS and
-//! Android via `zeron-mobile`):
-//! - Installs a process-wide Rust panic hook that spools scrubbed panic details
-//!   (`kind: "mobile_crash"`, `severity: "fatal"`, `source: "ios"|"android"|"other"`)
-//!   atomically into `<data_dir>/crash-reports/`.
-//! - Provides a one-shot startup uploader (`maybe_spawn_startup_upload`) that
-//!   checks synchronously for existing `.json` spool files and returns
-//!   immediately with **zero tasks, zero HTTP clients, and zero idle memory**
-//!   when no crashes are pending.
-//!
-//! Opt out with `ZERON_DISABLE_ERROR_REPORTING=1`. Disabled in `#[cfg(test)]`.
-
 use std::{
     backtrace::Backtrace,
     cell::Cell,
@@ -57,8 +45,6 @@ fn client_source() -> &'static str {
     }
 }
 
-/// Install the process-wide Rust panic hook for the shared mobile/thin client
-/// (idempotent). Spawns zero threads and allocates zero idle buffers.
 pub(crate) fn install_panic_hook(data_dir: &Path, device_id: &str) {
     if reporting_disabled() {
         return;
@@ -98,8 +84,6 @@ pub(crate) fn install_panic_hook(data_dir: &Path, device_id: &str) {
     }));
 }
 
-/// One-shot startup drain for `<data_dir>/crash-reports/*.json`.
-/// Returns immediately with zero tasks or allocations if no crash files exist.
 pub(crate) fn maybe_spawn_startup_upload(
     data_dir: PathBuf,
     edge_base: String,
@@ -165,7 +149,6 @@ async fn drain_spool_async(crash_dir: &Path, edge_base: &str, bearer: Option<&st
         return;
     }
 
-    // Ephemeral client with 0 idle pooled sockets: drops cleanly when done.
     let Ok(client) = reqwest::Client::builder()
         .timeout(UPLOAD_TIMEOUT)
         .pool_max_idle_per_host(0)

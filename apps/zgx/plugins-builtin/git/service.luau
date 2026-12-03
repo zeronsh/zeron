@@ -1,40 +1,13 @@
 --!strict
--- Git's service: run by Zeron's engine on each device that has the plugin,
--- with no window open. It is where a session's checkout is (this Mac, or a
--- devbox), and it does every piece of git work there with that device's
--- own `git` ("commands": ["git"]), for the plugin's windows on this device
--- or another of yours. Nothing here is Zeron's: it is git, asked plainly.
---
--- The work tree's state, as one id: a snapshot of every file in it (the
--- tracked ones and the new ones git doesn't ignore) written as a tree into
--- the repository's own objects, through an index of the plugin's own
--- (`GIT_INDEX_FILE`, beside the repository's, never the repository's
--- index). Diffs are between trees, so "what changed" is the same question
--- whatever it's measured from: the last commit (Working tree), where the
--- branch left its base (Branch), where a chat's turn started (Last turn),
--- or a commit's parent (History).
---
--- A failure is `error("<code>: <words>", 0)`: the window reads the code
--- (`not_a_repo`, `rejected`, `conflicts`, `dirty`, …) to say it plainly,
--- and git's own words where nothing better fits.
 
 local zeron = require("./zeron")("git")
 
--- Every run: git's words untranslated (they are read), no prompt for a
--- password (a push waits for none), and `status` taking no lock an agent's
--- git could trip over.
 local ENV = { LC_ALL = "C", GIT_TERMINAL_PROMPT = "0", GIT_OPTIONAL_LOCKS = "0" }
--- What git prints and the plugin reads: never its colours or a pager, and
--- no filesystem monitor a repository's config names. (Hooks are Zeron's
--- runner's to decide: a commit, merge or push in a chat's or project's
--- checkout runs its hooks, as git does for you; nothing else does.)
 local BASE = {
 	"-c", "core.quotepath=off", "-c", "color.ui=false", "-c", "core.pager=cat",
 	"-c", "core.fsmonitor=false",
 }
--- A file's diff is sent whole up to this; past it, cut (and said).
 local MAX_DIFF = 600 * 1024
--- The most files a list sends (a thousand reads; a vendored tree doesn't).
 local MAX_FILES = 5000
 
 local function merged(a: { [string]: string }, b: { [string]: string }?): { [string]: string }
@@ -47,7 +20,6 @@ end
 
 type Ran = { status: number, stdout: string, stderr: string }
 
--- `git -C cwd …`, as it ended.
 local function run(cwd: string, args: { string }, opts: { stdin: string?, timeout: number?, env: { [string]: string }? }?): Ran
 	local all = table.clone(BASE)
 	table.insert(all, 1, cwd)
@@ -59,7 +31,6 @@ local function run(cwd: string, args: { string }, opts: { stdin: string?, timeou
 	return zeron.run("git", all, { stdin = o.stdin, timeout = o.timeout or 30, env = merged(ENV, o.env) }):await()
 end
 
--- git's own words for a failure, on one line.
 local function said(r: Ran): string
 	local text = if r.stderr ~= "" then r.stderr else r.stdout
 	text = string.gsub(text, "^%s+", "")
@@ -67,8 +38,6 @@ local function said(r: Ran): string
 	return if text == "" then `git stopped ({r.status})` else text
 end
 
--- git's words as a person reads them: its first line that says something
--- (past "hint:" lines), without "fatal:"/"error:", a capital to start.
 local function first_line(words: string): string
 	for line in string.gmatch(words .. "\n", "([^\n]*)\n") do
 		local l = string.gsub(string.gsub(line, "^%s+", ""), "%s+$", "")
@@ -82,9 +51,6 @@ local function first_line(words: string): string
 	return words
 end
 
--- A failure of git's with the code the window has words for: a name git
--- doesn't know here, a folder it won't work in, a lock left behind; else
--- `git:` and its own first line.
 local function classified(words: string): string
 	if string.find(words, "not a git repository", 1, true) then
 		return "not_a_repo: " .. first_line(words)
@@ -105,7 +71,6 @@ local function classified(words: string): string
 	return "git: " .. first_line(words)
 end
 
--- `git -C cwd …`'s output, or a failure with a code.
 local function git(cwd: string, args: { string }, opts: any?): string
 	local r = run(cwd, args, opts)
 	if r.status == -1 then
@@ -123,8 +88,6 @@ local function trim(s: string): string
 	return (string.gsub(string.gsub(s, "^%s+", ""), "%s+$", ""))
 end
 
--- The folders git may work in: this device's chats' and projects'
--- (`zeron.folders`), asked again when one isn't among those last heard.
 local folders: { string } = {}
 local function among(cwd: string): boolean
 	for _, f in folders do
@@ -136,9 +99,6 @@ local function among(cwd: string): boolean
 	return false
 end
 
--- A checkout of this device's: a whole path, plainly written, in a chat's
--- folder or a project's. Never anywhere a caller names (a planted
--- repository's config would be git's to run).
 local function check_cwd(cwd: any): string
 	if type(cwd) ~= "string" or cwd == "" or string.sub(cwd, 1, 1) ~= "/" then
 		error("no_checkout: This chat has no folder to look in", 0)
@@ -158,7 +118,6 @@ local function check_cwd(cwd: any): string
 	return cwd
 end
 
--- An object id (a commit's or a tree's, as git printed it).
 local function check_oid(oid: any, what: string): string
 	if type(oid) ~= "string" or not string.match(oid, "^%x+$") or #oid < 4 or #oid > 64 then
 		error(`bad_ref: {what} isn't an object id`, 0)
@@ -166,8 +125,6 @@ local function check_oid(oid: any, what: string): string
 	return oid
 end
 
--- A revision a caller names (a branch to compare with): a ref's name or an
--- id, never an option.
 local function check_rev(rev: any, what: string): string
 	if type(rev) ~= "string" or rev == "" or #rev > 255 or string.sub(rev, 1, 1) == "-"
 		or string.find(rev, "[%c%s~^:?*%[\\]") or string.find(rev, "..", 1, true)
@@ -177,8 +134,6 @@ local function check_rev(rev: any, what: string): string
 	return rev
 end
 
--- One piece of work at a time per checkout: the plugin's index is one file,
--- and git's own writes take the repository's lock.
 local held: { [string]: boolean } = {}
 local function exclusive<T>(cwd: string, fn: () -> T): T
 	while held[cwd] do
@@ -193,8 +148,6 @@ local function exclusive<T>(cwd: string, fn: () -> T): T
 	return value
 end
 
--- What's known of a checkout and slow to ask: its git folder and the
--- empty tree's id (sha-1 and sha-256 repositories differ).
 type Known = { dir: string, empty: string, base: string?, base_at: number?, who: string?, urls: { [string]: string }? }
 local known: { [string]: Known } = {}
 local function repo(cwd: string): Known
@@ -209,7 +162,6 @@ local function repo(cwd: string): Known
 	return k
 end
 
--- Whether a revision names something here (one run for several).
 local function exists(cwd: string, names: { string }): { [string]: string }
 	local r = run(cwd, { "cat-file", "--batch-check" }, { stdin = table.concat(names, "\n") .. "\n" })
 	local out: { [string]: string } = {}
@@ -224,9 +176,6 @@ local function exists(cwd: string, names: { string }): { [string]: string }
 	return out
 end
 
--- The work tree as a tree: every file git would add, written into the
--- repository's objects through the plugin's own index (seeded from the
--- repository's, so only what changed is read again).
 local function snapshot(cwd: string, head: string?): string
 	local r = repo(cwd)
 	local index = r.dir .. "/zeron-git.index"
@@ -235,25 +184,18 @@ local function snapshot(cwd: string, head: string?): string
 		then run(cwd, { "read-tree", "--index-output=" .. index, "-m", head })
 		else { status = 1, stdout = "", stderr = "" }
 	if seeded.status ~= 0 then
-		-- (No commit yet, or the index mid-merge: from nothing, or the last
-		-- commit, read whole once.)
 		git(cwd, if head then { "read-tree", head } else { "read-tree", "--empty" }, { env = own })
 	end
 	git(cwd, { "add", "-A", "--", ":/" }, { env = own, timeout = 120 })
 	return trim(git(cwd, { "write-tree" }, { env = own }))
 end
 
--- Where the branch's base is: what origin calls its own head, else the
--- usual names. Asked once a minute at most.
 local function base_of(cwd: string): string?
 	local r = repo(cwd)
 	if r.base_at and os.time() - r.base_at < 60 then
 		return r.base
 	end
 	local base: string? = nil
-	-- origin's own head first, if the branch it names is still here (a
-	-- remote whose default was renamed and pruned leaves it naming none),
-	-- else the usual names.
 	local sym = run(cwd, { "symbolic-ref", "-q", "--short", "refs/remotes/origin/HEAD" })
 	local candidates = { "origin/main", "origin/master", "main", "master" }
 	if sym.status == 0 and trim(sym.stdout) ~= "" then
@@ -267,7 +209,6 @@ local function base_of(cwd: string): string?
 		end
 	end
 	r.base, r.base_at = base, os.time()
-	-- (Who commits here, and where each remote is, asked with it.)
 	r.who = trim(run(cwd, { "config", "--get", "user.name" }).stdout)
 	local urls: { [string]: string } = {}
 	for line in string.gmatch(run(cwd, { "remote", "-v" }).stdout, "[^\n]+") do
@@ -280,8 +221,6 @@ local function base_of(cwd: string): string?
 	return base
 end
 
--- A short checksum of text (what status said of the index): the window
--- asks for the files again when it moves.
 local function checksum(text: string): string
 	local h = 5381
 	for i = 1, #text do
@@ -290,11 +229,8 @@ local function checksum(text: string): string
 	return string.format("%08x%d", h, #text)
 end
 
--- -- status ---------------------------------------------------------------
-
 export type File = { path: string, old: string?, status: string, x: string?, y: string?, stage: string?, add: number?, del: number?, rev: string? }
 
--- `git status --porcelain=v2 -z`: the branch's lines and a file each.
 local function read_status(out: string): (any, { File })
 	local head: any = { ahead = 0, behind = 0 }
 	local files: { File } = {}
@@ -388,8 +324,6 @@ local function status_now(cwd: string): any
 	return head, files
 end
 
--- The branch's state, and the work tree's as one id (`tree`): the window
--- asks again for the files only when it moves.
 local function status(cwd: string): any
 	return exclusive(cwd, function(): any
 		local head, _files = status_now(cwd)
@@ -412,18 +346,14 @@ local function status(cwd: string): any
 		end
 		local remotes = run(cwd, { "remote" })
 		head.remote = string.match(remotes.stdout, "^([^\n]+)")
-		-- (The upstream's remote, else the first: where a push goes.)
 		local remote = (head.upstream and string.match(head.upstream, "^([^/]+)/")) or head.remote
 		head.remote_url = remote and (repo(cwd).urls or {})[remote] or nil
 		return head
 	end)
 end
 
--- -- what changed --------------------------------------------------------
-
 local STATUS_OF: { [string]: string } = { A = "added", D = "deleted", M = "modified", R = "renamed", C = "added", T = "modified", U = "conflict" }
 
--- `git diff --raw --numstat -z a b`: each file's status and its lines.
 local function read_diff(out: string): { File }
 	local parts = string.split(out, "\0")
 	local files: { File } = {}
@@ -434,7 +364,6 @@ local function read_diff(out: string): { File }
 		i += 1
 		if string.sub(p, 1, 1) == ":" then
 			local src, dst, letter = string.match(p, "^:%S+ %S+ (%x+) (%x+) (%a)")
-			-- (Its content's id: what it is now, or was, if it's gone.)
 			local rev = if dst and not string.match(dst, "^0+$") then dst else src
 			local f: File
 			if letter == "R" or letter == "C" then
@@ -449,7 +378,6 @@ local function read_diff(out: string): { File }
 			table.insert(files, f)
 			by_path[f.path] = f
 		elseif p ~= "" then
-			-- numstat: "add\tdel\tpath", or "add\tdel\t" then old, new.
 			local a, d, path = string.match(p, "^([%d%-]+)\t([%d%-]+)\t(.*)$")
 			if a then
 				if path == "" then
@@ -476,8 +404,6 @@ local function diff_files(cwd: string, a: string, b: string): { File }
 	return read_diff(out)
 end
 
--- The turns this device saw start, by chat: where each one's work tree
--- stood (kept on this device; the newest 200).
 local turns = zeron.store("turns", {})
 
 local function changes(args: any): any
@@ -490,7 +416,6 @@ local function changes(args: any): any
 		local from = head.oid or r.empty
 		local out: any = { scope = scope, b = tree, head = head }
 		if scope == "working" then
-			-- Each file's staging as status says, its lines as the trees do.
 			local lines = diff_files(cwd, from, tree)
 			local by_path: { [string]: File } = {}
 			for _, f in lines do
@@ -503,7 +428,6 @@ local function changes(args: any): any
 				if d and (d :: any).binary then
 					(f :: any).binary = true
 				end
-				-- (Its content and its staging: a file staged anew is a new row.)
 				f.rev = `{if d then d.rev or "" else ""}{f.x}{f.y}`
 				f.x, f.y = nil, nil
 			end
@@ -514,7 +438,6 @@ local function changes(args: any): any
 			if not base then
 				error("no_base: There's no branch to compare with", 0)
 			end
-			-- (One asked for that isn't here: said so, not as no history.)
 			if not exists(cwd, { base })[base] then
 				error(`no_ref: {base}`, 0)
 			end
@@ -554,11 +477,8 @@ local function changes(args: any): any
 	end)
 end
 
--- One file's patch between two trees (what `changes` said they were).
 local function diff(args: any): any
 	local cwd = check_cwd(args.cwd)
-	-- (`a` and `b` are ids `changes` gave; paths are the repository's own,
-	-- taken literally.)
 	local a, b = check_oid(args.a, "a"), check_oid(args.b, "b")
 	assert(type(args.path) == "string" and args.path ~= "", "diff needs a, b and path")
 	local paths = { args.path }
@@ -578,8 +498,6 @@ local function diff(args: any): any
 	return { text = text, cut = cut }
 end
 
--- -- history and branches ------------------------------------------------
-
 local SEP, END = "\x1f", "\x1e"
 
 local function history(args: any): any
@@ -590,8 +508,6 @@ local function history(args: any): any
 	if head.status ~= 0 then
 		return { commits = {}, more = false }
 	end
-	-- This branch, and where it goes and came from: its upstream and base;
-	-- or (`all`) every branch, remote and tag.
 	local refs = { "HEAD" }
 	if args.all then
 		refs = { "HEAD", "--branches", "--remotes", "--tags" }
@@ -608,8 +524,6 @@ local function history(args: any): any
 	local cmd = {
 		"log",
 		"--topo-order",
-		-- (Refs whole, so a local branch with a slash in its name is told
-		-- from a remote's: said back short, the remote ones listed.)
 		"--decorate=full",
 		`--format=%H{SEP}%P{SEP}%an{SEP}%ae{SEP}%at{SEP}%D{SEP}%s{END}`,
 		"-n",
@@ -617,9 +531,6 @@ local function history(args: any): any
 		"--skip",
 		tostring(skip),
 	}
-	-- A search: commits whose message says it, in any case. (Who made one,
-	-- and its id, the window matches among those it has: git's --author
-	-- and --grep together want both.)
 	local query = if type(args.query) == "string" then trim(args.query) else ""
 	if query ~= "" then
 		table.insert(cmd, "-i")
@@ -690,7 +601,6 @@ local function branches(args: any): any
 			subject = f[7],
 		})
 	end
-	-- A remote branch with a local one of its name is that one.
 	local out_list = {}
 	for _, b in list do
 		if b.remote then
@@ -705,10 +615,6 @@ local function branches(args: any): any
 	return { branches = out_list }
 end
 
--- One commit whole: its message's body, who made and committed it and
--- when, its parents, and what it adds and takes in lines.
--- `%D` as `--decorate=full` writes it, said as git's short names ("HEAD ->
--- main", "origin/main", "tag: v1"), and which of them are a remote's.
 short_refs = function(decorated: string): ({ string }, { string })
 	local refs, remotes = {}, {}
 	for name in string.gmatch(decorated, "[^,]+") do
@@ -765,8 +671,6 @@ local function commit_of(args: any): any
 	}
 end
 
--- -- doing things --------------------------------------------------------
-
 local function paths_of(args: any): { string }
 	local list = args.paths
 	assert(type(list) == "table" and #list > 0, "say which files")
@@ -816,8 +720,6 @@ local function unstage(args: any): any
 	end)
 end
 
--- Puts files back as the last commit has them: changes made to one it has,
--- and a new one gone. What the window confirmed first.
 local function discard(args: any): any
 	local cwd = check_cwd(args.cwd)
 	local wanted: { [string]: boolean } = {}
@@ -906,7 +808,6 @@ local function push(args: any): any
 		end
 		if r.status ~= 0 then
 			local words = said(r)
-			-- (`--porcelain` says a ref's fate on stdout, the hints on stderr.)
 			local all = r.stdout .. "\n" .. r.stderr
 			if string.find(all, "[rejected]", 1, true) or string.find(all, "non-fast-forward", 1, true) or string.find(all, "fetch first", 1, true) or string.find(all, "Updates were rejected", 1, true) then
 				error("rejected: " .. words, 0)
@@ -923,8 +824,6 @@ local function push(args: any): any
 	end)
 end
 
--- Pulls with a rebase (your commits on top of what arrived); a pull that
--- stops on conflicts is undone, so nothing is left half done.
 local function pull(args: any): any
 	local cwd = check_cwd(args.cwd)
 	return exclusive(cwd, function(): any
@@ -969,7 +868,6 @@ local function switch(args: any): any
 	if ok.status ~= 0 then
 		error(`bad_name: "{name}" can't be a branch's name`, 0)
 	end
-	-- (`start`: where a new branch starts, a commit; HEAD without one.)
 	local start = if type(args.start) == "string" and string.match(args.start, "^%x+$") then args.start else nil
 	return exclusive(cwd, function(): any
 		local cmd = if args.create then { "switch", "-c", name } else { "switch", name }
@@ -995,9 +893,6 @@ local function switch(args: any): any
 	end)
 end
 
--- A chat's turn started here (its window saw it go to work): where the
--- work tree stands now, for Last turn. A second word within a few seconds
--- for the same chat (another window, the same turn) keeps the first.
 local function turn_start(args: any): any
 	local cwd = check_cwd(args.cwd)
 	local chat = args.chat
@@ -1014,7 +909,6 @@ local function turn_start(args: any): any
 	end)
 	kept = table.clone(turns:get() or {})
 	kept[chat] = { cwd = cwd, tree = tree, at = now }
-	-- (The newest 200.)
 	local ids = {}
 	for id in kept do
 		table.insert(ids, id)
@@ -1031,9 +925,6 @@ local function turn_start(args: any): any
 	return kept[chat]
 end
 
--- What the branch adds over its base, in lines: the Branch scope's own
--- question (its base, the work tree as it stands), the files left out.
--- For the panel home's branch row. Nil totals: no base to measure from.
 local function branch_totals(args: any): any
 	local cwd = check_cwd(args.cwd)
 	return exclusive(cwd, function(): any
@@ -1058,32 +949,11 @@ local function branch_totals(args: any): any
 	end)
 end
 
--- -- watching -------------------------------------------------------------
---
--- A checkout a window shows is watched here, on its device: its work tree,
--- and what in its git folders says the branch, the index or a ref moved
--- (HEAD, index, refs, packed-refs; a linked worktree's own git folder and
--- the repository's shared one). A burst of changes that matters is told
--- once (`zeron.emit("changed", { cwds })`), and windows ask again; nothing
--- is asked here meanwhile.
---
--- What the plugin does itself is never told: reads aren't changes, `git
--- status` takes no lock and writes no index (GIT_OPTIONAL_LOCKS), and the
--- snapshot's index and the objects it writes are in the git folder, past
--- what's listened to. Files git ignores (a build's output) aren't either:
--- asked of `git check-ignore` once per folder, then known.
-
--- A window keeps a checkout watched by asking its status this often at
--- least (`watch = true`); a watch not asked for this long ends.
 local LEASE = 180
--- How long a burst is quiet before it's told (ms).
 local QUIET = 250
--- Paths checked against .gitignore in one run, at most (past them, told).
 local MAX_CHECKED = 512
 
--- In a git folder, what says something moved (by its path in there).
 local MOVES = { HEAD = true, index = true, ["packed-refs"] = true, config = true, MERGE_HEAD = true, REBASE_HEAD = true, CHERRY_PICK_HEAD = true, REVERT_HEAD = true }
--- In the shared one of a linked worktree's repository: its refs only.
 local SHARED_MOVES = { ["packed-refs"] = true, config = true }
 
 type Watched = {
@@ -1091,9 +961,7 @@ type Watched = {
 	dir: string,
 	common: string,
 	stop: () -> (),
-	-- The windows' folders in it, each with when it was last asked for.
 	cwds: { [string]: number },
-	-- Folders in the work tree git ignores (`a/b/`), as asked.
 	ignored: { [string]: boolean },
 }
 local watched: { [string]: Watched } = {}
@@ -1108,7 +976,6 @@ local function under(path: string, folder: string): string?
 	return nil
 end
 
--- Whether a path in a git folder says something moved.
 local function moved_in(rel: string, shared: boolean): boolean
 	if string.sub(rel, -5) == ".lock" then
 		return false
@@ -1122,10 +989,6 @@ local function moved_in(rel: string, shared: boolean): boolean
 	return MOVES[rel] == true or string.sub(rel, 1, 13) == "rebase-merge/" or string.sub(rel, 1, 13) == "rebase-apply/"
 end
 
--- The work tree's changed paths git doesn't ignore: none, some, or
--- `true` (too many to ask about: told). Asks git once for those under no
--- folder known to be ignored, with each one's folders, and keeps the
--- folders it ignores.
 local function kept(w: Watched, paths: { string }): boolean
 	local asked: { string } = {}
 	local seen: { [string]: boolean } = {}
@@ -1134,7 +997,6 @@ local function kept(w: Watched, paths: { string }): boolean
 		if string.match(path, "^%.git/") or path == ".git" or string.find(path, "/.git/", 1, true) then
 			continue
 		end
-		-- (A rule changed: what's ignored is asked again.)
 		if string.match(path, "%.gitignore$") then
 			table.clear(w.ignored)
 			return true
@@ -1168,7 +1030,6 @@ local function kept(w: Watched, paths: { string }): boolean
 		return true
 	end
 	local r = run(w.root, { "check-ignore", "-z", "--stdin" }, { stdin = table.concat(asked, "\0") .. "\0" })
-	-- (1: none ignored; past that, it couldn't say: told.)
 	if r.status > 1 or r.status < 0 then
 		return true
 	end
@@ -1198,7 +1059,6 @@ local function kept(w: Watched, paths: { string }): boolean
 	return false
 end
 
--- A burst heard in `w`'s folders: whether a window should ask again.
 local function matters(w: Watched, changed: { [string]: any }): boolean
 	local tree: { string } = {}
 	for folder, paths in changed do
@@ -1230,8 +1090,6 @@ local function matters(w: Watched, changed: { [string]: any }): boolean
 	return #tree > 0 and kept(w, tree)
 end
 
--- Keep `cwd`'s checkout watched (renewing it), and end watches no window
--- asked for lately.
 local function keep_watched(cwd: string)
 	local now = os.time()
 	for root, w in watched do
@@ -1262,7 +1120,6 @@ local function keep_watched(cwd: string)
 		w.cwds[cwd] = now
 		return
 	end
-	-- (Each folder once: a git folder inside the work tree is in its watch.)
 	local folders = { root }
 	for _, f in { dir, common } do
 		local covered = false
@@ -1292,7 +1149,6 @@ local function keep_watched(cwd: string)
 	watched[root] = made
 end
 
--- Reading only, safe to run again; the rest change the checkout.
 zeron.serve("status", function(args: any): any
 	local cwd = check_cwd(args.cwd)
 	local s = status(cwd)

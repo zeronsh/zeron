@@ -1,6 +1,3 @@
-//! AcpHarness integration tests against the fake ACP agent in
-//! `tests/fixtures/fake-acp.sh` (no real `grok` binary involved).
-
 #![cfg(unix)]
 
 use std::path::PathBuf;
@@ -114,7 +111,6 @@ async fn happy_path_maps_chunks_tools_diffs_plans_and_commands() {
     let (controls, _steer, _token) = controls();
     let events = run_to_end(&harness(), request("scenario:happy"), controls).await;
 
-    // SessionStarted from session/new's id.
     assert!(
         events.iter().any(|e| matches!(
             e,
@@ -124,7 +120,6 @@ async fn happy_path_maps_chunks_tools_diffs_plans_and_commands() {
         "{events:?}"
     );
 
-    // Initialize-advertised commands surface before the turn.
     let commands: Vec<_> = events
         .iter()
         .filter_map(|e| match e {
@@ -135,10 +130,8 @@ async fn happy_path_maps_chunks_tools_diffs_plans_and_commands() {
     assert_eq!(commands.len(), 2, "{events:?}");
     assert_eq!(commands[0][0].name, "compact");
     assert_eq!(commands[0][1].input_hint.as_deref(), Some("the goal"));
-    // Mid-run advertisement replaces the list.
     assert_eq!(commands[1][0].name, "deep-research");
 
-    // Chunks; the wrong-session and non-text chunks never surface.
     assert!(events.contains(&AgentEvent::TextDelta {
         text: "Hello".into()
     }));
@@ -152,8 +145,6 @@ async fn happy_path_maps_chunks_tools_diffs_plans_and_commands() {
         "{events:?}"
     );
 
-    // Execute tool: pending opens the call, the completed update resolves it
-    // with capped multi-line output (newlines preserved verbatim).
     assert!(events.contains(&AgentEvent::ToolCall {
         id: "t1".into(),
         call: ToolCall::Exec {
@@ -175,7 +166,6 @@ async fn happy_path_maps_chunks_tools_diffs_plans_and_commands() {
     assert!(exec_output.starts_with("   Compiling zeron-harness"));
     assert_eq!(exec_output.lines().count(), 6, "{exec_output:?}");
 
-    // Edit tool: single-shot completed call carries the inline diff.
     assert!(events.contains(&AgentEvent::ToolCall {
         id: "t2".into(),
         call: ToolCall::EditFile {
@@ -204,7 +194,6 @@ async fn happy_path_maps_chunks_tools_diffs_plans_and_commands() {
     );
     assert!(diff.new_text.contains("split_paths"), "{diff:?}");
 
-    // Plan → stable todo chip.
     assert!(events.contains(&AgentEvent::ToolCall {
         id: "acp-plan".into(),
         call: ToolCall::Todo {
@@ -215,7 +204,6 @@ async fn happy_path_maps_chunks_tools_diffs_plans_and_commands() {
         },
     }));
 
-    // Context occupancy has a dedicated event; billing usage stays separate.
     assert!(events.contains(&AgentEvent::ContextUsage {
         tokens: Some(1200),
         window: Some(500000)
@@ -231,8 +219,6 @@ async fn config_options_apply_requested_model_and_effort() {
     let mut req = request("scenario:config");
     req.reasoning = Some(zeron_proto::ReasoningLevel::Medium);
     let events = run_to_end(&harness(), req, controls).await;
-    // The fixture answers refusal unless BOTH set_config_option calls
-    // (model grok-4.5, effort medium) arrived before the prompt.
     assert!(
         events.contains(&AgentEvent::TextDelta {
             text: "configured".into()
@@ -242,9 +228,6 @@ async fn config_options_apply_requested_model_and_effort() {
     assert_eq!(dones(&events), vec![(DoneStatus::Completed, None)]);
 }
 
-/// A model switch reaches the live session: between turns before the
-/// message's prompt, and — sent mid-turn — only once the turn has ended,
-/// still ahead of its own prompt. No new agent either way.
 #[tokio::test]
 async fn a_model_switch_is_selected_on_the_live_session() {
     let (controls, steer, _token) = controls();
@@ -269,7 +252,6 @@ async fn a_model_switch_is_selected_on_the_live_session() {
             AgentEvent::SessionStarted { .. } => started += 1,
             AgentEvent::TextDelta { text } => {
                 if text == "on fast" {
-                    // Mid-turn: back to the opening model.
                     steer
                         .send(SteerMessage {
                             config: Some(Box::new(opening.clone())),
@@ -300,9 +282,6 @@ async fn a_model_switch_is_selected_on_the_live_session() {
     assert_eq!(texts, ["turn1", "on fast", "back on 4.5"]);
 }
 
-/// Tearing the runtime down ends everything the agent started — a command
-/// it ran in its own session included (live, Devin: it outlived quitting
-/// the app).
 #[cfg(unix)]
 #[tokio::test]
 async fn teardown_ends_a_command_the_agent_detached() {
@@ -331,7 +310,6 @@ async fn teardown_ends_a_command_the_agent_detached() {
         .trim()
         .parse()
         .unwrap();
-    // SAFETY: signal 0 only probes for existence.
     let alive = || unsafe { libc::kill(pid, 0) } == 0;
     assert!(alive(), "the detached command runs");
     token.cancel();
@@ -347,9 +325,6 @@ async fn teardown_ends_a_command_the_agent_detached() {
     assert!(!alive(), "the detached command outlived the runtime");
 }
 
-/// "Send now" while a steer's request is still in flight: the stop cancels
-/// that steer with the turn. Its late promptRequired answer must not queue
-/// it again, or the cancelled message runs after all.
 #[tokio::test]
 async fn a_turn_stop_cancels_a_steer_still_in_flight() {
     use zeron_harness::TurnControl;
@@ -500,7 +475,6 @@ async fn grok_session_carries_its_permission_mode() {
         (AccessMode::Auto, false, Some("s-loaded"), AUTO),
         (AccessMode::FullAccess, false, None, YOLO),
         (AccessMode::FullAccess, false, Some("s-loaded"), YOLO),
-        // auto_approve is full access whatever the mode asked for.
         (AccessMode::Auto, true, None, YOLO),
     ] {
         let (controls, _steer, _token) = controls();
@@ -520,13 +494,11 @@ async fn grok_session_carries_its_permission_mode() {
 
 #[tokio::test]
 async fn permission_requests_auto_accept_the_preferred_allow_option() {
-    // Whatever the run's auto_approve: a Grok edit never waits on the user.
     for auto_approve in [true, false] {
         let (controls, _steer, _token) = controls();
         let mut req = request("scenario:permission");
         req.auto_approve = auto_approve;
         let events = run_to_end(&harness(), req, controls).await;
-        // The fixture answers refusal unless the harness selected "always".
         assert!(
             events.contains(&AgentEvent::TextDelta {
                 text: "approved".into()
@@ -580,11 +552,6 @@ async fn steering_extension_injects_mid_turn() {
     assert_eq!(dones(&events), vec![(DoneStatus::Completed, None)]);
 }
 
-/// The steering response racing the turn's own end: the injection landed in
-/// the dying turn, and the prompt response reached the wire first. The
-/// boundary must still be emitted BEFORE the Done — a Steered after Done
-/// re-armed the consumer (parked session → Working) with no next turn and no
-/// Done ever coming (the stranded-Working / eternal-timer bug).
 #[tokio::test]
 async fn steer_racing_the_turn_end_never_emits_steered_after_done() {
     let (controls, steer, _token) = controls();
@@ -662,8 +629,6 @@ async fn rejected_steer_queues_and_delivers_at_the_turn_boundary() {
                     .await
                     .expect("steer sent");
             }
-            // Close the mailbox once the boundary turn streams so the
-            // persistent session winds down and the stream ends.
             if matches!(ev, AgentEvent::TextDelta { ref text } if text == "boundary") {
                 steer = None;
             }
@@ -674,7 +639,6 @@ async fn rejected_steer_queues_and_delivers_at_the_turn_boundary() {
     .await
     .expect("run finished in time");
 
-    // First turn completes, then the queued steer becomes the boundary turn.
     assert_eq!(
         dones(&events),
         vec![(DoneStatus::Completed, None), (DoneStatus::Completed, None)],
@@ -759,14 +723,12 @@ async fn resume_loads_the_session_and_drops_replayed_history() {
     let mut req = request("scenario:resumed");
     req.resume = Some("s-loaded".into());
     let events = run_to_end(&harness(), req, controls).await;
-    // The 600-update replay is drained without surfacing…
     assert!(
         !events
             .iter()
             .any(|e| matches!(e, AgentEvent::TextDelta { text } if text.contains("old reply"))),
         "{events:?}"
     );
-    // …the loaded session id sticks, and the live turn still streams.
     assert!(events.iter().any(|e| matches!(
         e,
         AgentEvent::SessionStarted { session_id, .. } if session_id == "s-loaded"
@@ -777,9 +739,6 @@ async fn resume_loads_the_session_and_drops_replayed_history() {
     assert_eq!(dones(&events), vec![(DoneStatus::Completed, None)]);
 }
 
-/// A load that outlasts its budget, is refused for a reason other than a
-/// missing session, or loses the agent errors the run and keeps the session:
-/// no session/new, and the Done still names the session being restored.
 #[tokio::test]
 async fn an_unfinished_restore_errors_and_keeps_the_session() {
     for (resume, says) in [
@@ -829,7 +788,6 @@ async fn an_unfinished_restore_errors_and_keeps_the_session() {
     }
 }
 
-/// An agent that no longer has the session gets a fresh one, announced.
 #[tokio::test]
 async fn an_unknown_session_starts_fresh_with_a_notice() {
     let (controls, _steer, _token) = controls();
@@ -873,13 +831,10 @@ fn descriptor_surface_matches_registry_expectations() {
 
 #[tokio::test]
 async fn models_are_discovered_from_the_acp_session() {
-    // ACP is the source of truth: the fixture advertises a model config
-    // option, so the picker list comes from the wire, not the static catalog.
     let harness = AcpHarness::hermes().with_executable(fixture_path());
     let models = harness.models().await.expect("discovery");
     let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
     assert_eq!(ids, vec!["grok-4-fast", "grok-4.5"], "{models:?}");
-    // Unmatched ids inherit the probe session's thought_level ladder.
     assert_eq!(
         models[0].reasoning_levels,
         vec![
@@ -890,15 +845,12 @@ async fn models_are_discovered_from_the_acp_session() {
         "{models:?}"
     );
     assert_eq!(models[0].description.as_deref(), Some("Fast tier"));
-    // Cached: a second call returns the same list without respawning.
     let again = harness.models().await.expect("cached");
     assert_eq!(again, models);
 }
 
 #[tokio::test]
 async fn models_enrich_from_the_static_catalog_on_id_match() {
-    // grok's static catalog knows "grok-4.5" — the discovered entry keeps the
-    // wire label but inherits the curated description and ladder.
     let harness = AcpHarness::grok().with_executable(fixture_path());
     let models = harness.models().await.expect("discovery");
     let grok45 = models
@@ -914,8 +866,6 @@ async fn models_enrich_from_the_static_catalog_on_id_match() {
 
 #[tokio::test]
 async fn models_fall_back_to_the_static_catalog_when_the_probe_fails() {
-    // An agent that exists but cannot speak ACP: the discovery probe fails
-    // after launch, and the static catalog is served instead.
     use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     let broken = dir.path().join("broken-acp");
@@ -930,9 +880,6 @@ async fn models_fall_back_to_the_static_catalog_when_the_probe_fails() {
 
 #[tokio::test]
 async fn missing_override_is_not_installed_and_fails_discovery() {
-    // An override that points at nothing is not an installed agent: the
-    // registry must not offer it, and discovery names the problem instead of
-    // quietly serving a catalog for a binary that can never launch.
     let harness = AcpHarness::hermes().with_executable("/nonexistent/never-an-acp");
     assert!(!harness.installed());
     let err = harness.models().await.expect_err("missing override");
@@ -945,14 +892,9 @@ async fn missing_override_is_not_installed_and_fails_discovery() {
 #[cfg(unix)]
 #[tokio::test]
 async fn hung_handshake_errors_instead_of_spinning_forever() {
-    // An agent that consumes stdin and never answers initialize — the
-    // "thinking for minutes, then nothing" startup class (issue #93). The
-    // run must end with a Done that names the timeout, not hang.
     use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     let script = dir.path().join("hung-agent.sh");
-    // sleep inherits the stdio pipes and holds them open without ever
-    // answering — a true wedge, not a crash.
     std::fs::write(&script, "#!/bin/sh\nexec sleep 1000\n").unwrap();
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
 
@@ -1052,9 +994,6 @@ fn devin_auth_fixture() -> PathBuf {
     path
 }
 
-/// Zeron's "Add account" for Devin: an explicit method (Devin has no
-/// default), a throwaway data home the new login lands in, and a url filter
-/// that skips the handshake's unrelated link for the real sign-in page.
 #[tokio::test]
 async fn devin_sign_in_runs_the_given_method_in_the_given_environment() {
     let data = tempfile::tempdir().unwrap();
@@ -1093,8 +1032,6 @@ async fn an_agent_without_a_sign_in_method_refuses_a_default_sign_in() {
     assert!(error.to_string().contains("no sign-in flow"), "{error}");
 }
 
-/// `cli_command` runs the agent's CLI itself: the same program a launch
-/// resolves, without the ACP server arguments.
 #[cfg(not(windows))]
 #[tokio::test]
 async fn cli_command_runs_the_cli_without_the_server_arguments() {
@@ -1202,7 +1139,6 @@ async fn antigravity_stale_login_stops_background_probes_and_runs() {
         .await
         .expect("model probe waited for the sign-in timeout")
         .expect("static model fallback");
-    // each retry would relaunch the server into another sign-in prompt
     assert_eq!(std::fs::read_to_string(&prompted).unwrap(), "x");
 
     let commands = tokio::time::timeout(Duration::from_secs(10), harness.commands())
@@ -1425,18 +1361,14 @@ fn a_new_access_mode_needs_a_new_agent_where_it_is_honored() {
         ..full.clone()
     };
     assert!(!AcpHarness::antigravity().reconfigures_in_place(&full, &supervised));
-    // Auto-approve is full access whatever the mode says.
     let auto_approved = RunRequest {
         auto_approve: true,
         ..supervised.clone()
     };
     assert!(AcpHarness::antigravity().reconfigures_in_place(&full, &auto_approved));
-    // Grok runs Supervised in Auto, a different mode from full access.
     assert!(!AcpHarness::grok().reconfigures_in_place(&full, &supervised));
 }
 
-/// Controls whose input bridge answers every question `answer` (`None`
-/// drops it unanswered), and the questions it was asked.
 fn answering_controls(
     answer: Option<&'static str>,
 ) -> (RunControls, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
@@ -1468,9 +1400,6 @@ fn answering_controls(
     (controls, asked)
 }
 
-/// A run of the fake server's "permissions" prompt (read, edit, then run
-/// `cargo test`) in `access`: its reply text, the questions asked, and how
-/// the run ended.
 async fn antigravity_permissions(
     access: AccessMode,
     auto_approve: bool,
@@ -1502,7 +1431,6 @@ async fn antigravity_permissions(
 
 #[tokio::test]
 async fn antigravity_full_access_runs_in_yolo_and_allows_every_permission_unasked() {
-    // Full access, and auto-approve whatever the mode says: as before modes.
     for (access, auto_approve) in [
         (AccessMode::FullAccess, false),
         (AccessMode::FullAccess, true),
@@ -1526,7 +1454,6 @@ async fn antigravity_full_access_runs_in_yolo_and_allows_every_permission_unaske
 async fn antigravity_supervised_stays_in_default_and_asks_before_edits_and_commands() {
     let (texts, asked, done) =
         antigravity_permissions(AccessMode::Supervised, false, "supervised", Some("No")).await;
-    // No mode set: the session opens in `default`. Reading is never asked.
     assert_eq!(
         texts,
         ["sets:model=gemini-3.7-flash-medium; perms:read=once;edit=no;execute=no;"]
@@ -1548,7 +1475,6 @@ async fn antigravity_supervised_stays_in_default_and_asks_before_edits_and_comma
     );
     assert_eq!(asked.len(), 2, "{asked:?}");
 
-    // A question closed unanswered is a refusal.
     let (texts, _, _) =
         antigravity_permissions(AccessMode::Supervised, false, "supervised", None).await;
     assert_eq!(
@@ -1579,7 +1505,6 @@ async fn antigravity_supervised_leaves_yolo_or_does_not_start() {
     );
     assert_eq!(done, vec![(DoneStatus::Completed, None)]);
 
-    // Stuck in yolo, the run would never be asked anything.
     let (texts, asked, done) = antigravity_permissions(
         AccessMode::Supervised,
         false,
@@ -1617,8 +1542,6 @@ async fn devin_spec_drives_the_shared_acp_wire() {
 
 #[tokio::test]
 async fn prompt_complete_extension_settles_a_hung_prompt_response() {
-    // The grok field hang: `_x.ai/session/prompt_complete` fires (echoing
-    // the minted _meta.promptId) but the session/prompt RPC never answers.
     let (controls, _steer, _token) = controls();
     let mut stream = harness()
         .run(request("scenario:prompt-complete-hang"), controls)
@@ -1671,9 +1594,6 @@ async fn stale_prompt_complete_never_settles_a_newer_turn() {
     })
     .await
     .expect("real response settled the turn");
-    // Exactly one Done, AFTER the real content — the stale/foreign
-    // completions (emitted before the 1s pause) must not have settled first,
-    // and must not have marked the turn Interrupted.
     let text = events
         .iter()
         .position(|e| matches!(e, AgentEvent::TextDelta { text } if text == "real answer"))
@@ -1690,7 +1610,6 @@ async fn stale_prompt_complete_never_settles_a_newer_turn() {
             ..
         }
     ));
-    // Grok-style `_meta` usage on the response is captured.
     assert!(events.contains(&AgentEvent::Usage {
         input_tokens: 9,
         output_tokens: 4
@@ -1699,9 +1618,6 @@ async fn stale_prompt_complete_never_settles_a_newer_turn() {
 
 #[tokio::test]
 async fn grok_subagent_lifecycle_tails_the_disk_transcript_into_tagged_events() {
-    // The child session's chat_history.jsonl, one level under the sessions
-    // root exactly like grok's `<root>/<urlencoded-cwd>/<session-id>/` layout
-    // (entry shapes captured from a real 1.0.4 run).
     let tmp = tempfile::tempdir().unwrap();
     let child_dir = tmp.path().join("%2Ftmp").join("sub-1");
     std::fs::create_dir_all(&child_dir).unwrap();
@@ -1717,8 +1633,6 @@ async fn grok_subagent_lifecycle_tails_the_disk_transcript_into_tagged_events() 
         ),
     )
     .unwrap();
-    // A mid-run append: the tail must pick it up incrementally, before the
-    // wire's subagent_finished lands (the fake agent sleeps 1.4s).
     let append_to = history.clone();
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(700)).await;
@@ -1739,7 +1653,6 @@ async fn grok_subagent_lifecycle_tails_the_disk_transcript_into_tagged_events() 
     let harness = harness().with_sessions_root(tmp.path());
     let events = run_to_end(&harness, request("scenario:subagent"), controls).await;
 
-    // The spawn chip is named after the task, claude-driver parity.
     assert!(
         events.iter().any(|e| matches!(
             e,
@@ -1749,9 +1662,6 @@ async fn grok_subagent_lifecycle_tails_the_disk_transcript_into_tagged_events() 
         "{events:?}"
     );
 
-    // Tagged transcript: every wrapped event attributes to the spawn chip,
-    // and the disk entries surfaced in order — reasoning, the typed tool
-    // call + result, the mid-run append — then the lifecycle Done.
     let tagged: Vec<&AgentEvent> = events
         .iter()
         .filter_map(|e| match e {
@@ -1803,9 +1713,6 @@ async fn grok_subagent_lifecycle_tails_the_disk_transcript_into_tagged_events() 
         reasoning < tool && tool < result && result < text && text < done,
         "{tagged:?}"
     );
-    // The nested spawned update (another parent session) bound nothing —
-    // every wrapped event attributed to sp1 (the assert in the filter) — and
-    // the parent's own turn settled cleanly with its single untagged Done.
     assert_eq!(dones(&events), vec![(DoneStatus::Completed, None)]);
 }
 
@@ -2279,7 +2186,6 @@ async fn acp_interrupt_kills_tool_process_group() {
     assert_eq!(dones(&events), vec![(DoneStatus::Interrupted, None)]);
     assert_eq!(tree_pids.len(), 2);
     for pid in tree_pids {
-        // A zombie awaiting the host reaper is dead; no tool may remain running.
         let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
         assert!(
             stat.is_empty() || stat.split_whitespace().nth(2) == Some("Z"),
@@ -2384,7 +2290,6 @@ async fn queued_updates_are_drained_before_completion_under_backpressure() {
     req.model = None;
     req.cwd = std::env::temp_dir().display().to_string();
     let mut stream = robust_harness().run(req, ctl).await.unwrap();
-    // Fill both bounded queues before allowing the consumer to progress.
     tokio::time::sleep(Duration::from_millis(200)).await;
     let mut text = String::new();
     let mut completed = false;
@@ -2606,7 +2511,6 @@ async fn acp_boundary_steer(scenario: &str, trigger_on_done: bool) {
         .position(|e| matches!(e, AgentEvent::TextDelta { text } if text == "second"))
         .unwrap();
     if trigger_on_done {
-        // Idle between turns: the steer is simply the next turn.
         assert_eq!(dones(&events), vec![(DoneStatus::Completed, None); 2]);
         let first_done = events
             .iter()
@@ -2614,8 +2518,6 @@ async fn acp_boundary_steer(scenario: &str, trigger_on_done: bool) {
             .unwrap();
         assert!(first_done < second_text);
     } else {
-        // Mid-turn: the steer preempts (here the turn ended first anyway) and
-        // continues the run behind a Steered boundary — one run, one Done.
         assert_eq!(dones(&events), vec![(DoneStatus::Completed, None)]);
         let steered = events
             .iter()
@@ -2889,8 +2791,6 @@ async fn a_stopped_turn_keeps_the_agent_for_the_next_prompt() {
             None => panic!("a stopped turn must not end the agent's stream"),
         }
     }
-    // Sent right after the stop: our own turn's tail is not an unowned
-    // turn, so no second `session/cancel` precedes this prompt.
     steer.send(SteerMessage::text("carry on")).await.unwrap();
     let mut resumed = Vec::new();
     loop {
@@ -2998,8 +2898,6 @@ async fn fx_permissions_follow_zeron_access_mode() {
     }
 }
 
-// ---- warm starts (a new chat's agent launched before its first message) ----
-
 fn launches(log: &std::path::Path) -> Vec<i32> {
     std::fs::read_to_string(log)
         .unwrap_or_default()
@@ -3009,7 +2907,6 @@ fn launches(log: &std::path::Path) -> Vec<i32> {
 }
 
 fn warm_alive(pid: i32) -> bool {
-    // A zombie (`Z`) has exited; `ps` prints nothing for a reaped pid.
     std::process::Command::new("/bin/ps")
         .args(["-o", "stat=", "-p", &pid.to_string()])
         .output()
@@ -3041,8 +2938,6 @@ async fn warm_run(harness: &AcpHarness, key: &str, req: RunRequest) -> Vec<Agent
     .expect("run finished in time")
 }
 
-/// A warm start launches the agent before its message, and the run takes
-/// that very process.
 #[tokio::test]
 async fn a_warm_start_is_taken_by_its_run() {
     let log = tempfile::NamedTempFile::new().unwrap();
@@ -3059,8 +2954,6 @@ async fn a_warm_start_is_taken_by_its_run() {
     assert_eq!(launches(log.path()).len(), 1, "the warm process ran it");
 }
 
-/// Launched in another folder or environment than its run: ended, and the
-/// run starts its own.
 #[tokio::test]
 async fn a_warm_start_launched_otherwise_is_not_used() {
     for what in ["folder", "environment"] {
@@ -3086,7 +2979,6 @@ async fn a_warm_start_launched_otherwise_is_not_used() {
     }
 }
 
-/// Discarded, the warm process has ended by the time the discard returns.
 #[tokio::test]
 async fn a_discarded_warm_start_is_ended() {
     let log = tempfile::NamedTempFile::new().unwrap();
@@ -3100,8 +2992,6 @@ async fn a_discarded_warm_start_is_ended() {
     assert!(!warm_alive(launches(log.path())[0]));
 }
 
-/// A capped Auto request must fail before executable resolution or spawn,
-/// even when the selected agent only advertises full access.
 #[tokio::test]
 async fn auto_without_a_safe_fallback_refuses_before_launch() {
     let (_, capped, _) = zeron_proto::cap_access(
@@ -3129,8 +3019,6 @@ async fn auto_without_a_safe_fallback_refuses_before_launch() {
             Ok(_) => panic!("unsupported Auto started a run"),
         }
     }
-    // Supported stricter fallbacks remain usable, and explicit full access
-    // retains the legacy auto_approve behavior.
     let edits = RunRequest {
         access: AccessMode::AutoAcceptEdits,
         ..req.clone()

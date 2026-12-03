@@ -1,11 +1,3 @@
--- The line under a name's field: the address the name makes, and at its
--- end what's known of it (being checked, free, or taken), a glyph and a
--- word in the ink of the news. The slot keeps one line's height whatever it
--- says, and says nothing for any other `status`. Setup's Name your
--- organization uses it, and the gallery's.
---
---   AddressLine { prefix = "zeron.sh/", value = function() return slug end, status = function() return "free" end }
-
 local Icon = require("@self/icon")
 local progress = require("@self/progress")
 local locale = require("@self/locale")
@@ -13,7 +5,6 @@ local locale = require("@self/locale")
 export type Props = {
 	prefix: string,
 	value: () -> string,
-	-- "checking", "free", "taken", or anything else (nothing shows).
 	status: () -> string,
 }
 

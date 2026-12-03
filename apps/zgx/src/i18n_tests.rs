@@ -1,11 +1,3 @@
-//! Zeron's words (ui/locales) stay whole: every key a script names with a
-//! literal `ui.t("…")` (or the design system's `locale.t`/`locale.s`) is in English (the source) and in every translation,
-//! each translation names the same arguments as its English (`{n}`, a
-//! plural's `n`), and every message parses. `zgx lint` checks the same for
-//! one locale at a time as it lints; this holds them all at once, without
-//! the zgx CLI. tools/i18n.py `check` says the same, and which keys are
-//! still English.
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -13,7 +5,6 @@ fn ui() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("ui")
 }
 
-/// A locale file's messages by their dotted keys.
 fn catalog(name: &str) -> BTreeMap<String, String> {
     let path = ui().join("locales").join(name);
     let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
@@ -37,8 +28,6 @@ fn catalog(name: &str) -> BTreeMap<String, String> {
     out
 }
 
-/// The locales beside English (a pseudo-locale made for a layout check,
-/// en-XA, is left out: it's made from English, not kept).
 fn translations() -> Vec<String> {
     let mut names: Vec<String> = std::fs::read_dir(ui().join("locales"))
         .unwrap()
@@ -49,9 +38,6 @@ fn translations() -> Vec<String> {
     names
 }
 
-/// The arguments a message names (`{name}`, `{n, plural, …}`), through its
-/// plural and select branches; an error where it doesn't parse. ICU's
-/// quoting: `'{'` is a literal brace, `''` an apostrophe.
 fn arguments(message: &str) -> Result<BTreeSet<String>, String> {
     let chars: Vec<char> = message.chars().collect();
     let mut names = BTreeSet::new();
@@ -99,7 +85,7 @@ fn word(c: &[char], i: &mut usize) -> String {
 }
 
 fn argument(c: &[char], i: &mut usize, names: &mut BTreeSet<String>) -> Result<(), String> {
-    *i += 1; // {
+    *i += 1;
     let name = word(c, i);
     if name.is_empty() {
         return Err(format!("an argument without a name at {i}"));
@@ -130,7 +116,7 @@ fn argument(c: &[char], i: &mut usize, names: &mut BTreeSet<String>) -> Result<(
             }
             *i += 1;
             text(c, i, 1, names)?;
-            *i += 1; // }
+            *i += 1;
             branches += 1;
         }
         if branches == 0 || c.get(*i) != Some(&'}') {
@@ -139,7 +125,6 @@ fn argument(c: &[char], i: &mut usize, names: &mut BTreeSet<String>) -> Result<(
         *i += 1;
         return Ok(());
     }
-    // number, date: their style, up to the brace.
     while *i < c.len() && c[*i] != '}' {
         *i += 1;
     }
@@ -150,7 +135,6 @@ fn argument(c: &[char], i: &mut usize, names: &mut BTreeSet<String>) -> Result<(
     Ok(())
 }
 
-/// Each literal `ui.t("key"` in the scripts (not in comments), with where.
 fn keys_named() -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
     fn walk(dir: &Path, out: &mut BTreeMap<String, String>) {
@@ -161,8 +145,6 @@ fn keys_named() -> BTreeMap<String, String> {
                 if name != ".zgx" && name != "locales" {
                     walk(&path, out);
                 }
-            // (The Files demo's snapshot is data: other files' text, `ui.t`
-            // calls in it included, embedded as strings.)
             } else if name.ends_with(".luau") && name != "files_snapshot.luau" {
                 let text = std::fs::read_to_string(&path).unwrap_or_default();
                 for (n, line) in text.lines().enumerate() {
@@ -170,8 +152,6 @@ fn keys_named() -> BTreeMap<String, String> {
                         Some(at) => &line[..at],
                         None => line,
                     };
-                    // `ui.t(` in screens, `locale.t(` / `locale.s(` in the
-                    // design system (ds/locale.luau).
                     let mut rest = code;
                     while let Some((at, len)) = ["ui.t(", "locale.t(", "locale.s("]
                         .iter()
@@ -265,8 +245,6 @@ fn the_argument_reader_knows_icu() {
     assert!(arguments("oops }").is_err());
 }
 
-/// User-facing locale strings say "this computer" instead of "this Mac" so
-/// Linux and Windows users do not see macOS hardware wording.
 #[test]
 fn no_this_mac_remains_in_locale_catalogs() {
     let mut dirs = vec![ui().join("locales")];
@@ -312,8 +290,6 @@ fn no_this_mac_remains_in_locale_catalogs() {
     assert!(bad.is_empty(), "Mac-only device wording left in locales:\n{}", bad.join("\n"));
 }
 
-/// File manager labels show "Finder" on macOS, "File Manager" on Linux, and
-/// "Explorer" on Windows through the shared platform state and locale catalog.
 #[test]
 fn file_manager_labels_follow_the_host_platform() {
     use zgx_script::{ScriptHost, testing::TestApp};
@@ -375,9 +351,6 @@ return ui.column {
     }
 }
 
-/// Lent `@ds` components inside a plugin VM can read the host's `platform`
-/// shared state so file manager labels match the OS instead of falling back
-/// to "Finder".
 #[test]
 fn plugins_read_host_platform_for_file_manager_labels() {
     use zgx_script::{Capability, Plugin, ScriptHost, testing::TestApp};

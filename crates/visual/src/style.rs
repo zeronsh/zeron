@@ -1,40 +1,22 @@
-//! The style vocabulary a visual may use. Every value names something in the
-//! active Zeron theme (a color token, a step on the transcript's type scale),
-//! so a script can't paint a background, pick a font, or hard-code a color:
-//! the renderer resolves tokens against whatever theme, surface (glass or
-//! opaque), appearance, and text size the reader has.
-
 use crate::VisualError;
 
-/// A theme color a visual may use.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Token {
-    /// Primary text.
     Text,
-    /// Labels, axes, captions.
     Muted,
-    /// Tertiary notes.
     Faint,
-    /// The one thing to notice; also the first chart series.
     Accent,
-    /// Text drawn on an accent mark.
     OnAccent,
     Success,
     Warning,
     Danger,
-    /// Hairlines: rules, gridlines, axes.
     Border,
-    /// Categorical series colors, `chart1` … `chart6` (0-based here).
     Chart(u8),
-    /// A physical color (`0xRRGGBB`): only 3D scenes take these, for the
-    /// materials of real objects (wood, foliage, a model's own paint).
     Rgb(u32),
 }
 
 pub const CHART_SERIES: u8 = 6;
 
-/// Every token name a script may write, for error messages and the agent
-/// guidance.
 pub const TOKEN_NAMES: [&str; 15] = [
     "text",
     "muted",
@@ -81,14 +63,11 @@ impl Token {
         })
     }
 
-    /// The `index`th categorical series color (0-based, cycling).
     pub fn series(index: usize) -> Self {
         Token::Chart((index % CHART_SERIES as usize) as u8)
     }
 }
 
-/// A resolved-at-paint color: a token, optionally mixed toward a second
-/// token, at an opacity.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Color {
     pub token: Token,
@@ -113,8 +92,6 @@ impl Color {
     }
 }
 
-/// A step on the transcript's type scale. Sizes are design pixels at the
-/// 16px interface base; the renderer scales them with the reader's text size.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TextSize {
     Xs,
@@ -144,8 +121,6 @@ impl TextSize {
         })
     }
 
-    /// (font size, line height) in design pixels at the 16px base, the same
-    /// steps the transcript's markdown uses.
     pub fn metrics(self) -> (f32, f32) {
         match self {
             TextSize::Xs => (11.0, 16.0),
@@ -158,7 +133,6 @@ impl TextSize {
     }
 }
 
-/// Weights the interface font carries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Weight {
     #[default]

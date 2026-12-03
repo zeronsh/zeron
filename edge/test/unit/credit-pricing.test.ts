@@ -3,11 +3,9 @@ import { describe, expect, it } from "vitest";
 import { creditRate, isDayKey, NO_CUTOVER } from "../../src/cloud/metering";
 import { CREDIT_PACK, PLANS } from "../../src/cloud/stripe";
 
-/** What the sandbox provider bills: billable seconds per dollar. */
 const BILLABLE_SECONDS_PER_DOLLAR = 100_000;
 
 const wrangler = readFileSync(new URL("../../wrangler.jsonc", import.meta.url), "utf8");
-/** A var's value in each environment (production, staging), comments aside. */
 const values = (name: string) =>
   [...wrangler.matchAll(new RegExp(`^\\s*"${name}":\\s*"([^"]*)"`, "gm"))].map((match) => match[1]!);
 

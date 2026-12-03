@@ -1,10 +1,3 @@
-//! Flatten session-doc entries into agent-readable messages.
-//!
-//! The doc keeps every assistant message as a list of parts (text, thinking,
-//! tool chips, input requests, errors) and splits long turns into
-//! continuation entries. An agent reading another chat wants prose plus a
-//! one-line record of what each tool did — never the raw part map.
-
 use serde::Serialize;
 use serde_json::{Value, json};
 use zeron_doc::{MessagePart, MessageRole, MessageStatus, SessionMessageEntry};
@@ -13,10 +6,7 @@ use zeron_proto::view::{InputOutcome, input_outcome};
 
 #[derive(Debug, Clone, Copy)]
 pub struct RenderOptions {
-    /// Include model thinking (`reasoning` parts). Off by default: it is
-    /// long and rarely what a coordinating agent needs.
     pub include_reasoning: bool,
-    /// Include the one-line tool ledger.
     pub include_tools: bool,
 }
 
@@ -34,28 +24,22 @@ impl Default for RenderOptions {
 pub struct RenderedMessage {
     pub id: String,
     pub role: MessageRole,
-    /// Epoch millis, plus the same instant as RFC 3339 for readability.
     pub created_at: i64,
     pub created_at_iso: String,
     pub device_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status: Option<MessageStatus>,
-    /// Prose parts joined with blank lines.
     pub text: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning: Option<String>,
-    /// One line per tool call, in order.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub tools: Vec<String>,
-    /// An unanswered question the agent is blocked on.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pending_input: Option<Value>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub errors: Vec<String>,
 }
 
-/// Render entries in order, folding continuation entries into the message
-/// they continue.
 pub fn render_entries(
     entries: &[SessionMessageEntry],
     options: RenderOptions,
@@ -69,8 +53,6 @@ pub fn render_entries(
             fold_into(parent, message);
             continue;
         }
-        // A continuation whose parent is not in the window stands alone;
-        // keep its own id so a later `continuation_of` can still find it.
         message.id = entry.id.clone();
         rendered.push(message);
     }
@@ -97,7 +79,6 @@ fn fold_into(parent: &mut RenderedMessage, child: RenderedMessage) {
     if child.pending_input.is_some() {
         parent.pending_input = child.pending_input;
     }
-    // The continuation carries the live status of the turn.
     if child.status.is_some() {
         parent.status = child.status;
     }
@@ -147,8 +128,6 @@ fn render_one(entry: &SessionMessageEntry, options: RenderOptions) -> RenderedMe
                         "questions": questions,
                     }));
                 } else if options.include_tools {
-                    // What the person decided, in the ledger like any tool's
-                    // record: `question: Recherche → Deep dive`.
                     match input_outcome(questions, *resolved, answers.as_deref()) {
                         InputOutcome::Answered(lines) => {
                             tools.extend(lines.iter().map(|line| format!("question: {line}")));
@@ -159,8 +138,6 @@ fn render_one(entry: &SessionMessageEntry, options: RenderOptions) -> RenderedMe
                 }
             }
             MessagePart::Error { message, .. } => errors.push(message.clone()),
-            // The fork seam is a transcript marker, not agent content: an
-            // orchestrator reads the copied history as ordinary turns.
             MessagePart::Fork { .. } | MessagePart::Switch { .. } => {}
         }
     }
@@ -179,8 +156,6 @@ fn render_one(entry: &SessionMessageEntry, options: RenderOptions) -> RenderedMe
     }
 }
 
-/// `kind: subject → first output line`, capped so a transcript window stays
-/// small even when a tool printed a build log.
 fn tool_line(call: &ToolCall, is_error: bool, resolved: bool, output: Option<&str>) -> String {
     let mut line = match call {
         ToolCall::Exec { command } => format!("exec: {}", clip(command, 160)),
@@ -355,7 +330,6 @@ mod tests {
                     }]),
                 ),
                 input("closed", Some(vec![])),
-                // Resolved before answers were recorded: nothing to report.
                 input("legacy", None),
             ],
         )];

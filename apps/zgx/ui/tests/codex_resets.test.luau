@@ -1,12 +1,3 @@
--- Codex's banked resets on Settings → Providers, as the gallery draws them
--- (demos/example_resets): the count on the row after the account, "Use a
--- reset" there once a window is at its limit, the dialog that spends one
--- (the soonest first), and every word Codex can send back, on that row:
--- the limits started over, still banked, gone, or why not, with another
--- go. Only Codex accounts bank anything; none banked, no row. The page
--- changes in place throughout. On ui/resets_fixture.luau, account/agents
--- answered as the host (src/agents.rs) would.
-
 local PAGE = "#page"
 local DIALOG = 'role:dialog "Use a Codex reset?"'
 
@@ -21,12 +12,10 @@ local function open(): any
 	return app
 end
 
--- Whether `text` shows anywhere under `scope`.
 local function shows(app: any, scope: string, text: string): boolean
 	return app:tree(scope):find(text, 1, true) ~= nil
 end
 
--- A node's identity under `scope`, by its kind and label or text: `@id`.
 local function node(app: any, scope: string, kind: string, label: string): string?
 	for line in app:tree(scope):gmatch("[^\n]+") do
 		if line:find(` {kind} "{label}"`, 1, true) then
@@ -36,8 +25,6 @@ local function node(app: any, scope: string, kind: string, label: string): strin
 	return nil
 end
 
--- Whether the dialog is open (a closed one stays in the tree, hidden, as
--- it leaves: a test host's frames pass no time).
 local function dialog_open(app: any): boolean
 	local line = app:tree():match('[^\n]*dialog "Use a Codex reset%?"[^\n]*')
 	return line ~= nil and line:find(" hidden", 1, true) == nil
@@ -47,8 +34,6 @@ local function calls(app: any): string
 	return (app:state("resets_calls") :: any) or ""
 end
 
--- The radios in the dialog, in order, with whether each is chosen and
--- focused.
 local function radios(app: any): { { label: string, checked: boolean, focused: boolean } }
 	local out = {}
 	for line in app:tree(DIALOG):gmatch("[^\n]+") do
@@ -60,7 +45,6 @@ local function radios(app: any): { { label: string, checked: boolean, focused: b
 	return out
 end
 
--- This computer's clock time for `at` ("3:45 PM"), as ds/locale says it.
 local function clock(at: number): string
 	local t = os.date("*t", at) :: any
 	local h = t.hour % 12
@@ -79,8 +63,6 @@ test("Codex resets: a Codex account at its limit shows its banked resets and Use
 	local until_at = clock(os.time() + 2 * 3600)
 	expect(app:has(`{PAGE} >> "One starts the session and week over now, instead of waiting until {until_at}."`)).to_be(true)
 	expect(app:has(`{PAGE} >> role:button "Use a reset"`)).to_be(true)
-	-- One banked row, the Codex account's: the Claude account at its limit
-	-- has none, and only one Use a reset shows.
 	local rows = 0
 	for _ in app:tree(PAGE):gmatch("resets? banked") do
 		rows += 1
@@ -108,7 +90,6 @@ test("Codex resets: the dialog lists the soonest first, chosen and focused; Use 
 	settle(app)
 	expect(dialog_open(app)).to_be(false)
 	expect(calls(app)).to_contain("use_reset:cx1:c1")
-	-- Under way: said on the row, nothing to press.
 	expect(shows(app, PAGE, "Using a reset…")).to_be(true)
 	expect(app:has(`{PAGE} >> role:button "Use a reset"`)).to_be(false)
 
@@ -118,13 +99,10 @@ test("Codex resets: the dialog lists the soonest first, chosen and focused; Use 
 	expect(shows(app, PAGE, "1 reset banked")).to_be(true)
 	expect(shows(app, PAGE, "Kept for the next time a limit is hit.")).to_be(true)
 	expect(app:has(`{PAGE} >> role:button "Use a reset"`)).to_be(false)
-	-- In place: the account, the card's switch and the count are the nodes
-	-- they were.
 	expect(node(app, PAGE, "text", "ada@example.com")).to_be(email)
 	expect(node(app, PAGE, "switch", "Codex on")).to_be(switch)
 	expect(node(app, PAGE, "text", "1 reset banked")).to_be(count)
 
-	-- A fresh probe: the real numbers; the row still says what happened.
 	app:command("resets.fresh")
 	settle(app)
 	expect(shows(app, PAGE, '"2%"')).to_be(true)
@@ -192,10 +170,8 @@ test("Codex resets: Codex answering for another account: nothing used, why said,
 	settle(app)
 	expect(shows(app, PAGE, "Couldn't use the reset")).to_be(true)
 	expect(shows(app, PAGE, "Codex answered for another account. Nothing was used.")).to_be(true)
-	-- The account as it was: still at its limit, both still banked.
 	expect(shows(app, PAGE, "Limit reached")).to_be(true)
 	expect(shows(app, PAGE, "Limits reset just now")).to_be(false)
-	-- Try again: the dialog, the soonest chosen again.
 	app:click(`{PAGE} >> role:button "Try again"`)
 	settle(app)
 	expect(dialog_open(app)).to_be(true)
@@ -236,7 +212,6 @@ test("Codex resets: the last reset used, then none banked: no row at all", funct
 	settle(app)
 	expect(shows(app, PAGE, "1 reset banked")).to_be(true)
 	use_reset(app)
-	-- One alone: no "(soonest)".
 	expect(radios(app)[1].label:find("(soonest)", 1, true) == nil).to_be(true)
 	app:click(`{DIALOG} >> role:button "Use reset"`)
 	settle(app)

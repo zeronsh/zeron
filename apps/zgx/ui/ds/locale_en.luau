@@ -1,5 +1,3 @@
--- Made by tools/i18n.py from ui/locales/en.json: don't edit. The design
--- system's English, for a VM with no catalog yet (ds/locale.luau).
 -- zgx-lint: allow(*)
 return {
 	["language.system"] = "System",

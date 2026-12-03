@@ -1,16 +1,4 @@
 #![cfg(unix)]
-//! An engine killed outright (SIGKILL: no teardown runs) leaves no agent
-//! running for long: on Linux the kernel signals its agents at once
-//! (`PR_SET_PDEATHSIG`), and the next engine on its data dir ends whatever
-//! is still there (on macOS, everything) — the agent, and the shells it
-//! started in process groups of their own. An unrelated orphan is never
-//! touched, and an agent whose Claude login is mid-refresh is signalled only
-//! once the refresh is saved.
-//!
-//! Its own test binary: the killed engine is this binary run again
-//! (`ROLE`), with a private HOME and data dir. The agents are a fake
-//! `claude` started through the real Claude harness; no real CLI or login
-//! is involved.
 
 use std::io::BufRead as _;
 use std::os::unix::fs::PermissionsExt as _;
@@ -26,8 +14,6 @@ use zeron_proto::{HarnessId, RunRequest, SandboxLevel};
 const ROLE: &str = "ZERON_AGENTS_DIE_ROLE";
 const TEST: &str = "agents_a_killed_engine_left_running_are_ended_by_the_next";
 
-/// `polite` exits on SIGTERM; `stubborn` ignores it (as does the shell it
-/// starts in a process group of its own), so only SIGKILL ends them.
 const FAKE_CLAUDE: &str = r#"#!/bin/sh
 dir="$(dirname "$0")"
 case "$*" in
@@ -46,7 +32,6 @@ while :; do sleep 1; done
 "#;
 
 fn alive(pid: i32) -> bool {
-    // SAFETY: signal 0 only checks for existence.
     if unsafe { libc::kill(pid, 0) } != 0 {
         return false;
     }
@@ -70,9 +55,6 @@ fn read_pid(path: &Path) -> Option<i32> {
     std::fs::read_to_string(path).ok()?.trim().parse().ok()
 }
 
-/// SIGKILLs whatever this test started that is still running, whatever
-/// way the test ends: the pids it holds, and the agents' (from their pid
-/// files in the work dir).
 struct Cleanup(Vec<i32>, PathBuf);
 impl Drop for Cleanup {
     fn drop(&mut self) {
@@ -81,7 +63,6 @@ impl Drop for Cleanup {
             .filter_map(|file| read_pid(&self.1.join(file)));
         for pid in self.0.iter().copied().chain(agents) {
             if alive(pid) {
-                // SAFETY: a process this test started, seconds ago.
                 unsafe { libc::kill(pid, libc::SIGKILL) };
             }
         }
@@ -132,8 +113,6 @@ fn controls() -> RunControls {
     }
 }
 
-/// The engine that gets killed: it opens the data dir, starts both agents
-/// through the Claude harness, reports, and waits to be killed.
 fn engine(data: PathBuf, work: PathBuf) -> ! {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -148,8 +127,6 @@ fn engine(data: PathBuf, work: PathBuf) -> ! {
         )
         .unwrap();
         let script = work.join("claude");
-        // Each run held open for good (the fake never answers its
-        // handshake, so a run may not return before it is killed).
         for mode in ["polite", "stubborn"] {
             let (script, work) = (script.clone(), work.clone());
             tokio::spawn(async move {
@@ -189,9 +166,6 @@ fn agents_a_killed_engine_left_running_are_ended_by_the_next() {
     for mode in ["polite", "stubborn"] {
         std::fs::create_dir_all(work.join(format!("config-{mode}"))).unwrap();
     }
-    // Private HOME and data dir for both engines: nothing here may reach
-    // the user's own (~/.zeron, ~/.claude).
-    // SAFETY: the only test in this binary, before any thread starts.
     unsafe {
         std::env::set_var("HOME", &home);
         std::env::set_var("ZERON_DATA_DIR", &data);
@@ -200,8 +174,6 @@ fn agents_a_killed_engine_left_running_are_ended_by_the_next() {
     std::fs::write(&script, FAKE_CLAUDE).unwrap();
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-    // An orphan this engine never started, in a group of its own, like the
-    // agents' shells: it must outlive the sweep.
     let unrelated = std::process::Command::new("/bin/sh")
         .args([
             "-c",
@@ -242,18 +214,15 @@ fn agents_a_killed_engine_left_running_are_ended_by_the_next() {
     let ledger_count = || std::fs::read_dir(&ledgers).map_or(0, |dir| dir.count());
     assert_eq!(ledger_count(), 1, "the first engine recorded its agents");
 
-    // Killed outright: no teardown of any kind runs.
     first.kill().unwrap();
     first.wait().unwrap();
     std::thread::sleep(Duration::from_millis(1500));
-    // Linux: the kernel's death signal already ended the agent that heeds SIGTERM.
     #[cfg(target_os = "linux")]
     wait_until(
         "the death signal to end the polite agent",
         Duration::from_secs(5),
         || !alive(polite),
     );
-    // macOS: no kernel help; everything is still running (what the bench found).
     #[cfg(target_os = "macos")]
     assert!(alive(polite), "polite agent ended without the sweep");
     assert!(
@@ -261,7 +230,6 @@ fn agents_a_killed_engine_left_running_are_ended_by_the_next() {
         "stubborn agent ended without the sweep"
     );
 
-    // The stubborn agent's Claude is mid-refresh when the next engine starts.
     let [held, _] = refresh_lock::lock_paths(&work.join("config-stubborn"));
     std::fs::create_dir(&held).unwrap();
 
@@ -298,7 +266,6 @@ fn agents_a_killed_engine_left_running_are_ended_by_the_next() {
         alive(unrelated),
         "the sweep ended a process it never started"
     );
-    // The dead engine's ledger is done with.
     wait_until(
         "the swept ledger to be removed",
         Duration::from_secs(5),

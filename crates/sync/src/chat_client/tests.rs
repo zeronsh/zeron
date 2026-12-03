@@ -1,15 +1,8 @@
-//! ChatClient behavior against a hand-driven server end (channel pipes — no
-//! WebSocket): handshake precision, backfill, push/ack retirement, and the
-//! reconnect re-push path. Virtual clock (`start_paused`) so backoff and
-//! deadlines cost nothing.
-
 use std::collections::VecDeque;
 use std::sync::Mutex;
 
 use super::*;
 use crate::chat_frames::{decode, encode, frame_type};
-
-// ── plumbing: linked pipes + scripted connector ─────────────────────────────
 
 struct ServerEnd {
     tx: mpsc::Sender<Vec<u8>>,
@@ -42,8 +35,6 @@ impl BinConnector for ChanConnector {
     }
 }
 
-// ── sink + fetcher doubles ──────────────────────────────────────────────────
-
 #[derive(Default)]
 struct RecordingSink {
     rows: Mutex<Vec<(Vec<u8>, u64)>>,
@@ -53,8 +44,6 @@ struct RecordingSink {
     frontier_contained: std::sync::atomic::AtomicBool,
     verified_cursor: std::sync::atomic::AtomicBool,
     pending_until_checkpoint: std::sync::atomic::AtomicBool,
-    /// Global apply order across rows and checkpoints — the overlap test
-    /// pins "checkpoint imports before any row that buffered during it".
     ops: Mutex<Vec<String>>,
 }
 
@@ -109,8 +98,6 @@ impl CheckpointFetcher for FixedFetcher {
     }
 }
 
-// ── server-side script helpers ──────────────────────────────────────────────
-
 async fn expect_kind(end: &mut ServerEnd, kind: u8) -> wire::WireFrame {
     let bytes = end.rx.recv().await.expect("client hung up");
     let frame = decode(&bytes).expect("client sent undecodable frame");
@@ -122,10 +109,6 @@ async fn send(end: &ServerEnd, kind: u8, header: serde_json::Value, payload: &[u
     end.tx.send(encode(kind, &header, payload)).await.unwrap();
 }
 
-/// Answer hello with `state`, then serve the rows request with `rows`.
-/// Returns the observed `after` from the rows request. `expect_exclude`
-/// pins the F1 rule: the process's FIRST backfill must redownload own rows
-/// (false), same-process reconnects skip them (true).
 async fn serve_join(
     end: &mut ServerEnd,
     state: serde_json::Value,
@@ -176,8 +159,6 @@ fn fetcher(bytes: &[u8]) -> (Arc<FixedFetcher>, Arc<std::sync::atomic::AtomicU64
     )
 }
 
-// ── plan_catch_up (pure) ────────────────────────────────────────────────────
-
 #[test]
 fn catch_up_plan_covers_the_decision_table() {
     let state = |head: u64, ckpt: u64| wire::StateHeader {
@@ -188,8 +169,6 @@ fn catch_up_plan_covers_the_decision_table() {
         row_count: 0,
         row_bytes: 0,
     };
-    // Seeded-at-zero room (M1): checkpointSeq 0 but a real blob — the
-    // presence test is SIZE; a fresh reader must fetch the seed.
     let seeded = wire::StateHeader {
         head_seq: 0,
         seq_floor: 0,
@@ -206,7 +185,6 @@ fn catch_up_plan_covers_the_decision_table() {
         plan_catch_up(0, &seeded, true),
         CatchUpPlan::RowsOnly { after: 0 }
     );
-    // Empty room / no checkpoint: rows from the cursor.
     assert_eq!(
         plan_catch_up(0, &state(0, 0), true),
         CatchUpPlan::RowsOnly { after: 0 }
@@ -215,7 +193,6 @@ fn catch_up_plan_covers_the_decision_table() {
         plan_catch_up(4, &state(9, 0), true),
         CatchUpPlan::RowsOnly { after: 4 }
     );
-    // Frontier contained: skip the checkpoint even from an older cursor.
     assert_eq!(
         plan_catch_up(2, &state(9, 5), true),
         CatchUpPlan::RowsOnly { after: 5 }
@@ -224,19 +201,15 @@ fn catch_up_plan_covers_the_decision_table() {
         plan_catch_up(7, &state(9, 5), true),
         CatchUpPlan::RowsOnly { after: 7 }
     );
-    // Frontier missing: checkpoint first, rows after it.
     assert_eq!(
         plan_catch_up(2, &state(9, 5), false),
         CatchUpPlan::CheckpointThenRows { after: 5 }
     );
-    // Server lost state (cursor ahead of head): cursor is meaningless.
     assert_eq!(
         plan_catch_up(50, &state(3, 0), true),
         CatchUpPlan::RowsOnly { after: 0 }
     );
 }
-
-// ── end-to-end actor behavior ───────────────────────────────────────────────
 
 #[tokio::test(start_paused = true)]
 async fn fresh_join_backfills_rows_and_advances_cursor() {
@@ -321,8 +294,6 @@ async fn contained_frontier_skips_the_checkpoint_download() {
             false,
         )
         .await;
-        // Client-side precision: cursor was 0 but the frontier is local —
-        // skip straight past the checkpointed span.
         assert_eq!(after, 5);
         end
     });
@@ -401,12 +372,10 @@ async fn unacked_pushes_survive_reconnect_and_acks_retire_them() {
         let state = empty_state.clone();
         async move {
             serve_join(&mut end1, state, &[], vec![], false).await;
-            // Receive the push but die before acking — the client must
-            // re-push the SAME batch id on the next session.
             let push = expect_kind(&mut end1, frame_type::PUSH).await;
             let batch_id = push.header["batchId"].as_str().unwrap().to_string();
             assert_eq!(push.payload, vec![0xd1u8]);
-            drop(end1); // socket dies
+            drop(end1);
             batch_id
         }
     });
@@ -430,7 +399,6 @@ async fn unacked_pushes_survive_reconnect_and_acks_retire_them() {
         "unacked batch stays queued"
     );
 
-    // Second session: same handshake, then the replayed push gets acked.
     let s2 = tokio::spawn({
         let state = empty_state.clone();
         async move {
@@ -453,7 +421,6 @@ async fn unacked_pushes_survive_reconnect_and_acks_retire_them() {
         "reconnect replays the same batch id"
     );
 
-    // Ack lands asynchronously — wait for the pending queue to drain.
     let mut events = client.events();
     while client.stats().pending_pushes > 0 {
         let _ = events.recv().await;
@@ -463,8 +430,6 @@ async fn unacked_pushes_survive_reconnect_and_acks_retire_them() {
     client.shutdown().await;
 }
 
-// ── 2026-08-10 review fixes (F1–F4) ─────────────────────────────────────────
-
 struct PendingFetcher;
 impl CheckpointFetcher for PendingFetcher {
     fn fetch(&self) -> BoxFuture<'static, Result<Vec<u8>, SyncError>> {
@@ -472,9 +437,6 @@ impl CheckpointFetcher for PendingFetcher {
     }
 }
 
-/// F2: a permanent server verdict (`too_large`) retires the batch from the
-/// replay queue; a transient one (`quota`) keeps it and re-pushes on the
-/// retry clock without waiting for a new enqueue.
 #[tokio::test(start_paused = true)]
 async fn permanent_rejection_retires_transient_keeps_and_retries() {
     let (pipe, mut end) = pipe_pair();
@@ -485,7 +447,6 @@ async fn permanent_rejection_retires_transient_keeps_and_retries() {
 
     let server = tokio::spawn(async move {
         serve_join(&mut end, empty_state, &[], vec![], false).await;
-        // First batch: permanently rejected.
         let doomed = expect_kind(&mut end, frame_type::PUSH).await;
         let doomed_id = doomed.header["batchId"].as_str().unwrap().to_string();
         send(
@@ -495,8 +456,6 @@ async fn permanent_rejection_retires_transient_keeps_and_retries() {
             &[],
         )
         .await;
-        // Second batch: quota-limited once, then replayed by the retry clock
-        // (no further enqueue nudges) and acked.
         let quotad = expect_kind(&mut end, frame_type::PUSH).await;
         let quotad_id = quotad.header["batchId"].as_str().unwrap().to_string();
         send(
@@ -534,8 +493,7 @@ async fn permanent_rejection_retires_transient_keeps_and_retries() {
     .expect("join succeeds");
 
     let mut events = client.events();
-    client.enqueue_update(vec![0xd0]); // doomed
-    // Retirement lands asynchronously; PushRejected marks it.
+    client.enqueue_update(vec![0xd0]);
     loop {
         if let Ok(ChatEvent::PushRejected) = events.recv().await {
             break;
@@ -553,7 +511,6 @@ async fn permanent_rejection_retires_transient_keeps_and_retries() {
     client.shutdown().await;
 }
 
-/// F2: batches over the row cap never enter the replay queue.
 #[tokio::test(start_paused = true)]
 async fn oversized_enqueue_is_refused_at_the_door() {
     let (pipe, mut end) = pipe_pair();
@@ -577,10 +534,6 @@ async fn oversized_enqueue_is_refused_at_the_door() {
     .expect("join succeeds");
     let _keep = server.await.unwrap();
 
-    // Exactly the DO row cap (1 MiB): the frame header would push the WS
-    // message over the runtime's 1 MiB cap and the socket would close with
-    // NO error frame to retire the batch — the gate must refuse it (this is
-    // why MAX_PUSH_BYTES carries headroom below the row cap).
     client.enqueue_update(vec![0u8; 1024 * 1024]);
     let stats = client.stats();
     assert_eq!(stats.pending_pushes, 0, "boundary batch not queued");
@@ -588,22 +541,18 @@ async fn oversized_enqueue_is_refused_at_the_door() {
     client.shutdown().await;
 }
 
-/// F4 (second half): `shutdown()` must complete promptly even while the
-/// actor is parked inside a hung checkpoint fetch.
 #[tokio::test(start_paused = true)]
 async fn shutdown_interrupts_a_hung_checkpoint_fetch() {
     let (pipe1, mut end1) = pipe_pair();
     let (pipe2, mut end2) = pipe_pair();
-    let sink = Arc::new(RecordingSink::default()); // frontier NOT contained
+    let sink = Arc::new(RecordingSink::default());
     let empty_state = serde_json::json!({"headSeq": 0, "seqFloor": 0,
         "checkpointSeq": 0, "checkpointSize": 0, "rowCount": 0, "rowBytes": 0});
 
-    // Session 1: clean join (no checkpoint), then the socket dies.
     let s1 = tokio::spawn(async move {
         serve_join(&mut end1, empty_state, &[], vec![], false).await;
         drop(end1);
     });
-    // Session 2: a checkpoint appeared — the client must fetch, and hangs.
     let s2 = tokio::spawn(async move {
         let _hello = expect_kind(&mut end2, frame_type::HELLO).await;
         send(
@@ -614,7 +563,7 @@ async fn shutdown_interrupts_a_hung_checkpoint_fetch() {
             &[7, 7, 7],
         )
         .await;
-        end2 // keep the pipe alive; only the fetch is stuck
+        end2
     });
 
     let client = ChatClient::connect_with_tuned(
@@ -629,15 +578,12 @@ async fn shutdown_interrupts_a_hung_checkpoint_fetch() {
     .expect("first join succeeds");
     s1.await.unwrap();
     let _keep = s2.await.unwrap();
-    // Let the actor redial and park inside the hung fetch.
     tokio::time::sleep(Duration::from_secs(2)).await;
     tokio::time::timeout(Duration::from_secs(30), client.shutdown())
         .await
         .expect("shutdown must not hang on a stuck fetch");
 }
 
-/// F3: a server whose headSeq fell behind our cursor (reset/wiped room) is
-/// SURFACED — counted in stats, honest head_seq — not silently absorbed.
 #[tokio::test(start_paused = true)]
 async fn server_reset_is_counted_and_head_seq_stays_honest() {
     let (pipe, mut end) = pipe_pair();
@@ -665,7 +611,7 @@ async fn server_reset_is_counted_and_head_seq_stays_honest() {
         sink,
         fetch,
         "dev-a",
-        50, // persisted cursor from before the room was wiped
+        50,
         ChatTuning::default(),
     )
     .await
@@ -679,12 +625,10 @@ async fn server_reset_is_counted_and_head_seq_stays_honest() {
     client.shutdown().await;
 }
 
-/// F4: a checkpoint fetch that never resolves fails the first join within
-/// the deadline instead of hanging the actor (and shutdown) forever.
 #[tokio::test(start_paused = true)]
 async fn hung_checkpoint_fetch_fails_the_join_within_deadline() {
     let (pipe, mut end) = pipe_pair();
-    let sink = Arc::new(RecordingSink::default()); // frontier NOT contained
+    let sink = Arc::new(RecordingSink::default());
     let server = tokio::spawn(async move {
         let hello = expect_kind(&mut end, frame_type::HELLO).await;
         assert!(hello.header["device"].is_string());
@@ -696,7 +640,7 @@ async fn hung_checkpoint_fetch_fails_the_join_within_deadline() {
             &[7, 7, 7],
         )
         .await;
-        end // keep the pipe alive; the fetch is what must time out
+        end
     });
     let joined = ChatClient::connect_with_tuned(
         connector(vec![pipe]),
@@ -711,15 +655,10 @@ async fn hung_checkpoint_fetch_fails_the_join_within_deadline() {
     let _keep = server.await.unwrap();
 }
 
-/// M1 seed shape: checkpointSeq 0 with a real blob. BOTH presence tests
-/// (plan_catch_up AND run_session's frontier short-circuit) must key on
-/// SIZE — the 2026-08-10 gauntlet caught seq==0 short-circuits in each,
-/// which would have made every adopted reader skip the seed and render an
-/// EMPTY transcript.
 #[tokio::test(start_paused = true)]
 async fn seeded_at_zero_room_fetches_the_checkpoint() {
     let (pipe, mut end) = pipe_pair();
-    let sink = Arc::new(RecordingSink::default()); // frontier NOT contained
+    let sink = Arc::new(RecordingSink::default());
     let (fetch, fetch_calls) = fetcher(b"seed-checkpoint-bytes");
 
     let server = tokio::spawn(async move {
@@ -727,7 +666,7 @@ async fn seeded_at_zero_room_fetches_the_checkpoint() {
             &mut end,
             serde_json::json!({"headSeq": 0, "seqFloor": 0, "checkpointSeq": 0,
                 "checkpointSize": 276_342, "rowCount": 0, "rowBytes": 0}),
-            &[7, 7, 7], // non-empty frontier the fresh doc can't contain
+            &[7, 7, 7],
             vec![],
             false,
         )
@@ -760,10 +699,6 @@ async fn seeded_at_zero_room_fetches_the_checkpoint() {
     client.shutdown().await;
 }
 
-// ── 450kbps cold-open: overlap + early push ─────────────────────────────────
-
-/// Fetch that resolves only when the test releases its gate — stands in for
-/// a checkpoint blob crawling down a thin link.
 struct GatedFetcher {
     gate: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
     bytes: Vec<u8>,
@@ -780,14 +715,10 @@ impl CheckpointFetcher for GatedFetcher {
     }
 }
 
-/// The rows request leaves BEFORE the checkpoint download finishes (the
-/// server observes it while the fetch is still gated), rows landing
-/// mid-download buffer, and the import still applies before any of them —
-/// the join must not serialize download → request → backfill.
 #[tokio::test]
 async fn checkpoint_fetch_overlaps_row_backfill() {
     let (pipe, mut end) = pipe_pair();
-    let sink = Arc::new(RecordingSink::default()); // frontier NOT contained
+    let sink = Arc::new(RecordingSink::default());
     let (gate_tx, gate_rx) = tokio::sync::oneshot::channel();
     let fetch = Arc::new(GatedFetcher {
         gate: Mutex::new(Some(gate_rx)),
@@ -805,7 +736,6 @@ async fn checkpoint_fetch_overlaps_row_backfill() {
             b"frontier",
         )
         .await;
-        // The ordering pin: this arrives while the fetch is still GATED.
         let req = expect_kind(&mut end, frame_type::ROWS_REQ).await;
         assert_eq!(req.header["after"], 5, "rows resume past the checkpoint");
         send(
@@ -829,8 +759,6 @@ async fn checkpoint_fetch_overlaps_row_backfill() {
             &[],
         )
         .await;
-        // A live row can buffer after ROWS_DONE while the checkpoint is
-        // still downloading. Crossing that boundary must retain its origin.
         send(
             &end,
             frame_type::ROW,
@@ -838,7 +766,6 @@ async fn checkpoint_fetch_overlaps_row_backfill() {
             b"live8",
         )
         .await;
-        // Only now does the "download" complete.
         let _ = gate_tx.send(());
         end
     });
@@ -873,9 +800,6 @@ async fn checkpoint_fetch_overlaps_row_backfill() {
     client.shutdown().await;
 }
 
-/// A batch queued while offline flushes right after the reconnect's state
-/// answer — NOT after backfill converges. The server script only serves the
-/// backfill AFTER seeing (and acking) the push; the old order deadlocks here.
 #[tokio::test(start_paused = true)]
 async fn pending_push_flushes_before_backfill_completes() {
     let (pipe_a, mut end_a) = pipe_pair();
@@ -890,11 +814,9 @@ async fn pending_push_flushes_before_backfill_completes() {
     let state_b = empty_state.clone();
     let server = tokio::spawn(async move {
         serve_join(&mut end_a, empty_state, &[], vec![], false).await;
-        // The push arrives on session A but goes UNACKED; the socket dies.
         let _push = expect_kind(&mut end_a, frame_type::PUSH).await;
         drop(end_a);
 
-        // Session B: the replay must arrive before ANY backfill is served.
         let _hello = expect_kind(&mut end_b, frame_type::HELLO).await;
         send(&end_b, frame_type::STATE, state_b, &[]).await;
         let _req = expect_kind(&mut end_b, frame_type::ROWS_REQ).await;
@@ -930,7 +852,6 @@ async fn pending_push_flushes_before_backfill_completes() {
 
     client.enqueue_update(vec![0xaa]);
     let mut events = client.events();
-    // Ride events until the reconnect's early replay is acked.
     while client.stats().pending_pushes > 0 {
         let _ = events.recv().await;
     }
@@ -943,11 +864,6 @@ async fn pending_push_flushes_before_backfill_completes() {
     client.shutdown().await;
 }
 
-/// A checkpoint that EXISTS (size > 0) but whose frontier payload is empty
-/// must be fetched, not skipped: the empty-frontier-means-contained shortcut
-/// made every fresh reader of such a room skip the chat's founding ops and
-/// park all dependent rows invisibly ("Add Tweets" incident, 2026-08-18).
-/// Fetching is always safe (full-state merge); skipping history never is.
 #[test]
 fn empty_frontier_with_real_checkpoint_is_not_contained() {
     let state = wire::StateHeader {
@@ -958,8 +874,6 @@ fn empty_frontier_with_real_checkpoint_is_not_contained() {
         row_count: 70,
         row_bytes: 17150,
     };
-    // The sink cannot vouch for a frontier it cannot read — an empty payload
-    // must plan a checkpoint fetch for a cursor-0 reader.
     assert_eq!(
         plan_catch_up(0, &state, false),
         CatchUpPlan::CheckpointThenRows { after: 5 },
@@ -967,22 +881,10 @@ fn empty_frontier_with_real_checkpoint_is_not_contained() {
     );
 }
 
-// ── flaky-network suite (durable-by-design §Phase 3) ────────────────────────
-//
-// The deterministic drop harness: a scripted connector where each dial slot
-// is either a live pipe or a refusal, with connect times recorded on the
-// virtual clock. The contract under test: every send delivers exactly once
-// or surfaces a visible degraded state — silence is a failure.
-
-/// Tests that flip the process-global OS-path flag or assert precise dial
-/// timing serialize through this: a park triggered by one test inflates
-/// another's measured backoff gaps.
 static PATH_AND_TIMING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 struct FlakyConnector {
-    /// One entry per dial: `Some(pipe)` connects, `None` refuses.
     script: Mutex<VecDeque<Option<BinPipe>>>,
-    /// Virtual-clock instant of every dial attempt (gap assertions).
     times: Mutex<Vec<tokio::time::Instant>>,
 }
 
@@ -1011,10 +913,6 @@ fn empty_state_json() -> serde_json::Value {
         "checkpointSeq": 0, "checkpointSize": 0, "rowCount": 0, "rowBytes": 0})
 }
 
-/// A network that drops the socket mid-push and then refuses two dials must
-/// still deliver the batch EXACTLY once (same batch id, one ack, cursor 1)
-/// and must narrate the outage (Disconnected event + disconnect counters) —
-/// the UI-truth signal the pill and Queued badges ride on.
 #[tokio::test(start_paused = true)]
 async fn drops_and_refused_dials_deliver_the_push_exactly_once() {
     let _serial = PATH_AND_TIMING.lock().await;
@@ -1022,7 +920,6 @@ async fn drops_and_refused_dials_deliver_the_push_exactly_once() {
     let (pipe2, mut end2) = pipe_pair();
     let sink = Arc::new(RecordingSink::default());
     let (fetch, _) = fetcher(b"");
-    // Dial script: connect, then two refusals (the flap), then recover.
     let flaky = FlakyConnector::new(vec![Some(pipe1), None, None, Some(pipe2)]);
 
     let s1 = tokio::spawn({
@@ -1031,7 +928,7 @@ async fn drops_and_refused_dials_deliver_the_push_exactly_once() {
             serve_join(&mut end1, state, &[], vec![], false).await;
             let push = expect_kind(&mut end1, frame_type::PUSH).await;
             let batch_id = push.header["batchId"].as_str().unwrap().to_string();
-            drop(end1); // mid-push socket death: no ack
+            drop(end1);
             batch_id
         }
     });
@@ -1051,9 +948,7 @@ async fn drops_and_refused_dials_deliver_the_push_exactly_once() {
     client.enqueue_update(vec![0xEE]);
     let first_batch = s1.await.unwrap();
 
-    // The outage narrates: a Disconnected event reaches subscribers.
     let mut saw_disconnect = false;
-    // Serve the recovery session concurrently so the actor can get there.
     let s2 = tokio::spawn({
         let state = empty_state_json();
         async move {
@@ -1105,10 +1000,6 @@ async fn drops_and_refused_dials_deliver_the_push_exactly_once() {
     client.shutdown().await;
 }
 
-/// Stability-gated backoff reset: sessions that JOIN and then die immediately
-/// (captive portal / connect-and-die socket) must keep growing their backoff
-/// — reset-on-join alone hot-looped at 250ms forever. A session that stays
-/// healthy past STABLE_RESET earns the fresh 250ms base again.
 #[tokio::test(start_paused = true)]
 async fn connect_and_die_sessions_grow_backoff_until_a_stable_session_resets_it() {
     let _serial = PATH_AND_TIMING.lock().await;
@@ -1123,17 +1014,14 @@ async fn connect_and_die_sessions_grow_backoff_until_a_stable_session_resets_it(
     let (fetch, _) = fetcher(b"");
     let flaky = FlakyConnector::new(pipes);
 
-    // Sessions 1-4: join then die instantly. Session 5: join, stay healthy
-    // past STABLE_RESET, then die.
     let server = tokio::spawn(async move {
         for i in 0..4 {
             let mut end = ends.pop_front().unwrap();
             serve_join(&mut end, empty_state_json(), &[], vec![], i > 0).await;
-            drop(end); // joined-and-died: an unstable session
+            drop(end);
         }
         let mut end = ends.pop_front().unwrap();
         serve_join(&mut end, empty_state_json(), &[], vec![], true).await;
-        // Outlive the stability gate on the virtual clock, then die.
         tokio::time::sleep(STABLE_RESET + Duration::from_secs(1)).await;
         drop(end);
     });
@@ -1149,8 +1037,6 @@ async fn connect_and_die_sessions_grow_backoff_until_a_stable_session_resets_it(
     .await
     .expect("first join succeeds");
 
-    // Wait until all five scripted sessions have been dialed (the 6th dial
-    // attempt hits the exhausted script and keeps failing — ignore it).
     let deadline = tokio::time::Instant::now() + Duration::from_secs(600);
     while flaky.dial_times().len() < 6 {
         assert!(
@@ -1161,8 +1047,6 @@ async fn connect_and_die_sessions_grow_backoff_until_a_stable_session_resets_it(
     }
     server.await.unwrap();
     let times = flaky.dial_times();
-    // Gaps between redials after unstable sessions must GROW (each joined
-    // session died in ~0 virtual time, so the gap is ~the backoff).
     let gap = |i: usize| times[i + 1].duration_since(times[i]);
     assert!(
         gap(1) >= Duration::from_millis(400),
@@ -1181,9 +1065,6 @@ async fn connect_and_die_sessions_grow_backoff_until_a_stable_session_resets_it(
         gap(3),
         gap(2)
     );
-    // The stable session (index 4→5 gap includes its >30s healthy lifetime):
-    // after it died, the backoff was reset to base — the redial came within
-    // ~base of the death, i.e. the whole gap is dominated by the 31s life.
     let stable_gap = gap(4);
     assert!(
         stable_gap < STABLE_RESET + Duration::from_secs(3),
@@ -1192,10 +1073,6 @@ async fn connect_and_die_sessions_grow_backoff_until_a_stable_session_resets_it(
     client.shutdown().await;
 }
 
-/// Park-while-offline: while the OS reports no network path, the backoff
-/// waiter parks on the event buses instead of burning dial attempts — and
-/// the online event un-parks it IMMEDIATELY (event-driven recovery, not
-/// timer luck).
 #[tokio::test(start_paused = true)]
 async fn os_offline_parks_dials_and_the_online_event_unparks_immediately() {
     let _serial = PATH_AND_TIMING.lock().await;
@@ -1206,10 +1083,8 @@ async fn os_offline_parks_dials_and_the_online_event_unparks_immediately() {
 
     let server = tokio::spawn(async move {
         serve_join(&mut end1, empty_state_json(), &[], vec![], false).await;
-        // Hold the session; the path flag flips BEFORE this socket dies, so
-        // the redial wait is born parked.
         tokio::time::sleep(Duration::from_millis(500)).await;
-        drop(end1); // the network goes away
+        drop(end1);
     });
 
     let client = ChatClient::connect_with_tuned(
@@ -1223,16 +1098,11 @@ async fn os_offline_parks_dials_and_the_online_event_unparks_immediately() {
     .await
     .expect("join succeeds");
 
-    // The OS says the path is gone while the session is still up.
     crate::wake::set_path_online(false);
     server.await.unwrap();
-    // Give the actor a beat to observe the death and enter the parked wait.
     tokio::time::sleep(Duration::from_millis(200)).await;
     let dials_before = flaky.dial_times().len();
 
-    // 5 virtual seconds pass — far beyond the normal 250-500ms backoff. A
-    // parked waiter must NOT have dialed (the un-parked pre-fix behavior
-    // would have burned several attempts by now).
     tokio::time::sleep(Duration::from_secs(5)).await;
     assert_eq!(
         flaky.dial_times().len(),
@@ -1240,8 +1110,6 @@ async fn os_offline_parks_dials_and_the_online_event_unparks_immediately() {
         "no dial attempts while the OS says there is no path"
     );
 
-    // The path returns: the transition broadcasts the online event and the
-    // parked waiter redials NOW.
     let restored_at = tokio::time::Instant::now();
     crate::wake::set_path_online(true);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
@@ -1261,15 +1129,6 @@ async fn os_offline_parks_dials_and_the_online_event_unparks_immediately() {
     client.shutdown().await;
 }
 
-// ── row-gap contiguity + repair (2026-08-19 empty-doc/advanced-cursor wedge) ─
-
-/// A live broadcast can outrun the backfill during a join, delivering seq N
-/// while seq N-1 was never received. The old `cursor.max(seq)` advance
-/// stamped the cursor over the hole — the skipped row's dependents parked
-/// invisibly in loro's pending buffer and the doc read empty forever while
-/// the client polled `after=cursor` ("new session hangs, retry no-op"). The
-/// cursor must HOLD at the last contiguous seq and a backfill repair must
-/// close the gap.
 #[tokio::test(start_paused = true)]
 async fn live_row_gap_holds_cursor_and_repairs() {
     let (pipe, mut end) = pipe_pair();
@@ -1287,7 +1146,6 @@ async fn live_row_gap_holds_cursor_and_repairs() {
         )
         .await;
         assert_eq!(after, 0);
-        // Live frame with a HOLE: seq 3 arrives, seq 2 never did.
         send(
             &end,
             frame_type::ROW,
@@ -1295,8 +1153,6 @@ async fn live_row_gap_holds_cursor_and_repairs() {
             &[0x03],
         )
         .await;
-        // The client must answer with a backfill request from its HELD
-        // cursor (1) — not silently skip to 3.
         let req = expect_kind(&mut end, frame_type::ROWS_REQ).await;
         assert_eq!(
             req.header["after"].as_u64().unwrap(),
@@ -1343,8 +1199,6 @@ async fn live_row_gap_holds_cursor_and_repairs() {
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    // The gap row applied with the HELD cursor (1), never with 3; the
-    // repair rows then walked it up contiguously.
     assert_eq!(
         *lock(&sink.rows),
         vec![
@@ -1359,10 +1213,6 @@ async fn live_row_gap_holds_cursor_and_repairs() {
     client.shutdown().await;
 }
 
-/// A persisted cursor over a CHECKPOINT-LESS room gets amnesty to zero on
-/// the first join: if any past import parked (the wedge left on disk by the
-/// pre-fix race), the full refetch materializes it — bounded by the
-/// checkpoint threshold policy, and re-imports are no-ops.
 #[tokio::test(start_paused = true)]
 async fn checkpointless_amnesty_refetches_from_zero() {
     let (pipe, mut end) = pipe_pair();
@@ -1387,7 +1237,6 @@ async fn checkpointless_amnesty_refetches_from_zero() {
         end
     });
 
-    // Persisted cursor 3 — the on-disk wedge shape (doc may have parked).
     let client = ChatClient::connect_with_tuned(
         connector(vec![pipe]),
         sink.clone(),
@@ -1563,7 +1412,7 @@ async fn http_polling_returns_to_live_after_replay_and_rearms_on_revisit_or_fail
     for head in 1..=5 {
         if head == 3 {
             client.probe();
-        } // reopening the transcript
+        }
         if head == 5 {
             transport.fail_next.store(true, Relaxed);
         }
@@ -1702,8 +1551,6 @@ impl ChatDocSink for JournalSink {
     }
 }
 
-/// HTTP seam fault injector. Requests cost 1.2 s; the first push commits but
-/// its acknowledgment is lost. WebSocket dials are refused independently.
 type AttemptedBatches = Arc<Mutex<Vec<(String, Vec<u8>)>>>;
 
 #[derive(Default)]
@@ -1784,7 +1631,7 @@ async fn blocked_websockets_deliver_reopened_outbox_over_http_despite_lost_ack()
         store
             .enqueue_chat_update("impaired", "stable-batch", bytes)
             .unwrap();
-    } // Reopen the database, as after a process restart while offline.
+    }
     let sink = Arc::new(JournalSink(
         crate::DocsStore::open(dir.path()).unwrap(),
         RecordingSink::default(),
@@ -1847,8 +1694,6 @@ async fn edits_do_not_retransmit_batches_waiting_for_slow_acknowledgments() {
     .unwrap();
     let mut end = server.await.unwrap();
     let mut observed = Vec::new();
-    // Each earlier ACK is still in transit when the next edit is queued.
-    // A sender that replays the whole outbox produces b0,b0,b1,... here.
     for i in 0..20 {
         client.enqueue_batch(format!("b{i}"), vec![i]);
         let push = expect_kind(&mut end, frame_type::PUSH).await;
@@ -1995,7 +1840,6 @@ async fn cancelling_construction_closes_the_actor_pipe() {
         .expect("cancelled constructor left a detached actor alive");
 }
 
-/// Keep HTTP from completing catch-up while the websocket deliberately stalls.
 struct PendingTransport;
 impl ChatTransport for PendingTransport {
     fn fetch_rows(&self, _: u64) -> BoxFuture<'static, Result<Vec<u8>, SyncError>> {
@@ -2048,8 +1892,6 @@ async fn cancelling_shutdown_still_aborts_the_owned_actor() {
     .await
     .unwrap();
     expect_kind(&mut server, frame_type::HELLO).await;
-    // Model an actor whose graceful shutdown cannot finish. Dropping the
-    // shutdown future must retain the same abort ownership as dropping client.
     let actor = client.task.take().unwrap();
     actor.abort();
     actor.await.unwrap_err();
@@ -2203,7 +2045,7 @@ async fn wake_does_not_accept_an_older_gap_repair_as_its_confirmation() {
         b"two",
     )
     .await;
-    expect_refresh(&mut end).await; // gap repair predates the wake
+    expect_refresh(&mut end).await;
     let ticket = client.request_catch_up();
     for seq in 1..=2 {
         send(
@@ -2427,7 +2269,6 @@ async fn http_repairs_socket_gap_without_clearing_a_newer_gap() {
     initial.send(response(0)).unwrap();
     let fresh = pulls.recv().await.unwrap();
     assert!(!client.catch_up_completed(ticket));
-    // A socket row proves another hole while this HTTP response is in flight.
     apply_remote_row(&client.shared, sink.as_ref(), b"edit", 4, false);
     fresh.send(response(2)).unwrap();
     let repair = pulls.recv().await.unwrap();
@@ -2445,8 +2286,6 @@ async fn http_repairs_socket_gap_without_clearing_a_newer_gap() {
     assert_eq!(client.stats().cursor, 4);
     client.shutdown().await;
 }
-
-// ── the relay layer ─────────────────────────────────────────────────────────
 
 fn relay_for(sink: &Arc<RecordingSink>) -> crate::chat_relay::RelayHandle {
     crate::chat_relay::RelayHandle::spawn("dev-a", sink.clone(), Default::default())
@@ -2482,7 +2321,6 @@ async fn a_room_without_the_layer_leaves_the_session_on_stored_rows() {
             "checkpointSeq": 0, "checkpointSize": 0, "rowCount": 0, "rowBytes": 0}), &[]).await;
         expect_kind(&mut end, frame_type::ROWS_REQ).await;
         send(&end, frame_type::ROWS_DONE, serde_json::json!({"headSeq": 0}), &[]).await;
-        // Asked for the queue, this push would have gone there. No queue here.
         let push = expect_kind(&mut end, frame_type::PUSH).await;
         assert_eq!(push.payload, vec![7u8]);
         end
@@ -2513,7 +2351,6 @@ async fn a_room_with_the_layer_queues_pushes_and_exchanges_relay_frames() {
             "relay": 1, "legacyPeers": 1}), &[]).await;
         expect_kind(&mut end, frame_type::ROWS_REQ).await;
         send(&end, frame_type::ROWS_DONE, serde_json::json!({"headSeq": 0}), &[]).await;
-        // The task reads the queue as soon as the room is up.
         expect_kind(&mut end, frame_type::QUEUE_REQ).await;
         let queued = expect_kind(&mut end, frame_type::ENQUEUE).await;
         assert_eq!(queued.payload, vec![9u8]);
@@ -2530,7 +2367,6 @@ async fn a_room_with_the_layer_queues_pushes_and_exchanges_relay_frames() {
     .unwrap();
     client.set_queue_pushes(true);
     assert!(client.relay_room());
-    // `legacyPeers: 1` in state tells the host at once.
     let event = events.recv().await.unwrap();
     assert_eq!(event, crate::chat_relay::RelayEvent::LegacyPeer);
     client.enqueue_update(vec![9]);
@@ -2548,7 +2384,6 @@ async fn a_room_with_the_layer_queues_pushes_and_exchanges_relay_frames() {
     let _end = server.await.unwrap();
 }
 
-/// A pending send held for the queue, with the HTTPS path up.
 struct RecordingPushTransport {
     pushes: Arc<std::sync::Mutex<Vec<String>>>,
 }
@@ -2563,7 +2398,6 @@ impl ChatTransport for RecordingPushTransport {
     }
 }
 
-/// A sink holding one send in its outbox, as a relaunch finds it.
 #[derive(Default)]
 struct OutboxSink {
     inner: RecordingSink,
@@ -2654,7 +2488,6 @@ async fn a_send_for_the_queue_still_goes_over_https_on_a_network_with_no_sockets
     drop(client);
 }
 
-/// Answers `relay_defer_checkpoint` as told, and contains nothing.
 #[derive(Default)]
 struct DeferringSink {
     inner: RecordingSink,
@@ -2703,7 +2536,6 @@ async fn a_deferred_checkpoint_downloads_nothing_until_it_is_asked_for_and_then_
     assert_eq!(fetches.load(std::sync::atomic::Ordering::SeqCst), 0);
     assert_eq!(client.stats().cursor, 3);
 
-    // The host didn't come through: read it, with deferring still allowed.
     client.read_deferred_checkpoint();
     expect_kind(&mut second_end, frame_type::HELLO).await;
     send(&second_end, frame_type::STATE, state, b"frontier").await;
@@ -2767,7 +2599,6 @@ async fn a_phone_answers_only_its_host_and_never_exports_for_another_viewer() {
     assert_eq!(refused.header["gone"], true);
     assert_eq!(sink.0.load(std::sync::atomic::Ordering::SeqCst), 0, "no export for it");
     relay.room_frame(ask("host"));
-    // The export runs on a real blocking thread, which a paused clock can't wait on.
     let served = loop {
         tokio::task::yield_now().await;
         if let Ok(frame) = rx.try_recv() {
@@ -2837,8 +2668,6 @@ async fn without_the_relay_layer_a_pull_is_only_ever_a_pull() {
     assert_eq!(fallback, 0);
 }
 
-/// A sink whose rows park until "history" arrives, as a row that depends on
-/// relayed ops does.
 #[derive(Default)]
 struct ParkingSink {
     history: std::sync::atomic::AtomicBool,
@@ -2883,7 +2712,6 @@ async fn a_row_waiting_on_relayed_history_holds_its_cursor_and_doesnt_redial() {
         send(&end, frame_type::ROW, row(1), &[1]).await;
         send(&end, frame_type::ROW, row(2), &[2]).await;
         send(&end, frame_type::ROWS_DONE, serde_json::json!({"headSeq": 2}), &[]).await;
-        // The cursor holds, so the re-read starts from the parked row.
         let again = loop {
             let frame = decode(&end.rx.recv().await.expect("frame")).expect("decodes");
             if frame.kind == frame_type::ROWS_REQ {
@@ -2891,7 +2719,6 @@ async fn a_row_waiting_on_relayed_history_holds_its_cursor_and_doesnt_redial() {
             }
         };
         assert_eq!(again.header["after"], 0);
-        // Peers have filled the gap by now.
         history.history.store(true, std::sync::atomic::Ordering::SeqCst);
         send(&end, frame_type::ROW, row(1), &[1]).await;
         send(&end, frame_type::ROW, row(2), &[2]).await;
@@ -2917,7 +2744,6 @@ async fn a_row_waiting_on_relayed_history_holds_its_cursor_and_doesnt_redial() {
     drop(end);
 }
 
-/// A doc that holds the checkpoint once it's imported it, and parks rows regardless.
 #[derive(Default)]
 struct CheckpointDoc {
     imported: std::sync::atomic::AtomicU64,
@@ -2954,7 +2780,6 @@ async fn a_row_parked_after_a_checkpoint_read_doesnt_read_it_again_or_redial() {
         expect_kind(&mut end, frame_type::ROWS_REQ).await;
         send(&end, frame_type::ROW, serde_json::json!({"seq": 1, "device": "b", "batchId": "b1"}), &[1]).await;
         send(&end, frame_type::ROWS_DONE, serde_json::json!({"headSeq": 1}), &[]).await;
-        // It holds this socket, and no more dials come.
         std::future::pending::<()>().await;
         drop(end);
     });
@@ -2970,7 +2795,6 @@ async fn a_row_parked_after_a_checkpoint_read_doesnt_read_it_again_or_redial() {
     server.abort();
 }
 
-/// Holds a download open until told, so a second reader has to overlap it.
 struct HeldFetcher {
     calls: Arc<std::sync::atomic::AtomicU64>,
     release: Arc<tokio::sync::Notify>,
@@ -2987,7 +2811,6 @@ impl CheckpointFetcher for HeldFetcher {
     }
 }
 
-/// Answers a pull with a state naming a checkpoint.
 struct CheckpointRows;
 
 impl ChatTransport for CheckpointRows {
@@ -3029,7 +2852,6 @@ async fn the_bootstrap_pull_and_the_first_socket_share_one_checkpoint_download()
     )
     .await
     .unwrap();
-    // The pull found it missing and is downloading. The socket finds it missing too.
     expect_kind(&mut end, frame_type::HELLO).await;
     send(&end, frame_type::STATE, serde_json::json!({"headSeq": 0, "seqFloor": 0,
         "checkpointSeq": 0, "checkpointSize": 14, "rowCount": 0, "rowBytes": 0}), b"frontier").await;
@@ -3060,7 +2882,6 @@ async fn without_the_layer_a_parked_row_takes_the_checkpoint_path_as_before() {
         send(&end1, frame_type::ROW,
             serde_json::json!({"seq": 1, "device": "b", "batchId": "b1"}), &[1]).await;
         send(&end1, frame_type::ROWS_DONE, serde_json::json!({"headSeq": 1}), &[]).await;
-        // The client redials: its second join must read the checkpoint.
         expect_kind(&mut end2, frame_type::HELLO).await;
         history.history.store(true, std::sync::atomic::Ordering::SeqCst);
         send(&end2, frame_type::STATE, state, &[]).await;
@@ -3086,7 +2907,6 @@ async fn without_the_layer_a_parked_row_takes_the_checkpoint_path_as_before() {
     assert_eq!(fetches.load(std::sync::atomic::Ordering::SeqCst), 1, "the checkpoint was read");
 }
 
-/// A row that depends on ops that were only ever relayed: no checkpoint fills it.
 #[derive(Default)]
 struct ForeverParked {
     checkpoints: std::sync::atomic::AtomicU64,
@@ -3127,9 +2947,6 @@ impl BinConnector for RoomWithParkedRow {
     }
 }
 
-/// A parked row that reading the checkpoint doesn't fill: over ten idle minutes
-/// the client stays quiet instead of redialling and downloading it again. It does
-/// rejoin now and then, ever more slowly, to hear whether the checkpoint changed.
 #[tokio::test(start_paused = true)]
 async fn old_reader_with_the_host_away_stays_quiet() {
     use std::sync::atomic::Ordering::Relaxed;
@@ -3152,9 +2969,6 @@ async fn old_reader_with_the_host_away_stays_quiet() {
     assert!(d <= 6 && f <= 2, "dials={d} fetches={f}");
 }
 
-// ── review: flag-off parked row vs a newer checkpoint ───────────────────────
-
-/// Rows park until the room's newer checkpoint ("v2") is imported.
 #[derive(Default)]
 struct NeedsNewerCheckpoint {
     filled: std::sync::atomic::AtomicBool,
@@ -3185,7 +2999,6 @@ impl ChatDocSink for NeedsNewerCheckpoint {
     fn advance_cursor(&self, _cursor: u64) {}
 }
 
-/// The room's checkpoint version: 1 until the host posts its compensating one.
 struct VersionedFetcher {
     version: Arc<std::sync::atomic::AtomicU64>,
 }
@@ -3196,7 +3009,6 @@ impl CheckpointFetcher for VersionedFetcher {
     }
 }
 
-/// A healthy room: every dial is answered, every rows request served.
 struct HealthyRoom {
     version: Arc<std::sync::atomic::AtomicU64>,
 }
@@ -3223,9 +3035,6 @@ impl BinConnector for HealthyRoom {
     }
 }
 
-/// Flags off (no relay handle), gen 2: a host push was rejected, so the next row
-/// parks until the host's compensating checkpoint lands. The checkpoint lands a
-/// little after the reader first parked. The reader must eventually read it.
 #[tokio::test(start_paused = true)]
 async fn review_flag_off_parked_row_reads_a_checkpoint_posted_after_it_parked() {
     let sink = Arc::new(NeedsNewerCheckpoint::default());
@@ -3240,7 +3049,6 @@ async fn review_flag_off_parked_row_reads_a_checkpoint_posted_after_it_parked() 
     )
     .await
     .unwrap();
-    // The host's compensating checkpoint lands 30 s later.
     tokio::time::sleep(Duration::from_secs(30)).await;
     version.store(2, std::sync::atomic::Ordering::SeqCst);
     tokio::time::sleep(Duration::from_secs(600)).await;
@@ -3249,9 +3057,6 @@ async fn review_flag_off_parked_row_reads_a_checkpoint_posted_after_it_parked() 
     assert_eq!(cursor, 1, "the parked row never imported: the newer checkpoint was never read");
 }
 
-/// A redial asked for while the socket is already down (the app returning to the
-/// foreground after the OS cut it) is answered by the next dial. It must not end
-/// the session that dial joins: that cost a second dial and about a second.
 #[tokio::test(start_paused = true)]
 async fn a_redial_asked_while_down_doesnt_end_the_next_session() {
     let _serial = PATH_AND_TIMING.lock().await;
@@ -3291,9 +3096,6 @@ async fn a_redial_asked_while_down_doesnt_end_the_next_session() {
     client.shutdown().await;
 }
 
-/// The relay layer's frames go out while the row backfill is still running: on a
-/// relay chat they are the catch-up, and a host that has just rejoined waits for
-/// this device's announce.
 #[tokio::test(start_paused = true)]
 async fn relay_frames_go_out_before_the_backfill_finishes() {
     use crate::chat_relay::{RelayHandle, RelayPolicy};
@@ -3323,7 +3125,6 @@ async fn relay_frames_go_out_before_the_backfill_finishes() {
             "checkpointSeq": 0, "checkpointSize": 0, "rowCount": 0, "rowBytes": 0,
             "relay": 1, "legacyPeers": 0}), &[]).await;
         expect_kind(&mut end, frame_type::ROWS_REQ).await;
-        // No ROWS_DONE yet: the announce must still arrive.
         let announced = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 let frame = decode(&end.rx.recv().await.expect("frame")).expect("decodes");

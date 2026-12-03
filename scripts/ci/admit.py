@@ -1,87 +1,4 @@
 #!/usr/bin/env python3
-"""Admission control for CI runs: a run starts only when all its runners are free.
-
-GitHub queues every job of every run as soon as it can, so under load each run
-gets a few of its jobs going and holds those runners while its other jobs wait
-behind other runs' jobs: every run is slow, none finishes. Instead, the
-`admit` job of .github/workflows/ci.yml runs this script, which waits until
-the runners the whole run needs (its reservation, computed by plan.py) fit in
-the runner budget, and only then lets the run's jobs start.
-
-Bookkeeping lives in GitHub itself, so nothing needs write access (pull
-requests from forks only get a read-only token):
-
-  - A run's reservation is in its admit job's name: "admit [linux=3 windows=2 macos=1]".
-  - A run whose admit job is still queued or running is waiting. Waiting runs
-    are served first come, first served, ordered by when their admit job was
-    created (a re-run queues again at the back).
-  - A run whose admit job succeeded holds, per runner type, its reservation
-    minus the jobs of that type that have finished: a runner is released as
-    soon as the job using it is done, not when the whole run ends.
-  - A waiting run's own admit job holds one Linux runner.
-
-Any pull request can edit its own copy of ci.yml, so a reservation read from
-another run is not trusted:
-
-  - it is capped at the most plan.py ever reserves (MAX_RESERVATION);
-  - an admitted run's jobs that have not shown up CREATE_GRACE after admission
-    stop counting, except the LATE_JOBS that start after the others (the
-    result job, Android publishing), which stop at UNSEEN_GRACE;
-  - a waiting run that could have been admitted for UNRESPONSIVE_GRACE but
-    still waits is not following this protocol (an edited admit step that
-    never finishes): the runs behind it stop waiting for it.
-
-So a run cannot hold more than a full run's worth of runners, hold runners it
-never uses for long, or block the queue by never taking its turn.
-
-Waiting costs a runner: the admit job runs on the same hosted pool as the
-suites. When so many runs wait at once that their admit jobs leave admitted
-runs' jobs queued (STALL_SECONDS without a runner), the runs furthest back
-yield: all running admit jobs but the first quarter of the budget
-(KEEP_WAITING_SHARE) stop waiting and start their suites without a
-reservation, which frees their runners. Without this,
-about 20 runs waiting at once took the whole pool and nothing ran until the
-MAX_WAIT_MINUTES timeout.
-
-Priority and locks (labels; adding a label needs the triage role or above):
-
-  - `ci:priority` on a pull request puts its runs at the front of the queue
-    (after locked ones): the runners that free up go to it first, since nobody
-    behind it may take what it waits for.
-  - `ci:lock` on a pull request keeps a full run's worth of runners
-    (MAX_RESERVATION) out of everyone else's budget while the pull request is
-    open, whether or not it is running anything; its own runs are admitted as
-    soon as their runners are free, ahead of every queue. It ends when the
-    label is removed, the pull request is merged or closed, or LOCK_HOURS
-    after the label was added (add it again to extend).
-  - A run claims its pull request in its admit job's name ("... #123"); the
-    claim only counts when that pull request's head is the run's commit.
-
-The emergency workflow (.github/workflows/ci-emergency.yml, write access)
-adds `ci:lock` and cancels the other pull requests' CI runs.
-
-A waiting run is admitted when, for every resource it needs, what admitted
-runs hold + what the runs ahead of it in the queue need + its own need fits in
-the budget. So a run that needs only Linux can go ahead of a run waiting for
-a macOS runner, but never takes anything that run is waiting for (conservative
-backfilling: nobody is overtaken on a resource they wait for).
-
-Resources: `total` (every hosted job, the org-wide concurrency limit), and
-`macos` and `windows`. Budgets default to the organization's runner limits
-(20 jobs, 5 on macOS; Windows capped at 10 so Linux keeps half), overridable
-with the repository variables CI_BUDGET_TOTAL / CI_BUDGET_MACOS /
-CI_BUDGET_WINDOWS. Runners this script cannot see (other repositories of the
-organization, release and deploy workflows) can still take a free runner
-first, which is why admission is "all runners were free when the run
-started", not a hard guarantee.
-
-The GITHUB_TOKEN may make 1000 API requests an hour per repository, shared by
-every job. The script uses conditional requests (a 304 is free), refetches a
-run's jobs only when the run changed, polls less often the further back in the
-queue it is, and slows down when the remaining quota is low. If it cannot
-reach the API, the quota resets more than 10 minutes away, or it waited
-MAX_WAIT_MINUTES (120), it lets the run start (fail open) rather than block CI.
-"""
 
 from __future__ import annotations
 
@@ -99,23 +16,14 @@ from dataclasses import dataclass, field
 RUNNERS = ("linux", "windows", "macos")
 RESOURCES = ("total", "macos", "windows")
 ADMIT_PREFIX = "admit"
-UNRESERVED_JOBS = ("plan",)  # jobs that run before admission and are not in reservations
+UNRESERVED_JOBS = ("plan",)
 RESERVATION = re.compile(r"\b(linux|windows|macos)=(\d+)\b")
-# The largest reservation plan.py makes: every suite, on main (checked by test_ci_admit.py).
 MAX_RESERVATION = {"linux": 10, "windows": 3, "macos": 3}
-# How long an admitted run's not-yet-created jobs stay reserved. Its suites' jobs
-# are created as soon as admit finishes; LATE_JOBS (the `CI result` job, and
-# Android publishing on main) only once the jobs they need are done.
 CREATE_GRACE = 10 * 60
 UNSEEN_GRACE = 90 * 60
 LATE_JOBS = {"linux": 2, "windows": 0, "macos": 0}
-# A waiting run that could have been admitted this long, but still waits, is ignored.
 UNRESPONSIVE_GRACE = 3 * 60
-# An admitted run's job queued this long (Linux or Windows: the runners waiting
-# admit jobs take from) means waiting admit jobs are starving the pool.
 STALL_SECONDS = 10 * 60
-# ...then all but this share of the total budget of running admit jobs (the first
-# in the queue) stop waiting (should_yield).
 KEEP_WAITING_SHARE = 4
 PRIORITY_LABEL = "ci:priority"
 LOCK_LABEL = "ci:lock"
@@ -148,18 +56,11 @@ def is_admit(job: dict) -> bool:
 
 
 def held(declared: dict[str, int], jobs: list[dict], since_admitted: float = 0) -> dict[str, int]:
-    """Runners an admitted run still holds: its reservation minus its finished jobs.
-
-    After CREATE_GRACE, jobs not created yet count only up to LATE_JOBS; after
-    UNSEEN_GRACE only jobs that exist and have not finished count.
-    """
     done = {r: 0 for r in RUNNERS}
     active = {r: 0 for r in RUNNERS}
     for job in jobs:
         if is_admit(job) or job["name"] in UNRESERVED_JOBS:
             continue
-        # Skipped jobs never had a runner, and the plan did not count the ones it turned
-        # off. (One skipped because a job it needs failed stays reserved until the run ends.)
         if job.get("conclusion") == "skipped":
             continue
         bucket = done if job["status"] == "completed" else active
@@ -172,10 +73,9 @@ def held(declared: dict[str, int], jobs: list[dict], since_admitted: float = 0) 
 
 
 def stalled_for(jobs: list[dict]) -> float:
-    """How long the run's longest-queued Linux or Windows job has waited for a runner."""
     ages = [seconds_since(job.get("created_at")) for job in jobs
             if job.get("status") == "queued" and not is_admit(job) and job["name"] not in UNRESERVED_JOBS
-            and runner_of(job) != "macos"]  # macOS queues behind its own limit, not admit jobs
+            and runner_of(job) != "macos"]
     return max(ages, default=0)
 
 
@@ -188,27 +88,27 @@ def seconds_since(timestamp: str | None) -> float:
 @dataclass
 class Waiter:
     run_id: int
-    key: tuple  # (admit job created_at, admit job id): queue order
+    key: tuple
     need: dict[str, int]
-    running: bool  # its admit job holds a runner
-    pr: int | None = None  # its pull request, when verified
-    ignored: bool = False  # does not take its turn (mark_unresponsive): nobody waits for it
+    running: bool
+    pr: int | None = None
+    ignored: bool = False
 
 
 @dataclass
 class Holding:
-    need: dict[str, int]  # need_of(held()) of an admitted run
+    need: dict[str, int]
     pr: int | None = None
-    stalled: float = 0  # seconds its longest-queued job has waited for a runner (stalled_for)
+    stalled: float = 0
 
 
 @dataclass
 class Snapshot:
     waiters: list[Waiter] = field(default_factory=list)
     holding: list[Holding] = field(default_factory=list)
-    priority: set[int] = field(default_factory=set)  # pull requests labelled ci:priority
-    locked: set[int] = field(default_factory=set)  # pull requests holding a ci:lock
-    lock_times: dict[int, str] = field(default_factory=dict)  # when each lock's label was added
+    priority: set[int] = field(default_factory=set)
+    locked: set[int] = field(default_factory=set)
+    lock_times: dict[int, str] = field(default_factory=dict)
 
 
 @dataclass
@@ -228,24 +128,12 @@ def bigger(a: dict[str, int], b: dict[str, int]) -> dict[str, int]:
 
 
 def rank(w: Waiter, snapshot: Snapshot) -> tuple:
-    """Queue order: locked runs (oldest lock first), then ci:priority, then everyone, each first come first served."""
     if w.pr in snapshot.locked:
         return (0, snapshot.lock_times.get(w.pr, ""), w.key)
     return (1 if w.pr in snapshot.priority else 2, "", w.key)
 
 
 def decide(me: int, mine: dict[str, int], snapshot: Snapshot, budget: dict[str, int]) -> Decision:
-    """Whether run `me` may start.
-
-    Every wait points forward in one order (locked runs by lock age, then
-    ci:priority, then first come first served), so no cycle, and so no deadlock,
-    can form:
-      - a waiting run's admit job holds a runner until it is admitted, so a run
-        counts the admit runners of the runs *ahead* of it, never of those
-        behind it (they wait for it; counting them was a circular wait);
-      - a lock's standing reservation counts against everyone except the
-        older locks: two locks never wait for each other.
-    """
     zero = {r: 0 for r in RESOURCES}
     full = need_of(MAX_RESERVATION)
     order = sorted(snapshot.waiters, key=lambda w: rank(w, snapshot))
@@ -266,10 +154,8 @@ def decide(me: int, mine: dict[str, int], snapshot: Snapshot, budget: dict[str, 
             used = add(used, h.need)
     for pr in snapshot.locked:
         if my_lock is None or (pr != my_lock and lock_is_older(pr)):
-            # A full run held for the lock, or what its runs hold if that is more.
             used = add(used, bigger(full, lock_use[pr]))
         else:
-            # Our own lock, or a newer one: only what its runs really hold.
             used = add(used, lock_use[pr])
     for w in ahead_of_me:
         if w.running:
@@ -278,12 +164,11 @@ def decide(me: int, mine: dict[str, int], snapshot: Snapshot, budget: dict[str, 
     ahead = dict(zero)
     for w in ahead_of_me:
         if w.ignored:
-            continue  # it does not take its turn; only its admit runner counts (above)
+            continue
         if w.pr in snapshot.locked and (my_lock is None or lock_is_older(w.pr)):
-            continue  # its need is already in `used` as the lock's standing reservation
+            continue
         ahead = add(ahead, w.need)
 
-    # A run larger than the budget goes when nothing else holds or waits for that resource.
     fits = all(used[r] + ahead[r] + min(mine[r], budget[r]) <= budget[r]
                for r in RESOURCES if mine[r] > 0)
     return Decision(fits, position, used, ahead)
@@ -291,17 +176,9 @@ def decide(me: int, mine: dict[str, int], snapshot: Snapshot, budget: dict[str, 
 
 def mark_unresponsive(me: int, snapshot: Snapshot, budget: dict[str, int], since: dict[int, float],
                       now: float, grace: float = UNRESPONSIVE_GRACE) -> None:
-    """Ignore waiting runs that could have been admitted for `grace` but still wait.
-
-    An honest admit job takes its turn within a poll (30 s at the head of the
-    queue). One that does not, such as an edited ci.yml whose admit step never
-    finishes, would otherwise hold everyone behind it until MAX_WAIT_MINUTES.
-    `since` (run -> when it was first seen admissible) persists between polls.
-    Ignoring a run only lowers what others wait for, so it cannot add a wait cycle.
-    """
     for w in sorted(snapshot.waiters, key=lambda w: rank(w, snapshot)):
         if w.run_id == me or not w.running:
-            continue  # a queued admit job cannot take its turn yet
+            continue
         if decide(w.run_id, w.need, snapshot, budget).admit:
             first = since.setdefault(w.run_id, now)
             w.ignored = now - first > grace
@@ -314,24 +191,12 @@ def mark_unresponsive(me: int, snapshot: Snapshot, budget: dict[str, int], since
 
 def should_yield(me: int, snapshot: Snapshot, budget: dict[str, int],
                  stall: float = STALL_SECONDS) -> bool:
-    """Whether this waiting run should give its admit runner back and start now.
-
-    Waiting admit jobs hold hosted runners from the same pool as the suites.
-    When an admitted run's jobs have queued for `stall` seconds, those runners
-    are what they wait for: every running admit job but the first
-    budget/KEEP_WAITING_SHARE in the queue stops waiting. Its suites start
-    without a reservation (others count them as held, so admission catches up),
-    and its runner goes to the queued jobs, which GitHub created before the
-    yielding run's.
-    """
     if not any(h.stalled > stall for h in snapshot.holding):
         return False
     keep = max(2, budget["total"] // KEEP_WAITING_SHARE)
     running = [w.run_id for w in sorted(snapshot.waiters, key=lambda w: rank(w, snapshot)) if w.running]
     return me in running and running.index(me) >= keep
 
-
-# GitHub API ------------------------------------------------------------------------------------
 
 class RateLimited(Exception):
     def __init__(self, wait: float):
@@ -389,15 +254,14 @@ class Api:
 
 
 class Scheduler:
-    """Builds Snapshots, refetching a run's jobs only when the run changed."""
 
-    REFRESH = 300  # refetch unchanged runs' jobs at least this often (seconds)
+    REFRESH = 300
 
     def __init__(self, api: Api, repo: str, workflow_id: int):
         self.api = api
         self.repo = repo
         self.workflow_id = workflow_id
-        self.jobs: dict[int, tuple[str, float, list[dict]]] = {}  # run -> (updated_at, fetched, jobs)
+        self.jobs: dict[int, tuple[str, float, list[dict]]] = {}
 
     def run_jobs(self, run: dict) -> list[dict]:
         cached = self.jobs.get(run["id"])
@@ -436,7 +300,7 @@ class Scheduler:
             jobs = self.run_jobs(run)
             admit = next((j for j in jobs if is_admit(j)), None)
             if admit is None:
-                continue  # still planning: not asking for anything yet
+                continue
             declared = parse_reservation(admit["name"])
             if declared is None:
                 continue
@@ -450,7 +314,6 @@ class Scheduler:
         return snap
 
     def labelled(self, label: str) -> set[int]:
-        """Open pull requests carrying `label`."""
         found: set[int] = set()
         page = 1
         while True:
@@ -462,7 +325,6 @@ class Scheduler:
             page += 1
 
     def locks(self) -> dict[int, str]:
-        """Pull requests labelled ci:lock less than LOCK_HOURS ago, and when."""
         hours = float(os.environ.get("CI_LOCK_HOURS") or LOCK_HOURS)
         locked: dict[int, str] = {}
         for number in self.labelled(LOCK_LABEL):
@@ -481,7 +343,6 @@ class Scheduler:
         return locked
 
     def verified_pr(self, admit_name: str, run: dict, special: set[int]) -> int | None:
-        """The pull request a run claims, if it matters and the run is really its head."""
         match = PR_CLAIM.search(admit_name)
         if not match or int(match.group(1)) not in special or run.get("event") != "pull_request":
             return None
@@ -517,7 +378,6 @@ def main() -> int:
         return 0
 
     budget = {
-        # The organization's hosted-runner concurrency limit (20 jobs, 5 on macOS).
         "total": env_int("CI_BUDGET_TOTAL", 20),
         "macos": env_int("CI_BUDGET_MACOS", 5),
         "windows": env_int("CI_BUDGET_WINDOWS", 10),
@@ -531,8 +391,6 @@ def main() -> int:
     started = time.time()
 
     if debounce:
-        # A newer push to the same pull request cancels this run (ci.yml's concurrency group):
-        # pushes in quick succession only start the last one.
         print(f"Waiting {debounce}s for further pushes")
         time.sleep(debounce)
 
@@ -546,7 +404,7 @@ def main() -> int:
     print(f"Reservation {mine}; budget {budget}")
     failures = 0
     last = None
-    admissible_since: dict[int, float] = {}  # mark_unresponsive's memory
+    admissible_since: dict[int, float] = {}
     while True:
         waited = time.time() - started
         try:
@@ -559,7 +417,7 @@ def main() -> int:
                 return 0
             time.sleep(error.wait)
             continue
-        except (OSError, KeyError, ValueError) as error:  # URLError, HTTPError, timeouts, bad JSON
+        except (OSError, KeyError, ValueError) as error:
             failures += 1
             print(f"::warning::admission poll failed ({error})")
             if failures >= 5:
@@ -590,8 +448,6 @@ def main() -> int:
             summary(f"::warning::Admission waited {waited / 60:.0f} min; starting without a reservation.")
             return 0
 
-        # Every poll lists the runs and refetches the jobs of those that changed, from
-        # the repository's shared GITHUB_TOKEN quota: only the head of the queue polls often.
         interval = {0: 30, 1: 60, 2: 120}.get(decision.position, 300)
         if api.remaining < 400:
             interval = max(interval, 600)

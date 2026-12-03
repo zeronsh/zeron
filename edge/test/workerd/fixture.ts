@@ -35,12 +35,8 @@ export { CloudIndex } from "../../src/cloud/cloud-index";
 export { UserDirectory } from "../../src/user-directory";
 export { DeleteWorkflow, ProvisionWorkflow, SleepWorkflow, WakeWorkflow } from "../../src/cloud/workflows";
 
-/** Bare SQLite-backed DO; tests reach its real `ctx.storage.sql` via
- * `runInDurableObject` (the cloudflare-os TEST_OVERSEER pattern). */
 export class TestLogRoom extends DurableObject {}
 
-// ── VAULT stand-in: the `VaultApi` RPC surface, recording every call.
-//    Behavior keys off the caller's user id so tests can pick an outcome.
 type Caller = { userId: string; orgId: string; kind: string; deviceId?: string };
 const vaultCalls: { method: string; args: unknown[] }[] = [];
 const STATUS = { connections: [], devices: [], available: true };
@@ -59,7 +55,6 @@ export class VaultStub extends WorkerEntrypoint {
     if (caller.userId.startsWith("vault-down")) return { ok: false, error: "unavailable", message: "KMS down", status: 503 };
     return { ok: true, value };
   }
-  /** `rebind*` users have connections that remember what they're authorized for. */
   private connections(caller: Caller) {
     if (!caller.userId.startsWith("rebind")) return STATUS;
     const mine = rebindConnections.get(caller.userId) ?? new Map<string, string[]>();
@@ -203,13 +198,6 @@ export class VaultStub extends WorkerEntrypoint {
 const json = (value: unknown, status = 200) =>
   new Response(JSON.stringify(value), { status, headers: { "content-type": "application/json" } });
 
-/**
- * The production routing seam, in src/index.ts's order, minus the routes
- * that need loro's WASM (which cannot load in this tier): releases, admin + runner
- * pre-bearer routes, the hosted model list, bearer gate, runner policy, /cloud, /vault, preview,
- * /device (with Cloud auto-wake), /registry, /chat2 and /blob (with the
- * runner gates) — all through the production `forward`.
- */
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);

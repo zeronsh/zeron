@@ -1,31 +1,3 @@
-//! The stdio MCP servers a Claude run starts from the user's own
-//! configuration — read the way the CLI reads it — so the host can tell
-//! them from a background shell among the agent's children
-//! ([`crate::process::unexpected_descendants`]).
-//!
-//! Zeron launches Claude without `--strict-mcp-config`, so the CLI also
-//! starts the servers configured in its documented MCP scopes
-//! (code.claude.com/docs/en/mcp, /managed-mcp, /claude-directory):
-//!
-//! - **user**: `mcpServers` at the top of `.claude.json` (in
-//!   `$CLAUDE_CONFIG_DIR` when set, else `~/.claude.json`);
-//! - **local**: `projects[<project path>].mcpServers` in the same file;
-//! - **project**: `.mcp.json` at the project root, which `claude -p` loads
-//!   without asking unless a settings file's `disabledMcpjsonServers`
-//!   names the server;
-//! - **plugins**: each enabled plugin (`enabledPlugins` in the settings
-//!   files) installed under `<config>/plugins` (`installed_plugins.json`),
-//!   its servers in `.mcp.json` at the plugin root or in
-//!   `.claude-plugin/plugin.json`'s `mcpServers`;
-//! - **managed**: `managed-mcp.json` in the OS's system location.
-//!
-//! Only `command` and `args` are taken: an entry's `env` (which may hold
-//! secrets) is never read into anything kept or logged. Remote servers
-//! (`url`) start no process and are skipped. Files are size-bounded; one
-//! missing, too big or malformed adds nothing, which leaves its servers
-//! unrecognised — and an unrecognised child holds an idle stop: the safe
-//! side.
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -33,12 +5,8 @@ use serde_json::Value;
 
 use crate::process::KnownServer;
 
-/// `.claude.json` holds history and per-project state, and grows: the CLI
-/// itself backs it up while under 8 MiB.
 const CLAUDE_JSON_MAX: u64 = 16 * 1024 * 1024;
-/// Every other file read here.
 const FILE_MAX: u64 = 1024 * 1024;
-/// The most servers taken from all sources.
 const SERVERS_MAX: usize = 512;
 
 #[cfg(target_os = "macos")]
@@ -48,9 +16,6 @@ const MANAGED_DIR: &str = "/etc/claude-code";
 #[cfg(windows)]
 const MANAGED_DIR: &str = r"C:\Program Files\ClaudeCode";
 
-/// The stdio servers a Claude run in `cwd`, with `env` over this process's
-/// environment, starts from the user's configuration. Blocking (file
-/// reads); call once per run, off the async threads.
 pub fn configured_mcp_servers(env: &BTreeMap<String, String>, cwd: &Path) -> Vec<KnownServer> {
     let var = |name: &str| {
         env.get(name)
@@ -86,7 +51,6 @@ pub fn configured_mcp_servers(env: &BTreeMap<String, String>, cwd: &Path) -> Vec
         }
     };
 
-    // User and local scopes.
     let state = read_json(&claude_json, CLAUDE_JSON_MAX);
     if let Some(state) = &state {
         add(state.get("mcpServers"), &[]);
@@ -101,7 +65,6 @@ pub fn configured_mcp_servers(env: &BTreeMap<String, String>, cwd: &Path) -> Vec
         }
     }
 
-    // Settings files, lowest precedence first.
     let mut settings: Vec<Value> = Vec::new();
     settings.extend(read_json(&config_dir.join("settings.json"), FILE_MAX));
     for root in roots.iter().rev() {
@@ -116,7 +79,6 @@ pub fn configured_mcp_servers(env: &BTreeMap<String, String>, cwd: &Path) -> Vec
     }
     settings.extend(read_json(&managed.join("managed-settings.json"), FILE_MAX));
 
-    // Project scope, less the servers a settings file turned down.
     let disabled: BTreeSet<String> = settings
         .iter()
         .flat_map(|file| strings(file.get("disabledMcpjsonServers")))
@@ -139,7 +101,6 @@ pub fn configured_mcp_servers(env: &BTreeMap<String, String>, cwd: &Path) -> Vec
         }
     }
 
-    // Enabled plugins: later settings files win.
     let mut enabled: BTreeMap<String, bool> = BTreeMap::new();
     for file in &settings {
         if let Some(plugins) = file.get("enabledPlugins").and_then(Value::as_object) {
@@ -163,7 +124,6 @@ pub fn configured_mcp_servers(env: &BTreeMap<String, String>, cwd: &Path) -> Vec
             continue;
         }
         for entry in entries.as_array().into_iter().flatten() {
-            // A project-scoped install loads in its own project only.
             if let Some(project) = entry.get("projectPath").and_then(Value::as_str)
                 && !roots.iter().any(|root| root == Path::new(project))
             {
@@ -194,18 +154,14 @@ pub fn configured_mcp_servers(env: &BTreeMap<String, String>, cwd: &Path) -> Vec
         }
     }
 
-    // Managed.
     if let Some(file) = read_json(&managed.join("managed-mcp.json"), FILE_MAX) {
         add(file.get("mcpServers"), &[]);
     }
-    // (The same file can be reached by two spellings of its directory.)
     let mut seen = BTreeSet::new();
     found.retain(|server| seen.insert(server.clone()));
     found
 }
 
-/// The run's directory, then the git repository root above it (where a
-/// project's `.mcp.json` and its local-scope entry are kept), each once.
 fn project_roots(cwd: &Path) -> Vec<PathBuf> {
     let mut roots = vec![cwd.to_path_buf()];
     if let Ok(real) = cwd.canonicalize()
@@ -226,9 +182,6 @@ fn project_roots(cwd: &Path) -> Vec<PathBuf> {
     roots
 }
 
-/// A config file's JSON. Several of these sit in the project, which may be
-/// a cloned repository: one that is a symlink to `/dev/zero`, a FIFO or a
-/// runaway file is refused at once ([`crate::bounded_file`]).
 fn read_json(path: &Path, max: u64) -> Option<Value> {
     let bytes = match crate::bounded_file::read(path, max) {
         Ok(bytes) => bytes,
@@ -264,8 +217,6 @@ fn one_or_many(value: Option<&Value>) -> Vec<&Value> {
     }
 }
 
-/// The stdio entries of a `{ name: server }` map: command and args, each
-/// with `${VAR}` / `${VAR:-default}` expanded. Never the entry's `env`.
 fn stdio_servers(
     servers: Option<&Value>,
     var: &dyn Fn(&str) -> Option<String>,
@@ -298,7 +249,6 @@ fn stdio_servers(
         .collect()
 }
 
-/// `${VAR}` and `${VAR:-default}`, as the CLI expands them in MCP config.
 fn expand(text: &str, var: &dyn Fn(&str) -> Option<String>) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
@@ -449,8 +399,6 @@ mod tests {
         assert_eq!(servers(&config, dir.path()), Vec::<KnownServer>::new());
     }
 
-    /// A cloned repository whose config files are a symlink to `/dev/zero`
-    /// and a FIFO: both skipped at once, and the other servers still read.
     #[cfg(unix)]
     #[test]
     fn a_project_config_that_is_a_device_or_a_fifo_is_skipped_promptly() {
@@ -468,7 +416,6 @@ mod tests {
             .unwrap();
         let fifo = project.join(".claude").join("settings.local.json");
         let c_path = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
-        // SAFETY: a valid NUL-terminated path.
         assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
 
         let (tx, rx) = std::sync::mpsc::channel();

@@ -1,24 +1,3 @@
-/**
- * The /auth/* HTTP surface absorbed from zeron's apps/server:
- *
- *  - POST /auth/exchange     — WorkOS code → tokens (see `workos.ts`).
- *  - POST /auth/refresh      — WorkOS refresh → fresh tokens (org-scopable).
- *  - GET  /auth/orgs         — the caller's active org memberships.
- *  - POST /auth/orgs         — create an org + first (admin) membership; one
- *                              per user (409 `org_exists` after that).
- *  - POST /auth/orgs/{id}/invitations — an org admin invites addresses as
- *                              members; WorkOS sends the emails.
- *  - GET|PATCH|DELETE /auth/me, PUT|DELETE /auth/me/photo, GET /auth/avatars/{key},
- *    PUT /auth/me/images, DELETE /auth/me/images/{key}, and the org settings routes (members, invitations,
- *    rename): see "Account and org settings" below.
- *  - GET  /auth/cli/callback — headless sign-in: shows a paste-able code.
- *
- * Exchange/refresh/callback run BEFORE the bearer gate (the caller has no
- * access token yet); the org routes verify the bearer themselves — the user
- * id is ALWAYS the token's `sub`, never request input: users manage their own
- * memberships and no one else's. Error mapping matches the old server: bad
- * body 400, missing bearer 401, WorkOS-off 501, rejected exchange/refresh 401.
- */
 import { bearerFromRequest, verifyToken } from "./auth";
 import { forgetCard } from "./card-cache";
 import type { Env } from "./env";
@@ -61,8 +40,6 @@ const json = (value: unknown, status = 200): Response =>
 
 const notConfigured = (): Response => json({ error: "workos not configured" }, 501);
 
-/** The caller already created `organizationId` (null: it's being created by
- * another request right now). */
 const orgExists = (organizationId: string | null): Response => json({ error: "org_exists", organizationId }, 409);
 
 const authFailed = (e: unknown): Response =>
@@ -76,8 +53,6 @@ const bodyJson = async <T>(request: Request): Promise<T | undefined> => {
   }
 };
 
-/** A new step-up ticket for `userId`, or undefined when the directory can't
- * take one (logged without the user). */
 const mintStepUp = async (env: Env, userId: string): Promise<{ token: string; expiresAt: number } | undefined> => {
   const directory = userDirectoryStub(env);
   if (!directory) return undefined;
@@ -91,7 +66,6 @@ const mintStepUp = async (env: Env, userId: string): Promise<{ token: string; ex
   }
 };
 
-/** Handle an /auth/* route; undefined means "not an auth route". */
 export const handleAuthRoute = async (
   request: Request,
   env: Env,
@@ -111,8 +85,6 @@ export const handleAuthRoute = async (
     } catch (e) {
       return authFailed(e);
     }
-    // A code comes only from an interactive sign-in: the one moment that
-    // earns a step-up ticket (step-up.ts). Sign-in itself never fails on it.
     const stepUp = await mintStepUp(env, exchanged.user.id);
     return json(stepUp ? { ...exchanged, stepUp } : exchanged);
   }
@@ -127,10 +99,6 @@ export const handleAuthRoute = async (
     try {
       return json(await refresh(env, apiKey, body.refreshToken, body.organizationId));
     } catch (e) {
-      // Identify repeat offenders: a client with a rotated-out session
-      // retries every 30s forever and is otherwise anonymous in the tail
-      // (the Worker outcome is "ok" — only the 401 body says it failed).
-      // The token fingerprint is safe: single-use, and this one is dead.
       console.warn(
         "auth/refresh failed",
         request.headers.get("cf-connecting-ip") ?? "unknown-ip",
@@ -146,8 +114,6 @@ export const handleAuthRoute = async (
     const token = bearerFromRequest(request);
     const caller = token ? await verifyToken(env, token) : undefined;
     if (!caller) return json({ error: "invalid or missing bearer token" }, 401);
-    // A Cloud device's runner token acts for its user inside the sandbox, but
-    // never manages memberships (runner-policy.ts covers the post-bearer routes).
     if (caller.kind === "runner") return json({ error: "forbidden" }, 403);
     if (request.method === "GET") {
       try {
@@ -165,9 +131,6 @@ export const handleAuthRoute = async (
       }
       const problem = orgNameProblem(trimmed);
       if (problem) return invalidName(problem);
-      // Each user creates one org; invitations to others are unaffected. The
-      // claim is taken before WorkOS is called, so concurrent requests (a
-      // double-submit, a retry) can't both create.
       const directory = userDirectoryStub(env);
       const claim = directory ? await directory.claimOrgCreation(caller.userId) : undefined;
       if (claim && "organizationId" in claim) return orgExists(claim.organizationId);
@@ -176,8 +139,6 @@ export const handleAuthRoute = async (
       };
       let created: { organizationId: string };
       try {
-        // An admin membership counts as having created one: creators from
-        // before the claims, and a create that died after WorkOS made the org.
         const admin = (await listOrgs(apiKey, caller.userId)).find((m) => m.role === "admin");
         if (admin) {
           await release();
@@ -189,7 +150,6 @@ export const handleAuthRoute = async (
         return authFailed(e);
       }
       if (claim) {
-        // Unrecorded, the claim goes stale and the admin membership still counts.
         await directory!
           .finishOrgCreation(caller.userId, claim.claimId, created.organizationId)
           .catch((e: unknown) => console.error("auth/orgs: recording a creation failed", String(e)));
@@ -207,7 +167,6 @@ export const handleAuthRoute = async (
     return invite(request, env, apiKey, caller.userId, parts[2]!);
   }
 
-  // A photo someone chose for themselves: public, by its opaque key.
   if (parts[1] === "avatars" && parts.length === 3 && request.method === "GET") {
     return avatar(env, parts[2]!);
   }
@@ -230,8 +189,6 @@ export const handleAuthRoute = async (
       : setPhoto(env, url, apiKey, caller.userId, null);
   }
 
-  // An image of the caller's for something of theirs (a project's icon):
-  // stored under a key of its own, served as a photo is, and deleted by them.
   if (parts[1] === "me" && parts[2] === "images" && ((parts.length === 3 && request.method === "PUT") || (parts.length === 4 && request.method === "DELETE"))) {
     const caller = await settingsCaller(request, env);
     if (caller instanceof Response) return caller;
@@ -253,44 +210,10 @@ export const handleAuthRoute = async (
   return undefined;
 };
 
-// ---------------------------------------------------------------------------
-// Account and org settings
-// ---------------------------------------------------------------------------
-//
-//  GET    /auth/me                                   → Me
-//  PATCH  /auth/me {name?, title?}                   → Me   (title "" or null clears it)
-//  DELETE /auth/me {confirm: <email>, stepUp}        → {ok} (403 step_up_required without a
-//                                                     fresh sign-in's ticket, step-up.ts;
-//                                                     409 last_admin: the only admin of an
-//                                                     org with others; 409 busy)
-//  PUT    /auth/me/photo  <image/png|jpeg, ≤1 MB>    → Me   (checked and stripped, image-check.ts)
-//  DELETE /auth/me/photo                             → Me
-//  GET    /auth/avatars/{key}                        → the photo (public, immutable)
-//  PUT    /auth/me/images <image/png|jpeg, ≤1 MB>    → {url}  (an image of yours, e.g. a
-//                                                     project's icon, served as a photo is;
-//                                                     checked and stripped; 409 too_many_images,
-//                                                     413 image_quota, 429 rate_limited)
-//  DELETE /auth/me/images/{key}                      → {ok}   (yours only; 404 otherwise)
-//  PATCH  /auth/orgs/{org} {name}                    → {organizationId, name}  (admin)
-//  GET    /auth/orgs/{org}/members                   → {members}               (member)
-//  PATCH  /auth/orgs/{org}/members/{membership} {role} → {ok}                  (admin)
-//  DELETE /auth/orgs/{org}/members/{membership}      → {ok}                    (admin)
-//  GET    /auth/orgs/{org}/invitations               → {invitations}           (admin)
-//  DELETE /auth/orgs/{org}/invitations/{invitation}  → {ok}                    (admin)
-//  POST   /auth/orgs/{org}/invitations/{invitation}/resend → {ok}              (admin)
-//
-// The caller is the token's `sub`; WorkOS user ids never leave the edge (a
-// member is named by their membership id). Nothing here logs a name, address
-// or id: WorkOS failures log their status and error code only.
-
-/** Longest name a person or org may have, after trimming. */
 export const MAX_NAME_LENGTH = 80;
 
-/** How long an expired invitation stays in the list. */
 const EXPIRED_INVITATION_DAYS = 30;
 
-/** The verified user, or the 401/403 to answer. Runner tokens never manage
- * accounts or orgs. */
 const settingsCaller = async (request: Request, env: Env) => {
   const token = bearerFromRequest(request);
   const caller = token ? await verifyToken(env, token) : undefined;
@@ -299,8 +222,6 @@ const settingsCaller = async (request: Request, env: Env) => {
   return caller;
 };
 
-/** A failed WorkOS call: 400 `invalid` when WorkOS rejected the input,
- * otherwise 502 `upstream`. Logs the status and code, nothing else. */
 const upstream = (e: unknown, route: string): Response => {
   if (e instanceof WorkOsAuthFailed) {
     if (e.status === 422 || e.code === "invalid_request_parameters") return json({ error: "invalid" }, 400);
@@ -314,12 +235,9 @@ const upstream = (e: unknown, route: string): Response => {
 const forbidden = (): Response => json({ error: "forbidden" }, 403);
 const notFound = (): Response => json({ error: "not_found" }, 404);
 const invalid = (): Response => json({ error: "invalid" }, 400);
-/** A name names.ts refuses: it would go out in WorkOS's emails. */
 const invalidName = (reason: string): Response => json({ error: "invalid_name", reason }, 400);
-/** Someone else is changing this org's roles right now: try again. */
 const busy = (): Response => json({ error: "busy" }, 409);
 
-/** A trimmed name of 1-80 characters from `{ name }`, or undefined. */
 const nameFrom = (body: unknown): string | undefined => {
   const name = (body as { name?: unknown } | undefined)?.name;
   if (typeof name !== "string") return undefined;
@@ -327,7 +245,6 @@ const nameFrom = (body: unknown): string | undefined => {
   return trimmed.length >= 1 && trimmed.length <= MAX_NAME_LENGTH ? trimmed : undefined;
 };
 
-/** First word, and the rest (empty for a one-word name). */
 export const splitName = (name: string): { firstName: string; lastName: string } => {
   const match = /^(\S+)\s+([\s\S]*)$/.exec(name.trim());
   return match ? { firstName: match[1]!, lastName: match[2]!.trim() } : { firstName: name.trim(), lastName: "" };
@@ -335,16 +252,13 @@ export const splitName = (name: string): { firstName: string; lastName: string }
 
 const fullName = (first: string | null, last: string | null): string => [first, last].filter(Boolean).join(" ");
 
-/** The largest photo taken, in bytes (zgx sends 512×512). */
 export const MAX_PHOTO_BYTES = 1_000_000;
-/** Longest title, after trimming. */
 export const MAX_TITLE_LENGTH = 80;
 const PHOTO_KEY = /^[0-9a-f]{32}$/;
 const PHOTO_CACHE = "public, max-age=31536000, immutable";
 const photoObject = (key: string): string => `avatars/${key}`;
 const photoUrl = (url: URL, key: string): string => `${url.origin}/auth/avatars/${key}`;
 
-/** What the edge keeps of the caller that WorkOS doesn't. */
 interface Own {
   readonly title: string | null;
   readonly photoKey: string | null;
@@ -368,7 +282,6 @@ const me = (u: WireProfile, own: Own, url: URL) => ({
   email: u.email,
   name: fullName(u.first_name, u.last_name),
   title: own.title,
-  // Their own photo, else the one their sign-in gave.
   avatar: own.photoKey ? photoUrl(url, own.photoKey) : u.profile_picture_url
 });
 
@@ -382,8 +295,6 @@ const getMe = async (env: Env, url: URL, apiKey: string, userId: string): Promis
   return json(me(user, await ownProfile(env, userId), url));
 };
 
-/** A title from a body's `title`: trimmed, null to clear, undefined if it
- * isn't one (not a string, or longer than 80). */
 const titleFrom = (value: unknown): string | null | undefined => {
   if (value === null) return null;
   if (typeof value !== "string") return undefined;
@@ -392,9 +303,6 @@ const titleFrom = (value: unknown): string | null | undefined => {
   return trimmed === "" ? null : trimmed;
 };
 
-/** `write` against the directory's row for the caller, recording them from
- * WorkOS first when their webhook hasn't landed yet. Undefined when there's
- * no directory, or it won't take them (deleted). */
 const withRecorded = async <T>(
   env: Env,
   apiKey: string,
@@ -411,8 +319,6 @@ const withRecorded = async <T>(
 
 const unavailable = (): Response => json({ error: "unavailable" }, 503);
 
-/** The caller's own photo: stored under a new random key (so the URL is never
- * reused and caches forever), the one it replaces deleted. */
 const putPhoto = async (request: Request, env: Env, url: URL, apiKey: string, userId: string): Promise<Response> => {
   const body = await imageBody(request);
   if (body instanceof Response) return body;
@@ -420,14 +326,10 @@ const putPhoto = async (request: Request, env: Env, url: URL, apiKey: string, us
   const key = newPhotoKey();
   await env.BLOBS.put(photoObject(key), bytes, { httpMetadata: { contentType: type, cacheControl: PHOTO_CACHE } });
   const answer = await setPhoto(env, url, apiKey, userId, key);
-  // Not taken: the new object goes too.
   if (answer.status !== 200) await env.BLOBS.delete(photoObject(key));
   return answer;
 };
 
-/** The PNG or JPEG of at most `MAX_PHOTO_BYTES` sent with `request`, checked
- * and rebuilt without its metadata (image-check.ts), as `[type, bytes]`, or
- * the answer refusing it. */
 const imageBody = async (request: Request): Promise<[string, Uint8Array] | Response> => {
   const type = request.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase() ?? "";
   if (type !== "image/png" && type !== "image/jpeg") return invalid();
@@ -441,16 +343,11 @@ const imageBody = async (request: Request): Promise<[string, Uint8Array] | Respo
 
 const newPhotoKey = (): string => [...crypto.getRandomValues(new Uint8Array(16))].map((b) => b.toString(16).padStart(2, "0")).join("");
 
-/** An image of the caller's, not their photo (a project's icon): kept beside
- * the photos under a new random key, marked as theirs, its public URL
- * answered. What it's for is the caller's to record (the project's row). */
 const putImage = async (request: Request, env: Env, url: URL, userId: string): Promise<Response> => {
   const body = await imageBody(request);
   if (body instanceof Response) return body;
   const [type, bytes] = body;
   const key = newPhotoKey();
-  // Counted against the owner's quota first (user-directory.ts `reserveImage`),
-  // so it's theirs to account for, and goes with their account.
   const directory = userDirectoryStub(env);
   if (!directory) return unavailable();
   switch (await directory.reserveImage(userId, key, bytes.length)) {
@@ -477,8 +374,6 @@ const putImage = async (request: Request, env: Env, url: URL, userId: string): P
   return json({ key, url: photoUrl(url, key) });
 };
 
-/** One of the caller's images gone (one replaced). Only an image they put:
- * anyone else's, or a photo, answers 404 as a missing one does. */
 const deleteImage = async (env: Env, userId: string, key: string): Promise<Response> => {
   if (!PHOTO_KEY.test(key)) return notFound();
   const object = await env.BLOBS.head(photoObject(key));
@@ -488,7 +383,6 @@ const deleteImage = async (env: Env, userId: string, key: string): Promise<Respo
   return json({ ok: true });
 };
 
-/** Point the caller's photo at `key` (null: none), deleting the one replaced. */
 const setPhoto = async (env: Env, url: URL, apiKey: string, userId: string, key: string | null): Promise<Response> => {
   let user: WireProfile;
   let set: { readonly replaced: string | null } | undefined;
@@ -503,7 +397,6 @@ const setPhoto = async (env: Env, url: URL, apiKey: string, userId: string, key:
   return json(me(user, { ...(await ownProfile(env, userId)), photoKey: key }, url));
 };
 
-/** A photo by its key, as anyone may see it. */
 const avatar = async (env: Env, key: string): Promise<Response> => {
   if (!PHOTO_KEY.test(key)) return notFound();
   const object = await env.BLOBS.get(photoObject(key));
@@ -513,31 +406,17 @@ const avatar = async (env: Env, key: string): Promise<Response> => {
       "content-type": object.httpMetadata?.contentType ?? "image/png",
       "cache-control": PHOTO_CACHE,
       "x-content-type-options": "nosniff",
-      // Only ever a picture: nothing it holds runs, opened directly or not.
       "content-security-policy": "default-src 'none'; sandbox"
     }
   });
 };
 
-/** Whether `confirm` is `email` typed back (case and spaces aside). */
 const confirms = (confirm: string, email: string | null | undefined): boolean =>
   !!email && confirm.trim().toLowerCase() === email.trim().toLowerCase();
 
-/** Delete the caller's account, once they've typed their address. Refused
- * while they're the only admin of an org others are in (someone must be
- * left to run it). An org they're the only member of goes with them (no one
- * is left to run it, or to be let into it by its invitations). WorkOS takes
- * their memberships and sessions, so every device's next refresh is refused
- * and it signs out; the directory tombstones them now rather than at the
- * webhook, their username retires for good, and their photo goes.
- *
- * Safe to retry: each step is one that's already done counts as done, and a
- * retry after WorkOS has deleted them (an answer lost on the way back)
- * finishes the edge's part. */
 const deleteMe = async (request: Request, env: Env, apiKey: string, userId: string): Promise<Response> => {
   const body = await bodyJson<{ confirm?: unknown; stepUp?: unknown }>(request);
   const confirm = body?.confirm;
-  // Nothing is asked of WorkOS without the address typed.
   if (typeof confirm !== "string" || confirm.trim() === "") return invalid();
   let user: WireProfile;
   try {
@@ -547,8 +426,6 @@ const deleteMe = async (request: Request, env: Env, apiKey: string, userId: stri
     return upstream(e, "me");
   }
   if (!confirms(confirm, user.email)) return invalid();
-  // A bearer alone never deletes an account: a fresh sign-in's ticket
-  // (step-up.ts) does. Checked here, used up by the tombstone.
   const directory = userDirectoryStub(env);
   if (!directory) return unavailable();
   if (!(await directory.hasStepUp(userId, await stepUpHash(body?.stepUp)))) return stepUpRequired();
@@ -558,8 +435,6 @@ const deleteMe = async (request: Request, env: Env, apiKey: string, userId: stri
   } catch (e) {
     return upstream(e, "me");
   }
-  // Where they're an admin, their deletion takes the org's role lock: two
-  // admins deleting themselves at once can't both see the other stay.
   const locked = await lockOrgs(env, orgs.filter((o) => o.role === "admin").map((o) => o.organizationId));
   if (!locked) return busy();
   try {
@@ -580,10 +455,8 @@ const deleteMe = async (request: Request, env: Env, apiKey: string, userId: stri
     try {
       photoKey = await directory.photoKey(userId);
     } catch {
-      // (Its object stays behind: unreachable, its key unknown.)
     }
     try {
-      // Their own orgs first: once the user is gone, which they were is too.
       for (const organizationId of alone) await deleteOrg(apiKey, organizationId);
       await deleteUser(apiKey, userId);
     } catch (e) {
@@ -596,8 +469,6 @@ const deleteMe = async (request: Request, env: Env, apiKey: string, userId: stri
   }
 };
 
-/** Take the role locks of `orgIds` (sorted, so two callers can't each hold
- * half), or none: undefined when one is held by someone else. */
 const lockOrgs = async (env: Env, orgIds: readonly string[]): Promise<{ release: () => Promise<void> } | undefined> => {
   const directory = userDirectoryStub(env);
   const noop = { release: async () => {} };
@@ -617,10 +488,6 @@ const lockOrgs = async (env: Env, orgIds: readonly string[]): Promise<{ release:
   return { release };
 };
 
-/** The directory's part of a deletion: tombstoned (username retired, card
- * forgotten, step-up tickets gone) and the photo's and images' objects gone.
- * Failures are logged and left: the `user.deleted` webhook lands the
- * tombstone too, and a retry finishes it. */
 const tombstone = async (env: Env, user: WireProfile, photoKey: string | null): Promise<void> => {
   const directory = userDirectoryStub(env);
   let images: string[] = [];
@@ -636,9 +503,6 @@ const tombstone = async (env: Env, user: WireProfile, photoKey: string | null): 
   await deleteUserBlobs(env, user.id, photoKey, images);
 };
 
-/** A delete asked again after WorkOS already deleted the caller: the
- * directory's part finished if it hadn't been (their address, still on
- * record, typed back), else nothing left to do. */
 const finishDeleted = async (env: Env, userId: string, confirm: string): Promise<Response> => {
   const directory = userDirectoryStub(env);
   if (!directory) return json({ ok: true });
@@ -664,17 +528,12 @@ const finishDeleted = async (env: Env, userId: string, confirm: string): Promise
     try {
       images = await directory.takeImages(userId);
     } catch {
-      // (The scan below still finds them.)
     }
     await deleteUserBlobs(env, userId, photoKey, images);
   }
   return json({ ok: true });
 };
 
-/** Rename the caller in WorkOS, then in the directory right away (the same
- * upsert the `user.updated` webhook makes, so the later delivery is a no-op)
- * so their member card follows without waiting for it; and set their title,
- * which only the directory keeps. Either, or both. */
 const patchMe = async (request: Request, env: Env, url: URL, apiKey: string, userId: string): Promise<Response> => {
   const body = await bodyJson<Record<string, unknown>>(request);
   const hasName = !!body && typeof body === "object" && "name" in body;
@@ -710,7 +569,6 @@ const patchMe = async (request: Request, env: Env, url: URL, apiKey: string, use
         if (username) await forgetCard(username);
       }
     } catch (e) {
-      // The webhook still lands it.
       console.warn("auth/me: directory update failed", e instanceof Error ? e.name : "error");
     }
   }
@@ -723,15 +581,12 @@ interface OrgContext {
   readonly apiKey: string;
   readonly userId: string;
   readonly orgId: string;
-  /** The membership or invitation id, on routes that name one. */
-  readonly itemId: string | undefined;  /** The request's URL: where photos are served from. */
+  readonly itemId: string | undefined;
   readonly url: URL;
 }
 
 type OrgHandler = (ctx: OrgContext) => Promise<Response>;
 
-/** The settings route for an /auth/orgs/{org}/… path, if it is one. Leaves
- * `GET|POST /auth/orgs` and `POST /auth/orgs/{org}/invitations` alone. */
 const orgSettingsRoute = (parts: readonly string[], method: string): OrgHandler | undefined => {
   const [, , , kind, , action] = parts;
   if (parts.length === 3 && method === "PATCH") return patchOrg;
@@ -748,8 +603,6 @@ const orgSettingsRoute = (parts: readonly string[], method: string): OrgHandler 
   return undefined;
 };
 
-/** The caller's membership in the org (admin only when `admin`), or the
- * 403 to answer. A failed membership read maps like the other org routes. */
 const gate = async (ctx: OrgContext, admin: boolean): Promise<Response | undefined> => {
   try {
     const membership = (await listOrgs(ctx.apiKey, ctx.userId)).find((m) => m.organizationId === ctx.orgId);
@@ -774,8 +627,6 @@ const patchOrg: OrgHandler = async (ctx) => {
   }
 };
 
-/** Members with their profiles: the directory's where it has them (one DO
- * call), WorkOS's for the rest. */
 const listMembers: OrgHandler = async (ctx) => {
   const refused = await gate(ctx, false);
   if (refused) return refused;
@@ -813,7 +664,6 @@ const listMembers: OrgHandler = async (ctx) => {
   });
   if (fetched.some((r) => r.status === "rejected")) console.warn("auth/members: some profiles unavailable");
   return json({
-    // Field by field: no WorkOS user id goes out.
     members: members.map((m) => {
       const profile = known[m.userId] ?? fromWorkOs.get(m.userId);
       return {
@@ -831,8 +681,6 @@ const listMembers: OrgHandler = async (ctx) => {
   });
 };
 
-/** The org's membership named by the path, or the 404/400 to answer.
- * Someone else's: no admin changes their own membership. */
 const otherMembership = async (ctx: OrgContext): Promise<Response | undefined> => {
   let membership: MembershipRef | undefined;
   try {
@@ -845,15 +693,6 @@ const otherMembership = async (ctx: OrgContext): Promise<Response | undefined> =
   return undefined;
 };
 
-/**
- * Run a role change or removal under the org's role lock, re-checking that
- * the caller is still an admin inside it. Two admins demoting (or removing)
- * each other at once would each pass a check made before the other's change
- * and leave the org with no admin. Under the lock, the second one finds it's
- * no longer an admin (403). The answer is 409 `busy` while another change
- * holds the lock. `last_admin` (409) also guards the change itself: it never
- * leaves the org without an active admin.
- */
 const adminChange = async (ctx: OrgContext, demotes: boolean, change: () => Promise<void>): Promise<Response> => {
   const locked = await lockOrgs(ctx.env, [ctx.orgId]);
   if (!locked) return busy();
@@ -892,8 +731,6 @@ const patchMember: OrgHandler = async (ctx) => {
   return adminChange(ctx, role !== "admin", () => setMembershipRole(ctx.apiKey, ctx.itemId!, role));
 };
 
-/** Pending invitations, and those expired in the last 30 days, newest first.
- * A pending one past its expiry reads as expired. */
 const listOrgInvitations: OrgHandler = async (ctx) => {
   const refused = await gate(ctx, true);
   if (refused) return refused;
@@ -915,7 +752,6 @@ const listOrgInvitations: OrgHandler = async (ctx) => {
   return json({ invitations });
 };
 
-/** The org's invitation named by the path, or the 404 to answer. */
 const orgInvitation = async (ctx: OrgContext): Promise<WireInvitation | Response> => {
   try {
     const invitation = await getInvitation(ctx.apiKey, ctx.itemId!);
@@ -925,8 +761,6 @@ const orgInvitation = async (ctx: OrgContext): Promise<WireInvitation | Response
   }
 };
 
-/** Revoke a pending (or expired) invitation; one already accepted or revoked
- * has nothing left to revoke. */
 const revokeOrgInvitation: OrgHandler = async (ctx) => {
   const refused = await gate(ctx, true);
   if (refused) return refused;
@@ -942,9 +776,6 @@ const revokeOrgInvitation: OrgHandler = async (ctx) => {
   return json({ ok: true });
 };
 
-/** Send a pending or expired invitation's email again, against the same
- * hourly quota as new invitations. Where WorkOS can't resend, the old one is
- * revoked and a new one goes to the same address. */
 const resendOrgInvitation: OrgHandler = async (ctx) => {
   const refused = await gate(ctx, true);
   if (refused) return refused;
@@ -969,18 +800,10 @@ const resendOrgInvitation: OrgHandler = async (ctx) => {
   return json({ error: "upstream" }, 502);
 };
 
-// ---------------------------------------------------------------------------
-// Invitations
-// ---------------------------------------------------------------------------
-
-/** Addresses one request may invite, after dedupe. */
 export const MAX_INVITES_PER_REQUEST = 10;
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
-/** The body's addresses, trimmed and deduped case-insensitively (first
- * spelling kept); undefined unless it's `{ emails: string[] }` with 1 to
- * `MAX_INVITES_PER_REQUEST`. */
 const inviteEmails = (body: unknown): string[] | undefined => {
   const emails = (body as { emails?: unknown } | undefined)?.emails;
   if (!Array.isArray(emails) || emails.length > 100 || !emails.every((e) => typeof e === "string")) return undefined;
@@ -992,8 +815,6 @@ const inviteEmails = (body: unknown): string[] | undefined => {
   return seen.size >= 1 && seen.size <= MAX_INVITES_PER_REQUEST ? [...seen.values()] : undefined;
 };
 
-/** An admin of `organizationId` invites addresses as members. One address
- * failing doesn't fail the rest. Addresses are never logged. */
 const invite = async (
   request: Request,
   env: Env,
@@ -1008,8 +829,6 @@ const invite = async (
     if (!memberships.some((m) => m.organizationId === organizationId && m.role === "admin")) {
       return json({ error: "forbidden" }, 403);
     }
-    // (The org's name goes out in WorkOS's email. names.ts checked it when it
-    // was set; names from before that are grandfathered.)
   } catch (e) {
     return authFailed(e);
   }
@@ -1030,12 +849,6 @@ const invite = async (
   });
 };
 
-// ---------------------------------------------------------------------------
-// Headless sign-in callback
-// ---------------------------------------------------------------------------
-
-/** Query params land verbatim in the page — escape them. (WorkOS codes/states
- * are URL-safe tokens, but this URL accepts anything.) */
 export const escapeHtml = (s: string): string =>
   s
     .replaceAll("&", "&amp;")
@@ -1073,14 +886,6 @@ const cliPage = (body: string): string => `<!doctype html>
 const html = (body: string, status = 200): Response =>
   new Response(body, { status, headers: { "content-type": "text/html; charset=utf-8" } });
 
-/**
- * The hosted OAuth callback for headless (paste-code) sign-in. Registered as a
- * WorkOS redirect URI; it does NOT exchange the code — it renders `state.code`
- * for the user to paste into the device that started the flow (`zeron login`),
- * where the exchange runs so the tokens land on that machine. The state half
- * must match the pending sign-in there, so the paste is CSRF-checked at the
- * same point the loopback flow is.
- */
 const cliCallback = (url: URL): Response => {
   const code = url.searchParams.get("code");
   const state = url.searchParams.get("state");

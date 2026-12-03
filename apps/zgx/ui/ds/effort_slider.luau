@@ -1,24 +1,3 @@
--- A reasoning-effort slider, after Ask's (its model picker's Reasoning bar,
--- Ask.app's kit/slider.luau): a 24-point inset groove, a fill running from
--- its start to a pill thumb, a ghost under the pointer showing where a press
--- would land, a notch at each level between the ends. Pressed, the thumb
--- is under the pointer and follows it as it drags, the level under it
--- shown; let go, the value is that level and the thumb settles on it. With
--- focus, ←/→ (and Home/End) step it.
---
--- Its fill is ours: a field of ASCII glyphs in the intro's 5 by 7 font
--- (decode.GLYPHS, ` .-+xXS80#@`), sparse and dim at the start, denser and
--- brighter toward the thumb. Each level has its own colour and its own
--- field (how dense it gets, how much it wanders, how fast it drifts): the
--- harder it thinks, the busier the characters. A level's field mounts with
--- its look and crossfades in (a shader's parameters are given as its node
--- is made; only its ramp's end, which the track's width moves, is set on it
--- after).
---
--- `EffortSlider { value = effort, levels = { { value = "low", label = "Low" }, … },
--- title = "REASONING" }`. `levels` may be a function (the levels of a model
--- that changes): the slider follows them in place.
-
 local motion = require("@self/motion")
 local decode = require("@self/decode")
 local RollText = require("@self/roll_text")
@@ -30,26 +9,16 @@ export type Props = {
 	value: State<string?>,
 	levels: { Level } | () -> { Level },
 	on_change: ((value: string) -> ())?,
-	-- A header over the track: this title, the level's name under it
-	-- (rolling as it changes), and the caller's control at its right (a
-	-- toggle: Fast mode).
 	title: (string | Message)?,
 	accessory: Node?,
-	-- What assistive technology calls it.
 	label: Label?,
-	-- `false` inside a panel that keeps the keys for itself.
 	keys: boolean?,
 }
 
--- The groove's height and the thumb's width (Ask's).
 local H, KNOB = 24, 18
 
--- How often the field redraws as it drifts.
 local FPS = 12
 
--- A level's look: its colour (a zeron.effort token) and its field: how
--- dense the glyphs get at the thumb, how far the density wanders, how fast
--- it drifts.
 type Look = { token: string, to: number, wander: number, drift: number }
 local LOOKS: { [string]: Look } = {
 	none = { token = "none", to = 0.24, wander = 0.18, drift = 0.1 },
@@ -62,7 +31,6 @@ local LOOKS: { [string]: Look } = {
 }
 LOOKS.extended, LOOKS.ultra, LOOKS.deep = LOOKS.xhigh, LOOKS.max, LOOKS.max
 local LADDER = { "none", "minimal", "low", "medium", "high", "xhigh", "max" }
--- A level the ladder doesn't name takes the look at its place in the list.
 local function look_of(id: string, i: number, n: number): Look
 	local known = LOOKS[id]
 	if known then
@@ -72,21 +40,10 @@ local function look_of(id: string, i: number, n: number): Look
 	return LOOKS[LADDER[math.clamp(math.floor(at * (#LADDER - 1) + 0.5) + 1, 1, #LADDER)]]
 end
 
--- A look's colour: its token (each theme its own: deeper in light, where
--- the characters draw on a pale track). A wash of it is the token under an
--- opacity, so it follows the theme where it sits.
 local function ink(look: Look): string
 	return `$zeron.effort.{look.token}`
 end
 
--- The field: cells of 6 by 8 font pixels (a pixel a whole number of device
--- pixels, so the glyphs stay crisp), rows centred in the box. A cell's
--- density ramps from the start to the thumb, wandering with a value noise
--- that drifts left over time; the density picks the glyph and how brightly
--- it is lit.
--- params[0]: ink; [1]: font pixel (points), density at the start, at the
--- end, curve; [2]: wander, drift (cells a second), seed, where the ramp
--- ends (points: the fill's end, so every level runs sparse to dense).
 local FIELD = ui.shader(decode.GLYPHS .. [[
 fn es_hash(p:vec2<f32>)->f32 { return fract(sin(dot(p,vec2(127.1,311.7)))*43758.5453); }
 fn es_noise(p:vec2<f32>)->f32 {
@@ -127,14 +84,8 @@ return ui.component(function(props: Props): Node
 		return #levels()
 	end
 	local track = ui.ref()
-	-- The pointer's place across the track (a level's fraction), -1 outside.
 	local hover = ui.use_state(-1)
 	local pressed = ui.use_state(false)
-	-- The level a drag is over, until it's let go (nil: no drag): the
-	-- header, the colour and the field follow it as the thumb crosses the
-	-- levels, and the value is set once, as it's let go (setting it is the
-	-- composer's pick and the model chip's label: none of that on each
-	-- step of a drag).
 	local live = ui.use_state(nil :: number?)
 
 	local function index(): number
@@ -155,15 +106,12 @@ return ui.component(function(props: Props): Node
 		local l = list[i]
 		return look_of(if l then l.value else "", i, #list)
 	end
-	-- The track inside its 2-point inset.
 	local function inner(): number
 		return math.max((track.width or 200) - 4, KNOB)
 	end
-	-- Whether the track has been laid out (its width known).
 	local function measured(): boolean
 		return (track.width or 0) > KNOB + 4
 	end
-	-- A level's fraction along the track, and the level nearest a fraction.
 	local function frac(i: number): number
 		local n = count()
 		return if n > 1 then (i - 1) / (n - 1) else 0
@@ -172,15 +120,12 @@ return ui.component(function(props: Props): Node
 		local n = count()
 		return math.clamp(math.floor(f * (n - 1) + 0.5) + 1, 1, n)
 	end
-	-- Where the thumb centres at fraction `f` (the lowest at the far left,
-	-- the highest at the far right); the fill and the ghost run to it.
 	local function spot(f: number): number
 		return 2 + KNOB / 2 + math.floor(f * (inner() - KNOB) + 0.5)
 	end
 	local function edge(f: number): number
 		return spot(f) - 2
 	end
-	-- The level's fraction under a pointer event.
 	local function at(e: any): number
 		local span = inner() - KNOB
 		if span <= 0 then
@@ -188,8 +133,6 @@ return ui.component(function(props: Props): Node
 		end
 		return frac(nearest(math.clamp(((e.local_x or 0) - 2 - KNOB / 2) / span, 0, 1)))
 	end
-	-- Each level it lands on, a tap under the trackpad, as the shipping
-	-- app's detents (src/haptics.rs; nothing where the host has none).
 	local function tap()
 		pcall(ui.invoke, "haptic.step")
 	end
@@ -216,12 +159,6 @@ return ui.component(function(props: Props): Node
 		end), { duration = 160 })
 	end
 
-	-- Where the thumb centres, as drawn (the fill runs to it): held, under
-	-- the pointer, set the moment the pointer moves (the frame it moves,
-	-- nothing easing after it); let go, it settles on its level, and a
-	-- level changed otherwise (the keys, another model) eases it there.
-	-- (It sprang after the level, which moved only as the pointer crossed
-	-- half way to the next: the thumb trailed the pointer, then caught up.)
 	local pos = ui.use_state(0)
 	local settling: any = nil
 	local function put(x: number, ease: boolean)
@@ -235,8 +172,6 @@ return ui.component(function(props: Props): Node
 		end
 		settling = anime.animate(pos, { value = x, duration = 140, ease = "out(3)" })
 	end
-	-- (On its level at once as the track is first measured: the slider
-	-- opens with its thumb in place.)
 	local placed = false
 	ui.effect(function()
 		if pressed:get() or not measured() then
@@ -245,8 +180,6 @@ return ui.component(function(props: Props): Node
 		put(spot(frac(index())), placed)
 		placed = true
 	end)
-	-- The thumb's centre under a pointer event, held to the track's ends,
-	-- and the level nearest it.
 	local function under(e: any): number
 		return math.clamp(e.local_x or 0, spot(0), spot(1))
 	end
@@ -254,7 +187,6 @@ return ui.component(function(props: Props): Node
 		local span = inner() - KNOB
 		return nearest(if span > 0 then (x - spot(0)) / span else 0)
 	end
-	-- Held: the thumb where the pointer is, the level under it live.
 	local function follow(e: any)
 		local x = under(e)
 		put(x, false)
@@ -264,7 +196,6 @@ return ui.component(function(props: Props): Node
 			tap()
 		end
 	end
-	-- Let go: the level it was over taken, as the thumb settles on it.
 	local function let_go()
 		local i = live:peek()
 		ui.batch(function()
@@ -276,9 +207,6 @@ return ui.component(function(props: Props): Node
 		end)
 	end
 
-	-- Each look's field, mounted with it and crossfading in, once the track
-	-- has a width. Its ramp ends at the thumb: set on it as the thumb moves
-	-- (a level of the same look, or a new width, keeps the field).
 	local field = ui.presence(function(): string?
 		if not measured() then
 			return nil
@@ -299,12 +227,9 @@ return ui.component(function(props: Props): Node
 			w = inner,
 			h = H - 4,
 			bg_shader = FIELD,
-			-- 5 by 7 point characters, the ramp ending at the thumb.
-			-- (A token: the shader's colour follows the theme.)
 			shader_params = { ink(l), { 1, 0.04, l.to, 1.4 }, { l.wander, l.drift, 3, pos:peek() - 2 }, { 0, 0, 0, 0 } },
 			on_mount = function(node)
 				anime.utils.set(node, { shaderParam11 = pos:peek() - 2 })
-				-- Drifting, unless motion is reduced.
 				if not motion.reduced_now() then
 					anime.animate(node, {
 						shaderTime = { 0, 600 },
@@ -326,7 +251,6 @@ return ui.component(function(props: Props): Node
 		exit = { opacity = 0, duration = 220 },
 	})
 
-	-- A notch at each level between the ends, each its place's.
 	local notches = ui.each(
 		ui.computed(function(): { number }
 			local out: { number } = {}
@@ -366,8 +290,6 @@ return ui.component(function(props: Props): Node
 		rounded = "$radius.md",
 		cursor = "pointer",
 		bg = "$zeron.slider.track",
-		-- (zgx has no slider role for a node of the script's own; ui.slider
-		-- is its native one.)
 		label = props.label or props.title or locale.t("ds.effort_slider.reasoning"),
 		focusable = keys,
 		on_hover = function(inside: boolean)
@@ -403,7 +325,6 @@ return ui.component(function(props: Props): Node
 				return true
 			end
 			else nil,
-		-- The groove's ring.
 		ui.div {
 			absolute = true,
 			left = 0,
@@ -415,9 +336,6 @@ return ui.component(function(props: Props): Node
 			border_color = "$border",
 			pointer_events = "none",
 		},
-		-- What moves (the ghost, the fill, the notches, the thumb), mounted
-		-- once the track has its width: built before it, they sprang from a
-		-- stand-in width to their place each time the slider opened.
 		ui.show(measured, ui.div {
 			absolute = true,
 			left = 0,
@@ -425,7 +343,6 @@ return ui.component(function(props: Props): Node
 			right = 0,
 			bottom = 0,
 			pointer_events = "none",
-			-- The ghost: where a press would land.
 			ui.div {
 				absolute = true,
 				left = 2,
@@ -449,7 +366,6 @@ return ui.component(function(props: Props): Node
 					end,
 				},
 			},
-			-- The fill: the field over the level's tint, in its ring.
 			ui.div {
 				absolute = true,
 				left = 2,
@@ -461,7 +377,6 @@ return ui.component(function(props: Props): Node
 				w = function(): number
 					return pos:get() - 2
 				end,
-				-- The level's tint.
 				ui.div {
 					absolute = true,
 					left = 0,
@@ -474,7 +389,6 @@ return ui.component(function(props: Props): Node
 					end,
 				},
 				field,
-				-- Its ring.
 				ui.div {
 					absolute = true,
 					left = 0,
@@ -491,14 +405,9 @@ return ui.component(function(props: Props): Node
 				},
 			},
 			notches,
-			-- The thumb: a handle as the primary button is drawn, in a ring of the
-			-- level's colour, on the fill's leading edge; a little larger under the
-			-- pointer (sized, not scaled, so its edges stay crisp).
 			ui.div {
-				-- (Named for tests: where it is drawn.)
 				class = "effort-thumb",
 				absolute = true,
-				-- (A point wider each side under the pointer, its centre kept.)
 				left = grow(0, -1),
 				pointer_events = "none",
 				x = function(): number
@@ -537,15 +446,11 @@ return ui.component(function(props: Props): Node
 	if not props.title then
 		return groove
 	end
-	-- The header: the title, the level's name under it (left-aligned,
-	-- rolling as it changes), the caller's control at the right.
 	return ui.column {
 		w_full = true,
 		gap = "$space.2",
 		ui.row {
 			w_full = true,
-			-- Inset as a menu row's text is in its row: the title over the
-			-- groove's inside, past its rounded end.
 			px = "$space.2",
 			items = "center",
 			gap = "$space.2",

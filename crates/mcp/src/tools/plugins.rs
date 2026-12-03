@@ -1,12 +1,3 @@
-//! Plugin tools: what Zeron plugins offer agents, and the two tools that
-//! make and list plugins.
-//!
-//! A plugin tool's name is dynamic (`<plugin>__<tool>`, the engine's
-//! `mcp_name`), so it is not in the static [`catalog`](super::catalog): the
-//! listing asks the engine (`ListPluginTools`) every time, a call goes to
-//! `CallPluginTool`, and [`Tools::watch_plugin_tools`] follows
-//! `WatchPluginTools` so the server can tell the client its list changed.
-
 use std::collections::BTreeSet;
 use std::time::Duration;
 
@@ -33,16 +24,10 @@ pub(super) const INSTALL_PLUGIN: &str = "install_plugin";
 pub(super) const UPDATE_PLUGIN: &str = "update_plugin";
 pub(super) const EXPORT_PLUGIN: &str = "export_plugin";
 
-/// How long a listing waits for the engine's plugin tools before it goes
-/// out with the static tools only.
 const LIST_TIMEOUT: Duration = Duration::from_secs(5);
-/// Gap before re-watching after the stream ends (an engine restart) or the
-/// dial fails (no engine yet); doubles up to [`MAX_RETRY`].
 const FIRST_RETRY: Duration = Duration::from_millis(300);
 const MAX_RETRY: Duration = Duration::from_secs(30);
 
-/// A tool definition with an owned name and description: the shape
-/// `tools/list` sends, for static and plugin tools alike.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ListedTool {
@@ -61,7 +46,6 @@ impl From<ToolDef> for ListedTool {
     }
 }
 
-/// `ListPluginTools` / `WatchPluginTools` reply.
 #[derive(Debug, Clone, Default, Deserialize)]
 struct PluginTools {
     #[serde(default)]
@@ -121,8 +105,6 @@ impl PluginTools {
     }
 }
 
-/// MCP wants an object schema; a manifest may leave `input` out or omit its
-/// `type`.
 fn input_schema(input: &Value) -> Value {
     match input {
         Value::Object(schema) => {
@@ -136,8 +118,6 @@ fn input_schema(input: &Value) -> Value {
     }
 }
 
-/// Plugin tools are named `<plugin>__<tool>` (the plugin id with `-` → `_`);
-/// no static tool has `__` in its name.
 pub(crate) fn is_plugin_tool_name(name: &str) -> bool {
     let word = |part: &str| {
         !part.is_empty()
@@ -149,7 +129,6 @@ pub(crate) fn is_plugin_tool_name(name: &str) -> bool {
         .is_some_and(|(plugin, tool)| word(plugin) && word(tool))
 }
 
-/// The engine's error in words an agent can act on.
 fn plain(error: RpcError) -> String {
     match error {
         RpcError::Failed(message) => message,
@@ -337,17 +316,12 @@ struct CreatePluginArgs {
     permissions: Option<Vec<String>>,
 }
 
-/// What a plugin listing tracks between `tools/list` and the watch.
 #[derive(Default)]
 pub(super) struct PluginState {
-    /// The plugin tool names the client was last shown (by a listing or the
-    /// latest watch item). `None` until either happens.
     advertised: std::sync::Mutex<Option<BTreeSet<String>>>,
 }
 
 impl PluginState {
-    /// Record `names` as what the client knows now; `true` when that
-    /// differs from what it knew before.
     fn advertise(&self, names: BTreeSet<String>) -> bool {
         let mut advertised = self.advertised.lock().unwrap_or_else(|e| e.into_inner());
         advertised
@@ -357,9 +331,6 @@ impl PluginState {
 }
 
 impl Tools {
-    /// The full `tools/list`: the static catalog, then the engine's plugin
-    /// tools. Without an engine (or one without plugins) it is the static
-    /// catalog alone.
     pub async fn list_all(&self) -> Vec<ListedTool> {
         let mut tools: Vec<ListedTool> = self.list().into_iter().map(ListedTool::from).collect();
         let reply = tokio::time::timeout(
@@ -387,10 +358,6 @@ impl Tools {
         tools
     }
 
-    /// Follow `WatchPluginTools` for as long as the server runs, sending on
-    /// `changed` whenever the set of plugin tool names differs from what the
-    /// client last saw. Returns when the engine has no such method, or when
-    /// `changed` closes.
     pub async fn watch_plugin_tools(&self, changed: mpsc::Sender<()>) {
         let mut retry = FIRST_RETRY;
         loop {
@@ -425,7 +392,6 @@ impl Tools {
         }
     }
 
-    /// A plugin tool call, attributed to the chat this server speaks for.
     pub(super) async fn call_plugin_tool(&self, name: &str, args: Value) -> Result<Value, String> {
         let mut params = json!({ "mcp_name": name, "args": args });
         if let Some(chat) = &self.zeron.origin().chat_id {
@@ -471,7 +437,6 @@ impl Tools {
                 "Edit {dir}/init.luau; Zeron re-signs and reloads it as you save. Use {dir}/zeron.luau's helpers."
             ),
         });
-        // The authoring guide, written on this device: read it first.
         if let Some(guide) = item.get("guide").and_then(Value::as_str) {
             reply["guide"] = json!(guide);
             reply["guide_summary"] = item.get("guide_summary").cloned().unwrap_or(Value::Null);
@@ -482,9 +447,6 @@ impl Tools {
         Ok(reply)
     }
 
-    /// The template tools: the engine's `ListTemplates`, `CreateTemplate`,
-    /// `UseTemplate`, `TemplateStatus`, `DeleteTemplate` and `DescribeApp`,
-    /// as they answer.
     pub(super) async fn templates(&self, tool: &str, args: Value) -> Result<Value, String> {
         let args: TemplateArgs = parse(args)?;
         let (method, needs_id) = match tool {
@@ -520,17 +482,12 @@ impl Tools {
         Ok(reply)
     }
 
-    /// `export_template` and `import_template`: the engine's
-    /// `ExportTemplate` and `ImportTemplate`. Allowing someone else's is the
-    /// person's, in Zeron's own window: no tool answers for them.
     pub(super) async fn template_packages(&self, tool: &str, args: Value) -> Result<Value, String> {
         let args: PackageArgs = parse(args)?;
         let (method, params) = if tool == EXPORT_TEMPLATE {
             let Some(id) = args.id.filter(|id| !id.trim().is_empty()) else {
                 return Err("Say which template: `id`, from list_templates.".into());
             };
-            // Always to Zeron's exports folder (the reply says where): a
-            // path of an agent's choosing is the person's, and refused.
             (methods::EXPORT_TEMPLATE, json!({ "id": id }))
         } else {
             let path = args.path.filter(|p| !p.trim().is_empty());
@@ -569,7 +526,6 @@ impl Tools {
                     "author": p.get("author"),
                     "dir": p.get("dir"),
                 });
-                // Someone else's: where it came from, and a newer version there.
                 for key in ["source", "update"] {
                     if let Some(value) = p.get(key).filter(|v| !v.is_null()) {
                         out[key] = value.clone();
@@ -581,7 +537,6 @@ impl Tools {
         Ok(json!({ "plugins": plugins }))
     }
 
-    /// The engine's `PluginStatus`.
     pub(super) async fn plugin_status(&self, args: Value) -> Result<Value, String> {
         #[derive(Deserialize)]
         struct Args {
@@ -596,8 +551,6 @@ impl Tools {
             .map_err(plain)
     }
 
-    /// `install_plugin`: the engine's `InstallPlugin`. Allowing someone
-    /// else's is the person's, in Zeron's window.
     pub(super) async fn install_plugin(&self, args: Value) -> Result<Value, String> {
         #[derive(Deserialize)]
         struct Args {
@@ -618,8 +571,6 @@ impl Tools {
         Ok(installed(reply))
     }
 
-    /// `update_plugin`: `CheckPluginUpdates` only. Installing an update is
-    /// the person's (`UpdatePlugin` is closed to agents).
     pub(super) async fn update_plugin(&self, args: Value) -> Result<Value, String> {
         #[derive(Deserialize)]
         struct Args {
@@ -630,8 +581,6 @@ impl Tools {
         let args: Args = parse(args)?;
         let _ = args.check;
         let id = args.id.filter(|id| !id.trim().is_empty());
-        // Checking only: installing an update is the person's, in Zeron's
-        // window (an agent's token can't update a plugin).
         let mut reply = self
             .zeron
             .call_rpc(methods::CHECK_PLUGIN_UPDATES, json!({ "id": id }))
@@ -645,9 +594,6 @@ impl Tools {
         Ok(reply)
     }
 
-    /// `export_plugin`: the engine's `ExportPlugin`, always to Zeron's
-    /// plugin-exports folder (R29: a path of an agent's choosing is the
-    /// person's, and the engine refuses it).
     pub(super) async fn export_plugin(&self, args: Value) -> Result<Value, String> {
         #[derive(Deserialize)]
         struct Args {
@@ -670,7 +616,6 @@ impl Tools {
         Ok(reply)
     }
 
-    /// The engine's `DescribeElements`, as the window wrote it.
     pub(super) async fn describe_elements(&self) -> Result<Value, String> {
         self.zeron
             .call_rpc(methods::DESCRIBE_ELEMENTS, json!({}))
@@ -679,8 +624,6 @@ impl Tools {
     }
 }
 
-/// An install's reply, said for an agent: the plugin's id, name, version
-/// and status, what changed, and what's next.
 fn installed(reply: Value) -> Value {
     let plugin = &reply["plugin"];
     let mut out = json!({
@@ -705,8 +648,6 @@ fn installed(reply: Value) -> Value {
     out
 }
 
-/// The files a new plugin's folder holds (top level, no dotfiles), sorted;
-/// the scaffold's when the folder can't be read from here.
 async fn scaffold_files(dir: &str) -> Vec<String> {
     let mut files = Vec::new();
     if !dir.is_empty()
@@ -750,14 +691,11 @@ mod tests {
         })
     }
 
-    /// The engine's plugin half: canned replies, recorded calls.
     #[derive(Default)]
     struct Engine {
         calls: Mutex<Vec<(String, Value)>>,
-        /// `WatchPluginTools` items, in order.
         watch: Vec<Value>,
         call_error: Option<&'static str>,
-        /// Answer `UnknownMethod` for every plugin method (an older engine).
         no_plugins: bool,
     }
 
@@ -918,7 +856,6 @@ mod tests {
             json!({ "id": "midnight", "name": "Midnight" })
         );
 
-        // R7: an agent's switch is a preview until the person keeps it.
         let used = tools
             .call(USE_TEMPLATE, json!({ "id": "midnight" }))
             .await
@@ -932,7 +869,6 @@ mod tests {
                 json!({ "id": "midnight" })
             )
         );
-        // The engine's words come back as they are.
         assert_eq!(
             tools
                 .call(USE_TEMPLATE, json!({ "id": "nope" }))
@@ -979,10 +915,8 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(exported["files"], 12);
-        // R29: an agent never names where it goes (Zeron's exports folder).
         assert_eq!(last_call(&engine), (methods::EXPORT_TEMPLATE.to_owned(), json!({ "id": "midnight" })));
 
-        // Yours: installed.
         let mine = tools
             .call(IMPORT_TEMPLATE, json!({ "path": "/x/mine.zeron-template" }))
             .await
@@ -993,14 +927,12 @@ mod tests {
             last_call(&engine),
             (methods::IMPORT_TEMPLATE.to_owned(), json!({ "path": "/x/mine.zeron-template" }))
         );
-        // Someone else's: waiting for the person, and the reply says so.
         let theirs = tools
             .call(IMPORT_TEMPLATE, json!({ "path": "/x/theirs.zeron-template" }))
             .await
             .unwrap();
         assert_eq!(theirs["needs_consent"], true);
         assert!(theirs["next"].as_str().unwrap().contains("can't allow it for them"));
-        // Refused, in the engine's words.
         assert!(
             tools
                 .call(IMPORT_TEMPLATE, json!({ "path": "/x/bad.zeron-template" }))
@@ -1009,18 +941,15 @@ mod tests {
                 .contains("changed after it was signed")
         );
 
-        // What's missing never reaches the engine.
         let before = engine.calls.lock().unwrap().len();
         assert!(tools.call(EXPORT_TEMPLATE, json!({ "path": "/x/a.zeron-template" })).await.unwrap_err().contains("`id`"));
         assert!(tools.call(IMPORT_TEMPLATE, json!({ "path": " " })).await.unwrap_err().contains("`path`"));
         assert_eq!(engine.calls.lock().unwrap().len(), before);
 
-        // No tool decides for the person.
         let catalog = super::super::catalog();
         assert!(catalog.iter().all(|d| !d.name.contains("decide") && !d.name.contains("allow")));
         let export = catalog.iter().find(|d| d.name == EXPORT_TEMPLATE).unwrap();
         assert!(export.input_schema["properties"].get("path").is_none());
-        // Importing takes a file or a link.
         let import = catalog.iter().find(|d| d.name == IMPORT_TEMPLATE).unwrap();
         for field in ["path", "url"] {
             assert!(import.input_schema["properties"].get(field).is_some(), "{field}");
@@ -1063,9 +992,7 @@ mod tests {
                 .unwrap_err()
                 .contains("`name`")
         );
-        // None of them reached the engine.
         assert!(engine.calls.lock().unwrap().is_empty());
-        // Every one is in the catalog with `id` required where it's needed.
         let catalog = super::super::catalog();
         for tool in [
             CREATE_TEMPLATE,
@@ -1266,7 +1193,6 @@ mod tests {
         let checked = tools.call(UPDATE_PLUGIN, json!({ "check": true })).await.unwrap();
         assert_eq!(checked["updates"][0]["added"], json!(["github"]));
         assert_eq!(last_call(&engine), (methods::CHECK_PLUGIN_UPDATES.to_owned(), json!({ "id": null })));
-        // R6: updating is the person's. The tool only checks, and says so.
         let updated = tools.call(UPDATE_PLUGIN, json!({ "id": "focus" })).await.unwrap();
         assert_eq!(updated["updates"][0]["version"], "2.0.0");
         assert!(updated["next"].as_str().unwrap().contains("can't update it for them"));
@@ -1289,20 +1215,16 @@ mod tests {
         assert_eq!(exported["path"], "/d/plugin-exports/focus-1.0.0.zeron-plugin");
         assert_eq!(exported["bytes"], 2048);
         assert!(exported["next"].as_str().unwrap().contains("install_plugin"));
-        // R29: an agent never names where it goes (Zeron's plugin-exports folder).
         assert_eq!(last_call(&engine), (methods::EXPORT_PLUGIN.to_owned(), json!({ "id": "focus" })));
-        // The engine's words come back as they are.
         assert_eq!(
             tools.call(EXPORT_PLUGIN, json!({ "id": "nope" })).await.unwrap_err(),
             "There's no plugin nope"
         );
-        // Without an id it never reaches the engine.
         let before = engine.calls.lock().unwrap().len();
         for args in [json!({}), json!({ "id": " " })] {
             assert!(tools.call(EXPORT_PLUGIN, args).await.unwrap_err().contains("`id`"));
         }
         assert_eq!(engine.calls.lock().unwrap().len(), before);
-        // In the catalog, `id` required and no path to choose.
         let catalog = super::super::catalog();
         let def = catalog.iter().find(|d| d.name == EXPORT_PLUGIN).unwrap();
         assert_eq!(def.input_schema["required"], json!(["id"]));
@@ -1328,7 +1250,6 @@ mod tests {
         let engine = Arc::new(Engine {
             watch: vec![
                 tools_reply(&["a__one"]),
-                // Same names (an `open` flip, say): no change.
                 tools_reply(&["a__one"]),
                 tools_reply(&["a__one", "b__two"]),
             ],

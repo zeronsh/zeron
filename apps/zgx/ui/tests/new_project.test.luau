@@ -1,11 +1,3 @@
--- New project, as Zeron adds one: every way in opens the same palette
--- (⌘⇧N, the palette's "New project", the project filter's, the
--- composer's); its pages walk a device's places and folders through the
--- engine; "Add this folder" makes the project on that device and lands in a
--- new chat in it; a folder that's a project already just opens it; a git
--- address typed in a folder clones it there first. On the shell in
--- ui/shell_fixture.luau, whose host answers as the engine would.
-
 local function open(): any
 	local app = mount("shell_fixture.luau")
 	app:resize(1200, 800)
@@ -19,7 +11,6 @@ local function shown(app: any): boolean
 	return app:state("shell_add_project_open") == true
 end
 
--- Its row `label` chosen, and the page it opens settled.
 local function choose(app: any, label: string)
 	expect(app:wait(`{LIST} >> role:option "{label}"`, { timeout_ms = 2000 })).to_be(true)
 	app:click(`{LIST} >> role:option "{label}"`)
@@ -54,14 +45,11 @@ test("the palette's New project slides to its steps in the palette, and back com
 	app:type('role:textbox "Search"', "New project")
 	app:frames(30)
 	app:click(`{LIST} >> role:option "New project"`)
-	-- A page of the palette's own, as "New chat in…": the same palette open.
 	expect(app:wait(`{LIST} >> role:option "MacBook Pro"`, { timeout_ms = 2000 })).to_be(true)
 	expect(app:state("shell_palette_open")).to_be(true)
 	expect(shown(app)).to_be(false)
-	-- Its steps go on in it: a device's places.
 	choose(app, "MacBook Pro")
 	expect(calls(app)).to_contain("drives:mac")
-	-- Back, and back again: the device list, then the palette's own.
 	app:key("Escape")
 	app:frames(20)
 	expect(app:wait(`{LIST} >> role:option "MacBook Pro"`, { timeout_ms = 2000 })).to_be(true)
@@ -88,7 +76,6 @@ test("this computer comes first, then its places, then its folders, hidden ones 
 	expect(app:has(`{LIST} >> role:option "notes"`)).to_be(true)
 	expect(app:has(`{LIST} >> role:option ".cache"`)).to_be(false)
 	expect(app:has(`{LIST} >> role:option "todo.txt"`)).to_be(false)
-	-- One inside another, each its own page.
 	choose(app, "code")
 	expect(calls(app)).to_contain("folders:mac:/Users/me/code")
 	expect(app:wait(`{LIST} >> role:option "zephyr"`, { timeout_ms = 2000 })).to_be(true)
@@ -159,17 +146,13 @@ test("Home finds its folders anywhere under it, asking again while it indexes, a
 	choose(app, "MacBook Pro")
 	choose(app, "Home")
 	app:type('role:textbox "Search"', "zep")
-	-- Still indexing at the first answer: asked again, and found then.
 	expect(app:wait(`{LIST} >> role:option ~"zephyr"`, { timeout_ms = 3000 })).to_be(true)
 	expect(app:tree(LIST)).to_contain("~/code")
 	local _, asks = string.gsub(calls(app), "search_home:mac:zep", "")
 	expect(asks).to_be(2)
-	-- (Entering Home started its index, nothing typed.)
 	expect(calls(app)).to_contain("search_home:mac:,")
-	-- (One Home lists already isn't found again.)
 	local _, codes = string.gsub(app:tree(LIST), 'option "code', "")
 	expect(codes <= 1).to_be(true)
-	-- Closed: its index let go.
 	app:command("shell.new_project")
 	app:frames(30)
 	expect(shown(app)).to_be(false)
@@ -187,7 +170,6 @@ test("a drive's folders aren't Home's: nothing searched there", function()
 	expect(calls(app)).never.to_contain("search_home")
 end)
 
--- New project open on `device`'s Home.
 local function at_home(app: any, device: string)
 	app:command("shell.new_project")
 	app:frames(20)
@@ -202,7 +184,6 @@ test("⌘L types the folder's path to edit, from home as ~", function()
 	app:key("cmd+l")
 	app:frames(10)
 	expect(app:text('role:textbox "Search"')).to_be("~/")
-	-- (Escape takes it back out.)
 	app:key("Escape")
 	app:frames(10)
 	choose(app, "code")
@@ -218,7 +199,6 @@ test("a path typed opens that folder, ~ its device's home, wherever the folder i
 	choose(app, "~/notes")
 	expect(calls(app)).to_contain("folders:box:/home/me/notes")
 	expect(app:wait(`{LIST} >> role:option "zephyr"`, { timeout_ms = 2000 })).to_be(true)
-	-- An absolute one, anywhere.
 	app:type('role:textbox "Search"', "/work")
 	choose(app, "/work")
 	expect(calls(app)).to_contain("folders:box:/work")
@@ -274,7 +254,6 @@ test("a folder's name/ goes into it, in any case or by a unique start, and back 
 	app:frames(20)
 	expect(app:wait(`{LIST} >> role:option "notes"`, { timeout_ms = 2000 })).to_be(true)
 	expect(app:text('role:textbox "Search"')).to_be("")
-	-- One it starts alone: that one.
 	app:type('role:textbox "Search"', "n/")
 	expect(app:wait(`{LIST} >> role:option "zephyr"`, { timeout_ms = 2000 })).to_be(true)
 	expect(calls(app)).to_contain("folders:mac:/Users/me/notes")
@@ -303,7 +282,6 @@ test("Tab completes a folder's name and goes in, a path's too", function()
 	app:key("Tab")
 	expect(app:wait(`{LIST} >> role:option "zephyr"`, { timeout_ms = 2000 })).to_be(true)
 	expect(calls(app)).to_contain("folders:mac:/Users/me/code")
-	-- From ⌘L's path.
 	app:key("Escape")
 	app:frames(20)
 	app:key("cmd+l")
@@ -325,7 +303,6 @@ test("with no project yet, a new chat asks for one in the composer’s place unt
 	expect(app:has('role:textbox "Message"')).to_be(false)
 	app:click('role:button "Add a project"')
 	expect(app:wait(`{LIST} >> role:option "MacBook Pro"`, { timeout_ms = 2000 })).to_be(true)
-	-- Its first project added: the composer, in it.
 	choose(app, "MacBook Pro")
 	choose(app, "Home")
 	choose(app, "code")
@@ -341,7 +318,6 @@ test("any absolute path on the device is offered, outside Home too, from its pla
 	app:type('role:textbox "Search"', far)
 	choose(app, far)
 	expect(calls(app)).to_contain(`folders:mac:{far}`)
-	-- From the device's places too.
 	local app2 = open()
 	app2:command("shell.new_project")
 	app2:frames(20)
@@ -365,7 +341,6 @@ test("a path typed key by key: the root alone waits, then each folder goes in, a
 	expect(app:wait(`{LIST} >> role:option "folders"`, { timeout_ms = 2000 })).to_be(true)
 	expect(calls(app)).to_contain("folders:mac:/var")
 	expect(app:text('role:textbox "Search"')).to_be("")
-	-- (`run` lists as no folder, as a link to one does: it still goes in.)
 	app:type('role:textbox "Search"', "run/")
 	expect(app:wait(`{LIST} >> role:option ~"Add this folder"`, { timeout_ms = 2000 })).to_be(true)
 	expect(calls(app)).to_contain("folders:mac:/var/run")

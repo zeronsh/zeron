@@ -1,17 +1,3 @@
-//! `InstallPlugin`, `CheckPluginUpdates`, `UpdatePlugin`, `ExportPlugin`:
-//! the IO around `install.rs`. Uninstalling is `RemovePlugin` (mod.rs): its
-//! folder, its decision, what it stored, and the update kept for it.
-//!
-//! Consent stays the app's. Installing records a decision only for a plugin
-//! signed by this device's own key, and even then only for what runs inside
-//! the plugin's sandbox (`capability::inside_sandbox`): native, commands,
-//! service, devices, ui.replace, the agent controls (accounts.switch,
-//! models.set) and messages.send are always asked. Anyone else's (another of your
-//! devices' included) is listed `pending`, and the app's consent window
-//! asks. An update signed by the same key keeps what you allowed; one that
-//! grows its capability record waits for you again (`status::decide`). An
-//! Unknown author's update always waits: its decision was for the content.
-
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -26,7 +12,6 @@ use super::template_packages;
 use super::status::{Author, Decision, Status};
 use super::{Plugins, failed, lock, now_secs};
 
-/// The first check after the engine starts, then how often.
 pub(super) const FIRST_CHECK: Duration = Duration::from_secs(90);
 const CHECK_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
 
@@ -40,12 +25,8 @@ struct InstallParams {
     git_ref: Option<String>,
     #[serde(default)]
     folder: Option<String>,
-    /// An installed plugin's id: it again, fetched fresh from where it came
-    /// from, in place of what's there (a tampered one's way back).
     #[serde(default)]
     reinstall: Option<String>,
-    /// A file sent from another of your devices (`StagePluginPackage`), and
-    /// its name there (what its source says).
     #[serde(default)]
     upload: Option<String>,
     #[serde(default)]
@@ -88,8 +69,6 @@ pub fn handles(method: &str) -> bool {
     )
 }
 
-/// Who may send a plugin file here: this device's app, or another of your
-/// devices as the edge verified the link (an agent installs by `path`).
 fn uploads_origin() -> Result<super::reviews::Origin, RpcError> {
     super::reviews::Origin::of(&zeron_rpc::caller())
         .ok_or_else(|| failed("Only Zeron on one of your devices can send a plugin file here"))
@@ -120,7 +99,6 @@ impl Plugins {
                     let raw = lock(&self.inner.uploads).take(&origin, upload.trim())?;
                     let package = blocking(move || install::parse(raw)).await?;
                     let name = p.name.as_deref().map(str::trim).filter(|n| !n.is_empty()).map(|n| {
-                        // Only the file's name: its folder is the other device's.
                         n.rsplit(['/', '\\']).next().unwrap_or(n).chars().take(200).collect::<String>()
                     });
                     let source = Source {
@@ -178,9 +156,6 @@ impl Plugins {
             }
             methods::EXPORT_PLUGIN => {
                 let p: ExportParams = parse_params(params)?;
-                // R29: an agent exports to Zeron's plugin-exports folder
-                // only; a path of its choosing is the person's (`zeron
-                // plugin export --to`, their save dialog).
                 if !zeron_rpc::caller().is_local() && p.to.as_deref().is_some_and(|to| !to.trim().is_empty()) {
                     return Err(failed(
                         "Agents export to Zeron's plugin-exports folder: leave out `to` (the reply says where it went)",
@@ -226,27 +201,19 @@ impl Plugins {
         }
     }
 
-    /// Where fetched repositories are put together (inside the plugins
-    /// folder's dot entries, so never scanned or watched as a plugin).
     fn scratch(&self) -> Result<PathBuf, RpcError> {
         let dir = self.inner.plugins_dir.join(install::INCOMING_DIR);
         std::fs::create_dir_all(&dir).map_err(|_| failed("Couldn't make room for it"))?;
         Ok(dir)
     }
 
-    /// Install a verified package, keep the decisions right, and say what
-    /// changed.
     async fn install_package(&self, package: Package, source: Source) -> Result<RpcReply, RpcError> {
         self.install_package_keeping(package, source, false).await
     }
 
-    /// `install_package`; `keep_storage`: what it stored stays even though
-    /// its folder is new here (it's the same plugin, installed again).
     async fn install_package_keeping(&self, package: Package, mut source: Source, keep_storage: bool) -> Result<RpcReply, RpcError> {
         self.rescan().await;
         let id = package.id().to_owned();
-        // Signed by another key than the installed one: only its author's
-        // own (a new machine), which asks you again.
         let mut rotated_from = None;
         if let Some(entry) = self.entry(&id) {
             if let Some(key) = entry.key().filter(|k| *k != package.key)
@@ -269,22 +236,15 @@ impl Plugins {
         let author = self.resolve_now(&package.key).await;
         let plugins_dir = self.inner.plugins_dir.clone();
         let staged = package.clone();
-        // Held while the folder is swapped: a scan in between would see it
-        // gone and forget its decision.
         let scan_guard = self.inner.scan_lock.lock().await;
         let replaced = blocking(move || install::install(&plugins_dir, &staged, &source, rotated_from.as_deref())).await?;
         let record = capability::record(&package.manifest);
         if replaced.is_none() && !keep_storage {
-            // New here: nothing a plugin once under this id kept is its.
             super::forget_storage(&self.inner.plugins_dir, &id);
         }
         self.update_state(|state| match &replaced {
             None => {
                 state.decisions.remove(&id);
-                // Signed on this device: what runs inside its sandbox is
-                // allowed; anything outside it waits for you.
-                // (Only when this device's own app installs it: an agent's
-                // or another device's install always waits.)
                 if author == Author::You && local {
                     let granted = capability::inside_sandbox(&record);
                     let permissions = granted["permissions"]
@@ -307,8 +267,6 @@ impl Plugins {
                     );
                 }
             }
-            // Signed by its author's new key: what you allowed stands
-            // against that key now, and asks you again.
             Some(old) if old.key != package.key => {
                 if let Some(d) = state.decisions.get_mut(&id)
                     && d.allowed
@@ -319,9 +277,6 @@ impl Plugins {
                 }
             }
             Some(old) => {
-                // Allowed by its content (an author not known): the update
-                // is signed by the same key, but nobody knows whose that is,
-                // so it waits for you again.
                 if let Some(d) = state.decisions.get_mut(&id)
                     && d.allowed
                     && d.author_key.is_none()
@@ -357,7 +312,6 @@ impl Plugins {
         RpcReply::value(&reply)
     }
 
-    /// Check every installed plugin's source (or `only`'s) for a new version.
     pub(super) async fn check_updates(&self, only: Option<&str>) -> Value {
         self.rescan().await;
         struct Candidate {
@@ -376,8 +330,6 @@ impl Plugins {
             .filter(|e| !e.item.builtin && !e.item.own && only.is_none_or(|id| id == e.item.id))
             .filter_map(|e| {
                 let key = e.key()?.to_owned();
-                // Compared with what you allowed it, or what it is when
-                // you haven't yet.
                 let allowed = decisions
                     .get(&e.item.id)
                     .filter(|d| d.allowed)
@@ -432,7 +384,6 @@ impl Plugins {
                     None => install::forget_found(&plugins_dir, &id),
                 },
                 Ok(None) => install::forget_found(&plugins_dir, &id),
-                // A tampered or unsigned new version is refused here: never kept.
                 Err(error) => errors.push(json!({ "id": id, "name": name, "error": error })),
             }
         }
@@ -440,8 +391,6 @@ impl Plugins {
         json!({ "updates": updates, "errors": errors })
     }
 
-    /// Check each template installed from a package where it came from (or
-    /// `only`'s) for a new version, as plugins' are.
     pub(super) async fn check_template_updates(&self, only: Option<&str>) -> Value {
         let dir = self.inner.data_dir.join(super::TEMPLATES_DIR);
         let listed = {
@@ -505,10 +454,6 @@ impl Plugins {
         self.install_package(package, source).await
     }
 
-    /// Plugin `id` installed again from where it came from: fetched and
-    /// verified first, then put in place of the folder there (kept aside
-    /// until the new one is in, and put back if it can't be). What it
-    /// stored stays; your decision goes, so it asks again.
     async fn reinstall(&self, id: &str) -> Result<RpcReply, RpcError> {
         self.rescan().await;
         let entry = self.entry(id).ok_or_else(|| failed(format!("There's no plugin {id}")))?;
@@ -532,7 +477,6 @@ impl Plugins {
                 format!("What's there now is a different plugin ({})", package.id()),
             )));
         }
-        // (A git source keeps the folder in the repository it named.)
         if fresh.path.is_none() {
             fresh.path = source.path.clone();
         }
@@ -560,7 +504,6 @@ impl Plugins {
         }
     }
 
-    /// Check for updates a while after starting, then every few hours.
     pub(super) fn spawn_update_checks(&self) {
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             return;
@@ -587,8 +530,6 @@ impl Plugins {
     }
 }
 
-/// What a scan adds to an item from someone else: where it came from, and
-/// the update found for it.
 pub(super) fn annotate(plugins_dir: &Path, item: &mut super::scan::PluginItem) {
     if item.builtin {
         return;

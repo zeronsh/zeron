@@ -1,7 +1,5 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<!-- Template for Zeron.app/Contents/Info.plist — see dist/README.md for the
-     bundling steps. Replace __VERSION__ before packaging. -->
 <plist version="1.0">
 <dict>
     <key>CFBundleDevelopmentRegion</key>
@@ -26,10 +24,6 @@
     <string>__VERSION__</string>
     <key>CFBundleVersion</key>
     <string>__VERSION__</string>
-    <!-- The engine inside (Contents/MacOS/Zeron Engine). A running engine
-         restarts into this bundle's when it's newer than itself; a beta app
-         carries stable's engine, so its app version is no guide
-         (crates/update bundle_engine_version). -->
     <key>ZeronEngineVersion</key>
     <string>__VERSION__</string>
     <key>CFBundleURLTypes</key>
@@ -47,14 +41,10 @@
     <string>12.0</string>
     <key>NSMicrophoneUsageDescription</key>
     <string>Zeron uses your microphone for on-device dictation and for voice sessions you start. Voice sessions stream your audio to OpenAI through your ChatGPT-authenticated Codex account.</string>
-    <!-- macOS 26 attaches one-time-code AutoFill (a SafariPlatformSupport
-         helper process) to every text input unless the app opts out. -->
     <key>NSAutoFillRequiresTextContentTypeForOneTimeCodeOnMac</key>
     <true/>
     <key>NSHighResolutionCapable</key>
     <true/>
-    <!-- Browser tabs load user-selected HTTP dev servers. Keep the exception
-         scoped to WebKit; other app connections retain their ATS policy. -->
     <key>NSAppTransportSecurity</key>
     <dict>
         <key>NSAllowsArbitraryLoadsInWebContent</key>
@@ -62,7 +52,6 @@
     </dict>
     <key>NSHumanReadableCopyright</key>
     <string>© 2026</string>
-    <!-- gpui renders via Metal. -->
     <key>NSSupportsAutomaticGraphicsSwitching</key>
     <true/>
 </dict>

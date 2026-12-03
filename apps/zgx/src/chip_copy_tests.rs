@@ -1,10 +1,3 @@
-//! A sent message's mentions are chips (ds/markdown `mention_chip`): one
-//! pill each, its room the span's own padding (zgx d6582b32), not thin
-//! spaces in its text. So a selection across the message copies the names
-//! as written, with no U+2009 around them. Mounted headless on the chat
-//! fixture, whose `link_turn` sends "Look at [chat.rs](zeron-file:…) please,
-//! as in [Long chat](zeron-chat:s1), and [the site](https://…)".
-
 use zgx_script::{ScriptHost, testing::TestApp};
 
 #[test]
@@ -42,7 +35,6 @@ fn inline_chip_icon_well_has_equal_spacing_around_all_sides() {
     let prompt = app.target("#lu1").expect("the prompt with mentions");
 
     let scene = app.ui.scene.borrow();
-    // Collect rich-text nodes (their chip background runs) and icon-well panel nodes inside the prompt.
     let mut stack = vec![prompt];
     let mut chip_runs = Vec::new();
     let mut wells = Vec::new();
@@ -60,7 +52,6 @@ fn inline_chip_icon_well_has_equal_spacing_around_all_sides() {
                         && run.padding[0] > 0.
                         && runs[i + 1].padding[0] == 0.
                     {
-                        // Icon placeholder run immediately followed by the chip's label run.
                         if let Some(sel) = layout.selection(run.range.clone()).into_iter().next() {
                             let label_sel = layout.selection(runs[i + 1].range.clone()).into_iter().next();
                             chip_runs.push((
@@ -79,7 +70,6 @@ fn inline_chip_icon_well_has_equal_spacing_around_all_sides() {
                 }
             }
             NodeKind::Panel { .. } => {
-                // Chip icon well: square panel wrapping a single SVG icon.
                 let children = scene.children(id);
                 if children.len() == 1
                     && matches!(scene.kind(children[0]), NodeKind::Svg(_))
@@ -106,7 +96,6 @@ fn inline_chip_icon_well_has_equal_spacing_around_all_sides() {
     chip_runs.sort_by(|a, b| a.0.y.total_cmp(&b.0.y).then_with(|| a.0.x.total_cmp(&b.0.x)));
 
     for (well, (slot, label_x, font_size, pad)) in wells.iter().zip(chip_runs.iter()) {
-        // Pill vertical band in zgx-text: 0.92*font_size above baseline + 0.24*font_size below + 2*pad[1].
         let pill_height = font_size * (0.92 + 0.24) + 2. * pad[1];
         let left_gap = well.x - slot.x;
         let right_gap = label_x.map(|lx| lx - (well.x + well.width)).unwrap_or(left_gap);

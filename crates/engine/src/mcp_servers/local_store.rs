@@ -1,14 +1,3 @@
-//! Local-only MCP server store (0600 atomic JSON persistence) with secret
-//! redaction and single-flight local OAuth token refresh.
-//!
-//! Storage path isolation:
-//! - [`WorkspaceScope::Local`] (signed out): `{profile.store_root}/mcp-servers.json`
-//!   so the local profile stays completely isolated from synced accounts.
-//! - [`WorkspaceScope::Synced`] / [`WorkspaceScope::Development`]:
-//!   `{profile.store_root}/mcp-local-servers.json` (stores `Stdio` servers and
-//!   any remote servers explicitly marked `local_only: true`): the account's
-//!   own, so signing in as someone else never runs agents with its tokens.
-
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -23,21 +12,17 @@ use crate::profile::EngineProfile;
 use crate::runner::write_private_atomic;
 
 const STORE_VERSION: u32 = 1;
-/// Refresh a local OAuth access token when it has less than 60s remaining.
 const OAUTH_REFRESH_LEAD_MS: i64 = 60_000;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Resolve the local store file path for a profile + device data dir.
 pub fn store_path_for(profile: &EngineProfile, data_dir: &Path) -> PathBuf {
     match profile.scope() {
         WorkspaceScope::Local => profile.store_root().join("mcp-servers.json"),
         WorkspaceScope::Synced | WorkspaceScope::Development => {
             let path = profile.store_root().join("mcp-local-servers.json");
-            // (Builds before 0.3.19 kept one file for every account: the
-            // first to sign in here since has it, and no other.)
             let shared = data_dir.join("mcp-local-servers.json");
             if !path.exists() && shared.exists() {
                 let _ = std::fs::create_dir_all(profile.store_root());
@@ -50,7 +35,6 @@ pub fn store_path_for(profile: &EngineProfile, data_dir: &Path) -> PathBuf {
     }
 }
 
-/// Persisted OAuth token bundle for a locally-stored remote MCP server.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LocalOAuthState {
@@ -59,7 +43,6 @@ pub struct LocalOAuthState {
     pub refresh_token: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_type: Option<String>,
-    /// Unix ms timestamp when `access_token` expires.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<i64>,
     pub token_endpoint: String,
@@ -94,7 +77,6 @@ impl std::fmt::Debug for LocalOAuthState {
     }
 }
 
-/// Full local MCP server record persisted on disk (0600).
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct LocalMcpServer {
@@ -133,9 +115,6 @@ pub struct LocalMcpServer {
     pub reauth_required: bool,
     #[serde(default)]
     pub oauth_generation: u64,
-    /// Monotonic local revision bumped on every edit, enable/disable, sign-in,
-    /// token refresh, or disconnect so concurrent refreshes never mix snapshots
-    /// or overwrite newer auth state.
     #[serde(default)]
     pub config_revision: u64,
     pub updated_at: i64,
@@ -205,8 +184,6 @@ impl std::fmt::Debug for LocalMcpServer {
 }
 
 impl LocalMcpServer {
-    /// Convert to a redacted [`McpServerView`]. Never exposes `env` values,
-    /// `headers` values, bearer tokens, or OAuth credentials.
     pub fn to_view(&self) -> McpServerView {
         let mut env_keys: Vec<String> = self.env.keys().cloned().collect();
         env_keys.sort();
@@ -296,7 +273,6 @@ impl LocalMcpServer {
     }
 }
 
-/// Resolved upstream URL and auth headers ready for the loopback gateway.
 #[derive(Clone)]
 pub struct ResolvedLocalUpstream {
     pub url: String,
@@ -328,19 +304,14 @@ struct LocalStoreFile {
     servers: Vec<LocalMcpServer>,
 }
 
-/// Thread-safe local MCP server store backed by a 0600 JSON file.
 pub struct LocalStore {
     path: PathBuf,
     servers: Mutex<Vec<LocalMcpServer>>,
-    /// Monotonic counter ensuring every configuration/auth change gets a
-    /// strictly newer revision (even across deletes/re-creates).
     next_revision: std::sync::atomic::AtomicU64,
-    /// Per-server single-flight mutex for local OAuth `refresh_token` grants.
     refresh_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 impl LocalStore {
-    /// Open or initialize the store at `path`.
     pub fn open(path: PathBuf) -> Self {
         let servers = match std::fs::read(&path) {
             Ok(bytes) => match serde_json::from_slice::<LocalStoreFile>(&bytes) {
@@ -401,7 +372,6 @@ impl LocalStore {
             .collect()
     }
 
-    /// Insert or replace a server entry and persist atomically at `0600`.
     pub fn upsert(&self, mut server: LocalMcpServer) -> Result<McpServerView, String> {
         server.updated_at = now_ms();
         server.config_revision = self.bump_revision();
@@ -471,11 +441,6 @@ impl LocalStore {
         Ok(Some(view))
     }
 
-    /// Keep what a refresh started at `(expected_revision, expected_generation)`
-    /// answered, unless the server was edited, reauthorized, disconnected,
-    /// disabled, or deleted in the meantime. Advances `oauth_generation` while
-    /// preserving `config_revision` so active sessions bound to the same
-    /// origin/URL/account can seamlessly retry a 401 with the renewed token.
     fn replace_oauth_tokens_at_revision(
         &self,
         id: &str,
@@ -524,9 +489,6 @@ impl LocalStore {
         Ok(Some(view))
     }
 
-    /// Commit an OAuth refresh error ONLY if `(config_revision, oauth_generation)`
-    /// still match the snapshot that started the refresh (never overwriting a
-    /// newer sign-in, token renewal, or configuration edit).
     fn mark_oauth_error_at_revision(
         &self,
         id: &str,
@@ -566,9 +528,6 @@ impl LocalStore {
             .clone()
     }
 
-    /// Resolve the upstream URL and auth headers for a local remote server,
-    /// performing a single-flight OAuth `refresh_token` grant if expiring or
-    /// `force_refresh` is requested.
     pub async fn resolve_upstream(
         &self,
         id: &str,
@@ -579,9 +538,6 @@ impl LocalStore {
             .await
     }
 
-    /// Like [`Self::resolve_upstream`], carrying `failed_generation` when
-    /// forcing a refresh after an upstream 401 so a concurrent caller that
-    /// already advanced the token is never double-refreshed.
     pub async fn resolve_upstream_with_generation(
         &self,
         id: &str,
@@ -673,14 +629,10 @@ impl LocalStore {
                     });
                 }
 
-                // Single-flight local refresh per server id.
                 let previous_token = oauth.access_token.clone();
                 let gate = self.refresh_lock_for(id);
                 let _guard = gate.lock().await;
 
-                // Re-read ONE consistent snapshot after acquiring the gate so
-                // enabled state, URL, transport, headers, and OAuth state always
-                // come from the exact same revision.
                 let current = self
                     .get(id)
                     .ok_or_else(|| format!("MCP server '{id}' not found"))?;
@@ -753,8 +705,6 @@ impl LocalStore {
                         err.message
                     })?;
 
-                // Signed out, signed in again, edited, or disabled while refreshing:
-                // commit ONLY if the snapshot revision & generation still match.
                 let Some((next_gen, next_rev)) = self.replace_oauth_tokens_at_revision(
                     id,
                     current_rev,
@@ -814,13 +764,9 @@ struct OAuthErrorBody {
     error: String,
 }
 
-/// Hard cap on OAuth token endpoint responses (matches Vault worker's 64 KiB cap).
 const MAX_OAUTH_TOKEN_RESPONSE_BYTES: usize = 64 * 1024;
 const OAUTH_TOKEN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// Build a dedicated fail-closed HTTP client for OAuth token refresh that
-/// NEVER follows redirects (preventing cross-origin 307/308 forwarding of
-/// `refresh_token` and `client_secret` or HTTPS downgrades).
 fn build_oauth_token_client() -> Result<reqwest::Client, LocalRefreshError> {
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
@@ -833,8 +779,6 @@ fn build_oauth_token_client() -> Result<reqwest::Client, LocalRefreshError> {
         })
 }
 
-/// RFC 6749 §2.3.1 `application/x-www-form-urlencoded` encoding for Basic
-/// client authentication components.
 fn form_encode_basic_component(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for &b in input.as_bytes() {
@@ -852,10 +796,6 @@ fn form_encode_basic_component(input: &str) -> String {
     out
 }
 
-/// Finite allowlist of recognized RFC 6749 / RFC 6750 OAuth error codes mapped
-/// to static strings. Any unrecognized provider string maps to `None` (HTTP
-/// status only) so provider-controlled identifiers or tokens never reach logs
-/// or persisted diagnostics.
 fn sanitized_oauth_error_code(raw: &str) -> Option<&'static str> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "invalid_request" => Some("invalid_request"),
@@ -973,8 +913,6 @@ async fn refresh_local_oauth_token(
 ) -> Result<LocalOAuthState, LocalRefreshError> {
     let (mut status, mut body) = post_local_refresh(http, current, refresh_token, false).await?;
 
-    // Retry once with RFC 6749 §2.3.1 client_secret_basic if a client_secret
-    // is configured and the provider rejected client_secret_post.
     if !status.is_success()
         && current
             .client_secret
@@ -1002,8 +940,6 @@ async fn refresh_local_oauth_token(
         ) || status.as_u16() == 401
             || (status.as_u16() == 400
                 && !matches!(code, "temporarily_unavailable" | "server_error"));
-        // Persist/expose ONLY allowlisted RFC 6749 error code + HTTP status;
-        // never free-form provider `error_description`.
         let detail = if !code.is_empty() {
             format!("{code} (HTTP {})", status.as_u16())
         } else {
@@ -1085,7 +1021,6 @@ mod tests {
         );
     }
 
-    /// A refresh answered after its server signed out changes nothing.
     #[test]
     fn a_refresh_never_undoes_a_sign_out() {
         let dir = tempfile::tempdir().unwrap();
@@ -1119,7 +1054,6 @@ mod tests {
             .unwrap();
         assert_eq!(rev1, rev0, "token renewal keeps config_revision stable");
         assert!(gen1 > gen0);
-        // Stale generation cannot commit or overwrite status with an error.
         assert!(
             store
                 .replace_oauth_tokens_at_revision("s", rev0, gen0, tokens("stale"))
@@ -1128,7 +1062,6 @@ mod tests {
         );
         store.mark_oauth_error_at_revision("s", rev0, gen0, true, "stale error".into());
         assert!(!store.get("s").unwrap().reauth_required);
-        // Disconnecting bumps config_revision so in-flight refreshes cannot re-attach tokens.
         store.disconnect_auth("s").unwrap();
         assert!(
             store
@@ -1139,8 +1072,6 @@ mod tests {
         assert!(store.get("s").unwrap().oauth.is_none());
     }
 
-    /// One file once served every account: the first to sign in has it, and
-    /// nobody after.
     #[test]
     fn a_shared_store_becomes_the_first_accounts_own() {
         let dir = tempfile::tempdir().unwrap();
@@ -1181,13 +1112,11 @@ mod tests {
         assert_eq!(view.storage, McpStorage::Local);
         assert_eq!(view.status, McpServerStatus::Connected);
 
-        // View JSON must never leak secret values.
         let view_json = serde_json::to_string(&view).unwrap();
         assert!(!view_json.contains("super-secret-env-val"));
         assert!(!view_json.contains("super-secret-header-val"));
         assert!(!view_json.contains("super-secret-bearer"));
 
-        // Permissions on Unix must be 0600.
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -1195,7 +1124,6 @@ mod tests {
             assert_eq!(mode, 0o600);
         }
 
-        // Disable & reload from disk.
         let disabled = store.set_enabled("my-tool", false).unwrap().unwrap();
         assert_eq!(disabled.status, McpServerStatus::Disabled);
 
@@ -1216,7 +1144,6 @@ mod tests {
             sanitized_oauth_error_code("temporarily_unavailable"),
             Some("temporarily_unavailable")
         );
-        // Provider-controlled short identifier-shaped strings must be mapped to None.
         assert_eq!(sanitized_oauth_error_code("acct_secret_12345"), None);
         assert_eq!(sanitized_oauth_error_code("tok-9f8e7d6c"), None);
         assert_eq!(sanitized_oauth_error_code("user_email_foo"), None);

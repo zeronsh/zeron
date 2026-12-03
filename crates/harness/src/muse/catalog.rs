@@ -1,12 +1,8 @@
-//! `model/list` → [`Model`]s, and the reasoning tiers both ways.
 use serde_json::Value;
 use zeron_proto::{Model, ReasoningLevel};
 
 use super::normalize::string;
 
-/// Muse's tier for a Zeron reasoning level (its closed vocabulary also has
-/// `none`, which no Zeron level selects). Levels Muse has no tier for
-/// (`ultracode`, `ultrathink`) leave the model's default.
 pub(super) fn effort(level: Option<ReasoningLevel>) -> Option<&'static str> {
     Some(match level? {
         ReasoningLevel::Minimal => "minimal",
@@ -33,10 +29,8 @@ fn level(tier: &str) -> Option<ReasoningLevel> {
     })
 }
 
-/// The tiers older hosts imply when a row reports none (`"unknown"`).
 const FALLBACK_TIERS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 
-/// Meta's rows from a `model/list` result, the catalog default first.
 pub(super) fn models(result: &Value) -> Vec<Model> {
     let mut seen = std::collections::HashSet::new();
     let mut models: Vec<(bool, Model)> = result["models"]
@@ -76,12 +70,10 @@ pub(super) fn models(result: &Value) -> Vec<Model> {
             ))
         })
         .collect();
-    // Stable: the default first, the host's order (newest first) after it.
     models.sort_by_key(|(default, _)| !*default);
     models.into_iter().map(|(_, model)| model).collect()
 }
 
-/// `muse-spark-1.2` → `Muse Spark 1.2`.
 fn pretty(id: &str) -> String {
     id.split('-')
         .map(|word| {
@@ -117,7 +109,6 @@ mod tests {
             ["muse-spark-1.2", "muse-spark-1.3"]
         );
         assert_eq!(models[0].description.as_deref(), Some("Fast"));
-        // `"unknown"` variants fall back to the common ladder.
         assert_eq!(models[0].reasoning_levels.len(), 5);
         assert_eq!(models[1].label, "Muse Spark 1.3");
         assert_eq!(
