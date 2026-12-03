@@ -989,6 +989,7 @@ export const listPullRequestFilesChecked = async (
       if (typeof f.filename !== "string") continue;
       out.push({
         filename: f.filename,
+        ...(typeof f.previous_filename === "string" ? { previousFilename: f.previous_filename } : {}),
         status: typeof f.status === "string" ? f.status : "modified",
         additions: typeof f.additions === "number" ? f.additions : 0,
         deletions: typeof f.deletions === "number" ? f.deletions : 0,
@@ -1008,6 +1009,132 @@ export const listPullRequestFiles = async (
 ): Promise<readonly PrFileSummary[]> => {
   const res = await listPullRequestFilesChecked(token, repo, prNumber, maxPages);
   return res.ok ? res.files : [];
+};
+
+export interface GitHubPrCommitRef {
+  readonly sha: string;
+  readonly subject: string;
+}
+
+const parseRawCommitFiles = (rawFiles: unknown): PrFileSummary[] => {
+  if (!Array.isArray(rawFiles)) return [];
+  const out: PrFileSummary[] = [];
+  for (const raw of rawFiles) {
+    if (typeof raw !== "object" || raw === null) continue;
+    const f = raw as Record<string, unknown>;
+    if (typeof f.filename !== "string") continue;
+    out.push({
+      filename: f.filename,
+      ...(typeof f.previous_filename === "string" ? { previousFilename: f.previous_filename } : {}),
+      status: typeof f.status === "string" ? f.status : "modified",
+      additions: typeof f.additions === "number" ? f.additions : 0,
+      deletions: typeof f.deletions === "number" ? f.deletions : 0,
+      ...(typeof f.patch === "string" ? { patch: f.patch } : {})
+    });
+  }
+  return out;
+};
+
+const parseRawCommitRefs = (rawCommits: unknown): GitHubPrCommitRef[] => {
+  if (!Array.isArray(rawCommits)) return [];
+  const out: GitHubPrCommitRef[] = [];
+  for (const raw of rawCommits) {
+    if (typeof raw !== "object" || raw === null) continue;
+    const c = raw as Record<string, unknown>;
+    const sha = typeof c.sha === "string" ? c.sha.trim() : "";
+    if (!sha) continue;
+    const commitObj =
+      typeof c.commit === "object" && c.commit !== null ? (c.commit as Record<string, unknown>) : undefined;
+    const msg = typeof commitObj?.message === "string" ? commitObj.message : "";
+    const subject = msg.split(/\r?\n/)[0]?.trim().slice(0, 140) ?? "";
+    out.push({ sha, subject });
+  }
+  return out;
+};
+
+export const listPullRequestCommits = async (
+  token: string,
+  repo: string,
+  prNumber: number,
+  maxCommits = 30
+): Promise<
+  | { readonly ok: true; readonly commits: readonly GitHubPrCommitRef[] }
+  | { readonly ok: false; readonly error: string }
+> => {
+  const perPage = Math.min(100, Math.max(1, maxCommits + 1));
+  const resp = await fetch(
+    `${GITHUB_API}/repos/${repo}/pulls/${prNumber}/commits?per_page=${perPage}`,
+    { headers: ghHeaders(token), signal: AbortSignal.timeout(GITHUB_READ_TIMEOUT_MS) }
+  ).catch(() => null);
+  if (!resp?.ok) {
+    return { ok: false, error: `GitHub PR commits fetch failed (HTTP ${resp?.status ?? "network"})` };
+  }
+  const items = (await resp.json().catch(() => null)) as unknown;
+  if (!Array.isArray(items)) return { ok: false, error: "Unexpected GitHub commits payload" };
+  if (items.length > maxCommits) {
+    return { ok: false, error: `PR has more than ${maxCommits} commits` };
+  }
+  return { ok: true, commits: parseRawCommitRefs(items) };
+};
+
+export const fetchCommitFiles = async (
+  token: string,
+  repo: string,
+  sha: string
+): Promise<
+  | { readonly ok: true; readonly files: readonly PrFileSummary[]; readonly subject: string }
+  | { readonly ok: false; readonly error: string }
+> => {
+  const resp = await fetch(
+    `${GITHUB_API}/repos/${repo}/commits/${encodeURIComponent(sha)}`,
+    { headers: ghHeaders(token), signal: AbortSignal.timeout(GITHUB_READ_TIMEOUT_MS) }
+  ).catch(() => null);
+  if (!resp?.ok) {
+    return { ok: false, error: `GitHub commit ${sha.slice(0, 8)} fetch failed (HTTP ${resp?.status ?? "network"})` };
+  }
+  const body = (await resp.json().catch(() => null)) as Record<string, unknown> | null;
+  if (!body || !Array.isArray(body.files)) {
+    return { ok: false, error: `Commit ${sha.slice(0, 8)} returned no files list` };
+  }
+  // GitHub caps commit files at 300 per single-commit response; fail closed if hit.
+  if (body.files.length >= 300) {
+    return { ok: false, error: `Commit ${sha.slice(0, 8)} exceeded 300-file truncation limit` };
+  }
+  const commitObj =
+    typeof body.commit === "object" && body.commit !== null ? (body.commit as Record<string, unknown>) : undefined;
+  const msg = typeof commitObj?.message === "string" ? commitObj.message : "";
+  const subject = msg.split(/\r?\n/)[0]?.trim().slice(0, 140) ?? "";
+  return { ok: true, files: parseRawCommitFiles(body.files), subject };
+};
+
+export const compareRepoCommits = async (
+  token: string,
+  repo: string,
+  baseSha: string,
+  headSha: string,
+  maxCommits = 30
+): Promise<
+  | { readonly ok: true; readonly commits: readonly GitHubPrCommitRef[]; readonly files: readonly PrFileSummary[] }
+  | { readonly ok: false; readonly error: string }
+> => {
+  const resp = await fetch(
+    `${GITHUB_API}/repos/${repo}/compare/${encodeURIComponent(baseSha)}...${encodeURIComponent(headSha)}`,
+    { headers: ghHeaders(token), signal: AbortSignal.timeout(GITHUB_READ_TIMEOUT_MS) }
+  ).catch(() => null);
+  if (!resp?.ok) {
+    return { ok: false, error: `GitHub compare failed (HTTP ${resp?.status ?? "network"})` };
+  }
+  const body = (await resp.json().catch(() => null)) as Record<string, unknown> | null;
+  if (!body) return { ok: false, error: "Invalid GitHub compare response" };
+  const totalCommits = typeof body.total_commits === "number" ? body.total_commits : 0;
+  if (totalCommits <= 0 || totalCommits > maxCommits) {
+    return { ok: false, error: `Compare commit count (${totalCommits}) outside supported range (1..${maxCommits})` };
+  }
+  const files = parseRawCommitFiles(body.files);
+  if (files.length >= 300) {
+    return { ok: false, error: "Compare file list exceeded 300-file truncation limit" };
+  }
+  return { ok: true, commits: parseRawCommitRefs(body.commits), files };
 };
 
 export const fetchRepoFileContent = async (

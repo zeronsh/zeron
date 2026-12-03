@@ -8,6 +8,7 @@ import {
 } from "solid-js";
 import {
   cancelPrReviewRun,
+  carryPrReviewRebaseApi,
   fetchPrReviewRun,
   fetchPullRequestDetail,
   fetchPullRequestFiles,
@@ -530,6 +531,142 @@ function AiReviewCard(props: AiReviewCardProps) {
         </div>
       </div>
 
+      {/* Coverage Strip: always show depth, risk tier, specialist passes, benchmarks, and rebase provenance */}
+      <Show when={props.run.status === "completed" || props.run.coverage}>
+        {(() => {
+          const cov = () => props.run.coverage ?? null;
+          const effectiveMode = () => cov()?.effectiveMode ?? props.run.mode;
+          const specialistsRun = () =>
+            cov()?.specialistsRun ?? (props.run.specialists ?? []);
+          const skippedSpecialists = () => cov()?.skippedSpecialists ?? [];
+          const bench = () => {
+            const b = cov()?.benchmarkVerification;
+            return b && b.status !== "not_applicable" ? b : null;
+          };
+          const rebaseCarry = () => cov()?.rebaseCarry ?? null;
+          const carriedSha = () =>
+            rebaseCarry()?.fromHeadSha ?? props.run.carriedFromHeadSha ?? null;
+
+          return (
+            <div class="pr-coverage-strip">
+              <span
+                class={{
+                  "pr-cov-pill": true,
+                  "pr-cov-accent": effectiveMode() === "deep",
+                  "pr-cov-warn": effectiveMode() === "quick",
+                }}
+                title={
+                  cov()?.autoEscalated && cov()?.escalationReasons.length
+                    ? `Auto-escalated from ${cov()!.requestedMode}: ${cov()!.escalationReasons.join("; ")}`
+                    : `Review depth: ${effectiveMode()}`
+                }
+              >
+                {effectiveMode()}
+                {cov()?.autoEscalated ? " · auto" : ""}
+              </span>
+
+              <Show when={props.run.riskTier}>
+                {(tier) => (
+                  <span
+                    class={{
+                      "pr-cov-pill": true,
+                      "pr-cov-warn": tier() === "high",
+                    }}
+                  >
+                    risk: {tier()}
+                  </span>
+                )}
+              </Show>
+
+              <Show
+                when={specialistsRun().length > 0}
+                fallback={
+                  <span
+                    class="pr-cov-pill pr-cov-muted"
+                    title="No specialist passes ran on this review"
+                  >
+                    no specialists
+                  </span>
+                }
+              >
+                <For each={specialistsRun()}>
+                  {(spec) => (
+                    <span class="pr-cov-pill pr-cov-ok">
+                      specialist: {spec}
+                    </span>
+                  )}
+                </For>
+              </Show>
+
+              <For each={skippedSpecialists()}>
+                {(spec) => (
+                  <span
+                    class="pr-cov-pill pr-cov-warn"
+                    title={`Triggered ${spec} specialist did not run`}
+                  >
+                    skipped: {spec}
+                  </span>
+                )}
+              </For>
+
+              <Show when={bench()}>
+                {(b) => (
+                  <span
+                    class={{
+                      "pr-cov-pill": true,
+                      "pr-cov-ok": b().status === "verified",
+                      "pr-cov-danger": b().status === "discrepancy",
+                      "pr-cov-warn": b().status === "unverified",
+                    }}
+                    title={b().summary}
+                  >
+                    benchmarks:{" "}
+                    {b().status === "verified"
+                      ? "VM verified"
+                      : b().status === "discrepancy"
+                        ? "discrepancy"
+                        : "unverified"}
+                  </span>
+                )}
+              </Show>
+
+              <Show when={carriedSha()}>
+                {(fromSha) => (
+                  <span
+                    class="pr-cov-pill pr-cov-accent mono"
+                    title={
+                      rebaseCarry()
+                        ? `Verified ${rebaseCarry()!.matchedCommits}/${rebaseCarry()!.matchedCommits} commit patches identical`
+                        : `Carried forward from ${fromSha()}`
+                    }
+                  >
+                    carried from {fromSha().slice(0, 8)}
+                    {rebaseCarry() ? ` (${rebaseCarry()!.matchedCommits}/${rebaseCarry()!.matchedCommits})` : ""}
+                  </span>
+                )}
+              </Show>
+            </div>
+          );
+        })()}
+      </Show>
+
+      {/* Grade Cap Warning Banner */}
+      <Show when={props.run.status === "completed" && props.run.coverage?.gradeCapReason}>
+        <div class="pr-coverage-callout">
+          <AlertCircleIcon size={12} />
+          <span>
+            <strong>
+              Grade capped
+              {props.run.coverage?.gradeCappedFrom && props.run.grade
+                ? ` (${props.run.coverage.gradeCappedFrom} → ${props.run.grade})`
+                : ""}
+              :
+            </strong>{" "}
+            {props.run.coverage!.gradeCapReason}
+          </span>
+        </div>
+      </Show>
+
       {/* Live progress message */}
       <Show when={isActive()}>
         <div class="pr-ai-live-body">
@@ -578,6 +715,34 @@ function AiReviewCard(props: AiReviewCardProps) {
                 </span>
               </Show>
             </div>
+          </Show>
+          <Show
+            when={
+              props.run.coverage?.benchmarkVerification &&
+              props.run.coverage.benchmarkVerification.status !== "not_applicable"
+            }
+          >
+            {(() => {
+              const bv = () => props.run.coverage!.benchmarkVerification!;
+              return (
+                <div class={`pr-bench-box is-${bv().status}`}>
+                  <div class="pr-bench-head">
+                    <strong>
+                      Benchmark verification ·{" "}
+                      {bv().status === "verified"
+                        ? "VM verified"
+                        : bv().status === "discrepancy"
+                          ? "Discrepancy detected"
+                          : "Unverified (not run in VM)"}
+                    </strong>
+                    <Show when={bv().command}>
+                      {(cmd) => <code class="mono">{cmd()}</code>}
+                    </Show>
+                  </div>
+                  <p class="pr-bench-summary">{bv().summary}</p>
+                </div>
+              );
+            })()}
           </Show>
         </div>
 
@@ -871,6 +1036,7 @@ export function PullRequestDetailView(props: PullRequestDetailViewProps) {
 
   // Actions state
   const [launching, setLaunching] = createSignal(false);
+  const [carryingRebase, setCarryingRebase] = createSignal(false);
   const [publishingId, setPublishingId] = createSignal<string | null>(null);
   const [postingFindingId, setPostingFindingId] = createSignal<string | null>(null);
   const [postAs, setPostAs] = createSignal<"auto" | "user" | "bot">("auto");
@@ -1111,6 +1277,12 @@ export function PullRequestDetailView(props: PullRequestDetailViewProps) {
     () => (detail()?.reviews ?? []).find((r) => r.status === "completed") ?? null,
   );
 
+  const isLatestReviewStale = createMemo<boolean>(() => {
+    const prSha = detail()?.pr.headSha?.trim();
+    const revSha = latestCompletedReview()?.headSha?.trim();
+    return Boolean(prSha && revSha && prSha !== revSha);
+  });
+
   const prUsageTotals = createMemo(() => {
     const d = detail();
     if (!d) return { tokens: 0, costUsd: 0, reviewCount: 0 };
@@ -1205,16 +1377,42 @@ export function PullRequestDetailView(props: PullRequestDetailViewProps) {
     return "zeronsh[bot]";
   };
 
-  const handleLaunchReview = async () => {
+  const handleLaunchReview = async (force = false) => {
     if (launching() || activeRun()) return;
     setLaunching(true);
     try {
       const run = await triggerPrReviewApi(props.owner, props.repo, props.prNumber, {
         autoPostReviews: true,
+        ...(force ? { force: true } : {}),
       });
-      setDetail((prev) => (prev ? { ...prev, reviews: [run, ...prev.reviews] } : prev));
+      setDetail((prev) =>
+        prev
+          ? {
+              ...prev,
+              pr:
+                run.status === "completed" && run.grade
+                  ? {
+                      ...prev.pr,
+                      latestReviewId: run.id,
+                      latestGrade: run.grade,
+                      latestScore: run.score,
+                    }
+                  : prev.pr,
+              reviews: [run, ...prev.reviews],
+            }
+          : prev,
+      );
       setTab("activity");
-      props.onNotify("success", "AI review started", "Will auto-post to GitHub when complete.");
+      if (run.carriedFromHeadSha) {
+        notifiedRunIds.add(run.id);
+        props.onNotify(
+          "success",
+          `Review carried across rebase · ${run.grade ?? "Done"}`,
+          `Patch-identical rebase from ${run.carriedFromHeadSha.slice(0, 8)} → ${run.headSha.slice(0, 8)} ($0.00).`,
+        );
+      } else {
+        props.onNotify("success", "AI review started", "Will auto-post to GitHub when complete.");
+      }
       requestAnimationFrame(() => {
         document.getElementById(`review-${run.id}`)?.scrollIntoView({
           behavior: "smooth",
@@ -1229,6 +1427,48 @@ export function PullRequestDetailView(props: PullRequestDetailViewProps) {
       );
     } finally {
       setLaunching(false);
+    }
+  };
+
+  const handleCarryRebase = async () => {
+    if (carryingRebase() || activeRun()) return;
+    setCarryingRebase(true);
+    try {
+      const res = await carryPrReviewRebaseApi(props.owner, props.repo, props.prNumber, {
+        autoPostReviews: true,
+      });
+      if (res.carried) {
+        notifiedRunIds.add(res.review.id);
+        setDetail((prev) =>
+          prev
+            ? {
+                ...prev,
+                pr: {
+                  ...prev.pr,
+                  latestReviewId: res.review.id,
+                  latestGrade: res.review.grade,
+                  latestScore: res.review.score,
+                },
+                reviews: [res.review, ...prev.reviews],
+              }
+            : prev,
+        );
+        props.onNotify(
+          "success",
+          `Carried ${res.review.grade ?? "review"} to ${res.review.headSha.slice(0, 8)}`,
+          "Every commit's patch was verified identical ($0.00).",
+        );
+      } else {
+        props.onNotify("default", "Rebase changed patch — re-review needed", res.reason);
+      }
+    } catch (err) {
+      props.onNotify(
+        "error",
+        "Rebase check failed",
+        err instanceof Error ? err.message : String(err),
+      );
+    } finally {
+      setCarryingRebase(false);
     }
   };
 
@@ -2015,6 +2255,33 @@ export function PullRequestDetailView(props: PullRequestDetailViewProps) {
                                   {formatRelativeTime(rev().completedAt ?? rev().createdAt)}
                                 </div>
                               </div>
+                            </div>
+                          )}
+                        </Show>
+
+                        <Show when={isLatestReviewStale() && latestCompletedReview()}>
+                          {(rev) => (
+                            <div class="pr-stale-box">
+                              <div class="pr-stale-msg">
+                                Reviewed at <code class="mono">{rev().headSha.slice(0, 8)}</code> ·
+                                PR head is <code class="mono">{d().pr.headSha.slice(0, 8)}</code>
+                              </div>
+                              <button
+                                type="button"
+                                class="btn btn-xs pr-side-cta"
+                                disabled={carryingRebase() || Boolean(activeRun())}
+                                onClick={() => void handleCarryRebase()}
+                              >
+                                <RefreshIcon
+                                  size={11}
+                                  class={carryingRebase() ? "spin" : undefined}
+                                />
+                                <span>
+                                  {carryingRebase()
+                                    ? "Verifying rebase…"
+                                    : "Verify rebase & carry"}
+                                </span>
+                              </button>
                             </div>
                           )}
                         </Show>

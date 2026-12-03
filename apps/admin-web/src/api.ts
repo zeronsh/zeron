@@ -820,10 +820,12 @@ export async function triggerPrReviewApi(
     useBoatVm?: boolean;
     boatMachine?: import("./types").BoatMachineClass;
     autoPostReviews?: boolean;
+    force?: boolean;
   } = {},
 ): Promise<import("./types").PrReviewRun> {
   const res = await requestJson<{
     ok?: boolean;
+    carried?: boolean;
     review?: import("./types").PrReviewRun;
     error?: string;
     message?: string;
@@ -835,6 +837,35 @@ export async function triggerPrReviewApi(
     throw new ApiError(res.status, res.data?.error ?? `http_${res.status}`, res.data?.message);
   }
   return res.data.review;
+}
+
+export async function carryPrReviewRebaseApi(
+  owner: string,
+  repo: string,
+  prNumber: number,
+  options: { autoPostReviews?: boolean } = {},
+): Promise<
+  | { carried: true; review: import("./types").PrReviewRun }
+  | { carried: false; reason: string }
+> {
+  const res = await requestJson<{
+    ok?: boolean;
+    carried?: boolean;
+    review?: import("./types").PrReviewRun;
+    reason?: string;
+    error?: string;
+    message?: string;
+  }>(`/api/prs/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/${prNumber}/reviews/carry-rebase`, {
+    method: "POST",
+    body: JSON.stringify(options),
+  });
+  if (res.status >= 400 || !res.data?.ok) {
+    throw new ApiError(res.status, res.data?.error ?? `http_${res.status}`, res.data?.message);
+  }
+  if (res.data.carried && res.data.review) {
+    return { carried: true, review: res.data.review };
+  }
+  return { carried: false, reason: res.data.reason ?? "Rebase patches changed." };
 }
 
 export async function fetchPrReviewRun(

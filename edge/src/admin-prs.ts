@@ -37,12 +37,22 @@ import { type ReviewUsageSummary } from "./pr-review-cost";
 import {
   formatFindingInlineComment,
   formatGitHubReviewMarkdown,
+  gradeFindings,
   type DroppedFinding,
   type PrFileSummary,
   type ResolvedFinding,
+  type ReviewCoverage,
   type ReviewDepth,
-  type ReviewFinding
+  type ReviewFinding,
+  type SpecialistKind
 } from "./pr-review-grade";
+import {
+  computeCompareRebaseSignature,
+  computePrRebaseSignature,
+  verifyPatchIdenticalRebase,
+  type CommitPatchFingerprint,
+  type PrRebaseSignature
+} from "./pr-review-rebase";
 import type { BoatVmLogEntry, ReviewStepEntry, StartReviewPayload } from "./pr-reviewer-do";
 
 export interface SyncedPullRequestView {
@@ -93,6 +103,11 @@ export interface PrReviewRunView {
   readonly provider: string;
   readonly riskTier: string | null;
   readonly specialists: readonly string[];
+  readonly coverage: ReviewCoverage | null;
+  readonly diffPatchId: string | null;
+  readonly commitPatchIds: readonly CommitPatchFingerprint[];
+  readonly carriedFromReviewId: string | null;
+  readonly carriedFromHeadSha: string | null;
   readonly useBoatVm: boolean;
   readonly boatSandboxId: string | null;
   readonly boatVmStatus: string | null;
@@ -233,6 +248,11 @@ interface ReviewRow {
   provider: string;
   risk_tier: string | null;
   specialists_json: string;
+  coverage_json?: string | null;
+  diff_patch_id?: string | null;
+  commit_patch_ids_json?: string | null;
+  carried_from_review_id?: string | null;
+  carried_from_head_sha?: string | null;
   use_boat_vm: number;
   boat_sandbox_id: string | null;
   boat_vm_status: string | null;
@@ -264,6 +284,16 @@ interface ReviewRow {
   completed_at: number | null;
 }
 
+const parseCoverageJson = (raw: string | null | undefined): ReviewCoverage | null => {
+  if (!raw || raw === "{}") return null;
+  const parsed = safeJson<Record<string, unknown> | null>(raw, null);
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) || Object.keys(parsed).length === 0) {
+    return null;
+  }
+  if (typeof parsed.effectiveMode !== "string") return null;
+  return parsed as unknown as ReviewCoverage;
+};
+
 const rowToReviewView = (row: ReviewRow): PrReviewRunView => ({
   id: row.id,
   repo: row.repo,
@@ -278,6 +308,11 @@ const rowToReviewView = (row: ReviewRow): PrReviewRunView => ({
   provider: row.provider,
   riskTier: row.risk_tier,
   specialists: safeJson<string[]>(row.specialists_json, []),
+  coverage: parseCoverageJson(row.coverage_json),
+  diffPatchId: row.diff_patch_id ?? null,
+  commitPatchIds: safeJson<CommitPatchFingerprint[]>(row.commit_patch_ids_json, []),
+  carriedFromReviewId: row.carried_from_review_id ?? null,
+  carriedFromHeadSha: row.carried_from_head_sha ?? null,
   useBoatVm: row.use_boat_vm !== 0,
   boatSandboxId: row.boat_sandbox_id,
   boatVmStatus: row.boat_vm_status,
@@ -514,12 +549,14 @@ export const syncPullRequestsService = async (
     readonly state?: "open" | "closed" | "all";
     readonly prNumber?: number;
     readonly limitPerRepo?: number;
+    readonly adminOrigin?: string;
   } = {},
   nowMs = Date.now()
 ): Promise<{
   readonly ok: true;
   readonly syncedRepos: readonly string[];
   readonly syncedCount: number;
+  readonly carriedReviewIds?: readonly string[];
   readonly errors: readonly { readonly repo: string; readonly error: string }[];
 }> => {
   if (!env.ERRORS_DB) throw new Error("ERRORS_DB is not configured.");
@@ -529,6 +566,7 @@ export const syncPullRequestsService = async (
     .filter((r) => isValidRepoName(r));
 
   const syncedRepos: string[] = [];
+  const carriedReviewIds: string[] = [];
   const errors: { repo: string; error: string }[] = [];
   let syncedCount = 0;
 
@@ -549,6 +587,21 @@ export const syncPullRequestsService = async (
         upsertSyncedPr(env.ERRORS_DB, repo, single.pr, nowMs),
         syncPrCommentsToD1(env.ERRORS_DB, bot.token, repo, options.prNumber)
       ]);
+      const carried = await tryCarryReviewAcrossRebaseService(
+        env,
+        { via: "token", userId: "system:rebase-carry", email: "rebase-carry@zeron.sh", name: "Rebase Carry" },
+        options.adminOrigin ?? "https://admin.zeron.sh",
+        {
+          repo,
+          prNumber: options.prNumber,
+          headSha: single.pr.headSha,
+          baseSha: single.pr.baseSha
+        },
+        nowMs
+      ).catch(() => ({ carried: false as const, reason: "rebase_check_error" }));
+      if (carried.carried) {
+        carriedReviewIds.push(carried.review.id);
+      }
       syncedCount++;
       syncedRepos.push(repo);
       continue;
@@ -585,7 +638,13 @@ export const syncPullRequestsService = async (
     syncedRepos.push(repo);
   }
 
-  return { ok: true, syncedRepos, syncedCount, errors };
+  return {
+    ok: true,
+    syncedRepos,
+    syncedCount,
+    ...(carriedReviewIds.length > 0 ? { carriedReviewIds } : {}),
+    errors
+  };
 };
 
 export const listPullRequestsService = async (
@@ -933,6 +992,327 @@ export const getPullRequestDetailService = async (
   };
 };
 
+export const tryCarryReviewAcrossRebaseService = async (
+  env: Env,
+  actor: AdminActor,
+  adminOrigin: string,
+  options: {
+    readonly repo: string;
+    readonly prNumber: number;
+    readonly headSha?: string;
+    readonly baseSha?: string;
+    readonly requestedMode?: ReviewDepth;
+    readonly focus?: string;
+    readonly enableSpecialists?: boolean;
+    readonly autoPostReviews?: boolean;
+  },
+  nowMs = Date.now()
+): Promise<
+  | { readonly carried: true; readonly review: PrReviewRunView }
+  | { readonly carried: false; readonly reason: string }
+> => {
+  if (!env.ERRORS_DB) return { carried: false, reason: "ERRORS_DB is not configured." };
+  if (!isValidRepoName(options.repo)) return { carried: false, reason: "Invalid repository name." };
+
+  const prior = await env.ERRORS_DB.prepare(
+    `SELECT * FROM admin_pr_reviews
+     WHERE repo = ? AND pr_number = ? AND status = 'completed'
+     ORDER BY created_at DESC LIMIT 1`
+  )
+    .bind(options.repo, options.prNumber)
+    .first<ReviewRow>()
+    .catch(() => null);
+
+  if (!prior) {
+    return { carried: false, reason: "No prior completed review exists for this PR." };
+  }
+  if (!prior.head_sha) {
+    return { carried: false, reason: "Prior review is missing a recorded head commit SHA." };
+  }
+
+  const bot = await getBotTokenForRepo(env, { repo: options.repo, permissions: "read" });
+  if (!bot.ok) {
+    return { carried: false, reason: `GitHub token unavailable: ${bot.error}` };
+  }
+
+  let currentHeadSha = options.headSha?.trim() || "";
+  let currentBaseSha = options.baseSha?.trim() || "";
+  if (!currentHeadSha) {
+    const fetched = await fetchSinglePullRequest(bot.token, options.repo, options.prNumber);
+    if (!fetched.ok) return { carried: false, reason: fetched.error };
+    await upsertSyncedPr(env.ERRORS_DB, options.repo, fetched.pr, nowMs);
+    currentHeadSha = fetched.pr.headSha;
+    currentBaseSha = fetched.pr.baseSha;
+  }
+
+  if (!currentHeadSha) {
+    return { carried: false, reason: "Could not determine current PR head commit SHA." };
+  }
+  if (prior.head_sha === currentHeadSha) {
+    return { carried: false, reason: "Latest completed review is already pinned to the current head commit." };
+  }
+
+  const priorCoverage = parseCoverageJson(prior.coverage_json);
+  const priorMode: ReviewDepth =
+    priorCoverage?.effectiveMode ??
+    (prior.mode === "quick" || prior.mode === "deep" ? prior.mode : "full");
+  const depthRank: Record<ReviewDepth, number> = { quick: 0, full: 1, deep: 2 };
+
+  if (options.requestedMode && depthRank[options.requestedMode] > depthRank[priorMode]) {
+    return {
+      carried: false,
+      reason: `Requested deeper review mode (${options.requestedMode}) than prior review (${priorMode}).`
+    };
+  }
+  const reqFocus = options.focus?.trim() ?? "";
+  if (reqFocus && reqFocus !== (prior.focus ?? "").trim()) {
+    return { carried: false, reason: "A different review focus was requested." };
+  }
+  if (priorCoverage && priorCoverage.skippedSpecialists.length > 0 && options.enableSpecialists !== false) {
+    return {
+      carried: false,
+      reason: `Prior review skipped required specialist(s) (${priorCoverage.skippedSpecialists.join(", ")}) and cannot be carried forward.`
+    };
+  }
+  if (priorCoverage?.gradeCapReason) {
+    return {
+      carried: false,
+      reason: `Prior review had incomplete coverage (${priorCoverage.gradeCapReason}) and cannot be carried forward.`
+    };
+  }
+
+  let priorSig: PrRebaseSignature = {
+    diffPatchId: prior.diff_patch_id ?? null,
+    commitPatchIds: safeJson<CommitPatchFingerprint[]>(prior.commit_patch_ids_json, [])
+  };
+  if (!priorSig.diffPatchId || priorSig.commitPatchIds.length === 0) {
+    priorSig = await computeCompareRebaseSignature(
+      bot.token,
+      options.repo,
+      prior.base_sha,
+      prior.head_sha
+    );
+    if (priorSig.diffPatchId && priorSig.commitPatchIds.length > 0) {
+      await env.ERRORS_DB.prepare(
+        `UPDATE admin_pr_reviews SET diff_patch_id = ?, commit_patch_ids_json = ? WHERE id = ?`
+      )
+        .bind(priorSig.diffPatchId, JSON.stringify(priorSig.commitPatchIds), prior.id)
+        .run()
+        .catch(() => undefined);
+    }
+  }
+
+  const currentSig = await computePrRebaseSignature(bot.token, options.repo, options.prNumber);
+  const check = verifyPatchIdenticalRebase(priorSig, currentSig);
+  if (!check.identical) {
+    return { carried: false, reason: check.reason };
+  }
+
+  const settings = await loadAdminSettings(env);
+  const autoPost =
+    typeof options.autoPostReviews === "boolean" ? options.autoPostReviews : settings.autoPostReviews;
+
+  const priorFindings = safeJson<ReviewFinding[]>(prior.findings_json, []);
+  const priorDropped = safeJson<DroppedFinding[]>(prior.dropped_findings_json, []);
+  const priorSpecialists = safeJson<SpecialistKind[]>(prior.specialists_json, []);
+  const reviewId = `rev_${randomToken(12).replace(/[^A-Za-z0-9]/g, "").slice(0, 16)}`;
+
+  const carriedCoverage: ReviewCoverage = {
+    requestedMode: priorCoverage?.requestedMode ?? priorMode,
+    effectiveMode: priorMode,
+    autoEscalated: priorCoverage?.autoEscalated ?? false,
+    escalationReasons: priorCoverage?.escalationReasons ?? [],
+    triggeredSpecialists: priorCoverage?.triggeredSpecialists ?? priorSpecialists,
+    specialistsRun: priorCoverage?.specialistsRun ?? priorSpecialists,
+    skippedSpecialists: priorCoverage?.skippedSpecialists ?? [],
+    verifierRan: priorCoverage?.verifierRan ?? priorMode !== "quick",
+    ...(priorCoverage?.benchmarkVerification
+      ? { benchmarkVerification: priorCoverage.benchmarkVerification }
+      : {}),
+    rebaseCarry: {
+      fromReviewId: prior.id,
+      fromHeadSha: prior.head_sha,
+      toHeadSha: currentHeadSha,
+      matchedCommits: check.matchedCommits,
+      diffPatchId: check.diffPatchId,
+      verifiedAt: nowMs
+    }
+  };
+
+  const steps: ReviewStepEntry[] = [
+    {
+      ts: nowMs,
+      stage: "scoping",
+      message: `Verified patch-identical rebase from ${prior.head_sha.slice(0, 8)} → ${currentHeadSha.slice(0, 8)} (${check.matchedCommits}/${check.matchedCommits} commit${check.matchedCommits === 1 ? "" : "s"} unchanged)`,
+      detail: `diff patch-id ${check.diffPatchId.slice(0, 16)} · source review ${prior.id}`
+    }
+  ];
+
+  let postedToGithubAt: number | null = null;
+  let postedReviewId: string | null = null;
+  let postedBy: string | null = null;
+
+  if (autoPost) {
+    const writeTok = await getBotTokenForRepo(env, { repo: options.repo, permissions: "write" });
+    if (writeTok.ok) {
+      const md = formatGitHubReviewMarkdown({
+        grade: prior.grade ?? "—",
+        score: prior.score ?? 0,
+        penalty: prior.penalty ?? 0,
+        riskTier: prior.risk_tier,
+        headSha: currentHeadSha,
+        mode: priorMode,
+        coverage: carriedCoverage,
+        summary: prior.summary ?? "Carried forward from previous review after verifying identical commit patches.",
+        findings: priorFindings,
+        droppedCount: priorDropped.length,
+        boatVmUsed: false,
+        usage: null,
+        model: prior.model,
+        adminUrl: `${adminOrigin}/prs/${options.repo}/${options.prNumber}`
+      });
+      const hasVerifiedP0 = priorFindings.some((f) => f.severity === "P0" && f.verified);
+      const posted = await submitGitHubPullReview(writeTok.token, options.repo, options.prNumber, {
+        commitId: currentHeadSha,
+        body: md,
+        event: hasVerifiedP0 ? "REQUEST_CHANGES" : "COMMENT"
+      });
+      if (posted.ok) {
+        postedToGithubAt = nowMs;
+        postedReviewId = String(posted.id);
+        postedBy = posted.login || "zeronsh[bot]";
+        steps.push({
+          ts: nowMs,
+          stage: "posting",
+          message: `Posted carried review to GitHub on ${currentHeadSha.slice(0, 8)} as ${postedBy}`
+        });
+        await env.ERRORS_DB.prepare(
+          `INSERT INTO admin_pr_comments
+             (id, repo, pr_number, github_comment_id, kind, author_login, author_avatar, body, review_state, html_url, posted_via_admin, created_at, updated_at)
+           VALUES (?, ?, ?, ?, 'review', ?, ?, ?, ?, ?, 1, ?, ?)
+           ON CONFLICT(id) DO UPDATE SET body = excluded.body, updated_at = excluded.updated_at`
+        )
+          .bind(
+            `gh_review_${posted.id}`,
+            options.repo,
+            options.prNumber,
+            posted.id,
+            postedBy,
+            posted.avatarUrl,
+            md,
+            posted.effectiveEvent ?? (hasVerifiedP0 ? "REQUEST_CHANGES" : "COMMENT"),
+            posted.htmlUrl,
+            nowMs,
+            nowMs
+          )
+          .run()
+          .catch(() => undefined);
+      }
+    }
+  }
+
+  steps.push({
+    ts: nowMs,
+    stage: "completed",
+    message: `Carried ${prior.grade ?? "—"} (${prior.score ?? 0}/5) across rebase without re-running LLM ($0.00)`
+  });
+
+  await env.ERRORS_DB.prepare(
+    `INSERT INTO admin_pr_reviews
+       (id, repo, pr_number, head_sha, base_sha, status, stage, mode, focus, model, provider,
+        risk_tier, specialists_json, coverage_json, diff_patch_id, commit_patch_ids_json,
+        carried_from_review_id, carried_from_head_sha,
+        use_boat_vm, boat_sandbox_id, boat_vm_status, boat_logs_json,
+        summary, pr_impact, score, grade, penalty,
+        findings_json, dropped_findings_json, resolved_json, steps_json,
+        input_tokens, cached_input_tokens, output_tokens, reasoning_tokens, total_tokens, llm_calls, estimated_cost_usd,
+        error_message, triggered_by_user_id, triggered_by_email,
+        posted_to_github_at, posted_review_id, posted_by, created_at, started_at, completed_at)
+     VALUES (?, ?, ?, ?, ?, 'completed', 'completed', ?, ?, ?, ?,
+             ?, ?, ?, ?, ?,
+             ?, ?,
+             0, NULL, 'unused', '[]',
+             ?, ?, ?, ?, ?,
+             ?, ?, ?, ?,
+             0, 0, 0, 0, 0, 0, 0,
+             NULL, ?, ?,
+             ?, ?, ?, ?, ?, ?)`
+  )
+    .bind(
+      reviewId,
+      options.repo,
+      options.prNumber,
+      currentHeadSha,
+      currentBaseSha,
+      priorMode,
+      prior.focus,
+      prior.model,
+      prior.provider,
+      prior.risk_tier,
+      prior.specialists_json,
+      JSON.stringify(carriedCoverage),
+      check.diffPatchId,
+      JSON.stringify(currentSig.commitPatchIds),
+      prior.id,
+      prior.head_sha,
+      prior.summary,
+      prior.pr_impact,
+      prior.score,
+      prior.grade,
+      prior.penalty,
+      prior.findings_json,
+      prior.dropped_findings_json,
+      prior.resolved_json,
+      JSON.stringify(steps),
+      actor.userId,
+      actor.email,
+      postedToGithubAt,
+      postedReviewId,
+      postedBy,
+      nowMs,
+      nowMs,
+      nowMs
+    )
+    .run();
+
+  const counts = gradeFindings(priorFindings).counts;
+  await env.ERRORS_DB.prepare(
+    `UPDATE admin_pull_requests SET
+       head_sha = ?,
+       base_sha = CASE WHEN ? != '' THEN ? ELSE base_sha END,
+       latest_review_id = ?,
+       latest_score = ?,
+       latest_grade = ?,
+       open_p0_count = ?,
+       open_p1_count = ?,
+       open_p2_count = ?,
+       review_count = COALESCE((SELECT COUNT(*) FROM admin_pr_reviews WHERE repo = ? AND pr_number = ?), 0)
+     WHERE repo = ? AND pr_number = ?`
+  )
+    .bind(
+      currentHeadSha,
+      currentBaseSha,
+      currentBaseSha,
+      reviewId,
+      prior.score,
+      prior.grade,
+      counts.p0,
+      counts.p1,
+      counts.p2,
+      options.repo,
+      options.prNumber,
+      options.repo,
+      options.prNumber
+    )
+    .run()
+    .catch(() => undefined);
+
+  const saved = await env.ERRORS_DB.prepare(`SELECT * FROM admin_pr_reviews WHERE id = ?`)
+    .bind(reviewId)
+    .first<ReviewRow>();
+  return { carried: true, review: rowToReviewView(saved!) };
+};
+
 export const triggerPrReviewService = async (
   env: Env,
   actor: AdminActor,
@@ -948,9 +1328,13 @@ export const triggerPrReviewService = async (
     readonly useBoatVm?: boolean;
     readonly boatMachine?: BoatMachineClass;
     readonly autoPostReviews?: boolean;
+    readonly force?: boolean;
   },
   nowMs = Date.now()
-): Promise<{ readonly ok: true; readonly review: PrReviewRunView } | { readonly ok: false; readonly status: number; readonly error: string }> => {
+): Promise<
+  | { readonly ok: true; readonly review: PrReviewRunView; readonly carried?: boolean }
+  | { readonly ok: false; readonly status: number; readonly error: string }
+> => {
   if (!env.ERRORS_DB) return { ok: false, status: 503, error: "ERRORS_DB is not configured." };
   if (!env.PR_REVIEWERS) return { ok: false, status: 503, error: "PR_REVIEWERS Durable Object is not configured." };
   if (!isValidRepoName(options.repo)) return { ok: false, status: 400, error: "Invalid repo name (expected owner/name)." };
@@ -976,14 +1360,27 @@ export const triggerPrReviewService = async (
   const autoPostReviews =
     typeof options.autoPostReviews === "boolean" ? options.autoPostReviews : settings.autoPostReviews;
 
-  // Ensure PR exists in DB (sync on-the-fly if not present yet)
-  let prRow = await env.ERRORS_DB.prepare(
-    `SELECT head_sha, base_sha FROM admin_pull_requests WHERE repo = ? AND pr_number = ?`
-  )
-    .bind(options.repo, options.prNumber)
-    .first<{ head_sha: string; base_sha: string }>();
+  // Ensure PR exists in DB and check if head SHA changed after a rebase
+  const [existingPrRow, latestCompleted] = await Promise.all([
+    env.ERRORS_DB.prepare(
+      `SELECT head_sha, base_sha FROM admin_pull_requests WHERE repo = ? AND pr_number = ?`
+    )
+      .bind(options.repo, options.prNumber)
+      .first<{ head_sha: string; base_sha: string }>(),
+    !options.force
+      ? env.ERRORS_DB.prepare(
+          `SELECT id, head_sha FROM admin_pr_reviews
+           WHERE repo = ? AND pr_number = ? AND status = 'completed'
+           ORDER BY created_at DESC LIMIT 1`
+        )
+          .bind(options.repo, options.prNumber)
+          .first<{ id: string; head_sha: string }>()
+          .catch(() => null)
+      : Promise.resolve(null)
+  ]);
 
-  if (!prRow) {
+  let prRow = existingPrRow;
+  if (!prRow || (latestCompleted && !options.force)) {
     const bot = await getBotTokenForRepo(env, { repo: options.repo, permissions: "read" });
     if (bot.ok) {
       const fetched = await fetchSinglePullRequest(bot.token, options.repo, options.prNumber);
@@ -991,6 +1388,35 @@ export const triggerPrReviewService = async (
         await upsertSyncedPr(env.ERRORS_DB, options.repo, fetched.pr, nowMs);
         prRow = { head_sha: fetched.pr.headSha, base_sha: fetched.pr.baseSha };
       }
+    }
+  }
+
+  // If the PR was rebased to a new headSha and caller didn't pass `force: true`,
+  // carry the prior completed review forward when every commit's patch is identical.
+  if (
+    !options.force &&
+    latestCompleted?.head_sha &&
+    prRow?.head_sha &&
+    prRow.head_sha !== latestCompleted.head_sha
+  ) {
+    const carried = await tryCarryReviewAcrossRebaseService(
+      env,
+      actor,
+      adminOrigin,
+      {
+        repo: options.repo,
+        prNumber: options.prNumber,
+        headSha: prRow.head_sha,
+        baseSha: prRow.base_sha,
+        requestedMode: options.mode,
+        focus: options.focus,
+        enableSpecialists,
+        autoPostReviews
+      },
+      nowMs
+    ).catch(() => ({ carried: false as const, reason: "rebase_check_error" }));
+    if (carried.carried) {
+      return { ok: true, review: carried.review, carried: true };
     }
   }
 
@@ -1096,8 +1522,14 @@ export const getPrReviewService = async (
             ...view,
             status: live.status ?? view.status,
             stage: live.stage ?? view.stage,
+            mode: live.mode ?? view.mode,
             riskTier: live.riskTier ?? view.riskTier,
             specialists: live.specialists ?? view.specialists,
+            coverage: live.coverage ?? view.coverage,
+            diffPatchId: live.diffPatchId ?? view.diffPatchId,
+            commitPatchIds: live.commitPatchIds ?? view.commitPatchIds,
+            carriedFromReviewId: live.carriedFromReviewId ?? view.carriedFromReviewId,
+            carriedFromHeadSha: live.carriedFromHeadSha ?? view.carriedFromHeadSha,
             boatSandboxId: live.boatSandboxId ?? view.boatSandboxId,
             boatVmStatus: live.boatVmStatus ?? view.boatVmStatus,
             boatLogs: live.boatLogs ?? view.boatLogs,
@@ -1321,6 +1753,9 @@ export const submitPrReviewService = async (
         score: rev.score ?? 0,
         penalty: rev.penalty ?? 0,
         riskTier: rev.riskTier,
+        headSha: rev.headSha || null,
+        mode: rev.mode,
+        coverage: rev.coverage,
         summary: rev.summary ?? "",
         findings: chosen,
         droppedCount: rev.droppedFindings.length,
@@ -1443,7 +1878,11 @@ export const handleGitHubWebhook = async (
     const isSynced = settings.syncedRepos.some((r) => r.toLowerCase() === fullName.toLowerCase());
     const pr = payload.pull_request as Record<string, unknown> | undefined;
     if (isSynced && pr && typeof pr.number === "number") {
-      await syncPullRequestsService(env, { repos: [fullName], prNumber: pr.number }, nowMs).catch(() => undefined);
+      await syncPullRequestsService(
+        env,
+        { repos: [fullName], prNumber: pr.number, adminOrigin: url.origin },
+        nowMs
+      ).catch(() => undefined);
     }
   }
   return json({ ok: true, event });
@@ -1500,7 +1939,8 @@ export const handleAdminPrsApi = async (
         repos,
         state: body.state ?? "all",
         prNumber: typeof body.prNumber === "number" ? body.prNumber : undefined,
-        limitPerRepo: typeof body.limitPerRepo === "number" ? body.limitPerRepo : 30
+        limitPerRepo: typeof body.limitPerRepo === "number" ? body.limitPerRepo : 30,
+        adminOrigin: url.origin
       },
       nowMs
     );
@@ -1551,6 +1991,7 @@ export const handleAdminPrsApi = async (
       readonly useBoatVm?: boolean;
       readonly boatMachine?: BoatMachineClass;
       readonly autoPostReviews?: boolean;
+      readonly force?: boolean;
     };
     const started = await triggerPrReviewService(
       env,
@@ -1560,7 +2001,32 @@ export const handleAdminPrsApi = async (
       nowMs
     );
     if (!started.ok) return json({ error: "trigger_failed", message: started.error }, started.status);
-    return json({ ok: true, review: started.review }, 202);
+    return json(
+      { ok: true, review: started.review, ...(started.carried ? { carried: true } : {}) },
+      started.carried ? 200 : 202
+    );
+  }
+
+  // POST /api/prs/:owner/:repo/:number/reviews/carry-rebase
+  if (parts.length === 5 && parts[3] === "reviews" && parts[4] === "carry-rebase" && request.method === "POST") {
+    const body = (await request.json().catch(() => ({}))) as {
+      readonly autoPostReviews?: boolean;
+    };
+    const carried = await tryCarryReviewAcrossRebaseService(
+      env,
+      auth.actor,
+      url.origin,
+      {
+        repo,
+        prNumber,
+        ...(typeof body.autoPostReviews === "boolean" ? { autoPostReviews: body.autoPostReviews } : {})
+      },
+      nowMs
+    );
+    if (carried.carried) {
+      return json({ ok: true, carried: true, review: carried.review });
+    }
+    return json({ ok: true, carried: false, reason: carried.reason });
   }
 
   // GET /api/prs/:owner/:repo/:number/reviews/:reviewId

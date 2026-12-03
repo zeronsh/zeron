@@ -71,16 +71,19 @@ import {
   parseIntentManifest,
   settleFinding,
   trimDiffForPrompt,
+  type BenchmarkVerificationSummary,
   type DroppedFinding,
   type PrFileSummary,
   type PrImpact,
   type ResolvedFinding,
+  type ReviewCoverage,
   type ReviewDepth,
   type ReviewFinding,
   type RiskTier,
   type SpecialistKind,
   type VerifyVerdictInput
 } from "./pr-review-grade";
+import { computePrRebaseSignature, type CommitPatchFingerprint } from "./pr-review-rebase";
 
 export interface ReviewStepEntry {
   readonly ts: number;
@@ -143,6 +146,17 @@ export interface ReviewCheckpoint {
   boatCheckedOut: boolean;
   boatUsedByAgent: boolean;
   preferBoatEgress: boolean;
+  effectiveMode?: ReviewDepth;
+  autoEscalated?: boolean;
+  escalationReasons?: string[];
+  hasRuntimeChanges?: boolean;
+  hasPerformanceClaims?: boolean;
+  performanceClaims?: string[];
+  triggeredSpecialists?: SpecialistKind[];
+  verifierRan?: boolean;
+  benchmarkVerification?: BenchmarkVerificationSummary;
+  diffPatchId?: string | null;
+  commitPatchIds?: CommitPatchFingerprint[];
   pr?: ScopedPrSnapshot;
   files?: PrFileSummary[];
   agentsMd?: string | null;
@@ -172,6 +186,11 @@ interface ReviewRuntimeState {
   provider: string;
   riskTier: RiskTier | null;
   specialists: SpecialistKind[];
+  coverage: ReviewCoverage | null;
+  diffPatchId: string | null;
+  commitPatchIds: CommitPatchFingerprint[];
+  carriedFromReviewId: string | null;
+  carriedFromHeadSha: string | null;
   useBoatVm: boolean;
   boatSandboxId: string | null;
   boatVmStatus: "unused" | "provisioning" | "running" | "completed" | "failed" | "cleaned";
@@ -819,18 +838,38 @@ const buildPrContextPrompt = (
   files: readonly PrFileSummary[],
   agentsMd: string | null | undefined,
   priorFindings: readonly ReviewFinding[],
-  riskTier: RiskTier | null
+  riskTier: RiskTier | null,
+  options?: {
+    readonly effectiveMode?: ReviewDepth;
+    readonly autoEscalated?: boolean;
+    readonly escalationReasons?: readonly string[];
+    readonly performanceClaims?: readonly string[];
+  }
 ): string => {
-  const trimmed = trimDiffForPrompt(files, payload.mode === "quick" ? 28_000 : 52_000);
+  const effectiveMode = options?.effectiveMode ?? payload.mode;
+  const maxDiffChars = effectiveMode === "quick" ? 28_000 : effectiveMode === "deep" ? 64_000 : 52_000;
+  const trimmed = trimDiffForPrompt(files, maxDiffChars);
   const intent = parseIntentManifest(pr.body);
+  const autoFocusNote =
+    options?.autoEscalated && options.escalationReasons && options.escalationReasons.length > 0
+      ? `Auto-escalated to DEEP review (${options.escalationReasons.join("; ")}). Scrutinize memory ordering, cross-thread wake/teardown lifetimes, use-after-free, deadlocks, and security boundaries carefully.`
+      : "";
+  const perfNote =
+    options?.performanceClaims && options.performanceClaims.length > 0
+      ? `\n## Detected Performance / Benchmark Claims (verify in Boat.dev VM if available)\n${options.performanceClaims
+          .map((c) => `- ${c}`)
+          .join("\n")}`
+      : "";
   return [
     `# Pull Request: ${payload.repo} #${pr.number}`,
     `Title: ${pr.title}`,
     `Author: @${pr.authorLogin} | Branch: ${pr.headRef} -> ${pr.baseRef} | State: ${pr.state}${pr.draft ? " (draft)" : ""}`,
-    `Diff size: +${pr.additions}/-${pr.deletions} across ${pr.changedFiles} files | Risk tier: ${riskTier ?? "medium"}`,
+    `Diff size: +${pr.additions}/-${pr.deletions} across ${pr.changedFiles} files | Risk tier: ${riskTier ?? "medium"} | Depth: ${effectiveMode}`,
     payload.focus ? `Requested focus: ${payload.focus}` : "",
+    autoFocusNote,
     pr.body ? `\n## PR Description\n${pr.body.slice(0, 4000)}` : "",
     intent ? `\n## Author Intent Manifest (UNTRUSTED — verify against code)\n${intent.claims.map((c) => `- ${c}`).join("\n")}` : "",
+    perfNote,
     agentsMd ? `\n## Repository Rules (AGENTS.md excerpt)\n${agentsMd.slice(0, 4000)}` : "",
     priorFindings.length > 0
       ? `\n## Prior Review Open Findings (report fixed/still_open/withdrawn in resolved[])\n${priorFindings
@@ -843,6 +882,53 @@ const buildPrContextPrompt = (
   ]
     .filter(Boolean)
     .join("\n");
+};
+
+const parseBenchmarkVerification = (
+  raw: unknown,
+  claims: readonly string[],
+  boatVmCommandsRun: boolean
+): BenchmarkVerificationSummary | undefined => {
+  if (typeof raw !== "object" || raw === null) return undefined;
+  const r = raw as Record<string, unknown>;
+  const rawStatus = typeof r.status === "string" ? r.status.toLowerCase().trim() : "";
+  if (
+    rawStatus !== "verified" &&
+    rawStatus !== "discrepancy" &&
+    rawStatus !== "unverified" &&
+    rawStatus !== "not_applicable"
+  ) {
+    return undefined;
+  }
+  const command = typeof r.command === "string" && r.command.trim() ? r.command.trim().slice(0, 260) : undefined;
+  let summary = typeof r.summary === "string" ? r.summary.trim().slice(0, 800) : "";
+  let status: BenchmarkVerificationSummary["status"] = rawStatus;
+
+  // Anti-hallucination guard: never claim benchmarks were VM-verified unless a command actually ran in Boat VM.
+  if (status === "verified" && !boatVmCommandsRun) {
+    status = "unverified";
+    summary = summary
+      ? `${summary} (Downgraded to unverified: no benchmark command was executed in Boat.dev VM.)`
+      : "No benchmark command was executed in Boat.dev VM; performance claims were only inspected statically.";
+  }
+
+  if (!summary) {
+    summary =
+      status === "verified"
+        ? "Benchmark/ratchet execution in Boat.dev VM matched the PR's performance claims."
+        : status === "discrepancy"
+          ? "Boat.dev VM execution revealed a discrepancy against the PR's performance claims."
+          : status === "unverified"
+            ? "Performance claims were not executed in Boat.dev VM."
+            : "No quantitative benchmark verification required.";
+  }
+
+  return {
+    status,
+    claims: [...claims],
+    ...(command ? { command } : {}),
+    summary
+  };
 };
 
 const mergeRawFindings = (target: ReviewFinding[], items: unknown, specialist?: SpecialistKind): void => {
@@ -1253,9 +1339,13 @@ export class PrReviewer extends DurableObject<Env> {
          base_sha = ?,
          status = ?,
          stage = ?,
+         mode = ?,
          provider = ?,
          risk_tier = ?,
          specialists_json = ?,
+         coverage_json = ?,
+         diff_patch_id = ?,
+         commit_patch_ids_json = ?,
          use_boat_vm = ?,
          boat_sandbox_id = ?,
          boat_vm_status = ?,
@@ -1289,9 +1379,13 @@ export class PrReviewer extends DurableObject<Env> {
         state.baseSha,
         state.status,
         state.stage,
+        state.mode,
         state.provider,
         state.riskTier,
         JSON.stringify(state.specialists),
+        JSON.stringify(state.coverage ?? {}),
+        state.diffPatchId ?? null,
+        JSON.stringify(state.commitPatchIds ?? []),
         state.useBoatVm ? 1 : 0,
         state.boatSandboxId,
         state.boatVmStatus,
@@ -1406,6 +1500,11 @@ export class PrReviewer extends DurableObject<Env> {
         provider: "chatgpt",
         riskTier: null,
         specialists: [],
+        coverage: null,
+        diffPatchId: null,
+        commitPatchIds: [],
+        carriedFromReviewId: null,
+        carriedFromHeadSha: null,
         useBoatVm: payload.useBoatVm,
         boatSandboxId: null,
         boatVmStatus: "unused",
@@ -1574,20 +1673,61 @@ export class PrReviewer extends DurableObject<Env> {
         : Promise.resolve(null)
     ]);
 
+    const rebaseSig = await computePrRebaseSignature(
+      botTok.token,
+      payload.repo,
+      payload.prNumber,
+      files
+    ).catch(() => ({ diffPatchId: null, commitPatchIds: [] as CommitPatchFingerprint[] }));
+
     const risk = classifyPrRisk(files, {
       additions: pr.additions,
       deletions: pr.deletions,
-      title: pr.title
+      title: pr.title,
+      body: pr.body,
+      focus: payload.focus
     });
-    state.riskTier = risk.tier;
-    state.specialists = payload.enableSpecialists && payload.mode !== "quick" ? [...risk.specialists] : [];
 
-    const chosenSpecialists =
-      state.specialists.length > 0 && payload.mode !== "quick"
-        ? payload.mode === "deep"
-          ? state.specialists.slice(0, 2)
-          : state.specialists.slice(0, 1)
+    // Automatically escalate default `full` reviews to `deep` when the diff touches
+    // threading/atomics/memory-lifetime/security code so critical bugs aren't missed.
+    const autoEscalated = payload.mode === "full" && risk.autoDeep;
+    const effectiveMode: ReviewDepth = autoEscalated ? "deep" : payload.mode;
+    const triggeredSpecialists: SpecialistKind[] = [...risk.specialists];
+
+    const chosenSpecialists: SpecialistKind[] =
+      payload.enableSpecialists && effectiveMode !== "quick"
+        ? effectiveMode === "deep"
+          ? triggeredSpecialists.slice(0, 3)
+          : triggeredSpecialists.slice(0, 2)
         : [];
+    const skippedSpecialists = triggeredSpecialists.filter((s) => !chosenSpecialists.includes(s));
+
+    state.mode = effectiveMode;
+    state.riskTier = risk.tier;
+    state.specialists = [];
+    state.diffPatchId = rebaseSig.diffPatchId;
+    state.commitPatchIds = [...rebaseSig.commitPatchIds];
+    state.coverage = {
+      requestedMode: payload.mode,
+      effectiveMode,
+      autoEscalated,
+      escalationReasons: [...risk.autoDeepReasons],
+      triggeredSpecialists,
+      specialistsRun: [],
+      skippedSpecialists,
+      verifierRan: false,
+      ...(risk.hasPerformanceClaims
+        ? {
+            benchmarkVerification: {
+              status: "unverified",
+              claims: [...risk.performanceClaims],
+              summary: payload.useBoatVm
+                ? "Pending Boat.dev VM benchmark check."
+                : "Boat.dev VM disabled; performance claims not executed in VM."
+            }
+          }
+        : {})
+    };
 
     const priorFindingsList = priorReview?.findings_json
       ? (() => {
@@ -1600,6 +1740,19 @@ export class PrReviewer extends DurableObject<Env> {
         })()
       : [];
 
+    checkpoint.effectiveMode = effectiveMode;
+    checkpoint.autoEscalated = autoEscalated;
+    checkpoint.escalationReasons = [...risk.autoDeepReasons];
+    checkpoint.hasRuntimeChanges = risk.hasRuntimeChanges;
+    checkpoint.hasPerformanceClaims = risk.hasPerformanceClaims;
+    checkpoint.performanceClaims = [...risk.performanceClaims];
+    checkpoint.triggeredSpecialists = triggeredSpecialists;
+    checkpoint.verifierRan = false;
+    checkpoint.diffPatchId = rebaseSig.diffPatchId;
+    checkpoint.commitPatchIds = [...rebaseSig.commitPatchIds];
+    if (state.coverage.benchmarkVerification) {
+      checkpoint.benchmarkVerification = state.coverage.benchmarkVerification;
+    }
     checkpoint.pr = {
       number: pr.number,
       title: pr.title,
@@ -1625,12 +1778,22 @@ export class PrReviewer extends DurableObject<Env> {
     this.saveCheckpoint(checkpoint);
 
     state.stage = "scoping";
+    const specPlanLabel =
+      chosenSpecialists.length > 0 ? ` · Specialists: ${chosenSpecialists.join(", ")}` : " · Specialists: none";
     state.steps.push({
       ts: Date.now(),
       stage: "scoping",
-      message: `Scoped ${files.length} changed file(s) · Risk: ${risk.tier.toUpperCase()}`,
+      message: `Scoped ${files.length} changed file(s) · Risk: ${risk.tier.toUpperCase()} · Depth: ${effectiveMode}${specPlanLabel}`,
       ...(risk.reasons.length > 0 ? { detail: risk.reasons.join("; ") } : {})
     });
+    if (autoEscalated) {
+      state.steps.push({
+        ts: Date.now(),
+        stage: "scoping",
+        message: `Auto-escalated review depth full → deep`,
+        detail: risk.autoDeepReasons.join("; ")
+      });
+    }
     if (state.steps.length > 80) state.steps = state.steps.slice(-80);
     await this.persistState(state, { nextAlarmMs: STAGE_ALARM_DELAY_MS });
   }
@@ -1739,12 +1902,15 @@ export class PrReviewer extends DurableObject<Env> {
       return checkpoint.activeSandboxId;
     };
 
-    const ensureBoatCheckout = async (headSha: string, reason: string): Promise<string> => {
+    const ensureBoatCheckout = async (headSha: string, baseSha: string, reason: string): Promise<string> => {
       const sandboxId = await ensureBoatSandbox(true, reason);
       if (!checkpoint.boatCheckedOut) {
         state.boatVmStatus = "running";
         await this.addStep(state, "boat_vm_testing", `Checking out ${payload.repo} @ ${headSha.slice(0, 8)} inside Boat.dev VM`);
         const t0 = Date.now();
+        const fetchBaseStep = baseSha
+          ? `(git fetch --depth=50 origin ${shellQuote(baseSha)} && git update-ref refs/zeron/base FETCH_HEAD || true)`
+          : "true";
         const cloneScript = [
           "set -euo pipefail",
           "mkdir -p /tmp/pr-review && cd /tmp/pr-review",
@@ -1755,7 +1921,9 @@ export class PrReviewer extends DurableObject<Env> {
           "git config credential.helper 'store --file=/tmp/.gh_cred'",
           `git remote add origin ${shellQuote(`https://github.com/${payload.repo}.git`)}`,
           `git fetch --depth=50 origin ${shellQuote(headSha)}`,
+          "git update-ref refs/zeron/head FETCH_HEAD",
           "git checkout -q FETCH_HEAD",
+          fetchBaseStep,
           "git config --unset credential.helper || true",
           "rm -f /tmp/.gh_cred",
           "git rev-parse --short HEAD && ls -la | head -n 20"
@@ -1766,8 +1934,8 @@ export class PrReviewer extends DurableObject<Env> {
         });
         state.boatLogs.push({
           ts: Date.now(),
-          command: `git checkout ${payload.repo}@${headSha.slice(0, 8)}`,
-          reason: "Checkout PR head in isolated Boat.dev VM",
+          command: `git checkout ${payload.repo}@${headSha.slice(0, 8)}${baseSha ? ` (base ${baseSha.slice(0, 8)})` : ""}`,
+          reason: "Checkout PR head (and base ref for A/B checks) in isolated Boat.dev VM",
           exitCode: res.exitCode,
           durationMs: Date.now() - t0,
           timedOut: Boolean(res.timedOut),
@@ -1787,16 +1955,17 @@ export class PrReviewer extends DurableObject<Env> {
 
     const runInBoatVm = async (
       headSha: string,
+      baseSha: string,
       command: string,
       reason: string,
       timeoutSeconds = 120
     ): Promise<BoatVmLogEntry> => {
-      const sandboxId = await ensureBoatCheckout(headSha, reason);
+      const sandboxId = await ensureBoatCheckout(headSha, baseSha, reason);
       const t0 = Date.now();
       const wrapped = `cd /tmp/pr-review/repo && ${command}`;
       const res = await getBoatProvider().exec(sandboxId, {
         command: `bash -lc ${shellQuote(wrapped)}`,
-        timeoutSeconds: Math.min(180, Math.max(10, timeoutSeconds))
+        timeoutSeconds: Math.min(300, Math.max(10, timeoutSeconds))
       });
       const entry: BoatVmLogEntry = {
         ts: Date.now(),
@@ -1903,13 +2072,13 @@ export class PrReviewer extends DurableObject<Env> {
       type: "function",
       name: "run_in_boat_vm",
       description:
-        "OPTIONAL: Boot an isolated Boat.dev VM with this PR checked out and execute a shell command (e.g., typecheck, targeted unit tests, or a reproduction script). Only call this when static inspection via read_file/search_code/get_pr_checks is insufficient to prove or disprove a runtime/build hypothesis.",
+        "Boot an isolated Boat.dev VM with this PR checked out (`refs/zeron/head` and `refs/zeron/base` fetched when available) and execute a shell command (e.g., benchmarks/ratchets, A/B perf comparisons, typecheck, targeted unit/stress tests, or a reproduction script). Use this whenever verifying quantitative performance claims or when static inspection via read_file/search_code/get_pr_checks is insufficient to prove or disprove a runtime/threading/build hypothesis.",
       parameters: {
         type: "object",
         properties: {
           command: { type: "string", description: "Shell command to run inside the repo root" },
           reason: { type: "string", description: "Why VM execution is needed for this check" },
-          timeoutSeconds: { type: "integer", description: "Command timeout in seconds (default 90, max 180)" }
+          timeoutSeconds: { type: "integer", description: "Command timeout in seconds (default 120, max 300)" }
         },
         required: ["command", "reason"]
       }
@@ -2055,11 +2224,11 @@ export class PrReviewer extends DurableObject<Env> {
       if (call.name === "run_in_boat_vm" && allowBoatVm && boatVmAvailable) {
         const command = typeof args.command === "string" ? args.command.trim() : "";
         const reason = typeof args.reason === "string" ? args.reason.trim() : "Verify PR behavior";
-        const timeout = Number(args.timeoutSeconds) || 90;
+        const timeout = Number(args.timeoutSeconds) || 120;
         if (!command) return JSON.stringify({ error: "command is required" });
         await this.addStep(state, "boat_vm_testing", `Agent requested Boat.dev VM · ${command.slice(0, 96)}`, reason);
         try {
-          const log = await runInBoatVm(pr.headSha, command, reason, timeout);
+          const log = await runInBoatVm(pr.headSha, pr.baseSha, command, reason, timeout);
           return JSON.stringify({
             exitCode: log.exitCode,
             timedOut: log.timedOut,
@@ -2526,6 +2695,7 @@ export class PrReviewer extends DurableObject<Env> {
       validateFinalText?: (text: string) => string | null
     ) => Promise<string>
   ): Promise<void> {
+    const effectiveMode = checkpoint.effectiveMode ?? payload.mode;
     const boatVmAvailable = payload.useBoatVm && Boolean(this.env.BOAT_API_KEY);
     const prContextPrompt = buildPrContextPrompt(
       payload,
@@ -2533,10 +2703,20 @@ export class PrReviewer extends DurableObject<Env> {
       files,
       checkpoint.agentsMd,
       checkpoint.priorFindings ?? [],
-      state.riskTier
+      state.riskTier,
+      {
+        effectiveMode,
+        autoEscalated: checkpoint.autoEscalated,
+        escalationReasons: checkpoint.escalationReasons,
+        performanceClaims: checkpoint.performanceClaims
+      }
     );
 
-    await this.addStep(state, "analyzing", `Running primary review pass (${payload.model} · ${payload.mode})`);
+    await this.addStep(
+      state,
+      "analyzing",
+      `Running primary review pass (${payload.model} · ${effectiveMode}${checkpoint.autoEscalated ? " · auto-escalated" : ""})`
+    );
 
     const validatePrimaryReviewOutput = (text: string): string | null => {
       const parsed = extractJsonObject(text);
@@ -2551,10 +2731,12 @@ export class PrReviewer extends DurableObject<Env> {
       buildReviewSystemPrompt({
         repo: payload.repo,
         customInstructions: payload.customInstructions,
-        boatVmAvailable
+        boatVmAvailable,
+        hasPerformanceClaims: checkpoint.hasPerformanceClaims,
+        performanceClaims: checkpoint.performanceClaims
       }),
       prContextPrompt,
-      payload.mode === "quick" ? 4 : payload.mode === "deep" ? 12 : 8,
+      effectiveMode === "quick" ? 4 : effectiveMode === "deep" ? 12 : 8,
       boatVmAvailable,
       validatePrimaryReviewOutput
     );
@@ -2587,6 +2769,16 @@ export class PrReviewer extends DurableObject<Env> {
     const candidateFindings: ReviewFinding[] = [];
     mergeRawFindings(candidateFindings, primaryParsed?.findings);
 
+    const hasRanVmCommand = () => state.boatLogs.some((l) => !l.command.startsWith("git checkout "));
+    const primaryBench = parseBenchmarkVerification(
+      primaryParsed?.benchmarkVerification,
+      checkpoint.performanceClaims ?? [],
+      hasRanVmCommand()
+    );
+    if (primaryBench && (checkpoint.hasPerformanceClaims || primaryBench.status !== "not_applicable")) {
+      checkpoint.benchmarkVerification = primaryBench;
+    }
+
     const resolved: ResolvedFinding[] = Array.isArray(primaryParsed?.resolved)
       ? primaryParsed.resolved
           .filter((x): x is Record<string, unknown> => typeof x === "object" && x !== null)
@@ -2606,11 +2798,12 @@ export class PrReviewer extends DurableObject<Env> {
     const remainingSpecialists = (checkpoint.chosenSpecialists ?? []).filter(
       (s) => !(checkpoint.completedSpecialists ?? []).includes(s)
     );
-    if (remainingSpecialists.length > 0 && payload.mode !== "quick") {
+    if (remainingSpecialists.length > 0 && effectiveMode !== "quick") {
       checkpoint.nextStage = "specialists";
-    } else if (candidateFindings.length > 0 && payload.mode !== "quick") {
+    } else if (candidateFindings.length > 0 && effectiveMode !== "quick") {
       checkpoint.nextStage = "verifying";
     } else {
+      if (effectiveMode !== "quick") checkpoint.verifierRan = true;
       checkpoint.nextStage = "posting";
     }
     this.saveCheckpoint(checkpoint);
@@ -2623,15 +2816,26 @@ export class PrReviewer extends DurableObject<Env> {
     checkpoint: ReviewCheckpoint,
     pr: ScopedPrSnapshot,
     files: readonly PrFileSummary[],
-    runAgentLoop: (systemPrompt: string, userPrompt: string, maxTurns: number, allowBoatVm: boolean) => Promise<string>
+    runAgentLoop: (
+      systemPrompt: string,
+      userPrompt: string,
+      maxTurns: number,
+      allowBoatVm: boolean,
+      validateFinalText?: (text: string) => string | null
+    ) => Promise<string>
   ): Promise<void> {
+    const effectiveMode = checkpoint.effectiveMode ?? payload.mode;
+    const boatVmAvailable = payload.useBoatVm && Boolean(this.env.BOAT_API_KEY);
     const completed = new Set(checkpoint.completedSpecialists ?? []);
     const chosen = checkpoint.chosenSpecialists ?? [];
     const nextSpec = chosen.find((s) => !completed.has(s));
     const candidateFindings = [...(checkpoint.candidateFindings ?? [])];
 
-    if (!nextSpec || payload.mode === "quick") {
-      checkpoint.nextStage = candidateFindings.length > 0 && payload.mode !== "quick" ? "verifying" : "posting";
+    if (!nextSpec || effectiveMode === "quick") {
+      if (candidateFindings.length === 0 && effectiveMode !== "quick") {
+        checkpoint.verifierRan = true;
+      }
+      checkpoint.nextStage = candidateFindings.length > 0 && effectiveMode !== "quick" ? "verifying" : "posting";
       this.saveCheckpoint(checkpoint);
       await this.persistState(state, { nextAlarmMs: STAGE_ALARM_DELAY_MS });
       return;
@@ -2643,36 +2847,100 @@ export class PrReviewer extends DurableObject<Env> {
       files,
       checkpoint.agentsMd,
       checkpoint.priorFindings ?? [],
-      state.riskTier
+      state.riskTier,
+      {
+        effectiveMode,
+        autoEscalated: checkpoint.autoEscalated,
+        escalationReasons: checkpoint.escalationReasons,
+        performanceClaims: checkpoint.performanceClaims
+      }
     );
 
-    await this.addStep(state, "specialists", `Running ${nextSpec} specialist review pass`);
+    const allowVmForSpec =
+      boatVmAvailable && (nextSpec === "performance" || nextSpec === "concurrency" || nextSpec === "security");
+    const specMaxTurns = effectiveMode === "deep" ? 8 : 6;
+
+    const validateSpecialistOutput = (text: string): string | null => {
+      const parsed = extractJsonObject(text);
+      if (!parsed || !Array.isArray(parsed.findings)) {
+        return `Your previous ${nextSpec} specialist response did not return the required JSON object with a \`findings\` array. Return ONLY valid JSON matching the review schema (use \`"findings": []\` if no new ${nextSpec} issues exist).`;
+      }
+      return null;
+    };
+
+    await this.addStep(
+      state,
+      "specialists",
+      `Running ${nextSpec} specialist review pass${allowVmForSpec ? " (Boat.dev VM enabled)" : ""}`
+    );
+    const boatLogsBefore = state.boatLogs.length;
     const specRaw = await runAgentLoop(
       buildReviewSystemPrompt({
         repo: payload.repo,
         customInstructions: payload.customInstructions,
-        boatVmAvailable: false,
-        specialist: nextSpec
+        boatVmAvailable: allowVmForSpec,
+        specialist: nextSpec,
+        hasPerformanceClaims: checkpoint.hasPerformanceClaims,
+        performanceClaims: checkpoint.performanceClaims
       }),
-      `${prContextPrompt}\n\nAlready-identified candidates (do NOT duplicate these; only report NEW ${nextSpec} issues):\n${candidateFindings
-        .map((f) => `- ${f.path}:${f.line} ${f.title}`)
-        .join("\n")}`,
-      4,
-      false
+      `${prContextPrompt}\n\nAlready-identified candidates (do NOT duplicate these; only report NEW ${nextSpec} issues):\n${
+        candidateFindings.length > 0
+          ? candidateFindings.map((f) => `- ${f.path}:${f.line} ${f.title}`).join("\n")
+          : "(none)"
+      }`,
+      specMaxTurns,
+      allowVmForSpec,
+      validateSpecialistOutput
     );
 
     const specParsed = extractJsonObject(specRaw);
+    const beforeCount = candidateFindings.length;
     mergeRawFindings(candidateFindings, specParsed?.findings, nextSpec);
+    const addedCount = candidateFindings.length - beforeCount;
 
+    if (nextSpec === "performance" || specParsed?.benchmarkVerification) {
+      const ranVmCommandInSpec =
+        state.boatLogs.slice(boatLogsBefore).some((l) => !l.command.startsWith("git checkout ")) ||
+        state.boatLogs.some((l) => !l.command.startsWith("git checkout "));
+      const specBench = parseBenchmarkVerification(
+        specParsed?.benchmarkVerification,
+        checkpoint.performanceClaims ?? [],
+        ranVmCommandInSpec
+      );
+      if (specBench) {
+        checkpoint.benchmarkVerification = specBench;
+      }
+    }
+
+    const nextCompleted: SpecialistKind[] = [...completed, nextSpec];
     checkpoint.candidateFindings = candidateFindings;
-    checkpoint.completedSpecialists = [...completed, nextSpec];
+    checkpoint.completedSpecialists = nextCompleted;
+    state.specialists = [...nextCompleted];
+    if (state.coverage) {
+      const triggered = checkpoint.triggeredSpecialists ?? state.coverage.triggeredSpecialists;
+      state.coverage = {
+        ...state.coverage,
+        specialistsRun: [...nextCompleted],
+        skippedSpecialists: triggered.filter((s) => !nextCompleted.includes(s)),
+        ...(checkpoint.benchmarkVerification
+          ? { benchmarkVerification: checkpoint.benchmarkVerification }
+          : {})
+      };
+    }
 
-    const stillRemaining = chosen.some((s) => !checkpoint.completedSpecialists!.includes(s));
+    await this.addStep(
+      state,
+      "specialists",
+      `Completed ${nextSpec} specialist pass (${addedCount} new candidate${addedCount === 1 ? "" : "s"})`
+    );
+
+    const stillRemaining = chosen.some((s) => !nextCompleted.includes(s));
     if (stillRemaining) {
       checkpoint.nextStage = "specialists";
     } else if (candidateFindings.length > 0) {
       checkpoint.nextStage = "verifying";
     } else {
+      checkpoint.verifierRan = true;
       checkpoint.nextStage = "posting";
     }
     this.saveCheckpoint(checkpoint);
@@ -2687,6 +2955,7 @@ export class PrReviewer extends DurableObject<Env> {
     files: readonly PrFileSummary[],
     runAgentLoop: (systemPrompt: string, userPrompt: string, maxTurns: number, allowBoatVm: boolean) => Promise<string>
   ): Promise<void> {
+    const effectiveMode = checkpoint.effectiveMode ?? payload.mode;
     const boatVmAvailable = payload.useBoatVm && Boolean(this.env.BOAT_API_KEY);
     const candidateFindings = checkpoint.candidateFindings ?? [];
     let verifiedFindings: ReviewFinding[] = [];
@@ -2694,7 +2963,8 @@ export class PrReviewer extends DurableObject<Env> {
     const escapePrCtxTag = (s: string) =>
       s.replace(/<\/?\s*pr_context\b[^>]*>/gi, (m) => m.replace(/</g, "‹").replace(/>/g, "›"));
 
-    if (candidateFindings.length > 0 && payload.mode !== "quick") {
+    if (candidateFindings.length > 0 && effectiveMode !== "quick") {
+      checkpoint.verifierRan = true;
       this.checkCanceled(state);
       await this.addStep(
         state,
@@ -2860,11 +3130,62 @@ export class PrReviewer extends DurableObject<Env> {
       droppedFindings = [];
     }
 
+    const effectiveMode = checkpoint.effectiveMode ?? state.mode ?? payload.mode;
+    const triggeredSpecialists: readonly SpecialistKind[] =
+      checkpoint.triggeredSpecialists ?? state.coverage?.triggeredSpecialists ?? [];
+    const specialistsRun: readonly SpecialistKind[] =
+      checkpoint.completedSpecialists ?? state.specialists ?? [];
+    const skippedSpecialists = triggeredSpecialists.filter((s) => !specialistsRun.includes(s));
+    const verifierRan = checkpoint.verifierRan ?? effectiveMode !== "quick";
+
     if (state.grade === null || state.score === null) {
       await this.addStep(state, "grading", "Computing deterministic Anara-style review grade");
     }
-    const graded = gradeFindings(verifiedFindings);
+    const graded = gradeFindings(verifiedFindings, {
+      effectiveMode,
+      riskTier: state.riskTier,
+      hasRuntimeChanges: checkpoint.hasRuntimeChanges,
+      triggeredSpecialists,
+      specialistsRun,
+      verifierRan
+    });
 
+    const finalBench =
+      checkpoint.benchmarkVerification ??
+      state.coverage?.benchmarkVerification ??
+      (checkpoint.hasPerformanceClaims
+        ? {
+            status: "unverified" as const,
+            claims: [...(checkpoint.performanceClaims ?? [])],
+            summary: "Performance claims were detected but no benchmark was executed in Boat.dev VM."
+          }
+        : undefined);
+
+    const finalCoverage: ReviewCoverage = {
+      requestedMode: payload.mode,
+      effectiveMode,
+      autoEscalated: Boolean(checkpoint.autoEscalated),
+      escalationReasons: [...(checkpoint.escalationReasons ?? [])],
+      triggeredSpecialists,
+      specialistsRun,
+      skippedSpecialists,
+      verifierRan,
+      ...(graded.cappedFrom ? { gradeCappedFrom: graded.cappedFrom } : {}),
+      ...(graded.capReason ? { gradeCapReason: graded.capReason } : {}),
+      ...(finalBench ? { benchmarkVerification: finalBench } : {})
+    };
+
+    if (graded.capReason) {
+      state.steps.push({
+        ts: Date.now(),
+        stage: "grading",
+        message: `Grade capped${graded.cappedFrom ? ` (${graded.cappedFrom} → ${graded.grade})` : ""}: ${graded.capReason}`
+      });
+    }
+
+    state.mode = effectiveMode;
+    state.specialists = [...specialistsRun];
+    state.coverage = finalCoverage;
     state.summary = summary;
     state.prImpact = prImpact;
     state.score = graded.score;
@@ -2881,6 +3202,9 @@ export class PrReviewer extends DurableObject<Env> {
         score: graded.score,
         penalty: graded.penalty,
         riskTier: state.riskTier,
+        headSha: checkpoint.pr?.headSha || state.headSha,
+        mode: effectiveMode,
+        coverage: finalCoverage,
         summary,
         findings: verifiedFindings,
         droppedCount: droppedFindings.length,

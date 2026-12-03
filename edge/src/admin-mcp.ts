@@ -34,7 +34,8 @@ import {
   postPrCommentService,
   submitPrReviewService,
   syncPullRequestsService,
-  triggerPrReviewService
+  triggerPrReviewService,
+  tryCarryReviewAcrossRebaseService
 } from "./admin-prs";
 import {
   AdminRepoVerificationError,
@@ -655,13 +656,13 @@ const TOOLS: readonly McpToolDefinition[] = [
   {
     name: "trigger_pr_review",
     description:
-      "Trigger a Durable Object PR review harness (Anara-style multi-stage review + adversarial verification + optional on-demand Boat.dev VM test execution). Returns immediately with the queued reviewId; poll progress with get_pr_review.",
+      "Trigger a Durable Object PR review harness (Anara-style multi-stage review + auto-deep escalation for threading/atomics/security + adversarial verification + Boat.dev VM benchmark/repro execution). Automatically carries a prior completed review forward ($0.00) when the PR head moved via a patch-identical rebase unless force=true. Returns immediately with the queued (or carried) reviewId; poll progress with get_pr_review.",
     inputSchema: {
       type: "object",
       properties: {
         repo: { type: "string", description: "Repository full name (owner/name)." },
         prNumber: { type: "integer", minimum: 1, description: "Pull request number." },
-        mode: { type: "string", enum: ["quick", "full", "deep"], description: "Review depth (defaults to admin settings)." },
+        mode: { type: "string", enum: ["quick", "full", "deep"], description: "Review depth (defaults to admin settings; 'full' auto-escalates to 'deep' on atomics/threading/security diffs)." },
         focus: { type: "string", description: "Optional focus instruction for the reviewer." },
         model: { type: "string", description: "Optional model override (e.g. 'gpt-6.2-sol', 'gpt-6.2-astra')." },
         reasoningEffort: {
@@ -669,15 +670,32 @@ const TOOLS: readonly McpToolDefinition[] = [
           enum: ["low", "medium", "high", "xhigh", "max", "ultra"],
           description: "Reasoning effort override."
         },
-        enableSpecialists: { type: "boolean", description: "Enable specialist passes (security/infra/concurrency/cross-app)." },
-        useBoatVm: { type: "boolean", description: "Allow the harness to spin up an isolated Boat.dev VM on demand for testing/repro." },
+        enableSpecialists: { type: "boolean", description: "Enable specialist passes (concurrency/security/performance/infra/cross-app)." },
+        useBoatVm: { type: "boolean", description: "Allow the harness to spin up an isolated Boat.dev VM on demand for benchmark verification/testing/repro." },
         boatMachine: { type: "string", enum: ["small", "default", "large"], description: "Boat.dev VM machine class." },
-        autoPostReviews: { type: "boolean", description: "Automatically post the finished review to GitHub via Zeron Bot." }
+        autoPostReviews: { type: "boolean", description: "Automatically post the finished review to GitHub via Zeron Bot." },
+        force: { type: "boolean", description: "Bypass patch-identical rebase carry and run a brand-new LLM review (default false)." }
       },
       required: ["repo", "prNumber"],
       additionalProperties: false
     },
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true }
+  },
+  {
+    name: "carry_pr_review",
+    description:
+      "Verify whether a PR's latest head commit is a patch-identical rebase of its previously completed review (checking every commit's canonical patch-ID and the aggregate diff patch-ID, fail-closed on any changed hunk or truncated patch). If identical, immediately carries the prior review and grade forward onto the new head commit without spending LLM tokens.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        repo: { type: "string", description: "Repository full name (owner/name)." },
+        prNumber: { type: "integer", minimum: 1, description: "Pull request number." },
+        autoPostReviews: { type: "boolean", description: "Post the carried review summary to GitHub pinned to the new head SHA (defaults to admin settings)." }
+      },
+      required: ["repo", "prNumber"],
+      additionalProperties: false
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true }
   },
   {
     name: "get_pr_review",
@@ -944,6 +962,7 @@ const executeTool = async (
     name === "sync_pull_requests" ||
     name === "get_pull_request" ||
     name === "trigger_pr_review" ||
+    name === "carry_pr_review" ||
     name === "get_pr_review" ||
     name === "list_pr_reviews" ||
     name === "post_pr_comment" ||
@@ -1154,7 +1173,8 @@ const executeTool = async (
           repos,
           state: (strArg(args, "state") as "open" | "closed" | "all" | undefined) ?? "all",
           prNumber: numArg(args, "prNumber"),
-          limitPerRepo: numArg(args, "limitPerRepo") ?? 30
+          limitPerRepo: numArg(args, "limitPerRepo") ?? 30,
+          adminOrigin: url.origin
         },
         nowMs
       );
@@ -1200,12 +1220,32 @@ const executeTool = async (
           enableSpecialists: boolArg(args, "enableSpecialists"),
           useBoatVm: boolArg(args, "useBoatVm"),
           boatMachine: strArg(args, "boatMachine") as BoatMachineClass | undefined,
-          autoPostReviews: boolArg(args, "autoPostReviews")
+          autoPostReviews: boolArg(args, "autoPostReviews"),
+          force: boolArg(args, "force")
         },
         nowMs
       );
       if (!started.ok) return { result: toolError("trigger_failed", started.error) };
       return { result: toolOk(started as unknown as Record<string, unknown>) };
+    }
+    case "carry_pr_review": {
+      const repo = strArg(args, "repo")?.trim();
+      const prNumber = numArg(args, "prNumber");
+      if (!repo || !prNumber) {
+        return { result: toolError("invalid_arguments", "Both repo and prNumber are required.") };
+      }
+      const res = await tryCarryReviewAcrossRebaseService(
+        env,
+        actor,
+        url.origin,
+        {
+          repo,
+          prNumber,
+          autoPostReviews: boolArg(args, "autoPostReviews")
+        },
+        nowMs
+      );
+      return { result: toolOk(res as unknown as Record<string, unknown>) };
     }
     case "get_pr_review": {
       const reviewId = strArg(args, "reviewId")?.trim();
@@ -1236,6 +1276,7 @@ const executeTool = async (
       const whereSql = where.length > 0 ? `WHERE ${where.join(" AND ")}` : "";
       const rows = await env.ERRORS_DB.prepare(
         `SELECT id, repo, pr_number, head_sha, status, stage, mode, model, risk_tier,
+                specialists_json, coverage_json, carried_from_review_id, carried_from_head_sha,
                 use_boat_vm, boat_vm_status, score, grade, penalty,
                 input_tokens, cached_input_tokens, output_tokens, reasoning_tokens,
                 total_tokens, llm_calls, estimated_cost_usd, error_message,

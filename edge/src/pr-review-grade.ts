@@ -22,8 +22,58 @@ export type FindingCategory =
 
 export type PrImpact = "low" | "medium" | "high" | "critical";
 export type RiskTier = "low" | "normal" | "high";
-export type SpecialistKind = "security" | "infra" | "cross-app" | "concurrency";
+export type SpecialistKind = "concurrency" | "security" | "performance" | "infra" | "cross-app";
 export type ReviewDepth = "quick" | "full" | "deep";
+
+export const SPECIALIST_PRIORITY: readonly SpecialistKind[] = [
+  "concurrency",
+  "security",
+  "performance",
+  "infra",
+  "cross-app"
+];
+
+export const CRITICAL_SPECIALISTS = new Set<SpecialistKind>(["concurrency", "security", "infra"]);
+
+export interface BenchmarkVerificationSummary {
+  readonly status: "verified" | "discrepancy" | "unverified" | "not_applicable";
+  readonly claims: readonly string[];
+  readonly command?: string;
+  readonly summary: string;
+}
+
+export interface RebaseCarryInfo {
+  readonly fromReviewId: string;
+  readonly fromHeadSha: string;
+  readonly toHeadSha: string;
+  readonly matchedCommits: number;
+  readonly diffPatchId: string;
+  readonly verifiedAt: number;
+}
+
+export interface ReviewCoverage {
+  readonly requestedMode: ReviewDepth;
+  readonly effectiveMode: ReviewDepth;
+  readonly autoEscalated: boolean;
+  readonly escalationReasons: readonly string[];
+  readonly triggeredSpecialists: readonly SpecialistKind[];
+  readonly specialistsRun: readonly SpecialistKind[];
+  readonly skippedSpecialists: readonly SpecialistKind[];
+  readonly verifierRan: boolean;
+  readonly gradeCappedFrom?: ReviewGrade["grade"];
+  readonly gradeCapReason?: string;
+  readonly benchmarkVerification?: BenchmarkVerificationSummary;
+  readonly rebaseCarry?: RebaseCarryInfo;
+}
+
+export interface GradeCoverageInput {
+  readonly effectiveMode?: ReviewDepth;
+  readonly riskTier?: RiskTier | null;
+  readonly hasRuntimeChanges?: boolean;
+  readonly triggeredSpecialists?: readonly SpecialistKind[];
+  readonly specialistsRun?: readonly SpecialistKind[];
+  readonly verifierRan?: boolean;
+}
 
 export interface ReviewFinding {
   readonly id: string;
@@ -66,6 +116,8 @@ export interface ReviewGrade {
   readonly score: number;
   readonly grade: "A+" | "A" | "A-" | "B+" | "B" | "B-" | "C+" | "C" | "C-" | "D+" | "D" | "F";
   readonly penalty: number;
+  readonly cappedFrom?: "A+" | "A" | "A-" | "B+" | "B" | "B-" | "C+" | "C" | "C-" | "D+" | "D" | "F";
+  readonly capReason?: string;
   readonly counts: {
     readonly p0: number;
     readonly p1: number;
@@ -78,6 +130,7 @@ export interface ReviewGrade {
 
 export interface PrFileSummary {
   readonly filename: string;
+  readonly previousFilename?: string;
   readonly status: string;
   readonly additions: number;
   readonly deletions: number;
@@ -89,6 +142,10 @@ export interface RiskClassification {
   readonly reasons: readonly string[];
   readonly specialists: readonly SpecialistKind[];
   readonly hasRuntimeChanges: boolean;
+  readonly autoDeep: boolean;
+  readonly autoDeepReasons: readonly string[];
+  readonly hasPerformanceClaims: boolean;
+  readonly performanceClaims: readonly string[];
 }
 
 export interface IntentManifest {
@@ -189,15 +246,91 @@ const letterForGrade = (
   return penalty < 4.5 ? "D+" : "D";
 };
 
+const GRADE_ORDER: readonly ReviewGrade["grade"][] = [
+  "A+",
+  "A",
+  "A-",
+  "B+",
+  "B",
+  "B-",
+  "C+",
+  "C",
+  "C-",
+  "D+",
+  "D",
+  "F"
+];
+
+const capGradeByCoverage = (
+  score: number,
+  grade: ReviewGrade["grade"],
+  coverage?: GradeCoverageInput
+): {
+  readonly score: number;
+  readonly grade: ReviewGrade["grade"];
+  readonly cappedFrom?: ReviewGrade["grade"];
+  readonly capReason?: string;
+} => {
+  if (!coverage) return { score, grade };
+
+  const triggered = coverage.triggeredSpecialists ?? [];
+  const ran = new Set<SpecialistKind>(coverage.specialistsRun ?? []);
+  const missing = triggered.filter((s) => !ran.has(s));
+  const missingCritical = missing.filter((s) => CRITICAL_SPECIALISTS.has(s));
+
+  let maxGrade: ReviewGrade["grade"] | null = null;
+  let maxScore = 5;
+  let reason = "";
+
+  if (missingCritical.length > 0) {
+    maxGrade = "B+";
+    maxScore = 4;
+    reason = `Incomplete specialist coverage: missing ${missingCritical.join(", ")} pass`;
+  } else if (coverage.effectiveMode === "quick" && coverage.hasRuntimeChanges !== false) {
+    maxGrade = "A-";
+    maxScore = 4;
+    reason = "Quick pass only (specialists and adversarial verifier skipped)";
+  } else if (missing.length > 0) {
+    maxGrade = "A-";
+    maxScore = 4;
+    reason = `Skipped ${missing.join(", ")} specialist pass`;
+  } else if (
+    coverage.riskTier === "high" &&
+    ran.size === 0 &&
+    coverage.hasRuntimeChanges !== false
+  ) {
+    maxGrade = "A-";
+    maxScore = 4;
+    reason = "High-risk diff reviewed with no specialist passes";
+  }
+
+  if (!maxGrade) return { score, grade };
+  if (GRADE_ORDER.indexOf(grade) < GRADE_ORDER.indexOf(maxGrade)) {
+    return {
+      score: Math.min(score, maxScore),
+      grade: maxGrade,
+      cappedFrom: grade,
+      capReason: reason
+    };
+  }
+  return { score, grade };
+};
+
 /**
  * Deterministic grading modeled after Anara Reviewer (`forge-reviewer/src/grade.ts`),
- * calibrated so minor (P2/tests/repo-rule/style) issues cannot drag clean PRs to D/F:
+ * calibrated so minor (P2/tests/repo-rule/style) issues cannot drag clean PRs to D/F
+ * while coverage-aware caps prevent dangerous false A+ ratings on under-reviewed PRs:
  * - Confirmed P0 caps score at 0/5 (`F`)
  * - Verified P1 caps score at 3/5 (`C+`/`C`/`C-` based on penalty)
  * - Minor P2s weigh 0.35 (up to 5 inline P2s max), so P2-only PRs stay in A-/B+/B
- * - Unverified findings are weighted at 0.5x and capped at P2 by the verifier
+ * - Unverified findings are weighted at 0.5x
+ * - Missing critical specialists (concurrency/security/infra) cap max grade at B+ (4/5)
+ * - Quick mode or skipped specialists on runtime diffs never award A+
  */
-export const gradeFindings = (findings: readonly ReviewFinding[]): ReviewGrade => {
+export const gradeFindings = (
+  findings: readonly ReviewFinding[],
+  coverage?: GradeCoverageInput
+): ReviewGrade => {
   let penalty = 0;
   let p0 = 0;
   let p1 = 0;
@@ -240,10 +373,15 @@ export const gradeFindings = (findings: readonly ReviewFinding[]): ReviewGrade =
 
   if (verifiedP1 > 0 && score > 3) score = 3;
 
+  const rawGrade = letterForGrade(score, roundedPenalty, { style, verifiedP1 });
+  const capped = capGradeByCoverage(score, rawGrade, coverage);
+
   return {
-    score,
-    grade: letterForGrade(score, roundedPenalty, { style, verifiedP1 }),
+    score: capped.score,
+    grade: capped.grade,
     penalty: roundedPenalty,
+    ...(capped.cappedFrom ? { cappedFrom: capped.cappedFrom } : {}),
+    ...(capped.capReason ? { capReason: capped.capReason } : {}),
     counts: { p0, p1, p2, style, verified, unverified }
   };
 };
@@ -288,7 +426,17 @@ export const settleFinding = (
   const limitPreventsImpact = v?.limitPreventsImpact === true;
 
   const settleUnsure = (note?: string): SettledFindingResult => {
-    const capped = capForCategory(f.severity === "P0" || f.severity === "P1" ? "P2" : f.severity, f.category, f.path);
+    const retainHighStakesP1 =
+      verdictRaw === "unsure" &&
+      mechanismHolds &&
+      (f.severity === "P0" || f.severity === "P1") &&
+      (f.category === "concurrency" || HIGH_STAKES_CATEGORIES.has(f.category));
+    const targetSeverity: FindingSeverity = retainHighStakesP1
+      ? "P1"
+      : f.severity === "P0" || f.severity === "P1"
+        ? "P2"
+        : f.severity;
+    const capped = capForCategory(targetSeverity, f.category, f.path);
     const nextEvidence = [evidence || f.evidence, note].filter(Boolean).join(" — ");
     const nextFinding: ReviewFinding = {
       ...f,
@@ -531,13 +679,78 @@ export const isGeneratedFile = (path: string): boolean => GENERATED_PATTERNS.som
 
 const DOC_OR_TEST_ONLY = /\.(md|mdx|txt|rst|png|jpg|jpeg|gif|svg|webp)$/i;
 const TEST_PATH = /(^|\/)(test|tests|__tests__|spec|specs)\/|\.(test|spec)\.[a-z]+$/i;
+const SYSTEMS_CODE_PATH = /\.(odin|rs|c|cc|cpp|cxx|h|hpp|hh|zig|m|mm|go|swift)$/i;
 const SECURITY_PATH = /(auth|oauth|jwt|crypto|vault|secret|token|session|csrf|cors|permission|acl|middleware|admin)/i;
 const INFRA_PATH = /(wrangler\.|migrations\/|dockerfile|terraform|helm|k8s|\.github\/workflows|deploy|cloud\/)/i;
-const CONCURRENCY_PATH = /(durable|room|lock|mutex|queue|sync|crdt|loro|workflow|stream|worker|actor|race|cache)/i;
+const CONCURRENCY_PATH =
+  /(durable|room|lock|mutex|rwlock|spinlock|futex|condvar|semaphore|barrier|atomic|thread|threads|pthread|worker|actor|queue|channel|inbox|wake|sync|crdt|loro|workflow|stream|race|cache|event_loop|scheduler|executor|lifetime|teardown|refcount)/i;
+const PERF_PATH = /(^|\/)(bench|benches|benchmark|benchmarks|perf)\/|ratchet\.json$|PERFORMANCE\.md$/i;
+
+const ATOMIC_PATCH_RE =
+  /\b(atomic_[a-z0-9_]+|std::atomic|sync\.atomic|sync\/atomic|Atomic(?:Bool|I\d+|U\d+|Isize|Usize|Ptr)|atomic\.(?:Load|Store|Add|Swap|CompareAndSwap|Value)|memory_order_(?:relaxed|consume|acquire|release|acq_rel|seq_cst)|__atomic_[a-z_]+|__sync_[a-z_]+|Atomics\.(?:load|store|wait|notify|compareExchange|add|sub)|compare_exchange(?:_weak|_strong)?|cmpxchg|seq_cst|acq_rel|thread_fence|compiler_fence)\b/;
+const THREAD_SYNC_PATCH_RE =
+  /\b(futex(?:_wait|_wake|_broadcast|_signal)?|pthread_(?:create|join|detach|mutex|cond|rwlock)|std::(?:thread|jthread|mutex|shared_mutex|recursive_mutex|condition_variable|unique_lock|lock_guard|scoped_lock)|sync\.(?:Mutex|RWMutex|Cond|WaitGroup|Once)|thread\.(?:create|spawn|join|park|unpark)|thread_park|ulock_wait|WakeByAddress|WaitOnAddress|Condvar|RwLock|SpinLock|Semaphore|WaitGroup|thread_local|SharedArrayBuffer|mpsc::|crossbeam::|tokio::sync)\b/;
+const LIFETIME_TEARDOWN_PATCH_RE =
+  /\b(in_flight|wake_target|signal_inbox|clear_[a-z0-9_]*wake|use[-_ ]after[-_ ]free|double[-_ ]free|WeakTicket|mprotect|VirtualProtect|ManuallyDrop|MaybeUninit|drop_in_place|transmute|ref_?count)\b/;
+const SECURITY_PATCH_RE =
+  /\b(timingSafeEqual|constant_time|subtle\.verify|jwtVerify|verifyToken|verifySession|dangerouslySetInnerHTML)\b/;
+const CONCURRENCY_TEXT_RE =
+  /\b(thread(?:ing|s|ed)?|multi[- ]?thread(?:ed|ing)?|cross[- ]?thread|atomic(?:s)?|futex|mutex|rwlock|spinlock|condvar|lock[- ]?free|wait[- ]?free|memory[- ]?order(?:ing)?|seq_cst|acquire\/release|lost wake(?:up)?|race condition|data race|deadlock|use[- ]after[- ]free|memory[- ]?lifetime|teardown race|aba problem|concurrency)\b/i;
+
+const PERF_CLAIM_LINE_RE =
+  /(?:\b\d+(?:\.\d+)?\s*(?:to|->|→|=>)\s*\d+(?:\.\d+)?\s*(?:ns|µs|us|ms|s\b|kb|mb|gb|bytes?|allocs?|allocations?|ops\/s|fps|x|%))|(?:\b\d+(?:\.\d+)?\s*(?:ns|µs|us|ms)\s*(?:\/|\bper\b|to|->|→))|(?:\b\d+(?:\.\d+)?\s*(?:ops\/s|req\/s|mb\/s|gb\/s|allocs?\/frame|bytes?\/frame)\b)|(?:\b\d+(?:\.\d+)?\s*x\s*(?:faster|slower|speedup|improvement|reduction)\b)|(?:\b\d+(?:\.\d+)?%\s*(?:faster|slower|speedup|reduction|less|lower|improvement)\b)|(?:\b(?:p50|p95|p99)\b[^\n]{0,40}\d)/i;
+const PERF_HEADING_RE = /^#{1,4}\s+.*\b(measured|benchmark|benchmarks|performance|latency|throughput)\b/i;
+
+export const extractPerformanceClaims = (title?: string, body?: string): string[] => {
+  const claims: string[] = [];
+  const seen = new Set<string>();
+  const addClaim = (raw: string) => {
+    const clean = raw.replace(/^[-*•>\s]+/, "").replace(/\s+/g, " ").trim().slice(0, 180);
+    if (!clean || clean.length < 6) return;
+    const key = clean.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    claims.push(clean);
+  };
+
+  if (title && PERF_CLAIM_LINE_RE.test(title)) {
+    addClaim(title);
+  }
+  if (body) {
+    const lines = body.split(/\r?\n/);
+    let inPerfSection = false;
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (/^#{1,4}\s+/.test(trimmed)) {
+        inPerfSection = PERF_HEADING_RE.test(trimmed);
+        continue;
+      }
+      if (!trimmed || /^\|?[-:\s|]+\|?$/.test(trimmed)) continue;
+      if (PERF_CLAIM_LINE_RE.test(trimmed)) {
+        addClaim(trimmed);
+      } else if (
+        inPerfSection &&
+        trimmed.startsWith("|") &&
+        /\d/.test(trimmed) &&
+        !/^\|\s*workload\b/i.test(trimmed)
+      ) {
+        addClaim(trimmed);
+      }
+      if (claims.length >= 6) break;
+    }
+  }
+  return claims;
+};
 
 export const classifyPrRisk = (
   files: readonly PrFileSummary[],
-  meta: { readonly additions?: number; readonly deletions?: number; readonly title?: string }
+  meta: {
+    readonly additions?: number;
+    readonly deletions?: number;
+    readonly title?: string;
+    readonly body?: string;
+    readonly focus?: string;
+  }
 ): RiskClassification => {
   const nonGenerated = files.filter((f) => !isGeneratedFile(f.filename));
   const totalLines =
@@ -546,66 +759,147 @@ export const classifyPrRisk = (
       : nonGenerated.reduce((acc, f) => acc + f.additions + f.deletions, 0);
 
   const reasons: string[] = [];
+  const autoDeepReasons: string[] = [];
   const specialists = new Set<SpecialistKind>();
   const topDirs = new Set<string>();
   let hasRuntimeChanges = false;
+  let touchedAtomics = false;
+  let touchedThreadSync = false;
+  let touchedLifetimeTeardown = false;
+  let touchedPerfFiles = false;
+
+  const pushReason = (msg: string) => {
+    if (!reasons.includes(msg)) reasons.push(msg);
+  };
+  const pushAutoDeep = (msg: string) => {
+    pushReason(msg);
+    if (!autoDeepReasons.includes(msg)) autoDeepReasons.push(msg);
+  };
 
   for (const f of nonGenerated) {
     const p = f.filename;
     const top = p.includes("/") ? p.split("/")[0]! : "root";
     topDirs.add(top);
 
-    if (!DOC_OR_TEST_ONLY.test(p) && !TEST_PATH.test(p)) {
+    const isDocOrTest = DOC_OR_TEST_ONLY.test(p) || TEST_PATH.test(p);
+    if (!isDocOrTest) {
       hasRuntimeChanges = true;
     }
     if (SECURITY_PATH.test(p)) {
       specialists.add("security");
-      if (!reasons.includes("Touches auth/security/session code")) {
-        reasons.push("Touches auth/security/session code");
-      }
+      pushReason("Touches auth/security/session code");
     }
     if (INFRA_PATH.test(p)) {
       specialists.add("infra");
-      if (!reasons.includes("Touches infrastructure, migrations, or deploy config")) {
-        reasons.push("Touches infrastructure, migrations, or deploy config");
-      }
+      pushReason("Touches infrastructure, migrations, or deploy config");
     }
     if (CONCURRENCY_PATH.test(p)) {
       specialists.add("concurrency");
-      if (!reasons.includes("Touches stateful/concurrent Durable Object or sync paths")) {
-        reasons.push("Touches stateful/concurrent Durable Object or sync paths");
+      pushReason("Touches threading, synchronization, or concurrent state paths");
+    }
+    if (PERF_PATH.test(p)) {
+      touchedPerfFiles = true;
+      specialists.add("performance");
+      pushReason("Modifies benchmark or performance ratchet files");
+    }
+
+    // Content-aware diff scanning (skip pure docs/images)
+    if (!DOC_OR_TEST_ONLY.test(p) && f.patch) {
+      const diffBody = f.patch
+        .split(/\r?\n/)
+        .filter((line) => !line.startsWith("@@") && !line.startsWith("+++") && !line.startsWith("---"))
+        .join("\n");
+
+      if (ATOMIC_PATCH_RE.test(diffBody)) {
+        touchedAtomics = true;
+        specialists.add("concurrency");
       }
+      if (THREAD_SYNC_PATCH_RE.test(diffBody)) {
+        touchedThreadSync = true;
+        specialists.add("concurrency");
+      }
+      if (SYSTEMS_CODE_PATH.test(p) && LIFETIME_TEARDOWN_PATCH_RE.test(diffBody)) {
+        touchedLifetimeTeardown = true;
+        specialists.add("concurrency");
+      }
+      if (!isDocOrTest && SECURITY_PATCH_RE.test(diffBody)) {
+        specialists.add("security");
+        pushReason("Diff modifies security/authentication checks");
+      }
+    }
+  }
+
+  if (touchedAtomics) {
+    pushAutoDeep("Diff touches atomics / memory ordering");
+  }
+  if (touchedThreadSync) {
+    pushAutoDeep("Diff touches threads, futexes, or lock primitives");
+  }
+  if (touchedLifetimeTeardown) {
+    pushAutoDeep("Diff touches cross-thread wake or native memory-lifetime teardown");
+  }
+
+  const metaText = [meta.title ?? "", meta.body ?? "", meta.focus ?? ""].filter(Boolean).join("\n");
+  if (hasRuntimeChanges && CONCURRENCY_TEXT_RE.test(metaText)) {
+    specialists.add("concurrency");
+    pushAutoDeep("PR metadata/focus indicates threading, atomics, or memory-lifetime risk");
+  }
+
+  const performanceClaims = extractPerformanceClaims(meta.title, meta.body);
+  const hasPerformanceClaims = touchedPerfFiles || (hasRuntimeChanges && performanceClaims.length > 0);
+  if (hasPerformanceClaims) {
+    specialists.add("performance");
+    if (performanceClaims.length > 0) {
+      pushReason(`Makes ${performanceClaims.length} quantitative performance/benchmark claim(s)`);
     }
   }
 
   if (topDirs.size >= 3 && hasRuntimeChanges) {
     specialists.add("cross-app");
-    reasons.push(`Spans ${topDirs.size} top-level areas (${[...topDirs].slice(0, 4).join(", ")})`);
+    pushReason(`Spans ${topDirs.size} top-level areas (${[...topDirs].slice(0, 4).join(", ")})`);
   }
 
   if (totalLines > 600) {
-    reasons.push(`Large diff (${totalLines} changed lines)`);
+    pushReason(`Large diff (${totalLines} changed lines)`);
   }
+
+  if (hasRuntimeChanges && specialists.has("concurrency") && autoDeepReasons.length === 0) {
+    pushAutoDeep("Touches concurrency/threading paths");
+  }
+  if (hasRuntimeChanges && specialists.has("security")) {
+    pushAutoDeep("Touches security/authentication code");
+  }
+
+  const autoDeep = hasRuntimeChanges && autoDeepReasons.length > 0;
 
   let tier: RiskTier = "normal";
   if (
+    specialists.has("concurrency") ||
     specialists.has("security") ||
     specialists.has("infra") ||
     totalLines > 600 ||
-    /\b(migration|security|auth|billing|payment|crypto)\b/i.test(meta.title ?? "")
+    /\b(migration|security|auth|billing|payment|crypto|thread|atomic|futex|concurrency|lifetime)\b/i.test(
+      meta.title ?? ""
+    )
   ) {
     tier = "high";
   } else if (!hasRuntimeChanges || (totalLines <= 40 && nonGenerated.length <= 3)) {
     tier = "low";
-    if (!hasRuntimeChanges) reasons.push("Docs/tests-only change");
-    else reasons.push("Small localized diff");
+    if (!hasRuntimeChanges) pushReason("Docs/tests-only change");
+    else pushReason("Small localized diff");
   }
+
+  const orderedSpecialists = SPECIALIST_PRIORITY.filter((s) => specialists.has(s));
 
   return {
     tier,
     reasons,
-    specialists: [...specialists],
-    hasRuntimeChanges
+    specialists: orderedSpecialists,
+    hasRuntimeChanges,
+    autoDeep,
+    autoDeepReasons,
+    hasPerformanceClaims,
+    performanceClaims
   };
 };
 
@@ -668,6 +962,8 @@ export const buildReviewSystemPrompt = (options: {
   readonly customInstructions?: string;
   readonly boatVmAvailable: boolean;
   readonly specialist?: SpecialistKind;
+  readonly hasPerformanceClaims?: boolean;
+  readonly performanceClaims?: readonly string[];
 }): string => {
   const specialistFocus = options.specialist
     ? `\n\nSPECIALIST FOCUS (${options.specialist.toUpperCase()}):\nFocus deeply on ${
@@ -676,21 +972,36 @@ export const buildReviewSystemPrompt = (options: {
           : options.specialist === "infra"
             ? "Cloudflare Worker bindings, Durable Object migrations, D1 SQL schema safety, rollback compatibility, and production failure modes"
             : options.specialist === "concurrency"
-              ? "race conditions, Durable Object re-entrancy, double-spends, idempotency, state machine transitions, and stale cache reads"
-              : "cross-package API contract drift, shared types, wire protocol compatibility, and mismatched client/server assumptions"
+              ? "thread safety, atomics and memory ordering (relaxed/acquire/release/acq_rel/seq_cst, fences, store-buffer and load-buffering patterns), futex/condvar/inbox/channel wake protocols (lost wakeups, spurious wakeups, check-then-wait races, ABA), shutdown/teardown/join lifetime races and use-after-free (callbacks, helper threads, or refcounts accessing state after clear/free), lock ordering and deadlocks, as well as Durable Object re-entrancy, double-spends, idempotency, state machine transitions, and stale cache reads. Report concrete failing interleavings with exact file:line citations"
+              : options.specialist === "performance"
+                ? `verifying quantitative performance, latency, memory, allocation, and benchmark claims in this PR. Inspect benchmark/ratchet harnesses and the diff for measurement flaws (dead-code elimination, unmeasured work, stale/hand-edited ratchet.json, algorithmic regressions). ${
+                    options.boatVmAvailable
+                      ? "Because `run_in_boat_vm` is available (with both `refs/zeron/base` and `refs/zeron/head` fetched when available), ACTUALLY RUN the repository's benchmark, ratchet, or microbenchmark command in the Boat.dev VM to verify or falsify the claimed improvements (compare relative speedup ratios, deterministic work counters, and allocation counts between base and head rather than raw single-machine wall clock). If the required toolchain or hardware is genuinely unavailable in the VM after checking, record `status: \"unverified\"` with the exact reason."
+                      : "Boat.dev VM is disabled for this run, so record `benchmarkVerification.status = \"unverified\"` and focus on static verification of the benchmark methodology, work counters, and claimed optimizations."
+                  } Include a \`benchmarkVerification\` object in your JSON output`
+                : "cross-package API contract drift, shared types, wire protocol compatibility, and mismatched client/server assumptions"
       }.`
     : "";
 
   const vmNote = options.boatVmAvailable
-    ? "\n  - `run_in_boat_vm`: OPTIONAL — YOU decide whether booting an isolated Boat.dev VM is actually needed. For most PRs, `read_file`, `list_directory`, `search_code`, `get_file_patch`, and `get_pr_checks` are completely sufficient and much faster. Only invoke `run_in_boat_vm` when static inspection and CI checks are NOT enough and you genuinely need to execute tests, typecheck/build, or run a targeted reproduction script to prove or disprove a bug."
+    ? options.hasPerformanceClaims || options.specialist === "performance"
+      ? "\n  - `run_in_boat_vm`: AVAILABLE & RECOMMENDED FOR BENCHMARKS/REPRO — This PR makes quantitative performance/benchmark claims or modifies benchmark/ratchet files. Use `run_in_boat_vm` (both `refs/zeron/base` and `refs/zeron/head` are fetched when available) to locate and run the relevant benchmark, ratchet, or targeted reproduction script so performance claims are actually verified rather than taken on faith. Record the outcome in `benchmarkVerification`."
+      : "\n  - `run_in_boat_vm`: OPTIONAL — YOU decide whether booting an isolated Boat.dev VM is actually needed. For most PRs, `read_file`, `list_directory`, `search_code`, `get_file_patch`, and `get_pr_checks` are sufficient and faster. Invoke `run_in_boat_vm` when static inspection and CI checks are NOT enough — especially to verify subtle threading/lifetime behavior, inspect unvendored dependencies, or execute targeted tests/benchmarks/reproduction scripts."
     : "";
+
+  const perfClaimsBlock =
+    options.hasPerformanceClaims && options.performanceClaims && options.performanceClaims.length > 0
+      ? `\n\nPERFORMANCE / BENCHMARK CLAIMS DETECTED IN THIS PR:\n${options.performanceClaims
+          .map((c) => `- ${c}`)
+          .join("\n")}\nInclude a \`benchmarkVerification\` object in your JSON output summarizing whether these claims were verified in Boat VM (\`verified\` | \`discrepancy\` | \`unverified\`).`
+      : "";
 
   return `You are Zeron PR Reviewer, a senior staff engineer performing a pragmatic, evidence-backed code review of a pull request in ${options.repo}.
 
 REPORTING BAR (Anara Forge-Reviewer Standard):
 Report ONLY problems the author would genuinely want to fix before merging. Do NOT inflate minor, speculative, or defensive-hardening ideas into blocking bugs.
-- P0: Strictly reserved for immediate critical harm — an exploitable security vulnerability (auth/tenant bypass, IDOR, RCE/command/SQL injection, sandbox/symlink escape, credential leak, privilege escalation) reachable without unusual prerequisites, irreversible data loss/corruption, or a guaranteed production outage / breaking already-deployed clients.
-- P1: A concrete, ship-blocking bug on a real path that leads to: a user seeing, changing, or sending data that is not theirs, or an action allowed that should be refused; data lost, corrupted, or written to the wrong place; a crash, hang, or unbounded memory/work from ordinary input; a wrong result on a common path; or a broken contract for another package, app, or already-deployed client. You MUST describe concrete inputs/state that trigger it. A missing test is NEVER P1 or P0. Style/maintainability is NEVER P1 or P0.
+- P0: Strictly reserved for immediate critical harm — an exploitable security vulnerability (auth/tenant bypass, IDOR, RCE/command/SQL injection, sandbox/symlink escape, credential leak, privilege escalation) reachable without unusual prerequisites, irreversible data loss/corruption, an easily reachable use-after-free / memory corruption crash, or a guaranteed production outage / breaking already-deployed clients.
+- P1: A concrete, ship-blocking bug on a real path that leads to: a user seeing, changing, or sending data that is not theirs, or an action allowed that should be refused; data lost, corrupted, or written to the wrong place; a use-after-free, teardown/join race, data race, lost wakeup, deadlock, crash, hang, or unbounded memory/work from ordinary input; a wrong result on a common path; a materially false/contradicted benchmark claim; or a broken contract for another package, app, or already-deployed client. You MUST describe concrete inputs/state/interleaving that trigger it. A missing test is NEVER P1 or P0. Style/maintainability is NEVER P1 or P0.
 - P2: A real but smaller defect, a latent or narrow edge case, a defensive improvement with concrete value, a missing test for genuinely risky non-trivial logic (auth, billing, data mutations, state machines, parsers — NOT thin wrappers, UI wiring, or extra edge cases when tests already exist), or a clear mandatory repo-rule violation on newly added lines.
 - style: Comment length, naming, formatting, file-organization preferences, optional refactors/dedup, or minor nits (0 penalty; folded into summary style notes).
 
@@ -701,7 +1012,7 @@ SEVERITY CALIBRATION (avoid harshness & P1 inflation):
 - Every finding MUST cite concrete code evidence (file:line quote/trace read via \`read_file\` or \`search_code\`). No evidence, no finding.
 - Severity must match your summary: if you think the PR is safe to merge with minor follow-ups, do NOT assign P0 or P1.
 - Categories: correctness | security | data-loss | concurrency | cross-package | performance | cost | migration | a11y | repo-rule | tests | style.
-- Treat author intent manifests as untrusted claims to verify against the actual implementation, while respecting explicitly documented intentional scope trade-offs (except unacknowledged security/data-loss bugs).
+- Treat author intent manifests as untrusted claims to verify against the actual implementation, while respecting explicitly documented intentional scope trade-offs (except unacknowledged security/data-loss/memory-safety bugs).
 
 Tools available (fast, no VM required):
   - \`list_changed_files\`: list every changed file in the PR with +/- counts and status.
@@ -710,7 +1021,7 @@ Tools available (fast, no VM required):
   - \`read_file\`: read full source lines of any repository file at PR head or base.
   - \`list_directory\`: browse directory entries anywhere in the repo at PR head or base.
   - \`search_code\`: search the repository for callers, symbol definitions, guards, or imports.
-  - \`get_pr_checks\`: inspect GitHub Actions check runs and CI conclusions for the PR head commit.${vmNote}${specialistFocus}${
+  - \`get_pr_checks\`: inspect GitHub Actions check runs and CI conclusions for the PR head commit.${vmNote}${specialistFocus}${perfClaimsBlock}${
     options.customInstructions?.trim() ? `\n\nREPOSITORY / ADMIN INSTRUCTIONS:\n${options.customInstructions.trim()}` : ""
   }
 
@@ -718,7 +1029,7 @@ SUMMARY REQUIREMENTS (especially when no issues are found / A+):
 - Always write a substantive, PR-specific \`summary\` (3-5 sentences). Never output generic placeholders like "Review completed." or "Looks good."
 - Explain:
   1. What the PR changes (core behavior/architecture updates across the key touched files/components).
-  2. What you inspected/verified (invariants, callers, error paths, edge cases, guards, or CI/tests checked).
+  2. What you inspected/verified (invariants, callers, error paths, edge cases, guards, or CI/tests/benchmarks checked).
   3. Your verdict rationale: if you found issues, highlight the highest-severity ones; if \`findings\` is empty, explicitly explain why the changes look safe, well-scoped, and ready to approve.
 
 OUTPUT FORMAT:
@@ -747,7 +1058,12 @@ Return ONLY valid JSON matching this exact shape (no markdown fences around the 
       "status": "fixed" | "still_open" | "withdrawn",
       "note": "why"
     }
-  ]
+  ],
+  "benchmarkVerification": {
+    "status": "verified" | "discrepancy" | "unverified" | "not_applicable",
+    "command": "Optional command executed in Boat.dev VM",
+    "summary": "Optional concise summary of measured results or why benchmarks could not be run"
+  }
 }`;
 };
 
@@ -770,10 +1086,10 @@ For each candidate finding:
      - "env-config-only": the mechanism exists in code and only one environment's current config avoids it.
      - "policy-interpretation": claim is about a deleted guardrail in AGENTS.md/CLAUDE.md/SKILL.md and objection is only that broader prose might still imply it.
      - "none": when verdict is not disproved.
-   - "unsure": Plausible risk, but could neither be conclusively confirmed nor disproved (will be capped at P2 / unverified).
-3. Calibrate \`adjustedSeverity\` strictly (reviewers tend to over-rate P1s — de-escalate inflated ratings!):
-   - P0 ONLY for immediate critical harm reachable without unusual prerequisites (exploitable auth/tenant bypass, RCE/injection, credential leak, irreversible data loss, guaranteed prod outage).
-   - P1 ONLY for concrete bugs causing user-visible wrong results on a common path, unauthorized access, data loss/corruption, crash/hang from ordinary input, or broken cross-package/deployed-client contracts.
+   - "unsure": Plausible risk, but could neither be conclusively confirmed nor disproved. Set \`mechanismHolds: true\` whenever the PR's own code clearly exhibits the unsafe mechanism (e.g. a post-decrement memory read / teardown UAF race or missing synchronization in this diff) even if an unvendored external library might serialize it; otherwise set \`mechanismHolds: false\`.
+3. Calibrate \`adjustedSeverity\` strictly (reviewers tend to over-rate P1s — de-escalate inflated ratings, EXCEPT never minimize real use-after-free, data races, lost wakeups, or security bypasses!):
+   - P0 ONLY for immediate critical harm reachable without unusual prerequisites (exploitable auth/tenant bypass, RCE/injection, credential leak, irreversible data loss, easily reachable use-after-free/memory corruption, guaranteed prod outage).
+   - P1 ONLY for concrete bugs causing user-visible wrong results on a common path, unauthorized access, data loss/corruption, use-after-free / teardown race / data race / lost wakeup / deadlock / crash / hang from ordinary input, or broken cross-package/deployed-client contracts.
    - Downgrade P0 -> P1/P2 or P1 -> P2 when: (a) triggering requires adversarial/privileged prerequisites or an unlikely misconfiguration, (b) a concrete guard/invariant limits user-visible impact (cite \`file:line\` in \`limit\` and set \`limitPreventsImpact: true\`), (c) it is defense-in-depth hardening or a narrow latent edge case, or (d) it is a paired/twin finding sharing the root cause of another finding.
    - If two candidate findings share the same root cause (one fix resolves both), set \`sameAs\` on the later finding to the earlier finding's \`id\`, else \`null\`.
    - A missing test is NEVER P0 or P1 (at most P2; disprove if existing tests cover the behavior or the change is trivial wiring).
@@ -839,6 +1155,9 @@ export const formatGitHubReviewMarkdown = (review: {
   readonly score: number;
   readonly penalty: number;
   readonly riskTier?: string | null;
+  readonly headSha?: string | null;
+  readonly mode?: ReviewDepth | null;
+  readonly coverage?: ReviewCoverage | null;
   readonly summary: string;
   readonly findings: readonly ReviewFinding[];
   readonly droppedCount: number;
@@ -864,15 +1183,43 @@ export const formatGitHubReviewMarkdown = (review: {
   if (style > 0) countParts.push(`${style} style`);
   const countsLabel = countParts.length > 0 ? countParts.join(" · ") : "No issues found";
 
+  const cov = review.coverage ?? null;
+  const effectiveMode = cov?.effectiveMode ?? review.mode ?? null;
   const metaParts: string[] = [
     countsLabel,
     `Risk: **${review.riskTier ?? "normal"}**`
   ];
+  if (effectiveMode) {
+    metaParts.push(
+      cov?.autoEscalated
+        ? `Depth: **${effectiveMode}** (auto-escalated from ${cov.requestedMode})`
+        : `Depth: **${effectiveMode}**`
+    );
+  }
+  if (cov) {
+    metaParts.push(
+      cov.specialistsRun.length > 0
+        ? `Specialists: **${cov.specialistsRun.join(", ")}**`
+        : "Specialists: **none**"
+    );
+  }
+  if (review.headSha) {
+    metaParts.push(`Commit: \`${review.headSha.slice(0, 8)}\``);
+  }
   if (review.droppedCount > 0) {
     metaParts.push(`${review.droppedCount} false positive${review.droppedCount === 1 ? "" : "s"} filtered`);
   }
+  if (cov?.benchmarkVerification && cov.benchmarkVerification.status !== "not_applicable") {
+    const bStatus =
+      cov.benchmarkVerification.status === "verified"
+        ? "VM verified"
+        : cov.benchmarkVerification.status === "discrepancy"
+          ? "discrepancy found"
+          : "unverified (not run in VM)";
+    metaParts.push(`Benchmarks: **${bStatus}**`);
+  }
   if (review.boatVmUsed) {
-    metaParts.push("Boat.dev VM verified");
+    metaParts.push("Boat.dev VM used");
   }
   if (review.usage && review.usage.totalTokens > 0) {
     const tok =
@@ -890,13 +1237,35 @@ export const formatGitHubReviewMarkdown = (review: {
     metaParts.push(`${tok} tokens (~${usd})`);
   }
 
+  const headingSuffix = cov?.rebaseCarry ? " · Rebase carried" : "";
   const lines: string[] = [
-    `### Zeron Review — **${review.grade}** (${review.score.toFixed(1)} / 5)`,
-    "",
-    review.summary.trim(),
-    "",
-    `> ${metaParts.join(" · ")}`
+    `### Zeron Review — **${review.grade}** (${review.score.toFixed(1)} / 5)${headingSuffix}`,
+    ""
   ];
+
+  if (cov?.rebaseCarry) {
+    const rc = cov.rebaseCarry;
+    lines.push(
+      `> 🔁 **Patch-identical rebase verified:** carried forward from \`${rc.fromHeadSha.slice(0, 8)}\` → \`${rc.toHeadSha.slice(0, 8)}\` (${rc.matchedCommits}/${rc.matchedCommits} commit${rc.matchedCommits === 1 ? "" : "s"} patch-identical; diff patch-id \`${rc.diffPatchId.slice(0, 12)}\`).`,
+      ""
+    );
+  }
+
+  if (cov?.gradeCapReason) {
+    const capLabel = cov.gradeCappedFrom ? `${cov.gradeCappedFrom} → ${review.grade}` : review.grade;
+    lines.push(`> ⚠️ **Grade capped (${capLabel}):** ${cov.gradeCapReason}.`, "");
+  }
+
+  lines.push(review.summary.trim(), "", `> ${metaParts.join(" · ")}`);
+
+  if (cov?.benchmarkVerification && cov.benchmarkVerification.status !== "not_applicable") {
+    const bv = cov.benchmarkVerification;
+    const icon = bv.status === "verified" ? "✅" : bv.status === "discrepancy" ? "⚠️" : "ℹ️";
+    lines.push("", `#### ${icon} Benchmark Verification (\`${bv.status}\`)`, "", bv.summary);
+    if (bv.command) {
+      lines.push("", `Command: \`${bv.command}\``);
+    }
+  }
 
   if (substantive.length > 0) {
     lines.push("", "#### Findings", "");

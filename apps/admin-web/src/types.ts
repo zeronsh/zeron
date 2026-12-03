@@ -545,6 +545,46 @@ export interface BoatVmLogEntry {
   stderr: string;
 }
 
+export type SpecialistKind = "concurrency" | "security" | "performance" | "infra" | "cross-app";
+
+export interface BenchmarkVerificationSummary {
+  status: "verified" | "discrepancy" | "unverified" | "not_applicable";
+  claims: string[];
+  command?: string;
+  summary: string;
+}
+
+export interface RebaseCarryInfo {
+  fromReviewId: string;
+  fromHeadSha: string;
+  toHeadSha: string;
+  matchedCommits: number;
+  diffPatchId: string;
+  verifiedAt: number;
+}
+
+export interface ReviewCoverage {
+  requestedMode: ReviewDepth;
+  effectiveMode: ReviewDepth;
+  autoEscalated: boolean;
+  escalationReasons: string[];
+  triggeredSpecialists: SpecialistKind[];
+  specialistsRun: SpecialistKind[];
+  skippedSpecialists: SpecialistKind[];
+  verifierRan: boolean;
+  gradeCappedFrom?: string;
+  gradeCapReason?: string;
+  benchmarkVerification?: BenchmarkVerificationSummary;
+  rebaseCarry?: RebaseCarryInfo;
+}
+
+export interface CommitPatchFingerprint {
+  sha: string;
+  patchId: string;
+  subject: string;
+  fileCount: number;
+}
+
 export interface PrReviewRun {
   id: string;
   repo: string;
@@ -559,6 +599,11 @@ export interface PrReviewRun {
   provider: string;
   riskTier: string | null;
   specialists: string[];
+  coverage?: ReviewCoverage | null;
+  diffPatchId?: string | null;
+  commitPatchIds?: CommitPatchFingerprint[];
+  carriedFromReviewId?: string | null;
+  carriedFromHeadSha?: string | null;
   useBoatVm: boolean;
   boatSandboxId: string | null;
   boatVmStatus: string | null;

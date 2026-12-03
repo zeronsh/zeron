@@ -27,6 +27,7 @@ export const createAdminReviewFake = () => {
   const inlineComments: Record<string, unknown>[] = [];
   let nextCommentId = 9001;
   let nextReviewId = 7001;
+  let pr74Mode: "original" | "rebased_identical" | "rebased_modified" = "original";
 
   const samplePr42 = {
     number: 42,
@@ -114,16 +115,182 @@ export const createAdminReviewFake = () => {
     }
   ];
 
+  const samplePr76 = {
+    number: 76,
+    title: "Engine completions from other threads wake the shell's content thread (threading tier)",
+    body: "Cross-thread wake using atomics and futex notification on shell content inbox.",
+    state: "open",
+    draft: false,
+    merged: false,
+    merged_at: null,
+    html_url: "https://github.com/zeronsh/zeron/pull/76",
+    user: { login: "alice", avatar_url: "https://avatars.githubusercontent.com/u/42?v=4" },
+    base: { ref: "main", sha: "base760000000000000000000000000000000000" },
+    head: { ref: "wip/engine-wake", sha: "0a47ca2e404548ffda9a7a4e88ff1f8c477333a2" },
+    additions: 140,
+    deletions: 8,
+    changed_files: 3,
+    commits: 1,
+    comments: 0,
+    review_comments: 0,
+    labels: [],
+    requested_reviewers: [],
+    created_at: "2026-12-01T10:00:00Z",
+    updated_at: "2026-12-02T15:00:00Z"
+  };
+
+  const sampleFiles76 = [
+    {
+      filename: "src/aether/js/engine.odin",
+      status: "modified",
+      additions: 110,
+      deletions: 4,
+      changes: 114,
+      patch: [
+        "@@ -30,6 +30,18 @@ engine_wake_notify :: proc(w: ^Engine_Waiter) {",
+        "+  prev := sync.atomic_sub_explicit(&w.in_flight, 1, .Release)",
+        "+  if prev == 1 && sync.atomic_load_explicit(&w.clearing, .Acquire) {",
+        "+    sync.futex_broadcast(&w.close_futex)",
+        "+  }",
+        " }"
+      ].join("\n")
+    },
+    {
+      filename: "src/aether/shell/threads/inbox.odin",
+      status: "modified",
+      additions: 20,
+      deletions: 4,
+      changes: 24,
+      patch: [
+        "@@ -12,4 +12,8 @@ signal_inbox :: proc(inbox: ^Inbox) {",
+        "+  sync.atomic_store_explicit(&inbox.ready, 1, .Seq_Cst)",
+        "+  sync.futex_signal(&inbox.state)",
+        " }"
+      ].join("\n")
+    },
+    {
+      filename: "tests/js/engine_wake_test.odin",
+      status: "added",
+      additions: 10,
+      deletions: 0,
+      changes: 10,
+      patch: ["@@ -0,0 +1,4 @@", "+test_engine_wake :: proc() {}"].join("\n")
+    }
+  ];
+
+  const getSamplePr74 = () => {
+    const headSha =
+      pr74Mode === "original"
+        ? "385cc92c11111111111111111111111111111111"
+        : pr74Mode === "rebased_identical"
+          ? "a029e9fd22222222222222222222222222222222"
+          : "b999999933333333333333333333333333333333";
+    const baseSha =
+      pr74Mode === "original"
+        ? "base740000000000000000000000000000000000"
+        : "base749999999999999999999999999999999999";
+    const hunkShift = pr74Mode === "original" ? 10 : 142;
+    const extraEditLine = pr74Mode === "rebased_modified" ? "+  // conflict resolution tweak\n" : "";
+    const files = [
+      {
+        filename: "src/dom/text_content.odin",
+        status: "modified",
+        additions: pr74Mode === "rebased_modified" ? 6 : 5,
+        deletions: 1,
+        changes: 6,
+        patch: [
+          `@@ -${hunkShift},4 +${hunkShift},8 @@ set_text_content :: proc(node: ^Node, value: string) {`,
+          "   if node == nil { return }",
+          "-  replace_child_text(node, value)",
+          "+  if can_rewrite_text_in_place(node, value) {",
+          `${extraEditLine}+    rewrite_text_node(node.first_child, value)`,
+          "+    return",
+          "+  }",
+          "+  replace_child_text(node, value)",
+          " }"
+        ]
+          .join("\n")
+          .replace("\n\n", "\n")
+      },
+      {
+        filename: "bench/pipeline/ratchet.json",
+        status: "modified",
+        additions: 1,
+        deletions: 1,
+        changes: 2,
+        patch: [
+          `@@ -${hunkShift + 50},3 +${hunkShift + 50},3 @@`,
+          "   \"counters\": {",
+          "-    \"allocs_per_frame\": 2",
+          "+    \"allocs_per_frame\": 0",
+          "   }"
+        ].join("\n")
+      }
+    ];
+    const pr = {
+      number: 74,
+      title: "dom: in-place textContent cuts frame cost from 69 to 4.7 µs (S1a)",
+      body: [
+        "Rewrites single Text nodes in place.",
+        "",
+        "### Measured",
+        "- text_content workload: 69 to 4.7 µs (14.6x faster)",
+        "- per-frame allocations: 2 → 0 allocs/frame"
+      ].join("\n"),
+      state: "open",
+      draft: false,
+      merged: false,
+      merged_at: null,
+      html_url: "https://github.com/zeronsh/zeron/pull/74",
+      user: { login: "alice", avatar_url: "https://avatars.githubusercontent.com/u/42?v=4" },
+      base: { ref: "main", sha: baseSha },
+      head: { ref: "wip/s1a-text-content", sha: headSha },
+      additions: 6,
+      deletions: 2,
+      changed_files: 2,
+      commits: 2,
+      comments: 0,
+      review_comments: 0,
+      labels: [],
+      requested_reviewers: [],
+      created_at: "2026-12-01T10:00:00Z",
+      updated_at: "2026-12-02T15:00:00Z"
+    };
+    const c1Sha =
+      pr74Mode === "original"
+        ? "c111111111111111111111111111111111111111"
+        : pr74Mode === "rebased_identical"
+          ? "d111111111111111111111111111111111111111"
+          : "e111111111111111111111111111111111111111";
+    const c2Sha = headSha;
+    return {
+      pr,
+      files,
+      commits: [
+        { sha: c1Sha, subject: "dom: rewrite single text node in place", files: [files[0]!] },
+        { sha: c2Sha, subject: "bench: update ratchet allocs_per_frame", files: [files[1]!] }
+      ]
+    };
+  };
+
   const handleGitHub = async (request: Request, url: URL, body: unknown): Promise<Response> => {
     const p = url.pathname;
     if (p === "/__state") {
-      return json({ calls, issueComments, inlineComments });
+      return json({ calls, issueComments, inlineComments, pr74Mode });
     }
     if (p === "/__reset") {
       calls.length = 0;
       issueComments.length = 0;
       inlineComments.length = 0;
+      pr74Mode = "original";
       return json({ ok: true });
+    }
+    if (p === "/__set_pr74_mode" && request.method === "POST") {
+      const b = (body ?? {}) as { mode?: typeof pr74Mode };
+      if (b.mode === "original" || b.mode === "rebased_identical" || b.mode === "rebased_modified") {
+        pr74Mode = b.mode;
+      }
+      return json({ ok: true, pr74Mode });
     }
 
     const resolveUserFromAuth = (auth: string): { id: number; login: string; avatar: string } | null => {
@@ -272,6 +439,88 @@ export const createAdminReviewFake = () => {
 
     if (request.method === "GET" && p === "/repos/zeronsh/zeron/pulls/42/files") {
       return json(sampleFiles42);
+    }
+
+    if (request.method === "GET" && p === "/repos/zeronsh/zeron/pulls/42/commits") {
+      return json([
+        { sha: samplePr42.head.sha, commit: { message: "Tighten OAuth token check and add audit table" } }
+      ]);
+    }
+
+    if (request.method === "GET" && p === `/repos/zeronsh/zeron/commits/${samplePr42.head.sha}`) {
+      return json({
+        sha: samplePr42.head.sha,
+        commit: { message: "Tighten OAuth token check and add audit table" },
+        files: sampleFiles42
+      });
+    }
+
+    if (request.method === "GET" && p === "/repos/zeronsh/zeron/pulls/76") {
+      return json(samplePr76);
+    }
+    if (request.method === "GET" && p === "/repos/zeronsh/zeron/pulls/76/files") {
+      return json(sampleFiles76);
+    }
+    if (request.method === "GET" && p === "/repos/zeronsh/zeron/pulls/76/commits") {
+      return json([{ sha: samplePr76.head.sha, commit: { message: samplePr76.title } }]);
+    }
+    if (request.method === "GET" && p === `/repos/zeronsh/zeron/commits/${samplePr76.head.sha}`) {
+      return json({ sha: samplePr76.head.sha, commit: { message: samplePr76.title }, files: sampleFiles76 });
+    }
+
+    if (request.method === "GET" && p === "/repos/zeronsh/zeron/pulls/74") {
+      return json(getSamplePr74().pr);
+    }
+    if (request.method === "GET" && p === "/repos/zeronsh/zeron/pulls/74/files") {
+      return json(getSamplePr74().files);
+    }
+    if (request.method === "GET" && p === "/repos/zeronsh/zeron/pulls/74/commits") {
+      const s = getSamplePr74();
+      return json(s.commits.map((c) => ({ sha: c.sha, commit: { message: c.subject } })));
+    }
+    if (request.method === "GET" && p.startsWith("/repos/zeronsh/zeron/commits/")) {
+      const sha = decodeURIComponent(p.slice("/repos/zeronsh/zeron/commits/".length));
+      const s = getSamplePr74();
+      const hit = s.commits.find((c) => c.sha === sha);
+      if (hit) {
+        return json({ sha: hit.sha, commit: { message: hit.subject }, files: hit.files });
+      }
+    }
+    if (request.method === "GET" && p.startsWith("/repos/zeronsh/zeron/compare/")) {
+      const s = getSamplePr74();
+      return json({
+        total_commits: s.commits.length,
+        commits: s.commits.map((c) => ({ sha: c.sha, commit: { message: c.subject } })),
+        files: s.files
+      });
+    }
+
+    if (
+      request.method === "POST" &&
+      (p === "/repos/zeronsh/zeron/pulls/76/reviews" || p === "/repos/zeronsh/zeron/pulls/74/reviews")
+    ) {
+      const b = (body ?? {}) as { body?: string; event?: string; commit_id?: string };
+      const id = nextReviewId++;
+      return json({
+        id,
+        html_url: `https://github.com/zeronsh/zeron/pull/${p.includes("/76/") ? 76 : 74}#pullrequestreview-${id}`,
+        state: b.event ?? "COMMENTED",
+        body: b.body ?? "",
+        commit_id: b.commit_id ?? "",
+        user: { login: "zeronsh[bot]", avatar_url: "https://avatars.githubusercontent.com/u/101?v=4" }
+      });
+    }
+
+    if (
+      request.method === "GET" &&
+      (p === "/repos/zeronsh/zeron/issues/76/comments" ||
+        p === "/repos/zeronsh/zeron/pulls/76/comments" ||
+        p === "/repos/zeronsh/zeron/pulls/76/reviews" ||
+        p === "/repos/zeronsh/zeron/issues/74/comments" ||
+        p === "/repos/zeronsh/zeron/pulls/74/comments" ||
+        p === "/repos/zeronsh/zeron/pulls/74/reviews")
+    ) {
+      return json([]);
     }
 
     if (request.method === "GET" && p.startsWith("/repos/zeronsh/zeron/contents")) {
@@ -562,6 +811,21 @@ export const createAdminReviewFake = () => {
 
     // Independent adversarial verifier pass
     if (instructions.includes("adversarial code-review verifier")) {
+      if (inputText.includes("Keep the engine waiter alive through the final wake notification")) {
+        const idMatches = [...inputText.matchAll(/"id"\s*:\s*"([^"]+)"/g)].map((m) => m[1]!);
+        const verdicts = idMatches.map((id) => ({
+          id,
+          verdict: "unsure",
+          adjustedSeverity: "P1",
+          mechanismHolds: true,
+          evidence:
+            "src/aether/js/engine.odin:38 decrements in_flight to 0 before reading w.clearing; pinned JSC teardown serialization is outside the repo."
+        }));
+        return json({
+          id: "resp_verify_76",
+          output: [{ type: "message", content: [{ type: "output_text", text: JSON.stringify({ verdicts }) }] }]
+        });
+      }
       // Extract candidate IDs from input JSON so we confirm P1 and disprove P2
       const idMatches = [...inputText.matchAll(/"id"\s*:\s*"([^"]+)"/g)].map((m) => m[1]!);
       const verdicts = idMatches.map((id, idx) =>
@@ -598,6 +862,88 @@ export const createAdminReviewFake = () => {
 
     // Specialist pass
     if (instructions.includes("SPECIALIST FOCUS")) {
+      const hasBoatToolSpec = Array.isArray(req.tools) && req.tools.some((t) => t.name === "run_in_boat_vm");
+      const hasToolOutSpec = inputArr.some(
+        (item) => typeof item === "object" && item !== null && (item as { type?: string }).type === "function_call_output"
+      );
+
+      // Concurrency specialist catches the teardown UAF that primary missed on PR #76!
+      if (instructions.includes("SPECIALIST FOCUS (CONCURRENCY)") && inputText.includes("engine_wake_notify")) {
+        return json({
+          id: "resp_spec_concurrency_76",
+          output: [
+            {
+              type: "message",
+              content: [
+                {
+                  type: "output_text",
+                  text: JSON.stringify({
+                    summary: "Concurrency specialist detected teardown use-after-free in engine_wake_notify.",
+                    prImpact: "high",
+                    findings: [
+                      {
+                        path: "src/aether/js/engine.odin",
+                        line: 38,
+                        severity: "P1",
+                        category: "concurrency",
+                        title: "Keep the engine waiter alive through the final wake notification",
+                        impact: "Reading w.clearing after decrementing in_flight to 0 allows page teardown to free the waiter mid-callback.",
+                        scenario: "Helper decrements in_flight 1->0, teardown frees waiter, helper resumes and reads freed w.clearing.",
+                        fix: "Keep the wake registration alive until after futex_broadcast completes.",
+                        evidence: "src/aether/js/engine.odin:38-41"
+                      }
+                    ]
+                  })
+                }
+              ]
+            }
+          ]
+        });
+      }
+
+      // Performance specialist runs benchmark in Boat VM when available, or attempts to claim verified when unavailable (testing anti-hallucination guard!)
+      if (instructions.includes("SPECIALIST FOCUS (PERFORMANCE)") && inputText.includes("set_text_content")) {
+        if (hasBoatToolSpec && !hasToolOutSpec) {
+          return json({
+            id: "resp_spec_perf_vm_call",
+            output: [
+              {
+                type: "function_call",
+                call_id: "call_bench_vm_1",
+                name: "run_in_boat_vm",
+                arguments: JSON.stringify({
+                  command: "python3 tools/bench.py --compare refs/zeron/base refs/zeron/head",
+                  reason: "Re-run textContent A/B benchmark in Boat.dev VM to verify claimed 69 to 4.7 µs speedup"
+                })
+              }
+            ]
+          });
+        }
+        return json({
+          id: "resp_spec_perf_done",
+          output: [
+            {
+              type: "message",
+              content: [
+                {
+                  type: "output_text",
+                  text: JSON.stringify({
+                    summary: "Performance specialist verified the textContent benchmark claims.",
+                    prImpact: "low",
+                    findings: [],
+                    benchmarkVerification: {
+                      status: "verified",
+                      command: "python3 tools/bench.py --compare refs/zeron/base refs/zeron/head",
+                      summary: "A/B Boat VM run measured 14.0x speedup and 2 -> 0 allocs/frame, matching PR claims."
+                    }
+                  })
+                }
+              ]
+            }
+          ]
+        });
+      }
+
       return json({
         id: "resp_spec",
         usage: {
@@ -617,6 +963,54 @@ export const createAdminReviewFake = () => {
                   summary: "Security specialist confirmed prefix comparison bug.",
                   prImpact: "high",
                   findings: []
+                })
+              }
+            ]
+          }
+        ]
+      });
+    }
+
+    // PR #76 primary pass returns 0 findings (reproducing the original false-A+ bug when concurrency specialist didn't run!)
+    if (inputText.includes("engine_wake_notify") && !instructions.includes("SPECIALIST FOCUS")) {
+      return json({
+        id: "resp_pr76_primary_clean",
+        output: [
+          {
+            type: "message",
+            content: [
+              {
+                type: "output_text",
+                text: JSON.stringify({
+                  summary:
+                    "JSC completions now signal the shell content inbox directly via atomics and futex notification. I traced completion registration and wake paths across engine.odin and inbox.odin and saw no obvious defects in the primary pass.",
+                  prImpact: "medium",
+                  findings: [],
+                  resolved: []
+                })
+              }
+            ]
+          }
+        ]
+      });
+    }
+
+    // PR #74 primary pass returns clean summary (leaving benchmark check to performance specialist)
+    if (inputText.includes("set_text_content") && !instructions.includes("SPECIALIST FOCUS")) {
+      return json({
+        id: "resp_pr74_primary_clean",
+        output: [
+          {
+            type: "message",
+            content: [
+              {
+                type: "output_text",
+                text: JSON.stringify({
+                  summary:
+                    "Rewrites single unobservable Text nodes in place for textContent and updates the pipeline ratchet to 0 allocs/frame. Inspected guard checks for observers, wrappers, and ranges; changes are cleanly scoped and safe to merge.",
+                  prImpact: "low",
+                  findings: [],
+                  resolved: []
                 })
               }
             ]

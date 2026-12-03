@@ -6,6 +6,7 @@ import prReviewsMigrationSql from "../../migrations/0003_pr_reviews.sql?raw";
 import prReviewUsageMigrationSql from "../../migrations/0005_pr_review_usage.sql?raw";
 import verifiedReposMigrationSql from "../../migrations/0006_verified_repos.sql?raw";
 import chatgptPoolMigrationSql from "../../migrations/0007_chatgpt_pool.sql?raw";
+import reviewCoverageRebaseMigrationSql from "../../migrations/0008_pr_review_coverage_and_rebase.sql?raw";
 import {
   recordChatGptAccountUsage,
   resolveAdminLlmPool
@@ -20,6 +21,7 @@ import {
 import {
   capP2Findings,
   classifyPrRisk,
+  extractPerformanceClaims,
   foldOffDiffP2,
   formatGitHubReviewMarkdown,
   gradeFindings,
@@ -27,8 +29,10 @@ import {
   parseIntentManifest,
   settleFinding,
   trimDiffForPrompt,
+  type ReviewCoverage,
   type ReviewFinding
 } from "../../src/pr-review-grade";
+import { computeFilesPatchId, verifyPatchIdenticalRebase } from "../../src/pr-review-rebase";
 
 const applySql = async (db: D1Database, sql: string) => {
   const statements: string[] = [];
@@ -125,6 +129,7 @@ describe("PR Review Dashboard, Settings, ChatGPT & GitHub Connections, PrReviewe
     await applySql(env.ERRORS_DB, prReviewUsageMigrationSql);
     await applySql(env.ERRORS_DB, verifiedReposMigrationSql);
     await applySql(env.ERRORS_DB, chatgptPoolMigrationSql);
+    await applySql(env.ERRORS_DB, reviewCoverageRebaseMigrationSql);
   });
 
   beforeEach(async () => {
@@ -2377,6 +2382,398 @@ describe("PR Review Dashboard, Settings, ChatGPT & GitHub Connections, PrReviewe
     expect(afterRemove.connection.connected).toBe(true);
     expect(afterRemove.connection.accounts.map((a) => a.id)).not.toContain(bobId);
     expect(afterRemove.connection.accounts).toHaveLength(2);
+  });
+
+  it("auto-escalates threading/atomics diffs to deep concurrency review, prevents false A+, and retains UAF P1 on unsure+mechanismHolds", async () => {
+    const customEnv = makeEnv();
+
+    // 1. Content-aware risk detection catches Odin atomics/futex/threads even when filenames are engine.odin/inbox.odin
+    const risk76 = classifyPrRisk(
+      [
+        {
+          filename: "src/aether/js/engine.odin",
+          status: "modified",
+          additions: 110,
+          deletions: 4,
+          patch: "@@ -30,6 +30,18 @@\n+  prev := sync.atomic_sub_explicit(&w.in_flight, 1, .Release)\n+  sync.futex_broadcast(&w.close_futex)"
+        },
+        {
+          filename: "src/aether/shell/threads/inbox.odin",
+          status: "modified",
+          additions: 20,
+          deletions: 4,
+          patch: "@@ -12,4 +12,8 @@\n+  sync.atomic_store_explicit(&inbox.ready, 1, .Seq_Cst)"
+        }
+      ],
+      {
+        additions: 130,
+        deletions: 8,
+        title: "Engine completions from other threads wake the shell's content thread"
+      }
+    );
+    expect(risk76.tier).toBe("high");
+    expect(risk76.autoDeep).toBe(true);
+    expect(risk76.specialists[0]).toBe("concurrency");
+
+    // 2. Coverage-aware grade caps prevent false A+ whenever required specialists are skipped or quick mode is used
+    const missingConcurrency = gradeFindings([], {
+      effectiveMode: "full",
+      riskTier: "high",
+      hasRuntimeChanges: true,
+      triggeredSpecialists: ["concurrency"],
+      specialistsRun: [],
+      verifierRan: true
+    });
+    expect(missingConcurrency.grade).toBe("B+");
+    expect(missingConcurrency.score).toBe(4);
+    expect(missingConcurrency.cappedFrom).toBe("A+");
+    expect(missingConcurrency.capReason).toContain("concurrency");
+
+    const quickRuntime = gradeFindings([], {
+      effectiveMode: "quick",
+      riskTier: "normal",
+      hasRuntimeChanges: true,
+      triggeredSpecialists: [],
+      specialistsRun: [],
+      verifierRan: false
+    });
+    expect(quickRuntime.grade).toBe("A-");
+    expect(quickRuntime.cappedFrom).toBe("A+");
+
+    const fullCoverageDeep = gradeFindings([], {
+      effectiveMode: "deep",
+      riskTier: "high",
+      hasRuntimeChanges: true,
+      triggeredSpecialists: ["concurrency"],
+      specialistsRun: ["concurrency"],
+      verifierRan: true
+    });
+    expect(fullCoverageDeep.grade).toBe("A+");
+    expect(fullCoverageDeep.score).toBe(5);
+    expect(fullCoverageDeep.cappedFrom).toBeUndefined();
+
+    // 3. UAF / concurrency P1 with mechanismHolds=true + verifier unsure stays P1 (unverified) instead of hiding as P2
+    const uafSettled = settleFinding(
+      {
+        id: "f_1",
+        path: "src/aether/js/engine.odin",
+        line: 38,
+        severity: "P1",
+        category: "concurrency",
+        title: "Keep the engine waiter alive through the final wake notification",
+        impact: "Teardown use-after-free",
+        scenario: "Helper reads w.clearing after decrementing in_flight to 0",
+        fix: "Drain callback before freeing waiter",
+        evidence: "src/aether/js/engine.odin:38",
+        verified: false
+      },
+      {
+        verdict: "unsure",
+        mechanismHolds: true,
+        evidence: "in_flight drops to 0 before final load; external JSC teardown serialization unverified"
+      }
+    );
+    expect(uafSettled.kind).toBe("post");
+    if (uafSettled.kind === "post") {
+      expect(uafSettled.finding.severity).toBe("P1");
+      expect(uafSettled.finding.verified).toBe(false);
+    }
+
+    // 4. End-to-end DO test: triggering PR #76 with default mode='full' auto-escalates to 'deep',
+    //    runs the concurrency specialist, catches the teardown UAF, and NEVER emits a false A+!
+    await callAdmin(
+      "https://admin.zeron.sh/api/connections/chatgpt/api-key",
+      {
+        method: "POST",
+        headers: authHeaders({ "content-type": "application/json" }),
+        body: JSON.stringify({ apiKey: "sk-test-concurrency-key-1234567890" })
+      },
+      customEnv
+    );
+
+    const triggerDeep = await callAdmin(
+      "https://admin.zeron.sh/api/prs/zeronsh/zeron/76/reviews",
+      {
+        method: "POST",
+        headers: authHeaders({ "content-type": "application/json" }),
+        body: JSON.stringify({ mode: "full", enableSpecialists: true, useBoatVm: false, autoPostReviews: true })
+      },
+      customEnv
+    );
+    expect(triggerDeep.status).toBe(202);
+    const { review: deepStart } = (await triggerDeep.json()) as { review: { id: string } };
+
+    let deepDone: {
+      status: string;
+      mode: string;
+      riskTier: string | null;
+      grade: string | null;
+      specialists: string[];
+      coverage: ReviewCoverage | null;
+      findings: ReviewFinding[];
+      errorMessage: string | null;
+    } | null = null;
+    for (let i = 0; i < 60; i++) {
+      const r = await callAdmin(
+        `https://admin.zeron.sh/api/prs/zeronsh/zeron/76/reviews/${deepStart.id}`,
+        { headers: authHeaders() },
+        customEnv
+      );
+      const b = (await r.json()) as { review: typeof deepDone };
+      deepDone = b.review;
+      if (deepDone && ["completed", "failed", "canceled"].includes(deepDone.status)) break;
+      await new Promise((res) => setTimeout(res, 50));
+    }
+
+    expect(deepDone?.errorMessage).toBeNull();
+    expect(deepDone?.status).toBe("completed");
+    expect(deepDone?.mode).toBe("deep");
+    expect(deepDone?.riskTier).toBe("high");
+    expect(deepDone?.coverage?.autoEscalated).toBe(true);
+    expect(deepDone?.coverage?.requestedMode).toBe("full");
+    expect(deepDone?.coverage?.effectiveMode).toBe("deep");
+    expect(deepDone?.specialists).toContain("concurrency");
+    expect(deepDone?.coverage?.specialistsRun).toContain("concurrency");
+    expect(deepDone?.findings.length).toBe(1);
+    expect(deepDone?.findings[0]?.severity).toBe("P1");
+    expect(deepDone?.findings[0]?.specialist).toBe("concurrency");
+    expect(deepDone?.grade).not.toBe("A+");
+
+    // 5. If specialists are explicitly disabled on PR #76, 0 primary findings MUST be capped to B+ (never false A+)
+    const triggerNoSpec = await callAdmin(
+      "https://admin.zeron.sh/api/prs/zeronsh/zeron/76/reviews",
+      {
+        method: "POST",
+        headers: authHeaders({ "content-type": "application/json" }),
+        body: JSON.stringify({
+          mode: "full",
+          enableSpecialists: false,
+          useBoatVm: false,
+          autoPostReviews: true,
+          force: true
+        })
+      },
+      customEnv
+    );
+    expect(triggerNoSpec.status).toBe(202);
+    const { review: noSpecStart } = (await triggerNoSpec.json()) as { review: { id: string } };
+
+    let noSpecDone: typeof deepDone = null;
+    for (let i = 0; i < 60; i++) {
+      const r = await callAdmin(
+        `https://admin.zeron.sh/api/prs/zeronsh/zeron/76/reviews/${noSpecStart.id}`,
+        { headers: authHeaders() },
+        customEnv
+      );
+      const b = (await r.json()) as { review: typeof noSpecDone };
+      noSpecDone = b.review;
+      if (noSpecDone && ["completed", "failed", "canceled"].includes(noSpecDone.status)) break;
+      await new Promise((res) => setTimeout(res, 50));
+    }
+
+    expect(noSpecDone?.status).toBe("completed");
+    expect(noSpecDone?.findings).toHaveLength(0);
+    expect(noSpecDone?.grade).toBe("B+");
+    expect(noSpecDone?.coverage?.gradeCappedFrom).toBe("A+");
+    expect(noSpecDone?.coverage?.skippedSpecialists).toContain("concurrency");
+
+    const ghStateRes = await fetch("https://api.github.com/__state");
+    const ghState = (await ghStateRes.json()) as {
+      calls: { method: string; path: string; body?: { body?: string } }[];
+    };
+    const postedReviews = ghState.calls.filter((c) => c.method === "POST" && c.path === "/repos/zeronsh/zeron/pulls/76/reviews");
+    expect(postedReviews.some((c) => c.body?.body?.includes("Grade capped (A+ → B+)"))).toBe(true);
+    expect(postedReviews.some((c) => c.body?.body?.includes("Specialists: **none**"))).toBe(true);
+  });
+
+  it("verifies benchmarks in Boat VM, blocks hallucinated VM verification, and carries reviews across patch-identical rebases only", async () => {
+    const customEnv = makeEnv();
+
+    // 1. Pure patch-ID tests: shifted hunk line numbers match; 1-line edit or omitted patch fails closed
+    const patchOrig = "@@ -10,4 +10,5 @@\n a\n-old\n+new\n b";
+    const patchShifted = "@@ -142,4 +142,5 @@\n a\n-old\n+new\n b";
+    const patchModified = "@@ -142,4 +142,6 @@\n a\n-old\n+new\n+extra\n b";
+
+    const idOrig = await computeFilesPatchId([{ filename: "x.odin", status: "modified", additions: 1, deletions: 1, patch: patchOrig }]);
+    const idShifted = await computeFilesPatchId([{ filename: "x.odin", status: "modified", additions: 1, deletions: 1, patch: patchShifted }]);
+    const idModified = await computeFilesPatchId([{ filename: "x.odin", status: "modified", additions: 2, deletions: 1, patch: patchModified }]);
+    const idOmitted = await computeFilesPatchId([{ filename: "bin.png", status: "modified", additions: 1, deletions: 1 }]);
+
+    expect(idOrig).toBeTruthy();
+    expect(idShifted).toBe(idOrig);
+    expect(idModified).not.toBe(idOrig);
+    expect(idOmitted).toBeNull();
+
+    expect(
+      verifyPatchIdenticalRebase(
+        { diffPatchId: idOrig, commitPatchIds: [{ sha: "aaa", patchId: idOrig!, subject: "s1", fileCount: 1 }] },
+        { diffPatchId: idShifted, commitPatchIds: [{ sha: "bbb", patchId: idShifted!, subject: "s1", fileCount: 1 }] }
+      )
+    ).toEqual({ identical: true, matchedCommits: 1, diffPatchId: idShifted! });
+
+    expect(
+      verifyPatchIdenticalRebase(
+        { diffPatchId: idOrig, commitPatchIds: [{ sha: "aaa", patchId: idOrig!, subject: "s1", fileCount: 1 }] },
+        { diffPatchId: idModified, commitPatchIds: [{ sha: "ccc", patchId: idModified!, subject: "s1", fileCount: 1 }] }
+      ).identical
+    ).toBe(false);
+
+    // 2. Performance claim extraction detects "69 to 4.7 µs" and ratchet.json
+    const perfClaims = extractPerformanceClaims(
+      "dom: in-place textContent cuts frame cost from 69 to 4.7 µs",
+      "### Measured\n- counters: 2 → 0 allocs/frame"
+    );
+    expect(perfClaims.length).toBeGreaterThanOrEqual(2);
+
+    await callAdmin(
+      "https://admin.zeron.sh/api/connections/chatgpt/api-key",
+      {
+        method: "POST",
+        headers: authHeaders({ "content-type": "application/json" }),
+        body: JSON.stringify({ apiKey: "sk-test-perf-rebase-key-1234567890" })
+      },
+      customEnv
+    );
+
+    // 3. Anti-hallucination test: run PR #74 with useBoatVm=false -> model tries to claim "verified", harness downgrades to "unverified"
+    const noVmTrigger = await callAdmin(
+      "https://admin.zeron.sh/api/prs/zeronsh/zeron/74/reviews",
+      {
+        method: "POST",
+        headers: authHeaders({ "content-type": "application/json" }),
+        body: JSON.stringify({ mode: "full", enableSpecialists: true, useBoatVm: false, autoPostReviews: false })
+      },
+      customEnv
+    );
+    expect(noVmTrigger.status).toBe(202);
+    const { review: noVmStart } = (await noVmTrigger.json()) as { review: { id: string } };
+    let noVmDone: {
+      status: string;
+      coverage: ReviewCoverage | null;
+      errorMessage: string | null;
+    } | null = null;
+    for (let i = 0; i < 60; i++) {
+      const r = await callAdmin(
+        `https://admin.zeron.sh/api/prs/zeronsh/zeron/74/reviews/${noVmStart.id}`,
+        { headers: authHeaders() },
+        customEnv
+      );
+      const b = (await r.json()) as { review: typeof noVmDone };
+      noVmDone = b.review;
+      if (noVmDone && ["completed", "failed", "canceled"].includes(noVmDone.status)) break;
+      await new Promise((res) => setTimeout(res, 50));
+    }
+    expect(noVmDone?.status).toBe("completed");
+    expect(noVmDone?.coverage?.specialistsRun).toContain("performance");
+    expect(noVmDone?.coverage?.benchmarkVerification?.status).toBe("unverified");
+
+    // 4. Full Boat VM benchmark run on PR #74 @ 385cc92c: performance specialist actually runs python3 tools/bench.py in Boat VM
+    const vmTrigger = await callAdmin(
+      "https://admin.zeron.sh/api/prs/zeronsh/zeron/74/reviews",
+      {
+        method: "POST",
+        headers: authHeaders({ "content-type": "application/json" }),
+        body: JSON.stringify({
+          mode: "full",
+          enableSpecialists: true,
+          useBoatVm: true,
+          autoPostReviews: true,
+          force: true
+        })
+      },
+      customEnv
+    );
+    expect(vmTrigger.status).toBe(202);
+    const { review: vmStart } = (await vmTrigger.json()) as { review: { id: string } };
+    let vmDone: {
+      id: string;
+      status: string;
+      headSha: string;
+      grade: string | null;
+      diffPatchId: string | null;
+      commitPatchIds: { sha: string; patchId: string }[];
+      coverage: ReviewCoverage | null;
+      boatLogs: { command: string }[];
+      errorMessage: string | null;
+    } | null = null;
+    for (let i = 0; i < 60; i++) {
+      const r = await callAdmin(
+        `https://admin.zeron.sh/api/prs/zeronsh/zeron/74/reviews/${vmStart.id}`,
+        { headers: authHeaders() },
+        customEnv
+      );
+      const b = (await r.json()) as { review: typeof vmDone };
+      vmDone = b.review;
+      if (vmDone && ["completed", "failed", "canceled"].includes(vmDone.status)) break;
+      await new Promise((res) => setTimeout(res, 50));
+    }
+    expect(vmDone?.errorMessage).toBeNull();
+    expect(vmDone?.status).toBe("completed");
+    expect(vmDone?.headSha).toMatch(/^385cc92c/);
+    expect(vmDone?.grade).toBe("A+");
+    expect(vmDone?.diffPatchId).toBeTruthy();
+    expect(vmDone?.commitPatchIds).toHaveLength(2);
+    expect(vmDone?.boatLogs.some((l) => l.command.includes("tools/bench.py"))).toBe(true);
+    expect(vmDone?.coverage?.benchmarkVerification?.status).toBe("verified");
+
+    // 5. Rebase PR #74 cleanly from 385cc92c -> a029e9fd (shifted hunk line numbers, identical commit patches)
+    await fetch("https://api.github.com/__set_pr74_mode", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ mode: "rebased_identical" })
+    });
+
+    // Triggering review without force=true carries immediately with HTTP 200 and $0.00 LLM cost!
+    const carryTrigger = await callAdmin(
+      "https://admin.zeron.sh/api/prs/zeronsh/zeron/74/reviews",
+      {
+        method: "POST",
+        headers: authHeaders({ "content-type": "application/json" }),
+        body: JSON.stringify({ mode: "full", autoPostReviews: true })
+      },
+      customEnv
+    );
+    expect(carryTrigger.status).toBe(200);
+    const carriedBody = (await carryTrigger.json()) as {
+      ok: boolean;
+      carried?: boolean;
+      review: {
+        id: string;
+        status: string;
+        headSha: string;
+        grade: string;
+        carriedFromReviewId: string | null;
+        carriedFromHeadSha: string | null;
+        coverage: ReviewCoverage | null;
+        usage: { totalTokens: number; estimatedCostUsd: number };
+      };
+    };
+    expect(carriedBody.carried).toBe(true);
+    expect(carriedBody.review.status).toBe("completed");
+    expect(carriedBody.review.headSha).toMatch(/^a029e9fd/);
+    expect(carriedBody.review.grade).toBe("A+");
+    expect(carriedBody.review.carriedFromReviewId).toBe(vmDone?.id);
+    expect(carriedBody.review.carriedFromHeadSha).toMatch(/^385cc92c/);
+    expect(carriedBody.review.coverage?.rebaseCarry?.matchedCommits).toBe(2);
+    expect(carriedBody.review.usage.totalTokens).toBe(0);
+    expect(carriedBody.review.usage.estimatedCostUsd).toBe(0);
+
+    // 6. Now modify 1 line during a rebase (a029e9fd -> b9999999) -> carry_pr_review MCP tool MUST refuse to carry!
+    await fetch("https://api.github.com/__set_pr74_mode", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ mode: "rebased_modified" })
+    });
+
+    const mcpCarryRefused = await mcpCall(customEnv, "carry_pr_review", {
+      repo: "zeronsh/zeron",
+      prNumber: 74,
+      autoPostReviews: false
+    });
+    expect(mcpCarryRefused.result?.isError).not.toBe(true);
+    const refusedData = mcpCarryRefused.result?.structuredContent as { carried: boolean; reason?: string };
+    expect(refusedData.carried).toBe(false);
+    expect(refusedData.reason).toContain("changed");
   });
 });
 

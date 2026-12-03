@@ -602,6 +602,7 @@ describe("admin.zeron.sh MCP server + WorkOS OAuth 2.1", () => {
       "sync_pull_requests",
       "get_pull_request",
       "trigger_pr_review",
+      "carry_pr_review",
       "get_pr_review",
       "list_pr_reviews",
       "post_pr_comment",
