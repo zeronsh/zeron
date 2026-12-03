@@ -13,6 +13,7 @@
 --   settings_stub.open_account     a way in to `settings/account` (a link)
 --   settings_stub.member_joins     someone accepts an invitation
 --   settings_stub.refuse_next      the next change is refused ("refused")
+--   settings_stub_refuse_word      what the next refusal says ("refused")
 --   settings_stub.not_admin        you're a member, not an admin, from now on
 --   settings_stub.signed_in_again  the browser sign-in a delete waits on lands
 
@@ -25,6 +26,9 @@ local M = {}
 local calls = ui.state("settings_stub_calls", {} :: { string })
 local voice = ui.state("settings_stub_voice", { cohere = "absent", supported = true } :: any)
 local refuse = ui.state("settings_stub_refuse", false)
+-- What the next refusal says ("refused" unless another is asked for:
+-- the engine's own words, said as words the page knows).
+local refuse_word = ui.state("settings_stub_refuse_word", "refused")
 local role = ui.state("settings_stub_role", "admin")
 local about_next = ui.state("settings_stub_about_next", "ok")
 local delete_word = ui.state("settings_stub_delete_word", "ok")
@@ -91,7 +95,7 @@ end
 local function change(value: any): any
 	if refuse:peek() then
 		refuse:set(false)
-		return settled(nil, "refused")
+		return settled(nil, refuse_word:peek())
 	end
 	return settled(value)
 end
@@ -316,6 +320,7 @@ local answers: { [string]: (arg: any) -> any } = {
 			elseif m == "SetCommitCredit" then
 				engine[get] = { enabled = arg.params.enabled, cloud = false }
 			elseif m == "SetWorktreeSettings" then
+				log(`settings.engine:{m}:{arg.params.customDirectory or ""}`)
 				local w = table.clone(engine[get])
 				w.settings = arg.params
 				engine[get] = w

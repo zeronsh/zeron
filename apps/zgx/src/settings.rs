@@ -345,11 +345,32 @@ pub fn install(_cx: &mut WindowContext, host: &ScriptHost) {
                     if error.to_ascii_lowercase().contains("unknown method") {
                         "outdated".into()
                     } else {
-                        engine::outcome(&error).into()
+                        refusal(&error).into()
                     }
                 })
         }
     });
+}
+
+/// What an engine refusal says, as a word the page knows: the engine's own
+/// words are English sentences ("Choose a worktree folder"), and the page
+/// says them in the language shown. Anything else is the outcome word
+/// (offline, signed out, failed).
+fn refusal(error: &str) -> &'static str {
+    let lower = error.to_ascii_lowercase();
+    if lower.contains("choose a worktree folder") {
+        "no_folder"
+    } else if lower.contains("absolute folder path") {
+        "not_absolute"
+    } else if lower.contains("outside git's .git") {
+        "in_git"
+    } else if lower.contains("zeron_worktrees_dir") {
+        "by_env"
+    } else if lower.contains("folder check") {
+        "check_failed"
+    } else {
+        engine::outcome(error)
+    }
 }
 
 /// The largest background image taken.
