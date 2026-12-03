@@ -309,3 +309,32 @@ async fn a_pinned_muse_chat_runs_on_its_accounts_own_config_root() {
     assert_eq!(env.credential(HarnessId::Muse, Some("c1")).await.as_deref(), Some("m1"));
     assert_eq!(env.credential(HarnessId::Muse, Some("c2")).await.as_deref(), Some(OWN_LOGIN));
 }
+
+#[tokio::test]
+async fn switching_the_antigravity_login_replaces_its_parked_sessions() {
+    let tmp = tempfile::tempdir().unwrap();
+    let accounts = AgentAccounts::new(config(tmp.path()));
+    let env = PinRunEnvironment(accounts.clone());
+    assert_eq!(env.credential(HarnessId::Antigravity, Some("c1")).await, None);
+    let login = |refresh: &str, access: &str| {
+        serde_json::json!({
+            "auth_method": "oauth-personal",
+            "id_token_email": format!("{refresh}@example.com"),
+            "token": {
+                "access_token": access, "refresh_token": refresh,
+                "token_type": "Bearer", "expiry": "2026-12-03T07:00:00Z", "expires_in": 3599,
+            },
+        })
+    };
+    accounts.write_antigravity_token(&login("rt-a", "at-a")).unwrap();
+    let a = env.credential(HarnessId::Antigravity, Some("c1")).await.expect("a credential");
+    assert!(a.starts_with("google:"), "{a}");
+    accounts.write_antigravity_token(&login("rt-a", "at-a2")).unwrap();
+    assert_eq!(env.credential(HarnessId::Antigravity, Some("c1")).await, Some(a.clone()));
+    accounts.write_antigravity_token(&login("rt-b", "at-b")).unwrap();
+    let b = env.credential(HarnessId::Antigravity, Some("c1")).await.expect("a credential");
+    assert_ne!(a, b);
+    assert_eq!(env.credential(HarnessId::Antigravity, Some("c2")).await, Some(b.clone()));
+    assert_eq!(env.credential(HarnessId::Antigravity, None).await, Some(b));
+    assert_eq!(env.credential(HarnessId::Codex, Some("c1")).await, None);
+}

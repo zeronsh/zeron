@@ -3179,6 +3179,17 @@ impl AgentAccounts {
         )
     }
 
+    pub(crate) fn live_antigravity_key(&self) -> Option<String> {
+        let home = self.inner.config.antigravity_home.as_ref()?;
+        if zeron_harness::acp::antigravity_saved_auth_method(home)
+            .is_some_and(|method| method != "oauth-personal")
+        {
+            return None;
+        }
+        let token = read_antigravity_token_file(home)?;
+        antigravity_file_login(&token, None).map(|d| d.account_key)
+    }
+
     async fn detect_antigravity_file(&self) -> Option<Detected> {
         let home = self.inner.config.antigravity_home.as_ref()?;
         if zeron_harness::acp::antigravity_saved_auth_method(home)
