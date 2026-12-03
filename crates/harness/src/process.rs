@@ -551,8 +551,9 @@ fn shell_exec_targets(command: &str, args: &[String]) -> Vec<KnownServer> {
     let only = commands.len() == 1;
     commands
         .into_iter()
-        .filter_map(|words| {
-            let mut words = without_redirections(words).into_iter().peekable();
+        .filter(|command| command.launcher)
+        .filter_map(|command| {
+            let mut words = command.words.into_iter().peekable();
             let mut replaced = only;
             while let Some(word) = words.peek() {
                 let assignment = word.split_once('=').is_some_and(|(name, _)| {
@@ -581,98 +582,140 @@ fn shell_exec_targets(command: &str, args: &[String]) -> Vec<KnownServer> {
 }
 
 #[cfg_attr(not(unix), allow(dead_code))]
-fn without_redirections(words: Vec<String>) -> Vec<String> {
-    let mut kept = Vec::with_capacity(words.len());
-    let mut words = words.into_iter();
-    while let Some(word) = words.next() {
-        let rest = word.trim_start_matches(|c: char| c.is_ascii_digit());
-        let rest = rest.strip_prefix('&').unwrap_or(rest);
-        let Some(target) = ["<<<", "<<", ">>", ">&", "<&", "<>", ">|", ">", "<"]
-            .iter()
-            .find_map(|op| rest.strip_prefix(op))
-        else {
-            kept.push(word);
-            continue;
-        };
-        if target.is_empty() {
-            words.next();
-        }
-    }
-    kept
+#[derive(Debug, Default)]
+struct ShellCommand {
+    words: Vec<String>,
+    launcher: bool,
 }
 
 #[cfg_attr(not(unix), allow(dead_code))]
-fn shell_commands(script: &str) -> Vec<Vec<String>> {
-    let mut commands = Vec::new();
-    let mut words: Vec<String> = Vec::new();
-    let mut word = String::new();
-    let mut started = false;
-    let mut chars = script.chars().peekable();
-    let end_word = |words: &mut Vec<String>, word: &mut String, started: &mut bool| {
-        if std::mem::take(started) {
-            words.push(std::mem::take(word));
+#[derive(Default)]
+struct ShellLexer {
+    commands: Vec<ShellCommand>,
+    words: Vec<String>,
+    word: String,
+    started: bool,
+    quoted: bool,
+    redirected: bool,
+    depth: usize,
+    piped: bool,
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
+impl ShellLexer {
+    fn end_word(&mut self) {
+        if std::mem::take(&mut self.started) {
+            let word = std::mem::take(&mut self.word);
+            if !std::mem::take(&mut self.redirected) {
+                self.words.push(word);
+            }
         }
-    };
+        self.quoted = false;
+    }
+
+    fn end_command(&mut self, piped_next: bool) {
+        self.end_word();
+        self.redirected = false;
+        let launcher = self.depth == 0 && !self.piped && !piped_next;
+        self.piped = piped_next;
+        if !self.words.is_empty() {
+            self.commands.push(ShellCommand {
+                words: std::mem::take(&mut self.words),
+                launcher,
+            });
+        }
+    }
+
+    fn redirect(&mut self, chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
+        if self.started && !self.quoted && self.word.chars().all(|c| c.is_ascii_digit()) {
+            self.word.clear();
+            self.started = false;
+        } else {
+            self.end_word();
+        }
+        while chars
+            .next_if(|c| matches!(c, '<' | '>' | '&' | '|'))
+            .is_some()
+        {}
+        self.redirected = true;
+    }
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
+fn shell_commands(script: &str) -> Vec<ShellCommand> {
+    let mut lexer = ShellLexer::default();
+    let mut chars = script.chars().peekable();
     while let Some(c) = chars.next() {
         match c {
-            ' ' | '\t' => end_word(&mut words, &mut word, &mut started),
-            '&' if word.ends_with(['>', '<']) || chars.peek() == Some(&'>') => {
-                started = true;
-                word.push(c);
-            }
-            '|' if word.ends_with('>') => {
-                started = true;
-                word.push(c);
-            }
-            '\n' | ';' | '&' | '|' | '(' | ')' => {
-                end_word(&mut words, &mut word, &mut started);
-                if !words.is_empty() {
-                    commands.push(std::mem::take(&mut words));
+            ' ' | '\t' => lexer.end_word(),
+            '#' if !lexer.started => while chars.next_if(|c| *c != '\n').is_some() {},
+            '<' | '>' => lexer.redirect(&mut chars),
+            '&' if chars.peek() == Some(&'>') => lexer.redirect(&mut chars),
+            '&' | '|' => {
+                let doubled = chars.next_if_eq(&c).is_some();
+                lexer.end_command(false);
+                if !doubled {
+                    if let Some(last) = lexer.commands.last_mut() {
+                        last.launcher = false;
+                    }
+                    lexer.piped = c == '|';
                 }
             }
+            '\n' | ';' => lexer.end_command(false),
+            '(' => {
+                lexer.end_command(false);
+                lexer.depth += 1;
+            }
+            ')' => {
+                lexer.end_command(false);
+                lexer.depth = lexer.depth.saturating_sub(1);
+            }
             '\'' => {
-                started = true;
+                lexer.started = true;
+                lexer.quoted = true;
                 for c in chars.by_ref() {
                     if c == '\'' {
                         break;
                     }
-                    word.push(c);
+                    lexer.word.push(c);
                 }
             }
             '"' => {
-                started = true;
+                lexer.started = true;
+                lexer.quoted = true;
                 while let Some(c) = chars.next() {
                     match c {
                         '"' => break,
-                        '\\' => word.extend(chars.next()),
-                        c => word.push(c),
+                        '\\' => lexer.word.extend(chars.next()),
+                        c => lexer.word.push(c),
                     }
                 }
             }
             '\\' => {
-                started = true;
+                lexer.started = true;
+                lexer.quoted = true;
                 if let Some(next) = chars.next()
                     && next != '\n'
                 {
-                    word.push(next);
+                    lexer.word.push(next);
                 }
             }
             '`' => {
-                started = true;
-                word.push(c);
+                lexer.started = true;
+                lexer.word.push(c);
                 for c in chars.by_ref() {
-                    word.push(c);
+                    lexer.word.push(c);
                     if c == '`' {
                         break;
                     }
                 }
             }
             '$' if chars.peek() == Some(&'(') => {
-                started = true;
-                word.push(c);
+                lexer.started = true;
+                lexer.word.push(c);
                 let mut depth = 0usize;
                 for c in chars.by_ref() {
-                    word.push(c);
+                    lexer.word.push(c);
                     match c {
                         '(' => depth += 1,
                         ')' => {
@@ -686,16 +729,13 @@ fn shell_commands(script: &str) -> Vec<Vec<String>> {
                 }
             }
             c => {
-                started = true;
-                word.push(c);
+                lexer.started = true;
+                lexer.word.push(c);
             }
         }
     }
-    end_word(&mut words, &mut word, &mut started);
-    if !words.is_empty() {
-        commands.push(words);
-    }
-    commands
+    lexer.end_command(false);
+    lexer.commands
 }
 
 #[cfg_attr(not(unix), allow(dead_code))]
@@ -1119,6 +1159,14 @@ mod unexpected_descendants_tests {
             "cd /x && exec xcodebuildmcp mcp 2> /dev/null </dev/null",
             "cd /x && exec xcodebuildmcp mcp &>/tmp/log",
             "cd /x && exec xcodebuildmcp mcp >|/tmp/log",
+            "cd /x && exec xcodebuildmcp mcp>/tmp/log",
+            "cd /x && exec xcodebuildmcp mcp 2>'/tmp/a log'",
+            "cd /x && exec xcodebuildmcp mcp # start the server",
+            "# setup\ncd /x\nexec xcodebuildmcp mcp",
+            "(exec git fetch --all) && exec xcodebuildmcp mcp",
+            "exec git fetch | cat; exec xcodebuildmcp mcp",
+            "exec git fetch & exec xcodebuildmcp mcp",
+            "{ exec xcodebuildmcp mcp; }",
         ] {
             assert_eq!(
                 shell_exec_targets("sh", &argv(&["-c", script])),
@@ -1133,6 +1181,21 @@ mod unexpected_descendants_tests {
             ),
             vec![("server".into(), argv(&["--port", "3"]))]
         );
+        assert_eq!(
+            shell_exec_targets("sh", &argv(&["-c", "exec server --label '>probe' 'a#b'"])),
+            vec![("server".into(), argv(&["--label", ">probe", "a#b"]))]
+        );
+        assert_eq!(
+            shell_exec_targets("sh", &argv(&["-c", "exec server 2'>'x"])),
+            vec![("server".into(), argv(&["2>x"]))]
+        );
+        for script in ["(exec server)", "exec server | tee log", "exec server &"] {
+            assert_eq!(
+                shell_exec_targets("sh", &argv(&["-c", script])),
+                Vec::<KnownServer>::new(),
+                "{script}"
+            );
+        }
         assert_eq!(
             shell_exec_targets("/bin/zsh", &argv(&["-c", "exec \"$HOME/bin/server\""])),
             Vec::<KnownServer>::new()
@@ -1150,56 +1213,58 @@ mod unexpected_descendants_tests {
     #[test]
     fn a_shell_that_exec_replaced_itself_is_not_reported() {
         use std::os::unix::process::CommandExt as _;
-        struct Reap(Option<std::process::Child>);
-        impl Drop for Reap {
-            fn drop(&mut self) {
-                if let Some(mut agent) = self.0.take() {
-                    unsafe { libc::kill(-(agent.id() as i32), libc::SIGKILL) };
-                    let _ = agent.wait();
+        struct Fixture(Option<std::process::Child>);
+        impl Fixture {
+            fn stop(&mut self) -> bool {
+                let Some(mut shell) = self.0.take() else {
+                    return true;
+                };
+                drop(shell.stdin.take());
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                while std::time::Instant::now() < deadline {
+                    if shell.try_wait().unwrap().is_some() {
+                        return true;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(20));
                 }
+                unsafe { libc::kill(-(shell.id() as i32), libc::SIGKILL) };
+                let _ = shell.wait();
+                false
             }
         }
-        let script = "cd / && exec sleep 3611";
-        let mut agent = Reap(Some(
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                self.stop();
+            }
+        }
+        let script = "cd / && exec cat";
+        let mut fixture = Fixture(Some(
             std::process::Command::new("/bin/sh")
-                .args(["-c", &format!("/bin/sh -c '{script}' & wait")])
+                .args(["-c", &format!("/bin/sh -c '{script}'; :")])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::null())
                 .process_group(0)
                 .spawn()
                 .unwrap(),
         ));
-        let pid = agent.0.as_ref().unwrap().id() as i32;
+        let pid = fixture.0.as_ref().unwrap().id() as i32;
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        let server = loop {
-            let found = proc_table::read().into_iter().find(|entry| {
-                entry.ppid == pid
-                    && proc_table::argv(entry.pid)
-                        .is_some_and(|argv| argv.first().is_some_and(|arg| arg == "sleep"))
-            });
-            if let Some(found) = found {
-                break found.pid;
-            }
+        while !proc_table::read().iter().any(|entry| {
+            entry.ppid == pid && proc_table::argv(entry.pid).is_some_and(|argv| argv == ["cat"])
+        }) {
             assert!(
                 std::time::Instant::now() < deadline,
                 "the server never exec'd"
             );
             std::thread::sleep(std::time::Duration::from_millis(20));
-        };
+        }
         let mcp: Vec<KnownServer> = vec![("/bin/sh".into(), vec!["-c".into(), script.into()])];
         assert_eq!(
             unexpected_descendants(pid as u32, &mcp),
             Vec::<String>::new()
         );
         assert_eq!(unexpected_descendants(pid as u32, &[]).len(), 1);
-        unsafe { libc::kill(server, libc::SIGKILL) };
-        let mut shell = agent.0.take().unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while shell.try_wait().unwrap().is_none() {
-            if std::time::Instant::now() >= deadline {
-                agent.0 = Some(shell);
-                panic!("the shell never reaped its server");
-            }
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
+        assert!(fixture.stop(), "the shell never reaped its server");
     }
 
     #[test]
