@@ -99,6 +99,31 @@ writes the page there, for a test rig). See `src/engine/manager.rs`.
 (`src/chat.rs`), to run a chat without a paid one; `ZERON_MOCK_DELAY_MS`
 and `ZERON_MOCK_REPEAT` on the engine it starts pace and lengthen its replies.
 
+### A self-hosted edge
+
+Zeron.app signs in through production (`edge.zeron.sh`) unless it's given an
+edge and its WorkOS client together, in the variables the engine already reads:
+
+| Variable | |
+|---|---|
+| `ZERON_EDGE_URL`, `ZERON_WORKOS_CLIENT_ID` | both, or neither is used |
+| `ZERON_DATA_DIR` | required, and not `~/.zeron` (production's) |
+| `ZERON_IPC_PORT` | required, and not 27654 (production's) |
+| `ZERON_CALLBACK_PORT` | 27641 unless set; `http://127.0.0.1:<port>/callback` must be a redirect URI of the client |
+
+The app then signs in, calls the edge, and starts its engine with those, and
+refuses (`zeron-zgx: engine: refused …`) a data folder or port of
+production's, so production's session and the self-hosted one never share an
+engine. On macOS, apps opened from the Dock take launchd's environment, which
+a login agent can set (`launchctl setenv ZERON_EDGE_URL https://zeron.example.com`
+and so on, then reopen Zeron).
+
+`session.json` keeps the WorkOS client its session was signed in through
+(`workosClientId`), and an engine set up for another client refuses to start
+on it (`zeron status` says why) instead of refreshing it at the wrong edge and
+signing it out. A session from before this is adopted by the first engine to
+refresh it.
+
 This is a Cargo workspace of its own (not a member of the root workspace). zgx
 builds against patched crates (`winit`, `wgpu-hal`, `accesskit_*`), and a git
 dependency does not carry a patch, so `Cargo.toml` repeats zgx's. Keeping it
