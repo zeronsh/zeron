@@ -264,6 +264,19 @@ const findPublicPage = async (db: D1Database, slugOrId: string): Promise<PublicP
     .bind(slugOrId)
     .first<PublicPageRow>();
 
+const etagMatches = (request: Request, etag: string): boolean => {
+  const inm = request.headers.get("if-none-match");
+  if (!inm) return false;
+  const norm = etag.replace(/^W\//, "").trim();
+  for (const raw of inm.split(",")) {
+    const candidate = raw.trim();
+    if (candidate === "*" || candidate.replace(/^W\//, "") === norm) return true;
+  }
+  return false;
+};
+
+const PUBLIC_REVALIDATE_CACHE_CONTROL = "public, max-age=0, must-revalidate";
+
 /** Exclusive router for the `pages.zeron.sh` public sharing origin. */
 export const handlePublicPagesHost = async (
   request: Request,
@@ -291,30 +304,57 @@ export const handlePublicPagesHost = async (
 
   const parts = url.pathname.split("/").filter(Boolean);
 
-  // GET /a/:assetId — immutable uploaded media assets
+  if (!env.ERRORS_DB) {
+    return new Response(request.method === "HEAD" ? null : renderNotFoundHtml(), {
+      status: 404,
+      headers: { ...SHELL_SECURITY_HEADERS, "cache-control": "no-store" }
+    });
+  }
+
+  // GET /a/:assetId — uploaded media assets, strictly gated by active public page ownership
   if (parts.length === 2 && parts[0] === "a" && parts[1] && /^as_[a-f0-9]{12,32}$/.test(parts[1])) {
-    const obj = await env.BLOBS.get(pageAssetKey(parts[1]));
-    if (!obj) {
-      return new Response("Not Found", { status: 404, headers: { "content-type": "text/plain; charset=utf-8" } });
+    const assetRow = await env.ERRORS_DB.prepare(
+      `SELECT a.id, a.content_type, a.r2_key, a.created_at
+       FROM admin_page_assets a
+       INNER JOIN admin_page_asset_links l ON l.asset_id = a.id
+       INNER JOIN admin_pages p ON p.id = l.page_id
+       WHERE a.id = ?1 AND p.deleted_at IS NULL AND p.visibility = 'public'
+       LIMIT 1`
+    )
+      .bind(parts[1])
+      .first<{ id: string; content_type: string; r2_key: string; created_at: number }>();
+
+    if (!assetRow) {
+      return new Response("Not Found", {
+        status: 404,
+        headers: { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" }
+      });
     }
-    const contentType = obj.httpMetadata?.contentType || "application/octet-stream";
+
+    const obj = await env.BLOBS.get(assetRow.r2_key || pageAssetKey(parts[1]));
+    if (!obj) {
+      return new Response("Not Found", {
+        status: 404,
+        headers: { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" }
+      });
+    }
+
+    const contentType = obj.httpMetadata?.contentType || assetRow.content_type || "application/octet-stream";
+    const etag = obj.httpEtag || `"${assetRow.id}-${assetRow.created_at}"`;
     const headers: Record<string, string> = {
       "content-type": contentType,
-      "cache-control": "public, max-age=31536000, immutable",
+      "cache-control": PUBLIC_REVALIDATE_CACHE_CONTROL,
+      etag,
       "x-content-type-options": "nosniff",
       "access-control-allow-origin": "*"
     };
     if (contentType === "image/svg+xml") {
       headers["content-security-policy"] = "default-src 'none'; sandbox";
     }
+    if (etagMatches(request, etag)) {
+      return new Response(null, { status: 304, headers });
+    }
     return new Response(request.method === "HEAD" ? null : obj.body, { status: 200, headers });
-  }
-
-  if (!env.ERRORS_DB) {
-    return new Response(request.method === "HEAD" ? null : renderNotFoundHtml(), {
-      status: 404,
-      headers: { ...SHELL_SECURITY_HEADERS, "cache-control": "no-store" }
-    });
   }
 
   // GET /r/:slug — sandboxed raw HTML for the public viewer iframe
@@ -329,12 +369,24 @@ export const handlePublicPagesHost = async (
     if (!page) {
       return serveSandboxedPageHtml(renderNotFoundHtml(), 404, publicPagesOrigin(url), "no-store", request.method);
     }
+    const etag = `"${page.current_hash}"`;
+    if (etagMatches(request, etag)) {
+      return new Response(null, {
+        status: 304,
+        headers: {
+          "cache-control": PUBLIC_REVALIDATE_CACHE_CONTROL,
+          etag
+        }
+      });
+    }
     const blob = await env.BLOBS.get(pageBlobKey(page.current_hash));
     if (!blob) {
       return serveSandboxedPageHtml(renderNotFoundHtml(), 404, publicPagesOrigin(url), "no-store", request.method);
     }
     const html = await blob.text();
-    return serveSandboxedPageHtml(html, 200, publicPagesOrigin(url), "public, max-age=60, must-revalidate", request.method);
+    return serveSandboxedPageHtml(html, 200, publicPagesOrigin(url), PUBLIC_REVALIDATE_CACHE_CONTROL, request.method, {
+      etag
+    });
   }
 
   // GET /:slug — clean public Zeron viewer shell
@@ -355,9 +407,24 @@ export const handlePublicPagesHost = async (
         headers: { ...SHELL_SECURITY_HEADERS, "cache-control": "no-store" }
       });
     }
+    const etag = `"shell-${page.id}-${page.current_hash}-${page.updated_at}"`;
+    if (etagMatches(request, etag)) {
+      return new Response(null, {
+        status: 304,
+        headers: {
+          ...SHELL_SECURITY_HEADERS,
+          "cache-control": PUBLIC_REVALIDATE_CACHE_CONTROL,
+          etag
+        }
+      });
+    }
     return new Response(request.method === "HEAD" ? null : renderPublicViewerHtml(page), {
       status: 200,
-      headers: { ...SHELL_SECURITY_HEADERS, "cache-control": "public, max-age=60, must-revalidate" }
+      headers: {
+        ...SHELL_SECURITY_HEADERS,
+        "cache-control": PUBLIC_REVALIDATE_CACHE_CONTROL,
+        etag
+      }
     });
   }
 

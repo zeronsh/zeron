@@ -1,15 +1,16 @@
 import { env, SELF } from "cloudflare:test";
 import { beforeAll, beforeEach, describe, expect, it } from "vitest";
 import migrationSql from "../../migrations/0001_errors.sql?raw";
+import oauthAssetsMigrationSql from "../../migrations/0004_admin_oauth_and_assets.sql?raw";
 import { b64urlEncode } from "../../src/admin-auth";
 import { handleAdminDashboard } from "../../src/admin-ui";
 import type { Env } from "../../src/env";
 
-const applyMigration = async (db: D1Database) => {
+const applyMigration = async (db: D1Database, sql = migrationSql) => {
   const statements: string[] = [];
   let buf = "";
   let inTrigger = false;
-  for (const rawLine of migrationSql.split(/\r?\n/)) {
+  for (const rawLine of sql.split(/\r?\n/)) {
     const line = rawLine.trim();
     if (!line || line.startsWith("--")) continue;
     buf += `${rawLine}\n`;
@@ -35,8 +36,17 @@ const clearTables = async (db: D1Database) => {
   await db.batch([
     db.prepare("DELETE FROM error_events"),
     db.prepare("DELETE FROM error_issue_users"),
-    db.prepare("DELETE FROM error_issues")
+    db.prepare("DELETE FROM error_issues"),
+    db.prepare("DELETE FROM admin_oauth_codes"),
+    db.prepare("DELETE FROM admin_oauth_refresh_tokens")
   ]);
+};
+
+const parseHiddenInput = (html: string, name: string): string => {
+  const re = new RegExp(`name="${name}"\\s+value="([^"]+)"`);
+  const match = re.exec(html);
+  if (!match?.[1]) throw new Error(`Missing hidden input ${name} in consent HTML`);
+  return match[1].replace(/&amp;/g, "&").replace(/&quot;/g, '"').replace(/&#39;/g, "'");
 };
 
 const workosControl = (path: string, body: unknown) =>
@@ -86,7 +96,8 @@ const mcpRpc = (
 
 describe("admin.zeron.sh MCP server + WorkOS OAuth 2.1", () => {
   beforeAll(async () => {
-    await applyMigration(env.ERRORS_DB);
+    await applyMigration(env.ERRORS_DB, migrationSql);
+    await applyMigration(env.ERRORS_DB, oauthAssetsMigrationSql);
   });
 
   beforeEach(async () => {
@@ -229,7 +240,7 @@ describe("admin.zeron.sh MCP server + WorkOS OAuth 2.1", () => {
     const stateCookie = extractCookie(authRes, "__Host-zeron_admin_state");
     expect(stateCookie).toBeTruthy();
 
-    // 2. Unauthorized WorkOS user redirects back to loopback callback with access_denied (never hangs client).
+    // 2. Unauthorized WorkOS user redirects back to loopback callback with access_denied and NO email leak.
     const deniedCb = await callAdmin(
       `https://admin.zeron.sh/auth/callback?code=code:user_mcp_outsider&state=${workosState}`,
       { headers: { cookie: stateCookie! } },
@@ -240,16 +251,107 @@ describe("admin.zeron.sh MCP server + WorkOS OAuth 2.1", () => {
     expect(deniedLoc.origin + deniedLoc.pathname).toBe(redirectUri);
     expect(deniedLoc.searchParams.get("error")).toBe("access_denied");
     expect(deniedLoc.searchParams.get("state")).toBe(clientState);
+    expect(deniedLoc.searchParams.get("error_description") ?? "").not.toContain("outsider@example.com");
 
-    // 3. Authorized WorkOS admin receives short-lived signed auth code on loopback redirect (and NO browser session cookie).
+    // 3. Authorized WorkOS admin receives an interactive consent screen (NO auto-issued code, NO browser session cookie).
     const okCb = await callAdmin(
       `https://admin.zeron.sh/auth/callback?code=code:user_mcp_admin&state=${workosState}`,
       { headers: { cookie: stateCookie! } },
       prodEnv
     );
-    expect(okCb.status).toBe(302);
+    expect(okCb.status).toBe(200);
     expect(extractCookie(okCb, "__Host-zeron_admin")).toBeUndefined();
-    const okLoc = new URL(okCb.headers.get("location")!);
+    const consentCookie = extractCookie(okCb, "__Host-zeron_admin_consent");
+    expect(consentCookie).toBeTruthy();
+    const consentHtml = await okCb.text();
+    expect(consentHtml).toContain("Zeron Desktop");
+    expect(consentHtml).toContain(redirectUri);
+    const consentToken = parseHiddenInput(consentHtml, "consent_token");
+    const consentCsrf = parseHiddenInput(consentHtml, "csrf");
+
+    // Consent POST rejects cross-origin and missing/mismatched CSRF cookie
+    const badOriginConsent = await callAdmin(
+      "https://admin.zeron.sh/oauth/consent",
+      {
+        method: "POST",
+        headers: {
+          origin: "https://evil.example",
+          cookie: consentCookie!,
+          "content-type": "application/x-www-form-urlencoded"
+        },
+        body: new URLSearchParams({
+          consent_token: consentToken,
+          csrf: consentCsrf,
+          decision: "approve"
+        }).toString()
+      },
+      prodEnv
+    );
+    expect(badOriginConsent.status).toBe(403);
+
+    const badCsrfConsent = await callAdmin(
+      "https://admin.zeron.sh/oauth/consent",
+      {
+        method: "POST",
+        headers: {
+          origin: "https://admin.zeron.sh",
+          cookie: "__Host-zeron_admin_consent=wrong-nonce",
+          "content-type": "application/x-www-form-urlencoded"
+        },
+        body: new URLSearchParams({
+          consent_token: consentToken,
+          csrf: consentCsrf,
+          decision: "approve"
+        }).toString()
+      },
+      prodEnv
+    );
+    expect(badCsrfConsent.status).toBe(400);
+
+    // Explicitly denying consent redirects back with access_denied and no code
+    const denyConsent = await callAdmin(
+      "https://admin.zeron.sh/oauth/consent",
+      {
+        method: "POST",
+        headers: {
+          origin: "https://admin.zeron.sh",
+          cookie: consentCookie!,
+          "content-type": "application/x-www-form-urlencoded"
+        },
+        body: new URLSearchParams({
+          consent_token: consentToken,
+          csrf: consentCsrf,
+          decision: "deny"
+        }).toString()
+      },
+      prodEnv
+    );
+    expect(denyConsent.status).toBe(302);
+    const denyLoc = new URL(denyConsent.headers.get("location")!);
+    expect(denyLoc.searchParams.get("error")).toBe("access_denied");
+    expect(denyLoc.searchParams.get("code")).toBeNull();
+
+    // Approving consent issues a single-use short-lived signed auth code on loopback redirect
+    const approveConsent = await callAdmin(
+      "https://admin.zeron.sh/oauth/consent",
+      {
+        method: "POST",
+        headers: {
+          origin: "https://admin.zeron.sh",
+          cookie: consentCookie!,
+          "content-type": "application/x-www-form-urlencoded"
+        },
+        body: new URLSearchParams({
+          consent_token: consentToken,
+          csrf: consentCsrf,
+          decision: "approve"
+        }).toString()
+      },
+      prodEnv
+    );
+    expect(approveConsent.status).toBe(302);
+    expect(extractCookie(approveConsent, "__Host-zeron_admin")).toBeUndefined();
+    const okLoc = new URL(approveConsent.headers.get("location")!);
     expect(okLoc.origin + okLoc.pathname).toBe(redirectUri);
     expect(okLoc.searchParams.get("state")).toBe(clientState);
     const authCode = okLoc.searchParams.get("code")!;
@@ -273,7 +375,7 @@ describe("admin.zeron.sh MCP server + WorkOS OAuth 2.1", () => {
     );
     expect(badPkce.status).toBe(400);
 
-    // 5. Valid PKCE exchange returns access_token + refresh_token.
+    // 5. Valid PKCE exchange returns access_token + refresh_token, and auth code is strictly single-use.
     const tokenRes = await callAdmin(
       "https://admin.zeron.sh/oauth/token",
       {
@@ -304,7 +406,34 @@ describe("admin.zeron.sh MCP server + WorkOS OAuth 2.1", () => {
     expect(tokens.expires_in).toBe(3600);
     expect(tokens.scope).toBe("admin");
 
-    // 6. Browser session cookie alone is NEVER accepted on /mcp (zero CSRF surface).
+    // Replaying the same authorization code fails with invalid_grant
+    const replayCode = await callAdmin(
+      "https://admin.zeron.sh/oauth/token",
+      {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          grant_type: "authorization_code",
+          code: authCode,
+          redirect_uri: redirectUri,
+          client_id: dcr.client_id,
+          code_verifier: verifier,
+          resource: "https://admin.zeron.sh/mcp"
+        }).toString()
+      },
+      prodEnv
+    );
+    expect(replayCode.status).toBe(400);
+    expect(((await replayCode.json()) as { error: string }).error).toBe("invalid_grant");
+
+    // 6. Browser session cookie alone is NEVER accepted on /mcp, and stripped MCP tokens are NEVER accepted as browser session cookies (domain separation).
+    const strippedMcpAsCookie = await callAdmin(
+      "https://admin.zeron.sh/api/errors/stats",
+      { headers: { cookie: `__Host-zeron_admin=${tokens.access_token.slice("zmat_".length)}` } },
+      prodEnv
+    );
+    expect(strippedMcpAsCookie.status).toBe(401);
+
     const browserLogin = await callAdmin("https://admin.zeron.sh/auth/login", undefined, prodEnv);
     const browserWorkosState = new URL(browserLogin.headers.get("location")!).searchParams.get("state")!;
     const browserStateCookie = extractCookie(browserLogin, "__Host-zeron_admin_state")!;
@@ -484,7 +613,7 @@ describe("admin.zeron.sh MCP server + WorkOS OAuth 2.1", () => {
     ).json()) as { result: { structuredContent: { ok: boolean; deleted: string } } };
     expect(deleted.result.structuredContent).toEqual({ ok: true, deleted: issueId });
 
-    // 10. Refresh token succeeds while admin is still in WorkOS org and ADMIN_ACCESS.
+    // 10. Refresh token succeeds while admin is still in WorkOS org and ADMIN_ACCESS, and rotates the token.
     const refreshedRes = await callAdmin(
       "https://admin.zeron.sh/oauth/token",
       {
@@ -501,22 +630,34 @@ describe("admin.zeron.sh MCP server + WorkOS OAuth 2.1", () => {
     expect(refreshedRes.status).toBe(200);
     const refreshed = (await refreshedRes.json()) as { access_token: string; refresh_token: string };
     expect(refreshed.access_token.startsWith("zmat_")).toBe(true);
+    expect(refreshed.refresh_token).not.toBe(tokens.refresh_token);
 
-    // 11. Live ADMIN_ACCESS change immediately revokes existing access_token on /mcp (403).
-    const revokedAccessEnv: Env = { ...prodEnv, ADMIN_ACCESS: "other@zeron.sh" };
-    const revokedMcp = await mcpRpc(revokedAccessEnv, refreshed.access_token, {
+    // 11. Replaying the already-rotated refresh_token fails AND revokes the entire token family
+    //     (invalidating both the replacement refresh_token AND the issued access_token).
+    const replayRefresh = await callAdmin(
+      "https://admin.zeron.sh/oauth/token",
+      {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          grant_type: "refresh_token",
+          refresh_token: tokens.refresh_token,
+          client_id: dcr.client_id
+        }).toString()
+      },
+      prodEnv
+    );
+    expect(replayRefresh.status).toBe(400);
+    expect(((await replayRefresh.json()) as { error: string }).error).toBe("invalid_grant");
+
+    const revokedFamilyAccess = await mcpRpc(prodEnv, refreshed.access_token, {
       jsonrpc: "2.0",
       id: 10,
       method: "ping"
     });
-    expect(revokedMcp.status).toBe(403);
+    expect(revokedFamilyAccess.status).toBe(401);
 
-    // 12. Removing WorkOS org membership causes refresh_token to fail closed with invalid_grant.
-    await fetch(`https://api.workos.com/user_management/organization_memberships/${membership.id}`, {
-      method: "DELETE",
-      headers: { authorization: "Bearer sk_workos_test" }
-    });
-    const revokedRefresh = await callAdmin(
+    const revokedFamilyRefresh = await callAdmin(
       "https://admin.zeron.sh/oauth/token",
       {
         method: "POST",
@@ -524,6 +665,106 @@ describe("admin.zeron.sh MCP server + WorkOS OAuth 2.1", () => {
         body: new URLSearchParams({
           grant_type: "refresh_token",
           refresh_token: refreshed.refresh_token,
+          client_id: dcr.client_id
+        }).toString()
+      },
+      prodEnv
+    );
+    expect(revokedFamilyRefresh.status).toBe(400);
+    expect(((await revokedFamilyRefresh.json()) as { error: string }).error).toBe("invalid_grant");
+
+    // 12. Issue a fresh grant to test live ADMIN_ACCESS, WorkOS 503 fail-closed, and live WorkOS org revocation.
+    const authRes2 = await callAdmin(authUrl.toString(), undefined, prodEnv);
+    const workosState2 = new URL(authRes2.headers.get("location")!).searchParams.get("state")!;
+    const stateCookie2 = extractCookie(authRes2, "__Host-zeron_admin_state")!;
+    const consent2 = await callAdmin(
+      `https://admin.zeron.sh/auth/callback?code=code:user_mcp_admin&state=${workosState2}`,
+      { headers: { cookie: stateCookie2 } },
+      prodEnv
+    );
+    const consentCookie2 = extractCookie(consent2, "__Host-zeron_admin_consent")!;
+    const consentHtml2 = await consent2.text();
+    const approve2 = await callAdmin(
+      "https://admin.zeron.sh/oauth/consent",
+      {
+        method: "POST",
+        headers: {
+          origin: "https://admin.zeron.sh",
+          cookie: consentCookie2,
+          "content-type": "application/x-www-form-urlencoded"
+        },
+        body: new URLSearchParams({
+          consent_token: parseHiddenInput(consentHtml2, "consent_token"),
+          csrf: parseHiddenInput(consentHtml2, "csrf"),
+          decision: "approve"
+        }).toString()
+      },
+      prodEnv
+    );
+    const code2 = new URL(approve2.headers.get("location")!).searchParams.get("code")!;
+    const tokens2 = (await (
+      await callAdmin(
+        "https://admin.zeron.sh/oauth/token",
+        {
+          method: "POST",
+          headers: { "content-type": "application/x-www-form-urlencoded" },
+          body: new URLSearchParams({
+            grant_type: "authorization_code",
+            code: code2,
+            redirect_uri: redirectUri,
+            client_id: dcr.client_id,
+            code_verifier: verifier,
+            resource: "https://admin.zeron.sh/mcp"
+          }).toString()
+        },
+        prodEnv
+      )
+    ).json()) as { access_token: string; refresh_token: string };
+
+    // Live ADMIN_ACCESS change immediately revokes existing access_token on /mcp (403).
+    const revokedAccessEnv: Env = { ...prodEnv, ADMIN_ACCESS: "other@zeron.sh" };
+    const revokedMcp = await mcpRpc(revokedAccessEnv, tokens2.access_token, {
+      jsonrpc: "2.0",
+      id: 11,
+      method: "ping"
+    });
+    expect(revokedMcp.status).toBe(403);
+
+    // WorkOS upstream outage fails closed with 503 when org membership must be verified live.
+    await workosControl("__fail", {
+      path: "/user_management/organization_memberships",
+      user_id: "user_mcp_admin",
+      times: 1,
+      status: 500
+    });
+    const outageMcp = await mcpRpc(prodEnv, tokens2.access_token, {
+      jsonrpc: "2.0",
+      id: 12,
+      method: "ping"
+    });
+    expect(outageMcp.status).toBe(503);
+
+    // Removing WorkOS org membership IMMEDIATELY revokes the already-issued access_token on /mcp (403)
+    // AND causes refresh_token to fail closed with invalid_grant.
+    await fetch(`https://api.workos.com/user_management/organization_memberships/${membership.id}`, {
+      method: "DELETE",
+      headers: { authorization: "Bearer sk_workos_test" }
+    });
+    const revokedOrgAccess = await mcpRpc(prodEnv, tokens2.access_token, {
+      jsonrpc: "2.0",
+      id: 13,
+      method: "ping"
+    });
+    expect(revokedOrgAccess.status).toBe(403);
+
+    const revokedRefresh = await callAdmin(
+      "https://admin.zeron.sh/oauth/token",
+      {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          grant_type: "refresh_token",
+          refresh_token: tokens2.refresh_token,
           client_id: dcr.client_id
         }).toString()
       },

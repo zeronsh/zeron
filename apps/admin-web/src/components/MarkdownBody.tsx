@@ -6,6 +6,7 @@ interface MarkdownBodyProps {
   text: string;
   class?: string;
   compact?: boolean;
+  depth?: number;
 }
 
 type InlineNode =
@@ -14,7 +15,7 @@ type InlineNode =
   | { type: "strong"; children: InlineNode[] }
   | { type: "em"; children: InlineNode[] }
   | { type: "del"; children: InlineNode[] }
-  | { type: "link"; label: string; href: string }
+  | { type: "link"; children: InlineNode[]; href: string }
   | { type: "mention"; value: string };
 
 type BlockNode =
@@ -44,7 +45,24 @@ function decodeHtmlEntities(s: string): string {
     .replace(/&#39;/g, "'");
 }
 
-function parseInline(input: string, depth = 0): InlineNode[] {
+function findMatchingDelim(input: string, openIdx: number, openChar: string, closeChar: string): number {
+  let depth = 0;
+  for (let i = openIdx; i < input.length; i++) {
+    const ch = input[i];
+    if (ch === "\\" && i + 1 < input.length) {
+      i++;
+      continue;
+    }
+    if (ch === openChar) depth++;
+    else if (ch === closeChar) {
+      depth--;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+function parseInline(input: string, depth = 0, allowLinks = true): InlineNode[] {
   if (!input) return [];
   if (depth > 4) return [{ type: "text", value: input }];
 
@@ -72,17 +90,22 @@ function parseInline(input: string, depth = 0): InlineNode[] {
       }
     }
 
-    // Markdown link: [label](href)
-    if (input[i] === "[") {
-      const closeBracket = input.indexOf("]", i + 1);
+    // Markdown link: [label](href) — supports nested brackets like [Open in [code]smith](url)
+    if (allowLinks && input[i] === "[") {
+      const closeBracket = findMatchingDelim(input, i, "[", "]");
       if (closeBracket > i + 1 && input[closeBracket + 1] === "(") {
-        const closeParen = input.indexOf(")", closeBracket + 2);
+        const closeParen = findMatchingDelim(input, closeBracket + 1, "(", ")");
         if (closeParen > closeBracket + 2) {
           const label = input.slice(i + 1, closeBracket);
           const rawHref = input.slice(closeBracket + 2, closeParen);
           const safe = sanitizeHref(rawHref);
           if (safe) {
-            nodes.push({ type: "link", label, href: safe });
+            const parsedChildren = parseInline(label, depth + 1, false);
+            nodes.push({
+              type: "link",
+              children: parsedChildren.length > 0 ? parsedChildren : [{ type: "text", value: label }],
+              href: safe,
+            });
             i = closeParen + 1;
             continue;
           }
@@ -100,7 +123,7 @@ function parseInline(input: string, depth = 0): InlineNode[] {
       if (end > i + 2) {
         nodes.push({
           type: "strong",
-          children: parseInline(input.slice(i + 2, end), depth + 1),
+          children: parseInline(input.slice(i + 2, end), depth + 1, allowLinks),
         });
         i = end + 2;
         continue;
@@ -113,7 +136,7 @@ function parseInline(input: string, depth = 0): InlineNode[] {
       if (end > i + 2) {
         nodes.push({
           type: "del",
-          children: parseInline(input.slice(i + 2, end), depth + 1),
+          children: parseInline(input.slice(i + 2, end), depth + 1, allowLinks),
         });
         i = end + 2;
         continue;
@@ -132,7 +155,7 @@ function parseInline(input: string, depth = 0): InlineNode[] {
       ) {
         nodes.push({
           type: "em",
-          children: parseInline(input.slice(i + 1, end), depth + 1),
+          children: parseInline(input.slice(i + 1, end), depth + 1, allowLinks),
         });
         i = end + 1;
         continue;
@@ -140,13 +163,17 @@ function parseInline(input: string, depth = 0): InlineNode[] {
     }
 
     // Auto-link bare https:// URLs
-    if (input.startsWith("https://", i) || input.startsWith("http://", i)) {
+    if (allowLinks && (input.startsWith("https://", i) || input.startsWith("http://", i))) {
       const rest = input.slice(i);
       const match = /^https?:\/\/[^\s<>()]+[^\s<>().,;:!?'"]/.exec(rest);
       if (match) {
         const href = sanitizeHref(match[0]);
         if (href) {
-          nodes.push({ type: "link", label: match[0], href });
+          nodes.push({
+            type: "link",
+            children: [{ type: "text", value: match[0] }],
+            href,
+          });
           i += match[0].length;
           continue;
         }
@@ -208,7 +235,7 @@ function renderInlineNodes(nodes: InlineNode[]): JSX.Element {
                   rel="noopener noreferrer"
                   class="md-link"
                 >
-                  {renderInlineNodes(parseInline(link.label, 2))}
+                  {renderInlineNodes(link.children)}
                 </a>
               );
             })()}
@@ -486,7 +513,7 @@ function CodeBlockView(props: { lang: string; code: string }) {
   );
 }
 
-function DetailsBlockView(props: { summary: string; body: string }) {
+function DetailsBlockView(props: { summary: string; body: string; depth: number }) {
   const [open, setOpen] = createSignal(false);
   return (
     <div class="md-details">
@@ -501,7 +528,12 @@ function DetailsBlockView(props: { summary: string; body: string }) {
       </button>
       <Show when={open()}>
         <div class="md-details-body">
-          <MarkdownBody text={props.body} compact />
+          <Show
+            when={props.depth < 6}
+            fallback={<p class="md-p">{props.body}</p>}
+          >
+            <MarkdownBody text={props.body} compact depth={props.depth + 1} />
+          </Show>
         </div>
       </Show>
     </div>
@@ -510,6 +542,7 @@ function DetailsBlockView(props: { summary: string; body: string }) {
 
 export function MarkdownBody(props: MarkdownBodyProps) {
   const blocks = createMemo(() => parseBlocks(props.text));
+  const depth = () => props.depth ?? 0;
 
   return (
     <div
@@ -552,6 +585,7 @@ export function MarkdownBody(props: MarkdownBodyProps) {
             <Match when={block.type === "blockquote"}>
               {(() => {
                 const q = block as Extract<BlockNode, { type: "blockquote" }>;
+                const joined = q.lines.join("\n");
                 return (
                   <blockquote
                     class={{
@@ -562,7 +596,12 @@ export function MarkdownBody(props: MarkdownBodyProps) {
                     <Show when={q.alert}>
                       <div class="md-quote-label">{q.alert}</div>
                     </Show>
-                    <MarkdownBody text={q.lines.join("\n")} compact />
+                    <Show
+                      when={depth() < 6}
+                      fallback={<p class="md-p">{joined}</p>}
+                    >
+                      <MarkdownBody text={joined} compact depth={depth() + 1} />
+                    </Show>
                   </blockquote>
                 );
               })()}
@@ -640,7 +679,7 @@ export function MarkdownBody(props: MarkdownBodyProps) {
             <Match when={block.type === "details"}>
               {(() => {
                 const d = block as Extract<BlockNode, { type: "details" }>;
-                return <DetailsBlockView summary={d.summary} body={d.body} />;
+                return <DetailsBlockView summary={d.summary} body={d.body} depth={depth()} />;
               })()}
             </Match>
           </Switch>

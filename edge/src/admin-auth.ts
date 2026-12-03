@@ -32,8 +32,21 @@ export const constantTimeEqualStrings = async (left: string, right: string): Pro
   return diff === 0;
 };
 
+export type CookiePurpose =
+  | "admin_session"
+  | "admin_state"
+  | "mcp_consent"
+  | "mcp_client"
+  | "mcp_code"
+  | "mcp_access"
+  | "mcp_refresh"
+  | "gh_device_flow"
+  | "chatgpt_pkce"
+  | "admin_asset_preview";
+
 export interface AdminSession {
   readonly v: 1;
+  readonly typ: "admin_session";
   readonly userId: string;
   readonly email: string;
   readonly name: string | null;
@@ -43,6 +56,7 @@ export interface AdminSession {
 
 export interface AdminMcpAuthState {
   readonly clientId: string;
+  readonly clientName: string;
   readonly redirectUri: string;
   readonly clientState: string;
   readonly codeChallenge: string;
@@ -50,9 +64,28 @@ export interface AdminMcpAuthState {
   readonly scope: string;
 }
 
+export interface AdminMcpConsentPayload {
+  readonly v: 1;
+  readonly typ: "mcp_consent";
+  readonly csrfNonce: string;
+  readonly clientId: string;
+  readonly clientName: string;
+  readonly redirectUri: string;
+  readonly clientState: string;
+  readonly codeChallenge: string;
+  readonly resource: string;
+  readonly scope: string;
+  readonly userId: string;
+  readonly email: string;
+  readonly name: string | null;
+  readonly orgIds: readonly string[];
+  readonly exp: number;
+}
+
 export interface AdminMcpAuthCodePayload {
   readonly v: 1;
   readonly typ: "mcp_code";
+  readonly jti: string;
   readonly clientId: string;
   readonly redirectUri: string;
   readonly codeChallenge: string;
@@ -74,13 +107,21 @@ export interface AdminActor {
 
 export type AdminAuthResult =
   | { readonly ok: true; readonly actor: AdminActor }
-  | { readonly ok: false; readonly status: 401 | 403; readonly reason: "unauthenticated" | "forbidden"; readonly email?: string; readonly userId?: string };
+  | {
+      readonly ok: false;
+      readonly status: 401 | 403 | 503;
+      readonly reason: "unauthenticated" | "forbidden" | "upstream_unavailable";
+      readonly email?: string;
+      readonly userId?: string;
+    };
 
 const SESSION_TTL_SECONDS = 12 * 60 * 60;
 export const STATE_TTL_SECONDS = 10 * 60;
+export const MCP_CONSENT_TTL_SECONDS = 5 * 60;
 export const MCP_CODE_TTL_SECONDS = 120;
 export const MCP_CODE_PREFIX = "zmac_";
 export const WORKOS_AUTHORIZE_URL = "https://api.workos.com/user_management/authorize";
+export const GENERIC_UNAUTHORIZED_OAUTH_DESC = "This account is not authorized for Zeron Admin access.";
 
 export const b64urlEncode = (bytes: Uint8Array): string => {
   let binary = "";
@@ -116,29 +157,42 @@ export const signingSecret = (
   return undefined;
 };
 
-const hmacKey = async (secret: string): Promise<CryptoKey> =>
+const hmacKey = async (secret: string, purpose: CookiePurpose): Promise<CryptoKey> =>
   crypto.subtle.importKey(
     "raw",
-    new TextEncoder().encode(secret),
+    new TextEncoder().encode(`zeron-admin-v1:${purpose}:${secret}`),
     { name: "HMAC", hash: "SHA-256" },
     false,
     ["sign", "verify"]
   );
 
-export const signCookiePayload = async (secret: string, payload: unknown): Promise<string> => {
+export const signCookiePayload = async (
+  secret: string,
+  payload: unknown,
+  purpose: CookiePurpose
+): Promise<string> => {
   const encoded = b64urlEncode(new TextEncoder().encode(JSON.stringify(payload)));
-  const sig = await crypto.subtle.sign("HMAC", await hmacKey(secret), new TextEncoder().encode(encoded));
+  const sig = await crypto.subtle.sign("HMAC", await hmacKey(secret, purpose), new TextEncoder().encode(encoded));
   return `${encoded}.${b64urlEncode(new Uint8Array(sig))}`;
 };
 
-export const verifyCookiePayload = async <T>(secret: string, raw: string | undefined): Promise<T | undefined> => {
+export const verifyCookiePayload = async <T>(
+  secret: string,
+  raw: string | undefined,
+  purpose: CookiePurpose
+): Promise<T | undefined> => {
   if (!raw) return undefined;
   const dot = raw.indexOf(".");
   if (dot <= 0 || dot !== raw.lastIndexOf(".")) return undefined;
   const encoded = raw.slice(0, dot);
   const sigBytes = b64urlDecode(raw.slice(dot + 1));
   if (!sigBytes) return undefined;
-  const valid = await crypto.subtle.verify("HMAC", await hmacKey(secret), sigBytes, new TextEncoder().encode(encoded));
+  const valid = await crypto.subtle.verify(
+    "HMAC",
+    await hmacKey(secret, purpose),
+    sigBytes,
+    new TextEncoder().encode(encoded)
+  );
   if (!valid) return undefined;
   const jsonBytes = b64urlDecode(encoded);
   if (!jsonBytes) return undefined;
@@ -165,6 +219,8 @@ export const parseCookies = (header: string | null): Record<string, string> => {
 const isHttps = (url: URL): boolean => url.protocol === "https:";
 export const sessionCookieName = (url: URL): string => (isHttps(url) ? "__Host-zeron_admin" : "zeron_admin");
 export const stateCookieName = (url: URL): string => (isHttps(url) ? "__Host-zeron_admin_state" : "zeron_admin_state");
+export const consentCookieName = (url: URL): string =>
+  isHttps(url) ? "__Host-zeron_admin_consent" : "zeron_admin_consent";
 
 export const formatCookie = (name: string, value: string, url: URL, maxAgeSeconds: number): string => {
   const parts = [`${name}=${value}`, "Path=/", "HttpOnly", "SameSite=Lax", `Max-Age=${maxAgeSeconds}`];
@@ -207,6 +263,38 @@ export const isAdminAllowed = (
   return false;
 };
 
+/**
+ * Evaluate `ADMIN_ACCESS` with live WorkOS org membership re-verification whenever
+ * access depends on an `org_` allowlist entry and `WORKOS_API_KEY` is configured.
+ * Fails closed (`upstream_unavailable` 503) if WorkOS cannot be reached.
+ */
+export const verifyAdminAllowedLive = async (
+  env: Env,
+  identity: { readonly userId: string; readonly email: string; readonly orgIds?: readonly string[] }
+): Promise<{ readonly allowed: true } | { readonly allowed: false; readonly status: 403 | 503; readonly reason: "forbidden" | "upstream_unavailable" }> => {
+  if (isAdminAllowed(env, { userId: identity.userId, email: identity.email, orgIds: [] })) {
+    return { allowed: true };
+  }
+  if (!adminAccessUsesOrgs(env.ADMIN_ACCESS)) {
+    return { allowed: false, status: 403, reason: "forbidden" };
+  }
+  if (env.WORKOS_API_KEY) {
+    try {
+      const orgs = await listOrgs(env.WORKOS_API_KEY, identity.userId);
+      const liveOrgIds = orgs.map((o) => o.organizationId);
+      if (isAdminAllowed(env, { userId: identity.userId, email: identity.email, orgIds: liveOrgIds })) {
+        return { allowed: true };
+      }
+      return { allowed: false, status: 403, reason: "forbidden" };
+    } catch {
+      return { allowed: false, status: 503, reason: "upstream_unavailable" };
+    }
+  }
+  return isAdminAllowed(env, identity)
+    ? { allowed: true }
+    : { allowed: false, status: 403, reason: "forbidden" };
+};
+
 /** Verify either a WorkOS admin session cookie (with live `ADMIN_ACCESS` check)
  * or an operator `ADMIN_TOKEN` bearer. */
 export const resolveAdminAuth = async (
@@ -225,15 +313,22 @@ export const resolveAdminAuth = async (
   if (!secret) return { ok: false, status: 401, reason: "unauthenticated" };
   const cookies = parseCookies(request.headers.get("cookie"));
   const raw = cookies[sessionCookieName(url)];
-  const session = await verifyCookiePayload<AdminSession>(secret, raw);
-  if (!session || session.v !== 1 || typeof session.exp !== "number" || session.exp <= nowMs) {
+  const session = await verifyCookiePayload<AdminSession>(secret, raw, "admin_session");
+  if (
+    !session ||
+    session.v !== 1 ||
+    session.typ !== "admin_session" ||
+    typeof session.exp !== "number" ||
+    session.exp <= nowMs
+  ) {
     return { ok: false, status: 401, reason: "unauthenticated" };
   }
-  if (!isAdminAllowed(env, session)) {
+  const access = await verifyAdminAllowedLive(env, session);
+  if (!access.allowed) {
     return {
       ok: false,
-      status: 403,
-      reason: "forbidden",
+      status: access.status,
+      reason: access.reason,
       email: session.email,
       userId: session.userId
     };
@@ -298,11 +393,103 @@ export const errorPage = (title: string, detail: string, status: number, extraHt
   return new Response(body, { status, headers: h });
 };
 
+/**
+ * Render an interactive OAuth consent screen before granting any MCP client
+ * full `admin` access. Binds the approval form to an HttpOnly SameSite=Lax
+ * CSRF cookie and a short-lived HMAC-signed consent token.
+ */
+export const renderMcpConsentResponse = async (
+  secret: string,
+  url: URL,
+  mcp: AdminMcpAuthState,
+  identity: {
+    readonly userId: string;
+    readonly email: string;
+    readonly name: string | null;
+    readonly orgIds: readonly string[];
+  },
+  nowMs: number,
+  clearState = true
+): Promise<Response> => {
+  const csrfNonce = randomToken(24);
+  const consentPayload: AdminMcpConsentPayload = {
+    v: 1,
+    typ: "mcp_consent",
+    csrfNonce,
+    clientId: mcp.clientId,
+    clientName: mcp.clientName,
+    redirectUri: mcp.redirectUri,
+    clientState: mcp.clientState,
+    codeChallenge: mcp.codeChallenge,
+    resource: mcp.resource,
+    scope: mcp.scope,
+    userId: identity.userId,
+    email: identity.email,
+    name: identity.name,
+    orgIds: identity.orgIds,
+    exp: nowMs + MCP_CONSENT_TTL_SECONDS * 1000
+  };
+  const consentToken = await signCookiePayload(secret, consentPayload, "mcp_consent");
+
+  const headers = new Headers({
+    "content-type": "text/html; charset=utf-8",
+    "cache-control": "no-store",
+    pragma: "no-cache",
+    "x-frame-options": "DENY",
+    "x-content-type-options": "nosniff",
+    "referrer-policy": "no-referrer",
+    "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'"
+  });
+  if (clearState) headers.append("set-cookie", clearCookie(stateCookieName(url), url));
+  headers.append("set-cookie", formatCookie(consentCookieName(url), csrfNonce, url, MCP_CONSENT_TTL_SECONDS));
+
+  const body = `<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Authorize MCP Client — Zeron Admin</title>
+<style>
+  body{margin:0;min-height:100vh;display:grid;place-items:center;background:#0b0c10;color:#e6e8ef;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Inter,sans-serif;padding:16px}
+  .card{max-width:480px;width:100%;background:#12141b;border:1px solid #242836;border-radius:14px;padding:28px;box-shadow:0 16px 40px rgba(0,0,0,.45)}
+  h1{margin:0 0 8px;font-size:18px;font-weight:600}
+  p{margin:0 0 18px;color:#9aa1b2;font-size:13.5px;line-height:1.55}
+  .meta{background:#0e1016;border:1px solid #202432;border-radius:10px;padding:14px;margin:0 0 20px;font-size:12.5px;color:#b8bfd0;line-height:1.7;word-break:break-all}
+  .row{display:flex;justify-content:space-between;gap:12px;margin:4px 0}
+  .label{color:#7c8499;flex:none}
+  code{background:#1b1f2a;border:1px solid #2a3040;border-radius:5px;padding:1px 6px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;color:#d6dcf0}
+  .actions{display:flex;gap:10px;justify-content:flex-end}
+  button{padding:9px 16px;border-radius:8px;border:1px solid #2c3244;font-size:13px;font-weight:500;cursor:pointer;font-family:inherit}
+  button.deny{background:#1b1f2a;color:#d6dcf0}
+  button.deny:hover{background:#242938}
+  button.approve{background:#ededef;color:#0b0c10;border-color:#ededef}
+  button.approve:hover{background:#ffffff}
+</style></head>
+<body><div class="card">
+  <h1>Authorize ${escapeHtml(mcp.clientName)}?</h1>
+  <p>This MCP client is requesting full <code>${escapeHtml(mcp.scope)}</code> access to Zeron Admin on your behalf. Approve only if you initiated this request.</p>
+  <div class="meta">
+    <div class="row"><span class="label">Client</span><strong>${escapeHtml(mcp.clientName)}</strong></div>
+    <div class="row"><span class="label">Redirect URI</span><code>${escapeHtml(mcp.redirectUri)}</code></div>
+    <div class="row"><span class="label">Resource</span><code>${escapeHtml(mcp.resource)}</code></div>
+    <div class="row"><span class="label">Account</span><code>${escapeHtml(identity.email)}</code></div>
+  </div>
+  <form method="POST" action="/oauth/consent">
+    <input type="hidden" name="consent_token" value="${escapeHtml(consentToken)}">
+    <input type="hidden" name="csrf" value="${escapeHtml(csrfNonce)}">
+    <div class="actions">
+      <button type="submit" name="decision" value="deny" class="deny">Deny</button>
+      <button type="submit" name="decision" value="approve" class="approve">Approve access</button>
+    </div>
+  </form>
+</div></body></html>`;
+
+  return new Response(body, { status: 200, headers });
+};
+
 export const mcpCallbackRedirect = (
   redirectUri: string,
   params: Record<string, string>,
   url: URL,
-  clearStateCookie = true
+  clearStateCookie = true,
+  extraCookies: readonly string[] = []
 ): Response => {
   const target = new URL(redirectUri);
   for (const [k, v] of Object.entries(params)) {
@@ -310,6 +497,7 @@ export const mcpCallbackRedirect = (
   }
   const headers = new Headers({ location: target.toString(), "cache-control": "no-store" });
   if (clearStateCookie) headers.append("set-cookie", clearCookie(stateCookieName(url), url));
+  for (const c of extraCookies) headers.append("set-cookie", c);
   return new Response(null, { status: 302, headers });
 };
 
@@ -342,13 +530,14 @@ export const handleAdminAuthRoute = async (
       }
       const session: AdminSession = {
         v: 1,
+        typ: "admin_session",
         userId,
         email,
         name: "Dev Admin",
         orgIds,
         exp: nowMs + SESSION_TTL_SECONDS * 1000
       };
-      const cookieVal = await signCookiePayload(secret, session);
+      const cookieVal = await signCookiePayload(secret, session, "admin_session");
       const headers = new Headers({ location: "/", "cache-control": "no-store" });
       headers.append("set-cookie", formatCookie(sessionCookieName(url), cookieVal, url, SESSION_TTL_SECONDS));
       return new Response(null, { status: 302, headers });
@@ -359,10 +548,14 @@ export const handleAdminAuthRoute = async (
     }
 
     const state = randomToken(24);
-    const stateCookie = await signCookiePayload(secret, {
-      state,
-      exp: nowMs + STATE_TTL_SECONDS * 1000
-    });
+    const stateCookie = await signCookiePayload(
+      secret,
+      {
+        state,
+        exp: nowMs + STATE_TTL_SECONDS * 1000
+      },
+      "admin_state"
+    );
     const redirectUri = `${url.origin}/auth/callback`;
     const authorize = new URL(WORKOS_AUTHORIZE_URL);
     authorize.searchParams.set("response_type", "code");
@@ -384,7 +577,8 @@ export const handleAdminAuthRoute = async (
     const cookies = parseCookies(request.headers.get("cookie"));
     const saved = await verifyCookiePayload<{ state?: string; exp?: number; mcp?: AdminMcpAuthState }>(
       secret,
-      cookies[stateCookieName(url)]
+      cookies[stateCookieName(url)],
+      "admin_state"
     );
     const errParam = url.searchParams.get("error");
     if (errParam) {
@@ -442,7 +636,7 @@ export const handleAdminAuthRoute = async (
           saved.mcp.redirectUri,
           {
             error: "access_denied",
-            error_description: `WorkOS account ${exchanged.user.email} is not authorized in ADMIN_ACCESS.`,
+            error_description: GENERIC_UNAUTHORIZED_OAUTH_DESC,
             state: saved.mcp.clientState
           },
           url
@@ -462,37 +656,31 @@ export const handleAdminAuthRoute = async (
 
     const fullName = [exchanged.user.firstName, exchanged.user.lastName].filter(Boolean).join(" ").trim() || null;
     if (saved.mcp) {
-      const mcpCodePayload: AdminMcpAuthCodePayload = {
-        v: 1,
-        typ: "mcp_code",
-        clientId: saved.mcp.clientId,
-        redirectUri: saved.mcp.redirectUri,
-        codeChallenge: saved.mcp.codeChallenge,
-        resource: saved.mcp.resource,
-        scope: saved.mcp.scope,
-        userId: exchanged.user.id,
-        email: exchanged.user.email,
-        name: fullName,
-        orgIds,
-        exp: nowMs + MCP_CODE_TTL_SECONDS * 1000
-      };
-      const signedCode = `${MCP_CODE_PREFIX}${await signCookiePayload(secret, mcpCodePayload)}`;
-      return mcpCallbackRedirect(
-        saved.mcp.redirectUri,
-        { code: signedCode, state: saved.mcp.clientState },
-        url
+      return renderMcpConsentResponse(
+        secret,
+        url,
+        saved.mcp,
+        {
+          userId: exchanged.user.id,
+          email: exchanged.user.email,
+          name: fullName,
+          orgIds
+        },
+        nowMs,
+        true
       );
     }
 
     const session: AdminSession = {
       v: 1,
+      typ: "admin_session",
       userId: exchanged.user.id,
       email: exchanged.user.email,
       name: fullName,
       orgIds,
       exp: nowMs + SESSION_TTL_SECONDS * 1000
     };
-    const cookieVal = await signCookiePayload(secret, session);
+    const cookieVal = await signCookiePayload(secret, session, "admin_session");
     const headers = new Headers({ location: "/", "cache-control": "no-store" });
     headers.append("set-cookie", clearCookie(stateCookieName(url), url));
     headers.append("set-cookie", formatCookie(sessionCookieName(url), cookieVal, url, SESSION_TTL_SECONDS));
@@ -503,6 +691,7 @@ export const handleAdminAuthRoute = async (
     const headers = new Headers({ location: "/", "cache-control": "no-store" });
     headers.append("set-cookie", clearCookie(sessionCookieName(url), url));
     headers.append("set-cookie", clearCookie(stateCookieName(url), url));
+    headers.append("set-cookie", clearCookie(consentCookieName(url), url));
     return new Response(null, { status: 302, headers });
   }
 

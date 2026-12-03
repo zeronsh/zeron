@@ -228,7 +228,7 @@ describe("PR Review Dashboard, Settings, ChatGPT & GitHub Connections, PrReviewe
         method: "PATCH",
         headers: authHeaders({ "content-type": "application/json" }),
         body: JSON.stringify({
-          syncedRepos: ["zeronsh/zeron", "zeronsh/docs"],
+          syncedRepos: ["zeronsh/zeron", "zeronsh/docs", "external-customer/private-app"],
           defaultModel: "gpt-6.2-astra",
           defaultReasoningEffort: "xhigh",
           enableBoatVm: true,
@@ -256,6 +256,18 @@ describe("PR Review Dashboard, Settings, ChatGPT & GitHub Connections, PrReviewe
     expect(botRepos.configured).toBe(true);
     expect(botRepos.slug).toBe("zeronsh");
     expect(botRepos.repos.some((r) => r.fullName === "zeronsh/zeron")).toBe(true);
+    expect(botRepos.repos.some((r) => r.fullName.startsWith("external-customer/"))).toBe(false);
+
+    const connRes = await callAdmin(
+      "https://admin.zeron.sh/api/connections",
+      { headers: authHeaders() },
+      customEnv
+    );
+    expect(connRes.status).toBe(200);
+    const connBody = (await connRes.json()) as {
+      zeronBot: { installations: { target: string; repos: { fullName: string }[] }[] };
+    };
+    expect(connBody.zeronBot.installations.map((i) => i.target)).toEqual(["zeronsh"]);
 
     // 2. ChatGPT OAuth PKCE start + API key save + encryption at rest + live test ping
     const oauthStart = await callAdmin(
@@ -685,6 +697,64 @@ describe("PR Review Dashboard, Settings, ChatGPT & GitHub Connections, PrReviewe
       sandboxes: { id: string; env?: Record<string, string> }[];
     };
     expect(boatAfter.sandboxes.filter((s) => s.env?.ZERON_REVIEW_ID === reviewId)).toHaveLength(0);
+  });
+
+  it("prevents an in-flight GitHub token refresh from resurrecting a concurrently disconnected account", async () => {
+    const { sealAdminSecret } = await import("../../src/admin-crypto");
+    const { resolveAdminGithubToken } = await import("../../src/admin-github");
+
+    const baseEnv = makeEnv();
+    const userId = "admin-token";
+    const rowId = `user:${userId}:github`;
+    const seedNow = 1_700_000_000_000;
+    const sealed = await sealAdminSecret(baseEnv, `user|${userId}|github`, {
+      kind: "device_oauth",
+      accessToken: "ghu_old_expiring_token",
+      refreshToken: "ghr_refresh_token_123",
+      expiresAt: seedNow - 10_000,
+      login: "alice-gh",
+      updatedAt: seedNow
+    });
+    await env.ERRORS_DB.prepare(
+      `INSERT INTO admin_connections
+         (id, scope, owner_user_id, provider, status, account_label, plan, encrypted_payload, expires_at, created_at, updated_at)
+       VALUES (?, 'user', ?, 'github', 'connected', 'alice-gh', 'device_oauth', ?, ?, ?, ?)`
+    )
+      .bind(rowId, userId, sealed, seedNow - 10_000, seedNow, seedNow)
+      .run();
+
+    // Simulate a user disconnecting GitHub WHILE Vault is refreshing the expiring token
+    const racingEnv: Env = {
+      ...baseEnv,
+      VAULT: {
+        adminGithubRefreshUserToken: async () => {
+          await callAdmin(
+            "https://admin.zeron.sh/api/connections/github",
+            { method: "DELETE", headers: authHeaders() },
+            baseEnv,
+            seedNow + 50
+          );
+          return {
+            ok: true,
+            value: {
+              accessToken: "ghu_refreshed_token_new",
+              refreshToken: "ghr_refresh_token_new",
+              expiresAt: seedNow + 3_600_000,
+              login: "alice-gh"
+            }
+          };
+        }
+      } as unknown as Env["VAULT"]
+    };
+
+    const result = await resolveAdminGithubToken(racingEnv, userId, seedNow + 100);
+    expect(result.ok).toBe(false);
+
+    // Database row must remain disconnected (never resurrected by the stale refresh!)
+    const row = await env.ERRORS_DB.prepare("SELECT status FROM admin_connections WHERE id = ?")
+      .bind(rowId)
+      .first<{ status: string }>();
+    expect(row).toBeNull();
   });
 });
 

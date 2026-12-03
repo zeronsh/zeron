@@ -12,23 +12,30 @@ import {
   adminAccessUsesOrgs,
   adminBearerMatches,
   b64urlEncode,
+  clearCookie,
+  consentCookieName,
   constantTimeEqualStrings,
   errorPage,
   formatCookie,
+  GENERIC_UNAUTHORIZED_OAUTH_DESC,
   isAdminAllowed,
   MCP_CODE_PREFIX,
   MCP_CODE_TTL_SECONDS,
   mcpCallbackRedirect,
+  parseCookies,
   randomToken,
+  renderMcpConsentResponse,
   signCookiePayload,
   signingSecret,
   STATE_TTL_SECONDS,
   stateCookieName,
+  verifyAdminAllowedLive,
   verifyCookiePayload,
   WORKOS_AUTHORIZE_URL,
   type AdminAuthResult,
   type AdminMcpAuthCodePayload,
-  type AdminMcpAuthState
+  type AdminMcpAuthState,
+  type AdminMcpConsentPayload
 } from "./admin-auth";
 import type { Env } from "./env";
 import { getUser, listOrgs, WorkOsAuthFailed } from "./workos";
@@ -67,6 +74,7 @@ interface McpClientPayload {
 interface McpAccessPayload {
   readonly v: 1;
   readonly typ: "mcp_access";
+  readonly familyId: string;
   readonly userId: string;
   readonly email: string;
   readonly name: string | null;
@@ -79,6 +87,8 @@ interface McpAccessPayload {
 interface McpRefreshPayload {
   readonly v: 1;
   readonly typ: "mcp_refresh";
+  readonly jti: string;
+  readonly familyId: string;
   readonly clientId: string;
   readonly userId: string;
   readonly email: string;
@@ -181,6 +191,8 @@ const parseTokenParams = async (request: Request): Promise<Record<string, string
 const mintTokenPair = async (
   secret: string,
   identity: {
+    readonly familyId: string;
+    readonly refreshJti: string;
     readonly clientId: string;
     readonly userId: string;
     readonly email: string;
@@ -194,6 +206,7 @@ const mintTokenPair = async (
   const accessPayload: McpAccessPayload = {
     v: 1,
     typ: "mcp_access",
+    familyId: identity.familyId,
     userId: identity.userId,
     email: identity.email,
     name: identity.name,
@@ -205,6 +218,8 @@ const mintTokenPair = async (
   const refreshPayload: McpRefreshPayload = {
     v: 1,
     typ: "mcp_refresh",
+    jti: identity.refreshJti,
+    familyId: identity.familyId,
     clientId: identity.clientId,
     userId: identity.userId,
     email: identity.email,
@@ -215,8 +230,8 @@ const mintTokenPair = async (
     exp: nowMs + REFRESH_TOKEN_TTL_SECONDS * 1000
   };
   const [accessSig, refreshSig] = await Promise.all([
-    signCookiePayload(secret, accessPayload),
-    signCookiePayload(secret, refreshPayload)
+    signCookiePayload(secret, accessPayload, "mcp_access"),
+    signCookiePayload(secret, refreshPayload, "mcp_refresh")
   ]);
   return {
     access_token: `${MCP_ACCESS_PREFIX}${accessSig}`,
@@ -227,10 +242,22 @@ const mintTokenPair = async (
   };
 };
 
+const revokeRefreshFamily = async (db: D1Database, familyId: string, nowMs: number): Promise<void> => {
+  await db
+    .prepare(
+      `UPDATE admin_oauth_refresh_tokens
+       SET revoked_at = ?1
+       WHERE family_id = ?2 AND revoked_at IS NULL`
+    )
+    .bind(nowMs, familyId)
+    .run();
+};
+
 /**
  * Authenticate an incoming `/mcp` request using strictly `Authorization: Bearer`.
  * Never accepts browser session cookies so `/mcp` has zero CSRF surface.
- * Re-checks live `env.ADMIN_ACCESS` on every request so revocations take effect immediately.
+ * Re-checks live `env.ADMIN_ACCESS` (including live WorkOS org memberships) and
+ * token family revocation on every request so revocations take effect immediately.
  */
 export const resolveAdminMcpAuth = async (
   request: Request,
@@ -252,7 +279,11 @@ export const resolveAdminMcpAuth = async (
   const secret = signingSecret(env);
   if (!secret) return { ok: false, status: 401, reason: "unauthenticated" };
 
-  const payload = await verifyCookiePayload<McpAccessPayload>(secret, token.slice(MCP_ACCESS_PREFIX.length));
+  const payload = await verifyCookiePayload<McpAccessPayload>(
+    secret,
+    token.slice(MCP_ACCESS_PREFIX.length),
+    "mcp_access"
+  );
   if (
     !payload ||
     payload.v !== 1 ||
@@ -263,15 +294,33 @@ export const resolveAdminMcpAuth = async (
   ) {
     return { ok: false, status: 401, reason: "unauthenticated" };
   }
-  if (!isAdminAllowed(env, payload)) {
+
+  // If this token's refresh family has been revoked (e.g. replay detected or access revoked), reject immediately.
+  if (payload.familyId && env.ERRORS_DB) {
+    const revoked = await env.ERRORS_DB.prepare(
+      `SELECT 1 AS revoked FROM admin_oauth_refresh_tokens
+       WHERE family_id = ?1 AND revoked_at IS NOT NULL
+       LIMIT 1`
+    )
+      .bind(payload.familyId)
+      .first<{ revoked: number }>()
+      .catch(() => null);
+    if (revoked) {
+      return { ok: false, status: 401, reason: "unauthenticated" };
+    }
+  }
+
+  const access = await verifyAdminAllowedLive(env, payload);
+  if (!access.allowed) {
     return {
       ok: false,
-      status: 403,
-      reason: "forbidden",
+      status: access.status,
+      reason: access.reason,
       email: payload.email,
       userId: payload.userId
     };
   }
+
   return {
     ok: true,
     actor: {
@@ -283,7 +332,7 @@ export const resolveAdminMcpAuth = async (
   };
 };
 
-/** Handle OAuth 2.1 discovery, DCR, authorize, and token routes on the admin host. */
+/** Handle OAuth 2.1 discovery, DCR, authorize, consent, and token routes on the admin host. */
 export const handleAdminOAuthRoute = async (
   request: Request,
   env: Env,
@@ -384,7 +433,7 @@ export const handleAdminOAuthRoute = async (
       clientName,
       iat
     };
-    const clientId = `${MCP_CLIENT_PREFIX}${await signCookiePayload(secret, payload)}`;
+    const clientId = `${MCP_CLIENT_PREFIX}${await signCookiePayload(secret, payload, "mcp_client")}`;
     return oauthJson(
       {
         client_id: clientId,
@@ -399,7 +448,7 @@ export const handleAdminOAuthRoute = async (
     );
   }
 
-  // OAuth 2.1 Authorization Endpoint → brokers through WorkOS AuthKit + /auth/callback
+  // OAuth 2.1 Authorization Endpoint → brokers through WorkOS AuthKit + /auth/callback + interactive consent
   if (path === "/oauth/authorize" && request.method === "GET") {
     const secret = signingSecret(env);
     if (!secret) {
@@ -411,7 +460,11 @@ export const handleAdminOAuthRoute = async (
     if (!clientId.startsWith(MCP_CLIENT_PREFIX)) {
       return errorPage("Invalid OAuth client", "Unknown or unsigned client_id. Register via /oauth/register first.", 400);
     }
-    const client = await verifyCookiePayload<McpClientPayload>(secret, clientId.slice(MCP_CLIENT_PREFIX.length));
+    const client = await verifyCookiePayload<McpClientPayload>(
+      secret,
+      clientId.slice(MCP_CLIENT_PREFIX.length),
+      "mcp_client"
+    );
     if (!client || client.v !== 1 || client.typ !== "mcp_client") {
       return errorPage("Invalid OAuth client", "The client_id signature is invalid.", 400);
     }
@@ -456,12 +509,24 @@ export const handleAdminOAuthRoute = async (
     }
 
     const requestedScope = url.searchParams.get("scope")?.trim() || "admin";
-    const scope = requestedScope
-      .split(/\s+/)
-      .filter((s) => s === "admin")
-      .join(" ") || "admin";
+    const scope =
+      requestedScope
+        .split(/\s+/)
+        .filter((s) => s === "admin")
+        .join(" ") || "admin";
+
+    const mcpState: AdminMcpAuthState = {
+      clientId,
+      clientName: client.clientName,
+      redirectUri,
+      clientState,
+      codeChallenge,
+      resource,
+      scope
+    };
 
     // Local dev convenience when AUTH_MODE=dev and WORKOS_API_KEY is unset.
+    // Still renders interactive consent before issuing an authorization code.
     if (env.AUTH_MODE === "dev" && !env.WORKOS_API_KEY) {
       const email = url.searchParams.get("email")?.trim() || "dev@zeron.sh";
       const userId = url.searchParams.get("userId")?.trim() || "user_dev_admin";
@@ -472,29 +537,21 @@ export const handleAdminOAuthRoute = async (
           redirectUri,
           {
             error: "access_denied",
-            error_description: `Dev account ${email} is not listed in ADMIN_ACCESS.`,
+            error_description: GENERIC_UNAUTHORIZED_OAUTH_DESC,
             state: clientState
           },
           url,
           false
         );
       }
-      const codePayload: AdminMcpAuthCodePayload = {
-        v: 1,
-        typ: "mcp_code",
-        clientId,
-        redirectUri,
-        codeChallenge,
-        resource,
-        scope,
-        userId,
-        email,
-        name: "Dev Admin",
-        orgIds,
-        exp: nowMs + MCP_CODE_TTL_SECONDS * 1000
-      };
-      const signedCode = `${MCP_CODE_PREFIX}${await signCookiePayload(secret, codePayload)}`;
-      return mcpCallbackRedirect(redirectUri, { code: signedCode, state: clientState }, url, false);
+      return renderMcpConsentResponse(
+        secret,
+        url,
+        mcpState,
+        { userId, email, name: "Dev Admin", orgIds },
+        nowMs,
+        false
+      );
     }
 
     if (!env.WORKOS_API_KEY || !env.WORKOS_CLIENT_ID) {
@@ -502,19 +559,15 @@ export const handleAdminOAuthRoute = async (
     }
 
     const workosState = randomToken(24);
-    const mcpState: AdminMcpAuthState = {
-      clientId,
-      redirectUri,
-      clientState,
-      codeChallenge,
-      resource,
-      scope
-    };
-    const stateCookie = await signCookiePayload(secret, {
-      state: workosState,
-      exp: nowMs + STATE_TTL_SECONDS * 1000,
-      mcp: mcpState
-    });
+    const stateCookie = await signCookiePayload(
+      secret,
+      {
+        state: workosState,
+        exp: nowMs + STATE_TTL_SECONDS * 1000,
+        mcp: mcpState
+      },
+      "admin_state"
+    );
     const authorize = new URL(WORKOS_AUTHORIZE_URL);
     authorize.searchParams.set("response_type", "code");
     authorize.searchParams.set("client_id", env.WORKOS_CLIENT_ID);
@@ -527,12 +580,132 @@ export const handleAdminOAuthRoute = async (
     return new Response(null, { status: 302, headers });
   }
 
-  // OAuth 2.1 Token Endpoint (authorization_code + refresh_token)
+  // OAuth 2.1 Interactive Consent Submission
+  if (path === "/oauth/consent" && request.method === "POST") {
+    const secret = signingSecret(env);
+    if (!secret) {
+      return errorPage("Admin auth not configured", "Admin auth secret is not configured on this Worker.", 503);
+    }
+    const clearConsentHeader = clearCookie(consentCookieName(url), url);
+    const origin = request.headers.get("origin");
+    if (origin && origin !== url.origin) {
+      return errorPage("Invalid request origin", "Consent form must be submitted from Zeron Admin.", 403, "", {
+        "set-cookie": clearConsentHeader
+      });
+    }
+    const secFetchSite = request.headers.get("sec-fetch-site");
+    if (secFetchSite && secFetchSite !== "same-origin") {
+      return errorPage("Cross-site request blocked", "Consent form must be submitted directly from Zeron Admin.", 403, "", {
+        "set-cookie": clearConsentHeader
+      });
+    }
+
+    const params = await parseTokenParams(request);
+    const cookies = parseCookies(request.headers.get("cookie"));
+    const cookieNonce = cookies[consentCookieName(url)];
+    const consentToken = params?.consent_token;
+    const formCsrf = params?.csrf;
+    const decision = params?.decision;
+
+    const payload = await verifyCookiePayload<AdminMcpConsentPayload>(secret, consentToken, "mcp_consent");
+    if (
+      !payload ||
+      payload.v !== 1 ||
+      payload.typ !== "mcp_consent" ||
+      typeof payload.exp !== "number" ||
+      payload.exp <= nowMs ||
+      !cookieNonce ||
+      !formCsrf ||
+      !(await constantTimeEqualStrings(cookieNonce, payload.csrfNonce)) ||
+      !(await constantTimeEqualStrings(formCsrf, payload.csrfNonce))
+    ) {
+      return errorPage(
+        "Authorization session expired",
+        "Your consent session expired or could not be verified. Please restart sign-in from your MCP client.",
+        400,
+        "",
+        { "set-cookie": clearConsentHeader }
+      );
+    }
+
+    if (decision !== "approve") {
+      return mcpCallbackRedirect(
+        payload.redirectUri,
+        {
+          error: "access_denied",
+          error_description: "The administrator denied the authorization request.",
+          state: payload.clientState
+        },
+        url,
+        false,
+        [clearConsentHeader]
+      );
+    }
+
+    const access = await verifyAdminAllowedLive(env, payload);
+    if (!access.allowed) {
+      return mcpCallbackRedirect(
+        payload.redirectUri,
+        {
+          error: "access_denied",
+          error_description: GENERIC_UNAUTHORIZED_OAUTH_DESC,
+          state: payload.clientState
+        },
+        url,
+        false,
+        [clearConsentHeader]
+      );
+    }
+
+    if (!env.ERRORS_DB) {
+      return errorPage("Database unavailable", "ERRORS_DB is required to issue single-use OAuth codes.", 503, "", {
+        "set-cookie": clearConsentHeader
+      });
+    }
+
+    const codeJti = randomToken(24);
+    const codeExp = nowMs + MCP_CODE_TTL_SECONDS * 1000;
+    await env.ERRORS_DB.prepare(
+      `INSERT INTO admin_oauth_codes (jti, client_id, user_id, expires_at, consumed_at, created_at)
+       VALUES (?1, ?2, ?3, ?4, NULL, ?5)`
+    )
+      .bind(codeJti, payload.clientId, payload.userId, codeExp, nowMs)
+      .run();
+
+    const mcpCodePayload: AdminMcpAuthCodePayload = {
+      v: 1,
+      typ: "mcp_code",
+      jti: codeJti,
+      clientId: payload.clientId,
+      redirectUri: payload.redirectUri,
+      codeChallenge: payload.codeChallenge,
+      resource: payload.resource,
+      scope: payload.scope,
+      userId: payload.userId,
+      email: payload.email,
+      name: payload.name,
+      orgIds: payload.orgIds,
+      exp: codeExp
+    };
+    const signedCode = `${MCP_CODE_PREFIX}${await signCookiePayload(secret, mcpCodePayload, "mcp_code")}`;
+    return mcpCallbackRedirect(
+      payload.redirectUri,
+      { code: signedCode, state: payload.clientState },
+      url,
+      false,
+      [clearConsentHeader]
+    );
+  }
+
+  // OAuth 2.1 Token Endpoint (single-use authorization_code + rotating refresh_token)
   if (path === "/oauth/token") {
     if (request.method !== "POST") return oauthError("invalid_request", "POST required", 405);
     const secret = signingSecret(env);
     if (!secret) {
       return oauthError("server_error", "Admin auth secret is not configured on this Worker.", 503);
+    }
+    if (!env.ERRORS_DB) {
+      return oauthError("server_error", "ERRORS_DB is not configured on this Worker.", 503);
     }
     const params = await parseTokenParams(request);
     if (!params) {
@@ -551,8 +724,19 @@ export const handleAdminOAuthRoute = async (
       if (!/^[A-Za-z0-9\-._~]{43,128}$/.test(codeVerifier)) {
         return oauthError("invalid_grant", "Invalid PKCE code_verifier format.");
       }
-      const payload = await verifyCookiePayload<AdminMcpAuthCodePayload>(secret, code.slice(MCP_CODE_PREFIX.length));
-      if (!payload || payload.v !== 1 || payload.typ !== "mcp_code" || typeof payload.exp !== "number" || payload.exp <= nowMs) {
+      const payload = await verifyCookiePayload<AdminMcpAuthCodePayload>(
+        secret,
+        code.slice(MCP_CODE_PREFIX.length),
+        "mcp_code"
+      );
+      if (
+        !payload ||
+        payload.v !== 1 ||
+        payload.typ !== "mcp_code" ||
+        !payload.jti ||
+        typeof payload.exp !== "number" ||
+        payload.exp <= nowMs
+      ) {
         return oauthError("invalid_grant", "Authorization code is invalid or expired.");
       }
       if (payload.clientId !== clientId || payload.redirectUri !== redirectUri) {
@@ -565,11 +749,54 @@ export const handleAdminOAuthRoute = async (
       if (!(await constantTimeEqualStrings(computedChallenge, payload.codeChallenge))) {
         return oauthError("invalid_grant", "PKCE code_verifier verification failed.");
       }
-      if (!isAdminAllowed(env, payload)) {
-        return oauthError("invalid_grant", "Admin access has been revoked.");
+      const access = await verifyAdminAllowedLive(env, payload);
+      if (!access.allowed) {
+        return access.status === 503
+          ? oauthError("temporarily_unavailable", "Could not verify WorkOS organization memberships.", 503)
+          : oauthError("invalid_grant", "Admin access has been revoked.");
       }
 
-      return oauthJson(await mintTokenPair(secret, payload, nowMs));
+      // Atomically consume the single-use authorization code in D1.
+      const consumed = await env.ERRORS_DB.prepare(
+        `UPDATE admin_oauth_codes
+         SET consumed_at = ?1
+         WHERE jti = ?2 AND client_id = ?3 AND user_id = ?4
+           AND consumed_at IS NULL AND expires_at > ?1`
+      )
+        .bind(nowMs, payload.jti, payload.clientId, payload.userId)
+        .run();
+      if ((consumed.meta?.changes ?? 0) !== 1) {
+        return oauthError("invalid_grant", "Authorization code has already been used or expired.");
+      }
+
+      const familyId = randomToken(18);
+      const refreshJti = randomToken(24);
+      const refreshExp = nowMs + REFRESH_TOKEN_TTL_SECONDS * 1000;
+      await env.ERRORS_DB.prepare(
+        `INSERT INTO admin_oauth_refresh_tokens
+           (jti, family_id, client_id, user_id, expires_at, rotated_at, revoked_at, replaced_by, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, NULL, NULL, NULL, ?6)`
+      )
+        .bind(refreshJti, familyId, payload.clientId, payload.userId, refreshExp, nowMs)
+        .run();
+
+      return oauthJson(
+        await mintTokenPair(
+          secret,
+          {
+            familyId,
+            refreshJti,
+            clientId: payload.clientId,
+            userId: payload.userId,
+            email: payload.email,
+            name: payload.name,
+            orgIds: payload.orgIds,
+            resource: payload.resource,
+            scope: payload.scope
+          },
+          nowMs
+        )
+      );
     }
 
     if (grantType === "refresh_token") {
@@ -577,11 +804,17 @@ export const handleAdminOAuthRoute = async (
       if (!refreshToken.startsWith(MCP_REFRESH_PREFIX)) {
         return oauthError("invalid_grant", "Invalid refresh_token.");
       }
-      const payload = await verifyCookiePayload<McpRefreshPayload>(secret, refreshToken.slice(MCP_REFRESH_PREFIX.length));
+      const payload = await verifyCookiePayload<McpRefreshPayload>(
+        secret,
+        refreshToken.slice(MCP_REFRESH_PREFIX.length),
+        "mcp_refresh"
+      );
       if (
         !payload ||
         payload.v !== 1 ||
         payload.typ !== "mcp_refresh" ||
+        !payload.jti ||
+        !payload.familyId ||
         typeof payload.exp !== "number" ||
         payload.exp <= nowMs
       ) {
@@ -606,6 +839,7 @@ export const handleAdminOAuthRoute = async (
           name = [profile.first_name, profile.last_name].filter(Boolean).join(" ").trim() || null;
         } catch (e) {
           if (e instanceof WorkOsAuthFailed && e.status === 404) {
+            await revokeRefreshFamily(env.ERRORS_DB, payload.familyId, nowMs);
             return oauthError("invalid_grant", "WorkOS account no longer exists.");
           }
           return oauthError("temporarily_unavailable", "Could not verify account with WorkOS.", 503);
@@ -621,13 +855,42 @@ export const handleAdminOAuthRoute = async (
       }
 
       if (!isAdminAllowed(env, { userId: payload.userId, email, orgIds })) {
+        await revokeRefreshFamily(env.ERRORS_DB, payload.familyId, nowMs);
         return oauthError("invalid_grant", "Admin access has been revoked.");
       }
+
+      // Atomically rotate the presented refresh token. If already rotated/revoked,
+      // revoke the entire token family immediately (OAuth 2.1 replay protection).
+      const nextRefreshJti = randomToken(24);
+      const rotated = await env.ERRORS_DB.prepare(
+        `UPDATE admin_oauth_refresh_tokens
+         SET rotated_at = ?1, replaced_by = ?2
+         WHERE jti = ?3 AND family_id = ?4 AND client_id = ?5 AND user_id = ?6
+           AND rotated_at IS NULL AND revoked_at IS NULL AND expires_at > ?1`
+      )
+        .bind(nowMs, nextRefreshJti, payload.jti, payload.familyId, payload.clientId, payload.userId)
+        .run();
+
+      if ((rotated.meta?.changes ?? 0) !== 1) {
+        await revokeRefreshFamily(env.ERRORS_DB, payload.familyId, nowMs);
+        return oauthError("invalid_grant", "Refresh token has already been used or revoked.");
+      }
+
+      const nextRefreshExp = nowMs + REFRESH_TOKEN_TTL_SECONDS * 1000;
+      await env.ERRORS_DB.prepare(
+        `INSERT INTO admin_oauth_refresh_tokens
+           (jti, family_id, client_id, user_id, expires_at, rotated_at, revoked_at, replaced_by, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, NULL, NULL, NULL, ?6)`
+      )
+        .bind(nextRefreshJti, payload.familyId, payload.clientId, payload.userId, nextRefreshExp, nowMs)
+        .run();
 
       return oauthJson(
         await mintTokenPair(
           secret,
           {
+            familyId: payload.familyId,
+            refreshJti: nextRefreshJti,
             clientId: payload.clientId,
             userId: payload.userId,
             email,

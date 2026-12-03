@@ -221,4 +221,41 @@ describe("github installation grants", () => {
       "https://github.com/apps/zeron-test/installations/new"
     );
   });
+
+  it("adminGithubAppInfo and adminGithubBotToken strictly restrict access to first-party zeronsh installations", async () => {
+    const upstream = mockUpstream({
+      [`${API}/app/installations?per_page=100`]: () =>
+        json([
+          installation(701, "external-customer"),
+          installation(702, "zeronsh")
+        ]),
+      [mintUrl(702)]: () => minted("ghs_zeronsh_only_token"),
+      [`${API}/installation/repositories?per_page=100`]: () =>
+        json({
+          repositories: [
+            { full_name: "zeronsh/zeron", default_branch: "main", private: true, pushed_at: "2026-12-01T00:00:00Z" }
+          ]
+        })
+    });
+
+    const info = value(await vault().adminGithubAppInfo());
+    expect(info.configured).toBe(true);
+    expect(info.installations.map((i) => i.target)).toEqual(["zeronsh"]);
+    expect(info.installations[0]?.repos.map((r) => r.fullName)).toEqual(["zeronsh/zeron"]);
+    // Never minted an installation token for the external customer installation!
+    expect(upstream.count(mintUrl(701))).toBe(0);
+    expect(upstream.count(mintUrl(702))).toBe(1);
+
+    // Rejecting external customer repo/owner in adminGithubBotToken with 403 forbidden
+    const blockedRepo = await vault().adminGithubBotToken({ repo: "external-customer/secret" });
+    expect(blockedRepo).toMatchObject({ ok: false, error: "forbidden", status: 403 });
+    const blockedOwner = await vault().adminGithubBotToken({ owner: "external-customer" });
+    expect(blockedOwner).toMatchObject({ ok: false, error: "forbidden", status: 403 });
+    expect(upstream.count(mintUrl(701))).toBe(0);
+
+    // First-party zeronsh repo succeeds
+    const allowed = value(await vault().adminGithubBotToken({ repo: "zeronsh/zeron" }));
+    expect(allowed.owner).toBe("zeronsh");
+    expect(allowed.token).toBe("ghs_zeronsh_only_token");
+  });
 });

@@ -552,7 +552,7 @@ const TOOLS: readonly McpToolDefinition[] = [
   {
     name: "upload_page_asset",
     description:
-      "Upload an image or video asset (up to 3 MB) for embedding inside Zeron Pages. Returns an immutable https://pages.zeron.sh/a/<assetId> URL that works on both private and public pages without leaking admin URLs.",
+      "Upload an image or video asset (up to 3 MB) for embedding inside Zeron Pages. Assets inherit the visibility of the page(s) referencing them: private on admin.zeron.sh and served on pages.zeron.sh/a/<assetId> only while referenced by an active public page.",
     inputSchema: {
       type: "object",
       properties: {
@@ -573,6 +573,10 @@ const TOOLS: readonly McpToolDefinition[] = [
         dataBase64: {
           type: "string",
           description: "Base64-encoded file bytes (optional data: URI prefix accepted)."
+        },
+        pageId: {
+          type: "string",
+          description: "Optional page ID or slug to immediately link this asset to."
         }
       },
       required: ["contentType", "dataBase64"],
@@ -1039,7 +1043,7 @@ const executeTool = async (
       if (!pageId || version === undefined) {
         return { result: toolError("invalid_arguments", "Both pageId and version are required.") };
       }
-      const res = await rollbackPage(env.ERRORS_DB, url, actor, pageId, version, nowMs);
+      const res = await rollbackPage(env.ERRORS_DB, url, actor, pageId, version, nowMs, env.BLOBS);
       if (!res.ok) return { result: toolError(res.error, res.message) };
       return { result: toolOk(res as unknown as Record<string, unknown>) };
     }
@@ -1056,7 +1060,14 @@ const executeTool = async (
       if (!contentType || !dataBase64) {
         return { result: toolError("invalid_arguments", "Both contentType and dataBase64 are required.") };
       }
-      const res = await uploadPageAsset(env.ERRORS_DB, env.BLOBS, url, actor, { contentType, dataBase64 }, nowMs);
+      const res = await uploadPageAsset(
+        env.ERRORS_DB,
+        env.BLOBS,
+        url,
+        actor,
+        { contentType, dataBase64, pageId: strArg(args, "pageId") },
+        nowMs
+      );
       if (!res.ok) return { result: toolError(res.error, res.message) };
       return { result: toolOk(res as unknown as Record<string, unknown>) };
     }
@@ -1337,6 +1348,15 @@ export const handleAdminMcpRoute = async (
   // probes on GET /mcp or POST /mcp always receive 401 + WWW-Authenticate.
   const auth = await resolveAdminMcpAuth(request, env, url, nowMs);
   if (!auth.ok) {
+    if (auth.status === 503) {
+      return jsonResponse(
+        {
+          error: auth.reason,
+          message: "Could not verify WorkOS organization memberships."
+        },
+        503
+      );
+    }
     const wwwAuth =
       auth.status === 403
         ? mcpWwwAuthenticate(url, "insufficient_scope", "Account is not authorized in ADMIN_ACCESS")

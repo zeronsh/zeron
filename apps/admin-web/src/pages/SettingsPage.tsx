@@ -304,6 +304,14 @@ export function SettingsPage(props: SettingsPageProps) {
       props.onNotify("error", "Invalid repository name", "Use owner/repo format, e.g. zeronsh/zeron");
       return;
     }
+    if (!val.toLowerCase().startsWith("zeronsh/")) {
+      props.onNotify(
+        "error",
+        "Repository not permitted",
+        "Zeron Admin only syncs first-party zeronsh/* repositories.",
+      );
+      return;
+    }
     const cur = draft()?.syncedRepos ?? [];
     if (!cur.includes(val)) {
       updateDraft({ syncedRepos: [...cur, val] });
@@ -610,8 +618,9 @@ export function SettingsPage(props: SettingsPageProps) {
                       <div>
                         <h3 class="settings-section-title">Synced Repositories</h3>
                         <p class="settings-section-desc">
-                          Repositories synced into Zeron Admin&apos;s PR Review Dashboard via the
-                          installed Zeron Bot GitHub App.
+                          First-party <code>zeronsh</code> repositories synced into Zeron
+                          Admin&apos;s PR Review Dashboard. External customer installations are
+                          never enumerated.
                         </p>
                       </div>
                       <Show when={botRepos()?.configured}>
@@ -646,7 +655,7 @@ export function SettingsPage(props: SettingsPageProps) {
                         <input
                           type="text"
                           class="field-input mono"
-                          placeholder="owner/repo (e.g. zeronsh/zeron)"
+                          placeholder="zeronsh/repo (e.g. zeronsh/zeron)"
                           value={customRepoInput()}
                           onInput={(e) => setCustomRepoInput(e.currentTarget.value)}
                         />
@@ -659,7 +668,7 @@ export function SettingsPage(props: SettingsPageProps) {
                       <Show when={(botRepos()?.repos.length ?? 0) > 0}>
                         <div class="bot-repos-picker">
                           <div class="field-label">
-                            Available via Zeron Bot ({botRepos()!.repos.length})
+                            Available in zeronsh ({botRepos()!.repos.length})
                           </div>
                           <div class="bot-repos-grid">
                             <For each={botRepos()!.repos}>

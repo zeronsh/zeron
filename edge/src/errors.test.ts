@@ -91,11 +91,12 @@ describe("admin WorkOS authorization (ADMIN_ACCESS)", () => {
     expect(isAdminAllowed(env, { userId: "user_6", email: "@zeron.sh" })).toBe(false);
   });
 
-  it("signs and verifies session cookies with tamper detection", async () => {
-    const signed = await signCookiePayload("secret-1", { userId: "user_1", exp: 123 });
-    expect(await verifyCookiePayload("secret-1", signed)).toEqual({ userId: "user_1", exp: 123 });
-    expect(await verifyCookiePayload("secret-2", signed)).toBeUndefined();
-    expect(await verifyCookiePayload("secret-1", `${signed}x`)).toBeUndefined();
-    expect(await verifyCookiePayload("secret-1", "malformed")).toBeUndefined();
+  it("signs and verifies session cookies with tamper detection and domain separation", async () => {
+    const signed = await signCookiePayload("secret-1", { userId: "user_1", exp: 123 }, "admin_session");
+    expect(await verifyCookiePayload("secret-1", signed, "admin_session")).toEqual({ userId: "user_1", exp: 123 });
+    expect(await verifyCookiePayload("secret-1", signed, "mcp_access")).toBeUndefined();
+    expect(await verifyCookiePayload("secret-2", signed, "admin_session")).toBeUndefined();
+    expect(await verifyCookiePayload("secret-1", `${signed}x`, "admin_session")).toBeUndefined();
+    expect(await verifyCookiePayload("secret-1", "malformed", "admin_session")).toBeUndefined();
   });
 });

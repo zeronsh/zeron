@@ -66,11 +66,25 @@ const json = (body: unknown, status = 200): Response =>
     headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" }
   });
 
+const ALLOWED_ADMIN_GITHUB_OWNERS = new Set(["zeronsh"]);
+
+export const isAllowedAdminOwner = (owner: string): boolean =>
+  ALLOWED_ADMIN_GITHUB_OWNERS.has(owner.trim().toLowerCase());
+
+export const isAllowedAdminRepo = (repo: string): boolean => {
+  const trimmed = repo.trim();
+  if (!isValidRepoName(trimmed)) return false;
+  const owner = trimmed.split("/")[0] ?? "";
+  return isAllowedAdminOwner(owner);
+};
+
 const parseReposJson = (raw: string): string[] => {
   try {
     const parsed = JSON.parse(raw) as unknown;
     if (!Array.isArray(parsed)) return [...DEFAULT_ADMIN_SETTINGS.syncedRepos];
-    const clean = parsed.filter((r): r is string => typeof r === "string" && isValidRepoName(r.trim())).map((r) => r.trim());
+    const clean = parsed
+      .filter((r): r is string => typeof r === "string" && isAllowedAdminRepo(r))
+      .map((r) => r.trim());
     return clean.length > 0 ? [...new Set(clean)] : [...DEFAULT_ADMIN_SETTINGS.syncedRepos];
   } catch {
     return [...DEFAULT_ADMIN_SETTINGS.syncedRepos];
@@ -143,7 +157,7 @@ export const saveAdminSettings = async (
   if (Array.isArray(patch.syncedRepos)) {
     const clean = patch.syncedRepos
       .map((r) => (typeof r === "string" ? r.trim() : ""))
-      .filter((r) => isValidRepoName(r));
+      .filter((r) => isAllowedAdminRepo(r));
     syncedRepos = [...new Set(clean)].slice(0, 30);
   }
 
@@ -282,13 +296,27 @@ export const handleAdminSettingsApi = async (
       getAdminGithubConnectionStatus(env, auth.actor.userId),
       env.VAULT ? env.VAULT.adminGithubAppInfo().catch(() => null) : Promise.resolve(null)
     ]);
+    const filteredBotInfo =
+      botInfo && botInfo.ok
+        ? {
+            ...botInfo.value,
+            installations: botInfo.value.installations
+              .filter((inst) => isAllowedAdminOwner(inst.target))
+              .map((inst) => ({
+                ...inst,
+                repos: inst.repos.filter((r) => isAllowedAdminRepo(r.fullName))
+              }))
+          }
+        : null;
     return json({
       chatgpt,
       github,
       zeronBot:
-        botInfo && botInfo.ok
-          ? botInfo.value
-          : { configured: false, installations: [], error: botInfo && !botInfo.ok ? botInfo.message : undefined },
+        filteredBotInfo ?? {
+          configured: false,
+          installations: [],
+          error: botInfo && !botInfo.ok ? botInfo.message : undefined
+        },
       boatVm: {
         configured: Boolean(env.BOAT_API_KEY),
         apiBase: env.BOAT_API_BASE ?? "https://boat.dev/api/v1"
@@ -302,14 +330,20 @@ export const handleAdminSettingsApi = async (
     }
     const info = await env.VAULT.adminGithubAppInfo();
     if (!info.ok) return json({ error: info.error, message: info.message }, info.status);
-    const repos = info.value.installations.flatMap((inst) =>
+    const installations = info.value.installations
+      .filter((inst) => isAllowedAdminOwner(inst.target))
+      .map((inst) => ({
+        ...inst,
+        repos: inst.repos.filter((r) => isAllowedAdminRepo(r.fullName))
+      }));
+    const repos = installations.flatMap((inst) =>
       inst.repos.map((r) => ({ ...r, installationId: inst.id, owner: inst.target }))
     );
     return json({
       configured: info.value.configured,
       slug: info.value.slug ?? null,
       installUrl: info.value.installUrl ?? null,
-      installations: info.value.installations,
+      installations,
       repos
     });
   }

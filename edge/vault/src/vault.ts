@@ -574,6 +574,12 @@ export class Vault implements VaultRpc {
   }
 
   // ── Admin-only GitHub App helpers ────────────────────────────────────────
+  // Privacy guard: Zeron Admin may ONLY inspect or mint tokens for Zeron's own
+  // first-party GitHub orgs ("zeronsh"), NEVER external customer installations.
+
+  private allowedAdminGithubOwners(): Set<string> {
+    return new Set(["zeronsh"]);
+  }
 
   async adminGithubAppInfo(): Promise<VaultResult<AdminGithubAppInfo>> {
     if (this.env.VAULT_DISABLED === "1") return fail("disabled", "the vault is disabled", 503);
@@ -591,8 +597,12 @@ export class Vault implements VaultRpc {
       const jwt = await appJwt(clientId, pem, Date.now());
       const listed = await listAppInstallations(jwt, fetch);
       if (!listed.ok) return fail("upstream", listed.reason, 502);
+      const allowedOwners = this.allowedAdminGithubOwners();
+      const firstPartyInstallations = listed.installations.filter((inst) =>
+        allowedOwners.has(inst.target.toLowerCase())
+      );
       const installations: AdminGithubAppInstallation[] = await Promise.all(
-        listed.installations.map(async (inst) => {
+        firstPartyInstallations.map(async (inst) => {
           const tok = await mintBotInstallationToken(jwt, inst.id, { readOnly: true }, fetch);
           const repos = tok.kind === "ok" ? await listInstallationRepos(tok.token, fetch) : [];
           return {
@@ -625,14 +635,20 @@ export class Vault implements VaultRpc {
       return fail("bad_request", "repo must be owner/name");
     }
     const owner = (repo ? repo.split("/")[0]! : request?.owner?.trim() || "zeronsh").toLowerCase();
+    const allowedOwners = this.allowedAdminGithubOwners();
+    if (!allowedOwners.has(owner)) {
+      return fail(
+        "forbidden",
+        `Zeron Admin is restricted to first-party GitHub organizations; "${owner}" is not permitted`,
+        403
+      );
+    }
     const repoName = repo ? repo.split("/")[1]! : undefined;
     try {
       const jwt = await appJwt(clientId, pem, Date.now());
       const listed = await listAppInstallations(jwt, fetch);
       if (!listed.ok) return fail("upstream", listed.reason, 502);
-      const match =
-        listed.installations.find((i) => i.target.toLowerCase() === owner) ??
-        (listed.installations.length === 1 && !request?.owner && !repo ? listed.installations[0] : undefined);
+      const match = listed.installations.find((i) => i.target.toLowerCase() === owner);
       if (!match) {
         return fail("not_found", `Zeron GitHub App is not installed on "${owner}"`, 404);
       }

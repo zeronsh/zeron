@@ -214,6 +214,14 @@ export class VaultStub extends WorkerEntrypoint {
             repos: [
               { fullName: "zeronsh/zeron", defaultBranch: "main", private: true, pushedAt: Date.now() }
             ]
+          },
+          {
+            id: 999999999,
+            target: "external-customer",
+            targetType: "Organization",
+            repos: [
+              { fullName: "external-customer/private-app", defaultBranch: "main", private: true, pushedAt: Date.now() }
+            ]
           }
         ]
       }
@@ -221,13 +229,22 @@ export class VaultStub extends WorkerEntrypoint {
   }
   adminGithubBotToken(request: { repo?: string; owner?: string }) {
     vaultCalls.push({ method: "adminGithubBotToken", args: [request] });
+    const owner = (request.owner ?? request.repo?.split("/")[0] ?? "zeronsh").toLowerCase();
+    if (owner !== "zeronsh") {
+      return {
+        ok: false,
+        error: "forbidden",
+        message: `Zeron Admin bot access is restricted to first-party Zeron organizations (blocked '${owner}').`,
+        status: 403
+      };
+    }
     return {
       ok: true,
       value: {
         token: "ghs_test_bot_token",
         expiresAt: Date.now() + 3600_000,
         installationId: 174087877,
-        owner: request.owner ?? "zeronsh",
+        owner: "zeronsh",
         appSlug: "zeronsh"
       }
     };

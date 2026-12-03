@@ -947,7 +947,7 @@ Zeron Pages are self-contained HTML artifacts published through the Zeron Admin 
 
 ## Workflow
 1. Call \`get_pages_guide\` once per session (you have it now).
-2. If embedding screenshots, diagrams, or videos, upload them first with \`upload_page_asset\` — it returns an immutable \`https://pages.zeron.sh/a/<assetId>\` URL that works seamlessly for both private and public pages without leaking admin URLs.
+2. If embedding screenshots, diagrams, or videos, upload them first with \`upload_page_asset\` — it returns a \`https://pages.zeron.sh/a/<assetId>\` URL that inherits the referencing page's visibility (private on \`admin.zeron.sh\` and publicly served on \`pages.zeron.sh\` only while referenced by an active public page).
 3. Build a clean, editorial HTML document using the hosted Zeron Pages Kit:
    - CSS: \`https://pages.zeron.sh/kit/v1/zeron-page.css\`
    - JS: \`https://pages.zeron.sh/kit/v1/zeron-page.js\`

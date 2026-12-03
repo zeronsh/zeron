@@ -227,11 +227,12 @@ export const resolveAdminGithubToken = async (
   | { readonly ok: false; readonly error: string }
 > => {
   if (!env.ERRORS_DB) return { ok: false, error: "Database not configured." };
+  const rowId = userGithubRowId(userId);
   const row = await env.ERRORS_DB.prepare(
-    `SELECT status, encrypted_payload FROM admin_connections WHERE id = ?`
+    `SELECT status, encrypted_payload, updated_at FROM admin_connections WHERE id = ?`
   )
-    .bind(userGithubRowId(userId))
-    .first<{ status: string; encrypted_payload: string }>()
+    .bind(rowId)
+    .first<{ status: string; encrypted_payload: string; updated_at: number }>()
     .catch(() => null);
   if (!row || row.status !== "connected") {
     return { ok: false, error: "Connect your GitHub account in Settings to post as yourself." };
@@ -249,6 +250,7 @@ export const resolveAdminGithubToken = async (
     env.VAULT
   ) {
     const refreshed = await env.VAULT.adminGithubRefreshUserToken(payload.refreshToken);
+    const nextUpdatedAt = Math.max(nowMs, row.updated_at + 1);
     if (refreshed.ok) {
       payload = {
         ...payload,
@@ -258,14 +260,61 @@ export const resolveAdminGithubToken = async (
         ...(refreshed.value.refreshTokenExpiresAt !== undefined
           ? { refreshTokenExpiresAt: refreshed.value.refreshTokenExpiresAt }
           : {}),
-        updatedAt: nowMs
+        updatedAt: nextUpdatedAt
       };
-      await saveAdminGithubPayload(env, userId, payload, nowMs);
+      const sealed = await sealAdminSecret(env, userGithubAad(userId), payload);
+      const updated = await env.ERRORS_DB.prepare(
+        `UPDATE admin_connections
+         SET account_label = ?1,
+             avatar_url = ?2,
+             plan = ?3,
+             encrypted_payload = ?4,
+             expires_at = ?5,
+             last_refresh_at = ?6,
+             last_error = NULL,
+             updated_at = ?7
+         WHERE id = ?8 AND status = 'connected' AND updated_at = ?9`
+      )
+        .bind(
+          payload.login,
+          payload.avatarUrl ?? null,
+          payload.kind,
+          sealed,
+          payload.expiresAt ?? null,
+          nextUpdatedAt,
+          nextUpdatedAt,
+          rowId,
+          row.updated_at
+        )
+        .run();
+
+      if ((updated.meta?.changes ?? 0) === 0) {
+        // Row was either disconnected or updated concurrently while refreshing; never resurrect it.
+        const latest = await env.ERRORS_DB.prepare(
+          `SELECT status, encrypted_payload FROM admin_connections WHERE id = ?`
+        )
+          .bind(rowId)
+          .first<{ status: string; encrypted_payload: string }>()
+          .catch(() => null);
+        if (!latest || latest.status !== "connected") {
+          return { ok: false, error: "GitHub account was disconnected." };
+        }
+        const latestPayload = await openAdminSecret<AdminGithubSealedPayload>(
+          env,
+          userGithubAad(userId),
+          latest.encrypted_payload
+        );
+        if (latestPayload?.accessToken) {
+          payload = latestPayload;
+        }
+      }
     } else if (refreshed.error === "needs_reconnect") {
       await env.ERRORS_DB.prepare(
-        `UPDATE admin_connections SET status = 'needs_reconnect', last_error = ?, updated_at = ? WHERE id = ?`
+        `UPDATE admin_connections
+         SET status = 'needs_reconnect', last_error = ?1, updated_at = ?2
+         WHERE id = ?3 AND status = 'connected' AND updated_at = ?4`
       )
-        .bind(refreshed.message, nowMs, userGithubRowId(userId))
+        .bind(refreshed.message, nextUpdatedAt, rowId, row.updated_at)
         .run();
       return { ok: false, error: "Your GitHub authorization expired. Reconnect in Settings." };
     }
@@ -809,14 +858,18 @@ export const handleAdminGithubConnectionApi = async (
     if (!secret) return json({ error: "signing_secret_unavailable" }, 503);
     const started = await env.VAULT.adminGithubDeviceStart();
     if (!started.ok) return json({ error: started.error, message: started.message }, started.status);
-    const flowToken = await signCookiePayload(secret, {
-      v: 1,
-      typ: "admin_gh_device",
-      userId: auth.actor.userId,
-      deviceCode: started.value.deviceCode,
-      intervalSecs: started.value.intervalSecs,
-      exp: nowMs + started.value.expiresInSecs * 1000
-    } satisfies GithubDeviceFlowCookie);
+    const flowToken = await signCookiePayload(
+      secret,
+      {
+        v: 1,
+        typ: "admin_gh_device",
+        userId: auth.actor.userId,
+        deviceCode: started.value.deviceCode,
+        intervalSecs: started.value.intervalSecs,
+        exp: nowMs + started.value.expiresInSecs * 1000
+      } satisfies GithubDeviceFlowCookie,
+      "gh_device_flow"
+    );
 
     return json({
       flowToken,
@@ -834,7 +887,7 @@ export const handleAdminGithubConnectionApi = async (
     if (!secret) return json({ error: "signing_secret_unavailable" }, 503);
     const body = (await request.json().catch(() => null)) as { readonly flowToken?: string } | null;
     if (!body?.flowToken) return json({ error: "bad_request", message: "flowToken is required." }, 400);
-    const flow = await verifyCookiePayload<GithubDeviceFlowCookie>(secret, body.flowToken);
+    const flow = await verifyCookiePayload<GithubDeviceFlowCookie>(secret, body.flowToken, "gh_device_flow");
     if (!flow || flow.typ !== "admin_gh_device" || flow.userId !== auth.actor.userId || flow.exp <= nowMs) {
       return json({ state: "failed", error: "GitHub device code expired. Start sign-in again." });
     }

@@ -251,11 +251,11 @@ export const refreshStoredChatGptToken = async (
 ): Promise<{ readonly ok: true; readonly payload: ChatGptSealedPayload } | { readonly ok: false; readonly error: string }> => {
   if (!env.ERRORS_DB) return { ok: false, error: "ERRORS_DB not configured" };
   const row = await env.ERRORS_DB.prepare(
-    `SELECT encrypted_payload FROM admin_connections WHERE id = ?`
+    `SELECT status, encrypted_payload, updated_at FROM admin_connections WHERE id = ?`
   )
     .bind(WORKSPACE_CHATGPT_ID)
-    .first<{ encrypted_payload: string }>();
-  if (!row) return { ok: false, error: "ChatGPT is not connected" };
+    .first<{ status: string; encrypted_payload: string; updated_at: number }>();
+  if (!row || row.status !== "connected") return { ok: false, error: "ChatGPT is not connected" };
   const current = await openAdminSecret<ChatGptSealedPayload>(env, WORKSPACE_CHATGPT_AAD, row.encrypted_payload);
   if (!current) return { ok: false, error: "Stored ChatGPT credentials could not be decrypted" };
   if (!current.refreshToken) return { ok: false, error: "No refresh token available; sign in again" };
@@ -270,6 +270,7 @@ export const refreshStoredChatGptToken = async (
       scope: "openid profile email"
     })
   });
+  const nextUpdatedAt = Math.max(nowMs, row.updated_at + 1);
   const body = (await resp.json().catch(() => undefined)) as Record<string, unknown> | undefined;
   if (!resp.ok || !body || typeof body.access_token !== "string") {
     const errMsg =
@@ -278,9 +279,11 @@ export const refreshStoredChatGptToken = async (
       `OpenAI token refresh failed (HTTP ${resp.status})`;
     const permanent = resp.status === 400 || resp.status === 401;
     await env.ERRORS_DB.prepare(
-      `UPDATE admin_connections SET status = ?, last_error = ?, updated_at = ? WHERE id = ?`
+      `UPDATE admin_connections
+       SET status = ?1, last_error = ?2, updated_at = ?3
+       WHERE id = ?4 AND status = 'connected' AND updated_at = ?5`
     )
-      .bind(permanent ? "needs_reconnect" : "error", errMsg, nowMs, WORKSPACE_CHATGPT_ID)
+      .bind(permanent ? "needs_reconnect" : "error", errMsg, nextUpdatedAt, WORKSPACE_CHATGPT_ID, row.updated_at)
       .run();
     return { ok: false, error: errMsg };
   }
@@ -298,9 +301,55 @@ export const refreshStoredChatGptToken = async (
     email: id.email ?? current.email,
     plan: id.plan ?? current.plan,
     expiresAt: id.expiresAt ?? (expiresIn ? nowMs + expiresIn : current.expiresAt),
-    lastRefresh: nowMs
+    lastRefresh: nextUpdatedAt
   };
-  await saveChatGptPayload(env, next, nowMs);
+  const sealed = await sealAdminSecret(env, WORKSPACE_CHATGPT_AAD, next);
+  const updated = await env.ERRORS_DB.prepare(
+    `UPDATE admin_connections
+     SET account_label = ?1,
+         account_email = ?2,
+         account_id = ?3,
+         plan = ?4,
+         encrypted_payload = ?5,
+         expires_at = ?6,
+         last_refresh_at = ?7,
+         last_error = NULL,
+         updated_at = ?8
+     WHERE id = ?9 AND status = 'connected' AND updated_at = ?10`
+  )
+    .bind(
+      next.email ?? next.accountId ?? "ChatGPT Account",
+      next.email ?? null,
+      next.accountId ?? null,
+      next.plan ?? null,
+      sealed,
+      next.expiresAt ?? null,
+      next.lastRefresh,
+      nextUpdatedAt,
+      WORKSPACE_CHATGPT_ID,
+      row.updated_at
+    )
+    .run();
+
+  if ((updated.meta?.changes ?? 0) === 0) {
+    const latest = await env.ERRORS_DB.prepare(
+      `SELECT status, encrypted_payload FROM admin_connections WHERE id = ?`
+    )
+      .bind(WORKSPACE_CHATGPT_ID)
+      .first<{ status: string; encrypted_payload: string }>()
+      .catch(() => null);
+    if (!latest || latest.status !== "connected") {
+      return { ok: false, error: "ChatGPT was disconnected during token refresh" };
+    }
+    const latestPayload = await openAdminSecret<ChatGptSealedPayload>(
+      env,
+      WORKSPACE_CHATGPT_AAD,
+      latest.encrypted_payload
+    );
+    if (latestPayload) {
+      return { ok: true, payload: latestPayload };
+    }
+  }
   return { ok: true, payload: next };
 };
 
@@ -460,13 +509,17 @@ export const handleAdminChatGptApi = async (
     const verifier = randomToken(32);
     const challenge = await sha256Base64Url(verifier);
     const state = randomToken(24);
-    const stateToken = await signCookiePayload(secret, {
-      v: 1,
-      typ: "chatgpt_pkce",
-      verifier,
-      state,
-      exp: nowMs + 15 * 60_000
-    } satisfies PkceStatePayload);
+    const stateToken = await signCookiePayload(
+      secret,
+      {
+        v: 1,
+        typ: "chatgpt_pkce",
+        verifier,
+        state,
+        exp: nowMs + 15 * 60_000
+      } satisfies PkceStatePayload,
+      "chatgpt_pkce"
+    );
 
     const authUrl = new URL(`${OPENAI_ISSUER}/oauth/authorize`);
     authUrl.searchParams.set("response_type", "code");
@@ -496,7 +549,7 @@ export const handleAdminChatGptApi = async (
       | { readonly callbackUrl?: string; readonly code?: string; readonly stateToken?: string }
       | null;
     if (!body?.stateToken) return json({ error: "bad_request", message: "Missing OAuth session state." }, 400);
-    const saved = await verifyCookiePayload<PkceStatePayload>(secret, body.stateToken);
+    const saved = await verifyCookiePayload<PkceStatePayload>(secret, body.stateToken, "chatgpt_pkce");
     if (!saved || saved.typ !== "chatgpt_pkce" || saved.exp <= nowMs) {
       return json({ error: "expired", message: "ChatGPT sign-in session expired. Click Sign in with ChatGPT again." }, 400);
     }

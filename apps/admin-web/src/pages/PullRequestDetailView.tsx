@@ -777,26 +777,34 @@ export function PullRequestDetailView(props: PullRequestDetailViewProps) {
 
   // Track which review runs have already toasted so we NEVER spam notifications
   const notifiedRunIds = new Set<string>();
+  let detailReqSeq = 0;
+  let filesReqSeq = 0;
 
   const loadDiffFiles = async (force = false) => {
     if (!force && (filesLoaded() || filesLoading())) return;
+    const seq = ++filesReqSeq;
     setFilesLoading(true);
     setFilesError(null);
     try {
       const files = await fetchPullRequestFiles(props.owner, props.repo, props.prNumber);
+      if (seq !== filesReqSeq) return;
       setDiffFiles(files);
       setFilesLoaded(true);
       if (files.length > 0 && !activeFile()) {
         setActiveFile(files[0]!.filename);
       }
     } catch (err) {
+      if (seq !== filesReqSeq) return;
       setFilesError(err instanceof Error ? err.message : String(err));
     } finally {
-      setFilesLoading(false);
+      if (seq === filesReqSeq) {
+        setFilesLoading(false);
+      }
     }
   };
 
   const loadDetail = async (refresh = false, quiet = false) => {
+    const seq = ++detailReqSeq;
     if (refresh) setSyncing(true);
     else if (!quiet) setLoading(true);
     if (!quiet) setError(null);
@@ -806,6 +814,7 @@ export function PullRequestDetailView(props: PullRequestDetailViewProps) {
         refresh,
         files: wantFilesNow,
       });
+      if (seq !== detailReqSeq) return;
       // Seed notifiedRunIds for any reviews already finished on initial load
       for (const r of res.reviews) {
         if (r.status === "completed" || r.status === "failed" || r.status === "canceled") {
@@ -821,12 +830,15 @@ export function PullRequestDetailView(props: PullRequestDetailViewProps) {
         }
       }
     } catch (err) {
+      if (seq !== detailReqSeq) return;
       if (!quiet) {
         setError(err instanceof Error ? err.message : String(err));
       }
     } finally {
-      if (!quiet) setLoading(false);
-      setSyncing(false);
+      if (seq === detailReqSeq) {
+        if (!quiet) setLoading(false);
+        setSyncing(false);
+      }
     }
   };
 
@@ -835,12 +847,14 @@ export function PullRequestDetailView(props: PullRequestDetailViewProps) {
   createEffect(
     () => prKey(),
     () => {
+      filesReqSeq++;
       setTab("activity");
       setDescExpanded(false);
       setActiveFile(null);
       setInlineDraft(null);
       setDiffFiles([]);
       setFilesLoaded(false);
+      setFilesLoading(false);
       setFilesError(null);
       notifiedRunIds.clear();
       void loadDetail(false);

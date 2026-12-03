@@ -10,7 +10,14 @@
  * All queries and mutations are exported so `admin-mcp.ts` uses the exact same
  * logic as the web dashboard.
  */
-import { checkAdminCsrf, resolveAdminAuth, type AdminActor } from "./admin-auth";
+import {
+  checkAdminCsrf,
+  resolveAdminAuth,
+  signCookiePayload,
+  signingSecret,
+  verifyCookiePayload,
+  type AdminActor
+} from "./admin-auth";
 import type { Env } from "./env";
 import { servePagesKit } from "./pages-kit";
 
@@ -554,6 +561,97 @@ export const getPageDetail = async (
   };
 };
 
+const ASSET_URL_PATTERN =
+  /(?:https?:\/\/[a-z0-9.-]+(?::\d+)?)?(?:\/a\/|\/api\/pages\/assets\/)(as_[a-f0-9]{12,32})\b/gi;
+
+export const extractReferencedAssetIds = (html: string): string[] => {
+  const found = new Set<string>();
+  ASSET_URL_PATTERN.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = ASSET_URL_PATTERN.exec(html)) !== null) {
+    if (match[1]) found.add(match[1].toLowerCase());
+  }
+  return Array.from(found);
+};
+
+const syncPageAssetLinks = async (
+  db: D1Database,
+  pageId: string,
+  html: string,
+  nowMs: number
+): Promise<void> => {
+  const assetIds = extractReferencedAssetIds(html);
+  const stmts: D1PreparedStatement[] = [
+    db.prepare("DELETE FROM admin_page_asset_links WHERE page_id = ?1").bind(pageId)
+  ];
+  for (const assetId of assetIds) {
+    stmts.push(
+      db
+        .prepare(
+          `INSERT OR IGNORE INTO admin_page_asset_links (page_id, asset_id, created_at)
+           VALUES (?1, ?2, ?3)`
+        )
+        .bind(pageId, assetId, nowMs)
+    );
+  }
+  await db.batch(stmts);
+};
+
+interface AdminAssetPreviewPayload {
+  readonly v: 1;
+  readonly typ: "admin_asset_preview";
+  readonly assetId: string;
+  readonly pageId: string;
+  readonly exp: number;
+}
+
+const ASSET_PREVIEW_TTL_SECONDS = 5 * 60;
+
+const rewriteAdminPreviewAssetUrls = async (
+  html: string,
+  pageId: string,
+  url: URL,
+  secret: string | undefined,
+  nowMs: number
+): Promise<string> => {
+  if (!secret) return html;
+  const assetIds = extractReferencedAssetIds(html);
+  if (assetIds.length === 0) return html;
+
+  const tokens = new Map<string, string>();
+  await Promise.all(
+    assetIds.map(async (assetId) => {
+      const payload: AdminAssetPreviewPayload = {
+        v: 1,
+        typ: "admin_asset_preview",
+        assetId,
+        pageId,
+        exp: nowMs + ASSET_PREVIEW_TTL_SECONDS * 1000
+      };
+      tokens.set(assetId, await signCookiePayload(secret, payload, "admin_asset_preview"));
+    })
+  );
+
+  const publicOrigins = new Set([publicPagesOrigin(url).toLowerCase(), "https://pages.zeron.sh"]);
+  const rewritePattern =
+    /(https?:\/\/[a-z0-9.-]+(?::\d+)?)?(\/a\/|\/api\/pages\/assets\/)(as_[a-f0-9]{12,32})\b/gi;
+  return html.replace(rewritePattern, (full, origin: string | undefined, pathPrefix: string, rawId: string) => {
+    const lowerOrigin = origin?.toLowerCase();
+    if (
+      lowerOrigin &&
+      !publicOrigins.has(lowerOrigin) &&
+      lowerOrigin !== url.origin.toLowerCase()
+    ) {
+      return full;
+    }
+    const assetId = rawId.toLowerCase();
+    const token = tokens.get(assetId);
+    if (!token) return full;
+    void pathPrefix;
+    return `${url.origin}/api/pages/assets/${assetId}?token=${encodeURIComponent(token)}`;
+  });
+};
+
 /** Create a new page or publish a new immutable version of an existing page. */
 export const publishPage = async (
   db: D1Database,
@@ -627,46 +725,67 @@ export const publishPage = async (
       nextSlug = normalized;
     }
 
-    const nextVisibility: PageVisibility = requestedVisibility ?? (existing.visibility === "public" ? "public" : "private");
     const nextDescription = description !== undefined ? description : existing.description;
 
     // Idempotent no-op if HTML bytes are identical
     if (hash === existing.current_hash) {
+      const visibilityChanged = requestedVisibility !== undefined && requestedVisibility !== existing.visibility;
       const metaChanged =
         title !== existing.title ||
         nextDescription !== existing.description ||
         nextSlug !== existing.slug ||
-        nextVisibility !== existing.visibility;
+        visibilityChanged;
 
       if (metaChanged) {
-        await db
-          .prepare(
-            `UPDATE admin_pages
-             SET title = ?1, description = ?2, slug = ?3, visibility = ?4,
-                 updated_by_id = ?5, updated_by_email = ?6, updated_by_name = ?7, updated_at = ?8
-             WHERE id = ?9`
-          )
-          .bind(
-            title,
-            nextDescription,
-            nextSlug,
-            nextVisibility,
-            actor.userId,
-            actor.email,
-            actor.name,
-            nowMs,
-            existing.id
-          )
-          .run();
+        if (requestedVisibility !== undefined) {
+          await db
+            .prepare(
+              `UPDATE admin_pages
+               SET title = ?1, description = ?2, slug = ?3, visibility = ?4,
+                   updated_by_id = ?5, updated_by_email = ?6, updated_by_name = ?7, updated_at = ?8
+               WHERE id = ?9 AND deleted_at IS NULL`
+            )
+            .bind(
+              title,
+              nextDescription,
+              nextSlug,
+              requestedVisibility,
+              actor.userId,
+              actor.email,
+              actor.name,
+              nowMs,
+              existing.id
+            )
+            .run();
+        } else {
+          await db
+            .prepare(
+              `UPDATE admin_pages
+               SET title = ?1, description = ?2, slug = ?3,
+                   updated_by_id = ?4, updated_by_email = ?5, updated_by_name = ?6, updated_at = ?7
+               WHERE id = ?8 AND deleted_at IS NULL`
+            )
+            .bind(
+              title,
+              nextDescription,
+              nextSlug,
+              actor.userId,
+              actor.email,
+              actor.name,
+              nowMs,
+              existing.id
+            )
+            .run();
+        }
 
-        if (nextVisibility !== existing.visibility) {
+        if (visibilityChanged && requestedVisibility) {
           await recordAudit(
             db,
             existing.id,
             existing.current_version,
             "set_visibility",
             actor,
-            { from: existing.visibility, to: nextVisibility },
+            { from: existing.visibility, to: requestedVisibility },
             nowMs
           );
         }
@@ -683,7 +802,12 @@ export const publishPage = async (
         }
       }
 
-      const refreshed = (await findActivePageRow(db, existing.id))!;
+      await syncPageAssetLinks(db, existing.id, input.html, nowMs);
+
+      const refreshed = await findActivePageRow(db, existing.id);
+      if (!refreshed) {
+        return { ok: false, error: "not_found", message: `Page '${existingRef}' was deleted.`, status: 404 };
+      }
       return { ok: true, page: toSummary(refreshed, url), version: refreshed.current_version, unchanged: true, created: false };
     }
 
@@ -697,6 +821,53 @@ export const publishPage = async (
       .bind(existing.id)
       .first<{ max_ver: number }>();
     const nextVersion = Number(maxRow?.max_ver ?? existing.current_version) + 1;
+
+    // Only write `visibility` when explicitly requested so concurrent unpublishes are never clobbered.
+    const updatePageStmt =
+      requestedVisibility !== undefined
+        ? db
+            .prepare(
+              `UPDATE admin_pages
+               SET slug = ?1, title = ?2, description = ?3, visibility = ?4,
+                   updated_by_id = ?5, updated_by_email = ?6, updated_by_name = ?7,
+                   current_version = ?8, current_hash = ?9, current_size_bytes = ?10, updated_at = ?11
+               WHERE id = ?12 AND deleted_at IS NULL`
+            )
+            .bind(
+              nextSlug,
+              title,
+              nextDescription,
+              requestedVisibility,
+              actor.userId,
+              actor.email,
+              actor.name,
+              nextVersion,
+              hash,
+              htmlBytes.byteLength,
+              nowMs,
+              existing.id
+            )
+        : db
+            .prepare(
+              `UPDATE admin_pages
+               SET slug = ?1, title = ?2, description = ?3,
+                   updated_by_id = ?4, updated_by_email = ?5, updated_by_name = ?6,
+                   current_version = ?7, current_hash = ?8, current_size_bytes = ?9, updated_at = ?10
+               WHERE id = ?11 AND deleted_at IS NULL`
+            )
+            .bind(
+              nextSlug,
+              title,
+              nextDescription,
+              actor.userId,
+              actor.email,
+              actor.name,
+              nextVersion,
+              hash,
+              htmlBytes.byteLength,
+              nowMs,
+              existing.id
+            );
 
     await db.batch([
       db
@@ -718,29 +889,10 @@ export const publishPage = async (
           actor.name,
           nowMs
         ),
-      db
-        .prepare(
-          `UPDATE admin_pages
-           SET slug = ?1, title = ?2, description = ?3, visibility = ?4,
-               updated_by_id = ?5, updated_by_email = ?6, updated_by_name = ?7,
-               current_version = ?8, current_hash = ?9, current_size_bytes = ?10, updated_at = ?11
-           WHERE id = ?12`
-        )
-        .bind(
-          nextSlug,
-          title,
-          nextDescription,
-          nextVisibility,
-          actor.userId,
-          actor.email,
-          actor.name,
-          nextVersion,
-          hash,
-          htmlBytes.byteLength,
-          nowMs,
-          existing.id
-        )
+      updatePageStmt
     ]);
+
+    await syncPageAssetLinks(db, existing.id, input.html, nowMs);
 
     await recordAudit(
       db,
@@ -748,11 +900,20 @@ export const publishPage = async (
       nextVersion,
       "publish",
       actor,
-      { note, sizeBytes: htmlBytes.byteLength, ...(nextVisibility !== existing.visibility ? { visibility: nextVisibility } : {}) },
+      {
+        note,
+        sizeBytes: htmlBytes.byteLength,
+        ...(requestedVisibility !== undefined && requestedVisibility !== existing.visibility
+          ? { visibility: requestedVisibility }
+          : {})
+      },
       nowMs
     );
 
-    const refreshed = (await findActivePageRow(db, existing.id))!;
+    const refreshed = await findActivePageRow(db, existing.id);
+    if (!refreshed) {
+      return { ok: false, error: "not_found", message: `Page '${existingRef}' was deleted.`, status: 404 };
+    }
     return { ok: true, page: toSummary(refreshed, url), version: nextVersion, unchanged: false, created: false };
   }
 
@@ -827,6 +988,8 @@ export const publishPage = async (
       )
   ]);
 
+  await syncPageAssetLinks(db, pageId, input.html, nowMs);
+
   await recordAudit(
     db,
     pageId,
@@ -863,12 +1026,12 @@ export const updatePageSettings = async (
     return { ok: false, error: "not_found", message: `Page '${idOrSlug}' was not found.`, status: 404 };
   }
 
-  let nextVisibility: PageVisibility = existing.visibility === "public" ? "public" : "private";
+  let requestedVisibility: PageVisibility | undefined;
   if (patch.visibility !== undefined) {
     if (patch.visibility !== "private" && patch.visibility !== "public") {
       return { ok: false, error: "invalid_visibility", message: "visibility must be 'private' or 'public'.", status: 400 };
     }
-    nextVisibility = patch.visibility;
+    requestedVisibility = patch.visibility;
   }
 
   let nextTitle = existing.title;
@@ -905,41 +1068,63 @@ export const updatePageSettings = async (
     nextSlug = normalized;
   }
 
+  const visibilityChanged = requestedVisibility !== undefined && requestedVisibility !== existing.visibility;
   const changed =
-    nextVisibility !== existing.visibility ||
+    visibilityChanged ||
     nextTitle !== existing.title ||
     nextDescription !== existing.description ||
     nextSlug !== existing.slug;
 
   if (changed) {
-    await db
-      .prepare(
-        `UPDATE admin_pages
-         SET visibility = ?1, title = ?2, description = ?3, slug = ?4,
-             updated_by_id = ?5, updated_by_email = ?6, updated_by_name = ?7, updated_at = ?8
-         WHERE id = ?9`
-      )
-      .bind(
-        nextVisibility,
-        nextTitle,
-        nextDescription,
-        nextSlug,
-        actor.userId,
-        actor.email,
-        actor.name,
-        nowMs,
-        existing.id
-      )
-      .run();
+    if (requestedVisibility !== undefined) {
+      await db
+        .prepare(
+          `UPDATE admin_pages
+           SET visibility = ?1, title = ?2, description = ?3, slug = ?4,
+               updated_by_id = ?5, updated_by_email = ?6, updated_by_name = ?7, updated_at = ?8
+           WHERE id = ?9 AND deleted_at IS NULL`
+        )
+        .bind(
+          requestedVisibility,
+          nextTitle,
+          nextDescription,
+          nextSlug,
+          actor.userId,
+          actor.email,
+          actor.name,
+          nowMs,
+          existing.id
+        )
+        .run();
+    } else {
+      await db
+        .prepare(
+          `UPDATE admin_pages
+           SET title = ?1, description = ?2, slug = ?3,
+               updated_by_id = ?4, updated_by_email = ?5, updated_by_name = ?6, updated_at = ?7
+           WHERE id = ?8 AND deleted_at IS NULL`
+        )
+        .bind(
+          nextTitle,
+          nextDescription,
+          nextSlug,
+          actor.userId,
+          actor.email,
+          actor.name,
+          nowMs,
+          existing.id
+        )
+        .run();
+    }
 
-    if (nextVisibility !== existing.visibility) {
+    if (visibilityChanged && requestedVisibility) {
       await recordAudit(
         db,
         existing.id,
         existing.current_version,
         "set_visibility",
         actor,
-        { from: existing.visibility, to: nextVisibility },
+        { from: existing.visibility, to: requestedVisibility },
         nowMs
       );
     }
@@ -956,7 +1141,10 @@ export const updatePageSettings = async (
     }
   }
 
-  const refreshed = (await findActivePageRow(db, existing.id))!;
+  const refreshed = await findActivePageRow(db, existing.id);
+  if (!refreshed) {
+    return { ok: false, error: "not_found", message: `Page '${idOrSlug}' was deleted.`, status: 404 };
+  }
   return { ok: true, page: toSummary(refreshed, url) };
 };
 
@@ -967,7 +1155,8 @@ export const rollbackPage = async (
   actor: AdminActor,
   idOrSlug: string,
   version: number,
-  nowMs = Date.now()
+  nowMs = Date.now(),
+  blobs?: R2Bucket
 ): Promise<
   | { readonly ok: true; readonly page: AdminPageSummary; readonly restoredVersion: number }
   | { readonly ok: false; readonly error: string; readonly message: string; readonly status: number }
@@ -995,7 +1184,7 @@ export const rollbackPage = async (
        SET current_version = ?1, current_hash = ?2, current_size_bytes = ?3,
            title = ?4, description = ?5,
            updated_by_id = ?6, updated_by_email = ?7, updated_by_name = ?8, updated_at = ?9
-       WHERE id = ?10`
+       WHERE id = ?10 AND deleted_at IS NULL`
     )
     .bind(
       target.version,
@@ -1011,6 +1200,13 @@ export const rollbackPage = async (
     )
     .run();
 
+  if (blobs) {
+    const blob = await blobs.get(pageBlobKey(target.content_hash));
+    if (blob) {
+      await syncPageAssetLinks(db, existing.id, await blob.text(), nowMs);
+    }
+  }
+
   await recordAudit(
     db,
     existing.id,
@@ -1021,7 +1217,10 @@ export const rollbackPage = async (
     nowMs
   );
 
-  const refreshed = (await findActivePageRow(db, existing.id))!;
+  const refreshed = await findActivePageRow(db, existing.id);
+  if (!refreshed) {
+    return { ok: false, error: "not_found", message: `Page '${idOrSlug}' was deleted.`, status: 404 };
+  }
   return { ok: true, page: toSummary(refreshed, url), restoredVersion: target.version };
 };
 
@@ -1066,16 +1265,23 @@ const decodeBase64 = (b64: string): Uint8Array | undefined => {
   }
 };
 
-/** Upload a static image/video asset to R2, returning a `pages.zeron.sh/a/<id>` URL. */
+/** Upload a static image/video asset to R2, returning visibility-gated `pages.zeron.sh/a/<id>` and admin URLs. */
 export const uploadPageAsset = async (
   db: D1Database,
   blobs: R2Bucket,
   url: URL,
   actor: AdminActor,
-  input: { readonly contentType: string; readonly dataBase64: string },
+  input: { readonly contentType: string; readonly dataBase64: string; readonly pageId?: string | null },
   nowMs = Date.now()
 ): Promise<
-  | { readonly ok: true; readonly assetId: string; readonly url: string; readonly contentType: string; readonly sizeBytes: number }
+  | {
+      readonly ok: true;
+      readonly assetId: string;
+      readonly url: string;
+      readonly adminUrl: string;
+      readonly contentType: string;
+      readonly sizeBytes: number;
+    }
   | { readonly ok: false; readonly error: string; readonly message: string; readonly status: number }
 > => {
   const ct = input.contentType.trim().toLowerCase().split(";")[0] ?? "";
@@ -1101,22 +1307,44 @@ export const uploadPageAsset = async (
     };
   }
 
+  let linkedPageId: string | null = null;
+  if (input.pageId && input.pageId.trim()) {
+    const page = await findActivePageRow(db, input.pageId.trim());
+    if (!page) {
+      return { ok: false, error: "not_found", message: `Page '${input.pageId.trim()}' was not found.`, status: 404 };
+    }
+    linkedPageId = page.id;
+  }
+
   const assetId = `as_${randomHex(10)}`;
   const key = pageAssetKey(assetId);
   await blobs.put(key, bytes, { httpMetadata: { contentType: ct } });
 
-  await db
-    .prepare(
-      `INSERT INTO admin_page_assets (id, content_type, size_bytes, r2_key, uploaded_by_id, uploaded_by_email, created_at)
-       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)`
-    )
-    .bind(assetId, ct, bytes.byteLength, key, actor.userId, actor.email, nowMs)
-    .run();
+  const stmts: D1PreparedStatement[] = [
+    db
+      .prepare(
+        `INSERT INTO admin_page_assets (id, content_type, size_bytes, r2_key, uploaded_by_id, uploaded_by_email, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)`
+      )
+      .bind(assetId, ct, bytes.byteLength, key, actor.userId, actor.email, nowMs)
+  ];
+  if (linkedPageId) {
+    stmts.push(
+      db
+        .prepare(
+          `INSERT OR IGNORE INTO admin_page_asset_links (page_id, asset_id, created_at)
+           VALUES (?1, ?2, ?3)`
+        )
+        .bind(linkedPageId, assetId, nowMs)
+    );
+  }
+  await db.batch(stmts);
 
   return {
     ok: true,
     assetId,
     url: `${publicPagesOrigin(url)}/a/${assetId}`,
+    adminUrl: `${url.origin}/api/pages/assets/${assetId}`,
     contentType: ct,
     sizeBytes: bytes.byteLength
   };
@@ -1137,16 +1365,23 @@ export const serveSandboxedPageHtml = (
   status: number,
   publicOrigin: string,
   cacheControl: string,
-  method: string
+  method: string,
+  options?: {
+    readonly etag?: string;
+    readonly extraMediaOrigins?: readonly string[];
+  }
 ): Response => {
   const pubSources = Array.from(new Set([publicOrigin, "https://pages.zeron.sh"])).join(" ");
+  const mediaSources = Array.from(
+    new Set([publicOrigin, "https://pages.zeron.sh", ...(options?.extraMediaOrigins ?? [])])
+  ).join(" ");
   const csp = [
     "sandbox allow-scripts allow-popups allow-popups-to-escape-sandbox",
     "default-src 'none'",
     `script-src 'unsafe-inline' ${pubSources} https://cdnjs.cloudflare.com https://unpkg.com https://cdn.jsdelivr.net`,
     `style-src 'unsafe-inline' ${pubSources} https://fonts.googleapis.com https://cdnjs.cloudflare.com https://unpkg.com https://cdn.jsdelivr.net`,
-    `img-src ${pubSources} https: data: blob:`,
-    `media-src ${pubSources} https: data: blob:`,
+    `img-src ${mediaSources} https: data: blob:`,
+    `media-src ${mediaSources} https: data: blob:`,
     `font-src ${pubSources} https://fonts.gstatic.com https://cdnjs.cloudflare.com https://cdn.jsdelivr.net data:`,
     "connect-src 'none'",
     "form-action 'none'",
@@ -1154,18 +1389,18 @@ export const serveSandboxedPageHtml = (
     "frame-ancestors 'self'"
   ].join("; ");
 
+  const headers: Record<string, string> = {
+    "content-type": "text/html; charset=utf-8",
+    "cache-control": cacheControl,
+    "content-security-policy": csp,
+    "x-content-type-options": "nosniff",
+    "referrer-policy": "no-referrer",
+    "cross-origin-opener-policy": "same-origin"
+  };
+  if (options?.etag) headers.etag = options.etag;
+
   const body = status === 200 ? `${html}\n${SANDBOX_BRIDGE_SNIPPET}` : html;
-  return new Response(method === "HEAD" ? null : body, {
-    status,
-    headers: {
-      "content-type": "text/html; charset=utf-8",
-      "cache-control": cacheControl,
-      "content-security-policy": csp,
-      "x-content-type-options": "nosniff",
-      "referrer-policy": "no-referrer",
-      "cross-origin-opener-policy": "same-origin"
-    }
-  });
+  return new Response(method === "HEAD" ? null : body, { status, headers });
 };
 
 /** Handle `/pages-kit/v1/*` and `/api/pages/*` on `admin.zeron.sh`. */
@@ -1180,6 +1415,83 @@ export const handleAdminPagesApi = async (
 
   if (!url.pathname.startsWith("/api/pages")) return undefined;
 
+  const parts = url.pathname.split("/").filter(Boolean); // ["api", "pages", ...]
+
+  // GET /api/pages/assets/:assetId — private admin asset endpoint (accepts admin auth or short-lived signed preview token)
+  if (
+    parts.length === 4 &&
+    parts[2] === "assets" &&
+    parts[3] &&
+    /^as_[a-f0-9]{12,32}$/.test(parts[3]) &&
+    (request.method === "GET" || request.method === "HEAD")
+  ) {
+    if (!env.ERRORS_DB) {
+      return new Response("Not Found", { status: 404, headers: { "cache-control": "no-store" } });
+    }
+    const assetId = parts[3];
+    const previewToken = url.searchParams.get("token")?.trim();
+    let authorized = false;
+
+    if (previewToken) {
+      const secret = signingSecret(env);
+      const payload = secret
+        ? await verifyCookiePayload<AdminAssetPreviewPayload>(secret, previewToken, "admin_asset_preview")
+        : undefined;
+      if (
+        payload &&
+        payload.v === 1 &&
+        payload.typ === "admin_asset_preview" &&
+        payload.assetId === assetId &&
+        typeof payload.exp === "number" &&
+        payload.exp > nowMs
+      ) {
+        const activePage = await env.ERRORS_DB.prepare(
+          `SELECT 1 AS ok FROM admin_pages WHERE id = ?1 AND deleted_at IS NULL LIMIT 1`
+        )
+          .bind(payload.pageId)
+          .first<{ ok: number }>();
+        if (activePage) authorized = true;
+      }
+    }
+
+    if (!authorized) {
+      const auth = await resolveAdminAuth(request, env, url, nowMs);
+      if (!auth.ok) {
+        return json({ error: auth.reason, ...(auth.email ? { email: auth.email } : {}) }, auth.status);
+      }
+    }
+
+    const assetRow = await env.ERRORS_DB.prepare(
+      `SELECT content_type, r2_key FROM admin_page_assets WHERE id = ?1 LIMIT 1`
+    )
+      .bind(assetId)
+      .first<{ content_type: string; r2_key: string }>();
+    if (!assetRow) {
+      return new Response("Not Found", {
+        status: 404,
+        headers: { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" }
+      });
+    }
+    const obj = await env.BLOBS.get(assetRow.r2_key || pageAssetKey(assetId));
+    if (!obj) {
+      return new Response("Not Found", {
+        status: 404,
+        headers: { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" }
+      });
+    }
+    const contentType = obj.httpMetadata?.contentType || assetRow.content_type || "application/octet-stream";
+    const headers: Record<string, string> = {
+      "content-type": contentType,
+      "cache-control": "private, no-store",
+      "x-content-type-options": "nosniff",
+      "access-control-allow-origin": "*"
+    };
+    if (contentType === "image/svg+xml") {
+      headers["content-security-policy"] = "default-src 'none'; sandbox";
+    }
+    return new Response(request.method === "HEAD" ? null : obj.body, { status: 200, headers });
+  }
+
   const auth = await resolveAdminAuth(request, env, url, nowMs);
   if (!auth.ok) {
     return json({ error: auth.reason, ...(auth.email ? { email: auth.email } : {}) }, auth.status);
@@ -1190,8 +1502,6 @@ export const handleAdminPagesApi = async (
   if (!env.ERRORS_DB) {
     return json({ error: "db_not_configured" }, 503);
   }
-
-  const parts = url.pathname.split("/").filter(Boolean); // ["api", "pages", ...]
 
   // GET /api/pages
   if (parts.length === 2 && request.method === "GET") {
@@ -1273,8 +1583,11 @@ export const handleAdminPagesApi = async (
       return serveSandboxedPageHtml("<!doctype html><title>Not Found</title><p>Page content missing.</p>", 404, publicPagesOrigin(url), "no-store", request.method);
     }
 
-    const html = await blob.text();
-    return serveSandboxedPageHtml(html, 200, publicPagesOrigin(url), "no-store", request.method);
+    const rawHtml = await blob.text();
+    const previewHtml = await rewriteAdminPreviewAssetUrls(rawHtml, row.id, url, signingSecret(env), nowMs);
+    return serveSandboxedPageHtml(previewHtml, 200, publicPagesOrigin(url), "no-store", request.method, {
+      extraMediaOrigins: [url.origin]
+    });
   }
 
   // POST /api/pages/:idOrSlug/rollback
@@ -1286,7 +1599,7 @@ export const handleAdminPagesApi = async (
       return json({ error: "invalid_json" }, 400);
     }
     const ver = typeof body.version === "number" ? body.version : Number(body.version);
-    const res = await rollbackPage(env.ERRORS_DB, url, auth.actor, idOrSlug, ver, nowMs);
+    const res = await rollbackPage(env.ERRORS_DB, url, auth.actor, idOrSlug, ver, nowMs, env.BLOBS);
     if (!res.ok) return json({ error: res.error, message: res.message }, res.status);
     return json(res);
   }

@@ -2,6 +2,7 @@ import { env } from "cloudflare:test";
 import { beforeAll, beforeEach, describe, expect, it } from "vitest";
 import errorsMigrationSql from "../../migrations/0001_errors.sql?raw";
 import pagesMigrationSql from "../../migrations/0002_pages.sql?raw";
+import oauthAssetsMigrationSql from "../../migrations/0004_admin_oauth_and_assets.sql?raw";
 import { handleAdminDashboard } from "../../src/admin-ui";
 import type { Env } from "../../src/env";
 import { handlePublicPagesHost, isPublicPagesHost } from "../../src/public-pages";
@@ -36,6 +37,7 @@ const clearPageTables = async (db: D1Database) => {
   await db.batch([
     db.prepare("DELETE FROM admin_page_audit"),
     db.prepare("DELETE FROM admin_page_versions"),
+    db.prepare("DELETE FROM admin_page_asset_links"),
     db.prepare("DELETE FROM admin_page_assets"),
     db.prepare("DELETE FROM admin_pages")
   ]);
@@ -91,6 +93,7 @@ describe("Zeron Pages (MCP + Admin API + isolated pages.zeron.sh)", () => {
   beforeAll(async () => {
     await applySql(env.ERRORS_DB, errorsMigrationSql);
     await applySql(env.ERRORS_DB, pagesMigrationSql);
+    await applySql(env.ERRORS_DB, oauthAssetsMigrationSql);
   });
 
   beforeEach(async () => {
@@ -324,9 +327,18 @@ describe("Zeron Pages (MCP + Admin API + isolated pages.zeron.sh)", () => {
     expect(patched.page.visibility).toBe("public");
     expect(patched.page.publicUrl).toBe("https://pages.zeron.sh/latency-bench");
 
-    // Public viewer shell now renders cleanly on pages.zeron.sh with ZERO admin references
+    // Public viewer shell now renders cleanly on pages.zeron.sh with ZERO admin references + must-revalidate ETag
     const pubViewer = await callPublic("https://pages.zeron.sh/latency-bench", { method: "GET" }, customEnv);
     expect(pubViewer.status).toBe(200);
+    expect(pubViewer.headers.get("cache-control")).toBe("public, max-age=0, must-revalidate");
+    const viewerEtag = pubViewer.headers.get("etag");
+    expect(viewerEtag).toBeTruthy();
+    const viewer304 = await callPublic(
+      "https://pages.zeron.sh/latency-bench",
+      { method: "GET", headers: { "if-none-match": viewerEtag! } },
+      customEnv
+    );
+    expect(viewer304.status).toBe(304);
     const pubHtml = await pubViewer.text();
     expect(pubHtml).toContain("Latency Benchmark");
     expect(pubHtml).toContain('src="/r/latency-bench"');
@@ -335,9 +347,18 @@ describe("Zeron Pages (MCP + Admin API + isolated pages.zeron.sh)", () => {
     expect(pubHtml).not.toContain("operator@token");
     expect(pubHtml).not.toContain("/auth/login");
 
-    // Public sandboxed raw HTML route serves content with strict CSP
+    // Public sandboxed raw HTML route serves content with strict CSP + must-revalidate ETag
     const pubRaw = await callPublic("https://pages.zeron.sh/r/latency-bench", { method: "GET" }, customEnv);
     expect(pubRaw.status).toBe(200);
+    expect(pubRaw.headers.get("cache-control")).toBe("public, max-age=0, must-revalidate");
+    const rawEtag = pubRaw.headers.get("etag");
+    expect(rawEtag).toBeTruthy();
+    const raw304 = await callPublic(
+      "https://pages.zeron.sh/r/latency-bench",
+      { method: "GET", headers: { "if-none-match": rawEtag! } },
+      customEnv
+    );
+    expect(raw304.status).toBe(304);
     const pubCsp = pubRaw.headers.get("content-security-policy") ?? "";
     expect(pubCsp).toContain("sandbox allow-scripts allow-popups allow-popups-to-escape-sandbox");
     expect(pubCsp).not.toContain("allow-same-origin");
@@ -349,25 +370,109 @@ describe("Zeron Pages (MCP + Admin API + isolated pages.zeron.sh)", () => {
     expect(kitCss.headers.get("content-type")).toContain("text/css");
     expect(await kitCss.text()).toContain("--accent:");
 
-    // Uploaded assets serve on pages.zeron.sh/a/<id> with safe SVG sandbox header
+    // Uploaded assets are PRIVATE by default until referenced by an active public page
     const svgBase64 = btoa('<svg xmlns="http://www.w3.org/2000/svg"><rect width="10" height="10"/></svg>');
     const upload = await mcpCall(customEnv, "upload_page_asset", {
       contentType: "image/svg+xml",
       dataBase64: svgBase64
     });
+    const assetId = String(upload.result?.structuredContent?.id ?? "");
     const assetUrl = String(upload.result?.structuredContent?.url ?? "");
     expect(assetUrl).toMatch(/^https:\/\/pages\.zeron\.sh\/a\/as_[a-f0-9]+$/);
+
+    // Unlinked asset returns 404 (no-store) on public host and 401 unauthenticated on admin host
+    const unlinkedPublic = await callPublic(assetUrl, { method: "GET" }, customEnv);
+    expect(unlinkedPublic.status).toBe(404);
+    expect(unlinkedPublic.headers.get("cache-control")).toBe("no-store");
+    const unauthAdminAsset = await callAdmin(`https://admin.zeron.sh/api/pages/assets/${assetId}`, undefined, customEnv);
+    expect(unauthAdminAsset.status).toBe(401);
+
+    // Embed asset inside a PRIVATE page: public host still 404s, while admin /raw rewrites to signed preview token
+    await mcpCall(customEnv, "publish_page", {
+      slug: "private-media-doc",
+      title: "Private Media Doc",
+      html: `<!doctype html><html><body><img src="${assetUrl}"></body></html>`
+    });
+    expect((await callPublic(assetUrl, { method: "GET" }, customEnv)).status).toBe(404);
+    const privMediaRaw = await callAdmin(
+      "https://admin.zeron.sh/api/pages/private-media-doc/raw",
+      { headers: { authorization: "Bearer test-admin-token-secret" } },
+      customEnv
+    );
+    expect(privMediaRaw.status).toBe(200);
+    const privMediaHtml = await privMediaRaw.text();
+    const previewMatch = /https:\/\/admin\.zeron\.sh\/api\/pages\/assets\/as_[a-f0-9]+\?token=[^"'\s>]+/.exec(privMediaHtml);
+    expect(previewMatch?.[0]).toBeTruthy();
+    const previewAssetRes = await callAdmin(previewMatch![0], undefined, customEnv);
+    expect(previewAssetRes.status).toBe(200);
+    expect(previewAssetRes.headers.get("cache-control")).toBe("private, no-store");
+    expect(previewAssetRes.headers.get("content-security-policy")).toBe("default-src 'none'; sandbox");
+
+    // Once referenced by an active PUBLIC page, pages.zeron.sh/a/<id> serves 200 with must-revalidate + ETag
+    await mcpCall(customEnv, "publish_page", {
+      pageId: "latency-bench",
+      title: "Latency Benchmark",
+      html: `<!doctype html><html><body><h1>Latency Benchmark</h1><img src="${assetUrl}"></body></html>`
+    });
     const assetRes = await callPublic(assetUrl, { method: "GET" }, customEnv);
     expect(assetRes.status).toBe(200);
     expect(assetRes.headers.get("content-type")).toBe("image/svg+xml");
     expect(assetRes.headers.get("content-security-policy")).toBe("default-src 'none'; sandbox");
+    expect(assetRes.headers.get("cache-control")).toBe("public, max-age=0, must-revalidate");
+    const assetEtag = assetRes.headers.get("etag");
+    expect(assetEtag).toBeTruthy();
+    const asset304 = await callPublic(
+      assetUrl,
+      { method: "GET", headers: { "if-none-match": assetEtag! } },
+      customEnv
+    );
+    expect(asset304.status).toBe(304);
 
-    // Flipping back to private immediately cuts off public access
+    // Flipping back to private immediately cuts off public access for viewer, raw, and asset (even with If-None-Match)
     await mcpCall(customEnv, "update_page", { pageId: "latency-bench", visibility: "private" });
-    const revokedViewer = await callPublic("https://pages.zeron.sh/latency-bench", { method: "GET" }, customEnv);
-    const revokedRaw = await callPublic("https://pages.zeron.sh/r/latency-bench", { method: "GET" }, customEnv);
+    const revokedViewer = await callPublic(
+      "https://pages.zeron.sh/latency-bench",
+      { method: "GET", headers: { "if-none-match": viewerEtag! } },
+      customEnv
+    );
+    const revokedRaw = await callPublic(
+      "https://pages.zeron.sh/r/latency-bench",
+      { method: "GET", headers: { "if-none-match": rawEtag! } },
+      customEnv
+    );
+    const revokedAsset = await callPublic(
+      assetUrl,
+      { method: "GET", headers: { "if-none-match": assetEtag! } },
+      customEnv
+    );
     expect(revokedViewer.status).toBe(404);
     expect(revokedRaw.status).toBe(404);
+    expect(revokedAsset.status).toBe(404);
+    expect(revokedAsset.headers.get("cache-control")).toBe("no-store");
+  });
+
+  it("preserves private visibility when publish_page updates content without explicitly passing visibility", async () => {
+    const customEnv = makeEnv();
+    const created = await mcpCall(customEnv, "publish_page", {
+      slug: "race-safe-page",
+      title: "Race Safe",
+      visibility: "public",
+      html: "<!doctype html><html><body><h1>v1</h1></body></html>"
+    });
+    const pageId = (created.result?.structuredContent as { page: { id: string } }).page.id;
+
+    // Operator unpublishes the page to private
+    await mcpCall(customEnv, "update_page", { pageId, visibility: "private" });
+
+    // Content-only publish_page update (omitting visibility) must NOT flip it back to public
+    const updated = await mcpCall(customEnv, "publish_page", {
+      pageId,
+      title: "Race Safe v2",
+      html: "<!doctype html><html><body><h1>v2</h1></body></html>"
+    });
+    const updatedPage = (updated.result?.structuredContent as { page: { visibility: string } }).page;
+    expect(updatedPage.visibility).toBe("private");
+    expect((await callPublic("https://pages.zeron.sh/race-safe-page", { method: "GET" }, customEnv)).status).toBe(404);
   });
 
   it("serves admin SPA HTML with frame-src 'self' for /pages and /pages/:slug", async () => {
