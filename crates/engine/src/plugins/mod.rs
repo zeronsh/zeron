@@ -733,6 +733,13 @@ struct ScanSnapshot {
     key_notices: Vec<serde_json::Value>,
 }
 
+struct PrunedUserRoot {
+    pinned: std::io::Result<(snapshot::PinnedRoot, Vec<String>)>,
+    state: State,
+    state_indeterminate: bool,
+    root_changed: bool,
+}
+
 struct ScanOutcome {
     entries: Vec<Entry>,
     owed: Vec<String>,
@@ -742,6 +749,13 @@ struct ScanOutcome {
     state_unreadable: bool,
     transient_retry: bool,
     retry_epoch_before: u64,
+    /// Pinned user root handle from which this scan's state, directory
+    /// enumeration, inspections, and snapshots were produced; re-verified
+    /// against live `plugins_dir` and `user_root_pin` before publishing.
+    scanned_user_root: Option<snapshot::PinnedRoot>,
+    /// True when the user plugins root changed mid-scan and this scan must be
+    /// discarded without publishing entries, tools, or services.
+    root_changed: bool,
 }
 
 #[derive(Default)]
@@ -780,6 +794,16 @@ struct Inner {
     /// Scans of every plugin folder (tests).
     #[cfg(test)]
     scans: std::sync::atomic::AtomicUsize,
+    /// Optional one-shot test hook run inside `scan_blocking` immediately after
+    /// `prune_state_with` releases `state_io` to deterministically test a
+    /// mid-scan root replacement before inspection and publication.
+    #[cfg(test)]
+    scan_after_prune_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Optional one-shot test hook run inside `SET_PLUGIN_OFF` immediately after
+    /// verifying `entry.item.status` and right before `try_update_state` takes
+    /// `state_io` to deterministically test concurrent key revocation.
+    #[cfg(test)]
+    set_off_before_update_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     account: Mutex<Option<AccountFn>>,
     links: Mutex<Option<Arc<zeron_rpc::LinkCache>>>,
     /// Serializes all `.state.json` mutations and disk persistence so
@@ -796,11 +820,11 @@ struct Inner {
     /// `update_state`, `prune_state_with`, and `NewPlugin` from recreating an
     /// initialized user root empty if it temporarily vanishes.
     user_root_initialized: AtomicBool,
-    /// OS directory identity of the `<data>/plugins` root whose state is
-    /// currently loaded in `state` (used to detect a root swap and reload the
-    /// replacement root's authoritative state instead of flushing the previous
-    /// root's dirty grants into it).
-    user_root_identity: Mutex<Option<snapshot::DirIdentity>>,
+    /// Pinned OS directory handle/identity of the `<data>/plugins` root whose
+    /// state is currently loaded in `state`. Retains an open directory fd on
+    /// Unix so deleting the root and creating a new directory can never reuse
+    /// its `(dev, ino)` while it is still trusted.
+    user_root_pin: Mutex<Option<snapshot::RootPin>>,
     /// True when in-memory `state` was mutated while `<data>/plugins/` was
     /// unavailable; flushed under `state_io` via `save_in_existing_dir` once
     /// the user root enumerates cleanly again.
@@ -814,9 +838,10 @@ struct Inner {
     deferred_resign: Mutex<HashSet<String>>,
     /// Acknowledged dirty plugin choices (such as a built-in off-switch toggled
     /// while an initialized root was temporarily missing) retained per root
-    /// identity so observing a temporary replacement root never discards them
-    /// before the original root returns.
-    deferred_root_states: Mutex<HashMap<snapshot::DirIdentity, State>>,
+    /// identity together with its live [`snapshot::RootPin`] (keeping an open
+    /// Unix fd so inode reuse can never restore an old root's state into a new
+    /// directory).
+    deferred_root_states: Mutex<HashMap<snapshot::DirIdentity, (snapshot::RootPin, State)>>,
     /// Monotonic device signing-key revocation generation cached from
     /// `<data_dir>/plugin-revocation-epoch`. Never cleared once bumped; every
     /// plugins root (including offline or swapped roots returning later) must
@@ -1160,29 +1185,55 @@ fn strip_own_outside_sandbox(state: &mut State) -> bool {
     changed
 }
 
+/// Classification of errors from [`sign_folder_in_pinned_dir`] so `auto_resign`
+/// keeps the plugin ID in `deferred_resign` and schedules retry on transient
+/// file-level sharing/I/O failures while dropping malformed/broken manifests.
+enum SignPinnedError {
+    Transient(String),
+    Permanent(String),
+}
+
+impl std::fmt::Display for SignPinnedError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Transient(msg) | Self::Permanent(msg) => f.write_str(msg),
+        }
+    }
+}
+
 /// Sign an already-opened, root-bound plugin directory handle with `key`
 /// without reopening any path component (eliminating root-swap TOCTOU between
 /// ownership reconciliation and manifest replacement).
 fn sign_folder_in_pinned_dir(
     dir: &snapshot::PinnedRoot,
     key: &SigningKey,
-) -> Result<Option<Vec<u8>>, String> {
-    let (manifest_bytes, files) = dir.read_plugin_for_signing()?;
-    let manifest = manifest::Manifest::parse(&manifest_bytes)?;
+) -> Result<Option<Vec<u8>>, SignPinnedError> {
+    let (manifest_bytes, files) = dir.read_plugin_for_signing().map_err(|err| match err {
+        snapshot::CacheVerifyError::Transient(msg) => SignPinnedError::Transient(msg),
+        snapshot::CacheVerifyError::Invalid(msg) => SignPinnedError::Permanent(msg),
+    })?;
+    let manifest = manifest::Manifest::parse(&manifest_bytes).map_err(SignPinnedError::Permanent)?;
     if let Some(problem) = manifest.problem() {
-        return Err(problem.to_owned());
+        return Err(SignPinnedError::Permanent(problem.to_owned()));
     }
     if !manifest.id.is_empty()
         && let Err(error) = manifest::check_id(&manifest.id)
     {
-        return Err(error);
+        return Err(SignPinnedError::Permanent(error));
     }
     if signing::check(&manifest, &files) == SigCheck::Valid(key.public()) {
         return Ok(None);
     }
     let bytes = signing::pretty(&key.sign_manifest(&manifest.raw, &files));
-    dir.write_regular_in_root(MANIFEST_FILE, &bytes)
-        .map_err(|_| "Couldn't write its zeron-plugin.json".to_string())?;
+    dir.write_regular_in_root_io(MANIFEST_FILE, &bytes)
+        .map_err(|err| {
+            let msg = format!("Couldn't write its zeron-plugin.json: {err}");
+            if zeron_update::is_transient_io_error(&err) {
+                SignPinnedError::Transient(msg)
+            } else {
+                SignPinnedError::Permanent(msg)
+            }
+        })?;
     Ok(Some(bytes))
 }
 
@@ -1265,19 +1316,19 @@ impl Plugins {
                 (0, true)
             }
         };
-        let (mut state, state_unreadable, state_dirty, journal_pending, user_root_identity) =
+        let (mut state, state_unreadable, state_dirty, journal_pending, user_root_pin) =
             match State::load_checked(&plugins_dir) {
                 status::LoadState::Loaded {
                     state,
                     journal_pending,
                     had_journal: _,
-                    root_identity,
+                    root_pin,
                 } => (
                     state,
                     false,
                     journal_pending,
                     journal_pending,
-                    Some(root_identity),
+                    Some(root_pin),
                 ),
                 status::LoadState::RootMissing => (State::default(), false, false, false, None),
                 status::LoadState::Unreadable(err) => {
@@ -1289,11 +1340,67 @@ impl Plugins {
                 }
             };
         let mut initial_deferred_resign: HashSet<String> = HashSet::new();
-        if !state_unreadable
-            && (revocation_epoch_unreadable || state.revocation_epoch < revocation_epoch)
-        {
-            strip_own_outside_sandbox(&mut state);
-            initial_deferred_resign.extend(state.own.iter().cloned());
+        if !state_unreadable {
+            // Re-queue any owned plugins whose post-revocation re-sign was
+            // durably recorded in `.state.json` before a crash, as well as all
+            // owned plugins when the root's revocation generation still lags.
+            initial_deferred_resign.extend(
+                state
+                    .pending_resign
+                    .iter()
+                    .filter(|id| state.own.contains(*id))
+                    .cloned(),
+            );
+            if revocation_epoch_unreadable || state.revocation_epoch < revocation_epoch {
+                strip_own_outside_sandbox(&mut state);
+                initial_deferred_resign.extend(state.own.iter().cloned());
+            } else if !state.own.is_empty() {
+                match signing::load_key_checked(data_dir) {
+                    Ok(Some(own_signing_key)) => {
+                        let own_key = own_signing_key.public();
+                        if let Some(ref root_pin) = user_root_pin
+                            && let Ok(pinned) = snapshot::PinnedRoot::open_existing(&plugins_dir)
+                            && pinned.identity() == root_pin.identity()
+                        {
+                            // Also reconcile owned plugin signatures against the
+                            // current replacement key at startup (covers any legacy
+                            // `.state.json` written before `pending_resign` existed).
+                            for id in &state.own {
+                                if initial_deferred_resign.contains(id) {
+                                    continue;
+                                }
+                                match pinned.open_child_dir(id) {
+                                    Ok(child) => {
+                                        let inspected = scan::inspect_pinned(
+                                            &child,
+                                            &plugins_dir.join(id),
+                                            id,
+                                            true,
+                                        );
+                                        if matches!(&inspected.sig, SigCheck::Valid(key) if key != &own_key)
+                                            || (inspected.transient_io && revocation_epoch > 0)
+                                        {
+                                            initial_deferred_resign.insert(id.clone());
+                                        }
+                                    }
+                                    Err(snapshot::OpenChildDirError::Io(_)) => {
+                                        if revocation_epoch > 0 {
+                                            initial_deferred_resign.insert(id.clone());
+                                        }
+                                    }
+                                    Err(_) => {}
+                                }
+                            }
+                        } else if revocation_epoch > 0 {
+                            initial_deferred_resign.extend(state.own.iter().cloned());
+                        }
+                    }
+                    Err(_) if revocation_epoch > 0 => {
+                        initial_deferred_resign.extend(state.own.iter().cloned());
+                    }
+                    Ok(None) | Err(_) => {}
+                }
+            }
         }
         let cache = KeyCache::load(data_dir);
         let instance_id = crate::new_id();
@@ -1315,7 +1422,7 @@ impl Plugins {
         let (list_tx, _) = watch::channel(empty);
         let (tools_tx, _) = watch::channel(serde_json::Value::Null);
         let retention = Retention::from_existing(&plugins_dir, Instant::now());
-        let user_root_initialized = user_root_identity.is_some();
+        let user_root_initialized = user_root_pin.is_some();
         let mut initial_reserved_builtins: HashSet<String> = HashSet::new();
         if let Some(spec) = bundled_package.as_ref().and_then(|r| r.packaged.as_ref()) {
             initial_reserved_builtins.extend(spec.allowlist.iter().cloned());
@@ -1341,13 +1448,17 @@ impl Plugins {
                 can_look_up: Arc::new(tokio::sync::Notify::new()),
                 #[cfg(test)]
                 scans: Default::default(),
+                #[cfg(test)]
+                scan_after_prune_hook: Mutex::new(None),
+                #[cfg(test)]
+                set_off_before_update_hook: Mutex::new(None),
                 account: Mutex::new(None),
                 links: Mutex::new(None),
                 state_io: Mutex::new(()),
                 state: Mutex::new(state),
                 state_gen: AtomicU64::new(0),
                 user_root_initialized: AtomicBool::new(user_root_initialized),
-                user_root_identity: Mutex::new(user_root_identity),
+                user_root_pin: Mutex::new(user_root_pin),
                 state_dirty: AtomicBool::new(state_dirty),
                 journal_pending: AtomicBool::new(journal_pending),
                 deferred_resign: Mutex::new(initial_deferred_resign),
@@ -1681,6 +1792,8 @@ impl Plugins {
         // Its host holds the engine (doc host, sessions, workspace), and the
         // engine holds these plugins: let go, so the graph can be freed.
         self.inner.agents.shutdown();
+        *lock(&self.inner.user_root_pin) = None;
+        lock(&self.inner.deferred_root_states).clear();
     }
 
     fn kick(&self, kick: Kick) {
@@ -1781,6 +1894,31 @@ impl Plugins {
     /// the plugin folder strictly relative to the reconciled root handle so a
     /// concurrent root swap can never cause another root's same-ID plugin to be
     /// signed with this device's key.
+    fn clear_pending_resign_for(&self, id: &str, expected_root_id: snapshot::DirIdentity) {
+        let io = lock(&self.inner.state_io);
+        if lock(&self.inner.user_root_pin)
+            .as_ref()
+            .map(snapshot::RootPin::identity)
+            != Some(expected_root_id)
+        {
+            return;
+        }
+        let next = {
+            let mut state = lock(&self.inner.state);
+            if !state.pending_resign.remove(id) {
+                return;
+            }
+            self.inner.state_gen.fetch_add(1, Ordering::SeqCst);
+            state.clone()
+        };
+        if self
+            .persist_state_locked(&io, &next, false, true)
+            .is_err()
+        {
+            self.schedule_transient_retry();
+        }
+    }
+
     fn auto_resign(&self, id: &str) {
         if !lock(&self.inner.state).own.contains(id)
             && !self.inner.state_unreadable.load(Ordering::SeqCst)
@@ -1823,7 +1961,10 @@ impl Plugins {
                 lock(&self.inner.deferred_resign).remove(id);
                 return;
             }
-            let Some(expected_root_id) = *lock(&self.inner.user_root_identity) else {
+            let Some(expected_root_id) = lock(&self.inner.user_root_pin)
+                .as_ref()
+                .map(snapshot::RootPin::identity)
+            else {
                 lock(&self.inner.deferred_resign).insert(id.to_owned());
                 self.schedule_transient_retry();
                 return;
@@ -1844,6 +1985,8 @@ impl Plugins {
                     | snapshot::OpenChildDirError::Invalid(_),
                 ) => {
                     lock(&self.inner.deferred_resign).remove(id);
+                    drop(io);
+                    self.clear_pending_resign_for(id, expected_root_id);
                     return;
                 }
                 Err(snapshot::OpenChildDirError::Io(_)) => {
@@ -1854,20 +1997,51 @@ impl Plugins {
             };
             (child_dir, expected_root_id)
         };
-        lock(&self.inner.deferred_resign).remove(id);
-        let Some(key) = signing::load_key(&self.inner.data_dir) else {
-            return;
+        // Keep `id` in `deferred_resign` across key loading, file reading, and
+        // manifest replacement; only remove it once signing succeeds or hits a
+        // non-transient error so any transient sharing/I/O error is retried.
+        let key = match signing::load_key_checked(&self.inner.data_dir) {
+            Ok(Some(key)) => key,
+            Ok(None) => {
+                if !lock(&self.inner.state).pending_resign.contains(id) {
+                    lock(&self.inner.deferred_resign).remove(id);
+                }
+                return;
+            }
+            Err(error) => {
+                tracing::debug!(plugin = %id, %error, "plugins: transient error loading signing key; retrying");
+                lock(&self.inner.deferred_resign).insert(id.to_owned());
+                self.schedule_transient_retry();
+                return;
+            }
         };
         match sign_folder_in_pinned_dir(&child_dir, &key) {
             Ok(Some(bytes)) => {
                 tracing::debug!(plugin = %id, "plugins: re-signed");
-                if *lock(&self.inner.user_root_identity) == Some(expected_root_id) {
+                lock(&self.inner.deferred_resign).remove(id);
+                if lock(&self.inner.user_root_pin)
+                    .as_ref()
+                    .map(snapshot::RootPin::identity)
+                    == Some(expected_root_id)
+                {
                     lock(&self.inner.written).insert(id.to_owned(), bytes);
                 }
+                self.clear_pending_resign_for(id, expected_root_id);
             }
-            Ok(None) => {}
+            Ok(None) => {
+                lock(&self.inner.deferred_resign).remove(id);
+                self.clear_pending_resign_for(id, expected_root_id);
+            }
+            Err(SignPinnedError::Transient(error)) => {
+                tracing::debug!(plugin = %id, %error, "plugins: transient error re-signing; retrying");
+                lock(&self.inner.deferred_resign).insert(id.to_owned());
+                self.schedule_transient_retry();
+            }
             // Broken right now (a half-saved manifest): it shows as broken.
-            Err(error) => tracing::debug!(plugin = %id, %error, "plugins: not re-signed"),
+            Err(SignPinnedError::Permanent(error)) => {
+                lock(&self.inner.deferred_resign).remove(id);
+                tracing::debug!(plugin = %id, %error, "plugins: not re-signed");
+            }
         }
     }
 
@@ -2205,12 +2379,9 @@ impl Plugins {
             Integrity(String),
         }
 
-        // Capture `state_gen` and `retry_epoch_before` before enumerating so
-        // `prune_state_with` detects concurrent state mutations and
-        // `rescan_locked` never clears a retry scheduled by a concurrent RPC.
+        // Capture `retry_epoch_before` before scanning so `rescan_locked` never
+        // clears a retry scheduled by a concurrent RPC.
         let retry_epoch_before = lock(&self.inner.transient_retry).epoch;
-        let gen_before = self.inner.state_gen.load(Ordering::SeqCst);
-        let mut user_scan = scan::try_plugin_dirs(&self.inner.plugins_dir);
         let mut builtin_root = lock(&self.inner.builtin_root).clone();
         let mut startup_install_err: Option<BuiltinScanError> = None;
         if builtin_root.is_none()
@@ -2342,12 +2513,29 @@ impl Plugins {
             .as_ref()
             .and_then(|res| res.as_ref().ok())
             .map(|dirs| folder_names(dirs));
-        let (user_present, state_indeterminate) =
-            self.prune_state_with(&mut user_scan, builtin_present.as_ref(), gen_before);
+        let pruned_user = self.prune_state_with(builtin_present.as_ref());
+        #[cfg(test)]
+        if let Some(hook) = lock(&self.inner.scan_after_prune_hook).take() {
+            hook();
+        }
+        if pruned_user.root_changed {
+            return ScanOutcome {
+                entries: Vec::new(),
+                owed: Vec::new(),
+                keeps: false,
+                roots_ready: (false, false),
+                builtin_integrity_failed: false,
+                state_unreadable: self.inner.state_unreadable.load(Ordering::SeqCst),
+                transient_retry: true,
+                retry_epoch_before,
+                scanned_user_root: None,
+                root_changed: true,
+            };
+        }
         let state_unreadable =
-            self.inner.state_unreadable.load(Ordering::SeqCst) || state_indeterminate;
+            self.inner.state_unreadable.load(Ordering::SeqCst) || pruned_user.state_indeterminate;
 
-        let mut state = lock(&self.inner.state).clone();
+        let mut state = pruned_user.state;
         if self.state_needs_revocation_reset(&state) {
             strip_own_outside_sandbox(&mut state);
         }
@@ -2359,6 +2547,11 @@ impl Plugins {
             // `Status::On`, `allowed`, and `snapshot` grants.
             state.own.clear();
         }
+        let user_present: Option<std::collections::BTreeSet<String>> = pruned_user
+            .pinned
+            .as_ref()
+            .ok()
+            .map(|(_, names)| names.iter().cloned().collect());
         let cache = lock(&self.inner.cache).clone();
         let failed = lock(&self.inner.lookup_failed).clone();
         let prior_entries = lock(&self.inner.snapshot).entries.clone();
@@ -2400,19 +2593,64 @@ impl Plugins {
         };
 
         let mut transient_user_retry = false;
-        let (mut entries, user_ok): (Vec<Entry>, bool) = match user_scan {
-            Ok(user_dirs) => {
-                let built = user_dirs
-                    .into_iter()
-                    .map(|dir| {
-                        let inspected = scan::inspect(&dir, true);
-                        if inspected.transient_io {
+        let mut user_child_handles: HashMap<String, snapshot::PinnedRoot> = HashMap::new();
+        let (mut entries, user_ok, scanned_user_root): (
+            Vec<Entry>,
+            bool,
+            Option<snapshot::PinnedRoot>,
+        ) = match pruned_user.pinned {
+            Ok((pinned_root, user_names)) => {
+                let mut built = Vec::with_capacity(user_names.len());
+                for id in user_names {
+                    let display_dir = self.inner.plugins_dir.join(&id);
+                    match pinned_root.open_child_dir(&id) {
+                        Ok(child) => {
+                            let inspected =
+                                scan::inspect_pinned(&child, &display_dir, &id, true);
+                            if inspected.transient_io {
+                                transient_user_retry = true;
+                            }
+                            user_child_handles.insert(id, child);
+                            built.push(build_user_entry(inspected));
+                        }
+                        Err(snapshot::OpenChildDirError::NotFound) => {
                             transient_user_retry = true;
                         }
-                        build_user_entry(inspected)
-                    })
-                    .collect();
-                (built, true)
+                        Err(snapshot::OpenChildDirError::NotDirOrLink) => {}
+                        Err(snapshot::OpenChildDirError::Invalid(err)) => {
+                            let inspected = scan::Inspected {
+                                dir: display_dir,
+                                folder: id,
+                                manifest: None,
+                                manifest_bytes: Vec::new(),
+                                files: signing::FileHashes::new(),
+                                hash: String::new(),
+                                sig: SigCheck::Unsigned,
+                                error: Some(err),
+                                transient_io: false,
+                                icon_svg: None,
+                            };
+                            built.push(build_user_entry(inspected));
+                        }
+                        Err(snapshot::OpenChildDirError::Io(_)) => {
+                            transient_user_retry = true;
+                            let inspected = scan::Inspected {
+                                dir: display_dir,
+                                folder: id,
+                                manifest: None,
+                                manifest_bytes: Vec::new(),
+                                files: signing::FileHashes::new(),
+                                hash: String::new(),
+                                sig: SigCheck::Unsigned,
+                                error: Some("Its folder can't be read".into()),
+                                transient_io: true,
+                                icon_svg: None,
+                            };
+                            built.push(build_user_entry(inspected));
+                        }
+                    }
+                }
+                (built, true, Some(pinned_root))
             }
             Err(error) => {
                 if zeron_update::is_transient_io_error(&error)
@@ -2435,7 +2673,7 @@ impl Plugins {
                         rebuilt
                     })
                     .collect();
-                (kept, false)
+                (kept, false, None)
             }
         };
 
@@ -2677,6 +2915,30 @@ impl Plugins {
         entries.sort_by(|a, b| {
             (a.item.name.to_lowercase(), &a.item.id).cmp(&(b.item.name.to_lowercase(), &b.item.id))
         });
+        let user_root_matches = |pinned: &snapshot::PinnedRoot| -> bool {
+            pinned.check_root_path(&self.inner.plugins_dir) == snapshot::RootPathMatch::Matches
+                && (state_unreadable
+                    || lock(&self.inner.user_root_pin)
+                        .as_ref()
+                        .map(snapshot::RootPin::identity)
+                        == Some(pinned.identity()))
+        };
+        if let Some(ref pinned_root) = scanned_user_root
+            && !user_root_matches(pinned_root)
+        {
+            return ScanOutcome {
+                entries: Vec::new(),
+                owed: Vec::new(),
+                keeps: false,
+                roots_ready: (false, builtin_ok),
+                builtin_integrity_failed,
+                state_unreadable,
+                transient_retry: true,
+                retry_epoch_before,
+                scanned_user_root: None,
+                root_changed: true,
+            };
+        }
         let mut current = HashMap::new();
         let mut transient_snapshot_retry = false;
         for entry in entries.iter_mut().filter(|e| e.item.status == Status::On) {
@@ -2684,15 +2946,22 @@ impl Plugins {
             // Never create or touch `.loaded` inside a missing/unreadable user
             // plugins root (calling `snapshot::ensure` while `!user_ok` must
             // not recreate `<data>/plugins/` or trust an unverified copy).
-            if !user_ok {
+            let Some(ref pinned_root) = scanned_user_root else {
                 if inspected.hash.len() >= 16 {
                     current.insert(entry.item.id.clone(), inspected.hash[..16].to_owned());
                 }
                 continue;
-            }
-            match snapshot::ensure_checked(
+            };
+            let source_pinned = if entry.item.builtin {
+                None
+            } else {
+                user_child_handles.get(&entry.item.id)
+            };
+            match snapshot::ensure_checked_in_pinned(
+                pinned_root,
                 &self.inner.plugins_dir,
                 &entry.item.id,
+                source_pinned,
                 &inspected.dir,
                 &inspected.hash,
                 &inspected.manifest_bytes,
@@ -2717,6 +2986,22 @@ impl Plugins {
                     tracing::debug!(plugin = %entry.item.id, %error, "plugins: no snapshot yet")
                 }
             }
+        }
+        if let Some(ref pinned_root) = scanned_user_root
+            && !user_root_matches(pinned_root)
+        {
+            return ScanOutcome {
+                entries: Vec::new(),
+                owed: Vec::new(),
+                keeps: false,
+                roots_ready: (false, builtin_ok),
+                builtin_integrity_failed,
+                state_unreadable,
+                transient_retry: true,
+                retry_epoch_before,
+                scanned_user_root: None,
+                root_changed: true,
+            };
         }
         let hold_seeded = !(user_ok && builtin_ok) || state_unreadable;
         let keeps = lock(&self.inner.retention).sweep_with(
@@ -2746,18 +3031,21 @@ impl Plugins {
             state_unreadable,
             transient_retry,
             retry_epoch_before,
+            scanned_user_root,
+            root_changed: false,
         }
     }
 
-    fn stash_deferred_root_state(&self, root_id: snapshot::DirIdentity, state: State) {
+    fn stash_deferred_root_state(&self, root_pin: snapshot::RootPin, state: State) {
         const MAX_DEFERRED_ROOTS: usize = 16;
+        let root_id = root_pin.identity();
         let mut map = lock(&self.inner.deferred_root_states);
         if map.len() >= MAX_DEFERRED_ROOTS && !map.contains_key(&root_id) {
             if let Some(evict) = map.keys().next().copied() {
                 map.remove(&evict);
             }
         }
-        map.insert(root_id, state);
+        map.insert(root_id, (root_pin, state));
     }
 
     fn state_needs_revocation_reset(&self, state: &State) -> bool {
@@ -2815,7 +3103,7 @@ impl Plugins {
                 self.inner.state_gen.fetch_add(1, Ordering::SeqCst);
             }
         }
-        for deferred in lock(&self.inner.deferred_root_states).values_mut() {
+        for (_, deferred) in lock(&self.inner.deferred_root_states).values_mut() {
             strip_own_outside_sandbox(deferred);
         }
     }
@@ -2829,7 +3117,7 @@ impl Plugins {
             }
             lock(&self.inner.deferred_resign).extend(st.own.iter().cloned());
         }
-        for deferred in lock(&self.inner.deferred_root_states).values_mut() {
+        for (_, deferred) in lock(&self.inner.deferred_root_states).values_mut() {
             strip_own_outside_sandbox(deferred);
         }
         if self.try_reload_unreadable_state_locked(&io)
@@ -2847,7 +3135,9 @@ impl Plugins {
     /// Apply and durably persist any pending revoked-key outside-sandbox
     /// permission reset to the CURRENT root's `.state.json` under `state_io`,
     /// advancing `State::revocation_epoch` to the device's monotonic
-    /// `<data_dir>/plugin-revocation-epoch` ONLY after the write succeeds.
+    /// `<data_dir>/plugin-revocation-epoch` (and recording `pending_resign`
+    /// atomically alongside it so a crash before all manifests are re-signed
+    /// still finishes re-signing on restart) ONLY after the write succeeds.
     /// The device epoch file itself is NEVER deleted so any offline, restarted,
     /// or later-restored root behind `device_epoch` must also apply the reset.
     /// While this returns `Err`, callers must never re-sign owned plugins.
@@ -2884,9 +3174,10 @@ impl Plugins {
             }
             let mut next = state.clone();
             next.revocation_epoch = device_epoch;
+            next.pending_resign.extend(next.own.iter().cloned());
             next
         };
-        for deferred in lock(&self.inner.deferred_root_states).values_mut() {
+        for (_, deferred) in lock(&self.inner.deferred_root_states).values_mut() {
             strip_own_outside_sandbox(deferred);
         }
         // Never stash `next_state` (with speculative `revocation_epoch =
@@ -2894,7 +3185,13 @@ impl Plugins {
         // see `revocation_epoch < device_epoch` until durably persisted to it.
         match self.persist_state_locked(io, &next_state, false, false) {
             Ok(true) => {
-                lock(&self.inner.state).revocation_epoch = device_epoch;
+                let mut state = lock(&self.inner.state);
+                state.revocation_epoch = device_epoch;
+                let own: Vec<String> = state.own.iter().cloned().collect();
+                state.pending_resign.extend(own);
+                let pending = state.pending_resign.clone();
+                drop(state);
+                lock(&self.inner.deferred_resign).extend(pending);
                 self.inner.state_gen.fetch_add(1, Ordering::SeqCst);
                 Ok(())
             }
@@ -2923,23 +3220,33 @@ impl Plugins {
         mut loaded: State,
         journal_pending: bool,
         had_journal: bool,
-        root_identity: snapshot::DirIdentity,
+        root_pin: snapshot::RootPin,
     ) {
+        let root_identity = root_pin.identity();
         let mut restored_deferred = false;
         if had_journal || journal_pending {
             lock(&self.inner.deferred_root_states).remove(&root_identity);
-        } else if let Some(deferred) =
+        } else if let Some((_pin, deferred)) =
             lock(&self.inner.deferred_root_states).remove(&root_identity)
         {
             loaded = deferred;
             restored_deferred = true;
+        }
+        if !loaded.pending_resign.is_empty() {
+            lock(&self.inner.deferred_resign).extend(
+                loaded
+                    .pending_resign
+                    .iter()
+                    .filter(|id| loaded.own.contains(*id))
+                    .cloned(),
+            );
         }
         if self.state_needs_revocation_reset(&loaded) {
             strip_own_outside_sandbox(&mut loaded);
             lock(&self.inner.deferred_resign).extend(loaded.own.iter().cloned());
         }
         *lock(&self.inner.state) = loaded;
-        *lock(&self.inner.user_root_identity) = Some(root_identity);
+        *lock(&self.inner.user_root_pin) = Some(root_pin);
         self.inner.user_root_initialized.store(true, Ordering::SeqCst);
         self.inner.state_unreadable.store(false, Ordering::SeqCst);
         self.inner.journal_pending.store(journal_pending, Ordering::SeqCst);
@@ -2963,14 +3270,14 @@ impl Plugins {
                 state: loaded,
                 journal_pending,
                 had_journal,
-                root_identity,
+                root_pin,
             } => {
                 self.install_loaded_state_locked(
                     io,
                     loaded,
                     journal_pending,
                     had_journal,
-                    root_identity,
+                    root_pin,
                 );
                 true
             }
@@ -2995,11 +3302,11 @@ impl Plugins {
     /// directory identity and publication evidence via [`State::load_checked`].
     ///
     /// - If `<data>/plugins` now points to a DIFFERENT real directory than
-    ///   `user_root_identity`, stashes any acknowledged dirty state for the
-    ///   previous root (keyed by its identity so a temporary swap never loses
-    ///   an acknowledged off switch), immediately reloads the replacement
-    ///   root's authoritative state, and never flushes the old root's grants
-    ///   into the new root.
+    ///   `user_root_pin`, stashes any acknowledged dirty state for the
+    ///   previous root (keyed by its identity and retaining its live
+    ///   [`snapshot::RootPin`] so Unix inode reuse can never restore it into a
+    ///   different directory), immediately reloads the replacement root's
+    ///   authoritative state, and never flushes the old root's grants into it.
     /// - Live callers (`auto_resign`, `prune_state_with`, `update_state`,
     ///   `commit_staged_new_plugin`) MUST call this before mutating
     ///   `.state.json` or signing a plugin so a replacement directory placed at
@@ -3015,29 +3322,29 @@ impl Plugins {
                 return JournalReconcile::Unavailable(err.to_string());
             }
         };
-        let recorded_root_id = *lock(&self.inner.user_root_identity);
-        if recorded_root_id != Some(current_root_id) {
-            if let Some(prev_id) = recorded_root_id
+        let recorded_root_pin = lock(&self.inner.user_root_pin).clone();
+        if recorded_root_pin.as_ref().map(snapshot::RootPin::identity) != Some(current_root_id) {
+            if let Some(prev_pin) = recorded_root_pin
                 && self.inner.state_dirty.load(Ordering::SeqCst)
                 && !self.inner.journal_pending.load(Ordering::SeqCst)
                 && !self.inner.state_unreadable.load(Ordering::SeqCst)
             {
                 let prev_state = lock(&self.inner.state).clone();
-                self.stash_deferred_root_state(prev_id, prev_state);
+                self.stash_deferred_root_state(prev_pin, prev_state);
             }
             return match State::load_checked(&self.inner.plugins_dir) {
                 status::LoadState::Loaded {
                     state: loaded,
                     journal_pending,
                     had_journal,
-                    root_identity,
+                    root_pin,
                 } => {
                     self.install_loaded_state_locked(
                         io,
                         loaded,
                         journal_pending,
                         had_journal,
-                        root_identity,
+                        root_pin,
                     );
                     if journal_pending {
                         self.schedule_transient_retry();
@@ -3053,7 +3360,7 @@ impl Plugins {
                         "plugins: swapped plugins root state could not be read; withholding grants"
                     );
                     *lock(&self.inner.state) = State::default();
-                    *lock(&self.inner.user_root_identity) = None;
+                    *lock(&self.inner.user_root_pin) = None;
                     self.inner.state_unreadable.store(true, Ordering::SeqCst);
                     self.inner.state_dirty.store(false, Ordering::SeqCst);
                     self.inner.journal_pending.store(false, Ordering::SeqCst);
@@ -3076,14 +3383,14 @@ impl Plugins {
                     state: recovered,
                     journal_pending,
                     had_journal,
-                    root_identity,
+                    root_pin,
                 } => {
                     self.install_loaded_state_locked(
                         io,
                         recovered,
                         journal_pending,
                         had_journal,
-                        root_identity,
+                        root_pin,
                     );
                     if journal_pending {
                         self.schedule_transient_retry();
@@ -3247,14 +3554,14 @@ impl Plugins {
             return Err(STATE_UNREADABLE_ERROR.to_string());
         }
         let bytes = serde_json::to_vec_pretty(state).unwrap_or_default();
-        let recorded_root = *lock(&self.inner.user_root_identity);
+        let recorded_root = lock(&self.inner.user_root_pin).clone();
         let mark_dirty = || {
             self.inner.state_dirty.store(true, Ordering::SeqCst);
             let mut r = lock(&self.inner.transient_retry);
             r.epoch = r.epoch.wrapping_add(1);
         };
         let pinned = match snapshot::PinnedRoot::open_existing(&self.inner.plugins_dir) {
-            Ok(root) => match recorded_root {
+            Ok(root) => match recorded_root.as_ref().map(snapshot::RootPin::identity) {
                 Some(expected_id) if root.identity() == expected_id => root,
                 Some(_) => {
                     mark_dirty();
@@ -3304,8 +3611,8 @@ impl Plugins {
                     }
                     root
                 } else {
-                    if stash_if_missing && let Some(root_id) = recorded_root {
-                        self.stash_deferred_root_state(root_id, state.clone());
+                    if stash_if_missing && let Some(root_pin) = recorded_root {
+                        self.stash_deferred_root_state(root_pin, state.clone());
                     }
                     mark_dirty();
                     return Ok(false);
@@ -3318,8 +3625,9 @@ impl Plugins {
         };
         match pinned.write_private_in_root(status::STATE_FILE, &bytes) {
             Ok(()) => {
-                let id = pinned.identity();
-                *lock(&self.inner.user_root_identity) = Some(id);
+                let pin = pinned.pin();
+                let id = pin.identity();
+                *lock(&self.inner.user_root_pin) = Some(pin);
                 lock(&self.inner.deferred_root_states).remove(&id);
                 self.inner.user_root_initialized.store(true, Ordering::SeqCst);
                 self.inner.state_dirty.store(false, Ordering::SeqCst);
@@ -3332,50 +3640,35 @@ impl Plugins {
         }
     }
 
-    /// Forget user own ids and trust grants whose user plugin folder is gone
-    /// (pruned immediately once `<data>/plugins/` enumerates cleanly), and
-    /// forget built-in `off` switches ONLY once `builtin_dir` is set and
-    /// enumerates cleanly (never on I/O failure, missing root, or before
-    /// `SetBuiltinPlugins`). Migrates legacy ≤0.3.23 built-in `off` switches
-    /// once after authoritative enumeration of both roots, preserving any
-    /// same-ID user plugin decision.
-    ///
-    /// If a concurrent `update_state` (e.g. `NewPlugin` inserting `state.own`)
-    /// ran after `gen_before`, re-enumerates `plugins_dir` under `state_io` so
-    /// newly created ownership/decisions are never pruned using a stale listing.
+    /// Reconcile root state, open a single [`snapshot::PinnedRoot`] verified to
+    /// match that reconciled root, enumerate its plugin subdirectories strictly
+    /// through that open handle, and prune/flush `.state.json` under `state_io`
+    /// so subsequent plugin inspection and snapshot publication are bound to
+    /// the exact same root handle and state snapshot.
     fn prune_state_with(
         &self,
-        user_scan: &mut std::io::Result<Vec<PathBuf>>,
         builtin_present: Option<&std::collections::BTreeSet<String>>,
-        gen_before: u64,
-    ) -> (Option<std::collections::BTreeSet<String>>, bool) {
+    ) -> PrunedUserRoot {
         let io = lock(&self.inner.state_io);
-        if self.inner.state_gen.load(Ordering::SeqCst) != gen_before {
-            *user_scan = scan::try_plugin_dirs(&self.inner.plugins_dir);
-        }
-        let mut user_present: Option<std::collections::BTreeSet<String>> =
-            user_scan.as_ref().ok().map(|dirs| {
-                dirs.iter()
-                    .filter_map(|d| d.file_name().map(|n| n.to_string_lossy().into_owned()))
-                    .collect()
-            });
-        if user_present.is_some() {
-            self.inner.user_root_initialized.store(true, Ordering::SeqCst);
-        }
+        let open_and_list = || -> std::io::Result<(snapshot::PinnedRoot, Vec<String>)> {
+            let root = snapshot::PinnedRoot::open_existing(&self.inner.plugins_dir)?;
+            let names = root.list_child_dirs()?;
+            Ok((root, names))
+        };
         if !self.try_reload_unreadable_state_locked(&io) {
-            return (user_present, true);
+            let pinned = open_and_list();
+            if pinned.is_ok() {
+                self.inner.user_root_initialized.store(true, Ordering::SeqCst);
+            }
+            return PrunedUserRoot {
+                pinned,
+                state: lock(&self.inner.state).clone(),
+                state_indeterminate: true,
+                root_changed: false,
+            };
         }
-        let gen_pre_reconcile = self.inner.state_gen.load(Ordering::SeqCst);
         match self.reconcile_pending_journal_locked(&io) {
             JournalReconcile::Clean => {
-                if self.inner.state_gen.load(Ordering::SeqCst) != gen_pre_reconcile {
-                    *user_scan = scan::try_plugin_dirs(&self.inner.plugins_dir);
-                    user_present = user_scan.as_ref().ok().map(|dirs| {
-                        dirs.iter()
-                            .filter_map(|d| d.file_name().map(|n| n.to_string_lossy().into_owned()))
-                            .collect()
-                    });
-                }
                 let _ = self.apply_revocation_reset_locked(&io);
             }
             JournalReconcile::RootMissing
@@ -3385,15 +3678,63 @@ impl Plugins {
             }
             JournalReconcile::Pending => {
                 self.schedule_transient_retry();
-                return (user_present, false);
+                let expected_id = lock(&self.inner.user_root_pin)
+                    .as_ref()
+                    .map(snapshot::RootPin::identity);
+                let pinned = open_and_list();
+                if let Ok((ref root, _)) = pinned {
+                    self.inner.user_root_initialized.store(true, Ordering::SeqCst);
+                    if expected_id != Some(root.identity()) {
+                        return PrunedUserRoot {
+                            pinned: Err(std::io::Error::other(PLUGINS_ROOT_UNAVAILABLE_ERROR)),
+                            state: lock(&self.inner.state).clone(),
+                            state_indeterminate: false,
+                            root_changed: true,
+                        };
+                    }
+                }
+                return PrunedUserRoot {
+                    pinned,
+                    state: lock(&self.inner.state).clone(),
+                    state_indeterminate: false,
+                    root_changed: false,
+                };
             }
             JournalReconcile::RootMissing | JournalReconcile::Unavailable(_) => {
                 // Journal or root identity could not be verified: withhold
                 // cached ownership/trust grants for this scan until retry!
                 self.schedule_transient_retry();
-                return (user_present, true);
+                let pinned = open_and_list();
+                if pinned.is_ok() {
+                    self.inner.user_root_initialized.store(true, Ordering::SeqCst);
+                }
+                return PrunedUserRoot {
+                    pinned,
+                    state: lock(&self.inner.state).clone(),
+                    state_indeterminate: true,
+                    root_changed: false,
+                };
             }
         }
+        let expected_id = lock(&self.inner.user_root_pin)
+            .as_ref()
+            .map(snapshot::RootPin::identity);
+        let pinned = open_and_list();
+        if let Ok((ref root, _)) = pinned {
+            self.inner.user_root_initialized.store(true, Ordering::SeqCst);
+            if expected_id != Some(root.identity()) {
+                return PrunedUserRoot {
+                    pinned: Err(std::io::Error::other(PLUGINS_ROOT_UNAVAILABLE_ERROR)),
+                    state: lock(&self.inner.state).clone(),
+                    state_indeterminate: false,
+                    root_changed: true,
+                };
+            }
+        }
+        let user_present: Option<std::collections::BTreeSet<String>> = pinned
+            .as_ref()
+            .ok()
+            .map(|(_, names)| names.iter().cloned().collect());
         let (pruned, current_state) = {
             let mut state = lock(&self.inner.state);
             let before = state.clone();
@@ -3420,7 +3761,9 @@ impl Plugins {
                 state.builtin_off.retain(|id| builtins.contains(id));
             }
             if let Some(users) = user_present.as_ref() {
+                let state = &mut *state;
                 state.own.retain(|id| users.contains(id));
+                state.pending_resign.retain(|id| state.own.contains(id));
                 let hold_legacy_builtin_off =
                     !state.builtin_off_migrated && builtin_present.is_none();
                 state.decisions.retain(|id, d| {
@@ -3441,8 +3784,8 @@ impl Plugins {
                 // missing or unavailable: defer until the user root returns
                 // cleanly so we never recreate `<data>/plugins/` empty and
                 // wipe user grants on the next scan.
-                if let Some(root_id) = *lock(&self.inner.user_root_identity) {
-                    self.stash_deferred_root_state(root_id, current_state);
+                if let Some(root_pin) = lock(&self.inner.user_root_pin).clone() {
+                    self.stash_deferred_root_state(root_pin, current_state.clone());
                 }
                 self.inner.state_dirty.store(true, Ordering::SeqCst);
             }
@@ -3451,7 +3794,12 @@ impl Plugins {
                 tracing::warn!(%error, "plugins: couldn't flush deferred choices");
             }
         }
-        (user_present, false)
+        PrunedUserRoot {
+            pinned,
+            state: current_state,
+            state_indeterminate: false,
+            root_changed: false,
+        }
     }
 
     /// Scan every plugin folder and push the list (and tools) if it changed.
@@ -3461,8 +3809,47 @@ impl Plugins {
     }
 
     async fn rescan_locked(&self, _guard: &tokio::sync::MutexGuard<'_, ()>) {
-        let this = self.clone();
-        let Ok(outcome) = tokio::task::spawn_blocking(move || this.scan_blocking()).await else {
+        let mut published_outcome: Option<ScanOutcome> = None;
+        for attempt in 0..2 {
+            let this = self.clone();
+            let Ok(outcome) = tokio::task::spawn_blocking(move || this.scan_blocking()).await
+            else {
+                return;
+            };
+            if outcome.root_changed {
+                if attempt == 0 {
+                    continue;
+                }
+                self.schedule_transient_retry();
+                self.kick(Kick::Rescan);
+                return;
+            }
+            let root_still_matches = match outcome.scanned_user_root.as_ref() {
+                Some(pinned) => {
+                    pinned.check_root_path(&self.inner.plugins_dir)
+                        == snapshot::RootPathMatch::Matches
+                        && (outcome.state_unreadable
+                            || lock(&self.inner.user_root_pin)
+                                .as_ref()
+                                .map(snapshot::RootPin::identity)
+                                == Some(pinned.identity()))
+                }
+                None => true,
+            };
+            if !root_still_matches {
+                // Discard scan whose user root changed before publication.
+                if attempt == 0 {
+                    continue;
+                }
+                self.schedule_transient_retry();
+                self.kick(Kick::Rescan);
+                return;
+            }
+            published_outcome = Some(outcome);
+            break;
+        }
+        let Some(outcome) = published_outcome else {
+            self.schedule_transient_retry();
             return;
         };
         {
@@ -3803,6 +4190,16 @@ impl Plugins {
     }
 
     fn update_state(&self, change: impl FnOnce(&mut State)) -> Result<(), RpcError> {
+        self.try_update_state(|state| {
+            change(state);
+            Ok(())
+        })
+    }
+
+    fn try_update_state(
+        &self,
+        change: impl FnOnce(&mut State) -> Result<(), RpcError>,
+    ) -> Result<(), RpcError> {
         let io = lock(&self.inner.state_io);
         if !self.try_reload_unreadable_state_locked(&io) {
             return Err(failed(STATE_UNREADABLE_ERROR));
@@ -3842,7 +4239,9 @@ impl Plugins {
                 return Err(failed(msg));
             }
         }
-        let recorded_root_before = *lock(&self.inner.user_root_identity);
+        let recorded_root_before = lock(&self.inner.user_root_pin)
+            .as_ref()
+            .map(snapshot::RootPin::identity);
         let fresh_epoch = if recorded_root_before.is_none()
             && !self.inner.user_root_initialized.load(Ordering::SeqCst)
         {
@@ -3853,7 +4252,10 @@ impl Plugins {
         let (before, state) = {
             let mut state = lock(&self.inner.state);
             let before = state.clone();
-            change(&mut state);
+            if let Err(err) = change(&mut state) {
+                *state = before;
+                return Err(err);
+            }
             if let Some(epoch) = fresh_epoch {
                 strip_own_outside_sandbox(&mut state);
                 state.revocation_epoch = state.revocation_epoch.max(epoch);
@@ -3945,7 +4347,10 @@ impl Plugins {
             return Err(failed(err));
         }
         let staged_root_id = staged.root().identity();
-        if *lock(&self.inner.user_root_identity) != Some(staged_root_id)
+        if lock(&self.inner.user_root_pin)
+            .as_ref()
+            .map(snapshot::RootPin::identity)
+            != Some(staged_root_id)
             || staged.root().check_root_path(&self.inner.plugins_dir)
                 != snapshot::RootPathMatch::Matches
         {
@@ -3985,7 +4390,8 @@ impl Plugins {
             let mut live = lock(&self.inner.state);
             let removed_own = live.own.remove(id);
             let removed_dec = live.decisions.remove(id).is_some();
-            if removed_own || removed_dec {
+            let removed_resign = live.pending_resign.remove(id);
+            if removed_own || removed_dec || removed_resign {
                 self.inner.state_dirty.store(true, Ordering::SeqCst);
                 self.inner.state_gen.fetch_add(1, Ordering::SeqCst);
             }
@@ -4045,7 +4451,7 @@ impl Plugins {
                 self.schedule_transient_retry();
             } else {
                 self.inner.state_unreadable.store(true, Ordering::SeqCst);
-                *lock(&self.inner.user_root_identity) = None;
+                *lock(&self.inner.user_root_pin) = None;
                 self.schedule_transient_retry();
             }
             staged.cleanup();
@@ -4075,7 +4481,7 @@ impl Plugins {
                     self.inner.journal_pending.store(true, Ordering::SeqCst);
                 } else {
                     self.inner.state_unreadable.store(true, Ordering::SeqCst);
-                    *lock(&self.inner.user_root_identity) = None;
+                    *lock(&self.inner.user_root_pin) = None;
                 }
                 self.schedule_transient_retry();
             }
@@ -4098,7 +4504,7 @@ impl Plugins {
                     self.inner.journal_pending.store(true, Ordering::SeqCst);
                 } else {
                     self.inner.state_unreadable.store(true, Ordering::SeqCst);
-                    *lock(&self.inner.user_root_identity) = None;
+                    *lock(&self.inner.user_root_pin) = None;
                 }
                 self.schedule_transient_retry();
             }
@@ -4120,7 +4526,7 @@ impl Plugins {
                     snapshot::RootPathMatch::Matches => {
                         lock(&self.inner.written).insert(id.to_owned(), signed_bytes);
                         *lock(&self.inner.state) = next;
-                        *lock(&self.inner.user_root_identity) = Some(published.root().identity());
+                        *lock(&self.inner.user_root_pin) = Some(published.root().pin());
                         self.inner
                             .state_dirty
                             .store(!cleared_rollback, Ordering::SeqCst);
@@ -4142,7 +4548,7 @@ impl Plugins {
                         // invalidate cached identity and force a disk reload
                         // before any future save can overwrite `.state.json`.
                         self.inner.state_unreadable.store(true, Ordering::SeqCst);
-                        *lock(&self.inner.user_root_identity) = None;
+                        *lock(&self.inner.user_root_pin) = None;
                         if !cleared_rollback {
                             self.inner.state_dirty.store(true, Ordering::SeqCst);
                             self.inner.journal_pending.store(true, Ordering::SeqCst);
@@ -4168,7 +4574,7 @@ impl Plugins {
                         self.inner.journal_pending.store(true, Ordering::SeqCst);
                     } else {
                         self.inner.state_unreadable.store(true, Ordering::SeqCst);
-                        *lock(&self.inner.user_root_identity) = None;
+                        *lock(&self.inner.user_root_pin) = None;
                     }
                     self.schedule_transient_retry();
                 }
@@ -4339,6 +4745,10 @@ impl Plugins {
                     self.redeem_review(reviews::Kind::Plugin, &p.id, &p.hash, p.review.as_deref())?;
                 }
                 self.rescan().await;
+                let reviewed_root = lock(&self.inner.user_root_pin)
+                    .as_ref()
+                    .map(snapshot::RootPin::identity);
+                let reviewed_epoch = self.inner.revocation_epoch.load(Ordering::SeqCst);
                 let entry = self
                     .entry(&p.id)
                     .ok_or_else(|| failed(format!("There's no plugin {}", p.id)))?;
@@ -4373,8 +4783,24 @@ impl Plugins {
                     return Err(failed("Who made it couldn't be confirmed just now; review it again"));
                 }
                 let decision = entry.facts().record(p.allow);
-                self.update_state(|state| {
+                self.try_update_state(|state| {
+                    let current_root = lock(&self.inner.user_root_pin)
+                        .as_ref()
+                        .map(snapshot::RootPin::identity);
+                    if current_root != reviewed_root {
+                        return Err(failed("It changed while you were looking; review it again"));
+                    }
+                    if p.allow
+                        && entry.item.own
+                        && (!state.own.contains(&p.id)
+                            || self.inner.revocation_epoch.load(Ordering::SeqCst) != reviewed_epoch
+                            || state.revocation_epoch != reviewed_epoch
+                            || self.state_needs_revocation_reset(state))
+                    {
+                        return Err(failed("It changed while you were looking; review it again"));
+                    }
                     state.decisions.insert(p.id.clone(), decision);
+                    Ok(())
                 })?;
                 self.rescan().await;
                 self.item(&p.id)
@@ -4434,6 +4860,9 @@ impl Plugins {
             methods::SET_PLUGIN_OFF => {
                 let p: OffParams = parse_params(params)?;
                 self.rescan().await;
+                let reviewed_root = lock(&self.inner.user_root_pin)
+                    .as_ref()
+                    .map(snapshot::RootPin::identity);
                 let entry = self
                     .entry(&p.id)
                     .ok_or_else(|| failed(format!("There's no plugin {}", p.id)))?;
@@ -4459,16 +4888,38 @@ impl Plugins {
                 if !matches!(entry.item.status, Status::On | Status::Off) {
                     return Err(failed(format!("Review {} first", entry.item.name)));
                 }
-                let existing = lock(&self.inner.state).decisions.get(&p.id).cloned();
-                let mut decision = match existing {
-                    Some(decision) if decision.allowed => decision,
-                    Some(_) => return Err(failed(format!("Allow {} first", entry.item.name))),
-                    // Own and asking for nothing: on without a decision.
-                    None => entry.facts().record(true),
-                };
-                decision.off = p.off;
-                self.update_state(|state| {
-                    state.decisions.insert(p.id.clone(), decision);
+                #[cfg(test)]
+                if let Some(hook) = lock(&self.inner.set_off_before_update_hook).take() {
+                    hook();
+                }
+                // Read and update the reconciled decision strictly under
+                // `state_io`, changing ONLY `decision.off` so a concurrent
+                // key-revocation reset can never have its stripped permissions
+                // or capability record overwritten by a pre-lock clone.
+                self.try_update_state(|state| {
+                    let current_root = lock(&self.inner.user_root_pin)
+                        .as_ref()
+                        .map(snapshot::RootPin::identity);
+                    if current_root != reviewed_root {
+                        return Err(failed("It changed while you were looking; review it again"));
+                    }
+                    match state.decisions.get_mut(&p.id) {
+                        Some(decision) if decision.allowed => {
+                            decision.off = p.off;
+                            Ok(())
+                        }
+                        Some(_) => Err(failed(format!("Allow {} first", entry.item.name))),
+                        None => {
+                            // Own and asking for nothing: on without a decision.
+                            if !state.own.contains(&p.id) || !entry.item.permissions.is_empty() {
+                                return Err(failed(format!("Review {} first", entry.item.name)));
+                            }
+                            let mut decision = entry.facts().record(true);
+                            decision.off = p.off;
+                            state.decisions.insert(p.id.clone(), decision);
+                            Ok(())
+                        }
+                    }
                 })?;
                 self.rescan().await;
                 self.item(&p.id)

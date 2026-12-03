@@ -3600,11 +3600,9 @@ async fn plugins_new_plugin_refuses_missing_initialized_root_and_survives_concur
     );
     f.plugins.rescan().await;
 
-    // 1. Concurrent `NewPlugin` ownership added after initial enumeration must NOT be pruned
-    //    by `prune_state_with` (state_gen forces re-enumeration under state_io).
-    let gen_before = f.plugins.inner.state_gen.load(std::sync::atomic::Ordering::SeqCst);
-    let mut stale_user_scan = super::scan::try_plugin_dirs(f.plugins.plugins_dir());
-    // Now `NewPlugin` creates `fresh` on disk and records `state.own.insert("fresh")`.
+    // 1. Concurrent `NewPlugin` ownership added before `prune_state_with`
+    //    must NOT be pruned because `prune_state_with` enumerates the pinned
+    //    root directly under `state_io`.
     write_plugin(
         f.plugins.plugins_dir(),
         "fresh",
@@ -3616,16 +3614,16 @@ async fn plugins_new_plugin_refuses_missing_initialized_root_and_survives_concur
             state.own.insert("fresh".into());
         })
         .unwrap();
-    let (refreshed, state_indeterminate) =
-        f.plugins.prune_state_with(&mut stale_user_scan, None, gen_before);
-    assert!(!state_indeterminate);
+    let pruned = f.plugins.prune_state_with(None);
+    assert!(!pruned.state_indeterminate);
+    let (_, dirs) = pruned.pinned.unwrap();
     assert!(
-        refreshed.as_ref().is_some_and(|u| u.contains("fresh")),
-        "prune_state_with must re-enumerate user dirs when state_gen advanced"
+        dirs.iter().any(|id| id == "fresh"),
+        "prune_state_with must enumerate user dirs directly from the pinned root under state_io"
     );
     assert!(
         lock(&f.plugins.inner.state).own.contains("fresh"),
-        "concurrently created plugin ownership must NOT be erased by a stale enumeration"
+        "concurrently created plugin ownership must NOT be erased"
     );
 
     // 2. Moving the initialized `<data>/plugins` away makes `NewPlugin` return an error
@@ -6668,12 +6666,13 @@ async fn plugins_round24_revocation_epoch_deferred_state_and_scrub_invariants() 
         .await
         .unwrap();
         f4.plugins.rescan().await;
-        let root_a_id = lock(&f4.plugins.inner.user_root_identity).unwrap();
+        let root_a_pin = lock(&f4.plugins.inner.user_root_pin).clone().unwrap();
+        let root_a_id = root_a_pin.identity();
         let stale_deferred = lock(&f4.plugins.inner.state).clone();
         assert!(stale_deferred.own.contains("j-drop"));
         // Stash older deferred state for root A (as if toggled while absent).
         f4.plugins
-            .stash_deferred_root_state(root_a_id, stale_deferred);
+            .stash_deferred_root_state(root_a_pin, stale_deferred);
 
         // Switch to root B while root A on disk gains a rollback journal that
         // rolls back `j-drop` (since `j-drop`'s directory identity does not match).
@@ -6733,10 +6732,10 @@ async fn plugins_round24_revocation_epoch_deferred_state_and_scrub_invariants() 
     }
 
     // 5. Finding #5: `persist_state_locked` MUST refuse to overwrite an
-    //    already-existing root when `user_root_identity` is `None`.
+    //    already-existing root when `user_root_pin` is `None`.
     {
         let f5 = fixture();
-        assert!(lock(&f5.plugins.inner.user_root_identity).is_none());
+        assert!(lock(&f5.plugins.inner.user_root_pin).is_none());
         // Pre-existing root appears BEFORE any load/reconciliation!
         std::fs::create_dir_all(f5.plugins.plugins_dir()).unwrap();
         let mut existing = super::status::State::default();
@@ -6766,7 +6765,10 @@ async fn plugins_round24_revocation_epoch_deferred_state_and_scrub_invariants() 
         let f6 = fixture();
         std::fs::create_dir_all(f6.plugins.plugins_dir()).unwrap();
         f6.plugins.rescan().await;
-        let root_a_id = lock(&f6.plugins.inner.user_root_identity).unwrap();
+        let root_a_id = lock(&f6.plugins.inner.user_root_pin)
+            .as_ref()
+            .unwrap()
+            .identity();
         let root_a = f6.data.join("plugins-f6-a");
         std::fs::rename(f6.plugins.plugins_dir(), &root_a).unwrap();
 
@@ -6952,5 +6954,376 @@ async fn plugins_round24_revocation_epoch_deferred_state_and_scrub_invariants() 
             );
         }
         restarted8.shutdown();
+    }
+}
+
+#[tokio::test]
+async fn plugins_round25_set_off_race_pinned_scan_root_pin_and_resign_durability() {
+    // 1. Finding #1: `SET_PLUGIN_OFF` must read the reconciled decision under
+    //    `state_io` and change ONLY its `off` field, never reinstalling
+    //    revocation-stripped outside-sandbox permissions from a pre-lock clone.
+    {
+        let f1 = fixture();
+        call(
+            &f1.plugins,
+            methods::NEW_PLUGIN,
+            serde_json::json!({ "id": "off-race", "name": "Off Race" }),
+        )
+        .await
+        .unwrap();
+        let dir1 = f1.plugins.plugins_dir().join("off-race");
+        std::fs::write(
+            dir1.join("zeron-plugin.json"),
+            r#"{"id":"off-race","name":"Off Race","version":"0.1.0","entry":"init.luau","permissions":["ui.add","messages.send"]}"#,
+        )
+        .unwrap();
+        let key1 = signing::load_or_create_key(&f1.data).unwrap();
+        let pub1 = key1.public();
+        super::sign_folder(&dir1, &key1).unwrap();
+        f1.plugins.rescan().await;
+        let hash1 = item(&f1.plugins, "off-race").await["hash"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        call(
+            &f1.plugins,
+            methods::DECIDE_PLUGIN,
+            serde_json::json!({ "id": "off-race", "allow": true, "hash": hash1 }),
+        )
+        .await
+        .unwrap();
+        f1.plugins.rescan().await;
+        let before = super::status::State::load(f1.plugins.plugins_dir());
+        assert!(
+            before
+                .decisions
+                .get("off-race")
+                .is_some_and(|d| d.permissions.iter().any(|p| p == "messages.send")),
+            "precondition: outside-sandbox grant must be saved before revocation"
+        );
+
+        // Advance key revocation right AFTER `SET_PLUGIN_OFF` verifies
+        // `Status::On` and right BEFORE `SET_PLUGIN_OFF`'s `try_update_state`
+        // acquires `state_io` and persists the stripped grants at the new epoch.
+        let data_for_hook = f1.data.clone();
+        let plugins_for_hook = f1.plugins.clone();
+        *lock(&f1.plugins.inner.set_off_before_update_hook) = Some(Box::new(move || {
+            let new_epoch = super::record_key_revocation_epoch(&data_for_hook).unwrap();
+            plugins_for_hook
+                .inner
+                .revocation_epoch
+                .store(new_epoch, std::sync::atomic::Ordering::SeqCst);
+        }));
+
+        call(
+            &f1.plugins,
+            methods::SET_PLUGIN_OFF,
+            serde_json::json!({ "id": "off-race", "off": true }),
+        )
+        .await
+        .unwrap();
+        let new_epoch = f1
+            .plugins
+            .inner
+            .revocation_epoch
+            .load(std::sync::atomic::Ordering::SeqCst);
+        assert!(new_epoch >= 1);
+        let after = super::status::State::load(f1.plugins.plugins_dir());
+        assert_eq!(after.revocation_epoch, new_epoch);
+        let dec = after
+            .decisions
+            .get("off-race")
+            .expect("decision must remain present");
+        assert!(dec.off, "SET_PLUGIN_OFF must still toggle off=true");
+        assert!(
+            !dec.permissions.iter().any(|p| p == "messages.send"),
+            "SET_PLUGIN_OFF must NEVER reinstall revocation-stripped outside-sandbox permissions"
+        );
+        assert!(
+            dec.permissions.iter().any(|p| p == "ui.add"),
+            "sandbox permission should stay intact"
+        );
+        let _ = pub1;
+    }
+
+    // 2. Finding #2: Swapping the plugins root between state reconciliation and
+    //    plugin inspection/publication MUST NOT pair Root A's `Author::You` or
+    //    saved permissions with a same-ID plugin in Root B.
+    {
+        let f2 = fixture();
+        call(
+            &f2.plugins,
+            methods::NEW_PLUGIN,
+            serde_json::json!({ "id": "swap-me", "name": "Swap Me" }),
+        )
+        .await
+        .unwrap();
+        let dir_a_plugin = f2.plugins.plugins_dir().join("swap-me");
+        std::fs::write(
+            dir_a_plugin.join("zeron-plugin.json"),
+            r#"{"id":"swap-me","name":"Swap Me","version":"0.1.0","entry":"init.luau","permissions":["messages.send"]}"#,
+        )
+        .unwrap();
+        std::fs::write(dir_a_plugin.join("init.luau"), "return { root = 'A' }\n").unwrap();
+        let key2 = signing::load_or_create_key(&f2.data).unwrap();
+        super::sign_folder(&dir_a_plugin, &key2).unwrap();
+        f2.plugins.rescan().await;
+        let hash2 = item(&f2.plugins, "swap-me").await["hash"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        call(
+            &f2.plugins,
+            methods::DECIDE_PLUGIN,
+            serde_json::json!({ "id": "swap-me", "allow": true, "hash": hash2 }),
+        )
+        .await
+        .unwrap();
+        f2.plugins.rescan().await;
+
+        let root_a_backup = f2.data.join("plugins-r25-root-a");
+        let root_b = f2.data.join("plugins-r25-root-b");
+        let dir_b_plugin = root_b.join("swap-me");
+        std::fs::create_dir_all(&dir_b_plugin).unwrap();
+        std::fs::write(
+            dir_b_plugin.join("zeron-plugin.json"),
+            r#"{"id":"swap-me","name":"Swap Me","version":"0.1.0","entry":"init.luau","permissions":["messages.send"]}"#,
+        )
+        .unwrap();
+        std::fs::write(dir_b_plugin.join("init.luau"), "return { root = 'B' }\n").unwrap();
+
+        let live_root = f2.plugins.plugins_dir().to_path_buf();
+        let root_a_move = root_a_backup.clone();
+        let root_b_move = root_b.clone();
+        *lock(&f2.plugins.inner.scan_after_prune_hook) = Some(Box::new(move || {
+            std::fs::rename(&live_root, &root_a_move).unwrap();
+            std::fs::rename(&root_b_move, &live_root).unwrap();
+        }));
+
+        f2.plugins.rescan().await;
+
+        let list = call(&f2.plugins, methods::LIST_PLUGINS, serde_json::json!({}))
+            .await
+            .unwrap();
+        let entry = list["plugins"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["id"] == "swap-me")
+            .expect("Root B's swap-me should be listed");
+        assert_eq!(
+            entry["own"], false,
+            "Root B's same-ID plugin must NOT inherit Root A's ownership"
+        );
+        assert_eq!(
+            entry["author"]["kind"], "unknown",
+            "Root B's unsigned plugin must NOT inherit Author::You from Root A"
+        );
+        assert!(
+            entry["allowed"].as_array().unwrap().is_empty(),
+            "Root B's plugin must NOT inherit Root A's granted permissions"
+        );
+        assert!(
+            entry["snapshot"].is_null(),
+            "Root B's unapproved plugin must NOT be published with a snapshot"
+        );
+        assert!(
+            !f2.plugins
+                .plugins_dir()
+                .join(super::snapshot::LOADED_DIR)
+                .join("swap-me")
+                .exists(),
+            "Root B must not receive a .loaded snapshot from Root A's stale scan"
+        );
+    }
+
+    // 3. Finding #3: On Unix, `RootPin` retains an open fd for both the current
+    //    root and deferred root states so deleting the original root cannot
+    //    allow a newly created directory to reuse `(dev, ino)` and inherit
+    //    ownership or deferred choices.
+    #[cfg(unix)]
+    {
+        let f3 = fixture();
+        call(
+            &f3.plugins,
+            methods::NEW_PLUGIN,
+            serde_json::json!({ "id": "pin-me", "name": "Pin Me" }),
+        )
+        .await
+        .unwrap();
+        f3.plugins.rescan().await;
+        let root_a_id = lock(&f3.plugins.inner.user_root_pin)
+            .as_ref()
+            .unwrap()
+            .identity();
+        // Delete Root A, acknowledge an off switch (stashing Root A's RootPin
+        // in `deferred_root_states`), then repeatedly recreate `plugins_dir()`.
+        std::fs::remove_dir_all(f3.plugins.plugins_dir()).unwrap();
+        f3.plugins
+            .update_state(|state| {
+                state.builtin_off.insert("git".into());
+            })
+            .unwrap();
+        assert!(lock(&f3.plugins.inner.deferred_root_states).contains_key(&root_a_id));
+
+        for i in 0..8 {
+            std::fs::create_dir_all(f3.plugins.plugins_dir()).unwrap();
+            let fresh_id = super::snapshot::dir_identity_nofollow(f3.plugins.plugins_dir()).unwrap();
+            assert_ne!(
+                fresh_id, root_a_id,
+                "attempt {i}: open RootPin fd must prevent Unix (dev, ino) reuse after root deletion"
+            );
+            f3.plugins.rescan().await;
+            assert!(
+                !lock(&f3.plugins.inner.state).own.contains("pin-me"),
+                "newly created root must NEVER inherit deleted Root A's ownership"
+            );
+            assert!(
+                !lock(&f3.plugins.inner.state).builtin_off.contains("git"),
+                "newly created root must NEVER inherit deleted Root A's deferred state"
+            );
+            std::fs::remove_dir_all(f3.plugins.plugins_dir()).unwrap();
+        }
+        f3.plugins.shutdown();
+        assert!(lock(&f3.plugins.inner.user_root_pin).is_none());
+        assert!(lock(&f3.plugins.inner.deferred_root_states).is_empty());
+    }
+
+    // 4. Finding #4: Crash AFTER persisting `revocation_epoch` (and replacement
+    //    key already registered) before owned manifests are re-signed MUST
+    //    still re-sign on startup — both via persisted `pending_resign` AND via
+    //    startup signature reconciliation when `pending_resign` is empty.
+    for with_persisted_pending in [true, false] {
+        let f4 = fixture();
+        let old_key = signing::load_or_create_key(&f4.data).unwrap();
+        let old_pub = old_key.public();
+        call(
+            &f4.plugins,
+            methods::NEW_PLUGIN,
+            serde_json::json!({ "id": "crash-own", "name": "Crash Own" }),
+        )
+        .await
+        .unwrap();
+        let dir4 = f4.plugins.plugins_dir().join("crash-own");
+        assert_eq!(scan::inspect(&dir4, true).sig, SigCheck::Valid(old_pub.clone()));
+
+        let epoch = super::record_key_revocation_epoch(&f4.data).unwrap();
+        let new_signing_key = signing::rotate_key(&f4.data).unwrap();
+        let new_pub = new_signing_key.public();
+        assert_ne!(new_pub, old_pub);
+        super::keys::Registration {
+            registered_for: Some("acct-r25".into()),
+            key: Some(new_pub.clone()),
+        }
+        .save(&f4.data);
+
+        // Persist `.state.json` with `revocation_epoch == epoch` already synced
+        // (simulating crash AFTER epoch persistence and BEFORE manifest re-sign).
+        let mut st = super::status::State::load(f4.plugins.plugins_dir());
+        st.revocation_epoch = epoch;
+        if with_persisted_pending {
+            st.pending_resign.insert("crash-own".into());
+        } else {
+            st.pending_resign.clear();
+        }
+        st.save(f4.plugins.plugins_dir()).unwrap();
+
+        let fake4 = Arc::new(FakeDirectory::default());
+        fake4
+            .keys
+            .lock()
+            .unwrap()
+            .insert(new_pub.clone(), FakeDirectory::found(Some("me"), true));
+        let restarted = Plugins::new(&f4.data, "dev-1");
+        restarted.set_directory(fake4);
+        restarted.set_account(|| Some("acct-r25".to_owned()));
+        assert!(
+            lock(&restarted.inner.deferred_resign).contains("crash-own"),
+            "startup (with_persisted_pending={with_persisted_pending}) must queue owned plugin whose manifest still carries the revoked key"
+        );
+        restarted.start();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let disk = super::status::State::load(restarted.plugins_dir());
+            if scan::inspect(&dir4, true).sig == SigCheck::Valid(new_pub.clone())
+                && !disk.pending_resign.contains("crash-own")
+                && !lock(&restarted.inner.deferred_resign).contains("crash-own")
+            {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "startup recovery (with_persisted_pending={with_persisted_pending}) must re-sign crash-own and clear pending_resign"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        restarted.shutdown();
+    }
+
+    // 5. Finding #5: Transient failures AFTER `open_child_dir` (key-load I/O
+    //    error, file-read I/O error, and manifest-write I/O error) MUST keep
+    //    the plugin ID in `deferred_resign` until the final write succeeds.
+    #[cfg(unix)]
+    if unsafe { libc::geteuid() } != 0 {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let f5 = fixture();
+        let old_key = signing::load_or_create_key(&f5.data).unwrap();
+        let old_pub = old_key.public();
+        call(
+            &f5.plugins,
+            methods::NEW_PLUGIN,
+            serde_json::json!({ "id": "resign-io", "name": "Resign IO" }),
+        )
+        .await
+        .unwrap();
+        let dir5 = f5.plugins.plugins_dir().join("resign-io");
+        assert_eq!(scan::inspect(&dir5, true).sig, SigCheck::Valid(old_pub));
+
+        let new_key = signing::rotate_key(&f5.data).unwrap();
+        let new_pub = new_key.public();
+        let key_path = f5.data.join("plugin-signing-key");
+
+        // (a) Transient key-load EACCES:
+        lock(&f5.plugins.inner.deferred_resign).insert("resign-io".into());
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        f5.plugins.auto_resign("resign-io");
+        let kept_after_key_err = lock(&f5.plugins.inner.deferred_resign).contains("resign-io");
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(
+            kept_after_key_err,
+            "transient key-load error in auto_resign must retain plugin ID in deferred_resign"
+        );
+
+        // (b) Transient file-read EACCES (`open_child_dir` succeeds, reading
+        //     `init.luau` fails):
+        let entry_path = dir5.join("init.luau");
+        std::fs::set_permissions(&entry_path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        f5.plugins.auto_resign("resign-io");
+        let kept_after_read_err = lock(&f5.plugins.inner.deferred_resign).contains("resign-io");
+        std::fs::set_permissions(&entry_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(
+            kept_after_read_err,
+            "transient plugin file-read error in auto_resign must retain plugin ID in deferred_resign"
+        );
+
+        // (c) Transient manifest-write EACCES (`open_child_dir` AND
+        //     `read_plugin_for_signing` succeed, replacing `plugin.json` fails):
+        std::fs::set_permissions(&dir5, std::fs::Permissions::from_mode(0o555)).unwrap();
+        f5.plugins.auto_resign("resign-io");
+        let kept_after_write_err = lock(&f5.plugins.inner.deferred_resign).contains("resign-io");
+        std::fs::set_permissions(&dir5, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            kept_after_write_err,
+            "transient manifest-write error in auto_resign must retain plugin ID in deferred_resign"
+        );
+
+        // Once permissions clear, retry succeeds and drains `deferred_resign`!
+        f5.plugins.auto_resign("resign-io");
+        assert!(
+            !lock(&f5.plugins.inner.deferred_resign).contains("resign-io"),
+            "successful auto_resign must remove plugin ID from deferred_resign"
+        );
+        assert_eq!(scan::inspect(&dir5, true).sig, SigCheck::Valid(new_pub));
     }
 }

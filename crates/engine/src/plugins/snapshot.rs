@@ -68,6 +68,23 @@ impl DirIdentity {
     }
 }
 
+/// Pinned OS directory identity that retains an open directory file descriptor
+/// on Unix (`Arc<OwnedFd>`) so the kernel cannot recycle `(dev, ino)` after
+/// the directory is deleted while this identity is still held as current or
+/// deferred root state.
+#[derive(Debug, Clone)]
+pub struct RootPin {
+    identity: DirIdentity,
+    #[cfg(unix)]
+    _hold: std::sync::Arc<std::os::fd::OwnedFd>,
+}
+
+impl RootPin {
+    pub fn identity(&self) -> DirIdentity {
+        self.identity
+    }
+}
+
 /// Open `path` strictly as a real directory (never following a trailing symlink
 /// or Windows junction) and return its OS directory identity.
 pub fn dir_identity_nofollow(path: &Path) -> std::io::Result<DirIdentity> {
@@ -204,7 +221,7 @@ impl From<CacheVerifyError> for EnsureError {
 /// OS read errors (e.g. temporary `EACCES`, `EMFILE`, Windows sharing locks)
 /// withhold the snapshot path for that scan WITHOUT deleting the cached
 /// directory, while confirmed mismatches/symlinks/corruption trigger rebuild.
-enum CacheVerifyError {
+pub(super) enum CacheVerifyError {
     Invalid(String),
     Transient(String),
 }
@@ -454,10 +471,10 @@ pub enum LoadRecovered<T> {
         value: T,
         journal_pending: bool,
         had_journal: bool,
-        root_identity: DirIdentity,
+        root_pin: RootPin,
     },
     FileMissing {
-        root_identity: DirIdentity,
+        root_pin: RootPin,
     },
     DirMissing,
     Error(String),
@@ -593,7 +610,7 @@ pub fn load_and_recover_state_in_real_dir<T>(
     {
         use std::os::fd::AsFd as _;
         let dir_fd = match unix_nofollow::open_dir_nofollow(dir) {
-            Ok(fd) => fd,
+            Ok(fd) => std::sync::Arc::new(fd),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 return LoadRecovered::DirMissing;
             }
@@ -602,6 +619,10 @@ pub fn load_and_recover_state_in_real_dir<T>(
         let root_identity = match unix_nofollow::fd_identity(dir_fd.as_fd()) {
             Ok(id) => id,
             Err(err) => return LoadRecovered::Error(err.to_string()),
+        };
+        let root_pin = RootPin {
+            identity: root_identity,
+            _hold: std::sync::Arc::clone(&dir_fd),
         };
         let rb_cstr = match unix_nofollow::cstr_name(std::ffi::OsStr::new(rollback_name)) {
             Ok(c) => c,
@@ -699,7 +720,7 @@ pub fn load_and_recover_state_in_real_dir<T>(
                     value: chosen,
                     journal_pending: !healed,
                     had_journal: true,
-                    root_identity,
+                    root_pin,
                 };
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
@@ -716,13 +737,13 @@ pub fn load_and_recover_state_in_real_dir<T>(
                         value,
                         journal_pending: false,
                         had_journal: false,
-                        root_identity,
+                        root_pin,
                     },
                     Err(err) => LoadRecovered::Error(err),
                 }
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                LoadRecovered::FileMissing { root_identity }
+                LoadRecovered::FileMissing { root_pin }
             }
             Err(err) => LoadRecovered::Error(err.to_string()),
         }
@@ -740,6 +761,9 @@ pub fn load_and_recover_state_in_real_dir<T>(
         let root_identity = match win_nofollow::handle_identity(dir_h.as_handle()) {
             Ok(id) => id,
             Err(err) => return LoadRecovered::Error(err.to_string()),
+        };
+        let root_pin = RootPin {
+            identity: root_identity,
         };
         let rb_u16 = win_nofollow::encode_name(std::ffi::OsStr::new(rollback_name));
         let name_u16 = win_nofollow::encode_name(std::ffi::OsStr::new(name));
@@ -832,7 +856,7 @@ pub fn load_and_recover_state_in_real_dir<T>(
                     value: chosen,
                     journal_pending: !healed,
                     had_journal: true,
-                    root_identity,
+                    root_pin,
                 };
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
@@ -849,13 +873,13 @@ pub fn load_and_recover_state_in_real_dir<T>(
                         value,
                         journal_pending: false,
                         had_journal: false,
-                        root_identity,
+                        root_pin,
                     },
                     Err(err) => LoadRecovered::Error(err),
                 }
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                LoadRecovered::FileMissing { root_identity }
+                LoadRecovered::FileMissing { root_pin }
             }
             Err(err) => LoadRecovered::Error(err.to_string()),
         }
@@ -1182,10 +1206,18 @@ pub fn remove_files_in_child_dir_nofollow(plugins_dir: &Path, child_dir: &str, n
 /// the exact same directory object without reopening by path.
 pub struct PinnedRoot {
     #[cfg(unix)]
-    root: std::os::fd::OwnedFd,
+    root: std::sync::Arc<std::os::fd::OwnedFd>,
     #[cfg(windows)]
     root: std::os::windows::io::OwnedHandle,
     root_identity: DirIdentity,
+}
+
+/// Result of reading `zeron-plugin.json` directly from a [`PinnedRoot`].
+pub(super) enum ManifestReadError {
+    Missing,
+    Link,
+    Transient,
+    Invalid,
 }
 
 /// Result of checking whether a path currently resolves (nofollow) to a
@@ -1216,7 +1248,7 @@ impl PinnedRoot {
         #[cfg(unix)]
         {
             use std::os::fd::AsFd as _;
-            let root = unix_nofollow::open_dir_nofollow(dir)?;
+            let root = std::sync::Arc::new(unix_nofollow::open_dir_nofollow(dir)?);
             let root_identity = unix_nofollow::fd_identity(root.as_fd())?;
             Ok(Self {
                 root,
@@ -1232,6 +1264,390 @@ impl PinnedRoot {
                 root,
                 root_identity,
             })
+        }
+    }
+
+    /// Return a [`RootPin`] sharing this pinned directory's Unix fd (preventing
+    /// inode reuse while the pin is held) and its OS directory identity.
+    pub fn pin(&self) -> RootPin {
+        RootPin {
+            identity: self.root_identity,
+            #[cfg(unix)]
+            _hold: std::sync::Arc::clone(&self.root),
+        }
+    }
+
+    /// List direct non-dot real subdirectory names strictly inside this pinned
+    /// directory handle (sorted lexicographically, never following symlinks or
+    /// Windows junctions).
+    pub fn list_child_dirs(&self) -> std::io::Result<Vec<String>> {
+        let mut names = Vec::new();
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsFd as _;
+            unix_nofollow::for_each_dir_entry_fd(self.root.as_fd(), |cname| {
+                let Some(name) = cname.to_str().ok() else {
+                    return Ok(());
+                };
+                if name.starts_with('.') {
+                    return Ok(());
+                }
+                let st = unix_nofollow::lstat_at(self.root.as_fd(), cname)
+                    .map_err(CacheVerifyError::from_io)?;
+                if (st.st_mode as u32 & libc::S_IFMT as u32) == libc::S_IFDIR as u32 {
+                    names.push(name.to_owned());
+                }
+                Ok(())
+            })
+            .map_err(|err| match err {
+                CacheVerifyError::Transient(msg) | CacheVerifyError::Invalid(msg) => {
+                    std::io::Error::other(msg)
+                }
+            })?;
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsHandle as _;
+            win_nofollow::for_each_dir_entry_handle(self.root.as_handle(), |name_u16, attrs| {
+                let Ok(name) = String::from_utf16(name_u16) else {
+                    return Ok(());
+                };
+                if name.starts_with('.') {
+                    return Ok(());
+                }
+                if (attrs & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY) != 0
+                    && (attrs
+                        & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT)
+                        == 0
+                {
+                    names.push(name);
+                }
+                Ok(())
+            })
+            .map_err(|err| match err {
+                CacheVerifyError::Transient(msg) | CacheVerifyError::Invalid(msg) => {
+                    std::io::Error::other(msg)
+                }
+            })?;
+        }
+        names.sort();
+        Ok(names)
+    }
+
+    /// Read `zeron-plugin.json` directly inside this pinned plugin directory
+    /// handle without following symlinks/junctions, matching `scan::inspect`'s
+    /// error classification.
+    pub(super) fn read_manifest_for_inspect(&self) -> Result<Vec<u8>, ManifestReadError> {
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsFd as _;
+            let name_cstr = unix_nofollow::cstr_name(std::ffi::OsStr::new(MANIFEST_FILE))
+                .map_err(|_| ManifestReadError::Invalid)?;
+            let st = match unix_nofollow::lstat_at(self.root.as_fd(), &name_cstr) {
+                Ok(st) => st,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(ManifestReadError::Missing);
+                }
+                Err(err) if zeron_update::is_transient_io_error(&err) => {
+                    return Err(ManifestReadError::Transient);
+                }
+                Err(_) => return Err(ManifestReadError::Missing),
+            };
+            let kind = st.st_mode as u32 & libc::S_IFMT as u32;
+            if kind == libc::S_IFLNK as u32 {
+                return Err(ManifestReadError::Link);
+            }
+            if kind != libc::S_IFREG as u32 {
+                return Err(ManifestReadError::Missing);
+            }
+            let (mut file, _) =
+                match unix_nofollow::openat_file_with_mode_nofollow(self.root.as_fd(), &name_cstr) {
+                    Ok(opened) => opened,
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        return Err(ManifestReadError::Missing);
+                    }
+                    Err(err) if err.raw_os_error() == Some(libc::ELOOP) => {
+                        return Err(ManifestReadError::Link);
+                    }
+                    Err(err) if zeron_update::is_transient_io_error(&err) => {
+                        return Err(ManifestReadError::Transient);
+                    }
+                    Err(_) => return Err(ManifestReadError::Invalid),
+                };
+            let mut bytes = Vec::new();
+            match file.read_to_end(&mut bytes) {
+                Ok(_) => Ok(bytes),
+                Err(err) if zeron_update::is_transient_io_error(&err) => {
+                    Err(ManifestReadError::Transient)
+                }
+                Err(_) => Err(ManifestReadError::Invalid),
+            }
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsHandle as _;
+            let name_u16 = win_nofollow::encode_name(std::ffi::OsStr::new(MANIFEST_FILE));
+            let mut file = match win_nofollow::open_child_file_nofollow(self.root.as_handle(), &name_u16) {
+                Ok(file) => file,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(ManifestReadError::Missing);
+                }
+                Err(err) if err.raw_os_error() == Some(4395) => {
+                    return Err(ManifestReadError::Link);
+                }
+                Err(err) if zeron_update::is_transient_io_error(&err) => {
+                    return Err(ManifestReadError::Transient);
+                }
+                Err(_) => return Err(ManifestReadError::Invalid),
+            };
+            let mut bytes = Vec::new();
+            match file.read_to_end(&mut bytes) {
+                Ok(_) => Ok(bytes),
+                Err(err) if zeron_update::is_transient_io_error(&err) => {
+                    Err(ManifestReadError::Transient)
+                }
+                Err(_) => Err(ManifestReadError::Invalid),
+            }
+        }
+    }
+
+    /// Hash every non-dot regular file (excluding `zeron-plugin.json`) strictly
+    /// relative to this pinned plugin directory handle without following links
+    /// or junctions, matching `files::hash_files_checked` error classification.
+    pub(super) fn hash_files_for_inspect(&self) -> Result<FileHashes, (String, bool)> {
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsFd as _;
+            fn walk_inspect_fd(
+                dir_fd: std::os::fd::BorrowedFd<'_>,
+                prefix: &str,
+                depth: usize,
+                files: &mut FileHashes,
+                total_bytes: &mut u64,
+            ) -> Result<(), (String, bool)> {
+                if depth > MAX_SNAPSHOT_DEPTH {
+                    return Err(("Its folder is nested too deeply".into(), false));
+                }
+                let mut entries: Vec<std::ffi::CString> = Vec::new();
+                unix_nofollow::for_each_dir_entry_fd(dir_fd, |cname| {
+                    entries.push(cname.to_owned());
+                    Ok(())
+                })
+                .map_err(|err| match err {
+                    CacheVerifyError::Transient(_) => ("Its folder can't be read".into(), true),
+                    CacheVerifyError::Invalid(_) => ("Its folder can't be read".into(), false),
+                })?;
+                for cname in entries {
+                    let Some(name) = cname.to_str().ok() else {
+                        return Err(("It has a file whose name isn't valid text".into(), false));
+                    };
+                    if name.starts_with('.') {
+                        continue;
+                    }
+                    let rel = if prefix.is_empty() {
+                        name.to_owned()
+                    } else {
+                        format!("{prefix}/{name}")
+                    };
+                    let st = unix_nofollow::lstat_at(dir_fd, &cname).map_err(|e| {
+                        (
+                            "Its folder can't be read".into(),
+                            zeron_update::is_transient_io_error(&e),
+                        )
+                    })?;
+                    let kind = st.st_mode as u32 & libc::S_IFMT as u32;
+                    if kind == libc::S_IFLNK as u32 {
+                        return Err((super::files::LINK_ERROR.into(), false));
+                    }
+                    if kind == libc::S_IFDIR as u32 {
+                        let sub = unix_nofollow::openat_dir_nofollow(dir_fd, &cname).map_err(|e| {
+                            if e.raw_os_error() == Some(libc::ELOOP) {
+                                (super::files::LINK_ERROR.into(), false)
+                            } else {
+                                (
+                                    "Its folder can't be read".into(),
+                                    zeron_update::is_transient_io_error(&e),
+                                )
+                            }
+                        })?;
+                        walk_inspect_fd(sub.as_fd(), &rel, depth + 1, files, total_bytes)?;
+                        continue;
+                    }
+                    if kind != libc::S_IFREG as u32 || rel == MANIFEST_FILE {
+                        continue;
+                    }
+                    if files.len() >= super::files::MAX_FILES {
+                        return Err((
+                            format!("It has more than {} files", super::files::MAX_FILES),
+                            false,
+                        ));
+                    }
+                    let (mut file, _) =
+                        unix_nofollow::openat_file_with_mode_nofollow(dir_fd, &cname).map_err(|e| {
+                            if e.raw_os_error() == Some(libc::ELOOP) {
+                                (super::files::LINK_ERROR.into(), false)
+                            } else {
+                                (
+                                    format!("Its file {rel} can't be read"),
+                                    zeron_update::is_transient_io_error(&e),
+                                )
+                            }
+                        })?;
+                    let digest = hash_file_bounded_checked(
+                        &mut file,
+                        total_bytes,
+                        super::files::MAX_BYTES,
+                    )
+                    .map_err(|err| match err {
+                        CacheVerifyError::Transient(_) => {
+                            (format!("Its file {rel} can't be read"), true)
+                        }
+                        CacheVerifyError::Invalid(msg) => (msg, false),
+                    })?;
+                    files.insert(rel, digest);
+                }
+                Ok(())
+            }
+            let mut files = FileHashes::new();
+            let mut total_bytes = 0u64;
+            walk_inspect_fd(self.root.as_fd(), "", 0, &mut files, &mut total_bytes)?;
+            Ok(files)
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsHandle as _;
+            fn walk_inspect_handle(
+                dir: std::os::windows::io::BorrowedHandle<'_>,
+                prefix: &str,
+                depth: usize,
+                files: &mut FileHashes,
+                total_bytes: &mut u64,
+            ) -> Result<(), (String, bool)> {
+                if depth > MAX_SNAPSHOT_DEPTH {
+                    return Err(("Its folder is nested too deeply".into(), false));
+                }
+                let mut entries: Vec<(Vec<u16>, u32)> = Vec::new();
+                win_nofollow::for_each_dir_entry_handle(dir, |name_u16, attrs| {
+                    entries.push((name_u16.to_vec(), attrs));
+                    Ok(())
+                })
+                .map_err(|err| match err {
+                    CacheVerifyError::Transient(_) => ("Its folder can't be read".into(), true),
+                    CacheVerifyError::Invalid(_) => ("Its folder can't be read".into(), false),
+                })?;
+                for (name_u16, attrs) in entries {
+                    let Ok(name) = String::from_utf16(&name_u16) else {
+                        return Err(("It has a file whose name isn't valid text".into(), false));
+                    };
+                    if name.starts_with('.') {
+                        continue;
+                    }
+                    if (attrs
+                        & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT)
+                        != 0
+                    {
+                        return Err((super::files::LINK_ERROR.into(), false));
+                    }
+                    let rel = if prefix.is_empty() {
+                        name
+                    } else {
+                        format!("{prefix}/{name}")
+                    };
+                    if (attrs & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY)
+                        != 0
+                    {
+                        let sub = match win_nofollow::open_child_dir_nofollow_classified(
+                            dir, &name_u16,
+                        ) {
+                            Ok(win_nofollow::OpenChildDir::RealDir(h)) => h,
+                            Ok(win_nofollow::OpenChildDir::NotDirOrReparse) => {
+                                return Err((super::files::LINK_ERROR.into(), false));
+                            }
+                            Ok(win_nofollow::OpenChildDir::NotFound) => {
+                                return Err(("Its folder can't be read".into(), true));
+                            }
+                            Err(e) => {
+                                return Err((
+                                    "Its folder can't be read".into(),
+                                    zeron_update::is_transient_io_error(&e),
+                                ));
+                            }
+                        };
+                        walk_inspect_handle(sub.as_handle(), &rel, depth + 1, files, total_bytes)?;
+                        continue;
+                    }
+                    if rel == MANIFEST_FILE {
+                        continue;
+                    }
+                    if files.len() >= super::files::MAX_FILES {
+                        return Err((
+                            format!("It has more than {} files", super::files::MAX_FILES),
+                            false,
+                        ));
+                    }
+                    let mut file = win_nofollow::open_child_file_nofollow(dir, &name_u16).map_err(
+                        |e| {
+                            if e.raw_os_error() == Some(4395) {
+                                (super::files::LINK_ERROR.into(), false)
+                            } else {
+                                (
+                                    format!("Its file {rel} can't be read"),
+                                    zeron_update::is_transient_io_error(&e),
+                                )
+                            }
+                        },
+                    )?;
+                    let digest = hash_file_bounded_checked(
+                        &mut file,
+                        total_bytes,
+                        super::files::MAX_BYTES,
+                    )
+                    .map_err(|err| match err {
+                        CacheVerifyError::Transient(_) => {
+                            (format!("Its file {rel} can't be read"), true)
+                        }
+                        CacheVerifyError::Invalid(msg) => (msg, false),
+                    })?;
+                    files.insert(rel, digest);
+                }
+                Ok(())
+            }
+            let mut files = FileHashes::new();
+            let mut total_bytes = 0u64;
+            walk_inspect_handle(self.root.as_handle(), "", 0, &mut files, &mut total_bytes)?;
+            Ok(files)
+        }
+    }
+
+    /// Read a bounded regular file at relative path `rel` strictly inside this
+    /// pinned directory handle without following links or junctions (used for
+    /// optional `icon_svg` during pinned inspection).
+    pub(super) fn read_rel_file_bounded(&self, rel: &str, max_bytes: usize) -> Option<Vec<u8>> {
+        let (dirs, file_name) = split_rel_parts(rel).ok()?;
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsFd as _;
+            unix_nofollow::read_rel_file_bounded_with_mode_nofollow_checked(
+                self.root.as_fd(),
+                &dirs,
+                file_name,
+                max_bytes,
+                "file too large",
+            )
+            .ok()
+            .map(|(bytes, _)| bytes)
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsHandle as _;
+            win_nofollow::read_rel_file_bounded_nofollow_checked(
+                self.root.as_handle(),
+                &dirs,
+                file_name,
+                max_bytes,
+                "file too large",
+            )
+            .ok()
         }
     }
 
@@ -1296,7 +1712,7 @@ impl PinnedRoot {
             let child_id =
                 unix_nofollow::fd_identity(child_fd.as_fd()).map_err(OpenChildDirError::Io)?;
             Ok(Self {
-                root: child_fd,
+                root: std::sync::Arc::new(child_fd),
                 root_identity: child_id,
             })
         }
@@ -1328,8 +1744,9 @@ impl PinnedRoot {
 
     /// Read `zeron-plugin.json` and hash every non-dot regular file strictly
     /// relative to this pinned plugin directory handle without reopening any
-    /// pathname or following any symlink/junction.
-    pub fn read_plugin_for_signing(&self) -> Result<(Vec<u8>, FileHashes), String> {
+    /// pathname or following any symlink/junction, preserving transient vs
+    /// permanent error classification.
+    pub(super) fn read_plugin_for_signing(&self) -> Result<(Vec<u8>, FileHashes), CacheVerifyError> {
         #[cfg(unix)]
         {
             use std::os::fd::AsFd as _;
@@ -1340,9 +1757,11 @@ impl PinnedRoot {
                 manifest: &mut Option<Vec<u8>>,
                 files: &mut FileHashes,
                 total_bytes: &mut u64,
-            ) -> Result<(), String> {
+            ) -> Result<(), CacheVerifyError> {
                 if depth > MAX_SNAPSHOT_DEPTH {
-                    return Err("Its folder is nested too deeply".into());
+                    return Err(CacheVerifyError::Invalid(
+                        "Its folder is nested too deeply".into(),
+                    ));
                 }
                 unix_nofollow::for_each_dir_entry_fd(dir_fd, |cname| {
                     let name = cname
@@ -1369,8 +1788,7 @@ impl PinnedRoot {
                     if kind == libc::S_IFDIR as u32 {
                         let sub = unix_nofollow::openat_dir_nofollow(dir_fd, cname)
                             .map_err(CacheVerifyError::from_io)?;
-                        walk_sign_fd(sub.as_fd(), &rel, depth + 1, manifest, files, total_bytes)
-                            .map_err(CacheVerifyError::Invalid)?;
+                        walk_sign_fd(sub.as_fd(), &rel, depth + 1, manifest, files, total_bytes)?;
                     } else if kind == libc::S_IFREG as u32 {
                         let (mut file, _) =
                             unix_nofollow::openat_file_with_mode_nofollow(dir_fd, cname)
@@ -1399,7 +1817,6 @@ impl PinnedRoot {
                     }
                     Ok(())
                 })
-                .map_err(CacheVerifyError::into_string)
             }
             let mut manifest = None;
             let mut files = FileHashes::new();
@@ -1412,8 +1829,8 @@ impl PinnedRoot {
                 &mut files,
                 &mut total_bytes,
             )?;
-            let manifest_bytes =
-                manifest.ok_or_else(|| "It has no zeron-plugin.json".to_string())?;
+            let manifest_bytes = manifest
+                .ok_or_else(|| CacheVerifyError::Invalid("It has no zeron-plugin.json".into()))?;
             Ok((manifest_bytes, files))
         }
         #[cfg(windows)]
@@ -1426,9 +1843,11 @@ impl PinnedRoot {
                 manifest: &mut Option<Vec<u8>>,
                 files: &mut FileHashes,
                 total_bytes: &mut u64,
-            ) -> Result<(), String> {
+            ) -> Result<(), CacheVerifyError> {
                 if depth > MAX_SNAPSHOT_DEPTH {
-                    return Err("Its folder is nested too deeply".into());
+                    return Err(CacheVerifyError::Invalid(
+                        "Its folder is nested too deeply".into(),
+                    ));
                 }
                 win_nofollow::for_each_dir_entry_handle(dir, |name_u16, attrs| {
                     let name = String::from_utf16(name_u16).map_err(|_| {
@@ -1471,8 +1890,7 @@ impl PinnedRoot {
                             manifest,
                             files,
                             total_bytes,
-                        )
-                        .map_err(CacheVerifyError::Invalid)?;
+                        )?;
                     } else {
                         let mut file = win_nofollow::open_child_file_nofollow(dir, name_u16)
                             .map_err(CacheVerifyError::from_io)?;
@@ -1500,7 +1918,6 @@ impl PinnedRoot {
                     }
                     Ok(())
                 })
-                .map_err(CacheVerifyError::into_string)
             }
             let mut manifest = None;
             let mut files = FileHashes::new();
@@ -1513,8 +1930,8 @@ impl PinnedRoot {
                 &mut files,
                 &mut total_bytes,
             )?;
-            let manifest_bytes =
-                manifest.ok_or_else(|| "It has no zeron-plugin.json".to_string())?;
+            let manifest_bytes = manifest
+                .ok_or_else(|| CacheVerifyError::Invalid("It has no zeron-plugin.json".into()))?;
             Ok((manifest_bytes, files))
         }
     }
@@ -1612,30 +2029,31 @@ impl PinnedRoot {
     /// pinned `root` handle without reopening any pathname, syncing both the
     /// file and the pinned directory entry before returning.
     pub fn write_private_in_root(&self, name: &str, bytes: &[u8]) -> Result<(), String> {
-        self.write_file_in_root_mode(name, bytes, 0o600)
+        self.write_file_in_root_mode_io(name, bytes, 0o600)
+            .map_err(|e| e.to_string())
     }
 
     /// Atomically write a regular file (`0o644` on Unix) directly inside the
-    /// pinned `root` handle without reopening any pathname.
-    pub fn write_regular_in_root(&self, name: &str, bytes: &[u8]) -> Result<(), String> {
-        self.write_file_in_root_mode(name, bytes, 0o644)
+    /// pinned `root` handle without reopening any pathname, preserving the raw
+    /// `std::io::Error` so callers can classify transient OS errors.
+    pub fn write_regular_in_root_io(&self, name: &str, bytes: &[u8]) -> std::io::Result<()> {
+        self.write_file_in_root_mode_io(name, bytes, 0o644)
     }
 
-    fn write_file_in_root_mode(
+    fn write_file_in_root_mode_io(
         &self,
         name: &str,
         bytes: &[u8],
         #[cfg_attr(not(unix), allow(unused_variables))] unix_mode: u32,
-    ) -> Result<(), String> {
-        validate_component(name, "file name")?;
+    ) -> std::io::Result<()> {
+        validate_component(name, "file name")
+            .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidInput, err))?;
         let temp_name = format!(".{name}.tmp-{}", crate::new_id());
         #[cfg(unix)]
         {
             use std::os::fd::AsFd as _;
-            let temp_cstr = unix_nofollow::cstr_name(std::ffi::OsStr::new(&temp_name))
-                .map_err(|e| e.to_string())?;
-            let name_cstr =
-                unix_nofollow::cstr_name(std::ffi::OsStr::new(name)).map_err(|e| e.to_string())?;
+            let temp_cstr = unix_nofollow::cstr_name(std::ffi::OsStr::new(&temp_name))?;
+            let name_cstr = unix_nofollow::cstr_name(std::ffi::OsStr::new(name))?;
             let mut created_temp = false;
             let mut renamed = false;
             let res = (|| -> std::io::Result<()> {
@@ -1654,7 +2072,7 @@ impl PinnedRoot {
             if res.is_err() && created_temp && !renamed {
                 let _ = unix_nofollow::unlink_non_dir_at(self.root.as_fd(), &temp_cstr);
             }
-            res.map_err(|e| e.to_string())
+            res
         }
         #[cfg(windows)]
         {
@@ -1680,7 +2098,7 @@ impl PinnedRoot {
                     &temp_u16,
                 );
             }
-            res.map_err(|e| e.to_string())
+            res
         }
     }
 
@@ -2062,7 +2480,7 @@ pub fn stage_dir_tree_nofollow(
         }
         let staged = StagedDirTree {
             root: PinnedRoot {
-                root: root_fd,
+                root: std::sync::Arc::new(root_fd),
                 root_identity,
             },
             temp_name,
@@ -2247,6 +2665,46 @@ pub fn ensure_checked(
     manifest_bytes: &[u8],
     files: &FileHashes,
 ) -> Result<PathBuf, EnsureError> {
+    ensure_checked_with_handles(None, plugins_dir, id, None, source, hash, manifest_bytes, files)
+}
+
+/// Like [`ensure_checked`], operating strictly through the already-pinned
+/// `plugins_root` handle (and `source_pinned` when supplied, for user plugins)
+/// without reopening `plugins_dir` or the plugin source folder by pathname.
+#[allow(clippy::too_many_arguments)]
+pub fn ensure_checked_in_pinned(
+    plugins_root: &PinnedRoot,
+    plugins_dir: &Path,
+    id: &str,
+    source_pinned: Option<&PinnedRoot>,
+    source: &Path,
+    hash: &str,
+    manifest_bytes: &[u8],
+    files: &FileHashes,
+) -> Result<PathBuf, EnsureError> {
+    ensure_checked_with_handles(
+        Some(plugins_root),
+        plugins_dir,
+        id,
+        source_pinned,
+        source,
+        hash,
+        manifest_bytes,
+        files,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ensure_checked_with_handles(
+    plugins_root: Option<&PinnedRoot>,
+    plugins_dir: &Path,
+    id: &str,
+    source_pinned: Option<&PinnedRoot>,
+    source: &Path,
+    hash: &str,
+    manifest_bytes: &[u8],
+    files: &FileHashes,
+) -> Result<PathBuf, EnsureError> {
     let hash_dir = &hash[..hash.len().min(16)];
     validate_component(id, "plugin id").map_err(EnsureError::Failed)?;
     validate_component(hash_dir, "snapshot hash").map_err(EnsureError::Failed)?;
@@ -2267,8 +2725,16 @@ pub fn ensure_checked(
         let manifest_cstr = unix_nofollow::cstr_name(std::ffi::OsStr::new(MANIFEST_FILE))
             .map_err(|e| EnsureError::Failed(e.to_string()))?;
 
-        let plugins_fd = unix_nofollow::open_dir_nofollow(plugins_dir).map_err(EnsureError::from_io)?;
-        let loaded_fd = unix_nofollow::ensure_child_dir_nofollow(plugins_fd.as_fd(), &loaded_cstr)
+        let owned_plugins_fd;
+        let plugins_fd = match plugins_root {
+            Some(root) => root.root.as_fd(),
+            None => {
+                owned_plugins_fd =
+                    unix_nofollow::open_dir_nofollow(plugins_dir).map_err(EnsureError::from_io)?;
+                owned_plugins_fd.as_fd()
+            }
+        };
+        let loaded_fd = unix_nofollow::ensure_child_dir_nofollow(plugins_fd, &loaded_cstr)
             .map_err(EnsureError::from_io)?;
         let id_fd = unix_nofollow::ensure_child_dir_nofollow(loaded_fd.as_fd(), &id_cstr)
             .map_err(EnsureError::from_io)?;
@@ -2277,12 +2743,21 @@ pub fn ensure_checked(
             .map_err(EnsureError::from_io)?
         {
             unix_nofollow::OpenChildDir::RealDir(existing) => {
-                match unix_nofollow::verify_fd_with_source_exec(
-                    existing.as_fd(),
-                    source,
-                    manifest_bytes,
-                    files,
-                ) {
+                let verify_res = match source_pinned {
+                    Some(src) => unix_nofollow::verify_fd_with_source_exec_fd(
+                        existing.as_fd(),
+                        src.root.as_fd(),
+                        manifest_bytes,
+                        files,
+                    ),
+                    None => unix_nofollow::verify_fd_with_source_exec(
+                        existing.as_fd(),
+                        source,
+                        manifest_bytes,
+                        files,
+                    ),
+                };
+                match verify_res {
                     Ok(()) => return Ok(target),
                     Err(CacheVerifyError::Transient(why)) => {
                         // Withhold the snapshot path for this scan WITHOUT
@@ -2305,7 +2780,15 @@ pub fn ensure_checked(
             unix_nofollow::OpenChildDir::NotFound => {}
         }
 
-        let source_fd = unix_nofollow::open_dir_nofollow(source).map_err(EnsureError::from_io)?;
+        let owned_source_fd;
+        let source_fd = match source_pinned {
+            Some(src) => src.root.as_fd(),
+            None => {
+                owned_source_fd =
+                    unix_nofollow::open_dir_nofollow(source).map_err(EnsureError::from_io)?;
+                owned_source_fd.as_fd()
+            }
+        };
         let result = (|| -> Result<(), EnsureError> {
             unix_nofollow::mkdir_at(id_fd.as_fd(), &temp_cstr).map_err(EnsureError::from_io)?;
             let temp_fd = unix_nofollow::openat_dir_nofollow(id_fd.as_fd(), &temp_cstr)
@@ -2318,7 +2801,7 @@ pub fn ensure_checked(
                 let remaining = MAX_SNAPSHOT_BYTES.saturating_sub(copied_bytes);
                 let (bytes, src_mode) =
                     unix_nofollow::read_rel_file_bounded_with_mode_nofollow_checked(
-                        source_fd.as_fd(),
+                        source_fd,
                         &dirs,
                         file_name,
                         remaining.min(usize::MAX as u64) as usize,
@@ -2445,10 +2928,17 @@ pub fn ensure_checked(
         let temp_u16 = win_nofollow::encode_name(std::ffi::OsStr::new(&temp_name));
         let manifest_u16 = win_nofollow::encode_name(std::ffi::OsStr::new(MANIFEST_FILE));
 
-        let plugins_dir_h =
-            win_nofollow::open_dir_nofollow(plugins_dir).map_err(EnsureError::from_io)?;
+        let owned_plugins_h;
+        let plugins_dir_h = match plugins_root {
+            Some(root) => root.root.as_handle(),
+            None => {
+                owned_plugins_h =
+                    win_nofollow::open_dir_nofollow(plugins_dir).map_err(EnsureError::from_io)?;
+                owned_plugins_h.as_handle()
+            }
+        };
         let loaded_dir_h =
-            win_nofollow::ensure_child_dir_nofollow(plugins_dir_h.as_handle(), &loaded_u16)
+            win_nofollow::ensure_child_dir_nofollow(plugins_dir_h, &loaded_u16)
                 .map_err(EnsureError::from_io)?;
         let id_dir_h = win_nofollow::ensure_child_dir_nofollow(loaded_dir_h.as_handle(), &id_u16)
             .map_err(EnsureError::from_io)?;
@@ -2484,7 +2974,15 @@ pub fn ensure_checked(
             win_nofollow::OpenChildDir::NotFound => {}
         }
 
-        let source_dir_h = win_nofollow::open_dir_nofollow(source).map_err(EnsureError::from_io)?;
+        let owned_source_h;
+        let source_dir_h = match source_pinned {
+            Some(src) => src.root.as_handle(),
+            None => {
+                owned_source_h =
+                    win_nofollow::open_dir_nofollow(source).map_err(EnsureError::from_io)?;
+                owned_source_h.as_handle()
+            }
+        };
         let result = (|| -> Result<(), EnsureError> {
             let temp_dir_h = win_nofollow::create_child_dir_for_rename(
                 id_dir_h.as_handle(),
@@ -2497,7 +2995,7 @@ pub fn ensure_checked(
                 let (dirs, file_name) = split_rel_parts(rel).map_err(EnsureError::Failed)?;
                 let remaining = MAX_SNAPSHOT_BYTES.saturating_sub(copied_bytes);
                 let bytes = win_nofollow::read_rel_file_bounded_nofollow_checked(
-                    source_dir_h.as_handle(),
+                    source_dir_h,
                     &dirs,
                     file_name,
                     remaining.min(usize::MAX as u64) as usize,
@@ -3286,9 +3784,30 @@ mod unix_nofollow {
             }
             Err(err) => return Err(CacheVerifyError::Invalid(err.to_string())),
         };
+        verify_source_exec_bits_against_fd(source_fd.as_fd(), &exec_modes, files)
+    }
+
+    pub(super) fn verify_fd_with_source_exec_fd(
+        dir_fd: BorrowedFd<'_>,
+        source_fd: BorrowedFd<'_>,
+        manifest_bytes: &[u8],
+        files: &FileHashes,
+    ) -> Result<(), CacheVerifyError> {
+        let mut walked = WalkedSnapshot::default();
+        walk_fd(dir_fd, "", 0, &mut walked)?;
+        let exec_modes = std::mem::take(&mut walked.file_exec_modes);
+        check_verified_walk(walked, manifest_bytes, files).map_err(CacheVerifyError::Invalid)?;
+        verify_source_exec_bits_against_fd(source_fd, &exec_modes, files)
+    }
+
+    fn verify_source_exec_bits_against_fd(
+        source_fd: BorrowedFd<'_>,
+        exec_modes: &std::collections::HashMap<String, u32>,
+        files: &FileHashes,
+    ) -> Result<(), CacheVerifyError> {
         for rel in files.keys() {
             let (dirs, file_name) = split_rel_parts(rel).map_err(CacheVerifyError::Invalid)?;
-            let Some(want_exec) = rel_file_exec_bits_checked(source_fd.as_fd(), &dirs, file_name)
+            let Some(want_exec) = rel_file_exec_bits_checked(source_fd, &dirs, file_name)
                 .map_err(CacheVerifyError::Invalid)?
             else {
                 // Indeterminate/transient source read error: preserve the

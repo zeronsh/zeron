@@ -278,8 +278,17 @@ impl SigningKey {
 
 /// Read `<data>/plugin-signing-key`, if there is one.
 pub fn load_key(data_dir: &Path) -> Option<SigningKey> {
-    let der = std::fs::read(data_dir.join(KEY_FILE)).ok()?;
-    SigningKey::from_pkcs8(&der)
+    load_key_checked(data_dir).ok().flatten()
+}
+
+/// Like [`load_key`], preserving OS I/O errors so callers can distinguish an
+/// absent key (`Ok(None)`) from a transient read/sharing error (`Err(io)`).
+pub fn load_key_checked(data_dir: &Path) -> std::io::Result<Option<SigningKey>> {
+    match std::fs::read(data_dir.join(KEY_FILE)) {
+        Ok(der) => Ok(SigningKey::from_pkcs8(&der)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+    }
 }
 
 /// This device's proof for a device-room dial to `target` on `conn_id` at

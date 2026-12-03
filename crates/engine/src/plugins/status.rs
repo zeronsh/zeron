@@ -88,6 +88,12 @@ pub struct State {
     /// re-signing.
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub revocation_epoch: u64,
+    /// Owned plugin IDs whose manifests still need to be re-signed with the
+    /// current replacement device key after a signing-key revocation. Persisted
+    /// atomically alongside `revocation_epoch` so a crash after updating
+    /// `.state.json` and before finishing re-signing still completes on restart.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub pending_resign: BTreeSet<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -141,9 +147,9 @@ pub enum LoadState {
         /// `true` when this exact pinned root load recovered from
         /// `.state.json.rollback` (whether or not healing unlinked the journal).
         had_journal: bool,
-        /// Exact OS directory identity of the pinned `plugins_dir` handle from
-        /// which `state` was loaded.
-        root_identity: super::snapshot::DirIdentity,
+        /// Pinned OS directory handle/identity for the `plugins_dir` from which
+        /// `state` was loaded (retains an open fd on Unix to prevent inode reuse).
+        root_pin: super::snapshot::RootPin,
     },
     RootMissing,
     Unreadable(String),
@@ -378,18 +384,18 @@ impl State {
                 value: state,
                 journal_pending,
                 had_journal,
-                root_identity,
+                root_pin,
             } => LoadState::Loaded {
                 state,
                 journal_pending,
                 had_journal,
-                root_identity,
+                root_pin,
             },
-            super::snapshot::LoadRecovered::FileMissing { root_identity } => LoadState::Loaded {
+            super::snapshot::LoadRecovered::FileMissing { root_pin } => LoadState::Loaded {
                 state: State::default(),
                 journal_pending: false,
                 had_journal: false,
-                root_identity,
+                root_pin,
             },
             super::snapshot::LoadRecovered::DirMissing => LoadState::RootMissing,
             super::snapshot::LoadRecovered::Error(err) => LoadState::Unreadable(err),

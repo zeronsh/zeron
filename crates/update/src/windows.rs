@@ -61,6 +61,23 @@ const REPLACED_VERSION_FILES_BACKUP: &str = "version-files-backup";
 /// (`origin == recorded`), where `<install>\beta\<recorded>` existing alone
 /// does NOT prove post-move verification or swap commit.
 const MOVED_VERSION_FILES_ORIGIN: &str = "version-files-origin";
+/// Durable rollback-progress marker written inside the staging directory if
+/// Phase 1 of rollback moved `<install>\beta\<version>` back to
+/// `package\beta\<version>` cleanly but [`MOVED_VERSION_FILES`] could not yet
+/// be unlinked (e.g. held by a sharing lock). Lets subsequent recovery passes
+/// distinguish completed Phase 1 from a collision instead of retrying the move
+/// and failing with `DestinationAlreadyExists`.
+const MOVED_BACK_VERSION_FILES: &str = "version-files-moved-back";
+/// Durable pre-swap transaction marker written inside the staging directory
+/// AFTER post-move resource verification and verified executable copy into the
+/// installation directory succeed, and IMMEDIATELY BEFORE renaming the
+/// installed executable aside and renaming the verified copy into place.
+///
+/// Records `{version}\n{installed_name}\n{vol}:{index_high}:{index_low}\n{sha256}`
+/// for the freshly created incoming executable handle so a crash between
+/// executable swap and [`COMMITTED_VERSION_FILES`] still recovers the new
+/// executable and new resources as a pair (including same-version replacements).
+const SWAP_TARGET_EXE_FILE: &str = "version-files-swap";
 /// Durable commit marker written inside the staging directory ONLY AFTER
 /// post-move verification (and executable swap, for `apply`) succeeds,
 /// immediately before removing the journaled backup directory and clearing
@@ -393,7 +410,27 @@ fn install_version_files(
     let target = installed.join(version);
     let backup_marker = staged.with_file_name(REPLACED_VERSION_FILES_BACKUP);
     let origin_marker = staged.with_file_name(MOVED_VERSION_FILES_ORIGIN);
+    let moved_back_marker = staged.with_file_name(MOVED_BACK_VERSION_FILES);
+    let swap_marker = staged.with_file_name(SWAP_TARGET_EXE_FILE);
     let committed_marker = staged.with_file_name(COMMITTED_VERSION_FILES);
+    let clear_stale_transaction_markers = || -> anyhow::Result<()> {
+        remove_file_if_exists(&committed_marker).with_context(|| {
+            format!(
+                "clearing stale commit marker {}",
+                committed_marker.display()
+            )
+        })?;
+        remove_file_if_exists(&moved_back_marker).with_context(|| {
+            format!(
+                "clearing stale rollback progress marker {}",
+                moved_back_marker.display()
+            )
+        })?;
+        remove_file_if_exists(&swap_marker).with_context(|| {
+            format!("clearing stale swap marker {}", swap_marker.display())
+        })?;
+        Ok(())
+    };
     let mut replaced_aside: Option<PathBuf> = None;
     let mut origin_written = false;
     match std::fs::symlink_metadata(&target) {
@@ -453,10 +490,10 @@ fn install_version_files(
                         }
                     }
                 }
-                let _ = std::fs::remove_file(&committed_marker);
-                std::fs::write(&origin_marker, super::app_version()).with_context(|| {
-                    format!("recording staged origin marker {}", origin_marker.display())
-                })?;
+                clear_stale_transaction_markers()?;
+                write_durable_file(&origin_marker, super::app_version().as_bytes()).with_context(
+                    || format!("recording staged origin marker {}", origin_marker.display()),
+                )?;
                 origin_written = true;
                 let aside = match move_aside_for_replace(&target, &backup_marker, version) {
                     Ok(aside) => aside,
@@ -475,38 +512,39 @@ fn install_version_files(
         }
     }
     if !origin_written {
-        let _ = std::fs::remove_file(&committed_marker);
-        std::fs::write(&origin_marker, super::app_version()).with_context(|| {
+        clear_stale_transaction_markers()?;
+        write_durable_file(&origin_marker, super::app_version().as_bytes()).with_context(|| {
             format!("recording staged origin marker {}", origin_marker.display())
         })?;
     }
     let moved_marker = staged.with_file_name(MOVED_VERSION_FILES);
-    if let Err(err) = std::fs::write(&moved_marker, version) {
-        let mut restored_or_none = true;
+    if let Err(err) = write_durable_file(&moved_marker, version.as_bytes()) {
+        let mut backup_cleared = true;
         if let Some(aside) = replaced_aside {
             if std::fs::rename(&aside, &target).is_ok() {
-                let _ = std::fs::remove_file(&backup_marker);
+                backup_cleared = remove_file_confirmed(&backup_marker);
             } else {
-                restored_or_none = false;
+                backup_cleared = false;
             }
         }
-        if restored_or_none {
+        if backup_cleared {
             let _ = std::fs::remove_file(&origin_marker);
         }
         return Err(err)
             .with_context(|| format!("recording staged move marker {}", moved_marker.display()));
     }
     if let Err(err) = std::fs::rename(&incoming, &target) {
-        let _ = std::fs::remove_file(&moved_marker);
-        let mut restored_or_none = true;
-        if let Some(aside) = replaced_aside {
+        let moved_cleared = remove_file_confirmed(&moved_marker);
+        let phase1_settled = moved_cleared
+            || write_durable_file(&moved_back_marker, version.as_bytes()).is_ok();
+        let mut backup_cleared = replaced_aside.is_none();
+        if phase1_settled && let Some(aside) = replaced_aside {
             if std::fs::rename(&aside, &target).is_ok() {
-                let _ = std::fs::remove_file(&backup_marker);
-            } else {
-                restored_or_none = false;
+                backup_cleared = remove_file_confirmed(&backup_marker);
             }
         }
-        if restored_or_none {
+        if moved_cleared && backup_cleared {
+            let _ = std::fs::remove_file(&moved_back_marker);
             let _ = std::fs::remove_file(&origin_marker);
         }
         return Err(err).with_context(|| format!("moving {} into place", target.display()));
@@ -534,9 +572,92 @@ fn parse_backup_marker(text: &str) -> Option<(String, String)> {
     Some((version.to_owned(), aside_name.to_owned()))
 }
 
-/// Journal a unique backup name to `backup_marker` BEFORE renaming `dir` aside
-/// so a crash at any point after moving `dir` preserves the backup name for
-/// recovery and prevents dot-prefixed startup cleanup from deleting it.
+struct SwapTargetRecord {
+    version: String,
+    installed_name: String,
+    file_id: win_nofollow_rename::WinFileId,
+    sha256: String,
+}
+
+fn format_swap_target_record(
+    version: &str,
+    installed_name: &str,
+    file_id: win_nofollow_rename::WinFileId,
+    sha256: &str,
+) -> String {
+    format!(
+        "{version}\n{installed_name}\n{:08x}:{:08x}:{:08x}\n{}",
+        file_id.volume_serial,
+        file_id.index_high,
+        file_id.index_low,
+        sha256.to_ascii_lowercase(),
+    )
+}
+
+fn parse_swap_target_record(text: &str) -> Option<SwapTargetRecord> {
+    let mut lines = text.lines();
+    let version = lines.next()?.trim();
+    let installed_name = lines.next()?.trim();
+    let id_line = lines.next()?.trim();
+    let sha256 = lines.next()?.trim();
+    if lines.next().is_some()
+        || !valid_version(version)
+        || installed_name.is_empty()
+        || installed_name == "."
+        || installed_name == ".."
+        || installed_name.contains(['/', '\\', '\0'])
+        || sha256.len() != 64
+        || !sha256.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return None;
+    }
+    let mut parts = id_line.split(':');
+    let volume_serial = u32::from_str_radix(parts.next()?, 16).ok()?;
+    let index_high = u32::from_str_radix(parts.next()?, 16).ok()?;
+    let index_low = u32::from_str_radix(parts.next()?, 16).ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(SwapTargetRecord {
+        version: version.to_owned(),
+        installed_name: installed_name.to_owned(),
+        file_id: win_nofollow_rename::WinFileId {
+            volume_serial,
+            index_high,
+            index_low,
+        },
+        sha256: sha256.to_ascii_lowercase(),
+    })
+}
+
+/// Durably write `bytes` to `path` via an exclusively-created, write-through,
+/// synced temporary file in the same real parent directory atomically renamed
+/// onto `path` (nofollow, pinned to parent handle) and flushed before return.
+fn write_durable_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::os::windows::io::AsHandle as _;
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str()))
+    else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "durable file path has no valid parent or filename",
+        ));
+    };
+    let parent_h = win_nofollow_rename::open_real_dir_nofollow(parent)?;
+    win_nofollow_rename::write_durable_child_file_in_handle(parent_h.as_handle(), name, bytes)
+}
+
+fn remove_file_if_exists(path: &Path) -> std::io::Result<()> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+/// Durably journal a unique backup name to `backup_marker` BEFORE renaming
+/// `dir` aside so a crash or power loss at any point after moving `dir`
+/// preserves the backup name for recovery and prevents dot-prefixed startup
+/// cleanup from deleting it.
 fn move_aside_for_replace(
     dir: &Path,
     backup_marker: &Path,
@@ -562,7 +683,7 @@ fn move_aside_for_replace(
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
             Err(err) => return Err(err),
         }
-        std::fs::write(backup_marker, format!("{version}\n{aside_name}"))?;
+        write_durable_file(backup_marker, format!("{version}\n{aside_name}").as_bytes())?;
         match std::fs::rename(dir, &aside) {
             Ok(()) => return Ok(aside),
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -591,16 +712,22 @@ fn remove_file_confirmed(path: &Path) -> bool {
 
 /// Finalize a committed [`install_version_files`] move AFTER post-move
 /// verification (and executable replacement, for `apply`) succeeds: durably
-/// write [`COMMITTED_VERSION_FILES`] FIRST so a crash during cleanup still
-/// proves commit (including for same-version replacements), then delete the
-/// journaled replacement backup folder and clear the stage markers.
-fn commit_moved_version_files(staged: &Path, directory: &Path, version: &str) {
+/// write [`COMMITTED_VERSION_FILES`] FIRST and abort WITHOUT deleting the
+/// backup or markers if that durable write fails; only after commit is durably
+/// recorded delete the journaled replacement backup folder and clear the stage
+/// markers (keeping proof markers intact if a pending marker cannot be unlinked).
+fn commit_moved_version_files(
+    staged: &Path,
+    directory: &Path,
+    version: &str,
+) -> anyhow::Result<()> {
     let committed_marker = staged.with_file_name(COMMITTED_VERSION_FILES);
-    if let Ok(mut file) = std::fs::File::create(&committed_marker) {
-        use std::io::Write as _;
-        let _ = file.write_all(version.as_bytes());
-        let _ = file.sync_all();
-    }
+    write_durable_file(&committed_marker, version.as_bytes()).with_context(|| {
+        format!(
+            "recording durable commit marker {}",
+            committed_marker.display()
+        )
+    })?;
     let backup_marker = staged.with_file_name(REPLACED_VERSION_FILES_BACKUP);
     if let Ok(text) = std::fs::read_to_string(&backup_marker)
         && let Some((_ver, aside_name)) = parse_backup_marker(&text)
@@ -612,13 +739,17 @@ fn commit_moved_version_files(staged: &Path, directory: &Path, version: &str) {
     }
     let backup_cleared = remove_file_confirmed(&backup_marker);
     let moved_cleared = remove_file_confirmed(&staged.with_file_name(MOVED_VERSION_FILES));
-    // Keep `COMMITTED_VERSION_FILES` and `MOVED_VERSION_FILES_ORIGIN` if either
-    // pending marker could not yet be unlinked so recovery still knows the move
-    // committed instead of rolling back a committed same-version replacement.
+    // Keep `COMMITTED_VERSION_FILES`, `SWAP_TARGET_EXE_FILE`, and
+    // `MOVED_VERSION_FILES_ORIGIN` if either pending marker could not yet be
+    // unlinked so recovery still knows the move committed instead of rolling
+    // back a committed same-version replacement.
     if backup_cleared && moved_cleared {
+        let _ = std::fs::remove_file(staged.with_file_name(MOVED_BACK_VERSION_FILES));
         let _ = std::fs::remove_file(staged.with_file_name(MOVED_VERSION_FILES_ORIGIN));
+        let _ = std::fs::remove_file(staged.with_file_name(SWAP_TARGET_EXE_FILE));
         let _ = std::fs::remove_file(&committed_marker);
     }
+    Ok(())
 }
 
 mod win_nofollow_rename {
@@ -644,6 +775,7 @@ mod win_nofollow_rename {
     const OBJ_DONT_REPARSE: u32 = 0x0000_1000;
     const FILE_CREATE: u32 = 0x0000_0002;
     const FILE_DIRECTORY_FILE: u32 = 0x0000_0001;
+    const FILE_WRITE_THROUGH: u32 = 0x0000_0002;
     const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x0000_0020;
     const FILE_NON_DIRECTORY_FILE: u32 = 0x0000_0040;
     const FILE_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
@@ -754,9 +886,9 @@ mod win_nofollow_rename {
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub(super) struct WinFileId {
-        volume_serial: u32,
-        index_high: u32,
-        index_low: u32,
+        pub(super) volume_serial: u32,
+        pub(super) index_high: u32,
+        pub(super) index_low: u32,
     }
 
     pub(super) fn handle_file_id(handle: BorrowedHandle<'_>) -> io::Result<WinFileId> {
@@ -958,15 +1090,10 @@ mod win_nofollow_rename {
         }
     }
 
-    /// Create a brand-new regular file `name` strictly inside `parent` with
-    /// exclusive access (`share = 0`, denying all concurrent read, write, and
-    /// delete/rename opens) and `DELETE | FILE_READ_DATA | FILE_WRITE_DATA |
-    /// FILE_READ_ATTRIBUTES | SYNCHRONIZE` so the caller can write, flush,
-    /// verify SHA-256 directly on the open handle, and atomically rename that
-    /// exact handle into place without ever closing it or reopening a pathname.
-    pub(super) fn create_exclusive_temp_file_for_rename(
+    fn create_exclusive_temp_file_for_rename_with_options(
         parent: BorrowedHandle<'_>,
         name: &str,
+        extra_options: u32,
     ) -> io::Result<std::fs::File> {
         static ATTRS: AtomicU32 = AtomicU32::new(OBJ_DONT_REPARSE);
         let name_u16: Vec<u16> = OsStr::new(name).encode_wide().collect();
@@ -978,8 +1105,10 @@ mod win_nofollow_rename {
         };
         let access = DELETE | FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
         let share = 0;
-        let create_options =
-            FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_REPARSE_POINT;
+        let create_options = FILE_NON_DIRECTORY_FILE
+            | FILE_SYNCHRONOUS_IO_NONALERT
+            | FILE_OPEN_REPARSE_POINT
+            | extra_options;
 
         let try_create = |attrs: u32| -> Result<OwnedHandle, i32> {
             let obj = ObjectAttributes {
@@ -1030,6 +1159,76 @@ mod win_nofollow_rename {
             return Err(io::Error::other("created file is not a regular file"));
         }
         Ok(std::fs::File::from(handle))
+    }
+
+    /// Create a brand-new regular file `name` strictly inside `parent` with
+    /// exclusive access (`share = 0`, denying all concurrent read, write, and
+    /// delete/rename opens) and `DELETE | FILE_READ_DATA | FILE_WRITE_DATA |
+    /// FILE_READ_ATTRIBUTES | SYNCHRONIZE` so the caller can write, flush,
+    /// verify SHA-256 directly on the open handle, and atomically rename that
+    /// exact handle into place without ever closing it or reopening a pathname.
+    pub(super) fn create_exclusive_temp_file_for_rename(
+        parent: BorrowedHandle<'_>,
+        name: &str,
+    ) -> io::Result<std::fs::File> {
+        create_exclusive_temp_file_for_rename_with_options(parent, name, 0)
+    }
+
+    /// Atomically and durably write `bytes` into child file `name` strictly
+    /// inside pinned directory handle `parent`: creates an exclusive
+    /// write-through temporary file in `parent`, writes and flushes its bytes
+    /// (`FlushFileBuffers`), atomically renames the open handle onto `name`,
+    /// and flushes again so NTFS commits the rename metadata before return.
+    pub(super) fn write_durable_child_file_in_handle(
+        parent: BorrowedHandle<'_>,
+        name: &str,
+        bytes: &[u8],
+    ) -> io::Result<()> {
+        use std::io::Write as _;
+        static NEXT_TMP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let name_u16: Vec<u16> = OsStr::new(name).encode_wide().collect();
+        let _ = validate_child_name(&name_u16)?;
+        let mut last_err = None;
+        let mut file = None;
+        for _ in 0..32 {
+            let seq = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
+            let tmp_name = format!(".{name}.tmp-{}-{seq}", std::process::id());
+            match create_exclusive_temp_file_for_rename_with_options(
+                parent,
+                &tmp_name,
+                FILE_WRITE_THROUGH,
+            ) {
+                Ok(f) => {
+                    file = Some(f);
+                    break;
+                }
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                    last_err = Some(err);
+                    continue;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        let mut file = file.ok_or_else(|| {
+            last_err.unwrap_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "could not allocate durable temporary file name",
+                )
+            })
+        })?;
+        let pre_rename = (|| -> io::Result<()> {
+            file.write_all(bytes)?;
+            file.sync_all()?;
+            rename_open_handle_into(file.as_handle(), parent, name, true)?;
+            Ok(())
+        })();
+        if let Err(err) = pre_rename {
+            delete_open_file_handle(file);
+            return Err(err);
+        }
+        file.sync_all()?;
+        Ok(())
     }
 
     pub(super) fn rename_child_file_in_dir(
@@ -1235,6 +1434,40 @@ mod win_nofollow_rename {
         file.read_to_string(&mut text)
             .map_err(ReadChildFileError::Io)?;
         Ok(text)
+    }
+
+    /// Whether child regular file `name` strictly inside `parent` currently
+    /// exists with exact NTFS file identity `expected_id` AND SHA-256 matching
+    /// `expected_sha256`. Returns `Ok(false)` when absent, non-regular, or
+    /// mismatched, and propagates `Err` on I/O errors so callers fail closed.
+    pub(super) fn child_file_matches_id_and_sha256_nofollow(
+        parent: BorrowedHandle<'_>,
+        name: &str,
+        expected_id: WinFileId,
+        expected_sha256: &str,
+    ) -> io::Result<bool> {
+        let mut file = match open_child_real_file_nofollow(parent, name) {
+            Ok(file) => file,
+            Err(ReadChildFileError::NotFound | ReadChildFileError::NotRealFile) => {
+                return Ok(false);
+            }
+            Err(ReadChildFileError::Io(err)) => return Err(err),
+        };
+        let live_id = handle_file_id(file.as_handle())?;
+        if live_id != expected_id {
+            return Ok(false);
+        }
+        let mut hasher = Sha256::new();
+        let mut buf = [0u8; 65536];
+        loop {
+            let n = file.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+        }
+        let actual = format!("{:x}", hasher.finalize());
+        Ok(actual.eq_ignore_ascii_case(expected_sha256))
     }
 
     pub(super) fn delete_child_real_file_nofollow(parent: BorrowedHandle<'_>, name: &str) -> bool {
@@ -1558,20 +1791,24 @@ fn restore_backup_from_handles(
 /// Whether a staged version-files move or replacement for `recorded` is proven
 /// to have committed, strictly from pinned `(directory_h, stage_h)` handles:
 /// - Durable commit marker [`COMMITTED_VERSION_FILES`] equals `recorded`
-///   (required for same-version replacements/repairs and also covers
-///   cross-version updates), OR
+///   (required for `complete_install` same-version repairs and also written
+///   after `apply` swap), OR
+/// - Durable pre-swap executable identity [`SWAP_TARGET_EXE_FILE`] matches
+///   `recorded` AND `<install>\<installed_name>` currently has that exact
+///   newly created NTFS file identity and SHA-256 digest AND
+///   `<install>\beta\<recorded>` exists (proves both post-move verification and
+///   executable swap committed, covering a crash between swap and
+///   [`COMMITTED_VERSION_FILES`] including same-version replacements), OR
 /// - Cross-version executable swap proof: `keep == Some(recorded)`,
 ///   `<install>\beta\<recorded>` exists, AND [`MOVED_VERSION_FILES_ORIGIN`]
 ///   explicitly records a strictly different originating version
 ///   (`origin != recorded`), proving that the running `recorded` binary could
 ///   only be active because the cross-version swap already committed.
 ///
-/// For same-version replacements (`origin == recorded`) or when
-/// `MOVED_VERSION_FILES_ORIGIN` is absent/invalid, `<install>\beta\<recorded>`
-/// existing WITHOUT [`COMMITTED_VERSION_FILES`] NEVER proves commit (a crash
-/// right after `install_version_files` moved incoming resources into place
-/// already satisfies directory existence), so recovery rolls back both the
-/// moved folder and any journaled backup.
+/// Without one of those three proofs, `<install>\beta\<recorded>` existing
+/// alone NEVER proves commit (a crash right after `install_version_files` moved
+/// incoming resources into place already satisfies directory existence), so
+/// recovery rolls back both the moved folder and any journaled backup.
 fn is_staged_move_committed_in_handles(
     directory_h: std::os::windows::io::BorrowedHandle<'_>,
     stage_h: std::os::windows::io::BorrowedHandle<'_>,
@@ -1585,6 +1822,25 @@ fn is_staged_move_committed_in_handles(
         Ok(text) if text.trim() == recorded => return Ok(true),
         Ok(_)
         | Err(win_nofollow_rename::ReadChildFileError::NotFound)
+        | Err(win_nofollow_rename::ReadChildFileError::NotRealFile) => {}
+        Err(win_nofollow_rename::ReadChildFileError::Io(err)) => return Err(err),
+    }
+    match win_nofollow_rename::read_child_real_file_string_nofollow(stage_h, SWAP_TARGET_EXE_FILE) {
+        Ok(text) => {
+            if let Some(rec) = parse_swap_target_record(&text)
+                && rec.version == recorded
+                && win_nofollow_rename::child_file_matches_id_and_sha256_nofollow(
+                    directory_h,
+                    &rec.installed_name,
+                    rec.file_id,
+                    &rec.sha256,
+                )?
+                && win_nofollow_rename::beta_version_exists_in_handles(directory_h, recorded)?
+            {
+                return Ok(true);
+            }
+        }
+        Err(win_nofollow_rename::ReadChildFileError::NotFound)
         | Err(win_nofollow_rename::ReadChildFileError::NotRealFile) => {}
         Err(win_nofollow_rename::ReadChildFileError::Io(err)) => return Err(err),
     }
@@ -1609,6 +1865,16 @@ fn is_staged_move_committed_in_handles(
     win_nofollow_rename::beta_version_exists_in_handles(directory_h, recorded)
 }
 
+fn clear_stage_aux_markers_in_handle(stage_h: std::os::windows::io::BorrowedHandle<'_>) {
+    let _ = win_nofollow_rename::delete_child_real_file_nofollow(stage_h, MOVED_BACK_VERSION_FILES);
+    let _ = win_nofollow_rename::delete_child_real_file_nofollow(
+        stage_h,
+        MOVED_VERSION_FILES_ORIGIN,
+    );
+    let _ = win_nofollow_rename::delete_child_real_file_nofollow(stage_h, SWAP_TARGET_EXE_FILE);
+    let _ = win_nofollow_rename::delete_child_real_file_nofollow(stage_h, COMMITTED_VERSION_FILES);
+}
+
 /// Move a version folder back from `<install>\beta\<version>` into
 /// `package\beta\<version>` strictly via verified nofollow handles pinned under
 /// `directory_h` when a subsequent apply step (such as [`swap_into_place`])
@@ -1617,41 +1883,68 @@ fn is_staged_move_committed_in_handles(
 /// installation is lost.
 ///
 /// Clears [`MOVED_VERSION_FILES`] / [`REPLACED_VERSION_FILES_BACKUP`] strictly
-/// relative to `stage_h` ONLY when each respective rename succeeds.
+/// relative to `stage_h` ONLY when each respective rename succeeds. If Phase 1
+/// succeeds in moving `<install>\beta\<version>` back to staging but
+/// [`MOVED_VERSION_FILES`] cannot be unlinked yet, durably records
+/// [`MOVED_BACK_VERSION_FILES`] BEFORE Phase 2 restores the backup (and skips
+/// Phase 2 if neither marker update succeeds) so subsequent recovery passes
+/// never mistake the completed Phase 1 for a destination collision.
 fn restore_staged_version_files(staged: &Path, directory: &Path, version: &str) -> bool {
     use std::os::windows::io::AsHandle as _;
     let Ok((directory_h, stage_h)) = win_nofollow_rename::open_stage_handles(staged, directory)
     else {
         return false;
     };
-    if win_nofollow_rename::move_version_dir_back_from_handles(
+    let already_moved_back = match win_nofollow_rename::read_child_real_file_string_nofollow(
+        stage_h.as_handle(),
+        MOVED_BACK_VERSION_FILES,
+    ) {
+        Ok(text) => text.trim() == version,
+        Err(win_nofollow_rename::ReadChildFileError::NotFound)
+        | Err(win_nofollow_rename::ReadChildFileError::NotRealFile) => false,
+        Err(win_nofollow_rename::ReadChildFileError::Io(_)) => return false,
+    };
+    let move_back_ok = if already_moved_back {
+        true
+    } else {
+        matches!(
+            win_nofollow_rename::move_version_dir_back_from_handles(
+                directory_h.as_handle(),
+                stage_h.as_handle(),
+                version,
+            ),
+            Ok(()) | Err(win_nofollow_rename::MoveBackError::SourceMissing)
+        )
+    };
+    if !move_back_ok {
+        return false;
+    }
+    let moved_cleared = win_nofollow_rename::delete_child_real_file_nofollow(
+        stage_h.as_handle(),
+        MOVED_VERSION_FILES,
+    );
+    let phase1_settled = moved_cleared
+        || already_moved_back
+        || win_nofollow_rename::write_durable_child_file_in_handle(
+            stage_h.as_handle(),
+            MOVED_BACK_VERSION_FILES,
+            version.as_bytes(),
+        )
+        .is_ok();
+    if !phase1_settled {
+        return false;
+    }
+    let backup_ok = restore_backup_from_handles(
         directory_h.as_handle(),
         stage_h.as_handle(),
         version,
     )
-    .is_ok()
-    {
-        let moved_cleared = win_nofollow_rename::delete_child_real_file_nofollow(
-            stage_h.as_handle(),
-            MOVED_VERSION_FILES,
-        );
-        let backup_ok = restore_backup_from_handles(
-            directory_h.as_handle(),
-            stage_h.as_handle(),
-            version,
-        )
-        .is_ok();
-        if moved_cleared && backup_ok {
-            let _ = win_nofollow_rename::delete_child_real_file_nofollow(
-                stage_h.as_handle(),
-                MOVED_VERSION_FILES_ORIGIN,
-            );
-        }
-        let _ = std::fs::remove_dir(directory.join(BETA));
-        moved_cleared && backup_ok
-    } else {
-        false
+    .is_ok();
+    if moved_cleared && backup_ok {
+        clear_stage_aux_markers_in_handle(stage_h.as_handle());
     }
+    let _ = std::fs::remove_dir(directory.join(BETA));
+    moved_cleared && backup_ok
 }
 
 /// Complete any interrupted rollback recorded by [`MOVED_VERSION_FILES`] and/or
@@ -1659,8 +1952,9 @@ fn restore_staged_version_files(staged: &Path, directory: &Path, version: &str) 
 /// verified `(directory_h, stage_h)` handle pair before
 /// [`super::validate_windows_apply_stage`] inspects `package\beta\<version>`.
 /// Never moves a durably committed version's `beta\<version>` folder back into
-/// staging, rolls back uncommitted same-version replacements cleanly, and never
-/// clears markers on a destination collision.
+/// staging, rolls back uncommitted same-version replacements cleanly, honors
+/// [`MOVED_BACK_VERSION_FILES`] when Phase 1 already finished with a locked
+/// move marker, and never clears markers on a destination collision.
 fn recover_moved_staged_version_files_in_handles(
     directory_h: std::os::windows::io::BorrowedHandle<'_>,
     stage_h: std::os::windows::io::BorrowedHandle<'_>,
@@ -1669,6 +1963,20 @@ fn recover_moved_staged_version_files_in_handles(
 ) -> anyhow::Result<()> {
     let probed = probed_exe_version.trim();
     let keep = Some(super::app_version());
+    let moved_back_recorded = match win_nofollow_rename::read_child_real_file_string_nofollow(
+        stage_h,
+        MOVED_BACK_VERSION_FILES,
+    ) {
+        Ok(text) => {
+            let v = text.trim().to_owned();
+            if valid_version(&v) { Some(v) } else { None }
+        }
+        Err(win_nofollow_rename::ReadChildFileError::NotFound)
+        | Err(win_nofollow_rename::ReadChildFileError::NotRealFile) => None,
+        Err(win_nofollow_rename::ReadChildFileError::Io(err)) => {
+            return Err(err).context("reading staged rollback progress marker");
+        }
+    };
     let mut moved_cleared = true;
     match win_nofollow_rename::read_child_real_file_string_nofollow(stage_h, MOVED_VERSION_FILES) {
         Ok(text) => {
@@ -1679,8 +1987,28 @@ fn recover_moved_staged_version_files_in_handles(
                     MOVED_VERSION_FILES,
                 );
             } else if is_staged_move_committed_in_handles(directory_h, stage_h, &recorded, keep)
-                .with_context(|| format!("checking commit state for {}\\{BETA}\\{recorded}", directory.display()))?
+                .with_context(|| {
+                    format!(
+                        "checking commit state for {}\\{BETA}\\{recorded}",
+                        directory.display()
+                    )
+                })?
             {
+                moved_cleared = win_nofollow_rename::delete_child_real_file_nofollow(
+                    stage_h,
+                    MOVED_VERSION_FILES,
+                );
+                if !moved_cleared {
+                    let _ = win_nofollow_rename::write_durable_child_file_in_handle(
+                        stage_h,
+                        COMMITTED_VERSION_FILES,
+                        recorded.as_bytes(),
+                    );
+                }
+            } else if moved_back_recorded.as_deref() == Some(recorded.as_str()) {
+                // Phase 1 already moved `<install>\beta\<recorded>` back into
+                // staging; just finish unlinking the move marker without
+                // retrying the move.
                 moved_cleared = win_nofollow_rename::delete_child_real_file_nofollow(
                     stage_h,
                     MOVED_VERSION_FILES,
@@ -1691,22 +2019,26 @@ fn recover_moved_staged_version_files_in_handles(
                     stage_h,
                     &recorded,
                 ) {
-                    Ok(()) => {
+                    Ok(()) | Err(win_nofollow_rename::MoveBackError::SourceMissing) => {
                         moved_cleared = win_nofollow_rename::delete_child_real_file_nofollow(
                             stage_h,
                             MOVED_VERSION_FILES,
                         );
+                        if !moved_cleared {
+                            win_nofollow_rename::write_durable_child_file_in_handle(
+                                stage_h,
+                                MOVED_BACK_VERSION_FILES,
+                                recorded.as_bytes(),
+                            )
+                            .context(
+                                "recording rollback progress after staged move marker stayed locked",
+                            )?;
+                        }
                     }
                     Err(win_nofollow_rename::MoveBackError::DestinationAlreadyExists) => {
                         bail!(
                             "cannot restore {}\\{BETA}\\{recorded} back to staging: destination already exists",
                             directory.display(),
-                        );
-                    }
-                    Err(win_nofollow_rename::MoveBackError::SourceMissing) => {
-                        moved_cleared = win_nofollow_rename::delete_child_real_file_nofollow(
-                            stage_h,
-                            MOVED_VERSION_FILES,
                         );
                     }
                     Err(win_nofollow_rename::MoveBackError::Failed(err)) => {
@@ -1735,70 +2067,70 @@ fn recover_moved_staged_version_files_in_handles(
         REPLACED_VERSION_FILES_BACKUP,
     ) {
         Ok(text) => {
-            let Some((recorded_ver, aside_name)) = parse_backup_marker(&text) else {
-                backup_cleared = win_nofollow_rename::delete_child_real_file_nofollow(
-                    stage_h,
-                    REPLACED_VERSION_FILES_BACKUP,
-                );
-                if moved_cleared && backup_cleared {
-                    let _ = win_nofollow_rename::delete_child_real_file_nofollow(
+            if let Some((recorded_ver, aside_name)) = parse_backup_marker(&text) {
+                if recorded_ver != probed {
+                    backup_cleared = win_nofollow_rename::delete_child_real_file_nofollow(
                         stage_h,
-                        MOVED_VERSION_FILES_ORIGIN,
+                        REPLACED_VERSION_FILES_BACKUP,
                     );
-                    let _ = win_nofollow_rename::delete_child_real_file_nofollow(
-                        stage_h,
-                        COMMITTED_VERSION_FILES,
-                    );
-                }
-                let _ = std::fs::remove_dir(directory.join(BETA));
-                return Ok(());
-            };
-            if recorded_ver != probed {
-                backup_cleared = win_nofollow_rename::delete_child_real_file_nofollow(
-                    stage_h,
-                    REPLACED_VERSION_FILES_BACKUP,
-                );
-            } else if is_staged_move_committed_in_handles(
-                directory_h,
-                stage_h,
-                &recorded_ver,
-                keep,
-            )
-            .with_context(|| format!("checking commit state for {}\\{BETA}\\{recorded_ver}", directory.display()))?
-            {
-                backup_cleared = win_nofollow_rename::delete_child_real_file_nofollow(
-                    stage_h,
-                    REPLACED_VERSION_FILES_BACKUP,
-                );
-            } else {
-                match win_nofollow_rename::restore_backup_version_dir_in_handles(
+                } else if is_staged_move_committed_in_handles(
                     directory_h,
-                    &aside_name,
+                    stage_h,
                     &recorded_ver,
-                ) {
-                    Ok(()) | Err(win_nofollow_rename::MoveBackError::SourceMissing) => {
-                        backup_cleared = win_nofollow_rename::delete_child_real_file_nofollow(
+                    keep,
+                )
+                .with_context(|| {
+                    format!(
+                        "checking commit state for {}\\{BETA}\\{recorded_ver}",
+                        directory.display()
+                    )
+                })? {
+                    backup_cleared = win_nofollow_rename::delete_child_real_file_nofollow(
+                        stage_h,
+                        REPLACED_VERSION_FILES_BACKUP,
+                    );
+                    if !backup_cleared {
+                        let _ = win_nofollow_rename::write_durable_child_file_in_handle(
                             stage_h,
-                            REPLACED_VERSION_FILES_BACKUP,
+                            COMMITTED_VERSION_FILES,
+                            recorded_ver.as_bytes(),
                         );
                     }
-                    Err(win_nofollow_rename::MoveBackError::DestinationAlreadyExists) => {
-                        bail!(
-                            "cannot restore backup {}\\{BETA}\\{aside_name}: {}\\{BETA}\\{recorded_ver} already exists",
-                            directory.display(),
-                            directory.display(),
-                        );
-                    }
-                    Err(win_nofollow_rename::MoveBackError::Failed(err)) => {
-                        return Err(err).with_context(|| {
-                            format!(
-                                "restoring backup {}\\{BETA}\\{aside_name} to {}\\{BETA}\\{recorded_ver}",
+                } else {
+                    match win_nofollow_rename::restore_backup_version_dir_in_handles(
+                        directory_h,
+                        &aside_name,
+                        &recorded_ver,
+                    ) {
+                        Ok(()) | Err(win_nofollow_rename::MoveBackError::SourceMissing) => {
+                            backup_cleared = win_nofollow_rename::delete_child_real_file_nofollow(
+                                stage_h,
+                                REPLACED_VERSION_FILES_BACKUP,
+                            );
+                        }
+                        Err(win_nofollow_rename::MoveBackError::DestinationAlreadyExists) => {
+                            bail!(
+                                "cannot restore backup {}\\{BETA}\\{aside_name}: {}\\{BETA}\\{recorded_ver} already exists",
                                 directory.display(),
                                 directory.display(),
-                            )
-                        });
+                            );
+                        }
+                        Err(win_nofollow_rename::MoveBackError::Failed(err)) => {
+                            return Err(err).with_context(|| {
+                                format!(
+                                    "restoring backup {}\\{BETA}\\{aside_name} to {}\\{BETA}\\{recorded_ver}",
+                                    directory.display(),
+                                    directory.display(),
+                                )
+                            });
+                        }
                     }
                 }
+            } else {
+                backup_cleared = win_nofollow_rename::delete_child_real_file_nofollow(
+                    stage_h,
+                    REPLACED_VERSION_FILES_BACKUP,
+                );
             }
         }
         Err(win_nofollow_rename::ReadChildFileError::NotFound) => {}
@@ -1813,16 +2145,13 @@ fn recover_moved_staged_version_files_in_handles(
         }
     }
     if moved_cleared && backup_cleared {
-        let _ = win_nofollow_rename::delete_child_real_file_nofollow(
-            stage_h,
-            MOVED_VERSION_FILES_ORIGIN,
-        );
-        let _ = win_nofollow_rename::delete_child_real_file_nofollow(
-            stage_h,
-            COMMITTED_VERSION_FILES,
-        );
+        clear_stage_aux_markers_in_handle(stage_h);
     }
     let _ = std::fs::remove_dir(directory.join(BETA));
+    ensure!(
+        moved_cleared && backup_cleared,
+        "could not clear staged version-files recovery markers before retrying update"
+    );
     Ok(())
 }
 
@@ -1861,6 +2190,34 @@ fn install_version_files_and_swap_verified(
     exe_file: &mut std::fs::File,
     exe_sha256: &str,
 ) -> anyhow::Result<()> {
+    install_version_files_and_swap_verified_with_hooks(
+        staged,
+        directory,
+        directory_h,
+        installed_name,
+        version,
+        packaged_update,
+        exe_file,
+        exe_sha256,
+        || Ok(()),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn install_version_files_and_swap_verified_with_hooks<AfterSwap>(
+    staged: &Path,
+    directory: &Path,
+    directory_h: std::os::windows::io::BorrowedHandle<'_>,
+    installed_name: &str,
+    version: &str,
+    packaged_update: bool,
+    exe_file: &mut std::fs::File,
+    exe_sha256: &str,
+    after_swap_before_commit: AfterSwap,
+) -> anyhow::Result<()>
+where
+    AfterSwap: FnOnce() -> anyhow::Result<()>,
+{
     let outcome = if packaged_update {
         let incoming_has_manifest = staged
             .with_file_name(PACKAGE)
@@ -1885,16 +2242,41 @@ fn install_version_files_and_swap_verified(
     } else {
         InstalledVersionFiles::NoneIncoming
     };
-    if let Err(err) =
-        swap_into_place_from_handle(exe_file, exe_sha256, directory_h, installed_name)
-    {
+    let swap_marker = staged.with_file_name(SWAP_TARGET_EXE_FILE);
+    let swap_res = swap_into_place_from_handle_with_hooks(
+        exe_file,
+        exe_sha256,
+        directory_h,
+        installed_name,
+        |incoming_file_id| {
+            if outcome == InstalledVersionFiles::MovedFromStage {
+                let payload =
+                    format_swap_target_record(version, installed_name, incoming_file_id, exe_sha256);
+                write_durable_file(&swap_marker, payload.as_bytes()).with_context(|| {
+                    format!(
+                        "recording pre-swap executable identity marker {}",
+                        swap_marker.display()
+                    )
+                })?;
+            }
+            Ok(())
+        },
+        |dst, dir, target_name| {
+            win_nofollow_rename::rename_open_handle_into(dst, dir, target_name, false)
+        },
+    );
+    if let Err(err) = swap_res {
         if outcome == InstalledVersionFiles::MovedFromStage {
             let _ = restore_staged_version_files(staged, directory, version);
         }
         return Err(err);
     }
+    // The new executable is now installed; never roll `beta\<version>` back to
+    // the previous build if the caller/hook aborts or commit-marker creation
+    // fails — `SWAP_TARGET_EXE_FILE` proves commit on the next recovery pass.
+    after_swap_before_commit()?;
     if outcome == InstalledVersionFiles::MovedFromStage {
-        commit_moved_version_files(staged, directory, version);
+        commit_moved_version_files(staged, directory, version)?;
     }
     Ok(())
 }
@@ -2102,6 +2484,20 @@ fn recover_or_preserve_pending_staged_moves(
                 return PendingMovesOutcome::SkipCleanup;
             }
         };
+        let moved_back_recorded = match win_nofollow_rename::read_child_real_file_string_nofollow(
+            stage_h.as_handle(),
+            MOVED_BACK_VERSION_FILES,
+        ) {
+            Ok(text) => {
+                let v = text.trim().to_owned();
+                if valid_version(&v) { Some(v) } else { None }
+            }
+            Err(win_nofollow_rename::ReadChildFileError::NotFound)
+            | Err(win_nofollow_rename::ReadChildFileError::NotRealFile) => None,
+            Err(win_nofollow_rename::ReadChildFileError::Io(_)) => {
+                return PendingMovesOutcome::SkipCleanup;
+            }
+        };
         let mut moved_cleared = moved_recorded.is_none();
         let mut can_restore_backup = true;
         if let Some(recorded) = moved_recorded {
@@ -2119,6 +2515,38 @@ fn recover_or_preserve_pending_staged_moves(
                     stage_h.as_handle(),
                     MOVED_VERSION_FILES,
                 );
+                if !moved_cleared {
+                    let _ = win_nofollow_rename::write_durable_child_file_in_handle(
+                        stage_h.as_handle(),
+                        COMMITTED_VERSION_FILES,
+                        recorded.as_bytes(),
+                    );
+                }
+            } else if moved_back_recorded.as_deref() == Some(recorded.as_str()) {
+                // Phase 1 already moved `<install>\beta\<recorded>` back to
+                // staging; just finish unlinking the move marker without
+                // retrying the move.
+                match win_nofollow_rename::read_child_real_file_string_nofollow(
+                    stage_h.as_handle(),
+                    "version",
+                ) {
+                    Ok(v) if v.trim() == recorded => {
+                        moved_cleared = win_nofollow_rename::delete_child_real_file_nofollow(
+                            stage_h.as_handle(),
+                            MOVED_VERSION_FILES,
+                        );
+                    }
+                    Err(win_nofollow_rename::ReadChildFileError::Io(err))
+                        if super::is_transient_io_error(&err) =>
+                    {
+                        preserve.insert(recorded.clone());
+                        preserve_backup(&backup_info, &mut preserve);
+                        can_restore_backup = false;
+                    }
+                    _ => {
+                        can_restore_backup = false;
+                    }
+                }
             } else {
                 let mut proceed_move_back = true;
                 match win_nofollow_rename::read_child_real_file_string_nofollow(
@@ -2160,11 +2588,22 @@ fn recover_or_preserve_pending_staged_moves(
                         stage_h.as_handle(),
                         &recorded,
                     ) {
-                        Ok(()) => {
+                        Ok(()) | Err(win_nofollow_rename::MoveBackError::SourceMissing) => {
                             moved_cleared = win_nofollow_rename::delete_child_real_file_nofollow(
                                 stage_h.as_handle(),
                                 MOVED_VERSION_FILES,
                             );
+                            if !moved_cleared
+                                && win_nofollow_rename::write_durable_child_file_in_handle(
+                                    stage_h.as_handle(),
+                                    MOVED_BACK_VERSION_FILES,
+                                    recorded.as_bytes(),
+                                )
+                                .is_err()
+                            {
+                                preserve_backup(&backup_info, &mut preserve);
+                                can_restore_backup = false;
+                            }
                         }
                         Err(win_nofollow_rename::MoveBackError::DestinationAlreadyExists) => {
                             // Never clear `MOVED_VERSION_FILES` or allow destructive cleanup
@@ -2173,12 +2612,6 @@ fn recover_or_preserve_pending_staged_moves(
                             preserve.insert(recorded);
                             preserve_backup(&backup_info, &mut preserve);
                             can_restore_backup = false;
-                        }
-                        Err(win_nofollow_rename::MoveBackError::SourceMissing) => {
-                            moved_cleared = win_nofollow_rename::delete_child_real_file_nofollow(
-                                stage_h.as_handle(),
-                                MOVED_VERSION_FILES,
-                            );
                         }
                         Err(win_nofollow_rename::MoveBackError::Failed(_)) => {
                             preserve.insert(recorded);
@@ -2209,6 +2642,11 @@ fn recover_or_preserve_pending_staged_moves(
                     REPLACED_VERSION_FILES_BACKUP,
                 );
                 if !backup_cleared {
+                    let _ = win_nofollow_rename::write_durable_child_file_in_handle(
+                        stage_h.as_handle(),
+                        COMMITTED_VERSION_FILES,
+                        backup_ver.as_bytes(),
+                    );
                     preserve.insert(aside_name);
                 }
             } else {
@@ -2246,14 +2684,7 @@ fn recover_or_preserve_pending_staged_moves(
             }
         }
         if moved_cleared && backup_cleared {
-            let _ = win_nofollow_rename::delete_child_real_file_nofollow(
-                stage_h.as_handle(),
-                MOVED_VERSION_FILES_ORIGIN,
-            );
-            let _ = win_nofollow_rename::delete_child_real_file_nofollow(
-                stage_h.as_handle(),
-                COMMITTED_VERSION_FILES,
-            );
+            clear_stage_aux_markers_in_handle(stage_h.as_handle());
         }
     }
     PendingMovesOutcome::Preserve(preserve)
@@ -2367,6 +2798,8 @@ fn stage_has_pending_recovery_markers(stage: &Path) -> bool {
     [
         MOVED_VERSION_FILES,
         REPLACED_VERSION_FILES_BACKUP,
+        MOVED_BACK_VERSION_FILES,
+        SWAP_TARGET_EXE_FILE,
         COMMITTED_VERSION_FILES,
     ]
     .iter()
@@ -2379,30 +2812,46 @@ fn stage_has_pending_recovery_markers(stage: &Path) -> bool {
 
 /// Install and verify `staged`'s version folder into `<directory>\beta\<version>`,
 /// removing `staged`'s parent directory ONLY after commit OR confirmed rollback
-/// (so a blocked rollback retains the stage directory and its move/backup
-/// journals for subsequent recovery instead of letting cleanup sweep the only
-/// copy of the previous resources).
+/// AND only when no pending recovery or commit proof markers remain (so a
+/// blocked rollback or locked marker retains the stage directory and its
+/// journals for subsequent recovery).
 fn install_and_verify_staged_version_files_and_cleanup(
     staged: &Path,
     directory: &Path,
     version: &str,
 ) -> anyhow::Result<()> {
+    install_and_verify_staged_version_files_and_cleanup_with_hook(staged, directory, version, || {})
+}
+
+fn install_and_verify_staged_version_files_and_cleanup_with_hook<F>(
+    staged: &Path,
+    directory: &Path,
+    version: &str,
+    after_install: F,
+) -> anyhow::Result<()>
+where
+    F: FnOnce(),
+{
     let mut rollback_confirmed = true;
     let result = install_version_files(staged, directory, version).and_then(|outcome| {
+        after_install();
         if !files_complete(&version_files(directory, version)) {
             if outcome == InstalledVersionFiles::MovedFromStage {
                 rollback_confirmed = restore_staged_version_files(staged, directory, version);
             }
             bail!("installed {BETA}\\{version} folder is still incomplete");
         }
-        if outcome == InstalledVersionFiles::MovedFromStage {
-            commit_moved_version_files(staged, directory, version);
+        if outcome == InstalledVersionFiles::MovedFromStage
+            && let Err(err) = commit_moved_version_files(staged, directory, version)
+        {
+            rollback_confirmed = restore_staged_version_files(staged, directory, version);
+            return Err(err);
         }
         Ok(())
     });
     if let Some(stage) = staged.parent()
-        && (result.is_ok()
-            || (rollback_confirmed && !stage_has_pending_recovery_markers(stage)))
+        && !stage_has_pending_recovery_markers(stage)
+        && (result.is_ok() || rollback_confirmed)
     {
         let _ = std::fs::remove_dir_all(stage);
     }
@@ -2439,8 +2888,11 @@ pub async fn complete_install(
             }
             bail!("installed {BETA}\\{version} folder is still incomplete");
         }
-        if outcome == InstalledVersionFiles::MovedFromStage {
-            commit_moved_version_files(&exe, directory, version);
+        if outcome == InstalledVersionFiles::MovedFromStage
+            && let Err(err) = commit_moved_version_files(&exe, directory, version)
+        {
+            let _ = restore_staged_version_files(&exe, directory, version);
+            return Err(err);
         }
         return Ok(Completion::Installed);
     }
@@ -2787,19 +3239,35 @@ fn apply_locked(staged: &Path, directory: &Path, relaunch: bool) -> anyhow::Resu
             .spawn()
             .context("relaunching updated application")?;
     }
+    cleanup_applied_stage_files(staged);
+    Ok(())
+}
+
+/// Remove staged update files after a committed `apply_locked`, keeping commit
+/// and origin proof markers intact if either pending marker
+/// ([`MOVED_VERSION_FILES`] or [`REPLACED_VERSION_FILES_BACKUP`]) cannot yet
+/// be unlinked.
+fn cleanup_applied_stage_files(staged: &Path) {
     let _ = std::fs::remove_file(staged);
     let _ = std::fs::remove_file(staged.with_file_name("sha256"));
     let _ = std::fs::remove_file(staged.with_file_name("version"));
     let _ = std::fs::remove_file(staged.with_file_name(super::WINDOWS_STAGE_KIND_FILE));
-    let _ = std::fs::remove_file(staged.with_file_name(MOVED_VERSION_FILES));
-    let _ = std::fs::remove_file(staged.with_file_name(REPLACED_VERSION_FILES_BACKUP));
-    let _ = std::fs::remove_file(staged.with_file_name(MOVED_VERSION_FILES_ORIGIN));
-    let _ = std::fs::remove_file(staged.with_file_name(COMMITTED_VERSION_FILES));
+    let moved_cleared = remove_file_confirmed(&staged.with_file_name(MOVED_VERSION_FILES));
+    let backup_cleared =
+        remove_file_confirmed(&staged.with_file_name(REPLACED_VERSION_FILES_BACKUP));
+    if moved_cleared && backup_cleared {
+        let _ = std::fs::remove_file(staged.with_file_name(MOVED_BACK_VERSION_FILES));
+        let _ = std::fs::remove_file(staged.with_file_name(MOVED_VERSION_FILES_ORIGIN));
+        let _ = std::fs::remove_file(staged.with_file_name(SWAP_TARGET_EXE_FILE));
+        let _ = std::fs::remove_file(staged.with_file_name(COMMITTED_VERSION_FILES));
+    }
     let _ = std::fs::remove_dir_all(staged.with_file_name(PACKAGE));
-    if let Some(parent) = staged.parent() {
+    if moved_cleared
+        && backup_cleared
+        && let Some(parent) = staged.parent()
+    {
         let _ = std::fs::remove_dir(parent);
     }
-    Ok(())
 }
 
 /// Make a new version that's proved itself the installed one, from the exe it's
@@ -2850,6 +3318,7 @@ fn recover_from_backup(installed: &Path) -> anyhow::Result<()> {
 /// onto `installed_name` via `NtSetInformationFile(FileRenameInformation)` —
 /// never closing the destination handle or reopening any pathname between
 /// verification and placement.
+#[cfg(test)]
 fn swap_into_place_from_handle(
     exe_file: &mut std::fs::File,
     expected: &str,
@@ -2867,6 +3336,7 @@ fn swap_into_place_from_handle(
     )
 }
 
+#[cfg(test)]
 fn swap_into_place_from_handle_with_rename<F>(
     exe_file: &mut std::fs::File,
     expected: &str,
@@ -2875,6 +3345,32 @@ fn swap_into_place_from_handle_with_rename<F>(
     rename_dst: F,
 ) -> anyhow::Result<()>
 where
+    F: FnOnce(
+        std::os::windows::io::BorrowedHandle<'_>,
+        std::os::windows::io::BorrowedHandle<'_>,
+        &str,
+    ) -> std::io::Result<()>,
+{
+    swap_into_place_from_handle_with_hooks(
+        exe_file,
+        expected,
+        directory_h,
+        installed_name,
+        |_| Ok(()),
+        rename_dst,
+    )
+}
+
+fn swap_into_place_from_handle_with_hooks<BeforeSwap, F>(
+    exe_file: &mut std::fs::File,
+    expected: &str,
+    directory_h: std::os::windows::io::BorrowedHandle<'_>,
+    installed_name: &str,
+    before_swap: BeforeSwap,
+    rename_dst: F,
+) -> anyhow::Result<()>
+where
+    BeforeSwap: FnOnce(win_nofollow_rename::WinFileId) -> anyhow::Result<()>,
     F: FnOnce(
         std::os::windows::io::BorrowedHandle<'_>,
         std::os::windows::io::BorrowedHandle<'_>,
@@ -2925,7 +3421,7 @@ where
     // directly through the STILL-EXCLUSIVELY-LOCKED `dst` handle before
     // touching the installation: any error or corrupt copy leaves the launch
     // path alone and immediately deletes `dst` by open handle.
-    let copy_and_verify = (|| -> std::io::Result<()> {
+    let copy_and_verify = (|| -> std::io::Result<win_nofollow_rename::WinFileId> {
         exe_file.seek(std::io::SeekFrom::Start(0))?;
         let mut buf = [0u8; 65536];
         loop {
@@ -2949,11 +3445,22 @@ where
         if !actual.eq_ignore_ascii_case(expected) {
             return Err(std::io::Error::other("staged update checksum mismatch"));
         }
-        Ok(())
+        win_nofollow_rename::handle_file_id(dst.as_handle())
     })();
-    if let Err(err) = copy_and_verify {
+    let incoming_file_id = match copy_and_verify {
+        Ok(id) => id,
+        Err(err) => {
+            win_nofollow_rename::delete_open_file_handle(dst);
+            return Err(err).context("copying the staged update into the installation directory");
+        }
+    };
+
+    // Record durable pre-swap transaction state (identifying `dst` by its
+    // permanent intra-volume NTFS file ID + verified SHA-256) strictly BEFORE
+    // renaming the running executable aside.
+    if let Err(err) = before_swap(incoming_file_id) {
         win_nofollow_rename::delete_open_file_handle(dst);
-        return Err(err).context("copying the staged update into the installation directory");
+        return Err(err);
     }
 
     // The running image can be renamed but not deleted; move it aside inside
@@ -2979,6 +3486,7 @@ where
         restore_res.context("restoring the previous executable after a failed update")?;
         return Err(err).context("installing the updated executable");
     }
+    let _ = dst.sync_all();
     drop(dst);
     Ok(())
 }
@@ -4610,12 +5118,14 @@ mod tests {
             "confirmed rollback must restore original beta\\<app_ver>"
         );
 
-        // (b) Unconfirmed/blocked rollback: pre-create `MOVED_VERSION_FILES`
-        //     and hold a non-delete-sharing handle (`NoDeleteHandle`) on it so
-        //     `install_version_files` can write the marker, `files_complete`
-        //     fails, and `restore_staged_version_files` cannot delete the
-        //     marker (`rollback_confirmed == false`). The stage directory and
-        //     markers MUST be retained for subsequent cleanup recovery!
+        // (b) Unconfirmed/blocked rollback: after `install_version_files` writes
+        //     `MOVED_VERSION_FILES`, open a non-delete-sharing handle
+        //     (`NoDeleteHandle`) on it so `files_complete` fails and
+        //     `restore_staged_version_files` cannot delete the marker
+        //     (`rollback_confirmed == false`). `restore_staged_version_files`
+        //     must record `MOVED_BACK_VERSION_FILES`, retain the stage
+        //     directory, and once the lock drops BOTH startup cleanup AND apply
+        //     retry must clear all markers without `DestinationAlreadyExists`!
         let stage3 = install2.path().join(".zeron-update-locked-marker");
         let staged_exe3 = stage3.join("zeron.exe");
         let incoming3 = stage3.join(PACKAGE).join(BETA).join(app_ver);
@@ -4628,19 +5138,16 @@ mod tests {
         )
         .unwrap();
         std::fs::write(stage3.join("version"), app_ver).unwrap();
-        // Pre-create `MOVED_VERSION_FILES` and hold a non-delete-sharing handle
-        // on it (`FILE_SHARE_READ | FILE_SHARE_WRITE`, NO `FILE_SHARE_DELETE`):
-        // `std::fs::write` in `install_version_files` succeeds (overwrite),
-        // `files_complete` fails, and `delete_child_real_file_nofollow` in
-        // `restore_staged_version_files` CANNOT delete `MOVED_VERSION_FILES`!
         let moved3 = stage3.join(MOVED_VERSION_FILES);
-        std::fs::write(&moved3, "").unwrap();
-        let lock_marker = NoDeleteHandle::open(&moved3);
+        let mut lock_marker: Option<NoDeleteHandle> = None;
         assert!(
-            install_and_verify_staged_version_files_and_cleanup(
+            install_and_verify_staged_version_files_and_cleanup_with_hook(
                 &staged_exe3,
                 install2.path(),
-                app_ver
+                app_ver,
+                || {
+                    lock_marker = Some(NoDeleteHandle::open(&moved3));
+                },
             )
             .is_err()
         );
@@ -4652,11 +5159,38 @@ mod tests {
             stage3.join(MOVED_VERSION_FILES).is_file(),
             "unconfirmed rollback must retain MOVED_VERSION_FILES marker"
         );
+        assert!(
+            stage3.join(MOVED_BACK_VERSION_FILES).is_file(),
+            "rollback with locked MOVED_VERSION_FILES must durably record MOVED_BACK_VERSION_FILES before restoring backup"
+        );
         assert_eq!(
             std::fs::read_to_string(target2.join("ui/app.luau")).unwrap(),
             "return { keep = 'original' }"
         );
+        assert!(incoming3.join("ui/app.luau").is_file());
+        // Startup cleanup while locked keeps progress distinguishable on disk.
+        cleanup_installation_directory(install2.path(), Some(app_ver));
+        assert!(stage3.join(MOVED_VERSION_FILES).is_file());
+        assert!(stage3.join(MOVED_BACK_VERSION_FILES).is_file());
+        // Once the lock releases, the next startup cleanup pass finishes
+        // clearing all markers with zero `DestinationAlreadyExists` errors.
         drop(lock_marker);
+        cleanup_installation_directory(install2.path(), Some(app_ver));
+        assert_eq!(
+            std::fs::read_to_string(target2.join("ui/app.luau")).unwrap(),
+            "return { keep = 'original' }",
+            "next recovery pass after lock release must keep restored original target"
+        );
+        assert!(
+            incoming3.join("ui/app.luau").is_file(),
+            "next recovery pass after lock release must preserve staged incoming folder"
+        );
+        assert!(!stage3.join(MOVED_VERSION_FILES).exists());
+        assert!(!stage3.join(MOVED_BACK_VERSION_FILES).exists());
+        assert!(!stage3.join(REPLACED_VERSION_FILES_BACKUP).exists());
+        assert!(!stage3.join(MOVED_VERSION_FILES_ORIGIN).exists());
+        assert!(!stage3.join(COMMITTED_VERSION_FILES).exists());
+        assert!(!stage_has_pending_recovery_markers(&stage3));
 
         // (c) Simulate a sharing lock on a file inside the newly moved
         //     `beta\<app_ver>` blocking `restore_staged_version_files` completely:
@@ -4714,5 +5248,252 @@ mod tests {
         assert!(!stage4.join(MOVED_VERSION_FILES).exists());
         assert!(!stage4.join(REPLACED_VERSION_FILES_BACKUP).exists());
         assert!(!stage4.join(MOVED_VERSION_FILES_ORIGIN).exists());
+    }
+
+    #[test]
+    fn round25_commit_marker_errors_post_swap_crash_and_rollback_progress_recovery() {
+        use std::os::windows::io::AsHandle as _;
+
+        let app_ver = super::super::app_version();
+
+        // 1. Finding #6 + #9: `commit_moved_version_files` MUST fail BEFORE
+        //    deleting the journaled backup or move/backup markers if creating
+        //    `COMMITTED_VERSION_FILES` fails, and `cleanup_applied_stage_files`
+        //    MUST NOT delete proof markers when a pending marker is locked.
+        let install1 = tempfile::tempdir().unwrap();
+        let target1 = version_files(install1.path(), app_ver);
+        write_complete_windows_pkg_for_test(&target1, app_ver);
+        std::fs::write(target1.join("ui/app.luau"), "return { v = 'orig-1' }").unwrap();
+
+        let stage1 = install1.path().join(".zeron-update-r25-commit-err");
+        let staged_exe1 = stage1.join("zeron.exe");
+        let incoming1 = stage1.join(PACKAGE).join(BETA).join(app_ver);
+        write_complete_windows_pkg_for_test(&incoming1, app_ver);
+        std::fs::write(incoming1.join("ui/app.luau"), "return { v = 'new-1' }").unwrap();
+        std::fs::write(&staged_exe1, b"r25-exe-1").unwrap();
+        std::fs::write(
+            stage1.join("sha256"),
+            format!("{:x}", Sha256::digest(b"r25-exe-1")),
+        )
+        .unwrap();
+        std::fs::write(stage1.join("version"), app_ver).unwrap();
+
+        assert_eq!(
+            install_version_files(&staged_exe1, install1.path(), app_ver).unwrap(),
+            InstalledVersionFiles::MovedFromStage
+        );
+        // Verify Finding #9 durable writes left no stray `.tmp-*` files in stage.
+        assert!(
+            std::fs::read_dir(&stage1)
+                .unwrap()
+                .flatten()
+                .all(|e| !e.file_name().to_string_lossy().contains(".tmp-")),
+            "durable marker writes must not leave temporary files behind"
+        );
+        let backup_text1 =
+            std::fs::read_to_string(stage1.join(REPLACED_VERSION_FILES_BACKUP)).unwrap();
+        let (_, aside_name1) = parse_backup_marker(&backup_text1).unwrap();
+        // Block durable `COMMITTED_VERSION_FILES` creation by placing a
+        // directory at that path.
+        std::fs::create_dir(stage1.join(COMMITTED_VERSION_FILES)).unwrap();
+        assert!(
+            commit_moved_version_files(&staged_exe1, install1.path(), app_ver).is_err(),
+            "commit_moved_version_files must propagate durable commit-marker write errors"
+        );
+        assert!(
+            install1.path().join(BETA).join(&aside_name1).is_dir(),
+            "failed commit-marker write must NOT delete journaled backup directory"
+        );
+        assert!(
+            stage1.join(REPLACED_VERSION_FILES_BACKUP).is_file(),
+            "failed commit-marker write must NOT delete backup marker"
+        );
+        assert!(
+            stage1.join(MOVED_VERSION_FILES).is_file(),
+            "failed commit-marker write must NOT delete move marker"
+        );
+        std::fs::remove_dir(stage1.join(COMMITTED_VERSION_FILES)).unwrap();
+
+        // Guarded proof-marker removal in `cleanup_applied_stage_files`: if
+        // `MOVED_VERSION_FILES` is locked, `COMMITTED_VERSION_FILES` and
+        // `MOVED_VERSION_FILES_ORIGIN` MUST survive cleanup!
+        let lock_moved1 = NoDeleteHandle::open(&stage1.join(MOVED_VERSION_FILES));
+        commit_moved_version_files(&staged_exe1, install1.path(), app_ver).unwrap();
+        assert!(stage1.join(MOVED_VERSION_FILES).is_file());
+        assert!(stage1.join(COMMITTED_VERSION_FILES).is_file());
+        assert!(stage1.join(MOVED_VERSION_FILES_ORIGIN).is_file());
+        cleanup_applied_stage_files(&staged_exe1);
+        assert!(
+            stage1.join(COMMITTED_VERSION_FILES).is_file(),
+            "cleanup_applied_stage_files must retain COMMITTED_VERSION_FILES while MOVED_VERSION_FILES cannot be unlinked"
+        );
+        assert!(
+            stage1.join(MOVED_VERSION_FILES_ORIGIN).is_file(),
+            "cleanup_applied_stage_files must retain MOVED_VERSION_FILES_ORIGIN while MOVED_VERSION_FILES cannot be unlinked"
+        );
+        drop(lock_moved1);
+        cleanup_applied_stage_files(&staged_exe1);
+        assert!(!stage1.exists());
+
+        // 2. Finding #7 (same-version post-swap / pre-commit-marker crash):
+        //    Test BOTH distinct bytes AND identical bytes for `zeron.exe`, and
+        //    BOTH startup cleanup AND `apply` retry recovery paths!
+        for (idx, (old_exe_bytes, new_exe_bytes, via_apply_retry)) in [
+            (&b"old-exe-v1"[..], &b"new-exe-v2"[..], false),
+            (&b"identical-exe"[..], &b"identical-exe"[..], false),
+            (&b"old-exe-v3"[..], &b"new-exe-v4"[..], true),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let install = tempfile::tempdir().unwrap();
+            let installed_exe = install.path().join("zeron.exe");
+            std::fs::write(&installed_exe, old_exe_bytes).unwrap();
+            let target = version_files(install.path(), app_ver);
+            write_complete_windows_pkg_for_test(&target, app_ver);
+            std::fs::write(target.join("ui/app.luau"), "return { build = 'old' }").unwrap();
+
+            let stage = install.path().join(format!(".zeron-update-r25-postswap-{idx}"));
+            let staged_exe = stage.join("zeron.exe");
+            let incoming = stage.join(PACKAGE).join(BETA).join(app_ver);
+            write_complete_windows_pkg_for_test(&incoming, app_ver);
+            std::fs::write(incoming.join("ui/app.luau"), "return { build = 'new' }").unwrap();
+            std::fs::write(&staged_exe, new_exe_bytes).unwrap();
+            std::fs::write(
+                stage.join("sha256"),
+                format!("{:x}", Sha256::digest(new_exe_bytes)),
+            )
+            .unwrap();
+            std::fs::write(stage.join("version"), app_ver).unwrap();
+            std::fs::write(
+                stage.join(super::super::WINDOWS_STAGE_KIND_FILE),
+                super::super::WindowsStageKind::Packaged.as_str(),
+            )
+            .unwrap();
+
+            let (directory_h, stage_h) =
+                win_nofollow_rename::open_stage_handles(&staged_exe, install.path()).unwrap();
+            let mut verified =
+                verify_staged_exe_in_handle_read_locked_strict(stage_h.as_handle()).unwrap();
+            // Simulate a crash IMMEDIATELY after `swap_into_place_from_handle`
+            // succeeded and BEFORE `commit_moved_version_files` ran!
+            let crash_err = install_version_files_and_swap_verified_with_hooks(
+                &staged_exe,
+                install.path(),
+                directory_h.as_handle(),
+                "zeron.exe",
+                app_ver,
+                true,
+                &mut verified.file,
+                &verified.sha256,
+                || bail!("simulated crash between exe swap and commit marker"),
+            );
+            assert!(crash_err.is_err());
+            drop(verified);
+            drop(stage_h);
+            drop(directory_h);
+
+            // At the crash boundary: NEW exe is installed, `COMMITTED_VERSION_FILES`
+            // does NOT exist yet, and `SWAP_TARGET_EXE_FILE` + move/backup markers do.
+            assert_eq!(std::fs::read(&installed_exe).unwrap(), new_exe_bytes);
+            assert!(!stage.join(COMMITTED_VERSION_FILES).exists());
+            assert!(stage.join(SWAP_TARGET_EXE_FILE).is_file());
+            assert!(stage.join(MOVED_VERSION_FILES).is_file());
+            assert!(stage.join(REPLACED_VERSION_FILES_BACKUP).is_file());
+
+            if via_apply_retry {
+                recover_moved_staged_version_files(&staged_exe, install.path(), app_ver).unwrap();
+            } else {
+                cleanup_installation_directory(install.path(), Some(app_ver));
+            }
+            // Recovery MUST keep NEW exe + NEW resources paired, clear ALL
+            // markers, and (for startup cleanup) sweep the obsolete backup.
+            assert_eq!(std::fs::read(&installed_exe).unwrap(), new_exe_bytes);
+            assert_eq!(
+                std::fs::read_to_string(target.join("ui/app.luau")).unwrap(),
+                "return { build = 'new' }",
+                "post-swap pre-commit crash (case {idx}) must keep NEW resources paired with NEW exe"
+            );
+            assert!(!incoming.exists());
+            assert!(!stage.join(MOVED_VERSION_FILES).exists());
+            assert!(!stage.join(REPLACED_VERSION_FILES_BACKUP).exists());
+            assert!(!stage.join(MOVED_VERSION_FILES_ORIGIN).exists());
+            assert!(!stage.join(SWAP_TARGET_EXE_FILE).exists());
+            assert!(!stage.join(COMMITTED_VERSION_FILES).exists());
+            if !via_apply_retry {
+                assert!(
+                    std::fs::read_dir(install.path().join(BETA))
+                        .unwrap()
+                        .flatten()
+                        .all(|e| !e.file_name().to_string_lossy().starts_with('.')),
+                    "post-swap startup cleanup (case {idx}) must sweep obsolete backup"
+                );
+            }
+        }
+
+        // 3. Finding #8 (apply-retry path after locked `MOVED_VERSION_FILES`
+        //    during rollback): once lock clears, `recover_moved_staged_version_files`
+        //    must honor `MOVED_BACK_VERSION_FILES`, return `Ok(())` without
+        //    `DestinationAlreadyExists`, and clear all markers!
+        let install3 = tempfile::tempdir().unwrap();
+        let target3 = version_files(install3.path(), app_ver);
+        write_complete_windows_pkg_for_test(&target3, app_ver);
+        std::fs::write(target3.join("ui/app.luau"), "return { apply_retry = 'orig' }").unwrap();
+
+        let stage3 = install3.path().join(".zeron-update-r25-apply-moved-back");
+        let staged_exe3 = stage3.join("zeron.exe");
+        let incoming3 = stage3.join(PACKAGE).join(BETA).join(app_ver);
+        write_complete_windows_pkg_for_test(&incoming3, app_ver);
+        std::fs::write(incoming3.join("ui/app.luau"), "return { apply_retry = 'new' }").unwrap();
+        std::fs::write(&staged_exe3, b"r25-retry-exe").unwrap();
+        std::fs::write(
+            stage3.join("sha256"),
+            format!("{:x}", Sha256::digest(b"r25-retry-exe")),
+        )
+        .unwrap();
+        std::fs::write(stage3.join("version"), app_ver).unwrap();
+
+        assert_eq!(
+            install_version_files(&staged_exe3, install3.path(), app_ver).unwrap(),
+            InstalledVersionFiles::MovedFromStage
+        );
+        let lock3 = NoDeleteHandle::open(&stage3.join(MOVED_VERSION_FILES));
+        assert!(
+            !restore_staged_version_files(&staged_exe3, install3.path(), app_ver),
+            "locked MOVED_VERSION_FILES must report unconfirmed rollback"
+        );
+        assert!(stage3.join(MOVED_VERSION_FILES).is_file());
+        assert!(stage3.join(MOVED_BACK_VERSION_FILES).is_file());
+        assert_eq!(
+            std::fs::read_to_string(target3.join("ui/app.luau")).unwrap(),
+            "return { apply_retry = 'orig' }"
+        );
+        assert_eq!(
+            std::fs::read_to_string(incoming3.join("ui/app.luau")).unwrap(),
+            "return { apply_retry = 'new' }"
+        );
+        // While still locked, `recover_moved_staged_version_files` must refuse
+        // to let `apply` proceed with stale markers still locked.
+        assert!(
+            recover_moved_staged_version_files(&staged_exe3, install3.path(), app_ver).is_err()
+        );
+        drop(lock3);
+        // Once unlocked, `recover_moved_staged_version_files` MUST succeed with
+        // NO `DestinationAlreadyExists` and clear every marker!
+        recover_moved_staged_version_files(&staged_exe3, install3.path(), app_ver).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(target3.join("ui/app.luau")).unwrap(),
+            "return { apply_retry = 'orig' }"
+        );
+        assert_eq!(
+            std::fs::read_to_string(incoming3.join("ui/app.luau")).unwrap(),
+            "return { apply_retry = 'new' }"
+        );
+        assert!(!stage3.join(MOVED_VERSION_FILES).exists());
+        assert!(!stage3.join(MOVED_BACK_VERSION_FILES).exists());
+        assert!(!stage3.join(REPLACED_VERSION_FILES_BACKUP).exists());
+        assert!(!stage3.join(MOVED_VERSION_FILES_ORIGIN).exists());
+        assert!(!stage3.join(SWAP_TARGET_EXE_FILE).exists());
+        assert!(!stage3.join(COMMITTED_VERSION_FILES).exists());
     }
 }

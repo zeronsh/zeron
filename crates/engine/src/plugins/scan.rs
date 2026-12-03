@@ -32,6 +32,9 @@ pub struct Inspected {
     /// (e.g. Windows sharing lock, `EACCES`, `EMFILE`) rather than a confirmed
     /// missing, symlinked, or malformed file.
     pub transient_io: bool,
+    /// Optional validated SVG icon text read from the exact inspected directory
+    /// handle so `entry()` never reopens the plugin folder by pathname.
+    pub icon_svg: Option<String>,
 }
 
 impl Inspected {
@@ -80,6 +83,7 @@ pub fn inspect(dir: &Path, under_plugins: bool) -> Inspected {
         sig: SigCheck::Unsigned,
         error: None,
         transient_io: false,
+        icon_svg: None,
     };
     let fail = |mut inspected: Inspected, error: String| {
         inspected.error = Some(error);
@@ -142,11 +146,114 @@ pub fn inspect(dir: &Path, under_plugins: bool) -> Inspected {
     let manifest = inspected.manifest.as_ref().expect("parsed above");
     inspected.hash = content_hash(manifest, &inspected.files);
     inspected.sig = check(manifest, &inspected.files);
+    inspected.icon_svg = icon_svg(dir, &manifest.raw);
     if !inspected.files.contains_key(&manifest.entry) {
         let entry = manifest.entry.clone();
         return fail(inspected, format!("Its entry file {entry} is missing"));
     }
     inspected
+}
+
+/// Inspect a plugin directory strictly through an already-pinned
+/// [`super::snapshot::PinnedRoot`] child handle (zero pathname opens),
+/// guaranteeing that manifest bytes, file hashes, signature, and icon all come
+/// from the exact root whose `.state.json` was reconciled.
+pub fn inspect_pinned(
+    dir_handle: &super::snapshot::PinnedRoot,
+    display_dir: &Path,
+    folder: &str,
+    under_plugins: bool,
+) -> Inspected {
+    let mut inspected = Inspected {
+        dir: display_dir.to_path_buf(),
+        folder: folder.to_owned(),
+        manifest: None,
+        manifest_bytes: Vec::new(),
+        files: FileHashes::new(),
+        hash: String::new(),
+        sig: SigCheck::Unsigned,
+        error: None,
+        transient_io: false,
+        icon_svg: None,
+    };
+    let fail = |mut inspected: Inspected, error: String| {
+        inspected.error = Some(error);
+        inspected
+    };
+    let fail_transient = |mut inspected: Inspected, error: String| {
+        inspected.transient_io = true;
+        inspected.error = Some(error);
+        inspected
+    };
+    if under_plugins && let Err(error) = check_id(folder) {
+        return fail(inspected, error);
+    }
+    let bytes = match dir_handle.read_manifest_for_inspect() {
+        Ok(bytes) => bytes,
+        Err(super::snapshot::ManifestReadError::Link) => {
+            return fail(inspected, super::files::LINK_ERROR.into());
+        }
+        Err(super::snapshot::ManifestReadError::Missing) => {
+            return fail(inspected, "It has no zeron-plugin.json".into());
+        }
+        Err(super::snapshot::ManifestReadError::Transient) => {
+            return fail_transient(inspected, "Its zeron-plugin.json can't be read".into());
+        }
+        Err(super::snapshot::ManifestReadError::Invalid) => {
+            return fail(inspected, "Its zeron-plugin.json can't be read".into());
+        }
+    };
+    inspected.manifest_bytes = bytes;
+    let manifest = match Manifest::parse(&inspected.manifest_bytes) {
+        Ok(manifest) => manifest,
+        Err(error) => return fail(inspected, error),
+    };
+    let problem = manifest.problem().map(str::to_owned);
+    let id_mismatch = under_plugins && !manifest.id.is_empty() && manifest.id != folder;
+    let reserved = check_id(&manifest.id)
+        .err()
+        .filter(|_| !manifest.id.is_empty());
+    inspected.manifest = Some(manifest);
+    if let Some(problem) = problem {
+        return fail(inspected, problem);
+    }
+    if let Some(error) = reserved {
+        return fail(inspected, error);
+    }
+    if id_mismatch {
+        return fail(
+            inspected,
+            format!("Its id doesn't match its folder's name ({folder})"),
+        );
+    }
+    match dir_handle.hash_files_for_inspect() {
+        Ok(files) => inspected.files = files,
+        Err((error, true)) => return fail_transient(inspected, error),
+        Err((error, false)) => return fail(inspected, error),
+    }
+    let manifest = inspected.manifest.as_ref().expect("parsed above");
+    inspected.hash = content_hash(manifest, &inspected.files);
+    inspected.sig = check(manifest, &inspected.files);
+    inspected.icon_svg = icon_svg_pinned(dir_handle, &manifest.raw);
+    if !inspected.files.contains_key(&manifest.entry) {
+        let entry = manifest.entry.clone();
+        return fail(inspected, format!("Its entry file {entry} is missing"));
+    }
+    inspected
+}
+
+fn icon_svg_pinned(
+    dir_handle: &super::snapshot::PinnedRoot,
+    manifest: &serde_json::Value,
+) -> Option<String> {
+    const MAX: usize = 32 * 1024;
+    let rel = manifest.get("icon")?.as_str()?;
+    if !rel.ends_with(".svg") {
+        return None;
+    }
+    let bytes = dir_handle.read_rel_file_bounded(rel, MAX)?;
+    let text = String::from_utf8(bytes).ok()?;
+    text.trim_start().starts_with("<svg").then_some(text)
 }
 
 /// What lists carry (contract "PluginItem").
@@ -321,7 +428,7 @@ pub fn entry(inspected: Inspected, author: Author, state: &State) -> Entry {
         builtin: false,
         source: None,
         update: None,
-        icon_svg: manifest.and_then(|m| icon_svg(&inspected.dir, &m.raw)),
+        icon_svg: inspected.icon_svg.clone(),
         digest: capability::digest(&record),
         digest_diff: verdict.diff.clone(),
         source_indeterminate: false,
