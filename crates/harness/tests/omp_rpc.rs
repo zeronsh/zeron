@@ -292,6 +292,36 @@ async fn a_command_sent_after_a_turn_is_confirmed_before_it_asks() {
 }
 
 #[tokio::test]
+async fn a_command_sent_after_a_turn_is_confirmed_before_its_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let (c, tx, _) = controls();
+    let mut stream = harness()
+        .with_session_store(dir.path().join("index"))
+        .run(request(dir.path(), "first"), c)
+        .await
+        .unwrap();
+    let mut sender = Some(tx);
+    let mut log = vec![];
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(event) = stream.next().await {
+            match event.unwrap() {
+                AgentEvent::Done { .. } => {
+                    if let Some(tx) = sender.take() {
+                        tx.send(SteerMessage::text("/session")).await.unwrap();
+                    }
+                }
+                AgentEvent::Steered { .. } => log.push("steered".to_string()),
+                AgentEvent::TextDelta { text } if text.contains("ran /session") => log.push(text),
+                _ => {}
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(log, ["steered", "ran /session"]);
+}
+
+#[tokio::test]
 async fn resumes_the_same_session_after_process_shutdown() {
     let dir = tempfile::tempdir().unwrap();
     let h = harness().with_session_store(dir.path().join("index"));
