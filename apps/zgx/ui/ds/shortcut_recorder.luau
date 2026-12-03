@@ -1,8 +1,8 @@
 --!strict
 -- A key combination's recorder, as a settings row's control: a button
 -- showing the keys ("⌃⌥Space"); pressed, it listens for a new combination
--- (a letter, a digit, Space, Tab, Enter, an arrow, Home/End/Page or F1–F20,
--- with Control, Option or Command held, as the shipping app takes them).
+-- (a letter, a digit, a punctuation key such as ` or /, Space, Tab, Enter,
+-- an arrow, Home/End/Page or F1–F20, with Control, Option or Command held).
 -- Escape, or leaving it, puts it back as it was; Delete takes it off where
 -- the setting may have none (`clearable`). Combinations are written as
 -- Zeron writes them: `ctrl+alt+space`, "" for none.
@@ -42,6 +42,22 @@ local NAMED: { [string]: string } = {
 	PageUp = "pageup",
 	PageDown = "pagedown",
 }
+-- Keyed by `e.code`, each mapped to the unshifted US-layout character, so ⌃⇧`
+-- records as `ctrl+shift+``, not `~`. `+` is left out because it separates the
+-- parts of a combination; that key records as `=`.
+local PUNCTUATION: { [string]: string } = {
+	Backquote = "`",
+	Minus = "-",
+	Equal = "=",
+	BracketLeft = "[",
+	BracketRight = "]",
+	Backslash = "\\",
+	Semicolon = ";",
+	Quote = "'",
+	Comma = ",",
+	Period = ".",
+	Slash = "/",
+}
 
 local M = {}
 
@@ -58,10 +74,14 @@ function M.combo_of(e: KeyEvent): string?
 	if not key and e.code then
 		-- (The physical key, so ⌥ doesn't turn a letter into a symbol.)
 		local letter = string.match(e.code, "^Key(%a)$") or string.match(e.code, "^Digit(%d)$")
-		key = if letter then string.lower(letter) else nil
+		key = if letter then string.lower(letter) else PUNCTUATION[e.code]
 	end
 	if not key and string.match(e.key, "^%w$") then
 		key = string.lower(e.key)
+	end
+	-- `e.code` is nil when the platform doesn't report the physical key.
+	if not key and not e.code and string.match(e.key, "^%p$") and e.key ~= "+" then
+		key = e.key
 	end
 	if not key then
 		return nil
@@ -89,6 +109,32 @@ function M.combo_of(e: KeyEvent): string?
 		table.insert(parts, "cmd")
 	end
 	table.insert(parts, key)
+	return table.concat(parts, "+")
+end
+
+-- Read at load: the host updates `ui.modifiers` only after a script has read it.
+local modifiers = ui.modifiers
+local mac = string.find(ui.shortcut_text("cmd"), "⌘", 1, true) ~= nil
+
+-- Returns the held modifiers as a combination without a key, such as `ctrl+alt`,
+-- or "" when none are held. A function that calls it reruns when they change.
+function M.held_combo(): string
+	local parts = {}
+	if modifiers.control:get() then
+		table.insert(parts, if mac then "ctrl" else "cmd")
+	end
+	if modifiers.meta:get() and not mac then
+		table.insert(parts, "meta")
+	end
+	if modifiers.alt:get() then
+		table.insert(parts, "alt")
+	end
+	if modifiers.shift:get() then
+		table.insert(parts, "shift")
+	end
+	if modifiers.meta:get() and mac then
+		table.insert(parts, "cmd")
+	end
 	return table.concat(parts, "+")
 end
 
@@ -153,7 +199,13 @@ M.Recorder = ui.component(function(props: Props): Node
 			end,
 			ui.text {
 				function(): string
-					return if listening:get() then locale.s("ds.shortcut_recorder.press_waiting") else M.shown(props.value())
+					if not listening:get() then
+						return M.shown(props.value())
+					end
+					-- Shows held modifiers before the key arrives, so pressing
+					-- Control or Option alone visibly registers.
+					local keys = M.held_combo()
+					return if keys == "" then locale.s("ds.shortcut_recorder.press_waiting") else `{ui.shortcut_text(keys)}…`
 				end,
 			},
 		},

@@ -723,6 +723,58 @@ fn a_rebound_shortcut_takes_effect_at_once() {
     assert_eq!(w.app.error(), None);
 }
 
+#[test]
+fn recorder_shows_held_modifiers_and_records_control_option_and_punctuation_keys() {
+    let mut w = mount();
+    w.app.host.run_command("shell.settings");
+    w.app.frames(20);
+    w.app.click("#settings-nav >> role:tab \"Shortcuts\"");
+    w.app.frames(30);
+    let recorder = "#settings-page >> role:button ~\"Change Toggle terminal\"";
+    let mac = cfg!(target_os = "macos");
+    // Off a Mac, Ctrl is the command key, so Super takes Control's place in this test.
+    let control_or_super = |alt: bool| zgx::input::Modifiers { control: mac, meta: !mac, alt, ..Default::default() };
+    let (alone, with_alt) = if mac { ("⌃…", "⌃⌥…") } else { ("Super…", "Alt+Super…") };
+
+    w.app.click(recorder);
+    w.app.frames(5);
+    zgx::input::set_held_modifiers(&w.app.ui.runtime, control_or_super(false));
+    w.app.frames(2);
+    assert!(w.app.texts().iter().any(|t| t.contains(alone)), "{alone} shows: {:?}", w.app.texts());
+    zgx::input::set_held_modifiers(&w.app.ui.runtime, control_or_super(true));
+    w.app.frames(2);
+    assert!(w.app.texts().iter().any(|t| t.contains(with_alt)), "{with_alt} shows: {:?}", w.app.texts());
+    zgx::input::set_held_modifiers(&w.app.ui.runtime, zgx::input::Modifiers::default());
+    w.app.frames(2);
+    assert!(w.app.texts().iter().any(|t| t.contains("Press a shortcut…")), "the prompt shows once the modifiers are released");
+
+    let control_k = if mac { "ctrl+k" } else { "meta+k" };
+    w.app.keys(control_k);
+    w.app.frames(10);
+    assert_eq!(published(&w, "shell.toggle_terminal").as_deref(), Some(control_k));
+    w.app.click(recorder);
+    w.app.frames(5);
+    w.app.keys("alt+k");
+    w.app.frames(10);
+    assert_eq!(published(&w, "shell.toggle_terminal").as_deref(), Some("alt+k"));
+
+    let grave = if mac { "ctrl+`" } else { "meta+`" };
+    w.app.click(recorder);
+    w.app.frames(5);
+    w.app.keys(grave);
+    w.app.frames(10);
+    assert_eq!(published(&w, "shell.toggle_terminal").as_deref(), Some(grave), "a punctuation key records");
+    // `mount` binds the menu keys once, at startup, so bind the new key the way the menu bar does.
+    let accelerator = crate::menu_bar::accelerator(grave).expect("the menu bar accepts ⌃`");
+    let root = w.app.ui.scene.borrow().root();
+    let _rebound = w.app.ui.input.bind_keys(
+        root,
+        Keymap::new().bind(KeyBinding::new([accelerator.0], Action::new(MenuAction("shell.toggle_terminal".into()))).expect("a shortcut")),
+    );
+    assert_eq!(w.press(grave).as_deref(), Some("shell.toggle_terminal"), "pressing it runs the command");
+    assert_eq!(w.app.error(), None);
+}
+
 /// Check for Updates… and Settings lead the application menu (macOS's
 /// first, over Services), a line between them, as Zeron's did; Settings
 /// keeps ⌘, and isn't in File any more. Check for Updates… opens About &
