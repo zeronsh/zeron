@@ -150,8 +150,16 @@ impl Config {
             }
         }
         let bin = var("ZERON_ZGX_ENGINE_BIN").map(|p| expand(&p, home)).or_else(|| {
-            let built = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/zeron-engine");
-            built.exists().then_some(built)
+            let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+            let candidates = if cfg!(debug_assertions) {
+                ["../../target/debug/zeron-engine", "../../target/release/zeron-engine"]
+            } else {
+                ["../../target/release/zeron-engine", "../../target/debug/zeron-engine"]
+            };
+            candidates
+                .into_iter()
+                .map(|rel| root.join(rel))
+                .find(|built| built.exists())
         });
         Ok(Self {
             port,
@@ -280,7 +288,17 @@ fn spawn(config: &Config, bin: &Path) -> std::io::Result<()> {
         .env_remove("ZERON_ORIGIN")
         .env_remove("ZERON_EDGE_TOKEN")
         .env_remove("ZERON_IPC_TOKEN")
-        .env_remove("ZERON_IPC_TOKEN_FILE")
+        .env_remove("ZERON_IPC_TOKEN_FILE");
+    // Unpackaged non-beta checkout builds (both debug and `--release`) opt the
+    // spawned development engine into checkout built-in plugin registration so
+    // `SetBuiltinPlugins { dev: true }` works across build profiles while
+    // packaged beta builds stay strictly verified-only.
+    if !BETA && crate::is_dev_builtin_root() {
+        command.env("ZERON_DEV_BUILTIN_PLUGINS", "1");
+    } else {
+        command.env_remove("ZERON_DEV_BUILTIN_PLUGINS");
+    }
+    command
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());

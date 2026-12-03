@@ -286,19 +286,14 @@ fn connect(b: &Rc<Bridge>, rpc: &Rpc) {
     b.roots_ready.set((false, false));
     b.user_root_confirmed.set(false);
     b.missing_snapshots.borrow_mut().on_reconnect();
-    // On a reconnect (connection_gen > 1), withhold any previously running
-    // user-plugin rows immediately without calling `forget()` so stale user VMs
-    // and grants never stay active until the new engine confirms them.
-    if next_gen > 1 {
-        let mut withheld_any = false;
-        for item in b.items.borrow_mut().iter_mut() {
-            if !item.builtin() && withhold_item(item) {
-                withheld_any = true;
-            }
-        }
-        if withheld_any {
-            b.apply();
-        }
+    // Whenever a live connection starts without a confirmed user root
+    // (including connection_gen == 1 when `preload()` supplied rows from a
+    // possibly different engine, as well as later reconnects), immediately
+    // withhold any existing user-plugin rows without calling `forget()` so
+    // stale user VMs and grants never stay active until the live engine
+    // confirms them.
+    if withhold_unconfirmed_user_items(&mut b.items.borrow_mut()) {
+        b.apply();
     }
     // Zeron's own plugins, shipped beside the app's scripts: the engine
     // scans them with yours (each connection: an engine started again
@@ -436,6 +431,16 @@ fn withhold_item(item: &mut Item) -> bool {
         changed = true;
     }
     changed
+}
+
+fn withhold_unconfirmed_user_items(items: &mut [Item]) -> bool {
+    let mut withheld_any = false;
+    for item in items.iter_mut() {
+        if !item.builtin() && withhold_item(item) {
+            withheld_any = true;
+        }
+    }
+    withheld_any
 }
 
 /// Merge an incoming engine plugin list with `before` while respecting
@@ -1702,6 +1707,7 @@ impl Bridge {
                 },
                 |list| b.heard(list),
                 || b.apply(),
+                |retries| b.spawn_missing_entry_rescan(retries, error_owned.clone()),
                 |id| b.plugin_failed(id, &error_owned),
             );
         });
@@ -3673,10 +3679,11 @@ fn classify_missing_entry_failures(
 /// `reconnect_reissue`. Defers token-matched entries whose authoritative root
 /// is unready (on both `Ok` and `Err` outcomes), honors entries already
 /// restored by a subsequent authoritative watch frame if the RPC reply is lost,
-/// promotes still-current ready entries to verified reload, applies `list` via
-/// `on_heard` ONLY if the frame is not stale (otherwise `on_apply`), then
-/// withdraws any exact ready requested entries still unresolved without holding
-/// a `RefCell` borrow.
+/// grants still-current ready entries at most ONE bounded confirmation retry via
+/// `on_retry` when a reply is lost without any watch frame, promotes still-current
+/// ready entries to verified reload on `Ok`, applies `list` via `on_heard` ONLY
+/// if the frame is not stale (otherwise `on_apply`), then withdraws any exact
+/// ready requested entries still unresolved without holding a `RefCell` borrow.
 #[allow(clippy::too_many_arguments)]
 fn finish_missing_entry_rescan(
     missing_snapshots: &RefCell<recovery::MissingSnapshots>,
@@ -3688,8 +3695,10 @@ fn finish_missing_entry_rescan(
     is_restored_by_watch: impl Fn(&str, &Path) -> bool,
     on_heard: impl FnOnce(&Json),
     on_apply: impl FnOnce(),
+    on_retry: impl FnOnce(Vec<recovery::RescanRequest>),
     mut on_unresolved: impl FnMut(&str),
 ) {
+    let mut lost_reply_retries = Vec::new();
     let to_drain = if let Ok(list) = refreshed {
         let has_version =
             list["instance"].as_str().is_some() && list["revision"].as_u64().is_some();
@@ -3767,13 +3776,21 @@ fn finish_missing_entry_rescan(
             if promotion.promoted_any {
                 on_apply();
             }
-            ready_req.extend(restored_req);
         }
+        if !ready_req.is_empty() {
+            lost_reply_retries = missing_snapshots
+                .borrow_mut()
+                .take_lost_reply_retry(&ready_req);
+        }
+        ready_req.extend(restored_req);
         ready_req
     };
     let unresolved = missing_snapshots
         .borrow_mut()
         .drain_unresolved_for(&to_drain);
+    if !lost_reply_retries.is_empty() {
+        on_retry(lost_reply_retries);
+    }
     for id in unresolved {
         on_unresolved(&id);
     }
@@ -3994,6 +4011,7 @@ mod tests {
             |_, _| false,
             |_| apply(&loaded),
             || apply(&loaded),
+            |_| {},
             fail_plugin,
         );
         assert_eq!(reloads.get(), 1, "verified rescan must force same-hash reload");
@@ -4037,6 +4055,7 @@ mod tests {
                 }
             },
             || {},
+            |_| {},
             |id| withdrawn2.borrow_mut().push(id.to_string()),
         );
         assert_eq!(reloads2.get(), 1);
@@ -4066,7 +4085,9 @@ mod tests {
         assert_eq!(req_mixed[0].entry, git_entry);
         assert!(withdrawn3.borrow().is_empty());
 
-        // Ordering 4: Failed `ListPlugins` RPC withdraws unresolved id cleanly with RefCell re-entrancy.
+        // Ordering 4: Failed `ListPlugins` RPC grants at most ONE bounded confirmation
+        // retry; if that retry also fails, withdraws unresolved id cleanly with RefCell re-entrancy.
+        let retry3: RefCell<Vec<recovery::RescanRequest>> = RefCell::default();
         finish_missing_entry_rescan(
             &missing3,
             &list_version,
@@ -4077,11 +4098,30 @@ mod tests {
             |_, _| false,
             |_| {},
             || {},
+            |retries| *retry3.borrow_mut() = retries,
+            |id| withdrawn3.borrow_mut().push(id.to_string()),
+        );
+        assert_eq!(retry3.borrow().len(), 1, "first lost reply must grant one bounded confirmation retry");
+        assert!(withdrawn3.borrow().is_empty(), "must not withdraw before bounded confirmation retry runs");
+        let retry3_req = retry3.borrow().clone();
+        let retry3_second: RefCell<Vec<recovery::RescanRequest>> = RefCell::default();
+        finish_missing_entry_rescan(
+            &missing3,
+            &list_version,
+            &retry3_req,
+            Err("rpc failed again".into()),
+            |_, _| true,
+            |_| true,
+            |_, _| false,
+            |_| {},
+            || {},
+            |retries| *retry3_second.borrow_mut() = retries,
             |id| {
                 withdrawn3.borrow_mut().push(id.to_string());
                 let _ = missing3.borrow_mut().take_verified_reload(&loaded, &ready_all);
             },
         );
+        assert!(retry3_second.borrow().is_empty(), "lost-reply confirmation retry must be strictly bounded to 1");
         assert_eq!(*withdrawn3.borrow(), vec!["git".to_string()]);
 
         // Ordering 5: Superseded late rescan for `git/v1` (both Err and stale Ok)
@@ -4118,7 +4158,8 @@ mod tests {
             },
         )
         .unwrap();
-        // Late v1 Err and late v1 Ok are both ignored cleanly.
+        // Late v1 Err and late v1 Ok are both ignored cleanly (never triggering a retry for v2).
+        let retry5: RefCell<Vec<recovery::RescanRequest>> = RefCell::default();
         finish_missing_entry_rescan(
             &missing5,
             &list_version,
@@ -4129,8 +4170,10 @@ mod tests {
             |_, _| false,
             |_| heard5.set(heard5.get() + 1),
             || {},
+            |retries| *retry5.borrow_mut() = retries,
             |id| withdrawn5.borrow_mut().push(id.to_string()),
         );
+        assert!(retry5.borrow().is_empty(), "stale superseded Err must not trigger retry");
         finish_missing_entry_rescan(
             &missing5,
             &list_version,
@@ -4141,6 +4184,7 @@ mod tests {
             |_, _| false,
             |_| heard5.set(heard5.get() + 1),
             || {},
+            |_| {},
             |id| withdrawn5.borrow_mut().push(id.to_string()),
         );
         assert_eq!(heard5.get(), 0, "stale superseded rescan must not invoke on_heard");
@@ -4163,6 +4207,7 @@ mod tests {
                 }
             },
             || {},
+            |_| {},
             |id| withdrawn5.borrow_mut().push(id.to_string()),
         );
         assert_eq!(heard5.get(), 1);
@@ -4209,6 +4254,7 @@ mod tests {
                         applied6.set(applied6.get() + 1);
                     }
                 },
+                |_| {},
                 |id| withdrawn6.borrow_mut().push(id.to_string()),
             );
             assert_eq!(heard6.get(), 0, "stale response with superseded B must NOT invoke on_heard");
@@ -4256,6 +4302,7 @@ mod tests {
             |_, _| false,
             |_| {},
             || {},
+            |_| {},
             |id| withdrawn8.borrow_mut().push(id.to_string()),
         );
         assert!(
@@ -4282,6 +4329,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(req_err_mixed.len(), 2);
+        let retry8b: RefCell<Vec<recovery::RescanRequest>> = RefCell::default();
         finish_missing_entry_rescan(
             &missing8b,
             &list_version,
@@ -4292,6 +4340,23 @@ mod tests {
             |_, _| false,
             |_| {},
             || {},
+            |retries| *retry8b.borrow_mut() = retries,
+            |id| withdrawn8b.borrow_mut().push(id.to_string()),
+        );
+        assert_eq!(retry8b.borrow().len(), 1);
+        assert_eq!(retry8b.borrow()[0].id, "github", "only ready entry receives bounded retry while unready entry defers");
+        let retry8b_req = retry8b.borrow().clone();
+        finish_missing_entry_rescan(
+            &missing8b,
+            &list_version,
+            &retry8b_req,
+            Err("transient rpc error 2".into()),
+            |_, _| true,
+            |id| id == "github",
+            |_, _| false,
+            |_| {},
+            || {},
+            |_| {},
             |id| withdrawn8b.borrow_mut().push(id.to_string()),
         );
         assert_eq!(
@@ -4336,6 +4401,7 @@ mod tests {
                     applied9.set(applied9.get() + 1);
                 }
             },
+            |_| {},
             |id| withdrawn9.borrow_mut().push(id.to_string()),
         );
         assert_eq!(heard9.get(), 0, "stale ListPlugins reply must not call on_heard");
@@ -4390,9 +4456,11 @@ mod tests {
             |_, _| false,
             |_| {},
             || applied10.set(applied10.get() + 1),
+            |_| {},
             |id| withdrawn10.borrow_mut().push(id.to_string()),
         );
         // Late Err reply for request 1 (even if a watch frame restored the file) must also be ignored.
+        let retry10: RefCell<Vec<recovery::RescanRequest>> = RefCell::default();
         finish_missing_entry_rescan(
             &missing10,
             &ver10,
@@ -4403,8 +4471,10 @@ mod tests {
             |_, _| true,
             |_| {},
             || applied10.set(applied10.get() + 1),
+            |retries| *retry10.borrow_mut() = retries,
             |id| withdrawn10.borrow_mut().push(id.to_string()),
         );
+        assert!(retry10.borrow().is_empty(), "stale token Err must not spawn a retry for request 2");
         assert_eq!(applied10.get(), 0);
         assert!(withdrawn10.borrow().is_empty());
         // Request 2's own reply resolves cleanly and triggers the reload.
@@ -4422,6 +4492,7 @@ mod tests {
                 }
             },
             || {},
+            |_| {},
             |id| withdrawn10.borrow_mut().push(id.to_string()),
         );
         assert_eq!(applied10.get(), 1);
@@ -4457,6 +4528,7 @@ mod tests {
                     applied11.set(applied11.get() + 1);
                 }
             },
+            |_| {},
             |id| withdrawn11.borrow_mut().push(id.to_string()),
         );
         assert_eq!(
@@ -4468,6 +4540,62 @@ mod tests {
             withdrawn11.borrow().is_empty(),
             "plugin already restored by watch frame must NOT be withdrawn on lost RPC reply"
         );
+
+        // Ordering 11: Lost ListPlugins reply with NO watch update (engine rebuilt the same
+        // hash at the same path and suppressed the identical watch frame). Desktop must NOT
+        // treat bare file existence as verification, AND must grant ONE bounded confirmation
+        // retry so authoritative confirmation completes the reload without withdrawing.
+        let missing12 = RefCell::new(recovery::MissingSnapshots::default());
+        let withdrawn12: RefCell<Vec<String>> = RefCell::default();
+        let applied12 = Cell::new(0usize);
+        let retry12: RefCell<Vec<recovery::RescanRequest>> = RefCell::default();
+        let req12 = classify_missing_entry_failures(
+            &missing12,
+            &err,
+            &loaded,
+            |_| true,
+            |id| withdrawn12.borrow_mut().push(id.to_string()),
+        )
+        .unwrap();
+        assert_eq!(req12.len(), 1);
+        assert!(git_entry.is_file());
+        finish_missing_entry_rescan(
+            &missing12,
+            &list_version,
+            &req12,
+            Err("closed".into()),
+            |_, _| true,
+            |_| true,
+            |_, _| false, // no WatchPlugins frame arrived (identical list was suppressed)
+            |_| {},
+            || applied12.set(applied12.get() + 1),
+            |retries| *retry12.borrow_mut() = retries,
+            |id| withdrawn12.borrow_mut().push(id.to_string()),
+        );
+        assert_eq!(applied12.get(), 0, "must NOT reload from bare file existence without authoritative confirmation");
+        assert!(withdrawn12.borrow().is_empty(), "must NOT withdraw before bounded confirmation retry runs");
+        let confirm_req = retry12.borrow().clone();
+        assert_eq!(confirm_req.len(), 1);
+        assert_ne!(confirm_req[0].token, req12[0].token);
+        finish_missing_entry_rescan(
+            &missing12,
+            &list_version,
+            &confirm_req,
+            Ok(json!({ "instance": "eng-6", "revision": 1, "plugins": [] })),
+            |_, _| true,
+            |_| true,
+            |_, _| false,
+            |_| {
+                if missing12.borrow_mut().take_verified_reload(&loaded, &ready_all) {
+                    applied12.set(applied12.get() + 1);
+                }
+            },
+            || {},
+            |_| {},
+            |id| withdrawn12.borrow_mut().push(id.to_string()),
+        );
+        assert_eq!(applied12.get(), 1, "bounded confirmation retry Ok must complete verified reload");
+        assert!(withdrawn12.borrow().is_empty());
 
         // Monotonic frame version check: rejects older rev from same engine instance,
         // accepts newer rev, and resets cleanly on a new engine instance (restart).
@@ -4852,6 +4980,23 @@ mod tests {
         let git_preserved = merged_unconfirmed.iter().find(|i| i.id() == "git").unwrap();
         assert_eq!(git_preserved.status(), "on");
         assert!(git_preserved.plugin().is_some(), "built-in plugin remains runnable across restart");
+
+        // 15. Preloaded user-plugin rows (present before `connect()` increments `connection_gen`
+        //     to 1) MUST also be immediately withheld on the first live connection without
+        //     removing them or touching built-ins, closing the pre-frame window if a different
+        //     engine answers the live connection.
+        let mut preloaded = prior_running.clone();
+        assert!(withhold_unconfirmed_user_items(&mut preloaded));
+        assert!(!withhold_unconfirmed_user_items(&mut preloaded), "withholding is idempotent");
+        let preloaded_focus = preloaded.iter().find(|i| i.id() == "focus").unwrap();
+        assert_eq!(preloaded_focus.status(), "off");
+        assert!(preloaded_focus.json.get("snapshot").is_none());
+        assert!(preloaded_focus.permissions().is_empty());
+        assert!(preloaded_focus.network_hosts().is_empty());
+        assert!(preloaded_focus.plugin().is_none());
+        let preloaded_git = preloaded.iter().find(|i| i.id() == "git").unwrap();
+        assert_eq!(preloaded_git.status(), "on");
+        assert!(preloaded_git.plugin().is_some());
 
         // Authoritative lookup and deduplication ALWAYS select the built-in over a shadowed
         // user plugin regardless of whether the user row's display name sorts before or after

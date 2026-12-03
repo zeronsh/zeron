@@ -182,6 +182,12 @@ pub struct RescanPromotion {
     pub all_current: bool,
 }
 
+struct PendingRescan {
+    entry: PathBuf,
+    token: u64,
+    rpc_retried: bool,
+}
+
 /// Tracks plugin snapshot entries that failed to open because their snapshot
 /// file disappeared on disk (e.g. an engine restart race), allowing a single
 /// verified engine rescan + reload once `ListPlugins` confirms the same-hash
@@ -190,7 +196,7 @@ pub struct RescanPromotion {
 #[derive(Default)]
 pub struct MissingSnapshots {
     next_token: u64,
-    pending: HashMap<String, (PathBuf, u64)>,
+    pending: HashMap<String, PendingRescan>,
     /// Pairs whose in-flight `ListPlugins` rescan was superseded by an engine
     /// reconnect (`connect()`) or an unready root, waiting for the active
     /// connection's ready root to either confirm the file is back on disk or
@@ -226,7 +232,7 @@ impl MissingSnapshots {
         entry: PathBuf,
         root_ready: bool,
     ) -> MissingDisposition {
-        if self.pending.get(id).is_some_and(|(e, _)| e == &entry)
+        if self.pending.get(id).is_some_and(|p| p.entry == entry)
             || self.reconnect_reissue.get(id) == Some(&entry)
             || self.verified_reload.get(id).is_some_and(|(e, _)| e == &entry)
         {
@@ -242,7 +248,14 @@ impl MissingSnapshots {
         }
         self.reconnect_reissue.remove(id);
         let token = self.mint_token();
-        self.pending.insert(id.to_owned(), (entry, token));
+        self.pending.insert(
+            id.to_owned(),
+            PendingRescan {
+                entry,
+                token,
+                rpc_retried: false,
+            },
+        );
         MissingDisposition::RequestRescan(token)
     }
 
@@ -256,7 +269,7 @@ impl MissingSnapshots {
             if self
                 .pending
                 .get(&req.id)
-                .is_some_and(|(e, t)| e == &req.entry && *t == req.token)
+                .is_some_and(|p| p.entry == req.entry && p.token == req.token)
             {
                 self.pending.remove(&req.id);
                 self.reconnect_reissue
@@ -267,14 +280,43 @@ impl MissingSnapshots {
         deferred_any
     }
 
+    /// Grant each exact `(id, entry, token)` still-pending request at most ONE
+    /// bounded confirmation retry when its `ListPlugins` RPC reply was lost
+    /// (for example, when the engine repaired the identical snapshot on disk,
+    /// suppressed an unchanged `WatchPlugins` frame, and the RPC reply dropped).
+    /// Mints a fresh unique token so the superseded request token can never
+    /// drain or interfere with the confirmation retry.
+    pub fn take_lost_reply_retry(&mut self, ready: &[RescanRequest]) -> Vec<RescanRequest> {
+        let mut retries = Vec::new();
+        for req in ready {
+            let can_retry = self
+                .pending
+                .get(&req.id)
+                .is_some_and(|p| p.entry == req.entry && p.token == req.token && !p.rpc_retried);
+            if can_retry {
+                let new_token = self.mint_token();
+                if let Some(p) = self.pending.get_mut(&req.id) {
+                    p.token = new_token;
+                    p.rpc_retried = true;
+                }
+                retries.push(RescanRequest {
+                    token: new_token,
+                    id: req.id.clone(),
+                    entry: req.entry.clone(),
+                });
+            }
+        }
+        retries
+    }
+
     /// Called when the desktop bridge opens a new engine connection: any
     /// in-flight `pending` rescans from the previous connection are moved into
     /// `reconnect_reissue` so their abandoned tasks cannot strand the plugin in
     /// `PendingRescan`, and the new connection reissues unresolved pairs once
     /// its first plugin list arrives.
     pub fn on_reconnect(&mut self) {
-        for (id, (entry, _token)) in self.pending.drain() {
-            self.reconnect_reissue.insert(id, entry);
+        for (id, pending) in self.pending.drain() {
+            self.reconnect_reissue.insert(id, pending.entry);
         }
     }
 
@@ -299,7 +341,14 @@ impl MissingSnapshots {
                 && !self.exhausted.contains(&(id.clone(), entry.clone()))
             {
                 let token = self.mint_token();
-                self.pending.insert(id.clone(), (entry.clone(), token));
+                self.pending.insert(
+                    id.clone(),
+                    PendingRescan {
+                        entry: entry.clone(),
+                        token,
+                        rpc_retried: false,
+                    },
+                );
                 reissue.push(RescanRequest { token, id, entry });
             }
         }
@@ -315,7 +364,7 @@ impl MissingSnapshots {
             if self
                 .pending
                 .get(&req.id)
-                .is_some_and(|(e, t)| e == &req.entry && *t == req.token)
+                .is_some_and(|p| p.entry == req.entry && p.token == req.token)
             {
                 self.pending.remove(&req.id);
                 self.exhausted.insert((req.id.clone(), req.entry.clone()));
@@ -368,7 +417,7 @@ impl MissingSnapshots {
             want.iter().any(|p| p.name == *id && &p.entry == entry)
         };
         self.pending
-            .retain(|id, (entry, _)| matches_want(id, entry));
+            .retain(|id, pending| matches_want(id, &pending.entry));
         self.reconnect_reissue
             .retain(|id, entry| matches_want(id, entry));
         self.verified_reload
@@ -388,7 +437,7 @@ impl MissingSnapshots {
             let removed_pending = if self
                 .pending
                 .get(&req.id)
-                .is_some_and(|(e, t)| e == &req.entry && *t == req.token)
+                .is_some_and(|p| p.entry == req.entry && p.token == req.token)
             {
                 self.pending.remove(&req.id);
                 true
@@ -799,5 +848,21 @@ mod tests {
         assert!(!recon4.take_verified_reload_with(&want_a1, &ready_none, |p| p == a_v1));
         assert!(recon4.take_verified_reload_with(&want_a1, &ready_alpha, |p| p == a_v1));
         assert!(recon4.take_reconnect_reissues(&want_a1).is_empty());
+
+        // Case E: lost-reply confirmation retry is granted at most once with a
+        // fresh token, never matches a stale token, and withdraws on a second failure.
+        let mut retry_t = MissingSnapshots::default();
+        let MissingDisposition::RequestRescan(t1) = retry_t.note_missing("alpha", a_v1.clone()) else {
+            panic!("expected initial request");
+        };
+        let req1 = vec![RescanRequest { token: t1, id: "alpha".into(), entry: a_v1.clone() }];
+        let retry1 = retry_t.take_lost_reply_retry(&req1);
+        assert_eq!(retry1.len(), 1);
+        assert_ne!(retry1[0].token, t1, "retry must mint a fresh unique token");
+        assert!(retry_t.drain_unresolved_for(&req1).is_empty(), "old token must not drain active retry");
+        assert!(retry_t.take_lost_reply_retry(&req1).is_empty(), "stale old token cannot retry again");
+        assert!(retry_t.take_lost_reply_retry(&retry1).is_empty(), "bounded to at most one lost-reply retry");
+        assert_eq!(retry_t.drain_unresolved_for(&retry1), vec!["alpha".to_string()]);
+        assert_eq!(retry_t.note_missing("alpha", a_v1.clone()), MissingDisposition::Exhausted);
     }
 }

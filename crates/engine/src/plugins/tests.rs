@@ -7935,3 +7935,169 @@ async fn plugins_entry_with_context_stays_bound_to_published_snapshot_root_and_e
     assert!(root_b.expect("snapshot pin updated to root B").same_root(&pin_b));
     assert_eq!(epoch_b, 1, "snapshot epoch must advance atomically after authoritative rescan");
 }
+
+#[tokio::test]
+async fn plugins_rescan_discards_stale_epoch_grants_before_publishing_to_watchers() {
+    let f = fixture();
+    let plugins_dir = f.data.join("plugins");
+    // Own plugin requesting outside-sandbox permission (`messages.send`), signed at epoch 0.
+    write_plugin(
+        &plugins_dir,
+        "my-files",
+        serde_json::json!({ "name": "My Files", "permissions": ["messages.send"] }),
+        None,
+    );
+    let key = super::signing::load_or_create_key(&f.data).unwrap();
+    let _ = super::sign_folder(&plugins_dir.join("my-files"), &key).unwrap();
+    let _ = call(&f.plugins, methods::LIST_PLUGINS, serde_json::json!({})).await.unwrap();
+    let (entry0, _root0, epoch0) = f.plugins.entry_with_context("my-files").unwrap();
+    assert_eq!(epoch0, 0);
+    assert_ne!(entry0.item.status, super::status::Status::On);
+
+    // Record the epoch-0 consent decision (matching the state immediately after
+    // `DECIDE_PLUGIN`'s `try_update_state` commits, right before its trailing
+    // `self.rescan().await`).
+    let decision = entry0.facts().record(true);
+    {
+        let mut state = f.plugins.inner.state.lock().unwrap();
+        state.own.insert("my-files".into());
+        state.decisions.insert("my-files".into(), decision);
+        state.save(&plugins_dir).unwrap();
+    }
+
+    // Subscribe to WatchPlugins (`list_tx`) and record EVERY frame published
+    // while `rescan()` runs.
+    let mut rx = f.plugins.inner.list_tx.subscribe();
+    let _ = rx.borrow_and_update();
+    let saw_on = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let saw_on_watcher = saw_on.clone();
+    let watcher = tokio::spawn(async move {
+        while rx.changed().await.is_ok() {
+            let frame = rx.borrow_and_update().clone();
+            if frame["plugins"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|p| p["id"] == "my-files" && p["status"] == "on")
+            {
+                saw_on_watcher.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+    });
+
+    // Arm the one-shot hook right before `rescan_locked` takes `self.inner.snapshot`
+    // so `scan_blocking` builds an `On` entry under epoch 0, and BEFORE publication
+    // a concurrent key revocation advances the durable + live epoch to 1.
+    let data_dir = f.data.clone();
+    let inner = f.plugins.inner.clone();
+    *f.plugins
+        .inner
+        .publish_before_snapshot_lock_hook
+        .lock()
+        .unwrap() = Some(Box::new(move || {
+        let next = super::record_key_revocation_epoch(&data_dir).unwrap();
+        let _snap = inner.snapshot.lock().unwrap();
+        inner
+            .revocation_epoch
+            .fetch_max(next, std::sync::atomic::Ordering::SeqCst);
+    }));
+
+    // Run the post-consent `rescan()`: `rescan_locked` MUST discard the stale
+    // epoch-0 `Status::On` outcome before updating `snapshot` or notifying
+    // `list_tx`, then immediately re-scan under epoch 1 so watchers NEVER
+    // observe `Status::On` with revoked outside-sandbox grants.
+    f.plugins.rescan().await;
+    tokio::task::yield_now().await;
+    watcher.abort();
+
+    assert!(
+        !saw_on.load(std::sync::atomic::Ordering::SeqCst),
+        "watchers must NEVER receive a stale epoch-0 Status::On frame after revocation"
+    );
+    let published = item(&f.plugins, "my-files").await;
+    assert_ne!(
+        published["status"], "on",
+        "stale epoch-0 outside-sandbox grant must not survive post-revocation rescan: {published}"
+    );
+    assert!(
+        published.get("snapshot").is_none() || published["snapshot"].is_null(),
+        "revoked outside-sandbox plugin must not publish a snapshot: {published}"
+    );
+    let (_entry, _root, snap_epoch) = f.plugins.entry_with_context("my-files").unwrap();
+    assert_eq!(snap_epoch, 1, "published snapshot must reflect the post-revocation epoch");
+}
+
+#[test]
+fn plugins_dev_builtin_registration_aligns_release_checkout_opt_in_and_keeps_packaged_verified_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let checkout_builtins = dir.path().join("plugins-builtin");
+    std::fs::create_dir_all(&checkout_builtins).unwrap();
+    let fake_bundled = super::BundledInstallSpec {
+        resource_root: dir.path().join("pkg"),
+        builtins_dir: dir.path().join("pkg/plugins-builtin"),
+        os: "linux".into(),
+        engine_version: zeron_update::current_version().into(),
+    };
+
+    // 1. Release unpackaged engine WITHOUT opt-in refuses `dev: true`.
+    let allow_default_release = super::allow_dev_builtin_registration(false, None, None);
+    assert!(!allow_default_release);
+    assert!(
+        super::resolve_builtin_registration(
+            &checkout_builtins,
+            true,
+            allow_default_release,
+            "linux",
+            zeron_update::current_version(),
+            None,
+            None,
+            None,
+        )
+        .is_err()
+    );
+
+    // 2. Release unpackaged engine WITH explicit `ZERON_DEV_BUILTIN_PLUGINS=1`
+    //    opt-in accepts the checkout built-ins folder (matching non-beta release desktop).
+    let allow_release_dev = super::allow_dev_builtin_registration(false, Some("1"), None);
+    assert!(allow_release_dev);
+    let root = super::resolve_builtin_registration(
+        &checkout_builtins,
+        true,
+        allow_release_dev,
+        "linux",
+        zeron_update::current_version(),
+        None,
+        None,
+        None,
+    )
+    .expect("unpackaged release engine with explicit dev opt-in must accept checkout built-ins");
+    assert_eq!(root.dir, checkout_builtins);
+    assert!(root.packaged.is_none());
+
+    // 3. Packaged engine (`bundled_install.is_some()`) ALWAYS stays verified-only
+    //    even if `ZERON_DEV_BUILTIN_PLUGINS=1` is set (and even in debug builds).
+    assert!(!super::allow_dev_builtin_registration(
+        false,
+        Some("1"),
+        Some(&fake_bundled),
+    ));
+    assert!(!super::allow_dev_builtin_registration(
+        true,
+        Some("1"),
+        Some(&fake_bundled),
+    ));
+    assert!(
+        super::resolve_builtin_registration(
+            &checkout_builtins,
+            true,
+            true,
+            "linux",
+            zeron_update::current_version(),
+            Some(&fake_bundled),
+            None,
+            None,
+        )
+        .is_err(),
+        "packaged engine must unconditionally reject dev built-in registration"
+    );
+}

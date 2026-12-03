@@ -474,6 +474,22 @@ fn packaged_layout_matches_typed(
 ///   engines) must match the exact platform desktop package layout AND pass
 ///   strict `package-manifest.json` + SHA-256 digest + `engine_version`
 ///   verification.
+/// Environment opt-in that allows an unpackaged (non-bundled) engine built in
+/// release mode to register a development built-in plugins folder (`dev: true`).
+/// Packaged engines (`bundled_install.is_some()`) always remain verified-only.
+pub(crate) const DEV_BUILTIN_PLUGINS_ENV: &str = "ZERON_DEV_BUILTIN_PLUGINS";
+
+fn allow_dev_builtin_registration(
+    debug_or_test: bool,
+    env_opt_in: Option<&str>,
+    bundled_install: Option<&BundledInstallSpec>,
+) -> bool {
+    if bundled_install.is_some() {
+        return false;
+    }
+    debug_or_test || matches!(env_opt_in, Some("1" | "true" | "TRUE"))
+}
+
 fn resolve_builtin_registration(
     dir: &Path,
     dev_mode: bool,
@@ -488,7 +504,7 @@ fn resolve_builtin_registration(
         return Err("Zeron's own plugins: that isn't a real folder".into());
     }
     if dev_mode {
-        if !allow_dev {
+        if !allow_dev || bundled_install.is_some() {
             return Err("Zeron's own plugins: development folders aren't allowed in release builds".into());
         }
         return Ok(BuiltinRoot {
@@ -797,6 +813,14 @@ struct ScanOutcome {
     scanned_user_root: Option<snapshot::PinnedRoot>,
     /// Revocation epoch under which this scan's entries were authorized.
     revocation_epoch: u64,
+    /// Live device revocation epoch observed right before authorizing entries
+    /// in `scan_blocking`, re-checked under `snapshot` lock before publishing
+    /// so a concurrent key revocation can never publish stale outside-sandbox
+    /// grants to watchers.
+    live_epoch_at_scan: u64,
+    /// True when this scan already stripped outside-sandbox grants for a
+    /// pending or unreadable revocation state.
+    stripped_for_revocation: bool,
     /// True when the user plugins root changed mid-scan and this scan must be
     /// discarded without publishing entries, tools, or services.
     root_changed: bool,
@@ -850,6 +874,11 @@ struct Inner {
     /// write to deterministically test an external/concurrent key rotation.
     #[cfg(test)]
     auto_resign_before_write_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Test-only one-shot hook invoked in `rescan_locked` right before taking
+    /// `self.inner.snapshot` to deterministically exercise concurrent epoch
+    /// advances between `scan_blocking` and publication.
+    #[cfg(test)]
+    publish_before_snapshot_lock_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     account: Mutex<Option<AccountFn>>,
     links: Mutex<Option<Arc<zeron_rpc::LinkCache>>>,
     /// Serializes signing-key rotation/deletion against `auto_resign` manifest
@@ -1542,6 +1571,8 @@ impl Plugins {
                 set_off_before_update_hook: Mutex::new(None),
                 #[cfg(test)]
                 auto_resign_before_write_hook: Mutex::new(None),
+                #[cfg(test)]
+                publish_before_snapshot_lock_hook: Mutex::new(None),
                 account: Mutex::new(None),
                 links: Mutex::new(None),
                 resign_io: Mutex::new(()),
@@ -2354,15 +2385,21 @@ impl Plugins {
             let _resign_guard = lock(&self.inner.resign_io);
             match record_key_revocation_epoch(&self.inner.data_dir) {
                 Ok(epoch) => {
-                    self.inner
-                        .revocation_epoch
-                        .fetch_max(epoch, Ordering::SeqCst);
-                    self.inner
-                        .revocation_epoch_unreadable
-                        .store(false, Ordering::SeqCst);
-                    self.inner
-                        .revocation_write_pending
-                        .store(false, Ordering::SeqCst);
+                    // Synchronize the in-memory epoch advance with `snapshot`
+                    // publication so an in-flight scan built under an earlier
+                    // epoch can never publish stale grants after revocation.
+                    {
+                        let _snap = lock(&self.inner.snapshot);
+                        self.inner
+                            .revocation_epoch
+                            .fetch_max(epoch, Ordering::SeqCst);
+                        self.inner
+                            .revocation_epoch_unreadable
+                            .store(false, Ordering::SeqCst);
+                        self.inner
+                            .revocation_write_pending
+                            .store(false, Ordering::SeqCst);
+                    }
                     // Revoked already and revocation generation is now durable:
                     // nothing to revoke on the edge, just never sign with the
                     // old key again.
@@ -2378,9 +2415,12 @@ impl Plugins {
                 %error,
                 "plugins: couldn't durably record key revocation generation; keeping old key until retry"
             );
-            self.inner
-                .revocation_write_pending
-                .store(true, Ordering::SeqCst);
+            {
+                let _snap = lock(&self.inner.snapshot);
+                self.inner
+                    .revocation_write_pending
+                    .store(true, Ordering::SeqCst);
+            }
             let this = self.clone();
             let _ = tokio::task::spawn_blocking(move || {
                 this.strip_in_memory_outside_sandbox();
@@ -2634,6 +2674,8 @@ impl Plugins {
                 retry_epoch_before,
                 scanned_user_root: None,
                 revocation_epoch: 0,
+                live_epoch_at_scan: 0,
+                stripped_for_revocation: false,
                 root_changed: true,
             };
         }
@@ -2641,10 +2683,16 @@ impl Plugins {
             self.inner.state_unreadable.load(Ordering::SeqCst) || pruned_user.state_indeterminate;
 
         let mut state = pruned_user.state;
-        let scanned_revocation_epoch = state
-            .revocation_epoch
-            .min(self.inner.revocation_epoch.load(Ordering::SeqCst));
-        if self.state_needs_revocation_reset(&state) {
+        let live_epoch_at_scan = self.inner.revocation_epoch.load(Ordering::SeqCst);
+        let pending_reset_at_scan = self
+            .inner
+            .revocation_epoch_unreadable
+            .load(Ordering::SeqCst)
+            || self.inner.revocation_write_pending.load(Ordering::SeqCst);
+        let scanned_revocation_epoch = state.revocation_epoch.min(live_epoch_at_scan);
+        let stripped_for_revocation =
+            pending_reset_at_scan || state.revocation_epoch < live_epoch_at_scan;
+        if stripped_for_revocation {
             strip_own_outside_sandbox(&mut state);
         }
         if state_unreadable {
@@ -3041,6 +3089,8 @@ impl Plugins {
                 retry_epoch_before,
                 scanned_user_root: None,
                 revocation_epoch: 0,
+                live_epoch_at_scan: 0,
+                stripped_for_revocation: false,
                 root_changed: true,
             };
         }
@@ -3124,6 +3174,8 @@ impl Plugins {
                 retry_epoch_before,
                 scanned_user_root: None,
                 revocation_epoch: 0,
+                live_epoch_at_scan: 0,
+                stripped_for_revocation: false,
                 root_changed: true,
             };
         }
@@ -3161,6 +3213,8 @@ impl Plugins {
             retry_epoch_before,
             scanned_user_root,
             revocation_epoch: scanned_revocation_epoch,
+            live_epoch_at_scan,
+            stripped_for_revocation,
             root_changed: false,
         }
     }
@@ -3195,6 +3249,7 @@ impl Plugins {
     fn sync_revocation_epoch_from_disk(&self) -> bool {
         match read_revocation_epoch(&self.inner.data_dir) {
             Ok(disk_epoch) => {
+                let _snap = lock(&self.inner.snapshot);
                 self.inner
                     .revocation_epoch_unreadable
                     .store(false, Ordering::SeqCst);
@@ -3216,6 +3271,7 @@ impl Plugins {
                     error = %err,
                     "plugins: couldn't read signing-key revocation generation; failing closed"
                 );
+                let _snap = lock(&self.inner.snapshot);
                 self.inner
                     .revocation_epoch_unreadable
                     .store(true, Ordering::SeqCst);
@@ -3986,10 +4042,10 @@ impl Plugins {
     }
 
     async fn rescan_locked(&self, _guard: &tokio::sync::MutexGuard<'_, ()>) {
-        let mut published_outcome: Option<(ScanOutcome, Option<snapshot::RootPin>)> = None;
+        let mut published_outcome: Option<ScanOutcome> = None;
         for attempt in 0..2 {
             let this = self.clone();
-            let Ok(outcome) = tokio::task::spawn_blocking(move || this.scan_blocking()).await
+            let Ok(mut outcome) = tokio::task::spawn_blocking(move || this.scan_blocking()).await
             else {
                 return;
             };
@@ -4035,39 +4091,70 @@ impl Plugins {
                 self.kick(Kick::Rescan);
                 return;
             }
-            published_outcome = Some((outcome, matched_user_pin));
+            #[cfg(test)]
+            if let Some(hook) = lock(&self.inner.publish_before_snapshot_lock_hook).take() {
+                hook();
+            }
+            // Serialize scan publication against concurrent signing-key
+            // revocation epoch advances: if the live revocation epoch advanced
+            // (or entered a pending/unreadable reset state) after this scan
+            // authorized entries, discard it before updating `snapshot` or
+            // notifying watchers so revoked grants are never published.
+            let stale_revocation = {
+                let mut snap = lock(&self.inner.snapshot);
+                let live_epoch_now = self.inner.revocation_epoch.load(Ordering::SeqCst);
+                let pending_reset_now = self
+                    .inner
+                    .revocation_epoch_unreadable
+                    .load(Ordering::SeqCst)
+                    || self.inner.revocation_write_pending.load(Ordering::SeqCst);
+                let revocation_advanced = live_epoch_now > outcome.live_epoch_at_scan
+                    || (!outcome.stripped_for_revocation && pending_reset_now);
+                if revocation_advanced {
+                    true
+                } else {
+                    let changed = snap.revision == 0
+                        || snap.roots_ready != outcome.roots_ready
+                        || snap.builtin_integrity_failed != outcome.builtin_integrity_failed
+                        || snap.state_unreadable != outcome.state_unreadable
+                        || snap.entries.len() != outcome.entries.len()
+                        || snap.entries.iter().zip(&outcome.entries).any(|(a, b)| {
+                            serde_json::to_value(&a.item).ok() != serde_json::to_value(&b.item).ok()
+                        });
+                    if changed {
+                        snap.revision += 1;
+                    }
+                    snap.entries = std::mem::take(&mut outcome.entries);
+                    if outcome.scanned_user_root.is_some() || outcome.roots_ready.0 {
+                        snap.user_root_pin = matched_user_pin;
+                    }
+                    snap.revocation_epoch = outcome.revocation_epoch;
+                    snap.roots_ready = outcome.roots_ready;
+                    snap.builtin_integrity_failed = outcome.builtin_integrity_failed;
+                    snap.state_unreadable = outcome.state_unreadable;
+                    self.inner.scanned.store(true, Ordering::SeqCst);
+                    // Publish under the same `snapshot` lock so concurrent key
+                    // notices and rescans can never overwrite a newer revision
+                    // in `list_tx`.
+                    self.publish_list_locked(&snap);
+                    false
+                }
+            };
+            if stale_revocation {
+                if attempt == 0 {
+                    continue;
+                }
+                self.schedule_transient_retry();
+                self.kick(Kick::Rescan);
+                return;
+            }
+            published_outcome = Some(outcome);
             break;
         }
-        let Some((outcome, matched_user_pin)) = published_outcome else {
+        let Some(outcome) = published_outcome else {
             self.schedule_transient_retry();
             return;
         };
-        {
-            let mut snap = lock(&self.inner.snapshot);
-            let changed = snap.revision == 0
-                || snap.roots_ready != outcome.roots_ready
-                || snap.builtin_integrity_failed != outcome.builtin_integrity_failed
-                || snap.state_unreadable != outcome.state_unreadable
-                || snap.entries.len() != outcome.entries.len()
-                || snap.entries.iter().zip(&outcome.entries).any(|(a, b)| {
-                    serde_json::to_value(&a.item).ok() != serde_json::to_value(&b.item).ok()
-                });
-            if changed {
-                snap.revision += 1;
-            }
-            snap.entries = outcome.entries;
-            if outcome.scanned_user_root.is_some() || outcome.roots_ready.0 {
-                snap.user_root_pin = matched_user_pin;
-            }
-            snap.revocation_epoch = outcome.revocation_epoch;
-            snap.roots_ready = outcome.roots_ready;
-            snap.builtin_integrity_failed = outcome.builtin_integrity_failed;
-            snap.state_unreadable = outcome.state_unreadable;
-            self.inner.scanned.store(true, Ordering::SeqCst);
-            // Publish under the same `snapshot` lock so concurrent key notices
-            // and rescans can never overwrite a newer revision in `list_tx`.
-            self.publish_list_locked(&snap);
-        }
         self.publish_tools();
         self.sync_services();
         self.spawn_lookups(outcome.owed);
@@ -5000,11 +5087,17 @@ impl Plugins {
                     .and_then(|r| r.packaged.clone());
                 let had_existing_packaged = existing_packaged.is_some();
                 let dev = p.dev;
+                let dev_env = std::env::var(DEV_BUILTIN_PLUGINS_ENV).ok();
                 let resolved = tokio::task::spawn_blocking(move || {
+                    let allow_dev = allow_dev_builtin_registration(
+                        cfg!(any(debug_assertions, test)),
+                        dev_env.as_deref(),
+                        bundled_install.as_ref(),
+                    );
                     resolve_builtin_registration(
                         &dir,
                         dev,
-                        cfg!(any(debug_assertions, test)),
+                        allow_dev,
                         std::env::consts::OS,
                         zeron_update::current_version(),
                         bundled_install.as_ref(),
