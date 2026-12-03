@@ -469,8 +469,10 @@ impl EngineCore {
         plugins.start();
         // One switch for all of orchestration: the Orchestrators plugin
         // (account-wide, off unless turned on), read by every gate.
-        let orchestrating =
-            orchestration::OrchestrationSwitch::from_watch(plugins.watch(orchestration::switch::PLUGIN_ID));
+        let orchestrating = orchestration::OrchestrationSwitch::from_state_watch(
+            plugins.watch(orchestration::switch::PLUGIN_ID),
+            plugins.watch_state(orchestration::switch::PLUGIN_ID),
+        );
         sessions.set_orchestration(orchestrating.clone());
         doc_host.set_orchestration(orchestrating.clone());
         let orchestration = orchestration::Orchestration::with_switch(workspace.clone(), orchestrating);

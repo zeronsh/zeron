@@ -37,16 +37,15 @@ impl Inner {
         };
         tracing::info!(chat = %chat_id, until = ?limit.until, window = ?limit.window,
             attempt = limit.attempt, "usage limit stopped the turn");
-        self.journal.note_limited(
-            chat_id,
-            &LimitMark { chat_id: chat_id.to_owned(), limit: limit.clone(), resumed_at: None },
-        );
+        // The journal mark is written inside `update_status` under `statuses`,
+        // serialized with the row transition and any concurrent limit updates.
         self.update_status(chat_id, SessionStatus::Errored, false, completed_turn, outcome, Some(limit));
     }
 
     /// Change `chat_id`'s limit in place, publishing and storing the row like
     /// any transition when it changed (and its mark beside the journal:
-    /// `resumed_at` with it). The limit after; `None` without a row.
+    /// `resumed_at` with it). Leaves the journal untouched when unchanged.
+    /// The limit after; `None` without a row.
     pub(super) fn update_limited(
         &self,
         chat_id: &str,
@@ -59,15 +58,15 @@ impl Inner {
             let before = entry.limited.clone();
             change(&mut entry.limited);
             let after = entry.limited.clone();
+            if after == before {
+                return Some(after);
+            }
             match &after {
                 Some(limit) => self.journal.note_limited(
                     chat_id,
                     &LimitMark { chat_id: chat_id.to_owned(), limit: limit.clone(), resumed_at },
                 ),
                 None => self.journal.clear_limited(chat_id),
-            }
-            if after == before {
-                return Some(after);
             }
             entry.updated_at = Utc::now();
             let session = entry.clone();
@@ -153,6 +152,62 @@ impl SessionsEngine {
             },
         );
         true
+    }
+
+    /// Atomically install `switched` (and optionally a freshly discovered
+    /// `until`) on `chat_id` only if the row is still idle and waiting on the
+    /// exact limit generation `since`. Returns `true` when installed.
+    pub(crate) fn install_limit_switch(
+        &self,
+        chat_id: &str,
+        since: chrono::DateTime<Utc>,
+        switched: zeron_proto::usage_limit::SwitchedAccount,
+        until: Option<chrono::DateTime<Utc>>,
+    ) -> bool {
+        let session = {
+            let mut statuses = lock(&self.inner.statuses);
+            let Some(entry) = statuses.get_mut(chat_id) else {
+                return false;
+            };
+            if is_active(entry) {
+                return false;
+            }
+            let Some(limit) = entry
+                .limited
+                .as_mut()
+                .filter(|l| l.waiting() && l.since == since)
+            else {
+                return false;
+            };
+            if limit.until.is_none() && until.is_some() {
+                limit.until = until;
+            }
+            limit.switched_to = Some(switched);
+            let after = limit.clone();
+            self.inner.journal.note_limited(
+                chat_id,
+                &LimitMark { chat_id: chat_id.to_owned(), limit: after, resumed_at: None },
+            );
+            entry.updated_at = Utc::now();
+            let session = entry.clone();
+            let mut list: Vec<Session> = statuses.values().cloned().collect();
+            list.sort_by(|a, b| a.chat_id.cmp(&b.chat_id));
+            self.inner.sessions_tx.send_replace(list);
+            session
+        };
+        if self.inner.activity_tx.get().is_none()
+            && let Some(ws) = self.inner.workspace()
+        {
+            ws.record_session(&session);
+        }
+        true
+    }
+
+    /// Write a limit mark directly for tests that arm a waiting row via `restore_limited`.
+    #[cfg(test)]
+    pub(crate) fn note_limit_mark_for_test(&self, mark: &LimitMark) {
+        let _statuses = lock(&self.inner.statuses);
+        self.inner.journal.note_limited(&mark.chat_id, mark);
     }
 
     /// Change `chat_id`'s limit in place (see [`Inner::update_limited`]).

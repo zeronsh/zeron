@@ -48,30 +48,50 @@ pub(crate) fn capabilities(mut capabilities: Vec<String>, on: bool) -> Vec<Strin
 }
 
 /// Whether Orchestrators is on, now and on every change. Cheap to clone.
+///
+/// Tracks `(on, disable_gen)` when backed by [`Self::from_state_watch`] so a
+/// quick `on -> off -> on` flip before readers poll still closes open streams
+/// and retires the previous run.
 #[derive(Clone, Debug)]
 pub struct OrchestrationSwitch {
     rx: watch::Receiver<bool>,
+    state_rx: Option<watch::Receiver<(bool, u64)>>,
 }
 
 impl OrchestrationSwitch {
     /// Following `rx` (the plugin's `Plugins::watch`).
     pub fn from_watch(rx: watch::Receiver<bool>) -> Self {
-        Self { rx }
+        Self { rx, state_rx: None }
+    }
+
+    /// Following both `rx` (`Plugins::watch`) and `state_rx`
+    /// (`Plugins::watch_state`, carrying a monotonic `disable_gen`).
+    pub fn from_state_watch(rx: watch::Receiver<bool>, state_rx: watch::Receiver<(bool, u64)>) -> Self {
+        Self { rx, state_rx: Some(state_rx) }
     }
 
     /// One that never changes (a bare assembly: off).
     pub fn fixed(on: bool) -> Self {
         let (_tx, rx) = watch::channel(on);
-        Self { rx }
+        let (_stx, state_rx) = watch::channel((on, 0));
+        Self { rx, state_rx: Some(state_rx) }
     }
 
     pub fn is_on(&self) -> bool {
-        *self.rx.borrow()
+        match &self.state_rx {
+            Some(rx) => rx.borrow().0,
+            None => *self.rx.borrow(),
+        }
     }
 
     /// Told every time it changes.
     pub fn watch(&self) -> watch::Receiver<bool> {
         self.rx.clone()
+    }
+
+    /// `(on, disable_gen)` whenever backed by [`Self::from_state_watch`].
+    pub(crate) fn watch_state(&self) -> Option<watch::Receiver<(bool, u64)>> {
+        self.state_rx.clone()
     }
 }
 

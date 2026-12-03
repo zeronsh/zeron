@@ -81,7 +81,7 @@ fn limit(since: DateTime<Utc>, until: Option<DateTime<Utc>>) -> SessionLimit {
 fn limited(core: &crate::EngineCore, chat: &str, limit: SessionLimit) {
     let mark = LimitMark { chat_id: chat.into(), limit, resumed_at: None };
     assert!(core.sessions.restore_limited(&mark));
-    core.sessions.update_limited(chat, |_| {}, None);
+    core.sessions.note_limit_mark_for_test(&mark);
 }
 
 /// How many times `chat` was sent the resume.
@@ -473,5 +473,27 @@ async fn a_stale_scheduled_resume_does_not_fire_or_mark_a_newer_limit_generation
     );
     assert!(rpc.limits_pass(&mut book, t).await.is_empty());
     assert_eq!(resumes_sent(&core, "gen-chat"), 0);
+
+    // An unchanged `update_limited` on an empty row must not clear a journal mark.
+    core.sessions.update_limited("gen-chat", |l| *l = None, None);
+    let fresh_mark = LimitMark {
+        chat_id: "gen-chat".into(),
+        limit: limit(t, Some(t + TimeDelta::hours(1))),
+        resumed_at: None,
+    };
+    core.sessions.note_limit_mark_for_test(&fresh_mark);
+    core.sessions.update_limited(
+        "gen-chat",
+        |l| {
+            if l.as_ref().is_some_and(|l| l.since == old_since) {
+                *l = None;
+            }
+        },
+        None,
+    );
+    assert!(
+        core.sessions.limit_marks().iter().any(|m| m.chat_id == "gen-chat"),
+        "rejected/unchanged update_limited must leave the journal mark alone"
+    );
     core.shutdown().await;
 }

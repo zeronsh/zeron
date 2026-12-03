@@ -310,12 +310,24 @@ impl Orchestration {
     }
 
     /// `stream` until Orchestrators goes off (a window watching it then
-    /// sees it end; nothing more is sent). Empty while it's off.
+    /// sees it end; nothing more is sent). Empty while it's off, and also
+    /// closes if a quick `on -> off -> on` flip bumped `disable_gen` before
+    /// the waiter was polled.
     pub(crate) fn until_off<T: Send + 'static>(
         &self,
         stream: futures::stream::BoxStream<'static, T>,
     ) -> futures::stream::BoxStream<'static, T> {
         use futures::StreamExt;
+        if let Some(mut state) = self.inner.switch.watch_state() {
+            let (on, open_epoch) = *state.borrow();
+            let off = async move {
+                if !on {
+                    return;
+                }
+                let _ = state.wait_for(|&(on, epoch)| !on || epoch != open_epoch).await;
+            };
+            return stream.take_until(off).boxed();
+        }
         let mut on = self.inner.switch.watch();
         let off = async move {
             let _ = on.wait_for(|on| !*on).await;
@@ -334,8 +346,11 @@ impl Orchestration {
             *run = Some(tokio_util::sync::CancellationToken::new());
         }
         tracing::info!("orchestration: on");
+        // Subscribe to rows BEFORE seeding `state_tx` so no write committed
+        // between seed and the coalescer's first poll can be missed.
+        let rows = self.inner.workspace.watch_orchestration_rows();
         self.inner.state_tx.send_replace(self.inner.workspace.orchestration_state());
-        self.spawn(coalesce(self.inner.workspace.watch_orchestration_rows(), self.inner.state_tx.clone()));
+        self.spawn(coalesce(rows, self.inner.state_tx.clone()));
         wake::start(self.clone());
         watchers::start(self.clone());
         progress::start(self.clone());
@@ -542,8 +557,35 @@ impl Orchestration {
         if self.inner.following.swap(true, std::sync::atomic::Ordering::AcqRel) {
             return;
         }
-        let mut on = self.inner.switch.watch();
         let orch = Arc::downgrade(&self.inner);
+        if let Some(mut state) = self.inner.switch.watch_state() {
+            let (initial_on, mut last_epoch) = *state.borrow_and_update();
+            // (Settled now, so an engine starting with it on is running when
+            // this returns.)
+            if initial_on {
+                self.start_run();
+            } else {
+                self.set_capabilities(false);
+            }
+            tokio::spawn(async move {
+                while state.changed().await.is_ok() {
+                    let Some(inner) = orch.upgrade() else { break };
+                    let orch = Orchestration { inner };
+                    let (on, epoch) = *state.borrow_and_update();
+                    if epoch != last_epoch {
+                        last_epoch = epoch;
+                        orch.stop_run();
+                    }
+                    if on {
+                        orch.start_run();
+                    } else {
+                        orch.stop_run();
+                    }
+                }
+            });
+            return;
+        }
+        let mut on = self.inner.switch.watch();
         // (Settled now, so an engine starting with it on is running when
         // this returns.)
         if *on.borrow_and_update() {
@@ -570,14 +612,12 @@ impl Orchestration {
 }
 
 /// The coalescer: `rows` into `tx`, at most every [`PUBLISH_EVERY`].
+/// Reconciles the current `rows` value on first poll before awaiting changes so
+/// a write made after subscribing and before first poll is never discarded.
 async fn coalesce(mut rows: watch::Receiver<OrchestrationState>, tx: watch::Sender<OrchestrationState>) {
-    rows.mark_unchanged();
     loop {
-        if rows.changed().await.is_err() {
-            break;
-        }
         let next = rows.borrow_and_update().clone();
-        tx.send_if_modified(|current| {
+        let published = tx.send_if_modified(|current| {
             if *current == next {
                 false
             } else {
@@ -585,7 +625,12 @@ async fn coalesce(mut rows: watch::Receiver<OrchestrationState>, tx: watch::Send
                 true
             }
         });
-        tokio::time::sleep(PUBLISH_EVERY).await;
+        if published {
+            tokio::time::sleep(PUBLISH_EVERY).await;
+        }
+        if rows.changed().await.is_err() {
+            break;
+        }
     }
 }
 
@@ -893,5 +938,66 @@ mod frames_stream_tests {
         let again = frames.next().await.unwrap();
         assert_eq!(again["frame"], "snapshot");
         assert_eq!(again["version"], 2);
+    }
+
+    #[tokio::test]
+    async fn coalesce_publishes_a_write_made_before_its_first_poll() {
+        let initial = state(&[("o1", "one")]);
+        let updated = state(&[("o1", "one"), ("o2", "two")]);
+        let (rows_tx, rows_rx) = watch::channel(initial.clone());
+        let (state_tx, mut sub) = watch::channel(initial);
+        sub.mark_unchanged();
+
+        // Commit a write AFTER subscribing to `rows_rx` and BEFORE `coalesce` is polled.
+        rows_tx.send_replace(updated.clone());
+        let task = tokio::spawn(super::coalesce(rows_rx, state_tx));
+
+        tokio::time::timeout(Duration::from_secs(2), sub.changed())
+            .await
+            .expect("initial pre-poll write must be published, not discarded")
+            .unwrap();
+        assert_eq!(*sub.borrow_and_update(), updated);
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn a_quick_disable_and_reenable_closes_open_streams_and_bumps_disable_gen() {
+        let (bool_tx, bool_rx) = watch::channel(true);
+        let (state_tx, state_rx) = watch::channel((true, 0u64));
+        let sw = super::switch::OrchestrationSwitch::from_state_watch(bool_rx, state_rx);
+        let temp = tempfile::tempdir().unwrap();
+        let core = crate::EngineCore::assemble_with_profile(
+            crate::EngineProfile::local(temp.path()).unwrap(),
+            std::sync::Arc::new(crate::registry::HarnessRegistry::new()),
+            zeron_proto::HarnessId::Codex,
+            None,
+        )
+        .unwrap();
+        let orch = super::Orchestration::with_switch(core.workspace.clone(), sw);
+        let rpc = core.rpc_service();
+        orch.attach_rpc(&rpc);
+        let first_run = super::lock(&orch.inner.run).clone().expect("initial run started");
+
+        let pending = futures::stream::pending::<u8>().boxed();
+        let mut stream = orch.until_off(pending);
+
+        // Toggle on -> off -> on synchronously before `stream` or the follower
+        // is polled: `bool_tx` ends on `true`, while `disable_gen` bumped 0 -> 1.
+        bool_tx.send_replace(false);
+        state_tx.send_replace((false, 1));
+        bool_tx.send_replace(true);
+        state_tx.send_replace((true, 1));
+
+        let ended = tokio::time::timeout(Duration::from_secs(1), stream.next())
+            .await
+            .expect("open stream must close across a quick disable/re-enable cycle");
+        assert_eq!(ended, None);
+
+        // The switch follower must also cancel the old run and install a new one.
+        tokio::time::timeout(Duration::from_secs(2), first_run.cancelled())
+            .await
+            .expect("old run must be cancelled across a quick disable/re-enable cycle");
+        assert!(super::lock(&orch.inner.run).is_some(), "fresh run started after re-enable");
+        core.shutdown().await;
     }
 }

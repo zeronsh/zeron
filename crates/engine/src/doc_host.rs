@@ -579,7 +579,7 @@ pub struct ChatDocHandle {
     queue_tx: watch::Sender<Vec<QueuedMessage>>,
     changes: watch::Receiver<u64>,
     drain_lock: tokio::sync::Mutex<()>,
-    command_drain_lock: tokio::sync::Mutex<()>,
+    command_drain_lock: Arc<tokio::sync::Mutex<()>>,
     steered_rows: Mutex<Vec<String>>,
     held_sends: Mutex<HashMap<String, zeron_proto::RunRequest>>,
     injected_pending: Mutex<HashMap<String, zeron_doc::Injected>>,
@@ -1946,7 +1946,7 @@ impl DocHost {
             queue_tx,
             changes: changed_rx.clone(),
             drain_lock: tokio::sync::Mutex::new(()),
-            command_drain_lock: tokio::sync::Mutex::new(()),
+            command_drain_lock: Arc::new(tokio::sync::Mutex::new(())),
             steered_rows: Mutex::new(Vec::new()),
             held_sends: Mutex::new(HashMap::new()),
             injected_pending: Mutex::new(HashMap::new()),
@@ -3728,6 +3728,35 @@ impl DocHost {
     pub(crate) fn mark_sent_by(&self, chat_id: &str, id: &str, by: serde_json::Value) -> Result<(), EngineError> {
         self.open(chat_id)?.doc.mark_sent_by(id, by)?;
         Ok(())
+    }
+
+    pub(crate) async fn lock_command_admission(
+        &self,
+        chat_id: &str,
+    ) -> Result<tokio::sync::OwnedMutexGuard<()>, EngineError> {
+        let handle = self.open(chat_id)?;
+        Ok(handle.command_drain_lock.clone().lock_owned().await)
+    }
+
+    pub(crate) fn has_pending_prompt(&self, chat_id: &str) -> bool {
+        let Ok(handle) = self.open(chat_id) else {
+            return false;
+        };
+        if handle
+            .doc
+            .read_queue()
+            .is_ok_and(|items| !items.is_empty())
+        {
+            return true;
+        }
+        handle.doc.read_commands().is_ok_and(|commands| {
+            commands.iter().any(|c| {
+                matches!(
+                    c.payload,
+                    SessionCommandPayload::Run { .. } | SessionCommandPayload::Steer { .. }
+                ) && !self.inner.store.is_processed(&c.id).unwrap_or(false)
+            })
+        })
     }
 
     pub fn queue_command_with_transfers(

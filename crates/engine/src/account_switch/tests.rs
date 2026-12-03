@@ -107,6 +107,12 @@ fn limit(e: &Engine, until_in: Duration) -> SessionLimit {
     }
 }
 
+fn arm_limit(e: &Engine, chat: &str, l: &SessionLimit) {
+    let mark = crate::run_journal::LimitMark { chat_id: chat.into(), limit: l.clone(), resumed_at: None };
+    assert!(e.core.sessions.restore_limited(&mark));
+    e.core.sessions.note_limit_mark_for_test(&mark);
+}
+
 const ON: LimitPolicy = LimitPolicy { switch_account: true, switch_harness: false };
 
 /// What the engine sent `chat` (runs, steers and queued rows), with what it
@@ -147,7 +153,9 @@ async fn off_by_default_and_never_for_a_standalone_chat() {
 async fn a_crew_thread_follows_its_orchestrator_onto_the_account_with_the_most_quota() {
     let e = engine().await;
     let (_, worker) = crew(&e, ON).await;
-    let switched = e.rpc.switch_account_for_limit(worker, &limit(&e, Duration::hours(1))).await.expect("switched");
+    let lim = limit(&e, Duration::hours(1));
+    arm_limit(&e, worker, &lim);
+    let switched = e.rpc.switch_account_for_limit(worker, &lim).await.expect("switched");
     // Never A (limited), never C (full); B over D (more headroom).
     assert_eq!((switched.account_slot.as_str(), switched.account_label.as_str()), (e.b.as_str(), "b@example.com"));
     assert_eq!((switched.harness, switched.model), (None, None));
@@ -179,7 +187,9 @@ async fn an_orchestrator_follows_its_own_setting_and_waits_with_nothing_left() {
     assert_eq!(e.rpc.switch_account_for_limit("boss", &limit(&e, Duration::hours(1))).await, None);
     // D's window reset meanwhile: it goes there.
     usage(&e.accounts, HarnessId::ClaudeCode, "acct-d", vec![window(1.0, -1_000)], 0);
-    let switched = e.rpc.switch_account_for_limit("boss", &limit(&e, Duration::hours(1))).await.unwrap();
+    let lim = limit(&e, Duration::hours(1));
+    arm_limit(&e, "boss", &lim);
+    let switched = e.rpc.switch_account_for_limit("boss", &lim).await.unwrap();
     assert_eq!(switched.account_label, "d@example.com");
 }
 
@@ -188,6 +198,7 @@ async fn the_switch_back_waits_for_the_reset_and_a_turn_boundary() {
     let e = engine().await;
     let (_, worker) = crew(&e, ON).await;
     let limit = limit(&e, Duration::hours(1));
+    arm_limit(&e, worker, &limit);
     e.rpc.switch_account_for_limit(worker, &limit).await.unwrap();
     // Before the reset: stays on B.
     assert!(!e.rpc.switch_back_after_reset(worker, &limit).await);
@@ -230,4 +241,69 @@ async fn on_limit_rides_update_orchestrator_and_is_kept() {
     // Off again.
     set_policy(&e.core, &orchestrator, LimitPolicy::default()).await;
     assert_eq!(e.core.orchestration.orchestrator(&orchestrator).unwrap().crew.on_limit, LimitPolicy::default());
+}
+
+#[tokio::test]
+async fn switch_aborts_if_orchestrators_off_or_limit_superseded_or_turn_active() {
+    let e = engine().await;
+    let (_, worker) = crew(&e, ON).await;
+    let lim = limit(&e, Duration::hours(1));
+
+    // Stale generation (no live waiting limit): refuses without writing pin or sending continuation.
+    assert_eq!(e.rpc.switch_account_for_limit(worker, &lim).await, None);
+    assert!(e.accounts.limit_switch(worker).is_none());
+    assert!(sent(&e.core, worker).is_empty());
+
+    // Arm the live limit, then mark a turn active: refuses without side effects.
+    arm_limit(&e, worker, &lim);
+    e.core.sessions.set_status_for_test(worker, SessionStatus::Working);
+    assert_eq!(e.rpc.switch_account_for_limit(worker, &lim).await, None);
+    assert!(e.accounts.limit_switch(worker).is_none());
+    assert!(sent(&e.core, worker).is_empty());
+
+    // Idle again, but Orchestrators turned off: refuses without side effects.
+    e.core.sessions.set_status_for_test(worker, SessionStatus::Idle);
+    e.core.set_orchestrators(false).await;
+    assert_eq!(e.rpc.switch_account_for_limit(worker, &lim).await, None);
+    assert!(e.accounts.limit_switch(worker).is_none());
+    assert!(sent(&e.core, worker).is_empty());
+}
+
+#[tokio::test]
+async fn unknown_reset_requires_recovery_signal_and_switches_back_once_fresh_probe_recovers() {
+    let e = engine().await;
+    let (_, worker) = crew(&e, ON).await;
+
+    // Original account with no usage windows and no reset timestamp: no recovery signal, refuses fallback.
+    usage(&e.accounts, HarnessId::ClaudeCode, "acct-a", vec![], 0);
+    let unknown = SessionLimit { until: None, ..limit(&e, Duration::hours(1)) };
+    arm_limit(&e, worker, &unknown);
+    assert_eq!(e.rpc.switch_account_for_limit(worker, &unknown).await, None);
+    assert!(e.accounts.limit_switch(worker).is_none());
+
+    // Original account has usage windows (currently exhausted, resets_at unknown): switch succeeds.
+    usage(
+        &e.accounts,
+        HarnessId::ClaudeCode,
+        "acct-a",
+        vec![zeron_proto::AgentUsageWindow {
+            label: "5h".into(),
+            used_fraction: 1.0,
+            resets_at: None,
+        }],
+        0,
+    );
+    let switched = e.rpc.switch_account_for_limit(worker, &unknown).await.expect("switched with probe recovery");
+    assert_eq!(switched.account_label, "b@example.com");
+
+    // Still exhausted with unknown reset: stays on B.
+    e.core.sessions.set_status_for_test(worker, SessionStatus::Idle);
+    assert!(!e.rpc.switch_back_after_reset(worker, &unknown).await);
+    assert_eq!(token(&e.accounts, worker).await.as_deref(), Some("at-b"));
+
+    // Fresh probe confirms original account recovered: switches back cleanly even with until == None.
+    usage(&e.accounts, HarnessId::ClaudeCode, "acct-a", vec![window(0.1, 3_600_000)], 0);
+    assert!(e.rpc.switch_back_after_reset(worker, &unknown).await);
+    assert_eq!(token(&e.accounts, worker).await, None);
+    assert!(e.accounts.limit_switch(worker).is_none());
 }

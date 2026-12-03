@@ -161,7 +161,7 @@ pub(crate) fn sees(event: &CommEvent, state: &OrchestrationState, chat: Option<&
             .crew
             .iter()
             .filter(|m| m.orchestrator_id == id && !m.released)
-            .any(|m| touches(&m.chat_id)),
+            .any(|m| touches(&m.chat_id) && event.at >= m.joined_at),
         Seen::BrainDump(_) => event.kind == CommKind::Route,
         _ => false,
     }
@@ -534,12 +534,14 @@ mod tests {
             serde_json::from_value(stream_plain.next().await.expect("initial plain state")).unwrap();
         assert!(first_plain.items.is_empty());
 
-        // Before release: orch_a sees comms involving crew-1.
+        // Before release: orch_a sees comms involving crew-1 (including a private report to orch_a).
         core.orchestration.comms().say(CommKind::Message, "crew-1", "external", "before release");
+        core.orchestration.comms().say(CommKind::Report, "crew-1", &orch_a, "private report to A");
         let before_frame: Vec<CommEvent> =
             serde_json::from_value(tokio::time::timeout(Duration::from_secs(2), comms_a.next()).await.unwrap().unwrap())
                 .unwrap();
         assert!(before_frame.iter().any(|e| e.summary == "before release"));
+        assert!(before_frame.iter().any(|e| e.summary == "private report to A"));
 
         // Release crew-1 from orch_a and attach it to orch_b while orch_a's
         // subscription remains open.
@@ -551,6 +553,26 @@ mod tests {
         assert!(
             tokio::time::timeout(Duration::from_millis(200), comms_a.next()).await.is_err(),
             "former orchestrator must not receive comms for a released crew thread"
+        );
+
+        // Opening orch_b's WatchComms AFTER transfer must exclude crew-1's
+        // pre-transfer comms ("before release" and "private report to A"),
+        // while keeping post-transfer comms ("after release").
+        let mut comms_b = core.orchestration.scoped_comms(Some(orch_b.clone()));
+        let backlog_b: Vec<CommEvent> = serde_json::from_value(
+            tokio::time::timeout(Duration::from_secs(2), comms_b.next())
+                .await
+                .expect("initial backlog for orch_b")
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(
+            !backlog_b.iter().any(|e| e.summary == "before release" || e.summary == "private report to A"),
+            "receiving orchestrator backlog must not include pre-transfer crew comms"
+        );
+        assert!(
+            backlog_b.iter().any(|e| e.summary == "after release"),
+            "receiving orchestrator backlog must include post-transfer comms"
         );
 
         // Private board activity and orchestrator pause must emit NO frame to plain-1.

@@ -298,6 +298,17 @@ impl EngineRpc {
                     continue;
                 }
                 limit = complete(limit, snapshot.as_ref(), now);
+                let since = limit.since;
+                let completed = limit.clone();
+                self.sessions_ref().update_limited(
+                    chat,
+                    |l| {
+                        if l.as_ref().is_some_and(|l| l.since == since && l.waiting()) {
+                            *l = Some(completed);
+                        }
+                    },
+                    None,
+                );
                 if limit.waiting()
                     && self.on_limit_policy(chat).switch_account
                     && let Some(to) = self.limit_switch(chat, &limit).await
@@ -305,17 +316,6 @@ impl EngineRpc {
                     tracing::info!(chat, to = %to.account_slot, "usage limit: continues on another account");
                     limit.switched_to = Some(to);
                 }
-                let since = limit.since;
-                let completed = limit.clone();
-                self.sessions_ref().update_limited(
-                    chat,
-                    |l| {
-                        if l.as_ref().is_some_and(|l| l.since == since) {
-                            *l = Some(completed);
-                        }
-                    },
-                    None,
-                );
                 let Some(entry) = book.chats.get_mut(chat) else { continue };
                 if !limit.waiting() {
                     // Its current turn on the other account isn't a boundary.
@@ -482,9 +482,10 @@ impl EngineRpc {
                 self.drop_limit(&chat, limit.since);
                 continue;
             }
-            // `rows` was read before this pass awaited other chats' switches:
-            // atomically verify the live row is still idle and waiting on the
-            // exact limit generation (`since`) before dispatching or stamping it.
+            // Serialize check + delivery + mark with competing turn admission
+            // on this chat, and atomically verify the live row is still idle
+            // and waiting on the exact limit generation (`since`).
+            let _admission = self.doc_host_ref().lock_command_admission(&chat).await.ok();
             let since = limit.since;
             match self.sessions_ref().check_limit_waiting(&chat, since) {
                 crate::sessions::LimitDispatchCheck::StillWaiting => {}

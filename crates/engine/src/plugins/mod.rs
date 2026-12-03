@@ -178,6 +178,10 @@ struct Inner {
     switches: Mutex<Option<watch::Receiver<std::collections::BTreeMap<String, bool>>>>,
     /// Whether each plugin watched by id (`Plugins::watch`) is on.
     on_watches: Mutex<HashMap<String, watch::Sender<bool>>>,
+    /// `(on, disable_gen)` for each plugin watched by `Plugins::watch_state`:
+    /// `disable_gen` increments on every `true -> false` transition so quick
+    /// disable/re-enable flips are never coalesced away by a Tokio watch.
+    on_state_watches: Mutex<HashMap<String, watch::Sender<(bool, u64)>>>,
     directory: Mutex<Option<Arc<dyn KeyDirectory>>>,
     can_look_up: Arc<tokio::sync::Notify>,
     #[cfg(test)]
@@ -446,6 +450,7 @@ impl Plugins {
                 workspace: Mutex::new(None),
                 switches: Mutex::new(None),
                 on_watches: Mutex::new(HashMap::new()),
+                on_state_watches: Mutex::new(HashMap::new()),
                 directory: Mutex::new(None),
                 can_look_up: Arc::new(tokio::sync::Notify::new()),
                 #[cfg(test)]
@@ -577,6 +582,25 @@ impl Plugins {
         rx
     }
 
+    /// [`Self::watch`] with a monotonic `disable_gen` that bumps on every
+    /// `true -> false` transition, so readers never miss a disable across a
+    /// quick disable/re-enable cycle.
+    pub fn watch_state(&self, id: &str) -> watch::Receiver<(bool, u64)> {
+        let rx = {
+            let mut watches = lock(&self.inner.on_state_watches);
+            match watches.get(id) {
+                Some(tx) => tx.subscribe(),
+                None => {
+                    let (tx, rx) = watch::channel((false, 0));
+                    watches.insert(id.to_owned(), tx);
+                    rx
+                }
+            }
+        };
+        self.refresh_on_watches();
+        rx
+    }
+
     /// The account's plugin switches as the registry holds them now.
     fn account_switches(&self) -> std::collections::BTreeMap<String, bool> {
         lock(&self.inner.switches)
@@ -585,15 +609,20 @@ impl Plugins {
             .unwrap_or_default()
     }
 
-    /// Tell every [`Self::watch`] what it reads now; forget those no one
-    /// watches any more.
+    /// Tell every [`Self::watch`] and [`Self::watch_state`] what it reads now;
+    /// forget those no one watches any more.
     fn refresh_on_watches(&self) {
         let watches: Vec<(String, watch::Sender<bool>)> = {
             let mut watches = lock(&self.inner.on_watches);
             watches.retain(|_, tx| !tx.is_closed());
             watches.iter().map(|(id, tx)| (id.clone(), tx.clone())).collect()
         };
-        if watches.is_empty() {
+        let state_watches: Vec<(String, watch::Sender<(bool, u64)>)> = {
+            let mut watches = lock(&self.inner.on_state_watches);
+            watches.retain(|_, tx| !tx.is_closed());
+            watches.iter().map(|(id, tx)| (id.clone(), tx.clone())).collect()
+        };
+        if watches.is_empty() && state_watches.is_empty() {
             return;
         }
         let switches = self.account_switches();
@@ -601,6 +630,19 @@ impl Plugins {
         for (id, tx) in watches {
             let on = on_now(&entries, &switches, &id);
             tx.send_if_modified(|was| std::mem::replace(was, on) != on);
+        }
+        for (id, tx) in state_watches {
+            let on = on_now(&entries, &switches, &id);
+            tx.send_if_modified(|state| {
+                if state.0 == on {
+                    return false;
+                }
+                if state.0 && !on {
+                    state.1 = state.1.saturating_add(1);
+                }
+                state.0 = on;
+                true
+            });
         }
     }
 

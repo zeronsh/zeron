@@ -2963,7 +2963,6 @@ impl Inner {
         limit: Option<zeron_proto::usage_limit::SessionLimit>,
     ) {
         let now = Utc::now();
-        let mut limit_cleared = false;
         let delegated = self.delegated_waits(chat_id);
         let resumes = {
             let mut resuming = lock(&self.resuming);
@@ -3052,10 +3051,20 @@ impl Inner {
                 && let Some(cleared) = entry.limited.take()
             {
                 lock(&self.limit_resumed).insert(chat_id.to_owned(), cleared);
-                limit_cleared = true;
+                if limit.is_none() {
+                    self.journal.clear_limited(chat_id);
+                }
             }
-            if limit.is_some() {
-                entry.limited = limit;
+            if let Some(new_limit) = limit {
+                self.journal.note_limited(
+                    chat_id,
+                    &crate::run_journal::LimitMark {
+                        chat_id: chat_id.to_owned(),
+                        limit: new_limit.clone(),
+                        resumed_at: None,
+                    },
+                );
+                entry.limited = Some(new_limit);
             } else if was_active && matches!(status, SessionStatus::Idle | SessionStatus::Errored) {
                 // A turn ended on anything but the limit: a resume that ran.
                 lock(&self.limit_resumed).remove(chat_id);
@@ -3077,9 +3086,6 @@ impl Inner {
             (session, was)
         };
         let (session, was) = session;
-        if limit_cleared {
-            self.journal.clear_limited(chat_id);
-        }
         if self.activity_tx.get().is_none()
             && let Some(ws) = self.workspace()
         {

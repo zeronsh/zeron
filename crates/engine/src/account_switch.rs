@@ -49,8 +49,9 @@ impl EngineRpc {
     /// Continue `chat_id`, stopped by `limit`, on another account when its
     /// orchestrator's policy allows it and one has quota: the account it now
     /// runs on, from its next run. The chat is sent [`switched_message`]
-    /// here (a `limit_reset` delivery, after its turn); the caller records
-    /// the account on the limit. `None`: wait for the reset.
+    /// here (a `limit_reset` delivery, after its turn); the live session row's
+    /// `limited.switched_to` is installed atomically before delivery.
+    /// `None`: wait for the reset.
     pub(crate) async fn switch_account_for_limit(&self, chat_id: &str, limit: &SessionLimit) -> Option<SwitchedAccount> {
         let policy = self.limit_policy(chat_id)?;
         if !policy.switch_account {
@@ -58,7 +59,12 @@ impl EngineRpc {
         }
         let workspace = self.workspace_host();
         let chat = workspace.chat(chat_id).ok().flatten()?;
-        if chat.device_id != self.orchestration().device_id() {
+        if chat.archived || chat.device_id != self.orchestration().device_id() {
+            return None;
+        }
+        if self.sessions_ref().check_limit_waiting(chat_id, limit.since)
+            != crate::sessions::LimitDispatchCheck::StillWaiting
+        {
             return None;
         }
         let config = workspace.chat_config(chat_id)?;
@@ -67,7 +73,8 @@ impl EngineRpc {
         let earlier = accounts.limit_switch(chat_id);
         let probed: &[HarnessId] = if policy.switch_harness { &SWITCH_HARNESSES } else { std::slice::from_ref(&harness) };
         let listed = self.fresh_accounts(probed).await?;
-        let now = Utc::now().timestamp_millis();
+        let now_utc = Utc::now();
+        let now = now_utc.timestamp_millis();
         let runnable = |a: &zeron_proto::AgentAccount| accounts.pin_mechanism(a).is_some();
 
         // What it ran on is out: the limited account, its pin, and the
@@ -84,6 +91,27 @@ impl EngineRpc {
         let exclude: Vec<&str> = exclude.iter().map(String::as_str).collect();
         let limited = limit.account_slot.clone().or(pinned).or(active);
 
+        // When the limit has no reset timestamp, require either a freshly
+        // probed reset deadline or a usage-window probe on the original
+        // account so the temporary fallback has a recovery path back.
+        let orig_account = limited
+            .as_deref()
+            .and_then(|slot| listed.iter().find(|a| a.id == slot))
+            .or_else(|| listed.iter().find(|a| a.harness == harness && a.active));
+        let discovered_until = if limit.until.is_none() {
+            orig_account.and_then(|a| crate::usage_limits::exhausted_reset(a, now_utc))
+        } else {
+            None
+        };
+        if limit.until.is_none() && discovered_until.is_none() {
+            let can_probe_recovery = orig_account.is_some_and(|a| {
+                a.auth_kind != Some(zeron_proto::AgentAuthKind::ApiKey) && !a.usage_windows.is_empty()
+            });
+            if !can_probe_recovery {
+                return None;
+            }
+        }
+
         let (to_harness, account) = match pick_switch_account(&listed, harness, &exclude, now, runnable) {
             Some(account) => (harness, account),
             None if policy.switch_harness => {
@@ -95,6 +123,36 @@ impl EngineRpc {
             }
             None => return None,
         };
+
+        // Serialize post-probe revalidation, pin/config commit, and continuation
+        // admission against competing turns on this chat.
+        let _admission = self.doc_host_ref().lock_command_admission(chat_id).await.ok()?;
+        let current_policy = self.limit_policy(chat_id)?;
+        if !current_policy.switch_account || (to_harness != harness && !current_policy.switch_harness) {
+            return None;
+        }
+        let current_chat = workspace.chat(chat_id).ok().flatten()?;
+        if current_chat.archived || current_chat.device_id != self.orchestration().device_id() {
+            return None;
+        }
+        if workspace.chat_config(chat_id).as_ref() != Some(&config) {
+            return None;
+        }
+        if self.active_orchestration().is_some_and(|orch| {
+            orch.state()
+                .items
+                .iter()
+                .any(|i| !i.removed && i.paused() && i.threads.iter().any(|t| t == chat_id))
+        }) {
+            return None;
+        }
+        if self.sessions_ref().check_limit_waiting(chat_id, limit.since)
+            != crate::sessions::LimitDispatchCheck::StillWaiting
+            || self.doc_host_ref().has_pending_prompt(chat_id)
+        {
+            return None;
+        }
+
         let configs = (to_harness != harness).then(|| {
             let crew = self.limit_orchestrator(chat_id).map(|o| o.crew);
             let model = crew.filter(|c| c.harness.as_deref() == Some(to_harness.as_str())).and_then(|c| c.model);
@@ -122,6 +180,18 @@ impl EngineRpc {
             harness: configs.as_ref().map(|(_, set)| set.harness.as_str().to_owned()),
             model: configs.as_ref().and_then(|(_, set)| set.model.clone()),
         };
+        if !self
+            .sessions_ref()
+            .install_limit_switch(chat_id, limit.since, switched.clone(), discovered_until)
+        {
+            if let Some((from, set)) = &configs
+                && workspace.chat_config(chat_id).as_ref() == Some(set)
+            {
+                let _ = workspace.set_chat_config(chat_id, from);
+            }
+            accounts.end_limit_switch(chat_id);
+            return None;
+        }
         let to = match &configs {
             Some(_) => format!("{} ({})", record.label, harness_name(to_harness)),
             None => record.label.clone(),
@@ -140,12 +210,55 @@ impl EngineRpc {
     /// switched back.
     pub(crate) async fn switch_back_after_reset(&self, chat_id: &str, limit: &SessionLimit) -> bool {
         let accounts = self.agent_accounts_ref();
-        if accounts.limit_switch(chat_id).is_none() {
+        let Some(existing) = accounts.limit_switch(chat_id) else {
             return false;
+        };
+        let now = Utc::now();
+        match limit.until {
+            Some(until) if until > now => return false,
+            Some(_) => {}
+            None => {
+                // Unknown reset deadline: probe the original account to either
+                // record a newly learned reset time or confirm recovery.
+                let Some(listed) = self.fresh_accounts(&[existing.from_harness]).await else {
+                    return false;
+                };
+                let orig = limit
+                    .account_slot
+                    .as_deref()
+                    .or(existing.limited_account.as_deref())
+                    .and_then(|slot| listed.iter().find(|a| a.id == slot))
+                    .or_else(|| listed.iter().find(|a| a.harness == existing.from_harness && a.active));
+                let Some(orig) = orig else {
+                    return false;
+                };
+                let probe_now = Utc::now();
+                if let Some(later) = crate::usage_limits::exhausted_reset(orig, probe_now) {
+                    let since = limit.since;
+                    self.sessions_ref().update_limited(
+                        chat_id,
+                        |l| {
+                            if let Some(l) = l.as_mut().filter(|l| l.since == since) {
+                                l.until = Some(later);
+                            }
+                        },
+                        None,
+                    );
+                    return false;
+                }
+                let fresh = orig
+                    .usage_fetched_at
+                    .and_then(chrono::DateTime::from_timestamp_millis)
+                    .is_some_and(|at| at >= limit.since && probe_now - at <= chrono::Duration::seconds(10 * 60));
+                let recovered = fresh
+                    && !orig.usage_windows.is_empty()
+                    && orig.usage_windows.iter().all(|w| w.used_fraction < 0.995);
+                if !recovered {
+                    return false;
+                }
+            }
         }
-        if limit.until.is_none_or(|until| until > Utc::now()) {
-            return false;
-        }
+        let _admission = self.doc_host_ref().lock_command_admission(chat_id).await.ok();
         let sessions = self.sessions_ref();
         if sessions.turn_in_flight(chat_id) || sessions.holds_background_work(chat_id) {
             return false;
