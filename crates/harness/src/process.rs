@@ -582,9 +582,8 @@ fn assign(
 
 #[cfg_attr(not(unix), allow(dead_code))]
 fn exec_matches(argv: &[String], program: &str, args: &[String]) -> bool {
-    const INTERPRETERS: [&str; 12] = [
-        "node", "nodejs", "bun", "deno", "python", "python3", "ruby", "perl", "sh", "bash", "zsh",
-        "dash",
+    const INTERPRETERS: [&str; 10] = [
+        "node", "nodejs", "python", "python3", "ruby", "perl", "sh", "bash", "zsh", "dash",
     ];
     let name = |path: &str| {
         std::path::Path::new(path)
@@ -592,15 +591,27 @@ fn exec_matches(argv: &[String], program: &str, args: &[String]) -> bool {
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_default()
     };
-    let wanted = name(program);
-    let is_program = |arg: &String| arg == program || (!wanted.is_empty() && name(arg) == wanted);
+    let is_program = |arg: &String| {
+        if program.contains('/') {
+            arg == program
+                || std::fs::canonicalize(arg)
+                    .ok()
+                    .is_some_and(|real| std::fs::canonicalize(program).ok() == Some(real))
+        } else {
+            arg == program || name(arg) == program
+        }
+    };
     let interpreter = argv.first().is_some_and(|first| {
         let first = name(first);
         INTERPRETERS.contains(&first.as_str()) || first.starts_with("python3.")
     });
     let at = if argv.first().is_some_and(is_program) {
         0
-    } else if interpreter && argv.get(1).is_some_and(is_program) {
+    } else if interpreter
+        && argv
+            .get(1)
+            .is_some_and(|script| script.contains('/') && is_program(script))
+    {
         1
     } else {
         return false;
@@ -807,7 +818,6 @@ fn shell_commands(script: &str) -> Option<Vec<Vec<String>>> {
             '#' if !lexer.started => while chars.next_if(|c| *c != '\n').is_some() {},
             '\n' | ';' => lexer.end_command()?,
             '&' if chars.next_if_eq(&'&').is_some() => lexer.end_command()?,
-            '&' if chars.peek() == Some(&'>') => lexer.redirect(c, &mut chars)?,
             '<' | '>' => lexer.redirect(c, &mut chars)?,
             '&' | '|' | '(' | ')' | '`' => return None,
             '\'' => {
@@ -827,6 +837,7 @@ fn shell_commands(script: &str) -> Option<Vec<Vec<String>>> {
                     match chars.next()? {
                         '"' => break,
                         '`' => return None,
+                        '$' if chars.peek() == Some(&'{') => return None,
                         '$' if chars.peek() == Some(&'(') => lexer.substitution(&mut chars)?,
                         '\\' => match chars.next()? {
                             c @ ('$' | '`' | '"' | '\\') => lexer.word.push(c),
@@ -847,6 +858,7 @@ fn shell_commands(script: &str) -> Option<Vec<Vec<String>>> {
                     lexer.word.push(c);
                 }
             },
+            '$' if chars.peek() == Some(&'{') => return None,
             '$' if chars.peek() == Some(&'(') => {
                 lexer.started = true;
                 lexer.substitution(&mut chars)?;
@@ -1263,7 +1275,6 @@ mod unexpected_descendants_tests {
             "cd /x && exec xcodebuildmcp mcp 2>/dev/null",
             "cd /x && exec xcodebuildmcp 2>&1 mcp",
             "cd /x && exec xcodebuildmcp mcp 2> /dev/null </dev/null",
-            "cd /x && exec xcodebuildmcp mcp &>/tmp/log",
             "cd /x && exec xcodebuildmcp mcp >|/tmp/log",
             "cd /x && exec xcodebuildmcp mcp>/tmp/log",
             "cd /x && exec xcodebuildmcp mcp 2>'/tmp/a log'",
@@ -1324,6 +1335,9 @@ mod unexpected_descendants_tests {
             "exec node \"$root/tools/mcp.js\"",
             "exec \"$HOME/bin/server\"",
             "exec -a name server",
+            "exec server --stdio &>/tmp/log",
+            "printf '%s\\n' ${LABEL:-; exec cat #}",
+            "x=\"${A:-;}\"; exec server",
             "if true; then exec server; fi",
         ] {
             assert_eq!(target("sh", &["-c", script]), None, "{script:?}");
@@ -1351,6 +1365,31 @@ mod unexpected_descendants_tests {
             &argv(&["mcp"])
         ));
         assert!(!exec_matches(&argv(&["tail", "-f", "cat"]), "cat", &[]));
+        assert!(!exec_matches(
+            &argv(&["/workspace/tools/server", "--stdio"]),
+            "/opt/mcp/bin/server",
+            &argv(&["--stdio"])
+        ));
+        assert!(exec_matches(
+            &argv(&["/opt/mcp/bin/server", "--stdio"]),
+            "/opt/mcp/bin/server",
+            &argv(&["--stdio"])
+        ));
+        assert!(exec_matches(
+            &argv(&["/bin/sh", "-c", "x"]),
+            &std::fs::canonicalize("/bin/sh").unwrap().to_string_lossy(),
+            &argv(&["-c"])
+        ));
+        assert!(!exec_matches(
+            &argv(&["bun", "build", "./src/main.ts", "--watch"]),
+            "build",
+            &argv(&["./src/main.ts", "--watch"])
+        ));
+        assert!(!exec_matches(
+            &argv(&["node", "inspect", "x"]),
+            "inspect",
+            &argv(&["x"])
+        ));
         assert!(!exec_matches(&argv(&["vim", "cat"]), "cat", &[]));
     }
 
@@ -1464,7 +1503,7 @@ mod unexpected_descendants_tests {
         fixture.await_children(|children| {
             children
                 .iter()
-                .any(|argv| argv.first().is_some_and(|a| a == "/bin/sh"))
+                .any(|argv| argv == &["/bin/sh", "-c", script])
                 && children.iter().any(|argv| argv == &["cat", "-u"])
         });
         let found = unexpected_descendants(fixture.pid() as u32, &[launcher(script)]);
