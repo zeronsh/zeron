@@ -197,6 +197,16 @@ pub(crate) fn decode_tool_use(name: &str, input: &Value) -> ToolCall {
     }
 }
 
+fn plan_text(name: &str, input: &Value) -> Option<AgentEvent> {
+    if name != "ExitPlanMode" {
+        return None;
+    }
+    let plan = input.get("plan").and_then(Value::as_str)?.trim_end();
+    (!plan.trim().is_empty()).then(|| AgentEvent::TextDelta {
+        text: format!("\n\n{plan}\n\n"),
+    })
+}
+
 fn forked_skill_call(input: Value) -> ToolCall {
     let name = match input
         .get("skill")
@@ -1103,7 +1113,11 @@ impl Normalizer {
                                 ))
                             })
                             .flatten();
-                        std::iter::once(call).chain(opening).chain(steer)
+                        plan_text(&b.name, &b.input)
+                            .into_iter()
+                            .chain(std::iter::once(call))
+                            .chain(opening)
+                            .chain(steer)
                     })
                     .collect();
                 self.last_model = f.message.model.clone().or(self.last_model.take());
@@ -1581,6 +1595,41 @@ mod tests {
     fn normalize_one(raw: &str) -> Vec<AgentEvent> {
         let frame = crate::claude::wire::parse_frame(raw).expect("frame parses");
         Normalizer::new().normalize(frame, false)
+    }
+
+    #[test]
+    fn exit_plan_mode_surfaces_its_plan_as_message_text() {
+        let ev = normalize_one(
+            r###"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_plan","name":"ExitPlanMode","input":{"plan":"## Plan\n\n1. Do it.\n"}}]}}"###,
+        );
+        assert_eq!(
+            &ev[..2],
+            [
+                AgentEvent::TextDelta {
+                    text: "\n\n## Plan\n\n1. Do it.\n\n".into()
+                },
+                AgentEvent::ToolCall {
+                    id: "toolu_plan".into(),
+                    call: ToolCall::Unknown {
+                        name: "ExitPlanMode".into(),
+                        input: Some(json!({"plan": "## Plan\n\n1. Do it.\n"})),
+                    },
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn exit_plan_mode_without_a_plan_emits_no_text() {
+        for input in [r#"{}"#, r#"{"plan":"  \n"}"#] {
+            let ev = normalize_one(&format!(
+                r#"{{"type":"assistant","message":{{"content":[{{"type":"tool_use","id":"t","name":"ExitPlanMode","input":{input}}}]}}}}"#
+            ));
+            assert!(
+                !ev.iter().any(|e| matches!(e, AgentEvent::TextDelta { .. })),
+                "{input}: {ev:?}"
+            );
+        }
     }
 
     #[test]
