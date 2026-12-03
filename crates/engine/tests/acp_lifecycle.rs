@@ -1,5 +1,3 @@
-//! #296 through the engine: completed tools must not park a pending ACP turn.
-//! Separate binary because the diagnostic watchdog setting is process-wide.
 use std::{sync::Arc, time::Duration};
 use zeron_doc::{
     MessagePart, MessageRole, MessageStatus, SessionCommandEntry, SessionCommandPayload,
@@ -21,8 +19,6 @@ async fn wait_for(mut condition: impl FnMut() -> bool) {
 
 #[tokio::test]
 async fn quiet_acp_prompt_stays_working_until_response() {
-    // SAFETY: this is the only test in this binary, on a current-thread runtime,
-    // and no engine or harness tasks have started yet.
     unsafe {
         std::env::set_var("ZERON_TURN_QUIESCE_MS", "100");
     }
@@ -85,7 +81,6 @@ async fn quiet_acp_prompt_stays_working_until_response() {
         })
     })
     .await;
-    // Observe many watchdog windows during the peer's post-tool model wait.
     for _ in 0..8 {
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(
@@ -135,9 +130,6 @@ async fn quiet_acp_prompt_stays_working_until_response() {
             .all(|entry| entry.status == Some(MessageStatus::Complete)),
         "{entries:?}"
     );
-    // The steer landed with no tool open, so it preempted the model wait
-    // (the peer answers `session/cancel` without "finished"). The original
-    // output stays in its turn and the steer is answered in the next one.
     let texts = |entry: &zeron_doc::SessionMessageEntry| {
         entry
             .parts
@@ -159,8 +151,6 @@ async fn quiet_acp_prompt_stays_working_until_response() {
         "original output must stay in its turn: {entries:?}"
     );
     assert_eq!(texts(assistants[1]), vec!["second"], "{entries:?}");
-    // ACP can still emit unowned autonomous activity. It has no pending
-    // session/prompt response, so the existing fallback must remain enabled.
     queue(
         "self-continue",
         SessionCommandPayload::Steer {

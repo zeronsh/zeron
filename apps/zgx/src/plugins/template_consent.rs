@@ -1,15 +1,3 @@
-//! Installing someone else's template, in a window of its own:
-//! `ui/template_consent.luau` on a host with no plugins and no templates,
-//! the only one holding `templates.decide` (the engine's `DecideTemplate`).
-//! The main window's scripts, which plugins and templates may stand in for,
-//! can open it (`templates.review`) but never answer it. A copy of the
-//! plugins' consent window (consent.rs), kept apart so each window holds
-//! only its own decision.
-//!
-//! It shows a package waiting in the templates folder's `.pending/` as the
-//! engine lists it (`ListTemplates`' `pending`, with who signed it, looked
-//! up again while Zeron is still checking).
-
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Duration;
@@ -22,20 +10,15 @@ use super::{Bridge, json_value};
 use crate::auth::text;
 use crate::engine;
 
-/// The window, in points: the plugins' sheet's.
 const SIZE: (f64, f64) = (460., 540.);
-/// While who signed it is still being looked up: how often, how many times.
 const RECHECK: Duration = Duration::from_millis(1000);
 const RECHECKS: u32 = 10;
 
 struct Open {
     window: WindowHandle,
-    /// The package shown, by its waiting name.
     pending: Rc<RefCell<String>>,
     shown: Rc<RefCell<Option<Shared>>>,
-    /// Bumped as what's shown changes: an older lookup's answer is dropped.
     generation: Rc<Cell<u64>>,
-    /// The package as last shown (kept on the sheet while you answer).
     last: Last,
 }
 
@@ -56,16 +39,12 @@ fn record(item: Option<&Json>, busy: bool, error: Option<&str>) -> Value {
     Value::record(fields)
 }
 
-/// Whether who signed it is still being looked up.
 fn checking(item: &Json) -> bool {
     item["author"]["kind"] == "unknown" && item["author"]["reason"].as_str().is_some_and(|r| r.starts_with("Checking"))
 }
 
-/// Looks the package up again and shows it (and again, while who signed it
-/// is still being checked).
 fn fetch(shared: Shared, last: Last, pending: String, generation: Rc<Cell<u64>>, error: Option<String>) {
     let at = generation.get();
-    // Keeping a template in preview: what it is now, read here.
     if let Some(id) = pending.strip_prefix(KEEP) {
         let item = keep_item(id);
         shared.set(record(item.as_ref(), false, error.as_deref()));
@@ -94,14 +73,8 @@ fn fetch(shared: Shared, last: Last, pending: String, generation: Rc<Cell<u64>>,
     });
 }
 
-/// What's shown names a template to keep, not a package waiting: `keep:<id>`
-/// (a package's waiting name is never so: `valid_pending` has no `:`).
 const KEEP: &str = "keep:";
 
-/// Template `id` as the keep sheet shows it: its name and description, its
-/// own files' count, the digest you keep (`preview::digest`), and who signed
-/// it if it came from a package. None when it isn't installed (or is
-/// Zeron's own, which needs no keeping).
 fn keep_item(id: &str) -> Option<Json> {
     let root = super::templates_root()?;
     if id == super::live::BUILTIN || !super::live::plain(id) {
@@ -126,9 +99,6 @@ fn keep_item(id: &str) -> Option<Json> {
     }))
 }
 
-/// The keep sheet for template `id` (one in preview): in the window if it's
-/// open, else in a new one. Only its Keep (`templates.decide { keep }`)
-/// gives the template Zeron's powers.
 pub fn keep(bridge: &Rc<Bridge>, id: &str) {
     if id.is_empty() {
         return;
@@ -136,8 +106,6 @@ pub fn keep(bridge: &Rc<Bridge>, id: &str) {
     review(bridge, &format!("{KEEP}{id}"));
 }
 
-/// Shows waiting package `pending`'s sheet: in the window if it's open,
-/// else in a new one.
 pub fn review(bridge: &Rc<Bridge>, pending: &str) {
     if pending.is_empty() {
         return;
@@ -168,7 +136,6 @@ pub fn review(bridge: &Rc<Bridge>, pending: &str) {
     let window = bridge.windows.open(options(), move |cx| {
         let Some(bridge) = weak.upgrade() else { return };
         let host = host(cx, &bridge, names.clone(), slot.clone(), gen_.clone(), last_.clone());
-        // (`ZERON_ZGX_TEMPLATE_REVIEW`, development: devtools are this window's.)
         crate::serve_sheet(cx, host, "template_consent.luau", crate::dev::switch("ZERON_ZGX_TEMPLATE_REVIEW").is_some());
         cx.on_closed(move || {
             OPEN.with(|open| open.borrow_mut().take());
@@ -214,14 +181,10 @@ fn host(
     let window = cx.window.clone();
     host.action("close", move |_| window.close());
 
-    // Your answer: the package as shown (its hash), installed or not. The
-    // window closes once the engine has it, and the main window looks again.
     let (weak, window, out) = (Rc::downgrade(bridge), cx.window.clone(), shared);
     host.action("templates.decide", move |arg| {
         let allow = arg.field("allow").is_some_and(Value::truthy);
         let hash = arg.field("hash").map(text).unwrap_or_default();
-        // Keeping a template in preview: recorded here, by the app alone
-        // (never the engine), bound to its files as you were shown them.
         if let Some(id) = arg.field("keep").map(text).filter(|id| !id.is_empty()) {
             let shown = pending.borrow().strip_prefix(KEEP) == Some(id.as_str());
             let kept = if !allow {
@@ -262,9 +225,6 @@ fn host(
         let (weak, window, out, pending, generation, last) =
             (weak.clone(), window.clone(), out.clone(), pending.clone(), generation.clone(), last.clone());
         engine::get().spawn(async move {
-            // Allowing it: the engine's single-use review for this package,
-            // minted here (never by a script) just before the answer
-            // (`ReviewTemplate`, the engine authority's).
             let mut params = json!({ "pending": name, "allow": allow, "hash": hash });
             if allow {
                 match crate::auth::after_setup(|| {
@@ -281,8 +241,6 @@ fn host(
                 async move { engine::get().call("DecideTemplate", asked).await }
             })
             .await;
-            // Allowed in this window: installed as you were shown it, so it
-            // runs with Zeron's powers (its files as installed).
             if let Ok(reply) = &result
                 && let Some(id) = reply["installed"].as_str()
                 && let Some(root) = super::templates_root()

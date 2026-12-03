@@ -1,11 +1,7 @@
-//! Managed MCP server wire types: presets, configured servers, OAuth flows,
-//! and snapshot views shared across engine, UI, and RPC.
-
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-/// Transport used to reach an external MCP server.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum McpTransport {
@@ -15,7 +11,6 @@ pub enum McpTransport {
     Stdio,
 }
 
-/// Authentication mechanism for an external MCP server.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum McpAuthKind {
@@ -27,7 +22,6 @@ pub enum McpAuthKind {
     Headers,
 }
 
-/// Where an MCP server's configuration and credentials live.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum McpStorage {
@@ -36,7 +30,6 @@ pub enum McpStorage {
     Local,
 }
 
-/// Live readiness / auth status of a configured MCP server.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum McpServerStatus {
@@ -49,7 +42,6 @@ pub enum McpServerStatus {
     Disabled,
 }
 
-/// Progress state of an in-flight interactive MCP OAuth flow.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum McpAuthFlowStatus {
@@ -60,7 +52,6 @@ pub enum McpAuthFlowStatus {
     Cancelled,
 }
 
-/// A built-in MCP server preset offered in the catalog.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct McpPreset {
@@ -75,14 +66,10 @@ pub struct McpPreset {
     pub icon: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub header_name: Option<String>,
-    /// The server's OAuth has no Dynamic Client Registration: signing in
-    /// takes an app's own client ID (and secret) registered with the vendor,
-    /// redirecting to `McpServersSnapshot::client_redirect_uri` (Slack).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub client_required: bool,
 }
 
-/// Redacted view of a configured MCP server (never carries secret values).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct McpServerView {
@@ -102,14 +89,8 @@ pub struct McpServerView {
     pub enabled: bool,
     pub storage: McpStorage,
     pub status: McpServerStatus,
-    /// The account's name, as the person gave it ("Work"): what tells two
-    /// accounts of one service apart, here and to agents.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account_label: Option<String>,
-    /// The name agents see it by (their tools' `mcp__{agent_name}__…`): the
-    /// service's own (`linear`) while it has one account, the service and the
-    /// account's name (`linear_work`) once it has more. The same on every
-    /// device; empty for none known yet.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub agent_name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -118,8 +99,6 @@ pub struct McpServerView {
     pub updated_at: i64,
 }
 
-/// Full MCP servers snapshot pushed by `WatchMcpServers` and returned by
-/// `ListMcpServers` / mutations.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct McpServersSnapshot {
@@ -127,26 +106,14 @@ pub struct McpServersSnapshot {
     pub vault_available: bool,
     pub presets: Vec<McpPreset>,
     pub servers: Vec<McpServerView>,
-    /// The fixed loopback redirect a pre-registered OAuth client (one whose
-    /// client ID the person brings) must allow: unlike a dynamically
-    /// registered client's, its port never changes.
     pub client_redirect_uri: String,
-    /// What agents asked to change, waiting for the person (and, for a
-    /// while, how each was answered: the asking agent reads that).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub requests: Vec<McpRequestView>,
 }
 
-/// A change to the MCP servers an agent asks for (Zeron MCP's
-/// `request_mcp_change`). It carries no secret: a server that signs in does
-/// so in the person's browser once they allow it, and one that takes a key
-/// is the person's to add in Settings → MCP.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "camelCase")]
 pub enum McpChange {
-    /// A server: a preset (`preset`), a remote one (`url`), or a command run
-    /// on this device (`command`, `args`). `account_label` names the
-    /// account, for a service connected more than once.
     #[serde(rename_all = "camelCase")]
     Add {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -164,16 +131,12 @@ pub enum McpChange {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         account_label: Option<String>,
     },
-    /// Remove a server (its id or agent name), its sign-in with it.
     #[serde(rename_all = "camelCase")]
     Remove { server: String },
-    /// Turn a server (its id or agent name) on or off for every agent.
     #[serde(rename_all = "camelCase")]
     SetEnabled { server: String, enabled: bool },
 }
 
-/// Params for `RequestMcpChange`: the change, why (said to the person), and
-/// the chat asking.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RequestMcpChangeParams {
@@ -188,17 +151,13 @@ pub struct RequestMcpChangeParams {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum McpRequestStatus {
-    /// Waiting for the person.
     #[default]
     Pending,
-    /// Allowed and done (`server_id` the server it made or changed).
     Approved,
     Declined,
-    /// Allowed, but it couldn't be done (`error`).
     Failed,
 }
 
-/// A change an agent asked for, as the person and the agent see it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct McpRequestView {
@@ -209,7 +168,6 @@ pub struct McpRequestView {
     pub reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chat_id: Option<String>,
-    /// What the change is to, in words ("Linear · Work", a server's name).
     pub title: String,
     pub status: McpRequestStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -219,20 +177,15 @@ pub struct McpRequestView {
     pub created_at: i64,
 }
 
-/// Params for `GetMcpRequest` / the person's `ResolveMcpRequest`.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct McpRequestParams {
     pub id: String,
-    /// `ResolveMcpRequest` only: allow (true) or decline.
     pub approve: bool,
 }
 
-/// The error `StartMcpAuth` answers with when the server's OAuth can't
-/// register a client itself and none was given: the caller asks for one.
 pub const MCP_CLIENT_REQUIRED: &str = "mcp_client_required";
 
-/// Params for `UpsertMcpServer` (local IPC only; carries credentials).
 #[derive(Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct UpsertMcpServerRequest {
@@ -260,13 +213,10 @@ pub struct UpsertMcpServerRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oauth_client_secret: Option<String>,
     pub oauth_scopes: Vec<String>,
-    /// The account's name: absent keeps the one it has, empty clears it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account_label: Option<String>,
 }
 
-/// Hand-written so `{:?}` never logs bearer tokens, custom headers, env values,
-/// or OAuth client secrets.
 impl std::fmt::Debug for UpsertMcpServerRequest {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("UpsertMcpServerRequest")
@@ -297,7 +247,6 @@ impl std::fmt::Debug for UpsertMcpServerRequest {
     }
 }
 
-/// Params for `SetMcpServerEnabled`.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct SetMcpServerEnabledRequest {
@@ -305,14 +254,12 @@ pub struct SetMcpServerEnabledRequest {
     pub enabled: bool,
 }
 
-/// Params for `DeleteMcpServer`.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct DeleteMcpServerRequest {
     pub id: String,
 }
 
-/// Params for `StartMcpAuth`.
 #[derive(Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct StartMcpAuthRequest {
@@ -338,7 +285,6 @@ impl std::fmt::Debug for StartMcpAuthRequest {
     }
 }
 
-/// Reply of `StartMcpAuth`.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct StartMcpAuthResponse {
@@ -347,14 +293,12 @@ pub struct StartMcpAuthResponse {
     pub callback_port: u16,
 }
 
-/// Params for `PollMcpAuth`.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct PollMcpAuthRequest {
     pub flow_id: String,
 }
 
-/// Reply of `PollMcpAuth`.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct PollMcpAuthResponse {
@@ -363,14 +307,12 @@ pub struct PollMcpAuthResponse {
     pub error: Option<String>,
 }
 
-/// Params for `CancelMcpAuth`.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct CancelMcpAuthRequest {
     pub flow_id: String,
 }
 
-/// Params for `DisconnectMcpAuth`.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct DisconnectMcpAuthRequest {

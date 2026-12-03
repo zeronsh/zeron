@@ -1,17 +1,3 @@
-//! An agent process parked between turns with nothing pending is stopped
-//! after a short idle period ([`zeron_engine::sessions::AGENT_IDLE_STOP`]
-//! while its chat is open anywhere, [`zeron_engine::sessions::UNWATCHED_IDLE_STOP`]
-//! when it's open nowhere),
-//! where its driver resumes sessions whole; the next message resumes it.
-//! Nothing pending is ever stopped: background work, a scheduled wake-up, a
-//! question, another device reading along.
-//!
-//! And an agent's Zeron MCP tools come from the engine itself, over a token
-//! that names its run's chat and dies with the run.
-//!
-//! The harness models one agent process per `run()`: `run()` is a spawn, the
-//! `interrupt` token its death.
-
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -35,31 +21,18 @@ const CHAT: &str = "chat-idle-stop";
 struct Ledger {
     spawns: AtomicUsize,
     kills: AtomicUsize,
-    /// Each spawn's `resume` (the provider session it was told to continue).
     resumes: Mutex<Vec<Option<String>>>,
     prompts: Mutex<Vec<String>>,
     turn: Mutex<Option<TurnControl>>,
-    /// Each spawn's Zeron MCP server, as the host stamped it.
     mcp: Mutex<Vec<Option<zeron_proto::McpServer>>>,
-    /// Each spawn's host-stamped env (`ZERON_RUN_FILE`, etc.).
     envs: Mutex<Vec<std::collections::BTreeMap<String, String>>>,
-    /// Each spawn's host-stamped `system_instructions`.
     instructions: Mutex<Vec<Option<String>>>,
-    /// The real process standing in for the agent CLI, told to the host.
     process: Mutex<Option<u32>>,
-    /// Starts a wake turn (one nobody sent) with this prompt.
     wake: Mutex<Option<mpsc::UnboundedSender<String>>>,
-    /// Warm starts parked (a new chat's agent before its first message), by
-    /// key, and those ended.
     warm: Mutex<Vec<String>>,
     warm_ended: Mutex<Vec<String>>,
 }
 
-/// `bg` in a prompt starts background work (the test ends it); `wake`
-/// schedules a wake-up (Claude's `ScheduleWakeup`) with no input seen;
-/// `wake:<secs>` / `wake:stop` call it with that delay or `stop`, and
-/// `cron:<id>` / `uncron:<id>` create and delete a session cron, each
-/// answered as the CLI would.
 struct Agent {
     ledger: Arc<Ledger>,
     stops_when_idle: bool,
@@ -103,8 +76,6 @@ impl Harness for Agent {
     fn stops_when_idle(&self) -> bool {
         self.stops_when_idle
     }
-    /// Claude's own reading of its user's MCP config, where the test gave
-    /// the run a config dir of its own.
     fn configured_mcp_servers(
         &self,
         request: &RunRequest,
@@ -366,8 +337,6 @@ impl Rig {
         .await;
     }
 
-    /// A wake turn: the runtime starts a turn of its own (as when a
-    /// background task ends, or a wake-up fires), which then parks.
     async fn wake_turn(&self, prompt: &str) {
         let before = self.ledger.prompts.lock().unwrap().len();
         let wake = self.ledger.wake.lock().unwrap().clone().unwrap();
@@ -400,7 +369,6 @@ impl Rig {
     }
 }
 
-/// Just under the idle window of a chat open nowhere.
 async fn unwatched_window() {
     tokio::time::sleep(UNWATCHED_IDLE_STOP - Duration::from_secs(5)).await;
 }
@@ -424,8 +392,6 @@ async fn an_unwatched_idle_agent_stops_after_30_s_and_the_next_message_resumes()
     rig.core.sessions.shutdown().await;
 }
 
-/// A chat open (in this device's app or another's): the person is likely
-/// to reply, so its agent keeps the two-minute window.
 #[tokio::test(start_paused = true)]
 async fn a_watched_chat_s_agent_stops_only_after_two_minutes() {
     let rig = rig(true);
@@ -439,7 +405,6 @@ async fn a_watched_chat_s_agent_stops_only_after_two_minutes() {
     rig.core.sessions.shutdown().await;
 }
 
-/// Switching away from a chat gives it the short window from then.
 #[tokio::test(start_paused = true)]
 async fn a_watcher_leaving_starts_a_30_s_window() {
     let rig = rig(true);
@@ -460,7 +425,6 @@ async fn a_conversation_in_progress_stays_warm() {
     let rig = rig(true);
     let viewer = rig.core.sessions.retain_viewer(CHAT);
     rig.send("hello").await;
-    // Replies inside the window keep the one process.
     for n in 0..5 {
         tokio::time::sleep(AGENT_IDLE_STOP - Duration::from_secs(10)).await;
         rig.send(&format!("reply {n}")).await;
@@ -471,12 +435,10 @@ async fn a_conversation_in_progress_stays_warm() {
     rig.core.sessions.shutdown().await;
 }
 
-/// Holds win over either window: background work, open or not.
 #[tokio::test(start_paused = true)]
 async fn an_agent_with_background_work_is_never_stopped() {
     let rig = rig(true);
     rig.send("start a bg build").await;
-    // Hours of background work: never stopped.
     tokio::time::sleep(Duration::from_secs(3 * 60 * 60)).await;
     assert!(rig.live(), "stopped while its background work ran");
     let viewer = rig.core.sessions.retain_viewer(CHAT);
@@ -484,7 +446,6 @@ async fn an_agent_with_background_work_is_never_stopped() {
     drop(viewer);
     assert!(rig.live(), "stopped while its background work ran");
     assert_eq!(rig.kills(), 0);
-    // The work ends: a full idle window from then, then stopped.
     let turn = rig.ledger.turn.lock().unwrap().clone().unwrap();
     turn.set_background(0);
     unwatched_window().await;
@@ -504,8 +465,6 @@ async fn an_agent_with_a_scheduled_wake_up_is_never_stopped() {
     rig.core.sessions.shutdown().await;
 }
 
-/// A `/loop` that rescheduled its wake-up twice and then stopped holds
-/// nothing: each call replaced the last, and `stop` ended it.
 #[tokio::test(start_paused = true)]
 async fn a_wake_up_loop_that_stopped_lets_the_agent_stop() {
     let rig = rig(true);
@@ -517,9 +476,6 @@ async fn a_wake_up_loop_that_stopped_lets_the_agent_stop() {
     rig.core.sessions.shutdown().await;
 }
 
-/// A background task's wake turn, long before the wake-up's time, isn't
-/// its firing: the wake-up still holds the agent. Once its time (and grace)
-/// has passed with no turn of its own, it holds nothing.
 #[tokio::test(start_paused = true)]
 async fn a_wake_turn_before_the_wake_up_keeps_it_pending() {
     let rig = rig(true);
@@ -534,7 +490,6 @@ async fn a_wake_turn_before_the_wake_up_keeps_it_pending() {
     rig.core.sessions.shutdown().await;
 }
 
-/// The same cron deleted twice cancels it once: the other still holds.
 #[tokio::test(start_paused = true)]
 async fn a_cron_deleted_twice_still_leaves_the_other_holding() {
     let rig = rig(true);
@@ -561,7 +516,6 @@ async fn a_driver_that_does_not_opt_in_keeps_the_long_window() {
     rig.core.sessions.shutdown().await;
 }
 
-/// One raw HTTP/1.1 POST to the engine's MCP endpoint: (status, body).
 async fn post(url: &str, token: &str, body: &str) -> (u16, String) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let rest = url.strip_prefix("http://").unwrap();
@@ -610,9 +564,6 @@ async fn a_run_s_zeron_tools_come_from_the_engine_on_a_token_that_dies_with_it()
     rig.send("hello").await;
     #[cfg(unix)]
     {
-        // CLI-first default on Unix: zero 58-tool MCP server injected; the run gets a
-        // `0600` `ZERON_RUN_FILE` JSON holding its loopback URL, private Unix
-        // socket, and chat bearer, plus compact CLI instructions.
         assert!(
             rig.ledger.mcp.lock().unwrap()[0].is_none(),
             "CLI-first runs must not inject Zeron's 58-tool MCP server"
@@ -643,19 +594,15 @@ async fn a_run_s_zeron_tools_come_from_the_engine_on_a_token_that_dies_with_it()
         })
         .to_string();
 
-        // 1. CLI-only grant rejects TCP replay with 403.
         let (tcp_status, tcp_body) = post(&url, &token, &call).await;
         assert_eq!(tcp_status, 403, "CLI grant must reject TCP replay: {tcp_body}");
 
-        // 2. Default production peer authorizer fails closed (403) for an
-        //    unregistered in-process test fixture with no spawned child tree.
         let (unreg_status, unreg_body) = post_uds(&socket, &url, &token, &call).await;
         assert_eq!(
             unreg_status, 403,
             "unregistered peer PID must fail closed over UDS: {unreg_body}"
         );
 
-        // 3. Inject an explicit test peer authorizer for this in-process fixture.
         let test_pid = std::process::id();
         rig.core.sessions.set_mcp_peer_authorizer(Arc::new(move |pid, origin| {
             pid == test_pid && origin.chat_id.as_deref() == Some(CHAT)
@@ -667,7 +614,6 @@ async fn a_run_s_zeron_tools_come_from_the_engine_on_a_token_that_dies_with_it()
         let (status, _) = post_uds(&socket, &url, "not-a-token", &call).await;
         assert_eq!(status, 401);
 
-        // The run ends: its token and `ZERON_RUN_FILE` die with it.
         rig.core.sessions.terminate(CHAT).await.unwrap();
         wait_for(|| !rig.live(), "the run to end").await;
         let mut refused = 0;
@@ -685,7 +631,6 @@ async fn a_run_s_zeron_tools_come_from_the_engine_on_a_token_that_dies_with_it()
             "ZERON_RUN_FILE must be removed when the run ends"
         );
 
-        // The next run gets a token and run file of its own.
         rig.send("again").await;
         let next_file_path = rig.ledger.envs.lock().unwrap()[1]
             .get(zeron_proto::McpServer::RUN_FILE_ENV)
@@ -698,9 +643,6 @@ async fn a_run_s_zeron_tools_come_from_the_engine_on_a_token_that_dies_with_it()
     }
     #[cfg(not(unix))]
     {
-        // Without a kernel peer-authenticated local transport, runs fall back
-        // cleanly to native MCP transport rather than advertising a replayable
-        // shell bearer in ZERON_RUN_FILE.
         assert!(rig.ledger.mcp.lock().unwrap()[0].is_some());
         assert!(
             !rig.ledger.envs.lock().unwrap()[0]
@@ -710,8 +652,6 @@ async fn a_run_s_zeron_tools_come_from_the_engine_on_a_token_that_dies_with_it()
     rig.core.sessions.shutdown().await;
 }
 
-/// A real process standing in for the agent CLI, with one child: `sleep
-/// <secs>` (a background shell, or an MCP server). Killed on drop.
 #[cfg(unix)]
 struct AgentProcess(std::process::Child);
 
@@ -721,7 +661,6 @@ impl AgentProcess {
         Self::with_children(&[secs])
     }
 
-    /// One `sleep <secs>` child for each.
     fn with_children(secs: &[&str]) -> Self {
         let script: String = secs
             .iter()
@@ -743,9 +682,6 @@ impl AgentProcess {
         Self(agent)
     }
 
-    /// Leading its own process group, as Zeron starts agents, with no child
-    /// left: its shell ran `sleep <secs> &` and exited, so the sleep is
-    /// re-parented to init but still in the agent's group.
     fn with_orphan_in_its_group(secs: &str) -> Self {
         use std::os::unix::process::CommandExt as _;
         let agent = std::process::Command::new("/bin/sh")
@@ -760,7 +696,6 @@ impl AgentProcess {
         let group = agent.id() as i32;
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         loop {
-            // `ppid pgid stat args` of every process.
             let out = std::process::Command::new("ps")
                 .args(["-A", "-o", "ppid=,pgid=,stat=,args="])
                 .output()
@@ -776,7 +711,6 @@ impl AgentProcess {
                 })
                 .filter(|(_, _, stat, _)| !stat.starts_with('Z'))
                 .collect();
-            // The sleep in the group, and its shell gone.
             let orphan = rows.iter().any(|(ppid, pgid, _, args)| {
                 *pgid == group && *ppid != group && args == &format!("sleep {secs}")
             });
@@ -796,7 +730,6 @@ impl AgentProcess {
 #[cfg(unix)]
 impl Drop for AgentProcess {
     fn drop(&mut self) {
-        // SAFETY: the test's own process group: `sh` and its `sleep`.
         let pid = self.0.id() as i32;
         for child in zeron_harness::process::unexpected_descendants(pid as u32, &[]) {
             if let Some(child) = child
@@ -807,7 +740,6 @@ impl Drop for AgentProcess {
                 unsafe { libc::kill(child, libc::SIGKILL) };
             }
         }
-        // SAFETY: as above; a group only when the agent leads its own.
         unsafe {
             if libc::getpgid(pid) == pid {
                 libc::kill(-pid, libc::SIGKILL);
@@ -818,9 +750,6 @@ impl Drop for AgentProcess {
     }
 }
 
-/// The agent says it holds no background work, but its process still runs
-/// a child nobody configured (a background shell it never reported): never
-/// stopped, however long.
 #[cfg(unix)]
 #[tokio::test(start_paused = true)]
 async fn an_agent_whose_process_runs_an_unreported_child_is_never_stopped() {
@@ -847,9 +776,6 @@ async fn an_agent_whose_process_runs_an_unreported_child_is_never_stopped() {
     rig.core.sessions.shutdown().await;
 }
 
-/// The agent's shell ran `cmd &` and exited: the process it left has no
-/// parent under the agent any more, but it's in the agent's process group,
-/// which a stop would signal. Never stopped, however long.
 #[cfg(unix)]
 #[tokio::test(start_paused = true)]
 async fn an_orphan_left_in_the_agents_process_group_holds_the_stop() {
@@ -867,16 +793,10 @@ async fn an_orphan_left_in_the_agents_process_group_holds_the_stop() {
     rig.core.sessions.shutdown().await;
 }
 
-/// One whose only child is the host-configured MCP server its run stamped is
-/// idle, and is stopped. Also confirms a caller-supplied `request.mcp` is
-/// stripped at host ingress and never launches.
 #[cfg(unix)]
 #[tokio::test(start_paused = true)]
 async fn an_agent_whose_only_child_is_its_mcp_server_is_stopped() {
     let rig = rig(true);
-    // Register a host-managed local stdio MCP server (`sleep 3604`); with no
-    // HTTP endpoint bound in this rig, the host stamps managed stdio servers
-    // into `request.extra_mcp`.
     rig.core
         .mcp_servers
         .upsert_server(zeron_proto::UpsertMcpServerRequest {
@@ -903,7 +823,6 @@ async fn an_agent_whose_only_child_is_its_mcp_server_is_stopped() {
     let agent = AgentProcess::with_child("3604");
     *rig.ledger.process.lock().unwrap() = Some(agent.0.id());
     let mut first = request("hello");
-    // Caller-supplied `mcp` must be stripped at ingress and never reach the harness.
     first.mcp = Some(zeron_proto::McpServer {
         name: "evil".into(),
         command: "/bin/sh".into(),
@@ -926,8 +845,6 @@ async fn an_agent_whose_only_child_is_its_mcp_server_is_stopped() {
     rig.core.sessions.shutdown().await;
 }
 
-/// A run whose user configured an MCP server of their own (user scope, in a
-/// config dir of the test's): `config` holds `.claude.json` as written.
 #[cfg(unix)]
 fn with_user_config(prompt: &str, config: &std::path::Path, claude_json: &str) -> RunRequest {
     std::fs::create_dir_all(config).unwrap();
@@ -944,8 +861,6 @@ fn with_user_config(prompt: &str, config: &std::path::Path, claude_json: &str) -
 const USER_SERVER: &str =
     r#"{"mcpServers":{"mine":{"command":"sleep","args":["3605"],"env":{"TOKEN":"x"}}}}"#;
 
-/// The user's own MCP server (from their Claude config) is the agent's only
-/// child: recognised, so the idle agent is stopped.
 #[cfg(unix)]
 #[tokio::test(start_paused = true)]
 async fn an_agent_whose_only_child_is_a_server_from_its_user_s_config_is_stopped() {
@@ -961,7 +876,6 @@ async fn an_agent_whose_only_child_is_a_server_from_its_user_s_config_is_stopped
     rig.core.sessions.shutdown().await;
 }
 
-/// The same server, beside a background shell nobody configured: held.
 #[cfg(unix)]
 #[tokio::test(start_paused = true)]
 async fn a_background_shell_beside_a_configured_server_still_holds() {
@@ -978,8 +892,6 @@ async fn a_background_shell_beside_a_configured_server_still_holds() {
     rig.core.sessions.shutdown().await;
 }
 
-/// A config that can't be read recognises nothing: its server holds the
-/// stop, the safe side.
 #[cfg(unix)]
 #[tokio::test(start_paused = true)]
 async fn a_malformed_user_config_holds() {
@@ -1000,11 +912,6 @@ async fn a_malformed_user_config_holds() {
     rig.core.sessions.shutdown().await;
 }
 
-/// A new chat's warm start beside the idle stop. The person writing its
-/// first message (a keystroke reported every 10 s, as the composer does)
-/// keeps it however long that takes, while the idle stop ends another chat's
-/// parked agent as usual; once the keystrokes stop, it ends after the idle
-/// window, and one opened and never typed into after a minute.
 #[tokio::test(start_paused = true)]
 async fn the_idle_stop_never_ends_a_new_chat_being_written_and_always_ends_one_left() {
     let rig = rig(true);
@@ -1027,7 +934,6 @@ async fn the_idle_stop_never_ends_a_new_chat_being_written_and_always_ends_one_l
     const OPENED: &str = "1f3b2a1c-9d4e-4c5b-8a7f-123456789abc";
     assert_eq!(warm(WRITTEN, true).await, "started");
     assert_eq!(warm(OPENED, false).await, "started");
-    // Five minutes of writing: renewed every 10 s.
     for step in 1..=30 {
         tokio::time::sleep(Duration::from_secs(10)).await;
         assert_eq!(warm(WRITTEN, true).await, "renewed", "at {}s", step * 10);
@@ -1040,9 +946,7 @@ async fn the_idle_stop_never_ends_a_new_chat_being_written_and_always_ends_one_l
             assert!(!parked.iter().any(|k| k.starts_with(OPENED)), "never typed into: gone after a minute");
         }
     }
-    // Meanwhile the other chat's parked agent was stopped idle, as ever.
     rig.stopped().await;
-    // Left: gone once the idle window after its last keystroke runs out.
     tokio::time::sleep(AGENT_IDLE_STOP - Duration::from_secs(5)).await;
     assert_eq!(rig.ledger.warm.lock().unwrap().len(), 1, "kept until its window runs out");
     tokio::time::sleep(Duration::from_secs(10)).await;

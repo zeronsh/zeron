@@ -1,20 +1,3 @@
-//! `zeron`'s command line, for every binary that answers to it: the Zeron
-//! app (`apps/zeron`), its engine helper (`zeron-engine`) and the zgx
-//! interface (`apps/zgx`). One parser, one help text, one set of exit codes,
-//! with no engine and no interface linked in.
-//!
-//! [`run`] parses this process's arguments and runs what needs neither
-//! (`update`, `daemon`, `--noop-browser`, help and version). What's left is
-//! the caller's:
-//!   - no subcommand: open the window ([`Launch::Window`]);
-//!   - a subcommand that runs the engine's code here ([`EngineCommand`]:
-//!     `headless`, `engine`, `login`, `logout`, `status`, `sync`, `quiesce`,
-//!     `mcp`, `plugin`, `template`). A binary that links the engine runs it
-//!     itself ([`Engines::InProcess`], `zeron_app::run_engine_command`); an
-//!     interface that doesn't hands the whole command line to the engine
-//!     helper beside it ([`Engines::Helper`]: `Contents/MacOS/Zeron Engine`
-//!     in a macOS bundle), which replaces this process and runs it there.
-
 pub mod daemon;
 mod env;
 pub mod logging;
@@ -41,12 +24,12 @@ pub use logging::{
 struct Cli {
     #[command(subcommand)]
     command: Option<Command>,
-    /// Open a Zeron conversation URL.
-    #[arg(value_name = "URL")]
+    #[arg(value_name = "URL", help = "Open a Zeron conversation URL.")]
     open_url: Option<String>,
-    /// Open with Zeron's own interface, whatever template is in use (as
-    /// holding Alt, or ⌥ on a Mac, as Zeron opens does).
-    #[arg(long)]
+    #[arg(
+        long,
+        help = "Open with Zeron's own interface, whatever template is in use (as holding Alt, or ⌥ on a Mac, as Zeron opens does)."
+    )]
     safe_mode: bool,
     #[cfg(windows)]
     #[arg(long, hide = true)]
@@ -55,135 +38,140 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Run the engine without a UI (local-only unless a saved session enables sync).
+    #[command(about = "Run the engine without a UI (local-only unless a saved session enables sync).")]
     Headless,
-    /// The desktop app's background engine (`zeron-engine` where it ships
-    /// separately): started by the app, it keeps sessions running with the
-    /// app closed.
-    #[command(hide = true)]
+    #[command(
+        hide = true,
+        about = "The desktop app's background engine (`zeron-engine` where it ships separately): started by the app, it keeps sessions running with the app closed."
+    )]
     Engine,
-    /// Sign in and enable sync on the next engine start.
+    #[command(about = "Sign in and enable sync on the next engine start.")]
     Login,
-    /// Remove the saved session and return to local-only on the next start.
+    #[command(about = "Remove the saved session and return to local-only on the next start.")]
     Logout,
-    /// Show workspace mode, optional auth, and engine status.
+    #[command(about = "Show workspace mode, optional auth, and engine status.")]
     Status,
-    /// Live sync introspection from the running engine: per-room connection
-    /// state, last pushed-frame/ack ages, rejoin/probe/resync counters.
+    #[command(
+        about = "Live sync introspection from the running engine: per-room connection state, last pushed-frame/ack ages, rejoin/probe/resync counters."
+    )]
     Sync,
-    /// Cloud sleep handshake: ask the running engine to start no new work.
-    /// Exits 0 when quiesced, 75 when busy (a turn in flight, a message
-    /// waiting) — the edge then keeps the machine awake.
-    #[command(hide = true)]
+    #[command(
+        hide = true,
+        about = "Cloud sleep handshake: ask the running engine to start no new work. Exits 0 when quiesced, 75 when busy (a turn in flight, a message waiting) — the edge then keeps the machine awake."
+    )]
     Quiesce,
     #[cfg(target_os = "linux")]
-    /// Trigger an Appshot in the running headed instance (desktop shortcut fallback).
+    #[command(about = "Trigger an Appshot in the running headed instance (desktop shortcut fallback).")]
     Appshot,
-    /// Serve the Zeron MCP (Model Context Protocol) server on stdin/stdout,
-    /// proxying to the running engine's IPC. Agents use it to create, read,
-    /// and message chats. Logs go to stderr; stdout is the protocol.
-    ///
-    /// With a subcommand, manage the other MCP servers Zeron gives agents
-    /// (Linear, Notion, your own…) through the running Zeron, as Settings →
-    /// MCP does.
+    #[command(
+        about = "Serve the Zeron MCP (Model Context Protocol) server on stdin/stdout, proxying to the running engine's IPC. Agents use it to create, read, and message chats. Logs go to stderr; stdout is the protocol.",
+        long_about = "Serve the Zeron MCP (Model Context Protocol) server on stdin/stdout, proxying to the running engine's IPC. Agents use it to create, read, and message chats. Logs go to stderr; stdout is the protocol.\n\nWith a subcommand, manage the other MCP servers Zeron gives agents (Linear, Notion, your own…) through the running Zeron, as Settings → MCP does."
+    )]
     Mcp {
-        // (None: serve the Zeron MCP server on stdio, as agents run it.)
         #[command(subcommand)]
         command: Option<McpCommand>,
     },
-    /// Call Zeron's own agent tools statelessly (`list`, `schema`, `call`) from
-    /// an agent shell using `ZERON_RUN_FILE` (or `ZERON_MCP_URL` + token).
+    #[command(
+        about = "Call Zeron's own agent tools statelessly (`list`, `schema`, `call`) from an agent shell using `ZERON_RUN_FILE` (or `ZERON_MCP_URL` + token)."
+    )]
     Tool {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
-    /// Make, sign, check and list plugins (through the running Zeron).
+    #[command(about = "Make, sign, check and list plugins (through the running Zeron).")]
     Plugin {
         #[command(subcommand)]
         command: PluginCommand,
     },
-    /// List, make, use and delete templates: whole replacements of Zeron's
-    /// interface (through the running Zeron). `zeron template use zeron`
-    /// puts Zeron's own back.
+    #[command(
+        about = "List, make, use and delete templates: whole replacements of Zeron's interface (through the running Zeron). `zeron template use zeron` puts Zeron's own back."
+    )]
     Template {
         #[command(subcommand)]
         command: TemplateCommand,
     },
-    /// Manage `zeron headless` as a background service (launchd / systemd --user).
+    #[command(about = "Manage `zeron headless` as a background service (launchd / systemd --user).")]
     Daemon {
         #[command(subcommand)]
         command: DaemonCommand,
     },
-    /// Check for a newer release and apply it (download → verify → swap →
-    /// service restart). `--check` only reports (exits 1 when one is available).
+    #[command(
+        about = "Check for a newer release and apply it (download → verify → swap → service restart). `--check` only reports (exits 1 when one is available)."
+    )]
     Update {
         #[arg(long)]
         check: bool,
     },
-    /// Watches a new version while it proves itself after an update: started by
-    /// the old version just before it hands over.
-    #[command(name = "update-watchdog", hide = true)]
+    #[command(
+        name = "update-watchdog",
+        hide = true,
+        about = "Watches a new version while it proves itself after an update: started by the old version just before it hands over."
+    )]
     UpdateWatchdog,
-    /// An agent's models, discovered now with the credentials this process's
-    /// environment points it at, as JSON on stdout: what a Cloud sign-in on
-    /// this computer keeps as the new account's (started by the engine).
-    #[command(name = "discover-models", hide = true)]
+    #[command(
+        name = "discover-models",
+        hide = true,
+        about = "An agent's models, discovered now with the credentials this process's environment points it at, as JSON on stdout: what a Cloud sign-in on this computer keeps as the new account's (started by the engine)."
+    )]
     DiscoverModels {
-        /// The agent (`antigravity`, `grok`, …).
+        #[arg(help = "The agent (`antigravity`, `grok`, …).")]
         harness: String,
     },
 }
 
 #[derive(Subcommand)]
 enum DaemonCommand {
-    /// Install, enable, and start the service (captures ZERON_* env).
+    #[command(about = "Install, enable, and start the service (captures ZERON_* env).")]
     Install,
-    /// Stop and remove the service.
+    #[command(about = "Stop and remove the service.")]
     Uninstall,
-    /// Start the installed service.
+    #[command(about = "Start the installed service.")]
     Start,
-    /// Stop the service.
+    #[command(about = "Stop the service.")]
     Stop,
-    /// Restart the service.
+    #[command(about = "Restart the service.")]
     Restart,
-    /// Show the service manager's view of the daemon.
+    #[command(about = "Show the service manager's view of the daemon.")]
     Status,
 }
 
 #[derive(Subcommand)]
 pub enum PluginCommand {
-    /// Make a new plugin in Zeron's plugins folder, signed as you.
+    #[command(about = "Make a new plugin in Zeron's plugins folder, signed as you.")]
     New {
-        /// Its id: lowercase letters, digits and dashes.
+        #[arg(help = "Its id: lowercase letters, digits and dashes.")]
         id: String,
-        /// Its name (defaults to the id).
-        #[arg(long)]
+        #[arg(long, help = "Its name (defaults to the id).")]
         name: Option<String>,
-        /// A permission it asks for (repeat for more).
-        #[arg(long = "permission", value_name = "P")]
+        #[arg(
+            long = "permission",
+            value_name = "P",
+            help = "A permission it asks for (repeat for more)."
+        )]
         permissions: Vec<String>,
     },
-    /// Sign a plugin as you: an id in the plugins folder, or a folder's path.
+    #[command(about = "Sign a plugin as you: an id in the plugins folder, or a folder's path.")]
     Sign { target: String },
-    /// Check a plugin folder's signature and who made it.
+    #[command(about = "Check a plugin folder's signature and who made it.")]
     Verify { path: String },
-    /// List the plugins Zeron knows.
+    #[command(about = "List the plugins Zeron knows.")]
     List,
-    /// Save a plugin as one signed .zeron-plugin file to share (attach it
-    /// to a GitHub release, or send it): anyone installs it from that file
-    /// or its link. Your own plugin is signed again first.
+    #[command(
+        about = "Save a plugin as one signed .zeron-plugin file to share (attach it to a GitHub release, or send it): anyone installs it from that file or its link. Your own plugin is signed again first."
+    )]
     Export {
-        /// The plugin's id (`zeron plugin list` names them).
+        #[arg(help = "The plugin's id (`zeron plugin list` names them).")]
         id: String,
-        /// Where to save it: a folder, or a file ending .zeron-plugin
-        /// (defaults to Zeron's plugin-exports folder).
-        #[arg(long, value_name = "PATH", value_parser = absolute_path)]
+        #[arg(
+            long,
+            value_name = "PATH",
+            value_parser = absolute_path,
+            help = "Where to save it: a folder, or a file ending .zeron-plugin (defaults to Zeron's plugin-exports folder)."
+        )]
         to: Option<std::path::PathBuf>,
     },
 }
 
-/// A path as given, made absolute against the current folder (the engine
-/// takes full paths only).
 fn absolute_path(text: &str) -> Result<std::path::PathBuf, String> {
     if text.trim().is_empty() {
         return Err("give a path".into());
@@ -193,159 +181,176 @@ fn absolute_path(text: &str) -> Result<std::path::PathBuf, String> {
 
 #[derive(Subcommand)]
 pub enum TemplateCommand {
-    /// List the templates on this device, Zeron's own first.
+    #[command(about = "List the templates on this device, Zeron's own first.")]
     List,
-    /// Run Zeron's window with a template. `zeron template use zeron` puts
-    /// Zeron's own back, even with Zeron closed.
+    #[command(
+        about = "Run Zeron's window with a template. `zeron template use zeron` puts Zeron's own back, even with Zeron closed."
+    )]
     Use { id: String },
-    /// Make a new template: a full copy of Zeron's interface to rewrite.
+    #[command(about = "Make a new template: a full copy of Zeron's interface to rewrite.")]
     Create {
-        /// Its id: lowercase letters, digits and dashes.
+        #[arg(help = "Its id: lowercase letters, digits and dashes.")]
         id: String,
-        /// Its name (defaults to the id).
-        #[arg(long)]
+        #[arg(long, help = "Its name (defaults to the id).")]
         name: Option<String>,
-        /// A template to start from (defaults to Zeron's own).
-        #[arg(long)]
+        #[arg(long, help = "A template to start from (defaults to Zeron's own).")]
         from: Option<String>,
     },
-    /// Show a template's errors, out-of-date files and what it inherits.
+    #[command(about = "Show a template's errors, out-of-date files and what it inherits.")]
     Status { id: String },
-    /// Delete a template (it's set aside in the templates folder's .removed).
+    #[command(about = "Delete a template (it's set aside in the templates folder's .removed).")]
     Delete { id: String },
 }
 
-/// `zeron mcp …`: the MCP servers Zeron gives agents. A server is named by
-/// its id, the name agents see it by (`linear_work`), or its service and
-/// account (`linear/Work`).
 #[derive(Subcommand, Debug, PartialEq, Eq)]
 pub enum McpCommand {
-    /// List the servers, by service: each account, the name agents see it
-    /// by, whether it's signed in and where it's kept. Then the ones there
-    /// are to add.
+    #[command(
+        about = "List the servers, by service: each account, the name agents see it by, whether it's signed in and where it's kept. Then the ones there are to add."
+    )]
     List {
-        /// Print the running Zeron's whole list (servers and the ones to
-        /// add) as JSON.
-        #[arg(long)]
+        #[arg(long, help = "Print the running Zeron's whole list (servers and the ones to add) as JSON.")]
         json: bool,
     },
-    /// Add a server: one of Zeron's by its id (`zeron mcp list` names them),
-    /// a remote one by its address (`--url`), or one this device runs
-    /// (`--command`). One that signs in in the browser starts its sign-in.
+    #[command(
+        about = "Add a server: one of Zeron's by its id (`zeron mcp list` names them), a remote one by its address (`--url`), or one this device runs (`--command`). One that signs in in the browser starts its sign-in."
+    )]
     Add(McpAdd),
-    /// Sign in to a server in the browser (Ctrl-C cancels).
+    #[command(about = "Sign in to a server in the browser (Ctrl-C cancels).")]
     SignIn {
         server: String,
         #[command(flatten)]
         client: McpClientArgs,
     },
-    /// Sign out of a server, keeping it (sign in again with `sign-in`).
+    #[command(about = "Sign out of a server, keeping it (sign in again with `sign-in`).")]
     SignOut { server: String },
-    /// Name a server's account ("Work"), telling it apart from the service's
-    /// other accounts, here and to agents. An empty name clears it.
+    #[command(
+        about = "Name a server's account (\"Work\"), telling it apart from the service's other accounts, here and to agents. An empty name clears it."
+    )]
     Rename { server: String, account: String },
-    /// Turn a server on: agents get it again.
+    #[command(about = "Turn a server on: agents get it again.")]
     On { server: String },
-    /// Turn a server off: agents don't get it until it's on again.
+    #[command(about = "Turn a server off: agents don't get it until it's on again.")]
     Off { server: String },
-    /// Remove a server and its sign-in.
+    #[command(about = "Remove a server and its sign-in.")]
     Remove {
         server: String,
-        /// Don't ask first.
-        #[arg(long, short)]
+        #[arg(long, short, help = "Don't ask first.")]
         yes: bool,
     },
-    /// List connected external MCP servers from an agent run (fast stateless CLI).
+    #[command(about = "List connected external MCP servers from an agent run (fast stateless CLI).")]
     Servers {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
-    /// List or search tools on connected external MCP servers (fast stateless CLI).
+    #[command(about = "List or search tools on connected external MCP servers (fast stateless CLI).")]
     Tools {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
-    /// Print the full inputSchema for one external MCP tool (fast stateless CLI).
+    #[command(about = "Print the full inputSchema for one external MCP tool (fast stateless CLI).")]
     Schema {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
-    /// Call one external MCP tool via the engine pool (fast stateless CLI).
+    #[command(about = "Call one external MCP tool via the engine pool (fast stateless CLI).")]
     Call {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
 }
 
-/// `zeron mcp add`'s arguments: exactly one of a preset's id, `--url` or
-/// `--command`.
 #[derive(clap::Args, Debug, PartialEq, Eq)]
 #[command(group(clap::ArgGroup::new("server").required(true).args(["preset", "url", "command"])))]
 pub struct McpAdd {
-    /// One of Zeron's servers, by id (`linear`, `notion`, …).
-    #[arg(value_name = "ID")]
+    #[arg(value_name = "ID", help = "One of Zeron's servers, by id (`linear`, `notion`, …).")]
     pub preset: Option<String>,
-    /// A remote server's address: https://…, or http:// on this computer.
-    #[arg(long, value_parser = remote_url)]
+    #[arg(
+        long,
+        value_parser = remote_url,
+        help = "A remote server's address: https://…, or http:// on this computer."
+    )]
     pub url: Option<String>,
-    /// A server this device runs, speaking MCP on its stdin/stdout; its
-    /// arguments follow `--`.
-    #[arg(long, value_name = "CMD", value_parser = non_empty, conflicts_with_all = ["auth", "token_env", "client_id"])]
+    #[arg(
+        long,
+        value_name = "CMD",
+        value_parser = non_empty,
+        conflicts_with_all = ["auth", "token_env", "client_id"],
+        help = "A server this device runs, speaking MCP on its stdin/stdout; its arguments follow `--`."
+    )]
     pub command: Option<String>,
-    /// Its name (`--url` and `--command` servers'; a preset has its own).
-    #[arg(long, value_parser = non_empty, required_unless_present = "preset", conflicts_with = "preset")]
+    #[arg(
+        long,
+        value_parser = non_empty,
+        required_unless_present = "preset",
+        conflicts_with = "preset",
+        help = "Its name (`--url` and `--command` servers'; a preset has its own)."
+    )]
     pub name: Option<String>,
-    /// The account's name ("Work"): what tells two accounts of one service
-    /// apart. Needed to add a second account of a service.
-    #[arg(long, value_name = "NAME")]
+    #[arg(
+        long,
+        value_name = "NAME",
+        help = "The account's name (\"Work\"): what tells two accounts of one service apart. Needed to add a second account of a service."
+    )]
     pub account: Option<String>,
-    /// How a `--url` server signs in (default: oauth, or bearer with
-    /// `--token-env`).
-    #[arg(long, value_enum, conflicts_with = "preset")]
+    #[arg(
+        long,
+        value_enum,
+        conflicts_with = "preset",
+        help = "How a `--url` server signs in (default: oauth, or bearer with `--token-env`)."
+    )]
     pub auth: Option<McpAuth>,
-    /// The environment variable holding its token, for one that signs in
-    /// with a bearer token (never on the command line, where other
-    /// processes and your shell's history would see it).
-    #[arg(long, value_name = "VAR")]
+    #[arg(
+        long,
+        value_name = "VAR",
+        help = "The environment variable holding its token, for one that signs in with a bearer token (never on the command line, where other processes and your shell's history would see it)."
+    )]
     pub token_env: Option<String>,
-    /// An environment variable of this shell's to hand a `--command` server,
-    /// with its value now (repeat for more).
-    #[arg(long = "env", value_name = "VAR", conflicts_with_all = ["preset", "url"])]
+    #[arg(
+        long = "env",
+        value_name = "VAR",
+        conflicts_with_all = ["preset", "url"],
+        help = "An environment variable of this shell's to hand a `--command` server, with its value now (repeat for more)."
+    )]
     pub env: Vec<String>,
     #[command(flatten)]
     pub client: McpClientArgs,
-    /// The `--command` server's arguments.
-    #[arg(last = true, value_name = "ARGS", conflicts_with_all = ["preset", "url"])]
+    #[arg(
+        last = true,
+        value_name = "ARGS",
+        conflicts_with_all = ["preset", "url"],
+        help = "The `--command` server's arguments."
+    )]
     pub args: Vec<String>,
 }
 
-/// Your own OAuth app, for a server that can't register Zeron's itself
-/// (it answers `mcp_client_required`).
 #[derive(clap::Args, Debug, PartialEq, Eq, Default)]
 pub struct McpClientArgs {
-    /// Your OAuth app's client ID, for a server that signs in only with an
-    /// app of your own.
-    #[arg(long, value_name = "ID", value_parser = non_empty)]
+    #[arg(
+        long,
+        value_name = "ID",
+        value_parser = non_empty,
+        help = "Your OAuth app's client ID, for a server that signs in only with an app of your own."
+    )]
     pub client_id: Option<String>,
-    /// The environment variable holding that app's client secret.
-    #[arg(long, value_name = "VAR", requires = "client_id")]
+    #[arg(
+        long,
+        value_name = "VAR",
+        requires = "client_id",
+        help = "The environment variable holding that app's client secret."
+    )]
     pub client_secret_env: Option<String>,
 }
 
-/// How a custom remote MCP server signs in.
 #[derive(clap::ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum McpAuth {
-    /// In the browser (OAuth).
+    #[value(help = "In the browser (OAuth).")]
     Oauth,
-    /// With a token (`--token-env`).
+    #[value(help = "With a token (`--token-env`).")]
     Bearer,
-    /// Not at all.
+    #[value(help = "Not at all.")]
     None,
 }
 
-/// A remote MCP server's address: `https://…`, or plain `http://` only to
-/// this computer (anywhere else its sign-in would cross the network in the
-/// clear).
 fn remote_url(text: &str) -> Result<String, String> {
     let url = text.trim();
     if url.chars().any(|c| c.is_control() || c.is_whitespace()) {
@@ -378,8 +383,6 @@ fn non_empty(text: &str) -> Result<String, String> {
     }
 }
 
-/// A subcommand that runs the engine's own code in this process: what the
-/// engine helper (or a binary linking the engine) does with it.
 pub enum EngineCommand {
     Headless,
     Engine,
@@ -388,52 +391,33 @@ pub enum EngineCommand {
     Status,
     Sync,
     Quiesce,
-    /// `zeron mcp`: the Zeron MCP server on stdio.
     Mcp,
-    /// `zeron mcp <subcommand>`: the MCP servers Zeron gives agents.
     McpServers(McpCommand),
-    /// `zeron mcp servers|tools|schema|call`: stateless agent pool CLI.
     McpPool(Vec<String>),
-    /// `zeron tool list|schema|call`: stateless Zeron tool CLI.
     Tool(Vec<String>),
     Plugin(PluginCommand),
     Template(TemplateCommand),
     DiscoverModels(String),
 }
 
-/// Where this binary runs [`EngineCommand`]s.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Engines {
-    /// Here: the binary links the engine (`zeron`, `zeron-engine`).
     InProcess,
-    /// In the engine helper beside this binary, which replaces this process
-    /// with the same arguments (an interface that doesn't link the engine).
     Helper,
 }
 
-/// What's left for the binary once [`run`] has parsed its arguments.
 pub enum Launch {
-    /// A command ran here; exit with its result.
     Done(anyhow::Result<()>),
-    /// Run this in-process ([`Engines::InProcess`] only); logging is set up.
     Engine(EngineCommand),
-    /// No subcommand: open the window, on a conversation URL if one was
-    /// given; `safe_mode` with Zeron's own interface (`--safe-mode`).
     Window { open_url: Option<String>, safe_mode: bool },
-    /// Ask the running headed instance for an Appshot (the interface's own).
     #[cfg(target_os = "linux")]
     Appshot,
 }
 
-/// The parser, as `binary`'s `--version` names it: `version` is the build's
-/// (the workspace's, or a beta interface's own, `0.2.136-beta.1`).
 pub fn command(version: &'static str) -> clap::Command {
     Cli::command().version(version)
 }
 
-/// Parse this process's arguments and run what needs neither the engine nor
-/// the interface. Help, `--version` and argument errors print and exit here,
-/// as clap does.
 pub fn run(version: &'static str, engines: Engines) -> Launch {
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--noop-browser")) {
         return Launch::Done(Ok(()));
@@ -445,11 +429,6 @@ pub fn run(version: &'static str, engines: Engines) -> Launch {
         Err(error) => error.exit(),
     };
     if engines == Engines::Helper && cli.command.as_ref().is_some_and(Command::runs_engine) {
-        // The helper parses the same arguments and does all of the below
-        // itself (logging, the command). Windows' image cleanup is this
-        // executable's, though (the helper isn't the installed zeron.exe): an
-        // install that's only ever run headless must lose the image an update
-        // set aside too.
         #[cfg(windows)]
         if matches!(&cli.command, Some(Command::Headless) | Some(Command::Engine)) {
             zeron_update::windows::cleanup_previous_image();
@@ -478,9 +457,6 @@ pub fn run(version: &'static str, engines: Engines) -> Launch {
     } else {
         "headed"
     };
-    // `zeron mcp` owns stdout for the protocol: a single log line on it
-    // would corrupt the JSON-RPC stream, so its diagnostics go to stderr.
-    // The background engine logs on its own (`zeron_app::background`).
     if !matches!(&cli.command, Some(Command::Engine)) {
         init_logging(
             long_running,
@@ -503,7 +479,6 @@ pub fn run(version: &'static str, engines: Engines) -> Launch {
 
     let engine = |command| match engines {
         Engines::InProcess => Launch::Engine(command),
-        // (Handed to the helper above.)
         Engines::Helper => unreachable!("engine commands run in the helper"),
     };
     match cli.command {
@@ -564,7 +539,6 @@ pub fn run(version: &'static str, engines: Engines) -> Launch {
 }
 
 impl Command {
-    /// Whether it runs the engine's code ([`EngineCommand`]).
     fn runs_engine(&self) -> bool {
         match self {
             Self::Headless
@@ -594,10 +568,6 @@ fn attach_parent_console() {
         STD_OUTPUT_HANDLE, SetStdHandle,
     };
 
-    // The GUI subsystem prevents Explorer from creating a console at startup.
-    // Reuse an existing parent's console for CLI output and cargo run, without
-    // allocating one. Attach before Clap so help and argument errors work too.
-    // Preserve redirected pipes/files: attaching may replace standard handles.
     unsafe {
         let saved = [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE]
             .map(|id| (id, GetStdHandle(id)));
@@ -611,10 +581,6 @@ fn attach_parent_console() {
     }
 }
 
-/// Every subcommand path of the command line (`[]`, `["plugin"]`,
-/// `["plugin", "new"]`, …), hidden ones included: what the parity checks of
-/// each binary that runs it walk (`apps/zeron/tests/cli.rs`,
-/// `apps/zgx/tests/cli.rs`).
 pub fn subcommand_paths(version: &'static str) -> Vec<Vec<String>> {
     fn walk(command: &clap::Command, path: &mut Vec<String>, out: &mut Vec<Vec<String>>) {
         out.push(path.clone());
@@ -632,8 +598,6 @@ pub fn subcommand_paths(version: &'static str) -> Vec<Vec<String>> {
     out
 }
 
-/// `zeron <path…> --help` as a binary named `zeron` prints it: clap's own
-/// answer to those arguments.
 pub fn help_for(version: &'static str, path: &[String]) -> String {
     let argv = std::iter::once("zeron".to_owned())
         .chain(path.iter().cloned())
@@ -682,8 +646,6 @@ mod tests {
         }
     }
 
-    /// What runs where: the engine's commands go to the engine (in-process
-    /// or the helper), the rest run here.
     #[test]
     fn engine_commands_are_the_ones_that_run_the_engine() {
         let parse = |args: &[&str]| {
@@ -713,8 +675,6 @@ mod tests {
         assert!(parse(&[]).is_none());
     }
 
-    /// `--to` reaches the engine as a full path: a relative one is taken
-    /// from the current folder.
     #[test]
     fn plugin_export_takes_a_full_path() {
         let export = |args: &[&str]| {
@@ -752,8 +712,6 @@ mod tests {
         }
     }
 
-    /// Plain `zeron mcp` is still the stdio server agents' configs run; a
-    /// subcommand manages the servers.
     #[test]
     fn plain_mcp_still_serves_stdio() {
         assert_eq!(mcp(&[]).unwrap(), None);
@@ -777,8 +735,6 @@ mod tests {
             Some(McpCommand::Remove { server: "linear".into(), yes: true })
         );
         assert!(mcp(&["remove"]).is_err());
-        // The stdio server and the management commands both run the engine's
-        // code (the helper's, for an interface without it).
         let parse = |args: &[&str]| {
             let argv = ["zeron", "mcp"].into_iter().chain(args.iter().copied());
             Cli::from_arg_matches(&command("0.0.0").try_get_matches_from(argv).unwrap()).unwrap().command.unwrap()
@@ -814,21 +770,17 @@ mod tests {
 
         for bad in [
             &[][..],
-            // Two kinds at once.
             &["linear", "--url", "https://x.dev"],
             &["--url", "https://x.dev", "--command", "npx", "--name", "X"],
-            // A custom server needs a name; a preset has its own.
             &["--url", "https://x.dev"],
             &["--command", "npx"],
             &["linear", "--name", "Mine"],
             &["--url", "https://x.dev", "--name", " "],
-            // Plain http only to this computer; something with a host.
             &["--url", "http://mcp.example.com", "--name", "X"],
             &["--url", "http://localhost.evil.com", "--name", "X"],
             &["--url", "ftp://x.dev", "--name", "X"],
             &["--url", "https://", "--name", "X"],
             &["--url", "https://x.dev/a b", "--name", "X"],
-            // What belongs to one kind isn't taken with another.
             &["linear", "--auth", "none"],
             &["--command", "npx", "--name", "X", "--token-env", "T"],
             &["--command", "npx", "--name", "X", "--client-id", "abc"],
@@ -850,7 +802,6 @@ mod tests {
         assert_eq!(server, "slack");
         assert_eq!(client.client_id.as_deref(), Some("123.456"));
         assert_eq!(client.client_secret_env.as_deref(), Some("SLACK_SECRET"));
-        // A secret only with its app's ID; never the secret itself.
         assert!(mcp(&["sign-in", "slack", "--client-secret-env", "S"]).is_err());
         assert!(mcp(&["sign-in", "slack", "--client-secret", "s3cret"]).is_err());
     }

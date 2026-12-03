@@ -1,15 +1,6 @@
--- Settings → Plugins, mounted on its own with plugins made up here (no
--- engine in a test host): the page tests/plugins_in_place.test.luau
--- drives. What the host would publish is set here; what the page asks of
--- it is stubbed to change this data as the engine would, and `ui.command`s
--- change it as the engine would on its own (a plugin dropped in, a new
--- version, one edited after it was allowed). Here, beside app.luau, as a
--- mounted script loads modules from its own directory down.
-
 ui.theme.strict("warn")
 local ds = require("@ds")
 ds.setup()
--- (No window chrome to restyle in a test host, as shell_fixture says.)
 local actions = require("@app/screens/onboarding/actions");
 (actions :: any).apply_scheme = function() end
 local state = require("@app/screens/plugins/state")
@@ -68,9 +59,6 @@ local function publish()
 	})
 end
 
--- The engine answering `setup_incomplete` (the account's setup isn't
--- finished: no organization chosen), as the host says it; then set up,
--- the list arriving.
 ui.command {
 	id = "setup_incomplete",
 	title = "Fixture: the account's setup isn't finished",
@@ -80,14 +68,12 @@ ui.command {
 }
 ui.command { id = "set_up", title = "Fixture: setup finished", run = publish }
 
--- What the page asks, answered here.
 local said: { string } = {}
 local calls = ui.state("calls", "")
 local function note(what: string)
 	table.insert(said, what)
 	calls:set(table.concat(said, ","))
 end
--- What a toast says, noted (there's no toast host here).
 local stub_toast = ds.toast :: any
 local shown_toast = stub_toast.show
 stub_toast.show = function(t: any): any
@@ -122,15 +108,11 @@ stub.open_folder = function(id: string?)
 	note(`folder:{id or ""}`)
 end
 
--- Someone else's: installed from a link or file, updated from its source.
--- (Checking sources asks nothing of what's installed: kept apart.)
 local checks = ui.state("checks", 0)
 stub.check_updates = function()
 	checks:set(checks:peek() + 1)
 	return nil
 end
--- (An install takes a while, as from a link: it answers a promise that
--- `installed` or `install_failed` settles, so the busy dialog shows.)
 local open_install: any = nil
 stub.install = function(from: { path: string?, url: string? })
 	note(`install:{from.url or from.path or ""}`)
@@ -184,7 +166,6 @@ stub.update = function(id: string)
 	return nil
 end
 
--- What changes on the engine's side.
 ui.command {
 	id = "arrive",
 	title = "A plugin is dropped in",
@@ -318,7 +299,6 @@ ui.command {
 
 publish()
 
--- Light, for pictures of it (src/audit_shots.rs: `!theme_light`).
 ui.command { id = "theme_light", title = "Light theme", run = function() ui.theme.follow_system(false); ui.theme.current:set("zeron-light") end }
 
 return ui.scroll {

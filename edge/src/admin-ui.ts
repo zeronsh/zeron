@@ -1,20 +1,9 @@
-/**
- * Admin Errors Dashboard router served on `admin.zeron.sh`
- * (and `admin-staging.zeron.sh`, `admin.localhost` for local dev).
- *
- * Host-isolated from `edge.zeron.sh`: requests arriving on the admin host only
- * reach `/`, `/errors`, `/admin/*` (static Solid 2.0 + `@ui-sdk/solid` bundle
- * built from `apps/admin-web`), `/auth/*`, `/api/me`, `/api/errors/*`, and
- * `/health`, so admin session cookies never share an origin with user
- * sync/relay routes.
- */
 import { handleAdminAuthRoute } from "./admin-auth";
 import { handleAdminErrorsApi } from "./admin-errors";
 import type { Env } from "./env";
 
 const ADMIN_HOSTS = new Set(["admin.zeron.sh", "admin-staging.zeron.sh", "admin.localhost"]);
 
-/** Whether `url` targets the dedicated admin dashboard origin. */
 export const isAdminHost = (url: URL): boolean => {
   const host = url.hostname.toLowerCase();
   return ADMIN_HOSTS.has(host) || (host.startsWith("admin.") && host.endsWith(".localhost"));
@@ -62,7 +51,6 @@ const serveDashboardHtml = async (env: Env, url: URL): Promise<Response> => {
   });
 };
 
-/** Exclusive router for the `admin.zeron.sh` origin. */
 export const handleAdminDashboard = async (
   request: Request,
   env: Env,

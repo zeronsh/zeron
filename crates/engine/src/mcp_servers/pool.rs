@@ -1,34 +1,3 @@
-//! Engine-hosted pool of shared upstream MCP server clients.
-//!
-//! Instead of every chat / harness spawning its own `mcp-proxy` processes and
-//! maintaining redundant connections to Linear, Slack, Notion, Sentry, etc.,
-//! the engine owns ONE [`McpClientPool`] that shares:
-//!
-//! - **HTTP transport connection pooling** (one `reqwest::Client` across all
-//!   chats, with strict same-origin redirect enforcement and fail-closed setup),
-//! - **Read-only `tools/list` catalog caches** (keyed by `server_id`, paginated
-//!   with cycle detection and byte caps, coalesced across concurrent refreshes,
-//!   and invalidated on `notifications/tools/list_changed` or config changes),
-//!
-//! while **isolating stateful logical sessions per chat / scope**
-//! ([`SessionScope`]) so unrelated chats never collide on browser tabs, DB
-//! transactions, selected projects, or stdio working directories:
-//!
-//! - **Streamable HTTP** (`McpTransport::Http`): per-scope `Mcp-Session-Id` +
-//!   `MCP-Protocol-Version` bound to immutable `(config_revision, url, origin,
-//!   transport)`, automatic `401` generation-aware OAuth refresh, atomic
-//!   private-build `404` expired-session recovery, and best-effort same-origin
-//!   `DELETE` on eviction.
-//! - **Legacy SSE** (`McpTransport::Sse`): per-scope `GET` SSE stream +
-//!   same-origin `event: endpoint` POST channel resolved against the final
-//!   response URL and verified against the session's immutable binding on every
-//!   POST and 401 retry.
-//! - **Local Stdio** (`McpTransport::Stdio`): per-scope lazily-spawned child
-//!   process launched with the chat's cwd, composed toolchain `PATH`, explicit
-//!   clean environment, owned process-tree teardown (Unix process groups +
-//!   Linux `PR_SET_PDEATHSIG`, Windows Job Objects), and a bounded session-owned
-//!   stdin writer that guarantees frame integrity under cancellation.
-
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
@@ -51,52 +20,28 @@ use zeron_proto::{McpAuthKind, McpServerStatus, McpServerView, McpTransport};
 use super::gateway::canonical_bearer;
 use super::{McpServers, ResolvedUpstream};
 
-/// Protocol version offered on upstream MCP `initialize` handshakes.
 const POOL_PROTOCOL_VERSION: &str = "2025-06-18";
-/// How long cached `tools/list` results stay fresh before re-listing.
 const TOOLS_CACHE_TTL: Duration = Duration::from_secs(300);
-/// Maximum `tools/list` pages followed via `nextCursor`.
 const MAX_TOOL_PAGES: usize = 50;
-/// Maximum total serialized schema bytes cached per server catalog.
 const MAX_CATALOG_BYTES: usize = 16 * 1024 * 1024;
-/// Maximum concurrent upstream server fetches during unfiltered discovery.
 const MAX_DISCOVERY_CONCURRENCY: usize = 8;
-/// Maximum summary length for compact `list_tools` entries.
 const SUMMARY_MAX_CHARS: usize = 140;
-/// Timeout for `initialize` and `tools/list` calls.
 const META_CALL_TIMEOUT: Duration = Duration::from_secs(30);
-/// Timeout for `tools/call` execution.
 const TOOL_CALL_TIMEOUT: Duration = Duration::from_secs(180);
-/// Timeout for best-effort HTTP session `DELETE` on eviction.
 const SESSION_DELETE_TIMEOUT: Duration = Duration::from_secs(2);
-/// Timeout for best-effort server-initiated request replies (e.g. `ping`).
 const SERVER_REPLY_TIMEOUT: Duration = Duration::from_secs(5);
-/// Idle TTL before reaping a pooled local stdio child process.
 const STDIO_IDLE_TTL: Duration = Duration::from_secs(600);
-/// Idle TTL before closing an unused legacy SSE stream.
 const SSE_IDLE_TTL: Duration = Duration::from_secs(1800);
-/// Idle TTL before evicting an unused Streamable HTTP session slot from RAM.
 const HTTP_SESSION_IDLE_TTL: Duration = Duration::from_secs(1800);
-/// Hard memory cap on any single upstream MCP JSON-RPC message or SSE event.
 const MAX_MCP_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
-/// Hard cap on `data:` lines accumulated within a single SSE event.
 const MAX_SSE_EVENT_LINES: usize = 8192;
-/// Maximum queued outbound frames for a stdio child before backpressure.
 const STDIO_WRITER_QUEUE_CAP: usize = 64;
-/// Dedicated reserved writer queue for server-initiated protocol replies (e.g. `ping`)
-/// so a saturated client request queue can never starve or drop protocol replies.
 const STDIO_PROTO_QUEUE_CAP: usize = 32;
-/// Maximum concurrent asynchronous server-initiated reply POST tasks per SSE/HTTP stream.
 const MAX_SERVER_REPLY_CONCURRENCY: usize = 8;
-/// Atomic claim states for queued stdio outbound frames so cancellation/revocation
-/// discards unstarted writes atomically before the first byte hits stdin.
 const WRITE_QUEUED: u8 = 0;
 const WRITE_STARTED: u8 = 1;
 const WRITE_CANCELLED: u8 = 2;
-/// Maximum bytes read from an upstream HTTP error body for diagnostic snippets.
 const MAX_ERROR_SNIPPET_BYTES: usize = 4096;
-/// Shrink long-lived stream buffers back down after a large frame so peak
-/// allocations don't stick around in engine RSS.
 const STREAM_BUF_SHRINK_THRESHOLD: usize = 64 * 1024;
 const STREAM_BUF_RETAIN_CAPACITY: usize = 4 * 1024;
 
@@ -127,7 +72,6 @@ fn validate_header_value(raw: &str) -> Option<String> {
     Some(trimmed.to_owned())
 }
 
-/// Abort-on-drop owner for a background reader or writer Tokio task.
 struct AbortOnDrop(Option<tokio::task::JoinHandle<()>>);
 
 impl AbortOnDrop {
@@ -148,12 +92,6 @@ impl Drop for AbortOnDrop {
     }
 }
 
-/// Immutable security binding captured when an HTTP or SSE session is created.
-///
-/// Verified before attaching fresh credentials to every subsequent POST, 401
-/// retry, 404 re-init, or best-effort `DELETE`, so a server edited or moved to
-/// a different origin/account can never receive fresh credentials on a stale
-/// session or endpoint.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct SessionBinding {
     config_revision: u64,
@@ -193,23 +131,10 @@ impl SessionBinding {
     }
 }
 
-/// Distinguishes pre-dispatch failures (safe to reconnect & retry once) from
-/// post-dispatch transport failures (never automatically retried for non-
-/// idempotent `tools/call`) and definitive server errors.
 enum RpcFailure {
-    /// Request was never transmitted to the upstream server.
     NotSent(String),
-    /// The server's target/account binding changed relative to the session
-    /// binding pinned for this operation (pre-POST, post-401 refresh, or during
-    /// 404 recovery). Terminal for the original operation (never replayed
-    /// against the replacement account); the stale session is evicted so a
-    /// separately initiated call establishes a fresh binding.
     BindingChanged(String),
-    /// Request may have reached the upstream server before the transport
-    /// dropped or timed out.
     Dispatched(String),
-    /// Upstream returned a definitive JSON-RPC error or non-retryable HTTP
-    /// error status.
     Definitive(String),
 }
 
@@ -249,19 +174,11 @@ impl CachedToolList {
 
 struct CatalogSlotState {
     cache: Option<CachedToolList>,
-    /// Bumped on every `notifications/tools/list_changed` or invalidation under
-    /// this same state lock so an in-flight pagination cannot overwrite a newer
-    /// invalidation.
     revision: u64,
-    /// Bumped each time a fresh paginated fetch publishes so concurrent
-    /// explicit refreshes coalesce onto the winning fetch.
     fetch_generation: u64,
     retired: bool,
 }
 
-/// Scoped read-only tool catalog cache per `(server_id, scope_key)` so
-/// project-aware stdio/remote servers never leak workspace-specific tools,
-/// descriptions, or schemas across scopes.
 struct CatalogSlot {
     tools_lock: tokio::sync::Mutex<()>,
     state: Arc<Mutex<CatalogSlotState>>,
@@ -304,8 +221,6 @@ impl CatalogSlot {
     }
 }
 
-/// Scoped key for stateful upstream sessions and dynamic catalogs (HTTP
-/// sessions, legacy SSE streams, and local stdio child processes).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct SessionKey {
     server_id: String,
@@ -328,11 +243,8 @@ struct SessionSlotState {
     retired: bool,
 }
 
-/// Per-(server, scope) stateful session slot inside [`McpClientPool`].
 struct SessionSlot {
     connect_lock: tokio::sync::Mutex<()>,
-    /// Single state lock protecting BOTH `session` and `retired` so
-    /// invalidation/retirement and session publication are strictly atomic.
     state: Mutex<SessionSlotState>,
     last_used: Mutex<Instant>,
     next_id: AtomicU64,
@@ -386,10 +298,6 @@ impl SessionSlot {
     }
 }
 
-/// RAII lease keeping a [`SessionSlot`] pinned against reaper removal while a
-/// caller is initializing or using it. When the last lease drops on an empty
-/// slot (e.g. failed first connect or future cancellation), retires and removes
-/// the slot immediately under the map lock so broken servers never leak slots.
 struct SessionSlotLease {
     pool: Weak<PoolInner>,
     key: SessionKey,
@@ -425,9 +333,6 @@ impl Drop for SessionSlotLease {
     }
 }
 
-/// RAII lease keeping a [`CatalogSlot`] pinned against reaper removal while a
-/// caller is reading or refreshing it. Retires and removes empty catalog slots
-/// immediately when the last lease drops on failure or cancellation.
 struct CatalogSlotLease {
     pool: Weak<PoolInner>,
     key: SessionKey,
@@ -494,9 +399,6 @@ impl PooledSession {
         }
     }
 
-    /// True iff `self` and `other` share the exact same pinned target/account
-    /// binding so a transport-level reconnect never replays an operation
-    /// against a replacement account or configuration.
     fn same_binding(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Http(a), Self::Http(b)) => a.binding == b.binding,
@@ -507,10 +409,6 @@ impl PooledSession {
     }
 }
 
-/// Session-owned concurrency limiter & abort registry for background replies to
-/// server-initiated JSON-RPC requests (`ping`, etc.). Sharing one tracker per
-/// session enforces `MAX_SERVER_REPLY_CONCURRENCY` across concurrent HTTP SSE
-/// responses and aborts every outstanding reply when the session closes or resets.
 struct ServerReplyTracker {
     sem: Arc<tokio::sync::Semaphore>,
     tasks: Mutex<HashMap<u64, tokio::task::AbortHandle>>,
@@ -577,10 +475,6 @@ impl Drop for ServerReplyTracker {
     }
 }
 
-/// RAII cleanup guard for a private handshake [`ServerReplyTracker`] before it
-/// is published into an [`HttpSession`]. If the handshake future is cancelled
-/// or errors before [`Self::into_published`] is called, dropping the guard
-/// immediately closes the tracker and aborts every spawned server-reply task.
 struct CandidateTrackerGuard {
     tracker: Option<Arc<ServerReplyTracker>>,
 }
@@ -617,11 +511,7 @@ impl Drop for CandidateTrackerGuard {
 struct HttpSessionState {
     session_id: Option<String>,
     protocol_version: String,
-    /// Monotonic generation incremented on every 404 session recovery publish
-    /// so slower responses from an expired session can never roll back `session_id`.
     generation: u64,
-    /// Reply tracker bound exclusively to this session generation. Closed
-    /// permanently when this generation is replaced on 404 recovery or session close.
     reply_tracker: Arc<ServerReplyTracker>,
 }
 
@@ -629,8 +519,6 @@ struct HttpSession {
     server_id: String,
     binding: SessionBinding,
     state: RwLock<HttpSessionState>,
-    /// Mirror of the current generation's reply tracker for synchronous
-    /// `close()` / `Drop` without blocking on `state`'s async `RwLock`.
     active_tracker: Mutex<Arc<ServerReplyTracker>>,
     alive: AtomicBool,
     pool: Weak<PoolInner>,
@@ -684,8 +572,6 @@ enum HttpPostOutcome {
 
 type PendingMap = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>;
 
-/// RAII guard that removes a pending request ID from `pending` on any exit
-/// path (completion, error, timeout, or future cancellation).
 struct PendingGuard {
     pending: PendingMap,
     id: u64,
@@ -743,13 +629,7 @@ impl Drop for SseSession {
 struct StdioWriteItem {
     bytes: Vec<u8>,
     deadline: Instant,
-    /// Atomic claim state (`WRITE_QUEUED` -> `WRITE_STARTED` or `WRITE_CANCELLED`)
-    /// so revocation/cancellation discards unstarted queued frames before the
-    /// first byte reaches the child's stdin.
     claim: Arc<AtomicU8>,
-    /// Grant revocation gate serialized against the writer's `WRITE_QUEUED ->
-    /// WRITE_STARTED` transition so dropping a grant synchronously prevents any
-    /// queued write from ever starting even before Tokio drops the caller task.
     revocation: Option<Arc<zeron_mcp::pool::GrantRevocation>>,
     ack: Option<oneshot::Sender<Result<(), String>>>,
 }
@@ -783,8 +663,6 @@ struct StdioSession {
 impl StdioSession {
     fn close(&self) {
         self.alive.store(false, Ordering::Release);
-        // Drop the writer channels first so well-behaved stdio servers see EOF
-        // on stdin immediately, and abort both I/O tasks.
         lock(&self.writer_tx).take();
         lock(&self.proto_tx).take();
         if let Some(mut task) = lock(&self.writer_task).take() {
@@ -799,8 +677,6 @@ impl StdioSession {
                     child.shutdown(Duration::from_millis(250)).await;
                 });
             } else {
-                // `owned::Child::drop` terminates the Unix process group /
-                // Windows Job Object immediately when no runtime is active.
                 drop(child);
             }
         }
@@ -838,7 +714,6 @@ struct PoolInner {
     reaper_wake: Notify,
 }
 
-/// Engine-hosted pool of shared upstream MCP server clients.
 pub struct McpClientPool {
     inner: Arc<PoolInner>,
 }
@@ -852,7 +727,6 @@ impl Drop for McpClientPool {
 impl McpClientPool {
     pub fn new(servers: &Arc<McpServers>) -> Arc<Self> {
         let http = reqwest::Client::builder()
-            // Never leak credentials across origin redirects.
             .redirect(reqwest::redirect::Policy::custom(|attempt| {
                 let same = attempt
                     .previous()
@@ -870,9 +744,6 @@ impl McpClientPool {
             .build()
             .map_err(|e| format!("failed to construct MCP pool HTTP client: {e}"));
 
-        // Zero background tasks at startup: the deadline-driven reaper spawns
-        // lazily on the first active session or cached tool list and exits as
-        // soon as everything expires or shuts down.
         let inner = Arc::new(PoolInner {
             servers: Arc::downgrade(servers),
             http,
@@ -885,9 +756,6 @@ impl McpClientPool {
         Arc::new(Self { inner })
     }
 
-    /// Drop every live session and cached tool catalog for `server_id` (called
-    /// when a server is edited, disabled, deleted, disconnected, or
-    /// re-authenticated).
     pub fn invalidate_server(&self, server_id: &str) {
         let removed_catalogs: Vec<Arc<CatalogSlot>> = {
             let mut map = lock(&self.inner.catalogs);
@@ -922,8 +790,6 @@ impl McpClientPool {
         }
     }
 
-    /// Close all live stdio children, SSE streams, and HTTP sessions on engine
-    /// shutdown, rejecting any subsequent pool work.
     pub fn shutdown(&self) {
         self.inner.shutdown.store(true, Ordering::Release);
         {
@@ -969,9 +835,6 @@ impl PoolInner {
         self.http.as_ref().map_err(Clone::clone)
     }
 
-    /// Arm the deadline-driven idle reaper if not already running. Exits
-    /// automatically once no slot has an active session or cached tool list so
-    /// an idle engine pays zero timer wakeups or CPU.
     fn ensure_reaper(self: &Arc<Self>) {
         if self.is_shutdown() {
             return;
@@ -1031,7 +894,6 @@ impl PoolInner {
             });
         };
 
-        // 1. Reap expired tool catalogs and empty unleased catalog slots.
         let catalogs: Vec<(SessionKey, Arc<CatalogSlot>)> = lock(&self.catalogs)
             .iter()
             .map(|(k, v)| (k.clone(), v.clone()))
@@ -1063,7 +925,6 @@ impl PoolInner {
             }
         }
 
-        // 2. Reap dead or idle scoped sessions and empty unleased session slots.
         let sessions: Vec<(SessionKey, Arc<SessionSlot>)> = lock(&self.sessions)
             .iter()
             .map(|(k, v)| (k.clone(), v.clone()))
@@ -1115,9 +976,6 @@ impl PoolInner {
         })
     }
 
-    /// Dynamically look up and invalidate whatever live [`CatalogSlot`] is
-    /// currently registered for `key`, so reclaiming an empty catalog slot never
-    /// disconnects an active session from future `notifications/tools/list_changed`.
     fn invalidate_catalog_for_key(&self, key: &SessionKey) {
         let slot = lock(&self.catalogs).get(key).cloned();
         if let Some(slot) = slot {
@@ -1234,11 +1092,6 @@ impl PoolInner {
         if needle.is_empty() {
             return Err("server name cannot be empty".to_owned());
         }
-        // Canonical dispatch priority:
-        // 1. Explicit `id:<raw_id>` syntax for raw-ID addressing.
-        // 2. Canonical `agent_name` (the exact handle advertised in discovery).
-        // 3. Raw `id` (only when no server uses `needle` as its `agent_name`).
-        // 4. Unique human display `name`.
         let found = if let Some(raw_id) = needle.strip_prefix("id:") {
             let raw_id = raw_id.trim();
             snap.servers.iter().find(|s| s.id == raw_id)
@@ -1353,7 +1206,6 @@ impl PoolInner {
             }
         }
 
-        // Re-verify the server is still enabled & ready under the connect lock.
         let fresh_view = self.verify_server_ready(&view.id)?;
         let mgr = self.servers()?;
         let connect_deadline = deadline.min(Instant::now() + META_CALL_TIMEOUT);
@@ -1385,9 +1237,6 @@ impl PoolInner {
             }
         };
 
-        // Atomically re-validate retirement, shutdown, readiness, and config
-        // revision under `slot.state` (the exact same lock retirement uses) so
-        // retirement can never race between validation and publication.
         let replaced = {
             let mut st = lock(&slot.state);
             let still_valid = !self.is_shutdown()
@@ -1411,8 +1260,6 @@ impl PoolInner {
         self.ensure_reaper();
         Ok(session)
     }
-
-    // ── Streamable HTTP transport ────────────────────────────────────────
 
     async fn connect_http_session(
         self: &Arc<Self>,
@@ -1452,9 +1299,6 @@ impl PoolInner {
         })
     }
 
-    /// Privately execute `initialize` + `notifications/initialized` without
-    /// mutating any published session state. Only returns `Ok` when the entire
-    /// handshake succeeds with validated headers and a 2xx `initialized` reply.
     async fn perform_http_handshake(
         self: &Arc<Self>,
         server_id: &str,
@@ -1570,7 +1414,6 @@ impl PoolInner {
             }) => {
                 if let Some(new_sid) = session_id {
                     let mut w = http_sess.state.write().await;
-                    // Only accept an echoed session ID if no recovery rotated the generation.
                     if w.generation == snapshot.generation {
                         w.session_id = Some(new_sid);
                     }
@@ -1578,9 +1421,6 @@ impl PoolInner {
                 extract_jsonrpc_result(method, message)
             }
             Ok(HttpPostOutcome::SessionExpired) => {
-                // Single-flight atomic private-build 404 recovery:
-                // hold `connect_lock` ONLY during handshake rebuild & atomic
-                // state swap, NEVER across the replayed tool call.
                 let fresh_state = {
                     let rem = remaining_budget(deadline, &format!("MCP server '{server_id}'"))
                         .map_err(RpcFailure::Definitive)?;
@@ -1607,10 +1447,6 @@ impl PoolInner {
                             server_id,
                             "mcp pool: HTTP 404 expired session; rebuilding privately"
                         );
-                        // Permanently retire the expired generation's tracker so
-                        // lingering SSE responses from the old generation cannot
-                        // submit replies with the expired session ID or consume
-                        // permits from the replacement generation.
                         current.reply_tracker.close_and_abort_all();
                         let candidate = CandidateTrackerGuard::new();
                         let handshake_deadline =
@@ -1647,9 +1483,6 @@ impl PoolInner {
                                 rebuilt
                             }
                             Err(err) => {
-                                // Mark dead & clear slot so subsequent calls
-                                // can establish a fresh session rather than
-                                // wedging on a half-initialized state.
                                 drop(candidate);
                                 http_sess.close();
                                 let _ = slot.take_if_same(sess);
@@ -1661,7 +1494,6 @@ impl PoolInner {
                     }
                 };
 
-                // `connect_lock` is now dropped before replaying the request.
                 match self
                     .http_post_jsonrpc_raw(
                         server_id,
@@ -1695,9 +1527,6 @@ impl PoolInner {
                         if matches!(err, RpcFailure::NotSent(_) | RpcFailure::BindingChanged(_)) {
                             http_sess.close();
                         }
-                        // 404 recovery is already bound to `http_sess.binding`:
-                        // never allow a failed replay POST to fall back into an
-                        // outer `NotSent` reconnect against a replacement account.
                         Err(match err {
                             RpcFailure::NotSent(msg) => RpcFailure::Definitive(msg),
                             other => other,
@@ -1706,10 +1535,6 @@ impl PoolInner {
                 }
             }
             Err(err) => {
-                // Pre-dispatch or post-401 binding mismatch closes this session
-                // so it is evicted from the slot; `BindingChanged` is terminal
-                // for this operation (never replayed against the new account),
-                // while `NotSent` allows a pre-dispatch reconnect.
                 if matches!(err, RpcFailure::NotSent(_) | RpcFailure::BindingChanged(_)) {
                     http_sess.close();
                 }
@@ -2040,8 +1865,6 @@ impl PoolInner {
             .map_err(|e| format!("upstream MCP request failed: {}", e.without_url()))
     }
 
-    // ── Legacy SSE transport ─────────────────────────────────────────────
-
     async fn connect_sse_session(
         self: &Arc<Self>,
         server_id: &str,
@@ -2061,8 +1884,6 @@ impl PoolInner {
         .map_err(|_| format!("MCP SSE server '{server_id}' auth lookup timed out"))??;
         let binding = SessionBinding::from_upstream(&upstream)?;
 
-        // Bound ONLY header receipt with `tokio::time::timeout`, never setting
-        // `reqwest::RequestBuilder::timeout()` on the long-lived SSE GET stream.
         let rem = remaining_budget(deadline, &format!("MCP SSE server '{server_id}'"))?;
         let mut resp = tokio::time::timeout(
             rem,
@@ -2121,8 +1942,6 @@ impl PoolInner {
             ));
         }
 
-        // Resolve relative `event: endpoint` values against the final response
-        // URL after confirming it stayed on the bound origin.
         let final_url = resp.url().clone();
         if final_url.origin().ascii_serialization() != binding.origin {
             return Err(format!(
@@ -2144,8 +1963,6 @@ impl PoolInner {
         let reader_binding = binding.clone();
         let reader_replies = reply_tracker.clone();
 
-        // Wrap immediately in `AbortOnDrop` so timeout or cancellation before
-        // `SseSession` construction aborts the background stream reader.
         let mut reader_guard = AbortOnDrop::new(tokio::spawn(async move {
             let mut endpoint_tx = Some(endpoint_tx);
             let mut resolved_endpoint: Option<String> = None;
@@ -2424,7 +2241,6 @@ impl PoolInner {
             )));
         }
 
-        // Some hybrid SSE servers answer directly in the 200 JSON POST body.
         let is_json = resp
             .headers()
             .get(reqwest::header::CONTENT_TYPE)
@@ -2473,8 +2289,6 @@ impl PoolInner {
         }
     }
 
-    // ── Local Stdio transport ────────────────────────────────────────────
-
     async fn spawn_stdio_session(
         self: &Arc<Self>,
         server_id: &str,
@@ -2501,9 +2315,6 @@ impl PoolInner {
             .ok_or_else(|| format!("MCP server '{server_id}' has no command configured"))?;
         let config_revision = server.config_revision;
 
-        // Compose PATH using the harness's login-shell + managed-Node setup so
-        // GUI/Dock launches find `npx`, `node`, `uvx`, etc., and resolve the
-        // executable against that composed PATH or the chat's trusted cwd.
         let server_path_override = server
             .env
             .iter()
@@ -2523,8 +2334,6 @@ impl PoolInner {
             .stderr(HarnessStdio::null())
             .kill_on_drop(true);
 
-        // Explicit clean environment: never inherit Zeron internal tokens or
-        // nested agent markers into third-party MCP servers.
         cmd.env_clear();
         apply_safe_stdio_baseline_env(&mut cmd);
         zeron_harness::compose_child_path(&mut cmd, &exe);
@@ -2547,12 +2356,9 @@ impl PoolInner {
             cmd.current_dir(cwd);
         }
 
-        // On Linux, also arm PR_SET_PDEATHSIG so an engine SIGKILL never
-        // leaves the pooled stdio process orphaned.
         #[cfg(target_os = "linux")]
         {
             let parent_pid = unsafe { libc::getpid() };
-            // SAFETY: `prctl` and `getppid` are async-signal-safe syscalls.
             unsafe {
                 cmd.pre_exec(move || {
                     if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) == -1 {
@@ -2582,10 +2388,6 @@ impl PoolInner {
         let alive = Arc::new(AtomicBool::new(true));
         let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
 
-        // Session-owned bounded writer task with dedicated priority queue for
-        // server-initiated protocol replies (`ping`, etc.) so queued client
-        // calls can never starve protocol replies, and atomic claim tokens so
-        // cancelled queued frames are discarded before the first byte hits stdin.
         let (writer_tx, writer_rx) = mpsc::channel::<StdioWriteItem>(STDIO_WRITER_QUEUE_CAP);
         let (proto_tx, proto_rx) = mpsc::channel::<StdioWriteItem>(STDIO_PROTO_QUEUE_CAP);
         let writer_alive = alive.clone();
@@ -2696,8 +2498,6 @@ impl PoolInner {
         Ok((sess, config_revision))
     }
 
-    // ── Unified request dispatch ─────────────────────────────────────────
-
     #[allow(clippy::too_many_arguments)]
     async fn rpc_request_with_deadline(
         self: &Arc<Self>,
@@ -2730,19 +2530,12 @@ impl PoolInner {
             Ok(val) => Ok(val),
             Err(RpcFailure::Definitive(err)) => Err(err),
             Err(RpcFailure::BindingChanged(err)) => {
-                // Terminal for the original operation: evict the stale session
-                // so a subsequent, separately initiated call establishes the
-                // new binding, without ever replaying this operation against a
-                // replacement account.
                 if let Some(old) = slot.take_if_same(&session) {
                     old.close();
                 }
                 Err(err)
             }
             Err(RpcFailure::NotSent(err)) => {
-                // Request was never transmitted to upstream: safe to discard
-                // the dead/stale session, re-verify the server, reconnect ONCE,
-                // and attempt once — all under the SAME admission deadline.
                 tracing::debug!(
                     server_id = %view.id,
                     method,
@@ -2892,8 +2685,6 @@ impl PoolInner {
         }
     }
 
-    /// Fetch and cache the full paginated `tools/list` for one ready server
-    /// within `scope`, bounded by a single monotonic deadline.
     async fn fetch_server_tools(
         self: &Arc<Self>,
         scope: &SessionScope,
@@ -2911,9 +2702,6 @@ impl PoolInner {
             }
         }
 
-        // Capture generation before waiting on `tools_lock` so concurrent
-        // explicit refreshes coalesce onto the winning fetch instead of
-        // repeating full pagination back-to-back.
         let entry_gen = lock(&catalog.state).fetch_generation;
         let rem = remaining_budget(deadline, &format!("MCP server '{}'", display_name(view)))?;
         let _tools_guard = tokio::time::timeout(rem, catalog.tools_lock.lock())
@@ -2936,8 +2724,6 @@ impl PoolInner {
 
         let session_slot = self.lease_session(&view.id, scope, view.transport)?;
 
-        // Retry at most once (within the same monotonic deadline) if a
-        // `notifications/tools/list_changed` invalidation supersedes pagination.
         for attempt in 0..2 {
             let start_rev = {
                 let st = lock(&catalog.state);
@@ -3049,8 +2835,6 @@ impl PoolInner {
             }
 
             let tools = Arc::new(tools);
-            // Atomically check retirement and revision under the SAME lock used
-            // by `notifications/tools/list_changed` and `invalidate_server`.
             let published = {
                 let mut st = lock(&catalog.state);
                 if self.is_shutdown() || st.retired {
@@ -3093,9 +2877,6 @@ impl ExternalMcpPool for McpClientPool {
                 return Vec::new();
             };
             let snap = mgr.snapshot();
-            // Aggregate cached tool counts only when all cached scopes for a
-            // server agree (avoiding surfacing one workspace's distinct count
-            // as universal).
             let mut per_server_counts: HashMap<String, Option<usize>> = HashMap::new();
             for (key, slot) in lock(&inner.catalogs).iter() {
                 let Some(count) = slot.cached_tool_count() else {
@@ -3335,17 +3116,12 @@ impl ExternalMcpPool for McpClientPool {
     }
 }
 
-// ── Bounded SSE decoder ──────────────────────────────────────────────────
-
 #[derive(Debug, PartialEq, Eq)]
 struct SseEvent {
     event: String,
     data: String,
 }
 
-/// Single-buffer bounded SSE parser used by both legacy SSE and streamable HTTP
-/// responses. Enforces byte and line caps without per-line `String` vectors or
-/// re-scanning partial lines across chunks.
 struct SseDecoder {
     line_buf: Vec<u8>,
     event_name: String,
@@ -3493,8 +3269,6 @@ impl SseDecoder {
     }
 }
 
-// ── Stdio session-owned writer & environment helpers ─────────────────────
-
 async fn run_stdio_writer(
     server_id: String,
     mut stdin: ChildStdin,
@@ -3504,8 +3278,6 @@ async fn run_stdio_writer(
     pending: PendingMap,
 ) {
     loop {
-        // Poll server-initiated protocol replies (`ping`, etc.) with strict
-        // priority over queued client requests so pings are never starved.
         let next = tokio::select! {
             biased;
             item = proto_rx.recv() => match item {
@@ -3521,8 +3293,6 @@ async fn run_stdio_writer(
             return;
         };
 
-        // Check deadline BEFORE claiming so an already-expired queued write is
-        // cleanly skipped without touching stdin or poisoning the session.
         let rem = match remaining_budget(
             item.deadline,
             &format!("MCP stdio server '{server_id}' write"),
@@ -3542,9 +3312,6 @@ async fn run_stdio_writer(
             }
         };
 
-        // Atomically claim the frame immediately before writing the first byte,
-        // serialized against grant revocation so dropping a grant synchronously
-        // blocks any queued write from starting even before Tokio drops the task.
         let claimed = match &item.revocation {
             Some(rev) => rev.try_start_while_live(|| {
                 item.claim
@@ -3591,8 +3358,6 @@ async fn run_stdio_writer(
         };
 
         if let Err(err) = write_res {
-            // Writing began and failed/timed out: poison and close stdin
-            // immediately so no partial frame can corrupt subsequent messages.
             alive.store(false, Ordering::Release);
             drop(stdin);
             if let Some(ack) = item.ack {
@@ -3740,8 +3505,6 @@ async fn stdio_request_raw(
         }
     }
 
-    // Helper: if we can atomically cancel before the writer claims the frame,
-    // no byte was written (`NotSent`); otherwise writing began (`Dispatched`).
     let classify_write_err = |msg: String| -> RpcFailure {
         if claim
             .compare_exchange(
@@ -3802,8 +3565,6 @@ async fn stdio_request_raw(
     }
 }
 
-/// Safe baseline OS/user environment variables forwarded to pooled stdio MCP
-/// servers after `env_clear()`. Never copies `ZERON_*` or nested agent secrets.
 const SAFE_STDIO_ENV_KEYS: &[&str] = &[
     "HOME",
     "USER",
@@ -3838,7 +3599,6 @@ const SAFE_STDIO_ENV_KEYS: &[&str] = &[
     "XDG_STATE_HOME",
     "XDG_RUNTIME_DIR",
     "__MISE_DIFF",
-    // Windows baseline variables
     "SYSTEMROOT",
     "WINDIR",
     "COMSPEC",
@@ -3895,8 +3655,6 @@ fn resolve_stdio_executable(
     if raw.is_absolute() {
         return raw.to_path_buf();
     }
-    // Relative path with directory components (e.g. `./scripts/mcp.js`):
-    // resolve against the chat's trusted cwd when available.
     if raw.components().count() > 1 {
         if let Some(dir) = cwd.map(str::trim).filter(|s| !s.is_empty()) {
             let candidate = Path::new(dir).join(raw);
@@ -3906,8 +3664,6 @@ fn resolve_stdio_executable(
         }
         return raw.to_path_buf();
     }
-    // Bare executable name (e.g. `npx`, `uvx`, `python3`): resolve along the
-    // composed login-shell + managed-Node PATH so GUI/Dock launches find it.
     if let Some(path_os) = composed_path {
         for dir in std::env::split_paths(path_os) {
             if dir.as_os_str().is_empty() {
@@ -3948,8 +3704,6 @@ fn is_runnable_file(path: &Path) -> bool {
         true
     }
 }
-
-// ── Protocol & JSON-RPC helpers ──────────────────────────────────────────
 
 fn format_post_dispatch_error(method: &str, failure: RpcFailure) -> String {
     match failure {
@@ -4018,9 +3772,6 @@ fn resolve_same_origin_endpoint(
     Ok(resolved.to_string())
 }
 
-/// Strictly validate that `msg` is a JSON-RPC 2.0 response matching
-/// `expected_id`, with `jsonrpc == "2.0"`, no `method` field, and exactly one
-/// of a JSON object `result` or a well-formed JSON-RPC `error` (`{code: int, message: string}`).
 fn validate_jsonrpc_response(
     server_id: &str,
     msg: &Value,
@@ -4093,14 +3844,6 @@ fn build_server_request_reply(method: &str, req_id: Value) -> Value {
     }
 }
 
-/// Dispatch an asynchronous JSON-RPC message arriving over stdio or legacy SSE.
-///
-/// - Server-initiated requests (`method` + `id`) NEVER touch `pending` (even if
-///   their numeric ID collides with an in-flight client request); returns a
-///   JSON-RPC reply (`result: {}` for `ping`, `-32601` for unknown methods).
-/// - Notifications (`method` without `id`) update cache invalidation state
-///   atomically under the catalog state mutex.
-/// - Responses (no `method`, `id` present) are validated before delivery.
 fn dispatch_async_jsonrpc_message(
     server_id: &str,
     msg: Value,
@@ -4723,8 +4466,6 @@ mod tests {
                             )
                         }
                         "tools/call" => {
-                            // First tools/call with sess-1 returns 404 Session Expired;
-                            // pool must transparently re-initialize to sess-2 and retry.
                             if sid == Some("sess-1") && eo.swap(false, Ordering::SeqCst) {
                                 (
                                     "404 Not Found",
@@ -4782,7 +4523,6 @@ mod tests {
         let scope = chat_scope("chat-1");
         assert_eq!(pool.ready_server_names(), vec!["slack"]);
 
-        // 1. Paginated tools/list discovers both pages and summarizes cleanly.
         let tools = pool
             .list_tools(&scope, Some("slack".into()), None, false)
             .await
@@ -4793,7 +4533,6 @@ mod tests {
         assert_eq!(tools[1].name, "slack_add_reaction");
         assert_eq!(list_count.load(Ordering::SeqCst), 2);
 
-        // 2. Second tools/list within the same scope hits that scope's catalog cache!
         let filtered = pool
             .list_tools(&scope, None, Some("send".into()), false)
             .await
@@ -4802,7 +4541,6 @@ mod tests {
         assert_eq!(filtered[0].name, "slack_send_message");
         assert_eq!(list_count.load(Ordering::SeqCst), 2);
 
-        // 3. Schema lookup returns full multi-line description + inputSchema.
         let schema = pool
             .tool_schema(&scope, "slack".into(), "slack_send_message".into())
             .await
@@ -4810,7 +4548,6 @@ mod tests {
         assert!(schema.description.contains("Extra details."));
         assert_eq!(schema.input_schema["required"], json!(["channel"]));
 
-        // 4. Call triggers 404 on sess-1 -> pool rebuilds privately to sess-2 & succeeds!
         let call = pool
             .call_tool(
                 &scope,
@@ -4824,7 +4561,6 @@ mod tests {
         assert_eq!(call.content[0]["text"], "slack_send_message:C123:sess-2");
         assert_eq!(init_count.load(Ordering::SeqCst), 2);
 
-        // 5. Unrelated chat gets its own isolated HTTP session (sess-3), never sharing chat-1's state.
         let other = pool
             .call_tool(
                 &chat_scope("chat-2"),
@@ -5000,7 +4736,6 @@ done
         assert_eq!(tools.len(), 1);
         assert_eq!(tools[0].name, "echo");
 
-        // Concurrent calls in the SAME chat reuse ONE stdio child.
         let (r1, r2) = tokio::join!(
             pool.call_tool(&scope_a, "local-tool".into(), "echo".into(), json!({})),
             pool.call_tool(&scope_a, "local-tool".into(), "echo".into(), json!({}))
@@ -5014,7 +4749,6 @@ done
             "same chat must reuse its stdio child"
         );
 
-        // An unrelated chat gets its own isolated stdio child.
         let scope_b = chat_scope("chat-b");
         let r3 = pool
             .call_tool(&scope_b, "local-tool".into(), "echo".into(), json!({}))
@@ -5254,8 +4988,6 @@ done
         let pool = mgr.pool();
         let snap = mgr.snapshot();
         let docs_new = snap.servers.iter().find(|s| s.id == "docs-new").unwrap();
-        // Neither server's agent_name collides with the other's raw id, and
-        // resolving any advertised agent_name always lands on THAT server.
         assert_ne!(docs_new.agent_name, "docs");
         let resolved = pool.inner.resolve_server(&docs_new.agent_name).unwrap();
         assert_eq!(resolved.id, "docs-new");
@@ -5277,7 +5009,6 @@ done
             }]
         );
 
-        // Unterminated flood of empty `data:` lines must be rejected by line cap.
         let mut flood = SseDecoder::new(1024 * 1024, 4);
         let err = flood
             .push(b"data:\ndata:\ndata:\ndata:\ndata:\n")
@@ -5291,7 +5022,6 @@ done
         let mgr = test_manager(dir.path());
         let pool = mgr.pool();
 
-        // Zero background reaper tasks when no MCP servers have been touched.
         assert!(
             !pool.reaper_running(),
             "idle pool must spawn zero background reaper tasks"
@@ -5372,7 +5102,6 @@ done
         .await
         .unwrap();
 
-        // Two concurrent cold `list_tools` coalesce onto a single upstream call.
         let scope = chat_scope("idle-chat");
         let (a, b) = tokio::join!(
             pool.list_tools(&scope, Some("idle-test".into()), None, false),
@@ -5383,8 +5112,6 @@ done
         assert_eq!(list_calls.load(Ordering::SeqCst), 1);
         assert!(pool.reaper_running(), "reaper arms while cache/session live");
 
-        // Invalidating the only slot wakes the reaper, which sees zero active
-        // slots and exits cleanly so zero idle tasks remain.
         pool.invalidate_server("idle-test");
         for _ in 0..40 {
             if !pool.reaper_running() {
@@ -5421,16 +5148,13 @@ done
 
     #[tokio::test]
     async fn malformed_jsonrpc_responses_are_rejected_and_tools_call_reports_unknown_outcome() {
-        // Missing jsonrpc 2.0
         assert!(
             validate_jsonrpc_response("s", &json!({"id": 1, "result": {}}), 1).is_err()
         );
-        // Null result
         assert!(
             validate_jsonrpc_response("s", &json!({"jsonrpc": "2.0", "id": 1, "result": null}), 1)
                 .is_err()
         );
-        // Malformed error object (missing integer code / string message)
         assert!(
             validate_jsonrpc_response(
                 "s",
@@ -5447,7 +5171,6 @@ done
             )
             .is_err()
         );
-        // Malformed initialize (missing / null / empty / non-string protocolVersion) is rejected.
         for bad_init in [
             json!({"jsonrpc": "2.0", "id": 1, "result": {}}),
             json!({"jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": null}}),
@@ -5459,7 +5182,6 @@ done
                 "initialize with invalid protocolVersion must fail"
             );
         }
-        // Malformed tools/list missing `tools` array or object `inputSchema` must fail.
         assert!(
             extract_jsonrpc_result("tools/list", json!({"jsonrpc": "2.0", "id": 1, "result": {}}))
                 .is_err()
@@ -5480,7 +5202,6 @@ done
                 "invalid tools/list schema must fail: {bad_schema}"
             );
         }
-        // Malformed tools/call `{}` or invalid `isError` / `content` items must report Dispatched (unknown outcome).
         for bad_call in [
             json!({"jsonrpc": "2.0", "id": 1, "result": {}}),
             json!({"jsonrpc": "2.0", "id": 1, "result": {"content": [{"type": "text", "text": "ok"}], "isError": null}}),
@@ -5500,7 +5221,6 @@ done
             assert!(matches!(err, RpcFailure::Dispatched(_)));
             assert!(format_post_dispatch_error("tools/call", err).contains("outcome unknown"));
         }
-        // Valid embedded resource (text or blob) and resource_link (uri + name) pass.
         for good_call in [
             json!({"jsonrpc": "2.0", "id": 1, "result": {"content": [{"type": "resource", "resource": {"uri": "file:///a", "text": "hello"}}]}}),
             json!({"jsonrpc": "2.0", "id": 1, "result": {"content": [{"type": "resource", "resource": {"uri": "file:///b", "blob": "YWJj"}}]}}),
@@ -5518,7 +5238,6 @@ done
         let dir = tempfile::tempdir().unwrap();
         let mgr = test_manager(dir.path());
         let pool = mgr.pool();
-        // Bind and immediately drop a port so TCP connect fails immediately.
         let dead_port = {
             let l = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
             l.local_addr().unwrap().port()
@@ -5580,7 +5299,6 @@ done
                     let msg: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
                     let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
                     if method.is_empty() && msg.get("id") == Some(&json!("srv-ping-1")) {
-                        // Client replied to our server-initiated ping!
                         ps.store(true, Ordering::Release);
                         pa.notify_waiters();
                         let _ = stream
@@ -5609,8 +5327,6 @@ done
                                 .await;
                         }
                         "tools/call" => {
-                            // Stream a server-initiated ping over SSE and WAIT for
-                            // the client's reply POST before delivering the call result!
                             let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
                             let _ = stream.write_all(head.as_bytes()).await;
                             let ping = json!({
@@ -5672,7 +5388,6 @@ done
         std::fs::create_dir(&proj_a).unwrap();
         std::fs::create_dir(&proj_b).unwrap();
 
-        // Mock stdio server that advertises a tool named after its current directory basename.
         let script = dir.path().join("cwd-catalog.sh");
         std::fs::write(
             &script,
@@ -5743,9 +5458,6 @@ done
         let revocation = zeron_mcp::pool::GrantRevocation::new();
         let claim = Arc::new(AtomicU8::new(WRITE_QUEUED));
         let (ack_tx, ack_rx) = oneshot::channel();
-        // Register the revocation hook BEFORE enqueuing, then synchronously
-        // revoke the grant WITHOUT dropping any caller guard — simulating grant
-        // drop before Tokio drops/polls an aborted caller task.
         let claim_hook = claim.clone();
         let _hook = revocation
             .register(move || {
@@ -5770,8 +5482,6 @@ done
         revocation.revoke();
         assert_eq!(claim.load(Ordering::Acquire), WRITE_CANCELLED);
 
-        // Enqueue a second live item and run a real child (`cat`) verifying
-        // ONLY the second frame is ever written.
         let mut cmd = HarnessCommand::new("/bin/cat");
         cmd.stdin(HarnessStdio::piped())
             .stdout(HarnessStdio::piped())
@@ -5814,9 +5524,6 @@ done
         let _ = child.kill().await;
     }
 
-    /// Findings #10–12: a live stdio session started by direct `call_tool` (or
-    /// surviving after empty-catalog reclamation) must still invalidate a
-    /// subsequently created `CatalogSlot` when it emits `notifications/tools/list_changed`.
     #[cfg(unix)]
     #[tokio::test]
     async fn list_changed_invalidates_fresh_catalog_created_after_session_start() {
@@ -5872,22 +5579,18 @@ done
         .unwrap();
 
         let scope = chat_scope("chat-dyn");
-        // 1. Direct `call_tool` spawns the stdio session BEFORE any catalog exists.
         let r1 = pool
             .call_tool(&scope, "dyn-stdio".into(), "noop".into(), json!({}))
             .await
             .unwrap();
         assert_eq!(r1.content[0]["text"], "ok");
 
-        // 2. First `list_tools` allocates a fresh `CatalogSlot` and caches `tool_v1`.
         let tools1 = pool
             .list_tools(&scope, Some("dyn-stdio".into()), None, false)
             .await
             .unwrap();
         assert_eq!(tools1[0].name, "tool_v1");
 
-        // 3. `call_tool("bump")` emits `notifications/tools/list_changed` on the
-        //    existing stdio session; dynamic key lookup must invalidate the new catalog.
         let r2 = pool
             .call_tool(&scope, "dyn-stdio".into(), "bump".into(), json!({}))
             .await
@@ -5905,8 +5608,6 @@ done
         pool.shutdown();
     }
 
-    /// Finding #15: session-scoped `ServerReplyTracker` bounds concurrent server
-    /// replies across the whole session and cancels running tasks on close.
     #[tokio::test]
     async fn session_reply_tracker_bounds_concurrency_and_aborts_on_close() {
         let tracker = Arc::new(ServerReplyTracker::new());
@@ -5925,10 +5626,8 @@ done
                 std::future::pending::<()>().await;
             }));
         }
-        // One more concurrent reply past the session cap MUST be rejected.
         assert!(!tracker.spawn(async {}));
 
-        // Closing the session tracker must abort all outstanding reply tasks.
         tracker.close_and_abort_all();
         for _ in 0..50 {
             if dropped.load(Ordering::SeqCst) == MAX_SERVER_REPLY_CONCURRENCY {
@@ -5940,10 +5639,6 @@ done
         assert!(!tracker.spawn(async {}));
     }
 
-    /// Finding #15 (Round 4): HTTP 404 session recovery permanently closes the
-    /// old generation's `ServerReplyTracker` and publishes a fresh tracker with
-    /// the replacement generation so old-generation SSE responses cannot submit
-    /// replies or consume new-generation permits.
     #[tokio::test]
     async fn http_404_recovery_retires_old_reply_tracker_and_publishes_fresh_generation() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -6024,7 +5719,6 @@ done
 
         let pool = mgr.pool();
         let scope = chat_scope("chat-404");
-        // Establish gen 0 (`sid-1`).
         let _ = pool
             .list_tools(&scope, Some("http-404".into()), None, false)
             .await
@@ -6043,18 +5737,15 @@ done
         };
         assert!(!old_tracker.is_closed());
 
-        // Trigger HTTP 404 session recovery -> gen 1 (`sid-2`).
         let res = pool
             .call_tool(&scope, "http-404".into(), "ping".into(), json!({}))
             .await
             .unwrap();
         assert_eq!(res.content[0]["text"], "recovered");
 
-        // Old generation's tracker MUST be permanently closed and reject spawns.
         assert!(old_tracker.is_closed());
         assert!(!old_tracker.spawn(async {}));
 
-        // New generation has a distinct, open tracker with full capacity.
         let new_tracker = {
             let slot = lock(&pool.inner.sessions).get(&key).unwrap().clone();
             let sess = lock(&slot.state).session.clone().unwrap();
@@ -6071,12 +5762,6 @@ done
         server_task.abort();
     }
 
-    /// Finding #7-8 (Round 4): on HTTP 401 followed by a Vault account/config
-    /// replacement at the same URL (before list refresh), the public pool
-    /// `call_tool` path (through the outer retry handler) MUST fail terminally
-    /// without replaying the original write against the replacement account,
-    /// while a subsequent separately initiated call cleanly establishes a new
-    /// session on the replacement account — for BOTH Streamable HTTP and Legacy SSE.
     #[tokio::test]
     async fn pool_401_binding_mismatch_is_terminal_without_replay_for_http_and_sse() {
         use super::super::vault_client::{LaptopDeviceKey, VaultClient, VaultDeviceSigner};
@@ -6085,7 +5770,6 @@ done
         use tokio::net::TcpListener;
 
         for (transport_str, is_sse) in [("http", false), ("sse", true)] {
-            // 1. Mock upstream MCP server (supports both Streamable HTTP and Legacy SSE).
             let mcp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let mcp_addr = mcp_listener.local_addr().unwrap();
             let mcp_url = if is_sse {
@@ -6202,8 +5886,6 @@ done
                 }
             });
 
-            // 2. Mock Vault server switching from Alice (configRevision 1) to Bob (configRevision 2)
-            //    at the EXACT SAME URL on forceRefresh, before any list refresh happens.
             let vault_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let vault_addr = vault_listener.local_addr().unwrap();
             let vault_base = format!("http://{vault_addr}");
@@ -6291,7 +5973,6 @@ done
             let pool = mgr.pool();
             let scope = chat_scope(&format!("chat-bind-{transport_str}"));
 
-            // Call 1: establishes pooled session bound to Alice (`configRevision: 1`).
             let r1 = pool
                 .call_tool(&scope, "acct".into(), "write_op".into(), json!({"op": 1}))
                 .await
@@ -6300,12 +5981,9 @@ done
             assert_eq!(alice_writes.load(Ordering::SeqCst), 1);
             assert_eq!(bob_writes.load(Ordering::SeqCst), 0);
 
-            // Account replaced at same URL in Vault (no list refresh yet); Alice's token 401s.
             alice_401_next.store(true, Ordering::SeqCst);
             switched_to_bob.store(true, Ordering::SeqCst);
 
-            // Call 2: hits 401 -> forceRefresh gets Bob (`configRevision: 2`) -> MUST FAIL
-            // terminally and MUST NOT replay the write against Bob!
             let err = pool
                 .call_tool(&scope, "acct".into(), "write_op".into(), json!({"op": 2}))
                 .await
@@ -6320,7 +5998,6 @@ done
                 "{transport_str}: original write must NEVER replay against replacement account"
             );
 
-            // Call 3: separately initiated call establishes a fresh session on Bob and succeeds.
             let r3 = pool
                 .call_tool(&scope, "acct".into(), "write_op".into(), json!({"op": 3}))
                 .await
@@ -6334,13 +6011,6 @@ done
         }
     }
 
-    /// Finding #1 (Round 5): an HTTP write admitted under Alice's binding hits
-    /// HTTP 404, completes the replacement handshake on Alice, and then the
-    /// account changes to Bob BEFORE the recovery POST resolves credentials
-    /// (while the engine's connection list has not retired the slot yet).
-    /// The pre-POST binding mismatch MUST be terminal (`BindingChanged`) and
-    /// MUST NOT replay the original write against Bob; a subsequent separately
-    /// initiated call establishes a fresh session on Bob and succeeds.
     #[tokio::test]
     async fn pool_404_recovery_binding_change_before_replay_post_is_terminal_without_replay() {
         use super::super::McpServers;
@@ -6449,9 +6119,6 @@ done
                             body.len()
                         )
                     } else if method == "notifications/initialized" {
-                        // Right after the 404 recovery handshake (2nd initialize)
-                        // succeeds on Alice, switch Vault to Bob and invalidate
-                        // the cached Alice grant BEFORE the recovery POST resolves!
                         if inits.load(Ordering::SeqCst) == 2 && !is_bob {
                             switched.store(true, Ordering::SeqCst);
                             vault_ref.invalidate_grant("acct");
@@ -6562,7 +6229,6 @@ done
         let pool = mgr.pool();
         let scope = chat_scope("chat-404-bind");
 
-        // Call 1: establishes pooled HTTP session bound to Alice (`configRevision: 1`).
         let r1 = pool
             .call_tool(&scope, "acct".into(), "write_op".into(), json!({"op": 1}))
             .await
@@ -6571,9 +6237,6 @@ done
         assert_eq!(alice_writes.load(Ordering::SeqCst), 1);
         assert_eq!(bob_writes.load(Ordering::SeqCst), 0);
 
-        // Call 2: gets 404 -> replacement handshake succeeds on Alice -> Vault
-        // flips to Bob BEFORE recovery POST resolves -> MUST fail terminally
-        // without replaying the original write against Bob!
         expire_next_call.store(true, Ordering::SeqCst);
         let err = pool
             .call_tool(&scope, "acct".into(), "write_op".into(), json!({"op": 2}))
@@ -6594,7 +6257,6 @@ done
             "404 recovery must NEVER replay original write against replacement account"
         );
 
-        // Call 3: separately initiated call establishes a fresh session on Bob and succeeds.
         let r3 = pool
             .call_tool(&scope, "acct".into(), "write_op".into(), json!({"op": 3}))
             .await
@@ -6607,9 +6269,6 @@ done
         vault_task.abort();
     }
 
-    /// Finding #10 (Round 5): cancelling a private handshake future before
-    /// publishing its candidate `ServerReplyTracker` MUST immediately abort
-    /// every spawned server-reply task via RAII cleanup + `Drop`.
     #[tokio::test]
     async fn cancelled_private_handshake_aborts_candidate_reply_tasks() {
         let (started_tx, started_rx) = oneshot::channel::<()>();
@@ -6633,7 +6292,6 @@ done
                 std::future::pending::<()>().await;
             });
             assert!(spawned);
-            // Simulate awaiting the handshake response while reply task is live.
             std::future::pending::<()>().await;
             let _ = guard.into_published();
         };
@@ -6643,7 +6301,6 @@ done
             _ = &mut pinned => panic!("handshake future should never resolve"),
             _ = started_rx => {}
         }
-        // Cancel the in-flight handshake future before publication.
         drop(pinned);
 
         tokio::time::timeout(Duration::from_secs(2), aborted_rx)

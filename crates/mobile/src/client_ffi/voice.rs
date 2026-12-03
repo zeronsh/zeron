@@ -1,6 +1,3 @@
-//! Bounded platform callbacks; no PCM or provider credentials cross UniFFI.
-//! The call state is reduced here (`zeron_voice_session::VoiceView`), so the
-//! platform renders typed snapshots exactly as the desktop reads them.
 use super::*;
 use crate::orb::VoiceOrb;
 use std::collections::HashMap;
@@ -29,7 +26,6 @@ pub struct VoiceMediaRequest {
     pub sdp: Option<String>,
     pub muted: bool,
 }
-/// Why a platform media operation failed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum VoiceMediaFailure {
     PermissionDenied,
@@ -49,9 +45,7 @@ pub enum VoiceCallPhase {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum VoiceCallWork {
     Idle,
-    /// The orchestrator's Codex turn (or a delegation) is running.
     Working,
-    /// Codex asked the user something; answer it in the transcript.
     AwaitingInput,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
@@ -59,40 +53,29 @@ pub enum VoiceSpeaker {
     User,
     Assistant,
 }
-/// Everything a call screen shows. Ephemeral: never log or persist captions.
 #[derive(Clone, Debug, uniffi::Record)]
 pub struct VoiceCallState {
     pub phase: VoiceCallPhase,
     pub orb: VoiceOrb,
-    /// Full id of the host's orchestrator chat (its canonical transcript).
     pub chat_id: Option<String>,
     pub work: VoiceCallWork,
     pub muted: bool,
-    /// The assistant's voice is playing.
     pub speaking: bool,
     pub caption: String,
-    /// Set once the caption is a final segment; live partials have none.
     pub caption_speaker: Option<VoiceSpeaker>,
-    /// The utterance the caption belongs to: a change is a new speaker turn.
     pub caption_item: Option<String>,
-    /// Normalized 0…1 peaks (microphone is 0 while muted).
     pub microphone: f32,
     pub speaker: f32,
-    /// Styles the host offers, once it reports them.
     pub voices: Vec<String>,
 }
-/// Why a call ended without the user hanging up.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum VoiceEndReason {
     MicrophoneDenied,
     AudioUnavailable,
-    /// Codex on the host must be signed in with ChatGPT.
     SignInRequired,
     UsageUnavailable,
-    /// The host already has a voice call.
     Busy,
     HostUnavailable,
-    /// The host's Zeron is too old or has remote voice disabled.
     HostIncompatible,
     ConnectionLost,
 }
@@ -119,16 +102,13 @@ impl From<VoiceRejection> for VoiceEndReason {
 #[uniffi::export(with_foreign)]
 pub trait VoiceSessionListener: Send + Sync {
     fn on_voice_state(&self, state: VoiceCallState);
-    /// Terminal, exactly once. `None` is an orderly end.
     fn on_voice_closed(&self, reason: Option<VoiceEndReason>);
 }
 
-/// Hosts advertising this capability accept client-media voice calls.
 #[uniffi::export]
 pub fn voice_host_capability() -> String {
     zeron_proto::voice::remote::CAPABILITY.into()
 }
-/// Codex voice styles to offer before a host reports its own.
 #[uniffi::export]
 pub fn default_voice_styles() -> Vec<String> {
     zeron_proto::voice::DEFAULT_VOICES
@@ -295,7 +275,6 @@ impl VoiceCall {
         self.media.close();
         self.cancel.cancel();
     }
-    /// Late native callbacks simply miss the retired request. No resume is possible.
     pub fn complete_media(
         &self,
         request_id: u64,
@@ -327,7 +306,6 @@ impl VoiceCall {
     }
 }
 
-/// Reduce owner events and local mute into call snapshots for the platform.
 async fn present(
     listener: Arc<dyn VoiceSessionListener>,
     mut events: mpsc::Receiver<zeron_proto::voice::VoiceEvent>,
@@ -348,7 +326,6 @@ async fn present(
                         let value = *muted.as_mut().unwrap().borrow_and_update();
                         view.set_muted(value)
                     }
-                    // The call handle is gone; its cancellation ends us next.
                     Err(_) => {
                         muted = None;
                         false
@@ -364,8 +341,6 @@ async fn present(
 
 #[uniffi::export]
 impl CoreClient {
-    /// Returns immediately. Callbacks are dispatched on the core runtime; the
-    /// platform must hop to its media/UI executor and call complete_media.
     pub fn start_voice(
         &self,
         host_device_id: String,
@@ -418,7 +393,6 @@ impl CoreClient {
             };
             let result = tokio::select! {biased;_=cancel.cancelled()=>Ok(()),r=operation=>r};
             platform.close();
-            // Every sender is gone: the presenter drains what was queued.
             let _ = forward.await;
             listener.on_voice_closed(result.err().map(VoiceEndReason::from));
         });

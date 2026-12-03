@@ -1,9 +1,3 @@
-//! Prompt-stall watchdog (`ZERON_ACP_PROMPT_STALL_MS`): a grok-spec agent
-//! that goes TOTALLY silent after the prompt — the wedged-shared-leader
-//! signature from the field — must surface a visible error and an errored
-//! Done instead of indefinite Working. Own test binary: the env knob is
-//! process-global.
-
 #![cfg(unix)]
 
 use std::path::PathBuf;
@@ -30,7 +24,6 @@ fn fixture_path() -> PathBuf {
 
 #[tokio::test]
 async fn silent_agent_errors_via_the_prompt_stall_watchdog() {
-    // SAFETY: single-test binary — nothing else reads env concurrently.
     unsafe {
         std::env::set_var("ZERON_ACP_PROMPT_STALL_MS", "700");
     }
@@ -99,9 +92,6 @@ async fn silent_agent_errors_via_the_prompt_stall_watchdog() {
         })
     ));
 
-    // Antigravity's sliding stall watchdog: must NOT fire while a tool call is
-    // open past the stall budget, then MUST fire once the tool finishes and
-    // the server goes silent mid-turn.
     use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     let agy_script = dir.path().join("fake-agy-stall.py");
@@ -213,10 +203,6 @@ for raw in sys.stdin:
         })
     ));
 
-    // Antigravity background timer (`schedule`): no ACP wire frames for longer
-    // than the stall budget while `conversations/<session_id>.db` holds a
-    // RUNNING (status = 2) step with non-empty `task_details` must NOT fire the
-    // stall watchdog.
     let timer_home = tempfile::tempdir().unwrap();
     let timer_script = dir.path().join("fake-agy-timer.py");
     std::fs::write(
@@ -334,9 +320,6 @@ for raw in sys.stdin:
         })
     ));
 
-    // Antigravity CCPA HTTP liveness (subagents / post-timer wakeups):
-    // silent ACP stdout while making CCPA calls through `ThoughtsProxy` must
-    // keep resetting the stall watchdog.
     let mock_ccpa = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mock_ccpa_addr = mock_ccpa.local_addr().unwrap();
     let mock_ccpa_task = tokio::spawn(async move {

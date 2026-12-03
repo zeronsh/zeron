@@ -1,13 +1,3 @@
--- Hello blocks: how a renderer for a kind of code block is a plugin. A
--- reply's ```hello block is replaced ("ui.change" on `.md-code.lang-hello`)
--- by a card of its own, built from what the block gives: `code`, its
--- language and source. A Mermaid or chart renderer is the same with a
--- different `lang-` and a drawing in place of the card.
---
--- Each block is replaced on its own, and one still streaming in is built
--- again as its source grows. With the plugin off, the block is the code
--- block it was.
-
 local zeron = require("./zeron")("md-hello")
 
 zeron.place {

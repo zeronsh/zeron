@@ -1,8 +1,3 @@
--- The gallery's git journey, drawn from the design system's git pieces
--- (ds/git, ds/git_changes, which the GitHub plugin draws from too): each
--- page in each of its states, at the window's width and a side pane's,
--- mounts without an error and says what it should. On ui/git_pages_fixture.luau.
-
 local function settle(app: any)
 	app:frames(20)
 end
@@ -47,7 +42,6 @@ test("the review's three tabs show the header, the diff and the activity", funct
 	app:set_state("ex_gr_tab", "activity")
 	settle(app)
 	expect(app:has('~"pushed 3 commits to zeron/primitives"')).to_be(true)
-	-- Narrow: the files open their diffs in place, in the virtualized list.
 	app:set_state("ex_git_width", "narrow")
 	app:set_state("ex_gr_tab", "code")
 	settle(app)

@@ -1,13 +1,3 @@
-//! `zeron login` / `zeron logout` / `zeron status` — the standalone auth surface.
-//!
-//! Sign-in used to live only inside `zeron headless`, coupling authentication to
-//! the long-running daemon. These commands work on the persisted session
-//! (`{data_dir}/session.json`) and exit, so a service-managed `zeron headless`
-//! only ever *loads* credentials. While an engine is running it owns the session
-//! (WorkOS refresh tokens are single-use and rotate on every refresh), so login
-//! and logout take the same data-dir lock the engine holds and refuse politely
-//! when it is busy.
-
 use std::io::IsTerminal;
 
 use zeron_engine::{AuthState, Engine, EngineConfig, InstanceLock, WorkspaceScope};
@@ -76,8 +66,6 @@ fn account_status(scope: WorkspaceScope, auth: &AuthState) -> AccountStatus {
     }
 }
 
-/// `zeron login`: authenticate via the paste-code flow (and workspace
-/// onboarding), persist `session.json`, and exit.
 pub async fn login(config: EngineConfig) -> anyhow::Result<()> {
     std::fs::create_dir_all(&config.data_dir)?;
     let _lock = engine_lock(&config, "sign in")?;
@@ -122,13 +110,11 @@ pub async fn login(config: EngineConfig) -> anyhow::Result<()> {
                 "Sync is ready. Start or restart Zeron to open the synced workspace; existing local sessions will stay local."
             );
         }
-        // terminal_sign_in only returns Ok once signed in; keep an honest fallback.
         _ => println!("Sign-in did not complete."),
     }
     Ok(())
 }
 
-/// `zeron logout`: remove the persisted session.
 pub async fn logout(config: EngineConfig) -> anyhow::Result<()> {
     std::fs::create_dir_all(&config.data_dir)?;
     let _lock = engine_lock(&config, "sign out")?;
@@ -141,8 +127,6 @@ pub async fn logout(config: EngineConfig) -> anyhow::Result<()> {
         return Ok(());
     }
     if !auth.workos_enabled() {
-        // Dev mode has no live session, but clear any stale session.json from a
-        // previous WorkOS-mode run so the next real run starts signed out.
         auth.sign_out();
         println!("Auth is in dev mode — cleared any stale saved session.");
         println!("The next engine start will remain in development mode.");
@@ -150,7 +134,6 @@ pub async fn logout(config: EngineConfig) -> anyhow::Result<()> {
     }
     match auth.state() {
         AuthState::SignedOut => {
-            // Also remove malformed or stale files that could not be loaded.
             auth.sign_out();
             println!("No valid saved session; cleared any stale session file.");
         }
@@ -170,8 +153,6 @@ pub async fn logout(config: EngineConfig) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `zeron status`: report the fixed scope a new engine would select, optional
-/// auth, and engine liveness. Local-only is a healthy signed-out state.
 pub async fn status(config: EngineConfig) -> anyhow::Result<()> {
     let auth = Engine::build_auth(&config).await;
     let next_scope = Engine::initial_workspace_scope(&auth);
@@ -212,9 +193,6 @@ pub async fn status(config: EngineConfig) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Prefer the immutable scope of a live runtime. Falling back to the next-boot
-/// derivation is correct when no engine is listening and tolerant of old
-/// daemons that predate EngineInfo.
 async fn live_engine_scope(ipc_port: u16, data_dir: &std::path::Path) -> Option<WorkspaceScope> {
     let client = zeron_rpc::connect_ipc(ipc_port, Some(data_dir))
         .await
@@ -228,10 +206,6 @@ async fn live_engine_scope(ipc_port: u16, data_dir: &std::path::Path) -> Option<
         .map(|info| info.workspace_scope)
 }
 
-/// The same exclusive data-dir lock the engine holds for its lifetime: taken for
-/// the whole login/logout mutation so we never rotate or delete a session out
-/// from under a running engine (whose in-memory copy would fight back — the next
-/// token refresh re-persists it).
 fn engine_lock(config: &EngineConfig, verb: &str) -> anyhow::Result<InstanceLock> {
     InstanceLock::acquire(&config.data_dir).map_err(|err| {
         anyhow::anyhow!(

@@ -1,6 +1,3 @@
--- Pure target geometry. No theme reads, signals, animation or history
--- mutations: callers resolve theme tokens and explicitly carry the text
--- expansion decision from one input change to the next.
 local M = {}
 
 local LINE, ONE_LINE = 22, 47
@@ -17,8 +14,6 @@ export type Input = {
 	width: number,
 	sample: Sample?,
 	trailing_width: number,
-	-- Already resolved by control.nest(radius token, border), preserving
-	-- control.nest's special handling of fully rounded corners.
 	control_corner: number,
 	header_height: number,
 	header_gap: number,
@@ -42,7 +37,6 @@ export type Geometry = {
 	height: number,
 	header_height: number,
 	tray_inset: number,
-	-- Constraints for deriving a safe viewport from a presented frame.
 	line_height: number,
 	compact_inset: number,
 	compact_text: { left: number, right: number },
@@ -54,12 +48,6 @@ function M.measurement(width: number)
 	return { left = TEXT_OPEN_SIDE, width = math.max(0, width - M.BORDER * 2 - TEXT_OPEN_SIDE * 2) }
 end
 
--- A draft whose size can't change the layout, standing in for measuring it:
--- one with enough hard lines to fill the text box to its cap at
--- `line_height` (each line at least that tall, however it wraps). It has a
--- newline, so it's open whatever its widest line, and capped, whatever it
--- wraps to. Measuring a long draft walks every line at each keystroke; this
--- looks for at most a dozen newlines. Nil: the draft must be measured.
 function M.estimate(text: string, line_height: number): Sample?
 	local need = M.capped_lines(line_height)
 	local lines, at = 1, 1
@@ -74,13 +62,10 @@ function M.estimate(text: string, line_height: number): Sample?
 	return M.estimate_lines(lines, line_height)
 end
 
--- How many hard lines fill the text box to its cap at `line_height`.
 function M.capped_lines(line_height: number): number
 	return math.ceil((TEXT_MAX - TEXT_TOP - TEXT_BOTTOM) / math.max(1, line_height))
 end
 
--- `estimate` for a draft of `lines` hard lines (counted up to
--- `capped_lines`, where it's held: the draft itself never read for it).
 function M.estimate_lines(lines: number, line_height: number): Sample?
 	local need = M.capped_lines(line_height)
 	if lines < need then
@@ -89,10 +74,6 @@ function M.estimate_lines(lines: number, line_height: number): Sample?
 	return { unwrapped_width = 0, wrapped_height = need * line_height, line_height = line_height }
 end
 
--- Whether two targets lay the composer out alike: every field a view binds
--- or the motion reads, leaving out the widths layout applies itself (the
--- pill's, the text's) and the natural height past the cap, which nothing
--- shows. A pane resized changes only those, so it publishes no new target.
 local UNBOUND = { width = true, natural_height = true }
 local function same_fields(a: any, b: any): boolean
 	if type(a) ~= "table" or type(b) ~= "table" then
@@ -114,8 +95,6 @@ function M.same_target(a: Geometry, b: Geometry): boolean
 	return same_fields(a, b)
 end
 
--- Also used by the footer/tray to line up with the pill's controls; their
--- own layout stays outside the text geometry calculation.
 local function chrome_of(control_corner: number)
 	local inset = control_corner - CONTROL / 2
 	return {
@@ -146,7 +125,6 @@ function M.calculate(p: Input, previous_text_expanded: boolean): Geometry
 		end
 		next_text_expanded = expanded
 	end
-	-- Forced modes and an unknown width don't change text hysteresis.
 	local head = if p.cargo or p.asking then math.max(0, p.header_height) else 0
 	local line_height = if p.sample then math.max(1, p.sample.line_height) else LINE
 	local compact_line = math.clamp(math.max(LINE, line_height), LINE, ONE_LINE)
@@ -164,8 +142,6 @@ function M.calculate(p: Input, previous_text_expanded: boolean): Geometry
 		mode = if expanded then "expanded" else "compact",
 		expanded = expanded,
 		next_text_expanded = next_text_expanded,
-		-- Natural is before the text box's min/max; height is the limited
-		-- target pill height. Neither is its animated/presented height.
 		natural_height = natural_height,
 		height = height,
 		header_height = head,

@@ -1,7 +1,4 @@
 ---
-// The app in each of its themes, with its frosted glass window over a
-// desktop. The window is the generated recreation (ThemesWindow); the list
-// beside it is what tools/recreate captured (themes.themes.json).
 import desktop from "../../assets/desktop.webp";
 import ThemesWindow from "../app/ThemesWindow.astro";
 import themes from "../app/themes.themes.json";
@@ -57,7 +54,6 @@ const NAMES: Record<string, string> = { "zeron-dark": "Zeron", "tokyo-night": "T
 </section>
 
 <script>
-  // The window wears the theme chosen: its stage's class says which (t0, t1, …).
   const list = document.querySelector<HTMLElement>("[data-themes]");
   const stage = document.getElementById("themes-window");
   if (list && stage) {
@@ -87,18 +83,13 @@ const NAMES: Record<string, string> = { "zeron-dark": "Zeron", "tokyo-night": "T
 <style>
   .themes { display: grid; grid-template-columns: 316px minmax(0, 1fr); }
   .controls { display: flex; flex-direction: column; padding-bottom: 20px; border-right: 1px solid var(--line); }
-  /* The app's menu rows: a wash under the pointer, firmer on the one chosen. */
   .list { display: grid; gap: 2px; margin-top: 22px; padding: 0 16px; }
   .list button { display: flex; align-items: center; gap: 12px; height: 40px; padding: 0 12px; font-size: 14px; font-weight: 500; color: var(--text-2); text-align: left; border-radius: var(--radius-lg); transition: background-color 0.12s, color 0.12s; }
   .list button:hover { color: var(--text); background: var(--hover); }
   .list button[aria-checked="true"] { color: var(--text); background: var(--selected); }
-  /* A theme's mark: its window's colour, its accent at the heart. */
   .list i { position: relative; flex: none; width: 20px; height: 20px; border-radius: 6px; box-shadow: inset 0 0 0 1px rgb(128 128 128 / 0.35); }
   .list i::after { content: ""; position: absolute; inset: 6px; background: currentColor; border-radius: 50%; }
 
-  /* The desktop, out of focus, and the glass window on it, running off the card.
-     The desktop is blurred once, as it is painted; the glass only deepens its colour,
-     because a blur behind it would be redone on every frame the page scrolls. */
   .pane { position: relative; min-height: 480px; overflow: hidden; background: #1a1a1f; }
   .pane::before { content: ""; position: absolute; inset: -60px; background: var(--desktop) center / cover; filter: blur(28px) saturate(1.15); }
   .pane :global(.glass) { position: absolute; left: 44px; top: 44px; width: 1188px; overflow: visible; border-radius: 12px; }

@@ -1,30 +1,3 @@
--- Mentions in the draft: `@` a file or folder, `/` a command, `$` a skill
--- (Zeron's triggers, crates/ui/src/composer.rs: `@` and `/` after a space
--- or at a start, `$` not before a digit, none inside code). As one is
--- typed, a popover opens at the caret with what matches, its first row
--- lit; ↑ and ↓ move (the list scrolling to keep it in view), Enter or Tab
--- take the row (with no row, Enter sends the draft), Escape (or a click
--- away from it) puts it away for that token.
--- It shows while the caret is in a token, the field has the keys, the
--- window is at the front and the composer is in view, unless that token's
--- list was put away; the caret leaving the token, or a trigger typed, ends
--- that. Hidden is never put away: the window going to the back, Settings
--- over the page, the field losing the keys. A row chosen lands in the draft
--- as its token and a space: a file by its name alone (as Zeron's chips name
--- it), the shortest end of its path that tells it from another of that
--- name; the path it stands for is kept beside the draft (`refs`).
---
--- A token in the draft is styled in type alone (zgx's text has no inline
--- chips, and a wash made a selection of every mention): its trigger greyed
--- as a markdown marker is, a file's name in the text's ink a weight up, a
--- command's or a skill's in the accent. Quiet at rest, plainly a
--- reference, calm in a long sentence.
---
---   local m = mentions.use { field = field, value = draft, sources = { ["@"] = files, ["/"] = commands, ["$"] = skills } }
---   ui.popover(m.popover(anchor))    -- the pill as the anchor
---   on_key = function(e) if m.keys(e) then return true end … end
---   on_caret = m.on_caret, highlight = mentions.highlight
-
 local Icon = require("@self/icon")
 local FileIcon = require("@self/file_icons")
 local FadeText = require("@self/fade_text")
@@ -44,54 +17,30 @@ export type Item = tokens.Item
 export type Sources = tokens.Sources
 export type Token = tokens.Token
 
--- The words' side, for callers that have the one module: the token at a
--- caret, a pick, the list's filter, a file's own name, the highlight.
 M.token = tokens.token
 M.pick = tokens.pick
 M.filter = tokens.filter
 M.short = tokens.short
 M.highlight = tokens.highlight
 
--- How many rows show before the list scrolls, a row's height, the panel's
--- width.
 local ROWS, ROW, WIDTH = 7, 32, 320
 
 export type Use = {
 	field: any,
 	value: State<string>,
-	-- Inline atomic chips in the draft (ds/composer_atoms). When supplied,
-	-- picking a mention inserts an inline chip instead of plain `@token` text.
 	atoms: State<{ ComposerAtoms.AtomEntry }>?,
-	-- What each trigger lists: a table, or a state of one (a search's
-	-- results, arriving as the query is typed).
-	-- (`any`: a union with the state type is past luau-lsp's type functions.)
 	sources: any,
-	-- A heading over each trigger's list.
 	titles: { [string]: string }?,
-	-- What an empty list says, by trigger.
 	empty: { [string]: string }?,
-	-- Called with the item taken (after it lands in the draft).
-	-- (And the token it is in the draft: a file's is its shortest name.)
 	on_choose: ((item: Item, trigger: Trigger, token: string) -> ())?,
-	-- Whether a trigger opens anything (an agent's "Use $ for skills"
-	-- off: `$` is ordinary text); by default, every one.
 	enabled: ((trigger: Trigger) -> boolean)?,
-	-- Whether its composer is in view (by default, it is).
 	in_view: (() -> boolean)?,
-	-- Whose draft it is (a composer that moves between chats: the chat): a
-	-- list put away is that draft's alone.
 	key: (() -> any)?,
-	-- A trigger whose list is a launcher (ds/mention_launcher): its
-	-- sections, in their order, each item saying its `section`. All shows
-	-- each section's first few; a section's scope, all of its.
 	sections: { [string]: { Launcher.Section } }?,
 }
 
--- How many of a section All shows.
 local ALL_EACH = 6
 
--- Wires the mentions to a draft: returns what the composer needs.
--- (Called as a component is built: its states are the component's own.)
 function M.use(opts: Use)
 	local function sources(): any
 		local given: any = opts.sources
@@ -101,19 +50,12 @@ function M.use(opts: Use)
 		return given
 	end
 	local caret = ui.use_state(0)
-	-- Whether the field has the keys (its own focus and blur say so).
 	local focused = ui.use_state(false)
-	-- The token whose list was put away (Escape, a click away from it), by
-	-- where it starts, for each draft (`key`): that token's alone, see below.
 	local dismissed = ui.use_state({} :: { [any]: number })
-	-- The draft as it was when its list was put away, and at each keystroke
-	-- while it stays away (nil otherwise): whether its trigger was typed
-	-- again reads it then alone, not a long draft at every keystroke.
 	local was_text: string? = nil
 	local function key_now(): any
 		return if opts.key then opts.key() else ""
 	end
-	-- Where the token put away in the draft shown starts (-1: none).
 	local function away_from(): number
 		return dismissed:get()[key_now()] or -1
 	end
@@ -139,13 +81,10 @@ function M.use(opts: Use)
 		end
 		return t
 	end)
-	-- A launcher's scope ("all", or a section's id): All as each token
-	-- opens, kept while it's typed at.
 	local scope = ui.use_state("all")
 	local function sections_of(t: Token?): { Launcher.Section }?
 		return if t and opts.sections then opts.sections[t.trigger] else nil
 	end
-	-- What matches, and a launcher's by section, in the sections' order.
 	local matched = ui.computed(function(): { [string]: { Item } }?
 		local t = token:get()
 		local secs = sections_of(t)
@@ -188,7 +127,6 @@ function M.use(opts: Use)
 		end
 		return M.filter(items, t.query)
 	end)
-	-- How many match in each scope (All: all of them, not just those shown).
 	local function counts(): { [string]: number }
 		local out: { [string]: number } = { all = 0 }
 		for id, list in matched:get() or {} do
@@ -197,7 +135,6 @@ function M.use(opts: Use)
 		end
 		return out
 	end
-	-- A token of its own (another place, another trigger): All again.
 	local scope_for = ""
 	ui.effect(function()
 		local t = token:get()
@@ -213,42 +150,29 @@ function M.use(opts: Use)
 		local t = token:get()
 		return t ~= nil and sources()[t.trigger] == nil
 	end
-	-- Whether the list could show at all: the field has the keys, the window
-	-- is at the front, and the composer is in view (Settings standing over
-	-- the page, it has nothing to hang from). Any of these gone hides the
-	-- list; none of them puts it away.
 	local function live(): boolean
 		if not focused:get() or ui.window.active:get() == false then
 			return false
 		end
 		return not opts.in_view or opts.in_view()
 	end
-	-- (The same, read without following it.)
 	local function live_now(): boolean
 		if not focused:peek() or ui.window.active:peek() == false then
 			return false
 		end
 		return not opts.in_view or opts.in_view()
 	end
-	-- How many times the window has gone to the back: a popover closed as it
-	-- went is told from a press away by it (see the popover's `on_close`),
-	-- whenever the next frame comes (none may, until it's back).
 	local away = 0
 	ui.effect(function()
 		if ui.window.active:get() == false then
 			away += 1
 		end
 	end)
-	-- The list shows while the caret is in a token whose list wasn't put
-	-- away, wherever it could show. Nothing else decides it.
 	local function open(): boolean
 		local t = token:get()
 		return t ~= nil and away_from() ~= t.from and live()
 	end
-	-- Where the list is scrolled (the launcher's or the list's: one shows).
 	local offset = ui.use_state(0)
-	-- The lit row brought into view, as the keys move it: past the rows
-	-- that show, the list scrolls with it.
 	local function reveal(i: number)
 		local t = token:peek()
 		if sections_of(t) then
@@ -261,17 +185,11 @@ function M.use(opts: Use)
 		end
 		Menu.reveal(offset, lines, i, ROWS, ROW)
 	end
-	-- A new token (or a new query) lights the first row again, the list at
-	-- its top.
 	ui.effect(function()
 		token:get()
 		active:set(1)
 		offset:set(0)
 	end)
-	-- A list put away stays away for its token alone: the caret out of it
-	-- (moved, the token deleted), or its trigger typed again, and the next
-	-- token's list opens. Typed further at, it stays away. (Another chat's draft shown in
-	-- its place: that draft's own, kept with it.)
 	local was_key = key_now()
 	ui.effect(function()
 		local t = token:get()
@@ -285,8 +203,6 @@ function M.use(opts: Use)
 			return
 		end
 		local text = opts.value:get()
-		-- (The draft just as it was with the token's trigger put in: that
-		-- trigger was typed.)
 		local typed = t ~= nil
 			and was_text ~= nil
 			and #text == #was_text + 1
@@ -299,12 +215,8 @@ function M.use(opts: Use)
 			dismiss(key, nil)
 		end
 	end)
-	-- What each token in the draft stands for (a file's name, its path).
-	-- A token that leaves the draft (replaced, deleted, edited) takes its
-	-- path with it.
 	local refs = ui.use_state({} :: { [string]: string })
 	ui.effect(function()
-		-- (Each looked for where the draft is held, not copied out of it.)
 		Draft.track(opts.value)
 		local kept = refs:peek()
 		local stale: { string } = {}
@@ -343,7 +255,6 @@ function M.use(opts: Use)
 				return
 			end
 		end
-		-- The path the new token stands for, in place of the old one's.
 		local old = string.sub(now, from + 1, to)
 		local next = table.clone(refs:peek())
 		next[old] = nil
@@ -353,9 +264,6 @@ function M.use(opts: Use)
 		refs:set(next)
 		el:set_selection_bytes(from, to)
 		el:replace_selection(text)
-		-- The caret is past what was put in (the field says so on its next
-		-- caret event; said here too, so the list goes with the token at
-		-- once). The token's session is over; the next trigger opens one.
 		caret:set(from + #text)
 		if opts.on_choose then
 			opts.on_choose(item, t.trigger, tok)
@@ -366,7 +274,6 @@ function M.use(opts: Use)
 			return false
 		end
 		local list = shown:peek()
-		-- A launcher's Tab and Shift+Tab: the next scope, the one before.
 		local secs = sections_of(token:peek())
 		if secs and e.key == "Tab" then
 			local order = { "all" }
@@ -394,10 +301,6 @@ function M.use(opts: Use)
 				choose(item)
 				return true
 			end
-			-- Nothing lit (no row matches, or the list is still loading):
-			-- Enter is the composer's again, so it sends, as Zeron's does
-			-- (composer.rs `enter_outcome`). A last word like `/tmp`,
-			-- `$HOME` or `@someone` once ate it, and nothing went.
 			return e.key == "Tab"
 		elseif e.key == "Escape" then
 			local t = token:peek()
@@ -411,7 +314,6 @@ function M.use(opts: Use)
 	local function on_caret(_line: number, _column: number, _anchor: number, focus: number)
 		caret:set(focus)
 	end
-	-- The field's focus and blur (`on_focus`, `on_blur`).
 	local function on_focus(now: boolean)
 		if focused:peek() ~= now then
 			focused:set(now)
@@ -486,9 +388,6 @@ function M.use(opts: Use)
 				)
 			return locale.s(if t.query == "" then "ds.composer_mentions.none_available" else "ds.composer_mentions.none_matching", { what = what })
 		end
-		-- keyed by position, not by item: a keyed row outlives a re-filter with the
-		-- index it was built at, so the lit row never matched, and two skills
-		-- installed in two places share a name
 		local placed = ui.computed(function(): { { item: Item, i: number } }
 			local out = {}
 			for i, item in shown:get() do
@@ -511,12 +410,6 @@ function M.use(opts: Use)
 		return Menu.panel {
 			id = "mention-popover",
 			open = open,
-			-- zgx closed it: a press away from it (the person putting it
-			-- away), or the window going to the back, a dialog opening over
-			-- it, the window minimized (hidden, not put away). zgx closes
-			-- popovers before it says the window is at the back, so this is
-			-- told once that event is over, before the next frame: still
-			-- where it could show, with the same token, it was a press away.
 			on_close = function()
 				local t = token:peek()
 				if not t then
@@ -537,7 +430,6 @@ function M.use(opts: Use)
 			end,
 			placement = { side = "top", align = "start", offset = 8 },
 			anchor = anchor,
-			-- A launcher's trigger (`@`): the launcher; the others, the list.
 			ui.show(function(): boolean
 				return sections_of(token:get()) ~= nil
 			end, Launcher.Panel {
@@ -558,8 +450,6 @@ function M.use(opts: Use)
 				choose = choose,
 			}, ui.column {
 				id = "mention-panel",
-				-- (A press in it leaves the draft the keys: the list hangs
-				-- from it.)
 				focus_on_press = false,
 				w_full = true,
 				gap = 0,

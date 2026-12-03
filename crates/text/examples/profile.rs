@@ -1,6 +1,3 @@
-//! prepare (cold / warm) and layout (line_count / stats / lines) over a chat-like corpus:
-//! prose, inline code chips, paths, URLs, bold runs, some CJK and emoji.
-
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -11,7 +8,6 @@ struct Fallback;
 
 impl FallbackMeasurer for Fallback {
     fn measure(&self, _style: StyleId, text: &str) -> f32 {
-        // Stand-in for CoreText: ~1em per char at 15pt.
         text.chars().count() as f32 * 15.0
     }
 }

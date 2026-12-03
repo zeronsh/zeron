@@ -12,7 +12,6 @@ import { DAY, codexMaterial, codexTokens, json, mockUpstream, sec, setup, signed
 
 afterEach(() => vi.restoreAllMocks());
 
-/** Every table of an object, flattened to one string. */
 const dumpStorage = (stub: DurableObjectStub) =>
   runInDurableObject(stub, (_instance, state) => {
     const tables = state.storage.sql
@@ -182,7 +181,6 @@ describe("canary", () => {
       ok: true,
       status: "refreshed"
     });
-    // The canary's refresh is a real generation bump.
     expect(value(await vault().grant(caller, await signedGrant(device, userId, "codex")))).toMatchObject({
       accessToken: fresh,
       generation: 2
@@ -190,7 +188,6 @@ describe("canary", () => {
   });
 
   it("the cron handler is a no-op without CANARY_USER_ID", async () => {
-    // It still checks the GitHub App: answer that here, not from the network.
     mockUpstream({ "https://api.github.com/app": () => json({ slug: "zeron-test" }) });
     const logs: string[] = [];
     vi.spyOn(console, "log").mockImplementation((line: unknown) => void logs.push(String(line)));

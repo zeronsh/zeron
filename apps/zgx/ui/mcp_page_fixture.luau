@@ -1,7 +1,3 @@
--- The shell (ui/shell_fixture.luau) with Settings → MCP's snapshot: what
--- tests/settings_mcp.test.luau measures. It starts with no server added;
--- `mcp_page.add` adds one, `mcp_page.ask` has an agent ask for one.
-
 local mcp = require("@account/mcp")
 
 local LINEAR = { id = "linear", name = "Linear", description = "Issues and projects.", category = "", url = "https://mcp.linear.app/mcp", transport = "http", authKind = "oauth", docsUrl = "", icon = "linear" }

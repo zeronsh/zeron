@@ -1,14 +1,3 @@
-//! Subagents: the children an agent spawns (Claude's `Task`, Codex's
-//! collaborators, …). Each spawn is a tool part on the parent's transcript —
-//! `Agent[: <description>]`, stamped with the child doc it writes to — and the
-//! child's own transcript is a separate doc on the parent's host
-//! (`{chatId}--sub--{toolUseId}`), uploaded as a blob once it finishes.
-//!
-//! [`subagents`] lists a transcript's spawns; [`Client::watch_subagent`]
-//! follows one child's transcript: the frozen blob for a finished child
-//! (falling back to the doc — the upload is best effort), the live doc
-//! (`WatchDocMessages`) for a running one.
-
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -23,7 +12,6 @@ use crate::client::{Client, ClientInner};
 use crate::error::Result;
 use crate::workspace::WorkspaceSnapshot;
 
-/// A spawn's lifecycle as the parent's transcript tells it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SubagentState {
     Running,
@@ -31,49 +19,32 @@ pub enum SubagentState {
     Failed,
 }
 
-/// What a subagent is.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SubagentOrigin {
-    /// The agent's own runtime's ([`subagents`]).
     Native,
-    /// A chat the agent delegated to: on any device and provider, opened,
-    /// stopped and answered as any chat is.
     Delegated {
         chat_id: String,
         device_id: String,
-        /// That device's name, when it isn't the parent's own.
         device_name: Option<String>,
         harness: Option<String>,
-        /// It asks the person something.
         asks: bool,
     },
 }
 
-/// One subagent: a spawn on a transcript, or a chat delegated to.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SubagentInfo {
     pub origin: SubagentOrigin,
-    /// The spawn's tool part id (stable across updates).
     pub id: String,
-    /// The child's transcript doc, once the host has bound one.
     pub doc_id: Option<String>,
-    /// What the agent asked it to do ("Explore the veil call sites").
     pub title: String,
-    /// The model the spawn named, when it named one.
     pub model: Option<String>,
-    /// The kind of agent, when the spawn named one (`Explore`, `reviewer`…).
     pub kind: Option<String>,
     pub state: SubagentState,
-    /// Its latest output line while it works.
     pub tail: Option<String>,
-    /// When the spawning message started (epoch ms).
     pub started_at_ms: i64,
-    /// The parent entry holding the spawn (empty for a delegated chat).
     pub entry_id: String,
 }
 
-/// A chat's subagents, whatever they run as: its transcript's spawns, then
-/// the chats it delegated to, oldest first.
 pub fn all_subagents(
     entries: &[Arc<SessionMessageEntry>],
     parent: &str,
@@ -115,7 +86,6 @@ pub fn all_subagents(
     out
 }
 
-/// The spawns on `entries`, in transcript order.
 pub fn subagents(entries: &[Arc<SessionMessageEntry>]) -> Vec<SubagentInfo> {
     let mut out = Vec::new();
     for entry in entries {
@@ -136,8 +106,6 @@ pub fn subagents(entries: &[Arc<SessionMessageEntry>]) -> Vec<SubagentInfo> {
             if !call.is_subagent_spawn() {
                 continue;
             }
-            // The child's lifecycle is its own: the spawn call may resolve
-            // while the child still runs (desktop `subagent_chip`).
             let state = match (subagent_ref, subagent_status) {
                 (Some(_), Some(SubagentStatus::Running)) => SubagentState::Running,
                 (Some(_), Some(SubagentStatus::Failed)) => SubagentState::Failed,
@@ -181,22 +149,17 @@ fn spawn_kind(call: &ToolCall) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// The chat whose host holds `doc_id` (a nested child's doc is named after
-/// the root chat too).
 pub(crate) fn source_chat<'a>(doc_id: &'a str, chat_id: &'a str) -> &'a str {
     doc_id
         .split_once("--sub--")
         .map_or(chat_id, |(source, _)| source)
 }
 
-/// Receives a child's transcript, whole, every time it changes.
 pub trait SubagentSink: Send + Sync {
     fn transcript(&self, entries: Vec<Arc<SessionMessageEntry>>);
-    /// The host can't be reached right now (the stream retries).
     fn unavailable(&self, message: String);
 }
 
-/// Following one child; dropping it stops.
 pub struct SubagentWatch {
     cancel: CancellationToken,
 }
@@ -208,8 +171,6 @@ impl Drop for SubagentWatch {
 }
 
 impl Client {
-    /// Follow `doc_id`, spawned in `chat_id` (a chat, or a parent child's doc
-    /// for a nested spawn). `frozen`: the child is finished.
     pub fn watch_subagent(
         &self,
         chat_id: &str,
@@ -278,8 +239,6 @@ async fn follow(
         match stream {
             Ok(mut stream) => {
                 let mut rows: Vec<SessionMessageEntry> = Vec::new();
-                // Entries that didn't change keep their `Arc`, so the layout
-                // engine re-measures only what moved.
                 let mut shared: Vec<Arc<SessionMessageEntry>> = Vec::new();
                 let mut desynced = false;
                 loop {
@@ -310,8 +269,6 @@ async fn follow(
                         .collect();
                     sink.transcript(shared.clone());
                 }
-                // A frame that didn't apply means a full replay next: not
-                // every half second (the desktop waits 2s too).
                 if desynced {
                     backoff = backoff.max(Duration::from_secs(2));
                 }
@@ -388,7 +345,6 @@ mod tests {
         let list = subagents(&[entry]);
         assert_eq!(list.len(), 3);
         assert_eq!(list[0].title, "Explore call sites");
-        // Resolved spawn call, child still running: running.
         assert_eq!(list[0].state, SubagentState::Running);
         assert_eq!(list[0].doc_id.as_deref(), Some("chat--sub--a"));
         assert_eq!(list[0].model.as_deref(), Some("claude-haiku-5"));

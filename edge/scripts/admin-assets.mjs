@@ -1,6 +1,3 @@
-// Builds apps/admin-web (Solid 2.0 + @ui-sdk/solid) and copies its static
-// bundle into edge/public/admin so Wrangler serves it alongside public/card.
-// edge/public/ is gitignored and rebuilt before every dev/build/deploy.
 import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { cp, mkdir, rm, stat } from "node:fs/promises";

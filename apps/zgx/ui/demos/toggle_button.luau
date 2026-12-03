@@ -1,6 +1,3 @@
--- The gallery's Toggle button page: text marks and glyphs, off and on,
--- beside icon buttons as a find bar has them.
-
 local ds = require("@ds")
 
 local function block(title: string, ...: Child): Node

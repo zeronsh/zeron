@@ -1,24 +1,3 @@
-//! The terminal emulator core: `alacritty_terminal`'s `Term` + vte's ANSI
-//! `Processor` wrapped as a pure state machine.
-//!
-//! Bytes in ([`Emulator::feed`] — the decoded `SubscribeTerminal` Data frames),
-//! grid snapshots out ([`Emulator::line`], [`Emulator::cursor`]). No I/O, no
-//! timers, no gpui: the panel owns RPC and scheduling, the view owns paint.
-//! That split makes the whole escape-sequence surface unit-testable with
-//! scripted byte strings.
-//!
-//! Selection lives here too ([`Emulator::start_selection`] and friends) rather
-//! than in the panel, because `Term` is what knows how to keep anchors on their
-//! text as output scrolls the grid underneath them.
-//!
-//! API notes for the pinned `alacritty_terminal 0.26` / `vte 0.15`:
-//! - `Processor::advance` consumes a byte slice; `Term` implements the
-//!   `vte::ansi::Handler` trait directly, so no event-loop machinery is needed.
-//! - `Term::new` takes any `grid::Dimensions` impl — [`GridSize`] here (the
-//!   crate's own `TermSize` lives in a `term::test` helper module).
-//! - Query responses (DSR/DA/…) surface as `Event::PtyWrite` on the listener;
-//!   [`Emulator::feed`] returns them so the panel can write them back.
-
 use std::sync::{Arc, Mutex};
 
 use alacritty_terminal::event::{Event, EventListener};
@@ -32,18 +11,11 @@ use alacritty_terminal::vte::ansi::{
     Processor, Rgb as AnsiRgb,
 };
 
-/// Grid coordinates and selection granularity, re-exported so the panel and
-/// view speak the emulator's vocabulary without depending on
-/// `alacritty_terminal` directly — the same seam [`CellColor`] draws for
-/// colors.
 pub use alacritty_terminal::index::{Point as GridPoint, Side};
 pub use alacritty_terminal::selection::SelectionType;
 
-/// Scrollback history kept client-side (lines). The engine's replay window is
-/// bounded separately (1 MiB); this only caps what stays scrollable in the UI.
 pub const SCROLLBACK_LINES: usize = 10_000;
 
-/// Viewport dimensions in cells.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GridSize {
     pub cols: u16,
@@ -70,17 +42,11 @@ impl Dimensions for GridSize {
     }
 }
 
-/// A cell's paint color, decoupled from the palette: the view resolves these
-/// against the theme (default fg/bg, 256-color index, or direct RGB).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CellColor {
-    /// Default foreground.
     Foreground,
-    /// Default background.
     Background,
-    /// Indexed color: 0-15 ANSI, 16-231 color cube, 232-255 grayscale ramp.
     Indexed(u8),
-    /// Direct 24-bit color.
     Rgb(u8, u8, u8),
 }
 
@@ -95,8 +61,6 @@ fn map_color(color: AnsiColor) -> CellColor {
             }
             match named {
                 NamedColor::Background => CellColor::Background,
-                // Dim named colors fold onto their base index; the DIM flag
-                // still travels on the cell for paint-time dimming.
                 NamedColor::DimBlack
                 | NamedColor::DimRed
                 | NamedColor::DimGreen
@@ -113,7 +77,6 @@ fn map_color(color: AnsiColor) -> CellColor {
     }
 }
 
-/// One rendered cell: char + colors + the flags paint cares about.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CellSnapshot {
     pub ch: char,
@@ -125,18 +88,13 @@ pub struct CellSnapshot {
     pub underline: bool,
     pub inverse: bool,
     pub hidden: bool,
-    /// A double-width char (occupies this cell plus the next spacer cell).
     pub wide: bool,
-    /// The spacer half of a wide char — never shaped, only background-painted.
     pub wide_spacer: bool,
-    /// Inside the active selection: the view paints a wash over this cell.
     pub selected: bool,
-    /// Typed locally and shown before the remote echo confirmed it.
     pub predicted: bool,
 }
 
 impl CellSnapshot {
-    /// Effective paint colors after INVERSE/HIDDEN resolution.
     pub fn display_colors(&self) -> (CellColor, CellColor) {
         let (fg, bg) = if self.inverse {
             (self.bg, self.fg)
@@ -147,7 +105,6 @@ impl CellSnapshot {
     }
 }
 
-/// How the cursor paints (DECSCUSR), decoupled from the parser's types.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CursorShape {
     Block,
@@ -156,27 +113,19 @@ pub enum CursorShape {
     HollowBlock,
 }
 
-/// Which pointer events the running program asked to receive.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MouseTracking {
-    /// Presses and releases (1000).
     Click,
-    /// Plus motion while a button is held (1002).
     Drag,
-    /// Plus all motion (1003).
     Motion,
 }
 
-/// Cursor position in viewport coordinates (row 0 = top of the visible grid).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CursorSnapshot {
     pub row: usize,
     pub col: usize,
 }
 
-/// Captures `Term` callbacks. Interior-mutable because `EventListener::send_event`
-/// takes `&self`; `Send` so an emulator can live behind a mutex shared by a
-/// network task and a UI thread (the mobile core).
 #[derive(Default, Clone)]
 struct EventCapture {
     events: Arc<Mutex<Vec<Event>>>,
@@ -191,7 +140,6 @@ impl EventListener for EventCapture {
     }
 }
 
-/// The emulator: a pure fold of PTY bytes into a renderable grid.
 pub struct Emulator {
     term: Term<EventCapture>,
     parser: Processor,
@@ -205,8 +153,6 @@ impl Emulator {
         let capture = EventCapture::default();
         let config = Config {
             scrolling_history: SCROLLBACK_LINES,
-            // A blinking block until the program asks otherwise (DECSCUSR);
-            // `CSI 0 q` returns here.
             default_cursor_style: AnsiCursorStyle {
                 shape: AnsiCursorShape::Block,
                 blinking: true,
@@ -223,21 +169,15 @@ impl Emulator {
         }
     }
 
-    /// Advance the state machine over decoded PTY output. Returns bytes the
-    /// terminal wants written back to the PTY (DSR/DA query responses etc.).
     pub fn feed(&mut self, bytes: &[u8]) -> Vec<u8> {
         self.parser.advance(&mut self.term, bytes);
         self.drain_events()
     }
 
-    /// When a synchronized update (DEC 2026) is holding output back, the
-    /// moment it must be shown anyway even if the program never ends it.
     pub fn sync_deadline(&self) -> Option<std::time::Instant> {
         self.parser.sync_timeout().sync_timeout()
     }
 
-    /// Apply a synchronized update whose deadline passed. Returns any query
-    /// responses it produced, like [`Self::feed`].
     pub fn finish_sync(&mut self) -> Vec<u8> {
         self.parser.stop_sync(&mut self.term);
         self.drain_events()
@@ -275,22 +215,18 @@ impl Emulator {
         self.term.screen_lines()
     }
 
-    /// OSC title, if the running program set one.
     pub fn title(&self) -> Option<&str> {
         self.title.as_deref()
     }
 
-    /// True once a BEL arrived; reading clears it.
     pub fn take_bell(&mut self) -> bool {
         std::mem::take(&mut self.bell)
     }
 
-    /// Arrow keys should send SS3 (`ESC O A`) instead of CSI.
     pub fn app_cursor_mode(&self) -> bool {
         self.term.mode().contains(TermMode::APP_CURSOR)
     }
 
-    /// The cursor's shape and whether it blinks, as the program set them.
     pub fn cursor_style(&self) -> (CursorShape, bool) {
         let style = self.term.cursor_style();
         let shape = match style.shape {
@@ -302,7 +238,6 @@ impl Emulator {
         (shape, style.blinking)
     }
 
-    /// Pointer reporting the program asked for, if any.
     pub fn mouse_tracking(&self) -> Option<MouseTracking> {
         let mode = self.term.mode();
         if mode.contains(TermMode::MOUSE_MOTION) {
@@ -316,27 +251,22 @@ impl Emulator {
         }
     }
 
-    /// Mouse reports use the SGR encoding (1006) rather than the legacy one.
     pub fn sgr_mouse(&self) -> bool {
         self.term.mode().contains(TermMode::SGR_MOUSE)
     }
 
-    /// A full-screen program owns the alternate screen.
     pub fn alt_screen(&self) -> bool {
         self.term.mode().contains(TermMode::ALT_SCREEN)
     }
 
-    /// The wheel should arrive as arrow keys on the alternate screen (1007).
     pub fn alternate_scroll(&self) -> bool {
         self.term.mode().contains(TermMode::ALTERNATE_SCROLL)
     }
 
-    /// The program wants `CSI I` / `CSI O` on focus changes (1004).
     pub fn focus_reporting(&self) -> bool {
         self.term.mode().contains(TermMode::FOCUS_IN_OUT)
     }
 
-    /// The character in a live (not scrolled-back) viewport cell.
     pub fn live_char(&self, row: usize, col: usize) -> Option<char> {
         if row >= self.rows() || col >= self.cols() {
             return None;
@@ -344,8 +274,6 @@ impl Emulator {
         Some(self.term.grid()[Line(row as i32)][Column(col)].c)
     }
 
-    /// The cursor in live viewport coordinates, regardless of scrollback
-    /// or visibility.
     pub fn live_cursor(&self) -> CursorSnapshot {
         let point = self.term.grid().cursor.point;
         CursorSnapshot {
@@ -354,22 +282,18 @@ impl Emulator {
         }
     }
 
-    /// Pastes should be wrapped in `ESC [200~` / `ESC [201~`.
     pub fn bracketed_paste_mode(&self) -> bool {
         self.term.mode().contains(TermMode::BRACKETED_PASTE)
     }
 
-    /// Lines scrolled back into history (0 = pinned to the live bottom).
     pub fn display_offset(&self) -> usize {
         self.term.grid().display_offset()
     }
 
-    /// Lines available above the viewport.
     pub fn history_lines(&self) -> usize {
         self.term.grid().history_size()
     }
 
-    /// Scroll the view: positive = up into history, negative = toward live.
     pub fn scroll(&mut self, delta: i32) {
         self.term.scroll_display(Scroll::Delta(delta));
     }
@@ -378,7 +302,6 @@ impl Emulator {
         self.term.scroll_display(Scroll::Bottom);
     }
 
-    /// Set the scrollback offset directly (0 = live bottom).
     pub fn scroll_to_offset(&mut self, offset: usize) {
         let target = offset.min(self.history_lines());
         let current = self.display_offset();
@@ -386,20 +309,6 @@ impl Emulator {
         self.scroll(delta);
     }
 
-    // ---- selection ----
-    //
-    // `Term` owns the selection outright, which is what makes this cheap: it
-    // rotates the anchors when output scrolls the grid and drops them on clear
-    // and resize, so a selection tracks live output without any bookkeeping
-    // here. The panel supplies pointer positions; everything below is a thin
-    // translation into grid coordinates.
-
-    /// The grid point under a viewport cell (row 0 = top of the visible area).
-    ///
-    /// Viewport rows are what the pointer hits; grid lines are what a selection
-    /// anchors to, and the two differ by the scrollback offset. Anchoring in
-    /// grid space is what lets a selection stay on its text while the view
-    /// scrolls out from under it.
     pub fn grid_point(&self, viewport_row: usize, col: usize) -> Point {
         Point::new(
             Line(viewport_row as i32 - self.display_offset() as i32),
@@ -407,14 +316,10 @@ impl Emulator {
         )
     }
 
-    /// Begin a selection. `ty` picks the granularity: [`SelectionType::Simple`]
-    /// for a drag, `Semantic` for a double-click word, `Lines` for a triple-
-    /// click row.
     pub fn start_selection(&mut self, ty: SelectionType, point: Point, side: Side) {
         self.term.selection = Some(Selection::new(ty, point, side));
     }
 
-    /// Extend the in-progress selection to `point`. No-op without one.
     pub fn update_selection(&mut self, point: Point, side: Side) {
         if let Some(selection) = self.term.selection.as_mut() {
             selection.update(point, side);
@@ -425,14 +330,10 @@ impl Emulator {
         self.term.selection = None;
     }
 
-    /// The selected text, or `None` when there is no selection or it covers
-    /// nothing (a click without a drag leaves an empty one behind).
     pub fn selection_text(&self) -> Option<String> {
         self.term.selection_to_string().filter(|s| !s.is_empty())
     }
 
-    /// Whether a non-empty selection is active — drives the copy action and
-    /// the "clear it" branch on the next click.
     pub fn has_selection(&self) -> bool {
         self.selection_range().is_some()
     }
@@ -444,21 +345,15 @@ impl Emulator {
             .and_then(|selection| selection.to_range(&self.term))
     }
 
-    /// Snapshot one viewport row (0 = top) honoring the scrollback offset.
     pub fn line(&self, viewport_row: usize) -> Vec<CellSnapshot> {
         self.line_inner(viewport_row as i32, self.selection_range())
     }
 
-    /// The history row just above the viewport, which a partial scroll
-    /// reveals; `None` at the top of the scrollback.
     pub fn line_above(&self) -> Option<Vec<CellSnapshot>> {
         (self.display_offset() < self.history_lines())
             .then(|| self.line_inner(-1, self.selection_range()))
     }
 
-    /// The shared body of [`Self::line`], taking the selection range as an
-    /// argument so [`Self::lines`] resolves it once per frame rather than once
-    /// per row — `to_range` re-walks the grid for semantic and line selections.
     fn line_inner(
         &self,
         viewport_row: i32,
@@ -493,7 +388,6 @@ impl Emulator {
             .collect()
     }
 
-    /// All viewport rows, top to bottom.
     pub fn lines(&self) -> Vec<Vec<CellSnapshot>> {
         let selection = self.selection_range();
         (0..self.rows())
@@ -501,7 +395,6 @@ impl Emulator {
             .collect()
     }
 
-    /// Cursor in viewport coordinates; `None` when hidden or scrolled out.
     pub fn cursor(&self) -> Option<CursorSnapshot> {
         let content = self.term.renderable_content();
         if content.cursor.shape == AnsiCursorShape::Hidden {
@@ -518,8 +411,6 @@ impl Emulator {
         })
     }
 
-    /// The selection's viewport bounds — `((row, col), (row, col))`, clamped
-    /// to what's on screen — for placing a touch edit menu beside it.
     pub fn selection_bounds(&self) -> Option<((usize, usize), (usize, usize))> {
         let range = self.selection_range()?;
         let offset = self.display_offset() as i32;
@@ -531,8 +422,6 @@ impl Emulator {
         ))
     }
 
-    /// Plain text of the viewport (`all`: the whole scrollback and screen),
-    /// trailing spaces and blank edge lines dropped.
     pub fn text(&self, all: bool) -> String {
         let grid = self.term.grid();
         let offset = self.display_offset() as i32;
@@ -568,8 +457,6 @@ impl Emulator {
         lines.join("\n")
     }
 
-    /// Test/diagnostic helper: a viewport row as trimmed text (wide-char
-    /// spacers skipped).
     pub fn row_text(&self, viewport_row: usize) -> String {
         let mut text: String = self
             .line(viewport_row)
@@ -675,9 +562,7 @@ mod tests {
         let line = e.line(0);
         assert_eq!(line[0].fg, CellColor::Indexed(1));
         assert_eq!(line[0].bg, CellColor::Background);
-        // After reset: defaults.
         assert_eq!(line[4].fg, CellColor::Foreground);
-        // Bold + blue background segment starts at col 10 ("red plain " = 10).
         let bold_cell = line[10];
         assert!(bold_cell.bold);
         assert_eq!(bold_cell.bg, CellColor::Indexed(4));
@@ -688,7 +573,7 @@ mod tests {
         let mut e = emu(40, 2);
         e.feed(b"\x1b[95mA\x1b[38;5;196mB\x1b[38;2;10;20;30mC");
         let line = e.line(0);
-        assert_eq!(line[0].fg, CellColor::Indexed(13)); // bright magenta
+        assert_eq!(line[0].fg, CellColor::Indexed(13));
         assert_eq!(line[1].fg, CellColor::Indexed(196));
         assert_eq!(line[2].fg, CellColor::Rgb(10, 20, 30));
     }
@@ -713,12 +598,11 @@ mod tests {
     fn cursor_addressing_and_relative_moves() {
         let mut e = emu(20, 6);
         e.feed(b"\x1b[3;5Hx");
-        // CSI H is 1-based; cell written at row 2, col 4; cursor advanced by 1.
         assert_eq!(e.line(2)[4].ch, 'x');
         assert_eq!(e.cursor(), Some(CursorSnapshot { row: 2, col: 5 }));
-        e.feed(b"\x1b[2D"); // left twice
+        e.feed(b"\x1b[2D");
         assert_eq!(e.cursor(), Some(CursorSnapshot { row: 2, col: 3 }));
-        e.feed(b"\x1b[A"); // up
+        e.feed(b"\x1b[A");
         assert_eq!(e.cursor(), Some(CursorSnapshot { row: 1, col: 3 }));
     }
 
@@ -738,7 +622,7 @@ mod tests {
     #[test]
     fn erase_line_variants() {
         let mut e = emu(20, 2);
-        e.feed(b"abcdef\x1b[3D\x1b[K"); // erase from cursor (col 3) to end
+        e.feed(b"abcdef\x1b[3D\x1b[K");
         assert_eq!(e.row_text(0), "abc");
     }
 
@@ -748,17 +632,13 @@ mod tests {
         for i in 1..=8 {
             e.feed(format!("line{i}\r\n").as_bytes());
         }
-        // Viewport shows the tail (line7, line8, then the blank prompt row).
         assert_eq!(e.row_text(0), "line7");
         assert_eq!(e.history_lines(), 6);
         assert_eq!(e.display_offset(), 0);
-        // Scroll up into history.
         e.scroll(2);
         assert_eq!(e.display_offset(), 2);
         assert_eq!(e.row_text(0), "line5");
-        // Cursor is below the viewport while scrolled back.
         assert_eq!(e.cursor(), None);
-        // Over-scroll clamps to the top of history.
         e.scroll(100);
         assert_eq!(e.display_offset(), 6);
         assert_eq!(e.row_text(0), "line1");
@@ -776,11 +656,10 @@ mod tests {
     fn alt_screen_restores_primary_content() {
         let mut e = emu(20, 4);
         e.feed(b"primary");
-        // Enter the alt screen; 1049 keeps the cursor position, so home first.
         e.feed(b"\x1b[?1049h\x1b[H");
         e.feed(b"alt-content");
         assert_eq!(e.row_text(0), "alt-content");
-        e.feed(b"\x1b[?1049l"); // leave
+        e.feed(b"\x1b[?1049l");
         assert_eq!(e.row_text(0), "primary");
     }
 
@@ -849,9 +728,6 @@ mod tests {
         assert_eq!(e.cursor(), Some(CursorSnapshot { row: 0, col: 3 }));
     }
 
-    /// Viewport row → grid line, which is the translation every selection
-    /// anchor goes through. Unscrolled they coincide; scrolled back, the same
-    /// viewport row names a line further up history.
     #[test]
     fn grid_point_offsets_by_the_scrollback_position() {
         let mut e = emu(10, 3);
@@ -861,8 +737,6 @@ mod tests {
         assert_eq!(e.grid_point(0, 2), Point::new(Line(0), Column(2)));
         e.scroll(4);
         assert_eq!(e.grid_point(0, 2), Point::new(Line(-4), Column(2)));
-        // Columns clamp into the grid so an over-wide pointer cannot anchor
-        // outside it.
         assert_eq!(e.grid_point(0, 99).column, Column(9));
     }
 
@@ -873,7 +747,6 @@ mod tests {
         assert!(!e.has_selection());
         assert_eq!(e.selection_text(), None);
 
-        // Drag across "hello".
         e.start_selection(SelectionType::Simple, e.grid_point(0, 0), Side::Left);
         e.update_selection(e.grid_point(0, 4), Side::Right);
         assert!(e.has_selection());
@@ -888,8 +761,6 @@ mod tests {
         assert!(e.line(0).iter().all(|c| !c.selected));
     }
 
-    /// Double-click granularity: the anchor expands to the whole word without
-    /// the caller computing any boundaries.
     #[test]
     fn semantic_selection_expands_to_the_word() {
         let mut e = emu(30, 2);
@@ -898,9 +769,6 @@ mod tests {
         assert_eq!(e.selection_text().as_deref(), Some("beta"));
     }
 
-    /// Triple-click granularity. The trailing newline is part of the copy —
-    /// pasting a line-selection should reproduce the line break, the way it
-    /// does in every other terminal.
     #[test]
     fn line_selection_takes_the_whole_row() {
         let mut e = emu(30, 3);
@@ -909,8 +777,6 @@ mod tests {
         assert_eq!(e.selection_text().as_deref(), Some("second row\n"));
     }
 
-    /// A selection made across a line break keeps the newline, so pasting the
-    /// copy reproduces the rows.
     #[test]
     fn selection_spans_rows_with_a_newline() {
         let mut e = emu(10, 3);
@@ -920,8 +786,6 @@ mod tests {
         assert_eq!(e.selection_text().as_deref(), Some("ab\ncd"));
     }
 
-    /// The reason anchors live in grid space: output that scrolls the grid must
-    /// carry the selection with its text, not leave it pinned to a screen row.
     #[test]
     fn selection_follows_its_text_when_output_scrolls() {
         let mut e = emu(10, 3);
@@ -929,13 +793,10 @@ mod tests {
         e.start_selection(SelectionType::Simple, e.grid_point(0, 0), Side::Left);
         e.update_selection(e.grid_point(0, 5), Side::Right);
         assert_eq!(e.selection_text().as_deref(), Some("target"));
-        // Push it up the screen; the text is unchanged, so the copy is too.
         e.feed(b"a\r\nb\r\nc\r\n");
         assert_eq!(e.selection_text().as_deref(), Some("target"));
     }
 
-    /// A click with no drag selects nothing, and must not report a selection —
-    /// otherwise the copy action fires on every bare click.
     #[test]
     fn a_click_without_a_drag_selects_nothing() {
         let mut e = emu(20, 2);

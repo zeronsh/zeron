@@ -1,18 +1,5 @@
 name: zgx tests
 
-# Called by ci.yml (the `zgx` suite, scripts/ci/plan.py) when apps/zgx or a
-# crate it or the engine's plugin host builds changes. zgx-beta.yml only builds.
-#
-#   apps/zgx's unit tests (`cargo test --bin zeron-zgx`: src/plugins/*_tests.rs
-#   among them), its integration tests (`cargo test --test '*'`:
-#   apps/zgx/tests/*.rs) and its Luau UI tests (`zgx test ui`, the zgx CLI at
-#   the rev apps/zgx/Cargo.toml pins), on macOS and Linux, the known failures let
-#   through (scripts/ci/test-zgx.sh, scripts/ci/zgx-known-failures.txt);
-#   and on macOS the engine's plugin tests (its lib's `plugins::` tests and
-#   tests/plugin_services.rs), which core-tests runs on Linux.
-#
-# Not on Windows yet: zgx-beta.yml builds apps/zgx there, but its tests have
-# never been run on Windows, so there's no known-failures list for it.
 on:
   workflow_call:
     inputs:
@@ -27,7 +14,6 @@ permissions:
 env:
   NEXTEST_PROFILE: ${{ github.event_name == 'schedule' && 'default' || 'ci' }}
   CARGO_PROFILE_DEV_DEBUG: 0
-  # The zgx CLI without Luau's asserts (they slow scripts by about a fifth).
   LUAU_CXXFLAGS: -DNDEBUG
 
 jobs:
@@ -40,7 +26,6 @@ jobs:
         run: |
           rustup update stable --no-self-update
           rustup show active-toolchain || rustup toolchain install
-      # zgx's terminals are Ghostty's on macOS, built with Zig 0.16 (zgx-ghostty-sys).
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
           version: 0.16.0
@@ -59,7 +44,6 @@ jobs:
           cache-on-failure: true
       - name: Install cargo-nextest
         run: |
-          # macos.yml's: pinned release, verified against a checksum.
           version=0.9.146
           sha256=39785160b3c2f6ed9a765049cf4fa79f3b39aa02eb7598a5a0e2a1a0b9ffb9a8
           curl --proto '=https' --tlsv1.2 -fsSL --retry 5 -o "$RUNNER_TEMP/nextest.tar.gz" \
@@ -118,9 +102,6 @@ jobs:
           libx11-xcb-dev libfontconfig1-dev libfreetype-dev libasound2-dev libvulkan-dev
           pkg-config cmake libwebkit2gtk-4.1-dev libjson-glib-dev
           mesa-vulkan-drivers
-      # (mesa-vulkan-drivers: lavapipe, a Vulkan device on the CPU, so agent
-      # visuals' shaders and scenes render here as on a machine with a GPU;
-      # src/visuals_tests.rs. The runner has none of its own.)
       - name: Rust toolchain
         run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2

@@ -1,7 +1,3 @@
-//! The background engine binary end to end: it serves its port at once, says
-//! it posts the desktop banners, takes viewport focus, and stops cleanly when
-//! asked — what the app relies on to start it, attach, and replace it.
-
 use std::process::Command;
 use std::time::{Duration, Instant};
 
@@ -20,7 +16,6 @@ fn background_engine_serves_its_port_and_stops_on_request() {
     let mut child = Command::new(env!("CARGO_BIN_EXE_zeron-engine"))
         .env("ZERON_DATA_DIR", dir.path())
         .env("ZERON_IPC_PORT", port.to_string())
-        // Development auth with no bearer: an offline runtime.
         .env("ZERON_WORKOS_CLIENT_ID", "")
         .env_remove("ZERON_EDGE_TOKEN")
         .env("ZERON_EDGE_URL", "http://127.0.0.1:1")
@@ -86,6 +81,5 @@ fn background_engine_serves_its_port_and_stops_on_request() {
         std::thread::sleep(Duration::from_millis(100));
     };
     assert!(status.success(), "engine exited with {status}");
-    // It let go of the port: the next engine can take it.
     std::net::TcpListener::bind(("127.0.0.1", port)).expect("port released");
 }

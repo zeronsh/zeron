@@ -1,39 +1,3 @@
-//! Cursor harness: drives Cursor's agent runtime through the PINNED
-//! `@cursor/sdk` via a thin zeron-owned Node shim (`shim.mjs`, JSONL over
-//! stdio) — NOT over ACP, and NOT over `cursor-agent`'s print surface.
-//!
-//! Why: Cursor's ACP surface is lossy (subagent transcripts are stripped at
-//! the boundary — verified live) and Cursor points integrators at the SDK.
-//! The SDK does not wrap the cursor-agent binary at all: it is the agent
-//! runtime bundled in-process, speaking proprietary protobuf/ConnectRPC to
-//! Cursor's backend with client-side tool execution — there is no speakable
-//! stdio wire to drive from Rust, so the shim IS the wire. The print surface
-//! (`cursor-agent -p --trust`) is permission-free and is never used.
-//!
-//! VERSION PIN: [`CURSOR_SDK_PIN`]. The SDK is PUBLIC BETA with ~weekly
-//! releases; the shim maps only the update kinds this pin ships and ignores
-//! unknown ones, so churn degrades output rather than erroring the chat.
-//! Revalidate the shim against the typings on every bump.
-//!
-//! - The shim is materialized into the SDK's managed npm install
-//!   (`~/.zeron/adapters/…`, [`crate::adapter_install::ensure_installed_shim`])
-//!   and spawned as `node <shim>`.
-//! - Done = the SDK run's terminal result (`turn` frame off `run.wait()` /
-//!   `turn-ended`) — a crisp turn end by construction.
-//! - Subagents: the SDK streams the FULL nested transcript as
-//!   `tool-call-delta { callId, taskUpdate }`; the shim tags those frames
-//!   with the spawning task's call id and they surface here as
-//!   [`AgentEvent::Subagent`].
-//! - Questions: the SDK has no public answer channel for `askQuestion`
-//!   (its `request` stream message carries only an id), so the tool is
-//!   disallowed at agent creation — a question would otherwise block the
-//!   run forever with no way to answer it. Known gap vs the ACP surface.
-//! - AUTH: the SDK's credentials are SEPARATE from `cursor-agent login`
-//!   (verified live). Runs need `CURSOR_API_KEY` (or a prior SDK browser
-//!   login); the shim surfaces the exact fix as an error chip otherwise.
-//! - Steering: native SDK input at the next model step, acknowledged only
-//!   when consumed. Inputs that race turn completion become a coalesced follow-up.
-
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -55,31 +19,16 @@ use zeron_proto::{
 use crate::process::{Child, ChildStdin, Command, Stdio};
 use crate::{Harness, HarnessError, RunControls, Signal, send_signal, shutdown_child};
 
-/// The pinned SDK (public beta 1.0.x line; inspected against 1.0.31's
-/// typings). Bump deliberately — see the module header.
 const CURSOR_SDK_PIN: &str = "@cursor/sdk@1.0.32";
 const SHIM_NAME: &str = "zeron-cursor-shim.mjs";
 const SHIM_SOURCE: &str = include_str!("shim.mjs");
-/// A stopped turn normally settles `cancelled` at once. The SDK's cancel can
-/// wedge on a dead transport, leaving the run unsettled: past this the turn
-/// closes as stopped and the shim is retired; the next message resumes the
-/// agent in a fresh one.
 const DEFAULT_STOP_TIMEOUT: Duration = Duration::from_secs(12);
-/// Inline image caps for one message, in bytes: per image and all together.
-/// The SDK's send goes silent for good on a large inlined image (live,
-/// 1.0.32: 8.7 MB went through, 14.5 MB got no update in 400s+). A file over
-/// either rides as the path ref already in the text, which the agent can read.
 const INLINE_IMAGE_MAX: u64 = 4 * 1024 * 1024;
 const INLINE_IMAGES_TOTAL: u64 = 8 * 1024 * 1024;
-/// How long a send may go without a single SDK update before the shim
-/// abandons the turn as errored. A run streams updates from its first model
-/// step, so this only bounds a wedged send, never a long-running tool.
 const DEFAULT_SILENCE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
 fn cursor_cli_paths() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
-    // USERPROFILE-aware home (see `crate::executable::home_dir`), plus the
-    // Windows native installer location when LOCALAPPDATA is reachable.
     if let Some(home) = crate::executable::home_dir() {
         dirs.push(home.join(".local").join("bin").join("cursor-agent"));
         dirs.push(home.join(".cursor").join("bin").join("cursor-agent"));
@@ -101,21 +50,13 @@ fn cursor_cli_paths() -> Vec<PathBuf> {
     dirs
 }
 
-/// The Cursor harness. Construct with [`CursorHarness::new`]; tests point it
-/// at a fake shim process with [`CursorHarness::with_executable`].
 pub struct CursorHarness {
-    /// Test seam: run this program AS the shim instead of node+managed SDK.
     executable: Option<PathBuf>,
     interrupt_grace: Duration,
     kill_grace: Duration,
     stop_timeout: Duration,
     silence_timeout: Duration,
-    /// Credential-scoped successful catalog, with bounded refresh and backoff.
     pub(crate) models_cache: catalog::Catalog,
-    /// Models whose catalog default is a Max Mode variant, from the latest
-    /// discovery. Their defaults are never sent: the backend can reject the
-    /// very variant the catalog marks default (verified live: Grok 4.7's
-    /// 500k default fails "Invalid parameters" while the bare id runs).
     max_mode_defaults: std::sync::Mutex<std::collections::HashSet<String>>,
 }
 
@@ -134,7 +75,6 @@ impl Default for CursorHarness {
 }
 
 impl CursorHarness {
-    /// The SDK selected by this engine, not the viewer or installed native CLI.
     pub fn sdk_version() -> &'static str {
         if std::env::var_os("CURSOR_SDK_SHIM_EXECUTABLE").is_some() {
             "custom override (unverified)"
@@ -158,27 +98,23 @@ impl CursorHarness {
         self
     }
 
-    /// Tune the turn-stop bound (tests shrink it; default 12s).
     #[doc(hidden)]
     pub fn with_stop_timeout(mut self, timeout: Duration) -> Self {
         self.stop_timeout = timeout;
         self
     }
 
-    /// Tune the silent-send bound (tests shrink it; default 10 minutes).
     #[doc(hidden)]
     pub fn with_silence_timeout(mut self, timeout: Duration) -> Self {
         self.silence_timeout = timeout;
         self
     }
 
-    /// Spawn the shim in models mode and map its one catalog frame.
     async fn discover_models(&self) -> Result<Vec<Model>, HarnessError> {
         let (exe, args) = self.resolve_shim().await?;
         let mut cmd = Command::new(&exe);
         cmd.args(&args);
         crate::compose_child_path(&mut cmd, &exe);
-        // (A Cloud machine's Cursor key: crate::catalog_env.)
         crate::apply_run_env(&mut cmd, &crate::catalog_env::get(HarnessId::Cursor));
         cmd.arg("models")
             .stdin(Stdio::null())
@@ -229,10 +165,6 @@ impl CursorHarness {
             .map_err(|_| HarnessError::Protocol("cursor models probe timed out".into()))?
     }
 
-    /// The catalog that supplies omitted parameter defaults. The picker has
-    /// normally loaded it already, so a run never waits on a refresh; only a
-    /// cold catalog is fetched. A failed fetch yields none (bare SDK ids), and
-    /// Max Mode defaults are left out (bare ids, as before).
     async fn catalog_for_defaults(&self) -> Vec<Model> {
         let mut models = match self
             .model_context()
@@ -251,9 +183,6 @@ impl CursorHarness {
         models
     }
 
-    /// (program, args) for the shim process: the test override, or node
-    /// running the shim inside the managed SDK install (installing it on
-    /// first use).
     pub async fn resolve_shim(&self) -> Result<(PathBuf, Vec<String>), HarnessError> {
         if let Some(p) = &self.executable {
             return Ok((p.clone(), Vec::new()));
@@ -271,11 +200,6 @@ impl CursorHarness {
     }
 }
 
-/// A ready-to-spawn command for the shim's LOGIN mode: the SDK's PKCE
-/// browser flow, minting the key into `store_path` (never the live
-/// `~/.cursor/sdk/auth.json` — the engine snapshots the store file as an
-/// account slot). Emits `{"ev":"auth-url"}` then `{"ev":"logged-in"}` /
-/// `{"ev":"fatal"}` JSONL on stdout; kill to cancel.
 pub async fn login_command(store_path: &std::path::Path) -> Result<Command, HarnessError> {
     let (exe, args) = CursorHarness::default().resolve_shim().await?;
     let mut cmd = Command::new(&exe);
@@ -296,19 +220,12 @@ impl Harness for CursorHarness {
     fn supports_steering(&self) -> bool {
         true
     }
-    /// Native SDK steering appends input to the active turn.
     fn steering_mode(&self) -> SteeringMode {
         SteeringMode::StepBoundary
     }
     fn reasoning_levels(&self) -> &[ReasoningLevel] {
         &[]
     }
-    /// "Installed" means the user evidently uses Cursor: their own
-    /// cursor-agent CLI, or credentials the SDK itself runs on —
-    /// `CURSOR_API_KEY`, or its saved login (which Zeron's own Cursor sign-in
-    /// writes). The SDK never uses the CLI, so requiring it hid Cursor from
-    /// users who signed in without installing it (common on Windows). The SDK
-    /// itself is a managed install zeron performs on demand.
     fn installed(&self) -> bool {
         self.executable.is_some()
             || crate::acp::find_on_paths("cursor-agent", cursor_cli_paths()).is_some()
@@ -320,23 +237,16 @@ impl Harness for CursorHarness {
             .clone()
             .or_else(|| crate::acp::find_on_paths("cursor-agent", cursor_cli_paths()))
     }
-    /// Done is the SDK run's terminal result, for every turn shape.
     fn deterministic_turn_end(&self) -> bool {
         true
     }
-    /// The shim's `stop` cancels the turn's SDK run; the agent (and the
-    /// shim holding it) take the next prompt.
     fn stops_turn_in_place(&self) -> bool {
         true
     }
-    /// Each SDK send names its model, so a change runs from the next turn on
-    /// the same agent; no model is Cursor's `auto`.
     fn reconfigures_in_place(&self, live: &RunRequest, next: &RunRequest) -> bool {
         live.cwd == next.cwd
     }
 
-    /// Keep a successful catalog during transient outages. A cold failure
-    /// is an error, never a fabricated two-model success.
     fn model_context(&self) -> Result<Option<crate::ModelContext>, HarnessError> {
         use sha2::{Digest, Sha256};
         let binary = self
@@ -372,8 +282,6 @@ impl Harness for CursorHarness {
     async fn models(&self) -> Result<Vec<Model>, HarnessError> {
         self.model_catalog(false).await.map(|c| c.models)
     }
-    /// Cursor's own pick: the shim sends `auto` for a run that names no
-    /// model, so this is always a model Cursor runs.
     fn fallback_models(&self) -> Vec<Model> {
         vec![Model {
             default: true,
@@ -386,17 +294,11 @@ impl Harness for CursorHarness {
         }]
     }
 
-    // No `commands()` override: @cursor/sdk 1.0.28 exposes no slash-command
-    // listing (the cursor-agent TUI's slash commands are client-side only),
-    // so the trait's empty default is the honest answer, not a gap.
-
     async fn run(
         &self,
         mut request: RunRequest,
         controls: RunControls,
     ) -> Result<BoxStream<'static, Result<AgentEvent, HarnessError>>, HarnessError> {
-        // Plus requires explicit defaults, but catalog outages must not block
-        // existing SDK runs. The same snapshot fills mid-session model switches.
         let catalog = self.catalog_for_defaults().await;
         fill_catalog_defaults(
             &catalog,
@@ -451,7 +353,6 @@ impl Harness for CursorHarness {
 
         let (stdin_tx, stdin_rx) = mpsc::unbounded_channel::<String>();
         tokio::spawn(stdin_writer(stdin, stdin_rx));
-        // The SDK takes images with the text; the path refs ride the text too.
         let images = load_images(&request.attachments).await;
         let prompt_instructions = crate::PromptInstructions::new(
             HarnessId::Cursor,
@@ -468,17 +369,12 @@ impl Harness for CursorHarness {
             "prompt": initial_prompt,
             "cwd": request.cwd,
             "model": request.model,
-            // Typed parameter picks (thinking/context/effort/fast/…) — the
-            // shim folds them into the SDK's ModelSelection params.
             "modelOptions": request.model_options,
             "resume": request.resume,
             "mcp": request.mcp,
-            // The plugins' native servers, beside Zeron's own.
             "extraMcp": request.extra_mcp,
             "storeDir": lease.as_ref().and_then(|lease| lease.store_dir.as_ref()),
             "images": images,
-            // One send can batch several messages' images; the shim keeps
-            // each send under the same total.
             "imageBudget": INLINE_IMAGES_TOTAL,
             "silenceTimeoutMs": u64::try_from(self.silence_timeout.as_millis()).unwrap_or(u64::MAX),
         });
@@ -511,10 +407,6 @@ impl Harness for CursorHarness {
     }
 }
 
-/// Send every parameter the user left implicit as the account catalog's
-/// default — the value the picker shows. Cursor resolves a bare model id
-/// server-side, which on some plans (Plus) is a variant the account cannot
-/// run, while the catalog's credential-scoped default is one it can.
 fn fill_catalog_defaults(
     catalog: &[Model],
     model: Option<&str>,
@@ -524,8 +416,6 @@ fn fill_catalog_defaults(
         return;
     };
     for option in &model.options {
-        // Legacy sessions carry the pre-discovery `optimizeFor`, which the
-        // shim translates; its catalog twin must not ride beside it.
         if option.id == "optimize_for" && options.contains_key("optimizeFor") {
             continue;
         }
@@ -535,7 +425,6 @@ fn fill_catalog_defaults(
     }
 }
 
-/// Catalog items whose default variant is a Max Mode variant.
 fn max_mode_default_ids(items: &Value) -> std::collections::HashSet<String> {
     items
         .as_array()
@@ -557,10 +446,6 @@ fn max_mode_default_ids(items: &Value) -> std::collections::HashSet<String> {
         .collect()
 }
 
-/// `Cursor.models.list()` items → picker models. Item shape (1.0.28
-/// `options.d.ts` `ModelListItem`): `{id, displayName, description?,
-/// aliases?, parameters?: [{id, displayName?, values: [{value,
-/// displayName?}]}], variants?: [{params: [{id, value}], isDefault?}]}`.
 fn map_model_items(items: &Value) -> Vec<Model> {
     let str_of = |v: &Value, key: &str| -> Option<String> {
         v.get(key)
@@ -575,14 +460,10 @@ fn map_model_items(items: &Value) -> Vec<Model> {
         .iter()
         .filter_map(|item| {
             let id = str_of(item, "id")?;
-            // `default` is a bare alias twin of the parameterized Auto entry
-            // (`auto-smart`) — two "Auto" rows would just confuse the picker.
             if id == "default" {
                 return None;
             }
             let label = str_of(item, "displayName").unwrap_or_else(|| id.clone());
-            // A variant marked default carries the catalog's preferred value
-            // for each parameter (e.g. Auto's optimize_for=balanced).
             let default_variant = item
                 .get("variants")
                 .and_then(Value::as_array)
@@ -643,7 +524,6 @@ fn map_model_items(items: &Value) -> Vec<Model> {
         .collect()
 }
 
-/// A message's attachments as inline image blocks, under the caps.
 async fn load_images(attachments: &[String]) -> Value {
     crate::pi::load_images_capped(attachments, INLINE_IMAGE_MAX, INLINE_IMAGES_TOTAL).await
 }
@@ -672,7 +552,6 @@ struct Session {
     controls: RunControls,
     request_cwd: String,
     request_model: String,
-    /// Fills implicit parameters of a model the session switches to.
     catalog: Vec<Model>,
     interrupt_grace: Duration,
     kill_grace: Duration,
@@ -721,14 +600,10 @@ async fn run_session(session: Session) {
     let mut steering_open = true;
     let mut interrupted = false;
     let mut interrupt_sent = false;
-    // A turn stop (`TurnControl::stop_turn`) in flight: the shim cancels the
-    // run; the agent stays up for the next prompt.
     let mut stopping = false;
-    // When a stop in flight gives up on the shim (see DEFAULT_STOP_TIMEOUT).
     let mut stop_deadline: Option<tokio::time::Instant> = None;
     let mut any_done = false;
     let mut done_after_interrupt = false;
-    // A turn is settled and the session is parked awaiting the next prompt.
     let mut parked = false;
     let mut pending_steers = 0usize;
     let mut escalation: Option<tokio::task::JoinHandle<()>> = None;
@@ -740,7 +615,6 @@ async fn run_session(session: Session) {
 
     'main: loop {
         tokio::select! {
-            // A saturated steering queue must not starve cancellation.
             biased;
             _ = interrupt.cancelled(), if !interrupt_sent => {
                 interrupt_sent = true;
@@ -756,9 +630,6 @@ async fn run_session(session: Session) {
                 }
             },
 
-            // Cancel this turn's SDK run, not the agent: the shim answers
-            // with a cancelled turn and takes the next prompt. Steers still
-            // undelivered go with the stopped turn.
             _ = turn.stop_requested(), if !interrupted => {
                 if parked {
                     if !send(AgentEvent::Done {
@@ -775,9 +646,6 @@ async fn run_session(session: Session) {
                 }
             },
 
-            // The stop went unanswered: the SDK's cancel wedged. Close the
-            // turn as stopped and retire the shim; the next message resumes
-            // the agent in a fresh one.
             _ = tokio::time::sleep_until(stop_deadline.unwrap_or_else(tokio::time::Instant::now)),
                 if stop_deadline.is_some() && stopping && !interrupted =>
             {
@@ -874,8 +742,6 @@ async fn run_session(session: Session) {
                                 if is_done {
                                     active_turn_instructions_attached = false;
                                 }
-                                // Stamp the session id onto Dones the mapper
-                                // couldn't know.
                                 let ev = if let AgentEvent::Done { status, result, error, .. } = ev {
                                     AgentEvent::Done { status, result, error, session_id: session_id.clone() }
                                 } else {
@@ -902,7 +768,7 @@ async fn run_session(session: Session) {
                         }
                     }
                 }
-                Ok(None) => break 'main, // shim exited
+                Ok(None) => break 'main,
                 Err(e) => {
                     let _ = event_tx.send(Err(HarnessError::Io(e))).await;
                     break 'main;
@@ -922,7 +788,6 @@ async fn run_session(session: Session) {
                     if !msg.attachments.is_empty() {
                         line["images"] = load_images(&msg.attachments).await;
                     }
-                    // A changed model runs from this message's own turn.
                     if let Some(mut next) = msg.config {
                         fill_catalog_defaults(&catalog, next.model.as_deref(), &mut next.model_options);
                         line["reconfigure"] = Value::Bool(true);
@@ -956,9 +821,6 @@ async fn run_session(session: Session) {
                 }))
                 .await;
         } else if !interrupted && !any_done {
-            // Give the just-died child a beat to be reaped and its stderr
-            // reader to drain, so the crash message carries the real exit
-            // status and tail instead of "still running".
             let status = tokio::time::timeout(Duration::from_millis(500), child.wait())
                 .await
                 .ok()
@@ -975,16 +837,12 @@ async fn run_session(session: Session) {
         }
     }
 
-    // The SDK runs tools in the shim's process: snapshot them before it
-    // goes, so none outlives the runtime (see [`crate::shutdown_agent`]).
     #[cfg(unix)]
     let tree = match child.id() {
         Some(pid) => crate::process::descendants(pid).await,
         None => Vec::new(),
     };
     drop(stdin_tx);
-    // EOF asks the shim to cancel/close the SDK and settle its durable state.
-    // Signals remain the bounded fallback when the SDK cannot shut down.
     if !matches!(
         tokio::time::timeout(interrupt_grace, child.wait()).await,
         Ok(Ok(_))
@@ -998,8 +856,6 @@ async fn run_session(session: Session) {
     }
 }
 
-/// Decode one cursor SDK tool (public vocabulary name + args) into a typed
-/// [`ToolCall`], tolerant of arg spellings.
 fn decode_tool(name: &str, args: &Value) -> ToolCall {
     let s = |keys: &[&str]| {
         keys.iter()
@@ -1075,8 +931,6 @@ fn decode_tool(name: &str, args: &Value) -> ToolCall {
             tool: s(&["tool", "toolName", "name"]),
             input: args.get("args").or(args.get("input")).cloned(),
         },
-        // The subagent spawn: the chip the engine folds; its interior
-        // arrives as tagged frames keyed by this call's id.
         "task" => ToolCall::Unknown {
             name: {
                 let description = s(&["description", "prompt"]);
@@ -1095,7 +949,6 @@ fn decode_tool(name: &str, args: &Value) -> ToolCall {
     }
 }
 
-/// Map one shim frame to events. `Done` session ids are stamped by the loop.
 fn map_shim_frame(frame: &Value, interrupted: bool) -> Vec<AgentEvent> {
     let text = || {
         frame
@@ -1134,12 +987,6 @@ fn map_shim_frame(frame: &Value, interrupted: bool) -> Vec<AgentEvent> {
                         id: id.clone(),
                         call: decode_tool(name, &args),
                     })];
-                    // A spawn's prompt is the subagent's opening user
-                    // message — the SDK's nested stream never carries it
-                    // (only the child's own updates), so seed it at the
-                    // spawn and the subagent transcript starts the way
-                    // every chat does. Top-level spawns only: nested
-                    // spawns' interiors share their parent's doc.
                     if name == "task" && parent.is_none() {
                         if let Some(prompt) = args
                             .get("prompt")
@@ -1174,10 +1021,6 @@ fn map_shim_frame(frame: &Value, interrupted: bool) -> Vec<AgentEvent> {
                             exit_code: None,
                         }),
                     ];
-                    // A finished task IS the subagent finishing: the SDK has
-                    // no separate terminal frame for the nested transcript,
-                    // so the spawn tool's end doubles as the tagged Done that
-                    // flips the chip and freezes the subagent doc.
                     if name == "task" && parent.is_none() {
                         events.push(AgentEvent::Subagent {
                             parent_tool_use_id: id,
@@ -1249,8 +1092,6 @@ fn map_shim_frame(frame: &Value, interrupted: bool) -> Vec<AgentEvent> {
 mod tests {
     use super::*;
 
-    /// A Cloud machine's Cursor key reaches model discovery, and a new key
-    /// is a new catalog (not the last one served from cache).
     #[cfg(unix)]
     #[tokio::test]
     async fn discovery_runs_with_the_catalog_env_and_a_new_key_is_a_new_catalog() {
@@ -1314,7 +1155,6 @@ mod tests {
                 && parent_tool_use_id == "call_task_1"
                 && matches!(event.as_ref(), AgentEvent::UserMessage { text } if text == "scan the fold path")
         ));
-        // A NESTED spawn's interior shares its parent's doc: no seeding.
         let nested: Value = serde_json::from_str(
             r#"{"ev":"tool","phase":"start","id":"call_task_2","name":"task","args":{"prompt":"inner"},"parent":"call_task_1"}"#,
         )

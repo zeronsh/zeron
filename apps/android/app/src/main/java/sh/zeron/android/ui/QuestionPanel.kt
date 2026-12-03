@@ -50,23 +50,15 @@ import uniffi.zeron_core.InputRequest
 import uniffi.zeron_core.UserInputAnswer
 import uniffi.zeron_core.UserInputQuestion
 
-/**
- * Replaces the composer while the agent asks questions (iOS QuestionPanel):
- * one page per question, large option rows, "Other…" free text (or a
- * multiline editor seeded with the agent's prefill), and single-select
- * auto-advance so a three-question form is three taps.
- */
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 fun QuestionPanel(input: InputRequest, onSubmit: (List<UserInputAnswer>) -> Unit) {
     val items = input.questions
     var page by remember(input.requestId) { mutableIntStateOf(0) }
     val picks = remember(input.requestId) { mutableStateMapOf<String, Set<String>>() }
-    // Question ids arrive from agents and synced docs: a duplicate keeps the first prefill.
     val custom = remember(input.requestId) {
         mutableStateMapOf<String, String>().apply { items.forEach { q -> if (q.id !in this) put(q.id, q.prefill ?: "") } }
     }
-    // Answers go once per question set (a quick double tap on the last page would submit twice).
     var submitted by remember(input.requestId) { mutableStateOf(false) }
     var autoAdvance by remember(input.requestId) { mutableIntStateOf(0) }
     val haptics = LocalHapticFeedback.current
@@ -94,8 +86,6 @@ fun QuestionPanel(input: InputRequest, onSubmit: (List<UserInputAnswer>) -> Unit
         )
     }
 
-    // No answers at all is the decline: the run reads its harness's own
-    // "dismissed", and the chip records the questions closed.
     fun dismiss() {
         if (submitted) return
         submitted = true
@@ -126,7 +116,6 @@ fun QuestionPanel(input: InputRequest, onSubmit: (List<UserInputAnswer>) -> Unit
                 val q = items.getOrNull(index) ?: return@AnimatedContent
                 Column(Modifier.padding(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 10.dp)) {
                     val header = q.header.ifEmpty { "Question" }
-                    // Header and question wrap clear of the corner close (8dp in, 36dp wide).
                     Text(
                         if (items.size > 1) "$header · ${index + 1} of ${items.size}" else header,
                         style = MaterialTheme.typography.labelLarge,
@@ -176,9 +165,6 @@ fun QuestionPanel(input: InputRequest, onSubmit: (List<UserInputAnswer>) -> Unit
                     }
                 }
             }
-            // The model picker's close, pinned 8dp in so it is concentric with the
-            // card's corner: answers nothing, and the agent reads that the questions
-            // went unanswered.
             TonalCircleButton(
                 ZIcons.Close,
                 "Close without answering",

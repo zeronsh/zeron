@@ -1,6 +1,3 @@
-//! Actual CodexHarness JSON-RPC decoding through the engine's document writer.
-//! Fixtures run offline; no installed agent or model account is involved.
-
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -159,7 +156,6 @@ async fn check_persistence(
     core.shutdown().await;
     drop(core);
 
-    // Check persisted identities directly without opening phantom documents.
     let db = rusqlite::Connection::open(profile.store_root().join("docs.sqlite3")).unwrap();
     let ids: Vec<String> = db.prepare("SELECT doc_id FROM snapshots WHERE doc_id LIKE 'codex-subagents--sub--%' ORDER BY doc_id").unwrap()
         .query_map([], |r| r.get(0)).unwrap().collect::<Result<_, _>>().unwrap();

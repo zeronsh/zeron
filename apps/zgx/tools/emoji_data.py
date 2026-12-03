@@ -1,18 +1,4 @@
 #!/usr/bin/env python3
-"""Writes ui/ds/emoji_data.luau, the emoji picker's catalog (ds/emoji_picker),
-from Unicode's emoji-test.txt and CLDR's annotations (English and Chinese
-keywords, so a search finds them in either):
-
-  tools/emoji_data.py <emoji-test.txt> <annotations-en.json> <annotations-zh.json>
-
-emoji-test.txt: https://unicode.org/Public/emoji/<version>/emoji-test.txt
-annotations: cldr-json's cldr-annotations-full/annotations/<locale>/annotations.json
-
-Each kind is one string (parsed by the picker the first time it opens):
-an emoji a line, its fields split by tabs: the emoji, its name, English
-keywords, Chinese keywords, and "1" when it takes a skin tone (the five
-tones made by putting U+1F3FB..U+1F3FF after its first code point, checked
-against the file's own toned forms)."""
 import json
 import re
 import sys
@@ -67,7 +53,6 @@ def main(test_path, en_path, zh_path):
         every.add(emoji)
         if group == "Component":
             continue
-        # A toned form is the base's, chosen by the picker's tone.
         if any(0x1F3FB <= ord(c) <= 0x1F3FF for c in emoji):
             continue
         groups.setdefault(group, []).append((emoji, name.strip()))
@@ -96,8 +81,6 @@ def main(test_path, en_path, zh_path):
         rows = []
         for emoji, name in groups[title]:
             tone = "1" if all(toned(emoji, t) in every for t in TONES) else ""
-            # (Tones only where one modifier after the first code point makes
-            # all five: a couple's two people aren't chosen apart here.)
             if tone and len([c for c in emoji if c not in "️‍"]) > 2:
                 tone = ""
             rows.append("\t".join([emoji, name, words(en, emoji), words(zh, emoji), tone]))

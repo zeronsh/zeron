@@ -1,29 +1,10 @@
--- Its states are here, not in the pane (screens/files/init.luau, which a
--- template may replace and which reloads as it is saved): the file open,
--- unsaved edits, where each file's editor stood, the open folders, the
--- scroll and the filter all outlive the pane, so a pane made again comes
--- back as it was.
---
--- One folder's files as the pane shows them: the tree's model, read a
--- folder at a time as folders open (and found by name as the filter is
--- typed); the file open; and both kept true to the disk as the host says
--- what changed there. One per folder (a session's, or its project's), kept
--- while the app runs, so going back to a session finds its tree, its scroll
--- and its file where they were.
---
--- Everything that changes is a state the pane reads (`revision` for the
--- tree's model, `doc` for the file), so a change on disk reaches only what
--- shows it: the tree lays out again keeping its folds and scroll, and the
--- editor keeps its caret and scroll across a save.
+-- Its states are here, not in the pane (screens/files/init.luau, which a template may replace and which reloads as it is saved): the file open, unsaved edits, whe
 
 local FileTree = require("@ds/file_tree")
 local FileViewer = require("@ds/file_viewer")
 local api = require("@app/screens/files/api")
 local prefs = require("@app/screens/settings/prefs")
 
--- What the tree lists of a folder's entries: all of them with Settings →
--- Files' "Show hidden and ignored files" on; else none whose name starts
--- with a dot, and none the project's .gitignore leaves out.
 local function shown(e: api.Entry): boolean
 	return prefs.show_all_files:peek() or (string.sub(e.name, 1, 1) ~= "." and not e.ignored)
 end
@@ -33,12 +14,7 @@ type Target = api.Target
 
 local M = {}
 
--- What a file was read as, for saving it back.
 type Meta = { hash: string?, checkout: string?, encoding: string?, line_ending: string?, readonly: string? }
--- A line for the pane's notice: what went wrong, and a way on. Kept as
--- keys and words (state holds no messages), said where it's drawn: `what`
--- a message key said with the file's `name`; why, the engine's own words
--- (`why`) or ours (`why_key`).
 export type Problem = { what: string, name: string?, why: string?, why_key: string?, retry: boolean? }
 
 export type Workspace = {
@@ -46,28 +22,19 @@ export type Workspace = {
 	target: Target,
 	name: string,
 	model: FileTree.Model,
-	-- Moves after the model changes (the tree lays out again).
 	revision: State<number>,
-	-- The top folder's first reading: "loading", "ready", "offline", "failed".
 	status: State<string>,
 	offset: State<number>,
-	-- The tree's open folders, kept here so a tree made again opens as it was.
 	folds: State<{ string }>,
-	-- The pane's last width and whether its tree's drawer is out (narrow).
 	pane_room: State<number>,
 	drawer: State<boolean>,
-	-- Unsaved edits by path, kept here so a viewer made again finds them.
 	drafts: State<{ [string]: { text: string, base: string } }>,
-	-- Where each file's editor stood (scroll and selection).
 	places: State<{ [string]: { offset: number, anchor: number, focus: number } }>,
 	filter: State<string>,
 	problem: State<Problem?>,
-	-- Paths waiting on the question before they're deleted.
 	confirm: State<{ string }?>,
-	-- Whether files can be renamed and deleted here (the host says).
 	can_move: boolean,
 	can_delete: boolean,
-	-- Whether its files are on this Mac (Reveal and Open apply).
 	here: State<boolean>,
 	checkout: string?,
 	info: { [string]: { rev: string?, kind: string } },
@@ -78,34 +45,21 @@ export type Workspace = {
 	inflight: { [string]: boolean },
 	again: { [string]: boolean },
 	queued: { [string]: boolean },
-	-- The latest re-read asked for: only its timer reads (a timer made in an
-	-- effect run is dropped when the effect runs again, so nothing waits on a
-	-- flag one would clear).
 	flush_gen: number,
-	-- Its views (file tabs) showing now, by id.
 	views: { [string]: View },
-	-- The last change frame read, and the host's sequence.
 	seen: number,
 	sequence: number?,
-	-- A save to try again.
 	retry: (() -> ())?,
-	-- Whether its top folder has been read (in this run, or kept from one).
 	listed: boolean,
 	kept: State<Kept>,
 }
 
--- A view of a folder: one file tab's file open (the tree, what's read and
--- the watch are the folder's, shared by its tabs). Its states come from a
--- pool made as the module loads, a tab given one the first time and keeping
--- it (`views` below), so a tab made again (a reload, a template) is where
--- it was.
 export type View = {
 	id: string,
 	w: Workspace,
 	active: State<string?>,
 	reveal: State<string?>,
 	doc: State<Doc?>,
-	-- Whether its file has unsaved edits (the tab's dot).
 	dirty: State<boolean>,
 	opening: number,
 }
@@ -124,8 +78,6 @@ end
 local function message(err: any): string
 	return if type(err) == "table" and err.message then tostring(err.message) else tostring(err)
 end
--- What a failure says on screen (a file's error line: a string, in the
--- language of the moment it failed).
 local function said(err: any): string
 	local m = message(err)
 	if m == "offline" then
@@ -134,8 +86,6 @@ local function said(err: any): string
 	return m
 end
 
--- Why, for a problem: words of ours (`{ ours = key }`), the engine's as
--- given (a string), or an error, read as `said` reads it.
 local function why_of(p: Problem, err: any): Problem
 	if type(err) == "table" and err.ours then
 		p.why_key = err.ours
@@ -147,7 +97,6 @@ local function why_of(p: Problem, err: any): Problem
 	return p
 end
 
--- A problem with `path`: what (a key), and why.
 local function trouble(what: string, path: string, err: any, retry: boolean?): Problem
 	return why_of({ what = what, name = base_name(path), retry = retry }, err)
 end
@@ -165,18 +114,10 @@ for i = 1, VIEW_SLOTS do
 		dirty = ui.state(`view{i}.dirty`, false),
 	}
 end
--- Which view (tab) has which slot.
 local view_assigned = ui.state("views", {} :: { [string]: number })
 local view_cache: { [string]: View } = {}
--- When each view was last asked for (`uses` counts both kinds of slot).
 local view_used: { [string]: number } = {}
 
--- The states, made as the module loads, never as a pane is built (a state
--- made while a pane is built again, as a reload or a template does, left
--- that pane's timers dead): a fixed set of slots, a folder given one the
--- first time it shows and keeping it (`assigned`, which a reload keeps
--- too). A folder long unseen gives its slot up, unless it holds unsaved
--- edits.
 type Slot = {
 	revision: State<number>,
 	status: State<string>,
@@ -190,9 +131,6 @@ type Slot = {
 	here: State<boolean>,
 	drafts: State<{ [string]: { text: string, base: string } }>,
 	places: State<{ [string]: { offset: number, anchor: number, focus: number } }>,
-	-- What was read, kept so a workspace made again (a reload, a template)
-	-- shows at once from it: each folder's entries ("." the top), each
-	-- file's read facts, the top's, and where the watch was read to.
 	kept: State<Kept>,
 }
 export type Kept = {
@@ -224,7 +162,6 @@ for i = 1, SLOTS do
 		kept = ui.state(`slot{i}.kept`, no_kept()),
 	}
 end
--- Which folder has which slot, and when each was last asked for.
 local assigned = ui.state("slots", {} :: { [string]: number })
 local last_used: { [number]: number } = {}
 local uses = 0
@@ -254,7 +191,6 @@ local function slot_for(key: string): Slot
 		for k, n in map do
 			taken[n] = k
 		end
-		-- A free one; else the longest unseen without unsaved edits.
 		for n = 1, SLOTS do
 			if not taken[n] then
 				i = n
@@ -262,9 +198,6 @@ local function slot_for(key: string): Slot
 			end
 		end
 		if not i then
-			-- The longest unseen: first of those without unsaved edits that
-			-- no view shows, then of those without unsaved edits; only if
-			-- every one has edits, the longest unseen of all.
 			local function oldest(ok: (n: number) -> boolean): number?
 				local best: number? = nil
 				for n = 1, SLOTS do
@@ -286,8 +219,6 @@ local function slot_for(key: string): Slot
 			end) or oldest(clean) or oldest(function(): boolean
 				return true
 			end)
-			-- Its folder let go: made again from nothing if it's asked for
-			-- again, its views with it.
 			local old_key = taken[i :: number]
 			local old = cache[old_key]
 			if old then
@@ -305,8 +236,6 @@ local function slot_for(key: string): Slot
 	return slots[i :: number]
 end
 
--- The workspace for `key`, made the first time (`target` says where it is;
--- a later session in the same folder brings its own, used from then on).
 function M.get(key: string, target: Target, name: string): Workspace
 	local w = cache[key]
 	if w then
@@ -350,9 +279,6 @@ function M.get(key: string, target: Target, name: string): Workspace
 		listed = false,
 		kept = slot.kept,
 	}
-	-- (A reload of the scripts keeps the states but not the model: it is
-	-- made again here from what was kept, top folder first, so the tree
-	-- shows at once and nothing is read again unless it changed.)
 	local kept = slot.kept:peek()
 	local dirs: { string } = {}
 	for d in kept.listings do
@@ -395,8 +321,6 @@ function M.get(key: string, target: Target, name: string): Workspace
 	return made
 end
 
--- The view `id` of `w` (a file tab's), made the first time; given its slot
--- for as long as the tab is open (`release`).
 function M.view(w: Workspace, id: string): View
 	uses += 1
 	view_used[id] = uses
@@ -418,9 +342,6 @@ function M.view(w: Workspace, id: string): View
 				break
 			end
 		end
-		-- All taken: the longest unused view without unsaved edits lets its
-		-- slot go (else the longest unused of all), rather than two views
-		-- sharing one.
 		if not i then
 			local victim: string? = nil
 			local function consider(clean_only: boolean)
@@ -467,7 +388,6 @@ function M.view(w: Workspace, id: string): View
 	return made
 end
 
--- A view's tab closed: its slot goes back to the pool.
 function M.release(id: string)
 	local v = view_cache[id]
 	if v then
@@ -478,7 +398,6 @@ function M.release(id: string)
 	view_used[id] = nil
 end
 
--- The view `id`'s file now, if it has one (a tab's title).
 function M.view_file(id: string): (string?, boolean)
 	local i = view_assigned:get()[id]
 	if not i then
@@ -488,9 +407,6 @@ function M.view_file(id: string): (string?, boolean)
 	return slot.active:get(), slot.dirty:get()
 end
 
--- Shows `path` in tab view `id` as a pick in its tree would (its rules
--- apply: a clean file is replaced; one with unsaved edits stays, the next
--- going elsewhere). Whether that view is there.
 function M.show_in_view(id: string, path: string): boolean
 	local i = view_assigned:peek()[id]
 	if not i then
@@ -500,10 +416,6 @@ function M.show_in_view(id: string, path: string): boolean
 	return true
 end
 
--- A link or picture in the document at `document`, as a file of its
--- folder: its path from the top and its `#anchor`, or nil for one that
--- isn't (the web's, an absolute path, past the top). The shipping app's
--- `relative_target` (files/markdown_preview.rs).
 function M.relative(document: string, target: string): (string?, string?)
 	if string.sub(target, 1, 11) == "zeron-file:" then
 		return M.relative("", string.sub(target, 12))
@@ -550,8 +462,6 @@ function M.relative(document: string, target: string): (string?, string?)
 	return table.concat(parts, "/"), anchor
 end
 
--- Pictures of documents on other devices, read from there: by folder and
--- path, the file they're kept in here, or false for one that can't come.
 local pictures = ui.state("files_pictures", {} :: { [string]: string | false })
 local PICTURES = 32
 local reading: { [string]: boolean } = {}
@@ -563,19 +473,11 @@ local function count_of(t: { [string]: any }): number
 	return n
 end
 
--- What a picture in the document at `document` shows from (`src` as
--- written): the file, on this Mac; otherwise read through the engine first
--- (nil until it's here, and for one that isn't a picture of the folder's,
--- or can't come). Reactive.
 function M.picture(w: Workspace, document: string, src: string): string?
 	local path = M.relative(document, src)
 	if not path or not IMAGE[ext(path)] then
 		return nil
 	end
-	-- On this Mac, a file the tree knows shows from where it is. (One it
-	-- doesn't, perhaps not there at all, is asked of the engine: a missing
-	-- file is its answer, not the image's error.) `absolute`'s path, which
-	-- comes later.
 	w.revision:get()
 	local id = w.model.by_path[path]
 	if w.here:get() and w.target.root and id and not w.model.nodes[id].dir then
@@ -587,8 +489,6 @@ function M.picture(w: Workspace, document: string, src: string): string?
 		return have or nil
 	end
 	if not reading[key] and count_of(pictures:peek()) + count_of(reading) < PICTURES then
-		-- (Read once however often it's asked for meanwhile; the answer
-		-- kept outside this reading of it.)
 		reading[key] = true
 		api.image(w.target, path, w.checkout or ""):after(function(r: any)
 			reading[key] = nil
@@ -601,15 +501,12 @@ function M.picture(w: Workspace, document: string, src: string): string?
 	return nil
 end
 
--- Lines to go to, by view: once `path` shows in view `id`, its editor goes
--- to `at` (a line, or `{ line, column?, end_line? }`).
 M.lines = ui.state("files_lines", {} :: { [string]: { path: string, at: any } })
 
 function M.show_line(id: string, path: string, at: any)
 	M.lines:set_key(id, { path = path, at = at })
 end
 
--- Folder `w`'s git statuses as the host has them now, `{ [path] = status }`.
 function M.git_of(w: Workspace): { [string]: string }
 	return (api.git:peek() :: any)[w.key] or {}
 end
@@ -618,8 +515,6 @@ local function bump_first(w: Workspace)
 	w.revision:set(w.revision:peek() + 1)
 end
 
--- Git's statuses, newly heard: the tree's marks, and each open file's in
--- its header.
 function M.apply_git(w: Workspace)
 	local map = M.git_of(w)
 	if FileTree.statuses(w.model, map) then
@@ -641,8 +536,6 @@ local function absolute(w: Workspace, path: string): string?
 	return if w.target.root then `{w.target.root}/{path}` else nil
 end
 
--- A folder's entries, read again ("" the top). Readings of one folder never
--- overlap: one asked for while another runs follows it.
 function M.load(w: Workspace, dir: string)
 	if w.inflight[dir] then
 		w.again[dir] = true
@@ -668,7 +561,6 @@ function M.load(w: Workspace, dir: string)
 			w.info[e.path] = { rev = e.rev, kind = e.kind }
 		end
 		local synced = FileTree.sync(w.model, dir, entries)
-		-- (What it read marked as git has it.)
 		local marked = FileTree.statuses(w.model, M.git_of(w))
 		if synced or marked or dir == "" then
 			bump(w)
@@ -692,8 +584,6 @@ function M.load(w: Workspace, dir: string)
 	end)
 end
 
--- Reads what's queued a beat from now: the latest one asked for does, the
--- others (superseded) nothing.
 local function arm_flush(w: Workspace)
 	w.flush_gen += 1
 	local gen = w.flush_gen
@@ -709,12 +599,9 @@ local function arm_flush(w: Workspace)
 	end)
 end
 
--- Folders to read again, a beat later and once each however many changes
--- named them.
 local function queue(w: Workspace, dir: string)
 	if dir ~= "" then
 		local id = w.model.by_path[dir]
-		-- (A folder not read yet, or not here, is read as it opens.)
 		if not id or w.model.nodes[id].loaded == false then
 			return
 		end
@@ -723,14 +610,11 @@ local function queue(w: Workspace, dir: string)
 	arm_flush(w)
 end
 
--- A file's read facts (for saving it back), kept for a workspace made again.
 local function set_meta(w: Workspace, path: string, m: Meta)
 	w.meta[path] = m
 	w.kept:set_key({ "meta", path }, table.clone(m))
 end
 
--- The open file as read: what the viewer shows, and how to save it back.
--- (An image on another device shows loading: `show` reads its bytes.)
 local function doc_from(w: Workspace, path: string, f: api.File): Doc
 	set_meta(w, path, { hash = f.hash, checkout = f.checkout, encoding = f.encoding, line_ending = f.line_ending, readonly = f.readonly })
 	local d: Doc = { path = path, state = "ready", size = f.size, absolute = absolute(w, path), status = M.git_of(w)[path] :: any }
@@ -753,8 +637,6 @@ local function doc_from(w: Workspace, path: string, f: api.File): Doc
 	return d
 end
 
--- What view `v` shows of `path` as read (`f`), if it's still the one asked
--- for (`mine`); an image on another device, once its bytes are here.
 local function show(v: View, path: string, f: api.File, mine: number, conflict: boolean?)
 	local w = v.w
 	local d = doc_from(w, path, f)
@@ -791,7 +673,6 @@ local function show(v: View, path: string, f: api.File, mine: number, conflict: 
 	end)
 end
 
--- Opens `path` in view `v` (nil: nothing open).
 function M.open(v: View, path: string?)
 	local w = v.w
 	v.opening += 1
@@ -803,7 +684,6 @@ function M.open(v: View, path: string?)
 	local id = w.model.by_path[path]
 	local size = if id then w.model.nodes[id].size else nil
 	v.doc:set({ path = path, state = "loading", size = size, absolute = absolute(w, path) })
-	-- (One being made opens once it is.)
 	if w.creating[path] then
 		return
 	end
@@ -826,10 +706,6 @@ function M.open(v: View, path: string?)
 	end)
 end
 
--- A view's open file read again after it changed on disk. Unchanged (the
--- save just made, heard back), nothing happens; changed, the viewer follows
--- it, or asks which to keep if it has edits. `conflict`: a save just found
--- it changed, so the edits are kept and it asks.
 local function reread(v: View, path: string, conflict: boolean?)
 	local w = v.w
 	local mine = v.opening
@@ -846,7 +722,6 @@ local function reread(v: View, path: string, conflict: boolean?)
 	end, function() end)
 end
 
--- Saves a view's open file. One deleted on disk is made again first.
 function M.save(v: View, path: string, text: string)
 	local w = v.w
 	local d0 = v.doc:peek()
@@ -856,12 +731,10 @@ function M.save(v: View, path: string, text: string)
 				w.problem:set(trouble("files.workspace.not_remade", path, r.message or ""))
 				return
 			end
-			-- (Empty now: read for the hash a save is checked against.)
 			api.read(w.target, path):after(function(f: api.File)
 				set_meta(w, path, { hash = f.hash, checkout = f.checkout, encoding = f.encoding, line_ending = f.line_ending })
 				local d = v.doc:peek()
 				if d and d.path == path then
-					-- (Its text the one being saved: the editor holds it.)
 					local next_doc = table.clone(d)
 					next_doc.deleted = nil
 					next_doc.state = "ready"
@@ -900,8 +773,6 @@ function M.save(v: View, path: string, text: string)
 		if r.status == "written" then
 			meta.hash = r.hash
 			set_meta(w, path, meta)
-			-- In place, in every view showing it: the same file, its text as
-			-- saved. The editor already holds it, so nothing in it moves.
 			for _, o in w.views do
 				local d = o.doc:peek()
 				if d and d.path == path and d.state == "ready" then
@@ -930,8 +801,6 @@ function M.save(v: View, path: string, text: string)
 	end)
 end
 
--- Every folder read, and each view's file, read again: after a gap in what
--- the host said, or a reconnection.
 function M.resync(w: Workspace)
 	queue(w, "")
 	for _, n in w.model.nodes do
@@ -947,7 +816,6 @@ function M.resync(w: Workspace)
 	end
 end
 
--- What the host said changed on disk.
 function M.apply(w: Workspace, frame: api.Frame)
 	if frame.resync or (w.sequence and frame.sequence and frame.sequence ~= w.sequence + 1) then
 		w.sequence = frame.sequence
@@ -964,7 +832,6 @@ function M.apply(w: Workspace, frame: api.Frame)
 			local d = v.doc:peek()
 			if d then
 				if c.kind == "renamed" and c.old_path and under(d.path, c.old_path) then
-					-- The open file moved: it follows (the tree shows it there).
 					v.active:set(c.path .. string.sub(d.path, #c.old_path + 1))
 				elseif c.kind == "removed" and under(d.path, c.path) then
 					if w.dirty[d.path] and d.state == "ready" then
@@ -980,21 +847,18 @@ function M.apply(w: Workspace, frame: api.Frame)
 	end
 end
 
--- Reads the frames past the last one read for this workspace.
 function M.drain(w: Workspace, events: api.Events)
 	local next_n = events[w.key]
 	if not next_n or next_n - 1 == w.seen then
 		return
 	end
 	if next_n - 1 < w.seen then
-		-- (The host counts again from the start: another run. Start over.)
 		w.seen = next_n - 1
 		M.resync(w)
 		return
 	end
 	local frames = api.frames(w.key, w.seen)
 	if #frames > 0 and w.seen > 0 and frames[1].n > w.seen + 1 then
-		-- (Missed some: start over.)
 		w.seen = frames[#frames].n
 		M.resync(w)
 		return
@@ -1008,22 +872,14 @@ function M.drain(w: Workspace, events: api.Events)
 			end
 		end
 	end
-	-- (Where it was read to, kept: a workspace made again goes on from there.)
 	if w.seen ~= was_seen or w.sequence ~= was_sequence then
 		w.kept:patch({ seen = w.seen, sequence = w.sequence })
 	end
-	-- (Still to read: armed again from this run, as an earlier run's timer
-	-- went with it.)
 	if next(w.queued) ~= nil then
 		arm_flush(w)
 	end
 end
 
--- Follows the disk from now on (until the returned function stops it).
--- The host keeps a watch let go of for a moment (a reload asks again
--- within it), and says whether it was kept: then every change is in its
--- frames, read on from where this was. Otherwise what was kept may be
--- stale, and is read again.
 function M.watch(w: Workspace): () -> ()
 	if w.seen == 0 then
 		w.seen = ((api.events:peek() :: any)[w.key] or 1) - 1
@@ -1041,8 +897,6 @@ function M.watch(w: Workspace): () -> ()
 	end
 end
 
--- Names the host found for the filter, in folders not read yet: placed
--- in the tree (made unread, so they're read as they open).
 function M.place_found(w: Workspace, found: { { path: string, dir: boolean } })
 	local added = false
 	for _, f in found do
@@ -1056,10 +910,6 @@ function M.place_found(w: Workspace, found: { { path: string, dir: boolean } })
 	end
 end
 
--- The tree's changes, sent on as they're made (the tree shows them at
--- once; a refusal reads the folders again, putting them back).
-
--- (`what` a message key, said with `path`'s name.)
 local function refused(w: Workspace, what: string, path: string, err: any, dirs: { string })
 	w.problem:set(trouble(what, path, err))
 	for _, d in dirs do
@@ -1131,8 +981,6 @@ function M.create(w: Workspace, path: string, dir: boolean): string?
 	return nil
 end
 
--- Deleting asks first (`confirmed` when the row menu has asked already):
--- the files go for good, not to the Trash.
 function M.delete(w: Workspace, paths: { string }, confirmed: boolean): string?
 	if not w.can_delete then
 		return ui.t("files.workspace.cant_delete"):get()
@@ -1164,7 +1012,6 @@ function M.delete(w: Workspace, paths: { string }, confirmed: boolean): string?
 	return nil
 end
 
--- The question answered: they go (from the tree at once).
 function M.confirm_delete(w: Workspace)
 	local paths = w.confirm:peek()
 	w.confirm:set(nil)
@@ -1181,8 +1028,6 @@ function M.confirm_delete(w: Workspace)
 	end
 end
 
--- A view's file, deleted on disk with unsaved edits: they stay, and the
--- viewer asks whether to save them (making it again) or let them go.
 function M.mark_deleted(v: View, path: string)
 	local d = v.doc:peek()
 	if not d or d.path ~= path then
@@ -1194,7 +1039,6 @@ function M.mark_deleted(v: View, path: string)
 	v.doc:set(next_doc)
 end
 
--- The edits of a file deleted on disk let go: it shows gone.
 function M.discard(v: View, path: string)
 	v.w.dirty[path] = nil
 	v.dirty:set(false)
@@ -1204,8 +1048,6 @@ function M.discard(v: View, path: string)
 	end
 end
 
--- A path the viewer or tree gives (absolute under the root, or relative),
--- relative to the root.
 local function relative(w: Workspace, path: string): string
 	local root = w.target.root
 	if root and string.sub(path, 1, #root + 1) == root .. "/" then
@@ -1229,14 +1071,11 @@ end
 M.base_name = base_name
 M.parent_of = parent_of
 
--- For tests: forgets every workspace.
 function M.forget()
 	cache = {}
 	view_cache = {}
 end
 
--- The setting turned: every open workspace's tree lists again from what
--- it has read (nothing read again), in place.
 local showing_all = prefs.show_all_files:peek()
 ui.effect(function()
 	local all = prefs.show_all_files:get()

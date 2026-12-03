@@ -1,6 +1,3 @@
-//! Lexical navigation of absolute folders on another device. `std::path`
-//! would interpret remote Windows paths using the UI machine's OS rules.
-
 fn drive_root(path: &str) -> bool {
     let bytes = path.as_bytes();
     bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\'
@@ -17,7 +14,6 @@ fn unc_root_len(path: &str, prefix: usize) -> Option<usize> {
     (share_end > share_start).then_some(share_end)
 }
 
-/// Return a Windows spelling and its root boundary, preserving extended prefixes.
 fn windows_folder(path: &str) -> Option<(String, usize)> {
     let path = path.replace('/', "\\");
     let root = if path
@@ -41,7 +37,6 @@ fn windows_folder(path: &str) -> Option<(String, usize)> {
     Some((path, root))
 }
 
-/// Append a folder name using the target path's separators, including `\\?\`.
 pub fn child_folder(base: &str, name: &str) -> String {
     if let Some((base, _)) = windows_folder(base) {
         format!(
@@ -56,7 +51,6 @@ pub fn child_folder(base: &str, name: &str) -> String {
     }
 }
 
-/// Stop at a drive or UNC share root, even across repeated Up operations.
 pub fn parent_folder(path: &str) -> Option<String> {
     if let Some((path, root)) = windows_folder(path) {
         let end = path.trim_end_matches('\\').len();
@@ -73,8 +67,6 @@ pub fn parent_folder(path: &str) -> Option<String> {
     }
 }
 
-/// Expand either Windows home spelling using the target device's home.
-/// Backslashes remain literal filename characters on Unix.
 pub fn expand_home(path: &str, home: &str) -> Option<String> {
     if path == "~" {
         return Some(home.into());

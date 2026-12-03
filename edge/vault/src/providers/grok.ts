@@ -1,18 +1,3 @@
-/**
- * Grok sign-ins (`grok`): one entry of the `auth.json` that `grok login
- * --device-auth` writes, keyed `{issuer}::{client_id}`. It is an xAI OIDC
- * token set — `key` (the access token), `refresh_token`, `expires_at`
- * (RFC 3339), `oidc_issuer`, `oidc_client_id` — beside the account's
- * identity (`user_id`, `email`, names, `subscription_tier`, …).
- *
- * From upload on the vault is the only refresher: `POST
- * {oidc_issuer}/oauth2/token` (form: `grant_type=refresh_token`, the entry's
- * own client id), the issuer pinned to an `https` `x.ai` host so the refresh
- * token never goes anywhere else. Refresh tokens may rotate; the account DO's
- * single-flight gate keeps one refresh in flight. Machines get the access
- * token plus the entry's non-secret fields (`settings`) and write the entry
- * back with an empty refresh token, ahead of its expiry.
- */
 import {
   isObject,
   nonEmptyString,
@@ -25,19 +10,13 @@ import {
 } from "./types";
 
 export interface GrokSecret {
-  /** The entry's map key: `{issuer}::{client_id}`. */
   readonly scope: string;
   readonly issuer: string;
   readonly clientId: string;
   readonly accessToken: string;
   readonly refreshToken: string;
-  /** Unix ms; 0 when the upload named none (refreshed at the first grant). */
   readonly expiresAt: number;
-  /** Unix ms the access token was issued (a refresh, or the entry's
-   * `create_time`): its lifetime is `expiresAt - issuedAt`. 0 = unknown (an
-   * upload's token may be nearly spent, whatever time it arrives). */
   readonly issuedAt: number;
-  /** The entry's other string fields (identity, plan), as `grok` wrote them. */
   readonly fields: Readonly<Record<string, string>>;
 }
 
@@ -47,11 +26,8 @@ const MAX_FIELDS = 32;
 const MAX_VALUE = 1024;
 const MAX_SCOPE = 512;
 const DEFAULT_LIFETIME_SECS = 3600;
-/** Refresh once less than this (or half the token's life) remains. */
 const REFRESH_BEFORE_EXPIRY_MS = 30 * 60_000;
 
-/** `https://x.ai` or a subdomain, no port, credentials, query or path: the
- * only place a Grok refresh token is ever sent. */
 export const isXaiIssuer = (value: string): boolean => {
   let url: URL;
   try {
@@ -119,7 +95,6 @@ export const grokRefreshDue = (secret: GrokSecret, now: number): boolean => {
   return secret.expiresAt - now < ahead;
 };
 
-/** Classify the token endpoint's answer (standard OAuth errors). */
 export const parseGrokRefresh = (
   status: number,
   body: Record<string, unknown> | undefined,
@@ -153,8 +128,6 @@ export const parseGrokRefresh = (
 };
 
 export const refreshGrok = async (secret: GrokSecret, context: RefreshContext): Promise<RefreshOutcome<GrokSecret>> => {
-  // Checked again here: a record from before a policy change never sends its
-  // refresh token somewhere the upload check would now refuse.
   if (!isXaiIssuer(secret.issuer)) return { kind: "reconnect", reason: "issuer is not an xAI host" };
   const response = await upstream(context.fetch, `${issuerBase(secret.issuer)}/oauth2/token`, {
     method: "POST",

@@ -1,8 +1,3 @@
-// Serves dist/ as the live site would: /@u and /@u/player are the pages,
-// /cards/u is JSON, everything else a file; the player answers with the
-// Content-Security-Policy that lets X frame it (and no X-Frame-Options).
-// `node tools/serve.mjs [port]` (default 8787), or `startServer()` from
-// another tool.
 import { createServer } from "node:http";
 import { readFile, stat } from "node:fs/promises";
 import { dirname, extname, join, normalize } from "node:path";
@@ -18,7 +13,6 @@ const TYPES = {
   ".jpg": "image/jpeg", ".woff2": "font/woff2", ".txt": "text/plain; charset=utf-8", ".svg": "image/svg+xml"
 };
 
-// The file for a request path, and the headers its kind gets.
 export function resolve(pathname) {
   let p = decodeURIComponent(pathname);
   const headers = { "X-Content-Type-Options": "nosniff" };

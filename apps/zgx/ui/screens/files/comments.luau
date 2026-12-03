@@ -1,27 +1,9 @@
--- Review comments on a file's lines (the shipping app's comments.rs): left
--- on a line of the editor, staged on the chat's composer, folded into the
--- next message as text. The composer keeps them (screens/chat/shared's
--- `attach_comment`, a cargo item of kind "comment" with `path`, `root`,
--- `line`, `body`); this reads and writes them there for the files pane,
--- and is what a fixture stands in for.
---
---   comments.available()            whether the chat page takes comments
---   comments.add({ path, line, body, root })    staged; its id
---   comments.of(root, path)         the file's staged comments, by line
---                                   (reactive): { { id, line, body } }
---   comments.edit(id, body)         its words again
---   comments.move(id, line)         carried to another line by edits
---   comments.remove(id)             unstaged
---
--- (Changes go through the composer's own calls: its chip's name and words
--- are made from the comment's fields, so they follow.)
+-- Review comments on a file's lines (the shipping app's comments.rs): left on a line of the editor, staged on the chat's composer, folded into the next message as
 
 export type Comment = { id: string, line: number, body: string }
 
 local M = {}
 
--- The chat page's composer state, if it's there (a fixture mounts files
--- alone).
 local function chat(): any?
 	local ok, shared = pcall(function(): any
 		return (require :: any)("@app/screens/chat/shared")
@@ -29,7 +11,6 @@ local function chat(): any?
 	return if ok then shared else nil
 end
 
--- The composer's call `name`, if it has it.
 local function call(name: string): ((...any) -> any)?
 	local shared = chat()
 	if shared and type(shared[name]) == "function" then

@@ -1,8 +1,3 @@
-//! `tests/fixtures/fake-acp-tool.py`: a fake ACP agent whose turn starts the
-//! MCP servers it was handed in `session/new` and calls one tool. Checked
-//! here against a tiny stub MCP server, with Zeron's own server in `mcp` and
-//! a plugin's in `extra_mcp`.
-
 #![cfg(unix)]
 
 use std::path::{Path, PathBuf};
@@ -14,9 +9,6 @@ use tokio::sync::{mpsc, oneshot};
 use zeron_harness::{AcpHarness, CancellationToken, Harness, RunControls, SteerMessage};
 use zeron_proto::{AgentEvent, DoneStatus, McpServer, RunRequest, SandboxLevel};
 
-/// A stdio MCP server offering the one tool named by `$STUB_TOOL`. Its call
-/// result echoes the arguments and the server's `$STUB_LABEL`; a call with
-/// `{"fail": true}` is an `isError` result.
 const STUB_MCP: &str = r#"#!/usr/bin/env python3
 import json, os, sys
 tool = os.environ["STUB_TOOL"]
@@ -122,7 +114,6 @@ fn controls() -> (RunControls, mpsc::Sender<SteerMessage>, CancellationToken) {
     (controls, steer_tx, token)
 }
 
-/// The turn's reply text, once it completes.
 async fn reply(req: RunRequest) -> String {
     let (controls, _steer, _token) = controls();
     let harness = AcpHarness::grok().with_executable(fixture_path());
@@ -158,7 +149,6 @@ async fn calls_the_named_tool_on_the_server_that_lists_it() {
             ("FAKE_ACP_CALL_ARGS", r#"{"text":"a b c"}"#),
         ],
     );
-    // Zeron's own server does not list it; the plugin's does.
     req.mcp = Some(server("zeron", &stub, "whoami"));
     req.extra_mcp = vec![server("plugin-focus", &stub, "focus__count_words")];
     let text = reply(req).await;

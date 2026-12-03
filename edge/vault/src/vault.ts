@@ -1,21 +1,3 @@
-/**
- * The vault's authorization layer: every `VaultRpc` method, as plain code over
- * an `Env`, so tests can drive it with any env (kill switches) and VaultApi
- * stays a thin WorkerEntrypoint shell.
- *
- * Order of checks for every call:
- * 1. Global kill switch (`VAULT_DISABLED=1`) → `disabled` 503, before anything
- *    else is even parsed.
- * 2. Caller shape; `runner` callers may ONLY call `grant`, and only for their
- *    own device (the runner JWT's `dev` claim).
- * 3. Per-user kill switch → `disabled` 403 for everything that reads the vault
- *    or adds access. Calls that only REMOVE access (revoke, disconnect) and the
- *    switch itself stay available, so a user who pulled the switch can still
- *    clean up and switch it back.
- * 4. Grants additionally need: device enrolled + not revoked (nor its parent),
- *    a valid fresh signature (VaultDevices), the device OR its parent ∈
- *    authorizedDevices, status connected (VaultAccount).
- */
 import {
   VAULT_PROVIDERS,
   type ConnectionGrant,
@@ -168,9 +150,6 @@ export class Vault implements VaultRpc {
   grant(caller: VaultCaller, request: GrantRequest): Promise<VaultResult<Grant>> {
     return this.run(caller, { runner: true }, async (userId) => {
       if (!isGrantRequest(request)) return fail("bad_request", "expected {provider, deviceId, ts, sig, repo?}");
-      // A GitHub grant is an App installation token, and the repository
-      // names which installation. Checked before the signature so the
-      // device's `ts` isn't spent on a request that can't succeed.
       if (request.provider === "github" && request.repo === undefined) {
         return fail("bad_request", "github grants need the repository (owner/name) they are for");
       }
@@ -178,8 +157,6 @@ export class Vault implements VaultRpc {
         return fail("forbidden", "runners may only request grants for their own device");
       }
       const devices = devicesStub(this.env, userId);
-      // Also enforces the per-user kill switch and parent revocation, and
-      // spends the `ts`.
       const verified = await devices.verifyGrant(userId, caller.orgId, {
         provider: request.provider,
         deviceId: request.deviceId,
@@ -193,7 +170,6 @@ export class Vault implements VaultRpc {
         request.deviceId,
         verified.value.parentId,
         request.repo,
-        // Only a runner's delegate inherits, and only as the main Worker said.
         caller.kind === "runner" ? request.inheritFrom : undefined
       );
       await this.audit(userId, {
@@ -209,14 +185,6 @@ export class Vault implements VaultRpc {
     });
   }
 
-  /**
-   * Several providers' grants in one round trip, for an agent that runs on
-   * several credentials at once (Pi: a ChatGPT login, a Copilot login and
-   * vendor keys). One signature over the joined provider list spends one
-   * `ts`; the device checks (enrolled, not revoked, user not disabled) apply
-   * once, and each provider's own (authorized, connected, active) apply per
-   * provider, concurrently. A provider with nothing to grant is `missing`.
-   */
   grantMany(caller: VaultCaller, request: GrantManyRequest): Promise<VaultResult<GrantManyReply>> {
     return this.run(caller, { runner: true }, async (userId) => {
       if (!isGrantManyRequest(request)) {
@@ -295,8 +263,6 @@ export class Vault implements VaultRpc {
     });
   }
 
-  /** The repositories the user's GitHub logins reach (users only), for the
-   * add-project flow. Metadata only — the tokens stay in the vault. */
   githubRepos(caller: VaultCaller, query?: string): Promise<VaultResult<readonly GithubRepoView[]>> {
     return this.run(caller, {}, async (userId) => {
       const refused = await this.listingRefused(userId, query);
@@ -305,7 +271,6 @@ export class Vault implements VaultRpc {
     });
   }
 
-  /** `githubRepos`, with the installations and any login that didn't answer. */
   githubListing(caller: VaultCaller, query?: string): Promise<VaultResult<GithubListingView>> {
     return this.run(caller, {}, async (userId) => {
       const refused = await this.listingRefused(userId, query);
@@ -321,7 +286,6 @@ export class Vault implements VaultRpc {
     return this.userDisabled(userId);
   }
 
-  /** Branch names of `repo` (users only), for a new session's base branch. */
   githubBranches(caller: VaultCaller, repo: string): Promise<VaultResult<readonly string[]>> {
     return this.run(caller, {}, async (userId) => {
       if (!isRepoFullName(repo)) return fail("bad_request", "repo must be owner/name");
@@ -331,7 +295,6 @@ export class Vault implements VaultRpc {
     });
   }
 
-  /** Every stored login of `provider` (users only). */
   accounts(caller: VaultCaller, provider: VaultProviderId): Promise<VaultResult<readonly VaultAccountView[]>> {
     return this.run(caller, {}, async (userId) => {
       if (!isProvider(provider)) return fail("bad_request", "unknown provider");
@@ -341,7 +304,6 @@ export class Vault implements VaultRpc {
     });
   }
 
-  /** Pick the login grants come from (`null` = none). Users only. */
   activateAccount(
     caller: VaultCaller,
     provider: VaultProviderId,
@@ -360,8 +322,6 @@ export class Vault implements VaultRpc {
     });
   }
 
-  /** Delete one stored login. Only removes access, so it stays available
-   * behind the per-user kill switch. */
   forgetAccount(caller: VaultCaller, provider: VaultProviderId, slot: string): Promise<VaultResult<readonly VaultAccountView[]>> {
     return this.run(caller, {}, async (userId) => {
       if (!isProvider(provider)) return fail("bad_request", "unknown provider");
@@ -373,7 +333,6 @@ export class Vault implements VaultRpc {
     });
   }
 
-  /** Plan usage of one Claude, Codex or Antigravity login (users only). */
   accountUsage(caller: VaultCaller, provider: VaultProviderId, slot: string): Promise<VaultResult<VaultUsageView>> {
     return this.run(caller, {}, async (userId) => {
       if (!isProvider(provider)) return fail("bad_request", "unknown provider");
@@ -384,9 +343,6 @@ export class Vault implements VaultRpc {
     });
   }
 
-  /** List remote MCP / plugin connections. Users see all connections alongside
-   * the per-user kill switch flag; runners see only enabled connections
-   * authorized for their own device (or "*" or parent) while not disabled/revoked. */
   listConnections(caller: VaultCaller, kind?: VaultConnectionKind): Promise<VaultResult<VaultConnectionsView>> {
     return this.run(caller, { runner: true }, async (userId) => {
       if (kind !== undefined && !isConnectionKind(kind)) {
@@ -464,8 +420,6 @@ export class Vault implements VaultRpc {
     });
   }
 
-  /** Delete a connection. Only removes access, so it stays available behind
-   * the per-user kill switch (matching `disconnect`). */
   deleteConnection(caller: VaultCaller, id: string): Promise<VaultResult<{ readonly deleted: boolean }>> {
     return this.run(caller, {}, async (userId) => {
       if (!isConnectionId(id)) return fail("bad_request", "malformed connection id");
@@ -476,8 +430,6 @@ export class Vault implements VaultRpc {
     });
   }
 
-  /** Clear sealed auth material while keeping connection config. Only removes
-   * access, so it stays available behind the per-user kill switch. */
   disconnectConnectionAuth(caller: VaultCaller, id: string): Promise<VaultResult<VaultConnectionView>> {
     return this.run(caller, {}, async (userId) => {
       if (!isConnectionId(id)) return fail("bad_request", "malformed connection id");
@@ -559,10 +511,6 @@ export class Vault implements VaultRpc {
     });
   }
 
-  // ── internals ────────────────────────────────────────────────────────────
-
-  /** Steps 1–2 of the check order, plus a last-resort catch so a bug answers
-   * `unavailable` instead of throwing across the service binding. */
   private async run<T>(
     caller: VaultCaller,
     options: { readonly runner?: boolean },

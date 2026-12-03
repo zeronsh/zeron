@@ -1,5 +1,3 @@
-"""scripts/ci/admit.py: when a waiting CI run may start."""
-
 import pathlib
 import sys
 import unittest
@@ -36,7 +34,6 @@ class ReservationTests(unittest.TestCase):
         self.assertIsNone(parse_reservation("admit []"))
 
     def test_reservations_are_capped_at_a_full_run(self):
-        # Another run's admit name comes from its own (editable) ci.yml.
         self.assertEqual(parse_reservation("admit [linux=999 windows=50 macos=40]"), admit.MAX_RESERVATION)
 
     def test_cap_is_the_largest_plan(self):
@@ -62,7 +59,6 @@ class ReservationTests(unittest.TestCase):
         declared = {"linux": 2, "windows": 0, "macos": 3}
         jobs = [job("macos / macos-native", "macos-latest", "in_progress", None)]
         self.assertEqual(held(declared, jobs, since_admitted=60)["macos"], 3)
-        # After CREATE_GRACE only the late jobs (result, Android publish) may still be missing.
         self.assertEqual(held(declared, jobs, since_admitted=admit.CREATE_GRACE + 1),
                          {"linux": 2, "windows": 0, "macos": 1})
         self.assertEqual(held({"linux": 10, "windows": 3, "macos": 3}, [], since_admitted=admit.CREATE_GRACE + 1),
@@ -76,7 +72,7 @@ class ReservationTests(unittest.TestCase):
         jobs = [dict(job("linux / core-tests", "ubuntu-24.04", "queued", None), created_at=stamp(700)),
                 dict(job("macos / macos-native", "macos-latest", "queued", None), created_at=stamp(3000)),
                 dict(job("windows / tests", "windows-2022", "in_progress", None), created_at=stamp(5000))]
-        self.assertAlmostEqual(admit.stalled_for(jobs), 700, delta=5)  # macOS queues behind its own limit
+        self.assertAlmostEqual(admit.stalled_for(jobs), 700, delta=5)
         self.assertEqual(admit.stalled_for(jobs[1:]), 0)
 
     def test_seconds_since(self):
@@ -98,7 +94,7 @@ class DecideTests(unittest.TestCase):
     def test_waits_until_everything_fits(self):
         snap = Snapshot([waiter(2, 2, macos=2)], [held_(linux=2, macos=2)])
         d = decide(2, need(macos=2), snap, BUDGET)
-        self.assertFalse(d.admit)  # 2 + 2 macOS > 3
+        self.assertFalse(d.admit)
         snap.holding = [held_(linux=2, macos=1)]
         self.assertTrue(decide(2, need(macos=2), snap, BUDGET).admit)
 
@@ -110,13 +106,11 @@ class DecideTests(unittest.TestCase):
         self.assertEqual(later.position, 1)
 
     def test_backfill_only_with_what_nobody_ahead_waits_for(self):
-        # Run 7 waits for macOS; run 8 needs only Linux and may go ahead...
         holding = [held_(linux=1, macos=3)]
         snap = Snapshot([waiter(7, 1, linux=1, macos=2), waiter(8, 2, linux=2)], holding)
         self.assertFalse(decide(7, need(linux=1, macos=2), snap, BUDGET).admit)
         self.assertTrue(decide(8, need(linux=2), snap, BUDGET).admit)
-        # ...but not into the total that run 7 will need.
-        snap.holding = [held_(linux=4, macos=3)]  # 7 held + run 7's admit job + run 7's 3 ahead + 2 > 10
+        snap.holding = [held_(linux=4, macos=3)]
         self.assertFalse(decide(8, need(linux=2), snap, BUDGET).admit)
 
     def test_admit_jobs_ahead_hold_a_runner_those_behind_do_not_count(self):
@@ -124,21 +118,17 @@ class DecideTests(unittest.TestCase):
         behind = [waiter(i, i, running=True, linux=1) for i in range(20, 30)]
         snap = Snapshot(ahead + [waiter(10, 10, linux=4)] + behind, [held_(linux=2)])
         d = decide(10, need(linux=4), snap, BUDGET)
-        # 2 held + 3 admit jobs ahead + 3 needed ahead + 4 > 10; the ten behind are not counted
         self.assertEqual(d.used["total"], 5)
         self.assertFalse(d.admit)
         snap.holding = []
-        self.assertTrue(decide(10, need(linux=4), snap, BUDGET).admit)  # 3 + 3 + 4 <= 10
+        self.assertTrue(decide(10, need(linux=4), snap, BUDGET).admit)
 
     def test_no_circular_wait_behind_a_full_run(self):
-        # A full run at the head and many waiting behind it, each holding its admit
-        # runner: counting those as busy made the head wait for them and them for it.
         big = {"total": 20, "macos": 5, "windows": 10}
         full = need_of(admit.MAX_RESERVATION)
         behind = [waiter(10 + i, 10 + i, linux=8, windows=1) for i in range(12)]
         snap = Snapshot([waiter(1, 1, **{k: v for k, v in admit.MAX_RESERVATION.items()})] + behind, [])
         self.assertTrue(decide(1, full, snap, big).admit)
-        # Once it holds its runners, the next one goes as soon as they free up.
         snap.waiters = behind
         snap.holding = [held_(**admit.MAX_RESERVATION)]
         self.assertFalse(decide(10, need(linux=8, windows=1), snap, big).admit)
@@ -162,13 +152,12 @@ class MisbehaviourTests(unittest.TestCase):
     BIG = {"total": 20, "macos": 5, "windows": 10}
 
     def test_a_run_that_never_takes_its_turn_is_ignored(self):
-        # Run 1 claims a full run and its admit step never finishes (an edited ci.yml).
         fake = waiter(1, 1, **admit.MAX_RESERVATION)
         snap = lambda: Snapshot([waiter(1, 1, **admit.MAX_RESERVATION), waiter(2, 2, linux=6)], [])  # noqa: E731
         since = {}
         s = snap()
         admit.mark_unresponsive(2, s, self.BIG, since, now=1000)
-        self.assertFalse(decide(2, need(linux=6), s, self.BIG).admit)  # 16 ahead + 6 > 20
+        self.assertFalse(decide(2, need(linux=6), s, self.BIG).admit)
         s = snap()
         admit.mark_unresponsive(2, s, self.BIG, since, now=1000 + admit.UNRESPONSIVE_GRACE + 1)
         self.assertTrue(s.waiters[0].ignored)
@@ -180,8 +169,7 @@ class MisbehaviourTests(unittest.TestCase):
         for now in (0, 10_000):
             s = Snapshot([waiter(1, 1, macos=3), waiter(2, 2, linux=2)], [held_(macos=4)])
             admit.mark_unresponsive(2, s, self.BIG, since, now)
-            self.assertFalse(s.waiters[0].ignored)  # it waits for macOS, as it should
-        # Nor one whose admit job has no runner yet.
+            self.assertFalse(s.waiters[0].ignored)
         s = Snapshot([waiter(1, 1, running=False, linux=2), waiter(2, 2, linux=2)], [])
         admit.mark_unresponsive(2, s, self.BIG, {1: 0}, now=10_000)
         self.assertFalse(s.waiters[0].ignored)
@@ -197,15 +185,6 @@ class MisbehaviourTests(unittest.TestCase):
 
 
 class PhysicalPoolTests(unittest.TestCase):
-    """Waiting admit jobs hold runners from the same pool as the suites.
-
-    The decide()-only simulation (LivenessTests) assumes admitted runs always
-    get their runners. Here GitHub's pool is modelled too: a fixed number of
-    runners, handed to queued jobs (admit jobs and suite jobs alike) in the
-    order they were created. With enough runs waiting, their admit jobs took
-    the whole pool and nothing finished until MAX_WAIT_MINUTES; should_yield
-    must keep every queue draining.
-    """
 
     def simulate(self, seed, yielding=True, runs_count=30, ticks=400):
         import random
@@ -214,12 +193,11 @@ class PhysicalPoolTests(unittest.TestCase):
         tick_s = 60
         runs = {r: {"need": rng.randint(2, 6), "arrive": rng.randint(0, 5), "duration": rng.randint(3, 15),
                     "admitted": False, "done": 0} for r in range(1, runs_count + 1)}
-        queue = []  # [created tick, run, kind]; kind "admit" or "suite"
-        running = []  # [run, kind, ticks left]
+        queue = []
+        running = []
         for r, run in sorted(runs.items(), key=lambda kv: kv[1]["arrive"]):
             queue.append([run["arrive"], r, "admit"])
         for tick in range(ticks):
-            # Suite jobs finish; GitHub hands free runners to the oldest queued jobs.
             for job in [j for j in running if j[1] == "suite"]:
                 job[2] -= 1
                 if job[2] <= 0:
@@ -262,7 +240,6 @@ class PhysicalPoolTests(unittest.TestCase):
             self.assertIsNotNone(self.simulate(seed), f"seed {seed}: stuck")
 
     def test_without_yielding_the_pool_starves(self):
-        # The model reproduces the stall should_yield fixes.
         self.assertTrue(any(self.simulate(seed, yielding=False) is None for seed in range(20)))
 
 
@@ -274,20 +251,20 @@ class PriorityAndLockTests(unittest.TestCase):
                         [held_(macos=6)], priority={77})
         self.assertTrue(decide(2, need(linux=2, macos=3), snap, self.BIG).admit)
         first = decide(1, need(linux=2, macos=3), snap, self.BIG)
-        self.assertFalse(first.admit)  # 6 held + 3 for #77 ahead + 3 > 10
+        self.assertFalse(first.admit)
         self.assertEqual(first.position, 1)
 
     def test_others_backfill_only_around_priority(self):
         snap = Snapshot([waiter(2, 1, pr=77, macos=4), waiter(3, 2, linux=3)], [held_(macos=8)], priority={77})
-        self.assertFalse(decide(2, need(macos=4), snap, self.BIG).admit)  # waits for macOS
-        self.assertTrue(decide(3, need(linux=3), snap, self.BIG).admit)  # Linux only: fine
+        self.assertFalse(decide(2, need(macos=4), snap, self.BIG).admit)
+        self.assertTrue(decide(3, need(linux=3), snap, self.BIG).admit)
 
     def test_a_lock_holds_a_full_run_while_idle(self):
         full = need_of(admit.MAX_RESERVATION)
         snap = Snapshot([waiter(5, 1, linux=3, macos=2)], [held_(macos=6)], locked={90})
         d = decide(5, need(linux=3, macos=2), snap, self.BIG)
         self.assertEqual(d.used["macos"], 6 + full["macos"])
-        self.assertFalse(d.admit)  # 6 + 4 locked + 2 > 10
+        self.assertFalse(d.admit)
         snap.holding = [held_(macos=4)]
         self.assertTrue(decide(5, need(linux=3, macos=2), snap, self.BIG).admit)
 
@@ -309,9 +286,8 @@ class PriorityAndLockTests(unittest.TestCase):
         full = need_of(full_counts)
         snap = Snapshot([waiter(1, 1, pr=90, **full_counts), waiter(2, 2, pr=91, **full_counts)], [],
                         locked={90, 91}, lock_times={90: "2026-10-27T10:00:00Z", 91: "2026-10-27T10:05:00Z"})
-        self.assertTrue(decide(1, full, snap, big).admit)  # the older lock goes
-        self.assertFalse(decide(2, full, snap, big).admit)  # the newer one waits for the older
-        # The older lock keeps its runners until it is released; then the newer one goes.
+        self.assertTrue(decide(1, full, snap, big).admit)
+        self.assertFalse(decide(2, full, snap, big).admit)
         snap.waiters = [w for w in snap.waiters if w.run_id == 2]
         snap.locked, snap.lock_times = {91}, {91: "2026-10-27T10:05:00Z"}
         snap.holding = [held_(pr=90, linux=2)]
@@ -374,7 +350,7 @@ class EmergencyTests(unittest.TestCase):
         running = dict(failed, id=7, status="in_progress")
         action_required = dict(failed, id=8, conclusion="action_required")
         self.assertEqual(emergency.to_rerun([failed], "h")["id"], 5)
-        self.assertIsNone(emergency.to_rerun([failed, passed], "h"))  # the latest passed
+        self.assertIsNone(emergency.to_rerun([failed, passed], "h"))
         self.assertIsNone(emergency.to_rerun([failed, running], "h"))
         self.assertIsNone(emergency.to_rerun([action_required], "h"))
         self.assertIsNone(emergency.to_rerun([], "h"))
@@ -398,7 +374,6 @@ class EmergencyTests(unittest.TestCase):
 
 
 class SchedulerTests(unittest.TestCase):
-    """Snapshot building from API data, without the network."""
 
     class FakeApi:
         def __init__(self, runs, jobs):
@@ -406,7 +381,7 @@ class SchedulerTests(unittest.TestCase):
 
         def get(self, path):
             if "/issues?" in path:
-                return []  # no ci:priority or ci:lock labels
+                return []
             self.calls.append(path)
             if "/workflows/" in path:
                 return {"workflow_runs": self.runs}
@@ -429,7 +404,7 @@ class SchedulerTests(unittest.TestCase):
         self.assertEqual([w.run_id for w in snap.waiters], [2])
         self.assertEqual(snap.waiters[0].need, need(linux=1, windows=2))
         self.assertEqual(len(api.calls), 4)
-        scheduler.snapshot()  # nothing changed: only the run list is fetched again
+        scheduler.snapshot()
         self.assertEqual(len(api.calls), 5)
         runs[0]["updated_at"] = "b"
         scheduler.snapshot()
@@ -441,7 +416,6 @@ if __name__ == "__main__":
 
 
 class LivenessTests(unittest.TestCase):
-    """Random queues always drain: whatever arrives, every run is eventually admitted."""
 
     def test_random_queues_drain(self):
         import random
@@ -464,12 +438,12 @@ class LivenessTests(unittest.TestCase):
                     if left == 0:
                         del admitted[run]
                         done.add(run)
-                        locked.discard(runs[run]["pr"])  # merged: the lock ends
+                        locked.discard(runs[run]["pr"])
                     else:
                         admitted[run] = left - 1
                 waiting = [run for run in runs if run not in admitted and run not in done
                            and runs[run]["arrive"] <= tick]
-                for run in sorted(waiting, key=lambda r: rng.random()):  # polls in any order
+                for run in sorted(waiting, key=lambda r: rng.random()):
                     snap = Snapshot(
                         [Waiter(r, (f"t{runs[r]['arrive']:03d}", r), runs[r]["need"], True, runs[r]["pr"])
                          for r in runs if r not in admitted and r not in done and runs[r]["arrive"] <= tick],

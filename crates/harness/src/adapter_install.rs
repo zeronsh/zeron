@@ -1,23 +1,3 @@
-//! Managed installs for npm-distributed ACP adapters.
-//!
-//! The old fallback spawned `npx -y <pkg>` at chat time, which put every
-//! user's npm state in the hot path: a cold cache meant a multi-minute
-//! download while the chat showed "Working", and a broken one meant npm dying
-//! before the adapter ever ran — silently, with an errno-encoded exit code
-//! (254 = ENOENT, the zeronsh/comet#95 crash) that surfaced as an opaque
-//! "harness protocol error". Instead, pinned adapter packages are installed
-//! ONCE into a zeron-owned prefix (`~/.zeron/adapters/<pkg>/<version>` on
-//! Unix, the local app-data directory on Windows), with its own npm cache
-//! beside it, so a root-owned or read-only user cache cannot break us. Every
-//! subsequent launch spawns `node <entry>` directly — no npm anywhere near a
-//! chat turn.
-//!
-//! Install is atomic: npm runs in a `.tmp-*` sibling which is renamed into
-//! place only after the bin entry resolves and a marker file is written, so a
-//! killed install can never masquerade as a working adapter, and concurrent
-//! installers (two daemons, prewarm racing a run) converge on whichever
-//! rename won.
-
 use std::ffi::{OsStr, OsString};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -26,7 +6,6 @@ use std::time::Duration;
 use crate::HarnessError;
 use crate::process::Stdio;
 
-/// A pinned npm package: `"@scope/name@1.2.3"` → name + version.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct NpmPin {
     pub name: &'static str,
@@ -34,8 +13,6 @@ pub(crate) struct NpmPin {
 }
 
 impl NpmPin {
-    /// Split a `name@version` pin at the LAST `@` (scoped names carry a
-    /// leading one).
     pub(crate) fn parse(pin: &'static str) -> Self {
         match pin.rfind('@') {
             Some(at) if at > 0 => Self {
@@ -53,7 +30,6 @@ impl NpmPin {
         format!("{}@{}", self.name, self.version)
     }
 
-    /// Filesystem-safe directory name (`@scope/name` → `scope__name`).
     fn dir_name(&self) -> String {
         self.name.trim_start_matches('@').replace('/', "__")
     }
@@ -62,10 +38,6 @@ impl NpmPin {
 pub(crate) const OK_MARKER: &str = ".zeron-install-ok";
 const INSTALL_TIMEOUT: Duration = Duration::from_secs(600);
 
-/// Managed adapter storage. `$ZERON_ADAPTERS_DIR` wins, followed by
-/// `$ZERON_DATA_DIR/adapters`. Windows defaults to
-/// `%LOCALAPPDATA%/Zeron/adapters` (or `%USERPROFILE%/AppData/Local/...`);
-/// Unix keeps `~/.zeron/adapters`.
 pub(crate) fn adapters_root() -> Option<PathBuf> {
     adapters_root_with(
         &|key| std::env::var_os(key),
@@ -112,8 +84,6 @@ fn install_dir(pin: &NpmPin) -> Option<PathBuf> {
     adapters_root().map(|root| install_dir_in(&root, pin))
 }
 
-/// The package's bin entry inside an install dir, from its own package.json
-/// (`bin` as a string, or a map preferring `bin_name`).
 pub(crate) fn bin_entry(dir: &Path, pin: &NpmPin, bin_name: &str) -> Option<PathBuf> {
     let pkg_dir = dir.join("node_modules").join(pin.name);
     let manifest: serde_json::Value =
@@ -131,7 +101,6 @@ pub(crate) fn bin_entry(dir: &Path, pin: &NpmPin, bin_name: &str) -> Option<Path
     entry.is_file().then_some(entry)
 }
 
-/// The bin entry of a COMPLETED managed install, `None` when absent.
 pub(crate) fn installed_entry(pin: &NpmPin, bin_name: &str) -> Option<PathBuf> {
     let root = adapters_root()?;
     installed_entry_in(&root, pin, bin_name)
@@ -176,8 +145,6 @@ fn find_npm_with(
 }
 
 pub(crate) fn find_npm() -> Option<PathBuf> {
-    // A preferred Node's own npm: managed installs build for the Node they
-    // run on.
     if let Some(dir) = crate::preferred_node_dir() {
         let npm = dir.join(if cfg!(windows) { "npm.cmd" } else { "npm" });
         if npm.is_file() {
@@ -193,7 +160,6 @@ pub(crate) fn find_npm() -> Option<PathBuf> {
 
 fn node_sibling_for_npm(npm: &Path, platform: crate::executable::Platform) -> Option<PathBuf> {
     if platform == crate::executable::Platform::Windows {
-        // <node-root>/node_modules/npm/bin/npm-cli.js -> <node-root>/node.exe
         npm.parent()?
             .parent()?
             .parent()?
@@ -246,9 +212,6 @@ fn is_native_executable(entry: &Path) -> Result<bool, HarnessError> {
     Ok(file.read(&mut signature)? == signature.len() && signature == *b"PE\0\0")
 }
 
-/// How to spawn an installed entry: JavaScript runs via `node`; a native ELF,
-/// Mach-O, or PE bin entry runs directly. Managed batch wrappers are rejected:
-/// they require cmd.exe and would destroy exact argument boundaries.
 pub(crate) fn launch_for_entry(entry: &Path) -> Result<(PathBuf, Vec<String>), HarnessError> {
     launch_for_entry_with_node(entry, None)
 }
@@ -283,9 +246,6 @@ fn launch_for_entry_with_node(
         .or(preferred)
         .or(sibling.clone())
         .or_else(|| crate::executable::find_on_paths("node", Vec::new()));
-    // The packages installed beside the entry may need a newer Node than the
-    // first one found (@cursor/sdk 1.0.x: >=22.13, its native bindings built
-    // for that ABI segfault under 20): take the first that's new enough.
     let node = match entry.parent().and_then(required_node) {
         None => first,
         Some(minimum) => {
@@ -334,10 +294,6 @@ fn launch_for_entry_with_node(
 
 type NodeVersion = (u64, u64, u64);
 
-/// The lowest Node version an `engines.node` range allows, read as npm's
-/// common forms write it: `>=22.13`, `>=22.13.0`, `^22.13.0`, `22.x`, and
-/// alternatives (`^20.19 || >=22.12`: the lowest of them). `None` for a range
-/// it can't read (nothing is then required).
 fn engines_minimum(range: &str) -> Option<NodeVersion> {
     range
         .split("||")
@@ -346,7 +302,6 @@ fn engines_minimum(range: &str) -> Option<NodeVersion> {
             if alternative.starts_with('<') {
                 return None;
             }
-            // The operator, then the version (npm allows a space between).
             let rest = alternative.trim_start_matches(|c: char| matches!(c, '>' | '=' | '^' | '~'));
             let first = rest.split_whitespace().next()?;
             let number = first.trim_start_matches('v');
@@ -364,9 +319,6 @@ fn engines_minimum(range: &str) -> Option<NodeVersion> {
         .min()
 }
 
-/// The newest `engines.node` minimum among the packages an install dir
-/// depends on directly (its package.json's dependencies, read from
-/// node_modules). `None`: nothing requires one.
 fn required_node(dir: &Path) -> Option<NodeVersion> {
     let read = |path: &Path| -> Option<serde_json::Value> {
         serde_json::from_slice(&std::fs::read(path).ok()?).ok()
@@ -382,8 +334,6 @@ fn required_node(dir: &Path) -> Option<NodeVersion> {
         .max()
 }
 
-/// What `node --version` says (cached per path: a version manager's binary
-/// doesn't change under us mid-process).
 pub(crate) fn node_version(node: &Path) -> Option<NodeVersion> {
     static CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<PathBuf, Option<NodeVersion>>>> =
         std::sync::OnceLock::new();
@@ -403,8 +353,6 @@ pub(crate) fn node_version(node: &Path) -> Option<NodeVersion> {
     version
 }
 
-/// npm encodes fatal fs errors as `256 - errno` (npm/cli#4838 — often with no
-/// stderr at all); name the ones users actually hit.
 fn describe_npm_exit(status: Option<std::process::ExitStatus>) -> String {
     let base = crate::describe_exit(status);
     let hint = match status.and_then(|s| s.code()) {
@@ -419,8 +367,6 @@ fn describe_npm_exit(status: Option<std::process::ExitStatus>) -> String {
     }
 }
 
-/// One installer at a time per process; installs are rare and npm handles
-/// its own intra-install parallelism.
 pub(crate) fn install_lock() -> &'static tokio::sync::Mutex<()> {
     static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
     LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
@@ -429,10 +375,6 @@ pub(crate) fn install_lock() -> &'static tokio::sync::Mutex<()> {
 const RENAME_RETRIES: u32 = 20;
 const RENAME_RETRY_DELAY: Duration = Duration::from_millis(100);
 
-/// Move a finished install into place. On Windows a just-written tree is
-/// briefly held open by the malware scanner or by the verify process that
-/// just exited, and the rename fails with a sharing error that clears on
-/// its own: retry those for ~2s before reporting failure.
 pub(crate) async fn rename_into_place(from: &Path, to: &Path) -> std::io::Result<()> {
     rename_retrying(from, to, crate::executable::Platform::current()).await
 }
@@ -446,8 +388,6 @@ async fn rename_retrying(
     loop {
         match std::fs::rename(from, to) {
             Ok(()) => return Ok(()),
-            // An existing destination also reads as access denied on
-            // Windows; that is a lost race, not a held handle.
             Err(error)
                 if platform == crate::executable::Platform::Windows
                     && retries < RENAME_RETRIES
@@ -462,15 +402,10 @@ async fn rename_retrying(
     }
 }
 
-/// ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION: what
-/// Windows reports while another process still has the file open.
 pub(crate) fn windows_handle_busy(error: &std::io::Error) -> bool {
     matches!(error.raw_os_error(), Some(5 | 32 | 33))
 }
 
-/// Ensure the pinned package is installed; returns its bin entry. Failures
-/// carry npm's own output — the whole point is that a dying npm stops being
-/// an undiagnosable one-liner.
 pub(crate) async fn ensure_installed(
     pin: NpmPin,
     bin_name: &str,
@@ -519,8 +454,6 @@ pub(crate) async fn ensure_installed(
         std::fs::create_dir_all(parent)?;
     }
     if rename_into_place(&tmp_dir, &final_dir).await.is_err() {
-        // Lost a cross-process race (or a stale dir): keep whatever is in
-        // place if it's complete, else replace it.
         if installed_entry(&pin, bin_name).is_none() {
             let _ = std::fs::remove_dir_all(&final_dir);
             rename_into_place(&tmp_dir, &final_dir).await?;
@@ -536,10 +469,6 @@ pub(crate) async fn ensure_installed(
     })
 }
 
-/// A zeron-owned shim script materialized INSIDE a managed install dir, for
-/// SDK packages with no bin entry (`@cursor/sdk`): the shim resolves the SDK
-/// from the sibling `node_modules`. Returns the shim path when the install is
-/// complete. Each build's shim source has its own immutable filename.
 pub(crate) fn installed_shim(pin: &NpmPin, shim_name: &str, contents: &str) -> Option<PathBuf> {
     let dir = install_dir(pin)?;
     if !dir.join(OK_MARKER).exists() {
@@ -548,8 +477,6 @@ pub(crate) fn installed_shim(pin: &NpmPin, shim_name: &str, contents: &str) -> O
     materialize_shim(&dir, shim_name, contents).ok()
 }
 
-/// Different running Zeron builds must never replace each other's shim.
-/// Publish complete, content-addressed files; a reader never sees a partial write.
 fn materialize_shim(dir: &Path, name: &str, contents: &str) -> std::io::Result<PathBuf> {
     use sha2::{Digest, Sha256};
     let digest = format!("{:x}", Sha256::digest(contents.as_bytes()));
@@ -564,8 +491,6 @@ fn materialize_shim(dir: &Path, name: &str, contents: &str) -> std::io::Result<P
     std::fs::write(&temporary, contents)?;
     if let Err(error) = std::fs::rename(&temporary, &shim) {
         let _ = std::fs::remove_file(&temporary);
-        // Windows cannot rename over an existing destination. Another writer
-        // publishing these same immutable bytes is a successful race.
         if std::fs::read(&shim).ok().as_deref() != Some(contents.as_bytes()) {
             return Err(error);
         }
@@ -573,10 +498,6 @@ fn materialize_shim(dir: &Path, name: &str, contents: &str) -> std::io::Result<P
     Ok(shim)
 }
 
-/// Like [`ensure_installed`], for a package consumed as a LIBRARY by a
-/// zeron-owned shim rather than through a bin entry. Installs the pin once,
-/// writes `contents` to a content-addressed sibling of `shim_name`, and returns the shim
-/// path (spawn it via [`launch_for_entry`]).
 pub(crate) async fn ensure_installed_shim(
     pin: NpmPin,
     display_name: &str,
@@ -620,8 +541,6 @@ pub(crate) async fn ensure_installed_shim(
         std::fs::create_dir_all(parent)?;
     }
     if rename_into_place(&tmp_dir, &final_dir).await.is_err() {
-        // Lost a cross-process race (or a stale dir): keep whatever is in
-        // place if it's complete, else replace it.
         if !final_dir.join(OK_MARKER).exists() {
             let _ = std::fs::remove_dir_all(&final_dir);
             rename_into_place(&tmp_dir, &final_dir).await?;
@@ -662,8 +581,6 @@ fn npm_install_plan(
             "--no-fund",
             "--no-progress",
             "--loglevel=error",
-            // Defeat a user-level `omit=optional`: packages can ship their
-            // platform binary as an optional dependency.
             "--include=optional",
             "--cache",
         ]
@@ -672,8 +589,6 @@ fn npm_install_plan(
     );
     args.push(cache_dir.as_os_str().to_owned());
     if ignore_scripts {
-        // A registry agent's package: its install scripts never run (the
-        // ACP registry quarantines packages that need them).
         args.push(OsString::from("--ignore-scripts"));
     }
     args.push(OsString::from(pin.spec()));
@@ -691,7 +606,6 @@ pub(crate) async fn install_into(
     let _ = std::fs::remove_dir_all(tmp_dir);
     std::fs::create_dir_all(tmp_dir)?;
     std::fs::create_dir_all(cache_dir)?;
-    // A bare manifest keeps npm from walking up into a user project.
     std::fs::write(tmp_dir.join("package.json"), "{\"private\":true}\n")?;
     tracing::info!(
         target: "zeron_harness::adapter_install",
@@ -749,7 +663,6 @@ pub(crate) async fn install_into(
         output = out.trim().to_owned();
     }
     let tail: String = if output.len() > 1200 {
-        // npm front-loads "npm ERR!" lines; keep the tail where the cause lands.
         format!("…{}", &output[output.len() - 1200..])
     } else {
         output
@@ -808,21 +721,17 @@ mod tests {
             std::fs::set_permissions(&node, std::fs::Permissions::from_mode(0o755)).unwrap();
             node
         };
-        // Too old, given: refused, saying what it needs and what it found.
         let old = fake("node20", "v20.20.2");
         match launch_for_entry_with_node(&entry, Some(old.clone())) {
             Err(HarnessError::NotInstalled(message)) => {
                 assert!(message.contains("Node 22.13.0 or newer"), "{message}");
                 assert!(message.contains("v20.20.2"), "{message}");
             }
-            // (A machine with a newer node on its PATH or in nvm passes.)
             Ok((node, _)) => assert_ne!(node, old),
             Err(other) => panic!("{other:?}"),
         }
-        // New enough, given: used.
         let new = fake("node22", "v22.23.2");
         assert_eq!(launch_for_entry_with_node(&entry, Some(new.clone())).unwrap().0, new);
-        // Nothing required: the first one, whatever its version.
         let plain = dir.path().join("plain");
         std::fs::create_dir_all(&plain).unwrap();
         std::fs::write(plain.join("package.json"), r#"{"dependencies":{}}"#).unwrap();
@@ -839,7 +748,6 @@ mod tests {
                 code
             )));
         }
-        // ERROR_FILE_NOT_FOUND / ERROR_PATH_NOT_FOUND / ERROR_ALREADY_EXISTS.
         for code in [2, 3, 183] {
             assert!(!windows_handle_busy(&std::io::Error::from_raw_os_error(
                 code
@@ -933,7 +841,6 @@ mod tests {
             Some(pkg.join("dist.js"))
         );
 
-        // Marker gating uses an isolated managed root, never the process HOME.
         let root = dir.path().join("isolated-adapters");
         let installed = install_dir_in(&root, &pin);
         let installed_pkg = installed.join("node_modules").join("@scope").join("tool");
@@ -1037,7 +944,6 @@ mod tests {
         std::fs::create_dir_all(npm.parent().unwrap()).unwrap();
         std::fs::write(&node, b"MZ").unwrap();
         std::fs::write(&npm, b"console.log('npm')").unwrap();
-        // A batch shim exists but is deliberately never selected.
         std::fs::write(node_root.join("npm.cmd"), b"@echo off").unwrap();
         let path = std::env::join_paths([&node_root]).unwrap();
         let discovered = find_npm_with(
@@ -1111,7 +1017,6 @@ mod shim_stress_tests {
                     for _ in 0..100 {
                         let shim = materialize_shim(dir, "shim.mjs", source).unwrap();
                         assert_eq!(std::fs::read_to_string(shim).unwrap(), *source);
-                        // Older applications can still rewrite their legacy filename.
                         std::fs::write(dir.join("shim.mjs"), "old build").unwrap();
                     }
                 });

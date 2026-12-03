@@ -1,9 +1,4 @@
 #!/usr/bin/env python3
-"""Fake ACP agent for the durability cases in tests/acp_hardening.rs.
-
-The scenario comes from FAKE_ACP_MODE in the run environment, so it can shape
-the handshake itself (auth, resume, crashes), not only the prompt.
-"""
 import json
 import os
 import subprocess
@@ -55,7 +50,6 @@ for line in sys.stdin:
     ident = frame.get("id")
     params = frame.get("params") or {}
     if method is None:
-        # A client response: the answer to the question dialog.
         if ident == 91 and prompt is not None:
             outcome = frame["result"]["outcome"]["outcome"]
             say(f"question {outcome}")
@@ -72,8 +66,6 @@ for line in sys.stdin:
             fail(ident, -32602, "unexpected auth method")
     elif method in ("session/new", "session/load", "session/resume"):
         if MODE == "handshake-crash":
-            # A descendant outside the process group keeps stdout open after
-            # the adapter dies: EOF never comes.
             subprocess.Popen(["sleep", "8"], start_new_session=True)
             sys.stderr.write("adapter blew up\n")
             sys.stderr.flush()
@@ -128,4 +120,3 @@ for line in sys.stdin:
             stop = "cancelled" if trigger == "ctrl_c" else "refusal"
             emit({"id": prompt, "result": {"stopReason": stop}})
             prompt = None
-        # stop-wedge ignores the cancel; question waits for the dialog answer.

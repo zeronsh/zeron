@@ -1,21 +1,7 @@
--- Progress: how far along something is. A bar (a push uploading, an
--- index building) and a ring (a check running, a clone in a row's
--- corner). Given a value from 0 to 1 they fill to it, easing as it moves;
--- given none they say work of unknown size is going on: the bar's stretch
--- sweeps across, the ring's arc runs round, growing and shrinking. Both
--- draw on the switch's translucent groove, filled in a tone's ink (the
--- accent's by default).
---
--- `ProgressBar { value = fraction }`, `ProgressBar {}` (indeterminate),
--- `ProgressRing { value = fraction, size = 16 }`, `ProgressRing {}`.
-
 local motion = require("@self/motion")
 local control = require("@self/control")
 local locale = require("@self/locale")
 
--- What it says to assistive technology: its name (a message too) and how
--- far along, or that it's working ("Progress, 42%"). Read in its label's
--- function, so it follows the locale.
 local function said(label: Label?, v: number?): string
 	local name = control.text(label) or locale.s("ds.progress.name")
 	if v then
@@ -42,8 +28,6 @@ local function reader(v: Value): () -> number?
 	end
 end
 
--- A tone, or a function of one (a usage meter's, warning then danger as it
--- fills): the bar follows a function as it changes; the ring reads it once.
 export type ToneValue = Tone | () -> Tone
 
 local function ink(tone: ToneValue?): string
@@ -59,7 +43,6 @@ end
 export type BarProps = {
 	value: Value,
 	tone: ToneValue?,
-	-- Its thickness: thin (a list row's, 3) or regular (4) or thick (6).
 	size: ("thin" | "regular" | "thick")?,
 	label: Label?,
 	w: number?,
@@ -76,8 +59,6 @@ M.ProgressBar = ui.component(function(props: BarProps): Node
 	local indeterminate = props.value == nil
 	local fill: Node
 	if indeterminate then
-		-- The stretch: two-fifths of the track, sweeping from beyond its
-		-- start to beyond its end, eased so it lingers at neither.
 		local sweep: any = nil
 		fill = ui.div {
 			absolute = true,
@@ -96,7 +77,6 @@ M.ProgressBar = ui.component(function(props: BarProps): Node
 				if sweep then
 					sweep:cancel()
 				end
-				-- (Still, with motion reduced: it says it's busy without moving.)
 				if motion.reduced_now() then
 					return
 				end
@@ -144,11 +124,6 @@ M.ProgressBar = ui.component(function(props: BarProps): Node
 	}
 end)
 
--- The ring, drawn per pixel: a faint full circle (the groove) and an arc
--- of the ink over it with round ends, from the top, clockwise.
--- params[0]: the ink (zgx resolves a theme token only in a shader's first
--- parameter); params[1]: the fraction (or, spinning, nothing: the time
--- moves it), whether it spins, the stroke (points), the groove's strength.
 local ARC = [[
 fn zp_arc(d:vec2<f32>,R:f32,c:f32,ha:f32,hw:f32)->f32 {
  var th=degrees(atan2(d.x,-d.y));
@@ -188,13 +163,9 @@ M.ProgressRing = ui.component(function(props: RingProps): Node
 	local size = props.size or 16
 	local get = reader(props.value)
 	local spin = props.value == nil
-	-- The stroke: an eighth of the ring, never under a point and a half.
 	local stroke = math.max(1.5, size / 8)
-	-- How strong the groove shows: the ink at this.
 	local GROOVE = 0.18
 	local ring = ui.ref()
-	-- The arc eases to each new value (its fraction is shaderParam4:
-	-- params[1].x).
 	if not spin then
 		ui.effect(function()
 			local v = get() or 0

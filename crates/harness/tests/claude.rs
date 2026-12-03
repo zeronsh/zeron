@@ -1,7 +1,3 @@
-//! ClaudeHarness integration tests against the fake CLI in
-//! `tests/fixtures/fake-claude.sh` (no real `claude` binary involved).
-//! A live smoke test against the real CLI lives at the bottom, `#[ignore]`d.
-
 #![cfg(unix)]
 
 use std::path::PathBuf;
@@ -61,7 +57,6 @@ fn request(prompt: &str) -> RunRequest {
     }
 }
 
-/// Controls whose `request_input` answers every question with `answer_label`.
 fn controls(
     answer_label: &'static str,
 ) -> (RunControls, mpsc::Sender<SteerMessage>, CancellationToken) {
@@ -108,7 +103,6 @@ async fn happy_path_normalizes_events_and_tags_subagents() {
     let (controls, _steer, _token) = controls("A");
     let events = run_to_end(&harness(), request("scenario:happy"), controls).await;
 
-    // One SessionStarted despite the re-emitted init frame.
     let starts: Vec<_> = events
         .iter()
         .filter_map(|e| match e {
@@ -136,8 +130,6 @@ async fn happy_path_normalizes_events_and_tags_subagents() {
         text: "Hello".into()
     }));
 
-    // Subagent frames (parent_tool_use_id set) arrive TAGGED — never as bare
-    // parent-feed events.
     assert!(
         !events.iter().any(|e| matches!(
             e,
@@ -180,7 +172,6 @@ async fn happy_path_normalizes_events_and_tags_subagents() {
         }),
     }));
 
-    // Typed tool decoding: Bash -> Exec, mcp__server__tool -> Mcp.
     assert!(events.contains(&AgentEvent::ToolCall {
         id: "tool-1".into(),
         call: ToolCall::Exec {
@@ -219,7 +210,6 @@ async fn happy_path_normalizes_events_and_tags_subagents() {
         exit_code: None,
     }));
 
-    // Informational rate-limit frames stay quiet.
     assert!(!events.iter().any(|e| matches!(e, AgentEvent::Error { .. })));
 
     assert!(events.contains(&AgentEvent::Usage {
@@ -237,9 +227,6 @@ async fn happy_path_normalizes_events_and_tags_subagents() {
     );
 }
 
-/// A run whose Zeron server is side-chats-only launches the CLI without its
-/// subagent tools (`Agent`, which the init frame lists as `Task`, and
-/// `Workflow`); any other run keeps them.
 #[tokio::test]
 async fn a_side_chats_only_run_launches_without_subagent_tools() {
     let mut server = zeron_proto::McpServer {
@@ -276,9 +263,6 @@ async fn a_side_chats_only_run_launches_without_subagent_tools() {
 
 #[tokio::test]
 async fn eager_done_forwards_wake_turn_as_second_done() {
-    // The background-subagent shape (live-verified 2.1.228): result #1 is
-    // eager — the run must NOT hold the turn for the subagent — and the wake
-    // turn's frames flow through the SAME stream, settling with result #2.
     let (controls, _steer, _token) = controls("A");
     let events = run_to_end(&harness(), request("scenario:wake"), controls).await;
 
@@ -293,7 +277,6 @@ async fn eager_done_forwards_wake_turn_as_second_done() {
         "eager done + wake done: {events:?}"
     );
 
-    // One SessionStarted total — the wake init is deduped.
     assert_eq!(
         events
             .iter()
@@ -302,7 +285,6 @@ async fn eager_done_forwards_wake_turn_as_second_done() {
         1
     );
 
-    // The subagent's interior streams tagged BETWEEN the two dones.
     let tagged_position = events
         .iter()
         .position(|e| {
@@ -314,14 +296,12 @@ async fn eager_done_forwards_wake_turn_as_second_done() {
         "subagent interior must stream between the eager done and the wake done: {events:?}"
     );
 
-    // The wake turn's own (untagged) output precedes the second done.
     let wake_text = events
         .iter()
         .position(|e| matches!(e, AgentEvent::TextDelta { text } if text == "subagent finished"))
         .expect("wake-turn delta present");
     assert!(done_positions[0] < wake_text && wake_text < done_positions[1]);
 
-    // Both dones settle Completed with the same session id.
     for i in done_positions {
         assert!(matches!(
             &events[i],
@@ -346,7 +326,6 @@ async fn a_background_wake_is_signalled_and_what_the_agent_waits_on_follows_the_
             tokio::time::timeout(Duration::from_secs(10), turn.woke()).await.is_ok()
         })
     };
-    // Snapshot every list the agent waits on, as it changes.
     let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Vec<String>>::new()));
     let watcher = {
         let seen = seen.clone();
@@ -354,7 +333,6 @@ async fn a_background_wake_is_signalled_and_what_the_agent_waits_on_follows_the_
         tokio::spawn(async move {
             while waiting.changed().await.is_ok() {
                 let ids: Vec<String> = waiting.borrow_and_update().iter().map(|w| w.id.clone()).collect();
-                // The agent marks the shell it waits on as soon as it's listed.
                 if ids == ["ag1"] {
                     let _ = turn.mark_awaited(&["bn1".into()], true);
                 }
@@ -366,12 +344,9 @@ async fn a_background_wake_is_signalled_and_what_the_agent_waits_on_follows_the_
     assert!(woke.await.unwrap(), "the CLI's own wake turn is signalled");
     watcher.abort();
     let seen = seen.lock().unwrap().clone();
-    // The background agent counts at once; the shell once marked; both go
-    // when the roster drains.
     assert!(seen.contains(&vec!["ag1".to_string()]), "{seen:?}");
     assert!(seen.contains(&vec!["ag1".to_string(), "bn1".to_string()]), "{seen:?}");
     assert_eq!(seen.last(), Some(&Vec::new()), "{seen:?}");
-    // The first init is the session's start, not a wake: one wake only.
     assert_eq!(
         events.iter().filter(|e| matches!(e, AgentEvent::Done { .. })).count(),
         2
@@ -380,11 +355,6 @@ async fn a_background_wake_is_signalled_and_what_the_agent_waits_on_follows_the_
 
 #[tokio::test]
 async fn ask_user_question_round_trips_through_the_control_channel() {
-    // The questions must reach the ENGINE's input bridge (`request_input`) —
-    // and the harness must NOT emit its own `InputRequested`/`InputResolved`
-    // twins: the bridge owns that lifecycle (it mints the request id the
-    // resolver is parked under; a harness-emitted copy folded an unanswerable
-    // duplicate chip into the doc).
     let asked: Arc<Mutex<Vec<UserInputQuestion>>> = Arc::new(Mutex::new(Vec::new()));
     let (steer_tx, steer_rx) = mpsc::channel(8);
     let _steer = steer_tx;
@@ -425,9 +395,6 @@ async fn ask_user_question_round_trips_through_the_control_channel() {
         "harness must not emit input lifecycle events itself: {events:?}"
     );
 
-    // "answered" proves both control round-trips: the plain Bash can_use_tool
-    // was auto-allowed AND the answers reached the CLI as updatedInput.answers
-    // keyed by question text.
     assert_eq!(
         events.last(),
         Some(&AgentEvent::Done {
@@ -441,8 +408,6 @@ async fn ask_user_question_round_trips_through_the_control_channel() {
 
 #[tokio::test]
 async fn questions_closed_unanswered_deny_the_tool() {
-    // No answers is the person closing the questions: the CLI must read a
-    // deny that says so, not an allow with empty picks.
     let (steer_tx, steer_rx) = mpsc::channel(8);
     let _steer = steer_tx;
     let controls = RunControls {
@@ -570,7 +535,6 @@ async fn steering_lines_are_written_to_stdin_mid_run() {
     assert!(steered.0.is_some() && steered.1.is_some());
     assert_ne!(steered.0, steered.1);
 
-    // The fake CLI echoes the steer line's content back as a delta.
     assert!(events.contains(&AgentEvent::TextDelta {
         text: "steered:redirect please".into()
     }));
@@ -599,7 +563,7 @@ async fn interrupt_escalates_to_sigterm_and_ends_with_interrupted_done() {
         while let Some(ev) = stream.next().await {
             let ev = ev.expect("stream event");
             if matches!(ev, AgentEvent::SessionStarted { .. }) {
-                token.cancel(); // interrupt as soon as the session is up
+                token.cancel();
             }
             events.push(ev);
         }
@@ -631,18 +595,12 @@ async fn error_codes_map_to_readable_messages() {
             _ => None,
         })
         .collect();
-    assert!(
-        errors.contains(&"Claude usage limit reached — try again after the limit resets."),
-        "assistant error code not mapped: {errors:?}"
-    );
-    assert!(
-        errors.contains(
-            &"Claude 5-hour limit reached — the turn was blocked. Try again after it resets."
-        ),
-        "rejected rate_limit_event not mapped: {errors:?}"
+    assert_eq!(
+        errors,
+        ["Claude usage limit reached — try again after the limit resets."],
+        "usage limit not shown exactly once: {errors:?}"
     );
 
-    // Empty `errors` array on the result falls back to subtype wording.
     assert_eq!(
         events.last(),
         Some(&AgentEvent::Done {
@@ -691,11 +649,6 @@ async fn missing_working_directory_is_not_a_missing_binary() {
     }
 }
 
-/// Replay a captured frame file (`tests/fixtures/claude/<name>`) through the
-/// whole driver path (wire parse → normalize → run loop), not just the
-/// normalizer, returning everything it emitted. The fake CLI reads the prompt
-/// line, then plays the capture. A captured can_use_tool control_request is
-/// auto-allowed on stdin, which the replayer ignores.
 async fn replay_fixture(name: &str) -> Vec<AgentEvent> {
     let frames = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests")
@@ -718,7 +671,6 @@ async fn replay_fixture(name: &str) -> Vec<AgentEvent> {
     }
     let harness = ClaudeHarness::new().with_executable(&cli);
     let (controls, _steer, _token) = controls("A");
-    // Its own config root: a typed fork's transcript is looked for there.
     let mut req = request("replay");
     req.env
         .insert("CLAUDE_CONFIG_DIR".into(), dir.path().display().to_string());
@@ -727,13 +679,8 @@ async fn replay_fixture(name: &str) -> Vec<AgentEvent> {
 
 #[tokio::test]
 async fn captured_live_background_subagent_frames_replay_correctly() {
-    // Frames captured VERBATIM from claude 2.1.228 (2026-08-17): a turn that
-    // spawns a background Agent subagent — eager result while it runs, tagged
-    // subagent traffic, then the wake turn (second init, same session id,
-    // second result).
     let events = replay_fixture("live-2.1.228-background-subagent.jsonl").await;
 
-    // One SessionStarted (the wake init dedupes), two Dones (eager + wake).
     assert_eq!(
         events
             .iter()
@@ -749,9 +696,6 @@ async fn captured_live_background_subagent_frames_replay_correctly() {
         .collect();
     assert_eq!(dones.len(), 2, "eager done + wake done: {events:?}");
 
-    // The parent-feed Agent spawn is a plain tool call; the subagent's own
-    // Bash call arrives tagged with the spawning tool-use id, between the
-    // two dones, and never as a bare parent event.
     let spawn_id = events
         .iter()
         .find_map(|e| match e {
@@ -762,8 +706,6 @@ async fn captured_live_background_subagent_frames_replay_correctly() {
             _ => None,
         })
         .expect("Agent spawn tool call in the parent feed");
-    // The synthesized opening user message rides WITH the spawn (before the
-    // eager done); the child's own interior streams between the two dones.
     let opening: Vec<usize> = events
         .iter()
         .enumerate()
@@ -805,8 +747,6 @@ async fn captured_live_background_subagent_frames_replay_correctly() {
         )),
         "subagent Bash call arrives tagged: {events:?}"
     );
-    // A background subagent's thinking reaches the stream without being
-    // asked (captured lines 62 and 72): it becomes the subagent's reasoning.
     let thoughts = events
         .iter()
         .filter(|e| {
@@ -820,10 +760,6 @@ async fn captured_live_background_subagent_frames_replay_correctly() {
 
 #[tokio::test]
 async fn captured_live_forked_skill_frames_replay_correctly() {
-    // Frames from claude 2.1.310 (2026-10-24): a `context: fork` skill that
-    // spawns two background agents. Each kept frame is verbatim except init
-    // (only the fields the driver reads); hook and rate-limit frames and most
-    // of the agents' own frames are cut.
     let events = replay_fixture("live-2.1.310-forked-skill.jsonl").await;
     let tagged = |parent: &str| {
         events.iter().position(|e| {
@@ -840,7 +776,6 @@ async fn captured_live_forked_skill_frames_replay_correctly() {
             _ => None,
         })
         .expect("the Skill call, as decoded from its own frame");
-    // Its task start re-decodes the chip as a spawn, ahead of all its traffic.
     let promoted = events
         .iter()
         .position(|e| {
@@ -852,8 +787,6 @@ async fn captured_live_forked_skill_frames_replay_correctly() {
         promoted < tagged(&skill).expect("skill traffic"),
         "{events:?}"
     );
-    // The agents the skill spawns stream tagged with their OWN call ids. Those
-    // are spawn chips of the skill's transcript, never of this feed.
     let feed_spawns: Vec<&str> = events
         .iter()
         .filter_map(|e| match e {
@@ -891,12 +824,6 @@ async fn captured_live_forked_skill_frames_replay_correctly() {
 
 #[tokio::test]
 async fn captured_live_forwarded_foreground_subagent_replays_in_order() {
-    // Frames from claude 2.1.310 run with CLAUDE_CODE_FORWARD_SUBAGENT_TEXT=1
-    // (2026-10-24): a foreground Agent told to write a sentence, run `echo hi`,
-    // then write another. Without the variable the CLI sends only its
-    // tool_use and tool_result blocks. Cut like the forked-skill capture, and
-    // the main thread's frames before its Agent call too; the subagent's
-    // second thought is reworded (sanitized).
     let events = replay_fixture("live-2.1.310-foreground-subagent-forwarded.jsonl").await;
     let spawn = events
         .iter()
@@ -937,14 +864,6 @@ async fn captured_live_forwarded_foreground_subagent_replays_in_order() {
 
 #[tokio::test]
 async fn captured_live_typed_forked_command_replays_into_its_chip() {
-    // Frames from claude 2.1.310 run with Zeron's launch flags and
-    // CLAUDE_CODE_FORWARD_SUBAGENT_TEXT=1 (2026-10-25): `/fanout` typed as the
-    // prompt, a `context: fork` skill whose two foreground agents sleep, then
-    // reply alpha and bravo. The fork starts with no tool id, and its
-    // notification and the session's init come before its transcript, which
-    // is replayed tagged `forked-command-fanout`. Cut like the forked-skill
-    // capture, the agents' own work too; two thoughts are reworded and
-    // unsigned (sanitized).
     let events = replay_fixture("live-2.1.310-typed-forked-command.jsonl").await;
     const CHIP: &str = "forked-command-fanout-a4d8fe55a62c09757";
     let spawns: Vec<(usize, &str, &ToolCall)> = events
@@ -961,8 +880,6 @@ async fn captured_live_typed_forked_command_replays_into_its_chip() {
         .iter()
         .position(|e| matches!(e, AgentEvent::SessionStarted { .. }))
         .expect("init");
-    // The fork's chip is the feed's one spawn, from its task start: before
-    // the init the CLI sends only once the fork is over.
     assert!(
         matches!(&spawns[..], [(i, id, ToolCall::Unknown { name, .. })]
             if *id == CHIP && name == "Agent: /fanout" && *i < started),
@@ -993,7 +910,6 @@ async fn captured_live_typed_forked_command_replays_into_its_chip() {
             _ => None,
         })
         .collect();
-    // Its prompt once (the replay's echo dropped), its replay, then done.
     assert_eq!(
         shape,
         [
@@ -1001,7 +917,6 @@ async fn captured_live_typed_forked_command_replays_into_its_chip() {
         ],
         "{events:?}"
     );
-    // Settled once, just before the turn's Done, its notification long gone.
     let done = events
         .iter()
         .rposition(|e| matches!(e, AgentEvent::Done { .. }))
@@ -1015,7 +930,6 @@ async fn captured_live_typed_forked_command_replays_into_its_chip() {
             && matches!(event.as_ref(), AgentEvent::Done { status: DoneStatus::Completed, .. })),
         "{events:?}"
     );
-    // The agents it ran stream under their own ids.
     for agent in [
         "toolu_01USxAVdw1ZUxX6QKE3PogsG",
         "toolu_01LbgVmu6g5jVM5sn2dtSM7c",
@@ -1030,9 +944,6 @@ async fn captured_live_typed_forked_command_replays_into_its_chip() {
     }
 }
 
-/// Live smoke against the REAL claude CLI (2.1.x, must be installed + authed):
-/// one trivial turn through the stdio permission channel, ending on the
-/// result frame. `cargo test -p zeron-harness --test claude -- --ignored`.
 #[tokio::test]
 #[ignore = "spawns the real claude CLI; needs install + auth + network"]
 async fn live_real_cli_single_turn() {
@@ -1040,11 +951,9 @@ async fn live_real_cli_single_turn() {
     let mut req = request("Reply with exactly the word: pong");
     req.model = Some("haiku".into());
     req.cwd = std::env::temp_dir().display().to_string();
-    req.auto_approve = false; // exercise --permission-prompt-tool stdio
+    req.auto_approve = false;
     let (controls, _steer, _token) = controls("A");
     let mut stream = harness.run(req, controls).await.expect("run starts");
-    // The session PARKS after the turn (steering mailbox still open, the CLI
-    // waits for more stdin) — collect up to the first Done, not stream end.
     let events = tokio::time::timeout(Duration::from_secs(120), async {
         let mut events = Vec::new();
         while let Some(ev) = stream.next().await {
@@ -1074,8 +983,6 @@ async fn live_real_cli_single_turn() {
     ));
 }
 
-/// The real CLI in plan mode, supervised: the plan's `ExitPlanMode` and the
-/// command that follows are both asked, and the approved command runs.
 #[tokio::test]
 #[ignore = "spawns the real claude CLI; needs install + auth + network"]
 async fn live_plan_mode_asks_before_implementing() {
@@ -1121,10 +1028,6 @@ async fn live_plan_mode_asks_before_implementing() {
     assert!(dir.path().join("hello.txt").exists());
 }
 
-// ---------------------------------------------------------------------------
-// Slash-command discovery
-// ---------------------------------------------------------------------------
-
 #[tokio::test]
 async fn commands_come_from_the_initialize_control_request() {
     let h = harness();
@@ -1140,17 +1043,10 @@ async fn commands_come_from_the_initialize_control_request() {
     assert_eq!(commands[1].name, "compact");
     assert_eq!(commands[1].input_hint, None, "empty hint reads as None");
 
-    // Cached: the second call reuses the first probe's result (the fake has
-    // exited; a re-probe against a dead binary path would still work here,
-    // but object identity of the cached list is the cheap assertion).
     let again = h.commands().await.expect("cache hit");
     assert_eq!(again, commands);
 }
 
-/// Live smoke against the real CLI: `cargo test -p zeron-harness --test
-/// claude -- --ignored live_commands`. No model turn, no API cost.
-/// A real background shell is listed with its command, its output file is
-/// read while it runs, and a host stop ends it through `stop_task`.
 #[tokio::test]
 #[ignore = "spawns the real claude CLI; needs install + auth + network"]
 async fn live_background_shell_is_listed_read_and_stopped() {
@@ -1338,8 +1234,6 @@ async fn claude_skills_follow_native_availability_and_dollar_selection_keeps_arg
     );
 }
 
-/// Rapid `now` steers: the CLI replays only the last one. The replay must
-/// confirm every earlier steer too, and the run must still end.
 #[tokio::test]
 async fn a_replay_confirms_superseded_steers_and_the_turn_ends() {
     let (controls, steer, _token) = controls("A");
@@ -1391,10 +1285,6 @@ fn steer_msg(prompt: &str) -> SteerMessage {
     }
 }
 
-/// The premature-"done" bug: a `now` steer aborts the streaming turn, whose
-/// result was held for the steer — and released by a 5s quiet timer while
-/// the steered turn ran a long tool. The engine read that stale Done as the
-/// steered turn completing (sound, notification, parked mid-turn).
 #[tokio::test]
 async fn a_steered_turn_running_a_long_tool_is_not_marked_done() {
     let (controls, steer, _token) = controls("A");
@@ -1446,8 +1336,6 @@ async fn a_steered_turn_running_a_long_tool_is_not_marked_done() {
     );
 }
 
-/// A message queued behind a turn that just finished: that turn's result is
-/// a boundary; the run's one Done is the queued message's own.
 #[tokio::test]
 async fn a_message_queued_behind_a_finishing_turn_owns_the_turn_end() {
     let (controls, steer, _token) = controls("A");
@@ -1475,11 +1363,6 @@ async fn a_message_queued_behind_a_finishing_turn_owns_the_turn_end() {
     assert!(matches!(events.last(), Some(AgentEvent::Done { .. })));
 }
 
-/// A message sent while a typed fork runs waits it out (`next`: the chip is
-/// an open tool), so the fork's result is only that message's boundary: 2.1.310
-/// starts the message after it. The chip settles at that result, before the
-/// turn splits. Settled after the split, its tool result reached the engine
-/// as a stale echo of the turn before, and the chip never resolved.
 #[tokio::test]
 async fn a_typed_fork_settles_before_a_message_waiting_on_it_splits_the_turn() {
     let (controls, steer, _token) = controls("A");
@@ -1497,7 +1380,6 @@ async fn a_typed_fork_settles_before_a_message_waiting_on_it_splits_the_turn() {
         };
     }
     const CHIP: &str = "forked-command-probe-t1";
-    // The chip, then the prompt its tab opens with: the fork is running.
     loop {
         if matches!(next!(), AgentEvent::Subagent { parent_tool_use_id, event }
             if parent_tool_use_id == CHIP && matches!(event.as_ref(), AgentEvent::UserMessage { .. }))
@@ -1543,8 +1425,6 @@ async fn a_typed_fork_settles_before_a_message_waiting_on_it_splits_the_turn() {
         1,
         "{events:?}"
     );
-    // The run's first Done is the message's own, after its reply: the
-    // fork's result was only the boundary.
     assert!(
         matches!(
             events.last(),
@@ -1561,10 +1441,6 @@ async fn a_typed_fork_settles_before_a_message_waiting_on_it_splits_the_turn() {
     );
 }
 
-/// "Send now" while a turn end is held for a queued steer: the stop's one
-/// Done waits for the stop to settle, so the replacement prompt — sent the
-/// moment that Done arrives — runs to its own end, never settled by the
-/// stopped turn's late result.
 #[tokio::test]
 async fn send_now_over_a_held_turn_end_never_settles_the_replacement() {
     use zeron_harness::TurnControl;
@@ -1590,7 +1466,6 @@ async fn send_now_over_a_held_turn_end_never_settles_the_replacement() {
             break;
         }
     }
-    // Let the result be held behind the queued steer, then stop.
     tokio::time::sleep(Duration::from_millis(200)).await;
     turn.stop_turn();
     let stopped = loop {
@@ -1608,7 +1483,6 @@ async fn send_now_over_a_held_turn_end_never_settles_the_replacement() {
         ),
         "{stopped:?}"
     );
-    // The replacement goes out the moment the stop settles.
     steer.send(steer_msg("replacement")).await.unwrap();
     let mut after = Vec::new();
     let end = loop {
@@ -1635,10 +1509,6 @@ async fn send_now_over_a_held_turn_end_never_settles_the_replacement() {
     );
 }
 
-/// After a stop, a replacement that answers within the stop's settle window
-/// from a CLI that confirms nothing (no lifecycle, no replay) still ends: its
-/// result is reconciled like any unconfirmed steer's, never dropped as the
-/// stopped turn reporting late (which left the chat Working).
 #[tokio::test]
 async fn a_quick_unconfirmed_replacement_after_a_stop_still_completes() {
     use zeron_harness::TurnControl;
@@ -1696,9 +1566,6 @@ async fn a_quick_unconfirmed_replacement_after_a_stop_still_completes() {
     );
 }
 
-/// A stopped turn reporting a second, delayed result — no new prompt, no
-/// new content — is dropped whole: no second Done (an Errored one failed
-/// the parked session), and none of its usage.
 #[tokio::test]
 async fn a_stopped_turns_delayed_duplicate_result_is_dropped() {
     use zeron_harness::TurnControl;
@@ -1747,10 +1614,6 @@ async fn a_stopped_turns_delayed_duplicate_result_is_dropped() {
     );
 }
 
-/// A typed fork in flight when a stop goes unreported (answered, but no
-/// result before the settle window closes) settles with the turn the driver
-/// ends itself. Otherwise its chip runs on in the parked session, and keeps
-/// the next message waiting for it (`next`).
 #[tokio::test]
 async fn a_stop_the_cli_never_reports_settles_its_typed_fork() {
     use zeron_harness::TurnControl;
@@ -1771,7 +1634,6 @@ async fn a_stop_the_cli_never_reports_settles_its_typed_fork() {
         };
     }
     const CHIP: &str = "forked-command-probe-t1";
-    // The chip, then the prompt its tab opens with.
     loop {
         if matches!(next!(), AgentEvent::Subagent { parent_tool_use_id, event }
             if parent_tool_use_id == CHIP && matches!(event.as_ref(), AgentEvent::UserMessage { .. }))
@@ -1798,7 +1660,6 @@ async fn a_stop_the_cli_never_reports_settles_its_typed_fork() {
             && matches!(event.as_ref(), AgentEvent::Done { status: DoneStatus::Interrupted, .. })),
         "{events:?}"
     );
-    // The chip's tool ended with the turn: nothing holds the next message.
     steer.send(steer_msg("Again.")).await.unwrap();
     loop {
         if let AgentEvent::TextDelta { text } = next!() {
@@ -1808,8 +1669,6 @@ async fn a_stop_the_cli_never_reports_settles_its_typed_fork() {
     }
 }
 
-/// A queued message the CLI cancels before starting releases the held turn
-/// end at once, from the lifecycle frame — not after a quiet timer.
 #[tokio::test]
 async fn a_cancelled_queued_message_releases_the_turn_end_immediately() {
     let (controls, steer, _token) = controls("A");
@@ -1837,8 +1696,6 @@ async fn a_cancelled_queued_message_releases_the_turn_end_immediately() {
     );
 }
 
-/// A follow-up sent with another model/effort is adopted by the live process
-/// instead of replacing it (which killed its background agents and shells).
 #[tokio::test]
 async fn a_changed_model_and_effort_apply_to_the_live_process() {
     use zeron_proto::ReasoningLevel;
@@ -1888,8 +1745,6 @@ async fn a_changed_model_and_effort_apply_to_the_live_process() {
     );
 }
 
-/// Controls that answer yes to approvals headed by one of `yes` and no to
-/// any other, keeping every question asked.
 fn approving(
     yes: &'static [&'static str],
 ) -> (
@@ -1937,7 +1792,6 @@ fn done_result(events: &[AgentEvent]) -> Option<String> {
 async fn access_modes_decide_what_is_asked() {
     use zeron_proto::AccessMode;
 
-    // Full access asks nothing, and launches as every run did before modes.
     let (controls, _steer, asked) = approving(&[]);
     let events = run_to_end(&harness(), request("scenario:approvals"), controls).await;
     assert_eq!(
@@ -1949,8 +1803,6 @@ async fn access_modes_decide_what_is_asked() {
     );
     assert!(asked.lock().unwrap().is_empty());
 
-    // Auto-accept edits: the edit goes through, the command and the plan
-    // are asked, and a no denies them.
     let (controls, _steer, asked) = approving(&[]);
     let mut req = request("scenario:approvals");
     req.auto_approve = false;
@@ -1974,8 +1826,6 @@ async fn access_modes_decide_what_is_asked() {
         ]
     );
 
-    // Supervised asks before each; a yes allows, and the approved plan
-    // continues in the access mode.
     let (controls, _steer, asked) =
         approving(&["Approve command", "Approve file change", "Approve plan"]);
     let mut req = request("scenario:approvals");
@@ -2012,7 +1862,6 @@ async fn plan_and_access_modes_switch_on_the_live_process() {
         .run(launch.clone(), controls)
         .await
         .expect("run starts");
-    /// The next turn's result; it must complete.
     async fn turn_result(
         stream: &mut futures::stream::BoxStream<'static, Result<AgentEvent, HarnessError>>,
     ) -> String {
@@ -2035,7 +1884,6 @@ async fn plan_and_access_modes_switch_on_the_live_process() {
         }
     }
     let mut results = vec![turn_result(&mut stream).await];
-    // The chat is still in plan mode: the next turn plans again.
     steer.send(steer_msg("plan again")).await.unwrap();
     results.push(turn_result(&mut stream).await);
     let mut accepting = launch.clone();
@@ -2055,9 +1903,6 @@ async fn plan_and_access_modes_switch_on_the_live_process() {
     assert_eq!(headers, ["Approve plan", "Approve command"]);
 }
 
-/// "Marked done the moment I sent it": resuming a session whose background
-/// tasks died with its old process, the CLI settles them with empty results
-/// while the new prompt is still queued. Those are not the prompt's end.
 #[tokio::test]
 async fn results_settling_killed_tasks_on_resume_do_not_end_the_prompt() {
     let (controls, _steer, _token) = controls("A");
@@ -2089,7 +1934,6 @@ async fn results_settling_killed_tasks_on_resume_do_not_end_the_prompt() {
     );
 }
 
-/// A steer the CLI never replays must not hold the turn end forever.
 #[tokio::test]
 async fn an_unreplayed_steer_releases_the_turn_end() {
     let (controls, steer, _token) = controls("A");
@@ -2125,13 +1969,6 @@ async fn an_unreplayed_steer_releases_the_turn_end() {
     assert!(started.elapsed() >= std::time::Duration::from_secs(4));
 }
 
-// ---------------------------------------------------------------------------
-// Stopping a turn in place
-// ---------------------------------------------------------------------------
-
-/// A background shell is listed with its command and output once the CLI
-/// reports it, outlives its turn, and a host stop becomes the CLI's
-/// `stop_task` — after which the roster drops it.
 #[tokio::test]
 async fn background_shells_are_listed_read_and_stopped() {
     use zeron_harness::TurnControl;
@@ -2231,7 +2068,6 @@ async fn a_stopped_turn_keeps_the_process_and_its_background_work() {
         "the stop spared the background task"
     );
 
-    // The same process takes the next prompt — with its image inlined.
     let dir = tempfile::tempdir().unwrap();
     let image = dir.path().join("shot.png");
     std::fs::write(&image, b"\x89PNG\r\n\x1a\nfake").unwrap();
@@ -2275,8 +2111,6 @@ async fn a_stopped_turn_keeps_the_process_and_its_background_work() {
     ));
     assert!(!turn.background_live());
 
-    // A stop that lands between turns still settles: the CLI answers and no
-    // result follows, so the driver reports the (empty) turn stopped.
     turn.stop_turn();
     assert!(matches!(
         next_event(&mut stream).await,
@@ -2315,7 +2149,6 @@ fn session_lost(events: &[AgentEvent]) -> bool {
     )
 }
 
-/// A resumed run against `config_dir` (the CLI's history root).
 fn resume_request(session: &str, config_dir: &std::path::Path) -> RunRequest {
     let mut req = request("scenario:resume-check");
     req.resume = Some(session.into());
@@ -2326,12 +2159,8 @@ fn resume_request(session: &str, config_dir: &std::path::Path) -> RunRequest {
     req
 }
 
-/// The CLI has no conversation for a resumed session: it says so and
-/// exits, and reused forever that id broke the chat for good. The run
-/// carries on in a fresh session — the prompt replayed to it — and says so.
 #[tokio::test]
 async fn an_unrestorable_session_is_relaunched_fresh() {
-    // No readable history: only the CLI can tell, and it does.
     let unknown = tempfile::tempdir().unwrap();
     for session in ["stale-1", "stderr-only-1"] {
         let (controls, _steer, _token) = controls("A");
@@ -2357,8 +2186,6 @@ async fn an_unrestorable_session_is_relaunched_fresh() {
     }
 }
 
-/// Claude's own history says there is nothing to resume: the CLI is never
-/// asked to.
 #[tokio::test]
 async fn a_session_without_conversation_is_not_resumed() {
     let config = tempfile::tempdir().unwrap();
@@ -2380,15 +2207,11 @@ async fn a_session_without_conversation_is_not_resumed() {
     assert!(session_lost(&events), "{events:?}");
     assert_eq!(done(&events).1.as_deref(), Some("resumed=none"));
 
-    // A real conversation resumes as ever, without a notice.
     let (again, _steer, _token) = controls("A");
     let events = run_to_end(&harness(), resume_request("live-1", config.path()), again).await;
     assert!(!session_lost(&events), "{events:?}");
     assert_eq!(done(&events).1.as_deref(), Some("resumed=live-1"));
 
-    // No transcript here is no verdict: the CLI may keep its history under
-    // another config root (a wrapper setting its own), so it is still asked
-    // — and context survives the relaunch.
     let (elsewhere, _steer, _token) = controls("A");
     let events = run_to_end(
         &harness(),
@@ -2398,16 +2221,12 @@ async fn a_session_without_conversation_is_not_resumed() {
     .await;
     assert!(!session_lost(&events), "{events:?}");
     assert_eq!(done(&events).1.as_deref(), Some("resumed=kept-1"));
-    // Truly gone, the CLI's own answer still starts it fresh.
     let (gone, _steer, _token) = controls("A");
     let events = run_to_end(&harness(), resume_request("stale-3", config.path()), gone).await;
     assert!(session_lost(&events), "{events:?}");
     assert_eq!(done(&events).1.as_deref(), Some("resumed=none"));
 }
 
-/// A crash in any turn after the first used to end the stream with no Done
-/// at all; and the message must carry the exit and the last stderr line,
-/// which land just after stdout closes.
 #[tokio::test]
 async fn a_crash_in_a_later_turn_ends_it_with_the_reason() {
     let (controls, steer, _token) = controls("A");
@@ -2443,8 +2262,6 @@ async fn a_crash_in_a_later_turn_ends_it_with_the_reason() {
     assert!(error.contains("heap out of memory"), "{error}");
 }
 
-/// The CLI waits for an answer to every control request: one we do not
-/// serve gets an error reply rather than silence.
 #[tokio::test]
 async fn unknown_control_requests_are_answered() {
     let (controls, _steer, _token) = controls("A");
@@ -2452,9 +2269,6 @@ async fn unknown_control_requests_are_answered() {
     assert_eq!(done(&events).1.as_deref(), Some("answered"));
 }
 
-/// A model switch the CLI refused is shown, and not taken as applied: the
-/// next prompt with the same configuration asks again. Refused again the
-/// same way, it is not shown a second time.
 #[tokio::test]
 async fn a_refused_model_switch_is_shown_and_retried() {
     let (controls, steer, _token) = controls("A");
@@ -2492,7 +2306,6 @@ async fn a_refused_model_switch_is_shown_and_retried() {
         )),
         "{events:?}"
     );
-    // The same configuration again: the switch is asked for once more.
     steer.send(switch("third")).await.unwrap();
     drop(steer);
     let rest: Vec<_> = tokio::time::timeout(
@@ -2510,8 +2323,6 @@ async fn a_refused_model_switch_is_shown_and_retried() {
     );
 }
 
-/// What the CLI started (MCP servers, tools) goes with it when it exits on
-/// its own, not only on an interrupt.
 #[tokio::test]
 async fn processes_the_cli_started_end_with_the_run() {
     let dir = tempfile::tempdir().unwrap();
@@ -2529,9 +2340,7 @@ async fn processes_the_cli_started_end_with_the_run() {
         .trim()
         .parse()
         .unwrap();
-    // The stream ends before teardown finishes; give it its grace.
     let deadline = std::time::Instant::now() + Duration::from_secs(8);
-    // SAFETY: signal 0 only probes whether the pid exists.
     while unsafe { libc::kill(pid, 0) } == 0 {
         if std::time::Instant::now() > deadline {
             unsafe { libc::kill(pid, libc::SIGKILL) };
@@ -2541,8 +2350,6 @@ async fn processes_the_cli_started_end_with_the_run() {
     }
 }
 
-/// A result line that will not parse still ends its turn; a lone surrogate
-/// half in a delta is repaired rather than dropped.
 #[tokio::test]
 async fn an_unreadable_result_still_ends_the_turn() {
     let (controls, _steer, _token) = controls("A");
@@ -2569,8 +2376,6 @@ async fn an_unreadable_result_still_ends_the_turn() {
     assert_eq!(done(&events).0, DoneStatus::Completed);
 }
 
-/// Discovery that fails says why: the CLI's exit and its last stderr line,
-/// not a bare "exited before answering".
 #[tokio::test]
 async fn a_failed_discovery_probe_reports_exit_and_stderr() {
     use std::os::unix::fs::PermissionsExt;
@@ -2592,11 +2397,6 @@ async fn a_failed_discovery_probe_reports_exit_and_stderr() {
     assert!(error.contains("settings.json is not valid JSON"), "{error}");
 }
 
-/// The real CLI, resuming a session it has never seen: it refuses, and the
-/// run continues in a fresh session. An invalid key keeps it free — the
-/// fresh session fails its API call and ends errored, which is the point:
-/// it ran. Run with `cargo test -p zeron-harness --test claude -- --ignored
-/// live_unrestorable`.
 #[tokio::test]
 #[ignore = "spawns the real claude CLI"]
 async fn live_unrestorable_session_relaunches_fresh() {
@@ -2604,8 +2404,6 @@ async fn live_unrestorable_session_relaunches_fresh() {
     let mut req = request("Reply PONG");
     req.cwd = config.path().to_string_lossy().into_owned();
     req.resume = Some("11111111-2222-3333-4444-555555555555".into());
-    // No `projects` dir yet: the history can't be checked, so the CLI is
-    // asked to resume and the relaunch path runs.
     req.env.insert(
         "CLAUDE_CONFIG_DIR".into(),
         config.path().join("cfg").to_string_lossy().into_owned(),
@@ -2635,10 +2433,6 @@ async fn live_unrestorable_session_relaunches_fresh() {
 }
 
 
-// ---- warm starts (a new chat's agent launched before its first message) ----
-
-/// What a warm-start test's fake CLI wrote: its log, the pid of each launch,
-/// and the first user line each run was handed.
 struct WarmLog {
     log: tempfile::NamedTempFile,
 }
@@ -2660,7 +2454,6 @@ impl WarmLog {
             .filter_map(|l| l.trim().parse().ok())
             .collect()
     }
-    /// The first user line the (only) run was handed, parsed.
     fn first(&self) -> serde_json::Value {
         let text = std::fs::read_to_string(format!("{}.first", self.path())).unwrap();
         serde_json::from_str(text.lines().next().unwrap()).unwrap()
@@ -2679,7 +2472,6 @@ impl Drop for WarmLog {
 }
 
 fn alive(pid: i32) -> bool {
-    // SAFETY: signal 0 only checks the pid.
     unsafe { libc::kill(pid, 0) == 0 }
 }
 
@@ -2693,7 +2485,6 @@ async fn until(what: &str, mut done: impl FnMut() -> bool) {
     panic!("never: {what}");
 }
 
-/// The run's request with its prompt cleared: what a warm start launches.
 fn early(req: &RunRequest) -> RunRequest {
     let mut early = req.clone();
     early.prompt.clear();
@@ -2716,8 +2507,6 @@ async fn run_warm_to_end(
     .expect("run finished in time")
 }
 
-/// The text of a stream-json user line's message (its text block when the
-/// content is a list).
 fn user_text(line: &serde_json::Value) -> String {
     let content = &line["message"]["content"];
     match content {
@@ -2731,9 +2520,6 @@ fn user_text(line: &serde_json::Value) -> String {
     }
 }
 
-/// A warm start launches the CLI and initializes it, then hands it nothing
-/// until its run: the run's prompt, exactly as typed, goes to that same
-/// process.
 #[tokio::test]
 async fn a_warm_start_waits_for_its_run_and_the_run_uses_it() {
     let log = WarmLog::new();
@@ -2751,9 +2537,6 @@ async fn a_warm_start_waits_for_its_run_and_the_run_uses_it() {
     assert_eq!(user_text(&log.first()), typed, "the message is what was typed");
 }
 
-/// Each launch setting a person can change after the warm start (model,
-/// effort, context window, access, plan, folder, MCP servers, environment):
-/// the run ends the warm process and starts its own, never using it stale.
 #[tokio::test]
 async fn a_warm_start_launched_otherwise_is_never_used() {
     type Change = fn(&mut RunRequest);
@@ -2798,7 +2581,6 @@ async fn a_warm_start_launched_otherwise_is_never_used() {
     }
 }
 
-/// Discarded, the warm process is gone, and a run under its key starts afresh.
 #[tokio::test]
 async fn a_discarded_warm_start_is_ended() {
     let log = WarmLog::new();
@@ -2808,7 +2590,6 @@ async fn a_discarded_warm_start_is_ended() {
     harness.prewarm("chat-y#1", early(&req)).await.expect("prewarms");
     until("the warm launch", || log.pids().len() == 1).await;
     harness.discard_warm("chat-y#1").await;
-    // (Returned once it has ended.)
     assert!(!alive(log.pids()[0]), "ended by the time discard returns");
     assert_eq!(log.read(), "launch\n");
     let (controls, _steer, _token) = controls("A");
@@ -2816,9 +2597,6 @@ async fn a_discarded_warm_start_is_ended() {
     assert_eq!(log.read(), "launch\nlaunch\nprompt\n");
 }
 
-/// A warm start is never ended mid login refresh: while another Claude
-/// process holds the refresh lock in its config dir, the discard waits, its
-/// process alive with stdin open; once the lock is released it ends.
 #[tokio::test]
 async fn a_discard_waits_out_a_login_refresh() {
     let log = WarmLog::new();
@@ -2848,8 +2626,6 @@ async fn a_discard_waits_out_a_login_refresh() {
     assert!(!alive(pid));
 }
 
-/// The CLI updated between the warm start and the message (its release
-/// moved): the run starts the new one.
 #[tokio::test]
 async fn a_warm_start_of_a_replaced_cli_is_not_used() {
     let dir = tempfile::tempdir().unwrap();
@@ -2871,8 +2647,6 @@ async fn a_warm_start_of_a_replaced_cli_is_not_used() {
     assert_eq!(log.read(), "launch\nlaunch\nprompt\n");
 }
 
-/// A warm process that died before its message (killed, crashed): the run
-/// starts afresh and still answers.
 #[tokio::test]
 async fn a_dead_warm_start_is_replaced() {
     let log = WarmLog::new();
@@ -2882,9 +2656,7 @@ async fn a_dead_warm_start_is_replaced() {
     harness.prewarm("chat-d#1", early(&req)).await.expect("prewarms");
     until("the warm launch", || log.pids().len() == 1).await;
     let pid = log.pids()[0];
-    // SAFETY: the fixture's own pid.
     unsafe { libc::kill(pid, libc::SIGKILL) };
-    // (A zombie until the harness reaps it.)
     tokio::time::sleep(Duration::from_millis(300)).await;
     let (controls, _steer, _token) = controls("A");
     let events = run_warm_to_end(&harness, "chat-d#1", req, controls).await;
@@ -2892,8 +2664,6 @@ async fn a_dead_warm_start_is_replaced() {
     assert_eq!(log.read(), "launch\nlaunch\nprompt\n");
 }
 
-/// The engine gone (its harness dropped with it): the warm process ends
-/// with it, never left running.
 #[tokio::test]
 async fn a_warm_start_ends_with_its_engine() {
     let log = WarmLog::new();
@@ -2907,14 +2677,11 @@ async fn a_warm_start_ends_with_its_engine() {
     until("the warm process ends with its engine", || !alive(pid)).await;
 }
 
-/// The first message's images and file mentions reach the warm process with
-/// it: image blocks ahead of the text, the paths in the text.
 #[tokio::test]
 async fn a_warm_start_takes_the_first_message_s_attachments() {
     let log = WarmLog::new();
     let dir = tempfile::tempdir().unwrap();
     let image = dir.path().join("shot.png");
-    // A 1x1 PNG.
     std::fs::write(
         &image,
         [
@@ -2940,7 +2707,6 @@ async fn a_warm_start_takes_the_first_message_s_attachments() {
     assert_eq!(user_text(&first), typed);
 }
 
-/// A steer during the first turn goes to the warm process the run took.
 #[tokio::test]
 async fn a_steer_reaches_a_warm_started_run() {
     let log = WarmLog::new();

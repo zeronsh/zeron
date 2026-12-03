@@ -1,6 +1,3 @@
-//! CursorHarness integration tests against the fake shim in
-//! `tests/fixtures/fake-cursor-shim.sh` (no node/@cursor/sdk involved).
-
 #![cfg(unix)]
 
 use std::path::PathBuf;
@@ -72,7 +69,6 @@ fn controls() -> (RunControls, mpsc::Sender<SteerMessage>, CancellationToken) {
     (controls, steer_tx, token)
 }
 
-/// Collect events until the first Done (the session parks afterwards).
 async fn run_to_first_done(
     harness: &CursorHarness,
     req: RunRequest,
@@ -224,8 +220,6 @@ async fn model_switch_mid_session_sends_catalog_defaults() {
     assert_eq!(statuses.len(), 2);
 }
 
-/// The backend can reject the Max Mode variant its own catalog marks default
-/// (Grok 4.7's 500k, verified live), so such models keep the bare id.
 #[tokio::test]
 async fn max_mode_defaults_are_not_sent() {
     let (controls, _steer, _token) = controls();
@@ -315,7 +309,6 @@ async fn happy_path_maps_shim_frames_and_tags_subagents() {
         exit_code: None,
     }));
 
-    // The task spawn is a parent chip; its interior arrives tagged, never bare.
     assert!(events.iter().any(|e| matches!(
         e,
         AgentEvent::ToolCall { id, call: ToolCall::Unknown { name, .. } }
@@ -343,9 +336,6 @@ async fn happy_path_maps_shim_frames_and_tags_subagents() {
             .any(|e| matches!(e, AgentEvent::ToolCall { id, .. } if id == "s1")),
         "subagent tool leaked into the parent feed: {events:?}"
     );
-    // The task tool's end doubles as the subagent's tagged terminal — the
-    // SDK has no separate frame for it, and without this the chip stays
-    // "running" forever.
     assert!(events.iter().any(|e| matches!(
         e,
         AgentEvent::Subagent { parent_tool_use_id, event }
@@ -500,7 +490,6 @@ async fn shim_crash_mid_run_reports_stderr_tail() {
 #[tokio::test]
 async fn model_discovery_maps_the_live_catalog() {
     let models = harness().models().await.expect("models");
-    // Parameterized Auto first; its bare `default` alias twin skipped.
     assert_eq!(models.len(), 3, "{models:?}");
     assert_eq!(models[0].id, "auto-smart");
     assert_eq!(models[0].label, "Auto");
@@ -515,11 +504,9 @@ async fn model_discovery_maps_the_live_catalog() {
             .collect::<Vec<_>>(),
         vec!["intelligence", "balanced", "cost"]
     );
-    // The default comes from the isDefault variant, not the first value.
     assert_eq!(optimize.default_choice, "balanced");
     assert_eq!(models[1].id, "claude-fable-5");
     assert_eq!(models[1].description.as_deref(), Some("Anthropic frontier"));
-    // A parameter without displayName labels by id; default = first value.
     assert_eq!(models[1].options[0].id, "thinking");
     assert_eq!(models[1].options[0].default_choice, "enabled");
 }
@@ -642,7 +629,6 @@ async fn steering_spam_preserves_every_turn_in_order_and_closes_cleanly() {
         .await
         .unwrap();
         producer.await.unwrap();
-        // Native steering acknowledges every input before starting another turn.
         texts.retain(|text| text != "INITIAL");
         assert_eq!(
             texts,
@@ -716,8 +702,6 @@ async fn mcp_injection_reaches_shim_on_new_and_resumed_runs() {
     }
 }
 
-/// A stop the SDK never settles (its cancel wedged) closes the turn at the
-/// deadline and retires the shim.
 #[tokio::test]
 async fn a_stop_the_shim_never_settles_closes_the_turn_at_its_deadline() {
     use zeron_harness::TurnControl;
@@ -792,7 +776,6 @@ async fn attachments_reach_the_shim_as_image_blocks() {
     assert_eq!(texts, ["steer image"]);
 }
 
-/// Images over the per-image or per-message inline cap ride as path refs only.
 #[tokio::test]
 async fn oversized_attachments_are_not_inlined() {
     let dir = tempfile::tempdir().unwrap();
@@ -818,7 +801,6 @@ async fn oversized_attachments_are_not_inlined() {
     );
 }
 
-/// The shim learns the inline image budget and the silent-send bound.
 #[tokio::test]
 async fn the_run_frame_carries_the_send_bounds() {
     let (controls, _steer, _token) = controls();

@@ -1,9 +1,3 @@
--- Typing into the command palette over a root whose items are made fresh
--- each call (ui/command_palette_order_fixture.luau): narrowing a search
--- keeps hits of the previous list, which hold no place in the new one. The
--- build must not error, and the hits keep a sensible order (commands and
--- sessions both listed, none lost).
-
 test("typing and narrowing over a fresh item list does not error", function()
 	local app = mount("command_palette_order_fixture.luau")
 	app:resize(900, 600)

@@ -1,14 +1,3 @@
-/**
- * WorkOS AuthKit browser authentication and Cloudflare-side authorization
- * (`ADMIN_ACCESS`) for the admin dashboard (`admin.zeron.sh`).
- *
- * Permissions live entirely on Cloudflare: `ADMIN_ACCESS` (a Worker secret or
- * var) holds a comma/space-separated allowlist of WorkOS user ids (`user_…`),
- * emails (`alice@zeron.sh`), email domains (`@zeron.sh`), and/or WorkOS org
- * ids (`org_…`). Access is re-checked against live `env.ADMIN_ACCESS` on
- * every API request, so revoking an account takes effect immediately without
- * redeploying.
- */
 import type { Env } from "./env";
 import { exchange, listOrgs, WorkOsAuthFailed } from "./workos";
 
@@ -142,19 +131,15 @@ const formatCookie = (name: string, value: string, url: URL, maxAgeSeconds: numb
 
 const clearCookie = (name: string, url: URL): string => formatCookie(name, "", url, 0);
 
-/** Parse `ADMIN_ACCESS` into normalized entries. */
 export const parseAdminAccess = (raw: string | undefined): string[] =>
   (raw ?? "")
     .split(/[\s,]+/)
     .map((s) => s.trim())
     .filter(Boolean);
 
-/** Whether `ADMIN_ACCESS` references any WorkOS organization ids (`org_…`). */
 export const adminAccessUsesOrgs = (raw: string | undefined): boolean =>
   parseAdminAccess(raw).some((entry) => entry.startsWith("org_"));
 
-/** Evaluate whether a signed-in WorkOS identity is permitted by `ADMIN_ACCESS`.
- * Fail-closed when `ADMIN_ACCESS` is unset outside `AUTH_MODE=dev`. */
 export const isAdminAllowed = (
   env: Pick<Env, "ADMIN_ACCESS" | "AUTH_MODE">,
   identity: { readonly userId: string; readonly email: string; readonly orgIds?: readonly string[] }
@@ -175,8 +160,6 @@ export const isAdminAllowed = (
   return false;
 };
 
-/** Verify either a WorkOS admin session cookie (with live `ADMIN_ACCESS` check)
- * or an operator `ADMIN_TOKEN` bearer. */
 export const resolveAdminAuth = async (
   request: Request,
   env: Env,
@@ -217,7 +200,6 @@ export const resolveAdminAuth = async (
   };
 };
 
-/** Defense-in-depth CSRF check for cookie-authenticated mutations. */
 export const checkAdminCsrf = (request: Request, url: URL, actor: AdminActor): boolean => {
   if (actor.via === "token") return true;
   if (request.method === "GET" || request.method === "HEAD") return true;
@@ -266,7 +248,6 @@ const errorPage = (title: string, detail: string, status: number, extraHtml = ""
   return new Response(body, { status, headers: h });
 };
 
-/** Handle `/auth/login`, `/auth/callback`, `/auth/logout`, and `/api/me` on the admin host. */
 export const handleAdminAuthRoute = async (
   request: Request,
   env: Env,
@@ -279,7 +260,6 @@ export const handleAdminAuthRoute = async (
       return errorPage("Admin auth not configured", "Set WORKOS_API_KEY and ADMIN_ACCESS on the Cloudflare Worker.", 503);
     }
 
-    // Local dev convenience when AUTH_MODE=dev and WORKOS_API_KEY is unset.
     if (env.AUTH_MODE === "dev" && !env.WORKOS_API_KEY) {
       const email = url.searchParams.get("email")?.trim() || "dev@zeron.sh";
       const userId = url.searchParams.get("userId")?.trim() || "user_dev_admin";

@@ -1,18 +1,9 @@
-//! The sidebar's labels fade out at their end where they don't fit, never
-//! cut (ds/fade_text): mounted headless on ui/shell_fixture.luau, with a
-//! section of yours named longer than the sidebar is wide. Every text the
-//! sidebar shows that runs past the box clipping it has a fade at that
-//! box's right edge, and a label that fits has none. (A section's title was
-//! plain text: cut mid-letter at the row's end.)
-
 use zgx::scene::NodeKind;
 use zgx_script::{ScriptHost, testing::TestApp};
 
 const LONG: &str = "Everything to read again before the release goes out on Friday";
 
 fn mount() -> TestApp {
-    // (This checkout's `ui/`, or `ZERON_ZGX_TEST_UI`'s: another copy, to see
-    // the test fail on code from before a fix.)
     let ui = std::env::var_os("ZERON_ZGX_TEST_UI")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("ui"));
@@ -23,8 +14,6 @@ fn mount() -> TestApp {
     app
 }
 
-/// Each text shown in the sidebar: its words, whether it runs past the box
-/// clipping it, and whether that box fades its right edge.
 fn labels(app: &mut TestApp) -> Vec<(String, bool, bool)> {
     let sidebar = app.find("shell-sidebar").expect("the sidebar");
     let scene = app.ui.scene.borrow();
@@ -46,7 +35,6 @@ fn labels(app: &mut TestApp) -> Vec<(String, bool, bool)> {
             continue;
         };
         let (t, c) = (scene.bounds(n), scene.bounds(clip));
-        // (Off the clip altogether, a row scrolled away: not a label cut.)
         if t.x >= c.x + c.width || t.y >= c.y + c.height || t.y + t.height <= c.y {
             continue;
         }
@@ -85,7 +73,6 @@ fn a_sidebar_label_that_does_not_fit_fades_at_its_end() {
     }
 }
 
-/// The words of a node's subtree, and where they start.
 fn words_x(app: &mut TestApp, id: &str) -> f32 {
     let root = app.find(id).unwrap_or_else(|| panic!("{id} shows"));
     let scene = app.ui.scene.borrow();
@@ -101,9 +88,6 @@ fn words_x(app: &mut TestApp, id: &str) -> f32 {
     panic!("{id} says nothing")
 }
 
-/// Under Star on GitHub, the connection line's words start where the
-/// banner's do, whichever glyph leads them (they stood 5 to the left after
-/// the offline dot, on them after the reconnecting ring).
 #[test]
 fn the_foot_s_words_share_one_edge() {
     for state in [

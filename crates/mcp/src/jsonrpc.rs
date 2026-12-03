@@ -1,17 +1,3 @@
-//! MCP stdio transport: newline-delimited JSON-RPC 2.0 on stdin/stdout.
-//!
-//! Requests are handled concurrently (a `wait_for_turn` may block for
-//! minutes while the client keeps pinging); responses are serialized through
-//! one writer task so frames never interleave. The one notification the server
-//! sends on its own, `notifications/tools/list_changed` (when the engine's
-//! plugin tools change), goes through the same writer.
-//!
-//! The server must outlive anything its client sends: a client never restarts
-//! a stdio server that exits (its agent loses the tools for the session), so
-//! a bad line is skipped, never fatal, and a reply too big for the client to
-//! read is cut down rather than sent whole. A long call reports progress, as
-//! clients abort a call that goes quiet; `notifications/cancelled` stops one.
-
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -22,18 +8,9 @@ use tokio::sync::mpsc;
 
 use crate::tools::Tools;
 
-/// Protocol revisions this server knows. The client's requested revision
-/// is echoed when it is one of these; otherwise the newest is offered and
-/// the client decides whether to continue (per the MCP handshake rules).
 const PROTOCOL_VERSIONS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
 const LATEST_PROTOCOL: &str = "2025-06-18";
 
-/// What every agent Zeron launches reads on every request (Claude Code puts
-/// a server's instructions in its context whole, while its tools load only
-/// when searched for), so it says only what the agent needs to reach for a
-/// tool. How to use one is in that tool's own description: chat kinds,
-/// hosts, Cloud and the one-level rule in `create_chat`, the visual API and
-/// its style in `show_visual`.
 const INSTRUCTIONS: &str = "\
 Zeron runs coding agents in chats, each on a device and optionally in a project there. \
 These tools find devices, projects, harnesses, models and chats; create chats to delegate \
@@ -48,15 +25,10 @@ Where `show_visual` is offered and a chart, table, diagram, dashboard, or 3D vie
 more than prose, show one with it before your final reply, and don't restate it there. Show \
 an image file with `show_image`.";
 
-/// Appended to [`INSTRUCTIONS`] where the agent is offered
-/// `wait_on_background` ([`zeron_proto::McpServer::WAITS_ON_BACKGROUND_ENV`]).
-/// (Claude Code also gets the longer note in its system prompt.)
 const WAITS_ON_BACKGROUND: &str = "\n\n\
 Before ending a turn while background work you'll come back to is still running (tests, a \
 build), call `wait_on_background` with its task id; never for a dev server or a watcher.";
 
-/// How [`INSTRUCTIONS`] says to work in parallel; what takes its place where
-/// the host runs delegated work in the background ([`crate::Delegation`]).
 const PARALLEL: &str = "For parallel work, start every chat before waiting on any: `create_chats` or `send_messages` \
 (or `wait: false`, then `wait_for_turn`).";
 const DELEGATES: &str = "Work you delegate runs in the background: put a whole task in `create_chat`'s (or, for several \
@@ -67,16 +39,10 @@ there is no other way.";
 const DELEGATE: &str = "Another chat delegated this work to you: your final reply goes back to it as your result, by \
 itself, so make that reply complete, and don't message the other chat to report. Ask a question only if you can't go on.";
 
-/// Appended to [`INSTRUCTIONS`] when the host launched the agent without its
-/// own subagent tools ([`zeron_proto::McpServer::SIDE_CHATS_ONLY_ENV`]).
 const SIDE_CHATS_ONLY: &str = "\n\n\
 Your own subagent tools are turned off in Zeron's settings: where you would start a \
 subagent, delegate through Zeron chats instead, with `create_chats` (or `create_chat`).";
 
-/// Compact developer/system instructions for CLI-first Zeron runs (or
-/// sandboxed Codex runs using the 2-tool compact MCP bridge).
-///
-/// Kept around ~150 tokens instead of injecting 58 tool schemas (~12,000+ tokens).
 pub fn cli_instructions(
     waits: bool,
     side_chats_only: bool,
@@ -149,8 +115,6 @@ pub fn cli_instructions(
     out
 }
 
-/// Instructions for MCP `initialize` / `server/discover`: compact bridge
-/// instructions when `compact_bridge` is set, else full MCP instructions.
 pub(crate) fn instructions_for_mode(
     waits: bool,
     side_chats_only: bool,
@@ -176,10 +140,6 @@ pub(crate) fn instructions_for_mode(
     }
 }
 
-/// What `initialize` tells the agent: with when to say it waits where it's
-/// offered `wait_on_background`, the side-chat rule when its host turned
-/// the agent's own subagents off, and the compact external MCP CLI + fallback
-/// discovery note whenever external MCP servers are connected.
 pub(crate) fn instructions(
     waits: bool,
     side_chats_only: bool,
@@ -216,28 +176,16 @@ pub(crate) fn instructions(
     format!("{base}{waits}{side_chats}{external}").into()
 }
 
-/// How often a call still running reports progress. Clients abort a call
-/// that sends nothing for long enough (Claude Code: 30 minutes); a Zeron
-/// wait may run an hour.
 const PROGRESS_EVERY: Duration = Duration::from_secs(30);
 
-/// The largest reply this server writes. Claude Code drops its stdio
-/// connection, for good, on a message past 16 MiB.
 const MAX_REPLY_BYTES: usize = 8 * 1024 * 1024;
-/// Maximum serialized byte length accepted for a JSON-RPC `id` at ingress so
-/// error/omission replies can never exceed [`MAX_REPLY_BYTES`] because of an
-/// oversized client-supplied request identifier.
 pub(crate) const MAX_JSONRPC_ID_BYTES: usize = 1024;
 
-/// Validate a JSON-RPC 2.0 request `id` at ingress: must be `null`, a JSON
-/// number, or a string whose serialized representation fits within
-/// [`MAX_JSONRPC_ID_BYTES`].
 pub(crate) fn validate_jsonrpc_id(id: &Value) -> bool {
     matches!(id, Value::Null | Value::Number(_) | Value::String(_))
         && serde_json::to_vec(id).is_ok_and(|bytes| bytes.len() <= MAX_JSONRPC_ID_BYTES)
 }
 
-/// Requests in flight, by id, so `notifications/cancelled` can stop one.
 type InFlight = Arc<Mutex<HashMap<String, tokio::task::AbortHandle>>>;
 
 const PARSE_ERROR: i64 = -32700;
@@ -245,7 +193,6 @@ const INVALID_REQUEST: i64 = -32600;
 const METHOD_NOT_FOUND: i64 = -32601;
 const INVALID_PARAMS: i64 = -32602;
 
-/// Serve MCP on this process's stdin/stdout until stdin closes.
 pub async fn serve_stdio(tools: Arc<Tools>) -> anyhow::Result<()> {
     let (out_tx, mut out_rx) = mpsc::channel::<String>(64);
     let list_watch = spawn_tool_list_watch(tools.clone(), out_tx.clone());
@@ -267,7 +214,7 @@ pub async fn serve_stdio(tools: Arc<Tools>) -> anyhow::Result<()> {
     loop {
         buf.clear();
         match stdin.read_until(b'\n', &mut buf).await {
-            Ok(0) => break, // the client closed stdin: we're done
+            Ok(0) => break,
             Ok(_) => {}
             Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(err) => {
@@ -275,8 +222,6 @@ pub async fn serve_stdio(tools: Arc<Tools>) -> anyhow::Result<()> {
                 break;
             }
         }
-        // A line that isn't UTF-8 fails to parse below, and is answered as
-        // such, rather than ending the server.
         let line = String::from_utf8_lossy(&buf);
         let line = line.trim();
         if line.is_empty() {
@@ -299,7 +244,6 @@ pub async fn serve_stdio(tools: Arc<Tools>) -> anyhow::Result<()> {
         };
         let _ = out_tx.send(response.to_string()).await;
     }
-    // The watch holds a writer handle: stop it so the writer can drain.
     list_watch.abort();
     let _ = list_watch.await;
     drop(out_tx);
@@ -307,13 +251,10 @@ pub async fn serve_stdio(tools: Arc<Tools>) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The notification a client re-lists its tools on.
 fn list_changed_notification() -> Value {
     json!({ "jsonrpc": "2.0", "method": "notifications/tools/list_changed" })
 }
 
-/// Follow the engine's plugin tools and write `notifications/tools/list_changed`
-/// to `out` (the shared writer) whenever their names change.
 fn spawn_tool_list_watch(
     tools: Arc<Tools>,
     out: mpsc::Sender<String>,
@@ -336,8 +277,6 @@ fn spawn_tool_list_watch(
     })
 }
 
-/// Classify one inbound message. Requests are answered asynchronously via
-/// `out`; an immediate `Some` is a synchronous error reply.
 fn route(
     tools: &Arc<Tools>,
     message: Value,
@@ -375,8 +314,6 @@ fn route(
                 .cloned();
             let registry = in_flight.clone();
             let done_key = key.clone();
-            // Held across the spawn, so a request that finishes at once
-            // can't remove its entry before it is made.
             let mut requests = lock(in_flight);
             let task = tokio::spawn(async move {
                 let progress = token.map(|token| spawn_progress(token, out.clone()));
@@ -391,8 +328,6 @@ fn route(
             None
         }
         (None, Some(method)) if method == "notifications/cancelled" => {
-            // The client gave up on a request: stop it (a wait holding a
-            // subscription to the engine releases it) and send nothing back.
             let key = params.get("requestId").map(Value::to_string);
             if let Some(task) = key.and_then(|key| lock(in_flight).remove(&key)) {
                 task.abort();
@@ -403,7 +338,6 @@ fn route(
             tracing::debug!(method, "mcp: notification");
             None
         }
-        // A response to a server-initiated request: we never send any.
         (Some(_), None) => None,
         (None, None) => Some(error_response(
             Value::Null,
@@ -413,15 +347,10 @@ fn route(
     }
 }
 
-/// Answer one request. Public for tests and for embedding the dispatcher
-/// behind another transport.
 pub async fn handle_request(tools: &Tools, id: Value, method: &str, params: Value) -> Value {
     handle_request_with_options(tools, id, method, params, false).await
 }
 
-/// Answer one request; when `full_tool_list` is true (e.g. CLI requests
-/// carrying `X-Zeron-Cli: 1`), `tools/list` returns the full Zeron tool
-/// catalog even if the grant uses `compact_bridge`.
 pub async fn handle_request_with_options(
     tools: &Tools,
     id: Value,
@@ -517,8 +446,6 @@ pub(crate) async fn handle_request_with_context(
                 ),
             }
         }
-        // Optional capabilities we do not advertise; answer empty rather
-        // than erroring so permissive clients do not log noise.
         "resources/list" => ok_response(id, json!({ "resources": [] })),
         "prompts/list" => ok_response(id, json!({ "prompts": [] })),
         other => error_response(id, METHOD_NOT_FOUND, &format!("unknown method: {other}")),
@@ -529,7 +456,6 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// Report progress on token `token` every [`PROGRESS_EVERY`] until aborted.
 fn spawn_progress(token: Value, out: mpsc::Sender<String>) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut beat = 0u64;
@@ -548,11 +474,6 @@ fn spawn_progress(token: Value, out: mpsc::Sender<String>) -> tokio::task::JoinH
     })
 }
 
-/// `response`, cut down to [`MAX_REPLY_BYTES`] when it is bigger:
-/// drops `structuredContent` first (preserving native media blocks if they
-/// fit), then truncates oversized text blocks without flattening image/audio
-/// blocks into text, and finally verifies the encoded JSON envelope fits
-/// strictly within [`MAX_REPLY_BYTES`].
 pub(crate) fn cap_reply(mut response: Value) -> Value {
     let encoded_len = |v: &Value| serde_json::to_vec(v).map(|b| b.len()).unwrap_or(usize::MAX);
     if encoded_len(&response) <= MAX_REPLY_BYTES {
@@ -563,8 +484,6 @@ pub(crate) fn cap_reply(mut response: Value) -> Value {
         .and_then(|r| r.get("isError"))
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    // Dropping the redundant `structuredContent` often halves the payload while
-    // preserving native `content` blocks (including image/audio/resource).
     if let Some(result_obj) = response.get_mut("result").and_then(Value::as_object_mut) {
         result_obj.remove("structuredContent");
     }
@@ -572,8 +491,6 @@ pub(crate) fn cap_reply(mut response: Value) -> Value {
         return response;
     }
     if let Some(result_obj) = response.get_mut("result").and_then(Value::as_object_mut) {
-        // Preserve non-text media blocks when they fit individually; trim text blocks
-        // to fit within budget.
         if let Some(blocks) = result_obj.get_mut("content").and_then(Value::as_array_mut) {
             let mut kept = Vec::with_capacity(blocks.len());
             let mut budget = MAX_REPLY_BYTES.saturating_sub(2048);
@@ -621,9 +538,6 @@ pub(crate) fn cap_reply(mut response: Value) -> Value {
             result_obj.insert("isError".into(), Value::Bool(is_error));
         }
     }
-    // Final guarantee: measure the actual encoded JSON-RPC envelope. Large
-    // sibling metadata fields or many small blocks can still push the envelope
-    // over `MAX_REPLY_BYTES`; replace with a small valid omission notice.
     if encoded_len(&response) > MAX_REPLY_BYTES {
         if let Some(obj) = response.as_object_mut() {
             if obj.contains_key("result") {
@@ -649,9 +563,6 @@ pub(crate) fn cap_reply(mut response: Value) -> Value {
             }
         }
     }
-    // Re-measure after fallback replacement: if an oversized/unrepresentable
-    // `id` (or unexpected extra top-level keys) still pushes the serialized
-    // envelope over `MAX_REPLY_BYTES`, return a bounded invalid-request reply.
     if encoded_len(&response) > MAX_REPLY_BYTES {
         return error_response(
             Value::Null,
@@ -662,7 +573,6 @@ pub(crate) fn cap_reply(mut response: Value) -> Value {
     response
 }
 
-/// `structuredContent` must be an object; arrays and scalars are wrapped.
 fn wrap_structured(value: Value) -> Value {
     if value.is_object() {
         value
@@ -700,7 +610,6 @@ mod tests {
     use std::time::Duration;
     use zeron_rpc::{RpcError, RpcReply, RpcService, memory_client, methods};
 
-    /// An engine whose plugin tools go from one to two, then stay.
     struct Watching;
 
     #[async_trait]
@@ -809,8 +718,6 @@ mod tests {
         assert!(cut["result"].get("structuredContent").is_none());
         assert!(cut["result"]["content"][0]["text"].as_str().unwrap().ends_with("`offset`.)"));
 
-        // Oversized metadata on result or extra fields on a text block must
-        // STILL respect the final 8 MiB serialized envelope cap and preserve isError.
         let giant_meta = "x".repeat(MAX_REPLY_BYTES + 4096);
         let with_meta = ok_response(
             json!(3),
@@ -826,8 +733,6 @@ mod tests {
         assert_eq!(cut_meta["result"]["isError"], true);
         assert!(cut_meta["result"]["content"][0]["text"].as_str().is_some());
 
-        // Oversized JSON-RPC ID must be rejected at ingress AND never push the
-        // final fallback envelope past `MAX_REPLY_BYTES`.
         let giant_id = Value::String("i".repeat(MAX_REPLY_BYTES + 1024));
         assert!(!validate_jsonrpc_id(&giant_id));
         assert!(!validate_jsonrpc_id(&json!({ "nested": "object" })));

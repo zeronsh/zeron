@@ -1,24 +1,3 @@
-//! Meta's Muse Code agent, driven natively over the Muse Session Protocol
-//! (MSP): `muse serve` speaking newline-delimited JSON-RPC 2.0 on stdio —
-//! the protocol Muse's own SDK drives, with no adapter in between.
-//!
-//! - One host process per Zeron runtime, one session in it ([`session`]).
-//!   The session is resumed by id on the next runtime; one the host no
-//!   longer has starts fresh with a visible notice.
-//! - Turns end on the host's `turn/completed`, including the turns Muse
-//!   starts itself when background subagents finish, so the turn end is
-//!   deterministic. Steers ride `turn/start` with `ifBusy: "steer"`, a stop
-//!   is `turn/interrupt` and leaves the host (and its background agents)
-//!   running.
-//! - The model catalog and title generation run on a separate read-only
-//!   host (`--disable-shell --disable-write --no-session-log`).
-//! - Full access is `allowAll` with the `:unrestricted` profile outside the
-//!   sandbox; supervised is `promptUnmatched` with `:ask-me` in it, each
-//!   approval asked of the person. Either way every stage of a staged
-//!   approval (`a && b` is two) is answered: Muse does not carry `allowAll`
-//!   to workflow children, and each stage waits on its own decision.
-//! - The host's environment drops an inherited `META_API_KEY` (so the
-//!   user's own Muse login is used) and turns off Muse's self-update.
 pub mod account;
 mod catalog;
 mod host;
@@ -40,8 +19,6 @@ use zeron_proto::{
 use crate::{Harness, HarnessError, RunControls};
 use host::{Host, Mode};
 
-/// The Muse Code harness. Construct with [`MuseHarness::new`]; tests point it
-/// at a fake CLI with [`MuseHarness::with_executable`].
 pub struct MuseHarness {
     executable: Option<PathBuf>,
     models_cache: crate::catalog::Catalog,
@@ -65,14 +42,11 @@ impl MuseHarness {
         Self::default()
     }
 
-    /// Use a fixed CLI binary instead of PATH/known-location resolution.
     pub fn with_executable(mut self, path: impl Into<PathBuf>) -> Self {
         self.executable = Some(path.into());
         self
     }
 
-    /// Tune how long a teardown waits for Muse to confirm the stop, and the
-    /// SIGTERM→SIGKILL grace after it.
     pub fn with_graces(mut self, interrupt: Duration, kill: Duration) -> Self {
         self.interrupt_grace = interrupt;
         self.kill_grace = kill;
@@ -105,11 +79,9 @@ impl MuseHarness {
         })
     }
 
-    /// `model/list` from a short-lived read-only host.
     async fn discover_models(&self) -> Result<Vec<Model>, HarnessError> {
         let exe = self.resolve_executable()?;
         let cwd = std::env::current_dir()?;
-        // (A Cloud machine's Meta key: crate::catalog_env.)
         let env = crate::catalog_env::get(HarnessId::Muse);
         let mut host = Host::spawn(&exe, &cwd, Mode::ReadOnly, &env)?;
         let grace = self.kill_grace;
@@ -157,7 +129,6 @@ impl MuseHarness {
         let interrupt_grace = self.interrupt_grace;
         tokio::spawn(async move {
             let mut runner = session::Runner::new(host, tx, request, read_only);
-            // The lease lives through shutdown even if the consumer drops its stream.
             let RunControls {
                 realtime: _,
                 execution_lease: _lease,
@@ -176,10 +147,6 @@ impl MuseHarness {
                 _ = consumer.closed() => Ok(()),
             };
             if let Err(error) = result {
-                // The first symptom of a crash is usually the pipe's ("Muse
-                // stdout closed"), racing the exit itself: give the exit and
-                // the stderr tail a moment so the message names the crash (as
-                // the Pi driver does).
                 let status =
                     tokio::time::timeout(Duration::from_millis(250), runner.host.child.wait())
                         .await
@@ -207,7 +174,6 @@ impl Harness for MuseHarness {
     fn id(&self) -> HarnessId {
         HarnessId::Muse
     }
-    /// It starts a wake turn of its own when a background subagent ends.
     fn wakes_on_background(&self) -> bool {
         true
     }
@@ -217,16 +183,12 @@ impl Harness for MuseHarness {
     fn supports_steering(&self) -> bool {
         true
     }
-    /// `turn/steer` lands at the running turn's next model step.
     fn steering_mode(&self) -> SteeringMode {
         SteeringMode::StepBoundary
     }
-    /// Tiers are per model (`model/list` variants).
     fn reasoning_levels(&self) -> &[ReasoningLevel] {
         &[]
     }
-    /// Supervised asks for what Muse's policy does not already allow; full
-    /// access is `allowAll` outside the sandbox. Muse has no plan mode.
     fn access_modes(&self) -> &[AccessMode] {
         &[AccessMode::Supervised, AccessMode::FullAccess]
     }
@@ -242,8 +204,6 @@ impl Harness for MuseHarness {
     fn stops_turn_in_place(&self) -> bool {
         true
     }
-    /// The launch reads the sandbox and approval posture; the model moves
-    /// with `session/setModel` and the effort rides each turn.
     fn same_runtime(&self, live: &RunRequest, next: &RunRequest) -> bool {
         live.model == next.model
             && live.reasoning == next.reasoning
@@ -286,8 +246,6 @@ impl Harness for MuseHarness {
             options: vec![],
         }]
     }
-    /// A read-only session (no shell, no writes, approvals denied) asked
-    /// for the title as quoted data.
     async fn run_title(
         &self,
         mut request: RunRequest,
@@ -306,7 +264,6 @@ impl Harness for MuseHarness {
     }
 }
 
-/// Whether `request` runs without asking: allow everything, unsandboxed.
 pub(super) fn full_access(request: &RunRequest) -> bool {
     request.auto_approve || request.access.is_full_access()
 }

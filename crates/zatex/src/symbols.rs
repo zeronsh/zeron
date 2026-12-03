@@ -1,12 +1,8 @@
-//! Command tables: symbol commands, delimiters, accents and named operators.
-
 use crate::ast::Class;
 
-/// A symbol command's code point and atom class.
 pub(crate) fn symbol(name: &str) -> Option<(char, Class)> {
     use Class::*;
     Some(match name {
-        // Greek (letters are Ord; the alphabet picks italic/upright).
         "alpha" => ('α', Ord),
         "beta" => ('β', Ord),
         "gamma" => ('γ', Ord),
@@ -50,7 +46,6 @@ pub(crate) fn symbol(name: &str) -> Option<(char, Class)> {
         "Phi" => ('Φ', Ord),
         "Psi" => ('Ψ', Ord),
         "Omega" => ('Ω', Ord),
-        // Ordinary symbols.
         "infty" => ('∞', Ord),
         "partial" => ('∂', Ord),
         "nabla" => ('∇', Ord),
@@ -109,7 +104,6 @@ pub(crate) fn symbol(name: &str) -> Option<(char, Class)> {
         "rbrace" | "}" => ('}', Close),
         "|" | "Vert" => ('‖', Ord),
         "vert" => ('|', Ord),
-        // Binary operators.
         "pm" => ('±', Bin),
         "mp" => ('∓', Bin),
         "times" => ('×', Bin),
@@ -148,7 +142,6 @@ pub(crate) fn symbol(name: &str) -> Option<(char, Class)> {
         "boxminus" => ('⊟', Bin),
         "boxtimes" => ('⊠', Bin),
         "dotplus" => ('∔', Bin),
-        // Relations.
         "le" | "leq" => ('≤', Rel),
         "ge" | "geq" => ('≥', Rel),
         "ne" | "neq" => ('≠', Rel),
@@ -244,7 +237,6 @@ pub(crate) fn symbol(name: &str) -> Option<(char, Class)> {
         "leadsto" | "rightsquigarrow" => ('⇝', Rel),
         "therefore" => ('∴', Rel),
         "because" => ('∵', Rel),
-        // Punctuation-ish.
         "lbrack" => ('[', Open),
         "rbrack" => (']', Close),
         "langle" => ('⟨', Open),
@@ -263,7 +255,6 @@ pub(crate) fn symbol(name: &str) -> Option<(char, Class)> {
     })
 }
 
-/// Large operators: (code point, takes limits in display style).
 pub(crate) fn large_op(name: &str) -> Option<(char, bool)> {
     Some(match name {
         "sum" => ('∑', true),
@@ -288,7 +279,6 @@ pub(crate) fn large_op(name: &str) -> Option<(char, bool)> {
     })
 }
 
-/// Named operators: (text, takes limits in display style).
 pub(crate) fn named_op(name: &str) -> Option<(&'static str, bool)> {
     Some(match name {
         "arcsin" => ("arcsin", false),
@@ -329,7 +319,6 @@ pub(crate) fn named_op(name: &str) -> Option<(&'static str, bool)> {
     })
 }
 
-/// Accents: (code point, stretches to the base's width).
 pub(crate) fn accent(name: &str) -> Option<(char, bool)> {
     Some(match name {
         "hat" => ('\u{302}', false),
@@ -354,8 +343,6 @@ pub(crate) fn accent(name: &str) -> Option<(char, bool)> {
     })
 }
 
-/// Delimiter names usable after `\left`, `\right`, `\big`, …; `None` is the
-/// null delimiter `.`.
 pub(crate) fn delimiter_command(name: &str) -> Option<Option<char>> {
     Some(Some(match name {
         "{" | "lbrace" => '{',
@@ -394,7 +381,6 @@ pub(crate) fn delimiter_char(ch: char) -> Option<Option<char>> {
     })
 }
 
-/// Class of a literal character typed in math mode.
 pub(crate) fn char_class(ch: char) -> (char, Class) {
     use Class::*;
     match ch {
@@ -409,7 +395,6 @@ pub(crate) fn char_class(ch: char) -> (char, Class) {
     }
 }
 
-/// Unicode math typed directly (`≤`, `→`, `×`): classify like its command.
 fn reverse_class(ch: char) -> Option<Class> {
     use Class::*;
     Some(match ch {

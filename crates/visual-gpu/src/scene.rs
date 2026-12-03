@@ -1,21 +1,3 @@
-//! `ui.scene` on the GPU: physically based shading, soft shadows, glass that
-//! refracts and splits light, and bloom, rendered offscreen and read back.
-//!
-//! Passes, per frame:
-//! 1. shadow: the key light's depth over the geometry (orthographic);
-//! 2. main: the environment map behind everything, when the scene asks for
-//!    it; opaque surfaces (textured or not) into a multisampled HDR target
-//!    with depth (GGX specular, sky/ground ambient, key light with PCF
-//!    shadows, a fill light, glow); other see-through surfaces blended over
-//!    them unbent, far to near; sprites (flares, glints) adding their light
-//!    behind nearer surfaces; then lines and points unlit; resolved;
-//! 3. glass: transmissive surfaces over that, refracting the resolved image
-//!    (see-through surfaces and sprites behind it included) per color
-//!    channel (dispersion) under a Fresnel reflection;
-//! 4. bloom: bright parts downsampled and blurred;
-//! 5. composite: bloom added, a fine depth-edge outline, tonemapped to sRGB
-//!    straight alpha, transparent wherever nothing was drawn.
-
 use wgpu::util::DeviceExt;
 use zeron_visual::{Camera, CameraFrame, Color, Scene, V3};
 
@@ -32,16 +14,10 @@ const SHADOW_SIZE: u32 = 2048;
 struct Vertex {
     pos: [f32; 3],
     normal: [f32; 3],
-    /// The face's own normal, for culling closed solids.
     face: [f32; 3],
-    /// Linear color, straight alpha.
     color: [f32; 4],
-    /// Roughness, metalness, glow, glass.
     mat: [f32; 4],
-    /// Ior, dispersion, two-sided, kind (0 surface, 1 line, 2 point disc,
-    /// 3 sprite).
     opt: [f32; 4],
-    /// A surface's texture coordinates; a disc's or sprite's in -1..1.
     uv: [f32; 2],
 }
 
@@ -66,33 +42,25 @@ struct Globals {
     view_proj: [[f32; 4]; 4],
     light_view_proj: [[f32; 4]; 4],
     eye: [f32; 4],
-    /// Toward the key light.
     light: [f32; 4],
     sky: [f32; 4],
     ground: [f32; 4],
-    /// Width, height, 1/width, 1/height (device pixels).
     viewport: [f32; 4],
-    /// Near, far, the geometry's radius, unused.
     depth: [f32; 4],
-    /// The camera's right, up, and forward, for screen-space refraction.
     right: [f32; 4],
     up: [f32; 4],
     forward: [f32; 4],
-    /// The environment map: intensity, present, drawn behind, mip levels.
     env: [f32; 4],
-    /// The projection's x and y scale, to turn screen points into rays.
     lens: [f32; 4],
 }
 
 fn bytes<T>(value: &T) -> &[u8] {
-    // SAFETY: plain-old-data `repr(C)` structs of `f32`s.
     unsafe {
         std::slice::from_raw_parts((value as *const T).cast::<u8>(), std::mem::size_of::<T>())
     }
 }
 
 fn slice_bytes<T>(values: &[T]) -> &[u8] {
-    // SAFETY: as above, for a slice.
     unsafe {
         std::slice::from_raw_parts(values.as_ptr().cast::<u8>(), std::mem::size_of_val(values))
     }
@@ -115,9 +83,7 @@ pub(crate) struct Pipelines {
     composite: wgpu::RenderPipeline,
     linear: wgpu::Sampler,
     shadow_sampler: wgpu::Sampler,
-    /// Textures repeat and filter across mips, anisotropically.
     material_sampler: wgpu::Sampler,
-    /// Equirectangular: wraps around, clamps at the poles.
     env_sampler: wgpu::Sampler,
     white: wgpu::TextureView,
 }
@@ -635,7 +601,6 @@ impl Pipelines {
             None,
             depth(true, Default::default()),
         );
-        // Drawn far to near, so it tests depth but doesn't write it.
         let translucent = surface_pipeline(
             "scene translucent",
             &surface,
@@ -846,7 +811,6 @@ fn linear(rgba: [f32; 4]) -> [f32; 4] {
     ]
 }
 
-/// Rows of a matrix into WGSL's column-major layout.
 fn columns(rows: [[f32; 4]; 4]) -> [[f32; 4]; 4] {
     let mut cols = [[0.0; 4]; 4];
     for (i, row) in rows.iter().enumerate() {
@@ -857,19 +821,14 @@ fn columns(rows: [[f32; 4]; 4]) -> [[f32; 4]; 4] {
     cols
 }
 
-/// The world-space key light, from above and to the side, so shadows fall
-/// toward the viewer's default angle and ground the geometry.
 const KEY_LIGHT: V3 = [-0.45, 0.85, 0.35];
 
-/// A run of vertices drawn with one texture (`None`: untextured).
 #[derive(Debug, Clone, PartialEq)]
 struct Batch {
     texture: Option<u32>,
     range: std::ops::Range<u32>,
 }
 
-/// Append `vertices` to `out`, as part of the last batch when it shares
-/// the texture.
 fn push_batch(
     out: &mut Vec<Vertex>,
     batches: &mut Vec<Batch>,
@@ -889,14 +848,11 @@ fn push_batch(
 }
 
 struct Geometry {
-    /// Opaque surfaces; the first `shadowed` vertices cast shadows (glowing
-    /// surfaces, which are lights, come after and don't).
     opaque: Vec<Vertex>,
     opaque_batches: Vec<Batch>,
     shadowed: usize,
     glass: Vec<Vertex>,
     glass_batches: Vec<Batch>,
-    /// See-through surfaces that aren't glass, far to near.
     translucent: Vec<Vertex>,
     translucent_batches: Vec<Batch>,
     overlay: Vec<Vertex>,
@@ -925,7 +881,6 @@ fn geometry(scene: &Scene, frame: &CameraFrame, rgba: &dyn Fn(Color) -> [f32; 4]
     for face in scene.face_views() {
         let m = face.material;
         let color = linear(rgba(face.color));
-        // A texture needs coordinates to be sampled by.
         let texture = face.texture.filter(|_| face.uvs.is_some());
         let vertex = |i: usize| Vertex {
             pos: face.corners[i],
@@ -949,7 +904,6 @@ fn geometry(scene: &Scene, frame: &CameraFrame, rgba: &dyn Fn(Color) -> [f32; 4]
             let centroid = face.corners.iter().fold([0.0; 3], |acc, c| add(acc, *c));
             let centroid = scale(centroid, 1.0 / face.corners.len() as f32);
             let distance = dot(sub(centroid, frame.eye), frame.forward);
-            // Only glass refracts; a faded wall or pane is just see-through.
             if m.glass > 0.0 {
                 glass_faces.push((distance, texture, tris));
             } else {
@@ -968,7 +922,6 @@ fn geometry(scene: &Scene, frame: &CameraFrame, rgba: &dyn Fn(Color) -> [f32; 4]
     for (texture, tris) in &glowing {
         push_batch(&mut out.opaque, &mut out.opaque_batches, *texture, tris);
     }
-    // Glass far to near, so nearer panes cover farther ones.
     glass_faces.sort_by(|a, b| b.0.total_cmp(&a.0));
     for (_, texture, tris) in &glass_faces {
         push_batch(&mut out.glass, &mut out.glass_batches, *texture, tris);
@@ -983,7 +936,6 @@ fn geometry(scene: &Scene, frame: &CameraFrame, rgba: &dyn Fn(Color) -> [f32; 4]
         );
     }
 
-    // Lines and points face the camera, sized in screen pixels.
     let world_per_pixel =
         |p: V3| dot(sub(p, frame.eye), frame.forward).max(frame.near) / frame.focal;
     let flat = |pos: V3, color: [f32; 4], kind: f32, uv: [f32; 2]| Vertex {
@@ -1057,8 +1009,6 @@ fn geometry(scene: &Scene, frame: &CameraFrame, rgba: &dyn Fn(Color) -> [f32; 4]
     out
 }
 
-/// One scene's render targets between frames (about 70 MB at a Retina
-/// size): made once, then reused while the size holds.
 pub struct SceneState {
     size: (u32, u32),
     shadow_map: wgpu::Texture,
@@ -1117,10 +1067,6 @@ impl SceneState {
     }
 }
 
-/// Render `scene` on the GPU for a canvas `width` by `height` logical pixels
-/// at `pixel_scale`, reusing `state`'s targets (made or remade as needed).
-/// `None` without a GPU (or geometry), so the caller can fall back to the
-/// software renderer.
 pub fn render_scene(
     scene: &Scene,
     camera: Camera,
@@ -1141,7 +1087,6 @@ pub fn render_scene(
         .get_or_init(|| Pipelines::new(&gpu.device, &gpu.queue));
     let device = &gpu.device;
     let geometry = geometry(scene, &frame, rgba);
-    // Textures, decoded and uploaded once each; one that fails draws plain.
     let loaded: Vec<Option<Loaded>> = scene
         .textures()
         .iter()
@@ -1155,7 +1100,6 @@ pub fn render_scene(
         .environment()
         .and_then(|e| Some((e, loaded.get(e.texture as usize)?.clone()?)));
 
-    // Camera: the same framing and projection as the software renderer.
     let distance = dot(sub(frame.center, frame.eye), sub(frame.center, frame.eye)).sqrt();
     let near = frame.near;
     let far = distance + frame.radius * 2.0;
@@ -1176,7 +1120,6 @@ pub fn render_scene(
         [f[0] * a, f[1] * a, f[2] * a, -dot(f, frame.eye) * a + b],
         row(f, 1.0),
     ]);
-    // The key light's orthographic view, fitted to the geometry.
     let light = normalize(KEY_LIGHT);
     let light_forward = scale(light, -1.0);
     let light_right = normalize(cross(light_forward, [0.0, 0.0, 1.0]));
@@ -1233,7 +1176,6 @@ pub fn render_scene(
         usage: wgpu::BufferUsages::UNIFORM,
     });
 
-    // Targets, kept between frames.
     if state.as_ref().is_none_or(|t| t.size != (w, h)) {
         *state = Some(SceneState::new(gpu, (w, h)));
     }
@@ -1257,7 +1199,6 @@ pub fn render_scene(
     let env_view = environment
         .as_ref()
         .map_or(&pipelines.white, |(_, map)| &map.view);
-    // Slot 0 is plain white (untextured); texture `i` is slot `i + 1`.
     let material_binds: Vec<wgpu::BindGroup> = std::iter::once(Some(&pipelines.white))
         .chain(loaded.iter().map(|l| l.as_ref().map(|l| &l.view)))
         .map(|view| {
@@ -1342,8 +1283,6 @@ pub fn render_scene(
         };
 
     let mut encoder = device.create_command_encoder(&Default::default());
-    // 1. Shadow. Its bind group (with the sampled map) is unused here: the
-    // shadow vertex stage only reads the globals.
     let shadow_globals = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("scene shadow globals"),
         layout: &pipelines.globals_layout,
@@ -1393,8 +1332,6 @@ pub fn render_scene(
     }
     let color_view = view(msaa_color);
     let depth_view = view(msaa_depth);
-    // 2. Opaque surfaces; see-through ones and sprites over them (so glass
-    // refracts them too); then lines and points.
     {
         let resolve = view(opaque_resolved);
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -1436,7 +1373,6 @@ pub fn render_scene(
         pass.set_pipeline(&pipelines.overlay);
         draw(&mut pass, &overlay, geometry.overlay.len());
     }
-    // 3. Glass, refracting everything resolved behind it.
     let shaded = if glass.is_some() {
         let behind_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("scene behind glass"),
@@ -1485,7 +1421,6 @@ pub fn render_scene(
         &opaque_resolved
     };
 
-    // 4–5. Bloom and composite.
     let post_uniform = |values: [f32; 4]| {
         device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("scene post"),
@@ -1583,8 +1518,6 @@ pub fn render_scene(
     Some(gpu.read_back(encoder, output, staging))
 }
 
-/// A 1×1 texture for bind slots a pass doesn't read (a texture can't be both
-/// the target and a binding of one pass).
 fn lit_dummy(device: &wgpu::Device) -> wgpu::Texture {
     device.create_texture(&wgpu::TextureDescriptor {
         label: Some("scene unused"),
@@ -1602,7 +1535,6 @@ fn lit_dummy(device: &wgpu::Device) -> wgpu::Texture {
     })
 }
 
-/// As [`lit_dummy`], for the shadow map slot while the shadow map is drawn.
 fn lit_dummy_depth(device: &wgpu::Device) -> wgpu::Texture {
     device.create_texture(&wgpu::TextureDescriptor {
         label: Some("scene unused depth"),
@@ -1676,8 +1608,6 @@ mod tests {
         out.into()
     }
 
-    /// A checkered box, a glass prism, a metal ball under a striped sky
-    /// map, and a flare.
     fn gallery() -> Scene {
         let assets = zeron_visual::Assets::new(
             [
@@ -1746,8 +1676,6 @@ mod tests {
         if let Ok(path) = std::env::var("ZERON_VISUAL_DUMP_ASSETS") {
             crate::dump_ppm(&frame, &path);
         }
-        // The environment stands behind everything: no clear pixels inside
-        // the edge fade (15% of the 720 px height), and a faded frame edge.
         let (w, h) = (frame.width as usize, frame.height as usize);
         let band = 110;
         let mut inside = frame.bgra.chunks_exact(4).enumerate().filter(|(i, _)| {
@@ -1756,14 +1684,12 @@ mod tests {
         });
         assert!(inside.all(|(_, p)| p[3] == 255));
         assert!(frame.bgra[3] < 3, "the corner fades out");
-        // The checker shows both of its colors somewhere.
         let blueish = frame
             .bgra
             .chunks_exact(4)
             .filter(|p| p[0] > 150 && p[2] < 90 && p[1] < 120)
             .count();
         assert!(blueish > 500, "{blueish}");
-        // A texture uploads once, however many frames draw it.
         render_scene(&scene, camera, 720.0, 360.0, 2.0, &palette, &mut state).unwrap();
     }
 
@@ -1779,7 +1705,6 @@ mod tests {
             pitch: 0.45,
             zoom: 1.0,
         };
-        // The first frame also makes the device and compiles pipelines.
         render_scene(&scene, camera, 720.0, 360.0, 2.0, &palette, &mut state).unwrap();
         let start = std::time::Instant::now();
         let frame = render_scene(&scene, camera, 720.0, 360.0, 2.0, &palette, &mut state).unwrap();
@@ -1799,7 +1724,6 @@ mod tests {
         assert!(drawn < total, "and the background stays clear");
     }
 
-    /// The mean column of the strongly red pixels.
     fn red_center(frame: &Frame) -> f64 {
         let (mut sum, mut count) = (0.0, 0usize);
         for (i, p) in frame.bgra.chunks_exact(4).enumerate() {
@@ -1841,8 +1765,6 @@ mod tests {
             .unwrap()
         };
         let bare = red_center(&render(""));
-        // A faded shell around the box (like a cutaway wall) must not shift
-        // it the way glass would.
         let shelled = red_center(&render(
             r#"s:box { at = { 0, 0.6, 0 }, size = 1.8, color = ui.color("muted", 0.3) }"#,
         ));

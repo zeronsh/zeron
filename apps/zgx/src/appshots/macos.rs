@@ -1,9 +1,4 @@
-// (objc 0.2's `msg_send!` names a `cargo-clippy` feature this crate hasn't.)
 #![allow(unexpected_cfgs)]
-//! Appshots on macOS: ported from the shipping app (crates/ui/src/appshots/
-//! macos.rs) with its capture, its window choice, its accessibility walk and
-//! its global shortcut unchanged; only the edges differ (a callback for the
-//! shortcut, the capture handed back unstaged).
 
 use std::cell::RefCell;
 use std::ffi::{CStr, c_void};
@@ -140,8 +135,6 @@ struct FrontmostWindow {
     title: Option<String>,
 }
 
-/// Whether the shortcut registered, Screen Recording is granted, and
-/// Accessibility is granted.
 pub(super) fn capabilities() -> (bool, bool, bool) {
     (
         SHORTCUT_READY.load(Ordering::Relaxed),
@@ -180,14 +173,10 @@ struct HotKeyRegistration {
 }
 
 thread_local! {
-    // Carbon registration and replacement always run on GPUI's main thread.
     static HOT_KEY: RefCell<Option<HotKeyRegistration>> = const { RefCell::new(None) };
-    // What a press does: set once, as the handler is installed.
     static ON_PRESS: RefCell<Option<Box<dyn Fn()>>> = const { RefCell::new(None) };
 }
 
-/// Installs the handler for the Carbon hot key (once a process), `on_press`
-/// running on the main thread at each press, and registers `shortcut`.
 pub(super) fn start_global_shortcut(on_press: Box<dyn Fn()>, shortcut: Option<Shortcut>) {
     ON_PRESS.with(|slot| *slot.borrow_mut() = Some(on_press));
     if HOT_KEY.with(|r| r.borrow().is_some()) {
@@ -305,8 +294,6 @@ fn shortcut_keycode(key: &str) -> Option<u32> {
 }
 
 fn layout_keycode(key: &str) -> Option<u32> {
-    // Resolve the printed key against the active ASCII-capable layout. A US
-    // positional table would capture Q when an AZERTY user records A.
     unsafe {
         let source = TISCopyCurrentASCIICapableKeyboardLayoutInputSource();
         if source.is_null() {
@@ -374,12 +361,7 @@ pub(super) fn capture_frontmost_window() -> Result<Captured, CaptureError> {
             request_screen_recording_permission();
             return Err(CaptureError::PermissionRequired);
         }
-        // Resolve the actual front-to-back window once, before asynchronous
-        // ScreenCaptureKit work can allow focus to change. Every capture path
-        // remains bound to this exact CGWindowID.
         let preserved_window = frontmost_window(app.pid)?;
-        // Retain the AX window before asynchronous capture. Never resolve focus
-        // again afterward: another document may have become active by then.
         let accessibility_window = preserved_accessibility_window(app.pid, preserved_window.id);
         let (window, png) = match capture_with_screen_capture_kit(app.pid, preserved_window.id) {
             Ok(Some(capture)) => capture,
@@ -388,8 +370,6 @@ pub(super) fn capture_frontmost_window() -> Result<Captured, CaptureError> {
                 (preserved_window, png)
             }
             Err(error) => {
-                // ScreenCaptureKit is the reliable path for fullscreen Spaces,
-                // but keep macOS 12/13 and transient framework failures useful.
                 eprintln!("zeron-zgx: ScreenCaptureKit Appshot failed ({error}); using CoreGraphics");
                 let png = capture_png(preserved_window.id)?;
                 (preserved_window, png)
@@ -484,12 +464,6 @@ fn frontmost_window(pid: i32) -> Result<FrontmostWindow, CaptureError> {
     )
     .ok_or(CaptureError::NoEligibleWindow)?;
     let focused_bounds = focused_window_bounds(pid);
-    // CGWindowList is front-to-back. The first eligible layer-zero window is
-    // the frontmost visible one. Chromium and GPUI apps also own hidden,
-    // layer-zero helper windows; those are not capture targets. Retain the
-    // all-Spaces enumeration for ScreenCaptureKit, but exclude offscreen and
-    // transparent windows before binding the capture to a stable window ID.
-    // Choosing by area could select an unrelated background document.
     for item in list.iter() {
         let cf = unsafe { CFType::wrap_under_get_rule(*item as CFTypeRef) };
         let Some(dict) = cf.downcast::<CFDictionary>() else {
@@ -539,9 +513,6 @@ fn visible_capture_window(onscreen: bool, alpha: f64, bounds: Option<CGRect>) ->
         })
 }
 
-/// Match the actual focused document instead of a Chromium helper that can be
-/// layer zero, on screen, and fully opaque while still containing no UI.
-/// Both AX and WindowServer rectangles use global top-left coordinates.
 fn focused_window_bounds(pid: i32) -> Option<CGRect> {
     if !unsafe { AXIsProcessTrusted() } {
         return None;
@@ -580,7 +551,6 @@ fn focused_window_bounds(pid: i32) -> Option<CGRect> {
 }
 
 fn same_window_bounds(window: CGRect, focused: CGRect) -> bool {
-    // Allow WindowServer/AX rounding at fractional display scales.
     [
         (window.origin.x, focused.origin.x),
         (window.origin.y, focused.origin.y),
@@ -591,10 +561,6 @@ fn same_window_bounds(window: CGRect, focused: CGRect) -> bool {
     .all(|(a, b)| (a - b).abs() <= 2.0)
 }
 
-/// Use LaunchServices to bring this app back after the explicit capture
-/// shortcut. GPUI's deprecated activateIgnoringOtherApps call is only a
-/// cooperative request on modern macOS and can leave the source app in front.
-/// Run on the main thread, after capture has finished and the tile is staged.
 pub(super) fn foreground_after_capture() {
     unsafe {
         let workspace: *mut Object = msg_send![class!(NSWorkspace), sharedWorkspace];
@@ -602,8 +568,6 @@ pub(super) fn foreground_after_capture() {
         let url: *mut Object = msg_send![bundle, bundleURL];
         let extension: *mut Object = msg_send![url, pathExtension];
         if nsstring(extension).as_deref() != Some("app") {
-            // A bare `cargo run` has no launchable app bundle. GPUI's normal
-            // window activation above remains the fallback for that case.
             return;
         }
         let configuration: *mut Object =
@@ -642,9 +606,6 @@ fn dictionary_rect(dict: &CFDictionary, key: CFStringRef) -> Option<CGRect> {
         .and_then(|bounds| CGRect::from_dict_representation(&bounds))
 }
 
-/// ScreenCaptureKit is Space-independent and is Apple's supported replacement
-/// for the deprecated CGWindowListCreateImage path. It is essential for
-/// fullscreen windows, which live in their own Space.
 fn capture_with_screen_capture_kit(
     pid: i32,
     preserved_window_id: CGWindowID,
@@ -720,8 +681,6 @@ fn capture_with_screen_capture_kit(
     let image_block = ConcreteBlock::new(move |image: *mut c_void, error: *mut Object| {
         let result = unsafe {
             if !image.is_null() {
-                // The completion owns the image only for this call. A CGImage
-                // is a CF object, so retain it before crossing the channel.
                 core_foundation::base::CFRetain(image.cast()) as usize
             } else {
                 let _ = image_tx.send(Err(ns_error_message(
@@ -763,14 +722,11 @@ fn capture_with_screen_capture_kit(
 fn load_screen_capture_kit() -> bool {
     static AVAILABLE: OnceLock<bool> = OnceLock::new();
     *AVAILABLE.get_or_init(|| unsafe {
-        // Load dynamically so Zeron's macOS 12.0 minimum remains valid. The
-        // screenshot manager arrived in macOS 14; older systems use fallback.
         let path = b"/System/Library/Frameworks/ScreenCaptureKit.framework/ScreenCaptureKit\0";
-        !dlopen(path.as_ptr().cast(), 1).is_null() // RTLD_LAZY
+        !dlopen(path.as_ptr().cast(), 1).is_null()
     })
 }
 
-/// Returns a retained SCWindow plus metadata and its size in screen points.
 unsafe fn select_screen_capture_kit_window(
     content: *mut Object,
     pid: i32,
@@ -859,8 +815,6 @@ fn fallback_capture_dimensions(bounds: CGRect) -> Result<(u32, u32), CaptureErro
     {
         return Err(CaptureError::NoEligibleWindow);
     }
-    // Nominal resolution requests one pixel per point. Reject oversized
-    // rectangles before asking WindowServer to allocate the capture.
     let dimensions = (
         bounds.size.width.ceil() as u32,
         bounds.size.height.ceil() as u32,
@@ -905,7 +859,6 @@ fn encode_png(image: *mut c_void) -> Result<Vec<u8>, String> {
             return Err("The screenshot could not be encoded.".into());
         }
         let properties: *mut Object = msg_send![class!(NSDictionary), dictionary];
-        // NSBitmapImageFileTypePNG = 4.
         let data: *mut Object =
             msg_send![rep, representationUsingType: 4usize properties: properties];
         let _: () = msg_send![rep, release];
@@ -937,8 +890,6 @@ fn preserved_accessibility_window(pid: i32, window_id: CGWindowID) -> Option<CFT
         let focused = copy_ax_value(app, "AXFocusedWindow", deadline);
         CFRelease(app.cast());
         let focused = focused?;
-        // Resolve the CG identity while this AX element is still focused. If
-        // focus moved during acquisition, omit semantics instead of guessing.
         if frontmost_window(pid).ok()?.id != window_id {
             return None;
         }
@@ -1149,8 +1100,6 @@ mod tests {
 
     #[test]
     fn expired_ax_budget_never_calls_the_native_element() {
-        // A null element is safe here only because the elapsed budget must
-        // return before any native AX call. It guards the deadline boundary.
         assert!(
             unsafe { super::copy_ax_value(std::ptr::null(), "AXTitle", std::time::Instant::now()) }
                 .is_none()

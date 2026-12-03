@@ -1,69 +1,3 @@
-//! Cloud and Billing for the scripts, as the shipping app's Settings →
-//! Cloud, Settings → Billing and new-chat picker read them (crates/ui/src/
-//! cloud.rs, settings/cloud.rs, settings/billing.rs, pickers.rs). Every call
-//! is the engine's: it talks to the edge with the account's bearer, so no
-//! token reaches here, let alone the scripts.
-//!
-//! Each is a promise; a failure rejects with an outcome word as its
-//! `message` (offline, signed_out, outdated, failed).
-//!
-//!   cloud.status                 the account's Cloud, set up first if it
-//!                                never was (as the shipping app does: no
-//!                                machine starts, nothing is billed, until a
-//!                                chat runs there):
-//!                                { state, available, device?, credits?,
-//!                                  error?, failed_action?, awake, max_awake,
-//!                                  machines, machine?, reach? }; `machines` is empty
-//!                                from an edge that predates machine choice,
-//!                                each { id, name, vcpu, memory_gb, disk_gb,
-//!                                rate } (`rate`: credits relative to standard)
-//!   cloud.set_machine({ machine })  the size new chats start on; the status
-//!   cloud.set_reach({ reach })   what new Cloud chats reach (`devices`: the
-//!                                person's other devices; `isolated`: only
-//!                                their own machine): the status
-//!   cloud.set_session_reach({ chat, reach })
-//!                                what one Cloud chat reaches: its session.
-//!                                Only ever the person's: the engine takes
-//!                                it from this app alone.
-//!   cloud.sessions               the Cloud sessions, each { chat, device, state,
-//!                                space, repo?, error?, failed_action?,
-//!                                machine?, reach?, stage?, disk?, wake_blocked?,
-//!                                expires?, restored? }; disk: { used, capacity,
-//!                                level }; wake_blocked: { reason, needed };
-//!                                expires (and restored: when its machine last
-//!                                rebuilt its chat store from the server copy)
-//!                                in Unix seconds, as the scripts' times are.
-//!                                Nil from an edge with no sessions route.
-//!   cloud.wake({ chat, machine? })  wake a chat's machine (on that size): its
-//!                                session. Rejects with `disk_too_small` for a
-//!                                size too small, else a word as below or the
-//!                                edge's own sentence.
-//!   cloud.sleep({ chat })        put it to sleep (what a machine that's up has
-//!                                to do to change size): its session.
-//!   cloud.retry({ chat, machine? })  on a session whose files expired, a fresh
-//!                                machine on its repository and branch: its
-//!                                session. Rejects as `cloud.wake` does.
-//!   cloud.usage({ from, to })    credits used per UTC day, `YYYY-MM-DD` each:
-//!                                { days = { { day, credits } }, credits,
-//!                                  balance, available }
-//!   cloud.repos                  the repositories Cloud can open, newest push
-//!                                first: { { name, private, branch, clone_url,
-//!                                pushed, account?, accounts?, installation? } }
-//!                                (`account`: the GitHub login a new chat would
-//!                                use; `installation`: the GitHub App's, which
-//!                                gives the access; all absent from an older
-//!                                vault); `github_not_connected` without a
-//!                                GitHub connection for Cloud
-//!   cloud.branches({ repo, default? })
-//!                                the branches a Cloud chat of `repo` can start
-//!                                from, the default first, as `chat.refs`
-//!                                lists a folder's: { { name, current } }
-//!   billing.status               { available, plan?, credits, plans, pack,
-//!                                  has_customer } (snake_case, as below)
-//!   billing.checkout({ kind = "subscription", plan } | { kind = "credits",
-//!                    packs })    Stripe's page for it, opened in the browser
-//!   billing.portal               Stripe's page for the plan, opened
-
 use serde_json::{Value as Json, json};
 use zgx_desktop::WindowContext;
 use zgx_script::{ScriptHost, Value};
@@ -71,7 +5,6 @@ use zgx_script::{ScriptHost, Value};
 use crate::auth::text;
 use crate::engine;
 
-/// Most packs one purchase buys (the edge's cap).
 const MAX_PACKS: u64 = 20;
 
 pub fn install(_cx: &mut WindowContext, host: &ScriptHost) {
@@ -179,14 +112,12 @@ pub fn install(_cx: &mut WindowContext, host: &ScriptHost) {
     host.async_action("billing.portal", |_| async { open_link("BillingPortal", json!({})).await });
 }
 
-/// An engine call, its failure said as an outcome word.
 async fn call(method: &str, params: Json) -> Result<Json, String> {
     engine::get().call(method, params).await.map_err(|error| {
         eprintln!("zeron-zgx: cloud: {method} failed: {error}");
         if error.to_ascii_lowercase().contains("unknown method") {
             "outdated".to_string()
         } else if error.contains("github_not_connected") {
-            // (`ListGithubRepos` without a GitHub connection for Cloud.)
             "github_not_connected".to_string()
         } else {
             engine::outcome(&error).to_string()
@@ -194,8 +125,6 @@ async fn call(method: &str, params: Json) -> Result<Json, String> {
     })
 }
 
-/// Cloud's status; one never set up is set up first (`set_up`), as every
-/// signed-in account has Cloud.
 async fn status(set_up: bool) -> Result<Value, String> {
     let mut status = call("CloudStatus", json!({})).await?;
     if set_up && status["available"].as_bool() == Some(true) && status["state"].as_str() == Some("off") {
@@ -207,7 +136,6 @@ async fn status(set_up: bool) -> Result<Value, String> {
     Ok(status_value(&status))
 }
 
-/// One action on a chat's machine: its session, or why not.
 async fn on_machine(method: &str, chat: Option<String>, machine: Option<String>) -> Result<Value, String> {
     let mut params = json!({ "chatId": chat.ok_or("invalid")? });
     if let Some(machine) = machine {
@@ -217,8 +145,6 @@ async fn on_machine(method: &str, chat: Option<String>, machine: Option<String>)
     Ok(session_value(&session))
 }
 
-/// Why a machine's action didn't happen, for the screen: `disk_too_small` for the typed
-/// refusal, a word for what has one, else the edge's own sentence.
 fn wake_failure(error: &str) -> String {
     eprintln!("zeron-zgx: cloud: a machine's action failed: {error}");
     if error.contains("disk_too_small") {
@@ -233,7 +159,6 @@ fn wake_failure(error: &str) -> String {
     }
 }
 
-/// A Stripe page from the engine, opened in the browser.
 async fn open_link(method: &str, params: Json) -> Result<Value, String> {
     let link = call(method, params).await?;
     let url = link["url"].as_str().ok_or("failed")?;
@@ -276,7 +201,6 @@ fn status_value(s: &Json) -> Value {
     ])
 }
 
-/// What a Cloud chat may reach (crates/proto `CloudReach`).
 fn is_reach(reach: &str) -> bool {
     matches!(reach, "devices" | "isolated")
 }
@@ -305,8 +229,6 @@ fn sessions_value(listed: &Json) -> Value {
     Value::List(listed["sessions"].as_array().into_iter().flatten().map(session_value).collect::<Vec<_>>().into())
 }
 
-/// A session's fields, as the edge left them: what an old edge doesn't send is
-/// nil here, so the scripts read one shape from either.
 fn session_value(s: &Json) -> Value {
     let disk = if s["disk"].is_object() {
         Value::record([
@@ -335,7 +257,6 @@ fn session_value(s: &Json) -> Value {
         ("stage", str_or_nil(&s["stage"])),
         ("disk", disk),
         ("wake_blocked", blocked),
-        // (Seconds, as the scripts' times are.)
         ("expires", s["expiresAt"].as_f64().map_or(Value::Nil, |ms| Value::from(ms / 1000.0))),
         ("restored", s["storeRecoveredAt"].as_f64().map_or(Value::Nil, |ms| Value::from(ms / 1000.0))),
     ])
@@ -382,7 +303,6 @@ fn repos_value(listed: &Json) -> Value {
                     ("private", Value::Bool(r["private"].as_bool() == Some(true))),
                     ("branch", str_or_nil(&r["defaultBranch"])),
                     ("clone_url", str_or_nil(&r["cloneUrl"])),
-                    // (Seconds, as the scripts' times are.)
                     ("pushed", Value::from(r["pushedAt"].as_f64().unwrap_or(0.0) / 1000.0)),
                     ("account", str_or_nil(&r["account"])),
                     ("accounts", accounts_value(&r["accounts"])),
@@ -394,7 +314,6 @@ fn repos_value(listed: &Json) -> Value {
     )
 }
 
-/// The logins that reach a repository; nil from an older vault.
 fn accounts_value(accounts: &Json) -> Value {
     let Some(list) = accounts.as_array() else {
         return Value::Nil;
@@ -402,9 +321,6 @@ fn accounts_value(accounts: &Json) -> Value {
     Value::List(list.iter().filter_map(|a| a.as_str().map(Value::from)).collect::<Vec<_>>().into())
 }
 
-/// A Cloud repository's branches: the default first (as `current`, the
-/// one a chat starts from unless another is chosen), then as GitHub lists
-/// them.
 fn branches_value(found: &Json, default: Option<&str>) -> Value {
     let mut names: Vec<&str> = found.as_array().into_iter().flatten().filter_map(|r| r["name"].as_str()).collect();
     if let Some(default) = default
@@ -437,7 +353,6 @@ fn plan_value(p: &Json) -> Value {
 
 fn billing_value(b: &Json) -> Value {
     let credits = &b["credits"];
-    // (Unix seconds, as the scripts' times are.)
     let secs = |v: &Json| v.as_f64().map_or(Value::Nil, |ms| Value::from(ms / 1000.0));
     let plan = if b["plan"].is_object() {
         let p = &b["plan"];
@@ -577,7 +492,6 @@ mod tests {
         let listed = json!({ "repos": [
             { "fullName": "a/both", "pushedAt": 2000, "account": "work-me",
               "accounts": ["work-me", "home-me"], "installationId": 100 },
-            // As a vault from before several logins answers.
             { "fullName": "a/old", "pushedAt": 1000 },
         ] });
         let out: Json = serde_json::from_str(&repos_value(&listed).to_json()).unwrap();

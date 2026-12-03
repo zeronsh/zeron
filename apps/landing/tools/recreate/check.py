@@ -1,4 +1,3 @@
-"""Render the recreation in Chrome at 2x and diff it against the native reference, region by region."""
 import os, pathlib
 ROOT = pathlib.Path(__file__).resolve().parents[3]
 CHROME = os.environ.get("CHROME", "chromium")

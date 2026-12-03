@@ -1,27 +1,3 @@
-//! One-time local→synced profile import.
-//!
-//! A device that worked locally (PR #30's `profiles/local`) and then signs in
-//! gets its chats, spaces, journals, and command-ledger claims carried into
-//! the synced profile — through the same write paths every live mutation
-//! uses, so nothing here invents a second persistence or sync mechanism:
-//!
-//!  - chat docs land via `save_snapshot_with_cursor(chat_id, bytes, 0, CHAT2_DOC_EPOCH)`,
-//!    which is exactly the "born chat2" shape: cursor 0 makes the first room
-//!    join push the doc's full update log from VV zero (doc_host first-contact
-//!    push), and epoch 2 keeps `DocHost::open` off the s2 discard-and-adopt
-//!    branch that would drop the transcript.
-//!  - registry rows go through `WorkspaceHost::import_chat_row` /
-//!    `import_space_row` (live upserts: persisted, pushed, watched).
-//!  - attachments are NOT copied or rewritten. Transcripts embed absolute
-//!    paths under the local profile's uploads root, so that root becomes a
-//!    read-only jail root of the synced profile — the exact mechanism the
-//!    legacy-uploads adoption already uses (`EngineProfile::claim_legacy_uploads_root`).
-//!    The marker file re-arms the root on every later synced boot.
-//!
-//! Idempotence is structural: a chat/space whose row already exists in the
-//! target is skipped, so re-running after a partial import (or after new
-//! local work from a later signed-out stretch) imports only what's missing.
-
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -35,14 +11,8 @@ use crate::run_journal::journal_paths;
 use crate::uploads::Uploads;
 use crate::workspace_host::WorkspaceHost;
 
-/// Marker recording completed imports, at `{data_dir}/local-import.json`.
-/// One entry per target (org, user): the same device may sign into several
-/// accounts, and each gets its own one-time import.
 const MARKER_FILE: &str = "local-import.json";
 
-/// Serializes every marker read-modify-write in this process. Two runtimes in
-/// one process (a swap mid-flight, tests) must not lose an account's entry to
-/// a racing update; cross-process exclusion is the data-dir `InstanceLock`'s job.
 fn marker_lock() -> std::sync::MutexGuard<'static, ()> {
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     LOCK.lock()
@@ -65,22 +35,14 @@ struct MarkerEntry {
     imported_spaces: usize,
 }
 
-/// What the wizard needs to offer (or silently skip) the import step.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LocalImportStatus {
-    /// Chats in the local profile with no row in this synced workspace yet.
     pub available_chats: usize,
-    /// Spaces in the local profile with no row in this synced workspace yet.
     pub available_spaces: usize,
-    /// A completed import for this (org, user) is already on record.
     pub imported_before: bool,
 }
 
-/// Per-item progress for the wizard's progress step.
-/// NB: `rename_all` renames the *variants* (the `kind` tag); struct-variant
-/// *fields* need `rename_all_fields` — without it the wire shape silently
-/// ships snake_case counters (caught by `import_events_serialize_camel_case`).
 #[derive(Debug, Serialize)]
 #[serde(
     rename_all = "camelCase",
@@ -88,16 +50,13 @@ pub struct LocalImportStatus {
     tag = "kind"
 )]
 pub enum ImportEvent {
-    /// Emitted once, before any copying.
     Start { chats: usize, spaces: usize },
-    /// One imported chat (docs + journal + row).
     Chat {
         index: usize,
         total: usize,
         chat_id: String,
         title: Option<String>,
     },
-    /// Terminal summary — also the RPC's final stream item.
     Summary {
         imported_chats: usize,
         imported_spaces: usize,
@@ -109,8 +68,6 @@ pub enum ImportEvent {
     },
 }
 
-/// The import service a synced runtime carries (`EngineCore::assemble` builds
-/// one when the profile is account-scoped and a local profile exists on disk).
 #[derive(Clone)]
 pub struct LocalImporter {
     inner: Arc<ImporterInner>,
@@ -128,7 +85,7 @@ struct ImporterInner {
 }
 
 impl LocalImporter {
-    #[allow(clippy::too_many_arguments)] // engine assembly seam, not a public API
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         data_dir: &Path,
         device_id: &str,
@@ -165,11 +122,6 @@ impl LocalImporter {
         self.inner.data_dir.join(MARKER_FILE)
     }
 
-    /// Load the marker under [`marker_lock`]. A file that exists but does not
-    /// parse is moved aside to `local-import.json.corrupt` — its grants were
-    /// already unreadable (boot's [`marker_grants_read_root`] parses the same
-    /// file), and keeping the bytes as evidence beats silently clobbering them
-    /// on the next write.
     fn load_marker_locked(&self) -> Marker {
         let path = self.marker_path();
         let raw = match std::fs::read_to_string(&path) {
@@ -198,15 +150,6 @@ impl LocalImporter {
             .any(|e| e.org_id == self.inner.org_id && e.user_id == self.inner.user_id)
     }
 
-    /// Record a completed import and re-arm the read-only uploads root for
-    /// future boots (`EngineCore::assemble` consults [`marker_grants_read_root`]).
-    ///
-    /// The read-modify-write is serialized process-wide (cross-process is
-    /// already excluded by the data-dir `InstanceLock`) and published
-    /// atomically — write + fsync a sibling temp file, then rename over the
-    /// marker — so a crash or short write can never truncate the file and
-    /// erase other accounts' grants. Failures propagate to the caller and end
-    /// up in the import summary.
     fn record_import(&self, chats: usize, spaces: usize) -> Result<(), EngineError> {
         let _guard = marker_lock();
         let mut marker = self.load_marker_locked();
@@ -239,8 +182,6 @@ impl LocalImporter {
         })
     }
 
-    /// Open the local profile's stores read-only-ish. `None` when the device
-    /// never ran a local profile (nothing to import).
     fn open_source(&self) -> Result<Option<(DocsStore, RegistryDoc)>, EngineError> {
         let root = self.source_root();
         if !root.join("docs.sqlite3").is_file() {
@@ -250,12 +191,11 @@ impl LocalImporter {
         let Some(registry) =
             crate::workspace_host::load_registry(&store, &self.inner.device_id)?
         else {
-            return Ok(None); // store exists but no registry replica — nothing rowed
+            return Ok(None);
         };
         Ok(Some((store, registry)))
     }
 
-    /// What's importable right now (target-dedup applied).
     pub fn status(&self) -> Result<LocalImportStatus, EngineError> {
         let imported_before = self.imported_before();
         let Some((_, registry)) = self.open_source()? else {
@@ -284,8 +224,6 @@ impl LocalImporter {
         })
     }
 
-    /// Run the import, emitting [`ImportEvent`]s (the last is always
-    /// `Summary`). Blocking (sqlite + fs) — callers run it off the async path.
     pub fn run(&self, mut emit: impl FnMut(ImportEvent)) -> Result<(), EngineError> {
         let Some((source_store, registry)) = self.open_source()? else {
             emit(ImportEvent::Start {
@@ -306,8 +244,6 @@ impl LocalImporter {
 
         let mut errors: Vec<String> = Vec::new();
 
-        // Spaces first: chats reference `space_id`, and viewers resolve the
-        // reference as soon as the chat row lands.
         let spaces = registry.read_spaces()?;
         let chats = registry.read_chats()?;
         let (total_chats, total_spaces) = (chats.len(), spaces.len());
@@ -357,8 +293,6 @@ impl LocalImporter {
             }
         }
 
-        // Merge the source's command ledger so imported pending commands can
-        // never re-execute under this profile (mark-before-execute carries over).
         let ledger_rows_merged = source_store
             .processed_commands()
             .and_then(|rows| self.inner.target_store.import_processed_commands(&rows))
@@ -367,10 +301,6 @@ impl LocalImporter {
                 0
             });
 
-        // Transcripts embed absolute paths under the local uploads root; jail
-        // it read-only now (and on future boots, via the marker). A marker
-        // that fails to persist means imported attachments stop resolving
-        // after a restart — that is a real failure, not a footnote.
         if self.source_uploads().is_dir() {
             self.inner
                 .uploads
@@ -392,16 +322,12 @@ impl LocalImporter {
         Ok(())
     }
 
-    /// Copy one chat: doc snapshot (born-chat2 shape), journal files, row.
-    /// Returns whether a journal file was copied.
     fn import_chat(
         &self,
         source_store: &DocsStore,
         chat: &zeron_proto::Chat,
         source_journals: &Path,
     ) -> Result<bool, EngineError> {
-        // Doc bytes may be absent (a chat row created but never opened) — the
-        // row alone is still worth carrying; a doc materializes on first open.
         if let Some(bytes) = source_store.load_snapshot(&chat.id)?
             && !self.inner.target_store.has_snapshot(&chat.id)?
         {
@@ -415,18 +341,10 @@ impl LocalImporter {
 
         let src_files = journal_paths(source_journals, &chat.id)?;
         let dst_files = journal_paths(&self.inner.target_journals, &chat.id)?;
-        // Copy journal, resume, and tool-output policy sidecars atomically via
-        // temporary sibling files BEFORE publishing the chat row so an
-        // interrupted/failed copy can never leave a partial file at the final
-        // destination that a retry would skip.
         let copied = copy_file_atomically(&src_files.events, &dst_files.events)?;
         copy_file_atomically(&src_files.resume, &dst_files.resume)?;
         copy_file_atomically(&src_files.tool_policy, &dst_files.tool_policy)?;
 
-        // Row last: once it appears in watchers the chat is clickable, and by
-        // then its doc + journal are already in place. Chat2 lineage is
-        // explicit so `DocHost::open` never routes the import down the legacy
-        // s2 adopt branch.
         let mut row = chat.clone();
         row.room_gen = Some(CHAT2_DOC_EPOCH);
         self.inner.workspace.import_chat_row(&row)?;
@@ -434,13 +352,6 @@ impl LocalImporter {
     }
 }
 
-/// Atomically copy `src` to `dst` without ever exposing a partial destination
-/// file or clobbering an already-published destination.
-///
-/// Atomically rename `src` to `dst` ONLY if `dst` does not already exist
-/// (never overwriting a concurrently published destination file). Returns
-/// `Ok(true)` if renamed, `Ok(false)` if `dst` already exists, or `Err` if
-/// atomic no-replace rename is unavailable or fails.
 #[cfg(target_os = "linux")]
 fn rename_noreplace(src: &Path, dst: &Path) -> std::io::Result<bool> {
     use std::os::unix::ffi::OsStrExt;
@@ -494,16 +405,6 @@ fn rename_noreplace(_src: &Path, _dst: &Path) -> std::io::Result<bool> {
     ))
 }
 
-/// Atomically copy `src` to `dst` without overwriting an existing destination
-/// and without ever exposing a partial file at `dst`.
-///
-/// Writes into a short temporary sibling file in `dst`'s parent directory,
-/// `sync_all()`s it, and publishes via `hard_link` + `remove_file` (falling
-/// back strictly to a platform atomic no-replace rename — NEVER ordinary
-/// overwriting `rename` — and returning a retryable error if atomic no-clobber
-/// publication is unavailable). Returns `Ok(true)` if a new file was
-/// published, `Ok(false)` if `src` does not exist or `dst` was already
-/// published.
 fn copy_file_atomically(src: &Path, dst: &Path) -> std::io::Result<bool> {
     if !src.is_file() || dst.exists() {
         return Ok(false);
@@ -515,8 +416,6 @@ fn copy_file_atomically(src: &Path, dst: &Path) -> std::io::Result<bool> {
         ));
     };
     std::fs::create_dir_all(parent)?;
-    // Short temp filename (independent of `chat_id` length) so even 243-byte
-    // chat IDs stay well under the 255-byte filesystem component limit.
     let tmp = parent.join(format!(".imp-{}.tmp", uuid::Uuid::new_v4().simple()));
     let write_res = (|| -> std::io::Result<()> {
         let mut reader = std::fs::File::open(src)?;
@@ -608,9 +507,6 @@ mod tests {
     }
 }
 
-/// Whether a recorded import grants the synced profile `(org, user)` the local
-/// profile's uploads root as a read-only jail root. `EngineCore::assemble`
-/// calls this on every account-scoped boot.
 pub fn marker_grants_read_root(data_dir: &Path, org_id: &str, user_id: &str) -> Option<PathBuf> {
     let marker: Marker = std::fs::read_to_string(data_dir.join(MARKER_FILE))
         .ok()

@@ -61,9 +61,6 @@ const connect = async (name: string, device: string, relay = false) => {
 };
 
 describe("relay layer regressions", () => {
-  // #1251: the comment says existing rooms answer an old replay from their index,
-  // but the query's `seq > head - DEDUPE_WINDOW` excludes it, and the INSERT then
-  // hits the UNIQUE constraint that room still has. Before #1251: a dup ack.
   it("a pre-#1251 room still acks a replay older than the dedupe window (HTTP)", async () => {
     const name = crypto.randomUUID();
     await seedLegacyRoom(name, 4200);
@@ -91,7 +88,6 @@ describe("relay layer regressions", () => {
     expect(ack).not.toBe("timeout");
   });
 
-  // Same collision through the drain: every later hello dies before `state`.
   it("an old client's hello survives a queued batch already stored past the window", async () => {
     const name = crypto.randomUUID();
     await seedLegacyRoom(name, 4200);
@@ -104,7 +100,6 @@ describe("relay layer regressions", () => {
     expect(await old.nextOf(FRAME.state)).not.toBe("timeout");
   });
 
-  // Rollback gate: a release that reads meta.headSeq collides on rows.seq.
   it("with write-through on, a drained row keeps the stored head current", async () => {
     const name = crypto.randomUUID();
     await withEnv(name, { CHAT_RELAY_LAYER: "1", CHAT_ROOM_WRITE_THROUGH: "1" });
@@ -121,8 +116,6 @@ describe("relay layer regressions", () => {
     expect(heads.stored).toBe(heads.derived);
   });
 
-  // The room's checkpoint is the only stored copy; rows at or below the floor are
-  // gone. Nothing stops an at-floor checkpoint from a doc that lacks them.
   it("an at-floor checkpoint can't replace a newer one with an older or empty doc", async () => {
     const name = crypto.randomUUID();
     await withEnv(name, { CHAT_RELAY_LAYER: "1" });
@@ -135,24 +128,20 @@ describe("relay layer regressions", () => {
     const full = await room(name).fetch("https://chat/checkpoint?seqCovered=2", {
       method: "POST",
       headers: { [AUTH_USER_HEADER]: user, "x-chat2-frontier": "AQ==" },
-      body: bytes(7, 64) // the transcript
+      body: bytes(7, 64)
     });
     await full.arrayBuffer();
     expect(full.status).toBe(200);
-    // seqCovered=0: exactly what spawn_chat2_checkpoint sends with no client yet.
     const stale = await room(name).fetch("https://chat/checkpoint?seqCovered=0&atFloor=1", {
       method: "POST",
-      headers: { [AUTH_USER_HEADER]: user, "x-chat2-frontier": "AA==" }, // encoded empty VV
-      body: bytes(0, 8) // an empty doc's snapshot
+      headers: { [AUTH_USER_HEADER]: user, "x-chat2-frontier": "AA==" },
+      body: bytes(0, 8)
     });
     await stale.arrayBuffer();
     const served = await room(name).fetch("https://chat/checkpoint", { headers: { [AUTH_USER_HEADER]: user } });
     const body = new Uint8Array(await served.arrayBuffer());
     expect(body.byteLength).toBe(64);
   });
-  // A reader on a socket with no relay frames never hears of a row queued after
-  // its hello: the drain only runs on a legacy hello or read. Same for a host on
-  // an older build that a sender's registry still lists as queue-capable.
   it("a connected old socket gets a message queued after it said hello", async () => {
     const name = crypto.randomUUID();
     await withEnv(name, { CHAT_RELAY_LAYER: "1" });

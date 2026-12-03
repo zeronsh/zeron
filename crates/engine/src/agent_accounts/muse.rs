@@ -1,26 +1,3 @@
-//! Muse Code accounts, kept by zeron — any number of them, each its own Muse
-//! login, nothing ever swapped.
-//!
-//! Muse keeps ONE login per config root (`$XDG_CONFIG_HOME/muse`), on macOS
-//! in the Keychain by default. So each account zeron adds gets a config root
-//! of its own under `{data_dir}/agent-accounts/muse-homes/<slot>/config`,
-//! file-backed (`TBH_CREDENTIAL_BACKEND=file`, so no Keychain prompt can
-//! stall a background engine), and a Muse run of that account is pointed at
-//! it. Switching is which root the next run gets — the parked session is
-//! replaced at its next turn through the run-credential fingerprint — never
-//! a rewrite of a store another process might be refreshing.
-//!
-//! `XDG_CONFIG_HOME` reaches every tool Muse runs (git, gh, …), so the root
-//! MIRRORS the user's real config: a link to every entry there, except
-//! `muse/`, whose entries are linked in turn except `auth.json` — the one
-//! file that is the account's own. Links are refreshed at every spawn.
-//!
-//! Sign-in, identity, usage and sign-out all go through Muse's own account
-//! surface (verified live against Muse 1.4.12; usage stays empty from a
-//! fresh host, see [`AgentAccounts::muse_usage`]) ([`zeron_harness::muse::account`]): Muse mints, refreshes and
-//! locks its tokens itself; zeron never reads one. With no zeron account
-//! selected, Muse runs on its own login (`muse login`), untouched.
-
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -32,17 +9,10 @@ use super::{
     new_id, now_ms, private_dir, slot_id_for,
 };
 
-/// The selected zeron-kept account's slot id (absent: Muse's own login).
 const ACTIVE_FILE: &str = "muse-active";
 const HOMES_DIR: &str = "muse-homes";
-/// The run-credential fingerprint of Muse's own login (no zeron account).
 pub(crate) const OWN_LOGIN: &str = "muse-own-login";
 
-/// Make `root` mirror `real` (see module docs): links to every entry of
-/// `real` except `muse`, and `root/muse/` linking every entry of `real/muse`
-/// except `auth.json`. Stale links (an entry since removed) are pruned; real
-/// files in `root` (the account's `auth.json`, anything Muse wrote in place
-/// of a link) are left alone.
 #[cfg(unix)]
 fn mirror_config(real: &Path, root: &Path) -> std::io::Result<()> {
     fn link_entries(from: &Path, into: &Path, skip: impl Fn(&str) -> bool) -> std::io::Result<()> {
@@ -73,7 +43,6 @@ fn mirror_config(real: &Path, root: &Path) -> std::io::Result<()> {
                     }
                     std::fs::remove_file(&link)?;
                 }
-                // A real entry Muse wrote here: the account's own now.
                 Ok(_) => continue,
                 Err(_) => {}
             }
@@ -86,9 +55,6 @@ fn mirror_config(real: &Path, root: &Path) -> std::io::Result<()> {
     if std::fs::symlink_metadata(&muse).is_ok_and(|meta| meta.file_type().is_symlink()) {
         std::fs::remove_file(&muse)?;
     }
-    // The credential store is the account's own: its file, Muse's lock on
-    // it (shared, it would serialize every account and the user's own
-    // login) and any temp file of an atomic write.
     link_entries(&real.join("muse"), &muse, |name| {
         name.starts_with("auth.json") || name.starts_with(".auth.json")
     })
@@ -122,8 +88,6 @@ impl AgentAccounts {
         Ok(homes.join(name))
     }
 
-    /// The environment that points Muse at account `name`'s config root,
-    /// with its mirror refreshed.
     pub(super) fn muse_env(&self, name: &str) -> Result<BTreeMap<String, String>, EngineError> {
         let home = self.muse_home(name)?;
         private_dir(&home)?;
@@ -142,8 +106,6 @@ impl AgentAccounts {
         Ok(self.inner.config.private_root()?.join(ACTIVE_FILE))
     }
 
-    /// The selected zeron-kept account, when there is one (and it still
-    /// exists).
     pub(super) fn muse_active(&self) -> Option<Slot> {
         let id = std::fs::read_to_string(self.active_file().ok()?).ok()?;
         self.read_slot(HarnessId::Muse, id.trim())
@@ -157,8 +119,6 @@ impl AgentAccounts {
         }
     }
 
-    /// What a Muse run uses now: the selected account's environment, and the
-    /// fingerprint that replaces a parked session started with another.
     pub fn muse_run_env(&self) -> Result<(Option<BTreeMap<String, String>>, String), String> {
         match self.muse_active() {
             Some(slot) => Ok((
@@ -169,13 +129,7 @@ impl AgentAccounts {
         }
     }
 
-    /// Sign a new Muse account in: Muse's own device-code flow, run against
-    /// a fresh config root, adopted as a slot once approved. Re-signing an
-    /// account already kept replaces its login in place.
     pub(super) async fn start_muse_login(&self) -> Result<AgentLoginStart, EngineError> {
-        // A sign-in already waiting for approval is the answer: replacing it
-        // would kill the Muse holding its device code, and the page already
-        // open for that code would then say it is invalid.
         if let Some(start) = self.pending_muse_login() {
             return Ok(start);
         }
@@ -225,7 +179,6 @@ impl AgentAccounts {
                 started_at: std::time::Instant::now(),
                 state,
                 handle,
-                // Cancelled (dialog closed, superseded): the root goes too.
                 home: Some(pending_home),
                 port: None,
             },
@@ -238,10 +191,6 @@ impl AgentAccounts {
         })
     }
 
-    /// A Muse sign-in for Cloud: Muse's own device-code sign-in against a
-    /// throwaway, file-backed config root (never one of this device's
-    /// accounts), whose `auth.json` goes to `capture` as a `muse` upload
-    /// once Muse signed in. The root is shredded on every exit path.
     pub(super) async fn start_muse_capture(
         &self,
         capture: super::CaptureSink,
@@ -309,7 +258,6 @@ impl AgentAccounts {
         })
     }
 
-    /// The Muse sign-in still waiting for approval, if any.
     fn pending_muse_login(&self) -> Option<AgentLoginStart> {
         let flows = lock(&self.inner.flows);
         flows.iter().find_map(|(login_id, flow)| match flow {
@@ -328,8 +276,6 @@ impl AgentAccounts {
         })
     }
 
-    /// Roots of sign-ins that never finished (an engine stopped mid-flow),
-    /// once older than any flow can live.
     fn sweep_muse_pending(&self) {
         let Ok(homes) = self
             .inner
@@ -354,7 +300,6 @@ impl AgentAccounts {
         }
     }
 
-    /// An approved sign-in in `pending`'s root becomes a kept account.
     async fn adopt_muse_login(
         &self,
         pending: &str,
@@ -374,7 +319,6 @@ impl AgentAccounts {
         let from = self.muse_home(pending)?;
         let to = self.muse_home(&id)?;
         if to.exists() {
-            // A re-login of a kept account: its new login replaces the old.
             let auth = |home: &Path| home.join("config").join("muse").join("auth.json");
             std::fs::rename(auth(&from), auth(&to))?;
             let _ = std::fs::remove_dir_all(&from);
@@ -407,9 +351,6 @@ impl AgentAccounts {
         Ok(())
     }
 
-    /// A run of kept account `slot_id` reported the subscription's usage:
-    /// it becomes that account's meters (Muse observes usage only on the
-    /// host doing the work, so a probe would never see any).
     pub(super) fn record_muse_usage(
         &self,
         slot_id: &str,
@@ -435,9 +376,6 @@ impl AgentAccounts {
         self.persist_usage(&usage);
     }
 
-    /// Remove a kept account: Muse signs it out (revoking the session,
-    /// best-effort), then its root goes. The selection falls back to Muse's
-    /// own login.
     pub(super) async fn forget_muse(&self, id: &str) -> Result<(), EngineError> {
         if let (Ok(cli), Ok(env)) = (self.muse_cli(), self.muse_env(id)) {
             let _ =
@@ -455,7 +393,6 @@ impl AgentAccounts {
     }
 }
 
-/// Points Muse runs at the selected kept account (see module docs).
 pub struct MuseRunEnvironment(pub AgentAccounts);
 
 #[async_trait::async_trait]
@@ -495,7 +432,6 @@ impl crate::registry::RunEnvironment for MuseRunEnvironment {
         windows: Vec<AgentUsageWindow>,
         plan_label: Option<String>,
     ) {
-        // Muse's own login (no kept account) has no row to show it on.
         if harness == HarnessId::Muse && credential != OWN_LOGIN {
             self.0.record_muse_usage(credential, windows, plan_label);
         }
@@ -538,7 +474,6 @@ mod tests {
         );
         assert!(std::fs::symlink_metadata(root.join("muse/auth.json.tmp-1")).is_err());
 
-        // The account's own login, an entry added and one removed later.
         std::fs::write(root.join("muse/auth.json"), "the account's login").unwrap();
         std::fs::create_dir_all(real.join("gh")).unwrap();
         std::fs::remove_dir_all(real.join("git")).unwrap();
@@ -551,9 +486,6 @@ mod tests {
         );
     }
 
-    /// A `muse serve` speaking just the account surface: the login lives in
-    /// `$XDG_CONFIG_HOME/muse/auth.json`, the account named by `$FAKE_EMAILS`'
-    /// next line (one per sign-in, counted in `$FAKE_DIR/n`).
     const FAKE_MUSE: &str = r#"#!/usr/bin/env python3
 import json, os, sys, time
 root = os.environ["XDG_CONFIG_HOME"]; auth = os.path.join(root, "muse", "auth.json")
@@ -623,7 +555,6 @@ for line in sys.stdin:
         std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
         let config = super::super::AgentAccountsConfig::isolated(&tmp.path().join("root"));
         let accounts = AgentAccounts::new(config.clone());
-        // A wrapper holding every sign-in open (never approved).
         let hold = fake.join("muse-hold");
         std::fs::write(
             &hold,
@@ -665,7 +596,6 @@ for line in sys.stdin:
         let cli = fake.join("muse");
         std::fs::write(&cli, FAKE_MUSE).unwrap();
         std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
-        // SAFETY: read only by the fake child processes this test spawns.
         unsafe {
             std::env::set_var("FAKE_DIR", &fake);
             std::env::set_var("FAKE_EMAILS", "a@example.com,b@example.com");
@@ -677,7 +607,6 @@ for line in sys.stdin:
         accounts.override_cli(HarnessId::Muse, &cli);
         let env = MuseRunEnvironment(accounts.clone());
 
-        // None kept yet: Muse runs on its own login.
         assert_eq!(
             env.credential(HarnessId::Muse, None).await.as_deref(),
             Some(OWN_LOGIN)
@@ -701,13 +630,11 @@ for line in sys.stdin:
         };
         let listed = rows(accounts.list(true).await.unwrap());
         assert_eq!(listed.len(), 2);
-        // The first one signed in is selected; the second is kept beside it.
         assert_eq!((listed[0].0.as_str(), listed[0].1), ("a@example.com", true));
         assert_eq!(
             (listed[1].0.as_str(), listed[1].1),
             ("b@example.com", false)
         );
-        // Usage arrives from a run on that account (never from a probe).
         let window = |label: &str| AgentUsageWindow {
             label: label.into(),
             used_fraction: 0.25,
@@ -728,7 +655,6 @@ for line in sys.stdin:
         assert!(b.usage_windows.is_empty(), "only the account that ran");
         assert!(!fake.join("usage-probed").exists());
 
-        // A run gets the selected account's root; switching changes it.
         let mut request = run_request();
         env.prepare(HarnessId::Muse, None, &mut request).await.unwrap();
         let root_a = request.env["XDG_CONFIG_HOME"].clone();
@@ -749,7 +675,6 @@ for line in sys.stdin:
         let mut request = run_request();
         env.prepare(HarnessId::Muse, None, &mut request).await.unwrap();
         assert_ne!(request.env["XDG_CONFIG_HOME"], root_a);
-        // Other agents are untouched; the user's own login never moved.
         let mut other = run_request();
         env.prepare(HarnessId::ClaudeCode, None, &mut other)
             .await
@@ -760,7 +685,6 @@ for line in sys.stdin:
             "own login"
         );
 
-        // Removing the selected account signs it out and falls back.
         let listed = rows(
             accounts
                 .forget(HarnessId::Muse, &listed[1].2)
@@ -775,9 +699,6 @@ for line in sys.stdin:
         );
     }
 
-    /// Against a real `muse` (opt-in, never approves anything):
-    /// `MUSE_LIVE_BIN=~/.local/bin/muse cargo test -p zeron-engine --lib
-    /// live_muse_sign_in_stays_pending -- --ignored --nocapture`.
     #[tokio::test]
     #[ignore]
     async fn live_muse_sign_in_stays_pending_until_approved() {
@@ -801,9 +722,6 @@ for line in sys.stdin:
         accounts.cancel_login(&start.login_id);
     }
 
-    /// Signs in for real through the engine (approve the printed code):
-    /// `MUSE_LIVE_BIN=~/.local/bin/muse cargo test -p zeron-engine --lib
-    /// live_muse_sign_in_is_adopted -- --ignored --nocapture`.
     #[tokio::test]
     #[ignore]
     async fn live_muse_sign_in_is_adopted_once_approved() {

@@ -5,7 +5,6 @@ import Mark from "../ui/Mark.astro";
 import GitHubStars from "./GitHubStars.astro";
 
 interface Props {
-  /** Where "Download" goes before the script points it at a build. */
   downloads?: string;
 }
 const { downloads = "#downloads" } = Astro.props;

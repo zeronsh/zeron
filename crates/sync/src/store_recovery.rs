@@ -1,40 +1,18 @@
-//! A damaged `docs.sqlite3`: found at open, moved aside, rebuilt.
-//!
-//! The store holds warm copies of docs (the rooms are authoritative), the
-//! command ledger, and outboxes. A Cloud machine's disk is snapshotted and
-//! restored by its provider, and on staging one came back with pages from two
-//! moments ("2nd reference to page"): every read of the chat failed, and the
-//! message sent to it waited for good while the machine read "ready".
-//!
-//! So every open checks the file first (`PRAGMA quick_check`, cheap at the sizes
-//! a store has). A file that fails is renamed aside, kept for diagnosis, a fresh
-//! store is made, and every row that can still be read is copied over. What
-//! isn't readable comes back from the rooms. A store that errored as corrupt
-//! while running leaves a marker, so the next open looks harder
-//! (`integrity_check`) even if the quick check passes.
-
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use rusqlite::types::Value;
 use rusqlite::{Connection, OpenFlags};
 
-/// Corrupt copies kept beside the store, newest first; older ones go.
 const KEEP_CORRUPT: usize = 3;
-/// Past this size the open check is skipped unless a marker asks for it: a
-/// quick check reads the whole file, and boot waits on it.
 const CHECK_MAX_BYTES: u64 = 1024 * 1024 * 1024;
 
-/// A store error said the database is corrupt, in this process.
 static CORRUPTION_SEEN: AtomicBool = AtomicBool::new(false);
 
-/// Whether a store operation has reported corruption since this process
-/// started. The engine restarts (Cloud) or recovers on its next start.
 pub fn corruption_seen() -> bool {
     CORRUPTION_SEEN.load(Ordering::SeqCst)
 }
 
-/// Note an error, flagging it when it says the file is damaged.
 pub(crate) fn note_error(err: &rusqlite::Error) {
     if is_corruption(err) && !CORRUPTION_SEEN.swap(true, Ordering::SeqCst) {
         tracing::error!(%err, "docs store: the database reports corruption");
@@ -48,32 +26,24 @@ pub(crate) fn is_corruption(err: &rusqlite::Error) -> bool {
     )
 }
 
-/// The file beside the store that asks the next open for a full check.
 pub fn marker_path(store: &Path) -> PathBuf {
     let mut name = store.as_os_str().to_owned();
     name.push(".check");
     name.into()
 }
 
-/// Ask the next open of the store at `store` for a full integrity check.
 pub fn request_check(store: &Path) {
     let _ = std::fs::write(marker_path(store), b"corruption reported while running\n");
 }
 
-/// What an open found and did about a damaged store.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Recovery {
-    /// What the check said.
     pub reason: String,
-    /// Where the damaged file was kept.
     pub kept_at: PathBuf,
-    /// Rows copied into the fresh store.
     pub salvaged_rows: usize,
-    /// Tables some of whose rows couldn't be read.
     pub damaged_tables: Vec<String>,
 }
 
-/// `Some(reason)` when the store at `path` must not be used.
 pub(crate) fn damage(path: &Path) -> Option<String> {
     let marker = marker_path(path);
     let asked = marker.exists();
@@ -95,7 +65,6 @@ pub(crate) fn damage(path: &Path) -> Option<String> {
     let found = match verdict {
         Ok(found) => found,
         Err(err) if is_corruption(&err) => Some(err.to_string()),
-        // Busy, or a lock someone holds: not damage, and not ours to judge.
         Err(err) => {
             tracing::warn!(%err, "docs store: couldn't check the database at open");
             None
@@ -107,8 +76,6 @@ pub(crate) fn damage(path: &Path) -> Option<String> {
     found
 }
 
-/// Rename the store and its WAL and shared-memory files aside, as a pair SQLite
-/// can still open: `docs-corrupt-<millis>.sqlite3` (`-wal`, `-shm`).
 pub(crate) fn quarantine(path: &Path) -> std::io::Result<PathBuf> {
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     let stamp = crate::store::now_millis();
@@ -130,7 +97,6 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
     name.into()
 }
 
-/// Keep the newest few corrupt copies: one is for diagnosis, a pile is a disk.
 fn prune_corrupt(dir: &Path) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
@@ -151,9 +117,6 @@ fn prune_corrupt(dir: &Path) {
     }
 }
 
-/// Copy every readable row of every table the fresh store also has. A table is
-/// read forwards until a damaged page stops it, then backwards from the end, so
-/// rows on both sides of the damage are kept. Rows already copied are skipped.
 pub(crate) fn salvage(from: &Path, into: &Connection) -> (usize, Vec<String>) {
     let Ok(old) = Connection::open_with_flags(from, OpenFlags::SQLITE_OPEN_READ_ONLY) else {
         return (0, vec!["(unreadable)".into()]);
@@ -168,7 +131,6 @@ pub(crate) fn salvage(from: &Path, into: &Connection) -> (usize, Vec<String>) {
     let mut copied = 0;
     let mut damaged = Vec::new();
     for table in tables {
-        // Bookkeeping the fresh store already has, freshly made.
         if table == "schema_migrations" {
             continue;
         }
@@ -206,7 +168,6 @@ fn shared_columns(old: &Connection, new: &Connection, table: &str) -> Vec<String
     names(old, "main").into_iter().filter(|c| fresh.contains(c)).collect()
 }
 
-/// Rows copied, and whether the read reached the end.
 fn copy_rows(old: &Connection, new: &Connection, select: &str, insert: &str, width: usize) -> (usize, bool) {
     let Ok(mut read) = old.prepare(select) else {
         return (0, false);

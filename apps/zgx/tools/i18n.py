@@ -37,15 +37,11 @@ from collections import OrderedDict
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 UI = os.path.join(ROOT, "ui")
-# Where the scripts naming the catalog's keys are (a plugin's own folder,
-# with --locales).
 SCRIPTS = UI
 LOCALES = os.path.join(UI, "locales")
 SOURCE = os.path.join(LOCALES, "en.json")
 PSEUDO = "en-XA"
 
-# Kept in English in every locale: product and proper names, and what the
-# source spells in another language already.
 SAME_OK = re.compile(
     r"^(Zeron|Appshots|GitHub|Cloud|Claude|Codex|Claude Code|Gemini|Grok|Cursor|OpenCode|Amp|"
     r"Git|Slack|Linear|macOS|Mac|iOS|Android|Linux|Windows|Geist|English|简体中文|"
@@ -78,8 +74,6 @@ def flat(d, prefix=""):
 
 
 def merge_into(base, frag, fill_only=False, path=""):
-    """Deep-merges frag into base. fill_only: only keys base lacks. Returns
-    the keys whose English changed (a translation to look at again)."""
     changed = []
     for k, v in frag.items():
         key = f"{path}.{k}" if path else k
@@ -106,8 +100,6 @@ def others():
     ]
 
 
-# The design system's English, for a VM without the catalog (ds/locale.luau:
-# a plugin's, loaded before the app's): the keys under these.
 FALLBACK_PREFIXES = ("ds.", "common.", "time.", "language.")
 FALLBACK = os.path.join(UI, "ds", "locale_en.luau")
 
@@ -162,11 +154,7 @@ def cmd_merge(paths):
         fcntl.flock(lock, fcntl.LOCK_UN)
 
 
-# --- ICU, enough to compare arguments and keep syntax when transforming ---
-
 def parse(msg):
-    """Parses msg into a list of parts: str, or (name, type, branches) with
-    branches an OrderedDict of key -> parts (plural/select), or None."""
     pos = 0
 
     def text(depth, in_plural):
@@ -187,7 +175,6 @@ def parse(msg):
                 buf.append("''")
                 pos += 2
             elif c == "'" and pos + 1 < len(msg) and msg[pos + 1] in "{}#|":
-                # Quoted up to the next lone apostrophe.
                 end = msg.find("'", pos + 1)
                 end = len(msg) if end < 0 else end + 1
                 buf.append(msg[pos:end])
@@ -207,7 +194,7 @@ def parse(msg):
 
     def argument():
         nonlocal pos
-        pos += 1  # {
+        pos += 1
         m = re.compile(r"\s*([\w.]+)\s*").match(msg, pos)
         if not m:
             raise ValueError(f"no argument name at {pos}")
@@ -245,7 +232,6 @@ def parse(msg):
                 raise ValueError(f"unclosed {kind}")
             pos = m.end()
             return (name, kind, branches)
-        # number, date: up to the closing brace.
         end = msg.find("}", pos)
         style = msg[pos:end]
         pos = end + 1
@@ -284,7 +270,6 @@ def scripts():
                 yield os.path.join(dirpath, n)
 
 
-# ui.t in screens, the design system's locale.t / locale.s (ds/locale.luau).
 T_CALL = re.compile(r"""(?:ui\.t|locale\.[ts]|zeron\.[ts])\(\s*(["'`])([^"'`]+)\1""")
 
 
@@ -293,18 +278,15 @@ def used_keys():
     for path in scripts():
         with open(path, encoding="utf-8") as f:
             for i, line in enumerate(f, 1):
-                # (Not what a comment shows as an example.)
                 line = re.sub(r"--.*$", "", line) if "--" in line and re.search(r"(ui\.t|locale\.[ts]|zeron\.[ts])\(", line.split("--", 1)[1]) else line
                 for m in T_CALL.finditer(line):
                     if SCRIPTS != UI and not m.group(0).startswith("zeron."):
-                        continue  # (a plugin's own keys are zeron.t's)
+                        continue
                     keys.setdefault(m.group(2), f"{os.path.relpath(path, ROOT)}:{i}")
     return keys
 
 
 def looks_english(v):
-    """A translation that still reads as the source's English: Latin
-    letters outside placeholders, product names and keys."""
     try:
         parts = parse(v)
     except Exception:
@@ -334,7 +316,7 @@ def cmd_check(strict):
     used = used_keys()
     for k, where in sorted(used.items()):
         if "{" in k:
-            continue  # (a key built from code: listed nowhere to check)
+            continue
         if k not in en:
             print(f"missing in en: {k} ({where})")
             bad += 1
@@ -453,7 +435,6 @@ def cmd_apply(locale, path):
         data = load(target) if os.path.exists(target) else OrderedDict()
         flat_data = flat(data)
         flat_data.update(frag)
-        # In the source's order, so the files read side by side.
         ordered = OrderedDict((k, flat_data[k]) for k in en if k in flat_data)
         dump(target, unflat(ordered))
         print(f"{locale}.json: {len(frag)} applied")
@@ -470,8 +451,6 @@ def cmd_keys(prefix):
 
 if __name__ == "__main__":
     args = sys.argv[1:]
-    # Another catalog than Zeron's: a plugin's (`--locales
-    # plugins-builtin/github/locales`), for check, apply and keys.
     if "--locales" in args:
         at = args.index("--locales")
         LOCALES = os.path.abspath(args[at + 1])

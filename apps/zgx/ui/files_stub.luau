@@ -1,12 +1,4 @@
--- The files pane's host, made up for tests (no engine in a test host): a
--- disk in memory, the host's calls (screens/files/api) stubbed to read and
--- write it as the engine would, and `ui.command`s that change it as
--- someone else would (an agent, another editor), telling the pane as the
--- host's watch does. Required by ui/files_fixture.luau and
--- ui/panel_fixture.luau.
 local api = require("@app/screens/files/api")
--- Every line the highlighter colours, counted (wrapped before any editor
--- takes it): what width changes must not cause.
 local Syntax = require("@ds/syntax")
 local highlighted = 0
 do
@@ -32,8 +24,6 @@ ui.command {
 }
 local Workspace = require("@app/screens/files/workspace")
 
--- The disk: each file's text (folders are what paths pass through, and
--- `dirs`, those made empty).
 local disk: { [string]: string } = {}
 local dirs: { [string]: boolean } = {}
 local revs: { [string]: number } = {}
@@ -52,7 +42,6 @@ for i = 1, 30 do
 end
 disk["long.txt"] = lines("long", 400)
 disk["notes.md"] = "# Notes\n"
--- Code, coloured as it shows.
 do
 	local out = table.create(400)
 	for i = 1, 400 do
@@ -61,8 +50,6 @@ do
 	disk["code.luau"] = table.concat(out, "\n") .. "\n"
 end
 disk["zeta.txt"] = "z\n"
--- Lines far wider than a pane (last in the tree: the others keep their rows),
--- and enough of them that scrolling moves the editor's window of lines.
 do
 	local out = table.create(600)
 	for i = 1, 600 do
@@ -70,7 +57,6 @@ do
 	end
 	disk["zwide.txt"] = table.concat(out, "\n") .. "\n"
 end
--- Another folder, for another session.
 disk["other/readme.txt"] = "other\n"
 
 local function hash(text: string): string
@@ -81,7 +67,6 @@ local function hash(text: string): string
 	return `h{h}`
 end
 
--- What was asked of the host, in order: `list:src`, `write:long.txt`, …
 local said: { string } = {}
 local calls = ui.state("test_files_calls", "")
 local function note(what: string)
@@ -89,9 +74,6 @@ local function note(what: string)
 	calls:set(table.concat(said, ","))
 end
 
--- A promise as the host's settle: a beat later, from one clock the script
--- keeps (a timer made by whoever asked would go with them, where the
--- host's answer comes anyway).
 local due: { () -> () } = {}
 ui.every(16, function()
 	if #due > 0 then
@@ -105,7 +87,6 @@ ui.every(16, function()
 end)
 local function settle(value: any, err: string?): any
 	return {
-		-- (In a task, as a resource's load: answered at once.)
 		await = function(_): any
 			if err then
 				error(err, 0)
@@ -126,14 +107,11 @@ local function settle(value: any, err: string?): any
 	}
 end
 
--- Where the files are: the made-up project's folder, or "other".
 local function root_of(target: api.Target): string
 	return if target.root == "/other" then "other/" else ""
 end
 
 local stub = api :: any
--- The folder as on another device (`test_files_away`): its pictures read
--- from there.
 local away = ui.state("test_files_away", false)
 stub.list = function(target: api.Target, dir: string): any
 	note(`list:{dir}`)
@@ -154,7 +132,6 @@ stub.list = function(target: api.Target, dir: string): any
 			dir = is_dir,
 			kind = if is_dir then "directory" else "file",
 			size = size,
-			-- (What's under build/ is what a .gitignore leaves out.)
 			ignored = string.find(path, "^build") ~= nil,
 			readonly = false,
 			rev = `r{revs[base .. path]}`,
@@ -189,8 +166,6 @@ stub.read = function(target: api.Target, path: string): any
 	if not text then
 		return settle(nil, "file not found")
 	end
-	-- (A picture "on another device": its bytes only from there, through
-	-- `image`; `away.png` fails to come.)
 	if string.find(path, "%.png$") then
 		return settle({ checkout = "c1", path = path, hash = hash(text), size = #text, encoding = "binary", truncated = false, here = false })
 	end
@@ -201,7 +176,6 @@ stub.image = function(_target: api.Target, path: string, checkout: string): any
 	if path == "away.png" then
 		return settle(nil, "The device is offline.")
 	end
-	-- (A small picture of the app's own, as a file kept here would be.)
 	return settle({ src = "assets/favicons/zgx.png", size = 1 })
 end
 stub.write = function(target: api.Target, request: api.Write): any
@@ -257,8 +231,6 @@ stub.search = function(_target: api.Target, query: string): any
 	end
 	return settle(found)
 end
--- The host's watches: let go of, one lives on for a moment (a reload asks
--- again within it, and finds it kept); here, for the test's length.
 local watching: { [string]: boolean } = {}
 stub.watch = function(key: string, _target: api.Target): any
 	note(`watch:{key}`)
@@ -270,8 +242,6 @@ stub.unwatch = function(key: string)
 	note(`unwatch:{key}`)
 end
 
--- The host's watch: a frame for every watch, numbered per folder, kept
--- here and read through `frames` as the host's are.
 local sequence = 0
 local kept_frames: { [string]: { api.Frame } } = {}
 local function tell(changes: { api.Change })
@@ -303,8 +273,6 @@ ui.command {
 		tell({ { kind = "created", path = "src/a05b.txt" } })
 	end,
 }
--- Four files made in src, a change frame each, 10 ms apart: each lands in
--- the beat the last one's re-read waits.
 ui.command {
 	id = "disk_burst",
 	title = "Files made in src, quickly",
@@ -318,7 +286,6 @@ ui.command {
 		end
 	end,
 }
--- A document with a picture beside it and a link to another file.
 ui.command {
 	id = "disk_md_links",
 	title = "A guide with a picture and a link",
@@ -328,7 +295,6 @@ ui.command {
 		tell({ { kind = "created", path = "docs/guide.md" }, { kind = "created", path = "shot.png" } })
 	end,
 }
--- Pictures made on another device: one that comes, one that can't.
 ui.command {
 	id = "disk_remote_images",
 	title = "Pictures on another device",
@@ -370,9 +336,6 @@ ui.command {
 		Workspace.create(Workspace.get("here:/proj", { chat = "chat-1", root = "/proj" }, "proj"), "src/0-made.txt", false)
 	end,
 }
--- Many folders opened after this one, which has unsaved edits and isn't
--- shown in a view: whether its edits outlast the slots running out
--- (`test_files_kept`), and whether each folder opened has slots of its own.
 ui.command {
 	id = "many_folders",
 	title = "Open many folders",
@@ -389,12 +352,10 @@ ui.command {
 		end
 		local again = Workspace.get("away:/one", { chat = "chat-x", root = "/one" }, "one")
 		local kept = again.drafts:peek()["a.txt"]
-		-- (The pane's folder, shown in its view all along: never let go.)
 		local same = Workspace.get("here:/proj", { chat = "chat-1", root = "/proj" }, "proj") == pane
 		ui.state("test_files_kept", ""):set(`{if kept then kept.text else "lost"},shared:{shared},pane:{same}`)
 	end,
 }
--- A plugin's item on file menus, as the host publishes them.
 ui.shared("plugins.menus", {} :: { any })
 ui.command {
 	id = "plugin_item",
@@ -440,8 +401,6 @@ ui.command {
 	end,
 }
 
--- Review comments, as the chat's composer would stage them: kept here,
--- each call recorded with the host's.
 do
 	local comments = require("@app/screens/files/comments") :: any
 	local staged = ui.state("test_files_comments", {} :: { any })
@@ -497,6 +456,4 @@ do
 	end
 end
 
--- (`note`: a call of the app's own recorded with the host's, as the
--- fixture's Add to Chat.)
 return { settle = settle, note = note }

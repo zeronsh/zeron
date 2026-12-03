@@ -1,17 +1,3 @@
-/**
- * `/vault/{orgId}/…` — the main Worker's HTTP face of the credential vault
- * (docs/design/cloud-device.md, "HTTP contract"). The vault Worker has no
- * routes of its own; this table translates each request into one `VAULT`
- * service-binding RPC carrying the identity WE verified, and maps the
- * vault's `VaultResult` back to an HTTP status + `{error, message}`.
- *
- * Validation here is shape-only (ids, provider names, body types); the vault
- * re-validates everything it acts on. Runner bearers only reach the grant
- * route (runner-policy.ts), and only for their own device.
- *
- * `VAULT_PROVIDERS` is the one value imported from the contract file — it is
- * dependency-free, so no vault code enters this bundle.
- */
 import {
   CONNECTION_ID_RE,
   LEGACY_VAULT_PROVIDERS,
@@ -72,7 +58,6 @@ const decodeConnectionId = (raw: string): string | undefined => {
 const isObject = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
 
-/** A login's display identity: short strings only. `null` = malformed. */
 const accountProfile = (value: unknown): Record<string, string> | null => {
   if (!isObject(value)) return null;
   const out: Record<string, string> = {};
@@ -85,10 +70,6 @@ const accountProfile = (value: unknown): Record<string, string> | null => {
   return out;
 };
 
-/** Header naming the providers a client understands (crates/proto
- * `VAULT_PROVIDERS_HEADER`). A status lists only those: an older client reads
- * provider names strictly and would refuse the whole status over one it
- * doesn't know. Without the header, the providers every client knows. */
 export const VAULT_PROVIDERS_HEADER = "x-zeron-vault-providers";
 
 export const understoodProviders = (request: Request): ReadonlySet<string> => {
@@ -102,10 +83,6 @@ export const understoodProviders = (request: Request): ReadonlySet<string> => {
   );
 };
 
-/** A status as `understood` can read it. Statuses are what every vault call
- * that changes something answers, so all of them pass through here. Only
- * `VaultStatusView` (`available: true` + `devices` + `connections`) is filtered,
- * leaving `VaultConnectionsView` untouched. */
 const forClient = <T>(result: VaultResult<T>, understood: ReadonlySet<string>): VaultResult<T> => {
   if (
     !result.ok ||
@@ -123,15 +100,12 @@ const forClient = <T>(result: VaultResult<T>, understood: ReadonlySet<string>): 
   };
 };
 
-/** `VaultResult` → HTTP. The vault picks the status; anything outside the
- * error range is a contract bug, answered as a bad gateway. */
 export const vaultResponse = <T>(result: VaultResult<T>): Response => {
   if (result.ok) return json(result.value);
   const status = result.status >= 400 && result.status <= 599 ? result.status : 502;
   return json({ error: result.error, message: result.message }, status);
 };
 
-/** Handle a `/vault/*` route; undefined means "not a vault route". */
 export const handleVaultRoute = async (
   request: Request,
   env: Pick<Env, "VAULT" | "CLOUD_ACCOUNTS">,
@@ -172,10 +146,8 @@ export const handleVaultRoute = async (
     }
   };
 
-  // GET /vault/{orgId}
   if (rest.length === 0 && method === "GET") return call(() => vault.status(caller));
 
-  // /vault/{orgId}/credentials/{provider}
   if (rest[0] === "credentials" && rest.length === 2) {
     const provider = rest[1];
     if (!isProvider(provider)) return bad("Unknown provider.");
@@ -205,8 +177,6 @@ export const handleVaultRoute = async (
     if (method === "DELETE") return call(() => vault.disconnect(caller, provider));
   }
 
-  // /vault/{orgId}/accounts/{provider}[/{slot}[/usage]] — a provider's
-  // stored logins: list, pick the active one, forget one, read one's usage.
   if (rest[0] === "accounts" && rest.length >= 2) {
     const provider = rest[1];
     if (!isProvider(provider)) return bad("Unknown provider.");
@@ -231,10 +201,6 @@ export const handleVaultRoute = async (
     }
   }
 
-  // POST /vault/{orgId}/devices/enroll — laptops enroll their own key here.
-  // Cloud devices are enrolled by their CloudAccount DO with the runner key;
-  // refusing `cloud` (and the `cloud-` id space) here keeps a user's laptop
-  // key from squatting the Cloud device's vault identity.
   if (rest[0] === "devices" && rest[1] === "enroll" && rest.length === 2 && method === "POST") {
     const b = await body();
     if (b instanceof Response) return b;
@@ -248,14 +214,12 @@ export const handleVaultRoute = async (
     return call(() => vault.enrollDevice(caller, req));
   }
 
-  // POST /vault/{orgId}/devices/{deviceId}/revoke
   if (rest[0] === "devices" && rest[2] === "revoke" && rest.length === 3 && method === "POST") {
     const deviceId = rest[1]!;
     if (!ID_RE.test(deviceId)) return bad("Bad deviceId.");
     return call(() => vault.revokeDevice(caller, deviceId));
   }
 
-  // POST /vault/{orgId}/disable {disabled}
   if (rest[0] === "disable" && rest.length === 1 && method === "POST") {
     const b = await body();
     if (b instanceof Response) return b;
@@ -264,7 +228,6 @@ export const handleVaultRoute = async (
     return call(() => vault.setDisabled(caller, disabled));
   }
 
-  // POST /vault/{orgId}/grant — user or runner
   if (rest[0] === "grant" && rest.length === 1 && method === "POST") {
     const b = await body();
     if (b instanceof Response) return b;
@@ -273,16 +236,10 @@ export const handleVaultRoute = async (
     if (typeof deviceId !== "string" || !ID_RE.test(deviceId)) return bad("Bad deviceId.");
     if (typeof ts !== "number" || !Number.isSafeInteger(ts)) return bad("Bad ts.");
     if (typeof sig !== "string" || !KEY_RE.test(sig)) return bad("Bad sig.");
-    // `github` grants name the repository (owner/name) the vault mints an
-    // installation token for; the vault validates it.
     if (repo !== undefined && (typeof repo !== "string" || repo.length > 200)) return bad("Bad repo.");
     if (auth.kind === "runner" && deviceId !== auth.deviceId) {
       return json({ error: "forbidden", message: "A runner may only request grants for itself." }, 403);
     }
-    // A Cloud machine's GitHub access is its own chat's repository, nothing
-    // else the user's GitHub reaches. A delegate's first grant takes the
-    // GitHub login of the session that started it; only this Worker says so,
-    // never a request's body.
     let inheritFrom: string | undefined;
     if (auth.kind === "runner" && provider === "github") {
       const cloud =
@@ -307,9 +264,6 @@ export const handleVaultRoute = async (
     return call(() => vault.grant(caller, req));
   }
 
-  // POST /vault/{orgId}/grants — several providers' grants at once (user or
-  // runner). Never `github`: a Cloud machine's GitHub grant is checked
-  // against its own chat's repository above, one at a time.
   if (rest[0] === "grants" && rest.length === 1 && method === "POST") {
     const b = await body();
     if (b instanceof Response) return b;
@@ -332,20 +286,12 @@ export const handleVaultRoute = async (
     return call(() => vault.grantMany(caller, req));
   }
 
-  // GET /vault/{orgId}/github/repos?q= — the repositories the user's GitHub
-  // logins can see, merged, for picking a Cloud project; beside them the App
-  // installations they come through and any login that didn't answer. The
-  // vault calls GitHub itself; the tokens never leave it. Runners are refused
-  // by runner-policy.
   if (rest[0] === "github" && rest[1] === "repos" && rest.length === 2 && method === "GET") {
     const query = url.searchParams.get("q") ?? undefined;
     if (query !== undefined && query.length > 200) return bad("Query too long.");
     return call(() => vault.githubListing(caller, query));
   }
 
-  // GET /vault/{orgId}/github/branches?repo=owner/name — branch names for
-  // the branch a new Cloud session starts from. Runners are refused by
-  // runner-policy.
   if (rest[0] === "github" && rest[1] === "branches" && rest.length === 2 && method === "GET") {
     const repo = url.searchParams.get("repo");
     if (!repo || repo.length > 200) return bad("Expected ?repo=owner/name.");
@@ -355,7 +301,6 @@ export const handleVaultRoute = async (
     });
   }
 
-  // GitHub device flow: start, then poll by flow id.
   if (rest[0] === "github" && rest[1] === "device" && method === "POST") {
     if (rest.length === 2) {
       const b = await body();
@@ -371,9 +316,7 @@ export const handleVaultRoute = async (
     }
   }
 
-  // /vault/{orgId}/connections — remote MCP & plugin connections.
   if (rest[0] === "connections") {
-    // GET /vault/{orgId}/connections[?kind=mcp|plugin] (user or runner)
     if (rest.length === 1 && method === "GET") {
       const rawKind = url.searchParams.get("kind");
       if (rawKind !== null && rawKind !== "mcp" && rawKind !== "plugin") {
@@ -383,7 +326,6 @@ export const handleVaultRoute = async (
       return call(() => vault.listConnections(caller, kind));
     }
 
-    // POST /vault/{orgId}/connections/grant (user or runner)
     if (rest.length === 2 && rest[1] === "grant" && method === "POST") {
       const b = await body();
       if (b instanceof Response) return b;
@@ -413,7 +355,6 @@ export const handleVaultRoute = async (
       return call(() => vault.grantConnection(caller, req));
     }
 
-    // POST /vault/{orgId}/connections/grants (user or runner)
     if (rest.length === 2 && rest[1] === "grants" && method === "POST") {
       const b = await body();
       if (b instanceof Response) return b;
@@ -436,7 +377,6 @@ export const handleVaultRoute = async (
       return call(() => vault.grantConnections(caller, req));
     }
 
-    // /vault/{orgId}/connections/{id}[/disconnect] (users only; runners blocked by runner-policy)
     const id = rest[1] !== undefined ? decodeConnectionId(rest[1]) : undefined;
     if (rest.length === 2 && (method === "PUT" || method === "PATCH" || method === "DELETE")) {
       if (!id) return bad("Bad connection id.");

@@ -1,4 +1,3 @@
-//! Engine-owned discovery/proxy lifecycle, independent of headed UI lifetimes.
 use crate::{
     catalog::Catalog,
     discovery,
@@ -20,30 +19,11 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
-/// Discovery must not turn into HTTP traffic against the user's dev servers.
-/// A listening socket is probed until it answers HTTP once; that verdict then
-/// holds for the socket's lifetime, because the process enumeration each
-/// cycle already proves the same process still owns the same port. Sockets
-/// that did not answer HTTP (a server bound but not yet serving) are retried
-/// with a capped exponential backoff instead of on every cycle.
-///
-/// Nor is a socket probed before it has stayed up [`PROBE_SETTLE`]: a test
-/// suite's fixture server answers a scripted number of connections and is
-/// gone in moments, and a probe taking one of them fails the test.
 #[derive(Default)]
 pub(crate) struct ProbeMemory {
     verdicts: HashMap<(u32, u64, SocketAddr), Verdict>,
-    /// When each listed socket was first seen by a scan.
     first_seen: HashMap<(u32, u64, SocketAddr), Instant>,
 }
-/// How long a listener must have stayed up (seen by an earlier scan, this
-/// long before) before discovery connects to it. A test's fixture server
-/// lives for its test — milliseconds to a second or two — while a dev
-/// server stays up for minutes or hours, so 3 s spares nearly every fixture
-/// (those of test runners Zeron recognises are never probed at all:
-/// [`discovery::Listener::is_test_run`]) and costs a dev server about 3 s
-/// before it is listed. It is above [`SCAN_CADENCE`], so a listener is never
-/// probed by the scan right after the one that first saw it.
 const PROBE_SETTLE: Duration = Duration::from_secs(3);
 enum Verdict {
     Http,
@@ -53,16 +33,9 @@ enum Verdict {
     },
 }
 const NOT_HTTP_INITIAL_BACKOFF: Duration = Duration::from_secs(4);
-/// How often discovery scans while something Zeron started is alive.
 const SCAN_CADENCE: Duration = Duration::from_secs(2);
-/// The longest discovery waits between scans while only processes left
-/// running (an agent's warm session, a server left up) keep it going and
-/// nothing about them changes: see [`ScanPace`].
 const SCAN_RESTING_MAX: Duration = Duration::from_secs(30);
 
-/// What keeps discovery scanning: a live run or terminal, or processes a
-/// chat started that are still alive (`owned`: which ones, and what they
-/// listen on, as a signature).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Activity {
     live: bool,
@@ -75,15 +48,6 @@ impl Activity {
     }
 }
 
-/// The wait before discovery's next scan. Every [`SCAN_CADENCE`] while a run
-/// works or a terminal is open, or while what's alive changes. Once only
-/// processes left running keep it going, unchanged — an agent's warm
-/// session, which an engine at rest holds for every recent chat — each scan
-/// waits twice as long as the last, up to [`SCAN_RESTING_MAX`]: a scan reads
-/// every process on the machine, and its every-2-s cadence was most of an
-/// idle engine's work. A run or terminal starting, the chats changing, or an
-/// open preview losing its process wakes it at once
-/// ([`PreviewService::rescan`]).
 #[derive(Default)]
 struct ScanPace {
     resting: u32,
@@ -101,25 +65,17 @@ impl ScanPace {
         (SCAN_CADENCE * 2u32.pow(self.resting)).min(SCAN_RESTING_MAX)
     }
 
-    /// A wake: the next scan starts over at the full cadence.
     fn reset(&mut self) {
         self.resting = 0;
         self.last = None;
     }
 }
 const NOT_HTTP_MAX_BACKOFF: Duration = Duration::from_secs(60);
-/// The least wait before the scan that probes a listener done settling
-/// (its time may have come while this scan probed others).
 const SETTLED_RESCAN_MIN: Duration = Duration::from_millis(100);
 
-/// One cycle's candidates, sorted by [`ProbeMemory::plan`].
 pub(crate) struct Planned<T> {
-    /// Servers already confirmed HTTP.
     pub known: Vec<(T, discovery::Listener)>,
-    /// Listeners to probe this cycle.
     pub probe: Vec<(T, discovery::Listener)>,
-    /// When the first listener still settling ([`PROBE_SETTLE`]) may be
-    /// probed: the scan after that lists it.
     pub settling_until: Option<Instant>,
 }
 
@@ -128,11 +84,6 @@ fn probe_key(listener: &discovery::Listener) -> (u32, u64, SocketAddr) {
 }
 
 impl ProbeMemory {
-    /// Splits this cycle's candidates into servers already known to speak
-    /// HTTP, listeners that need a probe now, and listeners not up long
-    /// enough to probe yet ([`PROBE_SETTLE`]). Sockets that are no longer
-    /// listed are forgotten — their verdicts and when they were first seen —
-    /// so a reused port is probed afresh, after settling afresh.
     pub(crate) fn plan<T>(
         &mut self,
         candidates: Vec<(T, discovery::Listener)>,
@@ -149,8 +100,6 @@ impl ProbeMemory {
         };
         for candidate in candidates {
             let key = probe_key(&candidate.1);
-            // First seen by this scan: an earlier one must have seen it too,
-            // PROBE_SETTLE before, for it to be probed.
             let eligible = *self.first_seen.entry(key).or_insert(now) + PROBE_SETTLE;
             match self.verdicts.get(&key) {
                 Some(Verdict::Http) => planned.known.push(candidate),
@@ -191,46 +140,24 @@ struct Inner {
     stop: CancellationToken,
     started: AtomicBool,
     tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
-    /// Sign-in callbacks peers may reach on this device (see [`login`]).
     callback_routes: CallbackRoutes,
-    /// Sign-in callbacks this device forwards to the device running them.
     callback_tunnels: CallbackTunnels,
-    /// Redials a refused signaling connection when a sign-in starts.
     signaling_wake: Arc<tokio::sync::Notify>,
     peers: std::sync::OnceLock<Peers>,
-    /// Engine-provided stream services peers may open, by id prefix.
     streams: StreamServices,
-    /// Wakes a parked discovery scan ([`PreviewService::rescan`]).
     scan_wake: Arc<tokio::sync::Notify>,
 }
-/// Stream services beyond previews (terminals), keyed by service id prefix.
-/// Each handler sees the authenticated peer that opened the stream and
-/// decides itself whether to serve it.
 type StreamServices = Arc<Mutex<Vec<(String, Arc<dyn Connector>)>>>;
 
-/// What discovery serves, re-read every scan.
 #[derive(Clone, Default)]
 pub struct Scope {
-    /// Every chat this device hosts, with its checkout. A listener counts only
-    /// when one of these chats' agents or terminals started it; it is listed
-    /// under the deepest checkout containing its working directory, else under
-    /// the checkout of the chat that started it.
     pub chats: Vec<(String, PathBuf)>,
-    /// Terminal id → chat, for the engine's terminals (project actions run in
-    /// one), including ones since closed.
     pub terminals: HashMap<String, String>,
-    /// Ports agent CLIs serve their own protocol on (`opencode serve`).
     pub reserved_ports: HashSet<u16>,
-    /// A run or terminal here is live now. Discovery keeps its cadence
-    /// while it is, even before the agent's own process exists.
     pub live: bool,
 }
 pub type Projects = Arc<dyn Fn() -> Scope + Send + Sync>;
 
-/// This scan's candidates (`None` when the process table could not be read),
-/// each with the checkout it is listed under, and whether anything that
-/// could start one is alive: a live run or terminal, or a process one of
-/// them started ([`discovery::Owned`]). Only then is the next scan due.
 fn candidates(
     scope: Scope,
     origins: &mut discovery::Origins,
@@ -262,7 +189,6 @@ fn candidates(
         return Some((Vec::new(), Activity { live, owned: None }));
     }
     roots.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
-    // The origins a listed server can have (see the filter below).
     let accept = |origin: &str| match origin.split_once(':') {
         Some(("chat", chat)) => chats.contains_key(chat),
         Some(("terminal", terminal)) => terminals.get(terminal).is_some_and(|chat| chats.contains_key(chat)),
@@ -296,8 +222,6 @@ fn candidates(
                     && !l.signing_in
             })
             .filter_map(|mut listener| {
-                // A chat this device no longer hosts (or another engine's,
-                // inherited by a nested one) owns nothing here.
                 let chat = match listener.origin.as_deref()?.split_once(':')? {
                     ("chat", chat) => chat.to_owned(),
                     ("terminal", terminal) => terminals.get(terminal)?.clone(),
@@ -332,22 +256,17 @@ impl PreviewService {
             streams: StreamServices::default(),
         })))
     }
-    /// Serve stream ids starting with `prefix` from `handler` — to peers and
-    /// to this device alike. Registering a prefix again replaces its handler.
     pub fn serve_streams(&self, prefix: &str, handler: Arc<dyn Connector>) {
         let mut streams = self.0.streams.lock().unwrap();
         streams.retain(|(existing, _)| existing != prefix);
         streams.push((prefix.to_owned(), handler));
     }
-    /// The open direct connection to `device`, if there is one right now.
     pub async fn peer_ready(&self, device: &str) -> bool {
         match self.0.peers.get() {
             Some(peers) => peers.ready(device).await.is_some(),
             None => false,
         }
     }
-    /// Start pairing with `device` in the background, so a stream opened
-    /// shortly after finds the direct connection already up.
     pub fn warm_peer(&self, device: &str) {
         let Some(peers) = self.0.peers.get().cloned() else {
             return;
@@ -359,8 +278,6 @@ impl PreviewService {
             }
         });
     }
-    /// Open stream `service` on `device` directly, pairing first if needed
-    /// (bounded: pairing gives up after 30s).
     pub async fn open_peer_stream(
         &self,
         device: &str,
@@ -374,19 +291,12 @@ impl PreviewService {
     pub fn catalog(&self) -> &Catalog {
         &self.0.catalog
     }
-    /// Scan for development servers now: a run or terminal here started or
-    /// changed state. Discovery parks while nothing Zeron started is alive,
-    /// and only this wakes it.
     pub fn rescan(&self) {
         self.0.scan_wake.notify_one();
     }
-    /// The registry the agent-login flows publish their callback ports to.
     pub fn callback_routes(&self) -> CallbackRoutes {
         self.0.callback_routes.clone()
     }
-    /// Forward loopback `port` on this device to login `login_id`'s callback
-    /// on `device` until [`Self::close_login_tunnel`] or `lifetime` passes.
-    /// Idempotent per login; a port taken here is an error.
     pub async fn open_login_tunnel(
         &self,
         login_id: &str,
@@ -418,9 +328,6 @@ impl PreviewService {
     pub fn close_login_tunnel(&self, login_id: &str) {
         self.0.callback_tunnels.close(login_id);
     }
-    /// A provider sign-in's callback rides the direct connection on either
-    /// end — the device running the login, or the one forwarding to it — so
-    /// signaling joins as a sign-in, past the coordinator's device limit.
     fn signing_in(&self) -> signaling::SigningIn {
         let (routes, tunnels) = (
             self.0.callback_routes.clone(),
@@ -481,13 +388,6 @@ impl PreviewService {
         let catalog = self.0.catalog.clone();
         let stop = self.0.stop.clone();
         let wake = self.0.scan_wake.clone();
-        // Every 2 s while a run or terminal is alive, or what a chat left
-        // running changes: a server one starts is listed by the first scan
-        // once it has stayed up PROBE_SETTLE, 3–5 s after it binds. While
-        // only unchanged processes left running keep it going, it slows
-        // down ([`ScanPace`]), but never past a listener's PROBE_SETTLE. With none alive no
-        // listener could be listed, so the scan parks until a run or
-        // terminal changes state, or an open preview loses its process.
         let scanner = tokio::spawn(async move {
             let mut memory = ProbeMemory::default();
             let mut origins = discovery::Origins::default();
@@ -508,8 +408,6 @@ impl PreviewService {
                             *origins = kept;
                             scanned
                         }
-                        // A failed enumeration says nothing about what runs:
-                        // keep the services already listed, and look again.
                         Ok((None, kept)) => {
                             *origins = kept;
                             tracing::debug!(
@@ -554,8 +452,6 @@ impl PreviewService {
                     continue;
                 }
                 let mut wait = pace.next(activity);
-                // A listener waiting out PROBE_SETTLE is probed by the first
-                // scan after it may be, however slow the pace has grown.
                 if let Some(until) = settling_until {
                     wait = wait.min(
                         until
@@ -564,7 +460,6 @@ impl PreviewService {
                     );
                 }
                 if wait <= SCAN_CADENCE {
-                    // (A wake meanwhile is served by this cadence.)
                     tokio::select! { _ = stop.cancelled() => break, _ = tokio::time::sleep(wait) => {} }
                 } else {
                     tokio::select! {
@@ -618,8 +513,6 @@ impl Connector for LocalConnector {
         if let Some(handler) = handler {
             return handler.connect_from(peer, id).await;
         }
-        // A sign-in callback: only the registered port, only for the device
-        // that started the login, only while it runs.
         if let Some(port) = self.1.target(peer, id) {
             return CallbackRoutes::connect(port?).await;
         }
@@ -627,16 +520,10 @@ impl Connector for LocalConnector {
             .0
             .local_route(id)
             .ok_or_else(|| anyhow::anyhow!("preview service stopped"))?;
-        // Recheck process identity before dialing: a stopped dev server's port
-        // may have been reused since the last scan. Checking the one pid is
-        // cheap; enumerating every listener here spawned lsof and ps for each
-        // asset a remote page requested, which showed up as memory and CPU
-        // churn on the hosting Mac.
         let (pid, started_at) = (route.listener.pid, route.listener.started_at);
         let valid =
             tokio::task::spawn_blocking(move || discovery::same_process(pid, started_at)).await?;
         if !valid {
-            // Rediscovery: the scan may be parked.
             self.3.notify_one();
         }
         anyhow::ensure!(valid, "preview process changed; waiting for rediscovery");
@@ -647,11 +534,6 @@ impl Connector for LocalConnector {
 }
 
 
-/// The local preview proxy, listening: on its usual port, or, with that
-/// taken (another Zeron engine on this computer has it: the app's and a
-/// development one, say), on one the system picks. Every preview address is
-/// built from the port it got (`PreviewSnapshot::proxy_port`), so nothing
-/// that opens a preview depends on which.
 async fn serve_proxy(
     router: proxy::Router,
     stop: &CancellationToken,
@@ -729,44 +611,31 @@ mod tests {
         assert_eq!(probed.len(), 1, "retried after the initial backoff");
         memory.record(&probed[0].1, false, at(t0, 8));
         assert!(probe(&mut memory, 7, 13).is_empty(), "backoff doubled");
-        // A different process on the same port carries nothing over: no
-        // verdict, and not the time the first was seen either.
         assert!(probe(&mut memory, 8, 13).is_empty(), "a new listener settles first");
         let probed = probe(&mut memory, 8, 16);
         assert_eq!(probed.len(), 1);
         memory.record(&probed[0].1, true, at(t0, 16));
-        // The original socket, once absent, is forgotten: settled and
-        // probed afresh on its return.
         assert!(probe(&mut memory, 7, 17).is_empty());
         let planned = memory.plan(vec![((), listener(7, 8081))], at(t0, 20));
         assert!(planned.known.is_empty());
         assert_eq!(planned.probe.len(), 1);
     }
-    /// A listener is probed only once it has stayed up PROBE_SETTLE: seen by
-    /// an earlier scan that long ago. A test's fixture server, up for a
-    /// moment, is never connected to.
     #[test]
     fn listeners_are_probed_only_once_they_have_stayed_up() {
         let t0 = Instant::now();
-        // Seen once, however late the scan: an earlier scan must have seen it.
         let mut memory = ProbeMemory::default();
         let planned = memory.plan(vec![((), listener(7, 8081))], at(t0, 60));
         assert!(planned.probe.is_empty());
         assert_eq!(planned.settling_until, Some(at(t0, 60) + PROBE_SETTLE));
-        // A fixture up across two scans, gone by the third: never probed.
         let mut memory = ProbeMemory::default();
         for secs in [0, 2] {
             assert!(memory.plan(vec![((), listener(7, 8081))], at(t0, secs)).probe.is_empty());
         }
         let planned = memory.plan(Vec::<((), _)>::new(), at(t0, 4));
         assert!(planned.probe.is_empty() && planned.settling_until.is_none());
-        // Back again (the next test's fixture on the same port, say): it
-        // settles afresh, not from when the first was seen.
         assert!(memory.plan(vec![((), listener(7, 8081))], at(t0, 6)).probe.is_empty());
         assert!(memory.plan(vec![((), listener(7, 8081))], at(t0, 8)).probe.is_empty());
         assert_eq!(memory.plan(vec![((), listener(7, 8081))], at(t0, 9)).probe.len(), 1);
-        // Just short of PROBE_SETTLE is not enough; the earliest listener
-        // still settling says when the next scan is due.
         let mut memory = ProbeMemory::default();
         memory.plan(vec![((), listener(7, 8081))], t0);
         let both = || vec![((), listener(7, 8081)), ((), listener(9, 8082))];
@@ -780,9 +649,6 @@ mod tests {
         assert_eq!(planned.settling_until, Some(at(t0, 2) + PROBE_SETTLE));
         assert!(PROBE_SETTLE > SCAN_CADENCE, "never the scan right after the first sighting");
     }
-    /// A chat's development server is found by the scan of what Zeron
-    /// started, and with nothing Zeron started alive the scan finds nothing
-    /// to do: the loop parks instead of scanning again.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn a_chats_server_is_found_and_nothing_alive_parks_the_scan() {
@@ -801,7 +667,6 @@ mod tests {
         let (_, active) = candidates(scope(true), &mut origins).unwrap();
         assert!(active.active(), "a live run keeps the cadence before its process exists");
 
-        // What an agent of this chat starts: a listener in its folder.
         struct Kill(std::process::Child);
         impl Drop for Kill {
             fn drop(&mut self) {
@@ -839,9 +704,6 @@ mod tests {
         let (found, active) = candidates(scope(false), &mut origins).unwrap();
         assert!(found.is_empty() && !active.active(), "gone with its process");
     }
-    /// A fixture server a chat's test run starts is no candidate: its own
-    /// command (`python3 -c …`) says nothing, but the process that started
-    /// it is a test runner. The same server under a plain shell is listed.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn a_test_runs_fixture_server_is_never_a_candidate() {
@@ -856,15 +718,11 @@ mod tests {
         struct Kill(std::process::Child);
         impl Drop for Kill {
             fn drop(&mut self) {
-                // (Closing its stdin ends the server; the shells follow.)
                 drop(self.0.stdin.take());
                 let _ = self.0.kill();
                 let _ = self.0.wait();
             }
         }
-        // An agent's shell (this test's child, never judged itself) runs
-        // `runner`, named so by `exec -a`, which starts the server: an
-        // agent → `vitest` → fixture chain, without vitest.
         let server = |runner: &str| {
             let mut child = std::process::Command::new("bash")
                 .args([
@@ -902,15 +760,12 @@ mod tests {
         assert_eq!(pace.next(warm), SCAN_CADENCE, "first sight of it");
         let waits: Vec<_> = (0..6).map(|_| pace.next(warm).as_secs()).collect();
         assert_eq!(waits, [4, 8, 16, 30, 30, 30]);
-        // A process starting or exiting, or a new listener: full cadence.
         assert_eq!(pace.next(Activity { live: false, owned: Some(2) }), SCAN_CADENCE);
         assert_eq!(pace.next(Activity { live: false, owned: Some(2) }).as_secs(), 4);
-        // A run working keeps the cadence however long nothing changes.
         let live = Activity { live: true, owned: Some(2) };
         for _ in 0..5 {
             assert_eq!(pace.next(live), SCAN_CADENCE);
         }
-        // A wake starts over.
         assert_eq!(pace.next(warm), SCAN_CADENCE);
         assert_eq!(pace.next(warm).as_secs(), 4);
         pace.reset();

@@ -88,7 +88,6 @@ export function IssueList(props: IssueListProps) {
 
   return (
     <div class={{ "ledger-pane": true, "ledger-compact": props.compact }}>
-      {/* Column header in full-width ledger mode when rows exist */}
       <Show when={!props.compact && props.issues.length > 0}>
         <div class="ledger-cols-head" aria-hidden="true">
           <span>Issue</span>
@@ -304,7 +303,6 @@ export function IssueList(props: IssueListProps) {
         </For>
       </div>
 
-      {/* Pagination Footer */}
       <Show when={props.total > props.limit}>
         <div class="ledger-foot">
           <span class="tabular">{rangeLabel()}</span>
@@ -339,7 +337,6 @@ export function IssueList(props: IssueListProps) {
         </div>
       </Show>
 
-      {/* On-demand test ingestion dialog (keeps empty state clean) */}
       <Dialog open={testDialogOpen()} onOpenChange={setTestDialogOpen}>
         <DialogBackdrop />
         <DialogContent class="test-event-dialog">

@@ -1,27 +1,3 @@
-//! Agents from the ACP registry (agentclientprotocol.com's public index of
-//! every agent that speaks the Agent Client Protocol): reading its index,
-//! choosing the build for this device, installing it, and how an added
-//! agent launches. Every registry agent goes through this one path and the
-//! generic ACP harness ([`crate::AcpHarness::registry`]); nothing here is
-//! about any one agent.
-//!
-//! The index (`registry.json`) lists each agent with its distributions:
-//! a prebuilt archive per platform (`binary`, with an optional sha256), an
-//! npm package (`npx`) or a Python one (`uvx`), each pinned to an exact
-//! version. An added agent lives in `<agents root>/<registry id>/`:
-//!
-//!   agent.json            what it is and how it launches ([`Record`])
-//!   <version>/            the install (staged in `.tmp-*`, renamed into
-//!                         place once its entry resolves and the marker is
-//!                         written: a killed install never passes for one)
-//!
-//! Installs never run a package's own scripts (npm `--ignore-scripts`; the
-//! registry quarantines packages that need them), never run npx/uvx at chat
-//! time, and a binary's archive is checked against the registry's sha256
-//! whenever it publishes one. Extraction refuses absolute paths, `..`,
-//! links and special files, and the agent's `cmd` must resolve inside its
-//! install.
-
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -35,9 +11,7 @@ use zeron_proto::RegistryAgent;
 
 use crate::HarnessError;
 
-/// The registry's published index.
 pub const INDEX_URL: &str = "https://cdn.agentclientprotocol.com/registry/v1/latest/registry.json";
-/// Where its icons are served from (and the only place they're taken from).
 pub const ICON_ORIGIN: &str = "https://cdn.agentclientprotocol.com/";
 
 const MAX_INDEX_BYTES: usize = 1024 * 1024;
@@ -50,7 +24,6 @@ const STALL_TIMEOUT: Duration = Duration::from_secs(60);
 const UV_TIMEOUT: Duration = Duration::from_secs(600);
 const MARKER: &str = ".zeron-install-ok";
 
-/// One agent of the index, as published.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Entry {
     pub id: String,
@@ -102,23 +75,15 @@ pub struct Package {
     pub env: BTreeMap<String, String>,
 }
 
-/// How an agent installs on a device.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Kind {
-    /// A prebuilt archive (or raw executable) for the device's platform.
     Binary,
-    /// An npm package, run with Node.js.
     Npx,
-    /// A Python package, installed with uv.
     Uvx,
-    /// One of your own: a program on the device and its arguments, as you
-    /// gave them (`own.<slug>`), never installed or updated by Zeron.
     Own,
 }
 
-/// The registry's ids for the agents Zeron drives itself, each with its own
-/// harness: shown as built in, never added again from the registry.
 pub const BUILT_IN: &[(&str, &str)] = &[
     ("claude-acp", "claude-code"),
     ("codex-acp", "codex"),
@@ -130,7 +95,6 @@ pub const BUILT_IN: &[(&str, &str)] = &[
     ("antigravity-acp", "antigravity"),
 ];
 
-/// The built-in harness slug for a registry id Zeron drives itself.
 pub fn built_in(registry_id: &str) -> Option<&'static str> {
     BUILT_IN
         .iter()
@@ -138,10 +102,6 @@ pub fn built_in(registry_id: &str) -> Option<&'static str> {
         .map(|(_, harness)| *harness)
 }
 
-/// The index's agents: each decoded on its own and dropped if it doesn't
-/// hold up (an id that isn't one, a URL that isn't https, a package not
-/// pinned to an exact version, a `cmd` that leaves its archive), so one bad
-/// entry never hides the rest. Errs only when the index itself is unusable.
 pub fn parse_index(bytes: &[u8]) -> Result<Vec<Entry>, String> {
     if bytes.len() > MAX_INDEX_BYTES {
         return Err(format!("the registry index is over {} KiB", MAX_INDEX_BYTES / 1024));
@@ -168,8 +128,6 @@ fn short(text: &str, max: usize) -> bool {
     !text.trim().is_empty() && text.len() <= max && !text.chars().any(char::is_control)
 }
 
-/// An https URL with a host and no credentials. (A test registry served on
-/// this machine's loopback passes too, with `ZERON_ACP_REGISTRY_LOOPBACK=1`.)
 pub fn safe_url(url: &str) -> bool {
     reqwest::Url::parse(url).is_ok_and(|u| {
         let loopback = u.scheme() == "http"
@@ -182,8 +140,6 @@ pub fn safe_url(url: &str) -> bool {
     })
 }
 
-/// The index to read: `$ZERON_ACP_REGISTRY_URL` (a test registry), else the
-/// published one.
 pub fn index_url() -> String {
     std::env::var("ZERON_ACP_REGISTRY_URL")
         .ok()
@@ -206,7 +162,6 @@ fn args_ok(args: &[String]) -> bool {
     args.len() <= 32 && args.iter().all(|a| a.len() <= 512 && !a.contains('\0'))
 }
 
-/// `name@1.2.3` / `@scope/name@1.2.3`: a name and an exact version.
 pub fn npm_pin(spec: &str) -> Option<(&str, &str)> {
     let at = spec.rfind('@').filter(|&at| at > 0)?;
     let (name, version) = (&spec[..at], &spec[at + 1..]);
@@ -221,7 +176,6 @@ pub fn npm_pin(spec: &str) -> Option<(&str, &str)> {
     (exact && name_ok).then_some((name, version))
 }
 
-/// `name==1.2.3` (or uv's `name@1.2.3`): a name and an exact version.
 pub fn uv_pin(spec: &str) -> Option<(&str, &str)> {
     let (name, version) = spec.split_once("==").or_else(|| spec.split_once('@'))?;
     let name_ok = !name.is_empty()
@@ -233,7 +187,6 @@ pub fn uv_pin(spec: &str) -> Option<(&str, &str)> {
     (name_ok && version_ok).then_some((name, version))
 }
 
-/// A `cmd` inside its archive: relative, no `..`, no root or drive.
 fn relative_cmd(cmd: &str) -> Option<PathBuf> {
     let cmd = cmd.replace('\\', "/");
     let mut out = PathBuf::new();
@@ -260,7 +213,6 @@ const PLATFORMS: [&str; 6] = [
 fn valid(e: &Entry) -> bool {
     let d = &e.distribution;
     RegistryAgent::new(&e.id).is_some()
-        // (The registry's ids have no dots: `own.<slug>` is yours alone.)
         && !e.id.contains('.')
         && short(&e.name, 80)
         && short(&e.version, 64)
@@ -286,7 +238,6 @@ fn valid(e: &Entry) -> bool {
         && d.uvx.as_ref().is_none_or(|p| uv_pin(&p.package).is_some() && args_ok(&p.args) && env_ok(&p.env))
 }
 
-/// This device's platform key, as the registry names it.
 pub fn platform() -> Option<&'static str> {
     Some(match (std::env::consts::OS, std::env::consts::ARCH) {
         ("macos", "aarch64") => "darwin-aarch64",
@@ -299,9 +250,6 @@ pub fn platform() -> Option<&'static str> {
     })
 }
 
-/// What adding an entry would install here: this platform's build first
-/// (Windows on ARM runs the x64 one), then the npm package, then the Python
-/// one.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Choice<'a> {
     Binary(&'a BinaryTarget),
@@ -334,8 +282,6 @@ fn choose_for<'a>(entry: &'a Entry, platform: Option<&str>) -> Option<Choice<'a>
     d.npx.as_ref().map(Choice::Npx).or_else(|| d.uvx.as_ref().map(Choice::Uvx))
 }
 
-/// What a device lacks to run an entry: nothing, Node.js (npm), uv, or a
-/// build for its platform.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Readiness {
@@ -360,9 +306,6 @@ fn find_uv() -> Option<PathBuf> {
     crate::executable::find_on_paths("uv", Vec::new())
 }
 
-/// Whether the download is checked against a digest the registry publishes
-/// (a binary with its sha256); npm and PyPI packages are pinned by version
-/// and checked by their own registries.
 pub fn checksum(entry: &Entry) -> Option<bool> {
     match choose(entry)? {
         Choice::Binary(t) => Some(t.sha256.is_some()),
@@ -370,7 +313,6 @@ pub fn checksum(entry: &Entry) -> Option<bool> {
     }
 }
 
-/// An added agent: what it is, and how it launches.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Record {
@@ -382,34 +324,23 @@ pub struct Record {
     pub description: String,
     #[serde(default)]
     pub authors: Vec<String>,
-    /// The installed entry: the binary, the npm bin (run with Node.js), or
-    /// the uv tool's executable.
     pub program: PathBuf,
     #[serde(default)]
     pub args: Vec<String>,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
-    /// The registry's icon (a one-ink SVG), kept with the agent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon_svg: Option<String>,
-    /// The archive was checked against the registry's sha256.
     #[serde(default)]
     pub verified: bool,
 }
 
 static ROOT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 
-/// The engine's own place for added agents (`<data dir>/agents`): each
-/// engine keeps its own, so a staging or test engine never adds to the
-/// production one's. Set once, at startup.
 pub fn set_agents_root(dir: PathBuf) {
     let _ = ROOT.set(dir);
 }
 
-/// Where added agents live: `$ZERON_AGENTS_DIR`, else the engine's
-/// ([`set_agents_root`]), else `$ZERON_DATA_DIR/agents`, else beside the
-/// managed adapters (`~/.zeron/agents`; the local app-data directory on
-/// Windows).
 pub fn agents_root() -> Option<PathBuf> {
     let value = |key: &str| std::env::var_os(key).filter(|v| !v.is_empty()).map(PathBuf::from);
     if let Some(dir) = value("ZERON_AGENTS_DIR") {
@@ -428,7 +359,6 @@ fn agent_dir(agent: RegistryAgent) -> Option<PathBuf> {
     agents_root().map(|root| root.join(agent.registry_id()))
 }
 
-/// The added agent's record, if this device has it.
 pub fn record(agent: RegistryAgent) -> Option<Record> {
     record_in(&agent_dir(agent)?).filter(|r| r.id == agent.registry_id())
 }
@@ -437,7 +367,6 @@ fn record_in(dir: &Path) -> Option<Record> {
     serde_json::from_slice(&std::fs::read(dir.join("agent.json")).ok()?).ok()
 }
 
-/// Every agent this device has added, by id.
 pub fn records() -> Vec<Record> {
     let Some(root) = agents_root() else {
         return Vec::new();
@@ -454,13 +383,10 @@ pub fn records() -> Vec<Record> {
     out
 }
 
-/// Whether the agent is added here and its entry is in place.
 pub fn installed(agent: RegistryAgent) -> bool {
     record(agent).is_some_and(|r| r.program.is_file())
 }
 
-/// How the agent launches: the program, its arguments (an npm bin runs
-/// under Node.js) and the environment the registry gives it.
 pub fn launch(agent: RegistryAgent) -> Result<(PathBuf, Vec<String>, Vec<(String, String)>), HarnessError> {
     let record = record(agent).ok_or_else(|| {
         HarnessError::NotInstalled(format!("{} isn't added on this device", agent.registry_id()))
@@ -477,23 +403,17 @@ pub fn launch(agent: RegistryAgent) -> Result<(PathBuf, Vec<String>, Vec<(String
         Kind::Binary | Kind::Uvx | Kind::Own => (record.program.clone(), Vec::new()),
     };
     args.extend(record.args.iter().cloned());
-    // The registry's environment, then yours (yours wins).
     let mut env = record.env;
     env.extend(user_env(agent));
     Ok((program, args, env.into_iter().collect()))
 }
 
-/// The id prefix of an agent of your own (`own.<slug>`).
 pub const OWN_PREFIX: &str = "own.";
 
-/// Where an agent's own environment is kept on this device (`KEY=VALUE` a
-/// line, owner-only): never synced, never in a record or a log.
 fn env_file(agent: RegistryAgent) -> Option<PathBuf> {
     agent_dir(agent).map(|d| d.join("env"))
 }
 
-/// `KEY=VALUE` a line (blank lines and `#` comments skipped, an `export `
-/// before a key allowed), or why a line isn't one.
 pub fn parse_env(text: &str) -> Result<BTreeMap<String, String>, String> {
     let mut out = BTreeMap::new();
     for (n, line) in text.lines().enumerate() {
@@ -530,7 +450,6 @@ pub fn parse_env(text: &str) -> Result<BTreeMap<String, String>, String> {
     Ok(out)
 }
 
-/// The environment you gave the agent on this device.
 pub fn user_env(agent: RegistryAgent) -> BTreeMap<String, String> {
     env_file(agent)
         .and_then(|f| std::fs::read_to_string(f).ok())
@@ -538,13 +457,10 @@ pub fn user_env(agent: RegistryAgent) -> BTreeMap<String, String> {
         .unwrap_or_default()
 }
 
-/// The environment as text, a `KEY=VALUE` line each.
 pub fn env_text(env: &BTreeMap<String, String>) -> String {
     env.iter().map(|(k, v)| format!("{k}={v}\n")).collect()
 }
 
-/// Keeps `text` as the agent's environment on this device (owner-only,
-/// written whole or not at all); empty forgets it.
 pub fn set_user_env(agent: RegistryAgent, text: &str) -> Result<BTreeMap<String, String>, HarnessError> {
     let env = parse_env(text).map_err(HarnessError::Install)?;
     record(agent).ok_or_else(|| HarnessError::NotInstalled(format!("{} isn't added on this device", agent.registry_id())))?;
@@ -570,8 +486,6 @@ pub fn set_user_env(agent: RegistryAgent, text: &str) -> Result<BTreeMap<String,
     Ok(env)
 }
 
-/// An agent of your own's id from its name: `own.` and the name's letters
-/// and digits, lowercase, dashes between words.
 pub fn own_id(name: &str) -> Option<String> {
     let mut slug = String::new();
     for c in name.trim().chars().flat_map(char::to_lowercase) {
@@ -587,9 +501,6 @@ pub fn own_id(name: &str) -> Option<String> {
     (slug.len() > 0 && RegistryAgent::new(&id).is_some()).then_some(id)
 }
 
-/// A command as a shell splits it: words, `'…'` and `"…"` kept whole, `\`
-/// escaping the next character. (No variables, globs or pipes: a command,
-/// not a script.)
 pub fn split_command(command: &str) -> Result<Vec<String>, String> {
     let mut words = Vec::new();
     let mut word = String::new();
@@ -636,10 +547,6 @@ pub fn split_command(command: &str) -> Result<Vec<String>, String> {
     Ok(words)
 }
 
-/// Adds an agent of your own: `name`, the `command` that runs it speaking
-/// ACP on stdio (its program, a path or a name on the device's PATH, then
-/// its arguments), and its environment. Launched as every registry agent
-/// is, through the generic harness.
 pub fn add_own(name: &str, command: &str, env: &str) -> Result<Record, HarnessError> {
     let name = name.trim();
     if !short(name, 80) {
@@ -690,13 +597,10 @@ pub fn add_own(name: &str, command: &str, env: &str) -> Result<Record, HarnessEr
     Ok(record)
 }
 
-/// Removes the agent from this device: its record and every install.
 pub fn remove(agent: RegistryAgent) -> Result<(), HarnessError> {
     let Some(dir) = agent_dir(agent) else {
         return Ok(());
     };
-    // The record first: the agent is gone even if a running build keeps
-    // its files busy (Windows) until it exits.
     let _ = std::fs::remove_file(dir.join("agent.json"));
     match std::fs::remove_dir_all(&dir) {
         Ok(()) => Ok(()),
@@ -708,9 +612,6 @@ pub fn remove(agent: RegistryAgent) -> Result<(), HarnessError> {
     }
 }
 
-/// Installs `entry`'s build for this device and records it as added (or
-/// updated: the new version in its own folder, the record moved to it, the
-/// old ones removed). `icon_svg` is kept with the record.
 pub async fn install(entry: &Entry, icon_svg: Option<String>) -> Result<Record, HarnessError> {
     let agent = RegistryAgent::new(&entry.id)
         .ok_or_else(|| HarnessError::Install(format!("{:?} isn't a registry id", entry.id)))?;
@@ -728,8 +629,6 @@ pub async fn install(entry: &Entry, icon_svg: Option<String>) -> Result<Record, 
     std::fs::create_dir_all(&dir)?;
     let _guard = crate::adapter_install::install_lock().lock().await;
     let version_dir = dir.join(safe_component(&entry.version));
-    // A uv tool's launchers name their own folder (absolute links and
-    // shebangs), so it installs in place; the rest stage and move in.
     let in_place = choice.kind() == Kind::Uvx;
     let tmp = if in_place {
         version_dir.clone()
@@ -772,9 +671,6 @@ pub async fn install(entry: &Entry, icon_svg: Option<String>) -> Result<Record, 
     };
     let previous = record_in(&dir).map(|r| r.program);
     write_record(&dir, &record)?;
-    // Older versions go, but the one just replaced stays until the next
-    // update, and so does any a chat is still running on (updates don't wait
-    // for chats): it may load more of its files.
     if let Ok(children) = std::fs::read_dir(&dir) {
         let running = crate::acp::running_command_lines();
         for child in children.filter_map(Result::ok) {
@@ -790,9 +686,6 @@ pub async fn install(entry: &Entry, icon_svg: Option<String>) -> Result<Record, 
     Ok(record)
 }
 
-/// Whether a process runs from this version's folder. If the processes can't be
-/// listed it counts as in use: keeping a folder costs less than pulling it out
-/// from under a chat.
 fn version_in_use(version_dir: &Path, running: Option<&[String]>) -> bool {
     running.is_none_or(|lines| {
         let dir = version_dir.to_string_lossy();
@@ -818,8 +711,6 @@ fn write_record(dir: &Path, record: &Record) -> Result<(), HarnessError> {
     Ok(())
 }
 
-/// Installs the choice into `tmp`: the entry relative to it, and whether a
-/// published checksum was matched.
 async fn stage(entry: &Entry, choice: &Choice<'_>, tmp: &Path) -> Result<(PathBuf, bool), HarnessError> {
     match choice {
         Choice::Binary(t) => {
@@ -855,7 +746,6 @@ async fn stage(entry: &Entry, choice: &Choice<'_>, tmp: &Path) -> Result<(PathBu
             let npm = crate::adapter_install::find_npm().ok_or_else(|| {
                 HarnessError::NotInstalled(format!("Node.js (npm), to install {}", entry.name))
             })?;
-            // (Bounded: one per version a device ever installs.)
             let pin = crate::adapter_install::NpmPin {
                 name: Box::leak(name.to_owned().into_boxed_str()),
                 version: Box::leak(version.to_owned().into_boxed_str()),
@@ -921,7 +811,6 @@ async fn stage(entry: &Entry, choice: &Choice<'_>, tmp: &Path) -> Result<(PathBu
     }
 }
 
-/// Downloads `url` to `dest`, checking it against `sha256` when given.
 async fn download_checked(url: &str, sha256: Option<&str>, dest: &Path, name: &str) -> Result<(), HarnessError> {
     let failed = |detail: String| HarnessError::Install(format!("{name}'s download didn't finish: {detail}"));
     if !safe_url(url) {
@@ -973,8 +862,6 @@ async fn download_checked(url: &str, sha256: Option<&str>, dest: &Path, name: &s
     Ok(())
 }
 
-/// Unpacks `archive` (by its URL's suffix) into `dest`; a URL with no
-/// archive suffix is the executable itself.
 fn extract(url: &str, archive: &Path, dest: &Path, cmd: &Path) -> Result<(), HarnessError> {
     let file = || std::fs::File::open(archive);
     if url.ends_with(".zip") {
@@ -992,7 +879,6 @@ fn extract(url: &str, archive: &Path, dest: &Path, cmd: &Path) -> Result<(), Har
     if url.ends_with(".tar.xz") || url.ends_with(".txz") || url.ends_with(".dmg") || url.ends_with(".pkg") || url.ends_with(".msi") {
         return Err(HarnessError::Install("the build comes in a format Zeron can't unpack".into()));
     }
-    // A raw executable, named as the registry's `cmd`.
     let target = dest.join(cmd);
     if let Some(parent) = target.parent() {
         std::fs::create_dir_all(parent)?;
@@ -1034,7 +920,6 @@ fn extract_tar(reader: impl std::io::Read, dest: &Path) -> Result<(), HarnessErr
             continue;
         }
         if !kind.is_file() {
-            // Links and special files never land (a link could point out).
             return Err(HarnessError::Install(format!("the archive has a link or special file ({})", path.display())));
         }
         total = total.saturating_add(entry.size());
@@ -1110,8 +995,6 @@ fn make_executable(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Fetches the index (`url`, normally [`INDEX_URL`]): its bytes, and the
-/// ETag to ask with next time. `None` bytes: unchanged since `etag`.
 pub async fn fetch_index(url: &str, etag: Option<&str>) -> Result<(Option<Vec<u8>>, Option<String>), String> {
     let client = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(10))
@@ -1136,8 +1019,6 @@ pub async fn fetch_index(url: &str, etag: Option<&str>) -> Result<(Option<Vec<u8
     Ok((Some(bytes), etag))
 }
 
-/// Fetches an agent's icon: only from the registry's own CDN, only a small
-/// SVG.
 pub async fn fetch_icon(url: &str) -> Option<String> {
     let test_registry = std::env::var("ZERON_ACP_REGISTRY_LOOPBACK").is_ok_and(|v| v == "1");
     if !(url.starts_with(ICON_ORIGIN) || test_registry) || !safe_url(url) {
@@ -1153,8 +1034,6 @@ pub async fn fetch_icon(url: &str) -> Option<String> {
     clean_svg(&text)
 }
 
-/// An SVG that draws and nothing more: no scripts, handlers, foreign
-/// content or outside references.
 pub fn clean_svg(text: &str) -> Option<String> {
     let lower = text.to_ascii_lowercase();
     let svg = lower.contains("<svg")
@@ -1162,7 +1041,6 @@ pub fn clean_svg(text: &str) -> Option<String> {
             .iter()
             .any(|bad| {
                 if *bad == " on" {
-                    // Event handlers: ` onload=`, ` onclick=`, …
                     lower.match_indices(" on").any(|(i, _)| {
                         lower[i + 3..].bytes().take_while(u8::is_ascii_alphabetic).count() > 0
                             && lower[i + 3..].trim_start_matches(|c: char| c.is_ascii_alphabetic()).starts_with('=')
@@ -1215,7 +1093,6 @@ mod tests {
                 },
                 { "id": "fast-agent", "name": "fast-agent", "version": "0.10.1", "description": "y",
                   "distribution": { "uvx": { "package": "fast-agent-acp==0.10.1", "args": ["-x"], "env": { "FAST_AGENT_MODEL": "codexplan" } } } },
-                // Dropped, each for its own reason; the rest still list.
                 { "id": "Bad", "name": "x", "version": "1", "distribution": { "npx": { "package": "a@1.0.0" } } },
                 { "id": "plain-http", "name": "x", "version": "1", "distribution": { "binary": { "linux-x86_64": { "archive": "http://x.dev/a.zip", "cmd": "a" } } } },
                 { "id": "unpinned", "name": "x", "version": "1", "distribution": { "npx": { "package": "left-pad@latest" } } },
@@ -1228,7 +1105,6 @@ mod tests {
         })
     }
 
-    /// Updates don't wait for chats, so a chat can be several versions behind.
     #[test]
     fn a_version_a_chat_runs_from_is_kept() {
         let dir = std::path::Path::new("/data/acp-registry/agent/1.0.0");
@@ -1236,7 +1112,6 @@ mod tests {
         assert!(version_in_use(dir, Some(&running("/data/acp-registry/agent/1.0.0/bin/agent --acp"))));
         assert!(!version_in_use(dir, Some(&running("/data/acp-registry/agent/2.0.0/bin/agent --acp"))));
         assert!(!version_in_use(dir, Some(&[])));
-        // Can't tell: keep it.
         assert!(version_in_use(dir, None));
     }
 
@@ -1255,7 +1130,6 @@ mod tests {
         let entries = parse_index(&serde_json::to_vec(&index()).unwrap()).unwrap();
         let goose = &entries[1];
         assert!(matches!(choose_for(goose, Some("darwin-aarch64")), Some(Choice::Binary(t)) if t.sha256.is_some()));
-        // Windows on ARM runs the x64 build.
         assert!(matches!(choose_for(goose, Some("windows-aarch64")), Some(Choice::Binary(t)) if t.archive.ends_with(".zip")));
         assert_eq!(choose_for(goose, Some("linux-aarch64")), None);
         assert!(matches!(choose_for(&entries[0], Some("linux-aarch64")), Some(Choice::Npx(_))));
@@ -1308,13 +1182,11 @@ mod tests {
 
     #[tokio::test]
     async fn icons_come_only_from_the_registrys_cdn_and_small() {
-        // (Refused before any request: another host, plain http.)
         if std::env::var("ZERON_ACP_REGISTRY_LOOPBACK").is_err() {
             assert!(fetch_icon("https://example.com/gemini.svg").await.is_none());
             assert!(fetch_icon("http://cdn.agentclientprotocol.com/registry/v1/latest/gemini.svg").await.is_none());
             assert!(fetch_icon("https://cdn.agentclientprotocol.com.example.com/gemini.svg").await.is_none());
         }
-        // Too big to be an icon.
         let big = format!("<svg>{}</svg>", " ".repeat(MAX_ICON_BYTES));
         assert!(clean_svg(&big).is_none());
     }

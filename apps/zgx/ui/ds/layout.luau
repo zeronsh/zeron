@@ -1,28 +1,12 @@
--- Small pieces of a page's structure: a divider, a link, breadcrumbs and a
--- key–value list.
---
---   Divider {}                         a hairline across
---   Divider { label = "or" }           with a word in it
---   Divider { vertical = true }        between a bar's groups
---   Link { "Learn more", on_click = … } inline, the accent's ink
---   Breadcrumbs { items = { { label = "zeron" }, { label = "ds" }, { label = "badge.luau" } } }
---   KeyValue { items = { { key = "Branch", value = "main" }, … } }
-
 local Icon = require("@self/icon")
 local FadeText = require("@self/fade_text")
 local control = require("@self/control")
 local SelectionMenu = require("@self/selection_menu")
 local locale = require("@self/locale")
--- (By the alias the shell mounts the menus' host by: one instance per path.)
 local Links = require("@ds/links")
 
 local M = {}
 
--- A hairline: across, or down (a bar's groups apart). `strong` for the
--- one rule that divides a whole page. With a label, the word sits in a
--- gap in it.
--- (Each piece's words may be messages, `ui.t`, drawn as they are; a
--- KeyValue's value stays a string or a node: it is copied as text.)
 export type DividerProps = { vertical: boolean?, label: (string | Message)?, strong: boolean? }
 
 function M.Divider(props: DividerProps?): Node
@@ -44,17 +28,10 @@ function M.Divider(props: DividerProps?): Node
 	return ui.div { h = 1, w_full = true, shrink = 0, bg = ink, aria_hidden = true }
 end
 
--- A link: text that goes somewhere, in the accent's ink, underlined under
--- the pointer. `external` adds the arrow out (it opens in the browser);
--- `tone = "quiet"` for a link among quiet text (a hint's), in its ink
--- until touched. Where it goes is its `on_click`'s to say (the host
--- opens URLs).
 export type LinkProps = {
 	[number]: string | Message,
 	on_click: (() -> ())?,
 	external: boolean?,
-	-- Where it goes, a web address its click opens outside: its context
-	-- menu is a link's (ds/links: Open, Copy link).
 	href: string?,
 	tone: ("accent" | "quiet")?,
 	size: ("sm" | "md")?,
@@ -87,9 +64,6 @@ function M.Link(props: LinkProps): Node
 	}
 end
 
--- Breadcrumbs: where something is, its parents before it, each a link
--- but the last (where you are), a quiet chevron between. A long middle
--- fades, never cut to "…".
 export type Crumb = { label: string | Message, icon: Icon.Name?, on_click: (() -> ())? }
 export type BreadcrumbsProps = { items: { Crumb }, size: ("sm" | "md")? }
 
@@ -125,11 +99,6 @@ function M.Breadcrumbs(props: BreadcrumbsProps): Node
 	return ui.row { role = "group", label = locale.t("ds.layout.breadcrumbs"), gap = "$zeron.space.hair", items = "center", min_w = 0, table.unpack(out) }
 end
 
--- A key–value list: what something is, a fact a line (a commit's author,
--- a branch's upstream, a device's address). Keys in a column of their own
--- in the tertiary ink, values beside them; a value may be a node (a badge,
--- a person). `copy` puts a copy button at a value's end, shown under the
--- pointer.
 export type Pair = { key: string | Message, value: string | Node, mono: boolean?, copy: boolean? }
 export type KeyValueProps = { items: { Pair }, key_width: number?, dense: boolean? }
 

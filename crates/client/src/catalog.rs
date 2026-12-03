@@ -1,30 +1,19 @@
-//! Harness + model catalogs. The phone mirrors its run device's live catalog
-//! (`ListHarnesses` / `ListModels` over the relay) and falls back to these
-//! curated statics (ports of crates/harness's catalogs via the legacy
-//! `HarnessCatalog.swift`). Ids are wire strings (`claude-code`, `xhigh`) so a
-//! newer host's harness never fails to decode here.
-
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HarnessInfo {
-    /// Wire id (`claude-code`).
     pub id: String,
-    /// Display name.
     #[serde(alias = "name")]
     pub label: String,
     #[serde(default)]
     pub supports_steering: Option<bool>,
-    /// `step-boundary` / `turn-boundary`.
     #[serde(default)]
     pub steering_mode: Option<String>,
     #[serde(default)]
     pub reasoning_levels: Vec<String>,
-    /// CLI present on the listing device (absent on old engines ⇒ true).
     #[serde(default = "default_true")]
     pub installed: bool,
-    /// Offered by the listing device (Settings → Providers). `None` ⇒ legacy.
     #[serde(default)]
     pub enabled: Option<bool>,
 }
@@ -46,12 +35,10 @@ impl HarnessInfo {
         }
     }
 
-    /// Mid-turn steering is available (known only from a live catalog).
     pub fn mid_turn_steering(&self) -> Option<bool> {
         Some(self.supports_steering? && self.steering_mode.as_deref()? == "step-boundary")
     }
 
-    /// Listed by the device and usable (installed, not disabled).
     pub fn offered(&self) -> bool {
         self.installed && self.enabled != Some(false)
     }
@@ -80,7 +67,6 @@ pub struct ModelInfo {
     pub label: String,
     #[serde(default)]
     pub description: Option<String>,
-    /// Lowercase wire values (`low`…`ultrathink`); empty = no effort ladder.
     #[serde(default)]
     pub reasoning_levels: Vec<String>,
     #[serde(default)]
@@ -145,10 +131,6 @@ const CODEX_ULTRA: &[&str] = &["low", "medium", "high", "xhigh", "max", "ultra"]
 const CODEX_MAX: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 const CODEX_XHIGH: &[&str] = &["low", "medium", "high", "xhigh"];
 
-/// Static fallback = the engine's `default_enabled()` pair. ACP agents
-/// appear only through a device's live catalog (opt-in per device).
-/// A device's agents, when they're known without asking it: a Cloud device's
-/// (the account's, or a session's machine) are Claude Code and Codex.
 pub fn harnesses_without_asking(device_id: &str) -> Option<Vec<HarnessInfo>> {
     zeron_proto::is_cloud_device(device_id, "").then(fallback_harnesses)
 }
@@ -160,7 +142,6 @@ pub fn fallback_harnesses() -> Vec<HarnessInfo> {
     ]
 }
 
-/// Display name for any harness id the fleet can produce.
 pub fn harness_label(id: &str) -> String {
     match id {
         "claude-code" => "Claude Code",
@@ -179,7 +160,6 @@ pub fn harness_label(id: &str) -> String {
     .to_owned()
 }
 
-/// Curated static models for a harness (first row = default).
 pub fn fallback_models(harness: &str) -> Vec<ModelInfo> {
     let service_tier = || {
         vec![option(
@@ -289,7 +269,6 @@ pub fn fallback_models(harness: &str) -> Vec<ModelInfo> {
                 vec![],
             ),
         ],
-        // As Codex 0.163 reports them.
         "codex" => vec![
             model(
                 "gpt-6.1-sol",
@@ -348,7 +327,6 @@ pub fn fallback_models(harness: &str) -> Vec<ModelInfo> {
                 vec![],
             ),
         ],
-        // claude-code (mock shares it), as Claude Code 2.1.307 reports them.
         _ => vec![
             model(
                 "claude-opus-5-5",
@@ -417,7 +395,6 @@ pub fn fallback_models(harness: &str) -> Vec<ModelInfo> {
     }
 }
 
-/// pickers.rs — High when available, then Medium, then the first level.
 pub fn default_reasoning(model: &ModelInfo) -> Option<String> {
     let levels = &model.reasoning_levels;
     if levels.is_empty() {
@@ -485,9 +462,6 @@ fn curated_label(id: &str, catalog: &[ModelInfo]) -> Option<String> {
         .map(|m| m.label.clone())
 }
 
-/// Clean a live `ListModels` reply: drop a `default` placeholder when real
-/// rows exist, fold `[1m]`/`-1m` variants into a Context Window option, and
-/// prefer curated labels (legacy `HarnessCatalog.normalize`).
 pub fn normalize_models(harness: &str, models: Vec<ModelInfo>) -> Vec<ModelInfo> {
     let catalog = curated_catalog(harness);
     let ids: Vec<String> = models.iter().map(|m| m.id.clone()).collect();
@@ -521,9 +495,6 @@ pub fn normalize_models(harness: &str, models: Vec<ModelInfo>) -> Vec<ModelInfo>
         .collect()
 }
 
-/// Labels learned from hosts' live model catalogs, keyed by (harness, id):
-/// harnesses without a curated list (Codex, Cursor…) still get the host's
-/// human label instead of the raw model id.
 static LEARNED_LABELS: std::sync::LazyLock<
     std::sync::RwLock<std::collections::HashMap<(String, String), String>>,
 > = std::sync::LazyLock::new(Default::default);
@@ -548,7 +519,6 @@ fn learned_label(harness: &str, model_id: &str) -> Option<String> {
         .cloned()
 }
 
-/// Human label for a chat's model id (chip / row subtitle).
 pub fn model_label(harness: &str, model_id: &str) -> String {
     let catalog = fallback_models(harness);
     if let Some(found) = catalog
@@ -563,9 +533,6 @@ pub fn model_label(harness: &str, model_id: &str) -> String {
         .unwrap_or_else(|| model_id.to_owned())
 }
 
-/// Last-known live catalogs on disk (`{data_dir}/catalogs/{device}.json`):
-/// pickers open instantly with the device's real list, and an unreachable
-/// device still shows what it offered last time before the static fallback.
 #[derive(Debug, Clone)]
 pub(crate) struct DiskCatalog {
     dir: std::path::PathBuf,
@@ -636,7 +603,6 @@ impl DiskCatalog {
         self.load(device_id).models.remove(harness)
     }
 
-    /// Teach [`model_label`] every label cached on disk (client start).
     pub(crate) fn warm_labels(&self) {
         let Ok(entries) = std::fs::read_dir(&self.dir) else {
             return;

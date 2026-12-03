@@ -25,15 +25,6 @@ import kotlinx.coroutines.launch
 import sh.zeron.android.MainActivity
 import sh.zeron.android.R
 
-/**
- * The ongoing call (Android's stand-in for the iOS Live Activity): a
- * microphone foreground service, so the call keeps its microphone with the
- * screen locked or Zeron behind, and its call notification — the host, the
- * call clock, Mute and End. Tapping it returns to the stage.
- *
- * Started by the peer once the microphone is granted (a microphone service
- * needs it) and stopped when the call ends.
- */
 class VoiceCallService : Service() {
     companion object {
         private const val TAG = "ZeronVoice"
@@ -53,7 +44,6 @@ class VoiceCallService : Service() {
             try {
                 ContextCompat.startForegroundService(context, Intent(context, VoiceCallService::class.java))
             } catch (e: Exception) {
-                // Backgrounded before the microphone opened: the call runs while Zeron is in front.
                 Log.w(TAG, "call service not started", e)
                 starting = false
             }
@@ -64,7 +54,6 @@ class VoiceCallService : Service() {
             if (service != null) service.finish() else if (starting) stopRequested = true
         }
 
-        /** Mute and the call going live answer at once (the flow catches the rest). */
         fun refresh(context: Context) {
             instance?.post()
         }
@@ -90,7 +79,6 @@ class VoiceCallService : Service() {
             ACTION_END -> controller?.stop()
         }
         if (lastKey == null) {
-            // Within five seconds of startForegroundService, always — even when stopping right away.
             try {
                 ServiceCompat.startForeground(
                     this,
@@ -113,7 +101,6 @@ class VoiceCallService : Service() {
     private fun observe() {
         val controller = controller ?: return
         scope.launch {
-            // Orb states flip with every sentence; the shade needs at most one update a second.
             controller.snapshot
                 .map { Key(it.hostName, it.statusText, it.muted, it.activeSinceWall, it.awaitingInput) }
                 .distinctUntilChanged()

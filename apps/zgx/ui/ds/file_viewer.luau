@@ -1,46 +1,3 @@
--- A file, open: Zeron's preview (crates/ui/src/files/preview.rs), and a step
--- past it. It lives in a sidebar, usually: a pane 360 to 520 points wide
--- beside the chat. So its header is made for that, and more room only brings
--- controls back out.
---
--- The header says what the file is, on one line (the band a files pane
--- shares with its tree's head, ds/files_pane): its icon, the folders it is
--- in (each a click away from the tree; too long, they fade at their start
--- and give way before the name does), its name, a dot if it has unsaved
--- changes, and its git status as the tree's letter. Two other shapes,
--- `head = "stack"` (the name over its place and status, two lines) and
--- `head = "path"` (the whole path in the code's face, its status letter
--- leading, as the git pages' file cards), stand beside it for comparison.
--- What stays at any width: Save, while there is something to save, Find,
--- the switch a file's kind needs (Preview and Source; an image's zoom,
--- down to its level), and the menu, which holds everything else. At 440
--- points Wrap comes out of the menu, at 640 Copy Path, Reveal and Open.
---
--- Under the header, the file:
---
--- - Code in the design system's code editor (`ds/code_editor`): typed into,
---   folded, undone; ⌘S saves, ⌘F finds, ⌃G goes to a line. What was typed
---   is kept while another file is looked at, until it is saved. If the file
---   changes on disk under unsaved edits, a banner asks which to keep.
--- - Markdown, set for reading (the transcript's markdown), or its source to
---   edit; what is typed shows in the preview.
--- - An image, fitted (never past its own size), over a checkerboard where
---   it's transparent. ⌘+ ⌘− zoom, ⌘0 fits, ⌘1 is its own size; a pinch or
---   ⌘-scroll zooms about the pointer; scrolling pans; a double click
---   toggles between fitted and its own size, there.
--- - Or why it can't be shown: binary, too big, gone, unreadable; each with
---   what can be done instead.
---
--- At the foot of a preview, quietly: its language, lines and size (an
--- image's dimensions and zoom); the editor has a status bar of its own.
--- Opening shows nothing for a beat, then the shape of lines (a quick file
--- never flashes).
---
--- `FileViewer { doc = state, on_save = function(path, text) … end }`: a doc is
--- { path, state, text?, image?, size?, status?, error? } (`state`: "loading",
--- "ready", "binary", "large", "gone" or "error"). The handlers say what the
--- actions do. Without `on_save`, or with `readonly`, nothing can be typed.
-
 local Icon = require("@self/icon")
 local FileIcon = require("@self/file_icons")
 local Kbd = require("@self/kbd")
@@ -55,11 +12,9 @@ local Menu = require("@self/menu")
 local banner = require("@self/banner")
 local badge = require("@self/badge")
 
--- The code: the design system's editor, coloured by the highlighter.
 local CodeEditor = require("@self/code_editor")
 local Syntax = require("@self/syntax")
 local SelectionMenu = require("@self/selection_menu")
--- (Zoom eases as the lightbox's does: one system.)
 local Motion = require("@self/motion")
 local locale = require("@self/locale")
 
@@ -67,111 +22,62 @@ export type Status = "modified" | "added" | "untracked" | "renamed" | "deleted" 
 export type Head = "line" | "stack" | "path"
 export type Doc = {
 	path: string,
-	-- "loading", "ready", or why it can't show: "binary", "large", "gone",
-	-- "error".
 	state: string,
 	text: string?,
-	-- An image's source (a path), and its size in pixels if known.
 	image: string?,
 	width: number?,
 	height: number?,
 	size: number?,
 	status: Status?,
 	error: string?,
-	-- Where it is on disk, for a copied path.
 	absolute: string?,
-	-- Its text is what's on disk after a save found it changed there: the
-	-- editor keeps what was typed and asks which to keep, as it does when
-	-- the file changes under unsaved edits.
 	conflict: boolean?,
-	-- Deleted on disk while it had unsaved edits: they're kept, and it
-	-- asks whether to save them (making the file again) or let them go.
 	deleted: boolean?,
 }
 export type Props = {
 	doc: State<Doc?> | () -> Doc?,
-	-- The project's name, leading the trail.
 	root: string?,
-	-- How big a file opens here (Zeron's 8 MB), for "too big"'s words.
 	limit: number?,
 	on_crumb: ((folder: string) -> ())?,
 	on_reveal: ((path: string) -> ())?,
 	on_open_editor: ((path: string) -> ())?,
-	-- A file it can't show, opened in the app the system gives it.
 	on_open_default: ((path: string) -> ())?,
-	-- Whether Reveal and the Opens apply now (the files are on this
-	-- machine): followed; without it, they apply whenever their handler is given.
 	openable: (() -> boolean)?,
-	-- Entries others add to its menu (plugins'), asked for as it opens: a
-	-- `label` and `on_select`, or a `heading`.
 	more_menu: ((path: string, kind: "file" | "folder") -> { any })?,
 	on_retry: ((path: string) -> ())?,
-	-- Saving: the file's new text. Without it, nothing can be typed.
 	on_save: ((path: string, text: string) -> ())?,
-	-- Unsaved edits let go of, for a file deleted on disk (the caller shows
-	-- it gone).
 	on_discard: ((path: string) -> ())?,
-	-- Whether a file has unsaved changes, as that changes (a tree's dot).
 	on_dirty: ((path: string, dirty: boolean) -> ())?,
-	-- Whether long lines wrap to begin with, and as that changes (Settings →
-	-- Files' Word wrap); the header's toggle (⌥Z) still turns it.
 	wrap_default: (() -> boolean)?,
-	-- Saving on its own: the milliseconds after the typing stops, or nil
-	-- while it's off (Settings → Files' Autosave).
 	autosave: (() -> number?)?,
-	-- The code's size in points, as that changes (Settings' code font
-	-- size); nil, the design system's. A change builds the editor again,
-	-- the edits and its place kept.
 	code_size: (() -> number?)?,
-	-- A line for the code's editor to go to (ds/code_editor's `reveal`).
 	reveal_line: State<any>?,
-	-- How the keyboard leaves the code (ds/code_editor's).
 	escape_hint: string?,
-	-- A Markdown preview's pictures and links, in the file at `path`: what
-	-- a picture (`src` as written) shows from, nil while it can't; and a
-	-- link that isn't the web's, followed. Without them, pictures are their
-	-- alt text and such links only styled.
 	picture: ((path: string, src: string) -> string?)?,
 	on_link: ((path: string, target: string) -> ())?,
 	readonly: boolean?,
-	-- What stands between a code file's lines (`ds/code_editor`'s).
 	blocks: any?,
 	block_view: CodeEditor.BlockView?,
 	on_add_block: ((line: number) -> ())?,
 	on_block_moved: ((key: string, line: number) -> ())?,
-	-- Unsaved edits by path, if the caller keeps them (the viewer's own by
-	-- default): a viewer made again (another folder and back) finds them.
 	drafts: State<{ [string]: { text: string, base: string } }>?,
-	-- Where each file's editor stood (scroll and selection), if the caller
-	-- keeps it: a viewer made again shows each file where it was.
 	places: State<{ [string]: CodeEditor.Spot }>?,
-	-- Its header's shape (above; `line` by default), and room kept at the
-	-- header's start for a control laid over it (a pane's tree toggle), in
-	-- points or a function of them.
 	head: Head?,
 	lead: (number | () -> number)?,
-	-- Declared hooks for plugins (zgx's `hook`): the header's actions.
 	hooks: { actions: string? }?,
 	[any]: any,
 }
 
--- Geometry: the header's height (the pane's band, one line or two), the
--- foot's, and the pane widths where more comes out of the menu: an image's
--- zoom and Markdown's words, then Wrap, then the rest.
 local function head_height(head: Head?): number
 	return (ui.theme.get(if head == "stack" then "zeron.files.stack" else "zeron.files.head") :: number?) or 40
 end
 local FOOT = 26
 local ROOM_SWITCH, ROOM_TOOLS, ROOM_ALL = 440, 440, 640
--- How long opening shows nothing before the shape of lines.
 local QUIET = 140
--- Zoom: the steps ⌘+ and ⌘− walk, and the furthest out and in.
 local STEPS = { 0.1, 0.25, 0.33, 0.5, 0.67, 0.75, 1, 1.25, 1.5, 2, 3, 4, 6, 8, 12, 16 }
 local MIN_ZOOM, MAX_ZOOM = 0.02, 32
--- The checks behind a transparent image.
 local CHECK = 8
 
--- Each status's name: its message's key.
 local SAID: { [string]: string } = {
 	modified = "ds.file_viewer.status.modified",
 	added = "ds.file_viewer.status.added",
@@ -182,7 +88,6 @@ local SAID: { [string]: string } = {
 	ignored = "ds.file_viewer.status.ignored",
 }
 
--- Sizes as people say them.
 local function bytes(n: number?): string
 	if not n then
 		return ""
@@ -203,9 +108,6 @@ end
 local function ext(path: string): string
 	return string.lower(string.match(base_name(path), "%.([^%.]+)$") or "")
 end
--- `text` with its `k`th task (`- [ ]`, `1. [x]`, in a quote too; not in
--- a fenced code block) ticked (`done`) or cleared: what a Markdown
--- preview's box does. Unchanged when there's no such task.
 local function tick_task(text: string, k: number, done: boolean): string
 	local n = 0
 	local fence: string? = nil
@@ -252,29 +154,19 @@ local function lines_in(text: string): number
 	return n
 end
 
--- A header's icon button: quiet until touched, the tree's tools' size
--- (the two heads share the band); its keys in its tooltip, under it
--- (above is the pane's edge).
--- (`key`: the name's message; a tooltip is a string, read as it's built.)
-local function tip(key: string, keys: string?): string
-	local label = locale.s(key)
+local function tip(key: string, keys: string?, args: { [string]: any }?): string
+	local label = locale.s(key, args)
 	return if keys then `{label}  {ui.shortcut_text(keys)}` else label
 end
-local function action(key: string, icon: Icon.Name | () -> Icon.Name, on_click: () -> (), keys: string?): Node
-	local button: IconButtonModule.Props = { label = locale.t(key), tooltip = tip(key, keys), tooltip_side = "bottom", icon = icon, size = "lg", tone = "quiet", on_click = on_click }
+local function action(key: string, icon: Icon.Name | () -> Icon.Name, on_click: () -> (), keys: string?, args: { [string]: any }?): Node
+	local button: IconButtonModule.Props = { label = locale.t(key, args), tooltip = tip(key, keys, args), tooltip_side = "bottom", icon = icon, size = "lg", tone = "quiet", on_click = on_click }
 	return IconButton(button)
 end
--- A header's toggle (find, wrap): the same, holding the selection's wash
--- while on.
 local function toggle(key: string, icon: Icon.Name, on: State<boolean>, keys: string?): Node
 	local button: ToggleButton.Props = { label = locale.t(key) :: any, tooltip = tip(key, keys), tooltip_side = "bottom", icon = icon, on = on, size = "lg", tone = "quiet" }
 	return ToggleButton(button)
 end
 
--- What shows in place of a file that can't: a glyph, what happened, why,
--- and what can be done instead.
--- (Its words as functions, so they follow the locale; a way's label a
--- message.)
 type Way = { label: Label, on_click: () -> (), primary: boolean? }
 local function notice(icon: Icon.Name, title: () -> string, body: () -> string, ways: { Way }?): Node
 	local buttons: ContainerProps = { gap = "$space.2", mt = "$space.2" }
@@ -307,7 +199,6 @@ local function notice(icon: Icon.Name, title: () -> string, body: () -> string, 
 	}
 end
 
--- Opening: nothing for a beat, then lines' shapes, breathing.
 local WIDTHS = { 0.42, 0.66, 0.58, 0.3, 0, 0.72, 0.5, 0.62, 0.38, 0, 0.55, 0.46, 0.7, 0.34 }
 local function loading(): Node
 	local bars: ContainerProps = { w_full = true, gap = "$space.2", p = "$space.4", opacity = 0 }
@@ -326,13 +217,9 @@ local function loading(): Node
 	return ui.column(bars)
 end
 
--- An image: fitted (never past its own size) or zoomed, over the checks.
 local function image_view(doc: Doc, zoom_label: State<string>, commands: { [string]: () -> () }): Node
 	local frame = ui.ref()
-	-- Its own size: from the doc, else measured from a copy laid out at it.
 	local natural = ui.use_state({ w = doc.width or 0, h = doc.height or 0 })
-	-- The view: its scale (nil while fitted) and where its middle sits from
-	-- the frame's middle.
 	local fitted = ui.use_state(true)
 	local view = { s = 1, x = 0, y = 0 }
 	local tick = ui.use_state(0)
@@ -351,8 +238,6 @@ local function image_view(doc: Doc, zoom_label: State<string>, commands: { [stri
 	local function say_zoom()
 		zoom_label:set(`{math.floor(view.s * 100 + 0.5)}%`)
 	end
-	-- Keeps the image from leaving the frame: smaller than it, centred;
-	-- larger, its edges never come inside the frame's.
 	local function clamp_view()
 		local nat = natural:peek()
 		local fw, fh = frame.width or 0, frame.height or 0
@@ -362,10 +247,7 @@ local function image_view(doc: Doc, zoom_label: State<string>, commands: { [stri
 		view.x = math.clamp(view.x, -mx, mx)
 		view.y = math.clamp(view.y, -my, my)
 	end
-	-- Where a zoom easing now ends, while one does.
 	local heading: number? = nil
-	-- To scale `s`, keeping the point at (px, py) from the frame's middle
-	-- where it is; `animate` eases there.
 	local function zoom_to(s: number, px: number?, py: number?, animate: boolean?)
 		s = math.clamp(s, MIN_ZOOM, MAX_ZOOM)
 		local ax, ay = px or 0, py or 0
@@ -414,7 +296,6 @@ local function image_view(doc: Doc, zoom_label: State<string>, commands: { [stri
 		local s = fit_scale()
 		if animate then
 			zoom_to(s, 0, 0, true)
-			-- (Centred, as fitted is.)
 			view.x, view.y = 0, 0
 		else
 			view.s, view.x, view.y = s, 0, 0
@@ -424,8 +305,6 @@ local function image_view(doc: Doc, zoom_label: State<string>, commands: { [stri
 	end
 	local function step(dir: number)
 		fitted:set(false)
-		-- (From where a zoom on its way is going, not where it is midway:
-		-- quick presses each take a step, none repeated.)
 		local s = heading or view.s
 		local next_s = if dir > 0 then STEPS[#STEPS] else STEPS[1]
 		if dir > 0 then
@@ -465,7 +344,6 @@ local function image_view(doc: Doc, zoom_label: State<string>, commands: { [stri
 			fit(true)
 		end
 	end
-	-- Laid out (or the frame resized) while fitted: fitted again.
 	local function relayout()
 		if fitted:peek() then
 			fit(false)
@@ -571,7 +449,6 @@ local function image_view(doc: Doc, zoom_label: State<string>, commands: { [stri
 			return true
 		end,
 		measure,
-		-- The checks, under the image's box (only the part in the frame).
 		ui.canvas {
 			absolute = true,
 			left = 0,
@@ -612,7 +489,6 @@ local function image_view(doc: Doc, zoom_label: State<string>, commands: { [stri
 			src = doc.image or "",
 			label = base_name(doc.path),
 			absolute = true,
-			-- (Its box is its own shape, zoomed; contained, never stretched.)
 			fit = "contain",
 			left = function(): number
 				local x = box()
@@ -650,8 +526,6 @@ local function component(props: Props): Node
 	end
 	local find_open = ui.use_state(false)
 	local wrap = ui.use_state(if props.wrap_default then props.wrap_default() else false)
-	-- (The setting changing: wrapping follows it; the toggle's choice stays
-	-- until then.)
 	if props.wrap_default then
 		local default = props.wrap_default
 		local said = default()
@@ -668,17 +542,12 @@ local function component(props: Props): Node
 	local copied = ui.use_state(false)
 	local copied_v = 0
 	local image_commands: { [string]: () -> () } = {}
-	-- What the editor shows; what was last read or saved; whether they
-	-- differ; and whether the file moved on disk under them.
 	local text = ui.use_state("")
 	local base = ui.use_state("")
 	local dirty = ui.use_state(false)
 	local stale = ui.use_state(false)
 	local readonly = props.readonly == true or props.on_save == nil
 	local editor_commands: { [string]: () -> () } = {}
-	-- Edits kept while another file is looked at: by path, unsaved.
-	-- (The caller's, with `drafts`: kept when the viewer is made again, for
-	-- another folder and back.)
 	type Draft = { text: string, base: string }
 	local own_drafts: { [string]: Draft } = {}
 	local kept_drafts = props.drafts
@@ -697,13 +566,11 @@ local function component(props: Props): Node
 	end
 	local opened: string? = nil
 	local focus_ref = ui.ref()
-	-- How wide the pane is, for what fits in the header.
 	local bar = ui.ref()
 	local function room(): number
 		return bar.width or ROOM_ALL
 	end
 
-	-- What it is now: its kind, from its state and its name.
 	local function kind(): string
 		local d = doc()
 		if not d then
@@ -720,9 +587,6 @@ local function component(props: Props): Node
 		end
 		return "code"
 	end
-	-- The editor's text follows the doc. Another file: what was typed here
-	-- is kept, and that file's own comes back. The same file read again: it
-	-- follows, unless there are edits to lose.
 	ui.effect(function()
 		local d = doc()
 		local path = if d then d.path else nil
@@ -739,13 +603,9 @@ local function component(props: Props): Node
 			ui.batch(function()
 				base:set(if draft then draft.base else t)
 				text:set(if draft then draft.text else t)
-				-- (Edits kept from before, the file since changed on disk:
-				-- which to keep.)
-				-- (Deleted on disk is its own question, not this one.)
 				stale:set(draft ~= nil and d ~= nil and d.state == "ready" and not d.deleted and draft.base ~= t)
 			end)
 		elseif d and d.deleted then
-			-- (Gone from disk: what's typed stays, all of it unsaved now.)
 			if base:peek() ~= "" then
 				base:set("")
 			end
@@ -766,16 +626,11 @@ local function component(props: Props): Node
 			props.on_dirty(opened, on)
 		end
 	end)
-	-- Edits kept for when it's made again (the screen reloaded, another
-	-- folder and back): a beat after typing pauses, and as it goes. So a
-	-- reload never loses more than the last moment's, and usually nothing.
 	if kept_drafts then
 		local function stash()
 			if not opened then
 				return
 			end
-			-- (Asked which to keep, the edits are kept too: a save that found
-			-- the file changed left them unsaved, if not "dirty".)
 			if dirty:peek() or stale:peek() then
 				keep_draft(opened, { text = text:peek(), base = base:peek() })
 			elseif draft_of(opened) then
@@ -783,26 +638,18 @@ local function component(props: Props): Node
 			end
 		end
 		ui.effect(function()
-			-- (Its length, tracked without copying the text.)
 			text:len()
-			-- Clean again (saved, reloaded): its draft goes at once, so a
-			-- stale one can't come back.
 			if not dirty:get() and not stale:get() then
 				if opened and draft_of(opened) then
 					keep_draft(opened, nil)
 				end
 				return
 			end
-			-- (A timer this run owns: the next run, a key later, ends it and
-			-- starts its own, so this is kept once typing pauses.)
 			ui.after(300, stash)
 		end)
 		ui.on_cleanup(stash)
-		-- A draft that arrives once the file is open (the viewer it was typed
-		-- in, made again just now, kept it as it went): taken up.
 		ui.effect(function()
 			local all = (kept_drafts :: any):get()
-			-- (And as the file comes in: a draft that came while it loaded.)
 			local now = doc()
 			local path = opened
 			local d = if path then all[path] else nil
@@ -840,18 +687,8 @@ local function component(props: Props): Node
 		end)
 	end
 
-	-- The folders it is in: the project first, each a click away from the
-	-- tree, a slash between them (and after the last, with `trail`, where a
-	-- name follows on the same line). Too long on a line with the name, they
-	-- give way first (`shrink`, against the name's 1) and fade out at their
-	-- end before it; alone, they keep their end and fade at their start, so
-	-- the folder it is in always reads.
-	-- `size` is their type: the name's beside it, a step down under it.
-	-- (`path`: the open file's, read as it changes: each folder's crumb is
-	-- its own while the files opened share it.)
 	type Crumb = { label: string, folder: string, last: boolean }
 	local function folders(path: () -> string, size: string, trail: boolean?, shrink: number?): Node
-		-- A crumb's height: its line, with a touch of wash round it.
 		local tall = if size == "$font.size.md" then 20 else 16
 		local crumbs = ui.computed(function(): { Crumb }
 			local segs: { string } = {}
@@ -892,7 +729,6 @@ local function component(props: Props): Node
 					end,
 					ui.text { c.label, literal = true, text_size = size },
 				},
-				-- A slash after it, but the last (unless a name follows).
 				ui.show(function(): boolean
 					return trail == true or not now:get().last
 				end, ui.text { "/", shrink = 0, text_size = size, color = "$text.disabled" }),
@@ -910,10 +746,6 @@ local function component(props: Props): Node
 			h = tall,
 			overflow = "hidden",
 			items = "center",
-			-- On a line with the name, the folders keep their start and fade
-			-- out at their end, just before the name, which stays whole
-			-- (zgx's own overflow test: it fades only while they run past).
-			-- Alone, they keep their end and fade at their start.
 			justify = if trail
 				then "start"
 				else function(): Justify
@@ -940,7 +772,6 @@ local function component(props: Props): Node
 			},
 		}
 	end
-	-- A dot after the name while it has unsaved changes.
 	local function unsaved(): Node
 		return ui.show(dirty, ui.div {
 			label = locale.t("ds.file_viewer.unsaved"),
@@ -951,8 +782,6 @@ local function component(props: Props): Node
 			bg = "$accent",
 		})
 	end
-	-- Its git status: the tree's letter in the status's ink (the git pages'
-	-- file rows), its name a tooltip; what git ignores, said quietly.
 	local function status_mark(st: string): Node
 		if st == "ignored" then
 			return ui.text { locale.t("ds.file_viewer.status.ignored"), shrink = 0, text_size = "$font.size.xs", color = "$text.tertiary" }
@@ -960,13 +789,6 @@ local function component(props: Props): Node
 		return badge.FileStatus { status = st :: any }
 	end
 
-	-- What it is. `line`: its icon, the folders it is in, its name, the dot
-	-- if it is unsaved, its status: one line, the folders giving way first.
-	-- `stack`: the name over its place and status. `path`: its status letter
-	-- and the whole path in the code's face, as a git page's file card.
-	-- One header while a file is open, each part reading the file as it
-	-- stands: another file opened keeps it (the crumbs it shares with the
-	-- last stay put), a status a mark of its own kind.
 	local function title(): Node
 		local function path(): string
 			local d = doc()
@@ -1062,10 +884,6 @@ local function component(props: Props): Node
 					},
 				}
 			end
-			-- The place and the name as one run, the name a crumb's step from
-			-- the last slash. Short of room, the folders give way (they fade
-			-- out at their end, before the name) and the name keeps its
-			-- width; only a name too long for the whole line fades at its end.
 			local run, words = ui.ref(), ui.ref()
 			local function over(): boolean
 				return (words.width or 0) > (run.width or 0) + 0.5
@@ -1148,9 +966,6 @@ local function component(props: Props): Node
 			editor_commands.save()
 		end
 	end
-	-- Autosave: a moment after the typing stops, the edits saved as ⌘S
-	-- would. Only for typing seen here: a viewer made again with unsaved
-	-- edits (a reload, a file come back to) waits for the next keystroke.
 	if props.autosave and not readonly then
 		local delay_of = props.autosave
 		local function path_now(): string?
@@ -1167,7 +982,6 @@ local function component(props: Props): Node
 				pending()
 				pending = nil
 			end
-			-- (Another file opened is its text arriving, not typing.)
 			if here ~= typed_in or now == typed then
 				typed, typed_in = now, here
 				return
@@ -1190,7 +1004,6 @@ local function component(props: Props): Node
 			ui.show(function(): boolean
 				return room() >= ROOM_SWITCH
 			end, action("ds.file_viewer.zoom_out", "minus", zoom("zoom_out"), "cmd+-")),
-			-- Its level, as an icon button's text: wider, the same states.
 			IconButton {
 				label = locale.t("ds.file_viewer.fit_or_actual"),
 				tooltip = locale.s("ds.file_viewer.fit_or_actual_tip", { fit = ui.shortcut_text("cmd+0"), actual = ui.shortcut_text("cmd+1") }),
@@ -1204,8 +1017,6 @@ local function component(props: Props): Node
 			end, action("ds.file_viewer.zoom_in", "plus", zoom("zoom_in"), "cmd+=")),
 		}
 	end
-	-- Preview and Source: their words where there is room, else one glyph
-	-- for the way across.
 	local function source_switch(): Node
 		local either: IconButtonModule.Props = {
 			label = locale.t("ds.file_viewer.preview_or_source"),
@@ -1231,15 +1042,13 @@ local function component(props: Props): Node
 		}, IconButton(either))
 	end
 
-	-- The menu: what isn't out in the header at this width. Its rows are all
-	-- made; each shows while it applies.
 	local menu_open = ui.use_state(false)
 	local menu_lit = ui.use_state(0)
 	local menu_els: { any } = {}
 	local menu_rows: { Node } = {}
-	-- (`label`: its name's message key, read as it's drawn.)
 	type Row = {
 		label: string,
+		args: { [string]: any }?,
 		icon: Icon.Name?,
 		keys: string?,
 		when: () -> boolean,
@@ -1249,11 +1058,11 @@ local function component(props: Props): Node
 	local function row(r: Row)
 		local i = #menu_rows + 1
 		menu_rows[i] = ui.show(r.when, ui.menu_item(Menu.lights(Menu.look({
-			label = locale.t(r.label),
+			label = locale.t(r.label, r.args),
 			on_click = r.on_click,
 			if r.icon then Menu.glyph(r.icon) else Menu.glyph("check", "#00000000"),
 			FadeText { function(): string
-				return locale.s(r.label)
+				return locale.s(r.label, r.args)
 			end, grow = 1, text_size = "$font.size.md", color = "$text.primary" },
 			if r.checked
 				then ui.show(r.checked, ui.div { color = "$text.secondary", shrink = 0, Icon { name = "check", size = 14 } })
@@ -1320,13 +1129,11 @@ local function component(props: Props): Node
 	row { label = "ds.file_viewer.actual_size", keys = "cmd+1", when = shows({ "image" }), on_click = zoom("actual") }
 	row { label = "ds.file_viewer.copy_path", icon = "copy", keys = "alt+cmd+c", when = narrower(ROOM_ALL, has_file), on_click = copy_path }
 	if reveal_file then
-		row { label = "ds.file_viewer.reveal", icon = "folder", keys = "alt+cmd+r", when = and_openable(narrower(ROOM_ALL, has_file)), on_click = reveal_file }
+		row { label = "ds.file_viewer.reveal", args = { platform = locale.platform() }, icon = "folder", keys = "alt+cmd+r", when = and_openable(narrower(ROOM_ALL, has_file)), on_click = reveal_file }
 	end
 	if open_file then
 		row { label = "ds.file_viewer.open_in_editor", icon = "arrow-up-right", when = and_openable(narrower(ROOM_ALL, has_file)), on_click = open_file }
 	end
-	-- What others add (plugins'), asked for each time the menu opens: kept
-	-- as words in a state (its rows keyed by them), their handlers here.
 	type Extra = { key: string, label: string?, heading: string? }
 	local extras = ui.use_state({} :: { Extra })
 	local extra_runs: { [string]: () -> () } = {}
@@ -1355,9 +1162,6 @@ local function component(props: Props): Node
 		end)
 	end
 	local base_rows = #menu_rows
-	-- (As ds/menu lays a menu out: groups of rows, each inset evenly from
-	-- the panel's edge, a rule between them edge to edge. Plugins' rows a
-	-- group of their own, there only while there are any.)
 	local function has_extras(): boolean
 		return #extras:get() > 0
 	end
@@ -1379,8 +1183,6 @@ local function component(props: Props): Node
 			FadeText { label, grow = 1, text_size = "$font.size.md", color = "$text.primary" },
 		}), base_rows + i, menu_lit, menu_els))
 	end, {
-		-- (Not keyed: each row's place, `i`, is built in (the keys' light),
-		-- so a row moved is a row built again. A few rows, at most.)
 		w_full = true,
 		gap = "$zeron.list.gap",
 	})
@@ -1404,8 +1206,6 @@ local function component(props: Props): Node
 		end,
 	}
 
-	-- Room kept at the header's start for a control laid over it (a pane's
-	-- tree toggle): the header's own inset, or that if it is more.
 	local function lead(): number
 		local l = props.lead
 		return if type(l) == "function" then l() else (l or 0)
@@ -1436,10 +1236,6 @@ local function component(props: Props): Node
 				mr = "$space.1",
 				Button { locale.t("common.save"), tone = "secondary", size = "sm", on_click = save, tooltip = tip("common.save", "cmd+s") },
 			}),
-			-- The editor's: Find, at any width (the one thing done most
-			-- here), and Wrap with room. Before Preview and Source, so going
-			-- from one to the other (these come and go with Source) never
-			-- moves the switch under the pointer.
 			ui.show(editing, ui.row {
 				gap = "$zeron.space.hair",
 				mr = function(): any
@@ -1466,10 +1262,9 @@ local function component(props: Props): Node
 					copy_path,
 					"alt+cmd+c"
 				),
-				if reveal_file then ui.show(openable, action("ds.file_viewer.reveal", "folder", reveal_file, "alt+cmd+r")) else nil,
+				if reveal_file then ui.show(openable, action("ds.file_viewer.reveal", "folder", reveal_file, "alt+cmd+r", { platform = locale.platform() })) else nil,
 				if open_file then ui.show(openable, action("ds.file_viewer.open_in_editor", "arrow-up-right", open_file)) else nil,
 			}),
-			-- (The menu places its anchor, the ⋯ button.)
 			ui.show(has_file, ui.menu(Menu.panel {
 				open = menu_open,
 				anchor = more,
@@ -1480,15 +1275,12 @@ local function component(props: Props): Node
 		},
 	}
 
-	-- Its file deleted on disk under unsaved edits: save them (the file made
-	-- again) or let them go.
 	local deleted = ui.show(function(): boolean
 		local d = doc()
 		return d ~= nil and d.deleted == true
 	end, banner.Banner {
 		edge = true,
 		tone = "warning",
-		-- (A title alone, as the conflict's: a pane's width holds no more.)
 		title = function(): string
 			return locale.s("ds.file_viewer.deleted_on_disk")
 		end,
@@ -1522,7 +1314,6 @@ local function component(props: Props): Node
 		},
 	})
 
-	-- Its file moved on disk under unsaved edits: which to keep.
 	local conflict = ui.show(stale, banner.Banner {
 		edge = true,
 		tone = "warning",
@@ -1552,7 +1343,6 @@ local function component(props: Props): Node
 		},
 	})
 
-	-- The code, in the editor.
 	local function code(language: string?, path: string): Node
 		return CodeEditor {
 			value = text,
@@ -1593,8 +1383,6 @@ local function component(props: Props): Node
 	end
 	local body = ui.presence(function(): string
 		local d = doc()
-		-- (Built again for each file, as its kind changes, and at another
-		-- code size.)
 		local size = if props.code_size then props.code_size() else nil
 		return if d then `{kind()}\0{d.path}\0{size or ""}` else "none"
 	end, function(key: string): Node
@@ -1632,7 +1420,7 @@ local function component(props: Props): Node
 						end }
 						else nil :: any,
 					if props.on_reveal and openable()
-						then { label = locale.t("ds.file_viewer.reveal"), on_click = function()
+						then { label = locale.t("ds.file_viewer.reveal", { platform = locale.platform() }), on_click = function()
 							(props.on_reveal :: (string) -> ())(doc_.absolute or doc_.path)
 						end }
 						else nil :: any,
@@ -1703,7 +1491,6 @@ local function component(props: Props): Node
 						items = "center",
 						ui.column {
 							w_full = true,
-							-- (A theme number: max_w takes points.)
 							max_w = ui.theme.get("zeron.prose.measure") :: number?,
 							px = "$space.6",
 							py = "$space.5",
@@ -1721,9 +1508,6 @@ local function component(props: Props): Node
 										(props.on_link :: any)(doc_.path, target)
 									end
 									else nil,
-								-- A task's box: the text's own `[ ]` ticked, an edit
-								-- like any (saved as one is). Not in a file that
-								-- can't be saved.
 								task = if readonly
 									then nil
 									else function(k: number, done: boolean)
@@ -1752,7 +1536,6 @@ local function component(props: Props): Node
 		mode = "wait",
 	})
 
-	-- The foot: what it is, quietly; and the keys that matter here.
 	local foot = ui.row {
 		w_full = true,
 		h = FOOT,

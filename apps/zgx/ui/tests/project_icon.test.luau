@@ -1,10 +1,3 @@
--- A project's icon is `.project-icon` wherever it's drawn (ds/tile's
--- `project`), a stable element a plugin may replace to draw each project's
--- own: the sidebar's project groups, the palette's projects, the panel's
--- project. (What a plugin draws there, and what it reads of the project,
--- is src/plugins/loading_tests.rs's `a_plugin_draws_each_project_s_icon`.)
--- On the shell in ui/shell_fixture.luau: two projects, Atlas and Borealis.
-
 local function settle(app: any)
 	app:frames(30)
 end

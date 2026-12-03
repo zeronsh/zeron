@@ -1,6 +1,3 @@
--- Type: every piece of text in a screen is one of these styles, in one of
--- these tones. `Text { "Hello", style = "title", tone = "secondary" }`.
-
 local recipe = ui.variants {
 	base = { font = "$font.sans" },
 	variants = {

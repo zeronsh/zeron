@@ -1,7 +1,5 @@
 import UIKit
 
-/// One session: virtualized transcript under a glass bottom stack (status
-/// pill, queue, composer or question panel) that rides the keyboard.
 final class SessionViewController: UIViewController, UIGestureRecognizerDelegate {
     private let app: AppModel
     let chatId: String
@@ -13,16 +11,11 @@ final class SessionViewController: UIViewController, UIGestureRecognizerDelegate
     private let questions = QuestionPanel()
     private let queue = QueuePanel()
     private let pill = StatusPill()
-    /// What's working alongside: subagents, side chats, terminals.
     private let strip = CompanionStrip()
     private var companionsItem: UIBarButtonItem!
-    /// The session's ⋯ menu as its own button (horizontal bars).
     private var menuItem: UIBarButtonItem!
     private var companionTokens: [AnyObject] = []
-    /// Shown beside another session (the inspector holds a side chat): it
-    /// isn't the split's current session.
     var isCompanion = false
-    /// A Cloud chat out of credits says so once, above the composer.
     private let creditsNotice = CloudCreditsNotice()
     private let bottom = UIStackView()
     private var bottomRest: NSLayoutConstraint?
@@ -45,13 +38,10 @@ final class SessionViewController: UIViewController, UIGestureRecognizerDelegate
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = Palette.background
-        // The app can be killed in the background: the draft goes to disk first.
         backgroundObserver = NotificationCenter.default.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
             self?.saveDraft()
         }
         navigationItem.largeTitleDisplayMode = .never
-        // The title and "project @ device" head the ⋯ menu instead of
-        // crowding the bar.
         navigationItem.titleView = UIView()
         menuItem = UIBarButtonItem(image: UIImage(systemName: "ellipsis"), menu: sessionMenu(title: "", subtitle: ""))
         menuItem.accessibilityIdentifier = "session-menu"
@@ -60,20 +50,14 @@ final class SessionViewController: UIViewController, UIGestureRecognizerDelegate
         })
         companionsItem.accessibilityLabel = "Agents, side chats and terminals"
         companionsItem.accessibilityIdentifier = "session-companions"
-        // How it reads if the bar runs out of room and folds it into ⋯.
         companionsItem.menuRepresentation = UIAction(title: "Agents, Side Chats & Terminals", image: UIImage(systemName: "square.stack.3d.up")) { [weak self] _ in
             self?.showCompanions(section: nil)
         }
-        // The session has its own composer, so the tab bar's voice control
-        // steps aside with the accessory; the call stays a tap away up here.
         let voiceBar = VoiceBarItem(app: app, host: self)
         self.voiceBar = voiceBar
-        // A custom view reads as horizontal-only; on iPhone Duo it joins ⋯ in
-        // the vertical bar.
         #if compiler(>=6.4)
         if #available(iOS 27.1, *) {
             voiceBar.item.axisBehavior = .verticalPreferred
-            // Folding or turning the Duo moves the bar between the edge and the top.
             registerForTraitChanges(UITraitCollection.systemTraitsAffectingVerticalBarEdge) { (self: SessionViewController, _) in
                 self.syncBarItems()
             }
@@ -88,8 +72,6 @@ final class SessionViewController: UIViewController, UIGestureRecognizerDelegate
         list.accessibilityIdentifier = "transcript"
         list.imageLoader = { [weak self] ref, iv in self?.source.loadImage(ref, into: iv) }
         list.imageFetcher = { [weak self] ref in await self?.source.image(ref) }
-        // Hidden while following (the runway glide and tail spring travel).
-        // An error card's "Log in": that provider's sign-in, started at once.
         list.onAction = { [weak self] action in
             guard let self, action == "sign-in", let target = self.source.signInTarget() else { return }
             let accounts = AgentAccountsViewController(app: self.app, target: target, signIn: true)
@@ -106,8 +88,6 @@ final class SessionViewController: UIViewController, UIGestureRecognizerDelegate
         }
         list.onOpenChat = { [weak self] id in
             guard let self, id != self.chatId else { return }
-            // On the phone the sender's chat pushes over this one, so Back
-            // returns here; beside the iPad sidebar it takes the detail.
             if self.mainShell != nil, let nav = self.navigationController {
                 guard let session = SessionViewController(app: self.app, chatId: id) else { return }
                 nav.pushViewController(session, animated: true)
@@ -120,7 +100,6 @@ final class SessionViewController: UIViewController, UIGestureRecognizerDelegate
             self.setJumpVisible(d > 140 && !self.list.following)
         }
         view.addSubview(list)
-        // Tapping the transcript puts the composer (and keyboard) away.
         let dismissTap = UITapGestureRecognizer(target: self, action: #selector(dismissComposer))
         dismissTap.cancelsTouchesInView = false
         dismissTap.delegate = self
@@ -133,7 +112,6 @@ final class SessionViewController: UIViewController, UIGestureRecognizerDelegate
             guard let self else { return UIMenu() }
             return AttachmentPicker.menu(host: self, limit: 8 - self.composer.images.count) { [weak self] in self?.composer.addImages($0) }
         }
-        // The model chip opens the picker sheet (tabs per provider).
         composer.onChipTap = { [weak self] id, _ in
             guard let self, id == "model", let picker = self.source.modelPicker() else { return }
             self.present(picker, animated: true)
@@ -144,18 +122,12 @@ final class SessionViewController: UIViewController, UIGestureRecognizerDelegate
                 self.endEdit(commit: text)
                 return .replaced
             }
-            // An immediate send (new turn, steer, stop-and-send) gets the
-            // desktop runway; a message queued behind a live turn keeps the
-            // live turn's runway and just follows.
             let queued = self.shown.running && mode == .queue
-            // Out of credits, a Cloud send can't wake its machine: say so
-            // (with a way to add some) instead of a send that never lands.
             if self.cloudOutOfCredits {
                 self.creditsNotice.nudge()
                 return .kept
             }
             guard self.source.send(text: text, images: images, mode: mode) else { return .kept }
-            // Sending puts the keyboard away (the composer rests as the capsule).
             DispatchQueue.main.async { self.composer.resignFirstResponder() }
             if queued { self.list.expectQueuedTurn() } else { self.list.beginOwnTurn() }
             return .sent
@@ -180,8 +152,6 @@ final class SessionViewController: UIViewController, UIGestureRecognizerDelegate
                 self.source.retryDelivery()
             }
         }
-        // Watched whatever the row says now: a just-created Cloud chat's row
-        // may not have arrived yet.
         cloudToken = app.cloud.observe { [weak self] in
             guard let self, self.isCloud else { return }
             self.render(animated: true)
@@ -204,14 +174,10 @@ final class SessionViewController: UIViewController, UIGestureRecognizerDelegate
         for v in [creditsNotice, pillRow, queue, questions, composer] { bottom.addArrangedSubview(v) }
         questions.isHidden = true
         queue.isHidden = true
-        // Hidden panels start dematerialized so their first appearance grows in.
         questions.setGlassVisible(false, animated: false)
         queue.setGlassVisible(false, animated: false)
         pillRow.isHidden = true
         view.addSubview(bottom)
-        // Transcript fades into the background behind the composer, like the
-        // nav bar's edge effect at the top. A gradient overlay (not a mask on
-        // the scroll view) so scrolling never renders offscreen.
         bottomFade.translatesAutoresizingMaskIntoConstraints = false
         view.insertSubview(bottomFade, belowSubview: bottom)
         NSLayoutConstraint.activate([
@@ -229,7 +195,6 @@ final class SessionViewController: UIViewController, UIGestureRecognizerDelegate
         view.addSubview(jump)
 
         NSLayoutConstraint.activate([
-            // Full width on phones; a centered reading column on iPad/landscape.
             bottom.centerXAnchor.constraint(equalTo: view.safeAreaLayoutGuide.centerXAnchor),
             bottom.leadingAnchor.constraint(greaterThanOrEqualTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 12),
             bottom.widthAnchor.constraint(lessThanOrEqualToConstant: 768),
@@ -251,8 +216,6 @@ final class SessionViewController: UIViewController, UIGestureRecognizerDelegate
         companionTokens = [
             app.observeSession(chatId) { [weak self] in self?.scheduleCompanionSync() },
             app.observe { [weak self] in self?.scheduleCompanionSync() },
-            // The transcript's rows that name other chats (a delegated
-            // chat's start line: Working, Needs you) read them again.
             app.observeWorkspace { [weak self] in self?.engine.workspaceChanged() },
             app.terminals.observe { [weak self] chat in
                 guard let self, chat == self.chatId else { return }
@@ -262,8 +225,6 @@ final class SessionViewController: UIViewController, UIGestureRecognizerDelegate
         syncCompanions(animated: false)
     }
 
-    // MARK: Companions (subagents, side chats, terminals)
-
     private final class WeakSession {
         weak var session: SessionViewController?
         init(_ session: SessionViewController) { self.session = session }
@@ -271,12 +232,10 @@ final class SessionViewController: UIViewController, UIGestureRecognizerDelegate
 
     nonisolated(unsafe) private static var liveSessions: [String: WeakSession] = [:]
 
-    /// The session screen showing `chatId`, if one is open.
     static func live(_ chatId: String) -> SessionViewController? {
         liveSessions[chatId]?.session
     }
 
-    /// Text into the composer (terminal output, say), after what's there.
     func appendToComposer(_ text: String) {
         let current = composer.text
         composer.text = current.isEmpty ? text : current + (current.hasSuffix("\n") ? "" : "\n") + text
@@ -287,8 +246,6 @@ final class SessionViewController: UIViewController, UIGestureRecognizerDelegate
 
     private var companionSyncScheduled = false
 
-    /// Streaming fires a session change per frame; the chips settle at most
-    /// a few times a second (a subagent count doesn't need 120 Hz).
     private func scheduleCompanionSync() {
         guard !companionSyncScheduled else { return }
         companionSyncScheduled = true
@@ -302,13 +259,10 @@ final class SessionViewController: UIViewController, UIGestureRecognizerDelegate
     private func syncCompanions(animated: Bool = true) {
         let agents = app.sessionSubagents(chatId)
         let tabs = app.terminals.tabs(for: chatId)
-        // A side chat's own siblings live with its parent.
         let sides = parentId == nil ? app.sideChats(of: chatId).count : 0
         var state = CompanionStrip.State()
         state.agents = agents.count
         state.runningAgents = agents.filter { $0.state == .running }.count
-        // A delegated child's ask shows on its row, not here: the chip and
-        // badge say one needs you.
         state.askingAgents = agents.filter { $0.asks && $0.state == .running }.count
         state.sideChats = sides
         state.terminals = tabs.count
@@ -318,12 +272,9 @@ final class SessionViewController: UIViewController, UIGestureRecognizerDelegate
             strip.apply(state)
             if wasEmpty != state.isEmpty { render(animated: animated) }
         }
-        // Violet like the working glyphs: a running agent isn't an alert.
-        // One that needs you is: amber, with how many ask.
         companionsItem.badge = state.askingAgents > 0 ? {
             var badge = UIBarButtonItem.Badge.count(state.askingAgents)
             badge.backgroundColor = Palette.warning
-            // (Dark's amber is a bright yellow: black reads on it.)
             badge.foregroundColor = Palette.dual(.white, .black)
             return badge
         }() : state.runningAgents > 0 ? {
@@ -340,8 +291,6 @@ final class SessionViewController: UIViewController, UIGestureRecognizerDelegate
         }
     }
 
-    /// A companion screen (subagent, terminal, side chat): beside the
-    /// session in the inspector where there's room, else on top of it.
     func presentCompanion(_ vc: UIViewController) {
         if !isCompanion, let split = splitViewController as? SplitRootController, !split.isCollapsed {
             split.showCompanion(vc, for: chatId)
@@ -354,12 +303,10 @@ final class SessionViewController: UIViewController, UIGestureRecognizerDelegate
         guard let vc = SessionViewController(app: app, chatId: id) else {
             return Toast.show("Couldn't open the side chat", in: view.window)
         }
-        // Beside or above its parent, never the split's current session.
         vc.isCompanion = true
         presentCompanion(vc)
     }
 
-    /// The companions panel: the inspector beside the session, or a sheet.
     func showCompanions(section: CompanionsViewController.Section?) {
         if !isCompanion, let split = splitViewController as? SplitRootController, !split.isCollapsed {
             split.toggleCompanions(for: chatId, section: section)
@@ -375,7 +322,6 @@ final class SessionViewController: UIViewController, UIGestureRecognizerDelegate
             sheet.prefersGrabberVisible = true
             sheet.prefersScrollingExpandsWhenScrolledToEdge = false
             #if DEBUG
-            // Screenshots: `-companions-large` opens it at full height.
             if ProcessInfo.processInfo.arguments.contains("-companions-large") { sheet.selectedDetentIdentifier = .large }
             #endif
         }
@@ -407,14 +353,10 @@ final class SessionViewController: UIViewController, UIGestureRecognizerDelegate
 
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
-        // Coming back on screen (e.g. after a second copy of this chat was
-        // popped and detached it): live again.
         if hasAppeared { source.reattach() }
     }
 
     private var hasAppeared = false
-    /// Set by the split for the moment it moves this page between its
-    /// shells, so the move doesn't read as closing the session.
     var relocating = false
     private var backgroundObserver: NSObjectProtocol?
     private var voiceBar: VoiceBarItem?
@@ -425,22 +367,12 @@ final class SessionViewController: UIViewController, UIGestureRecognizerDelegate
         if let backgroundObserver { NotificationCenter.default.removeObserver(backgroundObserver) }
     }
 
-    // MARK: Opening (loader, then the transcript)
-
-    /// Shown while a pushed session loads.
     private let loader = StatusGlyph(.spinner)
-    /// The transcript waits for the push to land before showing: the soft
-    /// edge effect under the bar can't pick up content that appears mid-push
-    /// (it read crisp under the title, then the effect snapped on). The page
-    /// slides in with a loader; the transcript fades in once the push is
-    /// done and its rows are laid out.
     private var holdingTranscript = false
     private var landed = false
 
     override func viewIsAppearing(_ animated: Bool) {
         super.viewIsAppearing(animated)
-        // First appearance by an animated push (the new-session handoff and
-        // unanimated column swaps reveal their own way).
         guard animated, !hasAppeared, transitionCoordinator != nil, list.alpha > 0 else { return }
         holdingTranscript = true
         list.alpha = 0
@@ -459,8 +391,6 @@ final class SessionViewController: UIViewController, UIGestureRecognizerDelegate
         loader.accessibilityIdentifier = "session-loading"
     }
 
-    /// Says why a transcript with nothing in it has nothing in it. Built on first use:
-    /// most sessions never need it.
     private var emptyNoticeRow: (stack: UIStackView, glyph: StatusGlyph, label: UILabel)?
 
     private func renderEmptyNotice(_ notice: SessionChrome.EmptyNotice?) {
@@ -468,7 +398,6 @@ final class SessionViewController: UIViewController, UIGestureRecognizerDelegate
             emptyNoticeRow?.stack.isHidden = true
             return
         }
-        // It's the answer the loader was holding out for: there's nothing to reveal.
         if holdingTranscript {
             reportedOpen = true
             showTranscriptIfReady()
@@ -507,7 +436,6 @@ final class SessionViewController: UIViewController, UIGestureRecognizerDelegate
         return (stack, glyph, label)
     }
 
-    /// Both conditions met (push landed, rows in): show the transcript.
     private func showTranscriptIfReady() {
         guard holdingTranscript, landed, reportedOpen else { return }
         holdingTranscript = false
@@ -525,7 +453,6 @@ final class SessionViewController: UIViewController, UIGestureRecognizerDelegate
     private static var debugCompanionShown = false
     private static var debugSendDone = false
 
-    /// `-companions`, `-terminal`, `-subagent <tool id>`, `-side-chat <id>`.
     private func debugOpenCompanion(_ args: [String]) {
         func value(_ flag: String) -> String? {
             args.firstIndex(of: flag).flatMap { $0 + 1 < args.count ? args[$0 + 1] : nil }
@@ -552,20 +479,17 @@ final class SessionViewController: UIViewController, UIGestureRecognizerDelegate
         if !isCompanion { (splitViewController as? SplitRootController)?.sessionDidAppear(chatId) }
         list.settleEdgeEffect()
         #if DEBUG
-        // Screenshots: `-model-picker` opens the picker once.
         if ProcessInfo.processInfo.arguments.contains("-model-picker"), !Self.debugPickerShown, let picker = source.modelPicker() {
             Self.debugPickerShown = true
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in self?.present(picker, animated: true) }
         }
         #endif
         #if DEBUG
-        // Screenshots: open a companion once.
         let args = ProcessInfo.processInfo.arguments
         if !Self.debugCompanionShown, !isCompanion, parentId == nil {
             Self.debugCompanionShown = true
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in self?.debugOpenCompanion(args) }
         }
-        // Rigs driving a real stack from outside: `-send-on-open <text>` sends once.
         if !Self.debugSendDone, !isCompanion, let i = args.firstIndex(of: "-send-on-open"), i + 1 < args.count {
             Self.debugSendDone = true
             _ = source.send(text: args[i + 1], images: [], mode: .queue)
@@ -573,8 +497,6 @@ final class SessionViewController: UIViewController, UIGestureRecognizerDelegate
         #endif
         showTranscriptIfReady()
         if holdingTranscript {
-            // Nothing to lay out (an empty or unreachable session): stop
-            // holding eventually rather than spin forever.
             DispatchQueue.main.asyncAfter(deadline: .now() + 8) { [weak self] in
                 guard let self, self.holdingTranscript else { return }
                 self.reportedOpen = true
@@ -585,28 +507,17 @@ final class SessionViewController: UIViewController, UIGestureRecognizerDelegate
 
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
-        // Leaving mid-edit: give the queued row back and the draft its place.
         if editingQueueId != nil { endEdit(commit: nil) }
         saveDraft()
     }
 
-    /// Tear down only once the pop has really happened: an interactive
-    /// swipe-back reports `isMovingFromParent` in viewWillDisappear too, and
-    /// if it's cancelled the session stays on screen — detaching there left it
-    /// frozen (no new updates) until you left and came back.
     override func viewDidDisappear(_ animated: Bool) {
         super.viewDidDisappear(animated)
         app.openChatIds.remove(chatId)
-        // Carried to the other shell (iPhone Duo folding or unfolding): it
-        // left one stack for another and stays live. UIKit may report the
-        // move late or not at all, so ask where the page is, not how it left.
         if relocating || navigationController?.viewControllers.contains(self) == true { return }
         if isMovingFromParent || navigationController == nil { teardown() }
     }
 
-    /// Taken off a stack while not on screen (a pop-to-root under a pushed
-    /// companion, the inspector reset for another chat): no disappear
-    /// callback comes, so this is where it ends.
     override func didMove(toParent parent: UIViewController?) {
         super.didMove(toParent: parent)
         if parent == nil, !relocating { teardown() }
@@ -614,12 +525,10 @@ final class SessionViewController: UIViewController, UIGestureRecognizerDelegate
 
     private var tornDown = false
 
-    /// The session closed for good: stop following it (once).
     private func teardown() {
         guard !tornDown else { return }
         tornDown = true
         if Self.liveSessions[chatId]?.session === self { Self.liveSessions[chatId] = nil }
-        // A side chat started here and left without a word: gone.
         if app.freshSideChats.contains(chatId), source.isUnused, Drafts.load(chatId).isEmpty, app.row(chatId)?.preview == nil {
             app.forgetFreshSideChat(chatId)
             app.delete(chatId)
@@ -630,10 +539,6 @@ final class SessionViewController: UIViewController, UIGestureRecognizerDelegate
         app.markSeen(chatId)
     }
 
-    // MARK: Arrival from the new-session draft (DraftHandoffAnimator)
-
-    /// Content hidden until the handoff reveals it; the keyboard goes away
-    /// with the draft (sending dismisses it).
     func prepareArrival() {
         loadViewIfNeeded()
         list.beginOwnTurn()
@@ -663,7 +568,6 @@ final class SessionViewController: UIViewController, UIGestureRecognizerDelegate
         if composer.textView.isFirstResponder { composer.resignFirstResponder() }
     }
 
-    /// Controls in the transcript (tool rows, copy, disclosure) keep their taps.
     func gestureRecognizer(_ g: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
         var v = touch.view
         while let view = v, view !== list {
@@ -673,9 +577,6 @@ final class SessionViewController: UIViewController, UIGestureRecognizerDelegate
         return true
     }
 
-    /// Putting the composer away rides along with the transcript's own taps
-    /// (links, images). Tap recognizers are exclusive by default: this one
-    /// won and every link tap was dropped.
     func gestureRecognizer(_ g: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
         other.view.map { $0 === list || $0.isDescendant(of: list) } ?? false
     }
@@ -699,20 +600,15 @@ final class SessionViewController: UIViewController, UIGestureRecognizerDelegate
         }
     }
 
-    // MARK: Queue editing (host lease)
-
     private var editingQueueId: String?
     private var stashedDraft = ""
     private var stashedImages: [StagedImage] = []
-    /// The draft is parked in the stash (from the first edit until the last ends).
     private var stashed = false
 
-    /// The user's own draft (never a queued message being edited).
     private func saveDraft() {
         Drafts.save(chatId, stashed ? stashedDraft : composer.text)
     }
 
-    /// An edit lease is being requested (taps on other rows wait).
     private var editPending = false
 
     private func beginEdit(_ id: String) {
@@ -720,8 +616,6 @@ final class SessionViewController: UIViewController, UIGestureRecognizerDelegate
         editPending = true
         let switching = editingQueueId != nil
         if switching {
-            // Row A goes back and the user's own draft returns right away, so
-            // nothing of A's edit can be sent as a new message meanwhile.
             editingQueueId = nil
             restoreStash()
             composer.placeholder = shown.placeholder
@@ -736,7 +630,6 @@ final class SessionViewController: UIViewController, UIGestureRecognizerDelegate
                 present(alert, animated: true)
                 return
             }
-            // Left the session while waiting: give the row straight back.
             guard view.window != nil else {
                 await source.finishEdit(text: nil)
                 return
@@ -778,7 +671,6 @@ final class SessionViewController: UIViewController, UIGestureRecognizerDelegate
         if !reportedOpen, frame.rowCount() > 0 {
             reportedOpen = true
             showTranscriptIfReady()
-            // Open latency: push → first measured frame on screen.
             let ms = (CACurrentMediaTime() - openedAt) * 1000
             let json = String(format: "{\"openMs\":%.1f,\"rows\":%d,\"layoutPassMs\":%.2f}", ms, frame.rowCount(), Double(frame.buildMicros()) / 1000)
             NSLog("OPEN %@", json)
@@ -801,12 +693,8 @@ final class SessionViewController: UIViewController, UIGestureRecognizerDelegate
 
     private var isCloud: Bool { app.row(chatId)?.isCloud == true }
 
-    /// Out of credits, the chat's Cloud machine can't start or wake.
     private var cloudOutOfCredits: Bool { isCloud && app.cloud.outOfCredits }
 
-    /// A Cloud chat whose send can't land says why instead of a bare "Not
-    /// delivered": out of credits, the credits notice already does (the
-    /// pill steps aside); a failed machine, the pill names it.
     private func cloudBanner(_ banner: SessionChrome.Banner) -> SessionChrome.Banner {
         guard case .notDelivered = banner, isCloud else { return banner }
         let cloud = app.cloud
@@ -837,8 +725,6 @@ final class SessionViewController: UIViewController, UIGestureRecognizerDelegate
         composer.chipMenus = Dictionary(uniqueKeysWithValues: c.chips.map { chip in
             (chip.id, { [weak self] in self?.source.chipMenu(chip.id) })
         })
-        // One banner for both the row's animation and its contents (the
-        // Cloud reading may turn a "not delivered" into nothing).
         let banner: SessionChrome.Banner = editingQueueId != nil ? .editing : cloudBanner(c.banner)
         let changes = {
             let asking = c.questions != nil
@@ -857,10 +743,6 @@ final class SessionViewController: UIViewController, UIGestureRecognizerDelegate
         let stripShown = !(pill.superview?.isHidden ?? true)
         let stripWanted = banner != .none || !strip.state.isEmpty
         let structural = (old.questions == nil) != (c.questions == nil) || old.queue.count != c.queue.count || (old.banner == .none) != (c.banner == .none) || stripShown != stripWanted
-        // Panels materialize when their content appears; a first render (the
-        // session reopened with a queue or an open question) shows them at
-        // once — they used to stay dematerialized, so the queue "vanished"
-        // after navigating away and back.
         if (old.questions == nil) != (c.questions == nil) || !animated {
             questions.setGlassVisible(c.questions != nil, animated: animated)
         }
@@ -874,7 +756,6 @@ final class SessionViewController: UIViewController, UIGestureRecognizerDelegate
         }
     }
 
-    /// Whether the bar is the vertical strip at the screen's edge (iPhone Duo).
     private var onVerticalBar: Bool {
         #if compiler(>=6.4)
         if #available(iOS 27.1, *) { return traitCollection.verticalBarEdge != .unspecified }
@@ -882,11 +763,6 @@ final class SessionViewController: UIViewController, UIGestureRecognizerDelegate
         return false
     }
 
-    /// ⋯, companions and voice (once a host can run it). On the vertical
-    /// bar a short strip (the keyboard up) folds what doesn't fit into a
-    /// system ⋯ of its own, which sat under ours: there the session menu is
-    /// that ⋯'s content instead, so there's one ⋯ and whatever folds into it
-    /// lists by name.
     private func syncBarItems() {
         guard let voiceBar else { return }
         let vertical = onVerticalBar
@@ -903,22 +779,16 @@ final class SessionViewController: UIViewController, UIGestureRecognizerDelegate
         navigationItem.setRightBarButtonItems(items, animated: view.window != nil)
     }
 
-    /// Headed by the session's title over "project @ device".
     private func sessionMenu(title: String, subtitle: String) -> UIMenu {
         UIMenu(title: Self.menuHeader(title: title, subtitle: subtitle), children: [UIDeferredMenuElement.uncached { [weak self] done in
             done(self?.sessionMenuItems(header: nil) ?? [])
         }])
     }
 
-    /// The header wraps: title, then where it runs, on its own line (a
-    /// menu's subtitle isn't drawn in the header).
     private static func menuHeader(title: String, subtitle: String) -> String {
         subtitle.isEmpty ? title : "\(title)\n\(subtitle)"
     }
 
-    /// The menu's actions. With a `header` (the system ⋯ on the vertical
-    /// bar, which lists them directly) it titles the first section, so it
-    /// still heads the menu.
     private func sessionMenuItems(header: String?) -> [UIMenuElement] {
         let pinned = app.session(chatId)?.pinned ?? false
         let isSide = parentId != nil
@@ -969,8 +839,6 @@ final class SessionViewController: UIViewController, UIGestureRecognizerDelegate
         }
     }
 
-    /// Off this session once it's gone from the list. Beside the iPad
-    /// sidebar there's nothing to pop back to.
     private func leave() {
         if isCompanion {
             if let nav = navigationController, nav.viewControllers.count > 1 {
@@ -989,8 +857,6 @@ final class SessionViewController: UIViewController, UIGestureRecognizerDelegate
 }
 
 extension UIViewController {
-    /// "Delete session?" — permanent, like the desktop's dialog; a Cloud
-    /// session's machine goes with it. `then` runs after the delete.
     func confirmDelete(app: AppModel?, _ id: String, then: @escaping () -> Void) {
         guard let app else { return }
         let row = app.row(id)
@@ -1007,8 +873,6 @@ extension UIViewController {
         present(alert, animated: true)
     }
 
-    /// Pins a composer 8pt above the keyboard; at rest it sits on the safe
-    /// area, `composerRestGap` up. Returns the rest constraint.
     func pinAboveKeyboard(_ bar: UIView) -> NSLayoutConstraint {
         view.keyboardLayoutGuide.usesBottomSafeArea = false
         let rest = bar.bottomAnchor.constraint(lessThanOrEqualTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -composerRestGap)
@@ -1022,12 +886,6 @@ extension UIViewController {
         return rest
     }
 
-    /// Beside the sidebar the composer rests centered on the sidebar's
-    /// bottom toolbar, as measured: where the system puts that toolbar
-    /// differs by device and OS (on the unfolded Duo its buttons sit ~10pt
-    /// below the safe area, on iPad on it), so a fixed gap left the two out
-    /// of line. Negative sinks the composer into the safe area, as the
-    /// toolbar is. On its own (tab shell, sheet, sidebar hidden) 8pt up.
     var composerRestGap: CGFloat {
         guard mainShell == nil, let split = splitViewController as? SplitRootController,
               let window = view.window, let middle = split.sidebarToolbarMidY(in: window)
@@ -1038,8 +896,6 @@ extension UIViewController {
     }
 }
 
-/// "Out of Cloud credits" with its one way forward, above a Cloud chat's
-/// composer while the balance is spent. A send nudges it.
 final class CloudCreditsNotice: UIView {
     var onAddCredits: (() -> Void)?
     private let glass = Glass.surface()
@@ -1091,7 +947,6 @@ final class CloudCreditsNotice: UIView {
 
     required init?(coder: NSCoder) { fatalError() }
 
-    /// A send was refused: a short shake and a warning tap point at it.
     func nudge() {
         UINotificationFeedbackGenerator().notificationOccurred(.warning)
         guard !UIAccessibility.isReduceMotionEnabled else { return }
@@ -1102,7 +957,6 @@ final class CloudCreditsNotice: UIView {
     }
 }
 
-/// Small glass capsule above the composer: working/elapsed, offline, retry.
 final class StatusPill: UIControl {
     var onTap: (() -> Void)?
     var banner: SessionChrome.Banner = .none { didSet { if banner != oldValue { update() } } }
@@ -1186,7 +1040,6 @@ final class StatusPill: UIControl {
     }
 }
 
-/// Unsent composer text per session, kept across navigation and launches.
 enum Drafts {
     private static let key = "drafts"
 

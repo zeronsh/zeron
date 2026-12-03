@@ -1,10 +1,3 @@
-//! Queued attachments (send-is-a-local-write): a Run command carrying
-//! `pending://` refs defers — Pending, unprocessed — until the bytes land in
-//! this device's uploads dir, then executes with the refs rewritten to
-//! absolute paths (2026-08-19 incident: attachment staging used to be a
-//! blocking pre-step in FRONT of QueueCommand, so a dead peer link killed the
-//! send instead of queueing it).
-
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -53,7 +46,6 @@ impl Harness for AckHarness {
         request: RunRequest,
         _controls: RunControls,
     ) -> Result<BoxStream<'static, Result<AgentEvent, HarnessError>>, HarnessError> {
-        // The harness must see ordinary local files, never pending refs.
         assert!(
             !request.prompt.contains("pending://"),
             "prompt reached the harness with unresolved pending refs: {}",
@@ -170,9 +162,6 @@ async fn run_defers_until_attachment_bytes_land_then_executes_rewritten() {
         .rename_chat(CHAT, "Pre-titled")
         .expect("rename chat");
 
-    // Queue a Run whose attachment bytes have NOT landed yet: it must sit
-    // Pending — deferred, unprocessed, no turn — instead of running without
-    // its image (or worse, handing the harness a dangling ref).
     let pending_ref = "pending://att-1/photo one.png";
     core.doc_host
         .queue_command(CHAT, run_payload("msg-qa-1", pending_ref))
@@ -197,9 +186,6 @@ async fn run_defers_until_attachment_bytes_land_then_executes_rewritten() {
         "deferred command must stay Pending (not Rejected/Expired)"
     );
 
-    // The bytes land (the engine-to-engine transfer ends in exactly these two
-    // RPCs on the host): UploadChunk + UploadCommit under the SAME identity.
-    // The commit handler kicks the drains — no timers involved.
     client
         .call(
             zeron_rpc::methods::UPLOAD_CHUNK,
@@ -223,8 +209,6 @@ async fn run_defers_until_attachment_bytes_land_then_executes_rewritten() {
     )
     .await;
 
-    // The persisted user entry carries the rewritten ABSOLUTE path (legacy
-    // transcript shape — old clients render it as always), not the ref.
     let user_text = entries(&core)
         .iter()
         .find(|e| e.role == MessageRole::User)
@@ -247,9 +231,6 @@ async fn run_defers_until_attachment_bytes_land_then_executes_rewritten() {
     core.shutdown().await;
 }
 
-/// A file that is not an image rides the same deferred-run transport: it waits
-/// for its bytes, runs with the committed path, and reads back as opaque bytes
-/// so a queued message can be restored for editing.
 #[tokio::test(flavor = "multi_thread")]
 async fn run_with_a_non_image_file_defers_executes_and_reads_back() {
     let tmp = tempfile::tempdir().unwrap();
@@ -321,7 +302,6 @@ async fn run_with_a_non_image_file_defers_executes_and_reads_back() {
         .and_then(|line| line.strip_prefix("- "))
         .unwrap_or_else(|| panic!("committed path missing: {user_text}"));
 
-    // Restoring the queued message for editing reads the file back.
     let chunk = client
         .call(
             zeron_rpc::methods::READ_ATTACHMENT_CHUNK,
@@ -335,10 +315,6 @@ async fn run_with_a_non_image_file_defers_executes_and_reads_back() {
     core.shutdown().await;
 }
 
-/// Mobile sends made while a turn runs park on the shared queue with
-/// `pending://` refs (the bytes chase them over the peer link). The queue
-/// drain must wait for those bytes and hand the harness the committed local
-/// files, exactly like a Run command — never the raw refs.
 #[tokio::test(flavor = "multi_thread")]
 async fn queued_row_waits_for_attachment_bytes_then_sends_resolved_paths() {
     let tmp = tempfile::tempdir().unwrap();
@@ -367,8 +343,6 @@ async fn queued_row_waits_for_attachment_bytes_then_sends_resolved_paths() {
         .set_chat_cwd(CHAT, "~")
         .expect("set chat cwd");
 
-    // A clean-text row (attachments ride the row, not the text) whose bytes
-    // have not landed yet: the idle chat must NOT send it.
     let pending_ref = "pending://att-q1/queued shot.png";
     core.doc_host
         .queue_message_with_behavior(CHAT, "what is this", vec![pending_ref.into()], false)

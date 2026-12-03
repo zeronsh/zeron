@@ -1,12 +1,3 @@
--- Settings → Themes (screens/themes): every theme Zeron can wear, apart
--- from the template it runs. Built in, a template's own and yours, each
--- under its tab with its swatch; Use wears a theme for each scheme it has
--- (one with only dark fills dark alone), and the menu wears one for a
--- single scheme; a scheme with nothing chosen wears the running template's
--- own theme, a chosen one wins over it; import by the button or a drop,
--- rename and remove; and Settings → Appearance's quick picks. On
--- ui/themes_fixture.luau.
-
 local function open(page: string?): any
 	local app = mount("themes_fixture.luau")
 	app:resize(1000, 900)
@@ -20,7 +11,6 @@ local function calls(app: any): string
 	return tostring(app:state("calls") or "")
 end
 
--- The rows' ids, top to bottom.
 local function order(app: any): { string }
 	local out = {}
 	for line in app:tree():gmatch("[^\n]+") do
@@ -64,10 +54,8 @@ test("every theme is listed, Zeron's first, each with its swatch, what it has an
 	for _, id in rows do
 		expect(app:has(`#theme-{id} >> .theme-swatch`)).to_be(true)
 	end
-	-- Each half wears its scheme's palette: Gruvbox both, Dracula dark alone.
 	expect(app:count("#theme-gruvbox >> .theme-swatch-half")).to_be(2)
 	expect(app:count("#theme-dracula >> .theme-swatch-half")).to_be(1)
-	-- Nothing chosen, the default template: Zeron's is in use.
 	expect(app:has('#theme-zeron >> .theme-in-use >> "In use"')).to_be(true)
 	expect(app:has('#theme-gruvbox >> role:button "Use"')).to_be(true)
 end)
@@ -102,7 +90,6 @@ test("Use wears a theme for each scheme it has; one with only dark fills dark al
 	app:frames(20)
 	expect(calls(app)).to_contain("choose:dark:dracula")
 	expect(calls(app)).never.to_contain("choose:light:dracula")
-	-- Following the system: Gruvbox for light, Dracula for dark.
 	expect(app:has('#theme-gruvbox >> .theme-in-use >> "Light"')).to_be(true)
 	expect(app:has('#theme-dracula >> .theme-in-use >> "Dark"')).to_be(true)
 	expect(app:has('#theme-dracula >> role:button "Use"')).to_be(false)
@@ -115,7 +102,6 @@ test("the menu wears a theme for one scheme alone", function()
 	expect(calls(app)).to_be("choose:dark:github-dark")
 	expect(app:has('#theme-github >> .theme-in-use >> "Dark"')).to_be(true)
 	expect(app:has('#theme-zeron >> .theme-in-use >> "Light"')).to_be(true)
-	-- Only a theme with both has those; built in, none of yours' items.
 	app:click('role:button "More for GitHub"')
 	expect(app:wait('role:menuitem "Use only for light"', { timeout_ms = 15000 })).to_be(true)
 	expect(app:has('role:menuitem "Rename"')).to_be(false)
@@ -136,7 +122,6 @@ test("with a fixed scheme one theme shows, and using a dark one in light mode sh
 	app:frames(20)
 	expect(read(app, "worn")).to_contain("theme-dark")
 	expect(app:has('#theme-dracula >> .theme-in-use >> "In use"')).to_be(true)
-	-- In dark now, Gruvbox's light is kept but doesn't show.
 	expect(app:has('#theme-gruvbox >> .theme-in-use >> "In use"')).to_be(false)
 end)
 
@@ -144,7 +129,6 @@ test("the window wears what's chosen, scheme by scheme", function()
 	local app = open()
 	app:command("scheme_light")
 	app:frames(20)
-	-- (Zeron's own colours, whatever the glass makes them.)
 	local own_light = read(app, "worn")
 	expect(own_light).to_contain("theme-light ")
 	app:command("scheme_dark")
@@ -158,7 +142,6 @@ test("the window wears what's chosen, scheme by scheme", function()
 	app:command("scheme_dark")
 	app:frames(20)
 	expect(read(app, "worn")).to_contain("theme-dark #282828")
-	-- Back to Zeron's: its own colours again.
 	app:click('#theme-zeron >> role:button "Use"')
 	app:frames(20)
 	expect(read(app, "worn")).to_be(own_dark)
@@ -169,19 +152,16 @@ end)
 
 test("a template's own theme is worn where nothing is chosen, and a chosen theme wins over it", function()
 	local app = open()
-	-- Ledger runs, bringing a dark theme: nothing chosen, dark wears it.
 	app:command("use_ledger")
 	app:frames(20)
 	expect(read(app, "slots")).to_be("zeron ledger")
 	expect(app:has('#theme-template-ledger >> .theme-in-use >> "Dark"')).to_be(true)
 	expect(app:has('#theme-zeron >> .theme-in-use >> "Light"')).to_be(true)
-	-- Gruvbox chosen: the template stays, its theme gives way for both.
 	app:click('#theme-gruvbox >> role:button "Use"')
 	app:frames(20)
 	expect(read(app, "slots")).to_be("gruvbox-light gruvbox-dark")
 	expect(app:has('#theme-gruvbox >> .theme-in-use >> "In use"')).to_be(true)
 	expect(app:has('#theme-template-ledger >> .theme-in-use >> "Dark"')).to_be(false)
-	-- And a template's theme is one to use as any other is.
 	app:click('#theme-template-ledger >> role:button "Use"')
 	app:frames(20)
 	expect(calls(app)).to_contain("choose:dark:template-ledger-dark")
@@ -250,7 +230,6 @@ test("a change made outside the window shows on the page and restyles the theme 
 	app:click('#theme-custom-harbor-night >> role:button "Use"')
 	app:frames(20)
 	expect(read(app, "worn")).to_contain("theme-dark #14181f")
-	-- An agent changes Harbor Night's colours and makes another theme.
 	app:command("agent_edits")
 	app:frames(30)
 	expect(read(app, "worn")).to_contain("theme-dark #2a1430")
@@ -261,12 +240,10 @@ end)
 
 test("Appearance picks a theme for each scheme showing, and leads to the Themes page", function()
 	local app = open("appearance")
-	-- Following the system: one for light, one for dark.
 	expect(app:has('role:button "Light theme"')).to_be(true)
 	expect(app:has('role:button "Dark theme"')).to_be(true)
 	app:click('role:button "Dark theme"')
 	expect(app:wait('role:menuitem "Dracula"', { timeout_ms = 15000 })).to_be(true)
-	-- Only dark ones, grouped as the page's tabs are.
 	expect(app:has('role:menuitem "Ayu Mirage"')).to_be(true)
 	expect(app:has('role:menuitem "Ledger Ink"')).to_be(true)
 	expect(app:has('"From templates"')).to_be(true)
@@ -274,12 +251,10 @@ test("Appearance picks a theme for each scheme showing, and leads to the Themes 
 	app:click('role:menuitem "Dracula"')
 	app:frames(20)
 	expect(calls(app)).to_be("choose:dark:dracula")
-	-- A fixed scheme: one pick, called Theme.
 	app:command("scheme_light")
 	app:frames(20)
 	expect(app:has('role:button "Theme"')).to_be(true)
 	expect(app:has('role:button "Dark theme"')).to_be(false)
-	-- All themes opens the page.
 	app:click('~"All themes"')
 	app:frames(30)
 	expect(app:has("#themes-page")).to_be(true)

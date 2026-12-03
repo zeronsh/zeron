@@ -57,12 +57,9 @@ impl EngineRpc {
                             result.is_err() && engine.workspace.chat(chat).ok().flatten().is_some()
                         }) {
                             engine.voice.retire_chat(&chat);
-                            // The chat outlives calls: delegated work it still
-                            // runs survives this failed start.
                             if !engine.sessions.turn_in_flight(&chat) {
                                 let _ = engine.sessions.interrupt(&chat).await;
                             }
-                            // Preserve any actual activity; remove only this empty preparation.
                             if engine
                                 .doc_host
                                 .open(&chat)

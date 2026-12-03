@@ -1,7 +1,3 @@
-//! `DocsStore` — local SQLite persistence for doc snapshots and the
-//! processed-command ledger (ARCHITECTURE §2 command plane: entries are marked
-//! processed BEFORE execution so a crash can never double-execute a command).
-
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -9,12 +5,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, OptionalExtension, params};
 
-/// A doc's state on disk as a load found it, which a saver may adopt as
-/// the base for its deltas ([`DocsStore::adopt_loaded_base`]).
 #[derive(Debug, Clone)]
 pub struct LoadedBase {
     pub token: u64,
-    /// The row's lineage epoch: a saver only continues a chat2 (epoch 2) row.
     pub epoch: u32,
     pub version: loro::VersionVector,
     pub delta_rows: usize,
@@ -22,7 +15,6 @@ pub struct LoadedBase {
     pub base_bytes: usize,
 }
 
-/// Errors surfaced by [`DocsStore`].
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
     #[error("sqlite: {0}")]
@@ -32,17 +24,12 @@ pub enum StoreError {
 }
 
 impl From<rusqlite::Error> for StoreError {
-    /// Every store error passes here: one that says the file is damaged is
-    /// noted, so the engine can recover the store ([`crate::corruption_seen`]).
     fn from(err: rusqlite::Error) -> Self {
         crate::store_recovery::note_error(&err);
         Self::Sqlite(err)
     }
 }
 
-/// Synchronous command/doc callbacks still need commit-before-send semantics.
-/// Relinquish a multithread runtime's core BEFORE either SQLite or its mutex
-/// can block; moving only the snapshot writer leaves these contenders fatal.
 pub(crate) fn store_blocking<T>(f: impl FnOnce() -> T) -> T {
     if tokio::runtime::Handle::try_current()
         .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
@@ -53,10 +40,7 @@ pub(crate) fn store_blocking<T>(f: impl FnOnce() -> T) -> T {
     }
 }
 
-/// Ordered, append-only migrations. Each entry runs once inside a transaction;
-/// `schema_migrations` records what has been applied.
 const MIGRATIONS: &[&str] = &[
-    // v1 — snapshots + processed-command ledger
     "CREATE TABLE snapshots (
         doc_id   TEXT PRIMARY KEY,
         bytes    BLOB NOT NULL,
@@ -66,14 +50,8 @@ const MIGRATIONS: &[&str] = &[
         command_id   TEXT PRIMARY KEY,
         processed_at INTEGER NOT NULL
      ) STRICT;",
-    // v2 — chat2 room cursor + doc epoch (docs/chat2-sync.md C2). The cursor
-    // is persisted in the SAME transaction as the snapshot bytes, so content
-    // and cursor cannot diverge (restored backups / copied devices simply
-    // redownload from their honest cursor). `epoch` marks rebuild lineage
-    // (M1/M3): 2 = thin chat2 rebuild; NULL/0 = pre-migration s2 doc.
     "ALTER TABLE snapshots ADD COLUMN cursor INTEGER;
      ALTER TABLE snapshots ADD COLUMN epoch INTEGER;",
-    // v3 — publication survives actor eviction and process restart.
     "CREATE TABLE chat_outbox (
         ordinal INTEGER PRIMARY KEY AUTOINCREMENT,
         doc_id TEXT NOT NULL,
@@ -83,10 +61,7 @@ const MIGRATIONS: &[&str] = &[
      ) STRICT;
      CREATE INDEX chat_outbox_doc ON chat_outbox(doc_id,ordinal);
      CREATE TABLE chat_outbox_initialized (doc_id TEXT PRIMARY KEY) STRICT;",
-    // Older cursors may have advanced over parked imports. Trust only writes
-    // made by the causal-aware persister, not every legacy epoch-2 snapshot.
     "ALTER TABLE snapshots ADD COLUMN cursor_verified INTEGER NOT NULL DEFAULT 0;",
-    // Durable wake/recovery receipts, independent of live document handles.
     "CREATE TABLE chat_sync_jobs (
         doc_id TEXT NOT NULL,
         kind TEXT NOT NULL,
@@ -96,18 +71,12 @@ const MIGRATIONS: &[&str] = &[
     CREATE TABLE sync_job_clock (id INTEGER PRIMARY KEY CHECK(id=1), value INTEGER NOT NULL) STRICT;
     INSERT INTO sync_job_clock VALUES (1,0);",
     "ALTER TABLE chat_sync_jobs ADD COLUMN cursor TEXT NOT NULL DEFAULT '';",
-    // Updates that came by relay, until a saved snapshot holds them. Nothing on
-    // the edge can give these back to a device that crashes before saving.
     "CREATE TABLE IF NOT EXISTS chat_inbox (
         ordinal INTEGER PRIMARY KEY AUTOINCREMENT,
         doc_id TEXT NOT NULL,
         bytes BLOB NOT NULL
      ) STRICT;
      CREATE INDEX IF NOT EXISTS chat_inbox_doc ON chat_inbox(doc_id,ordinal);",
-    // Sends waiting for their attachment bytes to reach the edge
-    // (held_sends.rs). Ordinal order is send order, per chat.
-    // The relay inbox again: a pre-release build took the previous slot for
-    // this table, so a device that ran it skipped the inbox above.
     "CREATE TABLE IF NOT EXISTS held_sends (
         ordinal INTEGER PRIMARY KEY AUTOINCREMENT,
         id TEXT NOT NULL UNIQUE,
@@ -123,10 +92,6 @@ const MIGRATIONS: &[&str] = &[
         bytes BLOB NOT NULL
      ) STRICT;
      CREATE INDEX IF NOT EXISTS chat_inbox_doc ON chat_inbox(doc_id,ordinal);",
-    // Loro updates saved on top of a doc's snapshot row, oldest first (see
-    // `append_snapshot_delta`). Each row carries the cursor its state covers.
-    // The snapshots row keeps its own bytes and cursor, so a build that
-    // predates this table reads a consistent (older) snapshot.
     "CREATE TABLE IF NOT EXISTS snapshot_deltas (
         ordinal INTEGER PRIMARY KEY AUTOINCREMENT,
         doc_id TEXT NOT NULL,
@@ -134,19 +99,8 @@ const MIGRATIONS: &[&str] = &[
         cursor INTEGER NOT NULL
      ) STRICT;
      CREATE INDEX IF NOT EXISTS snapshot_deltas_doc ON snapshot_deltas(doc_id,ordinal);",
-    // The `saved_at` of the base a delta extends: a delta claims its cursor
-    // only while that base is the row on disk (an older build may rewrite it).
-    // Pre-release builds created the table with this column already; rows
-    // that predate it (0) never match a base.
     "ADD COLUMN IF MISSING snapshot_deltas base_saved_at INTEGER NOT NULL DEFAULT 0",
-    // A delta's place (1, 2, ...) in its base's chain: a missing number is a
-    // lost row, even when the rows after it import cleanly. Rows that predate
-    // it (0) end the chain, and go to the parked inbox.
     "ADD COLUMN IF MISSING snapshot_deltas seq INTEGER NOT NULL DEFAULT 0",
-    // Opaque row-level deltas over a non-Loro snapshot (the registry's JSON
-    // replica): each holds what changed since the save before it, chained
-    // (seq 1, 2, ...) on the base whose saved_at it names. A whole save of
-    // the doc clears them; a build without this table reads the base alone.
     "CREATE TABLE IF NOT EXISTS row_deltas (
         ordinal INTEGER PRIMARY KEY AUTOINCREMENT,
         doc_id TEXT NOT NULL,
@@ -155,10 +109,6 @@ const MIGRATIONS: &[&str] = &[
         seq INTEGER NOT NULL
      ) STRICT;
      CREATE INDEX IF NOT EXISTS row_deltas_doc ON row_deltas(doc_id,ordinal);",
-    // Monotonic R2 tool-sidecar revision counter and durable privacy-redaction
-    // correction outbox (persisted until acknowledged by the edge so a late
-    // correction survives transient failures/restarts and can never lose a race
-    // to an earlier upload).
     "CREATE TABLE IF NOT EXISTS sidecar_blobs (
         blob_key     TEXT PRIMARY KEY,
         chat_id      TEXT NOT NULL,
@@ -167,14 +117,7 @@ const MIGRATIONS: &[&str] = &[
         rev          INTEGER NOT NULL,
         pending_body BLOB
      ) STRICT;",
-    // Track the exact revision of `pending_body` independently of the monotonic
-    // allocation counter `rev` so a routine enqueue never relabels or blocks
-    // acknowledging a durable privacy correction.
     "ADD COLUMN IF MISSING sidecar_blobs pending_rev INTEGER",
-    // Reconcile any legacy `sidecar_blobs` rows upgraded from v13 whose
-    // `pending_body` lacked `pending_rev`: allocate a fresh authoritative
-    // correction revision (`rev + 1`) so restart delivery strictly supersedes
-    // any earlier routine or partial revision.
     "UPDATE sidecar_blobs
      SET rev = rev + 1, pending_rev = rev + 1
      WHERE pending_body IS NOT NULL AND pending_rev IS NULL;",
@@ -182,72 +125,35 @@ const MIGRATIONS: &[&str] = &[
 
 const STORE_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// WAL size retained after a checkpoint resets the log. SQLite's default (-1)
-/// keeps the file at its all-time high-water mark (observed: 400 MB). Steady
-/// state never reaches this — auto-checkpoint folds the log every ~4 MB
-/// (1000 pages) — so the cap only bites after a large burst (a multi-MB
-/// snapshot, a VACUUM). 64 MiB bounds idle disk use while sparing ordinary
-/// bursts a truncate/re-extend cycle on every write.
 const JOURNAL_SIZE_LIMIT_BYTES: i64 = 64 * 1024 * 1024;
 
-/// VACUUM ([`DocsStore::reclaim_free_space`]) only when free pages are BOTH a large share of the file
-/// and a meaningful absolute size: a healthy database never pays the rewrite.
 const VACUUM_MIN_FREE_BYTES: i64 = 32 * 1024 * 1024;
-/// `freelist_count / page_count` above which reclaiming is worth a rewrite.
 const VACUUM_MIN_FREE_DENOMINATOR: i64 = 4;
 
-/// Maintenance is skipped (and logged) rather than waited on when another
-/// connection holds a lock.
 const MAINTENANCE_BUSY_TIMEOUT: Duration = Duration::from_millis(250);
 
-/// SQLite-backed store under a data directory (`{data_dir}/docs.sqlite3`).
-///
-/// Holds warm-open doc snapshots (the DO room is authoritative; these make
-/// cold starts instant and offline restarts possible) and the command ledger
-/// that gives command execution mark-BEFORE-execute idempotence.
 pub struct DocsStore {
     conn: Mutex<Connection>,
-    /// Snapshot reads and writes: a whole-snapshot write no longer holds the
-    /// connection every commit's outbox write needs. SQLite still runs one
-    /// writer at a time, so those writes are kept small (deltas).
     snap_conn: Mutex<Connection>,
     failed_publications: Mutex<HashSet<String>>,
-    /// Snapshot jobs wait here asynchronously before entering the blocking pool.
     pub snapshot_writer: std::sync::Arc<tokio::sync::Mutex<()>>,
-    /// A token per doc, new with every full snapshot write. A delta is only
-    /// accepted on top of the base it was taken against. Only one process
-    /// opens a store (the engine's instance lock), so memory is enough.
-    /// Token and `saved_at` of each doc's current base.
     bases: Mutex<std::collections::HashMap<String, (u64, i64)>>,
     next_base: std::sync::atomic::AtomicU64,
-    /// Set before a restart into another version: every save from then on
-    /// is a whole snapshot ([`Self::stop_snapshot_deltas`]).
     deltas_stopped: std::sync::atomic::AtomicBool,
-    /// What a load found on disk, for a saver to adopt as its delta base.
     loaded: Mutex<std::collections::HashMap<String, LoadedBase>>,
-    /// Loads that merged snapshot deltas (diagnostics: each costs a whole
-    /// import and export of the doc).
     delta_merges: std::sync::atomic::AtomicU64,
     path: PathBuf,
-    /// This open found the file damaged and rebuilt the store.
     recovery: Option<crate::store_recovery::Recovery>,
-    /// Bumped whenever `chat_sync_jobs` gains, renews or loses a row. The
-    /// engine's sync dispatchers wait on this instead of polling the table.
     sync_jobs_changed: tokio::sync::watch::Sender<u64>,
-    /// Bumped whenever `chat_outbox` gains rows (a durable batch to send).
     outbox_changed: tokio::sync::watch::Sender<u64>,
-    /// The docs whose outbox rows were added since [`Self::take_outbox_changes`].
     outbox_changed_docs: Mutex<HashSet<String>>,
 }
 
 impl DocsStore {
-    /// Open (creating directory, database, and schema as needed).
     pub fn open(data_dir: impl AsRef<Path>) -> Result<Self, StoreError> {
         let data_dir = data_dir.as_ref();
         std::fs::create_dir_all(data_dir)?;
         let path = data_dir.join("docs.sqlite3");
-        // A damaged file is moved aside before anything reads it; what can
-        // still be read of it is copied into the fresh store below.
         let damaged = path
             .exists()
             .then(|| crate::store_recovery::damage(&path))
@@ -263,11 +169,7 @@ impl DocsStore {
         conn.pragma_update(None, "journal_size_limit", JOURNAL_SIZE_LIMIT_BYTES)?;
         conn.busy_timeout(STORE_BUSY_TIMEOUT)?;
         migrate(&mut conn)?;
-        // Best-effort hygiene must never stall boot behind another connection.
         conn.busy_timeout(MAINTENANCE_BUSY_TIMEOUT)?;
-        // Only the cheap WAL truncate here: open sits on boot paths (engine
-        // assembly, the iOS client), and a VACUUM's cost is linear in the
-        // live size. Callers run `reclaim_free_space` off those paths.
         checkpoint_truncate(&conn, &path, "open");
         conn.busy_timeout(STORE_BUSY_TIMEOUT)?;
         let recovery = damaged.map(|(reason, kept_at)| {
@@ -302,14 +204,10 @@ impl DocsStore {
         })
     }
 
-    /// Changes whenever durable sync jobs (`schedule_sync_job`,
-    /// `reconcile_page`, `complete_sync_job`) change. Wait on it rather than
-    /// polling `pending_sync_jobs`.
     pub fn watch_sync_jobs(&self) -> tokio::sync::watch::Receiver<u64> {
         self.sync_jobs_changed.subscribe()
     }
 
-    /// Changes whenever the chat outbox gains rows.
     pub fn watch_outbox(&self) -> tokio::sync::watch::Receiver<u64> {
         self.outbox_changed.subscribe()
     }
@@ -331,8 +229,6 @@ impl DocsStore {
         self.outbox_changed.send_modify(|v| *v = v.wrapping_add(1));
     }
 
-    /// Which docs had outbox rows added since the last call: the change
-    /// signal ([`Self::watch_outbox`]) says only that some did.
     pub fn take_outbox_changes(&self) -> HashSet<String> {
         std::mem::take(
             &mut *self
@@ -342,19 +238,11 @@ impl DocsStore {
         )
     }
 
-    /// What this open found and did, when the file was damaged.
     pub fn recovery(&self) -> Option<&crate::store_recovery::Recovery> {
         self.recovery.as_ref()
     }
 
-    /// Before the machine sleeps (its disk snapshotted from outside, at any
-    /// moment after) or the process stops: everything in the WAL goes into the
-    /// database file and the WAL is emptied, so the file alone is the store.
-    /// Returns whether the checkpoint completed.
     pub fn flush_for_sleep(&self) -> bool {
-        // Both connections held (snapshot one first, the order every path
-        // takes): no snapshot write can land between the checkpoint and the
-        // sleep, so the WAL is empty when the disk is snapshotted.
         let _snapshots = self.snap_conn();
         let conn = self.conn();
         checkpoint_truncate(&conn, &self.path, "sleep");
@@ -362,12 +250,10 @@ impl DocsStore {
             .is_ok_and(|busy| busy == 0)
     }
 
-    /// The database file.
     pub fn path(&self) -> &Path {
         &self.path
     }
 
-    /// Insert before sending. Stable IDs make crash-after-ACK replay idempotent.
     pub fn enqueue_chat_update(
         &self,
         doc_id: &str,
@@ -404,7 +290,6 @@ impl DocsStore {
         store_blocking(|| self.pending_chat_updates_blocking(doc_id))
     }
 
-    /// Admission/lifetime checks must not copy the pending payloads.
     pub fn has_pending_chat_updates(&self, doc_id: &str) -> Result<bool, StoreError> {
         store_blocking(|| {
             Ok(self.conn().query_row(
@@ -457,8 +342,6 @@ impl DocsStore {
             .collect::<Result<_, _>>()?)
     }
 
-    /// Keep an update that arrived by relay until a saved snapshot covers it.
-    /// Returns its position, for [`Self::retire_chat_inbox`].
     pub fn journal_chat_inbox(&self, doc_id: &str, bytes: &[u8]) -> Result<i64, StoreError> {
         store_blocking(|| {
             let conn = self.conn();
@@ -470,7 +353,6 @@ impl DocsStore {
         })
     }
 
-    /// What a crash left unsaved, oldest first, with the newest position.
     pub fn pending_chat_inbox(&self, doc_id: &str) -> Result<(Vec<Vec<u8>>, i64), StoreError> {
         store_blocking(|| {
             let conn = self.conn();
@@ -490,7 +372,6 @@ impl DocsStore {
         })
     }
 
-    /// A saved snapshot holds everything up to `through`.
     pub fn retire_chat_inbox(&self, doc_id: &str, through: i64) -> Result<(), StoreError> {
         store_blocking(|| {
             self.conn().execute(
@@ -505,7 +386,6 @@ impl DocsStore {
         store_blocking(|| self.acknowledge_chat_update_blocking(doc_id, batch_id))
     }
 
-    /// [`Self::acknowledge_chat_update`] for several rows, in one transaction.
     pub fn acknowledge_chat_updates(&self, doc_id: &str, batch_ids: &[String]) -> Result<(), StoreError> {
         if batch_ids.is_empty() {
             return Ok(());
@@ -553,8 +433,6 @@ impl DocsStore {
             .is_some())
     }
 
-    /// Upgrade legacy snapshots (including orphaned local history) once. The
-    /// marker and complete replay obligation commit together; never reset cursors.
     pub fn initialize_chat_outbox(
         &self,
         doc_id: &str,
@@ -589,7 +467,6 @@ impl DocsStore {
         Ok(())
     }
 
-    /// Latest saved snapshot for `doc_id`, if any.
     pub fn load_snapshot(&self, doc_id: &str) -> Result<Option<Vec<u8>>, StoreError> {
         store_blocking(|| self.load_snapshot_blocking(doc_id))
     }
@@ -598,30 +475,19 @@ impl DocsStore {
         Ok(self.load_merged(doc_id)?.map(|(bytes, _, _)| bytes))
     }
 
-    /// How many loads have merged snapshot deltas so far.
     pub fn delta_merges(&self) -> u64 {
         self.delta_merges.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// From now on, refuse deltas: savers write whole snapshots, which every
-    /// version of Zeron reads. For the last moments before a restart into
-    /// another version (which may be an older one).
     pub fn stop_snapshot_deltas(&self) {
         self.deltas_stopped
             .store(true, std::sync::atomic::Ordering::Release);
     }
 
-    /// Whether [`Self::stop_snapshot_deltas`] has been called.
     pub fn snapshot_deltas_stopped(&self) -> bool {
         self.deltas_stopped.load(std::sync::atomic::Ordering::Acquire)
     }
 
-    /// Save Loro updates on top of `doc_id`'s snapshot, with the cursor the
-    /// doc's state covers once they are applied. `base` is the token the
-    /// caller's last full save returned ([`Self::save_base_snapshot`]); any
-    /// full write since then (another writer, a rebuild, a delete) replaced
-    /// that base, and this returns `Ok(false)` without writing: the caller
-    /// saves a full snapshot instead.
     pub fn append_snapshot_delta(
         &self,
         doc_id: &str,
@@ -634,16 +500,11 @@ impl DocsStore {
                 return Ok(false);
             }
             let mut conn = self.snap_conn();
-            // From memory, not the row: `saved_at` sits after the blob, and
-            // reading it walks the whole snapshot's overflow pages.
             let saved_at = match self.bases.lock().unwrap_or_else(PoisonError::into_inner).get(doc_id) {
                 Some(&(token, saved_at)) if token == base => saved_at,
                 _ => return Ok(false),
             };
-            // IMMEDIATE: take the write lock up front, so a busy store waits
-            // out its busy timeout here instead of failing at the INSERT.
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            // The primary key alone: no read of the blob.
             let has_base: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM snapshots WHERE doc_id = ?1)",
                 params![doc_id],
@@ -664,8 +525,6 @@ impl DocsStore {
         })
     }
 
-    /// Like [`Self::save_verified_snapshot_with_cursor`], and returns the base
-    /// token deltas on top of this snapshot must name.
     pub fn save_base_snapshot(
         &self,
         doc_id: &str,
@@ -678,7 +537,6 @@ impl DocsStore {
         })
     }
 
-    /// (rows, bytes) of saved deltas, for diagnostics and tests.
     pub fn snapshot_delta_stats(&self, doc_id: &str) -> Result<(u64, u64), StoreError> {
         store_blocking(|| {
             Ok(self.snap_conn().query_row(
@@ -689,15 +547,12 @@ impl DocsStore {
         })
     }
 
-    /// A full write replaced `doc_id`'s base: its deltas go in the same
-    /// transaction, and earlier base tokens stop matching.
     fn replace_base(&self, tx: &rusqlite::Transaction<'_>, doc_id: &str) -> Result<(), StoreError> {
         tx.execute("DELETE FROM snapshot_deltas WHERE doc_id = ?1", params![doc_id])?;
         tx.execute("DELETE FROM row_deltas WHERE doc_id = ?1", params![doc_id])?;
         Ok(())
     }
 
-    /// Called after the full write commits, with the connection still held.
     fn new_base(&self, doc_id: &str, saved_at: i64) -> u64 {
         self.loaded
             .lock()
@@ -713,7 +568,6 @@ impl DocsStore {
         token
     }
 
-    /// Save (upsert) the snapshot for `doc_id`.
     pub fn save_snapshot(&self, doc_id: &str, bytes: &[u8]) -> Result<(), StoreError> {
         store_blocking(|| self.save_snapshot_blocking(doc_id, bytes))
     }
@@ -722,17 +576,10 @@ impl DocsStore {
         self.save_snapshot_inner(doc_id, bytes).map(drop)
     }
 
-    /// Like [`Self::save_snapshot`], and returns the base token row deltas
-    /// on top of this snapshot must name ([`Self::append_row_delta`]).
     pub fn save_snapshot_base(&self, doc_id: &str, bytes: &[u8]) -> Result<u64, StoreError> {
         store_blocking(|| self.save_snapshot_inner(doc_id, bytes))
     }
 
-    /// Store what changed since the last save of `doc_id`, after its whole
-    /// snapshot. `base` is the token that snapshot's save returned; any full
-    /// write since (another writer, a delete), or a coming version change
-    /// ([`Self::stop_snapshot_deltas`]), refuses with `Ok(false)` and the
-    /// caller saves whole.
     pub fn append_row_delta(&self, doc_id: &str, base: u64, bytes: &[u8]) -> Result<bool, StoreError> {
         store_blocking(|| {
             if self.deltas_stopped.load(std::sync::atomic::Ordering::Acquire) {
@@ -744,10 +591,6 @@ impl DocsStore {
                 _ => return Ok(false),
             };
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            // The base on disk must still be the one the token names: another
-            // process writing the same file (an older build) may have replaced
-            // it, and deltas on a stale base would never load. (Row-delta docs
-            // are small JSON replicas: reading past their blob is cheap.)
             let current: Option<i64> = tx
                 .query_row(
                     "SELECT saved_at FROM snapshots WHERE doc_id = ?1",
@@ -769,10 +612,6 @@ impl DocsStore {
         })
     }
 
-    /// `doc_id`'s whole snapshot and the row deltas saved on it: the chain
-    /// (contiguous from seq 1, oldest first) and any rows after a break
-    /// (a lost row). Deltas on a base something else rewrote (a build
-    /// without this table) are left out. One read transaction.
     #[allow(clippy::type_complexity)]
     pub fn load_row_deltas(
         &self,
@@ -809,7 +648,6 @@ impl DocsStore {
         })
     }
 
-    /// (rows, bytes) of row deltas saved for `doc_id` (diagnostics, tests).
     pub fn row_delta_stats(&self, doc_id: &str) -> Result<(u64, u64), StoreError> {
         store_blocking(|| {
             Ok(self.snap_conn().query_row(
@@ -835,9 +673,6 @@ impl DocsStore {
         Ok(self.new_base(doc_id, saved_at))
     }
 
-    /// Save the snapshot together with its chat2 room cursor and doc epoch —
-    /// ONE transaction, so bytes and cursor can never disagree (the C2 rule;
-    /// a divergent pair is exactly the restored-backup redownload bug).
     pub fn save_snapshot_with_cursor(
         &self,
         doc_id: &str,
@@ -906,11 +741,6 @@ impl DocsStore {
         Ok(self.new_base(doc_id, saved_at))
     }
 
-    /// The cursor of the newest saved state: the last delta's when there are
-    /// deltas (a reset may have lowered it), else the snapshot row's.
-    /// The cursor a load of `doc_id` comes back with
-    /// ([`Self::load_snapshot_with_cursor`]): with deltas on disk only a merge
-    /// can tell which ones apply, so it runs one (a chat open's rare case).
     pub fn snapshot_cursor(&self, doc_id: &str) -> Result<u64, StoreError> {
         store_blocking(|| {
             let has_deltas = self
@@ -953,8 +783,6 @@ impl DocsStore {
             .unwrap_or(false))
     }
 
-    /// Snapshot + chat2 cursor + epoch. Pre-migration rows (or rows written
-    /// by [`Self::save_snapshot`]) read back as `(bytes, 0, 0)`.
     pub fn load_snapshot_with_cursor(
         &self,
         doc_id: &str,
@@ -962,7 +790,6 @@ impl DocsStore {
         store_blocking(|| self.load_snapshot_with_cursor_blocking(doc_id))
     }
 
-    /// Read admission metadata without fetching or decoding the snapshot blob.
     pub fn snapshot_epoch(&self, doc_id: &str) -> Result<u32, StoreError> {
         store_blocking(|| {
             Ok(self
@@ -984,17 +811,8 @@ impl DocsStore {
         self.load_merged(doc_id)
     }
 
-    /// The snapshot row with the clean run of its deltas applied, and the
-    /// cursor that state covers. Bytes and cursor stay a pair: the merged
-    /// state goes with the last APPLIED delta's cursor (and only if it was
-    /// saved on this base: an older build may have rewritten the row), an
-    /// unmergeable one with the base's own. Rows after a stop are moved to
-    /// the doc's parked inbox, which an open replays until nothing waits:
-    /// they may hold ops (relay rows, local ops) nothing else still has.
     fn load_merged(&self, doc_id: &str) -> Result<Option<(Vec<u8>, u64, u32)>, StoreError> {
         let mut conn = self.snap_conn();
-        // The row and its deltas from ONE read transaction: a write on the
-        // other connection between the two reads can't pair them wrongly.
         let read = conn.transaction()?;
         let row = read
             .query_row(
@@ -1026,8 +844,6 @@ impl DocsStore {
         if let Some((at, kind)) = merge.stop {
             self.park_delta_tail(doc_id, &deltas[at..], kind)?;
         }
-        // New deltas may follow these only if the whole chain merged and
-        // all of it extends this base; else the next save is whole.
         if merge.stop.is_none()
             && let Some(version) = &merge.version
             && deltas.iter().all(|delta| delta.base_saved_at == saved_at)
@@ -1045,9 +861,6 @@ impl DocsStore {
         }))
     }
 
-    /// Record a loaded state as a delta base, unless this process already
-    /// tracks a base for the doc (a live saver's, or a newer full write):
-    /// never displace one.
     fn offer_base(
         &self,
         doc_id: &str,
@@ -1075,9 +888,6 @@ impl DocsStore {
             );
     }
 
-    /// The state a load of `doc_id` found on disk, if it is still the doc's
-    /// current base: a saver that adopts it writes deltas from there instead
-    /// of a whole first save. Taken once.
     pub fn adopt_loaded_base(&self, doc_id: &str) -> Option<LoadedBase> {
         let loaded = self
             .loaded
@@ -1093,9 +903,6 @@ impl DocsStore {
         (current == Some(loaded.token)).then_some(loaded)
     }
 
-    /// Move the rows from a merge's stop onward out of the delta chain, into
-    /// the doc's parked inbox (an undecodable row is dropped: nothing can
-    /// read it). One transaction: the chain then ends at its clean run.
     fn park_delta_tail(&self, doc_id: &str, tail: &[Delta], kind: MergeStop) -> Result<(), StoreError> {
         let mut conn = self.snap_conn();
         let tx = conn.transaction()?;
@@ -1114,8 +921,6 @@ impl DocsStore {
         Ok(())
     }
 
-    /// Delete the snapshot row for `doc_id` (destructive schema breaks: the
-    /// legacy `workspace` row is dropped on open). Missing rows are a no-op.
     pub fn delete_snapshot(&self, doc_id: &str) -> Result<(), StoreError> {
         store_blocking(|| self.delete_snapshot_blocking(doc_id))
     }
@@ -1150,7 +955,6 @@ impl DocsStore {
         Ok(())
     }
 
-    /// Whether a snapshot row exists for `doc_id` — presence only, no blob read.
     pub fn has_snapshot(&self, doc_id: &str) -> Result<bool, StoreError> {
         store_blocking(|| self.has_snapshot_blocking(doc_id))
     }
@@ -1167,8 +971,6 @@ impl DocsStore {
         Ok(hit.is_some())
     }
 
-    /// The full command ledger — profile-import reads the source's claims so
-    /// imported pending commands can never re-execute under the new profile.
     pub fn processed_commands(&self) -> Result<Vec<(String, i64)>, StoreError> {
         store_blocking(|| self.processed_commands_blocking())
     }
@@ -1182,8 +984,6 @@ impl DocsStore {
         Ok(rows)
     }
 
-    /// Merge foreign ledger claims (profile import). Existing claims win;
-    /// returns how many rows were newly inserted.
     pub fn import_processed_commands(&self, rows: &[(String, i64)]) -> Result<usize, StoreError> {
         store_blocking(|| self.import_processed_commands_blocking(rows))
     }
@@ -1203,7 +1003,6 @@ impl DocsStore {
         Ok(inserted)
     }
 
-    /// Whether `command_id` has already been claimed for execution.
     pub fn is_processed(&self, command_id: &str) -> Result<bool, StoreError> {
         store_blocking(|| self.is_processed_blocking(command_id))
     }
@@ -1220,9 +1019,6 @@ impl DocsStore {
         Ok(hit.is_some())
     }
 
-    /// Claim `command_id` for execution — call BEFORE executing (ledger rule:
-    /// a crash mid-execution must never re-run the command). Returns `true`
-    /// if this call claimed it, `false` if it was already processed.
     pub fn mark_processed(&self, command_id: &str) -> Result<bool, StoreError> {
         store_blocking(|| self.mark_processed_blocking(command_id))
     }
@@ -1235,9 +1031,6 @@ impl DocsStore {
         Ok(changed > 0)
     }
 
-    // Every snapshot path, including ACK/cursor persistence, must retain a
-    // replay obligation for operations whose outbox write failed. Invalidate
-    // the marker atomically with those operations becoming durable in a snapshot.
     fn invalidate_failed_publication(
         &self,
         tx: &rusqlite::Transaction<'_>,
@@ -1257,11 +1050,6 @@ impl DocsStore {
         Ok(())
     }
 
-    /// Reclaim free space: WAL truncate, then a VACUUM only past the
-    /// free-page thresholds, under a short busy timeout. Cheap when there is
-    /// nothing to reclaim. Blocking and holds the store for the VACUUM (it
-    /// rewrites the live database) — run it off any latency-sensitive path;
-    /// best-effort — problems are logged, never returned.
     pub fn reclaim_free_space(&self) {
         store_blocking(|| {
             let conn = self.conn();
@@ -1279,14 +1067,6 @@ impl DocsStore {
         });
     }
 
-    /// Allocate the next strictly monotonically increasing revision for an R2
-    /// tool sidecar (`blob_key = "{chat_id}/{part_id}"` or `"...diff"`).
-    ///
-    /// When `durable_body` is `Some(bytes)`, both `pending_rev` and
-    /// `pending_body` are atomically persisted for this exact allocated
-    /// revision until acknowledged via [`Self::ack_sidecar_correction`]. A
-    /// non-durable (`None`) call bumps the allocation counter `rev` WITHOUT
-    /// touching an already-persisted `(pending_rev, pending_body)` pair.
     pub fn next_sidecar_rev(
         &self,
         blob_key: &str,
@@ -1322,11 +1102,6 @@ impl DocsStore {
         Ok(rev as u64)
     }
 
-    /// Clear a persisted durable sidecar correction once the edge acknowledges
-    /// `acked_rev` (or verifies a newer revision already landed). Compares
-    /// strictly against `pending_rev` so an intervening non-durable revision
-    /// bump never blocks clearing the acknowledged correction, and a still-newer
-    /// durable correction (`pending_rev > acked_rev`) is never cleared.
     pub fn ack_sidecar_correction(
         &self,
         blob_key: &str,
@@ -1342,9 +1117,6 @@ impl DocsStore {
         Ok(())
     }
 
-    /// Return all unacknowledged durable sidecar corrections persisted before
-    /// shutdown/crash so [`DocHost`] resumes delivering each body labeled with
-    /// its exact persisted `pending_rev` (never a later routine allocation rev).
     pub fn list_pending_sidecar_corrections(
         &self,
     ) -> Result<Vec<PendingSidecarCorrection>, StoreError> {
@@ -1375,13 +1147,10 @@ impl DocsStore {
     }
 
     pub(crate) fn conn(&self) -> MutexGuard<'_, Connection> {
-        // A poisoned lock only means another thread panicked mid-query; the
-        // connection itself is still usable.
         self.conn.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
-/// A persisted durable R2 sidecar upload waiting for edge acknowledgement.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingSidecarCorrection {
     pub blob_key: String,
@@ -1392,7 +1161,6 @@ pub struct PendingSidecarCorrection {
     pub body: Vec<u8>,
 }
 
-/// One saved delta row.
 #[derive(Debug, Clone)]
 struct Delta {
     ordinal: i64,
@@ -1402,7 +1170,6 @@ struct Delta {
     seq: i64,
 }
 
-/// `doc_id`'s saved deltas, oldest first.
 fn load_deltas(conn: &Connection, doc_id: &str) -> Result<Vec<Delta>, StoreError> {
     let mut q = conn.prepare_cached(
         "SELECT ordinal, bytes, cursor, base_saved_at, seq FROM snapshot_deltas WHERE doc_id = ?1 ORDER BY ordinal",
@@ -1421,33 +1188,20 @@ fn load_deltas(conn: &Connection, doc_id: &str) -> Result<Vec<Delta>, StoreError
     Ok(rows)
 }
 
-/// Why a merge stopped before the end of the chain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MergeStop {
-    /// A number missing from the chain: a lost row.
     Gap,
-    /// Ops that build on ops the store doesn't hold.
     Pending,
-    /// Bytes that don't decode.
     Undecodable,
 }
 
 struct Merge {
     merged: Option<Vec<u8>>,
-    /// The merged state's version.
     version: Option<loro::VersionVector>,
-    /// How many deltas, from the first, applied cleanly.
     applied: usize,
-    /// Where the run stopped, and why.
     stop: Option<(usize, MergeStop)>,
 }
 
-/// The base with the longest run of its deltas that applies cleanly, in
-/// order. The run ends at a missing chain number (a lost row: rows after it
-/// may import cleanly, being concurrent ops, yet the cursor would then mark
-/// the lost ops received), at a delta whose ops build on ops the store
-/// doesn't hold (Loro parks them and an export drops them), or at one that
-/// doesn't decode. `merged` is `None` when not one delta applies.
 fn merge_deltas(doc_id: &str, base: &[u8], deltas: &[Delta]) -> Merge {
     let none = |stop| Merge { merged: None, version: None, applied: 0, stop };
     let doc = loro::LoroDoc::new();
@@ -1486,7 +1240,6 @@ fn merge_deltas(doc_id: &str, base: &[u8], deltas: &[Delta]) -> Merge {
     if applied == 0 {
         return none(stop);
     }
-    // A stop may have left parked ops inside `doc`: rebuild from the clean run.
     let doc = if stop.is_some() {
         let clean = loro::LoroDoc::new();
         if clean.import(base).is_err() {
@@ -1529,8 +1282,6 @@ fn migrate(conn: &mut Connection) -> Result<(), StoreError> {
         }
         let tx = conn.transaction()?;
         if let Some(column) = sql.strip_prefix("ADD COLUMN IF MISSING ") {
-            // `table column declaration`: an earlier build may have the
-            // column already (pre-release schemas were edited in place).
             let mut parts = column.splitn(3, ' ');
             let (Some(table), Some(name), Some(declaration)) =
                 (parts.next(), parts.next(), parts.next())
@@ -1558,22 +1309,15 @@ fn migrate(conn: &mut Connection) -> Result<(), StoreError> {
     Ok(())
 }
 
-/// Fold and truncate a bloated WAL, then reclaim free pages if they dominate
-/// the file. Every step is best-effort — failures (including SQLITE_BUSY from
-/// another connection) are logged. Steady-state WAL growth is handled by
-/// SQLite's auto-checkpoint plus `journal_size_limit`, so there is no
-/// periodic pass.
 fn maintain(conn: &Connection, path: &Path) {
     checkpoint_truncate(conn, path, "open");
     match reclaim_free_pages(conn) {
-        // VACUUM in WAL mode writes the whole live database into the WAL.
         Ok(true) => checkpoint_truncate(conn, path, "vacuum"),
         Ok(false) => {}
         Err(err) => tracing::warn!(%err, "docs store: VACUUM skipped"),
     }
 }
 
-/// `PRAGMA wal_checkpoint(TRUNCATE)`; logs instead of failing.
 fn checkpoint_truncate(conn: &Connection, path: &Path, reason: &str) {
     let wal_path = path.with_extension("sqlite3-wal");
     let wal_bytes = || std::fs::metadata(&wal_path).map_or(0, |m| m.len());
@@ -1603,10 +1347,6 @@ fn checkpoint_truncate(conn: &Connection, path: &Path, reason: &str) {
     }
 }
 
-/// VACUUM when free pages are both a large fraction of the file and above an
-/// absolute floor. Returns whether a VACUUM ran. Rewrite cost is linear in the
-/// LIVE size (~0.6 s for 150 MB live / 70 MB free on an M-series SSD, warm
-/// cache); healthy databases skip it entirely.
 fn reclaim_free_pages(conn: &Connection) -> rusqlite::Result<bool> {
     let pragma = |name: &str| conn.pragma_query_value(None, name, |row| row.get::<_, i64>(0));
     let page_size = pragma("page_size")?;
@@ -1648,9 +1388,6 @@ fn now_ms() -> i64 {
 mod tests {
     use super::*;
 
-    /// A build that predates `snapshot_deltas` reads only the snapshots row.
-    /// Its bytes and cursor must stay a pair: the base's own cursor, never
-    /// one only the deltas reach. New readers see base + deltas.
     #[test]
     fn deltas_leave_the_snapshot_row_an_honest_older_pair() {
         let dir = tempfile::tempdir().unwrap();
@@ -1684,7 +1421,6 @@ mod tests {
         assert_eq!(plain.get_text("t").to_string(), "base + delta");
         assert_eq!(store.snapshot_cursor("chat").unwrap(), 12);
 
-        // A stale base token writes nothing; a delete forgets the base.
         store.save_snapshot("chat", &bytes).unwrap();
         assert!(!store.append_snapshot_delta("chat", base, &update, 13).unwrap());
         assert_eq!(store.snapshot_delta_stats("chat").unwrap(), (0, 0));
@@ -1692,10 +1428,6 @@ mod tests {
         assert!(store.load_snapshot("chat").unwrap().is_none());
     }
 
-    /// beta → stable → beta: a build without `snapshot_deltas` rewrites the
-    /// snapshots row (here after a room reset, with a LOWER cursor) and
-    /// leaves the deltas behind. Back on this build, their ops still merge
-    /// (same doc), but their older-room cursor must not be believed.
     #[test]
     fn a_downgrade_rewrite_strips_stale_deltas_of_their_cursor() {
         let dir = tempfile::tempdir().unwrap();
@@ -1712,7 +1444,6 @@ mod tests {
         let update = doc.export(loro::ExportMode::updates(&base_vv)).unwrap();
         assert!(store.append_snapshot_delta("chat", base, &update, 950).unwrap());
 
-        // The older build: plain upsert of the row, nothing else.
         std::thread::sleep(std::time::Duration::from_millis(2));
         let stable = loro::LoroDoc::new();
         stable.get_text("other").insert(0, "stable's own edit").unwrap();
@@ -1733,8 +1464,6 @@ mod tests {
         assert_eq!(loaded.get_text("other").to_string(), "stable's own edit");
     }
 
-    /// base (cursor 10) with three chained deltas (cursors 11, 12, 13), each
-    /// exported from the version the one before it left.
     fn chained_deltas(store: &DocsStore) -> (u64, Vec<Vec<u8>>) {
         let doc = loro::LoroDoc::new();
         let text = doc.get_text("t");
@@ -1760,10 +1489,6 @@ mod tests {
         (doc.get_text("t").to_string(), cursor)
     }
 
-    /// A lost middle row (salvage after damage, a second writer) leaves a
-    /// later delta whose ops build on ops nobody holds. Its cursor must not
-    /// count: the load ends at the last delta that applied, and the room
-    /// resends everything after it.
     #[test]
     fn a_lost_middle_delta_ends_the_load_at_the_last_whole_one() {
         let dir = tempfile::tempdir().unwrap();
@@ -1779,7 +1504,6 @@ mod tests {
             .unwrap();
         assert_eq!(loaded_text(&store), ("base one".into(), 11));
         assert_eq!(store.snapshot_cursor("chat").unwrap(), 11);
-        // The intact row after the gap waits in the parked inbox.
         assert_eq!(store.pending_chat_inbox("chat#parked").unwrap().0, vec![deltas[2].clone()]);
         assert_eq!(store.snapshot_delta_stats("chat").unwrap().0, 1);
         let plain = loro::LoroDoc::new();
@@ -1787,10 +1511,6 @@ mod tests {
         assert_eq!(plain.get_text("t").to_string(), "base one");
     }
 
-    /// Pre-release builds created snapshot_deltas without base_saved_at, or
-    /// without seq, or with both under one migration. Each store opens, its
-    /// old rows can't claim a cursor (they go to the parked inbox), and new
-    /// deltas work.
     #[test]
     fn stores_from_earlier_delta_schemas_open_and_work() {
         let shapes = [
@@ -1815,11 +1535,9 @@ mod tests {
                 (base, old, doc.export(loro::ExportMode::updates(&vv)).unwrap())
             };
             {
-                // The earlier build: its table, its rows, its migration count.
                 let store = DocsStore::open(dir.path()).unwrap();
                 store.save_verified_snapshot_with_cursor("chat", &base_bytes, 10, 2).unwrap();
                 let conn = store.conn();
-                // v9 created `snapshot_deltas` before `base_saved_at` (v10) and `seq` (v11).
                 conn.execute_batch(&format!(
                     "DROP TABLE snapshot_deltas;
                      CREATE TABLE snapshot_deltas ({columns}) STRICT;
@@ -1848,10 +1566,7 @@ mod tests {
             let loaded = loro::LoroDoc::new();
             loaded.import(&bytes).unwrap();
             let text = loaded.get_text("t").to_string();
-            // Shape 2's old row is a clean chain start on a stale base: its
-            // ops merge, its cursor doesn't count. The others park it.
             assert!(text == "base" || text == "base old", "shape {shape}: {text}");
-            // New deltas on a fresh base work.
             let reloaded = loro::LoroDoc::new();
             reloaded.import(&bytes).unwrap();
             for parked in store.pending_chat_inbox("chat#parked").unwrap().0 {
@@ -1873,10 +1588,6 @@ mod tests {
         }
     }
 
-    /// A lost row is not always a causal gap. Row 12 (peer P) is lost; row
-    /// 13 (peer Q, concurrent, not built on P) imports cleanly. The chain
-    /// number shows the loss: the cursor stays at 11, so the room resends
-    /// P's ops, and Q's row waits in the parked inbox.
     #[test]
     fn a_lost_row_before_a_concurrent_row_keeps_the_cursor_before_it() {
         let dir = tempfile::tempdir().unwrap();
@@ -1903,7 +1614,6 @@ mod tests {
         };
         let p = concurrent(2, "p");
         let q = concurrent(3, "q");
-        // Q doesn't depend on P: on its own it imports with nothing pending.
         let check = loro::LoroDoc::new();
         check.import(&doc.export(loro::ExportMode::Snapshot).unwrap()).unwrap();
         assert!(check.import(&q).unwrap().pending.is_none());
@@ -1922,16 +1632,12 @@ mod tests {
         assert_eq!(store.pending_chat_inbox("chat#parked").unwrap().0, vec![q]);
     }
 
-    /// A stop on missing dependencies (with the chain intact: a second
-    /// writer) moves the intact rows to the parked inbox, so the next whole
-    /// save, which clears the delta chain, can't take them with it.
     #[test]
     fn rows_after_a_pending_stop_survive_the_next_whole_save() {
         let dir = tempfile::tempdir().unwrap();
         let store = DocsStore::open(dir.path()).unwrap();
         let (base, deltas) = chained_deltas(&store);
         assert!(store.append_snapshot_delta("chat", base, &deltas[0], 11).unwrap());
-        // Skips " two": its ops build on ops no row holds.
         assert!(store.append_snapshot_delta("chat", base, &deltas[2], 13).unwrap());
         assert_eq!(loaded_text(&store), ("base one".into(), 11));
         assert_eq!(store.pending_chat_inbox("chat#parked").unwrap().0, vec![deltas[2].clone()]);
@@ -1945,8 +1651,6 @@ mod tests {
         );
     }
 
-    /// One undecodable delta between good ones: the load keeps the good one
-    /// before it (not just the base) and stops there.
     #[test]
     fn good_then_garbage_then_good_stops_at_the_garbage() {
         let dir = tempfile::tempdir().unwrap();
@@ -1959,8 +1663,6 @@ mod tests {
         assert_eq!(store.snapshot_cursor("chat").unwrap(), 11);
     }
 
-    /// Deltas that don't apply leave the base and ITS cursor, not the
-    /// deltas' newer cursor with older bytes.
     #[test]
     fn unappliable_deltas_fall_back_to_the_base_pair() {
         let dir = tempfile::tempdir().unwrap();
@@ -1997,7 +1699,6 @@ mod tests {
         let b = tokio::spawn(async move {
             read.load_snapshot("registry1").unwrap();
         });
-        // Both contenders have a chance to enter the shared connection wait.
         tokio::time::sleep(std::time::Duration::from_millis(30)).await;
         assert!(
             started.elapsed() < std::time::Duration::from_millis(300),
@@ -2062,7 +1763,6 @@ mod tests {
             store.load_snapshot("chat-1").unwrap().as_deref(),
             Some(&b"v2-longer-bytes"[..])
         );
-        // Distinct docs do not collide.
         store.save_snapshot("chat-2", b"other").unwrap();
         assert_eq!(
             store.load_snapshot("chat-1").unwrap().as_deref(),
@@ -2075,13 +1775,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = DocsStore::open(dir.path()).unwrap();
 
-        // Plain saves (pre-chat2 path) read back with cursor/epoch 0.
         store.save_snapshot("chat-1", b"v1").unwrap();
         assert_eq!(
             store.load_snapshot_with_cursor("chat-1").unwrap(),
             Some((b"v1".to_vec(), 0, 0))
         );
-        // Cursor and bytes land together; a re-save moves both.
         store
             .save_snapshot_with_cursor("chat-1", b"v2", 41, 2)
             .unwrap();
@@ -2089,12 +1787,10 @@ mod tests {
             store.load_snapshot_with_cursor("chat-1").unwrap(),
             Some((b"v2".to_vec(), 41, 2))
         );
-        // Plain load still works for cursor-written rows.
         assert_eq!(
             store.load_snapshot("chat-1").unwrap().as_deref(),
             Some(&b"v2"[..])
         );
-        // A plain save (legacy caller) clears nothing — cursor persists…
         store.save_snapshot("chat-1", b"v3").unwrap();
         let (bytes, cursor, epoch) = store.load_snapshot_with_cursor("chat-1").unwrap().unwrap();
         assert_eq!((bytes.as_slice(), cursor, epoch), (&b"v3"[..], 41, 2));
@@ -2122,7 +1818,7 @@ mod tests {
             store.save_snapshot("chat-1", b"persisted").unwrap();
             store.mark_processed("cmd-1").unwrap();
         }
-        let store = DocsStore::open(dir.path()).unwrap(); // re-runs migrate()
+        let store = DocsStore::open(dir.path()).unwrap();
         assert_eq!(
             store.load_snapshot("chat-1").unwrap().as_deref(),
             Some(&b"persisted"[..])
@@ -2183,9 +1879,6 @@ mod publication_tests {
 mod publication_failure_tests {
     use super::*;
 
-    /// Outbox writes (every commit's, inside the commit callback) while a
-    /// 50 MB whole snapshot is saved on another thread: their latency.
-    /// Returns (max, p99) in ms over the save's duration.
     fn outbox_latency_during_a_whole_save(store: std::sync::Arc<DocsStore>) -> (f64, f64, f64) {
         outbox_latency_with_saver(store.clone(), store)
     }
@@ -2200,7 +1893,6 @@ mod publication_failure_tests {
                 seed.to_le_bytes()
             })
             .collect();
-        // Warm: the row exists, as for a chat saved before.
         store.save_snapshot_with_cursor("whale", &blob, 1, 2).unwrap();
         store.initialize_chat_outbox("busy", &[]).unwrap();
         let saving = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
@@ -2246,9 +1938,6 @@ mod publication_failure_tests {
         eprintln!("same, saver on its own connection: max {max:.1} ms, p99 {p99:.1} ms (save {save_ms:.0} ms)");
     }
 
-    /// A relay chat whose outbox write failed must replay its operations
-    /// unless a save made them durable. A delta is such a save: it clears the
-    /// replay obligation in its own transaction, and only if it commits.
     #[test]
     fn a_delta_save_retires_a_failed_publication_only_when_it_commits() {
         let dir = tempfile::tempdir().unwrap();
@@ -2267,13 +1956,11 @@ mod publication_failure_tests {
         doc.commit();
         let update = doc.export(loro::ExportMode::updates(&vv)).unwrap();
 
-        // The delta's own write fails: the obligation stays.
         store.conn().execute_batch("CREATE TRIGGER fail_delta BEFORE INSERT ON snapshot_deltas BEGIN SELECT RAISE(FAIL, 'injected disk failure'); END;").unwrap();
         assert!(store.append_snapshot_delta("chat", base, &update, 43).is_err());
         assert!(store.chat_outbox_initialized("chat").unwrap());
         assert_eq!(store.snapshot_cursor("chat").unwrap(), 42);
 
-        // It commits: obligation and delta go together.
         store.conn().execute_batch("DROP TRIGGER fail_delta;").unwrap();
         assert!(store.append_snapshot_delta("chat", base, &update, 43).unwrap());
         drop(store);
@@ -2332,7 +2019,6 @@ mod maintenance_tests {
         std::fs::metadata(path).map_or(0, |m| m.len())
     }
 
-    /// 48 MiB of snapshots, 40 MiB of them deleted: well past both thresholds.
     fn fragmented_store(dir: &Path) {
         let store = DocsStore::open(dir).unwrap();
         for i in 0..48 {
@@ -2356,7 +2042,6 @@ mod maintenance_tests {
         let dir = tempfile::tempdir().unwrap();
         drop(DocsStore::open(dir.path()).unwrap());
         let wal = dir.path().join("docs.sqlite3-wal");
-        // A live connection keeps the WAL from being cleaned up on close.
         let other = Connection::open(dir.path().join("docs.sqlite3")).unwrap();
         other.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
         for i in 0..8 {
@@ -2386,7 +2071,6 @@ mod maintenance_tests {
         let before = file_len(&db);
 
         let store = DocsStore::open(dir.path()).unwrap();
-        // Open never pays for the rewrite; the reclaim pass does.
         assert!(pragma(&store.conn(), "freelist_count") > 0);
         store.reclaim_free_space();
         assert_eq!(pragma(&store.conn(), "freelist_count"), 0);
@@ -2403,7 +2087,6 @@ mod maintenance_tests {
     fn reclaim_after_a_post_open_shrink_vacuums_without_a_relaunch() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("docs.sqlite3");
-        // Open-time maintenance finds nothing to do; the shrink happens after.
         let store = DocsStore::open(dir.path()).unwrap();
         store
             .save_snapshot("registry1", &vec![7; 48 * MIB])
@@ -2420,10 +2103,8 @@ mod maintenance_tests {
             store.load_snapshot("registry1").unwrap().unwrap().len(),
             MIB
         );
-        // The busy timeout is back at the store's normal wait.
         let busy: i64 = pragma(&store.conn(), "busy_timeout");
         assert_eq!(busy, STORE_BUSY_TIMEOUT.as_millis() as i64);
-        // Idempotent and cheap once compact.
         store.reclaim_free_space();
         assert_eq!(pragma(&store.conn(), "freelist_count"), 0);
     }
@@ -2454,7 +2135,6 @@ mod maintenance_tests {
 
     #[test]
     fn maintenance_yields_to_a_connection_holding_the_database() {
-        // WAL lets VACUUM proceed beside a reader; a held write lock defers it.
         for (lock, vacuumed) in [
             ("BEGIN; SELECT count(*) FROM snapshots;", true),
             ("BEGIN IMMEDIATE;", false),
@@ -2482,7 +2162,6 @@ mod maintenance_tests {
             store.save_snapshot("after", b"ok").unwrap();
             assert!(store.has_snapshot("after").unwrap());
             drop(store);
-            // A deferred VACUUM simply runs on the next uncontended pass.
             let store = DocsStore::open(dir.path()).unwrap();
             store.reclaim_free_space();
             assert_eq!(pragma(&store.conn(), "freelist_count"), 0, "{lock}");
@@ -2511,7 +2190,6 @@ mod maintenance_tests {
             .unwrap();
         assert_eq!(r2, 2);
 
-        // Reopen across simulated restart: rev continues monotonically and pending body survives.
         drop(store);
         let store = DocsStore::open(dir.path()).unwrap();
         let pending = store.list_pending_sidecar_corrections().unwrap();
@@ -2519,10 +2197,6 @@ mod maintenance_tests {
         assert_eq!(pending[0].rev, 2);
         assert_eq!(pending[0].body, b"redacted-v2");
 
-        // Finding #5 (Round 7): A routine (non-durable) revision allocation
-        // AFTER a durable correction bumps `rev` (to 3) while keeping
-        // `pending_rev == 2` and `pending_body == "redacted-v2"` intact across
-        // restart — never relabeling older bytes with rev 3!
         let r3_routine = store
             .next_sidecar_rev(key, "chat1", "chat1--sub--t1", "text/plain; charset=utf-8", None)
             .unwrap();
@@ -2534,12 +2208,9 @@ mod maintenance_tests {
         assert_eq!(pending_after_routine[0].rev, 2);
         assert_eq!(pending_after_routine[0].body, b"redacted-v2");
 
-        // Acknowledging the exact durable revision (rev 2) MUST clear it even
-        // though the monotonic allocation counter is already at 3.
         store.ack_sidecar_correction(key, r2).unwrap();
         assert!(store.list_pending_sidecar_corrections().unwrap().is_empty());
 
-        // A newer durable correction (rev 4) must NOT be cleared by an older ack (rev 2).
         let r4 = store
             .next_sidecar_rev(
                 key,
@@ -2556,7 +2227,6 @@ mod maintenance_tests {
         assert_eq!(still_pending[0].rev, 4);
         assert_eq!(still_pending[0].body, b"redacted-v4");
 
-        // Acknowledging rev 4 clears the pending body while preserving the monotonic counter.
         store.ack_sidecar_correction(key, r4).unwrap();
         assert!(store.list_pending_sidecar_corrections().unwrap().is_empty());
         let r5 = store
@@ -2567,9 +2237,6 @@ mod maintenance_tests {
 
     #[test]
     fn sidecar_blobs_upgrades_from_prior_v13_schema_and_reconciles_pending_bodies() {
-        // Shape 1: Prior PR head (`5141a34f`) — v13 recorded with the 6-column
-        // `sidecar_blobs` table (no `pending_rev`), containing BOTH an unacked
-        // legacy correction (`rev = 3`) and an already-acked row (`rev = 5`).
         let dir = tempfile::tempdir().unwrap();
         {
             let store = DocsStore::open(dir.path()).unwrap();
@@ -2614,8 +2281,6 @@ mod maintenance_tests {
             .unwrap();
         }
 
-        // Reopen: v14 adds `pending_rev` and v15 reconciles the legacy pending
-        // body at a fresh authoritative revision (`3 + 1 = 4`).
         let store = DocsStore::open(dir.path()).unwrap();
         let pending = store.list_pending_sidecar_corrections().unwrap();
         assert_eq!(pending.len(), 1);
@@ -2623,8 +2288,6 @@ mod maintenance_tests {
         assert_eq!(pending[0].rev, 4);
         assert_eq!(pending[0].body, b"legacy-redacted");
 
-        // Acking the reconciled revision clears it; subsequent durable enqueue
-        // allocates rev 5 and acks cleanly.
         store
             .ack_sidecar_correction("chat1/chat1--sub--legacy", 4)
             .unwrap();
@@ -2644,7 +2307,6 @@ mod maintenance_tests {
             .unwrap();
         assert!(store.list_pending_sidecar_corrections().unwrap().is_empty());
 
-        // Already-acked legacy row keeps its monotonic counter without being re-queued.
         let next_acked = store
             .next_sidecar_rev(
                 "chat1/chat1--sub--acked",
@@ -2656,8 +2318,6 @@ mod maintenance_tests {
             .unwrap();
         assert_eq!(next_acked, 6);
 
-        // Shape 2: Interim v13 database that ALREADY had `pending_rev` column
-        // upgrades cleanly without bumping existing `pending_rev`.
         let dir2 = tempfile::tempdir().unwrap();
         {
             let store2 = DocsStore::open(dir2.path()).unwrap();

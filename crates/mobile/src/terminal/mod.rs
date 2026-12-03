@@ -1,26 +1,3 @@
-//! Terminals on a chat's host, as the phone shows them.
-//!
-//! A [`TerminalSession`] joins three things: the client's [`TerminalLink`]
-//! (output stream with resume, batched numbered input), the desktop's own
-//! emulator and echo predictor (`zeron-term`), and the platform's
-//! [`TerminalListener`]. The platform pulls a [`TerminalFrame`] — rows of
-//! styled runs with colors resolved for the appearance — and paints it on a
-//! monospace grid; keys, touches and scrolling come back through here so
-//! their encoding (cursor modes, Ctrl/Alt folding, bracketed paste, pointer
-//! and wheel reports) is decided in one place, as on the desktop:
-//!
-//! - **Typing feels local.** Over the relay a keystroke's echo is a round
-//!   trip away; once the host has proven it echoes, typed characters paint
-//!   ahead of it with a faint underline, and the host's screen always wins
-//!   (a password prompt never echoes, so it never shows a guess).
-//! - **Scrollback glides** by the pixel: the frame carries the fraction of a
-//!   row the view sits past its line, plus the row that reveals.
-//! - **Programs get what they asked for**: wheel reports or arrow keys on a
-//!   full-screen program's screen, taps as clicks when it tracks the
-//!   pointer, focus changes when it wants them.
-//!
-//! [`TerminalLink`]: zeron_client::TerminalLink
-
 mod color;
 mod keys;
 
@@ -35,14 +12,12 @@ use zeron_term::predict::Predictor;
 
 use crate::client_ffi::{CoreClient, CoreError, CoreResult};
 
-/// Where a terminal runs: enough to reattach after a relaunch.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct TerminalRef {
     pub id: String,
     pub device_id: String,
     pub cwd: String,
     pub shell: String,
-    /// The host answers terminal queries itself.
     pub host_replies: bool,
 }
 
@@ -81,7 +56,6 @@ pub enum TerminalPhase {
         code: i32,
         signal: Option<String>,
     },
-    /// The host no longer has it.
     Gone,
 }
 
@@ -100,8 +74,6 @@ pub struct TerminalCursor {
     pub shape: TerminalCursorShape,
 }
 
-/// One painted run. Colors are `0xRRGGBBAA`; 0 = the default (the
-/// platform's foreground, or no background fill).
 #[derive(Debug, Clone, PartialEq, uniffi::Record)]
 pub struct TerminalRun {
     pub col: u16,
@@ -114,7 +86,6 @@ pub struct TerminalRun {
     pub underline: bool,
     pub wide: bool,
     pub selected: bool,
-    /// Typed here, painted ahead of the host's echo.
     pub predicted: bool,
 }
 
@@ -129,28 +100,19 @@ pub struct TerminalFrame {
     pub cols: u16,
     pub rows: u16,
     pub lines: Vec<TerminalLine>,
-    /// The history row a partial scroll reveals above `lines`.
     pub above: Option<TerminalLine>,
-    /// How far past its line the view sits (0..1 of a row): rows paint this
-    /// much lower, so scrollback glides instead of stepping.
     pub scroll_frac: f32,
     pub cursor: Option<TerminalCursor>,
-    /// The program wants a blinking cursor.
     pub cursor_blinks: bool,
-    /// Lines scrolled back (0 = following the live bottom).
     pub display_offset: u32,
     pub history: u32,
-    /// What the running program called itself (OSC title).
     pub title: Option<String>,
     pub alt_screen: bool,
-    /// The program takes touches as pointer events.
     pub mouse: bool,
     pub phase: TerminalPhase,
-    /// The terminal rides a direct link to its host (not the relay).
     pub direct: bool,
 }
 
-/// The selection's viewport bounds, for placing the edit menu.
 #[derive(Debug, Clone, PartialEq, uniffi::Record)]
 pub struct TerminalSelection {
     pub text: String,
@@ -160,12 +122,9 @@ pub struct TerminalSelection {
     pub end_col: u16,
 }
 
-/// Change notifications, on a client thread: hop to the main thread and
-/// pull `frame()` there (bursts coalesce on the platform's run loop).
 #[uniffi::export(with_foreign)]
 pub trait TerminalListener: Send + Sync {
     fn changed(&self);
-    /// BEL rang (a light haptic).
     fn bell(&self);
 }
 
@@ -174,18 +133,12 @@ struct State {
     predictor: Predictor,
     phase: TerminalPhase,
     direct: bool,
-    /// Fraction of a row the view sits past `display_offset` (0..1).
     scroll_frac: f32,
-    /// Wheel rows owed to a program (reports / arrows), below one.
     wheel_remainder: f32,
-    /// Bumped per expiry check scheduled, so only the latest one runs.
     expiry: u64,
 }
 
 impl State {
-    /// Predictions only where they're safe: the primary screen, at the live
-    /// bottom, with a visible cursor (full-screen programs draw what they
-    /// like).
     fn predicting(&self) -> bool {
         !self.emu.alt_screen() && self.emu.display_offset() == 0 && self.emu.cursor().is_some()
     }
@@ -205,8 +158,6 @@ struct Sink {
     state: Weak<Mutex<State>>,
     listener: Arc<dyn TerminalListener>,
     revision: Arc<AtomicU64>,
-    /// Set for a host that leaves terminal queries to its viewers: this
-    /// emulator's answers go back to the shell.
     replies: Mutex<Option<zc::TerminalReplies>>,
 }
 
@@ -235,8 +186,6 @@ impl zc::TerminalSink for Sink {
                     bell = s.emu.take_bell();
                     sync_deadline = s.emu.sync_deadline();
                     s.phase = TerminalPhase::Live;
-                    // A host that answers queries itself already did (and
-                    // ours would arrive second, late, and read as input).
                     if !answers.is_empty()
                         && let Some(replies) = self
                             .replies
@@ -260,8 +209,6 @@ impl zc::TerminalSink for Sink {
         if bell {
             self.listener.bell();
         }
-        // A synchronized update the program never ends shows at its
-        // deadline (a crashed TUI must not freeze the screen).
         if let Some(deadline) = sync_deadline {
             let (state, listener, revision) = (
                 self.state.clone(),
@@ -293,7 +240,6 @@ fn resolve_fg(cell: &CellSnapshot, fg: CellColor, bg: CellColor, dark: bool) -> 
         color::BG_LIGHT
     });
     match color::rgb(fg, dark) {
-        // Defaults are the platform's: only dim needs saying.
         None if !cell.dim && fg == CellColor::Foreground => 0,
         None => {
             let base = match fg {
@@ -310,8 +256,6 @@ fn resolve_fg(cell: &CellSnapshot, fg: CellColor, bg: CellColor, dark: bool) -> 
     }
 }
 
-/// One viewport row as runs: consecutive cells sharing a style merge; a
-/// wide char is its own run (centered across its two cells).
 fn runs(cells: &[CellSnapshot], dark: bool) -> TerminalLine {
     let mut out: Vec<TerminalRun> = Vec::new();
     for (col, cell) in cells.iter().enumerate() {
@@ -364,7 +308,6 @@ fn runs(cells: &[CellSnapshot], dark: bool) -> TerminalLine {
         }
         out.push(run);
     }
-    // Trailing blanks with nothing behind them paint nothing.
     while out
         .last()
         .is_some_and(|r| r.bg == 0 && !r.selected && !r.underline && r.text.trim().is_empty())
@@ -432,7 +375,6 @@ impl TerminalSession {
         self.listener.changed();
     }
 
-    /// Keys go to the live bottom, like every terminal.
     fn follow(s: &mut State) -> bool {
         let moved = s.emu.display_offset() > 0 || s.scroll_frac > 0.0;
         if moved {
@@ -442,8 +384,6 @@ impl TerminalSession {
         moved
     }
 
-    /// Withdraw predictions the host leaves unconfirmed past their deadline
-    /// (a silent host gets no stale guesses on screen).
     fn schedule_expiry(&self, s: &mut State) {
         let Some(deadline) = s.predictor.next_deadline() else {
             return;
@@ -483,7 +423,6 @@ impl TerminalSession {
         self.revision.load(Ordering::Acquire)
     }
 
-    /// Colors resolve for this appearance from the next frame.
     pub fn set_dark(&self, dark: bool) {
         if self.dark.swap(dark, Ordering::AcqRel) != dark {
             self.changed();
@@ -544,12 +483,10 @@ impl TerminalSession {
         }
     }
 
-    /// What the running program calls itself (cheap: no frame).
     pub fn title(&self) -> Option<String> {
         lock(&self.state).emu.title().map(str::to_owned)
     }
 
-    /// Riding a direct link to the host right now.
     pub fn is_direct(&self) -> bool {
         lock(&self.state).direct
     }
@@ -558,7 +495,6 @@ impl TerminalSession {
         lock(&self.state).phase.clone()
     }
 
-    /// Typed text (the software keyboard, a hardware key's character).
     pub fn type_text(&self, text: String, modifiers: KeyModifiers) {
         let mut s = lock(&self.state);
         Self::follow(&mut s);
@@ -582,7 +518,6 @@ impl TerminalSession {
         if key == TerminalKey::Backspace && modifiers == KeyModifiers::default() {
             s.predictor.backspace();
         } else {
-            // Enter, arrows, control keys: the line may change under us.
             s.predictor.interrupt();
         }
         let bytes = keys::key_bytes(key, modifiers, s.emu.app_cursor_mode());
@@ -601,8 +536,6 @@ impl TerminalSession {
         self.changed();
     }
 
-    /// The view's grid changed size: the emulator reflows now, the host's
-    /// PTY follows (its next output repaints at the new size).
     pub fn resize(&self, cols: u16, rows: u16) {
         {
             let mut s = lock(&self.state);
@@ -610,7 +543,6 @@ impl TerminalSession {
                 return;
             }
             s.emu.resize(cols, rows);
-            // The shell redraws for the new width; no guess still holds.
             s.predictor.reset();
         }
         if let Some(link) = self
@@ -624,8 +556,6 @@ impl TerminalSession {
         self.changed();
     }
 
-    /// Put the view `back` rows above the live bottom (fractional: the
-    /// scrollback glides by the pixel). Clamped to the history.
     pub fn scroll_to_position(&self, back: f32) {
         let mut s = lock(&self.state);
         if s.emu.alt_screen() {
@@ -643,10 +573,6 @@ impl TerminalSession {
         self.changed();
     }
 
-    /// Wheel movement in rows (positive = up) over cell `row`/`col`: pointer
-    /// reports to a program tracking the pointer, arrow keys to a full-screen
-    /// program that isn't (less, man), else nothing — the scrollback is the
-    /// view's own (`scroll_to_position`). Returns whether a program took it.
     pub fn wheel(&self, rows: f32, row: u16, col: u16) -> bool {
         let mut s = lock(&self.state);
         let reporting = s.emu.mouse_tracking().is_some();
@@ -678,8 +604,6 @@ impl TerminalSession {
         true
     }
 
-    /// A tap at a cell: a click for a program tracking the pointer (htop,
-    /// vim with mouse on). Returns whether it took it.
     pub fn click(&self, row: u16, col: u16) -> bool {
         let s = lock(&self.state);
         if s.emu.mouse_tracking().is_none() {
@@ -698,7 +622,6 @@ impl TerminalSession {
         true
     }
 
-    /// The keyboard came up or went away: programs that asked are told.
     pub fn set_focused(&self, focused: bool) {
         let s = lock(&self.state);
         if s.emu.focus_reporting() {
@@ -707,7 +630,6 @@ impl TerminalSession {
         }
     }
 
-    /// Start a selection at a cell (`word`: a long press takes the word).
     pub fn select(&self, row: u16, col: u16, word: bool) {
         let mut s = lock(&self.state);
         let point = s.emu.grid_point(row as usize, col as usize);
@@ -747,12 +669,10 @@ impl TerminalSession {
         })
     }
 
-    /// Plain text on screen (`all`: the whole scrollback).
     pub fn text(&self, all: bool) -> String {
         lock(&self.state).emu.text(all)
     }
 
-    /// End the shell on the host.
     pub fn close(&self) {
         if let Some(link) = self
             .link
@@ -764,7 +684,6 @@ impl TerminalSession {
         }
     }
 
-    /// Stop following (the shell keeps running on the host).
     pub fn detach(&self) {
         self.link
             .lock()
@@ -775,7 +694,6 @@ impl TerminalSession {
 
 #[uniffi::export]
 impl CoreClient {
-    /// Open a shell for `chat_id` on its host, sized `cols`×`rows`.
     pub async fn open_terminal(
         &self,
         chat_id: String,
@@ -792,8 +710,6 @@ impl CoreClient {
         Ok(TerminalSession::start(&client, info, cols, rows, listener))
     }
 
-    /// Follow a terminal opened earlier (its output replays from the host's
-    /// window; a terminal the host no longer has reports `Gone`).
     pub fn attach_terminal(
         &self,
         terminal: TerminalRef,

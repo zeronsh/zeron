@@ -1,4 +1,5 @@
 -- Placement only: dimensions come from the composer's size contract.
+
 local M = {}
 
 function M.new_offset(page: number, rest: number, presented: number, foot: number, hero_offset: number): number

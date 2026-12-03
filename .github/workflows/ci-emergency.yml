@@ -14,7 +14,7 @@ on:
 
 permissions:
   contents: read
-  actions: write  # cancel and re-run CI runs
+  actions: write
   pull-requests: read
 
 concurrency:

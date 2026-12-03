@@ -157,8 +157,6 @@ impl Normalizer {
                     });
                 }
             }
-            // A throwing extension handler is the extension's failure, not
-            // the turn's: the model run goes on, so it is shown, not fatal.
             "extension_error" => {
                 events.push(AgentEvent::Error {
                     message: format!("Pi extension: {}", string(frame, "error")),

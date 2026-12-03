@@ -1,8 +1,3 @@
--- Deleting a session from the sidebar the host refuses: the window has
--- already left it (it was open), so a toast says it wasn't deleted, and the
--- row stays. On ui/shell_fixture.luau (`session_delete_fails`: the host
--- refuses "Tidy the tests").
-
 local DELETE_ONE = `role:dialog "Delete session?"`
 local ROW = '#shell-sidebar >> role:button "Tidy the tests"'
 

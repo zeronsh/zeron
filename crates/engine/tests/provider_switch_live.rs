@@ -1,11 +1,3 @@
-//! Live check of mid-chat provider switching against the REAL Claude Code and
-//! Codex CLIs signed in on this machine. Ignored by default (it spends a few
-//! tiny turns of real usage and needs both CLIs logged in):
-//!
-//! ```text
-//! cargo test -p zeron-engine --test provider_switch_live -- --ignored --nocapture
-//! ```
-
 use std::time::{Duration, Instant};
 
 use zeron_doc::{MessagePart, MessageRole};
@@ -40,7 +32,6 @@ fn request(harness: HarnessId, prompt: &str, cwd: &str) -> RunRequest {
     }
 }
 
-/// One turn; returns (assistant reply, wall time).
 async fn turn(
     core: &EngineCore,
     harness: HarnessId,
@@ -59,7 +50,6 @@ async fn turn(
         .await
         .unwrap();
     tokio::time::timeout(Duration::from_secs(240), async {
-        // Wait for the turn to start, then to finish.
         while core.sessions.session_status(CHAT).is_none() {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
@@ -82,7 +72,6 @@ async fn turn(
     (reply(core).unwrap().1, elapsed)
 }
 
-/// (id of the user message the newest reply follows, reply text).
 fn reply(core: &EngineCore) -> Option<(String, String)> {
     let entries = core
         .doc_host
@@ -146,7 +135,6 @@ async fn a_conversation_moves_from_claude_to_codex_and_back_keeping_its_context(
         .harness_session_id;
     assert!(claude_session.is_some(), "claude minted a session");
 
-    // ── switch to Codex ──
     let (r2, t2) = turn(
         &core,
         HarnessId::Codex,
@@ -167,7 +155,6 @@ async fn a_conversation_moves_from_claude_to_codex_and_back_keeping_its_context(
         "no session shared across providers"
     );
 
-    // ── same provider again: resumes natively, no replay ──
     let (r3, t3) = turn(
         &core,
         HarnessId::Codex,
@@ -179,7 +166,6 @@ async fn a_conversation_moves_from_claude_to_codex_and_back_keeping_its_context(
     eprintln!("[codex  ] turn 3 ({t3:.1?}) native resume: {r3:?}");
     assert!(r3.to_uppercase().contains("7144"), "got {r3:?}");
 
-    // ── and back to Claude ──
     let (r4, t4) = turn(
         &core,
         HarnessId::ClaudeCode,

@@ -1,13 +1,3 @@
-//! `zeron mcp …`: the MCP servers Zeron gives agents, managed through the
-//! running Zeron (the same local connection `zeron plugin …` uses) as
-//! Settings → MCP manages them: list them, add one (one of Zeron's, a remote
-//! server, one this device runs), sign in and out, name an account, turn one
-//! on or off, remove it. Plain `zeron mcp` is the Zeron MCP server itself
-//! (`crate::run_mcp`).
-//!
-//! A server is named by its id, the name agents see it by (`linear_work`),
-//! or its service and account (`linear/Work`): [`resolve`].
-
 use std::collections::HashSet;
 use std::io::{IsTerminal as _, Write as _};
 use std::time::{Duration, Instant};
@@ -23,11 +13,7 @@ use zeron_proto::{
 };
 use zeron_rpc::methods;
 
-/// How often a sign-in in the browser is asked after (as Settings → MCP does).
 const AUTH_POLL_INTERVAL: Duration = Duration::from_secs(1);
-/// How long a sign-in is waited for: the engine gives up on one after five
-/// minutes (its `AUTH_FLOW_TIMEOUT`), this a little later should that
-/// answer never come.
 const AUTH_WAIT: Duration = Duration::from_secs(5 * 60 + 30);
 
 pub async fn run(
@@ -84,8 +70,6 @@ pub async fn run(
                     service_name(&snapshot, server)
                 );
             }
-            // Everything it has, as it has it, and the new name: what isn't
-            // given (its sign-in, its environment) the engine keeps.
             let request = UpsertMcpServerRequest {
                 id: Some(server.id.clone()),
                 name: server.name.clone(),
@@ -174,8 +158,6 @@ impl Mcp {
         Ok(serde_json::from_value(reply)?)
     }
 
-    /// The servers as they are now: the vault's listed again (another device
-    /// may have added or changed one), else what's known when it's offline.
     async fn snapshot(&self) -> anyhow::Result<McpServersSnapshot> {
         self.call(methods::REFRESH_MCP_SERVERS, &json!({})).await
     }
@@ -191,8 +173,6 @@ impl Mcp {
             .map(str::to_owned);
         let mut request = UpsertMcpServerRequest {
             enabled: Some(true),
-            // Kept in Zeron Vault when there is one (on every device), as
-            // Settings → MCP adds it; a stdio server is always this device's.
             local_only: !snapshot.vault_available,
             account_label: account.clone(),
             oauth_client_id: app.id.clone(),
@@ -260,16 +240,12 @@ impl Mcp {
                 request.env.insert(var.clone(), passed_env(var)?);
             }
         } else {
-            // (The parser takes exactly one of the three.)
             anyhow::bail!("Name a server to add: one of Zeron's, --url or --command.");
         }
         if request.auth_kind != McpAuthKind::OAuth && app.id.is_some() {
             anyhow::bail!("--client-id is for a server that signs in with OAuth.");
         }
 
-        // Another account of a service already here takes a name of its
-        // own (what tells them apart, to agents too), and is kept where the
-        // first one is.
         let service = request_service_key(&request);
         let accounts: Vec<&McpServerView> = snapshot
             .servers
@@ -322,7 +298,6 @@ impl Mcp {
         }
     }
 
-    /// Sign in to `server` in the browser and wait for it to finish.
     async fn sign_in(
         &self,
         server: &McpServerView,
@@ -387,7 +362,6 @@ impl Mcp {
         Ok(())
     }
 
-    /// Wait for sign-in flow `flow_id` to finish: Ctrl-C cancels it.
     async fn wait_for(&self, flow_id: &str) -> anyhow::Result<()> {
         let deadline = Instant::now() + AUTH_WAIT;
         let ctrl_c = tokio::signal::ctrl_c();
@@ -473,8 +447,6 @@ impl Mcp {
     }
 }
 
-/// The person's own OAuth app for a sign-in, if they gave one: its secret
-/// read from the environment variable they named.
 #[derive(Default)]
 struct OwnApp {
     id: Option<String>,
@@ -494,8 +466,6 @@ impl OwnApp {
     }
 }
 
-/// Asks before removing `server` (on a terminal; anywhere else it takes
-/// `--yes`).
 fn confirm_remove(server: &McpServerView) -> anyhow::Result<bool> {
     let name = full_name(server);
     if !std::io::stdin().is_terminal() {
@@ -515,8 +485,6 @@ fn confirm_remove(server: &McpServerView) -> anyhow::Result<bool> {
     Ok(matches!(answer.trim().to_lowercase().as_str(), "y" | "yes"))
 }
 
-/// A bearer token from the environment variable named (never the command
-/// line, where other processes and the shell's history see it).
 fn token_from_env(var: Option<&str>, name: &str) -> anyhow::Result<String> {
     match var {
         Some(var) => secret_env(var, &format!("{name}'s token")),
@@ -526,7 +494,6 @@ fn token_from_env(var: Option<&str>, name: &str) -> anyhow::Result<String> {
     }
 }
 
-/// A secret's value from environment variable `var`: set, and not blank.
 fn secret_env(var: &str, what: &str) -> anyhow::Result<String> {
     let value = passed_env(var)?;
     match value.trim() {
@@ -535,7 +502,6 @@ fn secret_env(var: &str, what: &str) -> anyhow::Result<String> {
     }
 }
 
-/// Environment variable `var`'s value, as this shell has it.
 fn passed_env(var: &str) -> anyhow::Result<String> {
     if var.is_empty() || var.contains(['=', '\0']) {
         anyhow::bail!("{var:?} isn't an environment variable's name.");
@@ -546,8 +512,6 @@ fn passed_env(var: &str) -> anyhow::Result<String> {
     })
 }
 
-/// What to say when a server signs in only with an OAuth app of the
-/// person's own (the engine answered [`MCP_CLIENT_REQUIRED`]).
 fn client_required(name: &str, redirect_uri: &str, retry: &str) -> String {
     format!(
         "{name} signs in only with an OAuth app of your own: it can't register Zeron's by itself.\n\
@@ -572,10 +536,6 @@ fn find_preset<'a>(snapshot: &'a McpServersSnapshot, id: &str) -> anyhow::Result
         })
 }
 
-/// The server `query` names, among `servers`: its id, the name agents see
-/// it by, or `service/account` (a preset's id or a server's name, and its
-/// account's name), whichever case. More than one is an error naming them,
-/// as is none.
 fn resolve<'a>(servers: &'a [McpServerView], query: &str) -> Result<&'a McpServerView, String> {
     let query = query.trim();
     let bare = query.strip_prefix("mcp:").unwrap_or(query);
@@ -629,8 +589,6 @@ fn resolve<'a>(servers: &'a [McpServerView], query: &str) -> Result<&'a McpServe
     }
 }
 
-/// Whether `server` is of service `service`: a preset's id, or a custom
-/// server's name.
 fn is_service(server: &McpServerView, service: &str) -> bool {
     server
         .preset
@@ -639,7 +597,6 @@ fn is_service(server: &McpServerView, service: &str) -> bool {
         || same_text(&server.name, service)
 }
 
-/// `linear/Work  (agents see it as linear_work; id linear)`.
 fn describe(server: &McpServerView) -> String {
     let service = server
         .preset
@@ -661,9 +618,6 @@ fn same_text(a: &str, b: &str) -> bool {
     a.trim().to_lowercase() == b.trim().to_lowercase()
 }
 
-/// The service a server is an account of: its preset's, else its name's (two
-/// custom servers of one name are two accounts of it), as the engine groups
-/// them for agents' names.
 fn service_key(server: &McpServerView) -> String {
     server
         .preset
@@ -686,8 +640,6 @@ fn request_service_key(request: &UpsertMcpServerRequest) -> String {
         .to_lowercase()
 }
 
-/// Another account of `server`'s service already named `account` (its
-/// name as it has it), if one is: two of a service can't share a name.
 fn account_taken(
     servers: &[McpServerView],
     server: &McpServerView,
@@ -704,7 +656,6 @@ fn account_taken(
         .map(str::to_owned)
 }
 
-/// `Linear (Work)`, or `Linear` for an account without a name.
 fn full_name(server: &McpServerView) -> String {
     match server
         .account_label
@@ -717,7 +668,6 @@ fn full_name(server: &McpServerView) -> String {
     }
 }
 
-/// What to type to name it again: the name agents see it by, else its id.
 fn handle(server: &McpServerView) -> &str {
     if server.agent_name.is_empty() {
         &server.id
@@ -734,7 +684,6 @@ fn agent_name(server: &McpServerView) -> &str {
     }
 }
 
-/// The service's name: its preset's, else the server's own.
 fn service_name(snapshot: &McpServersSnapshot, server: &McpServerView) -> String {
     server
         .preset
@@ -764,8 +713,6 @@ fn status_text(server: &McpServerView) -> &'static str {
     }
 }
 
-/// `zeron mcp list`: a table of the servers, a service's accounts together
-/// (the service named on its first), then the presets not added yet.
 fn list_text(snapshot: &McpServersSnapshot) -> String {
     let mut out = String::new();
     if snapshot.servers.is_empty() {
@@ -872,8 +819,6 @@ fn list_text(snapshot: &McpServersSnapshot) -> String {
     out
 }
 
-/// A sign-in page to open: `https://`, or plain `http://` only to this
-/// computer, and nothing a terminal or a shell would take for more.
 fn openable_auth_url(url: &str) -> bool {
     if url.is_empty() || url.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return false;
@@ -889,9 +834,6 @@ fn openable_auth_url(url: &str) -> bool {
         })
 }
 
-/// Opens the sign-in page in this computer's browser, if it has one to
-/// open: on Linux only with a desktop (over SSH, `xdg-open` might start a
-/// terminal browser that takes this terminal).
 fn open_in_browser(url: &str) -> bool {
     if cfg!(target_os = "linux")
         && std::env::var_os("DISPLAY").is_none()
@@ -902,7 +844,6 @@ fn open_in_browser(url: &str) -> bool {
     open::that_detached(url).is_ok()
 }
 
-/// The engine's message, without transport wrapping.
 fn plain(error: zeron_rpc::RpcError) -> String {
     match error {
         zeron_rpc::RpcError::Failed(message) => message,
@@ -974,17 +915,14 @@ mod tests {
         assert_eq!(id(resolve(&servers, "linear/Personal")), "linear-2");
         assert_eq!(id(resolve(&servers, "Linear/personal")), "linear-2");
         assert_eq!(id(resolve(&servers, " linear/work ")), "linear");
-        // An id is one server's whichever account it is.
         assert_eq!(id(resolve(&servers, "linear")), "linear");
         assert_eq!(id(resolve(&servers, "context7")), "context7");
-        // A custom server's service is its name.
         assert_eq!(id(resolve(&servers, "files")), "files");
     }
 
     #[test]
     fn an_ambiguous_name_names_the_servers_it_could_be() {
         let mut servers = servers();
-        // An id that's another server's agent name.
         servers.push(server(
             "linear_work",
             None,
@@ -1002,7 +940,6 @@ mod tests {
             error.contains("Linear Work  (agents see it as linear_work_2; id linear_work)"),
             "{error}"
         );
-        // Its other names are still one server's.
         assert_eq!(id(resolve(&servers, "linear_work_2")), "linear_work");
         assert_eq!(id(resolve(&servers, "linear/work")), "linear");
     }
@@ -1044,11 +981,9 @@ mod tests {
             account_taken(&servers, work, "personal").as_deref(),
             Some("Personal")
         );
-        // Its own name, a new one, or none, are fine.
         assert_eq!(account_taken(&servers, work, "work"), None);
         assert_eq!(account_taken(&servers, work, "Home"), None);
         assert_eq!(account_taken(&servers, work, ""), None);
-        // Another service's account names are its own.
         assert_eq!(account_taken(&servers, &servers[2], "Work"), None);
     }
 
@@ -1116,7 +1051,6 @@ Add with `zeron mcp add <id>`:
 
     #[test]
     fn a_secret_comes_from_the_environment_never_blank() {
-        // (A name no other test sets.)
         let var = "ZERON_MCP_CLI_TEST_SECRET";
         assert!(
             secret_env(var, "a token")

@@ -154,13 +154,11 @@ describe("antigravity", () => {
     expect(antigravityAdapter.refreshDue(parsed.secret, NOW)).toBe(false);
     expect(antigravityAdapter.refreshDue(parsed.secret, NOW + 10 * 60_000)).toBe(true);
 
-    // Without configured Worker OAuth client secrets, returns a transient error.
     const fetchFn = vi.fn<FetchFn>(async () => json(200, { access_token: "ya29.b", expires_in: 3599 }));
     const unconfigured = await refreshAntigravity(parsed.secret, { fetch: fetchFn, now: NOW });
     expect(unconfigured.kind).toBe("transient");
     expect(fetchFn).not.toHaveBeenCalled();
 
-    // With configured Worker OAuth client secrets, refreshes at Google cleanly.
     const done = await refreshAntigravity(parsed.secret, {
       fetch: fetchFn,
       now: NOW,

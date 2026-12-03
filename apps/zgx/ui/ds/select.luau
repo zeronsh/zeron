@@ -1,18 +1,3 @@
--- A select: a field-shaped button showing the chosen option, which opens
--- the options as a menu. A few short options open as a native pop-up
--- button's do: the chosen one laid exactly over the button, its glyph, name
--- and check on the button's glyph, name and chevron, the panel overhanging
--- the button by its own inset either side, so nothing moves but the rows
--- that appear round it. Options with a line under them, or too many to hold
--- still, drop below it instead, its width, scrolling past a dozen rows.
--- For a long list to search (projects, branches) use Dropdown.
---
--- `Select { value = state, options = { { value = "system", label = "Match system" }, … } }`.
--- Options may carry an icon and a line saying what they do, and a `group`:
--- the options of one group follow each other under its heading ("Built in",
--- "Imported"), and a grouped menu drops below the button. The label, hint
--- and error sit round it as round a text field.
-
 local motion = require("@self/motion")
 local Icon = require("@self/icon")
 local Mark = require("@self/mark")
@@ -23,41 +8,25 @@ local material = require("@self/material")
 local field = require("@self/field")
 local locale = require("@self/locale")
 
--- (An option's label, line and group may be messages, `ui.t`, in a list
--- given as a table; a function's list reads them as strings, as a state
--- holds no message. The placeholder, label, hint and name take messages.)
--- (`mark`: a ds.Mark's name in the icon's place, drawn bare in the text's
--- ink: a model provider's.)
 export type Option = { value: any, label: string | Message, icon: Icon.Name?, mark: string?, description: (string | Message)?, disabled: boolean?, group: (string | Message)? }
 export type Props = {
 	value: State<any>,
-	-- The choices: a list, or a function of one, followed as it changes
-	-- (devices coming and going): nothing is built again for it. (A state
-	-- of one works too, read as `function() return s:get() end`: typed
-	-- as a table, it would leave a literal list two tables to match.)
 	options: { Option } | () -> { Option },
-	-- (These too may be a state or a function, and are followed.)
 	placeholder: (control.Live<string> | Message)?,
 	label: (control.Live<string> | Message)?,
 	hint: (control.Live<string> | Message)?,
 	error: Props_error,
 	size: control.Size?,
 	disabled: Props_disabled,
-	-- Its accessible name when it has no label.
 	name: Label?,
 	on_change: ((value: any) -> ())?,
 	w: number?,
 	w_full: boolean?,
 }
 
--- How many rows open over the button; more drop below it. And the height
--- that list scrolls past.
 local OVER_MOST = 8
 local VIEW = 312
--- What a panel adds outside its rows, either side (its 1 edge, its 4 inset):
--- rows that line up with the button need a panel this much wider each way.
 local OVERHANG = 5
--- Between rows (`zeron.list.gap`, in points for the list's sums).
 local GAP = 2
 
 return ui.component(function(props: Props): Node
@@ -65,11 +34,9 @@ return ui.component(function(props: Props): Node
 	local value = props.value
 	local open = ui.use_state(false)
 	local hovered = ui.use_state(false)
-	-- The row the keys or the pointer are on (its place in the options).
 	local lit = ui.use_state(0)
 	local box = ui.ref()
 	local offset = ui.use_state(0)
-	-- The options as they stand (read in a binding, followed).
 	local given: { Option } | () -> { Option } = props.options
 	local function options(): { Option }
 		return control.value(given) :: { Option }
@@ -83,8 +50,6 @@ return ui.component(function(props: Props): Node
 		end
 		return nil
 	end
-	-- Whether any option has an icon, or a line under its name; and whether
-	-- the menu opens over the button (short and one line each).
 	local shape = ui.computed(function(): { icons: boolean, tall: boolean, over: boolean }
 		local list = options()
 		local icons, tall, grouped = false, false, false
@@ -104,7 +69,6 @@ return ui.component(function(props: Props): Node
 		ref = box,
 		label = props.label or props.name,
 		disabled = props.disabled,
-		-- (Not again inside a row that dims itself out of reach: `control.dim`.)
 		dim = control.dim(props.disabled),
 		h = control.H[size],
 		px = control.PAD[size],
@@ -134,7 +98,6 @@ return ui.component(function(props: Props): Node
 		end,
 		hover = {},
 		active = {},
-		-- The ring, its edge kept (a frame's edge never leaves).
 		focus = {
 			outline = "$zeron.focus.width",
 			outline_offset = "$zeron.focus.offset",
@@ -146,7 +109,6 @@ return ui.component(function(props: Props): Node
 		on_click = function()
 			open:toggle()
 		end,
-		-- The arrows open it too, as a native pop-up button's do.
 		on_key = function(e)
 			if not open:peek() and (e.key == "ArrowDown" or e.key == "ArrowUp") then
 				open:set(true)
@@ -199,8 +161,6 @@ return ui.component(function(props: Props): Node
 		},
 	}
 
-	-- A glyph's box at the button's icon size, so the name after it starts
-	-- where the button's does.
 	local function glyph(name: Icon.Name?, ink: string?, mark: string?): Node
 		local side = control.ICON[size]
 		return ui.div {
@@ -242,11 +202,8 @@ return ui.component(function(props: Props): Node
 					ui.text { o.description, text_size = "$font.size.sm", line_height = "$font.line.sm", color = "$text.tertiary", wrap = true },
 				}
 				else name,
-			-- On the name's line, the button's chevron over it.
 			ui.row { h = "$font.line.md", shrink = 0, items = "center", Menu.check(on) },
 		}, tall), i, lit, rows)
-		-- Its height and inset the button's, past the button's edge, so its
-		-- name lands on the button's and its check on the chevron.
 		if not tall then
 			p.h = control.H[size] - 4
 		end
@@ -256,8 +213,6 @@ return ui.component(function(props: Props): Node
 		return ui.menu_item(p)
 	end
 
-	-- The option to open over (the chosen one, else the first that can be
-	-- taken), where a menu opens over the button at all.
 	local function over_id(): string?
 		if not shape:get().over then
 			return nil
@@ -287,11 +242,9 @@ return ui.component(function(props: Props): Node
 		end,
 		placement = { side = "bottom", align = "start", offset = 4 },
 		open_over = over_id,
-		-- As Zeron's menus open: a quick fade, no travel over the button.
 		on_mount = function(el: Element)
 			anime.animate(el, { opacity = { 0, 1 }, duration = 120, ease = "out(3)" })
 		end,
-		-- (Built each time it opens, from the options as they stand then.)
 		build = function()
 			local now = shape:peek()
 			local over, tall = now.over, now.tall
@@ -300,8 +253,6 @@ return ui.component(function(props: Props): Node
 			local items: { Node } = {}
 			local heading: string? = nil
 			for i, o in list_now do
-				-- A group's heading over its first option.
-				-- (Told apart by their words: two messages are two userdata.)
 				local group = control.text(o.group)
 				if group and group ~= heading then
 					heading = group
@@ -313,7 +264,6 @@ return ui.component(function(props: Props): Node
 				w_full = true,
 				p = "$space.1",
 				gap = "$zeron.list.gap",
-				-- Below the button zgx has no chosen row to open on: on it here.
 				on_mount = function()
 					if over then
 						return
@@ -322,7 +272,6 @@ return ui.component(function(props: Props): Node
 						for i, o in list_now do
 							if rows[i] and (o.value == value:peek() or (value:peek() == nil and not o.disabled)) then
 								rows[i]:focus()
-								-- In the middle of the view, what is round it showing.
 								local step = control.H[size] - 4 + GAP
 								offset:set(math.max(0, (i - 1) * step - (VIEW - step) / 2))
 								return

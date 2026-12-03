@@ -1,7 +1,3 @@
--- Account pin's window: says what its service did, in a toast. The work is
--- the service's (service.luau), which runs with no window open; this only
--- tells you while Zeron is open.
-
 local zeron = require("./zeron")("account-pin")
 
 local service = zeron.service()

@@ -87,13 +87,6 @@ import uniffi.zeron_core.VoiceOrb
 import uniffi.zeron_core.VoiceSpeaker
 import kotlin.math.min
 
-/**
- * The full-screen call (desktop `voice_stage.rs`, iOS
- * `VoiceStageViewController`): the session's orb over the wallpaper, the live
- * caption, and the call controls. Swipe down or go back to return to the app;
- * the call continues until End. Held to the ear it behaves like a phone call —
- * screen off, audio in the earpiece.
- */
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 fun VoiceStageScreen(
@@ -122,7 +115,6 @@ fun VoiceStageScreen(
             if (!controller.live) controller.dismissEndReason()
         }
     }
-    // Hung up (here, in the notification or elsewhere): nothing left to show.
     LaunchedEffect(s.live, s.endReason) {
         val now = controller.snapshot.value
         if (!now.live && now.endReason == null) close()
@@ -153,7 +145,6 @@ fun VoiceStageScreen(
     ) {
         wallpaper?.let { WallpaperHero(it) }
         Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()) {
-            // Minimize, the call clock and host, the transcript.
             Box(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
                 TonalCircleButton(
                     R.drawable.zi_alt_arrow_down,
@@ -205,7 +196,6 @@ fun VoiceStageScreen(
                 }
             }
 
-            // The orb, what the call is doing, and the caption.
             BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
                 val side: Dp = min(min(340f, maxWidth.value - 32f), maxHeight.value - 190f).coerceAtLeast(96f).dp
                 Column(
@@ -239,7 +229,6 @@ fun VoiceStageScreen(
                 }
             }
 
-            // Mute, speaker and End; after an end, Call again and Close.
             Surface(
                 shape = RoundedCornerShape(50),
                 color = MaterialTheme.colorScheme.surfaceContainerHigh,
@@ -251,7 +240,6 @@ fun VoiceStageScreen(
                             CallButton(
                                 if (s.muted) R.drawable.zi_microphone_off else R.drawable.zi_microphone,
                                 if (s.muted) "Unmute microphone" else "Mute microphone",
-                                // Inverted plate while muted, like the desktop call bar.
                                 container = if (s.muted) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.surfaceContainerHighest,
                                 content = if (s.muted) MaterialTheme.colorScheme.surface else MaterialTheme.colorScheme.onSurface,
                             ) {
@@ -305,11 +293,6 @@ fun VoiceStageScreen(
     }
 }
 
-/**
- * The tail of the utterance, its newest words fading in through the core's
- * caption veil and the previous turn fading out; repaints every frame until
- * settled. [message] (an end-of-call explanation) replaces it.
- */
 @Composable
 internal fun VoiceCaption(item: String?, text: String, user: Boolean, message: String?, modifier: Modifier = Modifier) {
     val fader = remember { CaptionFader(160u) }
@@ -388,15 +371,12 @@ private fun PillButton(title: String, container: Color, content: Color, onClick:
     ) { Text(title, style = MaterialTheme.typography.titleMediumEmphasized.copy(fontSize = 16.sp)) }
 }
 
-/** Zeron's warning tone (transcript palette `WARNING`). */
 @Composable
 internal fun warningColor(): Color = if (LocalDarkTheme.current) Color(0xFFFACC15) else Color(0xFFA16207)
 
-/** The hang-up red (iOS `systemRed`). */
 @Composable
 internal fun endRed(): Color = if (LocalDarkTheme.current) Color(0xFFFF453A) else Color(0xFFFF3B30)
 
-/** This app's system settings page, where the microphone is granted. */
 fun openAppSettings(context: Context) {
     runCatching {
         context.startActivity(

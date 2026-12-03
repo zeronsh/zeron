@@ -1,19 +1,8 @@
--- Tabs: the views of one thing, side by side, the chosen one marked by an
--- indicator that springs from tab to tab, each tab as wide as its label.
--- Two looks: `underline` (a page's or a panel's sections: a two-point bar
--- under the chosen label, a hairline under them all) and `pill` (a quiet
--- run of views in a header: the chosen one on the flat selected wash, the
--- segmented control's thumb without its track). A tab may carry an icon
--- and a count. One Tab stop; the arrows move between tabs (and choose).
---
--- `Tabs { value = state, options = { { value = "files", label = "Files", count = 12 }, … } }`.
-
 local motion = require("@self/motion")
 local Icon = require("@self/icon")
 local TabStrip = require("@self/tab_strip")
 local control = require("@self/control")
 
--- (A tab's label may be a message, `ui.t`, drawn as it is.)
 export type Option = { value: any, label: string | Message, icon: Icon.Name?, count: (number | () -> number)?, disabled: boolean? }
 export type Look = "underline" | "pill"
 export type Props = {
@@ -21,23 +10,15 @@ export type Props = {
 	options: { Option },
 	look: Look?,
 	size: ("sm" | "md")?,
-	-- What assistive technology calls the list.
 	label: Label?,
-	-- The hairline under underline tabs, across the row's whole width.
 	rule: boolean?,
-	-- What sits at the far end of that rule (a page's badges), as a
-	-- Section's `trail` does: the rule runs under the tabs and it alike.
 	trail: Node?,
-	-- Room either side of the tabs (and the trail) inside the rule, which
-	-- still runs the whole width: labels on a card's words, the rule on its
-	-- edges (Settings.Catalog).
 	inset: any?,
 	on_change: ((value: any) -> ())?,
 }
 
 local SPRING: SpringOptions = motion.TAB_SPRING
 
--- (A component: each tab keeps its own hover.)
 return ui.component(function(props: Props): Node
 	local value = props.value
 	local look: Look = props.look or "underline"
@@ -110,9 +91,6 @@ return ui.component(function(props: Props): Node
 				rounded = if pill then "$radius.lg" else "$radius.sm",
 				relative = true,
 				color = ink,
-				-- (Under the pointer, a pill's wash fades in, `TabStrip.Wash`, the
-				-- ink brightening; pressed, a pill darkens, as the strips'. The
-				-- underline look stays as it was.)
 				hover = if o.disabled then nil else { color = "$text.primary" },
 				active = if pill and not o.disabled then { bg = "$pressed" } else nil,
 				on_hover = if pill and not o.disabled
@@ -145,8 +123,6 @@ return ui.component(function(props: Props): Node
 	local function width(i: number): number
 		return refs[i].width or 0
 	end
-	-- The gap between tabs, in points for the indicator's sums (the
-	-- row's own gap, zeron.space.hair or space.4).
 	local GAP = if pill then 2 else 16
 	local function measured(): boolean
 		for i in refs do
@@ -202,8 +178,6 @@ return ui.component(function(props: Props): Node
 	if pill or props.rule == false then
 		return row
 	end
-	-- Underlined: the hairline under every tab, the bar sitting on it, and
-	-- the trail (if any) at the far end over the same line.
 	local line = if props.trail or props.inset
 		then ui.row { w_full = true, px = props.inset, items = "center", gap = "$space.3", row, ui.div { grow = 1 }, props.trail }
 		else row

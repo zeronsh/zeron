@@ -1,16 +1,11 @@
 import UIKit
 
-/// What a delegated subagent asks the person, read from its own handle's
-/// open input while it asks.
 struct DelegatedAsk: Equatable {
     let requestId: String
     let questionId: String
     let isApproval: Bool
-    /// An approval's command (the question's backticked part).
     let code: String?
-    /// The question's words (an approval's only when it has no command).
     let words: String?
-    /// Choices offered as buttons (a single-select question with a few).
     let options: [String]
 
     init?(_ input: InputRequest?) {
@@ -31,7 +26,6 @@ struct DelegatedAsk: Equatable {
         }
     }
 
-    /// The first `…` span, if there is one.
     static func backticked(_ text: String) -> String? {
         guard let open = text.firstIndex(of: "`") else { return nil }
         let rest = text[text.index(after: open)...]
@@ -41,10 +35,6 @@ struct DelegatedAsk: Equatable {
     }
 }
 
-/// A chat the session's agent delegated to, as a companion row: how it
-/// stands, its harness mark, its title, "Codex · Build box", and how long
-/// it's been going (with a Stop) — and, while it asks, the ask under it with
-/// its answers, so it's answered without opening anything.
 final class DelegatedAgentCell: UICollectionViewListCell {
     enum Answer {
         case allow, deny, option(String), openChat
@@ -126,7 +116,6 @@ final class DelegatedAgentCell: UICollectionViewListCell {
         mark.image = BrandMarks.image(for: row.harness, side: 15)
         mark.isHidden = mark.image == nil
 
-        // The tile: working, asks (approval or question), done, failed.
         let approval = ask?.isApproval ?? true
         let symbol: String? = switch (row.state, asking) {
         case (.running, true): approval ? "checkmark.shield" : "questionmark.bubble"
@@ -144,7 +133,6 @@ final class DelegatedAgentCell: UICollectionViewListCell {
             : running ? Palette.accentSoft
             : row.state == .failed ? Palette.color(.dangerWash) : Palette.chip
 
-        // "Needs approval · Codex · Build box"
         let source = [row.kind, row.deviceName].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
         let lead: (String, UIColor)? = asking ? (approval ? "Needs approval" : "Has a question", askTone)
             : row.state == .failed ? ("Failed", Palette.danger) : nil
@@ -219,9 +207,6 @@ final class DelegatedAgentCell: UICollectionViewListCell {
     }
 }
 
-/// The ask under a delegated row: an approval's command on a code wash with
-/// Deny and Allow once at its end, or a question's words with its options
-/// and a way into its chat.
 final class DelegatedAskView: UIView {
     var onAnswer: ((DelegatedAgentCell.Answer) -> Void)?
 
@@ -230,7 +215,6 @@ final class DelegatedAskView: UIView {
     private let words = UILabel()
     private var buttons: [UIButton] = []
     private var ask: DelegatedAsk?
-    /// Buttons right-aligned on one line (approval) or flowing (options).
     private var trailingButtons = true
 
     override init(frame: CGRect) {
@@ -277,7 +261,6 @@ final class DelegatedAskView: UIView {
             }
             buttons.forEach(addSubview)
         }
-        // Pressed: nothing more until the ask clears (or a few seconds pass).
         for b in buttons where b.accessibilityIdentifier != "delegated-open" {
             b.isEnabled = !held
         }
@@ -322,7 +305,6 @@ final class DelegatedAskView: UIView {
     private static let gap: CGFloat = 8
     private static var buttonH: CGFloat { (30 * TypeScale.factor).rounded() }
 
-    /// Lays out (or just measures) at `width`; returns the height.
     @discardableResult
     private func arrange(width: CGFloat, apply: Bool) -> CGFloat {
         guard let ask else { return 0 }

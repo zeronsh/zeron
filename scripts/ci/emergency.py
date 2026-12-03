@@ -25,7 +25,6 @@ def to_cancel(runs: list[dict], protected: set[int], cancel_main: bool) -> list[
 
 
 def to_rerun(runs: list[dict], head_sha: str) -> dict | None:
-    """The pull request's latest CI run, if none is active and it did not pass."""
     own = sorted((r for r in runs if r.get("head_sha") == head_sha and r.get("event") == "pull_request"),
                  key=lambda r: r["id"], reverse=True)
     if not own or any(r.get("status") in ACTIVE for r in own):
@@ -124,7 +123,7 @@ def main() -> int:
         try:
             request("POST", f"/repos/{repo}/actions/runs/{run['id']}/cancel")
             cancelled.append(run)
-        except OSError as error:  # already finished, or not cancellable
+        except OSError as error:
             print(f"::warning::could not cancel run {run['id']}: {error}")
     lines.append(f"Cancelled {len(cancelled)} other CI run(s):")
     lines += [f"- [{r.get('display_title', r['id'])}]({r.get('html_url', '')}) ({r.get('event')})" for r in cancelled]

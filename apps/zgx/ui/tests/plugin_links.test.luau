@@ -1,7 +1,3 @@
--- A pull request's link goes to the GitHub plugin's tab beside the chat, while the
--- plugin is on and its setting is; other links, and with either off, go as links do.
--- On the shell in ui/shell_fixture.luau.
-
 local function github(on: boolean): any
 	return { { plugin = "github", name = "GitHub", settings = {}, values = { open_pr_links = on } } }
 end
@@ -51,9 +47,6 @@ test("an issue's link and another site's are left alone", function()
 	end
 end)
 
--- A link the GitHub plugin opens itself (its viewer's Open on GitHub, a
--- comment's) is the pull request's page: it goes where links go, and never
--- back into the plugin's tab, which would only bring that tab forward.
 test("a pull request's link a plugin opens itself goes where links go", function()
 	local app = open(github(true))
 	app:set_state("shell_fixture.plugins", true)
@@ -64,7 +57,6 @@ test("a pull request's link a plugin opens itself goes where links go", function
 	expect(pr_tab(app)).to_be(false)
 	local last = app:state("links_last")
 	expect(string.sub(last, -#url)).to_be(url)
-	-- (And a link in the chat is still the plugin's, after.)
 	app:command("click_pr_link")
 	app:frames(40)
 	expect(pr_tab(app)).to_be(true)

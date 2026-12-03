@@ -1,79 +1,29 @@
-/**
- * Cloud metering: what each user's sandboxes cost, reconciled against the
- * sandbox provider's own meter (`SandboxProvider.usage`), which is the
- * authoritative figure — billable seconds with the machine-size multiplier
- * applied, never counting stopped time, split pro rata when a window edge
- * falls inside a running stretch. We never derive usage from our own lifecycle timestamps; those
- * only decide WHICH windows to ask the provider about.
- *
- * Every sandbox reference is `{provider, sandboxId}`: a user may hold
- * sandboxes on two providers during a migration, and each is metered by the
- * provider that runs it.
- *
- * Per CloudAccount DO (SQLite):
- *   sandboxes — every sandbox the user ever had (delete + re-enable makes more)
- *   ledger    — append-only lifecycle events (create, ready, wake, sleep, stop,
- *               delete, ttl_extend, error), for disputes and debugging
- *   usage_days — one row per (UTC day, sandbox): the last reconciled figure.
- *               `closed` rows are final and never change again. A month is
- *               the sum of its days (the operator export).
- *   credit_grants — credits added to the account (starting grant, operator
- *               grants). The balance is grants minus credits used.
- *
- * Day D is reconciled with since = D start, until = min(now, D end). Once D
- * has ended (plus a grace hour for the provider's meter to settle) one more
- * reconcile with until = D end closes the row. A deleted sandbox's figure is
- * read after it stopped and before the DELETE (providers stop serving usage
- * for deleted sandboxes), and its rows are closed right then.
- *
- * Credits: one credit is one minute of a small machine, which the provider
- * bills at 0.5×: 30 of its billable seconds, which already carry the
- * machine-size multiplier. Balances are worked out from the raw seconds every
- * time, so the rate goes by the UTC day the usage fell on
- * ([`secondsPerCredit`]): days before the cutover stay at 60 seconds a credit.
- *
- * The planning and month math are pure (unit-tested in Node); the SQL
- * helpers take the DO's `SqlStorage`.
- */
-
 import { machineSpec } from "./policy";
 
 export const CLOSE_GRACE_MS = 60 * 60_000;
-/** Reconcile at least this often while anything is open. */
 export const RECONCILE_EVERY_MS = 60 * 60_000;
 
 const MONTH_RE = /^(\d{4})-(0[1-9]|1[0-2])$/;
 const DAY_RE = /^(\d{4})-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$/;
 export const DAY_MS = 24 * 60 * 60_000;
 
-/** Billable seconds per credit on every day before a cutover, and on every
- * day when there is none. */
 export const CREDIT_SECONDS = 60;
 
-/** `CLOUD_CREDIT_SECONDS`, when a positive number; else [`CREDIT_SECONDS`]. */
 export const creditSeconds = (configured: string | undefined): number => {
   const value = Number(configured);
   return Number.isFinite(value) && value > 0 ? value : CREDIT_SECONDS;
 };
 
-/** What a credit costs from a cutover day on. */
 export interface CreditRate {
-  /** Billable seconds per credit from `from` on. */
   readonly seconds: number;
-  /** The first UTC day at `seconds`. Without one, `seconds` never applies. */
   readonly from?: string;
 }
 
 export const NO_CUTOVER: CreditRate = { seconds: CREDIT_SECONDS };
 
-/** The rate from `CLOUD_CREDIT_SECONDS` and `CLOUD_CREDIT_RATE_FROM`. A new
- * rate only ever applies from a real day: anything else in the day var (the
- * placeholder, a typo) leaves every day where it was, because a rate with no
- * day would re-price all past usage. */
 export const creditRate = (seconds: string | undefined, from: string | undefined): CreditRate =>
   from !== undefined && isDayKey(from) ? { seconds: creditSeconds(seconds), from } : NO_CUTOVER;
 
-/** Billable seconds per credit for usage on a UTC day. */
 export const secondsPerCredit = (day: string, rate: CreditRate): number =>
   rate.from !== undefined && day >= rate.from ? rate.seconds : CREDIT_SECONDS;
 
@@ -82,7 +32,6 @@ export const creditsOf = (seconds: number, perCredit: number): number =>
 
 export const isDayKey = (value: string): boolean => DAY_RE.test(value) && dayKey(Date.parse(`${value}T00:00:00Z`)) === value;
 
-/** `YYYY-MM-DD` (UTC) of a Unix-ms instant. */
 export const dayKey = (ms: number): string => new Date(ms).toISOString().slice(0, 10);
 
 export const dayStart = (day: string): number => {
@@ -90,10 +39,8 @@ export const dayStart = (day: string): number => {
   return Date.parse(`${day}T00:00:00Z`);
 };
 
-/** Exclusive end: the first instant of the next day. */
 export const dayEnd = (day: string): number => dayStart(day) + DAY_MS;
 
-/** Days `[from, to]` inclusive, oldest first. */
 export const daysBetween = (from: number, to: number): string[] => {
   const out: string[] = [];
   const last = dayKey(Math.max(from, to));
@@ -103,13 +50,11 @@ export const daysBetween = (from: number, to: number): string[] => {
   }
 };
 
-/** Days whose figures are final once reconciled after they end. */
 export const dayClosable = (day: string, now: number, graceMs = CLOSE_GRACE_MS): boolean =>
   now >= dayEnd(day) + graceMs;
 
 export const isMonthKey = (value: string): boolean => MONTH_RE.test(value);
 
-/** `YYYY-MM` (UTC) of a Unix-ms instant. */
 export const monthKey = (ms: number): string => new Date(ms).toISOString().slice(0, 7);
 
 export const monthStart = (month: string): number => {
@@ -118,7 +63,6 @@ export const monthStart = (month: string): number => {
   return Date.UTC(Number(m[1]), Number(m[2]) - 1, 1);
 };
 
-/** Exclusive end: the first instant of the next month. */
 export const monthEnd = (month: string): number => {
   const m = MONTH_RE.exec(month);
   if (!m) throw new Error(`bad month ${month}`);
@@ -129,30 +73,22 @@ export const nextMonth = (month: string): string => monthKey(monthEnd(month));
 
 export const previousMonth = (month: string): string => monthKey(monthStart(month) - 1);
 
-/** Months whose figures are final once reconciled after they end. */
 export const monthClosable = (month: string, now: number, graceMs = CLOSE_GRACE_MS): boolean =>
   now >= monthEnd(month) + graceMs;
 
-/** Provider billing multiplier per sandbox size, relative to `default`
- * (policy.ts's catalog). Only for the live estimate between meter reads: the
- * reconciled figure is the provider's own billable seconds, which carry the
- * multiplier already, also across a resize mid-life. */
 export const sizeMultiplier = (type: string | undefined): number => machineSpec(type ?? "default")?.creditMultiplier ?? 1;
 
 export interface SandboxRecord {
   readonly provider: string;
   readonly sandboxId: string;
-  /** The session (chat) the sandbox ran. */
   readonly chatId?: string;
   readonly type: string;
   readonly createdAt: number;
   readonly deletedAt?: number;
-  /** When the pre-delete final usage capture succeeded. */
   readonly finalAt?: number;
 }
 
 export interface UsageRow {
-  /** UTC day, `YYYY-MM-DD`. */
   readonly day: string;
   readonly provider: string;
   readonly sandboxId: string;
@@ -160,7 +96,6 @@ export interface UsageRow {
   readonly seconds: number;
   readonly dollars: number;
   readonly running: boolean;
-  /** Unix ms of the reconcile that produced the figures (0 = never). */
   readonly reconciledAt: number;
   readonly closed: boolean;
   readonly reconcileError?: string;
@@ -171,12 +106,9 @@ export interface ReconcileTask {
   readonly provider: string;
   readonly sandboxId: string;
   readonly sandboxType: string;
-  /** Unix ms window `[since, until)` to ask the provider about. */
   readonly since: number;
   readonly until: number;
-  /** Ask the provider (false = the figure is already final; only close the row). */
   readonly fetch: boolean;
-  /** Mark the row closed with this reconcile. */
   readonly close: boolean;
   readonly deleted: boolean;
 }
@@ -184,7 +116,6 @@ export interface ReconcileTask {
 const rowKey = (day: string, provider: string, sandboxId: string) =>
   `${day}\u0000${provider}\u0000${sandboxId}`;
 
-/** Months `[from, to]` inclusive, oldest first. */
 export const monthsBetween = (from: number, to: number): string[] => {
   const out: string[] = [];
   const last = monthKey(Math.max(from, to));
@@ -194,11 +125,6 @@ export const monthsBetween = (from: number, to: number): string[] => {
   }
 };
 
-/**
- * Every (day, sandbox) window that still needs the provider's figure, or just a
- * close. Closed rows are skipped for good. Pure: `now` is a parameter so the
- * day-boundary math is testable.
- */
 export const planReconcile = (
   sandboxes: readonly SandboxRecord[],
   rows: readonly UsageRow[],
@@ -231,7 +157,6 @@ export const planReconcile = (
   return tasks;
 };
 
-/** Whether anything still needs a periodic reconcile. */
 export const meteringOpen = (
   sandboxes: readonly SandboxRecord[],
   rows: readonly UsageRow[],
@@ -250,7 +175,6 @@ export interface CloudSandboxUsage {
   readonly reconciledAt: number;
 }
 
-/** One user's month (the operator export). */
 export interface MonthUsage {
   readonly month: string;
   readonly seconds: number;
@@ -262,10 +186,6 @@ export interface MonthUsage {
 
 export const roundDollars = (value: number): number => Math.round(value * 1e6) / 1e6;
 
-/**
- * One user's month. `closed` = the month is over AND every sandbox that
- * existed in it has a closed row — the billable figure.
- */
 export const summarizeMonth = (
   month: string,
   sandboxes: readonly SandboxRecord[],
@@ -275,14 +195,11 @@ export const summarizeMonth = (
   const inMonth = rows.filter((row) => row.day.startsWith(`${month}-`));
   const start = monthStart(month);
   const end = monthEnd(month);
-  // Closed once the month (plus grace) is over and none of its days is
-  // still open for any sandbox that existed in it.
   const pending = planReconcile(sandboxes, rows, Math.min(now, end + CLOSE_GRACE_MS)).filter(
     (task) => task.day.startsWith(`${month}-`) && task.since < end && task.until > start
   );
   const closed = monthClosable(month, now) && pending.length === 0 && inMonth.every((row) => row.closed);
   const chatOf = new Map(sandboxes.map((s) => [`${s.provider}/${s.sandboxId}`, s.chatId]));
-  // One figure per sandbox: the sum of its days.
   const perSandbox = new Map<string, CloudSandboxUsage>();
   for (const row of inMonth) {
     const key = `${row.provider}/${row.sandboxId}`;
@@ -312,8 +229,6 @@ export const summarizeMonth = (
   };
 };
 
-/** Credits used per day over `[from, to]` (UTC days, inclusive): every day
- * present, zero when nothing ran. */
 export const creditsPerDay = (
   from: string,
   to: string,
@@ -328,8 +243,6 @@ export const creditsPerDay = (
   }));
 };
 
-/** What a running machine has spent since its meter was last read: wall time
- * from `since` to `now` at its size, each UTC day at that day's rate. */
 export const unmeteredCredits = (since: number, now: number, multiplier: number, rate: CreditRate = NO_CUTOVER): number => {
   if (now <= since) return 0;
   let credits = 0;
@@ -340,20 +253,14 @@ export const unmeteredCredits = (since: number, now: number, multiplier: number,
   return credits;
 };
 
-/** Wire shape of `CloudUsage` (crates/proto/src/cloud.rs): the caller's
- * credits — balance, and use per day over a range. */
 export interface CloudUsage {
   readonly from: string;
   readonly to: string;
   readonly days: readonly { readonly day: string; readonly credits: number }[];
-  /** Credits used in the range. */
   readonly credits: number;
-  /** Credits left (may be negative: machines that ran past zero). */
   readonly balance: number;
   readonly available: true;
 }
-
-// ── SQLite (CloudAccount DO) ─────────────────────────────────────────────────
 
 export type LedgerEvent =
   | "create"
@@ -364,15 +271,10 @@ export type LedgerEvent =
   | "delete"
   | "ttl_extend"
   | "error"
-  /** A wake moved the sandbox onto another size. */
   | "resize"
-  /** A sleeping machine was resumed only to keep its disk from expiring. */
   | "refresh"
-  /** A wake's timeline (`detail`: `WakeTiming` JSON, wake.ts). */
   | "wake_timing"
-  /** A wake taking far longer than normal (`detail`: what it was stuck on). */
   | "wake_slow"
-  /** Its engine found its chat store damaged on a start and rebuilt it. */
   | "store_recovered";
 
 export interface LedgerEntry {
@@ -413,7 +315,6 @@ export const addCredits = (sql: SqlStorage, grant: CreditGrant): void => {
   sql.exec("INSERT INTO credit_grants (at, credits, reason) VALUES (?, ?, ?)", grant.at, grant.credits, grant.reason.slice(0, 200));
 };
 
-/** The reason the one-time starting grant is recorded under. */
 export const STARTING_CREDITS = "starting credits";
 
 export const hasGrant = (sql: SqlStorage, reason: string): boolean =>
@@ -422,35 +323,21 @@ export const hasGrant = (sql: SqlStorage, reason: string): boolean =>
 export const creditsGranted = (sql: SqlStorage): number =>
   ([...sql.exec("SELECT COALESCE(SUM(credits), 0) AS total FROM credit_grants")][0]?.total as number) ?? 0;
 
-/** One paid plan period: its credits, spendable until it ends. */
 export interface CreditPeriod {
-  /** The invoice that paid for it (one row per invoice). */
   readonly invoice: string;
   readonly plan: string;
-  /** Unix ms, `[start, end)`. */
   readonly start: number;
   readonly end: number;
   readonly credits: number;
 }
 
 export interface CreditBreakdown {
-  /** Plan credits left in the current period (0 without one). */
   readonly monthly: number;
-  /** The current period's plan credits. */
   readonly monthlyTotal: number;
-  /** When they expire (the current period's end). */
   readonly monthlyEndsAt?: number;
-  /** Credits that never expire (bought, granted), after what they covered. */
   readonly extra: number;
 }
 
-/**
- * Where the balance stands. Each day's use is charged to the plan period
- * that day falls in (the latest-starting one, after a mid-period plan
- * change) up to its credits; whatever a period doesn't cover — and all use
- * outside a period — comes out of the credits that never expire. Unused
- * plan credits simply lapse with their period. Pure.
- */
 export const creditBreakdown = (
   extraGranted: number,
   periods: readonly CreditPeriod[],
@@ -511,7 +398,6 @@ export const listPeriods = (sql: SqlStorage): CreditPeriod[] =>
     credits: row.credits as number
   }));
 
-/** Record a webhook event id; `false` when it was already handled. */
 export const firstSeen = (sql: SqlStorage, id: string, at: number): boolean => {
   if ([...sql.exec("SELECT 1 FROM billing_events WHERE id = ?", id)].length > 0) return false;
   sql.exec("INSERT INTO billing_events (id, at) VALUES (?, ?)", id, at);
@@ -547,13 +433,10 @@ export const recordSandbox = (sql: SqlStorage, sandbox: SandboxRecord): void => 
   );
 };
 
-/** A resume moved the sandbox onto another size. Its usage rows keep the
- * provider's own figures; this is the size it is on from now. */
 export const setSandboxType = (sql: SqlStorage, ref: SandboxRef, type: string): void => {
   sql.exec("UPDATE sandboxes SET type = ? WHERE provider = ? AND sandbox_id = ?", type, ref.provider, ref.sandboxId);
 };
 
-/** The size a sandbox was last recorded on. */
 export const sandboxType = (sql: SqlStorage, ref: SandboxRef): string | undefined =>
   [...sql.exec("SELECT type FROM sandboxes WHERE provider = ? AND sandbox_id = ?", ref.provider, ref.sandboxId)][0]?.type as
     | string
@@ -609,8 +492,6 @@ export const listLedger = (sql: SqlStorage, limit = 500): LedgerEntry[] =>
     ...(row.detail === null ? {} : { detail: row.detail as string })
   }));
 
-/** Write the provider's figure. A closed row is never touched again (the
- * WHERE on the conflict branch), which is what makes closed months immutable. */
 export const upsertUsage = (sql: SqlStorage, row: UsageRow): void => {
   sql.exec(
     `INSERT INTO usage_days (day, provider, sandbox_id, sandbox_type, seconds, dollars, running, reconciled_at, closed, reconcile_error)
@@ -632,8 +513,6 @@ export const upsertUsage = (sql: SqlStorage, row: UsageRow): void => {
   );
 };
 
-/** Keep the last good figure, note why this reconcile failed; optionally
- * close (a sandbox the provider no longer knows can never be re-read). */
 export const recordUsageFailure = (
   sql: SqlStorage,
   task: Pick<ReconcileTask, "day" | "provider" | "sandboxId" | "sandboxType">,
@@ -664,8 +543,6 @@ export const closeUsageRow = (sql: SqlStorage, day: string, ref: SandboxRef): vo
   );
 };
 
-/** Day rows, optionally only days in `[from, to]` (`YYYY-MM-DD`, inclusive;
- * a month's days are `[M-01, M-31]`). */
 export const listUsage = (sql: SqlStorage, range?: { readonly from: string; readonly to: string }): UsageRow[] =>
   [
     ...(range === undefined

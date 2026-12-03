@@ -1,11 +1,3 @@
--- What an agent is doing, at a glance: a state's glyph in its hue with its
--- name (in a chat's header; working, it counts the time), or a list row's
--- dot (pulsing while it works), its name a tooltip. A first pass, to iterate
--- from.
---
--- `Status { kind = "working", since = os.time() }`, `StatusDot { kind =
--- "input" }`, `StatusIcon { kind = "done" }`.
-
 local motion = require("@self/motion")
 local Icon = require("@self/icon")
 local prefers = require("@self/prefers")
@@ -15,10 +7,6 @@ local M = {}
 
 export type Kind = "working" | "connecting" | "waiting" | "input" | "approval" | "plan" | "done" | "failed" | "limited" | "woke"
 
--- Each state's glyph (none: its name alone) and its names: short, in a
--- header; long, on a list's dot. The names are read as strings in the
--- locale shown (`k.label`, `k.long`: a tooltip takes a string), each read
--- through its message as it's asked for.
 type KindInfo = { glyph: Icon.Name?, label: string, long: string, pulse: boolean? }
 local NAMES: { [Kind]: { string } } = {
 	working = { "ds.status.working", "ds.status.working" },
@@ -30,7 +18,6 @@ local NAMES: { [Kind]: { string } } = {
 	done = { "ds.status.done", "ds.status.done_long" },
 	failed = { "ds.status.failed", "ds.status.failed" },
 	limited = { "ds.status.limited", "ds.status.limited" },
-	-- Put to sleep, and woken (its time came, or it asked): not looked at since.
 	woke = { "ds.status.woke", "ds.status.woke_long" },
 }
 local function kind(name: Kind, glyph: Icon.Name?, pulse: boolean?): KindInfo
@@ -49,8 +36,6 @@ end
 local KINDS: { [Kind]: KindInfo } = {
 	working = kind("working", "status-working", true),
 	connecting = kind("connecting", "status-working", true),
-	-- Waiting on background work that will wake it: under way, drawn as
-	-- working is (its ring, in working's hue), its name its own.
 	waiting = kind("waiting", "status-working", true),
 	input = kind("input", "status-input"),
 	approval = kind("approval", "status-approval"),
@@ -62,48 +47,29 @@ local KINDS: { [Kind]: KindInfo } = {
 }
 M.KINDS = KINDS
 
--- The hue a state is drawn in: waiting wears working's.
 local function hue(kind: Kind): string
 	return if kind == "waiting" then "working" else kind
 end
 
--- How long it has worked ("42s", "5m", "1h 5m"), and how long ago in a
--- corner's room ("now", "5m", "3d"), in the locale's words (ds/locale).
 local elapsed = locale.elapsed
 M.elapsed = elapsed
 local ago = locale.ago_short
 M.ago = ago
 
--- Seconds since `t` (a time, `os.time()` seconds), followed: what reads it
--- in a binding moves on as the clock ticks, so "now" becomes "1m" without
--- anything else changing. One timer for every reader, sleeping between
--- ticks. (The clock is never behind the wall's: a test can set it ahead.)
---
--- It ticks only as a label read from it would change: each age read says
--- when its label next steps (`ago`'s: "now" to "1m" at a minute, minutes
--- to "1h" at an hour, hours to days, days to weeks), and the clock moves at
--- the soonest of those, on a half-minute grid so that labels due within the
--- same half minute move together, as late as the half-minute tick that
--- once moved them all. Corners an hour old wake the window once an hour,
--- not twice a minute.
 local clock = ui.state("ds_status_clock", os.time())
--- When it next moves (`os.time()` seconds; none: nothing read).
 local due = ui.state("ds_status_clock_due", math.huge)
 ui.effect(function()
 	local at = due:get()
 	if at == math.huge then
 		return
 	end
-	-- (This run's: the next moves it, or cancels it.)
 	ui.after(math.max(1, at - os.time()) * 1000, function()
 		ui.batch(function()
 			due:set(math.huge)
-			-- (Readers run again and say when they next change.)
 			clock:set(os.time())
 		end)
 	end)
 end)
--- Seconds until an age's label (`ago`) next reads otherwise.
 local function next_step(age: number): number
 	local span = if age < 3600 then 60 elseif age < 86400 then 3600 elseif age < 7 * 86400 then 86400 else 7 * 86400
 	return span - age % span
@@ -114,8 +80,6 @@ function M.since(t: number): number
 	local age = math.max(0, now - t)
 	local at = math.ceil((now + next_step(age)) / GRID) * GRID
 	if at < due:peek() then
-		-- (A binding reading the clock doesn't write state: the next turn
-		-- does. Should this run be replaced first, the next run asks again.)
 		ui.after(0, function()
 			if at < due:peek() then
 				due:set(at)
@@ -125,22 +89,6 @@ function M.since(t: number): number
 	return age
 end
 
--- Working: the dashed ring (the glyph's eight dashes, on its 24-unit grid:
--- radius 10, stroke 2, round ends), drawn along. An unseen lead runs the
--- ring twice in one eased sweep (slow away, quick round, slow home); the
--- dashes near it stretch and lean toward it, most just behind it (its pull
--- trails it the faster it goes), so neighbours reach into one another and
--- let go as it passes. Home again it lets them settle to eight even dashes
--- (the glyph exactly), and the ring rests before it runs again. The dashes
--- keep their shape throughout: only their lengths and places move, and a
--- stretched dash grows stronger with its stretch (lighter on dark, darker on
--- light). All from
--- the time, on the GPU, at 30 frames a second (smooth at an icon's size, a
--- quarter of a 120 Hz display's), and none while it rests.
--- params[0]: ink. A stretched dash leans away from the middle grey its ink
--- sits nearest: a light ink (a dark theme's) toward white, a dark one
--- toward black. (Worked out here: zgx resolves a theme token only in a
--- shader's first parameter.)
 local RING = ui.shader([[
 // Distance to a round-ended arc on the ring (radius R) centred at angle c
 // (degrees, clockwise from the top), `ha` degrees either way, hw thick.
@@ -188,33 +136,13 @@ fn fill(input:FillInput)->vec4<f32> {
 }
 ]])
 
--- The ring's run (seconds, as the shader has it), its rest between runs
--- (milliseconds) and its frame rate; the dots pulse at the same rate, so
--- the frames that draw one draw them all.
 local RUN, REST, FPS = 3.9, 900, 30
 
--- Its loop put where one clock has it: a loop of `period` ms that started
--- when that clock read 0. Every ring (and every dot) stands at the same
--- point of its cycle whenever it shows, so one coming back into sight picks
--- up in step with the rest, not from its start. (Set as the loop is made,
--- before the renderer ever takes it over, which it still may.)
 function M.in_phase(anim: any, period: number)
 	anim.currentTime = ui.now() % period
 end
 
--- A node whose loop (`start(el)`'s animation, `period` ms a cycle) plays
--- only while it can be seen: out of sight (in a collapsed sidebar, a
--- closed panel, scrolled away) it stops, and starts again as it shows, in
--- step with the clock (`in_phase`).
--- Left looping there, it would be all the animation engine had to play,
--- and the engine, seeing only unseen loops, looks just four times a second:
--- an animation starting then would wait for that look, and leap. Still
--- when motion is reduced.
 local function looping(props: ContainerProps, start: (el: Element) -> Animation, period: number): Node
-	-- Whether it plays, and not the loop itself: a handle held here strongly
-	-- would hold its element, the element this node, and this node this
-	-- function, a cycle through Rust that no collector sees; held weakly, the
-	-- collector takes it while the loop plays, and nothing could stop it.
 	local playing = false
 	props.on_visible = function(visible: boolean, el: Element)
 		if visible then
@@ -230,17 +158,14 @@ local function looping(props: ContainerProps, start: (el: Element) -> Animation,
 	return ui.div(props)
 end
 
--- The working ring, `size` points, in `ink` (a token).
 local function ring(ink: string, size: number): Node
 	return looping({
 		w = size,
 		h = size,
 		shrink = 0,
 		bg_shader = RING,
-		-- (A token: its colour follows the theme.)
 		shader_params = { ink, { 0, 0, 0, 0 }, { 0, 0, 0, 0 }, { 0, 0, 0, 0 } },
 	}, function(el)
-		-- A run, then a rest that draws nothing (the loop's pause), and again.
 		return anime.animate(el, {
 			shaderTime = { 0, RUN },
 			duration = RUN * 1000,
@@ -252,14 +177,10 @@ local function ring(ink: string, size: number): Node
 	end, RUN * 1000 + REST)
 end
 
--- The working ring alone, as a spinner: `size` points, in `ink` (a token;
--- a button's busy state draws it in the button's own text colour).
 function M.Spinner(props: { size: number?, ink: string? }): Node
 	return ring(props.ink or "$zeron.status.working", props.size or 14)
 end
 
--- A state's glyph, `size` points: working, waiting and connecting their
--- ring.
 local function glyph(kind: Kind, size: number): Node?
 	local k = KINDS[kind]
 	if kind == "working" or kind == "connecting" or kind == "waiting" then
@@ -268,9 +189,6 @@ local function glyph(kind: Kind, size: number): Node?
 	return if k.glyph then Icon { name = k.glyph, size = size } else nil
 end
 
--- A state's glyph alone, in its hue. `kind` may be a function: the glyph
--- and its hue follow it in place, and only a move between the working ring
--- and a glyph (or between the ring's two kinds) swaps what's drawn.
 function M.StatusIcon(props: { kind: Kind | () -> Kind, size: number? }): Node
 	local size = props.size or 16
 	local given = props.kind
@@ -279,7 +197,6 @@ function M.StatusIcon(props: { kind: Kind | () -> Kind, size: number? }): Node
 		return ui.div { shrink = 0, color = `$zeron.status.{hue(kind)}`, glyph(kind, size) }
 	end
 	local kind = given :: () -> Kind
-	-- (Working and waiting share one ring: a move between them keeps it.)
 	local function drawn(): string
 		local k = hue(kind())
 		return if k == "working" or k == "connecting" then k else "glyph"
@@ -304,8 +221,6 @@ function M.StatusIcon(props: { kind: Kind | () -> Kind, size: number? }): Node
 	}
 end
 
--- A state's glyph and its name, in its hue; working, the time it has taken
--- (from `since`, in `os.time()` seconds) after it.
 M.Status = ui.component(function(props: { kind: Kind, label: string?, since: number? }): Node
 	local k = KINDS[props.kind]
 	local now = ui.use_state(os.time())
@@ -332,9 +247,6 @@ M.Status = ui.component(function(props: { kind: Kind, label: string?, since: num
 	}
 end)
 
--- A list row's dot: 9 points, its state's hue, its long name a tooltip;
--- working, waiting or connecting, it pulses (dimming to half and back every
--- two seconds, in six steps each way).
 function M.StatusDot(props: { kind: Kind, size: number? }): Node
 	local k = KINDS[props.kind]
 	local size = props.size or 9
@@ -351,8 +263,6 @@ function M.StatusDot(props: { kind: Kind, size: number? }): Node
 		return ui.div(dot)
 	end
 	return looping(dot, function(el)
-		-- The dimming and the brightening alone, each held for the loop's
-		-- pause (which draws nothing) before the next.
 		return anime.animate(el, {
 			opacity = { 1, 0.5 },
 			duration = 200,
@@ -362,12 +272,9 @@ function M.StatusDot(props: { kind: Kind, size: number? }): Node
 			loopDelay = 800,
 			frameRate = FPS,
 		})
-		-- (A dimming and a brightening, each with its pause.)
 	end, 2 * (200 + 800))
 end
 
--- A state's dot and its long name beside it, small, in its hue (a list
--- row with room for it).
 function M.StatusTag(props: { kind: Kind }): Node
 	local k = KINDS[props.kind]
 	return ui.row {

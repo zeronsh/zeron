@@ -1,11 +1,3 @@
-//! Demand-driven checkout change-request cache and streams.
-//!
-//! A watched checkout's Git state (its branch, upstream, remotes) is read
-//! again only when the files Git reads it from change: file-system events on
-//! its git directories ([`GitWatch`]), gated by a cheap fingerprint of those
-//! files ([`GitFingerprint`]), so a checkout left alone runs no Git at all.
-//! The provider (GitHub) is asked again on its own schedule (`refresh`).
-
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -32,22 +24,9 @@ const WITH_CHANGE_REQUEST_TTL: Duration = Duration::from_secs(2 * 60);
 const WITHOUT_CHANGE_REQUEST_TTL: Duration = Duration::from_secs(45);
 const FAILURE_INITIAL_BACKOFF: Duration = Duration::from_secs(20);
 const FAILURE_MAX_BACKOFF: Duration = Duration::from_secs(15 * 60);
-/// How often a checkout whose git directories aren't watched (the watch
-/// failed, or isn't live yet) is inspected again, as every checkout once was.
 const CONTEXT_POLL_INTERVAL: Duration = Duration::from_secs(15);
-/// Git changes several of its files at once (a checkout writes HEAD, the
-/// index and a reflog): a burst of events is one look, this long after it.
 const GIT_EVENT_SETTLE: Duration = Duration::from_millis(250);
-/// A checkout on its repository's default branch: a pull request whose head
-/// is that branch is rare (a release pull request), so it is asked about
-/// seldom. Every chat started in a project's main folder sits there, and each
-/// was asking GitHub every 45 s.
 const DEFAULT_BRANCH_TTL: Duration = Duration::from_secs(10 * 60);
-
-/// What one provider question is of. Checkouts of one repository on one
-/// branch ask GitHub the same thing, so they share the answer: `scope` is
-/// empty when the remote names the repository, and the checkout's id only
-/// when it doesn't (that lookup fails without asking GitHub anyway).
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ChangeRequestCacheKey {
@@ -85,10 +64,6 @@ impl Default for Timing {
 struct CacheEntry {
     state: AsyncMutex<CacheState>,
     demand: AtomicUsize,
-    /// When what it holds goes stale (its `next_refresh`, readable without
-    /// the async lock): an entry nobody watches is kept until then, so a
-    /// watch that goes and comes back (a row scrolled away and back, a
-    /// plugin's watch started again) is answered without asking GitHub.
     stale_at: Mutex<Instant>,
 }
 
@@ -107,16 +82,9 @@ struct CacheState {
 
 type InspectionRun = Shared<BoxFuture<'static, Result<CheckoutSourceContext, ChangeRequestError>>>;
 
-/// The latest Git inspection of one watched path. Every subscription on the
-/// path shares it, so a project with many chats runs Git once per change
-/// instead of once per chat. Any waiter can drive the shared run, so a
-/// subscription that stops being polled mid-inspection blocks no one.
 struct Inspection {
     started: Instant,
-    /// What the checkout's Git files were as it started: while they stay so
-    /// it answers (for a poll interval, if they aren't watched).
     inputs: Option<GitFingerprint>,
-    /// The watch of the subscription that started it: kept while that lasts.
     watch: Weak<GitWatch>,
     run: InspectionRun,
 }
@@ -127,16 +95,11 @@ struct Inner {
     lookup: Arc<dyn CheckoutChangeRequestLookup>,
     entries: Mutex<HashMap<ChangeRequestCacheKey, Arc<CacheEntry>>>,
     inspections: Mutex<HashMap<PathBuf, Inspection>>,
-    /// Each watched git dir's events, shared by its subscriptions.
     git_watches: Mutex<HashMap<PathBuf, Weak<GitWatch>>>,
     timing: Timing,
     shutdown: CancellationToken,
 }
 
-/// File-system events on one checkout's git directories, for as long as a
-/// subscription holds it: `changed` ticks on each. Watched: the git dir
-/// (HEAD; a worktree's own config), the common dir (config, packed-refs) and
-/// its `refs` (an upstream's remote-tracking branch, `<remote>/HEAD`).
 struct GitWatch {
     git_dir: PathBuf,
     changed: watch::Receiver<u64>,
@@ -144,7 +107,6 @@ struct GitWatch {
 }
 
 impl GitWatch {
-    /// Blocking (the hub canonicalizes): from the blocking pool.
     fn start(git_dir: &Path) -> Self {
         let (tx, changed) = watch::channel(0_u64);
         let tx = Arc::new(tx);
@@ -160,8 +122,6 @@ impl GitWatch {
             .map(|(dir, mode)| {
                 let tx = tx.clone();
                 hub.watch(&dir, mode, move |_event| {
-                    // Any event, and the rescan a watch sends as it goes
-                    // live: the fingerprint says whether it mattered.
                     tx.send_modify(|n| *n = n.wrapping_add(1));
                 })
             })
@@ -173,15 +133,11 @@ impl GitWatch {
         }
     }
 
-    /// Whether every directory's watch is installed: events then say when
-    /// Git's state can have changed.
     fn live(&self) -> bool {
         self.watches.iter().all(FsWatch::is_live)
     }
 }
 
-/// The git dir's common dir (a linked worktree's main `.git`): `commondir`
-/// names it, relative to the git dir or absolute.
 fn common_dir(git_dir: &Path) -> PathBuf {
     match std::fs::read_to_string(git_dir.join("commondir")) {
         Ok(common) => git_dir.join(common.trim()),
@@ -189,12 +145,6 @@ fn common_dir(git_dir: &Path) -> PathBuf {
     }
 }
 
-/// What a checkout inspection reads from Git, cheaply (a few `stat`s and
-/// HEAD): its answer can't change while this doesn't. HEAD's content (the
-/// branch), the configs (upstream, remotes, push default; system and global
-/// ones too), packed refs, and every remote-tracking ref (an upstream
-/// resolves once its branch is pushed; `<remote>/HEAD` names the default
-/// branch). A commit, `git status`, an index write: none of these.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct GitFingerprint {
     head: Option<Vec<u8>>,
@@ -202,7 +152,6 @@ struct GitFingerprint {
 }
 
 impl GitFingerprint {
-    /// Blocking: from the blocking pool.
     fn read(git_dir: &Path) -> Self {
         fn stamp(path: &Path) -> Option<(u64, i128, u64)> {
             #[cfg(unix)]
@@ -233,8 +182,6 @@ impl GitFingerprint {
             paths.push(home.join(".gitconfig"));
             paths.push(xdg.join("git/config"));
         }
-        // Remote-tracking refs, walked (a handful of folders; refs a fetch
-        // packed are in packed-refs).
         let mut dirs = vec![common.join("refs/remotes")];
         while let Some(dir) = dirs.pop() {
             let Ok(entries) = std::fs::read_dir(&dir) else {
@@ -263,8 +210,6 @@ impl GitFingerprint {
     }
 }
 
-/// Shared host-side cache. It owns no polling task: a stream drives refreshes only
-/// while it is actively polled, so dropping the last RPC subscription stops work.
 #[derive(Clone)]
 pub struct CheckoutChangeRequests {
     inner: Arc<Inner>,
@@ -310,9 +255,6 @@ impl CheckoutChangeRequests {
         self.watch_for_branch(cwd, None).await
     }
 
-    /// Resolve a PR for the conversation-owned branch while using `cwd` only
-    /// for repository/remote identity. This keeps a later checkout switch from
-    /// changing which PR an older conversation displays.
     pub async fn watch_for_branch(
         &self,
         cwd: &Path,
@@ -354,8 +296,6 @@ impl CheckoutChangeRequests {
         futures::stream::unfold(state, |mut state| async move {
             if state.git.is_none() {
                 let git = state.service.git_watch(&state.identity.git_dir).await;
-                // Events from here on: the first inspection reads the files
-                // as they are now.
                 let mut changed = git.changed.clone();
                 changed.borrow_and_update();
                 state.git = Some((git, changed));
@@ -368,8 +308,6 @@ impl CheckoutChangeRequests {
                     Ok(source) => source,
                     Err(error) => {
                         tracing::debug!(%error, "change request checkout inspection unavailable");
-                        // Until Git's files change (a branch checked out
-                        // again, a repository made).
                         if !state.wait(None).await {
                             return None;
                         }
@@ -392,8 +330,6 @@ impl CheckoutChangeRequests {
                 }
                 let (snapshot, next_refresh) = state.service.refresh(&key, &source).await;
                 if let Some(mut snapshot) = snapshot {
-                    // (The answer may be another checkout's of the same
-                    // repository and branch: told as this one's.)
                     snapshot.checkout_id = state.identity.id.clone();
                     snapshot.cwd = source.checkout_root.to_string_lossy().into_owned();
                     snapshot.branch = source.branch.local_branch.clone();
@@ -412,7 +348,6 @@ impl CheckoutChangeRequests {
         .boxed()
     }
 
-    /// The watch on `git_dir`, shared with every subscription on it.
     async fn git_watch(&self, git_dir: &Path) -> Arc<GitWatch> {
         let shared = |watches: &HashMap<PathBuf, Weak<GitWatch>>| {
             watches.get(git_dir).and_then(Weak::upgrade)
@@ -430,7 +365,6 @@ impl CheckoutChangeRequests {
         let started = tokio::task::spawn_blocking(move || GitWatch::start(&dir))
             .await
             .unwrap_or_else(|_| GitWatch {
-                // (Never live: the subscription polls.)
                 git_dir: git_dir.to_owned(),
                 changed: watch::channel(0).1,
                 watches: Vec::new(),
@@ -440,7 +374,6 @@ impl CheckoutChangeRequests {
             .git_watches
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        // (Another subscription may have started one meanwhile.)
         if let Some(watch) = shared(&watches) {
             return watch;
         }
@@ -450,19 +383,12 @@ impl CheckoutChangeRequests {
         watch
     }
 
-    /// Inspect the subscription's path, joining the inspection of it that
-    /// still answers: one taken with Git's files as they are now (watched,
-    /// any time ago; unwatched, less than a poll interval ago). Concurrent
-    /// callers for one path share one run instead of each starting their own
-    /// Git processes.
     async fn inspect(
         &self,
         state: &SubscriptionState,
     ) -> Result<CheckoutSourceContext, ChangeRequestError> {
         let cwd = state.cwd.as_path();
         let live = state.git.as_ref().is_some_and(|(git, _)| git.live());
-        // Read before Git runs: a change made while it runs shows up as a
-        // different fingerprint next time.
         let git_dir = state.identity.git_dir.clone();
         let inputs = tokio::task::spawn_blocking(move || GitFingerprint::read(&git_dir))
             .await
@@ -474,8 +400,6 @@ impl CheckoutChangeRequests {
                 .inspections
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            // Forget paths no subscription watches any more, once two
-            // intervals old.
             inspections.retain(|_, inspection| {
                 inspection.watch.strong_count() > 0 || inspection.started.elapsed() < max_age * 2
             });
@@ -519,7 +443,6 @@ impl CheckoutChangeRequests {
                 .entries
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            // Entries nobody watches go once stale.
             let now = Instant::now();
             entries.retain(|_, entry| {
                 entry.demand.load(Ordering::Acquire) > 0 || !entry.is_stale(now)
@@ -539,9 +462,6 @@ impl CheckoutChangeRequests {
                     })
                 })
                 .clone();
-            // Keep the demand transition under the entries lock. The final
-            // lease drop uses that same lock before evicting, so a new watcher
-            // cannot resurrect an entry after it was removed from the map.
             entry.demand.fetch_add(1, Ordering::AcqRel);
             entry
         };
@@ -603,10 +523,6 @@ impl CheckoutChangeRequests {
             }
             Err(error) => {
                 state.failures = state.failures.saturating_add(1);
-                // A remote GitHub can't be asked about (none, or another
-                // host's) stays so until the checkout's Git files change,
-                // which inspects it again (and keys another entry): nothing
-                // to ask meanwhile.
                 let unsupported = error == ChangeRequestError::UnsupportedRepository;
                 let delay = if unsupported {
                     self.inner.timing.failure_max_backoff
@@ -654,8 +570,6 @@ impl Drop for DemandLease {
         let is_cached_entry = entries
             .get(&self.key)
             .is_some_and(|entry| Arc::ptr_eq(entry, &self.entry));
-        // A fresh answer is kept for the next watch of it (`acquire` lets it
-        // go once stale); a stale one goes now.
         if is_cached_entry
             && self.entry.demand.load(Ordering::Acquire) == 0
             && self.entry.is_stale(Instant::now())
@@ -672,15 +586,10 @@ struct SubscriptionState {
     requested_branch: Option<String>,
     lease: Option<DemandLease>,
     last_emitted: Option<SemanticStatus>,
-    /// The checkout's git dirs, watched while this lasts, and the events
-    /// this subscription has seen.
     git: Option<(Arc<GitWatch>, watch::Receiver<u64>)>,
 }
 
 impl SubscriptionState {
-    /// Until Git's files change (events on the git dirs, then a settle),
-    /// the provider is due (`refresh_at`), or, while the git dirs aren't
-    /// watched, a poll interval. False at shutdown.
     async fn wait(&mut self, refresh_at: Option<Instant>) -> bool {
         let timing = self.service.inner.timing;
         let shutdown = self.service.inner.shutdown.clone();
@@ -703,12 +612,9 @@ impl SubscriptionState {
             () = deadline => true,
             changed_ = changed.changed() => {
                 if changed_.is_err() {
-                    // (Can't be while the watch is held; were it gone, a
-                    // poll interval, as unwatched.)
                     tokio::time::sleep(timing.context_poll_interval).await;
                     return !shutdown.is_cancelled();
                 }
-                // Let the burst finish: one look after it.
                 while let Ok(Ok(())) =
                     tokio::time::timeout(timing.git_event_settle, changed.changed()).await
                 {}
@@ -819,7 +725,6 @@ mod tests {
             _cwd: &Path,
         ) -> Result<CheckoutSourceContext, ChangeRequestError> {
             self.inspects.fetch_add(1, Ordering::AcqRel);
-            // Yield so concurrent subscribers overlap the way real Git runs do.
             tokio::task::yield_now().await;
             Ok(self.source.lock().unwrap().clone())
         }
@@ -933,7 +838,6 @@ mod tests {
         assert!(first.is_some() && second.is_some() && third.is_some());
         assert_eq!(lookup.inspect_count(), 1);
 
-        // Another path is a different checkout as far as Git knows.
         let mut other = service.watch_checkout(PathBuf::from("/checkout/sub"), identity());
         other.next().await.unwrap();
         assert_eq!(lookup.inspect_count(), 2);
@@ -944,7 +848,6 @@ mod tests {
         let lookup = FakeLookup::new(source("feature/status"), [Ok(Some(pull_request(90)))]);
         let service = service(lookup.clone(), Timing::default());
         let mut stalled = service.watch_checkout(PathBuf::from("/checkout"), identity());
-        // Start an inspection, then stop polling it partway through.
         assert!(futures::poll!(stalled.next()).is_pending());
 
         let mut live = service.watch_checkout(PathBuf::from("/checkout"), identity());
@@ -1124,8 +1027,6 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(lookup.resolve_count(), 1, "nobody watching: nothing asked");
 
-        // Stale by now: a later observer asks again (and the stale entry
-        // nobody watched is gone).
         let mut renewed = service.watch_checkout(PathBuf::from("/checkout"), identity());
         let renewed_status = renewed.next().await.unwrap();
         assert_eq!(renewed_status.change_request.unwrap().number, 91);
@@ -1159,7 +1060,6 @@ mod tests {
         let second = second.next().await.unwrap();
         assert_eq!(lookup.resolve_count(), 1);
         assert_eq!(second.change_request, first.change_request);
-        // Each is told as its own checkout.
         assert_eq!((first.checkout_id.as_str(), second.checkout_id.as_str()), ("checkout-1", "checkout-2"));
     }
 
@@ -1169,7 +1069,6 @@ mod tests {
         let service = service(lookup.clone(), fast_timing());
         let mut stream = service.watch_checkout(PathBuf::from("/checkout"), identity());
         assert_eq!(stream.next().await.unwrap().change_request, None);
-        // Many of the 10 ms no-PR TTLs later, still the one question.
         assert!(
             tokio::time::timeout(Duration::from_millis(80), stream.next())
                 .await
@@ -1190,7 +1089,6 @@ mod tests {
         assert!(stream.next().await.is_none());
     }
 
-    /// A checkout on disk: its git dir with HEAD on `branch` and a config.
     fn checkout_on_disk(branch: &str) -> (tempfile::TempDir, CheckoutIdentity) {
         let dir = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(dir.path()).unwrap();
@@ -1206,7 +1104,6 @@ mod tests {
         (dir, identity)
     }
 
-    /// Until the subscription's git dir watch is installed.
     async fn until_watched(service: &CheckoutChangeRequests) {
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
@@ -1228,10 +1125,6 @@ mod tests {
         .expect("the git dir's watch goes live");
     }
 
-    /// A checkout left alone runs no Git: it is inspected again when its
-    /// git files change (a branch checked out), not on a timer, however
-    /// short the poll interval, and not for files that don't decide the
-    /// answer (the index).
     #[tokio::test]
     async fn a_watched_checkout_runs_git_again_only_when_its_git_files_change() {
         let (_dir, identity) = checkout_on_disk("feature/one");
@@ -1250,7 +1143,6 @@ mod tests {
         let mut stream = service.watch_checkout(identity.root.clone(), identity);
         assert_eq!(stream.next().await.unwrap().branch, "feature/one");
         until_watched(&service).await;
-        // (The watch's own rescan as it went live settles first.)
         tokio::time::sleep(Duration::from_millis(200)).await;
 
         let inspected = lookup.inspect_count();
@@ -1287,8 +1179,6 @@ mod tests {
         assert_eq!(switched.change_request.unwrap().number, 2);
     }
 
-    /// A remote GitHub can't be asked about is asked nothing more until the
-    /// checkout's Git files change: no retry timer.
     #[tokio::test]
     async fn an_unsupported_repository_is_not_asked_again_on_a_timer() {
         let (_dir, identity) = checkout_on_disk("feature/one");
@@ -1297,14 +1187,12 @@ mod tests {
             [Err(ChangeRequestError::UnsupportedRepository)],
         );
         let timing = Timing {
-            // (A retry would come at the first backoff.)
             failure_initial_backoff: Duration::from_millis(10),
             failure_max_backoff: Duration::from_secs(60),
             ..fast_timing()
         };
         let service = service(lookup.clone(), timing);
         let mut stream = service.watch_checkout(identity.root.clone(), identity);
-        // (Nothing to emit: driven by a task of its own.)
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         tokio::spawn(async move {
             while let Some(status) = stream.next().await {

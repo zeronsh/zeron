@@ -1,19 +1,3 @@
-//! What the sidebar registry writes per streaming turn and per parked hour,
-//! measured through a real RegistryRoom on `wrangler dev`: a host engine runs
-//! a steerable turn that streams for a while and then parks (as Claude and
-//! Codex do), a second engine of the same user watches, and a raw socket
-//! records every row the room broadcasts.
-//!
-//! ```sh
-//! (cd edge && npx wrangler dev --port 27640 --var AUTH_MODE:dev)
-//! ZERON_EDGE_WS=ws://127.0.0.1:27640 rtk proxy cargo test -p zeron-engine \
-//!   --test registry_writes_live -- --ignored --nocapture
-//! ```
-//!
-//! `REGISTRY_TURN_SECS` (default 60) sets how long the turn streams and
-//! `REGISTRY_PARKED_SECS` (default 120) how long the parked session is
-//! watched afterwards.
-
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -40,8 +24,6 @@ const VIEWER: &str = "reg-viewer";
 const CHAT: &str = "chat-registry-writes";
 const PROMPT: &str = "stream for a while";
 
-/// A steerable harness the test feeds by hand: after Done its stream stays
-/// open, so the session parks the way a real persistent session does.
 struct FeedHarness {
     feed: tokio::sync::Mutex<Option<mpsc::UnboundedReceiver<AgentEvent>>>,
 }
@@ -142,8 +124,6 @@ fn secs(var: &str, default: u64) -> u64 {
     std::env::var(var).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
 }
 
-/// What the observer socket saw: broadcast batches, rows per kind, and
-/// which fields each row's write actually moved (by clock).
 #[derive(Default, Clone)]
 struct Tally {
     batches: u64,
@@ -155,9 +135,6 @@ struct Tally {
 struct Observed {
     known: HashMap<(String, String), Value>,
     tally: Tally,
-    /// When a reader last received a live (Working/AwaitingInput) session
-    /// row, and the longest it then went without a newer one: what a
-    /// shipped reader's 45 s staleness gate sees.
     live_since: Option<std::time::Instant>,
     longest_live_gap: Duration,
 }
@@ -217,9 +194,6 @@ async fn observe(url: String, observed: Arc<Mutex<Observed>>) {
     }
 }
 
-/// The room's head: the batches it applied. (Its other /stats counters live
-/// in memory and reset whenever the idle object is evicted, which `wrangler
-/// dev` does within seconds.)
 async fn seq(http: &str, org: &str, token: &str) -> u64 {
     let body: Value = reqwest::Client::new()
         .get(format!("{http}/registry/{org}/stats"))
@@ -233,9 +207,6 @@ async fn seq(http: &str, org: &str, token: &str) -> u64 {
     body["seq"].as_u64().unwrap_or(0)
 }
 
-/// Rows moved, by kind, and which fields moved. Each row moved costs the room
-/// two billed rows (the row and its seq index entry); before the room stopped
-/// storing per-push bookkeeping, a one-row push cost five.
 fn report(phase: &str, seconds: u64, from: u64, to: u64, before: &Tally, after: &Tally) {
     let diff = |a: &BTreeMap<String, u64>, b: &BTreeMap<String, u64>| -> BTreeMap<String, u64> {
         b.iter()
@@ -304,7 +275,6 @@ async fn registry_writes_per_turn_and_parked_minute() {
     let tally = || observed.lock().unwrap().tally.clone();
     let (s0, t0) = (seq(&http, &org, &token).await, tally());
 
-    // The turn: queued by a viewer, run by the host, streaming a delta a second.
     let handle = host.doc_host.open(CHAT).expect("open chat");
     handle
         .doc()
@@ -333,8 +303,6 @@ async fn registry_writes_per_turn_and_parked_minute() {
         assistant_message_id: "a-w".into(),
     })
     .unwrap();
-    // The first half streams; the second is a quiet stretch inside the turn
-    // (a long tool call), where only the liveness tick keeps the row fresh.
     let started = tokio::time::Instant::now();
     while started.elapsed() < Duration::from_secs(turn_secs / 2) {
         feed.send(AgentEvent::TextDelta { text: "more words. ".into() }).unwrap();
@@ -356,7 +324,6 @@ async fn registry_writes_per_turn_and_parked_minute() {
     tokio::time::sleep(Duration::from_secs(3)).await;
     let (s1, t1) = (seq(&http, &org, &token).await, tally());
 
-    // Parked: the turn is over, the runtime stays warm.
     tokio::time::sleep(Duration::from_secs(parked_secs)).await;
     let (s2, t2) = (seq(&http, &org, &token).await, tally());
 
@@ -365,8 +332,6 @@ async fn registry_writes_per_turn_and_parked_minute() {
     report("parked after the turn", parked_secs, s1, s2, &t1, &t2);
     let gap = observed.lock().unwrap().longest_live_gap;
     println!("longest a reader held a live session row without a newer one: {gap:?}");
-    // Shipped readers drop a live row at 45 s; restamps come at most 30 s
-    // apart, leaving the rest for delivery and clock skew.
     assert!(
         gap < Duration::from_secs(33),
         "a live session row went {gap:?} without a restamp"

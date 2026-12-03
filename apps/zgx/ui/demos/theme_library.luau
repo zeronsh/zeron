@@ -1,12 +1,6 @@
--- The gallery's Themes page: the palettes a window can wear (src/themes.rs;
--- here a few of Zeron's built in, a template's and an imported one, as
--- ui/themes_fixture_data.luau has them), each as a swatch of its surfaces,
--- inks, accent, tones and code colours. Settings → Themes lists every one.
-
 local ds = require("@ds")
 local data = require("@app/themes_fixture_data")
 
--- A colour of a palette's own (not a token: it's the palette's).
 local function own(color: string): any
 	return ui.raw(color, "the palette's own colour")
 end
@@ -42,7 +36,6 @@ local function swatch(p: any): Node
 	}
 end
 
--- One section's swatches, as the library changes (keyed by palette).
 local function grid(list: () -> { any }): Node
 	local items = ui.computed(list)
 	return ui.row {

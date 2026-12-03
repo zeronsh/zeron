@@ -1,13 +1,3 @@
-//! The pending-message queue: what happens to a message typed while the agent
-//! is busy, and how it eventually reaches the agent.
-//!
-//! The policy under test (`DocHost::drain_queue`):
-//! - idle agent → the queue drains immediately, in order;
-//! - busy agent that only takes input at a turn boundary → the queue HOLDS,
-//!   and flushes when the turn ends;
-//! - busy agent, including one that takes input mid-turn → held until turn end;
-//! - "send now" → interrupts whatever is running.
-
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -30,8 +20,6 @@ use zeron_proto::{
 
 const CHAT: &str = "chat-queue";
 
-/// A turn that does not end until the test says so, so "the agent is busy" is
-/// a state the test controls rather than races.
 struct HeldHarness {
     id: HarnessId,
     steering: SteeringMode,
@@ -39,8 +27,6 @@ struct HeldHarness {
     prompts: Arc<Mutex<Vec<String>>>,
     requests: Mutex<Vec<RunRequest>>,
     mailbox_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
-    /// Park the first turn on a question instead of just hanging, so the chat
-    /// sits in `AwaitingInput` rather than `Working`.
     asks: bool,
 }
 
@@ -107,8 +93,6 @@ impl Harness for HeldHarness {
         self.prompts.lock().unwrap().push(request.prompt.clone());
         self.requests.lock().unwrap().push(request.clone());
         let answer = self.asks.then(|| {
-            // Only the engine can mint a request id it will honour, so the
-            // question has to go through controls rather than the stream.
             (controls.request_input)(vec![UserInputQuestion {
                 note: None,
                 id: "q1".into(),
@@ -161,8 +145,6 @@ impl Harness for HeldHarness {
             done
         })
         .flatten();
-        // A live question owns its receiver until the run finishes. Dropping it
-        // now explicitly cancels the engine-owned input lifecycle.
         Ok(started
             .chain(gated)
             .inspect(move |_| {
@@ -241,7 +223,6 @@ async fn setup(steering: SteeringMode) -> (EngineCore, Arc<HeldHarness>, Arc<Mut
     setup_with(HeldHarness::new(steering)).await
 }
 
-/// [`setup`] with a harness whose turn parks on a question.
 async fn setup_asking(
     steering: SteeringMode,
 ) -> (EngineCore, Arc<HeldHarness>, Arc<Mutex<Vec<String>>>) {
@@ -252,8 +233,6 @@ async fn setup_with(
     built: (Arc<HeldHarness>, Arc<Mutex<Vec<String>>>),
 ) -> (EngineCore, Arc<HeldHarness>, Arc<Mutex<Vec<String>>>) {
     let tmp = tempfile::tempdir().unwrap();
-    // Leak the tempdir guard: the engine outlives this helper and the test only
-    // cares that the path is unique per run.
     let path = tmp.keep();
     let (harness, prompts) = built;
     let core = assemble_at(&path.join("data"), harness.clone());
@@ -266,9 +245,6 @@ fn assemble_at(path: &std::path::Path, harness: Arc<HeldHarness>) -> EngineCore 
     registry.register(harness);
     let core = EngineCore::assemble(path, Arc::new(registry), HarnessId::Mock, None)
         .expect("engine core assembles");
-    // As the engine's own boot says (deferred.rs): this one serves no IPC
-    // port. Left unsaid, a turn revived on boot waits out
-    // `ipc_port_ready`'s whole limit for a port never coming.
     core.sessions.set_no_ipc_port();
     core
 }
@@ -286,14 +262,11 @@ async fn create_chat(core: &EngineCore) {
         )
         .await
         .expect("createChat");
-    // Pre-title so the auto-titler never dispatches a harness request of its own.
     core.workspace
         .rename_chat(CHAT, "Pre-titled")
         .expect("rename chat");
 }
 
-/// Nothing is running, so a queued message is just a message: it goes out at
-/// once, and the queue is empty again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn queue_drains_immediately_when_the_agent_is_idle() {
     let (core, harness, prompts) = setup(SteeringMode::TurnBoundary).await;
@@ -319,14 +292,10 @@ async fn queue_drains_immediately_when_the_agent_is_idle() {
     core.shutdown().await;
 }
 
-/// A turn-boundary agent cannot take a message mid-turn, so the queue holds it —
-/// visible, editable — and sends it when the turn ends. This is the case the
-/// composer's steering warning is about.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn queue_holds_during_a_turn_and_flushes_in_order_at_its_end() {
     let (core, harness, prompts) = setup(SteeringMode::TurnBoundary).await;
 
-    // Start a turn and let it hang.
     core.doc_host
         .queue_message(CHAT, "opening", Vec::new())
         .expect("queue opening");
@@ -345,12 +314,10 @@ async fn queue_holds_during_a_turn_and_flushes_in_order_at_its_end() {
         .queue_message(CHAT, "third", Vec::new())
         .expect("queue third");
 
-    // Both must still be sitting there: the agent is busy and cannot be steered.
     tokio::time::sleep(Duration::from_millis(150)).await;
     assert_eq!(queue_texts(&core), vec!["second", "third"]);
     assert!(!prompts.lock().unwrap().iter().any(|p| p == "second"));
 
-    // Turn ends → the queue flushes, head first.
     let _ = harness.finish.send(());
     wait_for(
         || prompts.lock().unwrap().iter().any(|p| p == "second"),
@@ -394,10 +361,6 @@ async fn queue_holds_during_a_turn_and_flushes_in_order_at_its_end() {
     core.shutdown().await;
 }
 
-/// Quitting the host must neither release the queue through the interrupt's
-/// Idle transition nor release it when the persisted document is reopened.
-/// An explicit queue action remains the thaw gesture. (The turn the shutdown
-/// cut off is picked back up on its own; the queue behind it is not.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn restart_restores_the_queue_frozen_until_an_explicit_send() {
     let tmp = tempfile::tempdir().unwrap();
@@ -436,8 +399,6 @@ async fn restart_restores_the_queue_frozen_until_an_explicit_send() {
 
     let (after_harness, after_prompts) = HeldHarness::new(SteeringMode::TurnBoundary);
     let after = assemble_at(&data_dir, after_harness);
-    // Materializing the persisted chat starts its background drain task. Give
-    // that task time to prove the restored row stays frozen.
     assert_eq!(queue_texts(&after), vec!["after restart"]);
     wait_for(
         || after_prompts.lock().unwrap().iter().any(|p| p == "opening"),
@@ -477,9 +438,6 @@ async fn restart_restores_the_queue_frozen_until_an_explicit_send() {
     after.shutdown().await;
 }
 
-/// Cancel is not a normal turn boundary: it freezes the visible queue instead
-/// of immediately promoting its head into a new inference. The freeze survives
-/// incidental queue edits and is lifted by an explicit send action.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cancelling_a_turn_freezes_the_queue_until_an_explicit_send() {
     let (core, harness, prompts) = setup(SteeringMode::TurnBoundary).await;
@@ -548,11 +506,6 @@ async fn cancelling_a_turn_freezes_the_queue_until_an_explicit_send() {
     core.shutdown().await;
 }
 
-/// Explicit steering uses the live mailbox even for turn-boundary providers.
-/// Normal typed messages still wait in the editable queue.
-/// A turn-boundary agent reads a steer only after its turn ends. Until then
-/// the steer waits visibly in the queue — not in the transcript above the
-/// reply still streaming for the previous message — and the runtime lives on.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_steer_command_for_a_turn_boundary_agent_waits_in_the_queue_for_the_turn_end() {
     let (core, harness, prompts) = setup(SteeringMode::TurnBoundary).await;
@@ -608,10 +561,6 @@ async fn a_steer_command_for_a_turn_boundary_agent_waits_in_the_queue_for_the_tu
     core.shutdown().await;
 }
 
-/// A message sent mid-turn to an agent that reads input only between turns
-/// waits in the queue; a Stop leaves it there, paused with the person's own
-/// rows — never moved into the transcript unrun, where nothing would answer
-/// it — and Send now sends it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stop_keeps_a_message_sent_mid_turn_in_the_queue() {
     let (core, harness, prompts) = setup(SteeringMode::TurnBoundary).await;
@@ -669,7 +618,6 @@ async fn a_stop_keeps_a_message_sent_mid_turn_in_the_queue() {
     core.shutdown().await;
 }
 
-/// A full mailbox must apply backpressure, never kill the healthy runtime.
 #[tokio::test]
 async fn saturated_steering_mailbox_waits_without_restarting_or_losing_messages() {
     let (core, harness, prompts) = setup(SteeringMode::StepBoundary).await;
@@ -713,7 +661,6 @@ async fn saturated_steering_mailbox_waits_without_restarting_or_losing_messages(
     core.shutdown().await;
 }
 
-/// Backpressure must not block the separate control path used to stop a stuck agent.
 #[tokio::test]
 async fn interrupt_bypasses_a_saturated_prompt_command_drain() {
     let (core, harness, prompts) = setup(SteeringMode::StepBoundary).await;
@@ -758,8 +705,6 @@ async fn interrupt_bypasses_a_saturated_prompt_command_drain() {
     core.shutdown().await;
 }
 
-/// Remote sync can land a whole batch before the host gets a chance to drain.
-/// Every steer is a user message, including those preceding a newer steer.
 #[tokio::test]
 async fn batched_remote_steers_preserve_every_message_in_order_exactly_once() {
     let (core, harness, prompts) = setup(SteeringMode::TurnBoundary).await;
@@ -773,7 +718,6 @@ async fn batched_remote_steers_preserve_every_message_in_order_exactly_once() {
         .unwrap()
         .as_millis() as i64;
     let expected: Vec<_> = (0..100).map(|i| format!("remote message {i}")).collect();
-    // No await: all entries are visible together, as with a remote document import.
     for (i, prompt) in expected.iter().enumerate() {
         handle
             .doc()
@@ -794,8 +738,6 @@ async fn batched_remote_steers_preserve_every_message_in_order_exactly_once() {
     }
     core.doc_host.drain_commands(&handle).await;
     core.doc_host.drain_commands(&handle).await;
-    // Mid-turn, the whole burst waits in order in the queue: nothing reached
-    // the transcript or the agent, and the runtime was not restarted.
     assert_eq!(queue_texts(&core), expected);
     assert_eq!(user_messages(&core), vec!["opening".to_owned()]);
     assert_eq!(prompts.lock().unwrap().len(), 1);
@@ -812,7 +754,6 @@ async fn batched_remote_steers_preserve_every_message_in_order_exactly_once() {
             .iter()
             .all(|c| c.status == zeron_doc::SessionCommandStatus::Applied)
     );
-    // Each turn end releases exactly the next one.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
     while prompts.lock().unwrap().len() < expected.len() + 1 {
         assert!(
@@ -835,7 +776,6 @@ async fn batched_remote_steers_preserve_every_message_in_order_exactly_once() {
     core.shutdown().await;
 }
 
-/// Even agents that support mid-turn input deliver queue rows one turn at a time.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn queued_text_waits_for_a_steerable_turn_even_with_legacy_policy() {
     let (core, harness, prompts) = setup(SteeringMode::StepBoundary).await;
@@ -848,7 +788,6 @@ async fn queued_text_waits_for_a_steerable_turn_even_with_legacy_policy() {
     )
     .await;
 
-    // Omitted and explicitly false policies from old clients must both wait.
     core.doc_host
         .queue_message(CHAT, "first queued", Vec::new())
         .unwrap();
@@ -878,8 +817,6 @@ async fn queued_text_waits_for_a_steerable_turn_even_with_legacy_policy() {
     core.shutdown().await;
 }
 
-/// The legacy explicit-steer RPC remains compatible with older clients;
-/// current clients offer only Send now.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn held_policy_keeps_a_steerable_message_visible_until_steer_now() {
     let (core, harness, prompts) = setup(SteeringMode::StepBoundary).await;
@@ -929,8 +866,6 @@ async fn held_policy_keeps_a_steerable_message_visible_until_steer_now() {
     core.shutdown().await;
 }
 
-/// Send next on a turn-boundary agent: the row jumps ahead of ordinary rows
-/// and goes out the moment the current turn ends, not into the transcript now.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn steer_now_sends_a_turn_boundary_row_next() {
     let (core, harness, prompts) = setup(SteeringMode::TurnBoundary).await;
@@ -979,9 +914,6 @@ async fn steer_now_sends_a_turn_boundary_row_next() {
     core.shutdown().await;
 }
 
-/// A provider's queue action remains `Steer` even if the active turn finishes
-/// before the click lands. With nothing left to interrupt, the selected row
-/// becomes the next turn and unpauses normal queue draining.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn steer_now_starts_the_next_turn_when_the_previous_turn_is_already_idle() {
     let (core, harness, prompts) = setup(SteeringMode::StepBoundary).await;
@@ -1041,8 +973,6 @@ async fn steer_now_starts_the_next_turn_when_the_previous_turn_is_already_idle()
     core.shutdown().await;
 }
 
-/// Attachments never steer: the steer path carries a prompt and nothing else,
-/// so a message with files waits for a turn that can inline them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_message_with_attachments_holds_even_for_a_steerable_agent() {
     let (core, harness, prompts) = setup(SteeringMode::StepBoundary).await;
@@ -1093,8 +1023,6 @@ async fn a_message_with_attachments_holds_even_for_a_steerable_agent() {
     core.shutdown().await;
 }
 
-/// "Send now" interrupts the running turn and sends that one message, leaving
-/// the rest queued. The UI selects this action for providers that cannot steer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn send_now_interrupts_the_running_turn() {
     let (core, harness, prompts) = setup(SteeringMode::TurnBoundary).await;
@@ -1134,7 +1062,6 @@ async fn send_now_interrupts_the_running_turn() {
         "the rest of the queue is untouched"
     );
 
-    // A row someone else already took is not an error, just `false`.
     assert!(
         !core
             .doc_host
@@ -1147,7 +1074,6 @@ async fn send_now_interrupts_the_running_turn() {
     core.shutdown().await;
 }
 
-/// Editing a queued message to nothing is the delete gesture.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn editing_a_queued_message_to_empty_removes_it() {
     let (core, harness, prompts) = setup(SteeringMode::TurnBoundary).await;
@@ -1186,9 +1112,6 @@ async fn editing_a_queued_message_to_empty_removes_it() {
     core.shutdown().await;
 }
 
-/// A positive removal acknowledgement is stronger than a local CRDT delete:
-/// the host has serialized it against automatic drain, so ending the current
-/// turn cannot materialize the cancelled row in the transcript afterwards.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn acknowledged_removal_cannot_materialize_after_turn_end() {
     let (core, harness, prompts) = setup(SteeringMode::TurnBoundary).await;
@@ -1230,7 +1153,6 @@ async fn acknowledged_removal_cannot_materialize_after_turn_end() {
     core.shutdown().await;
 }
 
-/// Reordering, over the RPC surface the UIs actually call.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn queue_rpc_reorders_and_streams() {
     let (core, harness, prompts) = setup(SteeringMode::TurnBoundary).await;
@@ -1306,8 +1228,6 @@ async fn queue_rpc_reorders_and_streams() {
     core.shutdown().await;
 }
 
-/// Even a malformed or version-skewed UI must not make a non-host engine take
-/// a shared queue row and start the chat on the wrong machine.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explicit_queue_delivery_is_rejected_off_host_without_taking_the_row() {
     let (core, harness, _prompts) = setup(SteeringMode::StepBoundary).await;
@@ -1346,12 +1266,6 @@ async fn explicit_queue_delivery_is_rejected_off_host_without_taking_the_row() {
     core.shutdown().await;
 }
 
-/// The regression the review caught: `drain_queue` runs from both the
-/// doc-change task and the turn-end status watcher, and there is nothing about
-/// those two callers that keeps them apart. Driven concurrently against an idle
-/// agent, an unserialized drain has both take a different head across the
-/// `dispatch` await and both send — the queue empties in one go, which is the
-/// "looks sent" failure the whole feature exists to prevent.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_drains_release_one_message() {
     let (core, harness, prompts) = setup(SteeringMode::TurnBoundary).await;
@@ -1374,7 +1288,6 @@ async fn concurrent_drains_release_one_message() {
         "the released message to reach the agent",
     )
     .await;
-    // Long enough for a second escapee to show up if the drains interleaved.
     tokio::time::sleep(Duration::from_millis(150)).await;
     assert_eq!(
         queue_texts(&core),
@@ -1391,9 +1304,6 @@ async fn concurrent_drains_release_one_message() {
     core.shutdown().await;
 }
 
-/// An agent parked on a question still owns the turn. The composer queues on
-/// that state, so the drain has to hold there too — reading `AwaitingInput` as
-/// idle sends the follow-up as a fresh turn and abandons the question.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_message_holds_while_the_agent_waits_on_a_question() {
     let (core, harness, prompts) = setup_asking(SteeringMode::TurnBoundary).await;
@@ -1435,8 +1345,6 @@ async fn a_message_holds_while_the_agent_waits_on_a_question() {
     core.shutdown().await;
 }
 
-/// Core regression: once BeginEdit wins the same lock as the drain, ending the
-/// current turn cannot promote the row until the lease is explicitly resolved.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_acquired_edit_blocks_turn_end_and_commit_sends_the_new_text() {
     let (core, harness, prompts) = setup(SteeringMode::TurnBoundary).await;
@@ -1501,12 +1409,6 @@ async fn an_acquired_edit_blocks_turn_end_and_commit_sends_the_new_text() {
     core.shutdown().await;
 }
 
-/// 2026-11-11, work-laptop: the person tapped Edit on a queued message on
-/// the Mac hosting the chat and was told it was "being edited on another
-/// device". The lease was their own: the same window asking again (its
-/// Acquired reply lost to a dropped app socket, or the chat reopened) must
-/// take its lease over. Any other editor, even on the same device, is still
-/// locked out until the lease ends.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_same_editor_asking_again_takes_its_own_lease_over() {
     let (core, harness, prompts) = setup(SteeringMode::TurnBoundary).await;
@@ -1549,7 +1451,6 @@ async fn the_same_editor_asking_again_takes_its_own_lease_over() {
     assert_ne!(first, second, "a fresh lease generation");
     assert_eq!(text, "mine");
 
-    // Another window on the same device, and another device, stay locked.
     for (device, instance) in [("laptop", "window-2"), ("phone", "window-1")] {
         let outcome = core
             .doc_host
@@ -1604,8 +1505,6 @@ async fn only_one_editor_wins_and_an_expired_edit_requires_review() {
         1
     );
 
-    // Force the persisted deadline into the past; turn-end must convert it to
-    // ReviewRequired, never treat expiry as permission to send.
     let row = core
         .doc_host
         .open(CHAT)
@@ -1710,7 +1609,6 @@ async fn protected_edit_rpc_round_trips_its_camel_case_protocol() {
         .await
         .expect("finish edit rpc");
     assert_eq!(finish["outcome"], "committed");
-    // The current turn is still live, so the revised row remains queued.
     assert_eq!(queue_texts(&core), vec!["rpc revised"]);
 
     let _ = harness.finish.send(());
@@ -1883,8 +1781,6 @@ async fn queued_turn_uses_current_config_at_turn_end_and_send_now() {
     }
 }
 
-/// Normal queued turns each publish a completion; Send now's interrupted
-/// predecessor does not. The replacement's own completion must still arrive.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn queue_completion_markers_distinguish_normal_turns_from_interrupts() {
     for send_now in [false, true] {
@@ -1925,9 +1821,6 @@ async fn queue_completion_markers_distinguish_normal_turns_from_interrupts() {
     }
 }
 
-/// A pending agent update holds back only that agent's next turn. The single
-/// turn-end flush watcher drains chats one after another, so it must keep
-/// releasing held queues for chats on every other agent meanwhile.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pending_update_does_not_stall_another_chats_queue_flush() {
     const OTHER: &str = "chat-queue-other";
@@ -1978,7 +1871,6 @@ async fn pending_update_does_not_stall_another_chats_queue_flush() {
             .expect("queue follow-up");
     }
 
-    // Another Claude run keeps the accepted update waiting for idle.
     let other_claude_run = registry.execution_lease(HarnessId::ClaudeCode).await;
     registry.begin_update(HarnessId::ClaudeCode);
     let writer = tokio::spawn({
@@ -1986,8 +1878,6 @@ async fn pending_update_does_not_stall_another_chats_queue_flush() {
         async move { registry.update_lease(HarnessId::ClaudeCode).await }
     });
 
-    // Claude's turn ends first, so the watcher dispatches its held row before
-    // it reaches the Codex chat.
     let _ = updating.finish.send(());
     wait_for(
         || {
@@ -2032,8 +1922,6 @@ async fn pending_update_does_not_stall_another_chats_queue_flush() {
     core.shutdown().await;
 }
 
-/// Send a Run the way the composer does before its busy state lands (or any
-/// remote client): same runtime config as the live turn, new text.
 fn run_like_the_live_turn(core: &EngineCore, message_id: &str, prompt: &str) {
     let mut request = core
         .sessions
@@ -2051,9 +1939,6 @@ fn run_like_the_live_turn(core: &EngineCore, message_id: &str, prompt: &str) {
         .expect("queue run command");
 }
 
-/// A plain send while a turn-boundary agent works waits in the queue, so its
-/// reply lands directly under it instead of every message stacking above
-/// every reply.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_send_during_a_turn_boundary_turn_waits_for_the_turn_end() {
     let (core, harness, prompts) = setup(SteeringMode::TurnBoundary).await;
@@ -2099,10 +1984,6 @@ async fn a_send_during_a_turn_boundary_turn_waits_for_the_turn_end() {
     core.shutdown().await;
 }
 
-/// Two messages sent while the host was away (a Cloud machine asleep): by the
-/// time the second is read, the first has just started a turn. The sender never
-/// saw that turn, so the second waits for it and is a turn of its own, rather
-/// than a steer that cut the first off with an empty reply.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_send_issued_before_the_running_turn_started_is_the_next_turn_not_a_steer() {
     let (core, harness, prompts) = setup(SteeringMode::StepBoundary).await;
@@ -2118,7 +1999,6 @@ async fn a_send_issued_before_the_running_turn_started_is_the_next_turn_not_a_st
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
 
-    // Both sent a minute ago, two seconds apart, while the host was away.
     let sent = |id: &str, prompt: &str, ago_ms: i64| {
         let mut request = template.clone();
         request.prompt = prompt.into();
@@ -2170,7 +2050,6 @@ async fn a_send_issued_before_the_running_turn_started_is_the_next_turn_not_a_st
     core.shutdown().await;
 }
 
-/// An agent that reads input mid-turn still gets a plain send immediately.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_send_during_a_mid_turn_steerable_turn_steers_it_immediately() {
     let (core, harness, prompts) = setup(SteeringMode::StepBoundary).await;
@@ -2192,23 +2071,13 @@ async fn a_send_during_a_mid_turn_steerable_turn_steers_it_immediately() {
     core.shutdown().await;
 }
 
-/// A send reaches the agent while the open chat's transcript publish is
-/// still going: the publish runs beside the drains, never before them (a
-/// long chat's whole transcript read per change, before the drain, was V3
-/// Release's "sending…"). The publish is held where it hands the transcript
-/// to its watchers (a held read of the watch holds its `send_replace`), so
-/// the test needs no clock: with the publish before the drain, the send
-/// can't reach the agent until the hold ends.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_send_reaches_the_agent_while_the_open_chats_publish_is_held() {
     let (core, harness, prompts) = setup(SteeringMode::TurnBoundary).await;
     let handle = core.doc_host.open(CHAT).unwrap();
-    // Watched, as the app watches the open chat.
     let watch = handle.watch_messages();
     {
         let held = watch.borrow();
-        // (Off this thread: anything on the send's own path that published
-        // would wait on `held` and must fail the wait below, not hang here.)
         let doc_host = core.doc_host.clone();
         let queued = tokio::task::spawn_blocking(move || {
             doc_host.queue_message(CHAT, "sent while publishing", Vec::new())
@@ -2221,8 +2090,6 @@ async fn a_send_reaches_the_agent_while_the_open_chats_publish_is_held() {
         drop(held);
         queued.await.unwrap().expect("queue message");
     }
-    // Released, publishing goes on: the watcher sees the send (in the
-    // publish after the held one, which read the chat before the drain).
     wait_for(
         || {
             watch.borrow().entries.iter().any(|e| {
@@ -2307,9 +2174,6 @@ fn antigravity_config() -> zeron_proto::ChatConfig {
     }
 }
 
-/// Regression: picking a new provider while a turn is running and queuing a
-/// message must run that queued message on the new provider at turn end,
-/// update the chat's saved config, and write the provider-switch seam.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn queued_provider_switch_drains_onto_new_provider_with_switch_seam() {
     let (core, codex, codex_prompts, ag, ag_prompts) = setup_two_providers().await;
@@ -2323,7 +2187,6 @@ async fn queued_provider_switch_drains_onto_new_provider_with_switch_seam() {
     )
     .await;
 
-    // While Codex is still running, queue a message targeting Antigravity.
     let switched_id = core
         .doc_host
         .queue_message_with_config(
@@ -2337,7 +2200,6 @@ async fn queued_provider_switch_drains_onto_new_provider_with_switch_seam() {
         .expect("queue switched message");
     assert_eq!(queue_texts(&core), vec!["try neon next"]);
 
-    // Finish Codex's turn: drain_queue must dispatch the queued message on Antigravity.
     let _ = codex.finish.send(());
     wait_for(
         || ag_prompts.lock().unwrap().iter().any(|p| p.contains("try neon next")),
@@ -2373,8 +2235,6 @@ async fn queued_provider_switch_drains_onto_new_provider_with_switch_seam() {
     core.shutdown().await;
 }
 
-/// Clicking "Send now" on a queued message that targets another provider
-/// interrupts the running turn, switches providers, and writes the seam.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn send_queued_now_with_provider_switch_interrupts_and_switches() {
     let (core, codex, codex_prompts, ag, ag_prompts) = setup_two_providers().await;
@@ -2458,9 +2318,6 @@ async fn send_queued_now_with_provider_switch_interrupts_and_switches() {
     core.shutdown().await;
 }
 
-/// Defense in depth: even if a client calls SteerQueuedMessageNow on a queued
-/// row that targets a different provider, the host must never steer it into
-/// the running turn of the old provider — it waits for turn end and switches.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn steer_queued_now_with_provider_switch_never_steers_into_old_provider() {
     let (core, codex, codex_prompts, ag, ag_prompts) = setup_two_providers().await;
@@ -2492,7 +2349,6 @@ async fn steer_queued_now_with_provider_switch_never_steers_into_old_provider() 
             .await
             .expect("steer_queued_now")
     );
-    // Still queued while Codex runs; Codex must NOT have received it.
     tokio::time::sleep(Duration::from_millis(80)).await;
     assert_eq!(
         codex_prompts.lock().unwrap().as_slice(),
@@ -2500,7 +2356,6 @@ async fn steer_queued_now_with_provider_switch_never_steers_into_old_provider() 
     );
     assert_eq!(queue_texts(&core), vec!["do not feed codex"]);
 
-    // Once Codex finishes, it drains onto Antigravity with the switch seam.
     let _ = codex.finish.send(());
     wait_for(
         || ag_prompts.lock().unwrap().iter().any(|p| p.contains("do not feed codex")),

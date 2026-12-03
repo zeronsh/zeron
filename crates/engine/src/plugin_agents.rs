@@ -1,18 +1,3 @@
-//! The engine as plugins' agent ops reach it (`plugins::agents::AgentHost`):
-//! the same calls Settings and the composer make, on this device.
-//!
-//! - Accounts: `AgentAccounts::list` / `activate`, as `ListAgentAccounts` and
-//!   `ActivateAgentAccount` answer (a switch retires the voice session
-//!   first, as that method does).
-//! - Models: the harness's catalog, as `ListModels` lists it.
-//! - A chat's model: `WorkspaceHost::set_chat_config`, as `Mutate
-//!   setChatConfig` writes it for a change that keeps the chat's provider.
-//! - A message (`messages.send`): `QueueCommand run` / `steer`, or a
-//!   `QueueMessage` row held for the turn's end, into this device's copy of
-//!   the chat, as the composer sends (its host, here or elsewhere, takes it
-//!   as it takes the composer's); a new chat as `Mutate createChat` makes
-//!   one; an answer as `respond_to_input` queues it.
-
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -32,10 +17,7 @@ pub struct EngineAgentHost {
     pub data_dir: PathBuf,
     pub workspace: WorkspaceHost,
     pub sessions: SessionsEngine,
-    /// Each chat's doc here: commands and queued rows go in as the
-    /// composer's do.
     pub doc_host: crate::DocHost,
-    /// What a new chat runs when a plugin names no harness.
     pub default_harness: HarnessId,
 }
 
@@ -78,7 +60,6 @@ impl AgentHost for EngineAgentHost {
     }
 
     fn status(&self, chat: &str) -> Option<SessionStatus> {
-        // This device's own, else the row its host mirrors to the workspace.
         let here = self.sessions.watch_sessions().borrow().iter().find(|s| s.chat_id == chat).map(|s| s.status);
         here.or_else(|| {
             self.workspace
@@ -93,7 +74,6 @@ impl AgentHost for EngineAgentHost {
     fn deliver(&self, chat: &str, text: &str, attachments: Vec<String>, how: Delivery) -> Result<String, String> {
         let failed = |e: crate::EngineError| e.to_string();
         match how {
-            // (As the composer's `QueueMessage`: held for the turn's end.)
             Delivery::Queue => self.doc_host.queue_message_with_behavior(chat, text, attachments, true).map_err(failed),
             Delivery::Steer => {
                 if !attachments.is_empty() {
@@ -105,7 +85,6 @@ impl AgentHost for EngineAgentHost {
                 Ok(id)
             }
             Delivery::Run => {
-                // The chat's own config, as the composer runs it.
                 let mut request = self
                     .doc_host
                     .request_from_chat_row(chat, text)

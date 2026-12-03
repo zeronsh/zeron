@@ -1,7 +1,3 @@
-/* ============================================================================
-   Shared Controls & Buttons
-   ============================================================================ */
-
 .btn {
   display: inline-flex;
   align-items: center;
@@ -121,10 +117,6 @@
   letter-spacing: 0.04em;
   line-height: 1.4;
 }
-
-/* ============================================================================
-   Auth Gate (Sign-in & Access Denied)
-   ============================================================================ */
 
 .auth-shell {
   min-height: 100%;
@@ -249,10 +241,6 @@
   line-height: 1.5;
 }
 
-/* ============================================================================
-   Expandable Multi-Page App Shell (Inset Lifted Window Architecture)
-   ============================================================================ */
-
 .app-shell {
   height: 100vh;
   width: 100vw;
@@ -346,7 +334,6 @@
   color: var(--ink);
 }
 
-/* Command Menu Trigger in Rail */
 .rail-search-wrap {
   flex-shrink: 0;
 }
@@ -406,7 +393,6 @@
   color: var(--ink);
 }
 
-/* Primary & Contextual Sub-navigation */
 .rail-nav {
   flex: 1;
   min-height: 0;
@@ -508,7 +494,6 @@
   color: var(--ink-2);
 }
 
-/* Indented contextual sub-views under active page */
 .rail-subnav {
   margin: 2px 0 4px 15px;
   padding-left: 10px;
@@ -549,7 +534,6 @@
   color: var(--ink-2);
 }
 
-/* Anchored Bottom Account Row — Clean Ghost Button, Single Borderless Circular Avatar */
 .rail-footer {
   flex-shrink: 0;
   padding-top: 8px;
@@ -625,7 +609,6 @@
   flex-shrink: 0;
 }
 
-/* Main Inset Lifted Window Surface */
 .page-frame {
   flex: 1;
   min-width: 0;
@@ -647,7 +630,6 @@
   overflow: hidden;
 }
 
-/* Notice banner (DB not configured) */
 .system-banner {
   display: flex;
   align-items: center;
@@ -673,7 +655,6 @@
   display: none;
 }
 
-/* Status & Severity Dots */
 .dot {
   width: 6px;
   height: 6px;
@@ -705,10 +686,6 @@
   background: transparent;
   border: 1px solid var(--ink-3);
 }
-
-/* ============================================================================
-   Errors Page: Header, Open Typographic Overview, Single-Row Filter Bar
-   ============================================================================ */
 
 .errors-page {
   flex: 1;
@@ -780,7 +757,6 @@
   margin: 0 3px;
 }
 
-/* Open Typographic Overview Band (zero boxes / Excel borders) */
 .overview-band {
   flex-shrink: 0;
   display: flex;
@@ -847,7 +823,6 @@
   color: var(--danger);
 }
 
-/* Borderless Inline Activity Histogram */
 .activity-chart {
   flex: 1;
   max-width: 440px;
@@ -905,7 +880,6 @@
   fill: var(--ink);
 }
 
-/* Single-Row Filter & Search Bar */
 .filter-bar {
   flex-shrink: 0;
   display: flex;
@@ -1076,10 +1050,6 @@
   font-size: 12px;
 }
 
-/* ============================================================================
-   Adaptive Errors Body (Full-Width Ledger <-> Resizable Split Inspector)
-   ============================================================================ */
-
 .errors-body {
   flex: 1;
   min-height: 0;
@@ -1122,10 +1092,6 @@
   outline: none;
 }
 
-/* ============================================================================
-   Issue Ledger (Full-Width Table-like Rows + Compact Split Mode + Empty State)
-   ============================================================================ */
-
 .ledger-pane {
   flex: 1;
   display: flex;
@@ -1164,7 +1130,6 @@
   flex-direction: column;
 }
 
-/* Serene Centered Empty State */
 .empty-state {
   flex: 1;
   display: flex;
@@ -1211,7 +1176,6 @@
   gap: 8px;
 }
 
-/* Issue Rows */
 .issue-row {
   position: relative;
   width: 100%;
@@ -1240,7 +1204,6 @@
   background: var(--accent);
 }
 
-/* Wide Mode (Full-Width Scannable Ledger) */
 .issue-row-wide {
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(190px, 280px) 76px 72px 92px;
@@ -1280,7 +1243,6 @@
   text-align: right;
 }
 
-/* Compact Mode (Split Workbench Left Pane) */
 .issue-row-compact {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
@@ -1418,10 +1380,6 @@
   align-items: center;
   gap: 6px;
 }
-
-/* ============================================================================
-   Right Split Pane: Issue Inspector
-   ============================================================================ */
 
 .inspector-pane {
   display: flex;
@@ -1580,7 +1538,6 @@
   font-variant-numeric: tabular-nums;
 }
 
-/* Tabs inside Inspector */
 .inspector-tabs {
   flex: 1;
   min-height: 0;
@@ -1660,7 +1617,6 @@
   display: none;
 }
 
-/* Section blocks inside Inspector Panels */
 .detail-section {
   margin-bottom: 20px;
 }
@@ -1698,7 +1654,6 @@
   word-break: break-word;
 }
 
-/* Stack Frames */
 .stack-box {
   border: 1px solid var(--border);
   border-radius: var(--radius-md);
@@ -1784,7 +1739,6 @@
   justify-content: space-between;
 }
 
-/* Operator Notes */
 .notes-textarea {
   width: 100%;
   min-height: 76px;
@@ -1817,7 +1771,6 @@
   color: var(--ink-3);
 }
 
-/* Breadcrumbs Table */
 .crumb-list {
   border: 1px solid var(--border);
   border-radius: var(--radius-md);
@@ -1860,7 +1813,6 @@
   word-break: break-word;
 }
 
-/* Key-Value Context Grid */
 .kv-table {
   border: 1px solid var(--border);
   border-radius: var(--radius-md);
@@ -1892,7 +1844,6 @@
   word-break: break-all;
 }
 
-/* Impact: Affected Users & Breakdowns */
 .users-table {
   width: 100%;
   border-collapse: collapse;
@@ -2014,10 +1965,6 @@
   background: rgba(237, 237, 239, 0.45);
 }
 
-/* ============================================================================
-   @ui-sdk/solid Segmented Control
-   ============================================================================ */
-
 [data-slot="segmented-control"] {
   position: relative;
   display: inline-flex;
@@ -2079,10 +2026,6 @@
 [data-slot="segmented-control-item"][data-checked] {
   color: var(--ink);
 }
-
-/* ============================================================================
-   @ui-sdk/solid Select
-   ============================================================================ */
 
 [data-slot="select-trigger"] {
   display: inline-flex;
@@ -2160,10 +2103,6 @@
   color: var(--ink);
   font-weight: 500;
 }
-
-/* ============================================================================
-   @ui-sdk/solid Menu
-   ============================================================================ */
 
 [data-slot="menu-content"] {
   min-width: 210px;
@@ -2245,10 +2184,6 @@
   word-break: break-all;
 }
 
-/* ============================================================================
-   @ui-sdk/solid Dialog, Command Palette, Shortcuts & Test Event Modals
-   ============================================================================ */
-
 [data-slot="dialog-backdrop"],
 [data-slot="alert-dialog-backdrop"] {
   position: fixed;
@@ -2263,7 +2198,6 @@
   opacity: 0;
 }
 
-/* Command Palette Dialog */
 [data-slot="dialog-content"].cmd-dialog {
   position: fixed;
   top: 14vh;
@@ -2320,7 +2254,6 @@
   padding: 6px;
 }
 
-/* CRITICAL FIX: @ui-sdk/solid keeps CommandEmpty mounted for aria-live; hide unless [data-empty] */
 [data-slot="command-empty"] {
   display: none;
 }
@@ -2414,7 +2347,6 @@
   gap: 4px;
 }
 
-/* Keyboard Shortcuts & Test Event Dialogs */
 [data-slot="dialog-content"].shortcuts-dialog,
 [data-slot="dialog-content"].test-event-dialog {
   position: fixed;
@@ -2524,10 +2456,6 @@
   justify-content: flex-end;
 }
 
-/* ============================================================================
-   @ui-sdk/solid AlertDialog
-   ============================================================================ */
-
 [data-slot="alert-dialog-content"] {
   position: fixed;
   top: 50%;
@@ -2579,10 +2507,6 @@
   color: var(--danger);
 }
 
-/* ============================================================================
-   @ui-sdk/solid Tooltip
-   ============================================================================ */
-
 [data-slot="tooltip-content"] {
   padding: 4px 8px;
   border-radius: var(--radius-xs);
@@ -2608,10 +2532,6 @@
 [data-slot="tooltip-content"][data-instant] {
   transition: none;
 }
-
-/* ============================================================================
-   @ui-sdk/solid Toast
-   ============================================================================ */
 
 [data-slot="toast-region"] {
   position: fixed;
@@ -2688,10 +2608,6 @@
   color: var(--ink-2);
   margin-top: 2px;
 }
-
-/* ============================================================================
-   Responsive Adjustments
-   ============================================================================ */
 
 @media (max-width: 960px) {
   .mobile-nav-btn {

@@ -61,7 +61,6 @@ import uniffi.zeron_core.UsageWindowInfo
 import uniffi.zeron_core.agentLoginRules
 import kotlin.coroutines.cancellation.CancellationException
 
-/** One account, whichever device keeps it. */
 private data class Account(
     val id: String,
     val title: String,
@@ -71,21 +70,11 @@ private data class Account(
     val active: Boolean,
     val switchable: Boolean,
     val isKey: Boolean,
-    /** Cloud's vault provider (`claude`, `anthropic-key`, …). */
     val cloudProvider: String?,
 )
 
-/** A sign-in under way: which option, and what to show while it waits. */
 private data class SignInState(val option: String, val message: String? = null)
 
-/**
- * One agent's accounts on one device — a computer or Cloud (iOS
- * `AgentAccountsViewController`): every login with its plan and usage, the
- * one in use, switching and removing, and adding more per login option. A
- * computer's sign-in runs on that computer; the phone opens the page and
- * relays the browser's return to it. Cloud's are signed in by the phone
- * itself and kept in Cloud's vault, which also takes an API key.
- */
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 fun AgentAccountsScreen(model: AppModel, target: AccountsTarget, signIn: Boolean, onBack: () -> Unit) {
@@ -137,7 +126,6 @@ fun AgentAccountsScreen(model: AppModel, target: AccountsTarget, signIn: Boolean
             val logins = cloud.accounts[agent.login].orEmpty().map { a ->
                 val key = "${agent.login}:${a.slot}"
                 val usage = cloud.usage[key]
-                // The live plan from the usage reply beats the sign-in's.
                 Account(
                     id = key,
                     title = a.email ?: a.displayName ?: "${agent.name} account",
@@ -168,7 +156,6 @@ fun AgentAccountsScreen(model: AppModel, target: AccountsTarget, signIn: Boolean
         }
     }
 
-    /** The list's last rows: connect the first account or add another, per option; Cloud also takes an API key. */
     val addRows: List<Pair<String, LoginOptionInfo?>> = buildList {
         if (accounts.isEmpty() || !rules.keepsOneLogin) {
             rules.options.forEach { add((if (accounts.isEmpty()) it.firstTitle else it.moreTitle) to it) }
@@ -216,7 +203,6 @@ fun AgentAccountsScreen(model: AppModel, target: AccountsTarget, signIn: Boolean
         }
     }
 
-    /** Asks for the code the sign-in page shows (Claude's paste fallback). */
     suspend fun askForCode(): String? {
         val request = CompletableDeferred<String?>()
         codeRequest = request
@@ -227,7 +213,6 @@ fun AgentAccountsScreen(model: AppModel, target: AccountsTarget, signIn: Boolean
         }
     }
 
-    /** A computer's sign-in: started there, finished in the browser here; the core relays the return. */
     suspend fun deviceSignIn(t: AccountsTarget.Device, option: LoginOptionInfo) {
         val c = client ?: throw CoreException.Closed()
         val done = BrowserReturns.SIGNED_IN
@@ -262,7 +247,6 @@ fun AgentAccountsScreen(model: AppModel, target: AccountsTarget, signIn: Boolean
                         }
                         poll.message?.let { note ->
                             signing = signing?.copy(message = note)
-                            // "Enter the code ABCD-1234 when asked": have it ready.
                             note.split(' ').firstOrNull { it.contains('-') && it.length >= 7 }?.let { code ->
                                 context.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("Code", code.trim('.', ',')))
                             }
@@ -272,7 +256,6 @@ fun AgentAccountsScreen(model: AppModel, target: AccountsTarget, signIn: Boolean
             }
             throw IllegalStateException("The sign-in timed out.")
         } catch (e: Throwable) {
-            // Called off (here or by leaving the page), failed or timed out: end it on the computer too.
             runCatching { c.deviceLoginCancel(t.deviceId, start.loginId) }
             throw e
         }
@@ -289,7 +272,6 @@ fun AgentAccountsScreen(model: AppModel, target: AccountsTarget, signIn: Boolean
                 }
                 view.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
             } catch (e: CancellationException) {
-                // Closed or cancelled.
             } catch (e: Exception) {
                 model.toast(CloudStore.message(e))
             } finally {
@@ -299,9 +281,7 @@ fun AgentAccountsScreen(model: AppModel, target: AccountsTarget, signIn: Boolean
         }
     }
 
-    // Open straight into this provider's sign-in (an error card's "Log in").
     LaunchedEffect(Unit) { if (signIn) rules.options.firstOrNull()?.let(::startSignIn) }
-    // Leaving the page ends a computer's sign-in rather than polling behind it.
     DisposableEffect(Unit) { onDispose { signJob?.cancel() } }
 
     CloudPage(title, deviceName, onBack) {
@@ -354,7 +334,6 @@ fun AgentAccountsScreen(model: AppModel, target: AccountsTarget, signIn: Boolean
                 )
             }
             signing?.let { s ->
-                // A computer's sign-in can be called off from here; a Cloud one ends with its browser page.
                 val device = target is AccountsTarget.Device
                 CloudRow(
                     i, count, "Finish signing in in the browser…",
@@ -398,7 +377,6 @@ fun AgentAccountsScreen(model: AppModel, target: AccountsTarget, signIn: Boolean
     }
 }
 
-/** One account: mark, name and plan with "In use" or Switch beside them, and the plan's usage underneath. */
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 private fun AccountRow(a: Account, harness: String, index: Int, count: Int, busy: Boolean, onSwitch: () -> Unit, onRemove: (() -> Unit)?) {
@@ -472,7 +450,6 @@ private fun InUseBadge() {
     }
 }
 
-/** Cloud sessions use this key instead of a subscription sign-in. */
 @Composable
 private fun ApiKeyDialog(agent: CloudStore.Agent, onDismiss: () -> Unit, onSave: (String) -> Unit) {
     var key by remember { mutableStateOf("") }
@@ -502,7 +479,6 @@ private fun ApiKeyDialog(agent: CloudStore.Agent, onDismiss: () -> Unit, onSave:
     )
 }
 
-/** Claude's paste fallback: the code the sign-in page shows. */
 @Composable
 private fun PasteCodeDialog(onDismiss: () -> Unit, onCode: (String) -> Unit) {
     var code by remember { mutableStateOf("") }

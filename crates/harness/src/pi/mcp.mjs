@@ -1,15 +1,9 @@
-// Per-run Zeron delegation bridge. No global settings or packages are modified.
 import { spawn } from "node:child_process";
 import { readFileSync, unlinkSync } from "node:fs";
 import { createInterface } from "node:readline";
 
-// Replaced per attachment by `crates/harness/src/pi/mcp.rs` with the absolute
-// path to that attachment's private (`0600`) JSON configuration file.
 const CONFIG_FILE = null;
 
-// Explicit allowlist of safe OS, locale, TLS, and proxy environment variables
-// passed to MCP child processes. Unrelated secrets, Pi tokens, and sibling MCP
-// credentials are NEVER inherited from `process.env`.
 const ALLOWED_ENV_EXACT = new Set([
   "PATH",
   "HOME",
@@ -109,9 +103,6 @@ export function loadPrivateConfig(configPath, unlinkFn = unlinkSync) {
   return JSON.parse(raw);
 }
 
-// Read and immediately unlink this attachment's 0600 config file on module load
-// (before any agent turn or shell tool runs), retaining it strictly in module-
-// private closure scope.
 const privateConfig = CONFIG_FILE ? loadPrivateConfig(CONFIG_FILE) : null;
 
 export function createExtension(config) {
@@ -145,7 +136,6 @@ export function createExtension(config) {
         cleanup();
         reject(new Error("Zeron MCP request cancelled"));
       };
-      // wait_for_turn can legitimately wait several minutes.
       const timer = setTimeout(() => {
         cleanup();
         reject(new Error(`Zeron MCP ${method} timed out`));
@@ -215,8 +205,6 @@ export function createExtension(config) {
     activeCatalog.clear();
     for (const [k, v] of nextCatalog) activeCatalog.set(k, v);
 
-    // Reconcile removals against the previously registered set without silently
-    // forgetting tools we could not remove.
     const toDeactivate = new Set();
     const toReactivate = new Set();
     for (const name of nextNames) {
@@ -263,7 +251,6 @@ export function createExtension(config) {
           syncPending = false;
           const rev = ++syncRevision;
           const tools = await fetchToolsList();
-          // Only publish if no newer invalidation superseded this fetch.
           if (rev === syncRevision && !syncPending) {
             applyTools(tools);
           }

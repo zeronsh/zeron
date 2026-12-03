@@ -1,7 +1,3 @@
-//! Actual ClaudeHarness stream-json decoding through the engine's document
-//! writer, from a captured 2.1.310 transcript the fake CLI replays. Offline;
-//! no installed agent or model account is involved.
-
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -12,11 +8,8 @@ use zeron_harness::ClaudeHarness;
 use zeron_proto::{HarnessId, RunRequest, SandboxLevel, SessionStatus};
 
 const CHAT: &str = "claude-subagents";
-/// The typed fork's chip, named after the command and the fork's task.
 const CHIP: &str = "forked-command-fanout-a4d8fe55a62c09757";
 
-/// A run of the fake CLI's `scenario`, in `dir`, with its own config root:
-/// a typed fork's transcript is looked for there.
 fn request(dir: &Path, scenario: &str) -> RunRequest {
     RunRequest {
         mcp: None,
@@ -67,7 +60,6 @@ fn entries(core: &EngineCore, doc: &str) -> Vec<SessionMessageEntry> {
         .unwrap_or_default()
 }
 
-/// The chat's spawn chips, the rows its lanes card lists.
 fn rows(core: &EngineCore) -> Vec<(String, Option<String>, Option<SubagentStatus>)> {
     entries(core, CHAT)
         .iter()
@@ -87,7 +79,6 @@ fn rows(core: &EngineCore) -> Vec<(String, Option<String>, Option<SubagentStatus
         .collect()
 }
 
-/// The running-subagents badge.
 fn badge(core: &EngineCore) -> Option<u32> {
     core.sessions
         .session_status(CHAT)
@@ -136,8 +127,6 @@ async fn a_typed_fork_is_a_running_row_until_its_replayed_transcript_lands() {
         Some(SubagentStatus::Running),
     );
 
-    // The fork runs and the CLI holds its transcript back: its row is the
-    // chat's one running spawn, on the badge, and its tab the skill's prompt.
     until("the fork's running row", || {
         rows(&core) == [running.clone()] && badge(&core) == Some(1)
     })
@@ -165,7 +154,6 @@ async fn a_typed_fork_is_a_running_row_until_its_replayed_transcript_lands() {
             })
     })
     .await;
-    // Settled with the turn: off the badge, its row done.
     assert_eq!(badge(&core), Some(0));
     assert_eq!(
         rows(&core),
@@ -175,7 +163,6 @@ async fn a_typed_fork_is_a_running_row_until_its_replayed_transcript_lands() {
             Some(SubagentStatus::Done)
         )]
     );
-    // Its tab got the replay: the prompt once, then the fork's own turn.
     let tab = entries(&core, &sub);
     assert_eq!(
         tab.iter().map(|e| e.role).collect::<Vec<_>>(),
@@ -210,7 +197,6 @@ async fn a_typed_fork_is_a_running_row_until_its_replayed_transcript_lands() {
     core.shutdown().await;
     drop(core);
 
-    // The agents the fork ran are chips of its tab, with no tab of their own.
     let db = rusqlite::Connection::open(profile.store_root().join("docs.sqlite3")).unwrap();
     let ids: Vec<String> = db
         .prepare("SELECT doc_id FROM snapshots WHERE doc_id LIKE 'claude-subagents--sub--%'")
@@ -222,10 +208,6 @@ async fn a_typed_fork_is_a_running_row_until_its_replayed_transcript_lands() {
     assert_eq!(ids, [sub]);
 }
 
-/// A typed `/skill` sent to a parked session goes to its live process as a
-/// steer. The CLI starts it (`command_lifecycle` "started", so `Steered`)
-/// before the fork's task start, so the chip lands in the new turn instead
-/// of at the parked gate, and its row and tab work as for a first prompt.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_typed_fork_sent_to_a_parked_session_keeps_its_chip() {
     const PROBE: &str = "forked-command-probe-t2";
@@ -253,7 +235,6 @@ async fn a_typed_fork_sent_to_a_parked_session_keeps_its_chip() {
     })
     .await;
 
-    // Parked with its process live: the command goes to it as a steer.
     assert_eq!(
         core.sessions.steer(CHAT, "/probe", None).await.unwrap(),
         SteerOutcome::Accepted
@@ -295,7 +276,6 @@ async fn a_typed_forks_tab_fills_from_its_transcript_on_disk_while_the_cli_holds
         .await
         .unwrap();
     let sub = format!("{CHAT}--sub--{SLOW_CHIP}");
-    // The fork's turn in its tab, past the prompt it opened with.
     let steps = |tab: &[SessionMessageEntry]| -> Vec<&'static str> {
         tab.iter()
             .filter(|e| e.role == MessageRole::Assistant)
@@ -315,8 +295,6 @@ async fn a_typed_forks_tab_fills_from_its_transcript_on_disk_while_the_cli_holds
         Some(SubagentStatus::Running),
     );
 
-    // Read off disk while the CLI holds the fork back: every step, with the
-    // fork still running.
     until("the fork's running row", || {
         rows(&core) == [running.clone()]
     })
@@ -344,7 +322,6 @@ async fn a_typed_forks_tab_fills_from_its_transcript_on_disk_while_the_cli_holds
             Some(SubagentStatus::Done)
         )]
     );
-    // The replay brought the same records: none shows twice.
     let tab = entries(&core, &sub);
     assert_eq!(
         tab.iter().map(|e| e.role).collect::<Vec<_>>(),

@@ -1,12 +1,3 @@
-//! MCP server tools: what the person's MCP servers are (Settings → MCP),
-//! and asking to change them.
-//!
-//! An agent reads the servers (no secret is in the list) and asks for a
-//! change; the person answers in Zeron's window, which alone can (the
-//! engine's `ResolveMcpRequest` is this device's app's, never an agent's:
-//! see `crates/engine/src/mcp_servers/requests.rs`). A server that signs in
-//! does so in the person's browser once they allow it.
-
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
@@ -21,9 +12,7 @@ pub(super) const MCP_TOOLS: &str = "mcp_tools";
 pub(super) const MCP_CALL: &str = "mcp_call";
 pub(super) const NAMES: [&str; 4] = [LIST_MCP_SERVERS, REQUEST_MCP_CHANGE, MCP_TOOLS, MCP_CALL];
 
-/// How long `request_mcp_change` may wait for the person, at most.
 const MAX_WAIT: Duration = Duration::from_secs(600);
-/// How often a waiting request is looked at again.
 const POLL: Duration = Duration::from_secs(2);
 
 pub(super) fn catalog() -> Vec<ToolDef> {
@@ -115,7 +104,6 @@ struct RequestArgs {
     wait_secs: u64,
 }
 
-/// The engine's `RequestMcpChange` params for `args`.
 fn change_params(args: &RequestArgs) -> Result<Value, String> {
     let server = || {
         args.server
@@ -150,7 +138,6 @@ fn change_params(args: &RequestArgs) -> Result<Value, String> {
         }),
         other => return Err(format!("action: add, remove, enable or disable, not {other}")),
     };
-    // (Absent rather than null: the engine reads each as optional.)
     if let Some(map) = params.as_object_mut() {
         map.retain(|_, v| !v.is_null() && v.as_array().is_none_or(|a| !a.is_empty()));
         if let Some(reason) = &args.reason {
@@ -344,7 +331,6 @@ impl Tools {
         let wait = Duration::from_secs(args.wait_secs).min(MAX_WAIT);
         let until = Instant::now() + wait;
         let id = request["id"].as_str().unwrap_or_default().to_owned();
-        // Waiting: for the person's answer, then (a sign-in) for it to finish.
         while !wait.is_zero() && Instant::now() < until {
             let status = request["status"].as_str().unwrap_or_default();
             if status != "pending" && !(status == "approved" && self.signing_in(&request).await) {
@@ -380,7 +366,6 @@ impl Tools {
         Ok(out)
     }
 
-    /// Whether an allowed request's server is still signing in.
     async fn signing_in(&self, request: &Value) -> bool {
         self.server_of(request)
             .await
@@ -388,7 +373,6 @@ impl Tools {
             .is_some_and(|status| status == "needsAuth" || status == "authorizing")
     }
 
-    /// The server an allowed request made or changed, as listed now.
     async fn server_of(&self, request: &Value) -> Option<Value> {
         let id = request["serverId"].as_str()?;
         let snap = self
@@ -437,7 +421,6 @@ mod tests {
         assert!(change_params(&args(json!({"action": "remove"}))).is_err());
         assert!(change_params(&args(json!({"action": "add", "url": "https://x", "auth": "bearer"}))).is_err());
         assert!(change_params(&args(json!({"action": "rename"}))).is_err());
-        // A key is never something to pass.
         assert!(serde_json::from_value::<RequestArgs>(json!({"action": "add", "token": "sk"})).is_err());
     }
 

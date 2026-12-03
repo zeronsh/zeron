@@ -1,10 +1,3 @@
-//! In-process registry server speaking the same JSON WS protocol as
-//! `edge/src/registry-room.ts`, built on the SAME merge fn the client uses
-//! (`zeron_doc::apply_op`). Test infrastructure only (`mock-server` feature):
-//! zeron-sync's client tests and zeron-engine's two-engine integration tests
-//! run against this; TS↔Rust interop is proven separately against a real DO
-//! by the `--ignored` live-edge tests and scripts/e2e-smoke.sh.
-
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -26,7 +19,6 @@ struct Shared {
     seq: u64,
     gc_floor: u64,
     presence: HashMap<String, i64>,
-    /// Pushes accepted per device (assertion surface for tests).
     pushes: HashMap<String, u64>,
     /// Bytes of every push frame received, accepted or not.
     push_bytes: u64,
@@ -45,19 +37,15 @@ struct Shared {
     refuse_joins: bool,
 }
 
-/// A running mock registry server on a local TCP port.
 pub struct MockRegistryServer {
     addr: std::net::SocketAddr,
     state: Arc<Mutex<Shared>>,
     task: tokio::task::JoinHandle<()>,
-    /// Bumped to cut every open socket at once (no close handshake).
     drop_all: tokio::sync::watch::Sender<u64>,
     /// Frames to every socket (rows applied by an HTTPS push).
     bcast: broadcast::Sender<Frame>,
 }
 
-/// A broadcast frame and the connection it must skip (the DO never echoes
-/// a presence beat back to the socket that sent it).
 type Frame = (Option<u64>, String);
 
 impl MockRegistryServer {
@@ -105,14 +93,10 @@ impl MockRegistryServer {
         }
     }
 
-    /// Cut every open socket at once without a close handshake, as an edge
-    /// deploy or network reset does (2026-11-11 03:55 incident). Presence is
-    /// memory-only on the DO and survives in this mock the same way.
     pub fn drop_all_connections(&self) {
         self.drop_all.send_modify(|n| *n += 1);
     }
 
-    /// Latest presence beat the room holds for `device` (epoch ms).
     pub fn presence_of(&self, device: &str) -> Option<i64> {
         lock(&self.state).presence.get(device).copied()
     }
@@ -140,43 +124,30 @@ impl MockRegistryServer {
         lock(&self.state).pushes.get(device).copied().unwrap_or(0)
     }
 
-    /// Bytes of push frames received so far, accepted or refused.
     pub fn push_bytes(&self) -> u64 {
         lock(&self.state).push_bytes
     }
 
-    /// Pushes refused so far for an op over the size limit.
     pub fn refusals(&self) -> u64 {
         lock(&self.state).refusals
     }
 
-    /// Refuse every op on row `id` (as the room refuses an invalid id).
     pub fn refuse_id(&self, id: &str) {
         lock(&self.state).refused_id = Some(id.to_owned());
     }
 
-    /// Refuse every upsert of row `id` (`None`: none) as the room refuses a
-    /// field it doesn't know yet: the refusal names no batch and isn't for
-    /// good, and an update of the row (missing) is a no-op it acks.
     pub fn refuse_create(&self, id: Option<&str>) {
         lock(&self.state).refused_create = id.map(str::to_owned);
     }
 
-    /// Refuse as the room did before refusals named their batch.
     pub fn set_legacy_refusals(&self, legacy: bool) {
         lock(&self.state).legacy_refusals = legacy;
     }
 
-    /// Refuse (or again accept) socket joins: every new connection is
-    /// closed before its upgrade, so a client dials in vain and syncs over
-    /// HTTPS. Open sockets stay.
     pub fn set_refuse_joins(&self, refuse: bool) {
         lock(&self.state).refuse_joins = refuse;
     }
 
-    /// `POST /registry/{org}/push?device=` as the room answers it: apply the
-    /// batch in `body` (`{batch, ops}`), send its rows to every socket, and
-    /// return the ack body, or the refusal's body (the room's 400).
     pub fn apply_push(&self, device: &str, body: &str) -> Result<String, String> {
         let malformed = || json!({"error":"bad_push","message":"malformed push"}).to_string();
         let frame: Value = serde_json::from_str(body).map_err(|_| malformed())?;
@@ -202,8 +173,6 @@ impl MockRegistryServer {
         Ok(json!({"batch":batch,"seq":seq,"applied":applied}).to_string())
     }
 
-    /// `GET /registry/{org}/rows?since=` as the room answers it: the hello's
-    /// delta, as JSON.
     pub fn pull(&self, since: u64) -> String {
         let state = lock(&self.state);
         let mut reply = state_frame(&state, Some(since));
@@ -213,7 +182,6 @@ impl MockRegistryServer {
         reply.to_string()
     }
 
-    /// Simulate an operator wipe (`POST /reset`): clients re-seed on rejoin.
     pub fn reset(&self) {
         let mut state = lock(&self.state);
         state.rows.clear();
@@ -221,7 +189,6 @@ impl MockRegistryServer {
         state.gc_floor = 0;
     }
 
-    /// Simulate a tombstone-GC horizon jump: cursors below `floor` full-resync.
     pub fn set_gc_floor(&self, floor: u64) {
         lock(&self.state).gc_floor = floor;
     }
@@ -402,12 +369,8 @@ async fn serve(
                                 .then(|| json!({"t":"rows","seq":seq,"rows":touched}).to_string());
                             (ack, rows_frame)
                         };
-                        // Same ordering as the DO: rows to everyone (this
-                        // socket included, via the broadcast), then the ack.
                         if let Some(rows) = rows_frame {
                             let _ = bcast.send((None, rows));
-                            // Drain our own broadcast copy first so ordering
-                            // matches (rows before ack) on this socket too.
                             while let Ok((skip, text)) = rx.try_recv() {
                                 if skip == Some(conn) {
                                     continue;
@@ -424,7 +387,6 @@ async fn serve(
                     Some("presence") if ready => {
                         let at = frame.get("at").and_then(Value::as_i64).unwrap_or(0);
                         lock(&state).presence.insert(device.clone(), at);
-                        // Every OTHER socket, as the DO's handlePresence.
                         let _ = bcast.send((
                             Some(conn),
                             json!({"t":"presence","device":device,"at":at}).to_string(),

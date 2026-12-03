@@ -5,7 +5,6 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
-# Shared by both binaries.
 [lib]
 name = "zeron_app"
 path = "src/lib.rs"
@@ -33,19 +32,13 @@ anyhow.workspace = true
 libc.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-# `zeron mcp sign-in` opens the sign-in page (as the zgx app does).
 open = "5"
 reqwest.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 
-# The custom allocator is macOS-only (see main.rs): glibc measured flat on the
-# same streaming/scroll workloads, so Linux keeps the system allocator.
 [target.'cfg(target_os = "macos")'.dependencies]
 mimalloc.workspace = true
-# mimalloc's options (`mi_option_set`): the heap's VM tag (src/allocator.rs).
-# The same libmimalloc-sys mimalloc links (v2 comes from the workspace's
-# mimalloc feature).
 libmimalloc-sys = { version = "0.1.49", features = ["extended"] }
 
 [target.'cfg(windows)'.dependencies]
