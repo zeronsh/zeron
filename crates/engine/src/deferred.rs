@@ -96,6 +96,7 @@ pub struct DeferredEngine {
 impl DeferredEngine {
     pub async fn prepare(config: &EngineConfig) -> anyhow::Result<Self> {
         let auth = Engine::build_auth(config).await;
+        auth.refuse_foreign_session()?;
         let workspace_scope = Engine::initial_workspace_scope(&auth);
         let initial_profile = Engine::resolve_profile(config, &auth, workspace_scope)?;
         let profile_is_resolved = initial_profile.is_some();
