@@ -10447,8 +10447,8 @@ mod tests {
         correlator.finalize_turn(&journal, chat, true);
         assert_eq!(
             journal.tool_output_decision(chat, &bg_key).unwrap(),
-            Some(crate::run_journal::ToolOutputDecision::Suppressed),
-            "unattributed run-level dispatch matching open recognized tool name must NOT clear earlier opaque Exec"
+            None,
+            "an Exec that finished before an unattributed dispatch was drained cannot have made it"
         );
         assert_eq!(
             journal.tool_output_decision(chat, &cli_key).unwrap(),
@@ -10465,18 +10465,13 @@ mod tests {
                 t1_other,
                 MessagePart::Tool {
                     call: zeron_proto::ToolCall::Exec { command },
-                    output: None,
-                    exit_code: None,
-                    privacy_suppressed: true,
+                    privacy_suppressed: false,
                     ..
-                } if command == "zeron [redacted]"
+                } if command == "running…"
             ),
-            "delayed dispatch must redact already-committed Turn 1 part in SessionDoc: {t1_other:?}"
+            "a later unattributed dispatch must not redact a finished Turn 1 Exec: {t1_other:?}"
         );
-        assert_eq!(
-            journal.tool_output_decision(chat, &other_key).unwrap(),
-            Some(crate::run_journal::ToolOutputDecision::Suppressed)
-        );
+        assert_eq!(journal.tool_output_decision(chat, &other_key).unwrap(), None);
 
         let mut folded2 = Vec::new();
         let mut keys2 = HashMap::new();
@@ -10597,33 +10592,50 @@ mod tests {
         }
         correlator.finalize_run(&journal, chat);
 
-        for id in ["e0", "e1", "e2"] {
-            let part = folded2.iter().find(|p| p.id() == id).unwrap();
-            match part {
-                MessagePart::Tool {
+        let part = folded2.iter().find(|p| p.id() == "e1").unwrap();
+        match part {
+            MessagePart::Tool {
+                call,
+                output,
+                exit_code,
+                privacy_suppressed,
+                ..
+            } => {
+                assert!(*privacy_suppressed, "e1 was open across the overflow and must be privacy_suppressed");
+                assert!(output.is_none(), "e1 output must be stripped");
+                assert!(exit_code.is_none(), "e1 exit_code must be stripped");
+                assert_eq!(
                     call,
-                    output,
-                    exit_code,
-                    privacy_suppressed,
-                    ..
-                } => {
-                    assert!(*privacy_suppressed, "{id} must be privacy_suppressed");
-                    assert!(output.is_none(), "{id} output must be stripped");
-                    assert!(exit_code.is_none(), "{id} exit_code must be stripped");
-                    assert_eq!(
-                        call,
-                        &zeron_proto::ToolCall::Exec {
-                            command: "zeron [redacted]".into(),
-                        },
-                        "{id} must fail closed without guessing a definitive Mcp identity"
-                    );
-                }
-                other => panic!("expected tool part for {id}, got {other:?}"),
+                    &zeron_proto::ToolCall::Exec {
+                        command: "zeron [redacted]".into(),
+                    },
+                    "e1 must fail closed without guessing a definitive Mcp identity"
+                );
             }
+            other => panic!("expected tool part for e1, got {other:?}"),
+        }
+        assert_eq!(
+            journal.tool_output_decision(chat, &keys2["e1"]).unwrap(),
+            Some(crate::run_journal::ToolOutputDecision::Suppressed),
+            "e1 journal output release must be Suppressed"
+        );
+        for (id, command) in [("e0", "./bg-launcher.sh --secret BG"), ("e2", "./second-opaque.sh --secret S2")] {
+            let part = folded2.iter().find(|p| p.id() == id).unwrap();
+            assert!(
+                matches!(
+                    part,
+                    MessagePart::Tool {
+                        call: zeron_proto::ToolCall::Exec { command: c },
+                        privacy_suppressed: false,
+                        ..
+                    } if c == command
+                ),
+                "{id} was not open while the ambiguous dispatches were drained and must stay readable: {part:?}"
+            );
             assert_eq!(
                 journal.tool_output_decision(chat, &keys2[id]).unwrap(),
-                Some(crate::run_journal::ToolOutputDecision::Suppressed),
-                "{id} journal output release must be Suppressed"
+                Some(crate::run_journal::ToolOutputDecision::Allowed),
+                "{id} journal output release must be Allowed"
             );
         }
 
@@ -11527,22 +11539,37 @@ mod tests {
             overflowed: false,
         };
         let mut folded3 = Vec::new();
-        let obs = correlator.observe_dispatches(late, &mut folded3, &mut no_subs, &journal, chat);
-        redact_committed_docs(&sessions.inner, chat, parent_handle.doc(), &frozen, &obs.redact_committed);
+        {
+            let mut sub_folds: Vec<(&str, &mut Vec<MessagePart>, &mut bool)> = pending
+                .iter_mut()
+                .map(|p| (p.sink.doc_id.as_str(), &mut p.sink.folded, &mut p.sink.dirty))
+                .collect();
+            let obs = correlator.observe_dispatches(late, &mut folded3, &mut sub_folds, &journal, chat);
+            assert!(obs.mutated_current);
+            assert!(
+                obs.redact_committed.is_empty(),
+                "an unattributed dispatch must not redact commands that finished before it"
+            );
+        }
         let after = parent_handle.doc().read_entries().unwrap();
-        assert_eq!(
-            exec_part(&after[0].parts, "p1"),
-            ("zeron [redacted]".into(), true, true),
-            "a later ambiguous CLI dispatch must still redact a revealed command in place"
-        );
+        assert_eq!(exec_part(&after[0].parts, "p1"), ("cargo test".into(), true, false));
         assert_eq!(
             journal.tool_output_decision(chat, &p1_key).unwrap(),
+            Some(crate::run_journal::ToolOutputDecision::Allowed)
+        );
+        assert_eq!(
+            sessions.read_tool_output(chat, "p1", Some(&p1_key), 0).await.unwrap().text,
+            "PARENT_OK"
+        );
+        assert_eq!(
+            exec_part(&pending[0].sink.folded, "s2"),
+            ("zeron [redacted]".into(), false, true),
+            "the command still running when the dispatch was drained is the one redacted"
+        );
+        assert_eq!(
+            journal.tool_output_decision(chat, &s2_key).unwrap(),
             Some(crate::run_journal::ToolOutputDecision::Suppressed)
         );
-        assert!(matches!(
-            sessions.read_tool_output(chat, "p1", Some(&p1_key), 0).await,
-            Err(crate::tool_output::ToolOutputError::NotACommand)
-        ));
 
         doc_host.shutdown_workers().await;
     }
