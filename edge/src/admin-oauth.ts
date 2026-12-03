@@ -588,14 +588,18 @@ export const handleAdminOAuthRoute = async (
     }
     const clearConsentHeader = clearCookie(consentCookieName(url), url);
     const origin = request.headers.get("origin");
-    if (origin && origin !== url.origin) {
-      return errorPage("Invalid request origin", "Consent form must be submitted from Zeron Admin.", 403, "", {
-        "set-cookie": clearConsentHeader
-      });
-    }
     const secFetchSite = request.headers.get("sec-fetch-site");
     if (secFetchSite && secFetchSite !== "same-origin") {
       return errorPage("Cross-site request blocked", "Consent form must be submitted directly from Zeron Admin.", 403, "", {
+        "set-cookie": clearConsentHeader
+      });
+    }
+    const originValid =
+      !origin ||
+      origin === url.origin ||
+      (origin === "null" && secFetchSite === "same-origin");
+    if (!originValid) {
+      return errorPage("Invalid request origin", "Consent form must be submitted from Zeron Admin.", 403, "", {
         "set-cookie": clearConsentHeader
       });
     }

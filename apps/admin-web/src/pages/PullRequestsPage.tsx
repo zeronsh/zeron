@@ -13,7 +13,14 @@ import {
 } from "@ui-sdk/solid/select";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@ui-sdk/solid/tooltip";
 import { createMemo, For, Show } from "solid-js";
-import { formatCount, formatRelativeTime, formatUtcTimestamp } from "../format";
+import {
+  formatCount,
+  formatExactCount,
+  formatRelativeTime,
+  formatTokens,
+  formatUsd,
+  formatUtcTimestamp,
+} from "../format";
 import {
   CheckIcon,
   ChevronDownIcon,
@@ -234,6 +241,29 @@ export function PullRequestsPage(props: PullRequestsPageProps) {
             >
               {formatCount(props.metrics.activeRuns)}
             </span>
+          </div>
+
+          <div
+            class="metric-item"
+            title={
+              props.metrics.totalTokens > 0
+                ? `${formatExactCount(props.metrics.totalTokens)} total tokens across ${props.metrics.totalReviews} AI review${props.metrics.totalReviews === 1 ? "" : "s"}`
+                : "Total estimated Codex cost and token usage across AI PR reviews"
+            }
+          >
+            <span class="metric-label">AI spend</span>
+            <div class="metric-value-stack">
+              <span class="metric-value tabular">
+                {props.metrics.totalTokens > 0 || props.metrics.totalCostUsd > 0
+                  ? formatUsd(props.metrics.totalCostUsd)
+                  : "—"}
+              </span>
+              <Show when={props.metrics.totalTokens > 0}>
+                <span class="metric-sub mono tabular">
+                  {formatTokens(props.metrics.totalTokens)} tok
+                </span>
+              </Show>
+            </div>
           </div>
         </div>
       </section>
@@ -471,6 +501,19 @@ export function PullRequestsPage(props: PullRequestsPageProps) {
                   </div>
 
                   <div class="pr-row-right">
+                    <Show when={(pr.totalReviewTokens ?? 0) > 0 || (pr.totalReviewCostUsd ?? 0) > 0}>
+                      <span
+                        class="pr-cost-pill mono tabular"
+                        title={`${formatUsd(pr.totalReviewCostUsd)} · ${formatExactCount(pr.totalReviewTokens)} tokens across ${pr.reviewCount || 1} review${(pr.reviewCount || 1) === 1 ? "" : "s"}`}
+                      >
+                        <span class="pr-cost-usd">{formatUsd(pr.totalReviewCostUsd)}</span>
+                        <Show when={(pr.totalReviewTokens ?? 0) > 0}>
+                          <span class="pr-cost-sep">·</span>
+                          <span class="pr-cost-tok">{formatTokens(pr.totalReviewTokens)}</span>
+                        </Show>
+                      </span>
+                    </Show>
+
                     <Show when={pr.openP0Count > 0}>
                       <span class="sev-pill sev-p0">{pr.openP0Count} P0</span>
                     </Show>

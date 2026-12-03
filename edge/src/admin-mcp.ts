@@ -1176,7 +1176,9 @@ const executeTool = async (
       const whereSql = where.length > 0 ? `WHERE ${where.join(" AND ")}` : "";
       const rows = await env.ERRORS_DB.prepare(
         `SELECT id, repo, pr_number, head_sha, status, stage, mode, model, risk_tier,
-                use_boat_vm, boat_vm_status, score, grade, penalty, error_message,
+                use_boat_vm, boat_vm_status, score, grade, penalty,
+                input_tokens, cached_input_tokens, output_tokens, reasoning_tokens,
+                total_tokens, llm_calls, estimated_cost_usd, error_message,
                 triggered_by_email, posted_to_github_at, created_at, completed_at
          FROM admin_pr_reviews ${whereSql} ORDER BY created_at DESC LIMIT ?`
       )

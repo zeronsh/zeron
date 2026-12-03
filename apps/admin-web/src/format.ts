@@ -292,3 +292,19 @@ export function formatAuthorName(author: { name: string | null; email: string })
   const at = author.email.indexOf("@");
   return at > 0 ? author.email.slice(0, at) : author.email;
 }
+
+export function formatTokens(n: number | null | undefined): string {
+  if (n === null || n === undefined || !Number.isFinite(n) || n <= 0) return "0";
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`;
+  if (n >= 10_000) return `${(n / 1_000).toFixed(1)}k`;
+  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}k`;
+  return compactFmt.format(Math.round(n));
+}
+
+export function formatUsd(usd: number | null | undefined): string {
+  if (usd === null || usd === undefined || !Number.isFinite(usd) || usd <= 0) return "$0.00";
+  if (usd < 0.005) return "<$0.01";
+  if (usd < 100) return `$${usd.toFixed(2)}`;
+  return `$${usd.toFixed(0)}`;
+}
+

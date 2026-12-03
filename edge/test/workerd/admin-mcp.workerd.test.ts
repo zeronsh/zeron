@@ -260,6 +260,7 @@ describe("admin.zeron.sh MCP server + WorkOS OAuth 2.1", () => {
       prodEnv
     );
     expect(okCb.status).toBe(200);
+    expect(okCb.headers.get("referrer-policy")).toBe("same-origin");
     expect(extractCookie(okCb, "__Host-zeron_admin")).toBeUndefined();
     const consentCookie = extractCookie(okCb, "__Host-zeron_admin_consent");
     expect(consentCookie).toBeTruthy();
@@ -269,7 +270,7 @@ describe("admin.zeron.sh MCP server + WorkOS OAuth 2.1", () => {
     const consentToken = parseHiddenInput(consentHtml, "consent_token");
     const consentCsrf = parseHiddenInput(consentHtml, "csrf");
 
-    // Consent POST rejects cross-origin and missing/mismatched CSRF cookie
+    // Consent POST rejects cross-origin, untrusted Origin: null, and missing/mismatched CSRF cookie
     const badOriginConsent = await callAdmin(
       "https://admin.zeron.sh/oauth/consent",
       {
@@ -288,6 +289,66 @@ describe("admin.zeron.sh MCP server + WorkOS OAuth 2.1", () => {
       prodEnv
     );
     expect(badOriginConsent.status).toBe(403);
+
+    const nullOriginCrossSite = await callAdmin(
+      "https://admin.zeron.sh/oauth/consent",
+      {
+        method: "POST",
+        headers: {
+          origin: "null",
+          "sec-fetch-site": "cross-site",
+          cookie: consentCookie!,
+          "content-type": "application/x-www-form-urlencoded"
+        },
+        body: new URLSearchParams({
+          consent_token: consentToken,
+          csrf: consentCsrf,
+          decision: "approve"
+        }).toString()
+      },
+      prodEnv
+    );
+    expect(nullOriginCrossSite.status).toBe(403);
+
+    const nullOriginNoSecFetch = await callAdmin(
+      "https://admin.zeron.sh/oauth/consent",
+      {
+        method: "POST",
+        headers: {
+          origin: "null",
+          cookie: consentCookie!,
+          "content-type": "application/x-www-form-urlencoded"
+        },
+        body: new URLSearchParams({
+          consent_token: consentToken,
+          csrf: consentCsrf,
+          decision: "approve"
+        }).toString()
+      },
+      prodEnv
+    );
+    expect(nullOriginNoSecFetch.status).toBe(403);
+
+    // Privacy-hardened browsers sending Origin: null on same-origin form POST are allowed when Sec-Fetch-Site: same-origin
+    const nullOriginSameOriginDeny = await callAdmin(
+      "https://admin.zeron.sh/oauth/consent",
+      {
+        method: "POST",
+        headers: {
+          origin: "null",
+          "sec-fetch-site": "same-origin",
+          cookie: consentCookie!,
+          "content-type": "application/x-www-form-urlencoded"
+        },
+        body: new URLSearchParams({
+          consent_token: consentToken,
+          csrf: consentCsrf,
+          decision: "deny"
+        }).toString()
+      },
+      prodEnv
+    );
+    expect(nullOriginSameOriginDeny.status).toBe(302);
 
     const badCsrfConsent = await callAdmin(
       "https://admin.zeron.sh/oauth/consent",

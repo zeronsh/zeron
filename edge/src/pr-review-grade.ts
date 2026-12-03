@@ -516,6 +516,11 @@ export const formatGitHubReviewMarkdown = (review: {
   readonly findings: readonly ReviewFinding[];
   readonly droppedCount: number;
   readonly boatVmUsed: boolean;
+  readonly usage?: {
+    readonly totalTokens: number;
+    readonly estimatedCostUsd: number;
+  } | null;
+  readonly model?: string;
   readonly adminUrl?: string;
 }): string => {
   const p0 = review.findings.filter((f) => f.severity === "P0").length;
@@ -539,6 +544,21 @@ export const formatGitHubReviewMarkdown = (review: {
   }
   if (review.boatVmUsed) {
     metaParts.push("Boat.dev VM verified");
+  }
+  if (review.usage && review.usage.totalTokens > 0) {
+    const tok =
+      review.usage.totalTokens >= 1_000_000
+        ? `${(review.usage.totalTokens / 1_000_000).toFixed(2)}M`
+        : review.usage.totalTokens >= 1_000
+          ? `${(review.usage.totalTokens / 1_000).toFixed(1)}k`
+          : String(review.usage.totalTokens);
+    const usd =
+      review.usage.estimatedCostUsd <= 0
+        ? "$0.00"
+        : review.usage.estimatedCostUsd < 0.005
+          ? "<$0.01"
+          : `$${review.usage.estimatedCostUsd.toFixed(2)}`;
+    metaParts.push(`${tok} tokens (~${usd})`);
   }
 
   const lines: string[] = [

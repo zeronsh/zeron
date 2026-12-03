@@ -35,6 +35,7 @@ import {
 import { AppShell, type ShellSubNavItem } from "./components/AppShell";
 import { AuthGate } from "./components/AuthGate";
 import { CommandPalette } from "./components/CommandPalette";
+import { RouteErrorBoundary } from "./components/RouteErrorBoundary";
 import { ShortcutsDialog } from "./components/ShortcutsDialog";
 import { copyText, formatCount } from "./format";
 import {
@@ -158,6 +159,9 @@ export function App() {
     blockingP0P1: 0,
     activeRuns: 0,
     avgScore: null,
+    totalTokens: 0,
+    totalCostUsd: 0,
+    totalReviews: 0,
   });
   const [prLoading, setPrLoading] = createSignal(false);
   const [prSyncing, setPrSyncing] = createSignal(false);
@@ -856,7 +860,12 @@ export function App() {
           setPrItems(res.items);
           setPrTotal(res.total);
           setPrRepos(res.repos);
-          setPrMetrics(res.metrics);
+          setPrMetrics({
+            ...res.metrics,
+            totalTokens: res.metrics.totalTokens ?? 0,
+            totalCostUsd: res.metrics.totalCostUsd ?? 0,
+            totalReviews: res.metrics.totalReviews ?? 0,
+          });
         })
         .catch((err) => {
           if (err instanceof DOMException && err.name === "AbortError") return;
@@ -1205,148 +1214,166 @@ export function App() {
                     </Show>
                   }
                 >
-                  <Switch
-                    fallback={
-                      <ErrorsPage
-                        stats={stats()}
-                        issues={issues()}
-                        total={total()}
-                        limit={PAGE_LIMIT}
-                        facets={facets()}
-                        loading={listLoading()}
-                        error={listError()}
-                        filters={filters()}
-                        searchDraft={searchDraft()}
-                        selectedId={selectedId()}
-                        detail={detail()}
-                        detailLoading={detailLoading()}
-                        detailError={detailError()}
-                        onSearchDraftChange={setSearchDraft}
-                        onSearchInputRef={(el) => {
-                          searchInputRef = el;
-                        }}
-                        onUpdateFilters={updateFilters}
-                        onResetFilters={resetFilters}
-                        onSelectIssue={(id) =>
-                          setSelectedId((prev) => (prev === id ? null : id))
-                        }
-                        onCloseInspector={() => setSelectedId(null)}
-                        onUpdateStatus={handleUpdateStatus}
-                        onSaveNotes={handleSaveNotes}
-                        onDeleteIssue={handleDeleteIssue}
-                        onFilterByUser={(userQuery) => {
-                          updateFilters({ user: userQuery, offset: 0 });
-                          notify("default", `Filtered by user ${userQuery}`);
-                        }}
-                        onRefresh={() => {
-                          triggerRefresh();
-                          notify("default", "Refreshed");
-                        }}
-                        onOpenMobileNav={() => setMobileNavOpen((v) => !v)}
-                        onOpenShortcuts={() => setShortcutsOpen(true)}
-                        onNotify={notify}
-                      />
+                  <RouteErrorBoundary
+                    routeKey={
+                      activePage() === "prs"
+                        ? activePrTarget()
+                          ? `prs:${activePrTarget()!.owner}/${activePrTarget()!.repo}#${activePrTarget()!.prNumber}`
+                          : "prs:list"
+                        : activePage() === "pages"
+                          ? activePageSlug()
+                            ? `pages:${activePageSlug()}`
+                            : "pages:list"
+                          : activePage() === "settings"
+                            ? `settings:${settingsTab()}`
+                            : `page:${activePage()}`
                     }
+                    onGoHome={() => navigateTo("prs")}
+                    onOpenMobileNav={() => setMobileNavOpen((v) => !v)}
                   >
-                    <Match when={activePage() === "prs"}>
-                      <Show
-                        when={activePrTarget()}
-                        fallback={
-                          <PullRequestsPage
-                            items={prItems()}
-                            total={prTotal()}
-                            repos={prRepos()}
-                            metrics={prMetrics()}
-                            loading={prLoading()}
-                            syncing={prSyncing()}
-                            error={prError()}
-                            filters={prFilters()}
-                            searchDraft={prSearchDraft()}
-                            onSearchDraftChange={setPrSearchDraft}
-                            onUpdateFilters={updatePrFilters}
-                            onResetFilters={resetPrFilters}
-                            onSync={(repo) => void handleSyncPrs(repo)}
-                            onOpenPr={openPrTarget}
-                            onOpenSettings={() => navigateSettingsTab("general")}
-                            onRefresh={() => {
-                              setPrRefreshTick((n) => n + 1);
-                              notify("default", "Refreshed");
-                            }}
-                            onOpenMobileNav={() => setMobileNavOpen((v) => !v)}
-                          />
-                        }
-                      >
-                        {(target) => (
-                          <PullRequestDetailView
-                            owner={target().owner}
-                            repo={target().repo}
-                            prNumber={target().prNumber}
-                            onBack={() => navigateTo("prs")}
-                            onOpenChatGptSettings={() => navigateSettingsTab("connections")}
-                            onOpenGithubSettings={() => navigateSettingsTab("connections")}
-                            onOpenMobileNav={() => setMobileNavOpen((v) => !v)}
-                            onNotify={notify}
-                          />
-                        )}
-                      </Show>
-                    </Match>
+                    <Switch
+                      fallback={
+                        <ErrorsPage
+                          stats={stats()}
+                          issues={issues()}
+                          total={total()}
+                          limit={PAGE_LIMIT}
+                          facets={facets()}
+                          loading={listLoading()}
+                          error={listError()}
+                          filters={filters()}
+                          searchDraft={searchDraft()}
+                          selectedId={selectedId()}
+                          detail={detail()}
+                          detailLoading={detailLoading()}
+                          detailError={detailError()}
+                          onSearchDraftChange={setSearchDraft}
+                          onSearchInputRef={(el) => {
+                            searchInputRef = el;
+                          }}
+                          onUpdateFilters={updateFilters}
+                          onResetFilters={resetFilters}
+                          onSelectIssue={(id) =>
+                            setSelectedId((prev) => (prev === id ? null : id))
+                          }
+                          onCloseInspector={() => setSelectedId(null)}
+                          onUpdateStatus={handleUpdateStatus}
+                          onSaveNotes={handleSaveNotes}
+                          onDeleteIssue={handleDeleteIssue}
+                          onFilterByUser={(userQuery) => {
+                            updateFilters({ user: userQuery, offset: 0 });
+                            notify("default", `Filtered by user ${userQuery}`);
+                          }}
+                          onRefresh={() => {
+                            triggerRefresh();
+                            notify("default", "Refreshed");
+                          }}
+                          onOpenMobileNav={() => setMobileNavOpen((v) => !v)}
+                          onOpenShortcuts={() => setShortcutsOpen(true)}
+                          onNotify={notify}
+                        />
+                      }
+                    >
+                      <Match when={activePage() === "prs"}>
+                        <Show
+                          when={activePrTarget()}
+                          fallback={
+                            <PullRequestsPage
+                              items={prItems()}
+                              total={prTotal()}
+                              repos={prRepos()}
+                              metrics={prMetrics()}
+                              loading={prLoading()}
+                              syncing={prSyncing()}
+                              error={prError()}
+                              filters={prFilters()}
+                              searchDraft={prSearchDraft()}
+                              onSearchDraftChange={setPrSearchDraft}
+                              onUpdateFilters={updatePrFilters}
+                              onResetFilters={resetPrFilters}
+                              onSync={(repo) => void handleSyncPrs(repo)}
+                              onOpenPr={openPrTarget}
+                              onOpenSettings={() => navigateSettingsTab("general")}
+                              onRefresh={() => {
+                                setPrRefreshTick((n) => n + 1);
+                                notify("default", "Refreshed");
+                              }}
+                              onOpenMobileNav={() => setMobileNavOpen((v) => !v)}
+                            />
+                          }
+                        >
+                          {(target) => (
+                            <PullRequestDetailView
+                              owner={target().owner}
+                              repo={target().repo}
+                              prNumber={target().prNumber}
+                              onBack={() => navigateTo("prs")}
+                              onOpenChatGptSettings={() => navigateSettingsTab("connections")}
+                              onOpenGithubSettings={() => navigateSettingsTab("connections")}
+                              onOpenMobileNav={() => setMobileNavOpen((v) => !v)}
+                              onNotify={notify}
+                            />
+                          )}
+                        </Show>
+                      </Match>
 
-                    <Match when={activePage() === "pages"}>
-                      <Show
-                        when={activePageSlug()}
-                        fallback={
-                          <PagesDirectoryPage
-                            pages={dirPages()}
-                            total={dirTotal()}
-                            publicCount={dirPublicCount()}
-                            privateCount={dirPrivateCount()}
-                            totalVersions={dirTotalVersions()}
-                            authors={dirAuthors()}
-                            loading={dirLoading()}
-                            error={dirError()}
-                            filters={pagesFilters()}
-                            searchDraft={pagesSearchDraft()}
-                            onSearchDraftChange={setPagesSearchDraft}
-                            onUpdateFilters={updatePagesFilters}
-                            onResetFilters={resetPagesFilters}
-                            onOpenPage={openPageBySlug}
-                            onRefresh={() => {
-                              triggerPagesRefresh();
-                              notify("default", "Refreshed");
-                            }}
-                            onOpenMobileNav={() => setMobileNavOpen((v) => !v)}
-                            onNotify={notify}
-                          />
-                        }
-                      >
-                        {(slug) => (
-                          <PageDetailView
-                            slug={slug()}
-                            detail={pageDetail()}
-                            loading={pageDetailLoading()}
-                            error={pageDetailError()}
-                            onBackToDirectory={() => navigateTo("pages")}
-                            onUpdateVisibility={handleUpdatePageVisibility}
-                            onRollback={handleRollbackPage}
-                            onDelete={handleDeletePage}
-                            onRefresh={triggerPagesRefresh}
-                            onOpenMobileNav={() => setMobileNavOpen((v) => !v)}
-                            onNotify={notify}
-                          />
-                        )}
-                      </Show>
-                    </Match>
+                      <Match when={activePage() === "pages"}>
+                        <Show
+                          when={activePageSlug()}
+                          fallback={
+                            <PagesDirectoryPage
+                              pages={dirPages()}
+                              total={dirTotal()}
+                              publicCount={dirPublicCount()}
+                              privateCount={dirPrivateCount()}
+                              totalVersions={dirTotalVersions()}
+                              authors={dirAuthors()}
+                              loading={dirLoading()}
+                              error={dirError()}
+                              filters={pagesFilters()}
+                              searchDraft={pagesSearchDraft()}
+                              onSearchDraftChange={setPagesSearchDraft}
+                              onUpdateFilters={updatePagesFilters}
+                              onResetFilters={resetPagesFilters}
+                              onOpenPage={openPageBySlug}
+                              onRefresh={() => {
+                                triggerPagesRefresh();
+                                notify("default", "Refreshed");
+                              }}
+                              onOpenMobileNav={() => setMobileNavOpen((v) => !v)}
+                              onNotify={notify}
+                            />
+                          }
+                        >
+                          {(slug) => (
+                            <PageDetailView
+                              slug={slug()}
+                              detail={pageDetail()}
+                              loading={pageDetailLoading()}
+                              error={pageDetailError()}
+                              onBackToDirectory={() => navigateTo("pages")}
+                              onUpdateVisibility={handleUpdatePageVisibility}
+                              onRollback={handleRollbackPage}
+                              onDelete={handleDeletePage}
+                              onRefresh={triggerPagesRefresh}
+                              onOpenMobileNav={() => setMobileNavOpen((v) => !v)}
+                              onNotify={notify}
+                            />
+                          )}
+                        </Show>
+                      </Match>
 
-                    <Match when={activePage() === "settings"}>
-                      <SettingsPage
-                        activeTab={settingsTab()}
-                        onSelectTab={navigateSettingsTab}
-                        onConnectionsUpdated={(c) => setChatgptStatus(c.chatgpt)}
-                        onOpenMobileNav={() => setMobileNavOpen((v) => !v)}
-                        onNotify={notify}
-                      />
-                    </Match>
-                  </Switch>
+                      <Match when={activePage() === "settings"}>
+                        <SettingsPage
+                          activeTab={settingsTab()}
+                          onSelectTab={navigateSettingsTab}
+                          onConnectionsUpdated={(c) => setChatgptStatus(c.chatgpt)}
+                          onOpenMobileNav={() => setMobileNavOpen((v) => !v)}
+                          onNotify={notify}
+                        />
+                      </Match>
+                    </Switch>
+                  </RouteErrorBoundary>
                 </AppShell>
 
                 <CommandPalette

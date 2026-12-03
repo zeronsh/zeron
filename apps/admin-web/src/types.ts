@@ -382,6 +382,9 @@ export interface SyncedPullRequest {
   openP0Count: number;
   openP1Count: number;
   openP2Count: number;
+  totalReviewTokens: number;
+  totalReviewCostUsd: number;
+  reviewCount: number;
   createdAt: number;
   updatedAt: number;
   syncedAt: number;
@@ -394,6 +397,19 @@ export interface PullRequestsMetrics {
   blockingP0P1: number;
   activeRuns: number;
   avgScore: number | null;
+  totalTokens: number;
+  totalCostUsd: number;
+  totalReviews: number;
+}
+
+export interface ReviewUsageSummary {
+  inputTokens: number;
+  cachedInputTokens: number;
+  outputTokens: number;
+  reasoningTokens: number;
+  totalTokens: number;
+  llmCalls: number;
+  estimatedCostUsd: number;
 }
 
 export interface PullRequestsListResponse {
@@ -495,6 +511,7 @@ export interface PrReviewRun {
   droppedFindings: DroppedFinding[];
   resolved: ResolvedFinding[];
   steps: ReviewStepEntry[];
+  usage?: ReviewUsageSummary;
   errorMessage: string | null;
   triggeredByUserId: string;
   triggeredByEmail: string;

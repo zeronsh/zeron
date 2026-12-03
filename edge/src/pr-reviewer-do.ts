@@ -41,6 +41,15 @@ import { BoatProvider } from "./cloud/providers/boat";
 import type { SandboxMachine } from "./cloud/sandbox-provider";
 import type { Env } from "./env";
 import {
+  accumulateReviewUsage,
+  emptyReviewUsage,
+  extractResponseUsage,
+  formatCompactTokens,
+  formatUsdCost,
+  type LlmTokenUsage,
+  type ReviewUsageSummary
+} from "./pr-review-cost";
+import {
   buildReviewSystemPrompt,
   buildVerifySystemPrompt,
   classifyPrRisk,
@@ -124,6 +133,7 @@ interface ReviewRuntimeState {
   droppedFindings: DroppedFinding[];
   resolved: ResolvedFinding[];
   steps: ReviewStepEntry[];
+  usage: ReviewUsageSummary;
   errorMessage: string | null;
   postedToGithubAt: number | null;
   postedReviewId: string | null;
@@ -149,6 +159,7 @@ interface LlmFunctionCall {
 interface LlmResponseResult {
   readonly text: string;
   readonly toolCalls: readonly LlmFunctionCall[];
+  readonly usage?: LlmTokenUsage;
 }
 
 const json = (body: unknown, status = 200): Response =>
@@ -284,6 +295,11 @@ const parseResponsesOutput = async (resp: Response): Promise<LlmResponseResult> 
     if (finalResponse) {
       const parsed = extractFromResponseObject(finalResponse);
       if (parsed.text || parsed.toolCalls.length > 0) return parsed;
+      return {
+        text: textDeltas.join(""),
+        toolCalls: [...callItems.values()].map((c) => ({ callId: c.callId, name: c.name, arguments: c.args })),
+        ...(parsed.usage ? { usage: parsed.usage } : {})
+      };
     }
     return {
       text: textDeltas.join(""),
@@ -322,7 +338,8 @@ const extractFromResponseObject = (body: Record<string, unknown>): LlmResponseRe
       });
     }
   }
-  return { text: texts.join("\n").trim(), toolCalls };
+  const usage = extractResponseUsage(body);
+  return { text: texts.join("\n").trim(), toolCalls, ...(usage ? { usage } : {}) };
 };
 
 export class PrReviewer extends DurableObject<Env> {
@@ -346,7 +363,9 @@ export class PrReviewer extends DurableObject<Env> {
       .toArray();
     if (rows[0]?.state_json) {
       try {
-        this.runtime = JSON.parse(rows[0].state_json) as ReviewRuntimeState;
+        const parsed = JSON.parse(rows[0].state_json) as ReviewRuntimeState;
+        if (!parsed.usage) parsed.usage = emptyReviewUsage();
+        this.runtime = parsed;
         return this.runtime;
       } catch {
         return null;
@@ -366,6 +385,7 @@ export class PrReviewer extends DurableObject<Env> {
     );
 
     if (!this.env.ERRORS_DB) return;
+    const u = state.usage ?? emptyReviewUsage();
     await this.env.ERRORS_DB.prepare(
       `UPDATE admin_pr_reviews SET
          head_sha = ?,
@@ -388,6 +408,13 @@ export class PrReviewer extends DurableObject<Env> {
          dropped_findings_json = ?,
          resolved_json = ?,
          steps_json = ?,
+         input_tokens = ?,
+         cached_input_tokens = ?,
+         output_tokens = ?,
+         reasoning_tokens = ?,
+         total_tokens = ?,
+         llm_calls = ?,
+         estimated_cost_usd = ?,
          error_message = ?,
          started_at = ?,
          completed_at = ?
@@ -414,6 +441,13 @@ export class PrReviewer extends DurableObject<Env> {
         JSON.stringify(state.droppedFindings),
         JSON.stringify(state.resolved),
         JSON.stringify(state.steps),
+        u.inputTokens,
+        u.cachedInputTokens,
+        u.outputTokens,
+        u.reasoningTokens,
+        u.totalTokens,
+        u.llmCalls,
+        u.estimatedCostUsd,
         state.errorMessage,
         state.startedAt,
         state.completedAt,
@@ -422,6 +456,22 @@ export class PrReviewer extends DurableObject<Env> {
       .run()
       .catch((err) => {
         console.error("PrReviewer D1 sync error:", err instanceof Error ? err.message : String(err));
+      });
+  }
+
+  private async syncPrUsageRollup(repo: string, prNumber: number): Promise<void> {
+    if (!this.env.ERRORS_DB) return;
+    await this.env.ERRORS_DB.prepare(
+      `UPDATE admin_pull_requests SET
+         total_review_tokens = COALESCE((SELECT SUM(total_tokens) FROM admin_pr_reviews WHERE repo = ? AND pr_number = ?), 0),
+         total_review_cost_usd = COALESCE((SELECT SUM(estimated_cost_usd) FROM admin_pr_reviews WHERE repo = ? AND pr_number = ?), 0),
+         review_count = COALESCE((SELECT COUNT(*) FROM admin_pr_reviews WHERE repo = ? AND pr_number = ?), 0)
+       WHERE repo = ? AND pr_number = ?`
+    )
+      .bind(repo, prNumber, repo, prNumber, repo, prNumber, repo, prNumber)
+      .run()
+      .catch((err) => {
+        console.error("PrReviewer PR usage rollup error:", err instanceof Error ? err.message : String(err));
       });
   }
 
@@ -453,6 +503,7 @@ export class PrReviewer extends DurableObject<Env> {
         state.status = "canceled";
         state.completedAt = Date.now();
         await this.addStep(state, "canceled", "Review canceled by admin.");
+        await this.syncPrUsageRollup(state.repo, state.prNumber);
       }
       return json({ ok: true, status: state.status });
     }
@@ -494,6 +545,7 @@ export class PrReviewer extends DurableObject<Env> {
         droppedFindings: [],
         resolved: [],
         steps: [{ ts: now, stage: "queued", message: `Review queued by ${payload.triggeredByEmail}` }],
+        usage: emptyReviewUsage(),
         errorMessage: null,
         postedToGithubAt: null,
         postedReviewId: null,
@@ -1064,6 +1116,12 @@ export class PrReviewer extends DurableObject<Env> {
         return { ok: true, result: parsed };
       };
 
+      const recordModelUsage = async (res: LlmResponseResult): Promise<LlmResponseResult> => {
+        state.usage = accumulateReviewUsage(state.usage, payload.model, res.usage);
+        await this.persistState(state);
+        return res;
+      };
+
       const callModel = async (
         cred: ResolvedLlmCredential,
         systemPrompt: string,
@@ -1100,7 +1158,7 @@ export class PrReviewer extends DurableObject<Env> {
         // Once Boat VM egress was required for ChatGPT, stay on it for the rest of the run
         if (isChatGpt && preferBoatEgress && boatVmAvailable) {
           const vmRes = await callViaBoatVm(cred, endpoint, body);
-          if (vmRes.ok) return vmRes.result;
+          if (vmRes.ok) return recordModelUsage(vmRes.result);
           if (vmRes.status === 401) {
             const retried = await tryRefreshAndRetry();
             if (retried) return retried;
@@ -1163,7 +1221,7 @@ export class PrReviewer extends DurableObject<Env> {
                 "Routing ChatGPT API requests via isolated egress relay"
               );
               const vmRes = await callViaBoatVm(cred, endpoint, body);
-              if (vmRes.ok) return vmRes.result;
+              if (vmRes.ok) return recordModelUsage(vmRes.result);
               if (vmRes.status === 401) {
                 const retried = await tryRefreshAndRetry();
                 if (retried) return retried;
@@ -1173,7 +1231,7 @@ export class PrReviewer extends DurableObject<Env> {
           }
           throw new Error(formatLlmHttpError(cred.kind, resp.status, text, false, boatVmAvailable));
         }
-        return parseResponsesOutput(resp);
+        return recordModelUsage(await parseResponsesOutput(resp));
       };
 
       const runAgentLoop = async (
@@ -1461,6 +1519,8 @@ export class PrReviewer extends DurableObject<Env> {
           findings: verifiedFindings,
           droppedCount: droppedFindings.length,
           boatVmUsed: state.boatLogs.length > 0,
+          usage: state.usage,
+          model: state.model,
           adminUrl: `${payload.adminOrigin}/prs/${payload.repo}/${payload.prNumber}`
         });
         const inlineComments = verifiedFindings
@@ -1532,14 +1592,18 @@ export class PrReviewer extends DurableObject<Env> {
       state.status = "completed";
       state.stage = "completed";
       state.completedAt = Date.now();
+      const usageSummaryNote =
+        state.usage.totalTokens > 0
+          ? ` · ${formatCompactTokens(state.usage.totalTokens)} tokens (${formatUsdCost(state.usage.estimatedCostUsd)})`
+          : "";
       state.steps.push({
         ts: Date.now(),
         stage: "completed",
-        message: `Review completed: ${graded.grade} (${graded.score}/5) · ${verifiedFindings.length} finding(s), ${droppedFindings.length} filtered`
+        message: `Review completed: ${graded.grade} (${graded.score}/5) · ${verifiedFindings.length} finding(s), ${droppedFindings.length} filtered${usageSummaryNote}`
       });
       await this.persistState(state);
 
-      // Update cached PR summary metrics in D1
+      // Update cached PR summary metrics & cumulative review token/cost totals in D1
       if (this.env.ERRORS_DB) {
         await this.env.ERRORS_DB.prepare(
           `UPDATE admin_pull_requests SET
@@ -1563,6 +1627,7 @@ export class PrReviewer extends DurableObject<Env> {
           )
           .run()
           .catch(() => undefined);
+        await this.syncPrUsageRollup(payload.repo, payload.prNumber);
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -1577,6 +1642,7 @@ export class PrReviewer extends DurableObject<Env> {
       }
       state.completedAt = Date.now();
       await this.persistState(state);
+      await this.syncPrUsageRollup(payload.repo, payload.prNumber);
     } finally {
       // ALWAYS tear down any ephemeral Boat.dev sandbox so no orphan sandboxes leak billing
       const cleanupProvider = boatProvider as BoatProvider | null;

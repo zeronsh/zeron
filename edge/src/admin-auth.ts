@@ -437,7 +437,7 @@ export const renderMcpConsentResponse = async (
     pragma: "no-cache",
     "x-frame-options": "DENY",
     "x-content-type-options": "nosniff",
-    "referrer-policy": "no-referrer",
+    "referrer-policy": "same-origin",
     "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'"
   });
   if (clearState) headers.append("set-cookie", clearCookie(stateCookieName(url), url));

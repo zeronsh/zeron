@@ -334,6 +334,13 @@ export const createAdminReviewFake = () => {
       );
       return json({
         id: "resp_verify",
+        usage: {
+          input_tokens: 4000,
+          input_tokens_details: { cached_tokens: 1500 },
+          output_tokens: 600,
+          output_tokens_details: { reasoning_tokens: 350 },
+          total_tokens: 4600
+        },
         output: [
           {
             type: "message",
@@ -347,6 +354,13 @@ export const createAdminReviewFake = () => {
     if (instructions.includes("SPECIALIST FOCUS")) {
       return json({
         id: "resp_spec",
+        usage: {
+          input_tokens: 6000,
+          input_tokens_details: { cached_tokens: 3000 },
+          output_tokens: 800,
+          output_tokens_details: { reasoning_tokens: 400 },
+          total_tokens: 6800
+        },
         output: [
           {
             type: "message",
@@ -374,6 +388,13 @@ export const createAdminReviewFake = () => {
     if (inputText.includes("static-only") && !hasToolOutput) {
       return json({
         id: "resp_static_tools",
+        usage: {
+          input_tokens: 8000,
+          input_tokens_details: { cached_tokens: 2000 },
+          output_tokens: 400,
+          output_tokens_details: { reasoning_tokens: 200 },
+          total_tokens: 8400
+        },
         output: [
           {
             type: "function_call",
@@ -400,6 +421,13 @@ export const createAdminReviewFake = () => {
     if (hasBoatTool && !hasToolOutput) {
       return json({
         id: "resp_tool_call",
+        usage: {
+          input_tokens: 10000,
+          input_tokens_details: { cached_tokens: 0 },
+          output_tokens: 500,
+          output_tokens_details: { reasoning_tokens: 250 },
+          total_tokens: 10500
+        },
         output: [
           {
             type: "function_call",
@@ -417,6 +445,13 @@ export const createAdminReviewFake = () => {
     // Final structured review JSON (1 real P1 + 1 P2 that verifier will disprove)
     return json({
       id: "resp_review_final",
+      usage: {
+        input_tokens: 12000,
+        input_tokens_details: { cached_tokens: 8000 },
+        output_tokens: 1500,
+        output_tokens_details: { reasoning_tokens: 700 },
+        total_tokens: 13500
+      },
       output: [
         {
           type: "message",

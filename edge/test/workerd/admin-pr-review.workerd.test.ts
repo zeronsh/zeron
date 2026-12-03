@@ -3,8 +3,13 @@ import { beforeAll, beforeEach, describe, expect, it } from "vitest";
 import errorsMigrationSql from "../../migrations/0001_errors.sql?raw";
 import pagesMigrationSql from "../../migrations/0002_pages.sql?raw";
 import prReviewsMigrationSql from "../../migrations/0003_pr_reviews.sql?raw";
+import prReviewUsageMigrationSql from "../../migrations/0005_pr_review_usage.sql?raw";
 import { handleAdminDashboard } from "../../src/admin-ui";
 import type { Env } from "../../src/env";
+import {
+  estimateLlmCostUsd,
+  extractResponseUsage
+} from "../../src/pr-review-cost";
 import {
   classifyPrRisk,
   gradeFindings,
@@ -102,6 +107,7 @@ describe("PR Review Dashboard, Settings, ChatGPT & GitHub Connections, PrReviewe
     await applySql(env.ERRORS_DB, errorsMigrationSql);
     await applySql(env.ERRORS_DB, pagesMigrationSql);
     await applySql(env.ERRORS_DB, prReviewsMigrationSql);
+    await applySql(env.ERRORS_DB, prReviewUsageMigrationSql);
   });
 
   beforeEach(async () => {
@@ -662,6 +668,15 @@ describe("PR Review Dashboard, Settings, ChatGPT & GitHub Connections, PrReviewe
       boatVmStatus: string;
       boatLogs: unknown[];
       steps: { message: string }[];
+      usage: {
+        inputTokens: number;
+        cachedInputTokens: number;
+        outputTokens: number;
+        reasoningTokens: number;
+        totalTokens: number;
+        llmCalls: number;
+        estimatedCostUsd: number;
+      };
       postedToGithubAt: number | null;
       postedReviewId: string | null;
       errorMessage: string | null;
@@ -682,6 +697,36 @@ describe("PR Review Dashboard, Settings, ChatGPT & GitHub Connections, PrReviewe
     expect(reviewState?.errorMessage).toBeNull();
     expect(reviewState?.status).toBe("completed");
     expect(reviewState?.grade).toBe("C+");
+    // Token usage & cost were captured across primary + tool turns + specialists + verifier
+    expect(reviewState?.usage.llmCalls).toBeGreaterThanOrEqual(3);
+    expect(reviewState?.usage.inputTokens).toBeGreaterThanOrEqual(24_000);
+    expect(reviewState?.usage.cachedInputTokens).toBeGreaterThanOrEqual(11_500);
+    expect(reviewState?.usage.outputTokens).toBeGreaterThanOrEqual(2_500);
+    expect(reviewState?.usage.reasoningTokens).toBeGreaterThanOrEqual(1_250);
+    expect(reviewState?.usage.totalTokens).toBe(
+      (reviewState?.usage.inputTokens ?? 0) + (reviewState?.usage.outputTokens ?? 0)
+    );
+    expect(reviewState?.usage.estimatedCostUsd).toBeGreaterThan(0);
+
+    // Per-PR rollup & workspace metrics expose cumulative tokens and USD cost
+    const listAfterRes = await callAdmin(
+      "https://admin.zeron.sh/api/prs?state=all",
+      { headers: authHeaders() },
+      customEnv
+    );
+    expect(listAfterRes.status).toBe(200);
+    const listAfter = (await listAfterRes.json()) as {
+      items: { prNumber: number; totalReviewTokens: number; totalReviewCostUsd: number; reviewCount: number }[];
+      metrics: { totalTokens: number; totalCostUsd: number; totalReviews: number };
+    };
+    const pr42Row = listAfter.items.find((p) => p.prNumber === 42);
+    expect(pr42Row?.reviewCount).toBe(1);
+    expect(pr42Row?.totalReviewTokens).toBe(reviewState?.usage.totalTokens);
+    expect(pr42Row?.totalReviewCostUsd).toBeCloseTo(reviewState?.usage.estimatedCostUsd ?? 0, 5);
+    expect(listAfter.metrics.totalTokens).toBe(reviewState?.usage.totalTokens);
+    expect(listAfter.metrics.totalCostUsd).toBeCloseTo(reviewState?.usage.estimatedCostUsd ?? 0, 5);
+    expect(listAfter.metrics.totalReviews).toBe(1);
+
     // Auto-posted formatted review to GitHub by default
     expect(reviewState?.postedToGithubAt).toBeTruthy();
     expect(reviewState?.postedReviewId).toBeTruthy();
@@ -697,6 +742,37 @@ describe("PR Review Dashboard, Settings, ChatGPT & GitHub Connections, PrReviewe
       sandboxes: { id: string; env?: Record<string, string> }[];
     };
     expect(boatAfter.sandboxes.filter((s) => s.env?.ZERON_REVIEW_ID === reviewId)).toHaveLength(0);
+  });
+
+  it("extracts Responses API usage and calculates Codex model costs accurately", () => {
+    const parsed = extractResponseUsage({
+      usage: {
+        input_tokens: 100_000,
+        input_tokens_details: { cached_tokens: 60_000 },
+        output_tokens: 10_000,
+        output_tokens_details: { reasoning_tokens: 4_000 },
+        total_tokens: 110_000
+      }
+    });
+    expect(parsed).toEqual({
+      inputTokens: 100_000,
+      cachedInputTokens: 60_000,
+      outputTokens: 10_000,
+      reasoningTokens: 4_000,
+      totalTokens: 110_000
+    });
+
+    // gpt-6.2-sol: $1.75/1M uncached input, $0.175/1M cached input, $14.00/1M output
+    // 40k * 1.75 + 60k * 0.175 + 10k * 14 = 0.07 + 0.0105 + 0.14 = $0.2205
+    expect(estimateLlmCostUsd("gpt-6.2-sol", parsed!)).toBeCloseTo(0.2205, 6);
+
+    // gpt-6.2-astra: $2.50/1M uncached input, $0.25/1M cached input, $20.00/1M output
+    // 40k * 2.50 + 60k * 0.25 + 10k * 20 = 0.10 + 0.015 + 0.20 = $0.315
+    expect(estimateLlmCostUsd("gpt-6.2-astra", parsed!)).toBeCloseTo(0.315, 6);
+
+    // gpt-6-luna: $0.40/1M uncached input, $0.04/1M cached input, $2.00/1M output
+    // 40k * 0.40 + 60k * 0.04 + 10k * 2.0 = 0.016 + 0.0024 + 0.02 = $0.0384
+    expect(estimateLlmCostUsd("gpt-6-luna", parsed!)).toBeCloseTo(0.0384, 6);
   });
 
   it("prevents an in-flight GitHub token refresh from resurrecting a concurrently disconnected account", async () => {

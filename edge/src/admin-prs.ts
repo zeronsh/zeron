@@ -33,6 +33,7 @@ import {
 } from "./admin-github";
 import { isValidReasoningEffort, loadAdminSettings, type BoatMachineClass, type ReasoningEffort } from "./admin-settings";
 import type { Env } from "./env";
+import { type ReviewUsageSummary } from "./pr-review-cost";
 import {
   formatFindingInlineComment,
   formatGitHubReviewMarkdown,
@@ -70,6 +71,9 @@ export interface SyncedPullRequestView {
   readonly openP0Count: number;
   readonly openP1Count: number;
   readonly openP2Count: number;
+  readonly totalReviewTokens: number;
+  readonly totalReviewCostUsd: number;
+  readonly reviewCount: number;
   readonly createdAt: number;
   readonly updatedAt: number;
   readonly syncedAt: number;
@@ -102,6 +106,7 @@ export interface PrReviewRunView {
   readonly droppedFindings: readonly DroppedFinding[];
   readonly resolved: readonly ResolvedFinding[];
   readonly steps: readonly ReviewStepEntry[];
+  readonly usage: ReviewUsageSummary;
   readonly errorMessage: string | null;
   readonly triggeredByUserId: string;
   readonly triggeredByEmail: string;
@@ -172,6 +177,9 @@ interface PrRow {
   open_p0_count: number;
   open_p1_count: number;
   open_p2_count: number;
+  total_review_tokens?: number | null;
+  total_review_cost_usd?: number | null;
+  review_count?: number | null;
   created_at: number;
   updated_at: number;
   synced_at: number;
@@ -203,6 +211,9 @@ const rowToPrView = (row: PrRow): SyncedPullRequestView => ({
   openP0Count: row.open_p0_count,
   openP1Count: row.open_p1_count,
   openP2Count: row.open_p2_count,
+  totalReviewTokens: Number(row.total_review_tokens ?? 0) || 0,
+  totalReviewCostUsd: Number(row.total_review_cost_usd ?? 0) || 0,
+  reviewCount: Number(row.review_count ?? 0) || 0,
   createdAt: row.created_at,
   updatedAt: row.updated_at,
   syncedAt: row.synced_at
@@ -235,6 +246,13 @@ interface ReviewRow {
   dropped_findings_json: string;
   resolved_json: string;
   steps_json: string;
+  input_tokens?: number | null;
+  cached_input_tokens?: number | null;
+  output_tokens?: number | null;
+  reasoning_tokens?: number | null;
+  total_tokens?: number | null;
+  llm_calls?: number | null;
+  estimated_cost_usd?: number | null;
   error_message: string | null;
   triggered_by_user_id: string;
   triggered_by_email: string;
@@ -273,6 +291,15 @@ const rowToReviewView = (row: ReviewRow): PrReviewRunView => ({
   droppedFindings: safeJson<DroppedFinding[]>(row.dropped_findings_json, []),
   resolved: safeJson<ResolvedFinding[]>(row.resolved_json, []),
   steps: safeJson<ReviewStepEntry[]>(row.steps_json, []),
+  usage: {
+    inputTokens: Number(row.input_tokens ?? 0) || 0,
+    cachedInputTokens: Number(row.cached_input_tokens ?? 0) || 0,
+    outputTokens: Number(row.output_tokens ?? 0) || 0,
+    reasoningTokens: Number(row.reasoning_tokens ?? 0) || 0,
+    totalTokens: Number(row.total_tokens ?? 0) || 0,
+    llmCalls: Number(row.llm_calls ?? 0) || 0,
+    estimatedCostUsd: Number(row.estimated_cost_usd ?? 0) || 0
+  },
   errorMessage: row.error_message,
   triggeredByUserId: row.triggered_by_user_id,
   triggeredByEmail: row.triggered_by_email,
@@ -503,6 +530,9 @@ export const listPullRequestsService = async (
     readonly blockingP0P1: number;
     readonly activeRuns: number;
     readonly avgScore: number | null;
+    readonly totalTokens: number;
+    readonly totalCostUsd: number;
+    readonly totalReviews: number;
   };
 }> => {
   if (!env.ERRORS_DB) {
@@ -510,7 +540,17 @@ export const listPullRequestsService = async (
       items: [],
       total: 0,
       repos: [],
-      metrics: { open: 0, needsReview: 0, reviewed: 0, blockingP0P1: 0, activeRuns: 0, avgScore: null }
+      metrics: {
+        open: 0,
+        needsReview: 0,
+        reviewed: 0,
+        blockingP0P1: 0,
+        activeRuns: 0,
+        avgScore: null,
+        totalTokens: 0,
+        totalCostUsd: 0,
+        totalReviews: 0
+      }
     };
   }
 
@@ -552,12 +592,14 @@ export const listPullRequestsService = async (
   const limit = Math.min(100, Math.max(1, params.limit ?? 50));
   const offset = Math.max(0, params.offset ?? 0);
 
-  const [rows, countRow, repoRows, metricsRow, activeRow, settings] = await Promise.all([
+  const [rows, countRow, repoRows, metricsRow, reviewMetricsRow, settings] = await Promise.all([
     env.ERRORS_DB.prepare(
       `SELECT repo, pr_number, github_id, title, '' AS body, state, draft, author_login, author_avatar,
               head_ref, head_sha, base_ref, base_sha, additions, deletions, changed_files,
               labels_json, review_decision, html_url, latest_review_id, latest_score, latest_grade,
-              open_p0_count, open_p1_count, open_p2_count, created_at, updated_at, synced_at
+              open_p0_count, open_p1_count, open_p2_count,
+              total_review_tokens, total_review_cost_usd, review_count,
+              created_at, updated_at, synced_at
        FROM admin_pull_requests ${whereSql} ORDER BY ${orderSql} LIMIT ? OFFSET ?`
     )
       .bind(...binds, limit, offset)
@@ -582,8 +624,18 @@ export const listPullRequestsService = async (
       avg_score: number | null;
     }>(),
     env.ERRORS_DB.prepare(
-      `SELECT COUNT(*) AS cnt FROM admin_pr_reviews WHERE status IN ('queued', 'running')`
-    ).first<{ cnt: number }>(),
+      `SELECT
+         SUM(CASE WHEN status IN ('queued', 'running') THEN 1 ELSE 0 END) AS active_cnt,
+         COALESCE(SUM(total_tokens), 0) AS total_tokens,
+         COALESCE(SUM(estimated_cost_usd), 0) AS total_cost_usd,
+         COUNT(*) AS total_reviews
+       FROM admin_pr_reviews`
+    ).first<{
+      active_cnt: number | null;
+      total_tokens: number | null;
+      total_cost_usd: number | null;
+      total_reviews: number | null;
+    }>(),
     loadAdminSettings(env)
   ]);
 
@@ -598,10 +650,13 @@ export const listPullRequestsService = async (
       needsReview: metricsRow?.needs_review_cnt ?? 0,
       reviewed: metricsRow?.reviewed_cnt ?? 0,
       blockingP0P1: metricsRow?.blocking_cnt ?? 0,
-      activeRuns: activeRow?.cnt ?? 0,
+      activeRuns: reviewMetricsRow?.active_cnt ?? 0,
       avgScore: metricsRow?.avg_score !== null && metricsRow?.avg_score !== undefined
         ? Math.round(metricsRow.avg_score * 10) / 10
-        : null
+        : null,
+      totalTokens: Number(reviewMetricsRow?.total_tokens ?? 0) || 0,
+      totalCostUsd: Math.round((Number(reviewMetricsRow?.total_cost_usd ?? 0) || 0) * 1_000_000) / 1_000_000,
+      totalReviews: Number(reviewMetricsRow?.total_reviews ?? 0) || 0
     }
   };
 };
@@ -926,6 +981,7 @@ export const getPrReviewService = async (env: Env, reviewId: string): Promise<Pr
           droppedFindings: live.droppedFindings ?? view.droppedFindings,
           resolved: live.resolved ?? view.resolved,
           steps: live.steps ?? view.steps,
+          usage: live.usage ?? view.usage,
           errorMessage: live.errorMessage ?? view.errorMessage,
           postedToGithubAt: live.postedToGithubAt ?? view.postedToGithubAt,
           postedReviewId: live.postedReviewId ?? view.postedReviewId,
@@ -1099,6 +1155,8 @@ export const submitPrReviewService = async (
         findings: chosen,
         droppedCount: rev.droppedFindings.length,
         boatVmUsed: rev.boatLogs.length > 0,
+        usage: rev.usage,
+        model: rev.model,
         adminUrl: `${adminOrigin}/prs/${options.repo}/${options.prNumber}`
       });
     }

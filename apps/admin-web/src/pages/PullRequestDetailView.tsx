@@ -2,6 +2,7 @@ import {
   createEffect,
   createMemo,
   createSignal,
+  Errored,
   For,
   Show,
 } from "solid-js";
@@ -15,7 +16,13 @@ import {
   triggerPrReviewApi,
 } from "../api";
 import { MarkdownBody } from "../components/MarkdownBody";
-import { formatRelativeTime, formatUtcTimestamp } from "../format";
+import {
+  formatExactCount,
+  formatRelativeTime,
+  formatTokens,
+  formatUsd,
+  formatUtcTimestamp,
+} from "../format";
 import {
   AlertCircleIcon,
   CheckCircleIcon,
@@ -299,10 +306,28 @@ function AiReviewCard(props: AiReviewCardProps) {
   const isActive = () => props.run.status === "queued" || props.run.status === "running";
   const isFailed = () => props.run.status === "failed" || props.run.status === "canceled";
 
+  const findings = () => props.run.findings ?? [];
+  const steps = () => props.run.steps ?? [];
+  const boatLogs = () => props.run.boatLogs ?? [];
+  const droppedFindings = () => props.run.droppedFindings ?? [];
+  const resolvedItems = () => props.run.resolved ?? [];
+
+  const usage = () => props.run.usage;
+  const hasUsage = () => {
+    const u = usage();
+    return Boolean(u && (u.totalTokens > 0 || u.estimatedCostUsd > 0 || u.llmCalls > 0));
+  };
+  const cacheHitPct = () => {
+    const u = usage();
+    if (!u || u.inputTokens <= 0) return 0;
+    return Math.min(100, Math.round((u.cachedInputTokens / u.inputTokens) * 100));
+  };
+
   // Trace opens automatically while actively running, stays collapsed on completed runs
   const [traceOverride, setTraceOverride] = createSignal<boolean | null>(null);
   const [vmOverride, setVmOverride] = createSignal<boolean | null>(null);
   const [showDropped, setShowDropped] = createSignal(false);
+  const [showUsage, setShowUsage] = createSignal(false);
   const [expandedLogs, setExpandedLogs] = createSignal<Record<number, boolean>>({});
   const [copiedLogIdx, setCopiedLogIdx] = createSignal<number | null>(null);
 
@@ -312,11 +337,11 @@ function AiReviewCard(props: AiReviewCardProps) {
   };
   const showVmLogs = () => {
     const o = vmOverride();
-    return o !== null ? o : isActive() && props.run.boatLogs.length > 0;
+    return o !== null ? o : isActive() && boatLogs().length > 0;
   };
 
   const sortedFindings = createMemo(() =>
-    [...props.run.findings].sort(
+    [...findings()].sort(
       (a, b) => (SEVERITY_ORDER[a.severity] ?? 9) - (SEVERITY_ORDER[b.severity] ?? 9),
     ),
   );
@@ -325,7 +350,7 @@ function AiReviewCard(props: AiReviewCardProps) {
     let p0 = 0;
     let p1 = 0;
     let p2 = 0;
-    for (const f of props.run.findings) {
+    for (const f of findings()) {
       if (f.severity === "P0") p0++;
       else if (f.severity === "P1") p1++;
       else if (f.severity === "P2") p2++;
@@ -334,11 +359,11 @@ function AiReviewCard(props: AiReviewCardProps) {
   });
 
   const latestStep = () => {
-    const steps = props.run.steps;
-    return steps.length > 0 ? steps[steps.length - 1]! : null;
+    const list = steps();
+    return list.length > 0 ? list[list.length - 1]! : null;
   };
 
-  const baseStepTs = () => props.run.steps[0]?.ts ?? props.run.startedAt ?? props.run.createdAt;
+  const baseStepTs = () => steps()[0]?.ts ?? props.run.startedAt ?? props.run.createdAt;
 
   const githubReviewUrl = () => {
     if (!props.run.postedReviewId || !props.prHtmlUrl) return null;
@@ -404,7 +429,7 @@ function AiReviewCard(props: AiReviewCardProps) {
               <Show when={severityCounts().p2 > 0}>
                 <span class="sev-pill sev-p2">{severityCounts().p2} P2</span>
               </Show>
-              <Show when={props.run.findings.length === 0}>
+              <Show when={findings().length === 0}>
                 <span class="pr-clean-chip">
                   <CheckCircleIcon size={11} />
                   <span>No issues found</span>
@@ -421,6 +446,19 @@ function AiReviewCard(props: AiReviewCardProps) {
         </div>
 
         <div class="pr-ai-card-head-right">
+          <Show when={hasUsage()}>
+            <button
+              type="button"
+              class={{ "pr-cost-pill": true, "pr-cost-pill-btn": true, active: showUsage() }}
+              title={`Estimated cost ${formatUsd(usage()!.estimatedCostUsd)} · ${formatExactCount(usage()!.totalTokens)} total tokens (${usage()!.llmCalls} LLM ${usage()!.llmCalls === 1 ? "call" : "calls"}) — click for breakdown`}
+              onClick={() => setShowUsage((v) => !v)}
+            >
+              <span class="tabular">{formatUsd(usage()!.estimatedCostUsd)}</span>
+              <span class="pr-cost-sep" aria-hidden="true">·</span>
+              <span class="tabular">{formatTokens(usage()!.totalTokens)}</span>
+            </button>
+          </Show>
+
           <Show when={isActive()}>
             <button
               type="button"
@@ -549,10 +587,10 @@ function AiReviewCard(props: AiReviewCardProps) {
           </div>
         </Show>
 
-        <Show when={props.run.resolved.length > 0}>
+        <Show when={resolvedItems().length > 0}>
           <div class="pr-resolved-wrap">
             <div class="pr-resolved-label">Resolved from previous review</div>
-            <For each={props.run.resolved}>
+            <For each={resolvedItems()}>
               {(res) => (
                 <div class="pr-resolved-item">
                   <span class="badge-success">{res.status}</span>
@@ -565,46 +603,60 @@ function AiReviewCard(props: AiReviewCardProps) {
         </Show>
       </Show>
 
-      {/* Footer Metadata & Collapsible Drawers (Trace / VM Logs / Filtered) */}
+      {/* Footer Metadata & Collapsible Drawers (Usage / Trace / VM Logs / Filtered) */}
       <Show
         when={
-          props.run.steps.length > 0 ||
-          props.run.boatLogs.length > 0 ||
-          props.run.droppedFindings.length > 0
+          hasUsage() ||
+          steps().length > 0 ||
+          boatLogs().length > 0 ||
+          droppedFindings().length > 0
         }
       >
         <div class="pr-ai-card-foot">
           <div class="pr-ai-drawer-toggles">
-            <Show when={props.run.steps.length > 0}>
+            <Show when={hasUsage()}>
+              <button
+                type="button"
+                class={{ "pr-drawer-chip": true, active: showUsage() }}
+                onClick={() => setShowUsage((v) => !v)}
+              >
+                <ChevronRightIcon size={11} class={showUsage() ? "rot-90" : undefined} />
+                <span class="tabular">
+                  Tokens ({formatTokens(usage()!.totalTokens)} · {formatUsd(usage()!.estimatedCostUsd)})
+                </span>
+              </button>
+            </Show>
+
+            <Show when={steps().length > 0}>
               <button
                 type="button"
                 class={{ "pr-drawer-chip": true, active: showTrace() }}
                 onClick={() => setTraceOverride(!showTrace())}
               >
                 <ChevronRightIcon size={11} class={showTrace() ? "rot-90" : undefined} />
-                <span>Trace ({props.run.steps.length})</span>
+                <span>Trace ({steps().length})</span>
               </button>
             </Show>
 
-            <Show when={props.run.boatLogs.length > 0}>
+            <Show when={boatLogs().length > 0}>
               <button
                 type="button"
                 class={{ "pr-drawer-chip": true, active: showVmLogs() }}
                 onClick={() => setVmOverride(!showVmLogs())}
               >
                 <TerminalIcon size={11} />
-                <span>VM logs ({props.run.boatLogs.length})</span>
+                <span>VM logs ({boatLogs().length})</span>
               </button>
             </Show>
 
-            <Show when={props.run.droppedFindings.length > 0}>
+            <Show when={droppedFindings().length > 0}>
               <button
                 type="button"
                 class={{ "pr-drawer-chip": true, active: showDropped() }}
                 onClick={() => setShowDropped((v) => !v)}
               >
                 <ChevronRightIcon size={11} class={showDropped() ? "rot-90" : undefined} />
-                <span>Filtered ({props.run.droppedFindings.length})</span>
+                <span>Filtered ({droppedFindings().length})</span>
               </button>
             </Show>
           </div>
@@ -615,11 +667,65 @@ function AiReviewCard(props: AiReviewCardProps) {
           </span>
         </div>
 
+        {/* Token Usage & Cost Breakdown Drawer */}
+        <Show when={showUsage() && hasUsage()}>
+          {(() => {
+            const u = () => usage()!;
+            const uncachedInput = () => Math.max(0, u().inputTokens - u().cachedInputTokens);
+            return (
+              <div class="pr-ai-drawer-panel pr-usage-panel">
+                <div class="pr-usage-grid">
+                  <div class="pr-usage-stat">
+                    <span class="pr-usage-label">Estimated cost</span>
+                    <span class="pr-usage-value mono tabular">
+                      {formatUsd(u().estimatedCostUsd)}
+                    </span>
+                    <span class="pr-usage-sub">
+                      {props.run.provider === "chatgpt" ? "API-equivalent rate" : "OpenAI API rate"}
+                    </span>
+                  </div>
+                  <div class="pr-usage-stat">
+                    <span class="pr-usage-label">Total tokens</span>
+                    <span class="pr-usage-value mono tabular">
+                      {formatExactCount(u().totalTokens)}
+                    </span>
+                    <span class="pr-usage-sub tabular">
+                      {u().llmCalls} LLM {u().llmCalls === 1 ? "call" : "calls"}
+                    </span>
+                  </div>
+                  <div class="pr-usage-stat">
+                    <span class="pr-usage-label">Input tokens</span>
+                    <span class="pr-usage-value mono tabular">
+                      {formatExactCount(u().inputTokens)}
+                    </span>
+                    <span class="pr-usage-sub tabular">
+                      {u().cachedInputTokens > 0
+                        ? `${formatTokens(uncachedInput())} fresh · ${formatTokens(u().cachedInputTokens)} cached (${cacheHitPct()}%)`
+                        : "0 cached"}
+                    </span>
+                  </div>
+                  <div class="pr-usage-stat">
+                    <span class="pr-usage-label">Output tokens</span>
+                    <span class="pr-usage-value mono tabular">
+                      {formatExactCount(u().outputTokens)}
+                    </span>
+                    <span class="pr-usage-sub tabular">
+                      {u().reasoningTokens > 0
+                        ? `incl. ${formatTokens(u().reasoningTokens)} reasoning`
+                        : "completion"}
+                    </span>
+                  </div>
+                </div>
+              </div>
+            );
+          })()}
+        </Show>
+
         {/* VM Logs Drawer (keyed={false} preserves DOM scroll position on live polls) */}
-        <Show when={showVmLogs() && props.run.boatLogs.length > 0}>
+        <Show when={showVmLogs() && boatLogs().length > 0}>
           <div class="pr-ai-drawer-panel">
             <div class="vm-logs-stack">
-              <For each={props.run.boatLogs} keyed={false}>
+              <For each={boatLogs()} keyed={false}>
                 {(entry, idx) => {
                   const combinedOut = () =>
                     [entry().stdout, entry().stderr].filter(Boolean).join("\n").trim();
@@ -687,10 +793,10 @@ function AiReviewCard(props: AiReviewCardProps) {
         </Show>
 
         {/* Filtered False Positives Drawer */}
-        <Show when={showDropped() && props.run.droppedFindings.length > 0}>
+        <Show when={showDropped() && droppedFindings().length > 0}>
           <div class="pr-ai-drawer-panel">
             <div class="pr-dropped-list">
-              <For each={props.run.droppedFindings}>
+              <For each={droppedFindings()}>
                 {(df) => (
                   <div class="dropped-row">
                     <div class="row-gap">
@@ -711,10 +817,10 @@ function AiReviewCard(props: AiReviewCardProps) {
         </Show>
 
         {/* Trace Drawer */}
-        <Show when={showTrace() && props.run.steps.length > 0}>
+        <Show when={showTrace() && steps().length > 0}>
           <div class="pr-ai-drawer-panel">
             <div class="step-trace-list">
-              <For each={props.run.steps} keyed={false}>
+              <For each={steps()} keyed={false}>
                 {(step) => (
                   <div class="step-trace-row">
                     <span class="step-delta mono tabular">
@@ -877,7 +983,7 @@ export function PullRequestDetailView(props: PullRequestDetailViewProps) {
   // Active (queued/running) review ID — memoized so effect ONLY restarts when the ID actually changes
   const activeRun = createMemo<PrReviewRun | null>(
     () =>
-      detail()?.reviews.find((r) => r.status === "queued" || r.status === "running") ?? null,
+      (detail()?.reviews ?? []).find((r) => r.status === "queued" || r.status === "running") ?? null,
   );
   const runningReviewId = createMemo<string | null>(() => activeRun()?.id ?? null);
 
@@ -902,11 +1008,12 @@ export function PullRequestDetailView(props: PullRequestDetailViewProps) {
 
           setDetail((prev) => {
             if (!prev) return prev;
-            const idx = prev.reviews.findIndex((r) => r.id === latest.id);
+            const prevReviews = prev.reviews ?? [];
+            const idx = prevReviews.findIndex((r) => r.id === latest.id);
             const nextReviews =
               idx >= 0
-                ? prev.reviews.map((r) => (r.id === latest.id ? latest : r))
-                : [latest, ...prev.reviews];
+                ? prevReviews.map((r) => (r.id === latest.id ? latest : r))
+                : [latest, ...prevReviews];
             return {
               ...prev,
               pr:
@@ -961,13 +1068,16 @@ export function PullRequestDetailView(props: PullRequestDetailViewProps) {
     const d = detail();
     if (!d) return [];
 
+    const reviews = d.reviews ?? [];
+    const comments = d.comments ?? [];
+
     const postedReviewIds = new Set<string>();
-    for (const r of d.reviews) {
+    for (const r of reviews) {
       if (r.postedReviewId) postedReviewIds.add(String(r.postedReviewId));
     }
 
     const items: TimelineItem[] = [];
-    for (const c of d.comments) {
+    for (const c of comments) {
       if (
         c.kind === "review" &&
         c.githubCommentId !== null &&
@@ -975,12 +1085,12 @@ export function PullRequestDetailView(props: PullRequestDetailViewProps) {
       ) {
         continue;
       }
-      if (!c.body.trim() && c.kind === "review" && c.reviewState === "COMMENTED") {
+      if (!(c.body ?? "").trim() && c.kind === "review" && c.reviewState === "COMMENTED") {
         continue;
       }
       items.push({ kind: "comment", id: `c:${c.id}`, ts: c.createdAt, comment: c });
     }
-    for (const r of d.reviews) {
+    for (const r of reviews) {
       items.push({ kind: "review", id: `r:${r.id}`, ts: r.createdAt, review: r });
     }
     items.sort((a, b) => a.ts - b.ts);
@@ -988,8 +1098,27 @@ export function PullRequestDetailView(props: PullRequestDetailViewProps) {
   });
 
   const latestCompletedReview = createMemo<PrReviewRun | null>(
-    () => detail()?.reviews.find((r) => r.status === "completed") ?? null,
+    () => (detail()?.reviews ?? []).find((r) => r.status === "completed") ?? null,
   );
+
+  const prUsageTotals = createMemo(() => {
+    const d = detail();
+    if (!d) return { tokens: 0, costUsd: 0, reviewCount: 0 };
+    const reviews = d.reviews ?? [];
+    let sumTokens = 0;
+    let sumCost = 0;
+    for (const r of reviews) {
+      if (r.usage) {
+        sumTokens += r.usage.totalTokens || 0;
+        sumCost += r.usage.estimatedCostUsd || 0;
+      }
+    }
+    return {
+      tokens: Math.max(d.pr.totalReviewTokens ?? 0, sumTokens),
+      costUsd: Math.max(d.pr.totalReviewCostUsd ?? 0, sumCost),
+      reviewCount: Math.max(d.pr.reviewCount ?? 0, reviews.length),
+    };
+  });
 
   const currentFileSummary = createMemo<PrFileSummary | null>(() => {
     const files = diffFiles();
@@ -1005,7 +1134,7 @@ export function PullRequestDetailView(props: PullRequestDetailViewProps) {
     const d = detail();
     const map = new Map<number, PrComment[]>();
     if (!file || !d) return map;
-    for (const c of d.comments) {
+    for (const c of d.comments ?? []) {
       if (c.kind === "inline" && c.path === file.filename && c.line) {
         const list = map.get(c.line) ?? [];
         list.push(c);
@@ -1330,9 +1459,10 @@ export function PullRequestDetailView(props: PullRequestDetailViewProps) {
         }
       >
         {(d) => {
-          const totalDiffLines = () => Math.max(1, d().pr.additions + d().pr.deletions);
-          const addPct = () => Math.round((d().pr.additions / totalDiffLines()) * 100);
-          const isLongDescription = () => d().pr.body.trim().length > 1600;
+          const totalDiffLines = () => Math.max(1, (d().pr.additions ?? 0) + (d().pr.deletions ?? 0));
+          const addPct = () => Math.round(((d().pr.additions ?? 0) / totalDiffLines()) * 100);
+          const prBody = () => d().pr.body ?? "";
+          const isLongDescription = () => prBody().trim().length > 1600;
 
           return (
             <>
@@ -1377,6 +1507,16 @@ export function PullRequestDetailView(props: PullRequestDetailViewProps) {
                     <span class="diff-del">-{d().pr.deletions}</span>{" "}
                     <span class="pr-meta-files">({d().pr.changedFiles} files)</span>
                   </span>
+                  <Show when={prUsageTotals().tokens > 0 || prUsageTotals().costUsd > 0}>
+                    <span class="pr-meta-sep">·</span>
+                    <span
+                      class="pr-hero-cost mono tabular"
+                      title={`Total AI review cost on this PR across ${prUsageTotals().reviewCount} ${prUsageTotals().reviewCount === 1 ? "run" : "runs"}: ${formatUsd(prUsageTotals().costUsd)} (${formatExactCount(prUsageTotals().tokens)} tokens)`}
+                    >
+                      AI {formatUsd(prUsageTotals().costUsd)} · {formatTokens(prUsageTotals().tokens)}{" "}
+                      tok
+                    </span>
+                  </Show>
                   <span class="pr-meta-sep">·</span>
                   <span title={formatUtcTimestamp(d().pr.updatedAt)}>
                     updated {formatRelativeTime(d().pr.updatedAt)}
@@ -1454,7 +1594,7 @@ export function PullRequestDetailView(props: PullRequestDetailViewProps) {
 
                         <div class="pr-feed-card-body">
                           <Show
-                            when={d().pr.body.trim()}
+                            when={prBody().trim()}
                             fallback={
                               <p class="pr-muted-copy">No description provided.</p>
                             }
@@ -1464,7 +1604,7 @@ export function PullRequestDetailView(props: PullRequestDetailViewProps) {
                                 "pr-desc-collapsible": isLongDescription() && !descExpanded(),
                               }}
                             >
-                              <MarkdownBody text={d().pr.body} />
+                              <MarkdownBody text={prBody()} />
                             </div>
                             <Show when={isLongDescription()}>
                               <button
@@ -1558,30 +1698,55 @@ export function PullRequestDetailView(props: PullRequestDetailViewProps) {
                                           </div>
                                         </div>
 
-                                        <Show when={c.body.trim()}>
+                                        <Show when={(c.body ?? "").trim()}>
                                           <div class="pr-feed-card-body">
-                                            <MarkdownBody text={c.body} />
+                                            <MarkdownBody text={c.body ?? ""} />
                                           </div>
                                         </Show>
                                       </article>
                                     );
                                   })()}
                                 >
-                                  <AiReviewCard
-                                    run={
-                                      (item as Extract<TimelineItem, { kind: "review" }>).review
-                                    }
-                                    prHtmlUrl={d().pr.htmlUrl}
-                                    postingFindingId={postingFindingId()}
-                                    publishingId={publishingId()}
-                                    onJumpToFile={jumpToDiffFile}
-                                    onPostInline={(f) => void handlePostFindingInline(f)}
-                                    onPublishToGithub={(r) =>
-                                      void handlePublishReviewToGitHub(r)
-                                    }
-                                    onCancel={(id) => void handleCancelRun(id)}
-                                    onRetry={() => void handleLaunchReview()}
-                                  />
+                                  <Errored
+                                    fallback={(err, reset) => (
+                                      <article class="pr-ai-card is-failed">
+                                        <div class="pr-ai-error-body row-between">
+                                          <div class="row-gap">
+                                            <AlertCircleIcon size={13} />
+                                            <span>
+                                              Failed to render review card:{" "}
+                                              {err() instanceof Error
+                                                ? (err() as Error).message
+                                                : String(err())}
+                                            </span>
+                                          </div>
+                                          <button
+                                            type="button"
+                                            class="btn btn-xs"
+                                            onClick={() => reset()}
+                                          >
+                                            Retry
+                                          </button>
+                                        </div>
+                                      </article>
+                                    )}
+                                  >
+                                    <AiReviewCard
+                                      run={
+                                        (item as Extract<TimelineItem, { kind: "review" }>).review
+                                      }
+                                      prHtmlUrl={d().pr.htmlUrl}
+                                      postingFindingId={postingFindingId()}
+                                      publishingId={publishingId()}
+                                      onJumpToFile={jumpToDiffFile}
+                                      onPostInline={(f) => void handlePostFindingInline(f)}
+                                      onPublishToGithub={(r) =>
+                                        void handlePublishReviewToGitHub(r)
+                                      }
+                                      onCancel={(id) => void handleCancelRun(id)}
+                                      onRetry={() => void handleLaunchReview()}
+                                    />
+                                  </Errored>
                                 </Show>
                               </div>
                             )}
@@ -1772,9 +1937,9 @@ export function PullRequestDetailView(props: PullRequestDetailViewProps) {
                               </Show>
                               <div class="pr-side-grade-meta">
                                 <div>
-                                  {rev().findings.length === 0
+                                  {(rev().findings ?? []).length === 0
                                     ? "Clean review"
-                                    : `${rev().findings.length} finding${rev().findings.length === 1 ? "" : "s"}`}
+                                    : `${(rev().findings ?? []).length} finding${(rev().findings ?? []).length === 1 ? "" : "s"}`}
                                 </div>
                                 <div class="pr-side-sub">
                                   {formatRelativeTime(rev().completedAt ?? rev().createdAt)}
@@ -1798,7 +1963,7 @@ export function PullRequestDetailView(props: PullRequestDetailViewProps) {
                                 <span>
                                   {launching()
                                     ? "Starting…"
-                                    : d().reviews.length > 0
+                                    : (d().reviews ?? []).length > 0
                                       ? "Re-run AI Review"
                                       : "Run AI Review"}
                                 </span>
@@ -1847,11 +2012,24 @@ export function PullRequestDetailView(props: PullRequestDetailViewProps) {
                               </div>
                             </dd>
                           </div>
-                          <Show when={d().pr.labels.length > 0}>
+                          <Show when={prUsageTotals().tokens > 0 || prUsageTotals().costUsd > 0}>
+                            <div class="pr-side-kv-row">
+                              <dt>AI spend</dt>
+                              <dd class="pr-side-usage">
+                                <span class="mono tabular pr-side-cost-val">
+                                  {formatUsd(prUsageTotals().costUsd)}
+                                </span>
+                                <span class="pr-side-sub mono tabular">
+                                  {formatTokens(prUsageTotals().tokens)} tok
+                                </span>
+                              </dd>
+                            </div>
+                          </Show>
+                          <Show when={(d().pr.labels ?? []).length > 0}>
                             <div class="pr-side-kv-row">
                               <dt>Labels</dt>
                               <dd class="pr-side-labels">
-                                <For each={d().pr.labels}>
+                                <For each={d().pr.labels ?? []}>
                                   {(lbl) => <span class="pr-label-chip">{lbl}</span>}
                                 </For>
                               </dd>
@@ -1865,13 +2043,13 @@ export function PullRequestDetailView(props: PullRequestDetailViewProps) {
                       </div>
 
                       {/* Review Runs Quick Jump */}
-                      <Show when={d().reviews.length > 0}>
+                      <Show when={(d().reviews ?? []).length > 0}>
                         <div class="pr-side-section">
                           <div class="pr-side-label">
-                            Review runs ({d().reviews.length})
+                            Review runs ({(d().reviews ?? []).length})
                           </div>
                           <div class="pr-side-runs">
-                            <For each={d().reviews.slice(0, 6)}>
+                            <For each={(d().reviews ?? []).slice(0, 6)}>
                               {(r) => (
                                 <button
                                   type="button"
@@ -1893,12 +2071,27 @@ export function PullRequestDetailView(props: PullRequestDetailViewProps) {
                                     </Show>
                                     <span class="pr-side-run-count">
                                       {r.status === "completed"
-                                        ? `${r.findings.length} finding${r.findings.length === 1 ? "" : "s"}`
+                                        ? `${(r.findings ?? []).length} finding${(r.findings ?? []).length === 1 ? "" : "s"}`
                                         : r.stage}
                                     </span>
                                   </span>
-                                  <span class="pr-feed-time tabular">
-                                    {formatRelativeTime(r.createdAt)}
+                                  <span class="pr-side-run-right">
+                                    <Show
+                                      when={
+                                        r.usage &&
+                                        (r.usage.totalTokens > 0 || r.usage.estimatedCostUsd > 0)
+                                      }
+                                    >
+                                      <span
+                                        class="pr-side-run-cost mono tabular"
+                                        title={`${formatExactCount(r.usage!.totalTokens)} tokens`}
+                                      >
+                                        {formatUsd(r.usage!.estimatedCostUsd)}
+                                      </span>
+                                    </Show>
+                                    <span class="pr-feed-time tabular">
+                                      {formatRelativeTime(r.createdAt)}
+                                    </span>
                                   </span>
                                 </button>
                               )}
@@ -1970,6 +2163,28 @@ export function PullRequestDetailView(props: PullRequestDetailViewProps) {
                       </aside>
 
                       <div class="diff-code-pane">
+                        <Errored
+                          fallback={(err, reset) => (
+                            <div class="empty-state-block">
+                              <div class="pr-error-stack">
+                                <div class="inline-alert inline-alert-danger">
+                                  Failed to render diff:{" "}
+                                  {err() instanceof Error
+                                    ? (err() as Error).message
+                                    : String(err())}
+                                </div>
+                                <button
+                                  type="button"
+                                  class="btn btn-xs"
+                                  onClick={() => reset()}
+                                >
+                                  <RefreshIcon size={12} />
+                                  <span>Retry diff</span>
+                                </button>
+                              </div>
+                            </div>
+                          )}
+                        >
                         <Show
                           when={currentFileSummary()}
                           fallback={<div class="empty-state">No changed files in this PR.</div>}
@@ -2123,6 +2338,7 @@ export function PullRequestDetailView(props: PullRequestDetailViewProps) {
                             </>
                           )}
                         </Show>
+                        </Errored>
                       </div>
                     </div>
                   </Show>

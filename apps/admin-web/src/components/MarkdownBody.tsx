@@ -1,5 +1,5 @@
 import type { JSX } from "@solidjs/web";
-import { createMemo, createSignal, For, Match, Show, Switch } from "solid-js";
+import { createMemo, createSignal, Errored, For, Match, Show, Switch } from "solid-js";
 import { ChevronRightIcon, CopyIcon } from "../icons";
 
 interface MarkdownBodyProps {
@@ -540,8 +540,8 @@ function DetailsBlockView(props: { summary: string; body: string; depth: number 
   );
 }
 
-export function MarkdownBody(props: MarkdownBodyProps) {
-  const blocks = createMemo(() => parseBlocks(props.text));
+function MarkdownBodyContent(props: MarkdownBodyProps) {
+  const blocks = createMemo(() => parseBlocks(typeof props.text === "string" ? props.text : ""));
   const depth = () => props.depth ?? 0;
 
   return (
@@ -688,3 +688,21 @@ export function MarkdownBody(props: MarkdownBodyProps) {
     </div>
   );
 }
+
+export function MarkdownBody(props: MarkdownBodyProps) {
+  return (
+    <Errored
+      fallback={() => (
+        <pre class="md-fallback-pre">{typeof props.text === "string" ? props.text : ""}</pre>
+      )}
+    >
+      <MarkdownBodyContent
+        text={props.text}
+        class={props.class}
+        compact={props.compact}
+        depth={props.depth}
+      />
+    </Errored>
+  );
+}
+
