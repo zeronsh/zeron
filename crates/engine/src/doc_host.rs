@@ -596,13 +596,20 @@ pub struct ChatDocHandle {
     sync_cancel: Mutex<CancellationToken>,
     writers: Arc<AtomicUsize>,
     pub(crate) persistence: Option<Arc<crate::chat_persistence::ChatPersistence>>,
-    chat2_pending_local: Mutex<Vec<(String, Vec<u8>)>>,
+    chat2_pending_local: Mutex<Vec<PendingLocalUpdate>>,
     publication_failed: AtomicBool,
     chat2_local_sub: Mutex<Option<loro::Subscription>>,
     relay: Mutex<Option<Arc<relay::ChatRelayState>>>,
     reopen: Mutex<ReopenRefresh>,
     sync_caught_up_logged: AtomicBool,
     _sub: loro::Subscription,
+}
+
+#[derive(Clone)]
+struct PendingLocalUpdate {
+    batch_id: String,
+    bytes: Vec<u8>,
+    needs_checkpoint: bool,
 }
 
 #[derive(Default)]
@@ -1935,7 +1942,11 @@ impl DocHost {
                                             Ok(()) => true,
                                             Err(err) => {
                                                 handle.publication_failed.store(true, Ordering::Release);
-                                                lock(&handle.chat2_pending_local).push((batch_id.clone(), bytes.clone()));
+                                                lock(&handle.chat2_pending_local).push(PendingLocalUpdate {
+                                                    batch_id: batch_id.clone(),
+                                                    bytes: bytes.clone(),
+                                                    needs_checkpoint: false,
+                                                });
                                                 publication_kick.notify_one();
                                                 tracing::error!(chat = %publication_chat, %err, "chat2: durable outbox write failed");
                                                 false
@@ -1962,6 +1973,11 @@ impl DocHost {
                                         &blob,
                                     ) {
                                         handle.publication_failed.store(true, Ordering::Release);
+                                        lock(&handle.chat2_pending_local).push(PendingLocalUpdate {
+                                            batch_id,
+                                            bytes: blob,
+                                            needs_checkpoint: true,
+                                        });
                                         publication_kick.notify_one();
                                         tracing::error!(
                                             chat = %publication_chat,
@@ -2188,16 +2204,38 @@ impl DocHost {
                     if !handle.publication_failed.load(Ordering::Acquire) {
                         continue;
                     }
-                    let _client = lock(&handle.chat2);
+                    let client_guard = lock(&handle.chat2);
+                    let mut notify_checkpoint = false;
                     let mut failed = lock(&handle.chat2_pending_local);
-                    failed.retain(|(id, bytes)| {
-                        host.inner
-                            .store
-                            .enqueue_chat_update(&handle.chat_id, id, bytes)
-                            .is_err()
+                    failed.retain(|entry| {
+                        let persisted = if entry.needs_checkpoint {
+                            host.inner
+                                .store
+                                .enqueue_rejected_chat_update(
+                                    &handle.chat_id,
+                                    &entry.batch_id,
+                                    &entry.bytes,
+                                )
+                                .is_ok()
+                        } else {
+                            host.inner
+                                .store
+                                .enqueue_chat_update(&handle.chat_id, &entry.batch_id, &entry.bytes)
+                                .is_ok()
+                        };
+                        if persisted && entry.needs_checkpoint {
+                            notify_checkpoint = true;
+                        }
+                        !persisted
                     });
                     if failed.is_empty() {
                         handle.publication_failed.store(false, Ordering::Release);
+                    }
+                    drop(failed);
+                    if notify_checkpoint
+                        && let Some(client) = &*client_guard
+                    {
+                        client.notify_checkpoint_needed();
                     }
                 }
 
@@ -2623,22 +2661,11 @@ impl DocHost {
                         {
                             let mut client_slot = lock(&handle.chat2);
                             if host.inner.edge_disconnected.load(Ordering::Acquire) || cancel.is_cancelled() { return; }
-                            let rejected: HashSet<String> = host
+                            let pending = host
                                 .inner
                                 .store
-                                .rejected_chat_updates(&chat)
-                                .unwrap_or_default()
-                                .into_iter()
-                                .map(|(id, _)| id)
-                                .collect();
-                            let pending: Vec<(String, Vec<u8>)> = host
-                                .inner
-                                .store
-                                .pending_chat_updates(&chat)
-                                .unwrap_or_default()
-                                .into_iter()
-                                .filter(|(id, _)| !rejected.contains(id))
-                                .collect();
+                                .pending_non_rejected_chat_updates(&chat)
+                                .unwrap_or_default();
                             let pending = match &relay_state {
                                 Some(state) => state.uploadable(pending),
                                 None => pending,
@@ -2646,10 +2673,17 @@ impl DocHost {
                             for (id, bytes) in pending {
                                 client.enqueue_batch_with_durability(id, bytes, true);
                             }
-                            let pending: Vec<(String, Vec<u8>)> =
-                                lock(&handle.chat2_pending_local).clone();
-                            for (batch_id, update) in pending {
-                                client.enqueue_batch(batch_id, update);
+                            let pending_local = lock(&handle.chat2_pending_local).clone();
+                            let mut pending_checkpoint = false;
+                            for entry in pending_local {
+                                if entry.needs_checkpoint {
+                                    pending_checkpoint = true;
+                                } else {
+                                    client.enqueue_batch(entry.batch_id, entry.bytes);
+                                }
+                            }
+                            if pending_checkpoint {
+                                client.notify_checkpoint_needed();
                             }
                             *client_slot = Some(client);
                         }
@@ -7258,6 +7292,77 @@ mod publication_eviction_tests {
             "must survive a failed write"
         );
         reopened.shutdown_workers().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn failed_checkpoint_obligation_write_is_retried_into_rejected_outbox() {
+        let _budget_guard = SYNC_TEST_LOCK.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(DocsStore::open(dir.path()).unwrap());
+        let host = DocHost::new(
+            store.clone(),
+            DocHostConfig {
+                device_id: "host".into(),
+                default_harness: HarnessId::Mock,
+                edge: Some(EdgeConfig::with_static_token("http://127.0.0.1:1", "test")),
+            },
+        );
+        let handle = host.open_local("failed-big").unwrap();
+        let ordinary_before = store
+            .pending_non_rejected_chat_updates("failed-big")
+            .unwrap()
+            .len();
+        let db = rusqlite::Connection::open(dir.path().join("docs.sqlite3")).unwrap();
+        db.execute_batch("CREATE TRIGGER injected_checkpoint_failure BEFORE INSERT ON chat_outbox WHEN NEW.doc_id='failed-big' BEGIN SELECT RAISE(FAIL,'injected checkpoint failure'); END;").unwrap();
+
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        let payload: String = (0..1_500_000)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                (33 + (seed % 90) as u8) as char
+            })
+            .collect();
+        handle
+            .doc
+            .doc()
+            .get_map("large")
+            .insert("value", payload)
+            .unwrap();
+        handle.doc.doc().commit();
+
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(handle.publication_failed.load(Ordering::Acquire));
+        assert!(
+            lock(&handle.chat2_pending_local)
+                .iter()
+                .any(|entry| entry.needs_checkpoint),
+            "failed checkpoint obligation must be retained for scheduler retry"
+        );
+        assert!(store.rejected_chat_updates("failed-big").unwrap().is_empty());
+
+        db.execute_batch("DROP TRIGGER injected_checkpoint_failure;")
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while handle.publication_failed.load(Ordering::Acquire) {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        assert!(lock(&handle.chat2_pending_local).is_empty());
+        assert_eq!(
+            store
+                .pending_non_rejected_chat_updates("failed-big")
+                .unwrap()
+                .len(),
+            ordinary_before,
+            "checkpoint obligation must never be retried as an ordinary row"
+        );
+        assert_eq!(store.rejected_chat_updates("failed-big").unwrap().len(), 1);
+        host.shutdown_workers().await;
     }
 
     #[tokio::test]

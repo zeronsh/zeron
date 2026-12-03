@@ -379,6 +379,21 @@ impl DocsStore {
         store_blocking(|| self.pending_chat_updates_blocking(doc_id))
     }
 
+    pub fn pending_non_rejected_chat_updates(
+        &self,
+        doc_id: &str,
+    ) -> Result<Vec<(String, Vec<u8>)>, StoreError> {
+        store_blocking(|| {
+            let conn = self.conn();
+            let mut stmt = conn.prepare(
+                "SELECT batch_id,bytes FROM chat_outbox WHERE doc_id=?1 AND needs_checkpoint=0 ORDER BY ordinal",
+            )?;
+            Ok(stmt
+                .query_map(params![doc_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<Result<_, _>>()?)
+        })
+    }
+
     pub fn has_pending_chat_updates(&self, doc_id: &str) -> Result<bool, StoreError> {
         store_blocking(|| {
             Ok(self.conn().query_row(
@@ -552,8 +567,9 @@ impl DocsStore {
                 let mut conn = self.conn();
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 {
-                    let mut delete = tx
-                        .prepare_cached("DELETE FROM chat_outbox WHERE doc_id=?1 AND batch_id=?2")?;
+                    let mut delete = tx.prepare_cached(
+                        "DELETE FROM chat_outbox WHERE doc_id=?1 AND batch_id=?2 AND needs_checkpoint=0",
+                    )?;
                     for batch_id in batch_ids {
                         delete.execute(params![doc_id, batch_id])?;
                     }
@@ -2669,5 +2685,36 @@ mod maintenance_tests {
             assert_eq!(store.snapshot_delta_stats("chat").unwrap(), (0, 0));
             assert_eq!(store.row_delta_stats("chat").unwrap(), (0, 0));
         }
+    }
+
+    #[test]
+    fn bulk_outbox_retirement_preserves_checkpoint_obligations() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = DocsStore::open(dir.path()).unwrap();
+        store
+            .enqueue_chat_update("chat", "ordinary-1", b"small")
+            .unwrap();
+        store
+            .enqueue_rejected_chat_update("chat", "checkpoint-1", b"oversized")
+            .unwrap();
+
+        let ordinary = store.pending_non_rejected_chat_updates("chat").unwrap();
+        assert_eq!(ordinary, vec![("ordinary-1".to_string(), b"small".to_vec())]);
+
+        store
+            .acknowledge_chat_updates(
+                "chat",
+                &["ordinary-1".to_string(), "checkpoint-1".to_string()],
+            )
+            .unwrap();
+
+        assert!(store.pending_non_rejected_chat_updates("chat").unwrap().is_empty());
+        assert_eq!(
+            store.rejected_chat_updates("chat").unwrap(),
+            vec![("checkpoint-1".to_string(), b"oversized".to_vec())]
+        );
+
+        store.acknowledge_chat_update("chat", "checkpoint-1").unwrap();
+        assert!(store.rejected_chat_updates("chat").unwrap().is_empty());
     }
 }

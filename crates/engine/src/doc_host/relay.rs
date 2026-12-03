@@ -339,7 +339,10 @@ impl DocHost {
                         adopt_owed |= state.relaying() != was_relaying;
                         if state.relaying()
                             && std::mem::take(&mut adopt_owed)
-                            && let Ok(pending) = host.inner.store.pending_chat_updates(&handle.chat_id)
+                            && let Ok(pending) = host
+                                .inner
+                                .store
+                                .pending_non_rejected_chat_updates(&handle.chat_id)
                             && !pending.is_empty()
                         {
                             let adopted = state.adopt_unrelayed(pending);
@@ -1321,5 +1324,33 @@ mod tests {
         state.relaying.store(true, Ordering::Release);
         *lock(&state.heal_version) = None;
         assert_eq!(state.heal_claim(), None);
+    }
+
+    #[tokio::test]
+    async fn relay_adoption_and_retirement_preserve_checkpoint_obligations() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = zeron_sync::DocsStore::open(dir.path()).unwrap();
+        store
+            .enqueue_chat_update("chat", "ordinary", b"regular-row")
+            .unwrap();
+        store
+            .enqueue_rejected_chat_update("chat", "obligation", b"indivisible-row")
+            .unwrap();
+
+        let state = state();
+        state.relaying.store(true, Ordering::Release);
+        let pending = store.pending_non_rejected_chat_updates("chat").unwrap();
+        assert_eq!(state.adopt_unrelayed(pending), 1);
+
+        let _ = state.retirable(false);
+        let retired = state.retirable(true);
+        assert_eq!(retired, vec!["ordinary".to_string()]);
+        store.acknowledge_chat_updates("chat", &retired).unwrap();
+
+        assert!(store.pending_non_rejected_chat_updates("chat").unwrap().is_empty());
+        assert_eq!(
+            store.rejected_chat_updates("chat").unwrap(),
+            vec![("obligation".to_string(), b"indivisible-row".to_vec())]
+        );
     }
 }
