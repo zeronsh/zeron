@@ -1088,6 +1088,72 @@ describe("error telemetry D1 + FTS5 + admin.zeron.sh", () => {
       expect(await res.json()).toEqual({ error: "unavailable" });
     }
 
+    // 18a. GET /registry/:orgId/rows?device=dev-1&beat=1 mutates presence and broadcasts
+    //      inside RegistryRoom, so a transient DO disconnect must NOT retry automatically
+    //      and must NOT advertise retryable/Retry-After to clients.
+    {
+      const { ctx, flush } = makeCtx();
+      let fetchCalls = 0;
+      const testEnv = {
+        ...env,
+        AUTH_MODE: "dev",
+        REGISTRY_ROOMS: {
+          idFromName: (n: string) => n,
+          get: () => ({
+            fetch: async () => {
+              fetchCalls += 1;
+              throw new Error("Network connection lost.");
+            }
+          })
+        }
+      } as unknown as Env;
+      const res = await worker.fetch(
+        new Request("https://edge.zeron.sh/registry/org_1/rows?device=dev-1&beat=1", {
+          headers: devAuthHeader
+        }),
+        testEnv,
+        ctx
+      );
+      await flush();
+      expect(fetchCalls).toBe(1);
+      expect(res.status).toBe(503);
+      expect(res.headers.get("retry-after")).toBeNull();
+      expect(await res.json()).toEqual({ error: "unavailable" });
+    }
+
+    // 18b. Ordinary GET /registry/:orgId/rows (without beat=1) is read-only and still
+    //      retries once on a fresh stub when a transient DO disconnect happens -> 200.
+    {
+      const { ctx, flush } = makeCtx();
+      let fetchCalls = 0;
+      const testEnv = {
+        ...env,
+        AUTH_MODE: "dev",
+        REGISTRY_ROOMS: {
+          idFromName: (n: string) => n,
+          get: () => ({
+            fetch: async () => {
+              fetchCalls += 1;
+              if (fetchCalls === 1) throw new Error("Network connection lost.");
+              return new Response(JSON.stringify({ seq: 0, full: true, gcFloor: 0, rows: [], presence: {} }), {
+                headers: { "content-type": "application/json" }
+              });
+            }
+          })
+        }
+      } as unknown as Env;
+      const res = await worker.fetch(
+        new Request("https://edge.zeron.sh/registry/org_1/rows?device=dev-1", {
+          headers: devAuthHeader
+        }),
+        testEnv,
+        ctx
+      );
+      await flush();
+      expect(fetchCalls).toBe(2);
+      expect(res.status).toBe(200);
+    }
+
     const listRes = await SELF.fetch("https://admin.zeron.sh/api/errors/issues?status=all", {
       headers: { authorization: `Bearer ${env.ADMIN_TOKEN}` }
     });
@@ -1160,6 +1226,10 @@ describe("error telemetry D1 + FTS5 + admin.zeron.sh", () => {
     const imageDeleteWarn = byFp.get("worker_error|edge|DELETE /auth/me/images/:key|Error: Network connection lost.");
     expect(imageDeleteWarn?.severity).toBe("warning");
     expect(imageDeleteWarn?.eventCount).toBe(2);
-    expect(list.total).toBe(17);
+    // Registry heartbeat GET /registry/:orgId/rows?beat=1 records a grouped warning without replay:
+    const registryBeatWarn = byFp.get("worker_error|edge|GET /registry/:orgId/rows|Error: Network connection lost.");
+    expect(registryBeatWarn?.severity).toBe("warning");
+    expect(registryBeatWarn?.eventCount).toBe(1);
+    expect(list.total).toBe(18);
   });
 });

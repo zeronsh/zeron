@@ -220,7 +220,13 @@ const routeFetch = async (request: Request, env: Env, ctx: ExecutionContext, url
         return forward(env.REGISTRY_ROOMS, room, request, auth, "/stats", "");
       }
       if (parts[2] === "rows" && request.method === "GET") {
-        return forward(env.REGISTRY_ROOMS, room, request, auth, "/rows", url.search);
+        // `beat=1` mutates device presence and broadcasts a presence event
+        // inside RegistryRoom, so it must neither retry automatically nor
+        // advertise client-side replay on a lost response.
+        const isHeartbeat = url.searchParams.get("beat") === "1";
+        return forward(env.REGISTRY_ROOMS, room, request, auth, "/rows", url.search, undefined, undefined, undefined, {
+          safeToRetry: !isHeartbeat
+        });
       }
       if (parts[2] === "push" && request.method === "POST") {
         return forward(env.REGISTRY_ROOMS, room, request, auth, "/push", url.search);

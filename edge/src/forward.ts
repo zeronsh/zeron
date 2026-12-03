@@ -61,10 +61,12 @@ export const fetchDurableObject = async (
   ns: DurableObjectNamespace,
   name: string,
   request: Request,
-  makeRequest: () => Request
+  makeRequest: () => Request,
+  options?: { readonly safeToRetry?: boolean }
 ): Promise<Response> => {
   const stub = ns.get(ns.idFromName(name));
-  if (!isSafeIdempotentRead(request)) {
+  const safeToRetry = options?.safeToRetry ?? isSafeIdempotentRead(request);
+  if (!safeToRetry) {
     try {
       return await stub.fetch(makeRequest());
     } catch (err) {
@@ -101,7 +103,8 @@ export const forward = async (
   search?: string,
   roomKind?: "workspace",
   callerDevice?: string,
-  runnerEpoch?: number
+  runnerEpoch?: number,
+  options?: { readonly safeToRetry?: boolean }
 ): Promise<Response> => {
   const url = new URL(request.url);
   url.pathname = path;
@@ -124,7 +127,7 @@ export const forward = async (
     isSafeIdempotentRead(request)
       ? new Request(url.toString(), { method: request.method, headers })
       : new Request(url.toString(), { method: request.method, body: request.body, headers });
-  return fetchDurableObject(ns, name, request, makeRequest);
+  return fetchDurableObject(ns, name, request, makeRequest, options);
 };
 
 export const deviceParam = (url: URL): string => {

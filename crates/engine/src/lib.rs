@@ -23,6 +23,12 @@ pub fn build_id() -> &'static str {
         format!("{}.{built}", env!("ZERON_GIT_COMMIT"))
     })
 }
+
+/// Canonical SHA-256 digest of the built-in plugins and SDK inventory embedded
+/// into this engine binary at compile time (`crates/engine/build.rs`).
+pub fn builtin_plugins_digest() -> &'static str {
+    plugins::EMBEDDED_BUILTIN_PLUGINS_DIGEST
+}
 pub mod auth;
 mod change_request_store;
 pub mod change_requests;

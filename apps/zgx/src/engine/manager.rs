@@ -150,16 +150,11 @@ impl Config {
             }
         }
         let bin = var("ZERON_ZGX_ENGINE_BIN").map(|p| expand(&p, home)).or_else(|| {
-            let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-            let candidates = if cfg!(debug_assertions) {
-                ["../../target/debug/zeron-engine", "../../target/release/zeron-engine"]
-            } else {
-                ["../../target/release/zeron-engine", "../../target/debug/zeron-engine"]
-            };
-            candidates
-                .into_iter()
-                .map(|rel| root.join(rel))
-                .find(|built| built.exists())
+            find_checkout_engine_in(
+                &Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."),
+                cfg!(debug_assertions),
+                std::env::consts::EXE_SUFFIX,
+            )
         });
         Ok(Self {
             port,
@@ -177,6 +172,19 @@ impl Config {
     pub fn describe(&self) -> String {
         format!("port {}, data {}", self.port, self.data_dir.display())
     }
+}
+
+fn find_checkout_engine_in(repo_root: &Path, prefer_debug: bool, exe_suffix: &str) -> Option<PathBuf> {
+    let filename = format!("zeron-engine{exe_suffix}");
+    let profiles = if prefer_debug {
+        ["debug", "release"]
+    } else {
+        ["release", "debug"]
+    };
+    profiles
+        .into_iter()
+        .map(|profile| repo_root.join("target").join(profile).join(&filename))
+        .find(|built| built.exists())
 }
 
 fn expand(path: &str, home: &Path) -> PathBuf {
@@ -469,6 +477,32 @@ mod tests {
         assert!(!spawner.start_if_due(&config), "one start per SPAWN_SPACING");
         let never = Config { spawn: false, ..config };
         assert!(!Spawner::new().start_if_due(&never));
+    }
+
+    #[test]
+    fn checkout_engine_discovery_uses_platform_exe_suffix_and_profile_preference() {
+        let dir = tempfile::tempdir().unwrap();
+        let dbg_dir = dir.path().join("target/debug");
+        let rel_dir = dir.path().join("target/release");
+        std::fs::create_dir_all(&dbg_dir).unwrap();
+        std::fs::create_dir_all(&rel_dir).unwrap();
+
+        // Windows `.exe` discovery in both debug and release profiles.
+        let win_rel = rel_dir.join("zeron-engine.exe");
+        std::fs::write(&win_rel, "").unwrap();
+        assert_eq!(find_checkout_engine_in(dir.path(), true, ".exe"), Some(win_rel.clone()));
+        assert_eq!(find_checkout_engine_in(dir.path(), false, ".exe"), Some(win_rel.clone()));
+        assert_eq!(find_checkout_engine_in(dir.path(), true, ""), None);
+
+        let win_dbg = dbg_dir.join("zeron-engine.exe");
+        std::fs::write(&win_dbg, "").unwrap();
+        assert_eq!(find_checkout_engine_in(dir.path(), true, ".exe"), Some(win_dbg));
+        assert_eq!(find_checkout_engine_in(dir.path(), false, ".exe"), Some(win_rel));
+
+        // Unix extensionless discovery.
+        let unix_rel = rel_dir.join("zeron-engine");
+        std::fs::write(&unix_rel, "").unwrap();
+        assert_eq!(find_checkout_engine_in(dir.path(), false, ""), Some(unix_rel));
     }
 
     #[test]

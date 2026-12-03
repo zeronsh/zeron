@@ -8101,3 +8101,90 @@ fn plugins_dev_builtin_registration_aligns_release_checkout_opt_in_and_keeps_pac
         "packaged engine must unconditionally reject dev built-in registration"
     );
 }
+
+#[tokio::test]
+async fn plugins_cancelled_rescan_keeps_scan_lock_held_until_blocking_work_finishes() {
+    let f = fixture();
+    let checkout_a = f.data.join("checkout-a");
+    let checkout_b = f.data.join("checkout-b");
+    std::fs::create_dir_all(&checkout_a).unwrap();
+    std::fs::create_dir_all(&checkout_b).unwrap();
+    // Checkout A only has `git` (no `github`); checkout B has both `git` and `github`.
+    write_plugin(&checkout_a, "git", serde_json::json!({ "name": "Git", "permissions": [] }), None);
+    write_plugin(&checkout_b, "git", serde_json::json!({ "name": "Git", "permissions": [] }), None);
+    write_plugin(&checkout_b, "github", serde_json::json!({ "name": "GitHub", "permissions": [] }), None);
+
+    // Register checkout A first.
+    call(
+        &f.plugins,
+        methods::SET_BUILTIN_PLUGINS,
+        serde_json::json!({ "dir": checkout_a, "dev": true }),
+    )
+    .await
+    .unwrap();
+
+    // Pause the next `ListPlugins` scan on checkout A right AFTER capturing
+    // checkout A's built-in inventory and BEFORE `prune_state_with`.
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    *f.plugins.inner.scan_before_prune_hook.lock().unwrap() = Some(Box::new(move || {
+        let _ = entered_tx.send(());
+        let _ = release_rx.recv();
+    }));
+
+    // Start `ListPlugins` RPC and abort/cancel it as soon as its blocking closure pauses.
+    let plugins_cancel = f.plugins.clone();
+    let rpc_task = tokio::spawn(async move {
+        let _ = call(&plugins_cancel, methods::LIST_PLUGINS, serde_json::json!({})).await;
+    });
+    entered_rx.await.expect("blocking scan entered pause hook");
+    rpc_task.abort();
+    let _ = rpc_task.await;
+
+    // Even though the RPC future was cancelled/dropped, `scan_lock` MUST remain
+    // held by the detached scan task until the blocking closure finishes.
+    assert!(
+        f.plugins.inner.scan_lock.try_lock().is_err(),
+        "scan_lock must remain held while cancelled blocking scan work is still running"
+    );
+
+    // Concurrently register checkout B: it must block on `scan_lock` until the
+    // cancelled scan finishes, so the old checkout-A scan can NEVER resume later
+    // and prune checkout-B's built-in off preference.
+    let plugins_b = f.plugins.clone();
+    let checkout_b_for_task = checkout_b.clone();
+    let reg_b = tokio::spawn(async move {
+        call(
+            &plugins_b,
+            methods::SET_BUILTIN_PLUGINS,
+            serde_json::json!({ "dir": checkout_b_for_task, "dev": true }),
+        )
+        .await
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    assert!(
+        !reg_b.is_finished(),
+        "SetBuiltinPlugins must wait for cancelled blocking scan to finish before swapping root"
+    );
+
+    // Release the paused blocking scan -> checkout B registration completes cleanly.
+    release_tx.send(()).unwrap();
+    reg_b.await.unwrap().unwrap();
+
+    // Turn `github` off on checkout B and verify a subsequent scan keeps it off.
+    call(
+        &f.plugins,
+        methods::SET_PLUGIN_OFF,
+        serde_json::json!({ "id": "github", "off": true }),
+    )
+    .await
+    .unwrap();
+    let list = call(&f.plugins, methods::LIST_PLUGINS, serde_json::json!({})).await.unwrap();
+    let gh = list["plugins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == "github")
+        .unwrap();
+    assert_eq!(gh["status"], "off", "github off preference must be preserved: {gh}");
+}

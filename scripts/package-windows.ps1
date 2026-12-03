@@ -64,6 +64,61 @@ function Get-ZeronVersion([string]$Path) {
     } finally { $process.Dispose() }
 }
 
+function Get-ZeronBuiltinPluginsDigest([string]$Path) {
+    $probe = [Diagnostics.ProcessStartInfo]::new()
+    $probe.FileName = $Path
+    $probe.Arguments = '--builtin-plugins-digest'
+    $probe.UseShellExecute = $false
+    $probe.CreateNoWindow = $true
+    $probe.RedirectStandardOutput = $true
+    $probe.RedirectStandardError = $true
+    $process = [Diagnostics.Process]::Start($probe)
+    try {
+        $stdout = $process.StandardOutput.ReadToEndAsync()
+        $stderr = $process.StandardError.ReadToEndAsync()
+        if (-not $process.WaitForExit(10000)) {
+            $process.Kill()
+            throw 'Executable built-in plugins digest probe timed out'
+        }
+        $digest = $stdout.Result.Trim()
+        if ($process.ExitCode -ne 0 -or $digest -notmatch '\A[0-9a-f]{64}\z') {
+            throw "Cannot read engine --builtin-plugins-digest (got '$digest'): $($stderr.Result)"
+        }
+        $digest
+    } finally { $process.Dispose() }
+}
+
+function Get-StagedBuiltinsDigest($BuiltinsSha256) {
+    $ms = [IO.MemoryStream]::new()
+    try {
+        $utf8 = [Text.Encoding]::UTF8
+        $header = $utf8.GetBytes("zeron-builtins-v1`n")
+        $ms.Write($header, 0, $header.Length)
+        [string[]]$pluginIds = @($BuiltinsSha256.Keys)
+        [Array]::Sort($pluginIds, [StringComparer]::Ordinal)
+        foreach ($pluginId in $pluginIds) {
+            $files = $BuiltinsSha256[$pluginId]
+            $pidBytes = $utf8.GetBytes($pluginId)
+            $pidLen = [BitConverter]::GetBytes([uint64]$pidBytes.Length)
+            [string[]]$relPaths = @($files.Keys)
+            [Array]::Sort($relPaths, [StringComparer]::Ordinal)
+            foreach ($relPath in $relPaths) {
+                $relBytes = $utf8.GetBytes($relPath)
+                $relLen = [BitConverter]::GetBytes([uint64]$relBytes.Length)
+                $digBytes = $utf8.GetBytes(([string]$files[$relPath]).ToLowerInvariant())
+                $digLen = [BitConverter]::GetBytes([uint64]$digBytes.Length)
+                $ms.Write($pidLen, 0, 8); $ms.Write($pidBytes, 0, $pidBytes.Length)
+                $ms.Write($relLen, 0, 8); $ms.Write($relBytes, 0, $relBytes.Length)
+                $ms.Write($digLen, 0, 8); $ms.Write($digBytes, 0, $digBytes.Length)
+            }
+        }
+        $sha = [Security.Cryptography.SHA256]::Create()
+        try {
+            ($sha.ComputeHash($ms.ToArray()) | ForEach-Object { $_.ToString('x2') }) -join ''
+        } finally { $sha.Dispose() }
+    } finally { $ms.Dispose() }
+}
+
 function Copy-Scripts([string]$From, [string]$To) {
     robocopy $From $To /E /NFL /NDL /NJH /NJS /NP /XD .zgx /XF .lock .DS_Store | Out-Null
     if ($LASTEXITCODE -ge 8) { throw "Copying $From failed ($LASTEXITCODE)" }
@@ -108,6 +163,7 @@ try {
     if ($ZgxVersion) {
         if ($version -ne $ZgxVersion) { throw "$built isn't the $ZgxVersion app (it says $version)" }
         $stagingMarks = 'staging\.zeron\.sh|zeron-edge-staging|client_01KWD0E9SYPV2WE4QN9TP9DP0W'
+        $engineBuiltinsDigest = $null
         foreach ($binary in @($built, $ZgxEngine)) {
             $text = [Text.Encoding]::Latin1.GetString([IO.File]::ReadAllBytes($binary))
             if ($text -match $stagingMarks) { throw "$binary carries staging's edge or sign-in client: $($Matches[0])" }
@@ -116,6 +172,9 @@ try {
             }
             if ($binary -eq $ZgxEngine -and -not $text.Contains('Multi-device controller for coding agents')) {
                 throw 'The engine predates the shared command line'
+            }
+            if ($binary -eq $ZgxEngine -and ($text.Contains('--builtin-plugins-digest') -or $text.Contains('zeron-builtins-v1'))) {
+                $engineBuiltinsDigest = Get-ZeronBuiltinPluginsDigest $ZgxEngine
             }
         }
         $text = $null
@@ -182,6 +241,12 @@ try {
             builtins = $builtinsMap
             builtins_sha256 = $builtinsSha256
         } | ConvertTo-Json -Depth 5 | Set-Content -Encoding utf8NoBOM -LiteralPath (Join-Path $files 'package-manifest.json')
+        if ($engineBuiltinsDigest) {
+            $stagedBuiltinsDigest = Get-StagedBuiltinsDigest $builtinsSha256
+            if ($stagedBuiltinsDigest -ne $engineBuiltinsDigest) {
+                throw "Built-in plugins digest mismatch: $ZgxEngine embeds $engineBuiltinsDigest, but staged package-manifest.json hashes to $stagedBuiltinsDigest. Supply a matching -ZgxEngine or rebuild zeron.exe from this checkout."
+            }
+        }
         Copy-Item -Path 'apps/zgx/fonts/*-OFL.txt' -Destination $licenses
     }
     # Build the portable ZIP with .NET ZipFile rather than Compress-Archive:

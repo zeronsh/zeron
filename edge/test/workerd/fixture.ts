@@ -267,7 +267,19 @@ const routeFixture = async (request: Request, env: Env, ctx: ExecutionContext, u
       const room = `reg1/${parts[1]}/${auth.userId}`;
       if (parts[2] === "ws") return forward(env.REGISTRY_ROOMS, room, request, auth, "/ws", `?${deviceParam(url).replace(/^&/, "")}`);
       if (parts[2] === "rows" || parts[2] === "push" || parts[2] === "stats") {
-        return forward(env.REGISTRY_ROOMS, room, request, auth, `/${parts[2]}`, url.search);
+        const isHeartbeat = parts[2] === "rows" && url.searchParams.get("beat") === "1";
+        return forward(
+          env.REGISTRY_ROOMS,
+          room,
+          request,
+          auth,
+          `/${parts[2]}`,
+          url.search,
+          undefined,
+          undefined,
+          undefined,
+          isHeartbeat ? { safeToRetry: false } : undefined
+        );
       }
     }
     let chatRunner: RunnerDrop | undefined;

@@ -35,21 +35,31 @@ if [[ -n "$ZGX_VERSION" ]]; then
   # line starts normally on any argument and would hang packaging.)
   LC_ALL=C grep -aq "Multi-device controller for coding agents" "$ENGINE_BIN" ||
     { echo "the engine predates the shared command line" >&2; exit 1; }
-  if command -v timeout >/dev/null 2>&1; then
-    ENGINE_VERSION="$(timeout -s KILL 10 "$ENGINE_BIN" --version | sed -n 's/^zeron-engine //p')"
-  elif command -v gtimeout >/dev/null 2>&1; then
-    ENGINE_VERSION="$(gtimeout -s KILL 10 "$ENGINE_BIN" --version | sed -n 's/^zeron-engine //p')"
-  elif command -v python3 >/dev/null 2>&1; then
-    ENGINE_VERSION="$(python3 -c 'import subprocess, sys
+  probe_engine() {
+    if command -v timeout >/dev/null 2>&1; then
+      timeout -s KILL 10 "$ENGINE_BIN" "$@"
+    elif command -v gtimeout >/dev/null 2>&1; then
+      gtimeout -s KILL 10 "$ENGINE_BIN" "$@"
+    elif command -v python3 >/dev/null 2>&1; then
+      python3 -c 'import subprocess, sys
 r = subprocess.run(sys.argv[1:], capture_output=True, text=True, timeout=10)
 sys.stdout.write(r.stdout)
-sys.exit(r.returncode)' "$ENGINE_BIN" --version | sed -n 's/^zeron-engine //p')"
-  else
-    echo "timeout, gtimeout, or python3 is required to probe $ENGINE_BIN --version safely" >&2
-    exit 1
-  fi
+sys.exit(r.returncode)' "$ENGINE_BIN" "$@"
+    else
+      echo "timeout, gtimeout, or python3 is required to probe $ENGINE_BIN safely" >&2
+      exit 1
+    fi
+  }
+  ENGINE_VERSION="$(probe_engine --version | sed -n 's/^zeron-engine //p')"
   [[ "$ENGINE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-(beta|dev)\.[0-9]+)?$ ]] ||
     { echo "$ENGINE_BIN didn't say its version" >&2; exit 1; }
+  ENGINE_BUILTINS_DIGEST=""
+  if LC_ALL=C grep -aq -- "--builtin-plugins-digest" "$ENGINE_BIN" ||
+     LC_ALL=C grep -aq "zeron-builtins-v1" "$ENGINE_BIN"; then
+    ENGINE_BUILTINS_DIGEST="$(probe_engine --builtin-plugins-digest | tr -d '\r\n')"
+    [[ "$ENGINE_BUILTINS_DIGEST" =~ ^[0-9a-f]{64}$ ]] ||
+      { echo "$ENGINE_BIN didn't report a valid --builtin-plugins-digest (got '$ENGINE_BUILTINS_DIGEST'); rebuild zeron-engine from this checkout" >&2; exit 1; }
+  fi
   # A workspace of its own (its own lock, patches). Built from its folder:
   # cargo reads .cargo/config.toml by where it runs, not by the manifest, and
   # the build's flags are there (Luau's NDEBUG), as scripts/package-zgx-macos.sh.
@@ -170,6 +180,37 @@ if [[ -n "$ZGX_VERSION" ]]; then
     done
     printf '\n  }\n}\n'
   } >"$STAGE/package-manifest.json"
+  if [[ -n "${ENGINE_BUILTINS_DIGEST:-}" ]]; then
+    command -v python3 >/dev/null 2>&1 ||
+      { echo "python3 is required to verify staged built-in plugins digest against $ENGINE_BIN" >&2; exit 1; }
+    STAGED_BUILTINS_DIGEST="$(python3 - "$STAGE/package-manifest.json" <<'PY'
+import hashlib, json, struct, sys
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    manifest = json.load(fh)
+builtins_sha = manifest.get("builtins_sha256") or {}
+h = hashlib.sha256()
+h.update(b"zeron-builtins-v1\n")
+for plugin_id in sorted(builtins_sha.keys(), key=lambda s: s.encode("utf-8")):
+    files = builtins_sha[plugin_id]
+    pid_b = plugin_id.encode("utf-8")
+    for rel_path in sorted(files.keys(), key=lambda s: s.encode("utf-8")):
+        rel_b = rel_path.encode("utf-8")
+        dig_b = str(files[rel_path]).lower().encode("utf-8")
+        h.update(struct.pack("<Q", len(pid_b)))
+        h.update(pid_b)
+        h.update(struct.pack("<Q", len(rel_b)))
+        h.update(rel_b)
+        h.update(struct.pack("<Q", len(dig_b)))
+        h.update(dig_b)
+print(h.hexdigest())
+PY
+)"
+    if [[ "$STAGED_BUILTINS_DIGEST" != "$ENGINE_BUILTINS_DIGEST" ]]; then
+      echo "built-in plugins digest mismatch: $ENGINE_BIN embeds $ENGINE_BUILTINS_DIGEST, but staged package-manifest.json hashes to $STAGED_BUILTINS_DIGEST" >&2
+      echo "Supply a ZGX_ENGINE built with the same apps/zgx/plugins-builtin and apps/zgx/plugins-sdk, or rebuild zeron-engine from this checkout." >&2
+      exit 1
+    fi
+  fi
   cp "$ROOT/apps/zgx/fonts/"*-OFL.txt "$STAGE/licenses/fonts/"
   rm -rf "$OUT_DIR/.stable"
 fi

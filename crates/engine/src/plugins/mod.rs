@@ -111,7 +111,7 @@ struct BundledInstallSpec {
 /// tree (with `apps/zgx/plugins-sdk/zeron.luau` overlaid as each plugin's
 /// `zeron.luau`, excluding dot-named entries), computed by `crates/engine/build.rs`.
 /// Used to authenticate `package-manifest.json` before auto-trusting built-ins.
-pub(super) const EMBEDDED_BUILTIN_PLUGINS_DIGEST: &str = env!("ZERON_BUILTIN_PLUGINS_DIGEST");
+pub(crate) const EMBEDDED_BUILTIN_PLUGINS_DIGEST: &str = env!("ZERON_BUILTIN_PLUGINS_DIGEST");
 pub(super) const EMBEDDED_BUILTIN_PLUGIN_IDS: &str = env!("ZERON_BUILTIN_PLUGIN_IDS");
 
 fn embedded_builtin_plugin_ids() -> impl Iterator<Item = String> {
@@ -863,6 +863,8 @@ struct Inner {
     /// `prune_state_with` releases `state_io` to deterministically test a
     /// mid-scan root replacement before inspection and publication.
     #[cfg(test)]
+    scan_before_prune_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(test)]
     scan_after_prune_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// Optional one-shot test hook run inside `SET_PLUGIN_OFF` immediately after
     /// verifying `entry.item.status` and right before `try_update_state` takes
@@ -958,7 +960,7 @@ struct Inner {
     scanned: AtomicBool,
     list_tx: watch::Sender<serde_json::Value>,
     tools_tx: watch::Sender<serde_json::Value>,
-    scan_lock: tokio::sync::Mutex<()>,
+    scan_lock: Arc<tokio::sync::Mutex<()>>,
     retention: Mutex<Retention>,
     sweep_scheduled: AtomicBool,
     /// Coalesced bounded backoff retry for scans that encountered transient
@@ -1566,6 +1568,8 @@ impl Plugins {
                 #[cfg(test)]
                 scans: Default::default(),
                 #[cfg(test)]
+                scan_before_prune_hook: Mutex::new(None),
+                #[cfg(test)]
                 scan_after_prune_hook: Mutex::new(None),
                 #[cfg(test)]
                 set_off_before_update_hook: Mutex::new(None),
@@ -1606,7 +1610,7 @@ impl Plugins {
                 scanned: AtomicBool::new(false),
                 list_tx,
                 tools_tx,
-                scan_lock: tokio::sync::Mutex::new(()),
+                scan_lock: Arc::new(tokio::sync::Mutex::new(())),
                 retention: Mutex::new(retention),
                 sweep_scheduled: AtomicBool::new(false),
                 transient_retry: Mutex::new(RetryState::default()),
@@ -2657,6 +2661,10 @@ impl Plugins {
             .as_ref()
             .and_then(|res| res.as_ref().ok())
             .map(|dirs| folder_names(dirs));
+        #[cfg(test)]
+        if let Some(hook) = lock(&self.inner.scan_before_prune_hook).take() {
+            hook();
+        }
         let pruned_user = self.prune_state_with(builtin_present.as_ref());
         #[cfg(test)]
         if let Some(hook) = lock(&self.inner.scan_after_prune_hook).take() {
@@ -4037,11 +4045,19 @@ impl Plugins {
     }
 
     pub async fn rescan(&self) {
-        let guard = self.inner.scan_lock.lock().await;
-        self.rescan_locked(&guard).await;
+        let guard = Arc::clone(&self.inner.scan_lock).lock_owned().await;
+        let this = self.clone();
+        // Run the blocking scan and publication in a spawned task that owns
+        // `scan_lock` so cancelling/dropping an RPC caller stops waiting
+        // without releasing `scan_lock` while blocking work can still mutate
+        // `.state.json` or publish.
+        let _ = tokio::spawn(async move {
+            this.rescan_with_guard(guard).await;
+        })
+        .await;
     }
 
-    async fn rescan_locked(&self, _guard: &tokio::sync::MutexGuard<'_, ()>) {
+    async fn rescan_with_guard(&self, _guard: tokio::sync::OwnedMutexGuard<()>) {
         let mut published_outcome: Option<ScanOutcome> = None;
         for attempt in 0..2 {
             let this = self.clone();
@@ -5079,54 +5095,60 @@ impl Plugins {
                 }
                 let p: BuiltinParams = parse_params(params)?;
                 let dir = PathBuf::from(p.dir.trim());
-                let guard = self.inner.scan_lock.lock().await;
-                let bundled_install = self.inner.bundled_install.clone();
-                let bundled_package = self.inner.bundled_package.clone();
-                let existing_packaged = lock(&self.inner.builtin_root)
-                    .as_ref()
-                    .and_then(|r| r.packaged.clone());
-                let had_existing_packaged = existing_packaged.is_some();
+                let guard = Arc::clone(&self.inner.scan_lock).lock_owned().await;
+                let this = self.clone();
                 let dev = p.dev;
                 let dev_env = std::env::var(DEV_BUILTIN_PLUGINS_ENV).ok();
-                let resolved = tokio::task::spawn_blocking(move || {
-                    let allow_dev = allow_dev_builtin_registration(
-                        cfg!(any(debug_assertions, test)),
-                        dev_env.as_deref(),
-                        bundled_install.as_ref(),
-                    );
-                    resolve_builtin_registration(
-                        &dir,
-                        dev,
-                        allow_dev,
-                        std::env::consts::OS,
-                        zeron_update::current_version(),
-                        bundled_install.as_ref(),
-                        bundled_package.as_ref(),
-                        existing_packaged.as_ref(),
-                    )
+                let value = tokio::spawn(async move {
+                    let bundled_install = this.inner.bundled_install.clone();
+                    let bundled_package = this.inner.bundled_package.clone();
+                    let existing_packaged = lock(&this.inner.builtin_root)
+                        .as_ref()
+                        .and_then(|r| r.packaged.clone());
+                    let had_existing_packaged = existing_packaged.is_some();
+                    let resolved = tokio::task::spawn_blocking(move || {
+                        let allow_dev = allow_dev_builtin_registration(
+                            cfg!(any(debug_assertions, test)),
+                            dev_env.as_deref(),
+                            bundled_install.as_ref(),
+                        );
+                        resolve_builtin_registration(
+                            &dir,
+                            dev,
+                            allow_dev,
+                            std::env::consts::OS,
+                            zeron_update::current_version(),
+                            bundled_install.as_ref(),
+                            bundled_package.as_ref(),
+                            existing_packaged.as_ref(),
+                        )
+                    })
+                    .await
+                    .map_err(|_| failed("Zeron's own plugins: couldn't verify folder"))?;
+                    let root = match resolved {
+                        Ok(root) => root,
+                        Err(err) => {
+                            if this.inner.bundled_install.is_some() || had_existing_packaged {
+                                // Publish a corrective `builtin_integrity_failed`
+                                // frame so any already-open desktop window unloads
+                                // stale built-ins immediately instead of waiting
+                                // (including standalone engines whose registered
+                                // package's manifest outside `plugins-builtin/`
+                                // was damaged).
+                                this.rescan_with_guard(guard).await;
+                            }
+                            return Err(failed(err));
+                        }
+                    };
+                    let watch_dir = root.dir.clone();
+                    *lock(&this.inner.builtin_root) = Some(root);
+                    this.watch_builtin(&watch_dir);
+                    this.rescan_with_guard(guard).await;
+                    Ok(this.list_value())
                 })
                 .await
-                .map_err(|_| failed("Zeron's own plugins: couldn't verify folder"))?;
-                let root = match resolved {
-                    Ok(root) => root,
-                    Err(err) => {
-                        if self.inner.bundled_install.is_some() || had_existing_packaged {
-                            // Publish a corrective `builtin_integrity_failed`
-                            // frame so any already-open desktop window unloads
-                            // stale built-ins immediately instead of waiting
-                            // (including standalone engines whose registered
-                            // package's manifest outside `plugins-builtin/`
-                            // was damaged).
-                            self.rescan_locked(&guard).await;
-                        }
-                        return Err(failed(err));
-                    }
-                };
-                let watch_dir = root.dir.clone();
-                *lock(&self.inner.builtin_root) = Some(root);
-                self.watch_builtin(&watch_dir);
-                self.rescan_locked(&guard).await;
-                RpcReply::value(&self.list_value())
+                .map_err(|_| failed("Zeron's own plugins: couldn't verify folder"))??;
+                RpcReply::value(&value)
             }
             methods::SET_PLUGIN_OFF => {
                 let p: OffParams = parse_params(params)?;

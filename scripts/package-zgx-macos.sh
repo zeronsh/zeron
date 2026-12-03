@@ -37,6 +37,13 @@ ENGINE_VERSION="$("$ENGINE_BIN" --version | sed -n 's/^zeron-engine //p')"
 [[ "$ENGINE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-beta\.[0-9]+)?$ ]] || die "$ENGINE_BIN didn't say its version"
 LC_ALL=C grep -aq "Multi-device controller for coding agents" "$ENGINE_BIN" ||
   die "the $ENGINE_VERSION engine predates the shared command line"
+ENGINE_BUILTINS_DIGEST=""
+if LC_ALL=C grep -aq -- "--builtin-plugins-digest" "$ENGINE_BIN" ||
+   LC_ALL=C grep -aq "zeron-builtins-v1" "$ENGINE_BIN"; then
+  ENGINE_BUILTINS_DIGEST="$("$ENGINE_BIN" --builtin-plugins-digest | tr -d '\r\n')"
+  [[ "$ENGINE_BUILTINS_DIGEST" =~ ^[0-9a-f]{64}$ ]] ||
+    die "$ENGINE_BIN didn't report a valid --builtin-plugins-digest (got '$ENGINE_BUILTINS_DIGEST'); rebuild zeron-engine from this checkout"
+fi
 ! LC_ALL=C grep -aqE 'VM[\\/]src[\\/]l[a-z]+\.cpp' "$ENGINE_BIN" ||
   die "$ENGINE_BIN was built with Luau's asserts: build it with LUAU_CXXFLAGS=-DNDEBUG"
 
@@ -142,6 +149,35 @@ json_files_sha256_object() {
   done
   printf '\n  }\n}\n'
 } >"$APP/Contents/Resources/package-manifest.json"
+if [[ -n "$ENGINE_BUILTINS_DIGEST" ]]; then
+  command -v python3 >/dev/null 2>&1 ||
+    die "python3 is required to verify staged built-in plugins digest against $ENGINE_BIN"
+  STAGED_BUILTINS_DIGEST="$(python3 - "$APP/Contents/Resources/package-manifest.json" <<'PY'
+import hashlib, json, struct, sys
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    manifest = json.load(fh)
+builtins_sha = manifest.get("builtins_sha256") or {}
+h = hashlib.sha256()
+h.update(b"zeron-builtins-v1\n")
+for plugin_id in sorted(builtins_sha.keys(), key=lambda s: s.encode("utf-8")):
+    files = builtins_sha[plugin_id]
+    pid_b = plugin_id.encode("utf-8")
+    for rel_path in sorted(files.keys(), key=lambda s: s.encode("utf-8")):
+        rel_b = rel_path.encode("utf-8")
+        dig_b = str(files[rel_path]).lower().encode("utf-8")
+        h.update(struct.pack("<Q", len(pid_b)))
+        h.update(pid_b)
+        h.update(struct.pack("<Q", len(rel_b)))
+        h.update(rel_b)
+        h.update(struct.pack("<Q", len(dig_b)))
+        h.update(dig_b)
+print(h.hexdigest())
+PY
+)"
+  if [[ "$STAGED_BUILTINS_DIGEST" != "$ENGINE_BUILTINS_DIGEST" ]]; then
+    die "built-in plugins digest mismatch: $ENGINE_BIN embeds $ENGINE_BUILTINS_DIGEST, but staged package-manifest.json hashes to $STAGED_BUILTINS_DIGEST; supply a matching ZGX_ENGINE or rebuild zeron-engine from this checkout"
+  fi
+fi
 
 mkdir -p "$APP/Contents/Resources/licenses/fonts"
 cp "$ROOT/assets/fonts/licenses/"* "$ROOT/apps/zgx/fonts/"*-OFL.txt "$APP/Contents/Resources/licenses/fonts/"
