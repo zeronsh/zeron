@@ -1353,7 +1353,27 @@ pub fn process_runs_from(dir: &Path) -> bool {
             len > 0 && Path::new(std::ffi::OsStr::from_bytes(&path[..len as usize])).starts_with(&dir)
         })
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        let dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+        let Ok(entries) = std::fs::read_dir("/proc") else {
+            return true;
+        };
+        entries
+            .flatten()
+            .filter(|entry| {
+                entry.file_name().to_str().is_some_and(|name| {
+                    !name.is_empty() && name.bytes().all(|b| b.is_ascii_digit())
+                })
+            })
+            .any(|entry| {
+                std::fs::read_link(entry.path().join("exe")).is_ok_and(|exe| {
+                    let exe = exe.to_string_lossy();
+                    Path::new(exe.strip_suffix(" (deleted)").unwrap_or(&exe)).starts_with(&dir)
+                })
+            })
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         let _ = dir;
         false
@@ -3140,6 +3160,31 @@ mod tests {
             .collect();
         names.sort();
         names
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_version_an_app_still_runs_from_is_kept() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app_root = tmp.path().join("app");
+        versions_installed(&app_root, &["0.2.9", "0.2.10", "0.2.11"]);
+        apply_headless(&app_root, "0.2.11").unwrap();
+        let running = app_root.join("0.2.9").join("zeron");
+        std::fs::copy("/bin/sleep", &running).unwrap();
+        let mut app = std::process::Command::new(&running).arg("30").spawn().unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !process_runs_from(&app_root.join("0.2.9")) {
+            assert!(std::time::Instant::now() < deadline, "the running app wasn't found");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(!process_runs_from(&app_root.join("0.2.10")));
+
+        let removed = prune_installed_versions(&app_root, 0, None);
+
+        let _ = app.kill();
+        let _ = app.wait();
+        assert_eq!(removed, ["0.2.10"]);
+        assert!(running.is_file(), "the bundle of a running app was removed");
     }
 
     #[cfg(unix)]
