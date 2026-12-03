@@ -414,41 +414,35 @@ impl WorkspaceSearch {
         });
     }
 
-    fn try_claim_rescan(
-        &self,
-        root: &Path,
-        entry_id: u64,
-        now: Instant,
-    ) -> Option<Option<Instant>> {
+    fn submit_compaction_rescan(&self, root: &Path, entry_id: u64, now: Instant) -> bool {
         let mut entries = lock(&self.inner.entries);
-        let entry = entries.get_mut(root)?;
+        let Some(entry) = entries.get_mut(root) else {
+            return false;
+        };
         if entry.id != entry_id || entry.released.load(Ordering::Acquire) {
-            return None;
+            return false;
         }
         if entry
             .last_rescan
             .is_some_and(|at| now.saturating_duration_since(at) < OVERFLOW_RESCAN_COOLDOWN)
         {
-            return None;
+            return false;
         }
-        let previous = entry.last_rescan;
-        entry.last_rescan = Some(now);
-        Some(previous)
-    }
-
-    fn release_rescan_claim(
-        &self,
-        root: &Path,
-        entry_id: u64,
-        claimed_at: Instant,
-        previous: Option<Instant>,
-    ) {
-        if let Some(entry) = lock(&self.inner.entries).get_mut(root)
-            && entry.id == entry_id
-            && entry.last_rescan == Some(claimed_at)
+        if entry
+            .picker
+            .trigger_full_rescan_async(&SharedFrecency::noop())
+            .is_ok()
         {
-            entry.last_rescan = previous;
+            entry.picker.reset_rescan_stats();
+            entry.last_rescan = Some(now);
+            drop(entries);
+            tracing::info!(
+                root = %root.display(),
+                "workspace search triggered proactive overflow compaction rescan"
+            );
+            return true;
         }
+        false
     }
 
     fn maybe_compact_picker(
@@ -462,21 +456,7 @@ impl WorkspaceSearch {
         if released.load(Ordering::Acquire) || !needs_overflow_rescan(picker) {
             return;
         }
-        let Some(previous) = self.try_claim_rescan(root, entry_id, now) else {
-            return;
-        };
-        if picker
-            .trigger_full_rescan_async(&SharedFrecency::noop())
-            .is_ok()
-        {
-            picker.reset_rescan_stats();
-            tracing::info!(
-                root = %root.display(),
-                "workspace search triggered proactive overflow compaction rescan"
-            );
-        } else {
-            self.release_rescan_claim(root, entry_id, now, previous);
-        }
+        let _ = self.submit_compaction_rescan(root, entry_id, now);
     }
 
     pub(crate) fn compact_overflowing_entries(&self) {
@@ -1246,33 +1226,35 @@ mod tests {
     }
 
     #[test]
-    fn try_claim_rescan_admits_only_one_caller_within_cooldown_and_guards_rollback() {
+    fn submit_compaction_rescan_serializes_with_cooldown_and_eviction() {
         let (_dir, root) = folder(&[("base.rs", b"")]);
         let (search, clock) = manual();
-        let _first = ready(&search, &root);
+        let first = ready(&search, &root);
         let first_id = lock(&search.inner.entries).get(&root).unwrap().id;
         let t0 = (search.inner.clock)();
 
-        assert_eq!(search.try_claim_rescan(&root, first_id, t0), Some(None));
-        assert_eq!(
-            search.try_claim_rescan(&root, first_id, t0),
-            None,
-            "second concurrent caller inside cooldown must not admit another rescan"
+        assert!(search.submit_compaction_rescan(&root, first_id, t0));
+        assert!(
+            !search.submit_compaction_rescan(&root, first_id, t0),
+            "second caller inside cooldown must not admit another rescan"
+        );
+        let _ = first.wait_for_indexing_complete(Duration::from_secs(10));
+
+        search.release_all();
+        assert!(
+            !search.submit_compaction_rescan(&root, first_id, t0 + OVERFLOW_RESCAN_COOLDOWN),
+            "evicted picker id must never submit a rescan after release"
         );
 
-        search.release_rescan_claim(&root, first_id, t0, None);
-        assert_eq!(lock(&search.inner.entries).get(&root).unwrap().last_rescan, None);
-
-        assert_eq!(search.try_claim_rescan(&root, first_id, t0), Some(None));
-        search.release_all();
-        let _replacement = ready(&search, &root);
+        let replacement = ready(&search, &root);
         let replacement_id = lock(&search.inner.entries).get(&root).unwrap().id;
         assert_ne!(first_id, replacement_id);
 
-        assert_eq!(
-            search.try_claim_rescan(&root, first_id, t0),
-            None,
-            "stale picker id must never claim cooldown on replacement picker"
+        clock.advance(OVERFLOW_RESCAN_COOLDOWN);
+        let t1 = (search.inner.clock)();
+        assert!(
+            !search.submit_compaction_rescan(&root, first_id, t1),
+            "stale picker id must never trigger or stamp cooldown on replacement picker"
         );
         assert!(
             lock(&search.inner.entries)
@@ -1282,17 +1264,12 @@ mod tests {
                 .is_none()
         );
 
-        clock.advance(Duration::from_secs(1));
-        let t1 = (search.inner.clock)();
-        assert_eq!(
-            search.try_claim_rescan(&root, replacement_id, t1),
-            Some(None)
-        );
-        search.release_rescan_claim(&root, first_id, t1, None);
+        assert!(search.submit_compaction_rescan(&root, replacement_id, t1));
         assert_eq!(
             lock(&search.inner.entries).get(&root).unwrap().last_rescan,
             Some(t1)
         );
+        let _ = replacement.wait_for_indexing_complete(Duration::from_secs(10));
     }
 }
 

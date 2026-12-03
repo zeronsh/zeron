@@ -284,23 +284,12 @@ impl ChatDocSink for EngineChatSink {
                         }
                     }
                     CappedExport::NeedsCheckpoint { blob } => {
-                        let batch_id = uuid::Uuid::new_v4().to_string();
                         tracing::warn!(
                             chat = %self.chat_id,
                             bytes = blob.len(),
                             "chat2: indivisible relay import exceeds row cap; routing to checkpoint recovery"
                         );
-                        if let Err(err) = self
-                            .store
-                            .enqueue_rejected_chat_update(&self.chat_id, &batch_id, &blob)
-                        {
-                            tracing::error!(
-                                chat = %self.chat_id,
-                                %err,
-                                "chat2: durable checkpoint obligation write failed"
-                            );
-                        }
-                        handle.request_checkpoint_recovery();
+                        handle.enqueue_checkpoint_obligation(&self.store, blob);
                     }
                 }
             }

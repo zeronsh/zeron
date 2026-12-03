@@ -1,4 +1,4 @@
-use crate::store::{DocsStore, StoreError, retry_on_busy, store_blocking};
+use crate::store::{DocsStore, StoreError, store_blocking};
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 
 impl DocsStore {
@@ -14,8 +14,7 @@ impl DocsStore {
 
     pub fn schedule_sync_job(&self, doc: &str, kind: &str) -> Result<(), StoreError> {
         store_blocking(|| {
-            retry_on_busy(|| {
-                let mut conn = self.conn();
+            self.retry_conn(|conn| {
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 tx.execute("UPDATE sync_job_clock SET value=value+1 WHERE id=1", [])?;
                 tx.execute(
@@ -41,8 +40,7 @@ impl DocsStore {
 
     pub fn reconcile_page(&self, version: i64, ids: &[String]) -> Result<(), StoreError> {
         store_blocking(|| {
-            let updated = retry_on_busy(|| {
-                let mut conn = self.conn();
+            let updated = self.retry_conn(|conn| {
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 let current: Option<i64> = tx
                     .query_row(
@@ -94,8 +92,8 @@ impl DocsStore {
 
     pub fn complete_sync_job(&self, doc: &str, kind: &str, version: i64) -> Result<(), StoreError> {
         store_blocking(|| {
-            let removed = retry_on_busy(|| {
-                self.conn().execute(
+            let removed = self.retry_conn(|conn| {
+                conn.execute(
                     "DELETE FROM chat_sync_jobs WHERE doc_id=?1 AND kind=?2 AND version=?3",
                     params![doc, kind, version],
                 )

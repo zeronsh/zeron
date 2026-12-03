@@ -360,22 +360,21 @@ impl PreviewService {
             self.0.streams.clone(),
             self.0.scan_wake.clone(),
         ));
+        let mut tasks = self.0.tasks.lock().unwrap();
+        if tasks.closed || self.0.stop.is_cancelled() {
+            self.0.started.store(false, Ordering::SeqCst);
+            return Ok(());
+        }
         let local = match mux::local(connector.clone(), self.0.stop.child_token()) {
             Ok(local) => local,
             Err(error) => {
                 self.0.started.store(false, Ordering::SeqCst);
-                if self.0.stop.is_cancelled() {
+                if tasks.closed || self.0.stop.is_cancelled() {
                     return Ok(());
                 }
                 return Err(error);
             }
         };
-        let mut tasks = self.0.tasks.lock().unwrap();
-        if tasks.closed || self.0.stop.is_cancelled() {
-            local.close();
-            self.0.started.store(false, Ordering::SeqCst);
-            return Ok(());
-        }
         let (peers, output) = Peers::new(
             self.0.catalog.device_id().into(),
             connector,

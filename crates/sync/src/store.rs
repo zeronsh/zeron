@@ -147,22 +147,25 @@ fn is_sqlite_busy(err: &rusqlite::Error) -> bool {
     )
 }
 
-pub(crate) fn retry_on_busy<T>(mut op: impl FnMut() -> rusqlite::Result<T>) -> Result<T, StoreError> {
-    retry_on_busy_for(BUSY_RETRY_DEADLINE, &mut op)
-}
-
 fn retry_on_busy_for<T>(
     deadline: Duration,
-    op: &mut impl FnMut() -> rusqlite::Result<T>,
+    op: &mut impl FnMut(Duration) -> rusqlite::Result<T>,
 ) -> Result<T, StoreError> {
     let started = Instant::now();
     let mut backoff = BUSY_RETRY_INITIAL_BACKOFF;
     loop {
-        match op() {
+        let remaining = deadline.saturating_sub(started.elapsed());
+        match op(remaining) {
             Ok(value) => return Ok(value),
-            Err(err) if is_sqlite_busy(&err) && started.elapsed() < deadline => {
-                let remaining = deadline.saturating_sub(started.elapsed());
-                std::thread::sleep(backoff.min(remaining));
+            Err(err) if is_sqlite_busy(&err) => {
+                let left = deadline.saturating_sub(started.elapsed());
+                if left <= backoff {
+                    return Err(err.into());
+                }
+                std::thread::sleep(backoff);
+                if started.elapsed() >= deadline {
+                    return Err(err.into());
+                }
                 backoff = (backoff * 2).min(BUSY_RETRY_MAX_BACKOFF);
             }
             Err(err) => return Err(err.into()),
@@ -170,12 +173,51 @@ fn retry_on_busy_for<T>(
     }
 }
 
-struct BusyTimeoutRestore<'a>(&'a Connection);
+struct BusyTimeoutRestore<'a> {
+    conn: &'a mut Connection,
+    restore_to: Option<Duration>,
+}
+
+impl<'a> BusyTimeoutRestore<'a> {
+    fn always(conn: &'a mut Connection) -> Self {
+        Self {
+            conn,
+            restore_to: Some(STORE_BUSY_TIMEOUT),
+        }
+    }
+
+    fn bounded(conn: &'a mut Connection, remaining: Duration) -> Self {
+        if remaining >= STORE_BUSY_TIMEOUT {
+            return Self {
+                conn,
+                restore_to: None,
+            };
+        }
+        let current_ms = conn
+            .pragma_query_value(None, "busy_timeout", |r| r.get::<_, i64>(0))
+            .unwrap_or(STORE_BUSY_TIMEOUT.as_millis() as i64)
+            .max(0) as u64;
+        let current = Duration::from_millis(current_ms);
+        if remaining < current && conn.busy_timeout(remaining).is_ok() {
+            Self {
+                conn,
+                restore_to: Some(current),
+            }
+        } else {
+            Self {
+                conn,
+                restore_to: None,
+            }
+        }
+    }
+}
 
 impl Drop for BusyTimeoutRestore<'_> {
     fn drop(&mut self) {
-        if let Err(err) = self.0.busy_timeout(STORE_BUSY_TIMEOUT) {
-            tracing::warn!(%err, "docs store: busy timeout not restored after reclaim");
+        if let Some(timeout) = self.restore_to
+            && let Err(err) = self.conn.busy_timeout(timeout)
+        {
+            tracing::warn!(%err, "docs store: busy timeout not restored");
         }
     }
 }
@@ -349,6 +391,36 @@ impl DocsStore {
         store_blocking(|| self.enqueue_chat_update_blocking(doc_id, batch_id, bytes))
     }
 
+    pub(crate) fn retry_conn<T>(
+        &self,
+        mut op: impl FnMut(&mut Connection) -> rusqlite::Result<T>,
+    ) -> Result<T, StoreError> {
+        self.retry_conn_for(BUSY_RETRY_DEADLINE, &mut op)
+    }
+
+    fn retry_conn_for<T>(
+        &self,
+        deadline: Duration,
+        op: &mut impl FnMut(&mut Connection) -> rusqlite::Result<T>,
+    ) -> Result<T, StoreError> {
+        retry_on_busy_for(deadline, &mut |remaining| {
+            let mut conn = self.conn();
+            let guard = BusyTimeoutRestore::bounded(&mut conn, remaining);
+            op(guard.conn)
+        })
+    }
+
+    fn retry_snap_conn<T>(
+        &self,
+        mut op: impl FnMut(&mut Connection) -> rusqlite::Result<T>,
+    ) -> Result<T, StoreError> {
+        retry_on_busy_for(BUSY_RETRY_DEADLINE, &mut |remaining| {
+            let mut conn = self.snap_conn();
+            let guard = BusyTimeoutRestore::bounded(&mut conn, remaining);
+            op(guard.conn)
+        })
+    }
+
     fn enqueue_chat_update_blocking(
         &self,
         doc_id: &str,
@@ -356,8 +428,8 @@ impl DocsStore {
         bytes: &[u8],
     ) -> Result<(), StoreError> {
         let _waiter = OutboxWaiterGuard::enter(&self.outbox_gate);
-        let result = retry_on_busy(|| {
-            self.conn().execute(
+        let result = self.retry_conn(|conn| {
+            conn.execute(
                 "INSERT OR IGNORE INTO chat_outbox(doc_id,batch_id,bytes) VALUES (?1,?2,?3)",
                 params![doc_id, batch_id, bytes],
             )
@@ -424,8 +496,8 @@ impl DocsStore {
     ) -> Result<(), StoreError> {
         store_blocking(|| {
             let _waiter = OutboxWaiterGuard::enter(&self.outbox_gate);
-            let result = retry_on_busy(|| {
-                self.conn().execute(
+            let result = self.retry_conn(|conn| {
+                conn.execute(
                     "INSERT OR IGNORE INTO chat_outbox(doc_id,batch_id,bytes,needs_checkpoint) VALUES (?1,?2,?3,1)",
                     params![doc_id, batch_id, bytes],
                 )
@@ -451,8 +523,7 @@ impl DocsStore {
     ) -> Result<(), StoreError> {
         store_blocking(|| {
             let _waiter = OutboxWaiterGuard::enter(&self.outbox_gate);
-            let inserted = retry_on_busy(|| {
-                let mut conn = self.conn();
+            let inserted = self.retry_conn(|conn| {
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 let changed = tx.execute(
                     "INSERT OR IGNORE INTO chat_outbox_initialized(doc_id) VALUES (?1)",
@@ -480,8 +551,8 @@ impl DocsStore {
 
     fn reject_chat_update_blocking(&self, doc_id: &str, batch_id: &str) -> Result<(), StoreError> {
         let _waiter = OutboxWaiterGuard::enter(&self.outbox_gate);
-        retry_on_busy(|| {
-            self.conn().execute(
+        self.retry_conn(|conn| {
+            conn.execute(
                 "UPDATE chat_outbox SET needs_checkpoint=1 WHERE doc_id=?1 AND batch_id=?2",
                 params![doc_id, batch_id],
             )
@@ -510,8 +581,7 @@ impl DocsStore {
     pub fn journal_chat_inbox(&self, doc_id: &str, bytes: &[u8]) -> Result<i64, StoreError> {
         store_blocking(|| {
             let _waiter = OutboxWaiterGuard::enter(&self.outbox_gate);
-            retry_on_busy(|| {
-                let conn = self.conn();
+            self.retry_conn(|conn| {
                 conn.execute(
                     "INSERT INTO chat_inbox(doc_id,bytes) VALUES (?1,?2)",
                     params![doc_id, bytes],
@@ -543,8 +613,8 @@ impl DocsStore {
     pub fn retire_chat_inbox(&self, doc_id: &str, through: i64) -> Result<(), StoreError> {
         store_blocking(|| {
             let _waiter = OutboxWaiterGuard::enter(&self.outbox_gate);
-            retry_on_busy(|| {
-                self.conn().execute(
+            self.retry_conn(|conn| {
+                conn.execute(
                     "DELETE FROM chat_inbox WHERE doc_id=?1 AND ordinal<=?2",
                     params![doc_id, through],
                 )
@@ -563,8 +633,7 @@ impl DocsStore {
         }
         store_blocking(|| {
             let _waiter = OutboxWaiterGuard::enter(&self.outbox_gate);
-            retry_on_busy(|| {
-                let mut conn = self.conn();
+            self.retry_conn(|conn| {
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 {
                     let mut delete = tx.prepare_cached(
@@ -586,8 +655,8 @@ impl DocsStore {
         batch_id: &str,
     ) -> Result<(), StoreError> {
         let _waiter = OutboxWaiterGuard::enter(&self.outbox_gate);
-        retry_on_busy(|| {
-            self.conn().execute(
+        self.retry_conn(|conn| {
+            conn.execute(
                 "DELETE FROM chat_outbox WHERE doc_id=?1 AND batch_id=?2",
                 params![doc_id, batch_id],
             )
@@ -625,8 +694,7 @@ impl DocsStore {
         updates: &[Vec<u8>],
     ) -> Result<(), StoreError> {
         let _waiter = OutboxWaiterGuard::enter(&self.outbox_gate);
-        retry_on_busy(|| {
-            let mut conn = self.conn();
+        self.retry_conn(|conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             if tx.execute(
                 "INSERT OR IGNORE INTO chat_outbox_initialized(doc_id) VALUES (?1)",
@@ -681,8 +749,7 @@ impl DocsStore {
                 return Ok(false);
             }
             self.wait_for_outbox();
-            retry_on_busy(|| {
-                let mut conn = self.snap_conn();
+            self.retry_snap_conn(|conn| {
                 if self.deltas_stopped.load(std::sync::atomic::Ordering::Acquire) {
                     return Ok(false);
                 }
@@ -783,8 +850,7 @@ impl DocsStore {
                 return Ok(false);
             }
             self.wait_for_outbox();
-            retry_on_busy(|| {
-                let mut conn = self.snap_conn();
+            self.retry_snap_conn(|conn| {
                 if self.deltas_stopped.load(std::sync::atomic::Ordering::Acquire) {
                     return Ok(false);
                 }
@@ -871,8 +937,7 @@ impl DocsStore {
 
     fn save_snapshot_inner(&self, doc_id: &str, bytes: &[u8]) -> Result<u64, StoreError> {
         self.wait_for_outbox();
-        retry_on_busy(|| {
-            let mut conn = self.snap_conn();
+        self.retry_snap_conn(|conn| {
             let saved_at = now_ms();
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             tx.execute(
@@ -905,8 +970,7 @@ impl DocsStore {
         epoch: u32,
     ) -> Result<(), StoreError> {
         self.wait_for_outbox();
-        retry_on_busy(|| {
-            let mut conn = self.snap_conn();
+        self.retry_snap_conn(|conn| {
             let saved_at = now_ms();
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             tx.execute(
@@ -944,8 +1008,7 @@ impl DocsStore {
         epoch: u32,
     ) -> Result<u64, StoreError> {
         self.wait_for_outbox();
-        retry_on_busy(|| {
-            let mut conn = self.snap_conn();
+        self.retry_snap_conn(|conn| {
             let saved_at = now_ms();
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             tx.execute(
@@ -1125,8 +1188,7 @@ impl DocsStore {
 
     fn park_delta_tail(&self, doc_id: &str, tail: &[Delta], kind: MergeStop) -> Result<(), StoreError> {
         self.wait_for_outbox();
-        retry_on_busy(|| {
-            let mut conn = self.snap_conn();
+        self.retry_snap_conn(|conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let parked = format!("{doc_id}#parked");
             for (i, delta) in tail.iter().enumerate() {
@@ -1153,8 +1215,7 @@ impl DocsStore {
 
     fn delete_snapshot_blocking(&self, doc_id: &str) -> Result<(), StoreError> {
         let _waiter = OutboxWaiterGuard::enter(&self.outbox_gate);
-        retry_on_busy(|| {
-            let mut conn = self.conn();
+        self.retry_conn(|conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             tx.execute("DELETE FROM snapshots WHERE doc_id = ?1", params![doc_id])?;
             self.replace_base(&tx, doc_id)?;
@@ -1224,8 +1285,7 @@ impl DocsStore {
         if rows.is_empty() {
             return Ok(0);
         }
-        retry_on_busy(|| {
-            let mut conn = self.conn();
+        self.retry_conn(|conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let mut inserted = 0;
             {
@@ -1262,8 +1322,8 @@ impl DocsStore {
     }
 
     fn mark_processed_blocking(&self, command_id: &str) -> Result<bool, StoreError> {
-        let changed = retry_on_busy(|| {
-            self.conn().execute(
+        let changed = self.retry_conn(|conn| {
+            conn.execute(
                 "INSERT OR IGNORE INTO processed_commands (command_id, processed_at) VALUES (?1, ?2)",
                 params![command_id, now_ms()],
             )
@@ -1292,7 +1352,7 @@ impl DocsStore {
 
     pub fn reclaim_free_space(&self) {
         store_blocking(|| {
-            let conn = self.conn();
+            let mut conn = self.conn();
             let Some(path) = conn.path().map(std::path::PathBuf::from) else {
                 return;
             };
@@ -1300,8 +1360,8 @@ impl DocsStore {
                 tracing::warn!(%err, "docs store: reclaim skipped");
                 return;
             }
-            let _restore = BusyTimeoutRestore(&conn);
-            maintain(&conn, &path);
+            let guard = BusyTimeoutRestore::always(&mut conn);
+            maintain(guard.conn, &path);
         });
     }
 
@@ -1314,8 +1374,8 @@ impl DocsStore {
         durable_body: Option<&[u8]>,
     ) -> Result<u64, StoreError> {
         store_blocking(|| {
-            let rev: i64 = retry_on_busy(|| {
-                self.conn().query_row(
+            let rev: i64 = self.retry_conn(|conn| {
+                conn.query_row(
                     "INSERT INTO sidecar_blobs (blob_key, chat_id, part_id, content_type, rev, pending_rev, pending_body)
                      VALUES (?1, ?2, ?3, ?4, 1, CASE WHEN ?5 IS NOT NULL THEN 1 ELSE NULL END, ?5)
                      ON CONFLICT(blob_key) DO UPDATE SET
@@ -1349,8 +1409,8 @@ impl DocsStore {
         acked_rev: u64,
     ) -> Result<(), StoreError> {
         store_blocking(|| {
-            retry_on_busy(|| {
-                self.conn().execute(
+            self.retry_conn(|conn| {
+                conn.execute(
                     "UPDATE sidecar_blobs
                      SET pending_rev = NULL, pending_body = NULL
                      WHERE blob_key = ?1 AND pending_rev IS NOT NULL AND pending_rev <= ?2",
@@ -2716,5 +2776,44 @@ mod maintenance_tests {
 
         store.acknowledge_chat_update("chat", "checkpoint-1").unwrap();
         assert!(store.rejected_chat_updates("chat").unwrap().is_empty());
+    }
+
+    #[test]
+    fn retry_conn_never_starts_attempt_after_deadline_and_restores_busy_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = DocsStore::open(dir.path()).unwrap();
+        let blocker = Connection::open(store.path()).unwrap();
+        blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
+
+        let deadline = Duration::from_millis(180);
+        let started = Instant::now();
+        let mut attempts = 0usize;
+        let err = store
+            .retry_conn_for(deadline, &mut |conn| {
+                attempts += 1;
+                assert!(
+                    started.elapsed() <= deadline + Duration::from_millis(50),
+                    "attempt {attempts} started past deadline ({:?})",
+                    started.elapsed()
+                );
+                conn.execute(
+                    "INSERT INTO chat_outbox(doc_id,batch_id,bytes) VALUES ('c','b',X'01')",
+                    [],
+                )
+            })
+            .unwrap_err();
+        let elapsed = started.elapsed();
+        blocker.execute_batch("ROLLBACK").unwrap();
+
+        assert!(matches!(err, StoreError::Sqlite(ref e) if is_sqlite_busy(e)));
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "bounded busy timeout must keep total wait near deadline, got {elapsed:?}"
+        );
+        let restored_ms: i64 = store
+            .conn()
+            .pragma_query_value(None, "busy_timeout", |r| r.get(0))
+            .unwrap();
+        assert_eq!(restored_ms, STORE_BUSY_TIMEOUT.as_millis() as i64);
     }
 }
