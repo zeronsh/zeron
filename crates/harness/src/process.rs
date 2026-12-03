@@ -473,6 +473,13 @@ pub fn unexpected_descendants(root: u32, known: &[KnownServer]) -> Vec<String> {
         if table.is_empty() {
             return vec!["(the process table can't be read)".to_owned()];
         }
+        let known: Vec<KnownServer> = known
+            .iter()
+            .flat_map(|(command, args)| {
+                std::iter::once((command.clone(), args.clone()))
+                    .chain(shell_exec_targets(command, args))
+            })
+            .collect();
         let root = root as i32;
         let group = table
             .iter()
@@ -511,6 +518,151 @@ pub fn unexpected_descendants(root: u32, known: &[KnownServer]) -> Vec<String> {
         let _ = (root, known);
         Vec::new()
     }
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
+fn shell_exec_targets(command: &str, args: &[String]) -> Vec<KnownServer> {
+    const SHELLS: [&str; 8] = ["sh", "bash", "zsh", "dash", "ksh", "mksh", "ash", "fish"];
+    let shell = std::path::Path::new(command)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default();
+    if !SHELLS.contains(&shell) {
+        return Vec::new();
+    }
+    let mut script = None;
+    for (i, arg) in args.iter().enumerate() {
+        let Some(flags) = arg.strip_prefix('-') else {
+            break;
+        };
+        if flags.is_empty() || !flags.chars().all(|c| c.is_ascii_alphabetic()) {
+            break;
+        }
+        if flags.contains('c') {
+            script = args.get(i + 1);
+            break;
+        }
+    }
+    let Some(script) = script else {
+        return Vec::new();
+    };
+    let dynamic = |word: &String| word.contains('$') || word.contains('`');
+    shell_commands(script)
+        .into_iter()
+        .filter_map(|words| {
+            let mut words = words.into_iter().peekable();
+            while let Some(word) = words.peek() {
+                let assignment = word.split_once('=').is_some_and(|(name, _)| {
+                    !name.is_empty()
+                        && !name.starts_with(|c: char| c.is_ascii_digit())
+                        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                });
+                let wrapper = matches!(
+                    word.as_str(),
+                    "exec" | "command" | "env" | "nohup" | "{" | "!"
+                );
+                if !(assignment || wrapper) {
+                    break;
+                }
+                words.next();
+            }
+            let program = words.next()?;
+            if dynamic(&program) {
+                return None;
+            }
+            let args = words.take_while(|word| !dynamic(word)).collect();
+            Some((program, args))
+        })
+        .collect()
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
+fn shell_commands(script: &str) -> Vec<Vec<String>> {
+    let mut commands = Vec::new();
+    let mut words: Vec<String> = Vec::new();
+    let mut word = String::new();
+    let mut started = false;
+    let mut chars = script.chars().peekable();
+    let end_word = |words: &mut Vec<String>, word: &mut String, started: &mut bool| {
+        if std::mem::take(started) {
+            words.push(std::mem::take(word));
+        }
+    };
+    while let Some(c) = chars.next() {
+        match c {
+            ' ' | '\t' => end_word(&mut words, &mut word, &mut started),
+            '\n' | ';' | '&' | '|' | '(' | ')' => {
+                end_word(&mut words, &mut word, &mut started);
+                if !words.is_empty() {
+                    commands.push(std::mem::take(&mut words));
+                }
+            }
+            '\'' => {
+                started = true;
+                for c in chars.by_ref() {
+                    if c == '\'' {
+                        break;
+                    }
+                    word.push(c);
+                }
+            }
+            '"' => {
+                started = true;
+                while let Some(c) = chars.next() {
+                    match c {
+                        '"' => break,
+                        '\\' => word.extend(chars.next()),
+                        c => word.push(c),
+                    }
+                }
+            }
+            '\\' => {
+                started = true;
+                if let Some(next) = chars.next()
+                    && next != '\n'
+                {
+                    word.push(next);
+                }
+            }
+            '`' => {
+                started = true;
+                word.push(c);
+                for c in chars.by_ref() {
+                    word.push(c);
+                    if c == '`' {
+                        break;
+                    }
+                }
+            }
+            '$' if chars.peek() == Some(&'(') => {
+                started = true;
+                word.push(c);
+                let mut depth = 0usize;
+                for c in chars.by_ref() {
+                    word.push(c);
+                    match c {
+                        '(' => depth += 1,
+                        ')' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            c => {
+                started = true;
+                word.push(c);
+            }
+        }
+    }
+    end_word(&mut words, &mut word, &mut started);
+    if !words.is_empty() {
+        commands.push(words);
+    }
+    commands
 }
 
 #[cfg_attr(not(unix), allow(dead_code))]
@@ -895,6 +1047,79 @@ mod unexpected_descendants_tests {
             "npx",
             &[]
         ));
+    }
+
+    #[test]
+    fn a_server_a_shell_execs_into_still_counts_as_configured() {
+        let argv = |args: &[&str]| args.iter().map(|a| a.to_string()).collect::<Vec<_>>();
+        let script =
+            r#"root=$(git rev-parse --show-toplevel) && cd "$root" && exec xcodebuildmcp mcp"#;
+        let targets = shell_exec_targets("/bin/sh", &argv(&["-c", script]));
+        assert!(
+            targets.contains(&("xcodebuildmcp".into(), argv(&["mcp"]))),
+            "{targets:?}"
+        );
+        assert!(targets.iter().any(|(command, args)| started_as(
+            &argv(&["node", "/opt/homebrew/bin/xcodebuildmcp", "mcp"]),
+            command,
+            args
+        )));
+        assert!(!targets.iter().any(|(command, args)| started_as(
+            &argv(&["node", "/opt/homebrew/bin/other", "mcp"]),
+            command,
+            args
+        )));
+        assert_eq!(
+            shell_exec_targets(
+                "bash",
+                &argv(&["-lc", "FOO='a b' exec env X=1 server --port 3 \"$P\""])
+            ),
+            vec![("server".into(), argv(&["--port", "3"]))]
+        );
+        assert_eq!(
+            shell_exec_targets("/bin/zsh", &argv(&["-c", "exec \"$HOME/bin/server\""])),
+            Vec::<KnownServer>::new()
+        );
+        assert_eq!(
+            shell_exec_targets("node", &argv(&["-c", "exec server"])),
+            Vec::<KnownServer>::new()
+        );
+        assert_eq!(
+            shell_exec_targets("sh", &argv(&["script.sh", "-c", "exec server"])),
+            Vec::<KnownServer>::new()
+        );
+    }
+
+    #[test]
+    fn a_shell_that_exec_replaced_itself_is_not_reported() {
+        let script = "cd / && exec sleep 3611";
+        let mut agent = std::process::Command::new("/bin/sh")
+            .args(["-c", &format!("/bin/sh -c '{script}' & wait")])
+            .spawn()
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !proc_table::read().iter().any(|entry| {
+            entry.ppid == agent.id() as i32
+                && proc_table::argv(entry.pid)
+                    .is_some_and(|argv| argv.first().is_some_and(|arg| arg == "sleep"))
+        }) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the server never exec'd"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let mcp: Vec<KnownServer> = vec![("/bin/sh".into(), vec!["-c".into(), script.into()])];
+        let found = unexpected_descendants(agent.id(), &mcp);
+        for entry in proc_table::read()
+            .iter()
+            .filter(|e| e.ppid == agent.id() as i32)
+        {
+            unsafe { libc::kill(entry.pid, libc::SIGKILL) };
+        }
+        let _ = agent.kill();
+        let _ = agent.wait();
+        assert_eq!(found, Vec::<String>::new());
     }
 
     #[test]
