@@ -1,39 +1,4 @@
 --!strict
--- Plugins in the main window: the Plugins page in Settings, and what
--- plugins are shown of Zeron and may ask of it. Required once, as the
--- main window starts (app.luau). The host (src/plugins) loads the plugins
--- and your templates and keeps them to what they were allowed; this side
--- is the app's:
---
--- - **What plugins see** (read only), kept up to date from the shell's
---   route. Every plugin has the route, the appearance and the session
---   page's session id; "sessions.read", "profile.read" and "devices" grant
---   the rest:
---     zeron.route    { name = "home" | "session" | "settings", session?, page?, project? }
---     zeron.page_session  the session page's session id, or nil
---     zeron.profile_id    your id
---     zeron.session  { id, title, project?, device? } or nil
---     zeron.project  { id, name } or nil (never its path)
---     zeron.device   { id, name } where you're working
---     zeron.devices  { { id, name, here } } your devices
---     zeron.appearance  "light" | "dark"
---     zeron.draft    { session?, text, attachments = { { kind, name } } }
---                    the composer's draft ("draft")
--- - **What records are made from**, for the host alone (no plugin reads
---   these; each reads its own `plugin.<id>.records`, holding only what it
---   was allowed, src/plugins/records.rs):
---     plugins.profile      { id, name, username, avatar, email }
---     plugins.hide_emails  Settings → General's "hide email addresses"
--- - **What plugins ask**, through the host's actions (zeron.open,
---   zeron.compose.insert, a plugin's toast), arriving here as requests in
---   `plugins.request`: done in order, each once.
--- - **When a template or plugin fails**, Zeron's own takes its place: never
---   a placeholder. The host hears every script error and drops whichever
---   template or plugin it's on (src/plugins/recovery.rs); a screen that
---   fails to load or build inside the shell's boundary shows nothing for
---   that moment (`boundary.on_fail` below) while the host drops what stood
---   in for it, and the built-in arrives on the next frame. A quiet notice
---   says what happened, once.
 
 local ds = require("@ds")
 local settings = require("@app/screens/shell/settings")
@@ -48,12 +13,6 @@ local page = require("@app/screens/plugins/page")
 local ChatShared = require("@app/screens/chat/shared")
 local Cargo = require("@ds/composer_cargo")
 
--- Each plugin's review comments still on a draft (`zeron.compose_comment`),
--- told back to it: its key → the session it's in and whether its chip is
--- under the pointer (`plugin.<id>.composed`), so the diff it was left on
--- keeps a mark on its lines and lights them as the chip is pointed at.
--- (Only plugins that have had one are told, and told again when they
--- have none left.)
 local composed_told: { [string]: boolean } = {}
 ui.effect(function()
 	local all = ChatShared.plugin_comments()
@@ -79,20 +38,13 @@ settings.add {
 	before = "archived",
 }
 
--- Themes and Templates have their own pages, beside this one (added after
--- it, so they list right after Plugins).
 require("@app/screens/themes")
 require("@app/screens/templates")
 
--- Each plugin's own settings: a page of its own under "Plugins", while
--- it's on (screens/plugins/settings).
 require("@app/screens/plugins/settings")
 
--- What's waiting for you to allow it: a notice each, until it's dealt with.
 require("@app/screens/plugins/waiting")
 
--- What plugins see, written as it changes (each a steady table, so a
--- plugin reading one hears only real changes).
 local out = {
 	route = ui.shared("zeron.route", { name = "home" } :: any),
 	session = ui.shared("zeron.session", nil :: any),
@@ -118,8 +70,6 @@ ui.effect(function()
 		put(out.page_session, id)
 	end
 end)
--- You, as far as Zeron knows you yet: the account's, then Settings'
--- profile and username once they've loaded.
 ui.effect(function()
 	local user: any = auth.user:get()
 	local me: any = store.me:get() or {}
@@ -167,8 +117,6 @@ ui.effect(function()
 	put(out.appearance, if kind == "light" or kind == "high-contrast-light" then "light" else "dark")
 end)
 
--- What a draft carries, as plugins are told it: each chip's kind and name
--- alone, never a file's path.
 local function attachments_of(cargo: { any }): { any }
 	local list = {}
 	for _, item in cargo do
@@ -177,10 +125,6 @@ local function attachments_of(cargo: { any }): { any }
 	return list
 end
 
--- The composer's draft, for plugins allowed "draft" (`zeron.draft()`): the
--- chat it's for (nil, a new chat), its words, and what it carries.
--- Written only while a plugin that's on may read it: otherwise no key
--- typed copies the draft (a long one, every key) for no one.
 local draft_out = ui.shared("zeron.draft", nil :: any)
 local draft_read = ui.computed(function(): boolean
 	for _, it in state.now:get().list or {} do
@@ -205,11 +149,6 @@ ui.effect(function()
 	})
 end)
 
--- The drafts plugins took (`zeron.take_draft`), each plugin's by its own
--- keys, kept whole here so a plugin never holds its files' paths. Kept for
--- the run, as chats' drafts are; a reload of the scripts keeps them.
--- Each plugin is told what it keeps (`plugin.<id>.drafts`): by key, the
--- chat it was taken from, its words, what it carries and when.
 local DRAFTS_KEPT = 16
 local shelves = ui.shared("plugins.drafts", {} :: { [string]: { [string]: any } })
 local shelves_told: { [string]: boolean } = {}
@@ -232,12 +171,9 @@ ui.effect(function()
 	end
 end)
 
--- A plugin's ask of the draft (the host checked "draft" and that it's
--- take, put, swap or drop with a key).
 local function draft_asked(plugin: string, op: string, key: string)
 	local all = table.clone(shelves:peek())
 	local mine = table.clone(all[plugin] or {})
-	-- (Room for one more, unless it goes where that key kept one.)
 	local count = 0
 	for _ in mine do
 		count += 1
@@ -257,8 +193,6 @@ local function draft_asked(plugin: string, op: string, key: string)
 		end
 		mine[key] = kept_now(d, from)
 	elseif op == "swap" then
-		-- The draft shown and what `key` kept, traded: either may be
-		-- nothing, so one call sets a draft aside, brings it back, or both.
 		local was = mine[key]
 		local from = ChatShared.showing()
 		if full then
@@ -289,13 +223,10 @@ local function draft_asked(plugin: string, op: string, key: string)
 	shelves:set(all)
 end
 
--- What a failed plugin's notice offers (a toast's action: `ds/toast`).
 ds.toast.action("plugins.open_folder", function(id: string)
 	state.open_folder(id)
 end)
 
--- What plugins asked for, done here in order. The host numbers each;
--- those already done are skipped (a reload of the scripts keeps `done`).
 local requests = ui.shared("plugins.request", {} :: { any })
 local done = ui.state("plugins_request_done", 0)
 local function run(r: any)
@@ -309,12 +240,6 @@ local function run(r: any)
 			route.settings(to.settings)
 		end
 	elseif r.kind == "compose" and (type(r.value) == "string" or (type(r.value) == "table" and type(r.value.text) == "string")) then
-		-- `zeron.compose(text, { replace, session })` (the host checked
-		-- "compose"; its words alone come as a string): the words put in a
-		-- chat's draft, the one shown unless it names another ("" a new
-		-- chat's), in place of its words (its chips stay) or after them, on
-		-- a line of their own. Unsent: the person sends it. Shown, the
-		-- composer takes the keys.
 		local v = if type(r.value) == "string" then { text = r.value } else r.value
 		local words = string.sub(v.text, 1, 20000)
 		local shown = ChatShared.showing()
@@ -329,10 +254,6 @@ local function run(r: any)
 			ChatShared.focus:add(1)
 		end
 	elseif r.kind == "compose_comment" and type(r.value) == "table" and type(r.title) == "string" then
-		-- A plugin's review comment on a file or a diff (the host checked
-		-- "compose"): a comment chip on the session's draft, as the files
-		-- pane's, sent as production's review comments block. Its key
-		-- comes back to it in `plugin.<id>.composed` while it's carried.
 		local c = r.value
 		local line = tonumber(c.line)
 		if type(c.file) == "string" and c.file ~= "" and line and type(c.note) == "string" then
@@ -349,22 +270,16 @@ local function run(r: any)
 			}
 		end
 	elseif r.kind == "draft" and type(r.value) == "table" and type(r.title) == "string" and r.title ~= "" then
-		-- A plugin taking the draft, putting one back, swapping the two, or
-		-- letting one go.
 		local op, key = r.value.op, r.value.key
 		if type(op) == "string" and type(key) == "string" then
 			draft_asked(r.title, op, key)
 		end
 	elseif r.kind == "panel_tab" and type(r.value) == "table" then
-		-- A plugin's tab in a chat's panel (the host checked "panel.tabs").
 		local ok, Panel = pcall(require, "@app/screens/panel")
 		if ok and type(Panel) == "table" and Panel.open_plugin_tab then
 			Panel.open_plugin_tab(r.value.session, r.value)
 		end
 	elseif r.kind == "link" and type(r.value) == "string" then
-		-- A plugin's link (the host checked "links.open" and that it's a web
-		-- link): where Zeron opens links, never back into a plugin's tab (the
-		-- GitHub viewer's Open on GitHub is a pull request's link too).
 		local url = r.value
 		require("@app/screens/shell/plugin_links").unclaimed(function()
 			require("@ds/links").open(url)
@@ -413,14 +328,7 @@ ui.effect(function()
 	end
 end)
 
--- A screen that failed while a template or a plugin stands in for it:
--- nothing in its place for this moment (never the "didn't load" one), and
--- the host told, which puts Zeron's own back.
 boundary.on_fail(function(module: string, why: string): Node?
-	-- Ours when a plugin's copy failed (only theirs live in `.loaded`), or
-	-- when the error names a file a plugin or the template stands in for,
-	-- wherever the screen that failed (a template's chat/home fails as the
-	-- chat page builds it).
 	local ours = string.find(why, "/.loaded/", 1, true) ~= nil
 	for _, replaced in state.now:peek().replaced or {} do
 		local stem = string.gsub(replaced, "^@app/", "")

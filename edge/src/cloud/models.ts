@@ -1,11 +1,3 @@
-/**
- * The models Cloud offers, per agent: what the phone (or any client without an
- * engine of its own) shows in a Cloud chat's model picker. Kept by hand, so a
- * new model ships with an edge deploy, not an app release. Match it to the
- * CLIs Cloud machines install (last checked: Claude Code 2.1.307, Codex
- * 0.163.0). Each agent's first model is its default.
- */
-
 export interface ModelOption {
   readonly id: string;
   readonly label: string;
@@ -90,16 +82,6 @@ export const CLOUD_MODELS: Readonly<Record<CloudHarness, readonly CloudModel[]>>
   ],
 };
 
-// ── Catalogs Cloud machines publish ─────────────────────────────────────────
-
-/**
- * Every agent a Cloud machine runs (crates/proto `CLOUD_HARNESSES`). Beyond
- * the two above, an agent's models depend on the credentials Cloud holds for
- * it (Pi lists the models of every provider it's signed in to), so its
- * catalog is the one a machine last discovered with Cloud's credentials
- * (`POST /runner/models`), kept per account and served while every machine
- * sleeps.
- */
 export const CLOUD_AGENTS = [
   "claude-code",
   "codex",
@@ -118,10 +100,8 @@ export type CloudAgent = (typeof CLOUD_AGENTS)[number];
 export const isCloudAgent = (value: unknown): value is CloudAgent =>
   typeof value === "string" && (CLOUD_AGENTS as readonly string[]).includes(value);
 
-/** Whose models come from `CLOUD_MODELS` (kept by hand), never a machine. */
 export const isStaticCloudAgent = (agent: CloudAgent): agent is CloudHarness => agent in CLOUD_MODELS;
 
-/** A published model, as `crates/proto` `Model` serializes it. */
 export interface PublishedModel {
   readonly id: string;
   readonly label: string;
@@ -134,32 +114,18 @@ export interface PublishedModel {
 
 export interface PublishedCatalog {
   readonly models: readonly PublishedModel[];
-  /** The machine's credential fingerprint the catalog was discovered with
-   * (opaque: which logins and keys, never their secrets). */
   readonly credential: string;
-  /** Unix ms. */
   readonly at: number;
-  /** The accounts it was discovered with (`provider@slot`, sorted, `,`-
-   * joined; `parseAccounts`): whose models these are. Absent from a machine
-   * whose vault names no account. */
   readonly accounts?: string;
 }
 
-/** What `CloudAccount.publishedModels` reads: each agent's newest catalog
- * and its catalog per set of accounts. */
 export interface PublishedCatalogs {
   readonly latest: Partial<Record<CloudAgent, PublishedCatalog>>;
   readonly byAccount: Partial<Record<CloudAgent, PublishedCatalog[]>>;
 }
 
-/** How many accounts' catalogs one agent keeps, the newest first. */
 export const MAX_ACCOUNT_CATALOGS = 8;
 
-/**
- * The accounts a catalog belongs to, as a machine or a sign-in names them
- * (crates/engine `credential_accounts`): `provider@slot` pairs, sorted and
- * joined by `,`. Undefined when it isn't that shape.
- */
 export const parseAccounts = (value: unknown): string | undefined => {
   if (typeof value !== "string" || value.length === 0 || value.length > 512) return undefined;
   const pairs = value.split(",");
@@ -168,29 +134,20 @@ export const parseAccounts = (value: unknown): string | undefined => {
   return shaped && sorted ? value : undefined;
 };
 
-/** One window of a subscription's usage, as a machine's run reported it
- * (crates/proto `AgentUsageWindow`). */
 export interface UsageWindow {
   readonly label: string;
   readonly usedFraction: number;
   readonly resetsAt?: string;
 }
 
-/** A subscription's usage as a machine's run reported it (`POST
- * /runner/usage`), kept per account: what a Cloud card shows where the vault
- * can't ask the provider itself (ChatGPT refuses Cloudflare's servers). */
 export interface ReportedUsage {
   readonly windows: readonly UsageWindow[];
   readonly planLabel?: string;
-  /** Unix ms. */
   readonly at: number;
 }
 
-/** How many accounts' reported usage one Cloud account keeps. */
 export const MAX_USAGE_REPORTS = 32;
 
-/** A run's usage windows as kept: at most four, each well-formed, or
- * undefined. */
 export const parseUsageWindows = (value: unknown): UsageWindow[] | undefined => {
   if (!Array.isArray(value) || value.length === 0 || value.length > 4) return undefined;
   const windows: UsageWindow[] = [];
@@ -205,15 +162,10 @@ export const parseUsageWindows = (value: unknown): UsageWindow[] | undefined => 
   return windows;
 };
 
-/** The most models one agent's catalog keeps. */
 export const MAX_PUBLISHED_MODELS = 400;
-/** A catalog's stored size at most (a Durable Object value is ≤ 128 KiB). */
 export const MAX_PUBLISHED_BYTES = 100 * 1024;
-/** The body of `POST /runner/models` at most. */
 export const MAX_PUBLISH_BODY = 512 * 1024;
 
-/** The reasoning levels every client parses (crates/proto `ReasoningLevel`):
- * an older phone reads a whole catalog strictly, so nothing else is kept. */
 const REASONING_LEVELS = new Set(["minimal", "low", "medium", "high", "xhigh", "max", "ultra", "ultracode", "ultrathink"]);
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -238,7 +190,6 @@ const option = (value: unknown): ModelOption | undefined => {
   return { id, label, choices, defaultChoice };
 };
 
-/** One model, or undefined when it isn't one (dropped, not fatal). */
 const publishedModel = (value: unknown): PublishedModel | undefined => {
   if (!isRecord(value)) return undefined;
   const id = text(value.id, 200);
@@ -266,12 +217,6 @@ const publishedModel = (value: unknown): PublishedModel | undefined => {
   };
 };
 
-/**
- * A machine's catalog as it is kept: the models that parse (the rest
- * dropped), at most `MAX_PUBLISHED_MODELS`, distinct by id, and small enough
- * to store — descriptions go first, then models from the end. Undefined when
- * nothing usable is left.
- */
 export const parsePublishedModels = (value: unknown): PublishedModel[] | undefined => {
   if (!Array.isArray(value)) return undefined;
   const seen = new Set<string>();
@@ -293,9 +238,6 @@ export const parsePublishedModels = (value: unknown): PublishedModel[] | undefin
   return models.length > 0 ? models : undefined;
 };
 
-/** Every agent's catalogs per account, the newest first, as `GET
- * /cloud/{orgId}/models` answers them beside `models` (`catalogs`): a client
- * shows the one discovered with the accounts Cloud runs that agent on now. */
 export const accountCatalogs = (
   byAccount: Readonly<Partial<Record<CloudAgent, readonly PublishedCatalog[]>>>
 ): Record<string, { accounts: string; models: readonly PublishedModel[]; at: number }[]> => {
@@ -310,8 +252,6 @@ export const accountCatalogs = (
   return out;
 };
 
-/** What `GET /cloud/{orgId}/models` answers: the hand-kept lists, then every
- * other agent's last published catalog. */
 export const cloudModels = (
   published: Readonly<Partial<Record<CloudAgent, PublishedCatalog>>>
 ): Record<string, readonly (CloudModel | PublishedModel)[]> => {

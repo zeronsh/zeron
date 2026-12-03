@@ -1,20 +1,12 @@
-/* zeron.sh wears the app's own dark theme. Every colour, radius and control
-   size here is a token from apps/zgx/ui/ds/themes/zeron-dark.json, so the
-   site and the window pictured on it are one design. Change them there
-   first. Fonts come from astro.config.mjs (Geist and Geist Mono, the app's). */
-
 :root {
   color-scheme: dark;
 
   --window: #0e0e10;
-  /* The page sits a step under the app's window, so a window on it reads as lifted. */
   --page-bg: #08080a;
   --glass-tint: #0d0d0dcc;
   --surface: #ffffff08;
   --surface-raised: #ffffff0f;
   --text: #ededef;
-  /* Muted text is the primary at less opacity, as in the app: it takes the
-     colour of whatever is behind it. */
   --text-2: rgb(237 237 239 / 0.64);
   --text-3: rgb(237 237 239 / 0.46);
   --border: #ffffff12;
@@ -98,7 +90,6 @@ code, pre, kbd { font-family: var(--mono); }
   white-space: nowrap;
 }
 
-/* Type: the app's styles, at a page's sizes. */
 h1, h2, h3 { font-weight: 600; text-wrap: balance; }
 h2 {
   font-size: clamp(28px, 3.2vw, 40px);
@@ -117,7 +108,6 @@ h3 { font-size: 17px; line-height: 1.35; letter-spacing: -0.01em; }
 
 .section { padding-top: var(--section); }
 
-/* A section opens with a statement: its first sentence in ink, the rest quiet. */
 .statement {
   max-width: 21em;
   font-size: clamp(24px, 2.9vw, 38px);
@@ -129,12 +119,8 @@ h3 { font-size: 17px; line-height: 1.35; letter-spacing: -0.01em; }
 }
 .statement b { font-weight: inherit; color: var(--text); }
 
-/* Cards. One line colour for everything inside the page: a card's ring and
-   every divider in it are --line, and the ring is drawn above the card's
-   content, so nothing a card holds can paint over its edge or its corners. */
 .bento { display: grid; grid-template-columns: repeat(12, minmax(0, 1fr)); gap: 16px; margin-top: clamp(36px, 5vw, 64px); }
 .bento + .also { margin-top: 40px; }
-/* Under a section's cards, what else there is to say: three columns under one rule, without boxes. */
 .also { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 32px 40px; padding-top: 36px; border-top: 1px solid var(--line); }
 .also li { color: var(--text-2); }
 .also h3 { margin-top: 14px; font-size: 16px; font-weight: 550; color: var(--text); }
@@ -167,7 +153,6 @@ h3 { font-size: 17px; line-height: 1.35; letter-spacing: -0.01em; }
 .card-copy { padding: 28px 28px 0; }
 .card-copy h3 { font-size: 18px; font-weight: 550; letter-spacing: -0.02em; }
 .card-copy p { margin-top: 6px; max-width: 29em; font-size: 15px; line-height: 1.5; color: var(--text-2); text-wrap: pretty; }
-/* What a card shows sits at its foot, under the words. */
 .card-visual { margin-top: auto; padding-top: 28px; }
 .card-visual.flush > * { border-top: 1px solid var(--line); }
 .span-12 { grid-column: span 12; }
@@ -178,9 +163,6 @@ h3 { font-size: 17px; line-height: 1.35; letter-spacing: -0.01em; }
 @media (max-width: 900px) {
   .span-7, .span-6, .span-5, .span-4 { grid-column: span 12; }
 }
-/* A piece of the app inside a card: set in from the left under the words,
-   running off the card to the right and below, dissolving before the edge.
-   It leans out a little under the pointer. */
 .piece {
   margin-left: 28px;
   border-radius: 10px 0 0 0;
@@ -192,13 +174,11 @@ h3 { font-size: 17px; line-height: 1.35; letter-spacing: -0.01em; }
   mask-composite: intersect;
   transition: translate 0.5s cubic-bezier(0.2, 0.7, 0.2, 1);
 }
-/* A piece shown whole: set in on every side, all four corners. */
 .piece.whole { margin: 0 28px 28px; border-radius: 12px; -webkit-mask-image: none; mask-image: none; }
 @media (hover: hover) and (prefers-reduced-motion: no-preference) {
   .card:hover .piece { translate: -6px -6px; }
 }
 
-/* The page arrives in order: each part fades and rises in, a beat after the last. */
 @media (prefers-reduced-motion: no-preference) {
   .rise { animation: rise 0.9s cubic-bezier(0.2, 0.7, 0.2, 1) both; animation-delay: calc(var(--i, 0) * 90ms); }
   @keyframes rise {
@@ -207,7 +187,6 @@ h3 { font-size: 17px; line-height: 1.35; letter-spacing: -0.01em; }
   }
 }
 
-/* Prose pages (the privacy policy). */
 .prose { max-width: 720px; padding-block: clamp(48px, 7vw, 88px) clamp(72px, 9vw, 120px); }
 .prose h1 { font-size: clamp(32px, 4vw, 44px); line-height: 1.1; letter-spacing: -0.03em; }
 .prose .updated { margin-top: 12px; font-size: 14px; color: var(--text-3); }

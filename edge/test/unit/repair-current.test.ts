@@ -5,10 +5,6 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { REPAIR_ENGINE_SCRIPT } from "../../src/cloud/install-script";
 
-// A machine restored from its sleep snapshot came back with `current` naming
-// 0.3.14, which the update to 0.3.15 had removed (2026-11-23): every start of
-// the unit failed (203/EXEC) and the wake gave up. The repair the unit runs
-// before each start points it back at the newest version installed.
 describe("REPAIR_ENGINE_SCRIPT and `current`", () => {
   let root = "";
   afterEach(() => {

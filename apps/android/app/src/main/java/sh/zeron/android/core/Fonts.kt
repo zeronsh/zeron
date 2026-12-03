@@ -8,11 +8,6 @@ import uniffi.zeron_core.FaceRole
 import uniffi.zeron_core.PlatformMeasurer
 import uniffi.zeron_core.TextSystem
 
-/**
- * The bundled faces. Rust measures the exact bytes Skia draws with (the same
- * files the iOS app registers with CoreText), so measurement and rendering
- * share one source of truth.
- */
 object Fonts {
     val files: List<Pair<FaceRole, String>> = listOf(
         FaceRole.SANS to "Geist.ttf",
@@ -47,7 +42,6 @@ object Fonts {
 
     fun typeface(face: FaceRole): Typeface = typefaces[face] ?: typefaces[FaceRole.SANS] ?: Typeface.DEFAULT
 
-    /** A paint for `face` at `size` px. Linear metrics: advances match Rust's unhinted ones. */
     fun paint(face: FaceRole, size: Float, ligatures: Boolean): Paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         typeface = typeface(face)
         textSize = size
@@ -57,11 +51,9 @@ object Fonts {
     }
 }
 
-/** Skia (via Minikin) as ground truth for glyphs the bundled faces don't cover. */
 class AndroidMeasurer : PlatformMeasurer {
     private data class Key(val face: FaceRole, val centi: Int, val ligatures: Boolean)
 
-    // Called on the Rust layout thread; Paint isn't thread-safe.
     private val paints = ThreadLocal.withInitial { HashMap<Key, Paint>() }
 
     private fun paint(face: FaceRole, size: Float, ligatures: Boolean): Paint =
@@ -70,7 +62,6 @@ class AndroidMeasurer : PlatformMeasurer {
     override fun measure(face: FaceRole, size: Float, ligatures: Boolean, text: String): Float =
         paint(face, size, ligatures).measureText(text)
 
-    /** Per-scalar advances of `text` laid out as one run, folded from UTF-16 units. */
     override fun measureRun(face: FaceRole, size: Float, ligatures: Boolean, text: String): List<Float> {
         val n = text.length
         if (n == 0) return emptyList()
@@ -89,7 +80,6 @@ class AndroidMeasurer : PlatformMeasurer {
     }
 }
 
-/** One process-wide text system shared by every transcript. */
 object TextEngine {
     val shared: TextSystem by lazy { TextSystem(Fonts.faceData, AndroidMeasurer()) }
 }

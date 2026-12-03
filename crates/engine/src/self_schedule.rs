@@ -1,36 +1,13 @@
-//! What an agent scheduled for itself inside its own process: Claude's
-//! `ScheduleWakeup` (a `/loop`'s next turn) and its session crons
-//! (`CronCreate`). Both die with the process, so an idle agent holding one
-//! is never stopped (see the idle reaper in `sessions`).
-//!
-//! Read from the agent's own tool calls and their results (Claude Code
-//! 2.1.322's tool schemas):
-//!
-//! - `ScheduleWakeup { delaySeconds, prompt, reason }` sets the loop's one
-//!   next wake-up, `delaySeconds` from now, clamped to [60, 3600] by the
-//!   CLI; each call replaces the last, and `{ stop: true }` ends the loop.
-//!   The CLI never says which wake turn a wake-up started (a background
-//!   task ending starts one too), so the wake-up counts as pending until
-//!   its time has come: a wake turn from then on is its own, and past
-//!   [`WAKE_GRACE`] it has fired whether or not a turn was seen.
-//! - `CronCreate` answers with the job's id; `CronDelete { id }` cancels
-//!   that job. A cron counts from a successful create until a successful
-//!   delete of its id, each id once.
-
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use tokio::time::Instant;
 use zeron_proto::{AgentEvent, ToolCall};
 
-/// How long past its time a wake-up is still waited for.
 pub const WAKE_GRACE: Duration = Duration::from_secs(60);
-/// A wake turn this close before a wake-up's time is taken as its firing.
 const WAKE_EARLY: Duration = Duration::from_secs(10);
-/// `delaySeconds` as the CLI clamps it.
 const WAKE_DELAY: (f64, f64) = (60.0, 3600.0);
 
-/// A pending wake-up: when it fires, if its call said.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Wakeup {
     due: Option<Instant>,
@@ -39,21 +16,14 @@ struct Wakeup {
 #[derive(Default, Debug)]
 pub struct SelfScheduled {
     wakeup: Option<Wakeup>,
-    /// The last `ScheduleWakeup` call and the wake-up pending before it,
-    /// pending again if the call fails.
     wakeup_call: Option<(String, Option<Wakeup>)>,
-    /// `CronCreate` calls awaiting their result.
     cron_calls: HashSet<String>,
-    /// `CronDelete` calls awaiting their result, with the id each cancels.
     delete_calls: HashMap<String, String>,
-    /// Each live cron's create result (it names the job's id).
     crons: Vec<String>,
-    /// Ids already cancelled: a second delete of one changes nothing.
     deleted: HashSet<String>,
 }
 
 impl SelfScheduled {
-    /// Take in one of the agent's events (its own, not a subagent's).
     pub fn observe(&mut self, event: &AgentEvent, now: Instant) {
         match event {
             AgentEvent::ToolCall {
@@ -76,8 +46,6 @@ impl SelfScheduled {
                             }),
                         })
                     };
-                    // (A harness may send a call again as it learns more:
-                    // what was pending before it is still what it replaced.)
                     let before = match &self.wakeup_call {
                         Some((call, before)) if call == id => *before,
                         _ => self.wakeup,
@@ -120,8 +88,6 @@ impl SelfScheduled {
                     && !is_error
                     && self.deleted.insert(cron.clone())
                 {
-                    // The cron its create result names; failing that (a
-                    // result that doesn't say), the oldest, as a count would.
                     let at = self
                         .crons
                         .iter()
@@ -136,8 +102,6 @@ impl SelfScheduled {
         }
     }
 
-    /// The runtime started a turn on its own (a wake turn): the wake-up's,
-    /// if its time has come, or one whose time no call said.
     pub fn woke(&mut self, now: Instant) {
         if self
             .wakeup
@@ -147,8 +111,6 @@ impl SelfScheduled {
         }
     }
 
-    /// Why the agent must not be stopped now, if anything it scheduled is
-    /// still to come.
     pub fn pending(&self, now: Instant) -> Option<&'static str> {
         if self
             .wakeup
@@ -163,7 +125,6 @@ impl SelfScheduled {
     }
 }
 
-/// Whether `text` names `id` as a whole word.
 fn names(text: &str, id: &str) -> bool {
     let word = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '-');
     !id.is_empty()
@@ -215,10 +176,8 @@ mod tests {
             t0,
         );
         s.observe(&result("w1", false, "scheduled"), t0);
-        // A background task's wake turn, long before: still pending.
         s.woke(t0 + mins(2));
         assert!(s.pending(t0 + mins(3)).is_some());
-        // Its own wake turn.
         s.woke(t0 + mins(20));
         assert_eq!(s.pending(t0 + mins(20)), None);
     }
@@ -227,7 +186,6 @@ mod tests {
     fn a_wake_up_no_turn_was_seen_for_lapses_after_its_grace() {
         let t0 = Instant::now();
         let mut s = SelfScheduled::default();
-        // Clamped up to 60 s by the CLI.
         s.observe(
             &call(
                 "w1",
@@ -289,7 +247,6 @@ mod tests {
         );
         s.observe(&result("w2", true, "error"), t0);
         assert!(s.pending(t0).is_some());
-        // Without a delay (no input seen): pending until a wake turn.
         let mut s = SelfScheduled::default();
         s.observe(
             &AgentEvent::ToolCall {
@@ -338,7 +295,6 @@ mod tests {
             &result("c2", false, "Scheduled recurring job e5f6a7b8 (7 * * * *)"),
             t0,
         );
-        // A create that failed holds nothing.
         s.observe(&call("c3", "CronCreate", serde_json::json!({})), t0);
         s.observe(&result("c3", true, "invalid cron"), t0);
         for call_id in ["d1", "d2"] {
@@ -353,7 +309,6 @@ mod tests {
             s.observe(&result(call_id, false, "Cancelled a1b2c3d4"), t0);
         }
         assert_eq!(s.pending(t0), Some("the agent scheduled a cron"));
-        // A failed delete cancels nothing.
         s.observe(
             &call("d3", "CronDelete", serde_json::json!({ "id": "e5f6a7b8" })),
             t0,

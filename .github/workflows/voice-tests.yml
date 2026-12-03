@@ -1,10 +1,5 @@
 name: Native Codex voice
 
-# Called by ci.yml nightly, on manual runs and with the `ci:full` label
-# (scripts/ci/plan.py NIGHTLY_SUITES). The rest of voice is tested where it is
-# built: protocol, transport, MCP and voice-media in core-tests
-# (scripts/ci/test-core.sh), the mobile voice and orb core in ios-core
-# (macos.yml), voice-media on Windows in windows.yml.
 on:
   workflow_call:
     inputs:
@@ -21,8 +16,6 @@ permissions:
   contents: read
 
 jobs:
-  # The WebRTC AEC3 audio stack (zeron-audio; its meson build is most of the
-  # job) and the Python fixtures.
   offline-linux:
     if: ${{ !contains(fromJSON(inputs.skip), 'offline-linux') }}
     runs-on: ubuntu-24.04
@@ -49,8 +42,6 @@ jobs:
           path: rust-toolchain.toml
           key: ${{ inputs.pass-key }}-offline-linux
 
-  # The packaged Windows media runtime: download, project and initialize it
-  # without audio devices or a provider.
   windows-runtime:
     if: ${{ !contains(fromJSON(inputs.skip), 'windows-runtime') }}
     runs-on: windows-latest
@@ -67,7 +58,6 @@ jobs:
         run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
-          # Only main writes the cache: pull request caches evicted main's.
           save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: true
       - name: Initialize a projected Windows runtime (no provider or audio devices)

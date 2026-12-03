@@ -1,7 +1,3 @@
-//! Dictation: hold to talk, release to transcribe, the words in the draft
-//! (ui/screens/chat/dictation.luau, Settings → Voice). Everything happens in
-//! this window with `zeron_voice`: no engine, audio files or transcript logs.
-//! The weights stay in `<data>/models`, where the shipping app keeps them too.
 use serde_json::{Value as Json, json};
 use std::{
     cell::RefCell,
@@ -31,26 +27,20 @@ unsafe extern "C" {
     );
 }
 
-/// Whether the microphone may be used, as the system says. (Only macOS
-/// asks; elsewhere it's always granted, the rest tests.)
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 enum Access {
     Granted,
-    /// Not decided yet: the system is asking now; its answer comes here.
     Asked(mpsc::Receiver<bool>),
     Refused(String),
 }
 const REFUSED: &str =
     "Allow Zeron microphone access in System Settings → Privacy & Security → Microphone.";
 
-/// Asks the system on first use (macOS's own prompt), never twice at once.
 fn access() -> Access {
     #[cfg(target_os = "macos")]
     match unsafe { zeron_microphone_permission() } {
         1 => (),
         0 => {
-            // The answer comes on a queue of AVFoundation's: it crosses to
-            // the window's thread through the channel its poll reads.
             extern "C" fn answered(context: *mut std::ffi::c_void, granted: i32) {
                 let tell = unsafe { Box::from_raw(context.cast::<mpsc::Sender<bool>>()) };
                 let _ = tell.send(granted != 0);
@@ -66,11 +56,9 @@ fn access() -> Access {
     Access::Granted
 }
 
-/// One recording. Dropping it stops capture and throws away its result.
 trait Recording {
     fn poll(&mut self) -> Option<zeron_voice::Event>;
     fn finish(&mut self);
-    /// Peak microphone RMS since the previous take.
     fn take_level(&self) -> f32;
 }
 impl Recording for zeron_voice::Session {
@@ -85,7 +73,6 @@ impl Recording for zeron_voice::Session {
     }
 }
 
-/// One download at a time, across windows.
 static DOWNLOADING: AtomicBool = AtomicBool::new(false);
 enum Download {
     Progress(u64),
@@ -102,30 +89,18 @@ impl Drop for DownloadJob {
 }
 
 struct Service {
-    /// `<data>/models`, a folder a model (none: the data folder isn't known).
     models: Option<PathBuf>,
     session: Option<Box<dyn Recording>>,
-    /// Opens a recording; `Err(None)`: the worker is still finishing the
-    /// last one (a cancelled recording's model still loading).
     open: Box<dyn Fn(PathBuf, Option<String>) -> Result<Box<dyn Recording>, Option<String>>>,
-    /// A start waiting for the worker: its folder, microphone, and when it
-    /// gives up. Meanwhile the bar keeps its starting look.
     waiting: Option<(PathBuf, Option<String>, Instant)>,
-    /// Whether the microphone may be used (the system's answer).
     access: Box<dyn Fn() -> Access>,
-    /// A start waiting for the system's answer (its prompt showing): the
-    /// answer, its folder and microphone. Meanwhile the starting look.
     asking: Option<(mpsc::Receiver<bool>, PathBuf, Option<String>)>,
     download: Option<DownloadJob>,
     deadline: Option<Instant>,
-    /// When the recording began to listen, and whether its model is slow
-    /// here (Cohere on the CPU): how long finalizing may take.
     listening: Option<Instant>,
     slow: bool,
     state: Json,
     serial: u64,
-    /// The voice bar's waveform while listening, and whether its bars
-    /// changed since they were last published (`dictation_levels`).
     meter: Meter,
     levels_changed: bool,
 }
@@ -164,12 +139,9 @@ impl Service {
         self.meter.reset();
         self.levels_changed = true;
     }
-    /// The waveform's bars, newest first, once each time they change.
     fn take_levels(&mut self) -> Option<Vec<f32>> {
         std::mem::take(&mut self.levels_changed).then(|| self.meter.newest())
     }
-    /// How long the poll loop waits: to the next slot while listening (the
-    /// bars move once a slot), else its usual beat.
     fn poll_wait(&self) -> Duration {
         const BEAT: Duration = Duration::from_millis(40);
         self.meter
@@ -180,20 +152,15 @@ impl Service {
         self.session = None;
         self.waiting = None;
         self.asking = None;
-        // (What was drawn stays until the next recording: the bar is on
-        // its way out.)
         self.meter.reset();
         self.deadline = None;
         if let Some(job) = &self.download {
-            // Still "downloading" until its worker has cleaned up: Settings
-            // asks what's on disk then, and a new download can start.
             job.cancel.store(true, Ordering::Release);
             return;
         }
         self.state = json!({"phase":"cancelled", "serial":self.serial});
     }
     fn stop(&mut self) {
-        // Let go before the microphone opened: nothing was recorded.
         if self.waiting.take().is_some() || self.asking.take().is_some() {
             self.state = json!({"phase":"cancelled", "serial":self.serial});
             return;
@@ -201,16 +168,12 @@ impl Service {
         if let Some(session) = &mut self.session {
             session.finish();
             self.meter.freeze(Instant::now());
-            // (Overdue already, Send pressed meanwhile: still late.)
             if self.state["phase"] != "late" {
                 self.state["phase"] = json!("finalizing");
                 self.finalizing();
             }
         }
     }
-    /// The words are due: 30 s, plus as long again as the recording (three
-    /// times for a model slow here), from now. Past it the person is told,
-    /// and words that still come land all the same.
     fn finalizing(&mut self) {
         let recorded = self.listening.map_or(Duration::ZERO, |at| at.elapsed());
         let per_second = if self.slow { 3 } else { 1 };
@@ -218,8 +181,6 @@ impl Service {
             Instant::now() + Duration::from_secs(30) + recorded * per_second
         });
     }
-    /// The folder of the model `args` names (`model`, an id; none or empty:
-    /// the default). One it doesn't offer is an error, never another's folder.
     fn dir(&self, args: &Json) -> Result<PathBuf, String> {
         let models_dir = self
             .models
@@ -243,7 +204,6 @@ impl Service {
         }
         Ok(())
     }
-    /// The models on offer, the default first, and which are here.
     fn status(&self) -> Result<Json, String> {
         let models = self
             .models
@@ -270,7 +230,6 @@ impl Service {
         if self.needs_poll() || DOWNLOADING.load(Ordering::Acquire) {
             return Err("Dictation is busy; try again when it finishes".into());
         }
-        // (The page says what to do about it: no words for the composer.)
         if !zeron_voice::installed(&dir) {
             return Err("no_model".into());
         }
@@ -282,8 +241,6 @@ impl Service {
             && cfg!(not(target_os = "macos"));
         match (self.access)() {
             Access::Granted => self.open(dir, device)?,
-            // macOS is asking (first use): no error, the starting look until
-            // it's answered; held (or toggled) still then, it records.
             Access::Asked(answer) => self.asking = Some((answer, dir, device)),
             Access::Refused(why) => return Err(why),
         }
@@ -292,14 +249,10 @@ impl Service {
         self.serial += 1;
         self.state = json!({"phase":"starting", "serial":self.serial, "hold":args["hold"], "target":args["target"]});
         if self.asking.is_some() {
-            // (Letting go now isn't a tap to explain: the system is asking.)
             self.state["asking"] = json!(true);
         }
         Ok(self.state.clone())
     }
-    /// Records, or waits for the worker still finishing the last recording
-    /// (a tap or a cancel while its model loaded): not an error, the bar in
-    /// its starting look meanwhile.
     fn open(&mut self, dir: PathBuf, device: Option<String>) -> Result<(), String> {
         match (self.open)(dir.clone(), device.clone()) {
             Ok(session) => self.session = Some(session),
@@ -338,7 +291,6 @@ impl Service {
     fn remove(&mut self, args: &Json) -> Result<(), String> {
         let dir = self.dir(args)?;
         self.idle()?;
-        // (Its weights, if they are the ones loaded; the model in use stays.)
         zeron_voice::unload(&dir);
         if dir.exists() {
             std::fs::remove_dir_all(dir).map_err(|e| e.to_string())?;
@@ -436,8 +388,6 @@ impl Service {
         if due {
             self.finalizing();
         }
-        // Overdue: "late", said once; the session goes on (Send waits, it can
-        // be cancelled), and its words, if they come, land as ever.
         if !ended && self.deadline.is_some_and(|end| Instant::now() >= end) {
             self.deadline = None;
             self.state["phase"] = json!("late");
@@ -450,13 +400,10 @@ impl Service {
     }
 }
 
-/// The draft a recording belongs to. Typing on in it is fine (the words
-/// land at the caret); it ends as the editor can't take them any more.
 struct EditorLease {
     editor: zgx::widgets::EditorHandle,
 }
 impl EditorLease {
-    /// None mid-composition (an IME's): a recording starts on settled text.
     fn new(editor: zgx::widgets::EditorHandle) -> Option<Self> {
         if editor.is_read_only() || editor.editor.borrow().preedit().is_some() {
             return None;
@@ -467,8 +414,6 @@ impl EditorLease {
         !self.editor.is_read_only()
     }
 }
-/// Whether `editor` is mid-composition (an IME's): the words wait for it to
-/// end, as inserting would throw the composition away.
 fn composing(editor: Option<&zgx::widgets::EditorHandle>) -> Value {
     Value::Bool(editor.is_some_and(|e| e.editor.borrow().preedit().is_some()))
 }
@@ -477,8 +422,6 @@ struct Dictation {
     service: RefCell<Service>,
     lease: RefCell<Option<EditorLease>>,
     shared: zgx_script::Shared,
-    /// The voice bar's bars, newest first (0–1), on their own so readers of
-    /// `dictation` don't run again at each slot.
     levels: zgx_script::Shared,
     wake: zgx::task::LatestSender<()>,
 }
@@ -495,7 +438,6 @@ impl Dictation {
     }
 }
 
-/// The bars as Luau reads them, to the thousandth (finer is never drawn).
 fn levels_value(levels: &[f32]) -> Value {
     let rounded: Vec<f64> = levels
         .iter()
@@ -504,8 +446,6 @@ fn levels_value(levels: &[f32]) -> Value {
     json_value(&json!(rounded))
 }
 
-/// `dictation.call { op, … }` and `dictation.guard`, for the window's scripts;
-/// what's happening in the shared `dictation`.
 pub fn install(cx: &mut WindowContext, host: &ScriptHost) {
     let (wake, mut work) = zgx::task::latest::<()>();
     let models = crate::engine::data_dir().map(|d| d.join("models"));
@@ -547,14 +487,11 @@ pub fn install(cx: &mut WindowContext, host: &ScriptHost) {
                     me.service.borrow_mut().remove(&args)?;
                     Json::Null
                 }
-                // Another model is now the one in use: the one loaded goes.
                 Some("use") => {
                     let dir = me.service.borrow().dir(&args)?;
                     zeron_voice::use_model(&dir);
                     Json::Null
                 }
-                // How long the model stays ready (seconds; 0: released at
-                // once; -1: while Zeron is open).
                 Some("keep") => {
                     let seconds = args["seconds"].as_i64().unwrap_or(300);
                     zeron_voice::keep_ready(u64::try_from(seconds).ok().map(Duration::from_secs));
@@ -600,8 +537,6 @@ pub fn install(cx: &mut WindowContext, host: &ScriptHost) {
         let lease = me.as_ref().map(|me| me.lease.borrow());
         composing(lease.as_ref().and_then(|l| l.as_ref()).map(|l| &l.editor))
     });
-    // The window's tasks keep it, so closing the window ends a recording.
-    // No timer while nothing is recording or downloading.
     cx.tasks.spawn(async move {
         while work.recv().await.is_some() {
             while me.service.borrow().needs_poll() {
@@ -665,7 +600,6 @@ mod tests {
         }));
         (s, events, cancelled, stopped)
     }
-    /// Listening, with the microphone's level to set.
     fn metered() -> (Service, Rc<RefCell<VecDeque<Event>>>, Rc<Cell<f32>>) {
         let events = Rc::new(RefCell::new(VecDeque::new()));
         let level = Rc::new(Cell::new(0.0));
@@ -682,17 +616,13 @@ mod tests {
     #[test]
     fn dictation_levels_follow_the_microphone_at_slot_rate_while_listening() {
         let (mut s, events, level) = metered();
-        // Starting: the microphone isn't live, no bars.
         level.set(0.3);
         s.poll();
         assert_eq!(s.take_levels(), None);
         assert_eq!(s.poll_wait(), Duration::from_millis(40));
         events.borrow_mut().push_back(Event::Listening);
         s.poll();
-        // The first slot, at once (what came before listening isn't in it).
         assert_eq!(s.take_levels(), Some(vec![0.0]));
-        // Within the slot nothing is published again, and the loop waits
-        // for the next slot rather than its usual beat.
         level.set(0.1);
         s.poll();
         assert_eq!(s.take_levels(), None);
@@ -706,7 +636,6 @@ mod tests {
         let bars = s.take_levels().unwrap();
         assert_eq!(bars.len(), 2);
         assert_eq!(bars[0], meter::normalize(0.1));
-        // Finalizing holds them: no more slots.
         events.borrow_mut().push_back(Event::Finalizing);
         s.poll();
         let _ = s.take_levels();
@@ -741,7 +670,6 @@ mod tests {
         s.poll();
         assert_eq!(s.state["text"], "hola");
         assert!(s.session.is_none());
-        // A minute's recording on a model slow here has 3.5 minutes.
         let (mut s, _, _, _) = service();
         s.listening = Some(Instant::now() - Duration::from_secs(60));
         s.slow = true;
@@ -751,8 +679,6 @@ mod tests {
             due > Duration::from_secs(205) && due < Duration::from_secs(211),
             "{due:?}"
         );
-        // Overdue: late, not failed. The session goes on: Send (a stop)
-        // keeps it late, the words that come still land.
         let (mut s, events, cancelled, _) = service();
         s.stop();
         s.deadline = Some(Instant::now());
@@ -780,20 +706,17 @@ mod tests {
             events,
         });
         s.state = json!({"phase":"downloading", "bytes":0, "total":1});
-        // Cancel: the worker is told, the download goes on until it's done.
         s.cancel();
         assert!(cancel.load(Ordering::Acquire));
         assert_eq!(s.state["phase"], "downloading");
         s.poll();
         assert_eq!(s.state["phase"], "downloading");
-        // Its folder deleted: now it's over (Settings asks what's on disk).
         tell.send(Download::Done(Err("Download cancelled".into())))
             .unwrap();
         s.poll();
         assert_eq!(s.state["phase"], "cancelled");
         assert!(s.download.is_none());
     }
-    /// The model in use, as downloaded (sizes and marker; no weights read).
     fn downloaded() -> tempfile::TempDir {
         let root = tempfile::tempdir().unwrap();
         let m = zeron_voice::manifest();
@@ -808,8 +731,6 @@ mod tests {
         std::fs::write(dir.join("verified"), m.marker()).unwrap();
         root
     }
-    /// A service whose microphone opens (counted), the system answering
-    /// `answer` after `after`, as macOS's prompt would.
     fn asked(
         root: &tempfile::TempDir,
         answer: bool,
@@ -841,7 +762,6 @@ mod tests {
     #[test]
     fn dictation_first_use_waits_for_the_microphone_prompt_instead_of_failing() {
         let root = downloaded();
-        // Granted after 300 ms, still held: it records, no error on the way.
         let (mut s, opened, events) = asked(&root, true, Duration::from_millis(300));
         let started = s.start(&json!({})).unwrap();
         assert_eq!(started["phase"], "starting");
@@ -856,7 +776,6 @@ mod tests {
         events.borrow_mut().push_back(Event::Listening);
         s.poll();
         assert_eq!(s.state["phase"], "listening");
-        // Denied: the one error, saying where to allow it.
         let (mut s, opened, _) = asked(&root, false, Duration::from_millis(50));
         s.start(&json!({})).unwrap();
         std::thread::sleep(Duration::from_millis(150));
@@ -870,7 +789,6 @@ mod tests {
         );
         assert_eq!(opened.get(), 0);
         assert!(!s.needs_poll());
-        // Let go before the answer: nothing, even once it's granted.
         let (mut s, opened, _) = asked(&root, true, Duration::from_millis(50));
         s.start(&json!({})).unwrap();
         s.stop();
@@ -883,11 +801,9 @@ mod tests {
     #[test]
     fn dictation_pressed_while_the_last_one_finishes_waits_instead_of_failing() {
         let root = downloaded();
-        // The worker finishes a cancelled recording's load for three tries.
         let tries = Rc::new(Cell::new(0));
         let events = Rc::new(RefCell::new(VecDeque::new()));
         let mut s = Service::new(Some(root.path().to_owned()));
-        // (The microphone allowed, as a packaged app's: a test binary isn't.)
         s.access = Box::new(|| Access::Granted);
         let (counted, queued) = (tries.clone(), events.clone());
         s.open = Box::new(move |_, _| {
@@ -902,7 +818,6 @@ mod tests {
                 level: Rc::default(),
             }) as Box<dyn Recording>)
         });
-        // Not an error: starting, as long as it takes.
         assert_eq!(s.start(&json!({})).unwrap()["phase"], "starting");
         s.poll();
         s.poll();
@@ -913,7 +828,6 @@ mod tests {
         events.borrow_mut().push_back(Event::Listening);
         s.poll();
         assert_eq!(s.state["phase"], "listening");
-        // Let go before the microphone opened: nothing recorded, no error.
         let mut s = Service::new(Some(root.path().to_owned()));
         s.access = Box::new(|| Access::Granted);
         s.open = Box::new(|_, _| Err(None));
@@ -935,7 +849,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut s = Service::new(Some(dir.path().to_owned()));
         assert_eq!(s.status().unwrap()["models"][0]["installed"], false);
-        // (A processor without AVX2 is told that first.)
         let refused = if zeron_voice::cpu_supported() {
             "no_model"
         } else {
@@ -944,8 +857,6 @@ mod tests {
         assert_eq!(s.start(&json!({})).unwrap_err(), refused);
         assert!(s.session.is_none());
     }
-    /// The composer of ui/dictation_fixture.luau, with the host's dictation
-    /// played: the ops the scripts ask for, start answering as the host does.
     fn fixture() -> (zgx_script::testing::TestApp, Rc<RefCell<Vec<String>>>) {
         let ops = Rc::new(RefCell::new(Vec::<String>::new()));
         let asked = ops.clone();
@@ -979,7 +890,6 @@ mod tests {
         });
         app.ui.scene.borrow_mut().resize(960., 700.);
         app.frames(30);
-        // (The composer's editor stands for the lease the guard takes.)
         app.click("role:textbox \"Message\"");
         *editor.borrow_mut() = app.ui.focused_editor();
         (app, ops)
@@ -990,9 +900,6 @@ mod tests {
         let (mut app, ops) = fixture();
         app.click("role:textbox \"Message\"");
         let (d, chord) = zgx_script::driver::parse_keys("cmd+d").unwrap();
-        // A key as the window delivers it: the shortcut runs its command;
-        // else a press nothing prevents, with neither Command nor Control
-        // held, also types its text.
         let press = |app: &mut zgx_script::testing::TestApp, modifiers: Modifiers, repeat: bool| {
             zgx::input::set_held_modifiers(&app.ui.runtime, modifiers);
             if modifiers == chord {
@@ -1010,16 +917,12 @@ mod tests {
             app.settle();
             app.frames(2);
         };
-        // ⌘ down, D down (and its repeats while ⌘ is held): dictating.
         press(&mut app, chord, false);
         press(&mut app, chord, true);
-        // (Held past a tap.)
         std::thread::sleep(Duration::from_millis(350));
-        // ⌘ up first: the hold ends, the words are on their way.
         zgx::input::set_held_modifiers(&app.ui.runtime, Modifiers::default());
         app.settle();
         app.frames(2);
-        // D still down: bare repeats, then D up.
         for _ in 0..3 {
             press(&mut app, Modifiers::default(), true);
         }
@@ -1035,7 +938,6 @@ mod tests {
         assert_eq!(*ops.borrow(), ["start", "stop", "cancel"]);
         let editor = app.ui.focused_editor().unwrap();
         assert_eq!(editor.editor.borrow().text().as_ref(), "你好 🌎");
-        // A fresh press of D after it came up types, as ever.
         press(&mut app, Modifiers::default(), false);
         assert_eq!(editor.editor.borrow().text().as_ref(), "你好 🌎d");
     }
@@ -1048,8 +950,6 @@ mod tests {
         app.settle();
         app.frames(5);
         assert_eq!(app.error(), None);
-        // The bar in its finalizing look, and a toast that says the words
-        // are still coming: nothing stopped.
         assert!(app.shown("#voice-wave"));
         let toasts = format!(
             "{:?}",
@@ -1060,7 +960,6 @@ mod tests {
         );
         assert!(toasts.contains("Still transcribing"), "{toasts}");
         assert!(!toasts.contains("Dictation stopped"), "{toasts}");
-        // Still under way: ⌘D starts nothing, and the words land.
         assert!(app.host.run_command("shell.dictate"));
         app.settle();
         assert!(
@@ -1073,7 +972,6 @@ mod tests {
         app.frames(3);
         let editor = app.ui.focused_editor().unwrap();
         assert_eq!(editor.editor.borrow().text().as_ref(), "你好 🌎");
-        // Cancelled while late: the session goes.
         assert!(app.host.run_command("begin"));
         app.settle();
         app.host.run_command("late");
@@ -1090,7 +988,6 @@ mod tests {
         let editor = app.ui.focused_editor().unwrap();
         let lease = EditorLease::new(editor.clone()).unwrap();
         let text = |e: &zgx::widgets::EditorHandle| e.editor.borrow().text().to_string();
-        // Listening, then typed on, an IME's composition included.
         assert!(app.host.run_command("begin"));
         app.settle();
         app.ui
@@ -1105,11 +1002,8 @@ mod tests {
         app.frames(3);
         assert_eq!(app.error(), None);
         assert_eq!(text(&editor), "Hello你好 🌎 there");
-        // One undo takes the words back out, and only them.
         app.keys("cmd+z");
         assert_eq!(text(&editor), "Hello there");
-        // Mid-composition when the words come: they wait for it to end,
-        // and the composition is kept.
         editor.set_selection(11, 11);
         assert!(app.host.run_command("begin"));
         app.settle();
@@ -1135,7 +1029,6 @@ mod tests {
         assert_eq!(text(&editor), "Hello there正在你好 🌎");
         app.keys("cmd+z");
         assert_eq!(text(&editor), "Hello there正在");
-        // Another chat's draft: the words aren't for it.
         assert!(app.host.run_command("begin"));
         app.settle();
         app.host.run_command("move");
@@ -1144,7 +1037,6 @@ mod tests {
         app.settle();
         app.frames(3);
         assert_eq!(text(&editor), "Hello there正在");
-        // Nor mid-composition does one start.
         editor.set_composition("正在", None, &[]);
         assert!(EditorLease::new(editor.clone()).is_none());
     }

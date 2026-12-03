@@ -1,7 +1,3 @@
-// Checks the card's behaviour in a headless Chrome: the arrival, hover and
-// touch, Reduce motion, a lost and restored GL context, no WebGL at all,
-// and what the player does at 480x480 and in a phone column. Prints one
-// line per check. `node tools/behaviour.mjs [--out dir]`.
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { launch, settle } from "./browser.mjs";
@@ -20,7 +16,6 @@ const state = (page) => page.evaluate(() => { const s = window.__card.state; ret
 const shot = async (page, name) => { if (out) await writeFile(join(out, `${name}.png`), await page.screenshot()); };
 
 try {
-  // The player at the post's size: the card and its caption fully inside.
   let page = await browser.newPage();
   await page.setViewport({ width: 480, height: 480, deviceScaleFactor: 2 });
   await page.goto(`${url}/@mara/player?arrive=0`, { waitUntil: "load" });
@@ -28,7 +23,6 @@ try {
   let s = await state(page);
   check("480x480: card inside the frame", s.origin.x >= 0 && s.origin.y >= 0 && s.origin.x + 300 * s.z <= 480 && s.origin.y + (420 + 32) * s.z <= 480, `scale ${s.z.toFixed(3)}, card ${Math.round(300 * s.z)}x${Math.round(420 * s.z)} at ${Math.round(s.origin.x)},${Math.round(s.origin.y)}`);
   await shot(page, "player-480");
-  // Hover: lit, tilted toward the pointer, then back at rest.
   await page.mouse.move(s.origin.x + 60 * s.z, s.origin.y + 100 * s.z);
   await sleep(400);
   const hovered = await state(page);
@@ -38,7 +32,6 @@ try {
   await sleep(900);
   const rested = await state(page);
   check("leaving rests the card", !rested.inside && !rested.lit && rested.strength === 0 && rested.rotX === 0 && rested.rotY === 0, `rotX ${rested.rotX}, rotY ${rested.rotY}, lit ${rested.lit}`);
-  // A lost context stops the loop; restored, it draws again.
   const lost = await page.evaluate(async () => {
     const c = window.__card.canvas; const gl = c.getContext("webgl2"); const ext = gl.getExtension("WEBGL_lose_context");
     if (!ext) return "no WEBGL_lose_context";
@@ -50,7 +43,6 @@ try {
   check("lost GL context pauses, restored draws again", typeof lost === "object" && lost.during === true && lost.after === false && !lost.failed, JSON.stringify(lost));
   await page.close();
 
-  // Touch: a finger down tilts and lights it; lifting it rests it.
   page = await browser.newPage();
   await page.setViewport({ width: 375, height: 375, deviceScaleFactor: 3, isMobile: true, hasTouch: true });
   await page.goto(`${url}/@mara/player?arrive=0`, { waitUntil: "load" });
@@ -69,7 +61,6 @@ try {
   await shot(page, "player-375-touch");
   await page.close();
 
-  // Reduce motion: still, no drift, no tilt, no arrival.
   page = await browser.newPage();
   await page.emulateMediaFeatures([{ name: "prefers-reduced-motion", value: "reduce" }]);
   await page.setViewport({ width: 480, height: 480, deviceScaleFactor: 2 });
@@ -83,7 +74,6 @@ try {
   check("reduced motion: still, appears without arriving, no tilt under the pointer", a.equals(b) && st.rotX === 0 && st.arrived && !st.raf, `frames equal ${a.equals(b)}, loop running ${st.raf}`);
   await page.close();
 
-  // The arrival: unseen first, up and in within a second, foil swept.
   page = await browser.newPage();
   await page.setViewport({ width: 480, height: 480, deviceScaleFactor: 2 });
   await page.goto(`${url}/@mara/player`, { waitUntil: "load" });
@@ -97,7 +87,6 @@ try {
   check("arrive: lit and rising, settled within 1.5 s", early.lit && !early.arrived && mid.lit && done.arrived && !done.lit, `t≈0 lit ${early.lit}, t≈0.5 s lit ${mid.lit} foil x ${mid.foilAt[0].toFixed(2)}, t≈1.5 s arrived ${done.arrived} lit ${done.lit}`);
   await page.close();
 
-  // No WebGL: the still picture shows instead.
   page = await browser.newPage();
   await page.setViewport({ width: 480, height: 480, deviceScaleFactor: 2 });
   await page.evaluateOnNewDocument(() => { const g = HTMLCanvasElement.prototype.getContext; HTMLCanvasElement.prototype.getContext = function (t, ...a) { return t === "webgl2" ? null : g.call(this, t, ...a); }; });
@@ -108,7 +97,6 @@ try {
   check("no WebGL: the still image shows", fallback.failed && fallback.img === "block" && fallback.canvas === 0, JSON.stringify(fallback));
   await page.close();
 
-  // The embed test page: the iframe in a 480 column and a phone column.
   page = await browser.newPage();
   await page.setViewport({ width: 600, height: 760, deviceScaleFactor: 2 });
   await page.goto(`${url}/embed-test.html?u=mara`, { waitUntil: "load" });

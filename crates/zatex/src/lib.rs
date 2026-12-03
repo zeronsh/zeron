@@ -1,42 +1,3 @@
-//! zatex — fast, low-memory LaTeX math layout for Zeron.
-//!
-//! [`layout`] turns a TeX math string into a [`Formula`]: a width, ascent and
-//! descent plus a flat list of [`Item`]s (glyph ids and rules) in points.
-//! Hosts paint it however they like — [`Formula::paint`] streams every glyph
-//! outline and rule as paths, so a painter needs no font registration at all.
-//!
-//! # Any math font
-//!
-//! Layout reads every metric from the font's OpenType MATH table: script
-//! scales, fraction/radical/limit gaps, the axis, italic corrections, accent
-//! attachments, cut-in kerns, size variants and extensible assemblies. Load
-//! any MATH font with [`MathFont::new`] (STIX Two Math, Latin Modern Math,
-//! Libertinus Math, Fira Math, New Computer Modern Math, Cambria Math, …) and
-//! the same source renders in that font's own design; nothing is tuned per font.
-//!
-//! # Scope
-//!
-//! The common LaTeX math set: letters, digits, Greek, ~300 symbols, `^ _ '`,
-//! `\frac`/`\dfrac`/`\tfrac`/`\binom`/`\over`, `\sqrt[n]{}`, large operators
-//! with limits, named operators and `\operatorname`, `\left \middle \right`,
-//! `\big`…`\Bigg`, accents (incl. wide and arrow accents), `\overline`,
-//! `\underline`, `\overbrace`, `\underbrace`, `\overset`, `\underset`,
-//! `\stackrel`, `\xrightarrow`, math alphabets (`\mathbf \mathbb \mathcal
-//! \mathfrak \mathsf \mathtt \boldsymbol`), `\text`, spacing commands, styles,
-//! `\boxed`, `\not`, `\phantom`, and the `matrix`/`pmatrix`/…/`cases`/
-//! `aligned`/`gathered`/`array` environments. No macros.
-//!
-//! Parsing is strict — an unknown command is an [`Error`] with a byte range —
-//! so hosts can show the source for anything zatex can't render faithfully
-//! (including half-streamed formulas).
-//!
-//! # Cost
-//!
-//! One pass to parse, one to lay out; no allocation per glyph beyond its
-//! 20-byte [`Item`]. Glyph metrics are cached inside [`MathFont`]. Inputs are
-//! bounded by [`Options`] (bytes, nesting depth, emitted items), so hostile
-//! source can't run away with time or memory.
-
 mod ast;
 #[cfg(feature = "bundled")]
 pub mod bundled;
@@ -53,32 +14,14 @@ use std::ops::Range;
 
 pub use font::{FontError, MathFont, PathSink};
 
-/// Layout options.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Options {
-    /// Font size in points (the em of text-style math).
     pub size: f32,
-    /// Display style (`$$…$$`): big operators, limits above and below.
-    /// Otherwise inline text style.
     pub display: bool,
-    /// Longest accepted source, in bytes.
     pub max_bytes: usize,
-    /// Deepest accepted nesting (groups, arguments, environments). Parsing
-    /// and layout recurse once per level, and script chains (`x^{x^{…}}`)
-    /// reach the full depth: at the default a release build needs about
-    /// 192 KB of stack, a debug build about 1.5 MB (20 nested `\overbrace`s
-    /// already fill 512 KB). Run layout on a thread with a few MB of stack —
-    /// not a 512 KB secondary or dispatch-queue thread.
     pub max_depth: usize,
-    /// Most items a formula may emit (bounds memory and paint time), and at
-    /// most 64 plus 8 per source byte; layout work is bounded at a few times
-    /// this.
     pub max_items: usize,
-    /// Widest accepted formula, in ems. Anything wider (or any item farther
-    /// out) is [`ErrorKind::TooLarge`], so hosts never size a slot, row or
-    /// backing store from a runaway formula.
     pub max_width: f32,
-    /// Tallest accepted formula (ascent plus descent), in ems.
     pub max_height: f32,
 }
 
@@ -113,13 +56,8 @@ impl Options {
     }
 }
 
-/// One positioned piece of a formula. Coordinates are points, y down, with
-/// the origin on the formula's baseline at its left edge.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Item {
-    /// Glyph `glyph` of font `font` in the [`MathFont::chain`] (0 is the
-    /// font passed to [`layout`]), its origin at (`x`, `y`), drawn at `size`
-    /// points.
     Glyph {
         font: u8,
         glyph: u16,
@@ -127,8 +65,6 @@ pub enum Item {
         y: f32,
         size: f32,
     },
-    /// A filled rectangle (fraction bars, radical overbars, …); (`x`, `y`)
-    /// is its top-left corner.
     Rule {
         x: f32,
         y: f32,
@@ -168,21 +104,11 @@ impl Item {
     }
 }
 
-/// A laid-out formula.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Formula {
-    /// Advance width, points.
     pub width: f32,
-    /// Extent above the baseline, points.
     pub ascent: f32,
-    /// Extent below the baseline, points.
     pub descent: f32,
-    /// Leftmost and rightmost extent of everything the formula paints,
-    /// together with its advance box (so `left <= min(0, width)` and
-    /// `right >= max(0, width)`), in points from the origin. Hosts reserve
-    /// `right - left` and put the origin `-left` in from the slot's left
-    /// edge, so neither negative space nor overhanging ink paints over the
-    /// text beside a formula.
     pub left: f32,
     pub right: f32,
     pub items: Vec<Item>,
@@ -193,14 +119,10 @@ impl Formula {
         self.ascent + self.descent
     }
 
-    /// The width a host reserves: everything painted plus the advance box
-    /// (see [`Formula::left`]).
     pub fn span(&self) -> f32 {
         self.right - self.left
     }
 
-    /// Streams every glyph outline and rule as paths, the formula's baseline
-    /// origin placed at (`x`, `y`). Fill with the non-zero rule.
     pub fn paint(&self, font: &MathFont, x: f32, y: f32, sink: &mut dyn PathSink) {
         for item in &self.items {
             match *item {
@@ -228,7 +150,6 @@ impl Formula {
         }
     }
 
-    /// A standalone SVG of the formula (for debugging and snapshots).
     pub fn to_svg(&self, font: &MathFont) -> String {
         struct Svg(String);
         impl PathSink for Svg {
@@ -260,11 +181,9 @@ impl Formula {
     }
 }
 
-/// Why a formula couldn't be laid out.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Error {
     pub kind: ErrorKind,
-    /// Byte range in the source the error points at.
     pub range: Range<usize>,
 }
 
@@ -287,14 +206,11 @@ pub enum ErrorKind {
     BadDelimiter,
     BadDimension,
     DoubleScript,
-    /// The font has no glyph for this character.
     MissingGlyph(char),
     TooLong,
     TooDeep,
     TooLarge,
-    /// [`Options::size`] isn't a positive, finite number.
     BadSize,
-    /// Layout failed unexpectedly (a bug): the host shows the source.
     Internal,
 }
 
@@ -337,9 +253,6 @@ impl std::fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-/// Where a missing glyph came from: the token at `start` when it spells the
-/// character, else the character's first literal use (text inside
-/// `\operatorname`), else the whole formula (a symbol a command produced).
 fn glyph_range(source: &str, start: usize, ch: char) -> Range<usize> {
     let token = token_at(source, start);
     let spelled = source
@@ -355,7 +268,6 @@ fn glyph_range(source: &str, start: usize, ch: char) -> Range<usize> {
     }
 }
 
-/// The source token starting at `start`: a command or one character.
 fn token_at(source: &str, start: usize) -> Range<usize> {
     let Some(rest) = source.get(start..) else {
         return start..start;
@@ -376,9 +288,6 @@ fn token_at(source: &str, start: usize) -> Range<usize> {
     start..start + len
 }
 
-/// Lays out TeX math `source` (without `$` delimiters) in `font`. Hosts run
-/// this on agent output in their render paths, so a panic (a layout bug) is
-/// an [`ErrorKind::Internal`] error rather than a crash.
 pub fn layout(source: &str, font: &MathFont, options: &Options) -> Result<Formula, Error> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         lay_out(source, font, options)
@@ -399,10 +308,6 @@ fn lay_out(source: &str, font: &MathFont, options: &Options) -> Result<Formula, 
     } else {
         ast::Style::Text
     };
-    // Items are bounded by the source too: real TeX emits about one per
-    // character plus a few per stretchy delimiter, while nested `\left(`
-    // around a tall body multiplied 434 bytes into 18,000 items — paint and
-    // memory every host pays per formula.
     let max_items = options.max_items.min(64 + 8 * source.len());
     let mut ctx = layout::Ctx::new(font, options.size, max_items);
     let b = ctx.list(&nodes, layout::St::new(style)).map_err(|mut e| {
@@ -417,33 +322,20 @@ fn lay_out(source: &str, font: &MathFont, options: &Options) -> Result<Formula, 
         options.max_width * options.size,
         options.max_height * options.size,
     );
-    // A huge `size` (or bound) overflows the bounds to infinity, which every
-    // extent would pass.
     if !(w.is_finite() && h.is_finite()) {
         return Err(Error::new(ErrorKind::TooLarge, 0..source.len()));
     }
-    // Hosts size a formula's slot, line or row from its box, so the box must
-    // hold all of its ink: anything painted outside would land on the
-    // surrounding text (a negative row gap moves a whole row out of the box:
-    // `\text{Approve}\\[-40em]\\`; negative space moves ink left of the
-    // origin). Vertically the box grows to cover the ink; horizontally the
-    // advance stays TeX's and `left`/`right` report the painted extent.
     let ink = ink_bounds(&b.items, font);
     let ascent = b.h.max(ink.top);
     let descent = b.d.max(ink.bottom).max(-ascent);
     let left = ink.left.min(b.w).min(0.0);
     let right = ink.right.max(b.w).max(0.0);
-    // Room is bounded by the source too: real TeX sets well under an em or
-    // two per byte (`\quad` is one em in five), while spacing alone
-    // (`\hspace{100em}`, `\\[100em]`) would make a few bytes reserve a
-    // page of blank slot, line or row in every host.
     let budget = (4.0 + 2.0 * source.len() as f32) * options.size;
     let fits = b.w.abs() <= w && right - left <= w.min(budget) && ascent + descent <= h.min(budget);
     if !fits {
         return Err(Error::new(ErrorKind::TooLarge, 0..source.len()));
     }
     let mut items = b.items;
-    // Hosts keep formulas around (caches, prepared rows): drop growth slack.
     items.shrink_to_fit();
     Ok(Formula {
         width: b.w,
@@ -455,9 +347,6 @@ fn lay_out(source: &str, font: &MathFont, options: &Options) -> Result<Formula, 
     })
 }
 
-/// The extent of everything `items` paint, in points: `left`/`right` from
-/// the origin, `top` above and `bottom` below the baseline (negative infinity
-/// when nothing is painted, so an empty formula keeps its own box).
 struct Ink {
     left: f32,
     right: f32,

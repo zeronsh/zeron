@@ -1,32 +1,4 @@
 --!strict
--- Settings → Templates: the whole interfaces Zeron can run in, laid out as
--- Settings → Plugins is (screens/plugins/page), both through
--- ds.Settings.Catalog: the same search, tabs, card of rows and empty states.
--- Its tabs are what's installed (Zeron's own, built in, first; yours; and
--- others', imported, each by who signed it) and what's yours. Every row's
--- preview is drawn from its template's colours (src/plugins/looks.rs): a
--- swatch of each appearance it changes, or the default's.
---
--- Templates are shared as signed .zeron-template files: Export… (a row's
--- ⋯) signs one as yours; Install brings one in, as Plugins' does: from a
--- link (a .zeron-template's, or a GitHub repository or release with one)
--- or a file, the dialog open and its Install spinning until it's done.
--- Someone else's waits, named above the rows, until you allow it in
--- Zeron's consent window (its own window: nothing here can allow it). One
--- from a package is checked where it came from for a newer version as the
--- page opens (the engine checks every few hours too); a row with one says
--- so and has Update. One whose maker Zeron can't vouch for says
--- Unverified beside its version, and where it came from under its name.
---
--- Each row is its template's as the list changes: its colours' preview, its
--- name and version, who made it and how it stands (in use, broken with why,
--- made for an earlier Zeron), Use (or "In use") and a ⋯ menu of its folder,
--- Duplicate and Delete. Zeron's own can't be deleted. What's at a row's end
--- swaps only when the template's use does.
---
--- Agents make and change templates (Zeron's MCP tools), so the page says to
--- ask one. A template's colours are only its suggestion: the theme you
--- choose on the Themes page (screens/themes) is worn over any template.
 
 local ds = require("@ds")
 local Menu = require("@ds/menu")
@@ -43,18 +15,12 @@ local deleting = ui.state("templates_deleting", nil :: string?)
 local deleting_open = ui.state("templates_deleting_open", false)
 local naming = ui.state("templates_naming", false)
 local new_name = ui.state("templates_new_name", "")
--- Install's dialog, its link, and an install on its way (the dialog stays
--- open, its Install spinning, until it's done or fails).
 local installing = ui.state("templates_installing", false)
 local install_link = ui.state("templates_install_link", "")
 local install_busy = ui.state("templates_install_busy", false)
--- The template being updated, and when the page last had sources checked
--- (at most every ten minutes).
 local updating = ui.state("templates_updating", nil :: string?)
 local checked_at = ui.state("templates_checked_at", 0)
 
--- Its maker can't be vouched for: someone else's, signed by a key Zeron
--- doesn't know (as a plugin's: words.unverified).
 local function unverified(t: any): boolean
 	return not t.builtin and t.imported ~= nil and words.unverified(t.imported)
 end
@@ -74,7 +40,6 @@ local function author(t: state.Template): string
 	return ui.t("templates.page.author.named", { name = tostring(t.author) }):get()
 end
 
--- What a template's row says under its name.
 local function about(t: state.Template): string
 	if t.status == "broken" then
 		return ui.t("templates.page.about.broken", { error = t.error or "" }):get()
@@ -100,7 +65,6 @@ local function matches(t: state.Template, q: string): boolean
 	return string.find(hay, q, 1, true) ~= nil
 end
 
--- The templates the tab holds that the search finds.
 local found = ui.computed(function(): { state.Template }
 	local q = string.lower(query:get())
 	local mine = tab:get() == "yours"
@@ -125,7 +89,6 @@ local function count(which: string): () -> number
 	end
 end
 
--- What went wrong asking the host, said once.
 local function failed(title: string | Message): (err: any) -> ()
 	return function(err: any)
 		ds.toast.show {
@@ -136,8 +99,6 @@ local function failed(title: string | Message): (err: any) -> ()
 	end
 end
 
--- A host call's outcome: `ok` with its value, or a toast saying what
--- failed. (A stub answers nothing.)
 local function settle(p: any, title: string | Message, ok: ((value: any) -> ())?)
 	if p == nil then
 		return
@@ -151,12 +112,10 @@ local function new_template()
 	naming:set(true)
 end
 
--- (Its name read as the dialog opens, in the locale then.)
 local function package_filter(): { any }
 	return { { ui.t("templates.page.package_filter"):get(), { "zeron-template" } } }
 end
 
--- Export…: where to save it, then it, signed as yours.
 local function export_file(id: string, name: string)
 	ui.task(function()
 		local file = ui.save_file({ title = ui.t("templates.page.export_title"):get(), name = `{id}.zeron-template`, filters = package_filter() }):await()
@@ -173,9 +132,6 @@ local function export_file(id: string, name: string)
 	end)
 end
 
--- Install: a link or a .zeron-template file. Yours installs; someone
--- else's opens Zeron's consent window (the host's), and waits above the
--- rows. The dialog closes once it's done; failing, it stays, to try again.
 local function install(from: { path: string?, url: string? })
 	local p: any = state.import(from)
 	if p == nil then
@@ -210,7 +166,6 @@ local function choose_file()
 	end)
 end
 
--- The update found for it, installed in its place.
 local function update(id: string, name: string)
 	updating:set(id)
 	local p: any = state.update(id)
@@ -233,8 +188,6 @@ local function update(id: string, name: string)
 	end)
 end
 
--- Update, at the end of the line saying a newer version was found:
--- link-like, as Plugins' is.
 local UpdateLink = ui.component(function(props: { now: State<any> }): Node
 	local now = props.now
 	local function busy(): boolean
@@ -272,8 +225,6 @@ local UpdateLink = ui.component(function(props: { now: State<any> }): Node
 	})
 end)
 
--- Someone else's packages, waiting for you: each with Review (its consent
--- window). Nothing when none waits.
 local function waiting(): Node
 	return ui.each(state.pending, function(p: state.Pending): Node
 		return ui.column {
@@ -301,9 +252,6 @@ local function waiting(): Node
 	})
 end
 
--- A template's preview, drawn from its colours (ds/theme_swatch): each
--- appearance it changes (state.previews), or the default's two for one that
--- changes none.
 local function preview(t: state.Template): Node
 	return ThemeSwatch.Swatch {
 		themes = function(): { string }
@@ -313,9 +261,6 @@ local function preview(t: state.Template): Node
 	}
 end
 
--- Use and "In use" take the same width, the wider of the two as laid out
--- (each reports its own; it only grows), so a row's end never shifts as
--- the one in use changes.
 local slot = ui.state("templates_use_w", 0)
 local function slot_w(): number
 	return slot:get()
@@ -326,7 +271,6 @@ local function grow(size: any)
 	end
 end
 
--- Use, or "In use"; then its ⋯ menu.
 local function controls(t: state.Template, now: State<any>): Node
 	local id = t.id
 	local menu_open = ui.use_state(false)
@@ -367,7 +311,6 @@ local function controls(t: state.Template, now: State<any>): Node
 					end)
 				end),
 			},
-			-- (Not Zeron's own: it's everyone's already.)
 			if t.builtin
 				then nil
 				else Menu.Row {
@@ -410,12 +353,9 @@ local function controls(t: state.Template, now: State<any>): Node
 	return ui.row {
 		gap = "$space.2",
 		items = "center",
-		-- Unverified, before its version, for one whose maker Zeron can't
-		-- vouch for.
 		ui.show(function(): boolean
 			return unverified(now:get())
 		end, ds.Badge { ui.t("plugins.words.unverified"), tone = "warning", class = "template-unverified" }),
-		-- Its version, centred on the row.
 		ui.show(function(): boolean
 			local v = now:get().version
 			return v ~= nil and v ~= ""
@@ -429,8 +369,6 @@ local function controls(t: state.Template, now: State<any>): Node
 		ui.switch(function(): string
 			return if now:get().active then "using" else "use"
 		end, {
-			-- (In use, the name says so: Use's room kept empty, so the
-			-- versions and ⋯ stay in one column down the list.)
 			using = ui.div { min_w = slot_w, h = control.H.sm },
 			use = ds.Button {
 				tone = "secondary",
@@ -443,7 +381,6 @@ local function controls(t: state.Template, now: State<any>): Node
 				ui.t("templates.page.use"),
 			},
 		}),
-		-- (The menu draws its anchor, the ⋯, in place.)
 		ui.menu(Menu.panel(panel)),
 	}
 end
@@ -459,7 +396,6 @@ local function row(t: state.Template, _i: number, now: State<any>): Node
 			description = function(): string
 				return about(now:get())
 			end,
-			-- Who made it, on its own line.
 			byline = function(): string
 				return author(now:get())
 			end,
@@ -467,7 +403,6 @@ local function row(t: state.Template, _i: number, now: State<any>): Node
 			badge = ui.show(function(): boolean
 				return now:get().active == true
 			end, ds.Badge { ui.t("templates.page.in_use"), tone = "accent", class = "template-in-use" }),
-			-- A newer version found where it came from.
 			detail = function(): string?
 				local it: any = now:get()
 				return if it.builtin then nil else words.update(it)
@@ -479,7 +414,6 @@ local function row(t: state.Template, _i: number, now: State<any>): Node
 	}
 end
 
--- What Yours says with nothing in it (Installed always holds Zeron's own).
 local function none(_tab: string): Node
 	return ds.EmptyState {
 		icon = "gallery",
@@ -576,7 +510,6 @@ local function dialogs(): { Node }
 end
 
 function M.View(): Node
-	-- As it opens: each one from a package checked where it came from.
 	if os.time() - checked_at:peek() > 600 then
 		checked_at:set(os.time())
 		local p: any = state.check_updates()
@@ -596,8 +529,6 @@ function M.View(): Node
 				{ value = "yours", label = ui.t("templates.page.yours"), count = count("yours") },
 			},
 		},
-		-- (No New for now: templates of yours arrive by an agent or as a
-		-- copy of Zeron's. Install brings in someone else's, as Plugins'.)
 		import = {
 			label = ui.t("templates.page.install_more"),
 			on_click = function()
@@ -605,7 +536,6 @@ function M.View(): Node
 			end,
 		},
 		notice = waiting,
-		-- (Only while one waits: none, it takes no room over the card.)
 		notice_when = function(): boolean
 			return #state.pending:get() > 0
 		end,

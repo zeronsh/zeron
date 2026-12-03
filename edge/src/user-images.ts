@@ -1,16 +1,7 @@
-/**
- * What of a user's goes from BLOBS with their account: their own photo and
- * every image they put (`PUT /auth/me/images`). Both live at `avatars/{key}`
- * (auth-routes.ts). Images put since the directory began tracking them are in
- * `user_images`. Older ones are found by their `owner` metadata in a bounded
- * scan of `avatars/`.
- */
 import type { Env } from "./env";
 
-/** Listing pages read looking for untracked images (1000 objects a page). */
 const LEGACY_SCAN_PAGES = 20;
 
-/** Keys of `avatars/` objects marked as `userId`'s images, found by scanning. */
 const untrackedImages = async (env: Pick<Env, "BLOBS">, userId: string): Promise<string[]> => {
   const found: string[] = [];
   let cursor: string | undefined;
@@ -25,8 +16,6 @@ const untrackedImages = async (env: Pick<Env, "BLOBS">, userId: string): Promise
   return found;
 };
 
-/** Delete a departing user's photo and images. Failures are logged without
- * the user's id and left: an orphaned image is unreachable, not exposed. */
 export const deleteUserBlobs = async (
   env: Pick<Env, "BLOBS">,
   userId: string,

@@ -1,18 +1,5 @@
 name: zgx build
 
-# The Zeron app (apps/zgx, its `beta` feature) built and packaged for every
-# platform, with the engine from this same commit inside: on macOS
-# (scripts/package-zgx-macos.sh), Linux (scripts/package-linux.sh) and Windows
-# (scripts/package-windows.ps1). Called by release.yml for a stable release
-# (`version` = the workspace's) and by zgx-beta.yml for a beta
-# (`<workspace version>-beta.<n>`); each publishes the artifacts itself.
-#
-# Signed as release.yml always signed: macOS only, and only in a run of a
-# release tag (`v*`, `beta-v*`), which the `apple-release` environment admits.
-# Any other run is ad-hoc signed.
-#
-# Artifacts: zgx-<platform>-<arch>, each of the files the feed carries.
-
 on:
   workflow_call:
     inputs:
@@ -33,7 +20,6 @@ permissions:
   contents: read
 
 jobs:
-  # Apple silicon only, as the old app's build.
   macos:
     if: contains(inputs.platforms, 'macos')
     runs-on: macos-latest
@@ -50,7 +36,6 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: rust toolchain (rust-toolchain.toml)
         run: rustup show active-toolchain || rustup toolchain install
-      # zgx's terminals are Ghostty's, built with Zig 0.16 (zgx-ghostty-sys).
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
           version: 0.16.0
@@ -68,9 +53,6 @@ jobs:
       - name: the engine, from this commit
         env:
           ZERON_ENGINE_VERSION: ${{ inputs.version }}
-          # Luau without its asserts (a fifth of script time). Here, not in a
-          # root .cargo/config.toml, so test builds keep them; the package
-          # refuses an engine that has them.
           LUAU_CXXFLAGS: -DNDEBUG
         run: cargo build --release --locked -p zeron --bin zeron-engine
       - name: import Developer ID certificate
@@ -113,8 +95,6 @@ jobs:
           test "$(plutil -extract CFBundleIdentifier raw "$plist")" = sh.zeron.app
           test "$(plutil -extract ZeronVersion raw "$plist")" = "$ZGX_VERSION"
           test "$(plutil -extract LSMinimumSystemVersion raw "$plist")" = 13.0
-          # Always up (scripts/package-zgx-macos.sh): <x.y.z>.<n> for beta n,
-          # <x.y.z>.9999 for the release.
           case "$ZGX_VERSION" in
             *-beta.*) want="${ZGX_VERSION%-beta.*}.${ZGX_VERSION##*-beta.}" ;;
             *) want="$ZGX_VERSION.9999" ;;
@@ -145,8 +125,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: ubuntu-24.04 # x86_64
-          - runner: ubuntu-24.04-arm # aarch64
+          - runner: ubuntu-24.04
+          - runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 120
     env:
@@ -172,9 +152,6 @@ jobs:
       - name: the engine, from this commit
         env:
           ZERON_ENGINE_VERSION: ${{ inputs.version }}
-          # Luau without its asserts (a fifth of script time). Here, not in a
-          # root .cargo/config.toml, so test builds keep them; the package
-          # refuses an engine that has them.
           LUAU_CXXFLAGS: -DNDEBUG
         run: cargo build --release --locked -p zeron --bin zeron-engine
       - name: package
@@ -190,14 +167,10 @@ jobs:
           test -f "$dir/ui/app.luau"
           test -d "$dir/plugins-builtin"
           test ! -e "$dir/ui/tests"
-          # A headless server or Cloud machine runs this `zeron` too (`zeron
-          # headless`): it may need no library the old app didn't.
           readelf -d "$dir/zeron" | grep NEEDED
           if readelf -d "$dir/zeron" | grep NEEDED | grep -qvE 'lib(c|m|gcc_s|stdc\+\+|asound|z|xcb|xkbcommon|xkbcommon-x11)\.so|ld-linux'; then
             echo "zeron needs a library the old app didn't"; exit 1
           fi
-          # Its install.sh, in a home of its own: the version's directory
-          # (a beta's is named apart, crates/update `managed_dir`), `current` on it.
           HOME="$home" "$dir/install.sh"
           case "$ZGX_VERSION" in
             *-beta.*) want="beta-$ZGX_VERSION" ;;
@@ -222,7 +195,6 @@ jobs:
     env:
       ZGX_VERSION: ${{ inputs.version }}
     steps:
-      # The scripts ship as they are on the other platforms: no CRLF.
       - run: git config --global core.autocrlf false
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: rust toolchain (rust-toolchain.toml)
@@ -239,13 +211,9 @@ jobs:
           workspaces: |
             . -> target
             apps/zgx -> target
-      # (A Windows release has no separate engine: it runs as `zeron.exe engine`.)
       - name: the engine, from this commit
         env:
           ZERON_ENGINE_VERSION: ${{ inputs.version }}
-          # Luau without its asserts (a fifth of script time). Here, not in a
-          # root .cargo/config.toml, so test builds keep them; the package
-          # refuses an engine that has them.
           LUAU_CXXFLAGS: -DNDEBUG
         run: |
           cargo build --release --locked -p zeron
@@ -273,9 +241,6 @@ jobs:
           if (Test-Path -LiteralPath "$files/ui/tests") { throw 'the tests are in the package' }
           $feed = (Get-Content -Raw "$dir/zeron-update.json" | ConvertFrom-Json).releases_url
           if ($feed -ne $env:FEED) { throw "the feed is $feed" }
-          # A stable release's standalone .exe (all the old app's updater
-          # installs) is the zip's own zeron.exe, and answers its version
-          # without its folder.
           $standalone = "target/package/zeron-$env:ZGX_VERSION-windows-x86_64.exe"
           if (-not $beta) {
             if ((Get-FileHash $standalone).Hash -ne (Get-FileHash "$dir/zeron.exe").Hash) { throw 'the standalone .exe is not the zip''s' }

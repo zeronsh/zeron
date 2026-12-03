@@ -26,7 +26,6 @@ import WorkIn from "../app/WorkIn.astro";
       </article>
     </div>
 
-    <!-- The rest, without boxes: three columns under one rule. -->
     <ul class="also">
       <li>
         <Icon name="laptop" size={18} />
@@ -49,13 +48,10 @@ import WorkIn from "../app/WorkIn.astro";
 </section>
 
 <style>
-  /* The message box and its menus stand on the app's own page colour, cut by the card. */
   :global(.piece.context) { background: #161618; }
   @media (max-width: 700px) {
-    /* On a phone the picker keeps a size that can be read, and runs off the card. */
     :global(.piece.context) { width: 540px; }
   }
-  /* The phone: a bezel round the recreated screen, standing in the card and running off its foot. */
   .phone { display: flex; flex: 1; justify-content: center; min-height: 400px; max-height: 440px; margin-top: 0; overflow: hidden; -webkit-mask-image: linear-gradient(to bottom, #000 70%, transparent 99%); mask-image: linear-gradient(to bottom, #000 70%, transparent 99%); }
   .device { flex: none; width: 330px; height: fit-content; padding: 7px; background: #19191b; border-radius: 46px; box-shadow: 0 0 0 1px var(--line-strong), 0 30px 60px -20px rgb(0 0 0 / 0.8); transition: translate 0.5s cubic-bezier(0.2, 0.7, 0.2, 1); }
   .device :global(.zp-fit) { border-radius: 39px; }

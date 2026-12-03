@@ -1,7 +1,3 @@
--- "Jump to latest" in a split's pane: the pill has the keys as it's clicked and
--- leaves as the view arrives. The focus stays on that pane's chat, not on the
--- next control's, another pane's composer. On the shell in ui/shell_fixture.luau.
-
 local function long_chat(id: string): { any }
 	local messages = {}
 	for i = 1, 60 do

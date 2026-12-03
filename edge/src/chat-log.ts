@@ -1,23 +1,7 @@
-/**
- * chat2 log storage (docs/chat2-sync.md workstream B) — the dumb-relay data
- * model, pure over a DO's SqlStorage + BlobStore so the workerd test tier
- * exercises it against real SQLite (the ~2MB value-cap runtime).
- *
- * The room is an append-only log of opaque Loro update blobs plus one
- * client-written checkpoint blob. No wasm, no replay, no materialization:
- * cold start is a table read, so the s2 wedge class (CPU-limited history
- * replay in the DO) cannot exist here by construction.
- */
-
 import type { BlobStore } from "./blobs";
 
-/** Per-row byte cap, rejected at the frame header. Post-strip updates are
- * KB-scale; a full checkpoint travels over HTTP, never as a row. Well under
- * the ~2MB SQL value cap, so rows are never chunked (unlike s2's update-log,
- * whose silent SQLITE_TOOBIG overflow was the 2026-08-05 whale freeze). */
 export const MAX_ROW_BYTES = 1024 * 1024;
 
-/** Blob-store names for the checkpoint payload and its frontier. */
 export const CHECKPOINT_BLOB = "checkpoint";
 export const FRONTIER_BLOB = "checkpoint-frontier";
 
@@ -28,12 +12,6 @@ export interface LogRow {
   bytes: Uint8Array;
 }
 
-/** How far back a push looks for its own batch id. Rooms created before this
- * bound keep their `batch_id` index and answer it from there; newer rooms have
- * no index (one billed row per push instead of two) and walk this many rows at
- * most. Rows are read at a thousandth of a write's price, and a replay older
- * than this is what a replay after a checkpoint prune already is: a new row
- * whose re-import is a Loro no-op. */
 export const DEDUPE_WINDOW = 4096;
 
 export const ensureChatLog = (sql: SqlStorage): void => {
@@ -56,36 +34,22 @@ export const setMeta = (sql: SqlStorage, key: string, value: string): void => {
   );
 };
 
-/** The log's head comes from what the log holds, so it can never disagree with
- * the rows: the highest row, or the floor when a checkpoint pruned them all.
- * A checkpoint only deletes at or below its floor, so neither can regress.
- * `meta.headSeq` is a lagging copy (see `flushHeadSeq`). */
 export const headSeq = (sql: SqlStorage): number => {
   const top = [...sql.exec("SELECT MAX(seq) AS top FROM rows")][0]?.top as number | null;
   return Math.max(top ?? 0, seqFloor(sql), Number(getMeta(sql, "headSeq") ?? "0"));
 };
 
-/** Bring the stored copy of the head up to date. Nothing here reads it for
- * correctness; releases before the head was derived do, and would collide on
- * `rows.seq` if they read a stale one (see `CHAT_ROOM_WRITE_THROUGH`). */
 export const flushHeadSeq = (sql: SqlStorage): void => {
   const head = headSeq(sql);
   if (head !== Number(getMeta(sql, "headSeq") ?? "0")) setMeta(sql, "headSeq", String(head));
 };
 
-/** Rows with `seq <= seqFloor` are gone — covered by the checkpoint. A cursor
- * below the floor must load the checkpoint before requesting rows. */
 export const seqFloor = (sql: SqlStorage): number => Number(getMeta(sql, "seqFloor") ?? "0");
 
 export type AppendOutcome =
   | { ok: true; seq: number; dup: boolean }
   | { ok: false; error: "too_large" | "empty" };
 
-/** Append one update row. The batch id dedupes reconnect re-pushes server-side:
- * a replay acks the ORIGINAL seq and appends nothing (Loro re-import is a no-op
- * client-side, so duplicates are safe end-to-end — this just keeps the log
- * tight). The row is the only thing written: its presence IS the new head, so
- * an ack can't outrun or disagree with it. */
 export const appendRow = (
   sql: SqlStorage,
   device: string,
@@ -103,9 +67,6 @@ export const appendRow = (
     return { ok: true, seq: existing[0]!.seq as number, dup: true };
   }
   const seq = head + 1;
-  // OR IGNORE: a room from before the bound still has its UNIQUE index on
-  // batch_id, and the window above doesn't reach a replay older than it. There
-  // the index answers; a plain INSERT would throw and the batch would never ack.
   const insert = sql.exec(
     "INSERT OR IGNORE INTO rows (seq, device, batch_id, bytes, received_at) VALUES (?, ?, ?, ?, ?)",
     seq,
@@ -121,8 +82,6 @@ export const appendRow = (
   return { ok: true, seq, dup: false };
 };
 
-/** Rows `seq > after`, in order, optionally excluding one device's own writes
- * (the reconnect-after-offline-work path never re-downloads itself). */
 export function* rowsAfter(
   sql: SqlStorage,
   after: number,
@@ -149,15 +108,6 @@ export type CheckpointOutcome =
   | { ok: true; seqFloor: number; pruned: number }
   | { ok: false; error: "floor_regression" | "ahead_of_head" | "empty" | "incomplete" };
 
-/** Commit a client-built checkpoint covering rows `seq <= seqCovered`.
- *
- * The guard is floor-monotonic — the dumb replacement for s2's VV-monotonic
- * R2 guard: a checkpoint may only move the floor forward, and may not claim
- * to cover rows that don't exist yet. Within those bounds the SERVER trusts
- * the payload blindly (owner-only rooms contain semantic garbage per-user;
- * the next checkpoint erases it). Rows covered by the checkpoint are deleted
- * in the same event — DO events are single-threaded and commit atomically,
- * so a crash never leaves the floor and the rows disagreeing. */
 export const commitCheckpoint = (
   sql: SqlStorage,
   blobs: BlobStore,
@@ -173,13 +123,8 @@ export const commitCheckpoint = (
   return landCheckpoint(sql, blobs, seqCovered, frontier, bytes.byteLength, committedAt);
 };
 
-/** Where a checkpoint sent in parts is gathered (`/checkpoint/part`) until
- * its commit takes it whole: one at a time per room. */
 export const STAGED_CHECKPOINT_BLOB = "checkpoint-upload";
 
-/** `commitCheckpoint` for one sent in parts: the staged blob becomes the
- * checkpoint as it is, renamed (its bytes never held in memory at once),
- * once it is the `size` it was said to be. Same guards, same outcome. */
 export const commitStagedCheckpoint = (
   sql: SqlStorage,
   blobs: BlobStore,
@@ -229,9 +174,6 @@ export interface LogStats {
   checkpointAt: number;
 }
 
-/** The hello/stats surface — also what the host's checkpoint policy reads
- * (`rowBytes > 512KB || rowCount > 200` → post a checkpoint) and what the
- * fleet alert watches (unbounded growth is this design's failure mode). */
 export const logStats = (sql: SqlStorage): LogStats => {
   const agg = [
     ...sql.exec("SELECT COUNT(*) AS n, COALESCE(SUM(LENGTH(bytes)), 0) AS b FROM rows")

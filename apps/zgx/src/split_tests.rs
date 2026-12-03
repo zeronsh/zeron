@@ -1,16 +1,3 @@
-//! Zeron v3's split chats (ui/screens/shell/split.luau, page.luau), and
-//! Zeron v2, the single-page layout, as the window runs them: mounted
-//! headless on the shell's fixture (ui/shell_fixture.luau).
-//!
-//! A chat dragged from the sidebar onto a chat's edge sits beside it; a
-//! click focuses a pane; ⌘W takes it out; the split is kept across a
-//! reload and a launch; and resizing the window moves the panes without
-//! running any more script than one chat does. Zeron v2 (installed as
-//! `live` installs it, composed into `.live` as a switch composes it) has
-//! none of that: one page, no cards; and switching back gives v3 again.
-//!
-//! (The Lua test kit can't reload or relaunch; the host can.)
-
 use std::path::{Path, PathBuf};
 
 use zgx::{
@@ -25,7 +12,6 @@ const W: f32 = 1400.;
 const H: f32 = 860.;
 
 fn ui() -> PathBuf {
-    // Compare an archived interface with the same host and frame clock.
     std::env::var_os("ZERON_ZGX_TEST_UI")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("ui"))
@@ -38,7 +24,6 @@ fn scratch(name: &str) -> PathBuf {
     dir
 }
 
-/// The shell's fixture at `fixture`, its saved state in `storage`.
 fn mount_at(fixture: &Path, storage: &Path) -> TestApp {
     let (fixture, storage) = (fixture.to_path_buf(), storage.to_path_buf());
     let app = TestApp::new(move |runtime| ScriptHost::new(runtime, fixture).storage(storage));
@@ -56,7 +41,6 @@ fn open(app: &mut TestApp, title: &str) {
     app.frames(20);
 }
 
-/// The whole interface, a node a line (`tree` stops at 200).
 fn full_tree(app: &mut TestApp) -> String {
     app.ui.prepare_frame();
     let opts = zgx_script::driver::TreeOptions { depth: None, budget: usize::MAX, all: false };
@@ -64,7 +48,6 @@ fn full_tree(app: &mut TestApp) -> String {
     zgx_script::driver::tree_lines_text(&lines, hidden)
 }
 
-/// The panes showing (none for a chat alone).
 fn panes(app: &mut TestApp) -> usize {
     shown_panes(app).len()
 }
@@ -74,9 +57,6 @@ fn pointer(app: &mut TestApp, event: InputEvent) {
     app.frames(2);
 }
 
-/// Pressed at `from`, carried past the drag threshold to `to` in steps, a
-/// frame between each (the panes' drop zones show once a drag starts),
-/// held there for `during`, then let go.
 fn carry(app: &mut TestApp, from: (f32, f32), to: (f32, f32), during: impl FnOnce(&mut TestApp)) {
     let ((sx, sy), (x, y)) = (from, to);
     let button = PointerButton::Primary;
@@ -95,20 +75,16 @@ fn carry(app: &mut TestApp, from: (f32, f32), to: (f32, f32), during: impl FnOnc
     app.frames(20);
 }
 
-/// Where the sidebar's row `title` is grabbed.
 fn row_at(app: &mut TestApp, title: &str) -> (f32, f32) {
     let row = app.bounds(&format!("#shell-sidebar >> role:button \"{title}\""));
     (row.x + 40., row.y + row.height / 2.)
 }
 
-/// The sidebar's row `title` dragged to `(x, y)` in the window.
 fn drag_row_to(app: &mut TestApp, title: &str, x: f32, y: f32) {
     let from = row_at(app, title);
     carry(app, from, (x, y), |_| {});
 }
 
-/// What the preview shows while a chat is held: a split's landing (the
-/// half it would take), or the chat page's "Drop to mention".
 fn showing(app: &mut TestApp) -> (bool, bool) {
     (app.find("split-landing").is_some(), app.find("#chat-drop-mention").is_some())
 }
@@ -121,8 +97,6 @@ fn middle(r: Rect) -> (f32, f32) {
     (r.x + r.width / 2., r.y + r.height / 2.)
 }
 
-/// Chat `title` dropped on the right of the chat showing, its whole page
-/// being that chat's.
 fn split_right(app: &mut TestApp, title: &str) {
     let page = app.bounds("shell-page");
     drag_row_to(app, title, page.x + page.width * 0.92, page.y + page.height / 2.);
@@ -140,8 +114,6 @@ fn a_chat_dragged_to_a_chat_s_edge_sits_beside_it_and_is_focused() {
     assert_eq!(panes(&mut app), 0, "a chat alone is no split");
     split_right(&mut app, "Tidy the tests");
     assert_eq!(panes(&mut app), 2, "{}", app.tree());
-    // The page's card stands over the focused chat, the one dropped: the
-    // right half of what the chat had alone, the window's gap between.
     let page = app.bounds("shell-page");
     let gap = 4.;
     assert!(near(page.width, (alone.width - gap) / 2.), "{page:?} in {alone:?}");
@@ -149,11 +121,6 @@ fn a_chat_dragged_to_a_chat_s_edge_sits_beside_it_and_is_focused() {
     assert!(near(page.height, alone.height));
 }
 
-/// A chat dropped beside another opens out of the gap at the page's right:
-/// what's in its pane stands where it lands in its pane as the gap opens
-/// (never drifting in) and only fades in a little, from the floor (0.3), a
-/// step at a time (ds/motion `content`); the pane it splits from never
-/// fades.
 #[test]
 fn a_pane_just_added_only_fades_in_a_little_where_it_lands() {
     let mut app = mount(&scratch("arrive"));
@@ -171,7 +138,6 @@ fn a_pane_just_added_only_fades_in_a_little_where_it_lands() {
     app.frames(4);
     pointer(&mut app, InputEvent::PointerUp { x, y, button });
     app.ui.input.forget_clicks();
-    // (Where it's painted in its pane, across.)
     let off = |app: &mut TestApp| -> f32 {
         let lane = app.find("#split-lane-a3").expect("its lane");
         app.ui.prepare_frame();
@@ -215,7 +181,6 @@ fn command_w_closes_the_right_panel_tab_before_the_focused_split_chat() {
     app.frames(30);
     assert!(app.find("#panel-strip >> role:tab").is_none(), "the panel tab closed");
     assert_eq!(panes(&mut app), 2, "both split chats remain open");
-    // Once the panel has no tab, the same command closes the focused split.
     assert!(app.host.run_command("shell.close"));
     app.frames(30);
     assert_eq!(panes(&mut app), 0, "one chat remains without split headers");
@@ -228,7 +193,6 @@ fn a_click_focuses_a_pane_and_its_close_takes_it_out() {
     let alone = app.bounds("shell-page");
     split_right(&mut app, "Tidy the tests");
     let right = app.bounds("shell-page");
-    // A click in the left pane: it's focused, the page's card moves to it.
     let button = PointerButton::Primary;
     let (x, y) = (alone.x + 60., alone.y + 8.);
     pointer(&mut app, InputEvent::PointerMove { x, y });
@@ -238,8 +202,6 @@ fn a_click_focuses_a_pane_and_its_close_takes_it_out() {
     app.frames(20);
     let left = app.bounds("shell-page");
     assert!(near(left.x, alone.x) && near(left.width, right.width), "{left:?}");
-    // Closed (⌘W, the focused one): back to one chat, its page the whole of it
-    // again.
     assert!(app.host.run_command("shell.close"));
     app.frames(30);
     assert_eq!(panes(&mut app), 0);
@@ -258,7 +220,6 @@ fn a_split_is_kept_across_a_reload_and_a_launch() {
         app.host.reload().expect("the reload failed");
         app.frames(30);
         assert_eq!(panes(&mut app), 2, "after a reload");
-        // (Saved as the host closes, as the app's is.)
         app.host.save();
     }
     let mut app = mount(&storage);
@@ -268,19 +229,8 @@ fn a_split_is_kept_across_a_reload_and_a_launch() {
     assert_eq!(panes(&mut app), 0, "a chat in no split shows alone");
 }
 
-/// The panes are placed by edges that are each a share of the page plus
-/// points, so resizing the window lays them out with no script of the
-/// split's own: what runs is each pane's content following its width (its
-/// transcript's measure, its composer's). So a resize's script grows with
-/// the panes, each one more costing about what one pane does, never
-/// faster. (A chat alone is the chat page, its fixture's transcript empty:
-/// told, not compared.)
 #[test]
 fn resizing_split_panes_costs_each_about_what_one_chat_does() {
-    // (The sidebar folded, so it can't step aside mid-resize and be what's counted;
-    // and each pane about as wide, about 630, under the conversation's width all
-    // the way, so each follows the window and what's compared is how many. A split
-    // set as it's kept: its rows are out of reach.)
     let mut calls = Vec::new();
     for (n, ids) in [&["a1"][..], &["a1", "a3"], &["a1", "a3", "a2"], &["a1", "a3", "a2", "b1"]].into_iter().enumerate() {
         let wide = 40. + 630. * ids.len().max(2) as f32;
@@ -311,26 +261,20 @@ fn resizing_split_panes_costs_each_about_what_one_chat_does() {
     assert!(steps.iter().all(|s| (*s as f64) <= pane * 1.25), "each pane more costs about one pane: {calls:?}");
 }
 
-/// A chat carried from the sidebar: over a pane's edge it's a split (the
-/// half it would take showing), over the pane's middle or its composer
-/// it's mentioned ("Drop to mention" showing); each drop does what showed.
 #[test]
 fn a_sidebar_row_splits_at_an_edge_and_attaches_in_the_middle_or_the_composer() {
     let mut app = mount(&scratch("row-targets"));
     open(&mut app, "Fix the build");
     let page = app.bounds("shell-page");
-    // The middle: attach.
     let from = row_at(&mut app, "Write the docs");
     carry(&mut app, from, middle(page), |app| assert_eq!(showing(app), (false, true), "the middle shows Drop to mention"));
     assert_eq!(panes(&mut app), 0, "the middle doesn't split");
     assert!(mentioned(&mut app, "Write the docs"), "the middle attaches:\n{}", app.tree());
-    // The composer, low in the page between the side bands: attach.
     let composer = middle(app.bounds("#chat-composer"));
     let from = row_at(&mut app, "Ship the release");
     carry(&mut app, from, composer, |app| assert_eq!(showing(app), (false, true), "the composer shows Drop to mention"));
     assert_eq!(panes(&mut app), 0, "the composer doesn't split");
     assert!(mentioned(&mut app, "Ship the release"), "the composer attaches");
-    // The left edge, and the top: a split, its landing showing.
     let from = row_at(&mut app, "Tidy the tests");
     carry(&mut app, from, (page.x + 20., page.y + page.height / 2.), |app| {
         assert_eq!(showing(app), (true, false), "the edge shows where it lands")
@@ -341,8 +285,6 @@ fn a_sidebar_row_splits_at_an_edge_and_attaches_in_the_middle_or_the_composer() 
     assert!(!mentioned(&mut app, "Tidy the tests"), "an edge doesn't attach");
 }
 
-/// Where pane `id`'s grip is grabbed: at its top's middle, there once the pointer
-/// is near.
 fn grip_of(app: &mut TestApp, id: &str) -> (f32, f32) {
     let b = app.bounds(&format!("#split-pane-{id}"));
     pointer(app, InputEvent::PointerMove { x: b.x + b.width / 2., y: b.y + 10. });
@@ -350,30 +292,21 @@ fn grip_of(app: &mut TestApp, id: &str) -> (f32, f32) {
     middle(app.bounds(&format!("#split-pane-{id} >> .pane-grip")))
 }
 
-/// A pane's grip carried over another pane: its edge moves the pane there,
-/// its middle and its composer mention it there.
 #[test]
 fn a_pane_s_grip_moves_it_at_an_edge_and_attaches_in_the_middle_or_the_composer() {
     let mut app = mount(&scratch("grip-targets"));
     open(&mut app, "Fix the build");
     split_right(&mut app, "Tidy the tests");
-    // The left pane's grip (Fix the build). (A press in a pane focuses it, the
-    // grip's too: the right one, not focused then, has "Drop to mention" of its
-    // own; dropped there, focused and mentioned.)
     let right = app.bounds("shell-page");
-    // Its composer, at rest.
     let composer = middle(app.bounds("#chat-composer"));
     let grip = grip_of(&mut app, "a1");
     carry(&mut app, grip, composer, |app| assert!(app.find("#split-drop-mention-a3").is_some(), "its composer shows Drop to mention"));
     assert_eq!(panes(&mut app), 2, "still the two");
     assert!(mentioned(&mut app, "Fix the build"), "its composer attaches:\n{}", app.tree());
-    // Its middle: mentioned. (A chat is mentioned once: the same chip.)
     let grip = grip_of(&mut app, "a1");
     carry(&mut app, grip, middle(right), |app| assert!(app.find("#split-drop-mention-a3").is_some(), "its middle shows Drop to mention"));
     assert_eq!(panes(&mut app), 2, "still the two");
     assert!(mentioned(&mut app, "Fix the build"), "its middle attaches");
-    // Its bottom band (above its composer, between the side bands): the
-    // pane moves under it, the two stacked.
     let composer = app.bounds("#chat-composer");
     let low = (right.x + right.width / 2., composer.y - 20.);
     let grip = grip_of(&mut app, "a1");
@@ -383,35 +316,25 @@ fn a_pane_s_grip_moves_it_at_an_edge_and_attaches_in_the_middle_or_the_composer(
     assert!(now.width > right.width * 1.5 && now.height < right.height * 0.6, "stacked: {now:?} from {right:?}");
 }
 
-/// A pane's composer grown past its rest (a chip in its draft) is still its
-/// composer to a chat carried over it, focused or not: mentioned, not a split.
 #[test]
 fn a_pane_s_grown_composer_takes_a_drop_as_a_mention() {
     let mut app = mount(&scratch("grown-composer"));
     open(&mut app, "Fix the build");
     split_right(&mut app, "Tidy the tests");
     let right = app.bounds("shell-page");
-    // A chip in the right pane's draft.
     let grip = grip_of(&mut app, "a1");
     carry(&mut app, grip, middle(right), |_| {});
     assert!(mentioned(&mut app, "Fix the build"));
     let composer = middle(app.bounds("#chat-composer"));
-    // Over it, the right pane not focused (the grip's press focused the left).
     let grip = grip_of(&mut app, "a1");
     carry(&mut app, grip, composer, |app| assert_eq!(showing(app).0, false, "its composer shows where a split lands"));
     assert!(near(app.bounds("shell-page").x, app.bounds("#split-pane-a3").x), "the pane stayed where it was");
 }
 
-// ── Zeron v2 ────────────────────────────────────────────────────────────────
-
-/// The window going to the back closes the composer's menu, as every popover; it
-/// isn't dismissed, so back at the front it opens again. Escape does dismiss it.
 #[test]
 fn the_composers_menu_comes_back_with_the_window_and_stays_shut_after_escape() {
     let mut app = mount(&scratch("menu-window"));
     open(&mut app, "Fix the build");
-    // A window so short its menu shows past it: those are what the window's going to
-    // the back closes.
     app.ui.set_popup_screens(vec![zgx::scene::Rect::new(-4000., -4000., 8000., 8000.)]);
     app.ui.scene.borrow_mut().resize(1200., 260.);
     app.ui.set_window_active(true);
@@ -421,16 +344,10 @@ fn the_composers_menu_comes_back_with_the_window_and_stays_shut_after_escape() {
     app.click(field);
     app.type_text(field, "@");
     app.frames(20);
-    // (The popover round @'s launcher, and round the other triggers' list:
-    // ds/composer_mentions.)
     let open_now = |app: &mut TestApp| {
         app.tree().lines().any(|l| l.contains("#mention-popover") && !l.contains(" hidden"))
     };
     assert!(open_now(&mut app), "typed: its menu\n{}", app.tree());
-    // Either order of the two, as the platform has them: the popups closed
-    // and then the window at the back in one event (zgx-desktop's
-    // `Focused(false)`, no frame between: ds/composer_mentions tells the
-    // two apart as that event ends), or the window first.
     for popups_first in [true, false] {
         if popups_first {
             app.ui.dismiss_popups();
@@ -449,7 +366,6 @@ fn the_composers_menu_comes_back_with_the_window_and_stays_shut_after_escape() {
     app.keys("Escape");
     app.frames(20);
     assert!(!open_now(&mut app), "Escape: closed");
-    // (A while later: a popover closing just as the window leaves counts as its doing.)
     std::thread::sleep(std::time::Duration::from_millis(600));
     app.ui.dismiss_popups();
     app.ui.set_window_active(false);
@@ -459,8 +375,6 @@ fn the_composers_menu_comes_back_with_the_window_and_stays_shut_after_escape() {
     assert!(!open_now(&mut app), "dismissed stays dismissed");
 }
 
-/// Leaving Settings, the composer is where it was, no glide: the page hidden behind
-/// them, with no height, isn't somewhere it moved to.
 #[test]
 fn coming_back_from_settings_the_composer_doesnt_move() {
     let mut app = mount(&scratch("settings-composer"));
@@ -468,7 +382,6 @@ fn coming_back_from_settings_the_composer_doesnt_move() {
     app.frames(60);
     let home = app.bounds("#chat-composer").y;
     assert!(app.host.run_command("shell.settings"));
-    // (In real time: what's hidden settling while Settings show.)
     for _ in 0..30 {
         std::thread::sleep(std::time::Duration::from_millis(16));
         app.frame();
@@ -483,15 +396,11 @@ fn coming_back_from_settings_the_composer_doesnt_move() {
     for y in &seen {
         assert!((y - home).abs() <= 1., "at {home}, then {seen:?}");
     }
-    // Cmd+R: the panel, here too.
     assert!(app.host.run_command("shell.toggle_files"));
     app.frames(60);
     assert!(app.bounds("#shell-files").width > 300., "the panel opens on a new chat");
 }
 
-/// A templates folder as a launch leaves it (the default's copy, and the
-/// official templates installed beside it), with `.live` composed for
-/// `id` and the shell's fixture (and what it loads, beside app.luau) in it.
 fn compose(t: &Path, id: &str) -> PathBuf {
     live::compose(t, id, &Default::default(), false).unwrap();
     let at = t.join(live::LIVE);
@@ -509,7 +418,6 @@ fn zeron_v2_is_installed_as_zeron_s_and_runs_one_page() {
     let root = scratch("v2");
     let t = root.join("templates");
     live::sync_zeron(&ui(), &t).unwrap();
-    // Installed beside the default, listed second, built in, trusted.
     let listed = live::installed(&t);
     let ids: Vec<&str> = listed.iter().map(|i| i.id.as_str()).collect();
     assert_eq!(&ids[..2], [live::BUILTIN, "zeron-v2"]);
@@ -519,7 +427,6 @@ fn zeron_v2_is_installed_as_zeron_s_and_runs_one_page() {
     assert!(preview::trusted_at(&t, "zeron-v2", &root.join("approvals.json")), "no consent asked of Zeron's own");
     assert!(official::verified(&t.join("zeron-v2")).is_some());
 
-    // v3, the default: the page a card under the top bar.
     let live_dir = compose(&t, live::BUILTIN);
     let storage = root.join("state");
     let mut app = mount_at(&live_dir.join("shell_fixture.luau"), &storage);
@@ -527,9 +434,6 @@ fn zeron_v2_is_installed_as_zeron_s_and_runs_one_page() {
     let v3 = app.bounds("shell-page");
     assert!(near(v3.y, 42.), "v3's page is a card under the top bar: {v3:?}");
 
-    // Switched to v2, as a switch does: `.live` composed again, the window
-    // reloaded in place. One page, to the window's edges: no card, and a
-    // chat dragged to its edge doesn't split it.
     compose(&t, "zeron-v2");
     app.host.reload().expect("v2 didn't load");
     app.frames(30);
@@ -539,7 +443,6 @@ fn zeron_v2_is_installed_as_zeron_s_and_runs_one_page() {
     assert_eq!(panes(&mut app), 0, "v2 has no split chats");
     assert!(app.error().is_none(), "{:?}", app.error());
 
-    // And back to v3.
     compose(&t, live::BUILTIN);
     app.host.reload().expect("v3 didn't load again");
     app.frames(30);
@@ -547,10 +450,6 @@ fn zeron_v2_is_installed_as_zeron_s_and_runs_one_page() {
     assert!(near(app.bounds("shell-page").y, 42.));
 }
 
-// ── Drop indicators stand over the composers ────────────────────────────────
-
-/// Whether `over` is in front of `under` at `(x, y)`: both under the point,
-/// `over` first in the scene's front-to-back order.
 fn in_front(app: &mut TestApp, over: &str, under: &str, (x, y): (f32, f32)) -> Result<(), String> {
     let a = app.target(over)?;
     let b = app.target(under)?;
@@ -562,28 +461,21 @@ fn in_front(app: &mut TestApp, over: &str, under: &str, (x, y): (f32, f32)) -> R
     }
 }
 
-/// Each drop indicator, held, draws in front of the composer it covers:
-/// a split's landing over the focused pane's composer (the window's) and
-/// over another's (its own), and "Drop to mention" over both.
 #[test]
 fn every_drop_indicator_stands_over_the_composer_it_covers() {
     let mut app = mount(&scratch("indicators"));
     open(&mut app, "Fix the build");
     split_right(&mut app, "Tidy the tests");
-    // (a3 focused, at the right; a1 at the left.)
     let composer = middle(app.bounds("#chat-composer"));
     let left_composer = middle(app.bounds("#lane-composer-split-a1"));
     let left = app.bounds("#split-pane-a1");
     let right = app.bounds("#split-pane-a3");
-    // A split's landing, the bottom half: over the window's composer, and
-    // over the left pane's own.
     let from = row_at(&mut app, "Write the docs");
     let low = (right.x + right.width / 2., composer.1 - 110.);
     carry(&mut app, from, low, |app| {
         assert_eq!(showing(app), (true, false));
         in_front(app, "split-landing", "#chat-composer", composer).unwrap();
     });
-    // (Dropped: a2 under a3. Back to two: a2 out.)
     app.host.run_command("shell.close");
     app.frames(20);
     let from = row_at(&mut app, "Write the docs");
@@ -593,8 +485,6 @@ fn every_drop_indicator_stands_over_the_composer_it_covers() {
     });
     app.host.run_command("shell.close");
     app.frames(20);
-    // "Drop to mention": over the focused pane's middle (the window's
-    // composer under it), and over the other's.
     open(&mut app, "Tidy the tests");
     let right = app.bounds("#split-pane-a3");
     let composer = middle(app.bounds("#chat-composer"));
@@ -611,11 +501,6 @@ fn every_drop_indicator_stands_over_the_composer_it_covers() {
     });
 }
 
-// ── Focus: one source of truth ──────────────────────────────────────────────
-
-/// The host's chats, as the fixture plays them (`fixture.chats`): one record
-/// a chat, shown by every view watching it, the window's open chat and each
-/// lane, as the engine's are.
 #[derive(Default)]
 struct Host {
     chats: std::collections::BTreeMap<String, Record>,
@@ -678,7 +563,6 @@ impl Host {
             (id.clone(), record)
         });
         app.host.shared("fixture.chats", Value::Nil).set(Value::record(chats.collect::<Vec<_>>()));
-        // (What leaves, a question answered, goes as it eases out.)
         app.frames(30);
     }
     fn chat(&mut self, id: &str) -> &mut Record {
@@ -686,13 +570,11 @@ impl Host {
     }
 }
 
-/// A reply streaming into chat `id`: its words so far.
 fn stream(app: &TestApp, host: &mut Host, id: &str, text: &str) {
     host.chat(id).reply = Some(text.to_string());
     host.publish(app);
 }
 
-/// Chat `id` running a turn, or not.
 fn run(app: &TestApp, host: &mut Host, id: &str, running: bool) {
     host.chat(id).running = running;
     host.publish(app);
@@ -706,7 +588,6 @@ fn route_session(app: &TestApp) -> Option<String> {
     path.strip_prefix("/session/").map(str::to_owned)
 }
 
-/// A textbox's value, from its line in the tree.
 fn value_of(app: &mut TestApp, target: &str) -> Option<String> {
     let node = app.target(target).ok()?;
     let opts = zgx_script::driver::TreeOptions { depth: Some(0), budget: 2, all: false };
@@ -720,7 +601,6 @@ fn has(app: &mut TestApp, target: &str) -> bool {
     app.find(target).is_some()
 }
 
-/// The panes showing, by session id, left to right then top to bottom.
 fn shown_panes(app: &mut TestApp) -> Vec<String> {
     let tree = full_tree(app);
     let mut ids: Vec<(f32, f32, String)> = tree
@@ -733,30 +613,22 @@ fn shown_panes(app: &mut TestApp) -> Vec<String> {
         })
         .collect();
     ids.sort_by(|a, b| a.partial_cmp(b).unwrap());
-    // (A chat alone has its place kept, with nothing of a pane showing.)
     if ids.len() < 2 {
         return Vec::new();
     }
     ids.into_iter().map(|(_, _, id)| id).collect()
 }
 
-/// What the test expects each chat to show, besides what the host has
-/// (`Host`): its title and its draft.
 #[derive(Default, Clone)]
 struct Chat {
     title: String,
     draft: String,
 }
 
-/// The composer that stands at chat `id`'s foot: the window's over the
-/// focused pane, its own over another.
 fn composer_of(id: &str, focused: bool) -> String {
     if focused { "#chat-composer-dock".to_string() } else { format!("#lane-composer-split-{id}") }
 }
 
-/// What chat `id` shows in its pane, focused or not, as `Host` and `Chat`
-/// say: its transcript (its own words, its reply, its tools), its status,
-/// its question, its draft.
 fn shows_its_own(app: &mut TestApp, host: &Host, c: &Chat, id: &str, scope: &str, focused: bool, when: &str) {
     let r = host.chats.get(id).cloned().unwrap_or_default();
     assert!(has(app, &format!("{scope} >> ~\"This is {id}\"")), "{when}: {id} shows its own transcript");
@@ -764,7 +636,6 @@ fn shows_its_own(app: &mut TestApp, host: &Host, c: &Chat, id: &str, scope: &str
         assert!(has(app, &format!("{scope} >> ~\"{s}\"")), "{when}: {id} shows its reply as it streams: {s}");
     }
     if r.tools > 0 {
-        // (Its tool calls, as a reply's run of them shows: "Ran 2 commands".)
         let n = r.tools;
         assert!(has(app, &format!("{scope} >> ~\"Ran {n} command\"")), "{when}: {id} shows its {n} tool calls");
     }
@@ -774,15 +645,11 @@ fn shows_its_own(app: &mut TestApp, host: &Host, c: &Chat, id: &str, scope: &str
     if !r.asking {
         let textbox = format!("{composer} >> role:textbox");
         assert_eq!(value_of(app, &textbox).unwrap_or_default(), c.draft, "{when}: {id}'s own draft");
-        // (Running: Stop, or Queue message with words in the draft. Not:
-        // Send message.)
         let running = has(app, &format!("{composer} >> role:button \"Stop\"")) || has(app, &format!("{composer} >> role:button \"Queue message\""));
         assert_eq!(running, r.running, "{when}: {id} shows its own status (running {})", r.running);
     }
 }
 
-/// Every pane shows its own chat, live, focused or not, and one pane is
-/// focused: the route's. A chat alone shows its draft in the chat page.
 fn check(app: &mut TestApp, host: &Host, chats: &std::collections::BTreeMap<String, Chat>, when: &str) {
     let route = route_session(app);
     let panes = shown_panes(app);
@@ -810,7 +677,6 @@ fn check(app: &mut TestApp, host: &Host, chats: &std::collections::BTreeMap<Stri
             assert!(!has(app, &format!("{pane} >> ~\"This is {other}\"")), "{when}: {id} shows {other}'s transcript");
         }
         shows_its_own(app, host, c, id, &pane, *id == route, when);
-        // Following its end as it streams, focused or not.
         let at_end = app
             .host
             .states()
@@ -820,7 +686,6 @@ fn check(app: &mut TestApp, host: &Host, chats: &std::collections::BTreeMap<Stri
         assert_ne!(at_end, Some(false), "{when}: {id} follows its end");
     }
     assert_eq!(focused, vec![route.clone()], "{when}: exactly one pane focused, the route's ({panes:?})");
-    // The tab says the chat focused.
     let title = &chats[&route].title;
     assert!(has(app, &format!("#session-tabs >> role:tab \"{title}\"")), "{when}: the tab showing says {title}");
 }
@@ -836,7 +701,6 @@ fn split_into(app: &mut TestApp, title: &str, side: &str) {
 }
 
 fn focus_pane(app: &mut TestApp, id: &str) {
-    // (Off its grip, at its top's middle: anywhere else in it.)
     let b = app.bounds(&format!("#split-pane-{id}"));
     let (x, y) = (b.x + 40., b.y + 17.);
     let button = PointerButton::Primary;
@@ -854,12 +718,6 @@ fn chats() -> std::collections::BTreeMap<String, Chat> {
     TITLES.iter().map(|(id, t)| (id.to_string(), Chat { title: t.to_string(), ..Default::default() })).collect()
 }
 
-/// A pane out of focus is as live as the one in focus, and gaining focus
-/// changes nothing it shows: it streams and follows its end, shows a new
-/// tool call, shows its turn running and the question its agent asks, and
-/// keeps its draft, while another pane is focused; then focused, the same.
-/// (Nothing slows a pane out of focus: each shows its own chat's every
-/// update, as it comes.)
 #[test]
 fn a_pane_out_of_focus_is_live_and_gaining_focus_changes_nothing() {
     let mut app = mount(&scratch("live"));
@@ -868,7 +726,6 @@ fn a_pane_out_of_focus_is_live_and_gaining_focus_changes_nothing() {
     open(&mut app, "Fix the build");
     split_right(&mut app, "Tidy the tests");
     check(&mut app, &host, &c, "split");
-    // a1 isn't focused (a3 is): its reply streams in, tool calls and all.
     for n in 1..=5 {
         stream(&app, &mut host, "a1", &format!("stream a1 {n}"));
         if n == 3 {
@@ -879,18 +736,15 @@ fn a_pane_out_of_focus_is_live_and_gaining_focus_changes_nothing() {
     }
     run(&app, &mut host, "a1", true);
     check(&mut app, &host, &c, "a1 running");
-    // A draft typed in the focused chat stays with it as the focus moves.
     app.fill("#chat-composer >> role:textbox", "for a3");
     app.frames(5);
     c.get_mut("a3").unwrap().draft = "for a3".into();
     check(&mut app, &host, &c, "a3's draft");
-    // Focused: a1 shows the same, its draft the window's composer's now.
     focus_pane(&mut app, "a1");
     check(&mut app, &host, &c, "a1 focused");
     app.fill("#chat-composer >> role:textbox", "for a1");
     app.frames(5);
     c.get_mut("a1").unwrap().draft = "for a1".into();
-    // a1's agent asks, while a3 is focused; a3 focused again, then a1.
     focus_pane(&mut app, "a3");
     host.chat("a1").asking = true;
     host.publish(&app);
@@ -900,7 +754,6 @@ fn a_pane_out_of_focus_is_live_and_gaining_focus_changes_nothing() {
     host.chat("a1").asking = false;
     host.publish(&app);
     check(&mut app, &host, &c, "a1 answered");
-    // The panel: the focused chat's, and in no pane.
     app.click("#titlebar >> role:button \"Panel\"");
     app.frames(40);
     assert!(app.bounds("#shell-files").width > 1., "a1's panel opened");
@@ -910,16 +763,10 @@ fn a_pane_out_of_focus_is_live_and_gaining_focus_changes_nothing() {
     focus_pane(&mut app, "a3");
     app.frames(40);
     check(&mut app, &host, &c, "a3 focused, a1's panel");
-    // Each pane's place is its chat's own: kept by its id.
     let places: Vec<String> = app.host.states().into_iter().map(|(n, _)| n).filter(|n| n.contains("chat_split_anchor_")).collect();
     assert!(places.iter().any(|n| n.ends_with("_a1")) && places.iter().any(|n| n.ends_with("_a3")), "{places:?}");
 }
 
-/// In a split, the side opened wins (three columns at most, Wing's cap): the
-/// panel opened when the panes would go under their least hides the sidebar,
-/// the sidebar opened hides the panel. Hidden by the fit, not closed: each is
-/// back by itself once the other closes. Under their least with one side
-/// open, the panes just narrow. (ui/tests/pane_floor.test.luau has the rest.)
 #[test]
 fn the_side_opened_wins_in_a_split() {
     use zgx_script::Value;
@@ -939,8 +786,6 @@ fn the_side_opened_wins_in_a_split() {
         app.frames(40);
         let when = format!("{} panes at 1100", ids.len());
         let shown = |app: &mut TestApp, what: &str| app.bounds(what).width > 1.;
-        // (Three panes at 1100 have no room for the sidebar even alone: the
-        // fit hides it already.)
         let had_sidebar = shown(&mut app, "shell-sidebar");
         app.click(PANEL);
         app.frames(60);
@@ -950,11 +795,9 @@ fn the_side_opened_wins_in_a_split() {
             let w = app.bounds(&format!("#split-pane-{id}")).width;
             assert!(w >= least, "{when}: {id} is {w} wide, beside the panel");
         }
-        // The panel closed: the sidebar is back by itself, as it was.
         app.click(PANEL);
         app.frames(60);
         assert_eq!(shown(&mut app, "shell-sidebar"), had_sidebar, "{when}: the sidebar as it was");
-        // Open both ways: the sidebar hides the panel, back as it folds.
         app.click(PANEL);
         app.frames(60);
         app.click(SIDEBAR);
@@ -968,10 +811,6 @@ fn the_side_opened_wins_in_a_split() {
     }
 }
 
-/// A side closing for the other slides, and nothing steps with it: the tabs
-/// easing past the bar's controls as the sidebar goes (the first pane's title,
-/// in its head, once stood there at once, 164 points in a frame), each pane's
-/// edges and the panel gliding, every frame.
 #[test]
 fn a_side_giving_way_steps_nothing() {
     use zgx_script::Value;
@@ -984,9 +823,6 @@ fn a_side_giving_way_steps_nothing() {
     app.host.set_state("screens/shell/split.luau::inset_split_trees", tree).unwrap();
     open(&mut app, "Fix the build");
     app.frames(60);
-    // The most the columns' own glide moves anything in a frame here, with
-    // room to spare; and the panel's own motion (ds/motion `panel`), which takes
-    // 27% of its road in its first frame: its least, 360, here.
     const MOST: f32 = 80.;
     const PANEL_MOST: f32 = 100.;
     for (when, click) in [("the panel opened", "#titlebar >> role:button \"Panel\""), ("the sidebar opened", "#titlebar >> role:button \"Toggle sidebar\"")] {
@@ -1010,19 +846,8 @@ fn a_side_giving_way_steps_nothing() {
     }
 }
 
-/// 200 steps, from a fixed seed: focus a pane, open a chat from the
-/// sidebar, split one in by a drop, close a pane, type a draft in the
-/// focused composer, stream a reply (and a tool call) into a chat that
-/// isn't focused, change a chat's status, a chat's agent asking, reload,
-/// resize; and in the focused chat's panel: open a tab from any source. After
-/// each, every pane shows exactly its own chat, live as if focused (its
-/// transcript, reply, tools, status, question and draft), and one pane is
-/// focused: the route's, its tab saying its title; and each tab opened in the
-/// panel showed, active.
 #[test]
 fn two_hundred_random_steps_keep_every_pane_its_own_chat() {
-    // (Wide enough for four panes, the sidebar and the panel: fewer, and the
-    // sidebar steps aside, its rows out of the steps' reach.)
     const WIDE: f32 = 2200.;
     let mut app = mount(&scratch("random"));
     app.ui.scene.borrow_mut().resize(WIDE, H);
@@ -1069,9 +894,6 @@ fn two_hundred_random_steps_keep_every_pane_its_own_chat() {
             4 if route.is_some() && !host.chats.get(route.as_ref().unwrap()).is_some_and(|r| r.asking) => {
                 let r = route.clone().unwrap();
                 let text = format!("{r} draft {step}");
-                // (The pointer off the sidebar row it last clicked: that row's
-                // hover card can stand over the composer, as it can't for a
-                // person, whose pointer leaves the row to get there.)
                 app.hover("#shell-drag");
                 app.frames(30);
                 app.fill("#chat-composer >> role:textbox", &text);
@@ -1140,9 +962,6 @@ fn two_hundred_random_steps_keep_every_pane_its_own_chat() {
     assert!(panel >= 20, "the panel got its share: {panel} of {}", log.len());
 }
 
-// ── The panel's tabs ────────────────────────────────────────────────────────
-
-/// A named state's value (`ui.state`s are named `module.luau::name`).
 fn state_of(app: &TestApp, name: &str) -> zgx_script::Value {
     app.host
         .states()
@@ -1152,7 +971,6 @@ fn state_of(app: &TestApp, name: &str) -> zgx_script::Value {
         .unwrap_or_default()
 }
 
-/// Chat `chat`'s panel's active tab.
 fn panel_active(app: &TestApp, chat: &str) -> Option<String> {
     let sessions = state_of(app, "panel_sessions");
     match sessions.field(&format!("chat:{chat}"))?.field("active")? {
@@ -1161,8 +979,6 @@ fn panel_active(app: &TestApp, chat: &str) -> Option<String> {
     }
 }
 
-/// Opening a tab from source `source`: it's active, showing in the panel's
-/// strip.
 fn opens_a_tab(app: &mut TestApp, chat: &str, source: &str, when: &str) {
     assert!(app.host.run_command(&format!("fixture.open_{source}")), "{when}: fixture.open_{source}");
     app.frames(20);
@@ -1170,9 +986,6 @@ fn opens_a_tab(app: &mut TestApp, chat: &str, source: &str, when: &str) {
     assert!(has(app, &format!("#panel-strip >> #panel-tab-{active}")), "{when}: the {source}'s tab shows in the strip");
 }
 
-// ── The panel's toggle over a chat of visuals ──────────────────────────────
-
-/// The shell's fixture with the real host's visuals (src/visuals.rs).
 fn mount_visuals(fixture: &Path, storage: &Path, w: f32) -> TestApp {
     let (fixture, storage) = (fixture.to_path_buf(), storage.to_path_buf());
     let app = TestApp::new(move |runtime| {
@@ -1185,7 +998,6 @@ fn mount_visuals(fixture: &Path, storage: &Path, w: f32) -> TestApp {
     app
 }
 
-/// A visual's script from the visuals' fixture, by its name there.
 fn visual_source(name: &str) -> String {
     let fixture = std::fs::read_to_string(ui().join("visuals_fixture.luau")).unwrap();
     let at = fixture.find(&format!("name = \"{name}\"")).unwrap();
@@ -1194,8 +1006,6 @@ fn visual_source(name: &str) -> String {
     fixture[from..to].to_string()
 }
 
-/// Chat `id` as the host has it: a reply of `blocks` (text, and visuals
-/// when `visuals`), done.
 fn reply_of_visuals(app: &TestApp, ids: &[(&str, bool)]) {
     use zgx_script::Value;
     let s = |v: &str| Value::from(v);
@@ -1223,8 +1033,6 @@ fn reply_of_visuals(app: &TestApp, ids: &[(&str, bool)]) {
     app.host.shared("fixture.chats", Value::Nil).set(Value::record(chats));
 }
 
-/// What a panel toggle costs, open and closed again: script calls, and the
-/// frames' time (the most, and their sum), over its glide.
 fn toggle_cost(app: &mut TestApp) -> (u64, f64, f64) {
     app.wait_until(|app| app.find("~\"Loading \"").is_none());
     app.frames(40);
@@ -1266,7 +1074,6 @@ fn panel_toggle_over_visuals_measured() {
             }
         }
     }
-    // A split of two, each its chat of visuals (v3).
     for visuals in [false, true] {
         let mut app = mount_visuals(&ui().join("shell_fixture.luau"), &scratch(&format!("toggle-split-{visuals}")), 1500.);
         open(&mut app, "Fix the build");
@@ -1279,9 +1086,6 @@ fn panel_toggle_over_visuals_measured() {
 
 
 
-/// A panel toggle over a chat of visuals reflows the chat live, at every
-/// frame of its glide, as v2 did: the transcript and a chart in it follow
-/// the page's edge through an open and a close, never held at one width.
 #[test]
 fn a_panel_toggle_reflows_a_chat_of_visuals_live() {
     let toggle = |visuals: bool| -> (u64, std::collections::BTreeSet<i64>, std::collections::BTreeSet<i64>) {
@@ -1314,10 +1118,6 @@ fn a_panel_toggle_reflows_a_chat_of_visuals_live() {
 }
 
 
-// ── A new chat's page stays a card ──────────────────────────────────────────
-
-/// The sidebar closing over a new chat's page: it stays a card, its fill and its
-/// place under the top bar as they were, on every frame there and back.
 #[test]
 fn a_new_chat_s_page_stays_a_card_as_the_sidebar_folds() {
     let mut app = mount(&scratch("card"));
@@ -1340,10 +1140,6 @@ fn a_new_chat_s_page_stays_a_card_as_the_sidebar_folds() {
     sample(&mut app, "coming back");
 }
 
-// ── v2, Inset as uploaded, v3: what each costs ─────────────────────────────
-
-/// The chats as the host has them, each a long conversation (twelve
-/// exchanges of paragraphs), `streaming` one's reply growing.
 fn long_chats(app: &TestApp, ids: &[&str], streaming: Option<(&str, usize)>) {
     use zgx_script::Value;
     let s = |v: &str| Value::from(v);
@@ -1371,7 +1167,6 @@ fn long_chats(app: &TestApp, ids: &[&str], streaming: Option<(&str, usize)>) {
     app.host.shared("fixture.chats", Value::Nil).set(Value::record(chats));
 }
 
-/// Frames' work (ms): the median and the 95th percentile.
 fn spread(mut v: Vec<f64>) -> (f64, f64) {
     v.sort_by(|a, b| a.partial_cmp(b).unwrap());
     (v[v.len() / 2], v[(v.len() * 95 / 100).min(v.len() - 1)])
@@ -1383,7 +1178,6 @@ fn timed(app: &mut TestApp) -> f64 {
     t.elapsed().as_secs_f64() * 1000.
 }
 
-/// A variant's costs, with `panes` chats side by side (1: alone).
 fn costs(fixture: &Path, count: usize) -> String {
     const IDS: [&str; 6] = ["a1", "a2", "a3", "b1", "b2", "m1"];
     let mut app = mount_at(fixture, &scratch(&format!("perf-{count}")));
@@ -1406,11 +1200,9 @@ fn costs(fixture: &Path, count: usize) -> String {
     let opts = zgx_script::driver::TreeOptions { depth: None, budget: usize::MAX, all: true };
     app.ui.prepare_frame();
     let nodes = zgx_script::driver::tree_lines(&app.ui, &app.handle, None, &opts).0.len();
-    // Idle: nothing changing.
     let calls = app.calls();
     let idle: f64 = (0..120).map(|_| timed(&mut app)).sum();
     let idle_calls = app.calls() - calls;
-    // A reply streaming in the focused chat, a few words a frame.
     let calls = app.calls();
     let mut stream = Vec::new();
     for n in 1..=60 {
@@ -1418,7 +1210,6 @@ fn costs(fixture: &Path, count: usize) -> String {
         stream.push(timed(&mut app));
     }
     let stream_calls = (app.calls() - calls) / 60;
-    // The sidebar's edge dragged out and back, a move a frame.
     let edge = app.bounds("#shell-sidebar >> \"Resize sidebar\"");
     let (x, y) = (edge.x + edge.width / 2., edge.y + edge.height / 2.);
     let button = PointerButton::Primary;
@@ -1430,7 +1221,6 @@ fn costs(fixture: &Path, count: usize) -> String {
         drag.push(timed(&mut app));
     }
     app.ui.dispatch_with_modifiers(InputEvent::PointerUp { x, y, button }, Modifiers::default());
-    // (Let go: laid out once.)
     let settle = (0..5).map(|_| timed(&mut app)).fold(0., f64::max);
     let ((s50, s95), (d50, d95)) = (spread(stream), spread(drag));
     format!(
@@ -1443,14 +1233,9 @@ fn costs(fixture: &Path, count: usize) -> String {
 fn costs_of_v2_inset_and_v3_measured() {
     let root = scratch("costs");
     let t = root.join("templates");
-    // (`COSTS_UI`: another ui/ to compose, an earlier commit's; `COSTS_ONLY`:
-    // one variant.)
     let from = std::env::var("COSTS_UI").map(PathBuf::from).unwrap_or_else(|_| ui());
     let only = std::env::var("COSTS_ONLY").ok();
     live::sync_zeron(&from, &t).unwrap();
-    // Inset as uploaded, laid over today's default as the app lays it (its
-    // shell/init.luau fails there on its missing scroll_probe and falls
-    // back to the default's: left out).
     let pkg = std::env::var("INSET_PKG").expect("INSET_PKG: the decoded Inset package");
     for (rel, path) in live::files(Path::new(&pkg), |rel| rel.ends_with(".luau") && rel != "screens/shell/init.luau") {
         let to = t.join("inset").join(&rel);
@@ -1474,17 +1259,11 @@ fn costs_of_v2_inset_and_v3_measured() {
     }
 }
 
-// ── Dragging a column's edge ───────────────────────────────────────────────
-
-/// A text node's box: the first line of the tree under `scope` holding
-/// `words`.
 fn text_box(app: &mut TestApp, scope: &str, words: &str) -> Option<Rect> {
     let node = app.target(&format!("{scope} >> ~\"{words}\"")).ok()?;
     Some(app.ui.scene.borrow().bounds(node))
 }
 
-/// The sidebar's edge dragged `by` points, a move a frame, then let go:
-/// `watch` read after each frame of it.
 fn drag_sidebar<T>(app: &mut TestApp, by: f32, mut watch: impl FnMut(&mut TestApp) -> T) -> Vec<T> {
     let edge = app.bounds("#shell-sidebar >> \"Resize sidebar\"");
     let (x, y) = (edge.x + edge.width / 2., edge.y + edge.height / 2.);
@@ -1502,19 +1281,13 @@ fn drag_sidebar<T>(app: &mut TestApp, by: f32, mut watch: impl FnMut(&mut TestAp
     seen
 }
 
-/// A window with room for four panes, and the sidebar beside them dragged wider.
 const DRAG_ROOM: f32 = 2000.;
 
-/// Dragging the sidebar's edge, what's in the page reflows live: each
-/// pane's transcript follows the edge at every move, never held at one
-/// width; let go, the reading place is where it stood.
 #[test]
 fn a_dragged_edge_reflows_the_page_live_keeping_the_reading_place() {
     for panes in [1usize, 4] {
         const IDS: [&str; 4] = ["a1", "a2", "a3", "b1"];
         let mut app = mount(&scratch(&format!("edge-{panes}")));
-        // (Room for the panes beside the sidebar: short of it, it steps aside,
-        // and there's no edge to drag.)
         app.ui.scene.borrow_mut().resize(DRAG_ROOM, H);
         app.frames(10);
         long_chats(&app, &IDS, None);
@@ -1527,15 +1300,12 @@ fn a_dragged_edge_reflows_the_page_live_keeping_the_reading_place() {
         open(&mut app, "Fix the build");
         app.frames(30);
         let scope = if panes > 1 { "#split-pane-a1" } else { "#chat-session" };
-        // Read from the middle of a1's conversation, settled there.
         let list = format!("{scope} >> #transcript");
         app.scroll(&list, -2500.);
         for _ in 0..30 {
             std::thread::sleep(std::time::Duration::from_millis(16));
             app.frame();
         }
-        // What's being read: the first text starting in view, as the
-        // transcript takes it.
         let view = app.bounds(&list);
         let node = app.target(&list).unwrap();
         let opts = zgx_script::driver::TreeOptions { depth: None, budget: usize::MAX, all: false };
@@ -1565,10 +1335,6 @@ fn a_dragged_edge_reflows_the_page_live_keeping_the_reading_place() {
     }
 }
 
-/// Dragging far enough for what's being read to rewrap, in panes under the
-/// conversation's width: it stands still at every frame of the drag, not just
-/// once the drag is over. (Its lines going past the reading place's own row
-/// grow it upward, 24 points a rewrap, if the place falls to another row.)
 #[test]
 fn what_is_being_read_stands_still_at_every_frame_of_a_drag() {
     for (panes, room) in [(1usize, 1000f32), (2, 1400.), (4, 2000.)] {
@@ -1617,10 +1383,6 @@ fn what_is_being_read_stands_still_at_every_frame_of_a_drag() {
     }
 }
 
-// ── Live reflow: what a frame of a moving column costs ─────────────────────
-
-/// Script calls a frame as the sidebar's edge is dragged, over 400 sessions
-/// and `panes` long chats.
 fn drag_script(panes_n: usize) -> u64 {
     drag_script_of(&ui().join("shell_fixture.luau"), panes_n)
 }
@@ -1628,7 +1390,6 @@ fn drag_script(panes_n: usize) -> u64 {
 fn drag_script_of(fixture: &Path, panes_n: usize) -> u64 {
     const IDS: [&str; 4] = ["a1", "a2", "a3", "b1"];
     let mut app = mount_at(fixture, &scratch(&format!("drag-script-{panes_n}")));
-    // (Room for the panes beside the sidebar: short of it, it steps aside.)
     app.ui.scene.borrow_mut().resize(DRAG_ROOM, H);
     app.frames(10);
     assert!(app.host.run_command("many"));
@@ -1644,10 +1405,6 @@ fn drag_script_of(fixture: &Path, panes_n: usize) -> u64 {
     per_frame
 }
 
-/// The sidebar's edge dragged, the sidebar's list isn't built again, and
-/// each pane adds only its own few script calls. (A ref's field read in the
-/// list's shape followed its whole box: about 110 more calls and 420 µs, at
-/// every frame of a drag or of a window resized.)
 #[test]
 fn a_dragged_sidebar_edge_builds_no_list() {
     let (one, four) = (drag_script(1), drag_script(4));
@@ -1655,8 +1412,6 @@ fn a_dragged_sidebar_edge_builds_no_list() {
     assert!(four - one <= 3 * 45, "{one} script calls a frame with one chat, {four} with four");
 }
 
-/// v2 too: its sidebar's list isn't built again at each frame of the edge
-/// dragged (which woke every row's bindings: 225 script calls a frame, 115 without).
 #[test]
 fn v2_s_dragged_sidebar_edge_builds_no_list() {
     let t = scratch("v2-drag").join("templates");
@@ -1665,8 +1420,6 @@ fn v2_s_dragged_sidebar_edge_builds_no_list() {
     assert!(calls <= 170, "{calls} script calls a frame");
 }
 
-/// A window resized by its edge reflows the page at every frame, as the
-/// panel's glide and an edge dragged do: nothing holds it at one width.
 #[test]
 fn a_window_resized_reflows_the_page_live() {
     let mut app = mount(&scratch("resize-live"));
@@ -1682,10 +1435,6 @@ fn a_window_resized_reflows_the_page_live() {
     assert_eq!(widths.len(), 20, "the transcript took {widths:?}");
 }
 
-/// The divider between two panes: dragged past a pane's least, it bounces
-/// (the pane gives a few points more, at most 5, and comes back) and its
-/// light dims while it's held there; double-clicked, the panes take equal
-/// shares again, easing there, as a pane coming or going does.
 #[test]
 fn a_divider_bounces_at_a_pane_s_least_and_double_clicked_evens_the_panes() {
     let mut app = mount(&scratch("divider"));
@@ -1703,7 +1452,6 @@ fn a_divider_bounces_at_a_pane_s_least_and_double_clicked_evens_the_panes() {
     };
     let (button, m) = (PointerButton::Primary, Modifiers::default());
     let (x, y) = middle(app.bounds(divider));
-    // Dragged past the right pane's least, and held there.
     app.ui.input.forget_clicks();
     app.ui.dispatch_with_modifiers(InputEvent::PointerMove { x, y }, m);
     app.ui.dispatch_with_modifiers(InputEvent::PointerDown { x, y, button }, m);
@@ -1725,7 +1473,6 @@ fn a_divider_bounces_at_a_pane_s_least_and_double_clicked_evens_the_panes() {
     app.ui.input.forget_clicks();
     app.frames(20);
     assert!(width(&mut app, "a1") > width(&mut app, "a3") + 200., "dragged apart");
-    // Double-clicked: equal again, easing there.
     let (x, y) = middle(app.bounds(divider));
     let before = width(&mut app, "a3");
     for _ in 0..2 {
@@ -1740,8 +1487,6 @@ fn a_divider_bounces_at_a_pane_s_least_and_double_clicked_evens_the_panes() {
     assert!(mid > before + 0.5 && mid < b - 0.5, "it eases there: {before} → {mid} → {b}");
 }
 
-/// A row in the sidebar follows the column's width: its edge dragged wider,
-/// a row and the words in it are that much wider.
 #[test]
 fn a_sidebar_row_and_its_words_follow_the_dragged_edge() {
     let mut app = mount(&scratch("row-width"));
@@ -1756,7 +1501,6 @@ fn a_sidebar_row_and_its_words_follow_the_dragged_edge() {
     assert!(words_now.x + words_now.width <= row_now.x + row_now.width + 1., "its words {words_now:?} end inside the row {row_now:?}");
 }
 
-/// How many boxes stand above `id`.
 fn depth_of(app: &mut TestApp, id: &str) -> usize {
     let node = app.target(id).unwrap();
     let scene = app.ui.scene.borrow();
@@ -1768,9 +1512,6 @@ fn depth_of(app: &mut TestApp, id: &str) -> usize {
     depth
 }
 
-/// v3's card stands one box deeper than v2's page, its panes' room. Every box
-/// between it and the window multiplied what a frame of the panel's glide
-/// measured: three more had a toggle's frame measure 1442 nodes to v2's 782.
 #[test]
 fn the_page_stands_about_as_deep_as_v2_s() {
     let t = scratch("depth").join("templates");
@@ -1781,9 +1522,6 @@ fn the_page_stands_about_as_deep_as_v2_s() {
     assert!(three <= two + 1, "#shell-page under {three} boxes, v2's under {two}");
 }
 
-/// v2's window buttons and title-bar controls stand on glass over a new
-/// chat's wallpaper once its sidebar is closed (v3's top bar took the glass
-/// away from the shared title bar for both); v3's never do.
 #[test]
 fn v2_s_title_bar_island_shows_over_art_with_the_sidebar_closed() {
     let t = scratch("island").join("templates");
@@ -1801,9 +1539,6 @@ fn v2_s_title_bar_island_shows_over_art_with_the_sidebar_closed() {
     assert!(v3.opacity("#titlebar-island") < 0.01, "v3 has its top bar: no island");
 }
 
-/// Switching from v3 (sidebar open, `shell_sidebar_shown` > 0) to v2 must
-/// leave no 5-point card-gap sliver on v2's flush sidebar or on the new-chat
-/// page once the sidebar is closed.
 #[test]
 fn zeron_v2_closed_sidebar_has_no_sliver_on_new_chat() {
     let root = scratch("v2-sliver");
@@ -1812,20 +1547,16 @@ fn zeron_v2_closed_sidebar_has_no_sliver_on_new_chat() {
     let live_dir = compose(&t, live::BUILTIN);
     let storage = root.join("state");
     let mut app = mount_at(&live_dir.join("shell_fixture.luau"), &storage);
-    // Sidebar open in v3 populates `shell_sidebar_shown` (persisted across reload).
     assert!(app.bounds("#shell-sidebar").width > 200.);
 
-    // Switch to v2 while on the new-chat page with a wallpaper.
     compose(&t, "zeron-v2");
     app.host.reload().expect("v2 didn't load");
     app.frames(30);
     assert!(app.host.run_command("fixture.wallpaper"));
     app.frames(30);
-    // Open in v2: flush against the window's left edge (no 5pt card gap).
     let drag = app.bounds("#sidebar-drag");
     assert!(near(drag.x, 0.), "v2's open sidebar must sit flush at x=0: {drag:?}");
 
-    // Close the sidebar on the new-chat page: zero-width sidebar, full-width page and wallpaper.
     assert!(app.host.run_command("shell.toggle_sidebar"));
     app.frames(60);
     let side = app.bounds("#shell-sidebar");
@@ -1835,7 +1566,6 @@ fn zeron_v2_closed_sidebar_has_no_sliver_on_new_chat() {
     assert!(near(page.x, 0.) && near(page.width, W), "v2's new-chat page must fill x=0..{W}: {page:?}");
     assert!(near(art.x, 0.) && near(art.width, W), "v2's wallpaper must fill x=0..{W}: {art:?}");
 
-    // Resizing the window wider and narrower while collapsed keeps the wallpaper edge-to-edge.
     for w in [1500., 1100.] {
         app.ui.scene.borrow_mut().resize(w, H);
         app.frames(20);
@@ -1845,7 +1575,6 @@ fn zeron_v2_closed_sidebar_has_no_sliver_on_new_chat() {
         assert!(near(art.x, 0.) && near(art.width, w), "resized to {w}: wallpaper {art:?}");
     }
 
-    // Switching back to v3 keeps the closed sidebar at 0 and restores its 5pt card gap when reopened.
     compose(&t, live::BUILTIN);
     app.host.reload().expect("v3 didn't load again");
     app.frames(30);
@@ -1856,9 +1585,6 @@ fn zeron_v2_closed_sidebar_has_no_sliver_on_new_chat() {
     assert!(app.error().is_none(), "{:?}", app.error());
 }
 
-/// Frames' work as a column moves, and where it went: p50/p95 (ms), the
-/// most, script calls a frame, and (with `ZGX_PROFILE=1`) each phase's
-/// share of a frame (µs).
 fn reflow_frames(app: &mut TestApp, mut step: impl FnMut(&mut TestApp, usize), n: usize) -> String {
     let _ = zgx::profile::take();
     let calls = app.calls();
@@ -1878,7 +1604,6 @@ fn reflow_frames(app: &mut TestApp, mut step: impl FnMut(&mut TestApp, usize), n
     format!("p50 {p50:.2} p95 {p95:.2} max {most:.2} ms, {per} calls/frame [{}]", phases.join(" "))
 }
 
-/// The panel opened and closed again, a frame at a time.
 fn reflow_toggle(app: &mut TestApp) -> String {
     app.wait_until(|app| app.find("~\"Loading \"").is_none());
     app.frames(40);
@@ -1893,7 +1618,6 @@ fn reflow_toggle(app: &mut TestApp) -> String {
     )
 }
 
-/// The sidebar's edge dragged out and back, a move a frame.
 fn reflow_drag(app: &mut TestApp) -> String {
     let edge = app.bounds("#shell-sidebar >> \"Resize sidebar\"");
     let (x, y) = (edge.x + edge.width / 2., edge.y + edge.height / 2.);
@@ -1909,7 +1633,6 @@ fn reflow_drag(app: &mut TestApp) -> String {
     out
 }
 
-/// Chats `ids` side by side (one: alone).
 fn split_of(app: &mut TestApp, ids: &[&str]) {
     if ids.len() > 1 {
         use zgx_script::Value;
@@ -1919,9 +1642,6 @@ fn split_of(app: &mut TestApp, ids: &[&str]) {
     }
 }
 
-/// Live reflow, v2 against v3: a panel toggle over a chat of visuals and
-/// over a long chat, and the sidebar's edge dragged with 1–6 long chats.
-/// (`COSTS_UI`: another ui/ to compose; `REFLOW_ONLY`: v2 or v3.)
 #[test]
 #[ignore = "a measurement: ZGX_PROFILE=1 cargo test --release --bin zeron-zgx live_reflow_measured -- --ignored --nocapture"]
 fn live_reflow_measured() {
@@ -1940,7 +1660,6 @@ fn live_reflow_measured() {
         std::fs::rename(compose(&t, id), &at).unwrap();
         let fixture = at.join("shell_fixture.luau");
         let mut say = |what: String| eprintln!("REFLOW {label} {what}");
-        // A panel toggle over a chat of visuals, and over a long chat.
         let mut app = mount_visuals(&fixture, &scratch(&format!("rv-{label}")), 1500.);
         open(&mut app, "Fix the build");
         reply_of_visuals(&app, &[("a1", true)]);
@@ -1954,7 +1673,6 @@ fn live_reflow_measured() {
         open(&mut app, "Fix the build");
         app.frames(60);
         say(format!("toggle, long chat: {}", reflow_toggle(&mut app)));
-        // The sidebar dragged, 1–6 long chats side by side (v2: one).
         for n in if label == "v2" { vec![1] } else { vec![1, 2, 4, 6] } {
             let mut app = mount_at(&fixture, &scratch(&format!("rd-{label}-{n}")));
             app.ui.scene.borrow_mut().resize(1600., 1000.);
@@ -1971,18 +1689,6 @@ fn live_reflow_measured() {
     }
 }
 
-/// What one frame of a moving column does, read from a probed zgx
-/// (docs/zgx-layout-probe.patch): its layout passes and what each measured,
-/// its script calls by source line, how often each node was measured, and
-/// the chain from the window down to a transcript. `REFLOW_CASE`: `panes<n>`
-/// (the sidebar's edge dragged over n long chats), `visuals` (over a chat of
-/// visuals) or `toggle` (a frame of the panel's glide); `REFLOW_V2=1`: v2.
-///
-///   git -C <a copy of zgx at the pin> apply docs/zgx-layout-probe.patch
-///   REFLOW_CASE=panes6 cargo test --release --features layout_probe \
-///     --config 'patch."https://github.com/zeronsh/zgx".zgx.path="<copy>/crates/zgx"' \
-///     --config 'patch."https://github.com/zeronsh/zgx".zgx-script.path="<copy>/crates/zgx-script"' \
-///     --bin zeron-zgx live_reflow_traced -- --ignored --nocapture
 #[cfg(feature = "layout_probe")]
 #[test]
 #[ignore = "a diagnosis: needs the probed zgx above"]
@@ -2031,7 +1737,6 @@ fn live_reflow_traced() {
             app.frame();
         }
     }
-    // The frame looked at.
     zgx::trace::set_enabled(true);
     let _ = (zgx::trace::take_probe(), zgx::trace::take_probe_log());
     if !toggling {
@@ -2040,7 +1745,6 @@ fn live_reflow_traced() {
     app.frame();
     let (measures, log) = (zgx::trace::take_probe(), zgx::trace::take_probe_log());
     zgx::trace::set_enabled(false);
-    // Script calls, by where each function is defined.
     let (calls, log): (Vec<_>, Vec<_>) = log.into_iter().partition(|l| l.0 == u32::MAX - 1);
     let mut by_line: BTreeMap<&str, (u32, u64)> = BTreeMap::new();
     for (_, us, at) in &calls {
@@ -2054,7 +1758,6 @@ fn live_reflow_traced() {
     for (at, (n, us)) in by_line.iter().take(20) {
         eprintln!("CALL {n}x {us} us {at}");
     }
-    // Who each node is: itself or its nearest ancestor the tree names.
     let all = zgx_script::driver::TreeOptions { depth: None, budget: usize::MAX, all: true };
     let lines = zgx_script::driver::tree_lines_text(&zgx_script::driver::tree_lines(&app.ui, &app.handle, None, &all).0, 0);
     let names: HashMap<u32, String> = lines
@@ -2085,7 +1788,6 @@ fn live_reflow_traced() {
         }
         "?".into()
     };
-    // Each layout pass: what started it, and where its measures went.
     let mut passes: BTreeMap<u64, Vec<&(u32, u64, String)>> = BTreeMap::new();
     for l in &log {
         passes.entry(l.1).or_default().push(l);
@@ -2104,7 +1806,6 @@ fn live_reflow_traced() {
     }
     let total: u32 = measures.values().map(|v| v.0).sum();
     eprintln!("MEASURES {} nodes, {total} measures, {:.0} us of their own", measures.len(), measures.values().map(|v| v.1).sum::<f32>());
-    // The chain from the window down to a transcript.
     let mut chain = Vec::new();
     let mut at = Some(list);
     while let Some(a) = at {
@@ -2118,9 +1819,6 @@ fn live_reflow_traced() {
     }
 }
 
-/// zgx alone: how many measures a frame takes as the window's width
-/// changes, against the nodes there are, for a few shapes of the same 40
-/// wrapped paragraphs. (A repro for zgx.)
 #[test]
 #[ignore = "a diagnosis: cargo test --release --bin zeron-zgx measures_per_width_change -- --ignored --nocapture"]
 fn measures_per_width_change() {
@@ -2176,9 +1874,6 @@ fn measures_per_width_change() {
     }
 }
 
-/// zgx alone: layout passes and measures a frame as the window's width
-/// changes, against how many text inputs stand in a row of panes. (A repro
-/// for zgx: each input whose width changed lays the scene out itself.)
 #[cfg(feature = "layout_probe")]
 #[test]
 #[ignore = "a diagnosis: needs the probed zgx (live_reflow_traced says how)"]

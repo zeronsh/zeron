@@ -1,13 +1,3 @@
--- The model picker's Account row for an agent that keeps a login per model
--- provider (Pi, OpenCode, Hermes): it is the chosen model's provider's
--- account — "ChatGPT account" for a ChatGPT model, "Claude account" for a
--- Claude one — listing and switching that provider's accounts alone, so
--- switching ChatGPT accounts never touches the Claude one. A provider with
--- no account yet that Zeron can sign in to says None and offers to add one;
--- one Zeron can't add to offers nothing more; a provider with neither has
--- no row. On ui/chat_fixture.luau, its composer reading `agents.on_device`
--- and `agents.logins` as the host publishes them (src/agents.rs).
-
 local function window(label: string, used: number): any
 	return { label = label, used = used }
 end
@@ -78,7 +68,6 @@ test("a ChatGPT model's row is its ChatGPT account, and lists ChatGPT's alone", 
 	local all = app:tree()
 	expect(all).to_contain("work@chatgpt.test")
 	expect(string.find(all, "ada@claude.test", 1, true)).to_be(nil)
-	-- Another ChatGPT account, added from here.
 	expect(app:has('"Add ChatGPT account"')).to_be(true)
 	app:click('~"work@chatgpt.test"')
 	app:frames(30)
@@ -96,7 +85,6 @@ test("a Claude model's row is its Anthropic account; switching ChatGPT never tou
 	app:frames(30)
 	local all = app:tree()
 	expect(string.find(all, "work@chatgpt.test", 1, true)).to_be(nil)
-	-- Another Claude sign-in, from here.
 	expect(app:has('"Add Claude account"')).to_be(true)
 end)
 
@@ -116,7 +104,6 @@ end)
 
 test("a provider with no account yet says None and offers to add one", function()
 	local app = with_model("pi/github-copilot/gpt-6")
-	-- (Nothing in use: no ring.)
 	expect(app:has("#model-picker-usage")).to_be(false)
 	open_panel(app)
 	local row = app:tree("#model-picker-account")
@@ -172,7 +159,6 @@ test("an agent without usage still names and switches its accounts, with no ring
 	})
 	app:set_state("chat_model", "antigravity/gemini-4-neon")
 	app:frames(10)
-	-- (No usage: no ring on the chip.)
 	expect(app:has("#model-picker-usage")).to_be(false)
 	open_panel(app)
 	local row = app:tree("#model-picker-account")
@@ -206,7 +192,6 @@ test("Antigravity's usage is the model's group's: Gemini's for Gemini, the other
 		})
 		app:frames(10)
 	end
-	-- The row's figure, and its account's words in the list it opens.
 	local function shown(): (string, string)
 		open_panel(app)
 		local row = app:tree("#model-picker-account")
@@ -219,7 +204,6 @@ test("Antigravity's usage is the model's group's: Gemini's for Gemini, the other
 		return row, list
 	end
 	accounts({ window("Claude & GPT Session", 0.4), window("Claude & GPT Week", 0.1) })
-	-- A Claude model: its group's limits, by their own names, and the ring.
 	app:set_state("chat_model", "antigravity/claude-opus-5-5")
 	app:frames(10)
 	expect(app:has("#model-picker-usage")).to_be(true)
@@ -227,15 +211,12 @@ test("Antigravity's usage is the model's group's: Gemini's for Gemini, the other
 	expect(row).to_contain("40%")
 	expect(list).to_contain("Session 40% · Week 10%")
 	expect(string.find(list, "Claude & GPT Session", 1, true)).to_be(nil)
-	-- Gemini, which Google sets no limit for here: no ring, and the limits
-	-- there are say whose.
 	app:set_state("chat_model", "antigravity/gemini-4-neon")
 	app:frames(10)
 	expect(app:has("#model-picker-usage")).to_be(false)
 	row, list = shown()
 	expect(string.find(row, "%", 1, true)).to_be(nil)
 	expect(list).to_contain("Google AI Ultra · Claude & GPT: Session 40% · Week 10%")
-	-- A Gemini limit: Gemini's alone.
 	accounts({ window("Gemini Session", 0.7), window("Gemini Week", 0.2), window("Claude & GPT Session", 0.4) })
 	expect(app:has("#model-picker-usage")).to_be(true)
 	row, list = shown()

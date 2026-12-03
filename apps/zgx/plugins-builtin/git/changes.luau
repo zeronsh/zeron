@@ -1,22 +1,4 @@
 --!strict
--- Changes: what changed in a session's checkout, the gallery's commit page
--- (demos/example_git_commit) on the design system's list
--- (ds/git_changes). Three scopes, as Zeron's Changes pane has them: the
--- work tree (against the last commit: staged or not, a box each), the
--- branch (since it left its base) and the last turn (since a chat's turn
--- started on its device). Under the list, the commit: its message and
--- Commit (and push, or amend); while a push goes, its progress; a push
--- refused, why, and what to do.
---
--- Its head holds the branch's slot (`slot:git.branch`, providing
--- `git_branch`: the session, its branch, its upstream, whether it's
--- pushed, how far ahead): the GitHub plugin puts "Create pull request" or
--- its pull request there. The Git plugin itself knows only git.
---
--- The list follows the checkout in place: files that move are drawn
--- again, the rest stay as they stood (ds/git_changes, `files` a function).
--- What's open, folded, chosen and where it's scrolled are by path, kept on
--- the session's model while the window is.
 
 local Changes = require("@ds/git_changes")
 local git = require("@ds/git")
@@ -38,8 +20,6 @@ local Inline = require("@ds/inline_block")
 
 
 return function(zeron: any, Repo: any, words: any)
-	-- A notice of what went wrong, with the way to try again if there is
-	-- one, and a × to put it away.
 	local function said_notice(p: any, status: any?, retry: (() -> ())?, dismiss: (() -> ())?): Node
 		local w = words(p, status)
 		return banner.Callout {
@@ -61,7 +41,6 @@ return function(zeron: any, Repo: any, words: any)
 		local chosen = ui.state(`git.{id}.chosen`, "")
 		local list_offset = ui.state(`git.{id}.list_scroll`, 0)
 		local diff_offset = ui.use_state(0)
-		-- Discarding, asked first: which files, while the question stands.
 		local discard_open = ui.use_state(false)
 		local discard_paths = ui.use_state({} :: { string })
 		local push_after = ui.use_state(false)
@@ -76,8 +55,6 @@ return function(zeron: any, Repo: any, words: any)
 			return m.scope:get() == "working"
 		end
 
-		-- The branch, as the slot gives it to other plugins: plain data, kept
-		-- in a state of its own (what crosses into another plugin's node).
 		local branch_info = ui.use_state(nil :: any)
 		ui.effect(function()
 			local s = m.status:get()
@@ -110,12 +87,6 @@ return function(zeron: any, Repo: any, words: any)
 			discard_open:set(true)
 		end
 
-		-- -- the head: scope, how far ahead, the slot, pull and push --------
-
-		-- (What Changes is of, and the Branch scope's base, are the tab's
-		-- band's: view.luau.)
-		-- Pull (behind its upstream) and push (ahead of it, or not on the
-		-- remote yet), each a small button saying how many.
 		local function sync_node(): Node
 			return ui.row {
 			shrink = 0,
@@ -165,8 +136,6 @@ return function(zeron: any, Repo: any, words: any)
 			}),
 		}
 		end
-		-- What other plugins put beside the branch's way out (GitHub's
-		-- Create pull request, or its pull request), given the branch.
 		local function branch_slot(): Node
 			return ui.row {
 				class = "git-branch-actions",
@@ -177,7 +146,6 @@ return function(zeron: any, Repo: any, words: any)
 			}
 		end
 
-		-- Discard all, asked from the tab's ⋯ (view.luau) through the model.
 		ui.effect(function()
 			local ask = m.discard_ask:get()
 			if ask then
@@ -196,9 +164,6 @@ return function(zeron: any, Repo: any, words: any)
 			end
 		end)
 
-		-- -- notices --------------------------------------------------------
-
-		-- A merge, rebase or cherry-pick under way, and files in conflict.
 		local state_notice = ui.show(function(): boolean
 			local s = status()
 			return s ~= nil and (s.state ~= nil or (s.conflicts or 0) > 0)
@@ -219,9 +184,6 @@ return function(zeron: any, Repo: any, words: any)
 				return if s and (s.conflicts or 0) > 0 then zeron.s("conflicts.body") else zeron.s("state.commit_to_finish")
 			end,
 		} })
-		-- What came back no (staging, discarding, switching, fetching,
-		-- pulling): over the list until it's put away. (A commit's and a
-		-- push's are the dock's.)
 		local act_notice = ui.presence(function(): string
 			local a = m.act_problem:get()
 			if not a or a.what == "commit" or a.what == "push" then
@@ -242,8 +204,6 @@ return function(zeron: any, Repo: any, words: any)
 				end),
 			}
 		end, { w_full = true })
-
-		-- -- the list -------------------------------------------------------
 
 		local function files(): { Repo.File }
 			return m.files:get()
@@ -299,8 +259,6 @@ return function(zeron: any, Repo: any, words: any)
 			local d = m.diff_of(f)
 			return if d then d.lines else nil
 		end
-		-- Under an open file's lines: why there are none (loading, binary,
-		-- failed), or that it was cut short.
 		local function foot_of(f: Repo.File): Node?
 			if f.binary then
 				return ui.text { zeron.t("diff.binary"), text_size = "$font.size.sm", color = "$text.tertiary" }
@@ -326,7 +284,6 @@ return function(zeron: any, Repo: any, words: any)
 			local d = m.diff_of(f)
 			return d == nil or d.lines == nil or d.cut == true or d.problem ~= nil
 		end
-		-- A file's menu (a secondary click): stage or unstage it, discard it.
 		local function menu_of(f: Repo.File): { any }?
 			if not working() or f.status == "conflict" then
 				return nil
@@ -366,22 +323,12 @@ return function(zeron: any, Repo: any, words: any)
 				end,
 			}
 		end
-		-- -- comments on the diff, for the chat ------------------------------
 
-		-- A comment being written: under the line asked (a range's last),
-		-- the range's lines lit. Sent, it's a chip on the chat's draft
-		-- (`zeron.compose_comment`: Zeron's review comments block, its file,
-		-- lines, side, the code and the note); the lines keep a mark while
-		-- the chip is there, lit as it's pointed at.
 		local composing = ui.use_state(nil :: { path: string, key: string, lines: { git.Line } }?)
 		local note = ui.use_state("")
-		-- A comment's key: its file and its lines' keys (so the marks find
-		-- their lines again after a reload, with nothing kept but the chip).
 		local function comment_key(path: string, keys: { string }): string
 			return ui.json.encode({ p = path, k = keys })
 		end
-		-- The marks: by file, each line's ("on", or "lit" while its chip is
-		-- pointed at), from this chat's comments still on its draft.
 		local marked = ui.computed(function(): { [string]: { [string]: string } }
 			local out: { [string]: { [string]: string } } = {}
 			for key, at in zeron.composed() do
@@ -414,8 +361,6 @@ return function(zeron: any, Repo: any, words: any)
 			note:set("")
 			composing:set({ path = path, key = key, lines = range or { line } })
 		end
-		-- Where a comment is, as git numbers it: the old file's lines when
-		-- every line is one taken out ("L"), else the changed file's ("R").
 		local function cited(path: string, lines: { git.Line }): (string, number, number, string)
 			local old = true
 			for _, l in lines do
@@ -504,7 +449,6 @@ return function(zeron: any, Repo: any, words: any)
 				id = "git-changes-list",
 				files = files,
 				filter = filter,
-				-- (A list cut short: how much of it shows.)
 				extra = function(): string
 					local c = m.changes:get()
 					return if c and c.total then zeron.s("changes.partial", { n = #(c.files or {}), total = c.total }) else ""
@@ -529,7 +473,6 @@ return function(zeron: any, Repo: any, words: any)
 				row_class = "git-file",
 			}
 		end
-		-- The chosen file's diff in its card (the window's width).
 		local function diff_card(): Node
 			return ui.presence(function(): string
 				local c = chosen:get()
@@ -562,8 +505,6 @@ return function(zeron: any, Repo: any, words: any)
 			end, { w_full = true, h_full = true, enter = { opacity = { 0, 1 }, duration = 100 } })
 		end
 
-		-- What the list shows: asking, nothing changed (the scope's own
-		-- words), what failed, or the files.
 		local function phase(): string
 			if m.changes_problem:get() and not m.changes:get() then
 				return "failed"
@@ -641,14 +582,11 @@ return function(zeron: any, Repo: any, words: any)
 			}
 		end, { w_full = true, grow = 1, min_h = 0, enter = { opacity = { 0, 1 }, duration = 120 } })
 
-		-- -- the dock: commit, pushing, a push refused ------------------------
-
 		local function commit(push: boolean, amend: boolean)
 			local message = m.message:peek()
 			m.act("commit", "commit", { message = message, amend = amend }, function()
 				m.message:set("")
 				if push then
-					-- (After the commit's own refresh has started: the push next.)
 					ui.after(0, function()
 						m.act("push", "push")
 					end)
@@ -678,8 +616,6 @@ return function(zeron: any, Repo: any, words: any)
 		end
 		local dock = ui.presence(dock_phase, function(key: string): Node
 			if key == "none" then
-				-- (Another scope: no commit, the branch's way out alone; no
-				-- room of its own while it says nothing.)
 				return ui.row { id = "git-dock-foot", w_full = true, shrink = 0, pt = "$space.2", justify = "end", gap = "$space.1", items = "center", branch_slot(), sync_node() }
 			end
 			local inner: Node
@@ -744,7 +680,6 @@ return function(zeron: any, Repo: any, words: any)
 			else
 				local button = SplitButton {
 					commit_label,
-					-- (The foot's scale: the pull request's, push's, 24.)
 					size = "xs",
 					disabled = function(): boolean
 						return conflicts() or staged_count() == 0 or m.message:get() == "" or m.acting:get() ~= nil
@@ -769,7 +704,6 @@ return function(zeron: any, Repo: any, words: any)
 						commit(false, false)
 					end,
 				}
-				-- Who commits (git's user.name there), drawn again if it changes.
 				local who = ui.presence(function(): string
 					local s = status()
 					return (s and s.who ~= "" and s.who) or zeron.s("commit.you")
@@ -788,8 +722,6 @@ return function(zeron: any, Repo: any, words: any)
 						max_rows = 6,
 						w_full = true,
 					},
-					-- Who commits; then the branch's way out, in the order it goes:
-					-- a pull request (another plugin's), pull, push, commit.
 					ui.row {
 						id = "git-dock-foot",
 						w_full = true,
@@ -810,8 +742,6 @@ return function(zeron: any, Repo: any, words: any)
 				ui.div { w_full = true, shrink = 0, pt = "$space.3", border_sides = { 1, 0, 0, 0 }, border_color = "$zeron.settings.rule", inner },
 			}
 		end, { w_full = true, shrink = 0 })
-
-		-- -- discarding, asked first ------------------------------------------
 
 		local discard_dialog = Dialog {
 			open = discard_open,
@@ -834,9 +764,6 @@ return function(zeron: any, Repo: any, words: any)
 			},
 		}
 
-		-- (No gap of the column's own: a part that says nothing takes no
-		-- room, so the list starts right under the tab's band. Each part
-		-- that shows brings its own room.)
 		return ui.column {
 			id = "git-changes",
 			w_full = true,

@@ -1,6 +1,5 @@
 import XCTest
 
-/// Voice controls around a scripted call (`-voice-preview`: no audio, host or relay).
 final class VoiceFlowTests: XCTestCase {
     override func setUpWithError() throws {
         continueAfterFailure = false
@@ -14,7 +13,6 @@ final class VoiceFlowTests: XCTestCase {
         return app
     }
 
-    /// Stage → transcript → back: the bottom bar's live voice button reopens the stage.
     func testLiveStripReopensTheStageAfterTheTranscript() {
         let app = launch(["-voice-stage"])
         let stage = app.otherElements["voice-stage"]
@@ -29,7 +27,6 @@ final class VoiceFlowTests: XCTestCase {
         XCTAssertTrue(stage.waitForExistence(timeout: 5), "the live strip opens the call stage")
     }
 
-    /// Minimizing the stage and tapping the live voice button brings it back.
     func testLiveStripReopensAMinimizedStage() {
         let app = launch(["-voice-stage"])
         let stage = app.otherElements["voice-stage"]
@@ -42,7 +39,6 @@ final class VoiceFlowTests: XCTestCase {
         XCTAssertTrue(stage.waitForExistence(timeout: 5))
     }
 
-    /// Settings → Voice lists hosts and call tips; the voice is a pop-up menu.
     func testVoiceSettings() {
         let app = XCUIApplication()
         app.launchArguments = ["-demo", "-fast", "-remote-voice", "-route", "more"]

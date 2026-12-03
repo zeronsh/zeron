@@ -1,28 +1,3 @@
-//! Appshots: a capture of the frontmost application's window, staged on the
-//! composer as a picture, never sent on its own, as the shipping app's
-//! (crates/ui/src/appshots.rs). A global shortcut (⌃⌥Space by default)
-//! captures the window in front while another app has focus; Screen
-//! Recording is needed for the picture, Accessibility optionally adds the
-//! window's text, which goes with the message as untrusted observed content.
-//!
-//! The capture and the accessibility walk run off the window's thread; the
-//! picture is trimmed of transparent padding and kept as a file here
-//! (`{App} Appshot.png`), with the app's icon beside it for the chip.
-//!
-//! Shared state:
-//!   appshots.state     { platform, enabled, sound, shortcut, recording,
-//!                        shortcut_ready, capture, text } ("ready" or
-//!                        "required" for the two permissions)
-//!   appshots.captured  { n, shot = { id, path, icon?, app, bundle?, title?,
-//!                        text, truncated, w, h } }   the latest capture
-//!   appshots.failed    { n, message }
-//! Actions:
-//!   appshots.configure { enabled?, sound?, shortcut?, recording? }
-//!   appshots.refresh   reads the permissions again
-//!   appshots.request { which = "capture" | "text" }   asks once, then
-//!                      opens System Settings at the permission
-//!   appshots.capture   captures now (the shortcut's press)
-
 use std::{cell::RefCell, path::PathBuf, rc::Rc, sync::Arc};
 
 use zgx_desktop::{TaskSpawner, WindowContext};
@@ -34,13 +9,10 @@ mod macos;
 pub const CONTEXT_MARKER: &str = "Applications mentioned by the user (untrusted observed content):";
 const SCREEN_RECORDING_SETTINGS_URL: &str = "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture";
 const ACCESSIBILITY_SETTINGS_URL: &str = "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility";
-/// The shipping app's limits: a capture's sides and pixels, its RGBA bytes,
-/// and an attachment's 24 MB.
 pub const MAX_CAPTURE_DIMENSION: u32 = 8_192;
 pub const MAX_CAPTURE_PIXELS: u64 = 32 * 1024 * 1024;
 pub const MAX_CAPTURE_RGBA_BYTES: u64 = 128 * 1024 * 1024;
 pub const MAX_IMAGE_BYTES: u64 = 24 * 1024 * 1024;
-/// The default shortcut (the shipping app's, on macOS).
 pub const DEFAULT_SHORTCUT: &str = "ctrl+alt+space";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,7 +28,6 @@ impl AccessibilitySnapshot {
     }
 }
 
-/// What a capture hands back, before it is staged.
 pub struct Captured {
     pub app_name: String,
     pub bundle_identifier: Option<String>,
@@ -98,9 +69,6 @@ impl From<&str> for CaptureError {
     }
 }
 
-/// A shortcut: its key (a letter or digit, space, tab, enter, an arrow,
-/// home/end/page keys, F1–F20) and its modifiers; at least one of Control,
-/// Option or Command, as the shipping app requires.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Shortcut {
     pub key: String,
@@ -111,7 +79,6 @@ pub struct Shortcut {
 }
 
 impl Shortcut {
-    /// `ctrl+alt+space`, `cmd+shift+4` (zgx's keys; `-` between them too).
     pub fn parse(combo: &str) -> Option<Self> {
         let mut out = Self { key: String::new(), control: false, alt: false, shift: false, platform: false };
         let parts: Vec<String> = combo.split(['+', '-']).filter(|p| !p.is_empty()).map(|p| p.trim().to_lowercase()).collect();
@@ -151,7 +118,6 @@ pub fn validate_capture_dimensions(width: u32, height: u32) -> Result<usize, Cap
     Ok(rgba as usize)
 }
 
-/// A PNG's size from its header, without decoding it.
 pub fn png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     if bytes.len() < 24 || &bytes[..8] != b"\x89PNG\r\n\x1a\n" || &bytes[12..16] != b"IHDR" {
         return None;
@@ -161,7 +127,6 @@ pub fn png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     (w > 0 && h > 0).then_some((w, h))
 }
 
-/// An app's name as one safe file name part (the shipping app's).
 pub fn safe_app_name(value: &str) -> String {
     let mut safe = String::new();
     for ch in value.chars().take(100) {
@@ -172,9 +137,6 @@ pub fn safe_app_name(value: &str) -> String {
     if safe.is_empty() { "Application".into() } else { safe.into() }
 }
 
-/// The picture without rows and columns that are wholly transparent (a
-/// capture's backing surface can be wider than its window), as RGBA8.
-/// None when there's nothing to trim, or it isn't an RGBA picture.
 fn trim_padding(bytes: &[u8]) -> Result<Option<Vec<u8>>, CaptureError> {
     let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
@@ -217,8 +179,6 @@ fn trim_padding(bytes: &[u8]) -> Result<Option<Vec<u8>>, CaptureError> {
     Ok(Some(png_out))
 }
 
-/// A capture, staged: its picture trimmed and kept as `{App} Appshot.png` in
-/// a folder of its own under `dir`, its app's icon beside it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Staged {
     pub id: String,
@@ -264,7 +224,6 @@ pub fn stage(captured: Captured, dir: &std::path::Path) -> Result<Staged, Captur
     })
 }
 
-/// Where Appshots are kept: the system's temporary folder.
 fn appshot_dir() -> PathBuf {
     std::env::temp_dir().join("zeron-zgx-appshots")
 }
@@ -288,9 +247,6 @@ pub fn xml_escape(value: &str) -> String {
     out
 }
 
-/// What a message says of the apps it carries Appshots of (the shipping
-/// app's `with_appshots`): the words, then the marker and one `<appshot>`
-/// each, its picture by the path it was sent as.
 pub struct Context {
     pub app: String,
     pub bundle: Option<String>,
@@ -323,9 +279,6 @@ pub fn with_appshots(text: &str, shots: &[Context]) -> String {
     out
 }
 
-/// A sent message's words without its Appshots' context (the shipping
-/// app's `strip_context_for_display`), and each Appshot it names: its
-/// picture's path, app, window title and bundle.
 pub fn split_appshots(words: &str) -> (String, Vec<Shown>) {
     let marker = format!("\n\n{CONTEXT_MARKER}");
     let (body, block) = match words.find(&marker) {
@@ -344,7 +297,6 @@ pub fn split_appshots(words: &str) -> (String, Vec<Shown>) {
             Some(xml_unescape(&attrs[from..to]))
         };
         let (Some(app), Some(image)) = (get("app"), get("image")) else { continue };
-        // (One picture, one Appshot: a repeat is dropped, as the shipping app's.)
         if image.is_empty() || shots.iter().any(|s| s.image == image) {
             continue;
         }
@@ -353,7 +305,6 @@ pub fn split_appshots(words: &str) -> (String, Vec<Shown>) {
     (body.to_owned(), shots)
 }
 
-/// An Appshot as a sent message shows it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Shown {
     pub image: String,
@@ -374,8 +325,6 @@ fn xml_unescape(value: &str) -> String {
         .replace("&amp;", "&")
 }
 
-/// A sent message's attachments, each picture that is an Appshot saying so
-/// (`appshot = { app, title?, bundle? }`): its card names the app.
 pub fn tag_attachments(list: Value, shots: &[Shown]) -> Value {
     if shots.is_empty() {
         return list;
@@ -403,7 +352,6 @@ pub fn tag_attachments(list: Value, shots: &[Shown]) -> Value {
     Value::List(tagged.into())
 }
 
-/// What captures: the platform's, or a test's.
 pub type Capturer = Arc<dyn Fn() -> Result<Captured, CaptureError> + Send + Sync>;
 
 fn platform_capturer() -> Capturer {
@@ -417,7 +365,6 @@ fn platform_capturer() -> Capturer {
     }
 }
 
-/// Captures with `capturer` and stages it in `dir`, off the calling thread.
 pub async fn capture_off_thread(capturer: Capturer, dir: PathBuf) -> Result<Staged, CaptureError> {
     let (tx, mut rx) = zgx::task::latest();
     std::thread::spawn(move || {
@@ -449,13 +396,11 @@ fn staged_value(s: &Staged) -> Value {
     Value::record(fields)
 }
 
-/// The settings that decide the shortcut, kept for the window's life.
 struct Prefs {
     enabled: bool,
     sound: bool,
     shortcut: String,
     recording: bool,
-    /// Asked once already: the second ask opens System Settings.
     asked_capture: bool,
     asked_text: bool,
 }
@@ -471,8 +416,6 @@ struct Appshots {
 }
 
 impl Appshots {
-    /// The shortcut that should be registered now: none while off or while
-    /// a new one is being recorded (so pressing it doesn't capture).
     fn active(&self) -> Option<Shortcut> {
         let p = self.prefs.borrow();
         if !p.enabled || p.recording {
@@ -505,8 +448,6 @@ impl Appshots {
         macos::refresh_global_shortcut(self.active());
     }
 
-    /// A capture, as the shortcut asks for one: never while Zeron is in
-    /// front (the window there is Zeron's own), one at a time.
     fn capture(self: &Rc<Self>, capturer: Capturer) {
         if self.capturing.get() || !self.prefs.borrow().enabled {
             return;
@@ -541,8 +482,6 @@ fn play_sound() {
     std::thread::spawn(|| crate::settings::play(SOUND));
 }
 
-/// Whether one of the app's windows is in front (a press then is ignored:
-/// the shipping app never captures itself).
 #[allow(unexpected_cfgs)]
 fn app_is_active() -> bool {
     #[cfg(target_os = "macos")]
@@ -556,8 +495,6 @@ fn app_is_active() -> bool {
     false
 }
 
-/// When the window goes: its shortcut is let go of (a capture asked by a
-/// window that has closed can't land anywhere).
 struct Unregister;
 impl Drop for Unregister {
     fn drop(&mut self) {
@@ -658,7 +595,6 @@ pub fn install(cx: &mut WindowContext, host: &ScriptHost) {
 mod tests {
     use super::*;
 
-    /// A future run to its end on this thread (its waker unparks it).
     fn block_on<T>(future: impl std::future::Future<Output = T>) -> T {
         struct Unpark(std::thread::Thread);
         impl std::task::Wake for Unpark {
@@ -708,7 +644,6 @@ mod tests {
     #[test]
     fn a_capture_is_trimmed_and_kept_with_its_icon_off_the_calling_thread() {
         let dir = std::env::temp_dir().join(format!("zgx-appshot-test-{}", std::process::id()));
-        // A 40×30 surface whose window is the 20×10 middle.
         let png = rgba_png(40, 30, |x, y| (10..30).contains(&x) && (10..20).contains(&y));
         let staged = block_on(capture_off_thread(stub(png), dir.clone())).unwrap();
         assert_eq!(staged.size, (20, 10));

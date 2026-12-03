@@ -9,7 +9,6 @@ pub(super) type Input =
 pub(super) struct Dialogs {
     pub input: Option<Arc<Input>>,
     tasks: JoinSet<()>,
-    /// Dialog ids Pi still waits on; whoever removes an id answers it, once.
     open: Arc<Mutex<Vec<Value>>>,
 }
 impl Dialogs {
@@ -50,9 +49,6 @@ impl Dialogs {
             prefill: frame["prefill"].as_str().map(str::to_owned),
             multiline: method == "editor",
         };
-        // Pi's `timeout` is in milliseconds; 0 means none, and a negative one
-        // has already expired, so the dialog is over before it is shown. One
-        // too large for a Duration is as good as none.
         let timeout = match frame["timeout"].as_f64() {
             Some(ms) if ms < 0.0 => {
                 let _ =
@@ -97,9 +93,6 @@ impl Dialogs {
             }
         });
     }
-    /// Close every open dialog. The process may live on (a turn ended, an
-    /// interrupt), and an extension awaiting its dialog would wait forever,
-    /// so each is answered `cancelled` first.
     pub fn cancel(&mut self, client: &Client) {
         self.tasks.abort_all();
         for id in std::mem::take(&mut *self.lock()) {
@@ -214,7 +207,6 @@ mod tests {
                 labels: vec![],
             }])
             .ok();
-        // Answered (with no matching label) only once the user replied.
         let reply = tokio::time::timeout(std::time::Duration::from_secs(1), lines.next_line())
             .await
             .unwrap()

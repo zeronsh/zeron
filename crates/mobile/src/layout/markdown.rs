@@ -1,11 +1,3 @@
-//! Markdown blocks → prepared text → placed display primitives.
-//!
-//! `prepare_block` does all measurement once (width-independent). `place`
-//! is the single geometry routine: with `out = None` it only computes the
-//! height (pure arithmetic — used for virtualization), with `Some` it emits the
-//! same geometry as primitives. One routine for both means a row's measured
-//! height and its painted content can never disagree.
-
 use std::sync::Arc;
 use zeron_markdown::parser::{Block, InlineRun, InlineStyle, TableAlign};
 use zeron_text::{InlineBox, OverflowWrap, PrepareOptions, Prepared, Span, WhiteSpace, WidthCache, line_growth};
@@ -18,36 +10,16 @@ pub(crate) struct Ctx<'a> {
     pub cache: &'a mut WidthCache,
     pub math: MathSettings,
     pub math_failures: &'a mut MathFailures,
-    /// Preparing a table cell: a scrolling table is one canvas as wide and
-    /// tall as all its rows, so formulas there are held shorter.
     pub in_table: bool,
-    /// Canvas area the current row's formulas take, in points² (reset per
-    /// row): a row is one backing store, so its formulas share a budget.
     pub math_area: f32,
 }
 
-/// Formulas zatex rejected, so preparing their rows again (a rebuild, a
-/// streaming update, the same bad formula repeated) skips straight to the
-/// source fallback instead of paying the failure again — some inputs only
-/// fail after real work (a runaway `\\` stack fails on its extent). An LRU
-/// of `CAP` fixed-size keys: a hash of (source, display, face, size), so its
-/// memory is `CAP × 8` bytes whatever the sources. A hash collision would
-/// show one formula as another — at 64 bits with a per-process seed, never in
-/// practice. Successes
-/// are kept too, bounded by count and item bytes: a streamed token re-prepares
-/// its whole paragraph, and must not lay out every formula in it again.
 #[derive(Default)]
 pub(crate) struct MathFailures {
-    /// Seeded per process, so no one can build colliding sources offline.
     seed: std::collections::hash_map::RandomState,
-    /// Most recently used last.
     keys: std::collections::VecDeque<u64>,
     pub hits: u64,
-    /// Formulas served from `laid` instead of laid out again.
     pub laid_hits: u64,
-    /// Laid-out formulas by the same key, with the tick of their last use;
-    /// `laid_order` holds (key, tick) uses oldest first, stale entries
-    /// skipped, so a hit is O(1).
     laid: std::collections::HashMap<u64, (Arc<zatex::Formula>, u64)>,
     laid_order: std::collections::VecDeque<(u64, u64)>,
     laid_bytes: usize,
@@ -69,9 +41,6 @@ impl MathFailures {
         self.tick
     }
 
-    /// Drop stale uses once they outnumber the live entries. Called only
-    /// after the entry just touched holds its new tick, so its own use is
-    /// never the one dropped (an entry without a use could never be evicted).
     #[cfg(test)]
     pub fn laid_stats(&self) -> (usize, usize, usize) {
         let live_uses = self
@@ -122,7 +91,6 @@ impl MathFailures {
         self.seed.hash_one((tex, display, face, size.to_bits()))
     }
 
-    /// Whether `key` failed before (and mark it recently used).
     fn known(&mut self, key: u64) -> bool {
         let Some(i) = self.keys.iter().rposition(|k| *k == key) else { return false };
         self.keys.remove(i);
@@ -144,41 +112,20 @@ impl MathFailures {
     }
 }
 
-/// `tex` laid out per the math settings at `size`, or None for its source
-/// fallback (math off, or zatex can't render it — remembered in
-/// `ctx.math_failures`).
-/// Longest display-math source shown as a (non-wrapping) `math` code block
-/// when it can't be typeset; longer source wraps as inline code instead.
 const MATH_SOURCE_BLOCK_MAX: usize = 512;
 
-/// Most a display formula may cover, in points², and its widest: a display
-/// formula wider than the column scrolls in one canvas, so its whole area is
-/// a backing store (3M pt² is ~108 MB at @3x; a 40-row `aligned` derivation
-/// at 200% is under two thirds of that).
 const MATH_MAX_AREA: f32 = 3e6;
 const MATH_MAX_WIDTH: f32 = 8000.0;
-/// Tallest inline formula, in ems: shrinking one to fit its line scales its
-/// paint, not the line it grew. In a table cell, whose rows all share one
-/// scrolling canvas, a formula is held to a few lines.
 const MATH_MAX_INLINE_EMS: f32 = 30.0;
 const MATH_MAX_CELL_EMS: f32 = 12.0;
-/// Every formula in a row shares one backing store's budget, in points²
-/// (~144 MB at @3x, about what a long code block or wide table costs). A
-/// formula is charged its own area plus the band it opens across the row: a
-/// display formula its whole height, an inline one what it grows its line
-/// by — across the widest row a device shows (an iPad's), as preparing is
-/// width-independent.
 const MATH_ROW_AREA: f32 = 4e6;
 const MATH_ROW_WIDTH: f32 = 1400.0;
-/// Largest table canvas (points²) set with its formulas: about a wide text
-/// table's. A table past it shows its formulas as source.
 const MATH_TABLE_AREA: f32 = 4e6;
 
 fn layout_math(ctx: &mut Ctx, tex: &str, display: bool, size: f32) -> Option<Arc<zatex::Formula>> {
     if !ctx.math.enabled {
         return None;
     }
-    // Acceptance differs in a table cell, so it's part of the key.
     let key = ctx.math_failures.key(tex, (display, ctx.in_table), ctx.math.face, size);
     if ctx.math_failures.known(key) {
         return None;
@@ -208,8 +155,6 @@ fn layout_math(ctx: &mut Ctx, tex: &str, display: bool, size: f32) -> Option<Arc
     }
 }
 
-/// `formula` if its row's budget ([`MATH_ROW_AREA`]) still holds it, charged
-/// to that budget; past it, the formula shows as source.
 fn charge(ctx: &mut Ctx, formula: Arc<zatex::Formula>, display: bool) -> Option<Arc<zatex::Formula>> {
     let band = if display {
         formula.height()
@@ -224,9 +169,6 @@ fn charge(ctx: &mut Ctx, formula: Arc<zatex::Formula>, display: bool) -> Option<
     Some(formula)
 }
 
-/// How formulas render: in `face` when `enabled`, else as their source (an
-/// inline code chip, a `math` code block) — the same fallback as TeX zatex
-/// can't lay out. Formulas lay out at `size_percent` of the text around them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct MathSettings {
     pub enabled: bool,
@@ -241,7 +183,6 @@ impl MathSettings {
         Self { enabled, face, size_percent: size_percent.clamp(*Self::SIZE_PERCENT.start(), *Self::SIZE_PERCENT.end()) }
     }
 
-    /// A formula's font size beside text of `text_px`.
     pub fn size(&self, text_px: f32) -> f32 {
         text_px * f32::from(self.size_percent) / 100.0
     }
@@ -258,27 +199,18 @@ pub(crate) struct SpanPaint {
     pub color: ColorRole,
     pub decoration: Decoration,
     pub link: Option<u16>,
-    /// Inline code: painted on a chip; the text sits inside the span padding.
     pub chip: bool,
 }
 
-/// A wrapped run of rich text (paragraph, heading, cell, label).
 pub(crate) struct PText {
     pub p: Prepared,
     pub lh: f32,
     pub base: f32,
     pub paints: Vec<SpanPaint>,
     pub links: Vec<String>,
-    /// Chip rect within a line box: (top offset, height).
     pub chip: (f32, f32),
-    /// Spans painted as mention chips (the desktop's file badge: a soft pill
-    /// with an icon well at its start), with each one's icon.
     pub badges: Vec<(usize, String)>,
-    /// Spans with a bare icon before their text (a provider's logo), no
-    /// pill: the span's start padding holds it.
     pub marks: Vec<(usize, String)>,
-    /// Spans that are inline formulas (an inline box over one U+FFFC), with
-    /// each one's layout.
     pub math: Vec<(usize, Arc<zatex::Formula>)>,
 }
 
@@ -290,7 +222,6 @@ pub(crate) struct PCode {
     pub source: String,
 }
 
-/// Display math: the formula, centered in the column (scrolling when wider).
 pub(crate) struct PMath {
     pub formula: Arc<zatex::Formula>,
     pub color: ColorRole,
@@ -303,7 +234,6 @@ pub(crate) struct PItem {
 }
 
 pub(crate) struct PTable {
-    /// Row 0 is the header.
     pub cells: Vec<Vec<PText>>,
     pub align: Vec<TableAlign>,
     pub cols: Vec<f32>,
@@ -334,7 +264,6 @@ fn size_lh(kind: TextKind) -> (f32, f32) {
     }
 }
 
-/// Measure inline runs as one wrapping flow.
 pub(crate) fn prepare_runs(ctx: &mut Ctx, runs: &[InlineRun], kind: TextKind, muted: bool) -> PText {
     let (size, lh) = size_lh(kind);
     let heading = matches!(kind, TextKind::Heading(_) | TextKind::TableHeader);
@@ -344,7 +273,6 @@ pub(crate) fn prepare_runs(ctx: &mut Ctx, runs: &[InlineRun], kind: TextKind, mu
     let pad = ctx.typo.px(4.0);
     let chip_h = code.ascent + code.descent + ctx.typo.px(4.0);
     let lh = ctx.typo.px(lh);
-    // A thin space either side of a formula, like TeX's math surround.
     let math_pad = ctx.typo.px(1.5);
     let math_size = ctx.math.size(ctx.typo.px(size));
 
@@ -356,7 +284,7 @@ pub(crate) fn prepare_runs(ctx: &mut Ctx, runs: &[InlineRun], kind: TextKind, mu
     for run in runs {
         let s = &run.style;
         if s.task.is_some() {
-            continue; // Lists draw task markers as checkboxes.
+            continue;
         }
         let (content, link) = match &s.image {
             Some(img) => (
@@ -375,10 +303,6 @@ pub(crate) fn prepare_runs(ctx: &mut Ctx, runs: &[InlineRun], kind: TextKind, mu
             });
             ix as u16
         });
-        // Inline math is one U+FFFC laid out as the formula's box. Source
-        // zatex can't render (an unknown command, a half-streamed formula),
-        // or any with math rendering off, shows as a code chip, delimiters
-        // and all, so nothing is lost.
         let formula = if s.math { layout_math(ctx, &content, false, math_size) } else { None };
         let chip = s.code || (s.math && formula.is_none());
         let style = if chip {
@@ -391,9 +315,6 @@ pub(crate) fn prepare_runs(ctx: &mut Ctx, runs: &[InlineRun], kind: TextKind, mu
         let span = match formula {
             Some(f) => {
                 text.push('\u{FFFC}');
-                // Everything the formula paints, not just its advance:
-                // negative space or overhanging ink must not reach the text
-                // beside it.
                 let b = InlineBox {
                     width: f.span(),
                     ascent: f.ascent,
@@ -463,7 +384,6 @@ pub(crate) fn prepare_runs(ctx: &mut Ctx, runs: &[InlineRun], kind: TextKind, mu
     }
 }
 
-/// Plain single-style text (labels, markers, tool rows).
 pub(crate) fn prepare_plain(
     ctx: &mut Ctx,
     text: &str,
@@ -516,11 +436,6 @@ pub(crate) fn prepare_block(ctx: &mut Ctx, block: &Block, depth: usize, muted: b
             PBlock::Heading(prepare_runs(ctx, runs, TextKind::Heading(*level), muted))
         }
         Block::CodeBlock { language, code } => PBlock::Code(Box::new(prepare_code(ctx, language.as_deref(), code))),
-        // Laid out once here, at body size (scaled per the math setting);
-        // source zatex can't render (or any, with math rendering off) shows
-        // as a `math` code block — or, when long, as wrapping code text: a
-        // code block never wraps, and its scroller's canvas spans the whole
-        // line (a 16 KB formula would be a ~360 MB backing store at @3x).
         Block::Math { tex } => {
             let size = ctx.math.size(ctx.typo.px(TYPE.body.0));
             match layout_math(ctx, tex, true, size) {
@@ -574,10 +489,6 @@ pub(crate) fn prepare_block(ctx: &mut Ctx, block: &Block, depth: usize, muted: b
         }
         Block::Table { header, rows, align } => {
             let (table, area) = prepare_table(ctx, header, rows, align, muted);
-            // A table is one scrolling canvas as wide as all its columns and
-            // as tall as all its rows: formulas that widen a column or raise
-            // a row multiply across the whole table. Past the budget it's set
-            // with its formulas as source, i.e. as a text table.
             let math = table.cells.iter().flatten().any(|cell| !cell.math.is_empty());
             if math && area > MATH_TABLE_AREA {
                 let enabled = std::mem::replace(&mut ctx.math.enabled, false);
@@ -592,9 +503,6 @@ pub(crate) fn prepare_block(ctx: &mut Ctx, block: &Block, depth: usize, muted: b
     }
 }
 
-/// A table's prepared cells and column widths, and the area (points²) of
-/// the canvas it sets: every column (padding included) across, every row
-/// down — independent of the width it's shown at.
 fn prepare_table(
     ctx: &mut Ctx,
     header: &[Vec<InlineRun>],
@@ -603,8 +511,6 @@ fn prepare_table(
     muted: bool,
 ) -> (PTable, f32) {
     let mut cells = Vec::with_capacity(rows.len() + 1);
-    // Restored after the table (a header-only table has no rows to reset
-    // it), so the blocks after it keep their own limits.
     let outer = std::mem::replace(&mut ctx.in_table, true);
     cells.push(header.iter().map(|c| prepare_runs(ctx, c, TextKind::TableHeader, muted)).collect::<Vec<_>>());
     for row in rows {
@@ -613,9 +519,6 @@ fn prepare_table(
     ctx.in_table = outer;
     let ncols = cells.iter().map(Vec::len).max().unwrap_or(0);
     let cap = ctx.typo.px(240.0);
-    // A column grows past the cap to its widest formula (an atomic box,
-    // padding included); a table wider than the column scrolls. Capped: a
-    // wider formula shrinks to fit its cell instead.
     let formula_cap = ctx.typo.px(1200.0);
     let widest_box = |t: &PText| {
         let spans = t.p.spans();
@@ -664,7 +567,6 @@ fn syntax_color(kind: zeron_syntax::HighlightKind) -> ColorRole {
     }
 }
 
-/// Highlight spans as contiguous (range, color) cover of `source`.
 fn highlight_cover(source: &str, language: Option<&str>) -> Vec<(std::ops::Range<usize>, ColorRole)> {
     let mut cover = Vec::new();
     let mut cursor = 0usize;
@@ -687,7 +589,7 @@ fn highlight_cover(source: &str, language: Option<&str>) -> Vec<(std::ops::Range
             for span in line {
                 let (s, e) = (line_start + span.range.start, line_start + span.range.end);
                 if s < cursor || e > source.len() {
-                    continue; // Nested capture already covered by its parent.
+                    continue;
                 }
                 if s > cursor {
                     cover.push((cursor..s, ColorRole::CodeText));
@@ -767,7 +669,6 @@ fn prepare_code(ctx: &mut Ctx, language: Option<&str>, code: &str) -> PCode {
     }
 }
 
-/// Geometry constants in points at text scale 1.0.
 pub(crate) mod geom {
     pub const PARA_GAP: f32 = 10.0;
     pub const ITEM_GAP: f32 = 5.0;
@@ -780,11 +681,9 @@ pub(crate) mod geom {
     pub const CELL_PAD_X: f32 = 10.0;
     pub const CELL_PAD_Y: f32 = 7.0;
     pub const RULE_HEIGHT: f32 = 21.0;
-    /// Above and below display math.
     pub const MATH_PAD_Y: f32 = 6.0;
 }
 
-/// Layout scale (text scale) for geometry constants.
 #[derive(Clone, Copy)]
 pub(crate) struct Px(pub f32);
 impl Px {
@@ -793,9 +692,6 @@ impl Px {
     }
 }
 
-/// Place wrapped text at (x, y) within `width`; returns its height. Lines are
-/// `lh` tall, each grown by `line_growth` around its inline formulas: the
-/// growth above lands before the baseline, the growth below after the line.
 pub(crate) fn place_text(t: &PText, x: f32, y: f32, width: f32, out: Option<&mut DisplayBuilder>) -> f32 {
     let Some(out) = out else {
         return t.p.height(width, t.lh, t.base);
@@ -806,7 +702,6 @@ pub(crate) fn place_text(t: &PText, x: f32, y: f32, width: f32, out: Option<&mut
     }
     let base16 = out.push_text(t.p.text());
     let spans = t.p.spans();
-    // Each span's formula, if it is one: one lookup per fragment, not a scan.
     let mut formulas: Vec<Option<&zatex::Formula>> = vec![None; spans.len()];
     for (span, formula) in &t.math {
         if let Some(slot) = formulas.get_mut(*span) {
@@ -817,7 +712,6 @@ pub(crate) fn place_text(t: &PText, x: f32, y: f32, width: f32, out: Option<&mut
     for line in &lines {
         let (above, below) = line_growth(t.p.line_box_extents(line), t.lh, t.base);
         let line_h = t.lh + above + below;
-        // Chips and badges stay centered on the text, not the grown box.
         let text_top = top + above;
         let baseline = text_top + t.base;
         for f in &line.fragments {
@@ -869,20 +763,11 @@ pub(crate) fn place_text(t: &PText, x: f32, y: f32, width: f32, out: Option<&mut
                 continue;
             }
             let start = base16 + f.utf16.start as u32;
-            // A formula's placeholder is never drawn as text.
             if let Some(formula) = formulas.get(f.span).copied().flatten() {
-                // A formula wider than the column (alone on its line — it's
-                // atomic) shrinks to fit. Only the paint scales: the line's
-                // extents stay those of the unscaled box in both the measure
-                // and paint paths, and the scaled formula (ascent·s ≤ ascent,
-                // descent·s ≤ descent) sits on the same baseline inside them,
-                // so measured and painted heights can't disagree.
                 let avail = x + width - text_x - span.pad_end;
                 let span = formula.span();
                 let scale = if span > avail && avail > 0.0 { avail / span } else { 1.0 };
                 out.formula(formula, text_x - formula.left * scale, baseline, scale, paint.color, start);
-                // Decorations cross the formula like the text around it
-                // (the painter's run offsets: strike 5 above, underline 2 below).
                 let dy = match paint.decoration {
                     Decoration::None => None,
                     Decoration::Strikethrough => Some(-5.0),
@@ -921,7 +806,6 @@ pub(crate) fn place_text(t: &PText, x: f32, y: f32, width: f32, out: Option<&mut
     top - y
 }
 
-/// Stack blocks vertically with container gaps.
 pub(crate) fn place_stack(
     blocks: &[PBlock],
     px: Px,
@@ -941,8 +825,6 @@ pub(crate) fn place_stack(
     h
 }
 
-/// The geometry routine: height of `block` at `width`, emitting primitives when
-/// `out` is given.
 pub(crate) fn place(block: &PBlock, px: Px, x: f32, y: f32, width: f32, out: Option<&mut DisplayBuilder>) -> f32 {
     use geom::*;
     match block {
@@ -970,10 +852,8 @@ pub(crate) fn place(block: &PBlock, px: Px, x: f32, y: f32, width: f32, out: Opt
                 let child_w = (width - marker_w).max(1.0);
                 let ih = place_stack(&item.children, px, child_x, top, child_w, PARA_GAP, out.as_deref_mut());
                 if let Some(out) = out.as_deref_mut() {
-                    // Markers sit on the first line's text, below any growth.
                     let top = top + first_line_above(&item.children, child_w);
                     if let Some(m) = &item.marker {
-                        // Right-align ordinals so "9." and "10." share a column.
                         let mw = m.p.max_content_width();
                         let mx = x + (marker_w - px.v(8.0) - mw).max(0.0);
                         place_text(m, mx, top, mw + 1.0, Some(out));
@@ -1005,8 +885,6 @@ pub(crate) fn place(block: &PBlock, px: Px, x: f32, y: f32, width: f32, out: Opt
     }
 }
 
-/// How much the first line of `blocks` grew above its text to fit an inline
-/// formula (0 for anything but a paragraph or heading).
 fn first_line_above(blocks: &[PBlock], width: f32) -> f32 {
     let Some(PBlock::Text(t) | PBlock::Heading(t)) = blocks.first() else { return 0.0 };
     if !t.p.has_inline_boxes() {
@@ -1043,12 +921,8 @@ fn place_math(m: &PMath, px: Px, x: f32, y: f32, width: f32, out: Option<&mut Di
     let h = f.height() + pad * 2.0;
     let Some(out) = out else { return h };
     let start = out.push_text("\u{FFFC}");
-    // Placed by everything it paints (negative space, overhanging ink),
-    // not just its advance.
     let span = f.span();
     if span > width {
-        // Too wide for the column: scroll it, like a code block. Side
-        // padding keeps the edges off the viewport's at both scroll ends.
         let side = px.v(4.0);
         out.begin_scroller(x, y, width, h, span + side * 2.0);
         out.formula(f, side - f.left, pad + f.ascent, 1.0, m.color, start);
@@ -1087,7 +961,6 @@ fn place_table(t: &PTable, px: Px, x: f32, y: f32, width: f32, out: Option<&mut 
     };
     let radius = px.v(10.0);
     if let Some(first) = row_heights.first() {
-        // Rounded top corners only: a rounded fill plus a square lower half.
         out.fill(ox, oy, content_w, *first, radius, ColorRole::TableHeaderBackground);
         out.fill(ox, oy + first / 2.0, content_w, first / 2.0, 0.0, ColorRole::TableHeaderBackground);
     }

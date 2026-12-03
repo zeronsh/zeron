@@ -1,5 +1,4 @@
 #!/usr/bin/python3
-"""Offline native app-server with WebRTC signaling and canonical voice events."""
 import json, pathlib, sys, threading, time
 root=pathlib.Path(__file__).resolve().parents[1]
 session=None
@@ -35,8 +34,6 @@ for line in sys.stdin:
             while not (root/'probe-release').exists():time.sleep(0.01)
         result={'account':{'type':(root/'account-mode').read_text().strip() if (root/'account-mode').exists() else 'chatgpt'}}
         if not account_initialized:
-            # Native Codex announces its initial account before answering the
-            # first account/read, even when no login or account switch occurred.
             send({'method':'account/updated','params':{'authMode':'chatgpt' if result['account']['type']=='chatgpt' else 'apikey','planType':None}})
             account_initialized=True
     elif method=='account/rateLimits/read':result=json.loads((root/'rate-limits').read_text()) if (root/'rate-limits').exists() else {'ordinaryUsageAllowed':True}

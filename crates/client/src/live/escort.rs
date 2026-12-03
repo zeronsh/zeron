@@ -1,13 +1,3 @@
-//! Attachment escorts (queued-attachments flow, hosts ≥ 0.2.12).
-//!
-//! A send with images writes its command at once with `pending://{id}/{name}`
-//! refs; the bytes are stashed on disk and pushed to the host with chunked
-//! `UploadChunk`/`UploadCommit` under the SAME upload id + file name the ref
-//! names (the host resolves the ref to that path and defers the command
-//! until it lands). Escorts retry with backoff for up to the host's wait
-//! window and are re-derived from the stash on relaunch. A Cloud-hosted chat's
-//! files go through the edge's store instead (held.rs), from the same stash.
-
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
@@ -18,7 +8,6 @@ use serde::{Deserialize, Serialize};
 use crate::client::ClientInner;
 use crate::{lock, now_ms};
 
-/// The host stops waiting for a deferred attachment after this long.
 const ESCORT_MAX_MS: i64 = 15 * 60_000;
 const BACKOFF_BASE: Duration = Duration::from_secs(2);
 const BACKOFF_CAP: Duration = Duration::from_secs(30);
@@ -31,12 +20,8 @@ pub(crate) struct StashMeta {
     pub host_device_id: String,
     pub name: String,
     pub created_at_ms: i64,
-    /// The message it was sent with, through the store: once that's in the
-    /// transcript, this copy is let go.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message_id: Option<String>,
-    /// Going through the edge's store (held.rs), not over the peer link: no
-    /// escort pushes it, and it doesn't expire with the host's peer window.
     #[serde(default)]
     pub via_store: bool,
 }
@@ -62,7 +47,6 @@ impl Escorts {
         self.dir.join(format!("{upload_id}.json"))
     }
 
-    /// Durable copy of the bytes (before the command is written).
     pub(crate) fn stash(&self, meta: &StashMeta, bytes: &[u8]) -> std::io::Result<()> {
         std::fs::create_dir_all(&self.dir)?;
         std::fs::write(self.bin(&meta.upload_id), bytes)?;
@@ -88,7 +72,6 @@ impl Escorts {
         serde_json::from_slice(&std::fs::read(self.meta(upload_id)).ok()?).ok()
     }
 
-    /// Keep this file for `message_id` until that message has run.
     pub(crate) fn keep_for(&self, upload_id: &str, message_id: &str) {
         let Some(mut meta) = self.load_meta(upload_id) else {
             return;
@@ -102,7 +85,6 @@ impl Escorts {
         }
     }
 
-    /// `(message, upload)` for each file kept for a message of `chat_id`.
     pub(crate) fn kept_for_chat(&self, chat_id: &str) -> Vec<(String, String)> {
         let Ok(entries) = std::fs::read_dir(&self.dir) else {
             return Vec::new();
@@ -121,21 +103,16 @@ impl Escorts {
             .collect()
     }
 
-    /// Drop a file kept for the store's route, once nothing can need it again:
-    /// its message ran, or its person removed it. Peer escorts clear their own.
     pub(crate) fn remove_stored(&self, upload_id: &str) {
         if self.load_meta(upload_id).is_some_and(|meta| meta.via_store) {
             self.remove(upload_id);
         }
     }
 
-    /// Whether this file is kept for the store's route.
     pub(crate) fn stored(&self, upload_id: &str) -> bool {
         self.load_meta(upload_id).is_some_and(|meta| meta.via_store)
     }
 
-    /// The edge has no store: this file goes over the peer link after all, on
-    /// a fresh window (the message has only just gone out).
     pub(crate) fn send_by_peer(&self, inner: &Arc<ClientInner>, upload_id: &str) {
         let Some(mut meta) = self.load_meta(upload_id) else {
             return;
@@ -152,7 +129,6 @@ impl Escorts {
         self.spawn(inner, upload_id);
     }
 
-    /// Stashed escorts not yet delivered for `chat_id`.
     pub(crate) fn pending_for(&self, chat_id: &str) -> Vec<String> {
         let Ok(entries) = std::fs::read_dir(&self.dir) else {
             return Vec::new();
@@ -169,7 +145,6 @@ impl Escorts {
             .collect()
     }
 
-    /// Relaunch: re-derive every stashed escort.
     pub(crate) fn respawn(&self, inner: &Arc<ClientInner>) {
         let Ok(entries) = std::fs::read_dir(&self.dir) else {
             return;
@@ -184,7 +159,6 @@ impl Escorts {
         }
     }
 
-    /// Retry (user-driven): restart every escort for the chat.
     pub(crate) fn respawn_chat(&self, inner: &Arc<ClientInner>, chat_id: &str) {
         for id in self.pending_for(chat_id) {
             self.spawn(inner, &id);

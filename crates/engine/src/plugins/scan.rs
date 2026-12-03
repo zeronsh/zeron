@@ -1,6 +1,3 @@
-//! One plugin folder → what it is (manifest, files, hash, signature) and the
-//! list item the app sees. No network: authors come in resolved.
-
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
@@ -15,23 +12,19 @@ pub const UNSIGNED: &str = "It isn't signed";
 pub const FILES_DIFFER: &str = "Its files don't match its signature";
 pub const BAD_SIGNATURE: &str = "Its signature doesn't check out";
 
-/// A plugin folder, read and hashed.
 #[derive(Debug, Clone)]
 pub struct Inspected {
     pub dir: PathBuf,
-    /// The folder's name (the id for a folder under `<data>/plugins/`).
     pub folder: String,
     pub manifest: Option<Manifest>,
     pub manifest_bytes: Vec<u8>,
     pub files: FileHashes,
-    /// Empty when it can't be computed.
     pub hash: String,
     pub sig: SigCheck,
     pub error: Option<String>,
 }
 
 impl Inspected {
-    /// The signing key, when the signature checks out.
     pub fn key(&self) -> Option<&str> {
         match &self.sig {
             SigCheck::Valid(key) => Some(key),
@@ -47,8 +40,6 @@ impl Inspected {
             .unwrap_or(&self.folder)
     }
 
-    /// Who made it, as far as the signature alone tells.
-    /// `Err(key)` = it checks out and `key` needs looking up.
     pub fn signature_author(&self) -> Result<Author, String> {
         match &self.sig {
             SigCheck::Unsigned => Ok(Author::unknown(UNSIGNED)),
@@ -59,8 +50,6 @@ impl Inspected {
     }
 }
 
-/// Read `dir`. `plugin_id`: the folder sits under `<data>/plugins/` and its
-/// name must be a valid id that matches the manifest's.
 pub fn inspect(dir: &Path, under_plugins: bool) -> Inspected {
     let folder = dir
         .file_name()
@@ -131,7 +120,6 @@ pub fn inspect(dir: &Path, under_plugins: bool) -> Inspected {
     inspected
 }
 
-/// What lists carry (contract "PluginItem").
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct PluginItem {
     pub id: String,
@@ -151,48 +139,28 @@ pub struct PluginItem {
     pub ask: Vec<String>,
     pub ui: UiSpec,
     pub tools: Vec<ToolSpec>,
-    /// The programs it runs (`commands`), named on its consent and checked
-    /// by the app on each run.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub commands: Vec<String>,
-    /// The hosts its requests may reach (`network.hosts`), named on its
-    /// consent; a private one (`localhost:8080`) said as such.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub network_hosts: Vec<String>,
-    /// Its service's file (`service.luau`), run headless by the engine
-    /// (plugins/service) while it's on and allowed `service`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub service: Option<String>,
     pub mcp: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
-    /// One of Zeron's own (shipped inside the app): allowed what it asks as
-    /// it ships, on unless turned off, never removed or edited.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub builtin: bool,
-    /// Where someone else's came from (`{kind, url?, ref?}`, install.rs).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source: Option<serde_json::Value>,
-    /// A new version found at its source (`{version, added, removed,
-    /// refused?}`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub update: Option<serde_json::Value>,
-    /// Its icon (the manifest's `icon`, an SVG in its folder), as text: the
-    /// listing carries it so another device's window can draw it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub icon_svg: Option<String>,
-    /// The digest of its capability record (`capability.rs`): what a
-    /// decision binds.
     pub digest: String,
-    /// What grew since you allowed it, when that's why it waits
-    /// (`capability::Diff`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub digest_diff: Option<serde_json::Value>,
 }
 
-/// The SVG a manifest names as its icon (`"icon": "icon.svg"`), read
-/// whole: none if it names none, or one outside the folder, over 32 KB, or
-/// not an SVG.
 fn icon_svg(dir: &Path, manifest: &serde_json::Value) -> Option<String> {
     const MAX: u64 = 32 * 1024;
     let rel = manifest.get("icon")?.as_str()?;
@@ -208,13 +176,11 @@ fn icon_svg(dir: &Path, manifest: &serde_json::Value) -> Option<String> {
     text.trim_start().starts_with("<svg").then_some(text)
 }
 
-/// A scanned plugin: the item plus what the engine keeps to itself.
 #[derive(Debug, Clone)]
 pub struct Entry {
     pub item: PluginItem,
     pub inspected: Inspected,
     pub verdict: Verdict,
-    /// Its capability record.
     pub record: serde_json::Value,
 }
 
@@ -246,9 +212,7 @@ impl Entry {
     }
 }
 
-/// Build the entry for an inspected folder whose author is resolved.
 pub fn entry(inspected: Inspected, author: Author, state: &State) -> Entry {
-    // Keyed by folder: a manifest whose id differs is broken anyway.
     let id = inspected.folder.clone();
     let own = state.own.contains(&id);
     let decision: Option<&Decision> = state.decisions.get(&id);
@@ -306,9 +270,6 @@ pub fn entry(inspected: Inspected, author: Author, state: &State) -> Entry {
     }
 }
 
-/// One of Zeron's own plugins, from the app's folder of them: allowed
-/// exactly what its manifest asks (a new version's asks come with it), on
-/// unless you turned it off (`off`), its author Zeron.
 pub fn builtin_entry(inspected: Inspected, off: bool) -> Entry {
     let mut entry = entry(inspected, Author::Zeron, &State::default());
     entry.item.builtin = true;
@@ -323,7 +284,6 @@ pub fn builtin_entry(inspected: Inspected, off: bool) -> Entry {
     entry
 }
 
-/// The plugin folders under `<data>/plugins/` (dot entries are not plugins).
 pub fn plugin_dirs(plugins_dir: &Path) -> Vec<PathBuf> {
     let Ok(entries) = std::fs::read_dir(plugins_dir) else {
         return Vec::new();
@@ -332,7 +292,6 @@ pub fn plugin_dirs(plugins_dir: &Path) -> Vec<PathBuf> {
         .flatten()
         .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
         .filter(|e| {
-            // A folder, or a link (reported broken), not a stray file.
             std::fs::symlink_metadata(e.path())
                 .map(|m| m.is_dir() || m.file_type().is_symlink())
                 .unwrap_or(false)

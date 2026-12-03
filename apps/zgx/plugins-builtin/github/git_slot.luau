@@ -1,17 +1,8 @@
 --!strict
--- In the Git plugin's Changes head (its `git.branch` slot, which gives
--- `git_branch`: the session, its branch, remote and base, whether it's
--- pushed, how far ahead): the branch's pull request, a click opening it in
--- the chat's panel; or, for a branch on GitHub with commits its base
--- hasn't and no pull request yet, Create pull request, which opens
--- GitHub's own page for it where you open links. The Git plugin knows only
--- git; what GitHub is, this plugin says.
 
 local Button = require("@ds/button")
--- The sidebar's pull request badge, a link to it.
 local PrBadge = require("./badge")
 
--- `owner/name` of a GitHub remote's URL (ssh or https), or nil.
 local function repository(url: string?): string?
 	if type(url) ~= "string" then
 		return nil
@@ -24,14 +15,12 @@ local function repository(url: string?): string?
 	return `{owner}/{name}`
 end
 
--- A branch's name in a URL's path.
 local function encoded(s: string): string
 	return (string.gsub(s, "[^%w%-%._~/]", function(c: string): string
 		return string.format("%%%02X", string.byte(c))
 	end))
 end
 
--- GitHub's page for opening a pull request from `branch` into its base.
 local function compare_url(b: any): string?
 	local repo = repository(b.remote_url)
 	if not repo or not b.branch then
@@ -48,8 +37,6 @@ return function(zeron: any, watch: any)
 	local M = {}
 	M.compare_url = compare_url
 
-	-- What goes in the slot: built once per Changes head, following the
-	-- branch and its pull request as they change.
 	function M.build(): Node
 		local branch = zeron.live("git_branch")
 		local here = zeron.context("session")
@@ -71,7 +58,6 @@ return function(zeron: any, watch: any)
 				}
 			end
 		end
-		-- Which to show: the pull request, the way to make one, or nothing.
 		local function which(): string
 			local now = pr()
 			if now then

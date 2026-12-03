@@ -1,10 +1,3 @@
--- Pictures sent with a prompt (ui/sent_pictures_fixture.luau): in a chat on
--- another device each is read from there once (the engine's
--- ReadAttachmentChunk, kept as a file here) and opens in the lightbox from
--- that file; in a chat on this device each shows from its path, nothing
--- read; one that can't be read keeps its frame, nothing failing; and the
--- conversation made again (as a reload makes it) reads nothing again.
-
 local function chat(remote: boolean): any
 	local app = mount("sent_pictures_fixture.luau")
 	app:resize(900, 700)
@@ -40,7 +33,6 @@ test("a picture sent from here to another device shows from its file on the way,
 	app:set_state("test_sent_reads", "")
 	app:set_state("test_sent_pending", "sending")
 	app:frames(20)
-	-- (This computer's file: the chat's device never had it, so nothing is read.)
 	expect(#reads(app)).to_be(0)
 	app:click('"Open paste.png"')
 	app:frames(60)
@@ -49,9 +41,6 @@ test("a picture sent from here to another device shows from its file on the way,
 	expect(open.items[open.index].src).to_be("assets/composer/shell.png")
 	app:key("Escape")
 	app:frames(60)
-	-- Arrived, its reply not begun (the chat's copy, still waiting): the
-	-- same bubble, its picture now the upload, read from there, not looked
-	-- for here.
 	app:set_state("test_sent_pending", "working")
 	app:frames(20)
 	expect(app:error()).to_be_nil()
@@ -63,7 +52,6 @@ test("a picture sent from here to another device shows from its file on the way,
 	expect(open.items[open.index].src).to_be("assets/composer/shell.png")
 	app:key("Escape")
 	app:frames(60)
-	-- Its reply begun: the same picture, not read again.
 	app:set_state("test_sent_pending", "landed")
 	app:frames(20)
 	expect(app:error()).to_be_nil()
@@ -73,7 +61,6 @@ end)
 
 test("on this device, a sent picture shows from its path, nothing read", function()
 	local app = chat(false)
-	-- (The fixture starts on another device: what it read then aside.)
 	app:set_state("test_sent_reads", "")
 	app:frames(20)
 	expect(#reads(app)).to_be(0)

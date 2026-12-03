@@ -1,5 +1,3 @@
-//! Byte progress below WebSocket framing. A slow frame is healthy while its
-//! bytes move, even though Stream::next or Sink::send has not completed.
 use std::{
     future::Future,
     io,
@@ -24,8 +22,6 @@ struct Activity {
     blocked_write: AtomicBool,
 }
 
-/// Shared byte-activity clock. It sends no extra frames and allocates once
-/// per connection; updates are relaxed atomic stores, not wake broadcasts.
 #[derive(Clone)]
 pub struct Progress(Arc<Activity>);
 impl Default for Progress {
@@ -73,8 +69,6 @@ impl Progress {
         struct Guard<'a>(&'a Activity);
         impl Drop for Guard<'_> {
             fn drop(&mut self) {
-                // Give a slow completed send time to receive its reply.
-                // Immediately buffered pings/echoes are not peer liveness.
                 if self.0.blocked_write.load(Ordering::Relaxed) {
                     self.0
                         .completed_write_ms
@@ -96,7 +90,6 @@ impl Progress {
         loop {
             let deadline = self.latest(write_only).max(started) + lease;
             tokio::select! {
-                // Poll I/O before its watchdog when both become ready.
                 biased;
                 result = futures::future::poll_fn(|cx| {
                     let result = future.as_mut().poll(cx);
@@ -115,13 +108,11 @@ impl Progress {
     }
 }
 
-/// Couples a WebSocket with the activity clock of its underlying byte stream.
 pub struct Connection<S> {
     pub socket: WebSocketStream<S>,
     pub progress: Progress,
 }
 
-/// Transparent stream wrapper: framing, encryption and payloads are unchanged.
 pub struct ProgressIo<S> {
     inner: S,
     progress: Progress,

@@ -1,23 +1,3 @@
-//! Settings → Providers for Cloud: the account calls the page makes for a
-//! device (`ListAgentAccounts`, `ActivateAgentAccount`, `ForgetAgentAccount`,
-//! the sign-in trio) aimed at [`CLOUD_ACCOUNTS_DEVICE`], answered by this
-//! device's engine from the vault — Cloud's logins live there, not on a
-//! machine.
-//!
-//! Every agent that runs on Cloud has a card, holding the vault accounts of
-//! each credential it runs on there (`zeron_proto::providers::
-//! cloud_credentials`): Claude Code's `claude` sign-ins and `anthropic-key`
-//! keys, Pi's ChatGPT (`codex`) and Copilot sign-ins beside every vendor
-//! key, Muse's `meta-key`, … A vendor's key is one vault provider shared by
-//! every card that takes it. Within one of a card's groups the first
-//! credential with an active account is the one machines use (a sign-in
-//! before a key, the broker's order), so activating a key also clears the
-//! sign-in it would otherwise stand behind. Agents that keep a login per
-//! model provider (Pi, OpenCode, Hermes) show each group apart. Sign-ins are
-//! capture-only on this device (the tokens go straight to the vault and
-//! become the active login); usage is read by the vault, which alone holds
-//! the tokens.
-
 use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
@@ -36,11 +16,8 @@ use zeron_rpc::{RpcError, RpcReply, methods, parse_params};
 use crate::agent_accounts::AgentAccounts;
 use crate::cloud_client::CloudClient;
 
-/// A login's usage is re-read after this unless the page forces a refresh.
 const USAGE_TTL: Duration = Duration::from_secs(5 * 60);
 
-/// The vault providers every vault answers for. A newer provider an older
-/// vault refuses reads as holding no accounts instead of failing the page.
 const ORIGINAL_PROVIDERS: [VaultProvider; 5] = [
     VaultProvider::Codex,
     VaultProvider::Claude,
@@ -49,7 +26,6 @@ const ORIGINAL_PROVIDERS: [VaultProvider; 5] = [
     VaultProvider::OpenaiKey,
 ];
 
-/// The account calls answered here when aimed at [`CLOUD_ACCOUNTS_DEVICE`].
 pub(crate) fn handles(method: &str) -> bool {
     matches!(
         method,
@@ -63,12 +39,10 @@ pub(crate) fn handles(method: &str) -> bool {
     )
 }
 
-/// The agents with a card on Cloud, in the catalog's order.
 fn cloud_harnesses() -> impl Iterator<Item = HarnessId> {
     HarnessId::ALL.into_iter().filter(|h| runs_on_cloud(*h))
 }
 
-/// Every vault provider some card shows, once each.
 fn cloud_vault_providers() -> Vec<VaultProvider> {
     let mut out: Vec<VaultProvider> = Vec::new();
     for credential in cloud_harnesses().flat_map(cloud_credentials) {
@@ -79,7 +53,6 @@ fn cloud_vault_providers() -> Vec<VaultProvider> {
     out
 }
 
-/// `harness`'s credential that `provider` is, if it takes one.
 fn credential_of(harness: HarnessId, provider: VaultProvider) -> Option<&'static CloudCredential> {
     cloud_credentials(harness)
         .iter()
@@ -108,8 +81,6 @@ struct AccountParams {
 #[serde(rename_all = "camelCase")]
 struct StartParams {
     harness: HarnessId,
-    /// The model provider to sign in to, on an agent that signs in per
-    /// provider (Pi: `openai-codex`, `github-copilot`).
     #[serde(default)]
     provider: Option<String>,
 }
@@ -127,7 +98,6 @@ struct LoginParams {
     login_id: String,
 }
 
-/// Answer one account call for Cloud.
 pub(crate) async fn dispatch(
     cloud: CloudClient,
     accounts: AgentAccounts,
@@ -148,8 +118,6 @@ pub(crate) async fn dispatch(
                 .await
                 .map_err(failed)?;
             if let Some(login) = login_stepping_aside(p.harness, provider) {
-                // Machines use the sign-in before a key in the same group:
-                // clear it so the key is what they use.
                 cloud.vault_activate(login, None).await.map_err(failed)?;
             }
             RpcReply::value(&snapshot(&cloud, false).await?)
@@ -169,8 +137,6 @@ pub(crate) async fn dispatch(
             if !cloud.is_available() {
                 return Err(RpcError::Failed(crate::cloud_client::UNAVAILABLE.into()));
             }
-            // Logins are authorized for the logical Cloud device: every
-            // session machine (its child) may draw grants from them.
             let device = cloud
                 .status()
                 .await
@@ -179,8 +145,6 @@ pub(crate) async fn dispatch(
                 .ok_or_else(|| {
                     RpcError::Failed("Turn Cloud on in Settings → Cloud first.".into())
                 })?;
-            // (The new account's models, where its agent can list them as
-            // it signs in: `sign_in_catalog`.)
             let catalog = catalog_publisher(cloud.clone());
             let sink = crate::cloud_client::vault_upload_sink(cloud, vault, vec![device]);
             let start = accounts
@@ -189,7 +153,6 @@ pub(crate) async fn dispatch(
                 .map_err(failed)?;
             RpcReply::value(&start)
         }
-        // The capture flow runs on this engine, so it is driven here too.
         methods::POLL_AGENT_LOGIN => {
             let p: LoginParams = parse_params(params)?;
             RpcReply::value(&accounts.poll_login(&p.login_id).await.map_err(failed)?)
@@ -201,8 +164,6 @@ pub(crate) async fn dispatch(
         }
         methods::COMPLETE_AGENT_LOGIN => {
             let p: CompleteParams = parse_params(params)?;
-            // The upload has happened once this returns; answer with Cloud's
-            // accounts, not this device's.
             accounts
                 .complete_login(&p.login_id, &p.code)
                 .await
@@ -217,7 +178,6 @@ fn not_cloud(harness: HarnessId) -> RpcError {
     RpcError::Failed(format!("{} doesn't run on Cloud", provider_name(harness)))
 }
 
-/// Why `harness` has no Cloud sign-in for `provider`.
 fn no_cloud_sign_in(harness: HarnessId, provider: Option<&str>) -> RpcError {
     if !runs_on_cloud(harness) {
         return not_cloud(harness);
@@ -234,8 +194,6 @@ fn no_cloud_sign_in(harness: HarnessId, provider: Option<&str>) -> RpcError {
     RpcError::Failed(format!("{name} on Cloud can't sign in to {what}."))
 }
 
-/// The sign-in a machine would use before `provider` (a key) on `harness`'s
-/// card — same group — which activating the key clears.
 fn login_stepping_aside(harness: HarnessId, provider: VaultProvider) -> Option<VaultProvider> {
     let login = provider.login_it_replaces()?;
     let key = credential_of(harness, provider)?;
@@ -243,7 +201,6 @@ fn login_stepping_aside(harness: HarnessId, provider: VaultProvider) -> Option<V
     (login_credential.group == key.group).then_some(login)
 }
 
-/// `"{provider}:{slot}"` → the vault provider (one of `harness`'s) and slot.
 fn account_ref(harness: HarnessId, account_id: &str) -> Result<(VaultProvider, &str), RpcError> {
     if !runs_on_cloud(harness) {
         return Err(not_cloud(harness));
@@ -256,8 +213,6 @@ fn account_ref(harness: HarnessId, account_id: &str) -> Result<(VaultProvider, &
     Ok((provider, slot))
 }
 
-/// Cloud's accounts as the Providers page renders a device's: each vault
-/// provider read once (several cards share a vendor's key), concurrently.
 async fn snapshot(
     cloud: &CloudClient,
     force_usage: bool,
@@ -277,13 +232,10 @@ async fn snapshot(
             }
             Err(error) if ORIGINAL_PROVIDERS.contains(&provider) => return Err(failed(error)),
             Err(error) => {
-                // A vault older than this build refuses providers it doesn't
-                // know: those cards show no accounts yet.
                 tracing::warn!(provider = provider.as_str(), %error, "Cloud accounts: provider unreadable");
             }
         }
     }
-    // Usage once per subscription login, however many cards show it.
     let logins: Vec<(VaultProvider, String)> = by_provider
         .iter()
         .filter(|(provider, _)| usage_harness(**provider).is_some())
@@ -312,7 +264,6 @@ async fn snapshot(
     })
 }
 
-/// Whose usage view a provider's logins have (only subscription logins do).
 fn usage_harness(provider: VaultProvider) -> Option<HarnessId> {
     match provider {
         VaultProvider::Claude => Some(HarnessId::ClaudeCode),
@@ -322,9 +273,6 @@ fn usage_harness(provider: VaultProvider) -> Option<HarnessId> {
     }
 }
 
-/// `harness`'s card: the accounts of every credential it runs on, in its
-/// order. In each group only the first credential with an active, working
-/// account is in use — the one a machine would run on.
 fn card(
     harness: HarnessId,
     by_provider: &HashMap<VaultProvider, Vec<VaultAccount>>,
@@ -343,8 +291,6 @@ fn card(
                 harness,
                 credential.vault,
                 account,
-                // In use = what a machine runs on now: a login it can no
-                // longer use isn't, and the key behind it is.
                 account.active && account.status == VaultConnectionStatus::Connected && in_use,
                 usages
                     .get(&(credential.vault, account.slot.clone()))
@@ -381,14 +327,9 @@ fn to_agent_account(
         ),
         None => (Vec::new(), None, None, None),
     };
-    // The vault's `account` is an email for an identified login, else a
-    // label (a Claude login stored without its profile names its plan).
     let label = account.account.as_deref();
     let label_is_email = label.is_some_and(|l| l.contains('@'));
     let vendor = provider.key_vendor();
-    // Only Claude's and Codex's logins name a plan when they carry no email;
-    // any other sign-in's label is who it is (a GitHub login, a key-like
-    // `…abcd`), else the kind of account it is.
     let names_plan = matches!(provider, VaultProvider::Claude | VaultProvider::Codex);
     let display_name = account.display_name.clone().or_else(|| {
         if api_key || names_plan || label_is_email {
@@ -412,7 +353,6 @@ fn to_agent_account(
         plan_label: plan.or_else(|| account.plan.clone()).or_else(|| {
             if api_key {
                 Some(match vendor {
-                    // A card holding several vendors' keys names whose.
                     Some(vendor)
                         if cloud_credentials(harness)
                             .iter()
@@ -452,7 +392,6 @@ fn to_agent_account(
     }
 }
 
-/// What a sign-in of `provider` is, for a row with nothing better to show.
 fn login_name(provider: VaultProvider) -> Option<&'static str> {
     Some(match provider {
         VaultProvider::Grok => "Grok account",
@@ -466,7 +405,6 @@ fn login_name(provider: VaultProvider) -> Option<&'static str> {
     })
 }
 
-/// A stored subscription type as the plan badge reads it (`max` → `Max`).
 fn plan_name(subscription: &str) -> String {
     let mut chars = subscription.chars();
     chars.next().map_or_else(String::new, |first| {
@@ -483,8 +421,6 @@ struct CachedUsage {
     at: Instant,
 }
 
-/// Usage per login, process-wide (slot ids are random per login, so keys
-/// never collide across users).
 fn usage_cache() -> &'static Mutex<HashMap<String, CachedUsage>> {
     static CACHE: OnceLock<Mutex<HashMap<String, CachedUsage>>> = OnceLock::new();
     CACHE.get_or_init(Default::default)
@@ -534,9 +470,6 @@ async fn usage(
                 ..stale(cached.as_ref())
             },
         },
-        // The vault can't ask (ChatGPT turns Cloudflare's servers away):
-        // what a machine's run last reported, else the last good windows
-        // beside the reason.
         Err(error) => match reported_usage(cloud, provider, slot).await {
             Some(reported) => reported,
             None => CachedUsage {
@@ -552,7 +485,6 @@ async fn usage(
     fresh
 }
 
-/// The usage a Cloud machine's run last reported for `provider`'s `slot`.
 async fn reported_usage(cloud: &CloudClient, provider: VaultProvider, slot: &str) -> Option<CachedUsage> {
     let reports = cloud.reported_usage().await.ok()?;
     reported_for(&reports, provider, slot)
@@ -589,8 +521,6 @@ fn stale(previous: Option<&CachedUsage>) -> CachedUsage {
     }
 }
 
-/// The harnesses Cloud can run now: an active account (login or key) that
-/// still works. `None` when the vault can't be read.
 pub(crate) async fn ready_harnesses(cloud: &CloudClient) -> Option<Vec<HarnessId>> {
     let vault = cloud.vault_status().await.ok().filter(|v| v.available)?;
     Some(ready_from(&vault))
@@ -601,7 +531,6 @@ fn ready_from(vault: &zeron_proto::VaultStatus) -> Vec<HarnessId> {
         vault.connections.iter().any(|c| {
             c.provider == provider
                 && c.status == VaultConnectionStatus::Connected
-                // An older vault holds one account and no `hasActive`.
                 && (c.has_active || c.accounts == 0)
         })
     };
@@ -610,10 +539,6 @@ fn ready_from(vault: &zeron_proto::VaultStatus) -> Vec<HarnessId> {
         .collect()
 }
 
-/// Where a Cloud sign-in's discovered models go
-/// (`crate::sign_in_catalog`): kept on the edge as the catalog of the
-/// accounts Cloud runs that agent on now, the new one among them (a new
-/// sign-in becomes the active account).
 pub(crate) fn catalog_publisher(cloud: CloudClient) -> crate::sign_in_catalog::CatalogPublisher {
     std::sync::Arc::new(move |harness, models| {
         let cloud = cloud.clone();
@@ -630,14 +555,6 @@ pub(crate) fn catalog_publisher(cloud: CloudClient) -> crate::sign_in_catalog::C
     })
 }
 
-/// The accounts a Cloud machine runs `harness` on now, as its credential
-/// broker picks them: in each of the agent's groups (`cloud_credentials`), the
-/// first login or key whose active account works, named `provider@slot`,
-/// sorted and `,`-joined as a machine names a catalog's
-/// (`crate::credentials::credential_accounts`). `None` with none, or while
-/// the vault can't be read.
-/// Read again at most this often: the picker asks once per agent each time
-/// it lists Cloud's models, and each asks every provider the agent reaches.
 const ACTIVE_ACCOUNTS_TTL: Duration = Duration::from_secs(15);
 
 fn active_accounts_cache() -> &'static Mutex<HashMap<HarnessId, (Instant, Option<String>)>> {
@@ -645,8 +562,6 @@ fn active_accounts_cache() -> &'static Mutex<HashMap<HarnessId, (Instant, Option
     CACHE.get_or_init(Default::default)
 }
 
-/// Read the active accounts afresh next time: Cloud's accounts changed (or
-/// may have, any call about them).
 pub(crate) fn forget_active_accounts() {
     active_accounts_cache().lock().unwrap_or_else(PoisonError::into_inner).clear();
 }
@@ -670,7 +585,6 @@ pub(crate) async fn active_accounts(cloud: &CloudClient, harness: HarnessId) -> 
     .await;
     let mut by_provider = HashMap::new();
     for (provider, accounts) in listed {
-        // (Unreadable: not kept, asked again next time.)
         by_provider.insert(provider, accounts.ok()?);
     }
     let accounts = accounts_key(harness, &by_provider);
@@ -705,7 +619,6 @@ fn accounts_key(
     (!accounts.is_empty()).then(|| accounts.join(","))
 }
 
-/// Whether `target` is Cloud as the Providers page addresses it.
 pub(crate) fn is_cloud_accounts_target(target: &str) -> bool {
     target == CLOUD_ACCOUNTS_DEVICE
 }
@@ -739,9 +652,6 @@ mod tests {
         }
     }
 
-    /// The accounts a machine would run an agent on, as a catalog names
-    /// them: a group's first login or key with a working active account (a
-    /// key behind a working login isn't used), every group's, sorted.
     #[test]
     fn active_accounts_are_the_ones_a_machine_runs_on() {
         let by = |entries: &[(VaultProvider, VaultAccount)]| {
@@ -766,7 +676,6 @@ mod tests {
             "a login that no longer works gives way to the key"
         );
         assert_eq!(accounts_key(HarnessId::Grok, &by(&[(VaultProvider::Grok, vault("g2", "oauth", false))])), None);
-        // Pi: one per provider it reaches, sorted as a machine sorts them.
         let pi = accounts_key(
             HarnessId::Pi,
             &by(&[(VaultProvider::Codex, vault("c1", "oauth", true)), (VaultProvider::Claude, vault("a1", "oauth", true)), (VaultProvider::OpenrouterKey, vault("o1", "api-key", true))]),
@@ -779,7 +688,6 @@ mod tests {
         );
     }
 
-    /// A machine's reported usage stands in for the vault's, by account.
     #[test]
     fn reported_usage_is_the_accounts_own() {
         let reports: HashMap<String, crate::cloud_client::ReportedUsage> = serde_json::from_value(serde_json::json!({
@@ -831,7 +739,6 @@ mod tests {
             ])),
             vec![HarnessId::Muse]
         );
-        // One vendor key readies every agent that takes it.
         assert_eq!(
             ready_from(&vault(vec![connection(
                 VaultProvider::AnthropicKey,
@@ -874,7 +781,6 @@ mod tests {
             account_ref(HarnessId::Pi, "codex:a1").unwrap(),
             (VaultProvider::Codex, "a1")
         );
-        // Pi's Claude is the Claude sign-in Claude Code runs on.
         assert_eq!(
             account_ref(HarnessId::Pi, "claude:a1").unwrap(),
             (VaultProvider::Claude, "a1")
@@ -897,7 +803,6 @@ mod tests {
             login_stepping_aside(HarnessId::Grok, VaultProvider::XaiKey),
             Some(VaultProvider::Grok)
         );
-        // Pi uses its ChatGPT sign-in and an OpenAI key side by side.
         assert_eq!(
             login_stepping_aside(HarnessId::Pi, VaultProvider::OpenaiKey),
             None
@@ -906,7 +811,6 @@ mod tests {
             login_stepping_aside(HarnessId::Fx, VaultProvider::AnthropicKey),
             None
         );
-        // Where a sign-in and a key fill one group, the key steps it aside.
         assert_eq!(
             login_stepping_aside(HarnessId::Antigravity, VaultProvider::GeminiKey),
             Some(VaultProvider::Antigravity)
@@ -971,7 +875,6 @@ mod tests {
         assert!(google.active);
         let meta = &card(HarnessId::Muse, &by, &usages)[0];
         assert_eq!(meta.display_name.as_deref(), Some("Meta account"));
-        // Pi's Anthropic group: the Claude sign-in Claude Code runs on.
         let pi = card(HarnessId::Pi, &by, &usages);
         assert!(pi.iter().any(|a| a.id == "claude:a1"
             && a.provider.as_deref() == Some("anthropic")
@@ -988,7 +891,6 @@ mod tests {
             vec![vault("r1", "api-key", true)],
         );
         let usages = HashMap::new();
-        // Codex: one group, the sign-in before the key.
         let codex = card(HarnessId::Codex, &by, &usages);
         let active: Vec<_> = codex
             .iter()
@@ -997,7 +899,6 @@ mod tests {
             .collect();
         assert_eq!(active, ["codex:c1"]);
         assert!(codex.iter().all(|a| a.provider.is_none()));
-        // Pi: its groups apart, each with its own in use.
         let pi = card(HarnessId::Pi, &by, &usages);
         let groups: Vec<_> = pi
             .iter()
@@ -1011,13 +912,11 @@ mod tests {
                 ("openrouter-key:r1", Some("openrouter"), true),
             ]
         );
-        // A key on a card of several vendors names its vendor.
         assert_eq!(
             pi[2].plan_label.as_deref(),
             Some("OpenRouter API key …abcd")
         );
         assert_eq!(codex[1].plan_label.as_deref(), Some("API key …abcd"));
-        // A broken sign-in doesn't hold the group: the key is in use.
         by.get_mut(&VaultProvider::Codex).unwrap()[0].status =
             VaultConnectionStatus::NeedsReconnect;
         let codex = card(HarnessId::Codex, &by, &usages);
@@ -1053,7 +952,6 @@ mod tests {
         );
         assert_eq!(key.email, None);
         assert_eq!(key.auth_kind, Some(AgentAuthKind::ApiKey));
-        // A Claude login stored without its profile: its label is the plan.
         let mut bare = vault("a3", "oauth", true);
         bare.email = None;
         bare.plan = None;

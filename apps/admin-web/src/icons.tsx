@@ -25,9 +25,6 @@ function Svg(props: IconProps & { children: JSX.Element; viewBox?: string }) {
   );
 }
 
-/**
- * Zeron's authentic 12-cell 5×3 mark (same geometry as apps/landing/src/components/ui/Mark.astro).
- */
 const ZERON_MARK_CELLS: readonly [number, number][] = [
   [0, 0], [1, 0], [2, 0], [4, 0],
   [0, 1], [1, 1], [3, 1], [4, 1],

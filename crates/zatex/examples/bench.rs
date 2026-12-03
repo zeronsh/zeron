@@ -1,7 +1,3 @@
-//! Warm layout throughput and output size over a typical formula set.
-//!
-//! cargo run --release -p zatex --example bench
-
 use std::time::Instant;
 
 use zatex::{Item, MathFont, Options, layout};
@@ -27,7 +23,6 @@ fn main() {
             display,
             ..Options::inline(16.0)
         };
-        // Warm the glyph metric cache.
         for src in FORMULAS {
             layout(src, &font, &opts).unwrap();
         }

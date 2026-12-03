@@ -1,10 +1,3 @@
--- Pictures in Markdown as ui.markdown places them (zgx 97859035): a picture
--- on a line of its own is a block, splitting its paragraph; one among words
--- is a run `{ x = alt, img = src }`; no empty paragraph is left behind. And
--- ds/markdown_find parses as ds/markdown draws: pictures that follow one
--- another are one `pics` block, so a find's block numbers agree. On
--- ui/markdown_pictures_fixture.luau.
-
 local function shapes(): { [string]: any }
 	local app = mount("markdown_pictures_fixture.luau")
 	app:frames(2)

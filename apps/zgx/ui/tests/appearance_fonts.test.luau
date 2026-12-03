@@ -1,9 +1,3 @@
--- Settings → Appearance's fonts: the interface's and code's, each picked
--- from this computer's (src/fonts.rs, the stub's four here) by a search,
--- code's listing monospaced ones alone; a pick is the window's font token at
--- once, kept across launches, and Default gives the theme's own back.
--- Settings on the shell in ui/shell_fixture.luau.
-
 local PAGE = "#settings-page"
 local NAV = "#settings-nav"
 
@@ -19,7 +13,6 @@ local function appearance(): any
 	return app
 end
 
--- The window's font tokens as overridden now (nil: the theme's own).
 local function fonts(app: any): (string?, string?)
 	app:command("settings_stub.read_theme")
 	app:frames(2)
@@ -28,7 +21,6 @@ local function fonts(app: any): (string?, string?)
 end
 
 local function open(app: any, picker: string)
-	-- (Below the page's fold: scrolled to first.)
 	app:scroll(PAGE, 200)
 	app:frames(10)
 	app:click(`{PAGE} >> role:button "{picker}"`)
@@ -39,17 +31,14 @@ test("Appearance: an interface font picked from this computer's is the window's 
 	local app = appearance()
 	expect(app:has(`{PAGE} >> "Interface font"`)).to_be(true)
 	expect(app:has(`{PAGE} >> "Code font"`)).to_be(true)
-	-- The theme's own until one is picked.
 	local sans, mono = fonts(app)
 	expect(sans).to_be(nil)
 	expect(mono).to_be(nil)
 	open(app, "Interface font")
 	expect(app:has('role:dialog >> "Default (Geist)"')).to_be(true)
-	-- Every family, proportional and monospaced alike.
 	for _, family in { "Fira Code", "Inter", "JetBrains Mono", "Noto Serif" } do
 		expect(app:has(`role:dialog >> "{family}"`)).to_be(true)
 	end
-	-- Searched by name.
 	app:type('role:textbox "Search fonts"', "int")
 	app:frames(20)
 	expect(app:has('role:dialog >> "Inter"')).to_be(true)
@@ -57,14 +46,11 @@ test("Appearance: an interface font picked from this computer's is the window's 
 	app:click('role:dialog >> "Inter"')
 	app:frames(20)
 	sans, mono = fonts(app)
-	-- (Quoted: read as a family's name whatever it looks like.)
 	expect(sans).to_be('"Inter"')
 	expect(mono).to_be(nil)
 	expect(app:state("interface_font")).to_be("Inter")
-	-- (The trigger's name rolls over to it.)
 	app:frames(40)
 	expect(app:has(`{PAGE} >> role:button "Interface font" >> "Inter"`)).to_be(true)
-	-- The next launch wears it from the start.
 	local again = appearance()
 	sans, mono = fonts(again)
 	expect(sans).to_be('"Inter"')
@@ -86,7 +72,6 @@ test("Appearance: the code font lists monospaced fonts alone and sets code's tok
 	expect(sans).to_be(nil)
 	expect(mono).to_be('"JetBrains Mono"')
 	expect(app:state("code_font")).to_be("JetBrains Mono")
-	-- Kept for the next launch.
 	local again = appearance()
 	sans, mono = fonts(again)
 	expect(mono).to_be('"JetBrains Mono"')

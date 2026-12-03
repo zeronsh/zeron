@@ -1,14 +1,7 @@
--- A project's default tile is its repository's: two copies of one, on any
--- devices, get the same hue and look for artwork in the same order; a
--- `local:` repository and a plain folder keep to their own. Pure
--- (screens/shell/project_default.luau); the tile drawn is tested below on the
--- shell in ui/shell_fixture.luau.
-
 local default = require("../screens/shell/project_default")
 
 local HUES = { violet = true, blue = true, emerald = true, sky = true, amber = true, rose = true, lime = true, teal = true, orange = true, indigo = true, pink = true, cyan = true }
 
--- Copies whose own ids give different hues: else the test proves nothing.
 local function apart(): (string, string)
 	for i = 1, 100 do
 		local a, b = `laptop-{i}`, `desk-{i}`
@@ -65,7 +58,6 @@ test("project default: artwork is looked for in the repository's copies, oldest 
 	expect(ids(default.copies({ id = "f" }, all))).to_be("f")
 end)
 
--- The colour its editor ticks as its own, opened on a copy.
 local DIALOG = `role:dialog "Edit project"`
 local function own_colour(app: any, command: string): string?
 	app:command(command)
@@ -87,7 +79,6 @@ test("project default: both copies of a repository wear the same colour by defau
 	app:resize(1200, 900)
 	app:frames(30)
 	app:command("atlas_cloned_on_box")
-	-- (Its dialog placed, as the sidebar does once an editor is first opened.)
 	app:set_state("screens/shell/sidebar.luau::shell_project_editor_used", true)
 	app:frames(20)
 	local here = own_colour(app, "fixture.edit_project_atlas")

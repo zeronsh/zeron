@@ -56,25 +56,17 @@ import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.sin
 
-/** Where the call's audio plays right now. */
 enum class VoiceRoute { Speaker, Earpiece, External }
 
-/** One immutable picture of the voice call, for Compose and the notification. */
 data class VoiceSnapshot(
-    /** A call is placed (or the scripted preview runs). */
     val live: Boolean = false,
     val state: VoiceCallState? = null,
-    /** Why the last call ended on its own; cleared by the next start. */
     val endReason: VoiceEndReason? = null,
     val muted: Boolean = false,
     val hostName: String = "",
-    /** `SystemClock.elapsedRealtime()` when the call went live. */
     val activeSince: Long? = null,
-    /** Wall clock of the same moment (the notification's chronometer). */
     val activeSinceWall: Long? = null,
-    /** Styles the last host offered. */
     val styles: List<String> = emptyList(),
-    /** Loudspeaker while in hand (the default); off plays the earpiece. */
     val speakerOn: Boolean = true,
     val route: VoiceRoute = VoiceRoute.Speaker,
     val previewing: Boolean = false,
@@ -84,7 +76,6 @@ data class VoiceSnapshot(
     val awaitingInput: Boolean get() = state?.work == VoiceCallWork.AWAITING_INPUT
     val chatId: String? get() = state?.chatId
 
-    /** `m:ss`, or `h:mm:ss` past the hour (desktop `format_elapsed`). */
     fun elapsedText(now: Long = SystemClock.elapsedRealtime()): String? {
         val since = activeSince ?: return null
         val seconds = max(0L, (now - since) / 1000)
@@ -94,7 +85,6 @@ data class VoiceSnapshot(
         return if (h > 0) String.format(Locale.US, "%d:%02d:%02d", h, m, s) else String.format(Locale.US, "%d:%02d", m, s)
     }
 
-    /** One line for what the call is doing now. */
     val statusText: String
         get() {
             val state = state ?: return if (live) "Calling $hostName…" else "Codex voice"
@@ -113,20 +103,10 @@ data class VoiceSnapshot(
         VoiceController.message(reason, hostName.ifEmpty { "the selected device" })
 }
 
-/** A call that failed while the stage wasn't showing: a snackbar explains it. */
 data class VoiceNotice(val reason: VoiceEndReason, val message: String) {
     val action: String get() = if (reason == VoiceEndReason.MICROPHONE_DENIED) "Settings" else "Retry"
 }
 
-/**
- * The app-wide voice orchestrator call (iOS `RemoteVoiceController`). Audio
- * runs on this phone; Codex, its credentials and the orchestrator chat run on
- * a registered execution host (any device advertising [capability]). One call
- * at a time, no automatic reconnect: a dropped call explains itself and waits
- * for a tap.
- *
- * Main-thread only. Owned by `AppModel` (`val voice by lazy { VoiceController(app, client, workspace) }`).
- */
 class VoiceController(
     context: Context,
     private val client: StateFlow<CoreClient?>,
@@ -136,17 +116,14 @@ class VoiceController(
         private const val TAG = "ZeronVoice"
         val capability: String by lazy { voiceHostCapability() }
 
-        /** Intent action (the call notification's tap) that opens the stage. */
         const val ACTION_OPEN_STAGE = "sh.zeron.android.voice.OPEN_STAGE"
 
-        /** The live controller, for the call service and its notification actions. */
         @Volatile
         var current: WeakReference<VoiceController>? = null
             private set
 
         fun compatible(device: DeviceView): Boolean = device.isExecutionHost && capability in device.capabilities
 
-        /** Whether [intent] asks to return to the call (notification tap, `zeron://voice`). */
         fun opensStage(intent: Intent?): Boolean {
             intent ?: return false
             if (intent.action == ACTION_OPEN_STAGE) return true
@@ -165,7 +142,6 @@ class VoiceController(
             VoiceEndReason.CONNECTION_LOST -> "The call dropped. Start a new one to reconnect."
         }
 
-        /** "alloy" → "Alloy"; null is the host's default. */
         fun styleLabel(style: String?): String =
             style?.replaceFirstChar { it.titlecase(Locale.getDefault()) } ?: "Codex default"
     }
@@ -183,7 +159,6 @@ class VoiceController(
     private var stageViews = 0
     private var proximity: Proximity? = null
 
-    /** Development override (`--ez remote-voice true`): offer voice before any host advertises it. */
     var forced: Boolean = false
         set(value) {
             field = value
@@ -195,59 +170,40 @@ class VoiceController(
     val snapshot: StateFlow<VoiceSnapshot> = _snapshot.asStateFlow()
     val live: Boolean get() = _snapshot.value.live
 
-    /** Registered devices, refreshed with the workspace. */
     val devices: StateFlow<List<DeviceView>> = workspace
         .map { it?.devices.orEmpty() }
         .stateIn(scope, SharingStarted.Eagerly, workspace.value?.devices.orEmpty())
 
     private val _selectedHost = MutableStateFlow<String?>(null)
-    /** The remembered host (per user and organization). */
     val selectedHost: StateFlow<String?> = _selectedHost.asStateFlow()
     private val _selectedStyle = MutableStateFlow<String?>(null)
-    /** The remembered voice style; null is the host's default. */
     val selectedStyle: StateFlow<String?> = _selectedStyle.asStateFlow()
 
     private val _notice = MutableStateFlow<VoiceNotice?>(null)
     val notice: StateFlow<VoiceNotice?> = _notice.asStateFlow()
 
     private val _stageRequests = Channel<Unit>(Channel.CONFLATED)
-    /**
-     * Navigate to the call stage (a notification tap, a snackbar Retry, the
-     * `voice-stage` launch flag). Held until the navigation host collects it.
-     */
     val stageRequests: Flow<Unit> = _stageRequests.receiveAsFlow()
 
     private val _permissionRequest = MutableStateFlow<CompletableDeferred<Boolean>?>(null)
-    /** A pending microphone prompt for [VoiceHost] to show. */
     val permissionRequest: StateFlow<CompletableDeferred<Boolean>?> = _permissionRequest.asStateFlow()
 
     init {
         current = WeakReference(this)
-        // Remembered host and style belong to one user in one organization.
         scope.launch { client.collect { loadPreferences() } }
     }
-
-    // ── Hosts and preferences ──────────────────────────────────────────────
 
     private fun allDevices(): List<DeviceView> =
         runCatching { client.value?.devices() }.getOrNull() ?: devices.value
 
-    /**
-     * Registered hosts that can take a call right now. The [forced] dev
-     * override also offers execution hosts that don't advertise voice yet.
-     */
     fun hosts(): List<DeviceView> = allDevices().filter { it.online && callable(it) }
 
-    /** [compatible], or any execution host under the [forced] dev override. */
     fun callable(device: DeviceView): Boolean = compatible(device) || (forced && device.isExecutionHost)
 
-    /** Voice controls appear once any registered host can run them. */
     val available: Boolean get() = forced || _snapshot.value.previewing || allDevices().any(::compatible)
 
-    /** [available] against a collected device list, so composables recompose with it. */
     fun availableAmong(devices: List<DeviceView>): Boolean = forced || _snapshot.value.previewing || devices.any(::compatible)
 
-    /** The host a plain tap calls: the chosen one, or the only one online. */
     fun startHost(): DeviceView? {
         val hosts = hosts()
         _selectedHost.value?.let { id -> hosts.firstOrNull { it.id == id }?.let { return it } }
@@ -268,7 +224,6 @@ class VoiceController(
         _selectedStyle.value = prefs.getString("$key.style", null)
     }
 
-    /** Remember the host for the next call (not while one runs). */
     fun selectHost(id: String?) {
         if (live) return
         prefs.edit().putString("$preferenceKey.host", id).apply()
@@ -280,18 +235,8 @@ class VoiceController(
         _selectedStyle.value = style
     }
 
-    // ── Call ───────────────────────────────────────────────────────────────
-
-    /**
-     * Opens the live call, or starts one on the default host. False when there
-     * is no host to call; the caller offers the picker (iOS `openVoice`).
-     */
     fun open(): Boolean = live || start()
 
-    /**
-     * Calls [host] (remembered for next time) or the default host. False when
-     * there is no host to call; the caller offers the picker.
-     */
     fun start(host: DeviceView? = null): Boolean {
         if (live) return false
         val client = client.value ?: return false
@@ -322,7 +267,6 @@ class VoiceController(
             route = if (previous.speakerOn) VoiceRoute.Speaker else VoiceRoute.Earpiece,
         )
         haptic(VibrationEffect.EFFECT_CLICK)
-        // The call sounds as it is placed, well before the microphone opens.
         sounds.play(CallSounds.Sound.Start)
         return true
     }
@@ -337,7 +281,6 @@ class VoiceController(
         VoiceCallService.refresh(context)
     }
 
-    /** Loudspeaker ↔ earpiece. A headset or car always wins while connected. */
     fun toggleSpeaker() {
         val on = !_snapshot.value.speakerOn
         media?.setSpeaker(on)
@@ -346,7 +289,6 @@ class VoiceController(
         }
     }
 
-    /** The user hangs up. Local capture stops before any remote control. */
     fun stop() {
         if (!live) return
         haptic(VibrationEffect.EFFECT_HEAVY_CLICK)
@@ -362,7 +304,6 @@ class VoiceController(
         _notice.value = null
     }
 
-    /** The snackbar's action: open Settings for the microphone, or call again. */
     fun noticeAction(openSettings: () -> Unit) {
         val notice = _notice.value ?: return
         _notice.value = null
@@ -373,10 +314,8 @@ class VoiceController(
         _stageRequests.trySend(Unit)
     }
 
-    /** The stage reports itself so failures explain themselves there, not in a snackbar. */
     internal fun stageShown(shown: Boolean) {
         stageViews = max(0, stageViews + if (shown) 1 else -1)
-        // A call that failed while the stage was still on its way: the stage explains it.
         val notice = _notice.value
         if (shown && notice != null && !live) {
             _notice.value = null
@@ -388,14 +327,12 @@ class VoiceController(
         stopPreview()
         generation++
         val s = _snapshot.value
-        // A hang-up or a connected call ending sounds; a failure to connect only explains itself.
         val sounds = call != null && (s.activeSince != null || reason == null)
         media?.close()
         call?.let { c ->
             runCatching { c.stop() }
             runCatching { c.close() }
         }
-        // After close: the call's audio no longer holds the communication mode.
         if (sounds) this.sounds.play(CallSounds.Sound.End)
         call = null
         media = null
@@ -404,7 +341,6 @@ class VoiceController(
         var shown = reason
         if (reason != null) {
             haptic(VibrationEffect.EFFECT_DOUBLE_CLICK)
-            // The stage explains a failure itself; elsewhere a snackbar does.
             if (stageViews == 0) {
                 _notice.value = VoiceNotice(reason, s.message(reason))
                 shown = null
@@ -439,21 +375,14 @@ class VoiceController(
         finish(reason)
     }
 
-    // ── Microphone permission ──────────────────────────────────────────────
-
     fun hasMicrophone(): Boolean =
         ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
 
-    /**
-     * Asks for the microphone through [VoiceHost] (the call's Prepare step,
-     * like iOS asking inside the call). False when denied or nobody can ask.
-     */
     internal suspend fun requestMicrophone(): Boolean {
         if (hasMicrophone()) return true
         val request = CompletableDeferred<Boolean>()
         _permissionRequest.value?.complete(false)
         _permissionRequest.value = request
-        // The core gives a media step 30 s; answer before it gives up.
         val granted = withTimeoutOrNull(28_000) { request.await() } ?: false
         if (_permissionRequest.value === request) _permissionRequest.value = null
         return granted && hasMicrophone()
@@ -464,12 +393,6 @@ class VoiceController(
         _permissionRequest.value = null
     }
 
-    // ── Proximity ──────────────────────────────────────────────────────────
-
-    /**
-     * Held to the ear the screen goes dark and audio moves to the earpiece; in
-     * hand it plays on the loudspeaker. No-op on devices without a sensor.
-     */
     private fun setProximityMonitoring(on: Boolean) {
         if (on && proximity == null && !_snapshot.value.previewing) {
             proximity = Proximity(context) { near -> media?.setNearEar(near) }.also { it.start() }
@@ -491,16 +414,8 @@ class VoiceController(
         }
     }
 
-    // ── Preview ────────────────────────────────────────────────────────────
-
     private var previewTick: Runnable? = null
 
-    /**
-     * `--ez voice-preview true`: a scripted call for screenshots and UI work —
-     * the orb walks through listening, speaking, working and awaiting input
-     * with synthetic levels. No audio, host or relay is involved. Debuggable
-     * builds only.
-     */
     fun preview(): Boolean {
         if (!debuggable || live) return false
         val script = listOf(
@@ -528,7 +443,6 @@ class VoiceController(
                 val turn = (step / 40) % script.size
                 val t = script[turn]
                 val wave = abs(sin(step / 2.3)).toFloat()
-                // Words stream in, about three per second, like a live partial.
                 val words = t.caption.split(" ")
                 val streamed = words.take(1 + (step % 40) / 3).joinToString(" ")
                 val muted = _snapshot.value.muted
@@ -553,17 +467,10 @@ class VoiceController(
         }
         previewTick = tick
         tick.run()
-        // The call notification too, once the microphone is granted (a microphone service needs it).
         if (hasMicrophone()) VoiceCallService.start(context)
         return true
     }
 
-    /**
-     * Debug (`--ez voice-selftest true`): runs this phone's half of a call
-     * without a host — the microphone prompt, the WebRTC factory, the peer,
-     * its audio track and `oai-events` channel, and a gathered offer — then
-     * closes it and logs the outcome under the `ZeronVoice` tag.
-     */
     fun selfTest() {
         if (!debuggable || live) return
         scope.launch {
@@ -593,7 +500,6 @@ class VoiceController(
 
     private data class PreviewTurn(val orb: VoiceOrb, val work: VoiceCallWork, val caption: String, val speaker: VoiceSpeaker?)
 
-    /** Core callbacks arrive on Rust threads; hop to the main thread. */
     private class Bridge(controller: VoiceController, private val generation: Long) : VoiceSessionListener {
         private val controller = WeakReference(controller)
         private val main = Handler(Looper.getMainLooper())
@@ -607,10 +513,6 @@ class VoiceController(
     }
 }
 
-/**
- * The call's two sounds. They play as call signalling beside the call's own
- * audio and stay quiet when the ringer is silenced, like the phone's.
- */
 internal class CallSounds(private val context: Context) {
     enum class Sound { Start, End }
 
@@ -649,10 +551,6 @@ internal class CallSounds(private val context: Context) {
     }
 }
 
-/**
- * The proximity sensor and its screen-off wake lock, like a phone call: at
- * the ear the display sleeps and [onChange] moves audio to the earpiece.
- */
 private class Proximity(context: Context, private val onChange: (Boolean) -> Unit) : SensorEventListener {
     private val sensors = context.getSystemService(SensorManager::class.java)
     private val sensor = sensors?.getDefaultSensor(Sensor.TYPE_PROXIMITY)

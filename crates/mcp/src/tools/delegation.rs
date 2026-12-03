@@ -1,9 +1,3 @@
-//! Background delegation, for an agent whose host has it on
-//! ([`Delegation`]): its subagent chats are recorded as tasks
-//! (`RegisterDelegatedTask`) that wake it when they settle, so nothing here
-//! blocks unless it asks to. It works with its own children; another chat only
-//! when it says the person asked, or that nothing else will do.
-
 use serde::Deserialize;
 use serde_json::{Value, json};
 use zeron_proto::{AccessMode, Chat, ChildKind, DelegatedStatus, DelegatedTask, DelegatedTaskView, DelegationMode};
@@ -22,7 +16,6 @@ pub(super) enum Mode {
     Wait,
 }
 
-/// When results wake the parent, as an agent says it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub(super) enum Wake {
@@ -50,7 +43,6 @@ pub(super) struct CancelTaskArgs {
     task: String,
 }
 
-/// A task this call started.
 pub(super) struct Started {
     task_id: String,
 }
@@ -67,9 +59,6 @@ impl Started {
     }
 }
 
-/// The broadest of `modes` no wider than `ceiling`. The ceiling itself when
-/// nothing is (or an older engine lists none): the caller then says what it
-/// can't run.
 pub(super) fn inherited_access(ceiling: AccessMode, modes: &[AccessMode]) -> AccessMode {
     if ceiling.is_full_access() {
         return ceiling;
@@ -91,7 +80,6 @@ const WAIT_FOR_TURN: &str = "Block until a chat's turn settles: completed, await
 
 const WAIT_ON_BACKGROUND: &str = "Say that you'll wait on background commands your own tools started (a test run, a build), so this chat reads as waiting after your turn ends, until they end and you're woken. Pass the ids your tools gave them. Never for a dev server or a file watcher. Not for chats you delegated to: their tasks are waited on already, and their task ids aren't taken here. `waiting: false` takes a mark back.";
 
-/// The catalog as an agent of `delegation` is offered it.
 pub(super) fn adapt(tools: &mut Vec<ToolDef>, delegation: Delegation) {
     if delegation == Delegation::Off {
         return;
@@ -153,7 +141,6 @@ impl Tools {
         self.zeron.origin().chat_id.as_deref()
     }
 
-    /// Whether `chat` is a child this agent delegates to in the background.
     pub(super) fn is_delegate(&self, chat: &Chat) -> bool {
         self.delegation() == Delegation::Parent
             && chat.parent_chat_id.is_some()
@@ -161,8 +148,6 @@ impl Tools {
             && chat.child_kind == Some(ChildKind::Subagent)
     }
 
-    /// An agent works with its children. Another
-    /// chat is somebody else's to run: only when it says why it must.
     pub(super) async fn ensure_within_reach(&self, chat: &Chat, peer: bool) -> anyhow::Result<()> {
         if peer || self.delegation() == Delegation::Off {
             return Ok(());
@@ -173,8 +158,6 @@ impl Tools {
         if chat.id == origin || chat.parent_chat_id.as_deref() == Some(origin) {
             return Ok(());
         }
-        // What a child came to reaches its parent by itself; a message says
-        // it again, in the middle of whatever the parent is doing.
         if self.delegation() == Delegation::Child
             && self
                 .zeron
@@ -194,8 +177,6 @@ impl Tools {
         )
     }
 
-    /// Record a message about to be sent to a child, so its turn's end comes
-    /// back here. `None` for a chat that isn't one.
     pub(super) async fn delegate(
         &self,
         chat: &Chat,
@@ -225,9 +206,6 @@ impl Tools {
         Ok(Some(Started { task_id: task.task_id }))
     }
 
-    /// Which chat request `index` of this call became, for the row of it in
-    /// the caller's transcript. Never the call's failure: an engine from
-    /// before this doesn't know the method, and the row just says less.
     pub(super) async fn note_handed(&self, index: usize, chat: &str, title: Option<&str>, message: bool) {
         let Some(origin) = self.origin_chat() else { return };
         if let Err(error) = self
@@ -256,7 +234,6 @@ impl Tools {
         Ok(reply["ok"] == true)
     }
 
-    /// A message that didn't go leaves no task behind.
     pub(super) async fn sent_or_discard(
         &self,
         task: Option<&Started>,
@@ -270,8 +247,6 @@ impl Tools {
         sent
     }
 
-    /// How a blocking call ended: the result it returns is the parent's
-    /// already; one it gave up on comes as any background task's does.
     pub(super) async fn after_wait(&self, task: &Started, turn: Option<&Value>, result: &mut Value) {
         let updated = match turn.and_then(settled) {
             Some(status) => self.update_task(&task.task_id, "acknowledge", Some(status)).await,
@@ -287,7 +262,6 @@ impl Tools {
         }
     }
 
-    /// `wait_for_turn` returned a child's result: it isn't sent again.
     pub(super) async fn acknowledge_turn(&self, chat: &Chat, turn: &Value) {
         let Some(status) = settled(turn).filter(|_| self.is_delegate(chat)) else {
             return;
@@ -346,7 +320,6 @@ impl Tools {
     }
 }
 
-/// How a waited-for turn ended; `None` while it hasn't.
 fn settled(turn: &Value) -> Option<DelegatedStatus> {
     match turn["outcome"].as_str()? {
         "completed" => Some(DelegatedStatus::Completed),
@@ -367,7 +340,6 @@ mod tests {
         assert_eq!(inherited_access(Auto, &[Supervised, AutoAcceptEdits, FullAccess]), AutoAcceptEdits);
         assert_eq!(inherited_access(Auto, &[Supervised, Auto, FullAccess]), Auto);
         assert_eq!(inherited_access(AutoAcceptEdits, &[Supervised, FullAccess]), Supervised);
-        // Nothing it has is narrow enough: never widened (the caller refuses).
         assert_eq!(inherited_access(Supervised, &[FullAccess]), Supervised);
         assert_eq!(inherited_access(Supervised, &[]), Supervised);
     }

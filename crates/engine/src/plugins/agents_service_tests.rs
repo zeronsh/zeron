@@ -1,9 +1,3 @@
-//! Plugins' agent controls through the plugins module: a headless service
-//! reacting to an event with no window open, the engine refusing what a
-//! plugin wasn't allowed here, your own plugins still asked for the
-//! controls, windows told over their channel, and another device's calls
-//! decided by this device's grants.
-
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
@@ -70,7 +64,6 @@ async fn call(plugins: &Plugins, method: &str, params: serde_json::Value) -> ser
     }
 }
 
-/// Plugin `svc`, signed as yours, asking for `permissions`.
 async fn write(plugins: &Plugins, permissions: &[&str], service: Option<&str>) {
     let dir = plugins.plugins_dir().join("svc");
     std::fs::create_dir_all(&dir).unwrap();
@@ -127,8 +120,6 @@ const ALL: &[&str] = &["service", "usage.read", "accounts.read", "accounts.switc
 
 #[test]
 fn agents_your_own_plugin_is_still_asked_for_the_controls() {
-    // What installing your own plugin grants without asking
-    // (`inside_sandbox`, lifecycle.rs): the reads, never the controls.
     let manifest = manifest::Manifest::from_value(json!({
         "id": "svc", "name": "Svc", "version": "1.0.0", "entry": "init.luau",
         "permissions": ["ui.add", "usage.read", "accounts.read", "models.read", "accounts.switch", "models.set"],
@@ -137,7 +128,6 @@ fn agents_your_own_plugin_is_still_asked_for_the_controls() {
     assert_eq!(manifest.problem(), None);
     let granted = capability::inside_sandbox(&capability::record(&manifest));
     assert_eq!(granted["permissions"], json!(["accounts.read", "models.read", "ui.add", "usage.read"]));
-    // And a control added in an update asks again.
     let before = capability::record(
         &manifest::Manifest::from_value(json!({
             "id": "svc", "name": "Svc", "version": "1.0.0", "entry": "init.luau", "permissions": ["usage.read"],
@@ -160,7 +150,6 @@ async fn agents_a_plugin_waiting_to_be_allowed_gets_nothing() {
 #[tokio::test]
 async fn agents_a_service_reads_usage_and_is_refused_what_it_was_not_allowed() {
     let f = fixture();
-    // Asks for usage only: switching and models are refused by the engine.
     write(&f.plugins, &["service", "usage.read"], Some(ROTATE)).await;
     allow(&f.plugins).await;
     let usage = ask(&f.plugins, "usage", json!({})).await;
@@ -182,19 +171,15 @@ async fn agents_a_headless_service_switches_when_its_threshold_is_crossed() {
     let f = fixture();
     write(&f.plugins, ALL, Some(ROTATE)).await;
     allow(&f.plugins).await;
-    // (Its listeners are known once it has loaded: as a version is first
-    // seen, or here, its first call.)
     assert_eq!(ask(&f.plugins, "usage", json!({})).await["ok"], true);
     let state = call(&f.plugins, methods::PLUGIN_STATUS, json!({ "id": "svc" })).await;
     assert_eq!(state["service"]["listeners"][0]["event"], "usage.threshold", "{state}");
     let agents = f.plugins.agents().clone();
     agents.observe_accounts(&snapshot(&f));
-    // Over the line, then nearer it: nothing.
     set_used(&f, 0.85);
     agents.observe_accounts(&snapshot(&f));
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(f.host.activations.load(Ordering::SeqCst), 0, "no crossing, no switch");
-    // Under it: the service, with no window open, switches to a2.
     set_used(&f, 0.95);
     agents.observe_accounts(&snapshot(&f));
     until("the service switched", || f.host.activations.load(Ordering::SeqCst) == 1).await;
@@ -227,7 +212,6 @@ async fn agents_a_window_hears_its_events_over_its_channel() {
     assert_eq!(heard["event"], "zeron:usage.threshold");
     assert_eq!(heard["data"]["listener"], "w1");
     assert_eq!(heard["data"]["data"]["remaining"], 3.0);
-    // And a window's ops: its grants, here.
     let usage = call(&f.plugins, methods::PLUGIN_AGENTS, json!({ "plugin": "svc", "op": "usage" })).await;
     assert_eq!(usage["ok"], true, "{usage}");
     let refused = call(&f.plugins, methods::PLUGIN_AGENTS, json!({ "plugin": "svc", "op": "accounts" })).await;
@@ -258,17 +242,12 @@ async fn agents_another_device_is_decided_by_this_devices_grants() {
     let switched = call(&f.plugins, methods::SERVE_PLUGIN_AGENTS, serve("1.0.0", "switch_account", own_key())).await;
     assert_eq!(switched["ok"], true, "{switched}");
     assert_eq!(f.host.activations.load(Ordering::SeqCst), 1);
-    // A window's call names its device; one this device can't reach.
     let offline = call(&f.plugins, methods::PLUGIN_AGENTS, json!({ "plugin": "svc", "op": "usage", "device": "dev-9" })).await;
     assert_eq!(offline["reason"], "offline", "{offline}");
-    // The default for new chats is a window's own: never another device's.
     let refused = call(&f.plugins, methods::SERVE_PLUGIN_AGENTS, serve("1.0.0", "set_default_model", own_key())).await;
     assert_eq!(refused["reason"], "bad_call", "{refused}");
 }
 
-/// The example (plugins-dev/account-rotate), as it ships: its service, with
-/// no window open, switches Claude Code to the next account with more left
-/// once the active one drops under 10%, waiting for a running chat.
 #[tokio::test]
 async fn agents_the_account_rotate_example_switches_once_a_running_chat_finishes() {
     let f = fixture();
@@ -279,7 +258,6 @@ async fn agents_the_account_rotate_example_switches_once_a_running_chat_finishes
         std::fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join(example).join(file), dir.join(file)).unwrap();
     }
     std::fs::write(dir.join("zeron.luau"), scaffold::SDK).unwrap();
-    // A third account, nearly spent: skipped for a2.
     {
         let mut s = lock(&f.host.snapshot);
         let mut spent = account("a0", false, 0.97);
@@ -292,12 +270,10 @@ async fn agents_the_account_rotate_example_switches_once_a_running_chat_finishes
     assert_eq!(item["id"], "account-rotate");
     let decided = call(&f.plugins, methods::DECIDE_PLUGIN, json!({ "id": "account-rotate", "allow": true, "hash": item["hash"] })).await;
     assert_eq!(decided["status"], "on", "{decided}");
-    // (Loaded once as its version is first seen: its listeners known.)
     until("its listeners are known", || {
         f.plugins.inner.services.status("account-rotate")["listeners"].as_array().is_some_and(|l| l.len() == 2)
     })
     .await;
-    // A chat on Claude Code is running.
     *lock(&f.host.sessions) = vec![super::agents::tests::session("c1", zeron_proto::SessionStatus::Working, None)];
     let agents = f.plugins.agents().clone();
     let sessions = lock(&f.host.sessions).clone();
@@ -308,7 +284,6 @@ async fn agents_the_account_rotate_example_switches_once_a_running_chat_finishes
     until("its switch is waiting", || !agents.status("account-rotate")["actions"].is_null()).await;
     assert_eq!(agents.status("account-rotate")["actions"][0]["waiting"], true);
     assert_eq!(f.host.activations.load(Ordering::SeqCst), 0, "never under a running chat");
-    // The chat finishes: switched, to a2 (a0 has 3% left).
     *lock(&f.host.sessions) = vec![super::agents::tests::session(
         "c1",
         zeron_proto::SessionStatus::Idle,
@@ -321,10 +296,6 @@ async fn agents_the_account_rotate_example_switches_once_a_running_chat_finishes
     assert_eq!(active, ["a2"]);
 }
 
-/// The example (plugins-dev/account-pin), as it ships: with no window open,
-/// each chat's first run asks it, and it answers with the saved account that
-/// has the fewest chats, so new chats take turns and the active account is
-/// never switched.
 #[tokio::test]
 async fn agents_the_account_pin_example_spreads_new_chats_across_saved_accounts() {
     let f = fixture();
@@ -336,7 +307,6 @@ async fn agents_the_account_pin_example_spreads_new_chats_across_saved_accounts(
         std::fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join(example).join(file), dir.join(file)).unwrap();
     }
     std::fs::write(dir.join("zeron.luau"), scaffold::SDK).unwrap();
-    // A signed-out account in front: never chosen.
     {
         let mut s = lock(&f.host.snapshot);
         let mut out = account("a0", false, 0.1);
@@ -363,7 +333,6 @@ async fn agents_the_account_pin_example_spreads_new_chats_across_saved_accounts(
     assert_eq!(chosen, [Some("a1"), Some("a2"), Some("a1"), Some("a2")], "the fewest chats, in turn");
     assert_eq!(lock(&f.host.pinned).len(), 4);
     assert_eq!(f.host.activations.load(Ordering::SeqCst), 0, "the active account is never switched");
-    // Told as the plugin's pins, in its status.
     let state = call(&f.plugins, methods::PLUGIN_STATUS, json!({ "id": "account-pin" })).await;
     let ops: Vec<&str> = state["agents"]["actions"].as_array().unwrap().iter().filter_map(|a| a["op"].as_str()).collect();
     assert_eq!(ops, ["pin_account"; 4], "{state}");
@@ -392,8 +361,6 @@ fn agents_permissions_are_known_and_controls_stay_outside_the_sandbox() {
     assert!(capability::OUTSIDE_SANDBOX.contains(&"models.set"));
     assert!(!capability::OUTSIDE_SANDBOX.contains(&"usage.read"));
 }
-
-// ── Messages (`messages.send`) through the plugins module ──────────────────
 
 const SENDER: &str = r#"
 local zeron = require("./zeron")("svc")
@@ -445,7 +412,6 @@ async fn messages_a_service_sends_starts_and_answers_with_messages_send() {
     assert_eq!(answered["value"]["request"], "r1", "{answered}");
     let d = delivered(&f);
     assert_eq!(d.iter().map(|x| (x.0.as_str(), x.1.as_str())).collect::<Vec<_>>(), [("c1", "hello"), (chat.as_str(), "Fix the build")]);
-    // Each recorded as the plugin's, beside the transcript and in its status.
     let marks = lock(&f.host.sent_by).clone();
     assert!(marks.iter().all(|(_, _, by)| by["plugin"] == "svc" && by["name"] == "Svc"), "{marks:?}");
     let state = call(&f.plugins, methods::PLUGIN_STATUS, json!({ "id": "svc" })).await;
@@ -476,13 +442,9 @@ async fn messages_a_window_and_another_device_send_by_this_devices_grants() {
     let remote = call(&f.plugins, methods::SERVE_PLUGIN_AGENTS, serve).await;
     assert_eq!(remote["ok"], true, "{remote}");
     assert_eq!(delivered(&f).len(), 2);
-    // Never an agent's.
     assert!(!zeron_rpc::agent_allowed(methods::PLUGIN_AGENTS) && !zeron_rpc::agent_allowed(methods::SERVE_PLUGIN_AGENTS));
 }
 
-/// The example (plugins-dev/keep-going), as it ships: with no window open,
-/// a turn whose reply ends with the marker is sent "continue"; one that
-/// doesn't, nothing.
 #[tokio::test]
 async fn messages_the_keep_going_example_continues_a_turn_that_asks() {
     let f = fixture();

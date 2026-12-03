@@ -1,7 +1,3 @@
-//! One stream from a host engine: the relay's subscription in live mode, a
-//! channel the demo host feeds offline. Dropping it ends the stream (live:
-//! the subscription cancels host-side).
-
 use serde_json::Value;
 
 pub(crate) enum HostStream {
@@ -10,7 +6,6 @@ pub(crate) enum HostStream {
 }
 
 impl HostStream {
-    /// The next item; `None` once the stream has ended.
     pub(crate) async fn recv(&mut self) -> Option<Value> {
         match self {
             Self::Live(subscription) => subscription.recv().await,

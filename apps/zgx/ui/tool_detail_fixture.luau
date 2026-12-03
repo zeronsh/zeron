@@ -1,20 +1,3 @@
--- A reply's work (ds/activity) whose rows open to what each tool did
--- (ds/tool_detail), for tests/tool_detail.test.luau: an edit (its files'
--- counts, its whole diff in the sidecar), a command (a 30-line summary, its
--- whole output in the sidecar), a read, and an older doc's edit carrying
--- its diff; then commands with a short output, a failed one (Claude Code's
--- "Exit code 2" leading it, colours and a progress line's carriage
--- returns in it), a huge one, one still running whose output is
--- `test_tool_stream`, and one whose output the chat cut to its last ten
--- lines (of 300), the whole of it read from its host as
--- `test_tool_whole` says: "ok", "hold" (it comes when `test_tool_release`
--- moves), or a failure's word ("offline", "update", "unavailable"). Fetches are stubbed (`test_tool_fetches`, one line
--- each; the output's first fetch fails while `test_tool_fail` is set). The
--- work is made again, as a reload makes it, when `test_tool_generation`
--- moves.
--- Here, beside app.luau, as a mounted script loads modules from its own
--- directory down.
-
 ui.theme.strict("warn")
 local ds = require("@ds")
 ds.setup()
@@ -75,7 +58,6 @@ for i = 1, 300 do
 end
 local WHOLE = table.concat(THREE_HUNDRED, "\n")
 
--- Reads held until `test_tool_release` moves.
 local held: { () -> () } = {}
 ui.effect(function()
 	if release:get() == 0 then

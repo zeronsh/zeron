@@ -1,31 +1,13 @@
-//! Construction inputs: where the edge is, who this device is, and how it
-//! authenticates. Token *persistence* stays on the platform (Keychain /
-//! Keystore): the client takes tokens in and reports rotations through
-//! [`crate::ClientEvent::AuthRefreshed`].
-
 use std::path::PathBuf;
 
-/// Static per-install configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClientConfig {
-    /// Edge base URL, e.g. `https://edge.zeron.sh` (no trailing slash needed).
     pub edge_url: String,
-    /// Writable directory for registry/doc snapshots and caches. Scoped by the
-    /// platform to the signed-in identity (sign-out wipes it).
     pub data_dir: PathBuf,
-    /// This device's stable id (`ios-xxxxxxxx`) — stamped on every command
-    /// and queue row this device writes.
     pub device_id: String,
-    /// Human name for presence/attribution ("Wing's iPhone").
     pub device_name: String,
-    /// `ios` / `android` — viewer platforms never host sessions.
     pub platform: String,
-    /// App version string (diagnostics only).
     pub app_version: String,
-    /// Run the relay layer (docs/design/relay-mobile.md): say so to the rooms, and
-    /// take relayed chats. Off, every byte on the wire is what a shipped phone sends,
-    /// and this device holds its account's chats on stored rows. The room's answer
-    /// decides the rest, so a release can turn this on before any edge flag is.
     pub relay_layer: bool,
 }
 
@@ -47,9 +29,6 @@ impl ClientConfig {
     }
 }
 
-/// WorkOS access/refresh pair. Refresh tokens are SINGLE-USE (rotated per
-/// refresh) — the client single-flights every refresh and hands the rotated
-/// pair back through [`crate::ClientEvent::AuthRefreshed`].
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AuthTokens {
@@ -57,19 +36,14 @@ pub struct AuthTokens {
     pub refresh_token: String,
 }
 
-/// How this client authenticates against the edge.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Credentials {
-    /// WorkOS session scoped to `org_id` (the token carries the `org_id`
-    /// claim the registry room requires).
     WorkOs {
         user_id: String,
         org_id: String,
         tokens: AuthTokens,
     },
-    /// `AUTH_MODE=dev` edge: the bearer is `userId@orgId`.
     Dev { user_id: String, org_id: String },
-    /// Fully offline, deterministic dataset with a simulated host.
     Demo(DemoOptions),
 }
 
@@ -93,14 +67,11 @@ impl Credentials {
     }
 }
 
-/// Demo-mode knobs (the legacy app's `-demo` launch args).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DemoOptions {
     pub fixture: DemoFixture,
-    /// Size of the flagship chat's transcript (`chat-veil`).
     pub transcript_scale: TranscriptScale,
     pub stream_speed: StreamSpeed,
-    /// Repeat the scripted reply 12× (long streaming stress, `-longreply`).
     pub long_reply: bool,
 }
 
@@ -117,23 +88,16 @@ impl Default for DemoOptions {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DemoFixture {
-    /// Devices, projects, pinned + sectioned sessions, PRs in every state.
     Standard,
-    /// No projects and no sessions (`-no-projects`): empty-state screens.
     NoProjects,
-    /// Only this phone — no execution hosts (`-ios-only`).
     IosOnly,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TranscriptScale {
-    /// Hand-written fixtures.
     Normal,
-    /// 120 synthetic turns (`-big`).
     Big,
-    /// 600 synthetic turns (`-huge`).
     Huge,
-    /// Arbitrary synthetic size (benchmarks).
     Turns(u32),
 }
 
@@ -150,8 +114,6 @@ impl TranscriptScale {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StreamSpeed {
-    /// Word by word at 30–140ms — what a real harness feels like.
     Realistic,
-    /// A word every ~4ms: stresses the per-update path (benchmarks).
     Fast,
 }

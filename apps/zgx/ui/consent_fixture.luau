@@ -1,9 +1,3 @@
--- The consent sheet, mounted on its own with plugins made up here (no
--- engine in a test host): what tests/plugins_consent.test.luau drives. The
--- host's `consent` is set here; its two actions are answered as the engine
--- would (the decision taken, or "It's mine" making the author you), and
--- `ui.command`s show another plugin, or this one changed.
-
 ui.theme.strict("warn")
 local ds = require("@ds")
 ds.setup()
@@ -47,7 +41,6 @@ local PLUGINS: { [string]: any } = {
 		ask = { "network" },
 		tools = { { name = "count_words" } },
 	},
-	-- A plugin with a service (its headless half), by someone unknown.
 	sync = {
 		id = "sync",
 		name = "Checkout sync",
@@ -59,11 +52,9 @@ local PLUGINS: { [string]: any } = {
 		allowed = {},
 		ask = { "service", "commands" },
 		commands = { "git" },
-		-- (As the host rates them: consent.rs `bounded`.)
 		commands_anything = {},
 		commands_full_control = {},
 	},
-	-- A shell, an interpreter, git and a program nobody knows, as rated.
 	mixed = {
 		id = "mixed",
 		name = "Runner",
@@ -78,7 +69,6 @@ local PLUGINS: { [string]: any } = {
 		commands_anything = { "some-tool" },
 		commands_full_control = { "python3", "sh" },
 	},
-	-- Hosts as rated: near by its name, named exactly, and a wildcard.
 	hosts = {
 		id = "hosts",
 		name = "Reacher",
@@ -121,8 +111,6 @@ local PLUGINS: { [string]: any } = {
 		commands_anything = { "some-tool" },
 		commands_full_control = {},
 	},
-	-- One reaching a whole area, and naming its agents' tools: every
-	-- selector as written, the area a risky ask; each tool with its words.
 	wide = {
 		id = "wide",
 		name = "Composer kit",
@@ -136,8 +124,6 @@ local PLUGINS: { [string]: any } = {
 		ui = { change = { "#chat-composer", ".session-row" } },
 		tools = { { name = "summarize", description = "Summarize the open chat for the agent." } },
 	},
-	-- Allowed before; this version runs more, reaches more and tells
-	-- agents more, under the same permissions.
 	grown = {
 		id = "grown",
 		name = "Gh helper",
@@ -166,7 +152,6 @@ local PLUGINS: { [string]: any } = {
 			settings_changed = false,
 		},
 	},
-	-- Asking for everything: more than the window holds.
 	long = {
 		id = "long",
 		name = "Everything",
@@ -190,7 +175,6 @@ local function note(what: string)
 	calls:set(table.concat(said, ","))
 end
 
--- (`on`: another device it's on, by name, as the host says it.)
 local function show(id: string?, on: string?)
 	shown:set({ busy = false, item = if id then table.clone(PLUGINS[id]) else nil, device_name = on } :: any)
 end
@@ -223,7 +207,6 @@ ui.command { id = "mixed", title = "Show Runner", run = function() show("mixed")
 ui.command { id = "hosts", title = "Show Reacher", run = function() show("hosts") end }
 ui.command { id = "wildcard_hosts", title = "Show Wide", run = function() show("wildcard_hosts") end }
 ui.command { id = "unknown_tool", title = "Show Tool", run = function() show("unknown_tool") end }
--- Ping, as installed from GitHub: where it came from, said.
 ui.command {
 	id = "ping_github",
 	title = "Show Ping, from GitHub",
@@ -246,7 +229,6 @@ ui.command {
 		show("ping")
 	end,
 }
--- The same, installed from GitHub: it can be installed again from there.
 ui.command {
 	id = "tamper_github",
 	title = "Ping from GitHub, edited after it was allowed",
@@ -260,7 +242,6 @@ ui.command {
 
 show("focus")
 
--- Light, for pictures of it.
 ui.command { id = "theme_light", title = "Light theme", run = function() ui.theme.follow_system(false); ui.theme.current:set("zeron-light") end }
 
 return ui.column {

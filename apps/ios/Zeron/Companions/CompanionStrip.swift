@@ -1,14 +1,9 @@
 import UIKit
 
-/// Glass chips above the composer for what's working alongside the session
-/// — "2 working" while subagents run, side chats, live terminals — each a
-/// tap from its section of the companions panel. Nothing shows when there's
-/// nothing alongside.
 final class CompanionStrip: UIView {
     struct State: Equatable {
         var agents = 0
         var runningAgents = 0
-        /// Delegated subagents asking the person something.
         var askingAgents = 0
         var sideChats = 0
         var terminals = 0
@@ -73,7 +68,6 @@ final class CompanionStrip: UIView {
     }
 }
 
-/// One chip: a glass capsule, an icon (or live glyph) and a short count.
 final class CompanionChip: UIControl {
     private let glass = Glass.surface(interactive: true)
     private let glyph = StatusGlyph()
@@ -116,7 +110,6 @@ final class CompanionChip: UIControl {
 
     required init?(coder: NSCoder) { fatalError() }
 
-    /// `symbol`: a `tool-*` asset or an SF symbol.
     func configure(glyph kind: StatusGlyph.Kind?, symbol: String?, text: String, label a11y: String, tint: UIColor? = nil) {
         let spinning = kind == .spinner
         glyph.isHidden = !spinning
@@ -142,8 +135,6 @@ final class CompanionChip: UIControl {
         didSet { alpha = isHighlighted ? 0.7 : 1 }
     }
 
-    /// A `tool-*` asset at the icon's size. The SVGs declare `1em` and load
-    /// at about a point square, which a centered image view drew as a speck.
     private static var assets: [String: UIImage] = [:]
     private static func asset(_ name: String) -> UIImage? {
         if let cached = assets[name] { return cached }

@@ -1,16 +1,3 @@
-/**
- * Admin Errors API (`/api/errors/*` on `admin.zeron.sh`):
- *   GET    /api/errors/stats
- *   GET    /api/errors/issues
- *   GET    /api/errors/issues/:id
- *   PATCH  /api/errors/issues/:id
- *   DELETE /api/errors/issues/:id
- *   GET    /api/errors/events/:id
- *
- * Every endpoint requires `resolveAdminAuth` (WorkOS session cookie with live
- * `ADMIN_ACCESS` check, or `ADMIN_TOKEN` bearer). Mutating endpoints also enforce
- * `checkAdminCsrf`.
- */
 import { checkAdminCsrf, resolveAdminAuth } from "./admin-auth";
 import type { Env } from "./env";
 import { buildFtsQuery, ISSUE_STATUSES, type IssueStatus } from "./errors";
@@ -217,8 +204,6 @@ const handleListIssues = async (db: D1Database, url: URL, nowMs: number): Promis
     params.push(since);
   }
 
-  // Event-level filters (platform, version, user) match issues that have at least one
-  // matching event, so searching by an older version or specific user still finds the issue.
   if (platform) {
     clauses.push("EXISTS (SELECT 1 FROM error_events e WHERE e.issue_id = i.id AND e.platform = ?)");
     params.push(platform);
@@ -386,7 +371,6 @@ const handleIssueDetail = async (env: Env, db: D1Database, issueId: string, url:
       try {
         profiles = await directory.profiles(userIds);
       } catch {
-        // Non-fatal: still show D1 user_id / user_email.
       }
     }
   }
@@ -492,7 +476,6 @@ const handleUpdateIssue = async (
 const handleDeleteIssue = async (db: D1Database, issueId: string): Promise<Response> => {
   const existing = await db.prepare("SELECT id FROM error_issues WHERE id = ?").bind(issueId).first();
   if (!existing) return json({ error: "not_found" }, 404);
-  // Delete events explicitly first so FTS5 AFTER DELETE triggers fire regardless of foreign_keys pragma.
   await db.batch([
     db.prepare("DELETE FROM error_events WHERE issue_id = ?").bind(issueId),
     db.prepare("DELETE FROM error_issue_users WHERE issue_id = ?").bind(issueId),
@@ -501,7 +484,6 @@ const handleDeleteIssue = async (db: D1Database, issueId: string): Promise<Respo
   return json({ ok: true, deleted: issueId });
 };
 
-/** Handle `/api/errors/*`. Returns `undefined` for non-matching paths. */
 export const handleAdminErrorsApi = async (
   request: Request,
   env: Env,
@@ -520,7 +502,6 @@ export const handleAdminErrorsApi = async (
   }
 
   const parts = url.pathname.split("/").filter(Boolean);
-  // parts[0] === "api", parts[1] === "errors"
   if (parts.length === 3 && parts[2] === "stats" && request.method === "GET") {
     return handleStats(env.ERRORS_DB, url, nowMs);
   }

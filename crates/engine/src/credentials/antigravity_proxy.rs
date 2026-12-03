@@ -1,27 +1,3 @@
-//! Loopback CCPA auth reverse proxy for Cloud-managed Antigravity sessions.
-//!
-//! `agy_acp_server` loads `acp_token.json` once at process startup and never
-//! re-reads it from disk. Because Cloud vault grants intentionally omit
-//! `refresh_token`, a long-lived Antigravity turn (> ~50 minutes) used to hit
-//! `Credentials.valid == False`, fall back to interactive browser OAuth, and
-//! terminate with "Antigravity isn't signed in".
-//!
-//! Setting `AGY_ACP_CCPA_BASE_URL=http://127.0.0.1:<port>/<secret>` routes all
-//! post-startup CCPA calls (`streamGenerateContent`, `generateContent`,
-//! `fetchAvailableModels`, `retrieveUserQuotaSummary`, chained cleanly behind
-//! `zeron-harness`'s `ThoughtsProxy`) through this loopback forwarder, which:
-//! 1. Authenticates the caller via a per-broker random path secret and rejects
-//!    browser `Origin` / non-loopback `Host` / non-`v1internal` paths.
-//! 2. Fetches the live vault `antigravity` access token on every request and
-//!    replaces the `Authorization: Bearer` header.
-//! 3. Transparently force-refreshes once from the vault and retries if upstream
-//!    CCPA responds with HTTP 401.
-//! 4. Resolves the upstream CCPA host identically to `agy_acp_server`'s
-//!    `onboard._determine_endpoint` (`cloudcode-pa.googleapis.com` when
-//!    `paidTier.usesGcpTos == true`, else `daily-cloudcode-pa.googleapis.com`),
-//!    re-resolving if the active vault account or project changes.
-//! 5. Streams SSE responses chunk-by-chunk with no full-response buffering.
-
 use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
@@ -40,12 +16,7 @@ use super::{CredentialBroker, Grant, GrantOutcome, Inner};
 
 pub(super) const CCPA_BASE_URL_ENV: &str = "AGY_ACP_CCPA_BASE_URL";
 pub(super) const CLOUD_CODE_URL_ENV: &str = "CLOUD_CODE_URL";
-/// Far-future naive UTC expiry written to broker-managed legacy `acp_token.json`
-/// when this proxy is active, so `agy_acp_server`'s in-memory `Credentials.valid`
-/// never flips to `False` mid-turn while fresh vault tokens are injected here.
 pub(super) const PROXIED_TOKEN_EXPIRY: &str = "2099-01-01T00:00:00";
-/// Far-future RFC3339 UTC expiry written to broker-managed `antigravity-oauth-token`
-/// for the unified Antigravity CLI when this proxy is active.
 pub(super) const PROXIED_TOKEN_EXPIRY_RFC3339: &str = "2099-01-01T00:00:00Z";
 
 const PROD_CCPA_ENDPOINT: &str = "https://cloudcode-pa.googleapis.com";
@@ -76,7 +47,6 @@ impl TokenProvider for BrokerTokenProvider {
     }
 }
 
-/// Running loopback CCPA auth proxy owned by [`CredentialBroker`].
 pub(super) struct AntigravityProxy {
     base_url: String,
     shutdown: CancellationToken,
@@ -109,8 +79,6 @@ impl AntigravityProxy {
         let secret = generate_secret()?;
         let base_url = format!("http://{addr}/{secret}");
         let shutdown = CancellationToken::new();
-        // Dedicated client with NO overall request timeout so long streaming
-        // `streamGenerateContent?alt=sse` turns are never cut short.
         let client = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(30))
             .build()
@@ -330,8 +298,6 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-/// Validate the per-broker secret prefix and strip it, then ensure the
-/// remaining target is a safe CCPA `v1internal` path.
 fn validate_and_strip_target<'a>(target: &'a str, secret: &str) -> Option<&'a str> {
     let after_slash = target.strip_prefix('/')?;
     let (candidate_secret, rest_without_slash) = after_slash.split_once('/')?;
@@ -587,8 +553,6 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<ProxyState>) -> std
         }
     };
 
-    // If upstream rejects the token with HTTP 401, force-refresh once from the
-    // vault and retry before committing response headers.
     if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
         tracing::info!(
             target: "zeron_engine::credentials::antigravity_proxy",
@@ -803,9 +767,6 @@ mod tests {
         .unwrap();
 
         let client = reqwest::Client::new();
-        // Client sends a completely stale startup token; proxy replaces it,
-        // hits 401 with `ya29.expired`, force-refreshes to `ya29.fresh`, and
-        // streams SSE chunks back cleanly.
         let resp = client
             .post(format!(
                 "{}/v1internal:streamGenerateContent?alt=sse",
@@ -826,7 +787,6 @@ mod tests {
             vec!["Bearer ya29.expired", "Bearer ya29.fresh"]
         );
 
-        // Reject browser Origin header and wrong secret.
         let origin_resp = client
             .post(format!(
                 "{}/v1internal:generateContent",

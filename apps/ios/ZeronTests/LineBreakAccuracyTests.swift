@@ -2,9 +2,6 @@ import CoreText
 import XCTest
 @testable import Zeron
 
-/// Pretext's accuracy methodology with CoreText as ground truth: lay out a
-/// corpus at many widths with Rust (`debug_line_starts`) and with
-/// CTFramesetter using the *same font bytes*, and compare line starts.
 final class LineBreakAccuracyTests: XCTestCase {
     static let corpus: [String] = {
         var c = [
@@ -61,7 +58,6 @@ final class LineBreakAccuracyTests: XCTestCase {
         let rate = Double(exact) / Double(cases)
         print("LINEBREAK ACCURACY exact=\(exact)/\(cases) (\(String(format: "%.2f", rate * 100))%) lineCountDiffs=\(lineDiff)")
         report.forEach { print("  MISMATCH \($0)") }
-        // Heights (line counts) must agree exactly; line starts nearly always.
         XCTAssertEqual(lineDiff, 0)
         XCTAssertGreaterThanOrEqual(rate, 0.999)
     }

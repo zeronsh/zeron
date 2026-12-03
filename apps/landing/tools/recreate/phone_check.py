@@ -1,5 +1,3 @@
-"""Render the phone recreation at 3x and diff it against the iOS app's screenshot.
-phone_check.py [--tune]   prints, per element, the shift (in points) that best meets the reference."""
 import os, re, subprocess, sys, pathlib
 import numpy as np
 from PIL import Image

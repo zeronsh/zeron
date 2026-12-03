@@ -1,7 +1,4 @@
 {
-  // TEMPORARY test deployment of the chat2-sync branch worker — dev auth,
-  // isolated R2 bucket, workers.dev only. Delete the worker + bucket after
-  // testing (scripts/chat2-e2e teardown). NOT the production config.
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "comet-native-edge-chat2test2",
   "main": "src/index.ts",

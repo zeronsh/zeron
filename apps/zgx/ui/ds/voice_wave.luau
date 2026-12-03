@@ -1,36 +1,14 @@
--- The voice bar's waveform, following the microphone: one bar a 60 ms slot,
--- the newest at the trailing edge, older ones scrolling toward the leading
--- edge, where they fade; a quiet slot is a dot on the baseline. The old
--- app's proportions (crates/ui/src/dictation/waveform.rs): 3 point bars, 3
--- point gaps, the quietest bar 0.08 of the height.
---
---   VoiceWave { levels = State<{ number }>, phase = State<string> }
---
--- `levels`: the bars, newest first, 0 to 1 (screens/chat/dictation's, from
--- the host as each slot fills). `phase`: "starting" (the microphone opening:
--- a quiet baseline breathes), "listening" (the bars), "finalizing" (the bars
--- hold while a highlight sweeps across them). Scripts run only as the levels
--- change, once a slot; the breath and the sweep are the engine's.
-
 local M = {}
 
 M.BAR, M.GAP, M.FLOOR, M.H = 3, 3, 0.08, 16
--- Bars drawn (7.7 s of them, 768 points): the host keeps as many. Past
--- them, the baseline's dots go on to the leading edge.
 M.COUNT = 128
--- An empty slot's dot, and the bars at rest under the sweep, against the ink.
 M.QUIET = 0.35
 
--- A bar's height for its level (nil: no slot there yet, a dot).
 function M.height(level: number?): number
 	local a = if level then math.clamp(level, 0, 1) else 0
 	return math.max(M.BAR, (M.FLOOR + (1 - M.FLOOR) * a) * M.H)
 end
 
--- The baseline: dots from the trailing edge, on the bars' pitch. Waiting,
--- a soft swell travels along them toward the leading edge. params[0]: the
--- ink; params[1]: the first dot drawn (from the trailing edge) and the swell
--- (1 waiting; 0 a still baseline past the bars).
 local BASELINE = ui.shader([[
 fn fill(input: FillInput) -> vec4<f32> {
  let ink = input.params[0];
@@ -48,8 +26,6 @@ fn fill(input: FillInput) -> vec4<f32> {
 }
 ]], { fps = 30 })
 
--- Transcribing: the held bars rest quiet while a highlight crosses them
--- from the trailing edge, once every 1.6 s.
 local SWEEP = ui.layer_shader([[
 fn layer(input: LayerInput) -> vec4<f32> {
  let sweep = fract(input.time / 1.6);
@@ -62,7 +38,6 @@ fn layer(input: LayerInput) -> vec4<f32> {
 
 local INK = "$zeron.composer.voice.ink"
 
--- Bar `i` from the trailing edge (1: the newest).
 local function bar(levels: any, i: number): Node
 	return ui.div {
 		id = `voice-bar-{i}`,
@@ -95,9 +70,6 @@ M.VoiceWave = ui.component(function(props: { levels: any, phase: any }): Node
 	for i = M.COUNT, 1, -1 do
 		table.insert(row, bar(levels, i))
 	end
-	-- (Its ink as a colour, not a token: a clocked shader's parameters drop
-	-- theme tokens, zgx 4809bcce. The composer's presence is keyed on the
-	-- theme, so this is made again as that changes.)
 	local ink = ui.theme.get("zeron.composer.voice.ink")
 	local function baseline(first: number, breathe: boolean): Node
 		return ui.div {

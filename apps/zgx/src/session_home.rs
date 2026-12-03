@@ -1,24 +1,3 @@
-//! The panel's home for a session (ui/screens/panel/home): the project's
-//! run actions, as the shipping app's session card has them (crates/ui shell/session_info.rs, shell/actions_ui.rs),
-//! through the engine's calls, on the device the session runs on.
-//!
-//!   home.actions { space, device? }               the project's actions:
-//!                                                 { actions = { { id, name,
-//!                                                 command, icon, setup } },
-//!                                                 importable = { { name,
-//!                                                 command, icon, setup } },
-//!                                                 issue? }
-//!   home.save_action { space, device?, id?, name, command, icon, setup }
-//!                                                 added (no id) or changed:
-//!                                                 the actions, as above
-//!   home.delete_action { space, device?, id }     gone: the actions, as above
-//!   home.run_action { space, chat, device?, id }  run in a terminal of the
-//!                                                 chat's: its terminal's id
-//!
-//! An engine from before actions answers "unsupported" (the home then
-//! leaves the section out); any other refusal is the engine's own words.
-//! (The branch's totals are the Git plugin's: core asks nothing of git.)
-
 use serde_json::{Map, Value as Json, json};
 use zgx_script::{ScriptHost, Value};
 
@@ -56,7 +35,6 @@ pub fn install(host: &ScriptHost) {
         let space = field(&arg, "space").ok_or("no project")?;
         let chat = field(&arg, "chat").ok_or("no session")?;
         let id = field(&arg, "id").ok_or("no action")?;
-        // (The shipping app's size: the terminal's tab resizes it as it shows.)
         let params = json!({ "spaceId": space, "chatId": chat, "actionId": id, "cols": 80, "rows": 24 });
         let run = call("RunProjectAction", params, &arg).await?;
         let terminal = run["terminal"]["id"].as_str().ok_or("The action's terminal didn't open.")?;
@@ -64,7 +42,6 @@ pub fn install(host: &ScriptHost) {
     } });
 }
 
-/// `method` on the session's device (through the relay when it's another).
 async fn call(method: &str, mut params: Json, arg: &Value) -> Result<Json, String> {
     if let Some(device) = crate::files::route_to(field(arg, "device")).await {
         params["targetDeviceId"] = Json::from(device);
@@ -72,7 +49,6 @@ async fn call(method: &str, mut params: Json, arg: &Value) -> Result<Json, Strin
     engine::get().call(method, params).await.map_err(said)
 }
 
-/// An engine from before the call: "unsupported"; else its own words.
 fn said(error: String) -> String {
     let lower = error.to_ascii_lowercase();
     if lower.contains("unknown method") || lower.contains("unknownmethod") {
@@ -82,8 +58,6 @@ fn said(error: String) -> String {
     }
 }
 
-/// The engine's snapshot in the script's words (snake case, `setup` for
-/// "run on worktree creation").
 fn snapshot_for_script(snapshot: &Json) -> Json {
     let action = |a: &Json, with_id: bool| {
         let mut out = Map::new();

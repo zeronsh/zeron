@@ -1,49 +1,15 @@
--- The screen after an account is made, before the organization: your
--- member card, the one gift in setup. The card is the hero: whole, in full
--- light, with your name on it, dealt onto the screen as the page opens
--- (member_card's `arrive`: up from below, its foil catching the light
--- once), tilting and shining under the pointer as a card does. The offer
--- stands with it, one quiet control: Share on X, Copy link, Save image,
--- each with its glyph, in one surface; none of it in the way of going on,
--- which is Continue alone at the bottom right, the one filled button.
---
--- Three compositions, on the page's Direction switch:
---   Stage: the card centred and large on a glow of its own sky, a line
---     above it, the control under it. The eye lands on the card; the
---     feeling is a spotlight.
---   Tilt: the card larger still, set down at a tilt and running off the
---     window's top right corner, the words and the control at the left.
---     The eye lands on the card; the feeling is a card just dealt.
---   Deal: the card alone at the centre, bigger than either; the words at
---     the left and the control at the right arrive after it has. The eye
---     has only the card; the feeling is a quiet unboxing.
---
--- Each action settles into its done word in place (Shared, Copied: the
--- control keeps its shape), and a failure says so on a line kept under the
--- control, so nothing moves.
---
--- What a real one needs that isn't here: a public page for a card
--- (zeron.sh/<something>/1378) with its picture as the post's preview, the
--- X post intent that opens with that link, the clipboard, and a way to
--- write the card to a PNG.
-
 local ds = require("@ds")
 local kit = require("@demos/example_kit")
--- The share control, the one the Profile page shows beside the card too.
 local CardActions = require("@ds/card_actions")
 local prefers = require("@ds/prefers")
 
 local shown = ui.state("ex_card_state", "ready")
 local direction = ui.state("ex_card_direction", "stage")
 
--- Your card: the next number (there were 1,373 members on Oct 28, 2026),
--- made today, no badge yet. A made-up name.
 local SKY = "assets/cards/blossom/sky.webp"
 local YOU = {
 	number = 1378,
 	name = "Mara",
-	-- The username chosen a step before: the card's address, what sharing
-	-- shares.
 	username = "mara",
 	since = "Oct 30, 2026",
 	layers = {
@@ -55,7 +21,6 @@ local YOU = {
 	holo = "glyph",
 }
 
--- A card's own size (member_card's), and setup's window's (the stage's).
 local W, H = 300, 420
 local WIN_W, WIN_H = 680, 500
 
@@ -79,14 +44,10 @@ local function status(): string
 	return if shown:get() == "failed" then "Couldn't save the picture. Try again." else ""
 end
 
--- The control: the three ways to share, as the design system has them
--- (ds/card_actions): a row of them under a card, a column beside one.
 local function control(vertical: boolean?, w: number?): Node
 	return CardActions { state = shown, vertical = vertical, w = w }
 end
 
--- The failure's line: kept at its height while there is none (`lines` of
--- them, where the column is narrow enough to wrap it).
 local function failure(align: TextAlign?, lines: number?): Node
 	local line = ui.theme.get("font.line.md") :: number
 	return ui.text {
@@ -100,7 +61,6 @@ local function failure(align: TextAlign?, lines: number?): Node
 	}
 end
 
--- The card, at `z` of its size, arriving.
 local function card(z: number): Node
 	return ui.div {
 		zoom = z,
@@ -116,14 +76,6 @@ local function card(z: number): Node
 	}
 end
 
--- The card's own sky behind it, blurred large and faint, dissolving into
--- the window: the room lit by the card. (A blur and an opacity make it one
--- cached layer, about the size given: small.) A glow has no shape: each of
--- its clip's fade bands runs all the way to the box's middle, so from the
--- card outward it is one eased fall-off on every side with no end to find,
--- and the only crease, where the bands from either side meet, lies under
--- the card. (A band shorter than that ends in a knee, and the blurred art
--- read as a slab either side of the card.)
 local GLOW_BLUR = 36
 local function glow(box: { left: number, right: number, top: number, bottom: number }): Node
 	local w = WIN_W - box.left - box.right
@@ -147,8 +99,6 @@ local function glow(box: { left: number, right: number, top: number, bottom: num
 	}
 end
 
--- Words and a control that come after the card has arrived (`after` ms),
--- rising a little; at once with Reduce motion.
 local function later(after: number, node: Node): Node
 	return ui.div {
 		opacity = if reduced() then 1 else 0,
@@ -164,8 +114,6 @@ local function later(after: number, node: Node): Node
 	}
 end
 
--- The card's address, the username chosen a step before: a quiet line by
--- the card, what the ways to share it share.
 local function address(align: TextAlign?): Node
 	return ui.text {
 		`zeron.sh/c/{YOU.username}`,
@@ -176,8 +124,6 @@ local function address(align: TextAlign?): Node
 	}
 end
 
--- A line of words at display size's little sister: the one line above or
--- beside the card.
 local function headline(text: string, align: TextAlign?): Node
 	return ui.text {
 		text,
@@ -190,12 +136,7 @@ local function headline(text: string, align: TextAlign?): Node
 	}
 end
 
--- Stage: centred. The line above the card, the card on its glow, the
--- control under it, the failure's line under that, all on the window's
--- middle; the way on stays alone at the right.
 local function stage_direction(inset: number): Node
-	-- (The stack, 48 down from the top: the line, the card, the control
-	-- and the failure's line end 19 above the footer's buttons.)
 	local z = 0.64
 	return ui.div {
 		absolute = true,
@@ -220,9 +161,6 @@ local function stage_direction(inset: number): Node
 	}
 end
 
--- Tilt: the card set down large at a tilt, its top right corner past the
--- window's, the words and the control at the left where every step's words
--- stand, the way on under the card's foot with room to spare.
 local function tilt_direction(inset: number, pad: number): Node
 	local z = 0.9
 	return ui.div {
@@ -257,9 +195,6 @@ local function tilt_direction(inset: number, pad: number): Node
 	}
 end
 
--- Deal: the card alone at the centre, biggest of the three; the words at
--- the left and the control at the right come once it has landed, the
--- control's edge on the inset where the way on ends.
 local function deal_direction(inset: number, pad: number): Node
 	local z = 0.8
 	local side = 152
@@ -330,9 +265,6 @@ return {
 			h = WIN_H,
 			kit.step {
 				continue = { label = "Continue" },
-				-- Laid over the window (the stage is what it positions
-				-- against): the footer paints after it, so the way on stands
-				-- on top of the glow.
 				ui.presence(direction, function(d: string): Node
 					return builders[d]()
 				end, { enter = { opacity = { 0, 1 }, duration = 240 }, exit = { opacity = 0, duration = 160 } }),

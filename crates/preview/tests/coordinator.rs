@@ -1,6 +1,3 @@
-//! Full authenticated Worker → catalog → SDP/ICE → P2P → HTTP integration.
-//! Run against `wrangler dev --local --var AUTH_MODE:dev --port 27641`:
-//! ZERON_PREVIEW_TEST_EDGE=http://127.0.0.1:27641 cargo test -p zeron-preview --test coordinator -- --ignored
 use std::{sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},

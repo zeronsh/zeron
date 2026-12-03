@@ -1,16 +1,8 @@
--- Account rotate's service: run by Zeron's engine on each device that
--- allowed it, with no window open. When the active Claude Code account
--- drops below 10% remaining in any of its windows (its session, its week),
--- it switches to the next saved account that has more left. The switch
--- waits for that provider's running chats to finish (`when_idle`), so a
--- turn is never cut off; Zeron paces switches, so this can't spin.
-
 local zeron = require("./zeron")("account-rotate")
 
 local PROVIDER = "claude-code"
 local BELOW = 10
 
--- The least any of an account's windows has left, in percent.
 local function least_left(row: any): number
 	local least = 100
 	for _, w in row.windows or {} do
@@ -19,8 +11,6 @@ local function least_left(row: any): number
 	return least
 end
 
--- The next saved account (after the active one, in Zeron's order) with
--- more than BELOW left, or nil.
 local function next_account(): (string?, string?)
 	local accounts = zeron.accounts({ provider = PROVIDER }):await()
 	local usage = zeron.usage({ provider = PROVIDER }):await()
@@ -53,7 +43,6 @@ zeron.on("usage.threshold", function(e)
 	zeron.emit("rotating", { status = done.status, to = email or account, window = e.window, remaining = e.remaining })
 end, { below = BELOW, provider = PROVIDER })
 
--- Told again once the switch happened (now, or when the chats finished).
 zeron.on("account.switched", function(e)
 	if e.by and e.by.plugin == "account-rotate" then
 		zeron.emit("rotated", { to = e.email or e.account })

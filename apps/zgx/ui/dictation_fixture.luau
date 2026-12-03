@@ -1,4 +1,3 @@
--- Real composer/editor with deterministic host events; never opens a microphone.
 local ds = require("@ds")
 ds.setup()
 local D = require("@app/screens/chat/dictation")
@@ -20,7 +19,6 @@ ui.command { id = "empty", run = function() D.state:set({ serial = serial, phase
 ui.command { id = "send_other", run = function() D.before_send("another-composer") end }
 ui.command { id = "cancel", run = D.cancel }
 ui.command { id = "move", run = function() key:set("two") end }
--- The voice bar's waveform: the host's levels (newest first) and its phases.
 ui.command { id = "listen", run = function() D.state:set({ serial = serial, phase = "listening", target = "main" }) end }
 ui.command { id = "levels", run = function() D.levels:set({ 1, 0.5, 0 }) end }
 ui.command { id = "starting", run = function() D.state:set({ serial = serial, phase = "starting", target = "main" }) end }

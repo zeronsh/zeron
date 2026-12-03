@@ -1,21 +1,7 @@
-/**
- * Minimal WorkOS User Management REST client — the fetch-based port of the
- * old apps/server `WorkOsAuth` service (which used @workos-inc/node; the
- * Worker keeps it SDK-free). This is the one place that holds the WorkOS
- * **API key** (a Worker secret). Device backends build the public authorize
- * URL themselves and delegate the secret-bearing steps here, so the key never
- * lands on a device.
- *
- * Without WORKOS_API_KEY configured the routes answer 501; in dev mode
- * backends use their userId as the bearer and never call these.
- */
 import type { Env } from "./env";
 
 const API = "https://api.workos.com";
 
-/** Thrown for rejected WorkOS calls; routes map it to 401 (same as the old
- * server's WorkOsAuthFailed), or, for the account/org settings calls, by
- * `status` and `code` (the WorkOS HTTP status and error code). */
 export class WorkOsAuthFailed extends Error {
   constructor(
     message: string,
@@ -46,7 +32,6 @@ export interface OrgMembership {
   readonly id: string;
   readonly organizationId: string;
   readonly name: string;
-  /** Role slug, e.g. `admin`; null when WorkOS names none. */
   readonly role: string | null;
 }
 
@@ -78,7 +63,6 @@ const failed = async (res: Response): Promise<never> => {
     message = body.message ?? body.error_description ?? body.error ?? message;
     if (typeof body.code === "string") code = body.code;
   } catch {
-    /* non-JSON error body */
   }
   throw new WorkOsAuthFailed(message, res.status, code);
 };
@@ -93,7 +77,6 @@ const post = async (apiKey: string, path: string, body: unknown): Promise<Respon
     body: JSON.stringify(body)
   });
 
-/** `authenticateWithCode`: WorkOS code → tokens + user. */
 export const exchange = async (env: Env, apiKey: string, code: string): Promise<ExchangeResult> => {
   const res = await fetch(`${API}/user_management/authenticate`, {
     method: "POST",
@@ -119,8 +102,6 @@ export const exchange = async (env: Env, apiKey: string, code: string): Promise<
   };
 };
 
-/** `authenticateWithRefreshToken`; passing `organizationId` scopes the session
- * to that org (the next access token carries `org_id`). */
 export const refresh = async (
   env: Env,
   apiKey: string,
@@ -143,7 +124,6 @@ export const refresh = async (
   return { accessToken: r.access_token, refreshToken: r.refresh_token };
 };
 
-/** The user's active organization memberships. */
 export const listOrgs = async (apiKey: string, userId: string): Promise<OrgMembership[]> => {
   const params = new URLSearchParams({ user_id: userId, statuses: "active", limit: "100" });
   const res = await fetch(`${API}/user_management/organization_memberships?${params}`, {
@@ -159,7 +139,6 @@ export const listOrgs = async (apiKey: string, userId: string): Promise<OrgMembe
   }));
 };
 
-/** Create an organization and make the user its first (admin) member. */
 export const createOrg = async (
   apiKey: string,
   userId: string,
@@ -168,9 +147,6 @@ export const createOrg = async (
   const orgRes = await post(apiKey, "/organizations", { name });
   if (!orgRes.ok) return failed(orgRes);
   const org = (await orgRes.json()) as { id: string };
-  // The creator administers their workspace. Role slugs are per-environment
-  // config, so fall back to the default role if "admin" doesn't exist rather
-  // than failing the whole onboarding.
   const withRole = await post(apiKey, "/user_management/organization_memberships", {
     user_id: userId,
     organization_id: org.id,
@@ -186,11 +162,8 @@ export const createOrg = async (
   return { organizationId: org.id };
 };
 
-/** How one invitation went: `exists` = already a member or already invited. */
 export type InvitationOutcome = "sent" | "invalid" | "exists" | "failed";
 
-/** Invite `email` to the org as a member; WorkOS sends the email. Never
- * throws, and never logs the address. */
 export const sendInvitation = async (
   apiKey: string,
   invitation: { readonly email: string; readonly organizationId: string; readonly inviterUserId: string }
@@ -205,8 +178,6 @@ export const sendInvitation = async (
   try {
     let res = await send("member");
     let code = res.ok ? undefined : await errorCode(res);
-    // Role slugs are per-environment config (as in createOrg): without a
-    // "member" role, the default role is the member one.
     if (code === "invalid_role") {
       res = await send();
       code = res.ok ? undefined : await errorCode(res);
@@ -231,14 +202,6 @@ const errorCode = async (res: Response): Promise<string | undefined> => {
   }
 };
 
-// ---------------------------------------------------------------------------
-// Account and org settings (auth-routes.ts: /auth/me, /auth/orgs/{id}/…).
-// Every failure throws WorkOsAuthFailed with the WorkOS status and code;
-// nothing here logs, so no name, address or id reaches the tail.
-// ---------------------------------------------------------------------------
-
-/** The fields of a WorkOS user object the settings routes use (wire names;
- * the same shape the directory's webhook upsert takes). */
 export interface WireProfile {
   readonly id: string;
   readonly email: string;
@@ -254,7 +217,6 @@ export interface OrgMember {
   readonly userId: string;
   readonly role: string | null;
   readonly status: string;
-  /** ISO 8601, when the membership was created. */
   readonly createdAt: string;
 }
 
@@ -267,14 +229,12 @@ export interface MembershipRef {
 export interface WireInvitation {
   readonly id: string;
   readonly email: string;
-  /** `pending`, `accepted`, `expired` or `revoked`. */
   readonly state: string;
   readonly organization_id: string | null;
   readonly expires_at: string;
   readonly created_at: string;
 }
 
-/** Rows a settings list reads at most (members, invitations). */
 export const SETTINGS_LIST_CAP = 200;
 
 const call = (apiKey: string, method: string, path: string, body?: unknown): Promise<Response> =>
@@ -292,7 +252,6 @@ const ok = async <T>(res: Response): Promise<T> => {
   return (await res.json()) as T;
 };
 
-/** Read a WorkOS list to its end or `SETTINGS_LIST_CAP` rows. */
 const listAll = async <T>(apiKey: string, path: string, params: Record<string, string>): Promise<T[]> => {
   const rows: T[] = [];
   let after: string | null = null;
@@ -333,14 +292,11 @@ export const updateUserName = async (
     )
   );
 
-/** Delete a user for good (Settings → Profile → Delete account). One that's
- * already gone counts as deleted. */
 export const deleteUser = async (apiKey: string, userId: string): Promise<void> => {
   const res = await call(apiKey, "DELETE", `/user_management/users/${encodeURIComponent(userId)}`);
   if (!res.ok && res.status !== 404) await failed(res);
 };
 
-/** An org's active memberships, oldest first (at most `SETTINGS_LIST_CAP`). */
 export const listOrgMembers = async (apiKey: string, organizationId: string): Promise<OrgMember[]> => {
   const rows = await listAll<WireMembership & { user_id: string; status: string; created_at: string }>(
     apiKey,
@@ -356,7 +312,6 @@ export const listOrgMembers = async (apiKey: string, organizationId: string): Pr
   }));
 };
 
-/** One membership; undefined when WorkOS has no such id. */
 export const getMembership = async (apiKey: string, membershipId: string): Promise<MembershipRef | undefined> => {
   const res = await call(apiKey, "GET", `/user_management/organization_memberships/${encodeURIComponent(membershipId)}`);
   if (res.status === 404) return undefined;
@@ -376,11 +331,9 @@ export const setMembershipRole = async (apiKey: string, membershipId: string, ro
   if (!res.ok) return failed(res);
 };
 
-/** Every invitation to the org, newest first (at most `SETTINGS_LIST_CAP`). */
 export const listInvitations = async (apiKey: string, organizationId: string): Promise<WireInvitation[]> =>
   listAll<WireInvitation>(apiKey, "/user_management/invitations", { organization_id: organizationId, order: "desc" });
 
-/** One invitation; undefined when WorkOS has no such id. */
 export const getInvitation = async (apiKey: string, invitationId: string): Promise<WireInvitation | undefined> => {
   const res = await call(apiKey, "GET", `/user_management/invitations/${encodeURIComponent(invitationId)}`);
   if (res.status === 404) return undefined;
@@ -392,8 +345,6 @@ export const revokeInvitation = async (apiKey: string, invitationId: string): Pr
   if (!res.ok) return failed(res);
 };
 
-/** WorkOS re-sends the invitation's email; `unsupported` when this WorkOS
- * has no resend endpoint (404). */
 export const resendInvitation = async (apiKey: string, invitationId: string): Promise<"sent" | "unsupported"> => {
   const res = await call(apiKey, "POST", `/user_management/invitations/${encodeURIComponent(invitationId)}/resend`, {});
   if (res.status === 404) return "unsupported";
@@ -401,8 +352,6 @@ export const resendInvitation = async (apiKey: string, invitationId: string): Pr
   return "sent";
 };
 
-/** Delete an org for good (with its memberships and invitations). One that's
- * already gone counts as deleted. */
 export const deleteOrg = async (apiKey: string, organizationId: string): Promise<void> => {
   const res = await call(apiKey, "DELETE", `/organizations/${encodeURIComponent(organizationId)}`);
   if (!res.ok && res.status !== 404) await failed(res);

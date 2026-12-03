@@ -1,9 +1,3 @@
--- The languages with a shape of their own: shell, CSS, HTML (with its
--- scripts and styles coloured as JavaScript and CSS), YAML, markdown (with
--- its fenced code coloured as its language) and diffs. Each is a line
--- highlighter over the helpers in lex.luau, its states as exact as the
--- C-like ones.
-
 local lex = require("@self/lex")
 
 type Span = lex.Span
@@ -15,18 +9,10 @@ local byte, find, sub, lower = string.byte, string.find, string.sub, string.lowe
 
 local M = {}
 
--- Shell ---------------------------------------------------------------------
--- A command's first word is a function; flags are attributes; `$NAME`,
--- `${...}` and `$(...)` are variables. Strings run on over lines, and a
--- heredoc's body is a string until its delimiter (state "H<delim>", or
--- "H-<delim>" for `<<-`, which allows tabs before it).
-
 local SH_KEYWORDS = set(
 	"if then else elif fi for while until do done case esac in function select return exit local export readonly declare typeset unset break continue shift trap source alias time coproc"
 )
--- Where a command starts: after these, the next word is a command.
 local SH_COMMAND_AFTER = set("then do else elif if while until time ! sudo exec xargs env")
--- After these, NAME=value is an assignment (export FOO=1).
 local SH_DECLARE = set("export local readonly declare typeset env")
 
 local function sh_dollar(line: string, i: number, out: { Span }): number
@@ -38,7 +24,6 @@ local function sh_dollar(line: string, i: number, out: { Span }): number
 		e = find(line, "}", i, true)
 	end
 	if not e and byte(line, i + 1) == 40 then
-		-- $( ... ) and $(( ... )): to the matching paren on the line.
 		local level, j = 0, i + 1
 		while j <= #line do
 			local c = byte(line, j)
@@ -59,7 +44,6 @@ local function sh_dollar(line: string, i: number, out: { Span }): number
 	return e + 1
 end
 
--- A double-quoted string's body from `j`: where it ends, or nil.
 local function sh_double(line: string, j: number, out: { Span }): number?
 	local from = j
 	local n = #line
@@ -148,7 +132,6 @@ function M.shell(line: string, state: any): ({ Span }, any)
 			command = false
 		elseif b == 36 then
 			if byte(line, i + 1) == 39 then
-				-- $'...': escapes like C's.
 				local j = i + 2
 				local from = i
 				while j <= n and byte(line, j) ~= 39 do
@@ -193,7 +176,6 @@ function M.shell(line: string, state: any): ({ Span }, any)
 			local w = sub(line, s, e)
 			local eq = find(w, "=", 1, true)
 			if (command or declaring) and eq and find(w, "^[%a_][%w_]*=") then
-				-- An assignment: NAME=value, and the command still to come.
 				push(out, s, s + eq - 2, C.variable)
 				push(out, s + eq - 1, s + eq - 1, C.operator)
 			elseif SH_KEYWORDS[w] then
@@ -220,19 +202,11 @@ function M.shell(line: string, state: any): ({ Span }, any)
 	return out, heredoc or 0
 end
 
--- CSS -----------------------------------------------------------------------
--- Selectors outside a block (tags, .classes as types, #ids as constants,
--- :pseudo-classes as keywords); inside, `property: value`, the value's
--- numbers, colours, functions and custom properties coloured. States: "d<n>"
--- inside n braces, "c<n>" in a comment there (top level is 0 and "c0").
-
 local CSS_IMPORTANT = "!important"
 
 local function css_scan(line: string, i: number, out: { Span }, depth: number): (number?, number)
 	local n = #line
 	local value = false
-	-- Inside a block, what runs into a `{` before a `;` or `}` is a nested
-	-- rule's selector (SCSS, @media); anything else is a declaration.
 	local function selector(at: number): boolean
 		local p = find(line, "[{};]", at)
 		return p ~= nil and byte(line, p) == 123
@@ -284,7 +258,6 @@ local function css_scan(line: string, i: number, out: { Span }, depth: number): 
 			push(out, i, e, C.number)
 			i = e + 1
 		elseif depth > 0 and (value or not selector(i)) then
-			-- A declaration.
 			if lex.is_digit(b) or ((b == 46 or b == 45 or b == 43) and lex.is_digit(byte(line, i + 1))) then
 				local _, e = find(line, "^[%+%-]?%d*%.?%d+[eE]?%d*", i)
 				e = e or i
@@ -302,8 +275,6 @@ local function css_scan(line: string, i: number, out: { Span }, depth: number): 
 					elseif sub(w, 1, 2) == "--" then
 						push(out, s, e, C.variable)
 					end
-					-- A value's keywords (solid, auto, ease-out) stay in the
-					-- text's ink, so its numbers and colours stand out.
 					i = e + 1
 				elseif b == 58 then
 					push(out, i, i, C.punctuation)
@@ -319,7 +290,6 @@ local function css_scan(line: string, i: number, out: { Span }, depth: number): 
 				end
 			end
 		else
-			-- A selector.
 			local s, e = find(line, "^[%.#]?%-?[%a_][%w_%-]*", i)
 			if s and e then
 				local first = byte(line, s)
@@ -371,11 +341,6 @@ function M.css(line: string, state: any): ({ Span }, any)
 	return out, if d == 0 then 0 else "d" .. d
 end
 
--- HTML ----------------------------------------------------------------------
--- Tags, attributes and their values, comments, entities; a script's body is
--- JavaScript and a style's CSS, their states carried inside HTML's
--- ("S<js state>", "Y<css state>"). Inside a tag across lines: "T<name>".
-
 local function html_attrs(line: string, j: number, out: { Span }, name: string): (number?, any)
 	local n = #line
 	while j <= n do
@@ -418,7 +383,6 @@ local function html_attrs(line: string, j: number, out: { Span }, name: string):
 	return nil, "T" .. name
 end
 
--- An embedded body (a script's, a style's) from `j` to its closing tag.
 local function html_embed(
 	line: string,
 	j: number,
@@ -468,7 +432,6 @@ local function html(js: Highlighter): Highlighter
 			end
 			local at: number = p
 			if st ~= nil and st ~= 0 then
-				-- Into a script or a style mid-line.
 				local q, s2 = html_embed(
 					line,
 					p,
@@ -507,7 +470,6 @@ local function html(js: Highlighter): Highlighter
 				push(out, lt, e, C.comment)
 				i = e + 1
 			elseif byte(line, lt + 1) == 33 or byte(line, lt + 1) == 63 then
-				-- <!DOCTYPE ...>, <?xml ...?>
 				local e = find(line, ">", lt, true) or n
 				push(out, lt, e, C.meta)
 				i = e + 1
@@ -547,11 +509,6 @@ local function html(js: Highlighter): Highlighter
 	end
 end
 M.html = html
-
--- YAML ----------------------------------------------------------------------
--- `key:` as properties, scalars as strings, numbers and constants as such,
--- anchors and aliases as labels, tags as types. A block scalar (`key: |`)
--- runs over every line indented past its key: state "B<indent>".
 
 local YAML_CONSTANTS = set("true false null yes no on off True False Null TRUE FALSE NULL ~")
 
@@ -597,8 +554,6 @@ local function yaml_value(line: string, i: number, out: { Span })
 			push(out, i, e, C.operator)
 			i = e + 1
 		else
-			-- A key in a flow mapping, or a plain scalar to the next comment
-			-- or flow punctuation.
 			local _, e = find(line, "^[^,%[%]{}#]*", i)
 			e = e or i
 			local text = sub(line, i, e)
@@ -618,7 +573,6 @@ local function yaml_value(line: string, i: number, out: { Span })
 			else
 				push(out, i, last, C.string)
 			end
-			-- A # inside a scalar starts a comment only after a space.
 			i = e + 1
 			if byte(line, i) == 35 and not find(sub(line, i - 1, i - 1), "%s") then
 				local _, more = find(line, "^#[^%s]*", i)
@@ -651,7 +605,6 @@ function M.yaml(line: string, state: any): ({ Span }, any)
 		push(out, i, n, C.comment)
 		return out, 0
 	end
-	-- List markers.
 	while find(line, "^%-%s", i) or (byte(line, i) == 45 and i == n) do
 		push(out, i, i, C.punctuation)
 		local _, e = find(line, "^%-%s*", i)
@@ -680,11 +633,6 @@ function M.yaml(line: string, state: any): ({ Span }, any)
 	end
 	return out, 0
 end
-
--- Markdown ------------------------------------------------------------------
--- Headings, emphasis, code, links, lists, quotes, tables; a fenced block's
--- code coloured as its language, its state carried inside markdown's:
--- "F<fence>|<language>|<state>". An HTML comment over lines: "C".
 
 local function md_inline(line: string, i: number, out: { Span }, pipes: boolean?)
 	local n = #line
@@ -717,7 +665,6 @@ local function md_inline(line: string, i: number, out: { Span }, pipes: boolean?
 		elseif b == 42 or b == 95 then
 			local _, e = find(line, "^[*_]+", p)
 			local run = sub(line, p, e :: number)
-			-- Intraword underscores (snake_case) aren't emphasis.
 			local before = byte(line, p - 1)
 			if not (b == 95 and before and lex.is_alpha(before) or before and lex.is_digit(before)) and #run <= 3 then
 				local close = find(line, run, (e :: number) + 1, true)
@@ -755,7 +702,6 @@ local function md_inline(line: string, i: number, out: { Span }, pipes: boolean?
 					i = u + 1
 					handled = true
 				elseif byte(line, e + 1) == 58 then
-					-- A reference definition: [id]: url
 					push(out, p, e, C.link)
 					push(out, e + 1, n, C.url)
 					return
@@ -823,7 +769,6 @@ local function markdown(resolve: (string) -> Highlighter?): Highlighter
 		end
 		local _, lead = find(line, "^%s*")
 		local i = (lead :: number) + 1
-		-- A fence opening.
 		local _, fe, fence, info = find(line, "^%s*(```+)%s*([^`]*)$")
 		if not fe then
 			_, fe, fence, info = find(line, "^%s*(~~~+)%s*(.*)$")
@@ -842,7 +787,6 @@ local function markdown(resolve: (string) -> Highlighter?): Highlighter
 				return out, 0
 			end
 		end
-		-- A rule, or a setext heading's underline.
 		if find(line, "^%s*[-*_=][-*_=%s]*$") and #(string.gsub(line, "%s", "")) >= 3 then
 			push(out, 1, n, C.punctuation)
 			return out, 0
@@ -857,7 +801,6 @@ local function markdown(resolve: (string) -> Highlighter?): Highlighter
 			md_inline(line, e + 1, out)
 			return out, 0
 		end
-		-- Quotes, then list markers (and task boxes).
 		while byte(line, i) == 62 do
 			push(out, i, i, C.quote)
 			local _, e = find(line, "^>%s*", i)
@@ -876,7 +819,6 @@ local function markdown(resolve: (string) -> Highlighter?): Highlighter
 				i = te + 1
 			end
 		end
-		-- A table row: its pipes, and a delimiter row whole.
 		local row = find(line, "^%s*|") ~= nil
 		if row and find(line, "^[%s|:%-]+$") then
 			push(out, 1, n, C.punctuation)
@@ -887,9 +829,6 @@ local function markdown(resolve: (string) -> Highlighter?): Highlighter
 	end
 end
 M.markdown = markdown
-
--- Diffs ---------------------------------------------------------------------
--- Additions, deletions, hunks and file headers, by each line's first bytes.
 
 function M.diff(line: string, _state: any): ({ Span }, any)
 	local n = #line

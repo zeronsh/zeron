@@ -1,36 +1,3 @@
-/**
- * `/plugin-keys`: who signed a plugin. Each engine makes an ed25519 signing
- * key and registers it here for the signed-in account; an engine verifying a
- * plugin's signature asks who the key belongs to. Runner tokens never get
- * here (runner-policy.ts names no `/plugin-keys`).
- *
- *   POST   /plugin-keys { key, deviceId?, proof, stepUp } → 201 { key, registered: true }
- *   GET    /plugin-keys/:key → { key, username, mine, revoked, verified, fingerprint, firstSeen, revokedAt }
- *   GET    /plugin-keys[?since=ms] → { keys: [{ key, fingerprint, deviceId, createdAt, revokedAt }], now }
- *   DELETE /plugin-keys/:key                      → { revoked: true }
- *
- * `key` is the raw 32-byte public key, b64url without padding; `proof` is
- * its 64-byte signature over `PLUGIN_KEY_PROOF_PREFIX + key`, so the key's
- * holder made this request and the bearer names the account. A lookup never
- * answers the owner's user id, only their current username.
- *
- * Binding a NEW key needs `stepUp`, a fresh sign-in's ticket (step-up.ts):
- * a bearer alone (any local process an engine gives its token to) must not
- * be able to make its key read as "yours" on every device of the account.
- * Without one: 403 `step_up_required`. Re-registering a key already live on
- * the account needs none.
- *
- * New keys show up in the list: an engine polls `GET /plugin-keys?since=` and
- * tells its person about keys added from other devices (with `now` as the
- * next `since`). Revocation (DELETE) is bearer-only and applies to the next
- * lookup. Lookups and lists are `no-store`.
- *
- * Only `verified` keys may read as "Made by @username": not revoked, owner
- * holds a live username. To anyone but the owner, a live key whose owner has
- * no username answers 404 like an unregistered one.
- *
- * Stored in the user directory (user-directory.ts, `plugin_keys`).
- */
 import type { Verified } from "./auth";
 import { b64urlEncode, parseEd25519PublicKey, verifyEd25519 } from "./cloud/crypto";
 import type { Env } from "./env";
@@ -43,15 +10,12 @@ export const PLUGIN_KEY_PROOF_PREFIX = "zeron-plugin-key:v1:";
 const DEVICE_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
 const MAX_BODY = 1024;
 
-/** The canonical spelling of a 32-byte key, or undefined. Strict, so one key
- * can't be registered twice under two spellings. */
 const parseKey = (key: unknown): string | undefined => {
   if (typeof key !== "string") return undefined;
   const raw = parseEd25519PublicKey(key);
   return raw && b64urlEncode(raw) === key ? key : undefined;
 };
 
-/** Who owns a key changes the moment it's revoked: never cached. */
 const fresh = (value: unknown, status = 200): Response =>
   new Response(JSON.stringify(value), {
     status,
@@ -78,7 +42,6 @@ export const handlePluginKeyRoute = async (
       if (since !== undefined && !(Number.isSafeInteger(since) && since >= 0)) {
         return jsonError(400, "invalid_since", "since must be epoch milliseconds.");
       }
-      // `now` before the read: a key landing in between shows up next time too.
       const now = Date.now();
       return fresh({ keys: await directory.pluginKeys(auth.userId, since), now });
     }
@@ -114,7 +77,6 @@ export const handlePluginKeyRoute = async (
     }
   }
 
-  // The b64url alphabet needs no escaping, so an escaped key isn't one.
   const key = parseKey(parts[1]);
   if (request.method === "GET") {
     const found = key ? await directory.pluginKey(key, auth.userId) : undefined;

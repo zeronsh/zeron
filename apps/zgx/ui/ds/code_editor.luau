@@ -1,55 +1,3 @@
--- A code editor: a file's text, coloured as it is typed, on zgx's text
--- engine, with what the engine doesn't do built round it. The lines are the
--- engine's to shape, draw and edit, so a keystroke, a caret, a selection and
--- an input method are what they are in any field; `ds/code_view` decides
--- which lines it is given: a window of a few screens of the file, with the
--- folded lines left out and room left where a block stands between two
--- lines. This scroll view moves that window, so the file can be any length
--- and the gutter beside it (numbers, the fold controls) is drawn here.
---
--- What it adds is a code editor's hands. Enter keeps the line's indent (one
--- more after an opener, the closer put on a line of its own); Backspace in
--- an indent takes a whole step; Tab and ⇧Tab indent and outdent the lines a
--- selection touches; ⌘/ comments them; ⌥↑ ⌥↓ move them, ⇧⌥↑ ⇧⌥↓ copy them;
--- brackets close themselves and are stepped over, and the pair round the
--- caret is marked. ⌘F finds (case, whole words, a pattern; every match
--- marked, the current one firmer), ⌥⌘F replaces, ⌃G goes to a line. ⌥Z wraps
--- long lines; the gutter's numbers follow. ⌘S saves.
---
--- Code folds where its shape says (`ds/code_folds`: functions, blocks,
--- indentation, runs of comments and imports). A chevron shows in the gutter
--- beside a line that opens a region, under the pointer, and stays while it
--- is folded; the folded line reads `fn add(a, b) { ⋯ }  12 lines`, and a
--- click on that summary opens it. ⌥⌘[ and ⌥⌘] fold and open the region round
--- the caret, ⇧⌥⌘[ and ⇧⌥⌘] all of them. Folded lines are only out of sight:
--- find reaches them (and opens them), and a selection over one copies and
--- deletes what it hides.
---
--- A block stands between two lines and pushes the rest down: a comment being
--- written, a thread, an agent's note (`ds/inline_block` makes them; anything
--- fits). `blocks` lists them, each `{ key, line, … }`, under `line`, and
--- `block_view(block, { inset, joined })` draws one.
---
--- Read-only, it is a viewer: no caret, nothing typed lands, but a selection,
--- copying, folding, finding and going to a line all work. Its status bar
--- (where the caret is, the indent, the language, whether it changed) is off
--- there by default; the viewer's own header says what it shows.
---
--- `CodeEditor { value = state, language = "rust", readonly = false,
--- line_numbers = true, wrap = false, reveal = state, find_open = state,
--- status = true, on_save = function(text) … end, blocks = state,
--- block_view = function(block, context) … end, on_add_block = function(line)
--- … end, on_block_moved = function(key, line) … end, commands = table }`.
--- `language` is `Syntax.language(path)`'s (a string, a state or a function,
--- followed); `reveal`, a line to go to from outside (scrolled to the middle,
--- washed as it lands, then set back to nil); `dirty`, a state told whether
--- the text differs from what was saved; `saved`, a state holding the text
--- last saved, if something else keeps it; `commands`, a table it fills with
--- what a header's buttons ask of it (`save`, `fold_all`, `unfold_all`,
--- `go_to_line`); `place`, `{ get, set }` keeping where it stands (scroll and
--- selection) outside it. Box props (`grow`, `h`, `w_full`…) go to its frame. It fills
--- what it is given and scrolls inside, both ways.
-
 local Icon = require("@self/icon")
 local Kbd = require("@self/kbd")
 local FadeText = require("@self/fade_text")
@@ -68,11 +16,7 @@ local locale = require("@self/locale")
 local EditorMenu = require("@self/editor_menu")
 local look = require("@self/look")
 
--- One thing standing between two lines: under `line`, drawn by `view`.
 export type Block = { key: string, line: number, [any]: any }
--- `reveal`: the editor's scroll offset and its viewport's box, for a block
--- that must be seen as it opens (ds/inline_block's Composer brings itself
--- into view through them).
 export type BlockContext = { inset: () -> number, joined: boolean, reveal: { offset: State<number>, frame: () -> any }? }
 export type BlockView = (block: Block, context: BlockContext) -> Node
 
@@ -85,37 +29,20 @@ export type Props = {
 	line_numbers: boolean?,
 	wrap: (boolean | State<boolean>)?,
 	on_save: ((text: string) -> ())?,
-	-- A line to go to (the caret there, scrolled to, its row washed): a
-	-- number, or `{ line, column?, end_line? }` (an end line selects the
-	-- lines from `line` through it). Set back to nil once it's gone to.
 	reveal: State<any>?,
 	find_open: State<boolean>?,
 	status: boolean?,
-	-- Folding off: no regions, no controls.
 	folding: boolean?,
 	blocks: (State<{ Block }> | (() -> { Block }))?,
 	block_view: BlockView?,
-	-- A + beside the line under the pointer asks for a block there.
 	on_add_block: ((line: number) -> ())?,
-	-- Edits carried a block to another line.
 	on_block_moved: ((key: string, line: number) -> ())?,
 	dirty: State<boolean>?,
-	-- The text saved, if it is kept outside (a file's, kept as files change
-	-- under an editor): otherwise it is what the editor was last given.
 	saved: State<string>?,
 	commands: { [string]: () -> () }?,
-	-- What assistive technology calls it ("Code", or the file's name).
 	label: string?,
-	-- The code's size in points (Settings' code font size), its rows
-	-- scaled with it; nil, the design system's (`$zeron.editor.size`). Read
-	-- once: a new size is a new editor.
 	text_size: number?,
-	-- How the keyboard leaves it (Tab indents), read after its name: e.g.
-	-- "Escape moves to the file's tab".
 	escape_hint: string?,
-	-- Where it stands (its scroll and selection, in file bytes), if the
-	-- caller keeps it: an editor made again (the screen reloaded, the
-	-- file opened again) comes back there.
 	place: Place?,
 	[any]: any,
 }
@@ -123,45 +50,19 @@ export type Props = {
 export type Spot = { offset: number, anchor: number, focus: number }
 export type Place = { get: () -> Spot?, set: (Spot) -> () }
 
--- Matches found by a pattern, or counted, at most this many (the engine's
--- own search stops there too): past it the count says "10000+".
 local LIMIT = 10000
--- How far either way a bracket looks for its pair before giving up (a
--- bracket left open at the top of a long file shouldn't scan all of it).
 local BRACKET_REACH = 64 * 1024
--- How long a line gone to stays washed, and how long its wash fades.
 local REVEAL_HOLD, REVEAL_FADE = 700, 500
--- How long a pattern's search waits for typing to stop before it runs
--- again over the whole text.
 local SETTLE = 90
--- The find bar: the pane's width under which it folds, the widest its fields
--- get, and the room its count takes in the field at most.
 local FIND_FOLD, FIND_FIELD, FIND_TALLY = 440, 360, 96
--- How long after typing stops the regions are found again, and how the scan
--- shares the frames: this long at a time, this many milliseconds apart.
 local RESCAN, SCAN_SECONDS, SCAN_REST = 240, 0.003, 16
--- The rows held past each end of the view, and how near the view comes to
--- the window's end before it moves. A wider window travels further between
--- moves and costs more each time the textarea draws.
 local OVERSCAN, MARGIN = 40, 12
--- Empty rows after the last line, so it never has to sit on the pane's edge.
 local TAIL = 4
--- A dragged selection past the view's edge: how often it moves, how far at most.
 local DRAG_TICK, DRAG_MAX = 16, 48
--- The gutter: the room before the numbers, the fold control's column and the
--- gap between them. With `on_add_block`, the + has a slot of its own before
--- the numbers, there whether it shows or not, so nothing moves when it does.
 local GUTTER_INSET, FOLD_SLOT, NUMBER_GAP = 8, 18, 2
--- A step of undo: how long typing runs together, how many steps are kept.
 local RUN_SECONDS, HISTORY = 1, 2000
--- Every this many lines, what the highlighter carries is remembered, so a
--- window opened deep in a file starts inside the comment it is in; found in
--- the background, this long at a time, this many milliseconds apart.
 local CHAIN_STEP, CHAIN_SECONDS, CHAIN_REST = 128, 0.002, 16
 
--- The code's size and a row's height for `size` points: the design
--- system's (`$zeron.editor.size` on `$zeron.editor.line`) at nil, rows
--- scaled with it otherwise, to the whole point.
 local function metrics(size: number?): (number, number)
 	local base = (ui.theme.get("zeron.editor.size") :: number?) or 13
 	local line = (ui.theme.get("zeron.editor.line") :: number?) or 20
@@ -171,7 +72,6 @@ local function metrics(size: number?): (number, number)
 	return size, math.floor(size * line / base + 0.5)
 end
 
--- The editor's own props; the frame takes the rest.
 local OWN = {
 	value = true,
 	text_size = true,
@@ -197,20 +97,10 @@ local OWN = {
 	children = true,
 }
 
--- How the language comments a line (the highlighter knows; plain text
--- takes //, as most code does).
 local function comment_of(language: string?): { line: string?, block: { string }? }
 	return Syntax.comment(language) or { line = "//" }
 end
 
----------------------------------------------------------------------------
--- The text, read where it is: offsets are bytes from 0 (as the editor's
--- selection gives them), so byte `p` of the string is just before offset p.
-
--- Where the line holding offset `p` starts. A long line is searched back a
--- few kilobytes at a time (in C), never a byte at a time.
--- How many columns `s` takes as the editor draws it: a character each, a
--- tab to the next multiple of 8 (a textarea's).
 local function display_cols(s: string): number
 	if not string.find(s, "\t", 1, true) then
 		return utf8.len(s) or #s
@@ -226,13 +116,11 @@ local function display_cols(s: string): number
 	return col
 end
 
--- The byte in `line` (from 0) where display column `col` (from 0) falls.
 local function byte_at_col(line: string, col: number): number
 	local at = 0
 	for pos, c in utf8.codes(line) do
 		local next_at = if c == 9 then (at // 8 + 1) * 8 else at + 1
 		if next_at > col then
-			-- (Nearer this character's end: after it.)
 			return if col - at >= (next_at - at) / 2 then pos - 1 + #utf8.char(c) else pos - 1
 		end
 		at = next_at
@@ -240,7 +128,6 @@ local function byte_at_col(line: string, col: number): number
 	return #line
 end
 
--- The widest line of `t`, in columns.
 local function widest(t: string): number
 	local most = 0
 	for line in string.gmatch(t, "[^\n]*") do
@@ -264,14 +151,11 @@ local function line_start(t: string, p: number): number
 	return 0
 end
 
--- Where the line holding offset `p` ends (before its newline).
 local function line_end(t: string, p: number): number
 	local nl = string.find(t, "\n", p + 1, true)
 	return if nl then nl - 1 else #t
 end
 
--- The whole lines a selection touches, `s` to `e` (a selection ending at a
--- line's very start leaves that line out, as every editor does).
 local function lines_of(t: string, lo: number, hi: number): (number, number)
 	local last = hi
 	if hi > lo and string.byte(t, hi) == 10 then
@@ -280,8 +164,6 @@ local function lines_of(t: string, lo: number, hi: number): (number, number)
 	return line_start(t, lo), line_end(t, last)
 end
 
--- How the text indents: a tab, or two or four spaces, judged from its
--- first lines (a file's own habit beats any default).
 local function detect_indent(t: string): string
 	local sample = string.sub(t, 1, 64 * 1024)
 	local tabs, spaces, odd = 0, 0, 0
@@ -303,12 +185,10 @@ local function detect_indent(t: string): string
 	return "    "
 end
 
--- A string as a pattern that finds it as written.
 local function escape(s: string): string
 	return (string.gsub(s, "[%^%$%(%)%%%.%[%]%*%+%-%?]", "%%%0"))
 end
 
--- A pattern that ignores ASCII letters' case: each letter a class of both.
 local function fold(pattern: string): string
 	local out = table.create(#pattern)
 	local i, n = 1, #pattern
@@ -340,13 +220,9 @@ local function is_word(c: string): boolean
 	return string.match(c, "^[%w_]$") ~= nil
 end
 
--- A regular expression as a Luau pattern, as far as one goes: classes
--- (\d \w \s, [a-z]), . * + ? and lazy *?, {n,m}, \b, ^ and $ at a line's
--- ends, and groups (captured, for $1 in a replacement) that don't repeat.
--- Alternation has no Luau equivalent: it says so instead of guessing.
 local function translate(re: string): (string?, string?)
 	local out: { string } = {}
-	local last: string? = nil -- the last atom, for {n,m} and +?
+	local last: string? = nil
 	local i, n = 1, #re
 	local function atom(a: string)
 		table.insert(out, a)
@@ -475,7 +351,6 @@ local function translate(re: string): (string?, string?)
 			if q == "*" or q == "+" or q == "?" or q == "{" then
 				return nil, locale.s("ds.code_editor.pattern.group_repeat")
 			end
-			-- A non-capturing group's close leaves nothing.
 			local opens, closes = 0, 0
 			for _ in string.gmatch(table.concat(out), "%(") do
 				opens += 1
@@ -504,10 +379,7 @@ local function translate(re: string): (string?, string?)
 	return table.concat(out), nil
 end
 
--- A search: what to look for, how, and the pattern it makes (nil for a
--- plain search, which the engine runs where the text is held).
 type Spec = { query: string, case: boolean, word: boolean, regex: boolean }
--- First and last byte (from 1), then the pattern's captures, if any.
 type Match = { [number]: number, caps: { number | string }? }
 
 local function pattern_of(spec: Spec): (string?, string?)
@@ -533,9 +405,6 @@ local function pattern_of(spec: Spec): (string?, string?)
 	return if spec.case then p else fold(p), nil
 end
 
--- Every match of `pattern` in `t` (at most LIMIT), and whether there were
--- more. Searched in "\n" .. t so ^ finds the first line too; empty matches
--- are passed over.
 local function find_all(t: string, pattern: string): ({ Match }, boolean)
 	local s = "\n" .. t
 	local out: { Match } = {}
@@ -575,7 +444,6 @@ local function find_all(t: string, pattern: string): ({ Match }, boolean)
 	return out, #out >= LIMIT
 end
 
--- The first match at or after offset `p` (its index from 1), wrapping.
 local function index_after(list: { Match }, p: number): number
 	for i, m in list do
 		if m[1] > p then
@@ -585,11 +453,9 @@ local function index_after(list: { Match }, p: number): number
 	return 1
 end
 
--- Brackets and their pairs.
 local OPENERS: { [string]: string } = { ["("] = ")", ["["] = "]", ["{"] = "}" }
 local CLOSERS: { [string]: string } = { [")"] = "(", ["]"] = "[", ["}"] = "{" }
 
--- The bracket's pair for the bracket at byte `i` (from 1), or nil.
 local function pair_of(t: string, i: number): number?
 	local c = string.sub(t, i, i)
 	local close = OPENERS[c]
@@ -611,7 +477,6 @@ local function pair_of(t: string, i: number): number?
 	end
 	local open = CLOSERS[c]
 	if open then
-		-- Backward: the reach before it, reversed, searched forward (in C).
 		local stop = math.max(1, i - BRACKET_REACH)
 		local back = string.reverse(string.sub(t, stop, i))
 		local class = "[%" .. c .. "%" .. open .. "]"
@@ -631,8 +496,6 @@ local function pair_of(t: string, i: number): number?
 	return nil
 end
 
--- A line that opens a block, so the next one indents: an opener at its end,
--- or the language's own words for it.
 local function opens_block(head: string, language: string?): boolean
 	local last = string.match(head, "(%S)%s*$")
 	if last and OPENERS[last] then
@@ -652,13 +515,6 @@ local function opens_block(head: string, language: string?): boolean
 	return false
 end
 
----------------------------------------------------------------------------
--- The bars' small parts.
-
--- The find bar's controls: its toggles (Aa, whole word, pattern) and
--- glyphs (previous, next, close) are the design system's, small, their
--- tooltips below them so they never cover the line over the bar.
--- (`key`: the name's message; a tooltip is a string, read as it's built.)
 local function toggle(key: string, glyph: string, on: State<boolean>): Node
 	return ToggleButton { on = on, label = locale.t(key) :: any, tooltip = locale.s(key), text = glyph, size = "sm", tooltip_side = "bottom" }
 end
@@ -667,8 +523,6 @@ local function glyph_button(key: string, icon: Icon.Name | () -> Icon.Name, run:
 	local button: IconButtonModule.Props = { icon = icon, label = locale.t(key), tooltip = locale.s(key), size = "sm", tooltip_side = "bottom", disabled = disabled, on_click = run }
 	return IconButton(button)
 end
-
----------------------------------------------------------------------------
 
 return ui.component(function(props: Props): Node
 	local value = props.value
@@ -680,10 +534,8 @@ return ui.component(function(props: Props): Node
 	local find_input = ui.ref()
 	local goto_input = ui.ref()
 	local scroller = ui.ref()
-	-- A row's height: the window, the gutter and the blocks all stand on it.
 	local SIZE, LINE = metrics(props.text_size)
 
-	-- (States aren't plain tables: anything but a boolean is one.)
 	local wrap: State<boolean> = if props.wrap ~= nil and type(props.wrap) ~= "boolean"
 		then props.wrap :: State<boolean>
 		else ui.use_state(props.wrap == true)
@@ -698,64 +550,33 @@ return ui.component(function(props: Props): Node
 		return (l :: State<string?>):get()
 	end
 
-	---------------------------------------------------------------------------
-	-- The file and what shows of it.
-
 	local view: View.CodeView = View.new(value:peek())
-	-- What the textarea holds; the scroll view's place and size; where the
-	-- window stands in the rows; and a count each time the window is made,
-	-- which the gutter and the marks follow.
 	local shown = ui.use_state("")
-	-- (Where it stood, if the caller kept it.)
 	local start: Spot? = if props.place then props.place.get() else nil
-	-- That place, held until the scroll view can go there (below).
 	local holding: number? = if start and start.offset > 0 then start.offset else nil
 	local offset = ui.use_state(if start then math.max(0, start.offset) else 0)
 	local room = ui.use_state({ w = 0, h = 0 })
-	-- The scroll view's element, kept from its `on_resize` (that handle
-	-- reports a live box): a block opening in it brings itself into view
-	-- by it.
 	local viewport_el: any = nil
 	local placed = ui.use_state({ row = 0, count = 1, total = 1 })
 	local built = ui.use_state(0)
-	-- A digit's width in the code's font, measured as the gutter first draws.
 	local digit = ui.use_state(SIZE * 0.6)
 
-	-- The code's sideways scroll, ours: the textarea is laid as wide as the
-	-- widest line it holds, so it never scrolls sideways itself (a focused
-	-- one scrolls back to its caret each time it draws, undoing a swipe),
-	-- and slides in its clip by `hx`, which a swipe and the caret both move.
-	-- A new window of lines keeps it.
 	local hx = ui.use_state(0)
 
-	-- The selection, in the file. It can run past the window, so the textarea
-	-- holds only the part that shows; `pushed_a` and `pushed_f` are what it
-	-- was last told, and while it still says so, the file's ends stand.
 	local sel_a, sel_f = 0, 0
 	if start then
 		sel_a = math.clamp(start.anchor, 0, #view.text)
 		sel_f = math.clamp(start.focus, 0, #view.text)
 	end
 	local pushed_a, pushed_f = 0, 0
-	-- Where the caret is, as the status bar and the marks read it (the file's
-	-- line and column), and the pair of brackets round it.
 	local caret = ui.use_state({ line = 1, column = 1, anchor = 0, focus = 0, x = 0 })
 	local pair = ui.use_state(nil :: { number }?)
-	-- The column the caret keeps as it steps past a block, in bytes.
 	local goal = 0
-	-- A press is going on in the text: a caret landing in a fold's summary
-	-- came from the pointer, and opens it.
 	local pressing = false
-	-- The textarea is up, and told where the selection is.
 	local ready = false
-	-- New text is on its way to the textarea, and the selection after it.
 	local moved, settling = false, false
 
-	-- Counted once an edit; what the find bar, the dirty dot and the bracket
-	-- pair recompute from.
 	local revision = ui.use_state(0)
-	-- The saved text (held here, a state would copy it to Rust and back each
-	-- save), and whether the text differs from it.
 	local saved_state = props.saved
 	local saved = if saved_state then saved_state:peek() else view.text
 	local dirty = props.dirty or ui.use_state(false)
@@ -765,8 +586,6 @@ return ui.component(function(props: Props): Node
 		return editor:peek()
 	end
 
-	-- The window around the view, now. Whether the textarea was given new
-	-- text; a caller then says where the selection is (`push`).
 	local function build(): boolean
 		local h = room:peek().h
 		if h <= 0 then
@@ -777,8 +596,6 @@ return ui.component(function(props: Props): Node
 		local win = view:window(math.max(0, first - OVERSCAN), last + OVERSCAN)
 		local changed = win.text ~= shown:peek()
 		moved = moved or changed
-		-- (The textarea can take the text, and say where its caret went,
-		-- before this returns.)
 		local was = settling
 		settling = true
 		ui.batch(function()
@@ -792,8 +609,6 @@ return ui.component(function(props: Props): Node
 		return changed
 	end
 
-	-- The text handed over and the selection put after it, now: a key
-	-- mustn't land in the window before this one.
 	local function settle_now()
 		if not settling then
 			return
@@ -807,15 +622,10 @@ return ui.component(function(props: Props): Node
 		settling, moved = false, false
 	end
 
-	-- Tells the textarea where the selection is, as much of it as it holds.
-	-- New text reaches it after this turn and puts its caret at the end, so
-	-- then the selection follows the text, and what it says until then isn't
-	-- the person's doing (`settling`).
 	local function push()
 		local a = view:to_window_clamped(sel_a)
 		local f = view:to_window_clamped(sel_f)
 		pushed_a, pushed_f = a, f
-		-- (Reading the ref hands the text over, so this comes first.)
 		if moved and not settling then
 			settling = true
 			ui.after(0, settle_now)
@@ -832,7 +642,6 @@ return ui.component(function(props: Props): Node
 		caret:set { line = line, column = (utf8.len(head) or #head) + 1, anchor = sel_a, focus = sel_f, x = display_cols(head) }
 	end
 
-	-- The row a file offset shows on.
 	local function row_of(p: number): number
 		local line = view:shown_line(view:line_of(p))
 		local row = view:row_of(line)
@@ -848,10 +657,8 @@ return ui.component(function(props: Props): Node
 		return row
 	end
 
-	-- (`reconcile`, below: an edit is in the file before the window moves.)
 	local reconcile: () -> boolean
 
-	-- The window, moved if the view has come near its end.
 	local function slide()
 		local win = view.win
 		if not win then
@@ -868,7 +675,6 @@ return ui.component(function(props: Props): Node
 		end
 	end
 
-	-- The caret in view: the least scrolling, or in the middle.
 	local function follow(middle: boolean?)
 		local h = room:peek().h
 		if h <= 0 then
@@ -892,7 +698,6 @@ return ui.component(function(props: Props): Node
 		end
 	end
 
-	-- A new selection, in the file: shown, whatever had folded it away.
 	local function place(a: number, f: number?, middle: boolean?)
 		sel_a, sel_f = a, f or a
 		goal = sel_f - view:line_start(view:line_of(sel_f))
@@ -906,8 +711,6 @@ return ui.component(function(props: Props): Node
 		tell_caret()
 	end
 
-	-- The regions found again, once typing stops; and what the highlighter
-	-- carries from line to line, for windows opened further down.
 	local chain: { [number]: number } = {}
 	local chain_to = 0
 	local function chain_on()
@@ -919,8 +722,6 @@ return ui.component(function(props: Props): Node
 		if from > view.n then
 			return
 		end
-		-- (Picks up where it stopped, a little each frame: from the last line
-		-- remembered, or the top.)
 		local s = chain[from - 1] or 0
 		local stop = os.clock() + CHAIN_SECONDS
 		local line = from
@@ -947,7 +748,6 @@ return ui.component(function(props: Props): Node
 			end
 		end
 	end
-	-- What the highlighter carries into `line`.
 	local function state_before(line: number): number
 		local base = Syntax.highlighter(language())
 		local at = (line - 1) - (line - 1) % CHAIN_STEP
@@ -966,7 +766,6 @@ return ui.component(function(props: Props): Node
 		return s
 	end
 
-	-- A scan gives way between frames, and starts over if the text moves on.
 	local rescan_v = 0
 	local function scan()
 		if not folding then
@@ -1013,14 +812,12 @@ return ui.component(function(props: Props): Node
 		end)
 	end
 
-	-- The text written out: what reads `value` sees each edit.
 	local published = false
 	local function publish()
 		published = true
 		value:set(view.text)
 	end
 
-	-- After an edit: rows, window and selection made true again.
 	local function edited(lines_changed: boolean, line: number)
 		if lines_changed or view.cols ~= nil or next(view.folded) ~= nil then
 			view:layout()
@@ -1042,7 +839,6 @@ return ui.component(function(props: Props): Node
 		rescan()
 	end
 
-	-- History: the file's, not the textarea's, which sees windows come and go.
 	type Step = { at: number, old: string, new: string, a0: number, f0: number, a1: number, f1: number, time: number }
 	local past: { Step } = {}
 	local future: { Step } = {}
@@ -1051,13 +847,11 @@ return ui.component(function(props: Props): Node
 		local now = os.clock()
 		local top = past[#past]
 		if top and now - top.time < RUN_SECONDS then
-			-- Typing goes on from where it stopped, up to a line or a space.
 			if old == "" and top.old == "" and top.at + #top.new == at and not string.find(new, "[%s]") then
 				top.new ..= new
 				top.a1, top.f1, top.time = a1, f1, now
 				return
 			end
-			-- Backspacing eats back through it.
 			if new == "" and top.new == "" and at + #old == top.at and not string.find(old, "\n", 1, true) then
 				top.at = at
 				top.old = old .. top.old
@@ -1071,9 +865,6 @@ return ui.component(function(props: Props): Node
 		end
 	end
 
-	-- What the textarea changed by itself (typing, a paste, a deletion), taken
-	-- into the file. Everything reads through this first, so an edit is in
-	-- the file before anything looks at it.
 	reconcile = function(): boolean
 		local win = view.win
 		if not win then
@@ -1084,8 +875,6 @@ return ui.component(function(props: Props): Node
 		if now == old then
 			return false
 		end
-		-- What differs: the start they share (by blocks, then bytes), then the
-		-- end.
 		local p, n, m = 0, #old, #now
 		local limit = math.min(n, m)
 		while p + 256 <= limit and string.sub(old, p + 1, p + 256) == string.sub(now, p + 1, p + 256) do
@@ -1100,7 +889,6 @@ return ui.component(function(props: Props): Node
 		end
 		local from: number = view:to_file(p)
 		local to: number = view:to_file(n - s, true)
-		-- A selection running past the window goes with what the window lost.
 		local lo, hi = math.min(sel_a, sel_f), math.max(sel_a, sel_f)
 		if lo ~= hi and from <= hi and to >= lo and p <= math.min(pushed_a, pushed_f) and n - s >= math.max(pushed_a, pushed_f) then
 			from, to = math.min(from, lo), math.max(to, hi)
@@ -1122,8 +910,6 @@ return ui.component(function(props: Props): Node
 		reconcile()
 	end)
 
-	-- One edit: bytes `from` to `to` of the file become `text` (one step of
-	-- undo), then the selection `sa` to `sf`.
 	local function apply(from: number, to: number, text: string, sa: number, sf: number?)
 		reconcile()
 		local removed = string.sub(view.text, from + 1, to)
@@ -1152,11 +938,6 @@ return ui.component(function(props: Props): Node
 		edited(changed, line)
 	end
 
-	-- The selection as the textarea has it now, taken in. Where it lands on
-	-- what isn't the file it goes on past: over a block's room, keeping its
-	-- column, the way it was going; off a fold's summary to the line's end or
-	-- the next line (a press there opens the fold). Between two rows of a
-	-- wrapped line, the two ends of the break are one place: it steps on.
 	local function absorb(a: number, f: number)
 		local win = view.win
 		if not win then
@@ -1205,7 +986,6 @@ return ui.component(function(props: Props): Node
 				end
 			end
 		elseif r.more or (rows[k + 1] and rows[k + 1].more) then
-			-- (One byte of what shows moved, none of the file.)
 			if nf == prior and f ~= was_f and math.abs(f - was_f) == 1 and a == f then
 				if f > was_f then
 					nf = math.min(#view.text, prior + 1)
@@ -1243,10 +1023,7 @@ return ui.component(function(props: Props): Node
 		return sel_a, sel_f
 	end
 
-	-- Folds and the line under the caret: asked for by keys, menus and the
-	-- gutter.
 	local function refold(keep: number?)
-		-- The line at the top of the view stays there.
 		local top_line = keep or view:line_at(math.floor(offset:peek() / LINE))
 		local into = offset:peek() - view:row_of(top_line) * LINE
 		view:layout()
@@ -1255,12 +1032,9 @@ return ui.component(function(props: Props): Node
 			offset:set(math.max(0, to))
 		end
 		build()
-		-- A selection in what folded moves to the head that shows it.
 		push()
 		tell_caret()
 	end
-	-- Where a caret goes when a fold takes its line: the head line's text,
-	-- its start, so a narrow pane doesn't scroll sideways to a line's end.
 	local function head_of(line: number): number
 		local lead = string.match(view:line_text(line), "^[ \t]*") :: string
 		return view:line_start(line) + #lead
@@ -1288,13 +1062,11 @@ return ui.component(function(props: Props): Node
 			return
 		end
 		local r = view:region_at(line)
-		-- Already folded: the region round it, as each press goes one out.
 		while r and view:is_folded(r.first) and r.first > 1 do
 			r = view:region_at(r.first - 1)
 		end
 		if r and not view:is_folded(r.first) then
 			view:fold(r.first)
-			-- The caret was inside: it comes up to the line that shows.
 			if line ~= r.first then
 				sel_a, sel_f = head_of(r.first), head_of(r.first)
 			end
@@ -1321,12 +1093,7 @@ return ui.component(function(props: Props): Node
 		end
 	end
 
-	-- A text put in from outside (another file, the other side of a split)
-	-- is a new start: saved, its indent judged again, the history gone. Where
-	-- most of it matches, what stands on it stays where it is.
 	ui.effect(function()
-		-- (Told without reading it: reading a long text copies it, and its
-		-- own edit needn't be read back.)
 		value:len()
 		local own = published
 		published = false
@@ -1377,16 +1144,8 @@ return ui.component(function(props: Props): Node
 		end)
 	end)
 
-	-- Where it stands, told to the caller that keeps it: a caret at once,
-	-- a scroll a beat after it rests (no state written a frame), and as it
-	-- goes.
 	if props.place then
 		local place = props.place
-		-- Made again at a place kept from before: the scroll view can't go
-		-- there until its content is laid out, and settles at the top. So
-		-- the place is held, gone back to as the layout comes (and said as
-		-- where it stands meanwhile), until it sticks or it's scrolled by
-		-- hand (or a long while passes).
 		if holding then
 			ui.after(10000, function()
 				holding = nil
@@ -1404,9 +1163,6 @@ return ui.component(function(props: Props): Node
 				end
 				local most = math.max(0, (view:total_rows() + TAIL) * LINE - r.h)
 				offset:set(math.min(want, most))
-				-- (A new window puts the textarea's caret at its end: the
-				-- selection is told again, or that caret is taken for the
-				-- person's and the view follows it there, ~40 lines down.)
 				if build() then
 					push()
 				end
@@ -1415,14 +1171,9 @@ return ui.component(function(props: Props): Node
 		local function tell()
 			place.set({ offset = holding or offset:peek(), anchor = sel_a, focus = sel_f })
 		end
-		-- (The caret kept from before, said where the status bar reads it.)
 		if start then
 			tell_caret()
 		end
-		-- A caret moved is told at once; a scroll, once it rests a moment
-		-- (not every frame of one), and the last of it as this goes. (An
-		-- editor made again within that moment, as a reload mid-scroll,
-		-- goes back to where the scroll last rested.)
 		local told_offset, told_a, told_f = -1, -1, -1
 		ui.effect(function()
 			caret:get()
@@ -1433,7 +1184,6 @@ return ui.component(function(props: Props): Node
 		end)
 		ui.effect(function()
 			local o = offset:get()
-			-- (This run's: the next frame of a scroll starts it over.)
 			ui.after(120, function()
 				local now = holding or o
 				if now ~= told_offset then
@@ -1445,16 +1195,12 @@ return ui.component(function(props: Props): Node
 		ui.on_cleanup(tell)
 	end
 
-	-- The first window, before anything has laid out; the regions a moment
-	-- later, off the first frame. Wrapping's width follows the room there is.
 	build()
 	ui.after(0, function()
 		scan()
 		chain_on()
 	end)
 
-	-- The gutter's width: the + or an inset, the numbers, the fold control and
-	-- the gap to the text.
 	local lead = if props.on_add_block then Inline.SLOT else (if numbered then GUTTER_INSET else 0)
 	local function gutter_w(): number
 		placed:get()
@@ -1463,16 +1209,9 @@ return ui.component(function(props: Props): Node
 		return numbers + (if folding then FOLD_SLOT + NUMBER_GAP else 8)
 	end
 
-	-- The text's room beside the gutter, and how wide the textarea is laid:
-	-- the widest line it holds (with room past it for the caret), or that
-	-- room if wider. Wrapped, the room: nothing runs past it.
 	local function text_room(): number
 		return math.max(0, room:get().w - gutter_w())
 	end
-	-- The widest line, in columns: all of the window's measured as the
-	-- window moves; as it's typed in, only the caret's line at once (a
-	-- line typed past the widest), the rest once the typing pauses (one
-	-- that got shorter), not every line on every key.
 	local wide_cols = ui.use_state(0)
 	local wide_row: number? = nil
 	ui.effect(function()
@@ -1488,7 +1227,6 @@ return ui.component(function(props: Props): Node
 		if cols > wide_cols:peek() then
 			wide_cols:set(cols)
 		end
-		-- (This run's: another key starts it over.)
 		ui.after(250, function()
 			wide_cols:set(widest(shown:peek()))
 		end)
@@ -1502,17 +1240,12 @@ return ui.component(function(props: Props): Node
 	local function laid_w(): number
 		return math.max(text_room(), wide:get())
 	end
-	-- (Kept within what there is to scroll to.)
 	ui.effect(function()
 		local most = math.max(0, wide:get() - text_room())
 		if hx:peek() > most then
 			hx:set(most)
 		end
 	end)
-	-- The caret in view sideways, as it moves (not as the code redraws): a
-	-- caret at a long line's end scrolls to it, Home back to the start.
-	-- (Once per move: the room it's measured in changes as the window of
-	-- lines moves, and the code mustn't go back to a caret swiped away from.)
 	local followed = ""
 	ui.effect(function()
 		local c = caret:get()
@@ -1547,7 +1280,6 @@ return ui.component(function(props: Props): Node
 		local d = digit:get()
 		local cols = nil
 		if on and r.w > 0 then
-			-- (Read outside the placing state it would follow.)
 			local digits = #tostring(math.max(view.n, 99))
 			local numbers = if numbered then digits * d + lead else lead
 			local text_w = r.w - numbers - (if folding then FOLD_SLOT + NUMBER_GAP else 8) - 12
@@ -1568,8 +1300,6 @@ return ui.component(function(props: Props): Node
 		slide()
 	end)
 
-	-- Blocks, from the list given: each keeps its line as edits move it, and
-	-- takes the rows its height rounds up to.
 	local function block_list(): { Block }
 		local b = props.blocks
 		if b == nil then
@@ -1622,8 +1352,6 @@ return ui.component(function(props: Props): Node
 			push()
 		end
 	end
-	-- Where a block's room starts: under its line, and any block before it
-	-- on that line.
 	local function block_row(key: string): number
 		built:get()
 		local b = view.blocks[key]
@@ -1663,8 +1391,6 @@ return ui.component(function(props: Props): Node
 		dirty:set(false)
 	end
 
-	-- The search: open, its query and replacement, its toggles, which match
-	-- is current (from 1; 0 for none), and the replace row.
 	local find_open = props.find_open or ui.use_state(false)
 	local replacing = ui.use_state(false)
 	local query = ui.use_state("")
@@ -1675,13 +1401,11 @@ return ui.component(function(props: Props): Node
 	local current = ui.use_state(0)
 	local goto_open = ui.use_state(false)
 	local goto_text = ui.use_state("")
-	-- The line gone to, washed: its row's colour while it fades.
 	local flash = ui.use_state(0)
 
 	local function spec(): Spec
 		return { query = query:get(), case = case:get(), word = word:get(), regex = regex:get() }
 	end
-	-- Whether the engine searches the text (plain) or a pattern does, here.
 	local plain = ui.computed(function(): boolean
 		return not word:get() and not regex:get()
 	end)
@@ -1693,8 +1417,6 @@ return ui.component(function(props: Props): Node
 		return err
 	end)
 
-	-- Every match in the file, found again once typing settles. (The file's
-	-- matches, not the window's: a fold hides nothing from find.)
 	local found = ui.use_state({} :: { Match })
 	local found_more = ui.use_state(false)
 	local settle: (() -> ())? = nil
@@ -1734,7 +1456,6 @@ return ui.component(function(props: Props): Node
 		end)
 	end)
 
-	-- Every match now, for stepping through them and replacing.
 	local function matches(): { Match }
 		local q = query:peek()
 		if q == "" or not find_open:peek() then
@@ -1751,7 +1472,6 @@ return ui.component(function(props: Props): Node
 		return { n = #found:get(), more = found_more:get() }
 	end)
 
-	-- Match `index` selected and shown.
 	local function show_match(index: number, list: { Match }?)
 		local all = list or matches()
 		if #all == 0 then
@@ -1773,7 +1493,6 @@ return ui.component(function(props: Props): Node
 		end
 	end
 
-	-- Typing a query goes to its first match after where the caret was.
 	local origin = 0
 	ui.effect(function()
 		local open = find_open:get()
@@ -1798,7 +1517,6 @@ return ui.component(function(props: Props): Node
 	local function open_find(with_replace: boolean)
 		local a, f = selection()
 		origin = math.min(a, f)
-		-- A short selection on one line is what to look for.
 		if a ~= f and math.abs(a - f) < 200 then
 			local picked = string.sub(view.text, math.min(a, f) + 1, math.max(a, f))
 			if not string.find(picked, "\n", 1, true) then
@@ -1816,8 +1534,6 @@ return ui.component(function(props: Props): Node
 			i:select_all()
 		end
 	end
-	-- However it opens (⌘F, the viewer's button, its menu), the keys go to the
-	-- field; however it closes, back to the text.
 	local find_was = false
 	ui.effect(function()
 		local open = find_open:get()
@@ -1853,8 +1569,6 @@ return ui.component(function(props: Props): Node
 		end
 	end
 
-	-- The replacement for match `m`: as written, or (a pattern's) with $1…$9
-	-- its groups.
 	local function replacement_for(m: Match): string
 		local r = replacement:peek()
 		if not regex:peek() then
@@ -1916,7 +1630,6 @@ return ui.component(function(props: Props): Node
 		if e then
 			e:focus()
 		end
-		-- The row it lands on, washed, then fading.
 		flash:set(2)
 		ui.after(REVEAL_HOLD, function()
 			flash:set(1)
@@ -1977,15 +1690,10 @@ return ui.component(function(props: Props): Node
 	end
 
 
-	---------------------------------------------------------------------------
-	-- The editing keys.
-
 	local function unit(): string
 		return indent:peek()
 	end
 
-	-- Enter: the line's indent carried on, a step more after an opener; an
-	-- opener with its closer just after puts the closer on its own line.
 	local function enter(): boolean
 		local t = view.text
 		local a, f = selection()
@@ -1994,12 +1702,9 @@ return ui.component(function(props: Props): Node
 		local head = string.sub(t, s + 1, lo)
 		local lead = string.match(head, "^[ \t]*") :: string
 		local blank = string.match(head, "^[ \t]*$") ~= nil
-		-- Space after the caret goes with it only from inside code (the text
-		-- carried down starts at the indent); in an indent it is the line's.
 		local tail_ws = if blank then 0 else #(string.match(string.sub(t, hi + 1, hi + 256), "^[ \t]*") :: string)
 		local after = string.sub(t, hi + tail_ws + 1, hi + tail_ws + 1)
 		local before = string.match(head, "(%S)%s*$")
-		-- Leaving a line of indent alone leaves it empty, not trailing spaces.
 		local from = if blank then s else lo
 		if opens_block(head, language()) then
 			local inner = "\n" .. lead .. unit()
@@ -2014,7 +1719,6 @@ return ui.component(function(props: Props): Node
 		return true
 	end
 
-	-- Backspace in an indent of spaces: back to the step before.
 	local function backspace(): boolean
 		local a, f = selection()
 		if a ~= f or a == 0 then
@@ -2033,7 +1737,6 @@ return ui.component(function(props: Props): Node
 		return true
 	end
 
-	-- ⌘/: the lines' comments, on or off (off if every line has one).
 	local function toggle_comment(): boolean
 		local t = view.text
 		local a, f = selection()
@@ -2105,7 +1808,6 @@ return ui.component(function(props: Props): Node
 		return true
 	end
 
-	-- ⌥↑ ⌥↓: the lines swap with the one above or below.
 	local function move(down: boolean): boolean
 		local t = view.text
 		local a, f = selection()
@@ -2131,7 +1833,6 @@ return ui.component(function(props: Props): Node
 		return true
 	end
 
-	-- ⇧⌥↑ ⇧⌥↓: the lines copied above or below, the caret on the copy.
 	local function duplicate(down: boolean): boolean
 		local t = view.text
 		local a, f = selection()
@@ -2146,7 +1847,6 @@ return ui.component(function(props: Props): Node
 		return true
 	end
 
-	-- ⇧⌘K: the lines gone.
 	local function delete_lines(): boolean
 		local t = view.text
 		local a, f = selection()
@@ -2160,7 +1860,6 @@ return ui.component(function(props: Props): Node
 		return true
 	end
 
-	-- ⌘] ⌘[: the lines a step in or out.
 	local function shift_lines(out_: boolean): boolean
 		local t = view.text
 		local a, f = selection()
@@ -2195,7 +1894,6 @@ return ui.component(function(props: Props): Node
 		return true
 	end
 
-	-- ⌘↵ ⇧⌘↵: a new line below or above, indented as this one.
 	local function open_line(above: boolean): boolean
 		local t = view.text
 		local a, f = selection()
@@ -2209,7 +1907,6 @@ return ui.component(function(props: Props): Node
 		return true
 	end
 
-	-- ⌘L: the line selected (again: the next one too).
 	local function select_line(): boolean
 		local t = view.text
 		local a, f = selection()
@@ -2220,9 +1917,6 @@ return ui.component(function(props: Props): Node
 		return true
 	end
 
-	-- An opener typed: its closer after it (where only space or a closer
-	-- follows), or round a selection. A closer typed before the same closer
-	-- steps over it.
 	local function bracket(c: string): boolean
 		local t = view.text
 		local a, f = selection()
@@ -2247,11 +1941,6 @@ return ui.component(function(props: Props): Node
 		return false
 	end
 
-	-- The keys that would cross what isn't the file: Backspace at a row's
-	-- start and Delete at its end, beside a fold, a block or a wrapped line's
-	-- break. The textarea would take the room or the summary; the file loses
-	-- the one character there, and a fold it reaches opens rather than going
-	-- with it.
 	local function delete_across(back: boolean): boolean
 		local a, f = selection()
 		local win = view.win
@@ -2306,8 +1995,6 @@ return ui.component(function(props: Props): Node
 		return true
 	end
 
-	-- Page Up and Down, and the file's ends: the textarea would stop at the
-	-- window's.
 	local function page(rows: number, extend: boolean): boolean
 		local _, f = selection()
 		local row = math.clamp(row_of(f) + rows, 0, view:total_rows() - 1)
@@ -2328,8 +2015,6 @@ return ui.component(function(props: Props): Node
 		return true
 	end
 
-	-- ⌥⌘[ ⌥⌘]: fold and open round the caret; with ⇧, all of them. (By the
-	-- key's place: ⌥ changes what it types.)
 	local function fold_key(e: KeyEvent): boolean
 		if not (folding and e.cmd and e.alt) then
 			return false
@@ -2380,7 +2065,6 @@ return ui.component(function(props: Props): Node
 		if readonly then
 			return nil
 		end
-		-- Scrolled away, typing brings the caret back first.
 		if not cmd and not e.ctrl and k ~= "shift" and k ~= "alt" and k ~= "meta" then
 			follow()
 			settle_now()
@@ -2439,7 +2123,6 @@ return ui.component(function(props: Props): Node
 		return nil
 	end
 
-	-- Keys for the whole editor, bars included.
 	local function on_frame_key(e: KeyEvent): boolean?
 		local k = string.lower(e.key)
 		if fold_key(e) then
@@ -2469,12 +2152,7 @@ return ui.component(function(props: Props): Node
 		return nil
 	end
 
-	---------------------------------------------------------------------------
-	-- What is marked behind the text: the bracket pair, the matches and a
-	-- line gone to.
-
 	local function on_caret(_line: number, _column: number, anchor: number, focus: number)
-		-- (A textarea comes up with its caret at its end; `on_mount` says where.)
 		if not ready then
 			return
 		end
@@ -2485,7 +2163,6 @@ return ui.component(function(props: Props): Node
 		absorb(anchor, focus)
 		follow()
 	end
-	-- The bracket just after the caret, else just before it, and its pair.
 	ui.effect(function()
 		local c = caret:get()
 		revision:get()
@@ -2515,8 +2192,6 @@ return ui.component(function(props: Props): Node
 		pair:set(found_pair)
 	end)
 
-	-- Marks are the file's, the textarea's are the window's: only those that
-	-- show are handed over.
 	local decorations = ui.computed(function(): { { any } }
 		built:get()
 		local win = view.win
@@ -2541,7 +2216,6 @@ return ui.component(function(props: Props): Node
 			local list = found:get()
 			local lo = view:line_start(win.first_line)
 			local hi = view:line_end(win.last_line)
-			-- The first match that could show, by halves.
 			local a, b = 1, #list + 1
 			while a < b do
 				local mid = (a + b) // 2
@@ -2562,8 +2236,6 @@ return ui.component(function(props: Props): Node
 		return out
 	end)
 
-	-- The caret's row: Zeron's faint wash while editing; none in a viewer,
-	-- but for a line gone to (washed in the accent, then fading).
 	local function row_color(): string
 		local f = flash:get()
 		if f == 2 then
@@ -2574,14 +2246,6 @@ return ui.component(function(props: Props): Node
 		return if readonly then "#00000000" else "$zeron.editor.current"
 	end
 
-	---------------------------------------------------------------------------
-	-- The pieces.
-
-	-- A line's colours: the language's, for the file's text. The first line
-	-- of a window starts with what the file carries there (0 is what the
-	-- textarea says of a first line, so other states are kept one up). A
-	-- fold's summary is coloured here, and a wrapped line is coloured whole
-	-- and each row given its part.
 	local function colours(lang: string?): (string, any) -> ({ { any } }, any)
 		local base = Syntax.highlighter(lang)
 			or function(_line: string, state: any): ({ { any } }, any)
@@ -2619,12 +2283,6 @@ return ui.component(function(props: Props): Node
 		end
 	end
 
-	-- A selection dragged past the view's edge carries the view with it,
-	-- faster the further the pointer goes; its end follows the row at the
-	-- pointer's height. (The textarea's own carrying stops at its own edge,
-	-- and it has none here: it never scrolls.)
-	-- Past the code's left or right edge (unwrapped), it carries `hx` the
-	-- same way, the selection's end at the column under the pointer.
 	local drag_y: number? = nil
 	local drag_x: number? = nil
 	local dragging = false
@@ -2651,7 +2309,6 @@ return ui.component(function(props: Props): Node
 		if past ~= 0 then
 			sel_f = if past > 0 then view:line_end(line) else view:line_start(line)
 		else
-			-- (The column at the pointer, held to the code's edge.)
 			local start = view:line_start(line)
 			local text = string.sub(view.text, start + 1, view:line_end(line))
 			local col = math.floor((math.clamp(x :: number, 0, vw) + hx:peek()) / digit:peek())
@@ -2677,7 +2334,6 @@ return ui.component(function(props: Props): Node
 			color = "$text.primary",
 			w_full = true,
 			h_full = true,
-			-- No inset: a textarea clips inside its padding.
 			pl = 0,
 			pr = 0,
 			py = 0,
@@ -2689,8 +2345,6 @@ return ui.component(function(props: Props): Node
 			caret_width = 2,
 			current_line = row_color,
 			tab = if readonly then nil else indent:peek(),
-			-- (Tab indents here: how to leave by keys, said, as nothing on
-			-- screen shows it. The caller decides where Escape goes.)
 			description = if readonly then nil else props.escape_hint,
 			decorations = decorations,
 			on_caret = on_caret,
@@ -2699,20 +2353,11 @@ return ui.component(function(props: Props): Node
 				ready = true
 				push()
 			end,
-			-- The textarea scrolls its long lines sideways itself, and a gesture
-			-- that moves them, however slightly, latches to it, so the rest of
-			-- it would be lost to the scroll view around it. Over the text, the
-			-- wheel's vertical half goes straight to that view. (`true`: it
-			-- doesn't get it twice.)
 			on_wheel = function(e): boolean?
-				-- (Scrolled by hand: a place held from before is let go.)
 				holding = nil
 				if e.cmd or e.ctrl then
 					return nil
 				end
-				-- Sideways: `hx`, the one offset the caret moves too, so a
-				-- swipe brings back what a caret at a long line's end
-				-- scrolled away, and the other way.
 				local dx = e.dx or 0
 				if math.abs(dx) > math.abs(e.dy) then
 					local most = math.max(0, wide:peek() - text_room())
@@ -2729,7 +2374,6 @@ return ui.component(function(props: Props): Node
 				if pressing then
 					local box = scroller:peek()
 					drag_y = e.y - (if box then box.y or 0 else 0)
-					-- (From the code's own left edge, past the gutter.)
 					drag_x = e.x - (if box then box.x or 0 else 0) - gutter_w()
 					local out_x = not wrap:peek() and (drag_x < 0 or drag_x > text_room())
 					if not dragging and (drag_y < 0 or drag_y > room:peek().h or out_x) then
@@ -2738,21 +2382,15 @@ return ui.component(function(props: Props): Node
 					end
 				end
 			end,
-			-- Not the engine's own menu: ours, round it.
 			context_menu = function(_e: PointerEvent): { Node }?
 				return nil
 			end,
 		}))
 	end
 
-	-- Whether the pointer is in the gutter; which row of what shows it is on,
-	-- anywhere over the code, the gutter or the + (-1: not over them); and
-	-- that row's height in the view, for when the code scrolls under a pointer
-	-- that stays put.
 	local over = ui.use_state(false)
 	local over_row = ui.use_state(-1)
 	local pointer_y: number? = nil
-	-- A press on the +: its row stands until the button is let go.
 	local add_row: number? = nil
 	local function point_at(y: number?)
 		pointer_y = y
@@ -2770,7 +2408,6 @@ return ui.component(function(props: Props): Node
 			point_at(pointer_y)
 		end
 	end)
-	-- The row of the window the pointer is on, if it shows a line.
 	local function pointed(): Row?
 		built:get()
 		local win = view.win
@@ -2782,9 +2419,6 @@ return ui.component(function(props: Props): Node
 		return if r and not r.spacer then r else nil
 	end
 
-	-- The gutter. Numbers on a canvas beside the window, moving with it, the
-	-- caret's brighter; a wrapped line numbered at its first row, a block's
-	-- rows left empty.
 	local function number_at(c: any, line: number, x: number, y: number, ink: string)
 		c:text(tostring(line), x, y, {
 			size = SIZE,
@@ -2795,7 +2429,6 @@ return ui.component(function(props: Props): Node
 			color = ink,
 		})
 	end
-	-- Where the numbers end, in a gutter `w` wide.
 	local function numbers_end(w: number): number
 		return w - (if folding then FOLD_SLOT + NUMBER_GAP else 8)
 	end
@@ -2813,8 +2446,6 @@ return ui.component(function(props: Props): Node
 				if not win then
 					return
 				end
-				-- (In code's family by name: a canvas's font takes no token.
-				-- Read here, a new code font measures again.)
 				local measured = c:measure_text("0", { size = SIZE, font = look.code_family() })
 				if measured and measured > 0 and math.abs(measured - digit:peek()) > 0.01 then
 					ui.after(0, function()
@@ -2830,8 +2461,6 @@ return ui.component(function(props: Props): Node
 			end,
 		}
 	end
-	-- The caret's number, over the rest in the brighter ink: a canvas of its
-	-- own, so a caret moving doesn't draw every number again.
 	local function caret_number(): Node
 		return ui.canvas {
 			absolute = true,
@@ -2855,9 +2484,6 @@ return ui.component(function(props: Props): Node
 		}
 	end
 
-	-- The fold controls, down the gutter's right side: each region's chevron
-	-- while the pointer is in the gutter, a folded one always. One canvas, so
-	-- a screen of them is one node. A press here folds.
 	local function chevrons(): Node
 		return ui.canvas {
 			absolute = true,
@@ -2879,7 +2505,6 @@ return ui.component(function(props: Props): Node
 					selection()
 					toggle_fold(r.line)
 				end
-				-- (The press shouldn't take the keys away from the text.)
 				local x = el()
 				if x then
 					x:focus()
@@ -2911,11 +2536,6 @@ return ui.component(function(props: Props): Node
 		}
 	end
 
-	-- A theme changing recolours the textarea's text but not the lines it has
-	-- already drawn (zgx: `EditorHandle::set_text_style` touches only the text
-	-- node), so they keep the old ink until something draws them. A canvas
-	-- hears of a theme where this subtree's own is one: a speck of a token
-	-- that differs between themes, and the selection put back, draws them.
 	local function theme_watch(): Node
 		return ui.canvas {
 			absolute = true,
@@ -2957,7 +2577,6 @@ return ui.component(function(props: Props): Node
 		}
 	end
 
-	-- Whether a block stands right under another, on the same line.
 	local function joined(b: Block): boolean
 		for _, other in standing:peek() do
 			if other.key == b.key then
@@ -2969,8 +2588,6 @@ return ui.component(function(props: Props): Node
 		return false
 	end
 
-	-- A block over the room left for it: as wide as the pane (the code's
-	-- sideways scroll never moves it), as tall as its rows.
 	local function block_node(b: Block): Node
 		return ui.div {
 			absolute = true,
@@ -2990,8 +2607,6 @@ return ui.component(function(props: Props): Node
 				return have ~= nil and not view:is_hidden(have.line)
 			end, ui.column {
 				w_full = true,
-				-- (Its own height, not the room it has so far: that is what this
-				-- measures.)
 				shrink = 0,
 				on_resize = function(size)
 					ui.after(0, function()
@@ -3012,9 +2627,6 @@ return ui.component(function(props: Props): Node
 		}
 	end
 
-	-- The + in its slot, on the row the pointer is on, wherever along that row
-	-- it is: one button that moves, so crossing lines builds nothing and it
-	-- is there when the pointer arrives. A press holds it to its row.
 	local function add_control(): Node?
 		local add = props.on_add_block
 		if not add then
@@ -3051,14 +2663,10 @@ return ui.component(function(props: Props): Node
 		})
 	end
 
-	-- The text and everything that stands with it, in a scroll view of its
-	-- full height. The scroll view is what moves; the window stays put in it
-	-- until the view nears its end.
 	local function scroll_view(): Node
 		return ui.scroll {
 			ref = scroller,
 			offset = offset,
-			-- (Scrolled by hand: a place held from before is let go.)
 			on_wheel = function(): boolean?
 				holding = nil
 				return nil
@@ -3068,8 +2676,6 @@ return ui.component(function(props: Props): Node
 			w_full = true,
 			h_full = true,
 			on_resize = function(size, el)
-				-- (A bar opening moves the code under a pointer that stayed put:
-				-- which row it is on is known again when it next moves.)
 				if size.h ~= room:peek().h then
 					point_at(nil)
 				end
@@ -3084,7 +2690,6 @@ return ui.component(function(props: Props): Node
 				relative = true,
 				cursor = "text",
 				on_pointer_move = function(e)
-					-- (Not while a selection is dragged: nothing to offer then.)
 					point_at(if pressing then nil else e.local_y - offset:peek())
 				end,
 				on_hover = function(inside: boolean)
@@ -3104,8 +2709,6 @@ return ui.component(function(props: Props): Node
 					h = function(): number
 						return math.max(1, placed:get().count) * LINE
 					end,
-					-- (Here, not round the gutter and the blocks: their buttons
-					-- keep their releases to themselves.)
 					on_press = function()
 						pressing = true
 					end,
@@ -3115,15 +2718,10 @@ return ui.component(function(props: Props): Node
 							drag_y = nil
 						end)
 					end,
-					-- A new language makes a new editor: its highlighter is its own.
-					-- (And a new indent, a new Tab.)
 					ui.div {
 						w_full = true,
 						h_full = true,
-						-- (Clipped: the textarea, as wide as its widest line,
-						-- slides in it by `hx`.)
 						overflow = "hidden",
-						-- (On the textarea itself this loses the theme it is in.)
 						theme = { selection = "{zeron.editor.selection}" },
 						ui.presence(function(): string
 							return `{language() or ""}|{indent:get()}`
@@ -3153,8 +2751,6 @@ return ui.component(function(props: Props): Node
 		}
 	end
 
-	-- What the find bar says of its matches: "3 of 12", "12" while none is
-	-- current, "No results", or what is wrong with a pattern.
 	local function tally(): string
 		local why = problem:get()
 		if why then
@@ -3175,12 +2771,6 @@ return ui.component(function(props: Props): Node
 		return count:get().n == 0
 	end
 
-	-- The bars stand in the pane, above the text, a hairline under them, so
-	-- they push the code down and never cover a match: the find bar is a row
-	-- of the pane as the viewer's header is. Short of room it folds: the field,
-	-- with its count in it, and the arrows stay; the toggles go behind the
-	-- chevron with the replace row (and stay out while one is on, so a search
-	-- never narrows unseen).
 	local function folded_bar(): boolean
 		local w = room:get().w
 		return w > 0 and w < FIND_FOLD
@@ -3195,8 +2785,6 @@ return ui.component(function(props: Props): Node
 			toggle("ds.code_editor.use_pattern", ".*", regex),
 		}
 	end
-	-- Room for a chevron's width, so a row under the find row lines up with
-	-- its field.
 	local function under_chevron(): Node
 		return ui.div { w = "$zeron.icon_button.sm", shrink = 0 }
 	end
@@ -3214,7 +2802,6 @@ return ui.component(function(props: Props): Node
 		border_sides = { 0, 0, 1, 0 },
 		border_color = "$border.subtle",
 		ui.row(bar_row {
-			-- The chevron, wherever there is something behind it.
 			ui.show(
 				function(): boolean
 					return not readonly or folded_bar()
@@ -3237,8 +2824,6 @@ return ui.component(function(props: Props): Node
 				grow = 1,
 				max_w = FIND_FIELD,
 				select_on_focus = true,
-				-- What it found, at the field's end, fading if a pattern's
-				-- problem runs long.
 				trailing = ui.row {
 					pr = "$space.1",
 					FadeText {
@@ -3264,7 +2849,6 @@ return ui.component(function(props: Props): Node
 			ui.show(function(): boolean
 				return not folded_bar()
 			end, toggles()),
-			-- (Whatever the field leaves goes here: it fills to its width first.)
 			ui.div { grow = 0.001 },
 			ui.row {
 				shrink = 0,
@@ -3343,8 +2927,6 @@ return ui.component(function(props: Props): Node
 		},
 	})
 
-	-- An item in the status bar: quiet text, a control when it does
-	-- something.
 	local function status_item(text: () -> string, run: (() -> ())?, label: Label?): Node
 		local t = ui.text { text, literal = true, text_size = "$font.size.xs", tabular = true }
 		if not run then
@@ -3402,7 +2984,6 @@ return ui.component(function(props: Props): Node
 		end),
 	}
 
-	-- The right-click menu: the clipboard, then finding, the lines and folds.
 	local function menu(): { ContextMenu.Entry }?
 		local a, f = selection()
 		local has = a ~= f

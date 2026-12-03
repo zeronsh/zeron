@@ -1,9 +1,5 @@
 import UIKit
 
-/// Everything working alongside one session: the subagents its agent
-/// spawned (live first), its side chats, and its terminals — each opens in
-/// place, and each section can start another. On iPhone it's a sheet over the
-/// session; beside it on iPad and the unfolded iPhone Duo, the inspector.
 final class CompanionsViewController: UIViewController, UICollectionViewDelegate {
     enum Section: Int, CaseIterable {
         case agents, sideChats, terminals
@@ -24,7 +20,6 @@ final class CompanionsViewController: UIViewController, UICollectionViewDelegate
     private enum Item: Hashable {
         case header(Section)
         case agent(String)
-        /// A chat the session's agent delegated to, by its chat id.
         case delegated(String)
         case sideChat(String)
         case terminal(ObjectIdentifier)
@@ -34,23 +29,15 @@ final class CompanionsViewController: UIViewController, UICollectionViewDelegate
 
     private let app: AppModel
     let chatId: String
-    /// Where a picked row opens (the session's stack, or the inspector's).
     var open: ((UIViewController) -> Void)?
-    /// A side chat to open by id (sheet: dismiss first, then push).
     var openSideChat: ((String) -> Void)?
-    /// Scroll to this section once loaded.
     var initialSection: Section?
-    /// Put the inspector away (shown as a Close button while it's a sheet:
-    /// the iPhone Duo folded with the panel open).
     var close: (() -> Void)?
     private var collectionView: UICollectionView!
     private var dataSource: UICollectionViewDiffableDataSource<Section, Item>!
     private var agents: [String: SubagentRow] = [:]
     private var delegated: [String: SubagentRow] = [:]
-    /// What each asking delegated child asks, read from its own handle,
-    /// held only while it asks.
     private var askers: [String: Asker] = [:]
-    /// Answered (request id, when): its buttons wait for the ask to clear.
     private var held: [String: (requestId: String, at: Date)] = [:]
     private var sides: [String: SessionRowVM] = [:]
     private var terminals: [ObjectIdentifier: TerminalTab] = [:]
@@ -153,8 +140,6 @@ final class CompanionsViewController: UIViewController, UICollectionViewDelegate
         reload(animated: false)
     }
 
-    /// The split folded (the inspector shows as a sheet): it gets a Close
-    /// button. A column is size-class compact too, so the split says which.
     var showsClose = false { didSet { if showsClose != oldValue, isViewLoaded { syncClose() } } }
 
     private func syncClose() {
@@ -166,9 +151,7 @@ final class CompanionsViewController: UIViewController, UICollectionViewDelegate
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
-        // A terminal may be a tap away: pair with the session's computer now.
         app.client?.warmDirect(chatId: chatId)
-        // Running agents' elapsed time ticks on screen only.
         ticker?.invalidate()
         ticker = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.tick() }
         if let section = initialSection {
@@ -218,12 +201,8 @@ final class CompanionsViewController: UIViewController, UICollectionViewDelegate
         return button
     }
 
-    // MARK: Data
-
     private var reloadScheduled = false
 
-    /// Streaming changes the session every frame; the list settles a few
-    /// times a second.
     private func scheduleReload() {
         guard !reloadScheduled else { return }
         reloadScheduled = true
@@ -235,8 +214,6 @@ final class CompanionsViewController: UIViewController, UICollectionViewDelegate
 
     private func reload(animated: Bool = true) {
         let allAgents = app.sessionSubagents(chatId)
-        // Spawned in its own runtime: live first, then newest. Delegated
-        // chats follow, oldest first (as the core lists them).
         let agentRows = allAgents.filter { $0.chatId == nil }
         let delegatedRows = allAgents.filter { $0.chatId != nil }
         let ordered = agentRows.enumerated().sorted { a, b in
@@ -272,7 +249,6 @@ final class CompanionsViewController: UIViewController, UICollectionViewDelegate
         s.appendSections([.terminals])
         s.appendItems([.header(.terminals)] + (tabs.isEmpty ? [.empty(.terminals), .action(.newTerminal)] : tabs.map { .terminal(ObjectIdentifier($0)) }), toSection: .terminals)
         let existing = Set(s.itemIdentifiers)
-        // (Once each: a repeated identifier is an assertion failure.)
         changed = Array(Set(changed))
         s.reconfigureItems(changed.filter { existing.contains($0) && dataSource.snapshot().indexOfItem($0) != nil })
         dataSource.apply(s, animatingDifferences: animated && view.window != nil)
@@ -286,12 +262,8 @@ final class CompanionsViewController: UIViewController, UICollectionViewDelegate
             : running > 0 ? "\(running) agent\(running == 1 ? "" : "s") working" : "Agents, side chats & terminals"
     }
 
-    // MARK: Delegated subagents (their asks, Stop)
-
-    /// A delegated child's handle while it asks, and what it asks.
     private final class Asker {
         let handle: SessionHandle
-        /// Opened here (not already open elsewhere): closed when let go.
         let opened: Bool
         var ask: DelegatedAsk?
         var token: AnyObject?
@@ -301,8 +273,6 @@ final class CompanionsViewController: UIViewController, UICollectionViewDelegate
         }
     }
 
-    /// Hold a handle on each child that asks and read its ask; let go of the
-    /// rest. Returns the children whose ask changed.
     private func syncAskers() -> [String] {
         var changed: [String] = []
         let asking = Set(delegated.filter { $0.value.asks && $0.value.state == .running }.keys)
@@ -325,7 +295,6 @@ final class CompanionsViewController: UIViewController, UICollectionViewDelegate
                 asker.ask = ask
                 changed.append(id)
             }
-            // Answered and cleared (or asking something new): buttons back.
             if let h = held[id], h.requestId != ask?.requestId { held[id] = nil }
         }
         return changed
@@ -356,8 +325,6 @@ final class CompanionsViewController: UIViewController, UICollectionViewDelegate
         }
         held[id] = (ask.requestId, Date())
         reconfigure(.delegated(id))
-        // Still asking a few seconds on (an answer that didn't land): the
-        // buttons come back.
         DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in
             guard let self, let h = self.held[id], h.requestId == ask.requestId else { return }
             self.held[id] = nil
@@ -383,8 +350,6 @@ final class CompanionsViewController: UIViewController, UICollectionViewDelegate
         }
     }
 
-    // MARK: Selection
-
     func collectionView(_ collectionView: UICollectionView, shouldSelectItemAt indexPath: IndexPath) -> Bool {
         switch dataSource.itemIdentifier(for: indexPath) {
         case .header, .empty, nil: false
@@ -403,7 +368,6 @@ final class CompanionsViewController: UIViewController, UICollectionViewDelegate
             guard let row = agents[id], let doc = row.docId else { return }
             open?(SubagentViewController(app: app, parentId: chatId, docId: doc, title: row.title, running: row.state == .running))
         case let .delegated(id):
-            // A normal chat: it opens as one (its header says Subagent).
             openSideChat?(id)
         case let .sideChat(id):
             openSideChat?(id)
@@ -483,8 +447,6 @@ final class CompanionsViewController: UIViewController, UICollectionViewDelegate
     }
 }
 
-/// A companion row, laid out like a session row: a status tile, a title,
-/// one line of detail, and what it's doing on the right.
 final class CompanionCell: UICollectionViewListCell {
     static var height: CGFloat { (62 * TypeScale.factor).rounded() }
 
@@ -539,7 +501,6 @@ final class CompanionCell: UICollectionViewListCell {
     func configure(agent row: SubagentRow) {
         accent = false
         styleText()
-        // The tile says how it's doing: working, done, failed.
         let symbol = row.state == .failed ? "xmark" : "checkmark"
         icon.image = UIImage(systemName: symbol, withConfiguration: UIImage.SymbolConfiguration(pointSize: 12, weight: .bold))
         icon.tintColor = row.state == .failed ? Palette.danger : StatusTone.done
@@ -647,7 +608,6 @@ final class CompanionCell: UICollectionViewListCell {
     }
 }
 
-/// A section title with its add button on the right.
 final class CompanionHeaderCell: UICollectionViewListCell {
     private let title = UILabel()
     private var button: UIButton?

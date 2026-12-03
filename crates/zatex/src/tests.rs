@@ -5,7 +5,6 @@ const STIX: &[u8] = include_bytes!("../fonts/STIXTwoMath-Regular.otf");
 const LIBERTINUS: &[u8] = include_bytes!("../fonts/LibertinusMath-Regular.otf");
 const FIRA: &[u8] = include_bytes!("../fonts/FiraMath-Regular.otf");
 
-/// STIX Two Math alone; Libertinus Math and Fira Math falling back to it.
 pub(crate) fn fonts() -> &'static [MathFont] {
     static FONTS: OnceLock<Vec<MathFont>> = OnceLock::new();
     FONTS.get_or_init(|| {
@@ -46,7 +45,6 @@ fn rules(f: &Formula) -> usize {
         .count()
 }
 
-/// What models actually write. Every font must lay all of it out.
 pub(crate) const CORPUS: &[&str] = &[
     r"x^2 + y^2 = z^2",
     r"E = mc^2",
@@ -138,8 +136,6 @@ fn fonts_load_with_names() {
 
 #[test]
 fn non_math_font_is_rejected() {
-    // Any font without a MATH table; the bytes of one of ours minus the table
-    // would be fiddly, so use something that isn't a font at all, too.
     assert!(MathFont::new(b"not a font").is_err());
 }
 
@@ -198,7 +194,6 @@ fn fraction_has_bar_and_stacks() {
         })
         .collect();
     assert!(ys[0] < 0.0 && ys[1] > 0.0, "{ys:?}");
-    // Display fractions are taller.
     assert!(display(r"\frac{a}{b}").height() > f.height());
 }
 
@@ -214,7 +209,6 @@ fn display_sum_is_bigger_with_limits_above() {
     let t = inline(r"\sum_{i=1}^n");
     let d = display(r"\sum_{i=1}^n");
     assert!(d.height() > t.height() * 1.3);
-    // Display limits are centered over the operator: narrower than side scripts.
     assert!(d.width < t.width * 1.2);
 }
 
@@ -239,7 +233,6 @@ fn huge_delimiters_assemble() {
     let src = r"\left( \begin{matrix} 1 \\ 2 \\ 3 \\ 4 \\ 5 \\ 6 \\ 7 \\ 8 \end{matrix} \right)";
     for font in fonts() {
         let f = layout(src, font, &Options::display(16.0)).unwrap();
-        // 8 digits plus at least a three-part paren on each side.
         assert!(
             glyphs(&f) >= 8 + 6,
             "{}: {}",
@@ -257,13 +250,11 @@ fn sqrt_has_overbar() {
 
 #[test]
 fn spacing_follows_atom_classes() {
-    // a+b has medium spaces, a=b thick: a=b is wider.
     let plus = inline("a+b").width;
     let eq = inline("a=b").width;
     let plus_glyph = inline("+").width;
     let eq_glyph = inline("=").width;
     assert!(eq - eq_glyph > plus - plus_glyph);
-    // A leading binary operator is unary: no space after it.
     assert!(inline("-b").width < inline("a-b").width - inline("a").width);
 }
 
@@ -334,7 +325,6 @@ fn limits_are_enforced() {
 
 #[test]
 fn random_input_never_panics() {
-    // xorshift over an alphabet dense in TeX syntax.
     let alphabet: Vec<char> =
         r"\{}^_&'[]()|.x1 +=-\frac\sqrt\left\right\begin{matrix}\end{matrix}\\%$~αβ∑"
             .chars()
@@ -356,16 +346,13 @@ fn random_input_never_panics() {
 
 #[test]
 fn missing_glyph_falls_back_or_errors() {
-    // Every font has plain letters; a private-use code point has no glyph.
     let e = layout("x + \u{378}", stix(), &Options::default()).unwrap_err();
     assert_eq!(e.kind, ErrorKind::MissingGlyph('\u{378}'));
     assert_eq!(e.range, 4..6);
-    // A command's error covers the whole command.
     let fira = MathFont::new(FIRA).unwrap();
     let e = layout(r"A \bigcup B", &fira, &Options::default()).unwrap_err();
     assert_eq!(e.kind, ErrorKind::MissingGlyph('⋃'));
     assert_eq!(e.range, 2..9);
-    // A look-alike stands in when the whole chain lacks a symbol.
     assert!(layout(r"A \setminus B", &fira, &Options::default()).is_ok());
 }
 
@@ -386,7 +373,6 @@ fn item_is_small() {
     assert!(std::mem::size_of::<Item>() <= 20);
 }
 
-/// Every command in the symbol tables, scraped from the source.
 fn symbol_commands() -> Vec<String> {
     let mut names = Vec::new();
     for line in include_str!("symbols.rs").lines() {
@@ -448,18 +434,14 @@ fn alphabets_come_from_the_fallback_when_missing() {
             }
         }
     }
-    // Fira has no script letters: they come from STIX, font 1 of its chain.
     let f = layout(r"\mathcal{L}", &fonts()[2], &Options::inline(16.0)).unwrap();
     assert!(matches!(f.items[0], Item::Glyph { font: 1, .. }));
-    // Its own letters stay its own.
     let f = layout("x", &fonts()[2], &Options::inline(16.0)).unwrap();
     assert!(matches!(f.items[0], Item::Glyph { font: 0, .. }));
 }
 
 #[test]
 fn nested_middle_is_bounded() {
-    // Each `\middle` body is laid out once, so nesting to the depth limit is
-    // linear work, not 2^31.
     let n = 31;
     let src = "\\left.".repeat(n) + &"\\middle.\\right.".repeat(n);
     let started = std::time::Instant::now();
@@ -488,7 +470,6 @@ fn missing_glyphs_point_at_their_source() {
     assert_eq!(&src[e.range.clone()], "\u{378}");
 }
 
-/// The reviewer's reproducer: `\middle` nesting around a long `\text`.
 #[test]
 fn nested_middle_with_text_stays_fast() {
     for d in [8, 10, 12, 14, 20, 30] {
@@ -504,7 +485,6 @@ fn nested_middle_with_text_stays_fast() {
         let took = started.elapsed();
         assert!(took.as_millis() < 250, "d={d}: {took:?}");
     }
-    // `\middle` bodies are laid out once: deep honest nesting costs linear work.
     let honest = "\\left(".repeat(30) + "x" + &"\\middle| y \\right)".repeat(30);
     let started = std::time::Instant::now();
     assert!(layout(&honest, stix(), &Options::default()).is_ok());
@@ -517,7 +497,6 @@ fn nested_middle_with_text_stays_fast() {
 
 #[test]
 fn empty_cells_and_parts_count_as_work() {
-    // 16 KB of empty cells: bounded by the work budget, never a hang.
     let src = format!("\\begin{{matrix}}{}\\end{{matrix}}", "&".repeat(16_000));
     let started = std::time::Instant::now();
     let _ = layout(&src, stix(), &Options::default());
@@ -531,25 +510,19 @@ fn empty_cells_and_parts_count_as_work() {
 #[test]
 fn runaway_sizes_are_too_large() {
     let err = |src: &str| layout(src, stix(), &Options::default()).unwrap_err().kind;
-    // Dimensions are capped after unit conversion.
     assert_eq!(err(r"a\kern1000in b"), ErrorKind::BadDimension);
     assert_eq!(err(r"a\kern-1000in b"), ErrorKind::BadDimension);
     assert_eq!(err(r"a \\[1000in] b"), ErrorKind::BadDimension);
     assert_eq!(err(r"\mkern2000mu"), ErrorKind::BadDimension);
-    // Within each cap, but adding up to a runaway box.
     let wide = r"a\kern99em".repeat(30);
     assert_eq!(err(&wide), ErrorKind::TooLarge);
     let tall = format!("x{}", r"\\".repeat(8000));
     assert_eq!(err(&tall), ErrorKind::TooLarge);
-    // A kern out and back still lands its items far away.
     let hidden = format!("{}b{}", r"\kern99em".repeat(30), r"\kern-99em".repeat(30));
     assert_eq!(err(&hidden), ErrorKind::TooLarge);
-    // Room is bounded by the source: a few bytes of spacing can't reserve a
-    // page of blank slot.
     assert_eq!(err(r"\kern50em x"), ErrorKind::TooLarge);
     assert_eq!(err(&r"\hspace{100em}".repeat(19)), ErrorKind::TooLarge);
     assert_eq!(err(r"a\\[100em]b"), ErrorKind::TooLarge);
-    // Ordinary large formulas are fine.
     assert!(layout(r"\kern10em x", stix(), &Options::default()).is_ok());
     let matrix = format!(
         "\\begin{{pmatrix}}{}\\end{{pmatrix}}",
@@ -558,9 +531,6 @@ fn runaway_sizes_are_too_large() {
     assert!(layout(&matrix, stix(), &Options::display(16.0)).is_ok());
 }
 
-/// Hosts size a formula's slot from its box, so nothing may paint outside
-/// it: vertically the box grows to the ink, and horizontally `left`/`right`
-/// cover the ink and the advance box.
 #[test]
 fn the_box_holds_all_ink() {
     let options = Options::inline(16.0);
@@ -579,7 +549,6 @@ fn the_box_holds_all_ink() {
         );
         f
     };
-    // A negative row gap moves a row out of the TeX box; the box follows.
     let spoof = check(r"\text{Approve}\\[-40em]\\");
     assert!(spoof.descent >= 19.0 * 16.0, "{}", spoof.descent);
     for src in [
@@ -592,8 +561,6 @@ fn the_box_holds_all_ink() {
     ] {
         check(src);
     }
-    // Negative space: the reported extent covers ink left of the origin and
-    // the negative advance.
     let left = check(r"\hspace{-1em}x");
     assert!(left.left < -0.4 * 16.0 && left.width < 0.0, "{}", left.left);
     let hidden = check(r"\hspace{-30em}\hspace{-30em}");
@@ -611,7 +578,6 @@ fn the_box_holds_all_ink() {
             "{src}"
         );
     }
-    // Bounds that overflow to infinity refuse rather than pass everything.
     assert_eq!(
         layout("x", stix(), &Options::inline(1e36))
             .map(|_| ())

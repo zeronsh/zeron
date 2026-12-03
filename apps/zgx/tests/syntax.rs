@@ -1,7 +1,3 @@
-//! Syntax highlighting lexing checks (`ui/demos/syntax_tests.luau`), run
-//! headless through the gallery's Syntax highlighting page so every language
-//! (including Zig and Odin) is verified in zgx's Luau runtime.
-
 use std::path::PathBuf;
 
 use zgx_script::{ScriptHost, Value, testing::TestApp};

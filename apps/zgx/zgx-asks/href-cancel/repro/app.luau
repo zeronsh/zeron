@@ -1,6 +1,3 @@
--- Repro: a span's on_click runs, then the href opens in the system browser
--- too, whatever on_click returns. Expected: `return false` keeps it closed
--- (see ../browser-panel-asks.md).
 local heard = ui.state("heard", 0)
 return ui.column {
 	p = 16,

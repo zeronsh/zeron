@@ -1,6 +1,3 @@
-//! Updates for Windows installs — the per-user installer
-//! (`dist/windows/zeron.iss`) and the portable zip. Both place
-//! `zeron-update.json` beside `zeron.exe`; source builds remain unmanaged.
 use std::io::Read;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::os::windows::process::CommandExt;
@@ -14,42 +11,16 @@ use windows_sys::Win32::System::Threading::{
 };
 
 const CONFIG: &str = "zeron-update.json";
-/// The running image, moved aside during a swap. A running executable can be
-/// renamed but not deleted, so the file survives until the process exits and
-/// is removed by the relaunched instance (or the next update attempt).
 const BACKUP: &str = "zeron.exe.old";
-/// Deterministic name for the copy that becomes the next installation; a
-/// crash between the two renames leaves at most this file behind.
 const INCOMING: &str = ".zeron-update-incoming.exe";
-/// The installed version, written by each update: the app's background
-/// engine (`zeron.exe engine`) compares it with its own to restart into the
-/// new image once idle.
 const VERSION_FILE: &str = "zeron-version";
-/// The installer's uninstall entry (`AppId` in `dist/windows/zeron.iss`, plus
-/// Inno Setup's `_is1` suffix). Settings → Apps reads `DisplayVersion` here.
 const UNINSTALL_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{AD5DEC34-E254-467B-8F24-8127EBAF4DA6}_is1";
-/// The zgx app's own files beside `zeron.exe`, by version:
-/// `beta\<version>\ui`, `plugins-builtin` and `engine\zeron.exe` (a whole
-/// Zeron executable run as `zeron.exe engine`), for a stable release as for a
-/// beta. (Named for the betas that came first. Every beta in the field checks
-/// a package for `beta\<version>` before it installs it, and the beta channel
-/// carries stable releases too, so the one name stays.) Such an app can't
-/// update by swapping one file, so it updates from the package
-/// (`zeron-<version>-windows-<arch>.zip`); nothing already there is replaced,
-/// which a running engine would prevent. The old app (one self-contained
-/// `zeron.exe`) reads no such folder.
 const BETA: &str = "beta";
-/// Where a staged package unpacks, beside the staged `zeron.exe`.
 const PACKAGE: &str = "package";
-/// Held while one process completes an install ([`complete_install`]), so a
-/// relaunched app and a restarting engine don't both unpack at once.
 const COMPLETING: &str = ".zeron-completing.lock";
 
-/// Set by an app whose `zeron.exe` needs its version's folder beside it (the
-/// zgx app): its updates come as the package on every channel.
 static PACKAGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// This app is a packaged one (see [`PACKAGED`]). Called first thing in `main`.
 pub fn set_packaged() {
     PACKAGED.store(true, std::sync::atomic::Ordering::SeqCst);
 }
@@ -58,7 +29,6 @@ fn packaged() -> bool {
     PACKAGED.load(std::sync::atomic::Ordering::SeqCst)
 }
 
-/// `version`'s own files in the installation at `directory`.
 pub fn version_files(directory: &Path, version: &str) -> PathBuf {
     directory.join(BETA).join(version)
 }
@@ -73,10 +43,6 @@ pub(super) fn is_managed(exe: &Path) -> bool {
         && exe.parent().is_some_and(|dir| dir.join(CONFIG).is_file())
 }
 
-/// The installation `exe` belongs to, if it's update-managed: the folder of
-/// its `zeron.exe`, or for the zgx app's engine
-/// (`<directory>\beta\<version>\engine\zeron.exe`), the folder its version's
-/// files are in.
 pub(super) fn managed_directory(exe: &Path) -> Option<PathBuf> {
     if is_managed(exe) {
         return exe.parent().map(Path::to_path_buf);
@@ -91,7 +57,6 @@ pub(super) fn managed_directory(exe: &Path) -> Option<PathBuf> {
 }
 
 pub(super) fn release_url() -> anyhow::Result<Option<String>> {
-    // A new version on trial runs from beside the installation.
     let exe = match std::env::var_os(super::INSTALLED_AT_ENV) {
         Some(directory) => PathBuf::from(directory).join("zeron.exe"),
         None => match managed_directory(&std::env::current_exe()?) {
@@ -111,13 +76,10 @@ pub fn artifact(version: &str) -> String {
     format!("zeron-{version}-windows-{}.exe", std::env::consts::ARCH)
 }
 
-/// A packaged app's update: the portable package.
 fn package(version: &str) -> String {
     format!("zeron-{version}-windows-{}.zip", std::env::consts::ARCH)
 }
 
-/// `x.y.z`, or a beta's `x.y.z-beta.n`: digits and dots only, since it names
-/// files and folders.
 fn valid_version(version: &str) -> bool {
     let digits = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
     let (core, beta) = match version.split_once("-beta.") {
@@ -127,7 +89,6 @@ fn valid_version(version: &str) -> bool {
     core.split('.').all(digits) && beta.is_none_or(digits)
 }
 
-/// The manifest's mandatory checksum for `file`.
 fn expected_checksum<'a>(manifest: &'a super::Manifest, file: &str) -> anyhow::Result<&'a str> {
     let expected = manifest
         .files
@@ -141,7 +102,6 @@ fn expected_checksum<'a>(manifest: &'a super::Manifest, file: &str) -> anyhow::R
     Ok(expected)
 }
 
-/// The staged executable must run and be the release the manifest promised.
 async fn verify_staged_version(staged: &Path, version: &str) -> anyhow::Result<()> {
     let output = tokio::time::timeout(
         std::time::Duration::from_secs(15),
@@ -161,9 +121,6 @@ async fn verify_staged_version(staged: &Path, version: &str) -> anyhow::Result<(
     Ok(())
 }
 
-/// Stage a release from its package: the executable where the single-file
-/// path leaves one (its checksum beside it), the rest in [`PACKAGE`].
-/// From the feed at `base` (a channel's, or one release's own).
 async fn stage_package(
     base: &str,
     manifest: &super::Manifest,
@@ -178,7 +135,6 @@ async fn stage_package(
     super::download_release_file_from(base, manifest, &file, &archive).await?;
     let unpacked = temporary.path().join(PACKAGE);
     std::fs::create_dir(&unpacked)?;
-    // Windows' own tar (since Windows 10 1803), by its full path.
     let system = std::env::var_os("SystemRoot").map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);
     let output = tokio::process::Command::new(system.join(r"System32\tar.exe"))
         .arg("-xf")
@@ -196,8 +152,6 @@ async fn stage_package(
         String::from_utf8_lossy(&output.stderr).trim()
     );
     std::fs::remove_file(&archive)?;
-    // The zgx app's package has its version's folder; the old app's (a
-    // release going back to it) has no such folder at all.
     ensure!(
         files_complete(&version_files(&unpacked, &manifest.version)) || !unpacked.join(BETA).exists(),
         "the package has no {BETA}\\{}\\engine\\zeron.exe",
@@ -212,10 +166,6 @@ async fn stage_package(
     Ok(staged)
 }
 
-/// A staged package's own folder into place: under its version, so it
-/// replaces nothing in use. (Left behind if the swap then fails; the next try
-/// replaces it, and the next launch removes it.) A version that's already
-/// whole there stays as it is: its engine may be running.
 fn install_version_files(staged: &Path, directory: &Path) -> anyhow::Result<()> {
     let incoming = staged.with_file_name(PACKAGE).join(BETA);
     if !incoming.is_dir() {
@@ -238,15 +188,10 @@ fn install_version_files(staged: &Path, directory: &Path) -> anyhow::Result<()> 
     Ok(())
 }
 
-/// A version's folder has all it runs on: its engine and its scripts. (An
-/// engine alone can be what a cleanup couldn't delete while it ran.)
 fn files_complete(files: &Path) -> bool {
     files.join("engine").join("zeron.exe").is_file() && files.join("ui").join("app.luau").is_file()
 }
 
-/// Delete `dir` whole or not at all: it's first moved aside, which Windows
-/// refuses while anything inside is in use (a running engine), so a folder
-/// in use is never left half deleted. Whether it went.
 fn remove_whole(dir: &Path) -> bool {
     let (Some(parent), Some(name)) = (dir.parent(), dir.file_name()) else {
         return false;
@@ -259,11 +204,6 @@ fn remove_whole(dir: &Path) -> bool {
     true
 }
 
-/// An installation the old app's updater moved to the zgx app still names
-/// that app's feed, the GitHub release marked latest, which has no beta
-/// channel beside it: from its first launch as the zgx app it follows the
-/// edge's (stable at its root, beta in `beta/`), as a zgx package names. A
-/// feed someone set themselves stays.
 fn leave_github_feed(directory: &Path) {
     let config = directory.join(CONFIG);
     let on_github = std::fs::read(&config)
@@ -280,8 +220,6 @@ fn leave_github_feed(directory: &Path) {
     }
 }
 
-/// Remove every version's folder but `keep`'s, best-effort: an engine that's
-/// still running keeps its own executable until it stops.
 fn remove_version_files(directory: &Path, keep: Option<&str>) {
     let installed = directory.join(BETA);
     let Ok(entries) = std::fs::read_dir(&installed) else {
@@ -290,7 +228,6 @@ fn remove_version_files(directory: &Path, keep: Option<&str>) {
     for entry in entries.flatten() {
         let name = entry.file_name();
         if name.to_string_lossy().starts_with('.') {
-            // Moved aside by a removal that didn't finish: nothing runs from it.
             let _ = std::fs::remove_dir_all(entry.path());
         } else if keep.is_none_or(|keep| name != keep) {
             remove_whole(&entry.path());
@@ -299,9 +236,6 @@ fn remove_version_files(directory: &Path, keep: Option<&str>) {
     let _ = std::fs::remove_dir(&installed);
 }
 
-/// Download next to the installation, verifying its mandatory checksum.
-/// Each attempt has its own directory, so failed or concurrent downloads cannot
-/// leave a reusable, partially staged executable.
 pub async fn stage(
     edge_url: &str,
     manifest: &super::Manifest,
@@ -311,8 +245,6 @@ pub async fn stage(
         valid_version(&manifest.version),
         "invalid Windows release version"
     );
-    // The zgx app (this one, or the one whose engine this is: its version's
-    // folder is there) updates from the package, on every channel.
     if manifest.channel == super::Channel::Beta
         || packaged()
         || version_files(directory, super::app_version()).is_dir()
@@ -335,26 +267,13 @@ pub async fn stage(
     Ok(staged)
 }
 
-/// What [`complete_install`] did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Completion {
-    /// The version's folder was there already (another process finished it).
     Complete,
-    /// The version's folder is in place now, from its own package.
     Installed,
-    /// The feed had moved on: the newer release replaced `zeron.exe` and its
-    /// folder is in place. Run the installed `zeron.exe` instead of this one.
     Updated(String),
 }
 
-/// The installation a packaged app at `exe` must complete before it runs:
-/// its directory, when `exe` is an update-managed `zeron.exe` whose own
-/// version's folder isn't beside it.
-///
-/// That's how an updater that only swaps the one file (every Zeron before
-/// the zgx app, and the zgx app's own single-file artifact,
-/// [`artifact`]) leaves a zgx app: the executable alone. And how an update's
-/// trial starts one: staged on its own, run in place of the installation.
 pub fn incomplete_install(exe: &Path, version: &str) -> Option<PathBuf> {
     let directory = install_directory(exe)?;
     (is_managed(&directory.join("zeron.exe"))
@@ -362,9 +281,6 @@ pub fn incomplete_install(exe: &Path, version: &str) -> Option<PathBuf> {
     .then_some(directory)
 }
 
-/// The installation the executable at `exe` belongs to: its folder, or, for a
-/// new version on trial (started from where the update staged it), the one
-/// it's going to become ([`super::INSTALLED_AT_ENV`]).
 pub fn install_directory(exe: &Path) -> Option<PathBuf> {
     match std::env::var_os(super::INSTALLED_AT_ENV) {
         Some(directory) => Some(PathBuf::from(directory)),
@@ -372,13 +288,6 @@ pub fn install_directory(exe: &Path) -> Option<PathBuf> {
     }
 }
 
-/// Bring in this version's folder from the release feed (the one
-/// `zeron-update.json` names), as an update would: the package, its
-/// checksum from the feed's manifest, unpacked beside the installation.
-/// When the feed has a newer release by now, that one is installed instead,
-/// `zeron.exe` with it. Nothing already installed is removed or replaced
-/// unless the whole new version is in place, so a failure leaves things as
-/// they were and the next start tries again.
 pub async fn complete_install(
     edge_url: &str,
     directory: &Path,
@@ -390,16 +299,12 @@ pub async fn complete_install(
         return Ok(Completion::Complete);
     }
     tracing::info!(version, "completing the install: this version's files aren't here");
-    // A trial started from where an update staged it has its package beside
-    // it, verified when it was staged: no second download.
     if let Ok(exe) = std::env::current_exe()
         && files_complete(&version_files(&exe.with_file_name(PACKAGE), version))
     {
         install_version_files(&exe, directory)?;
         return Ok(Completion::Installed);
     }
-    // This version's own package first, wherever the feed keeps one release's
-    // files: what `latest` says can be older (a release withdrawn) or newer.
     match pinned_release(edge_url, version).await {
         Some((base, manifest)) => match stage_package(&base, &manifest, directory).await {
             Ok(staged) => {
@@ -425,8 +330,6 @@ pub async fn complete_install(
     }
     let base = manifest.channel.base(&super::release_base(edge_url)?);
     let staged = stage_package(&base, &manifest, directory).await?;
-    // A trial (or anything not run as the installed `zeron.exe`) can't
-    // replace the installation; it installs only its own version's files.
     let installed = directory.join("zeron.exe");
     let is_installed = std::env::current_exe()
         .and_then(|exe| Ok(exe.canonicalize()? == installed.canonicalize()?))
@@ -445,21 +348,13 @@ pub async fn complete_install(
         result?;
         return Ok(Completion::Installed);
     }
-    // (The lock is this call's already.)
     apply_locked(&staged, directory, false)?;
     Ok(Completion::Updated(latest))
 }
 
-/// The GitHub release marked latest, the feed the old app's Windows installs name.
 const GITHUB_LATEST: &str = "https://github.com/zeronsh/zeron/releases/latest/download";
-/// The edge's feed, the zgx app's: stable at its root, the beta channel in `beta/`.
 const EDGE_FEED: &str = "https://zeron.sh/releases";
 
-/// Where the feed keeps `version`'s own files, and its manifest: a GitHub
-/// release of its own (`releases/download/v<version>`, whose `manifest.json`
-/// is that release's), or on the edge, the files of every release side by
-/// side with `manifest-<version>.json` (release.yml). `None` when there's
-/// none to be had.
 async fn pinned_release(edge_url: &str, version: &str) -> Option<(String, super::Manifest)> {
     let channel = super::Channel::of_version(version);
     let feed = super::release_base(edge_url).ok()?;
@@ -488,7 +383,6 @@ async fn pinned_release(edge_url: &str, version: &str) -> Option<(String, super:
     Some((base, manifest))
 }
 
-/// The completion lock if no one holds it, without waiting.
 fn try_lock_completion(directory: &Path) -> Option<std::fs::File> {
     use std::os::windows::fs::OpenOptionsExt as _;
     std::fs::OpenOptions::new()
@@ -501,8 +395,6 @@ fn try_lock_completion(directory: &Path) -> Option<std::fs::File> {
         .ok()
 }
 
-/// [`try_lock_completion`], waiting up to `wait` for a holder (a cleanup is
-/// brief; a completion can take a download) to let go.
 fn lock_completion_blocking(directory: &Path, wait: std::time::Duration) -> anyhow::Result<std::fs::File> {
     let deadline = std::time::Instant::now() + wait;
     loop {
@@ -517,8 +409,6 @@ fn lock_completion_blocking(directory: &Path, wait: std::time::Duration) -> anyh
     }
 }
 
-/// Exclusive use of the completion lock, waiting up to ten minutes for
-/// another process that holds it (a download on a slow line).
 async fn lock_completion(directory: &Path) -> anyhow::Result<std::fs::File> {
     use std::os::windows::fs::OpenOptionsExt as _;
     let path = directory.join(COMPLETING);
@@ -533,7 +423,6 @@ async fn lock_completion(directory: &Path) -> anyhow::Result<std::fs::File> {
             .open(&path)
         {
             Ok(file) => return Ok(file),
-            // ERROR_SHARING_VIOLATION: someone else is completing it.
             Err(err) if err.raw_os_error() == Some(32) && std::time::Instant::now() < deadline => {
                 tokio::time::sleep(std::time::Duration::from_millis(500)).await;
             }
@@ -569,24 +458,11 @@ fn digest(path: &Path) -> anyhow::Result<String> {
     Ok(format!("{:x}", hasher.finalize()))
 }
 
-/// Replace the running executable with the staged update.
-///
-/// A hand-rolled swap replaces `self-replace` here: that crate renames the
-/// running executable away and schedules its deletion *before* copying the
-/// replacement back, so a failed copy (disk full, antivirus lock) left no
-/// launchable installation. This swap copies first, moves the running image
-/// aside only when the replacement is verified in place, and restores the
-/// previous executable on every failure after that move. The relaunch cleanup
-/// and [`Self::recover_from_backup`] cover the leftovers of a hard crash
-/// between the two renames.
 pub fn apply(staged: &Path, directory: &Path, relaunch: bool) -> anyhow::Result<()> {
-    // From the new version's folder going in to the swap, no start's cleanup
-    // may take that folder for an old one (nothing runs from it yet).
     let _lock = lock_completion_blocking(directory, std::time::Duration::from_secs(30))?;
     apply_locked(staged, directory, relaunch)
 }
 
-/// [`apply`], the completion lock held already.
 fn apply_locked(staged: &Path, directory: &Path, relaunch: bool) -> anyhow::Result<()> {
     let installed = directory.join("zeron.exe");
     ensure!(
@@ -599,8 +475,6 @@ fn apply_locked(staged: &Path, directory: &Path, relaunch: bool) -> anyhow::Resu
     let version = version.as_deref().map(str::trim);
     install_version_files(staged, directory)?;
     swap_into_place(staged, &installed)?;
-    // The old app (a single executable) reads no folder; the zgx app only
-    // its own version's. Others' go, except while an engine still runs them.
     let packaged_update = staged.with_file_name(PACKAGE).join(BETA).is_dir();
     remove_version_files(directory, version.filter(|_| packaged_update));
     if let Some(version) = version {
@@ -627,9 +501,6 @@ fn apply_locked(staged: &Path, directory: &Path, relaunch: bool) -> anyhow::Resu
     Ok(())
 }
 
-/// Make a new version that's proved itself the installed one, from the exe it's
-/// running as. A running image can be renamed, so it simply moves into place; the
-/// old one moves aside first and goes on running until it exits.
 pub(super) fn commit_trial(incoming: &Path, directory: &Path, version: &str) -> anyhow::Result<()> {
     let installed = directory.join("zeron.exe");
     recover_from_backup(&installed)?;
@@ -645,9 +516,6 @@ pub(super) fn commit_trial(incoming: &Path, directory: &Path, version: &str) -> 
     Ok(())
 }
 
-/// Settle leftovers from a previous swap: restore the backup when the
-/// installation itself is missing (a crash between the two renames), or drop
-/// the backup when the installation is already in place.
 fn recover_from_backup(installed: &Path) -> anyhow::Result<()> {
     let Some(directory) = installed.parent() else {
         return Ok(());
@@ -664,8 +532,6 @@ fn recover_from_backup(installed: &Path) -> anyhow::Result<()> {
         .context("restoring the installation from its pre-update backup")
 }
 
-/// Move `staged` onto `installed` through a verified copy, keeping the old
-/// image as a recoverable backup until the new one is in place.
 fn swap_into_place(staged: &Path, installed: &Path) -> anyhow::Result<()> {
     let directory = installed
         .parent()
@@ -676,8 +542,6 @@ fn swap_into_place(staged: &Path, installed: &Path) -> anyhow::Result<()> {
         .context("reading the staged checksum")?;
     let expected = expected.trim().to_owned();
 
-    // Copy and re-verify before touching the installation: an error here, or
-    // a corrupt copy, leaves the launch path alone.
     if let Err(err) = std::fs::copy(staged, &incoming)
         .and_then(|_| verify_digest(&incoming, &expected).map_err(std::io::Error::other))
     {
@@ -685,15 +549,11 @@ fn swap_into_place(staged: &Path, installed: &Path) -> anyhow::Result<()> {
         return Err(err).context("copying the staged update into the installation directory");
     }
 
-    // The running image can be renamed but not deleted; move it aside only
-    // now that the replacement is verified next to it.
     if let Err(err) = std::fs::rename(installed, &backup) {
         let _ = std::fs::remove_file(&incoming);
         return Err(err).context("moving the running executable aside for replacement");
     }
     if let Err(err) = std::fs::rename(&incoming, installed) {
-        // The installation must not be left missing: restore the backup or
-        // fail loudly about both errors.
         std::fs::rename(&backup, installed)
             .context("restoring the previous executable after a failed update")?;
         return Err(err).context("installing the updated executable");
@@ -701,7 +561,6 @@ fn swap_into_place(staged: &Path, installed: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The version the last update installed in `directory`, if one recorded it.
 pub(super) fn installed_version(directory: &Path) -> Option<String> {
     std::fs::read_to_string(directory.join(VERSION_FILE))
         .ok()
@@ -709,9 +568,6 @@ pub(super) fn installed_version(directory: &Path) -> Option<String> {
         .filter(|version| !version.is_empty())
 }
 
-/// Called by the newly installed desktop before it opens the engine profile.
-/// The old image, renamed aside by the update, can only be deleted after its
-/// process exits — this is that moment.
 pub fn wait_for_exit(pid: u32) -> anyhow::Result<()> {
     ensure!(pid != std::process::id(), "cannot wait for own process");
     let result = wait_for_exit_impl(pid);
@@ -724,7 +580,7 @@ fn wait_for_exit_impl(pid: u32) -> anyhow::Result<()> {
     if raw.is_null() {
         let error = std::io::Error::last_os_error();
         if error.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) {
-            return Ok(()); // The previous instance already exited.
+            return Ok(());
         }
         return Err(error).context("opening previous instance");
     }
@@ -735,17 +591,12 @@ fn wait_for_exit_impl(pid: u32) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Startup cleanup for a normal launch: the image an earlier update renamed
-/// aside can be deleted once no process runs it. Best-effort — a previous
-/// instance still exiting keeps it until the next launch.
 pub fn cleanup_previous_image() {
     let Ok(exe) = std::env::current_exe() else {
         return;
     };
     if is_managed(&exe) {
         let _ = remove_own_backup();
-        // Not while another start completes this installation: a folder it
-        // just put in place may not be running anything yet.
         let Some(_lock) = exe.parent().and_then(try_lock_completion) else {
             return;
         };
@@ -760,11 +611,6 @@ pub fn cleanup_previous_image() {
     }
 }
 
-/// Keep the installer's uninstall entry truthful after an in-app update of
-/// the installation in `directory`. Only the installer's own installation
-/// may: the entry is per user, not per folder, so a portable copy (or a
-/// test copy) updating elsewhere on the same PC must leave the installed
-/// one's version alone. A portable-only PC has no entry, and the open fails.
 fn refresh_installer_version(directory: &Path, version: &str) {
     refresh_installer_version_at(UNINSTALL_KEY, directory, version);
 }
@@ -773,7 +619,6 @@ fn wide(value: &str) -> Vec<u16> {
     value.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-/// [`refresh_installer_version`] under `subkey` of HKEY_CURRENT_USER.
 fn refresh_installer_version_at(subkey: &str, directory: &Path, version: &str) {
     use windows_sys::Win32::Foundation::ERROR_SUCCESS;
     use windows_sys::Win32::System::Registry::{
@@ -782,7 +627,6 @@ fn refresh_installer_version_at(subkey: &str, directory: &Path, version: &str) {
     };
     let path = wide(subkey);
     let mut key: HKEY = std::ptr::null_mut();
-    // SAFETY: a NUL-terminated path and an out pointer to a key closed below.
     let opened = unsafe {
         RegOpenKeyExW(HKEY_CURRENT_USER, path.as_ptr(), 0, KEY_QUERY_VALUE | KEY_SET_VALUE, &mut key)
     };
@@ -796,13 +640,11 @@ fn refresh_installer_version_at(subkey: &str, directory: &Path, version: &str) {
             installer = location.as_deref().unwrap_or(""),
             "not the installer's installation; its DisplayVersion is left as it is"
         );
-        // SAFETY: the key opened above.
         unsafe { RegCloseKey(key) };
         return;
     }
     let name = wide("DisplayVersion");
     let data = wide(version);
-    // SAFETY: `data` is a NUL-terminated UTF-16 string of the length given.
     let status = unsafe {
         RegSetValueExW(
             key,
@@ -813,20 +655,17 @@ fn refresh_installer_version_at(subkey: &str, directory: &Path, version: &str) {
             (data.len() * std::mem::size_of::<u16>()) as u32,
         )
     };
-    // SAFETY: the key opened above.
     unsafe { RegCloseKey(key) };
     if status != ERROR_SUCCESS {
         tracing::warn!(status, "could not update the installer's DisplayVersion");
     }
 }
 
-/// A string value of `key`, if it has one.
 fn read_string(key: windows_sys::Win32::System::Registry::HKEY, name: &str) -> Option<String> {
     use windows_sys::Win32::Foundation::ERROR_SUCCESS;
     use windows_sys::Win32::System::Registry::{RRF_RT_REG_SZ, RegGetValueW};
     let name = wide(name);
     let mut bytes: u32 = 0;
-    // SAFETY: asks the value's size only (no buffer).
     let sized = unsafe {
         RegGetValueW(key, std::ptr::null(), name.as_ptr(), RRF_RT_REG_SZ, std::ptr::null_mut(), std::ptr::null_mut(), &mut bytes)
     };
@@ -834,7 +673,6 @@ fn read_string(key: windows_sys::Win32::System::Registry::HKEY, name: &str) -> O
         return None;
     }
     let mut buffer = vec![0u16; (bytes as usize).div_ceil(2)];
-    // SAFETY: `buffer` holds `bytes` bytes.
     let read = unsafe {
         RegGetValueW(key, std::ptr::null(), name.as_ptr(), RRF_RT_REG_SZ, std::ptr::null_mut(), buffer.as_mut_ptr().cast(), &mut bytes)
     };
@@ -845,9 +683,6 @@ fn read_string(key: windows_sys::Win32::System::Registry::HKEY, name: &str) -> O
     Some(String::from_utf16_lossy(&buffer[..end]))
 }
 
-/// Whether the installer's recorded `InstallLocation` is `directory`: the
-/// same folder however it's spelt (case, a trailing separator, `/` or `\`,
-/// or a path that resolves to it). No location: not the installer's.
 fn installer_owns(location: Option<&str>, directory: &Path) -> bool {
     let Some(location) = location.map(str::trim).filter(|l| !l.is_empty()) else {
         return false;
@@ -873,10 +708,6 @@ fn remove_own_backup() -> std::io::Result<()> {
 mod tests {
     use super::*;
 
-    /// An open handle sharing read/write but NOT delete: `std::fs::copy` can
-    /// still write through it, while the final rename (which needs delete
-    /// access) fails with a sharing violation — a deterministic stand-in for
-    /// antivirus or file-sharing errors after the old image has moved.
     struct NoDeleteHandle(*mut core::ffi::c_void);
     impl NoDeleteHandle {
         fn open(path: &Path) -> Self {
@@ -913,7 +744,6 @@ mod tests {
         }
     }
 
-    /// A staged update layout: `<dir>/zeron.exe` plus its `sha256` sidecar.
     fn staged_with(dir: &Path, bytes: &[u8]) -> PathBuf {
         let staged = dir.join("zeron.exe");
         std::fs::write(&staged, bytes).unwrap();
@@ -926,14 +756,12 @@ mod tests {
         let install = tempfile::tempdir().unwrap();
         let dir = install.path();
         let text = dir.to_string_lossy().into_owned();
-        // As Inno Setup records it: a trailing backslash.
         assert!(installer_owns(Some(&format!("{text}\\")), dir));
         assert!(installer_owns(Some(&text.to_uppercase()), dir));
         assert!(installer_owns(Some(&text.replace('\\', "/")), dir));
         assert!(installer_owns(Some(&format!("  {text}  ")), dir));
         let other = tempfile::tempdir().unwrap();
         assert!(!installer_owns(Some(&other.path().to_string_lossy()), dir));
-        // A folder inside the installation is not the installation.
         let inner = dir.join("beta");
         std::fs::create_dir(&inner).unwrap();
         assert!(!installer_owns(Some(&text), &inner));
@@ -941,9 +769,6 @@ mod tests {
         assert!(!installer_owns(Some(""), dir));
     }
 
-    /// The real registry path against a volatile key of the test's own: a
-    /// copy elsewhere leaves the entry's version alone; the installer's own
-    /// folder updates it; an entry without a location is never written.
     #[test]
     fn a_copy_elsewhere_leaves_the_installers_version_alone() {
         use windows_sys::Win32::Foundation::ERROR_SUCCESS;
@@ -954,14 +779,12 @@ mod tests {
         let subkey = format!(r"Software\zeron-test-uninstall-{}", std::process::id());
         let path = wide(&subkey);
         let mut key: HKEY = std::ptr::null_mut();
-        // SAFETY: a volatile key of this test's own, deleted below.
         let made = unsafe {
             RegCreateKeyExW(HKEY_CURRENT_USER, path.as_ptr(), 0, std::ptr::null(), REG_OPTION_VOLATILE, KEY_ALL_ACCESS, std::ptr::null(), &mut key, std::ptr::null_mut())
         };
         assert_eq!(made, ERROR_SUCCESS);
         let set = |name: &str, value: &str| {
             let (name, data) = (wide(name), wide(value));
-            // SAFETY: NUL-terminated strings of the lengths given.
             let status = unsafe { RegSetValueExW(key, name.as_ptr(), 0, REG_SZ, data.as_ptr().cast(), (data.len() * 2) as u32) };
             assert_eq!(status, ERROR_SUCCESS);
         };
@@ -977,12 +800,10 @@ mod tests {
         assert_eq!(read_string(key, "DisplayVersion").as_deref(), Some("0.2.140"));
 
         let name = wide("InstallLocation");
-        // SAFETY: our key; a NUL-terminated name.
         assert_eq!(unsafe { RegDeleteValueW(key, name.as_ptr()) }, ERROR_SUCCESS);
         refresh_installer_version_at(&subkey, installed.path(), "0.2.141");
         assert_eq!(read_string(key, "DisplayVersion").as_deref(), Some("0.2.140"));
 
-        // SAFETY: our key, then the tree under our own name.
         unsafe {
             RegCloseKey(key);
             RegDeleteTreeW(HKEY_CURRENT_USER, path.as_ptr());
@@ -1025,7 +846,6 @@ mod tests {
         remove_version_files(install.path(), Some("0.2.137-beta.2"));
         assert!(!old.exists());
         assert!(new.is_dir());
-        // The old app's update brings no package, and there's nothing to move.
         let plain = tempfile::tempdir().unwrap();
         install_version_files(&plain.path().join("zeron.exe"), install.path()).unwrap();
         remove_version_files(install.path(), None);
@@ -1050,15 +870,12 @@ mod tests {
         remove_version_files(install.path(), Some("0.2.139"));
         assert!(!beta.exists());
         assert!(stable.is_dir());
-        // Leftovers of a removal that didn't finish go too.
         let leftover = install.path().join(BETA).join(".0.2.138.removing-1");
         std::fs::create_dir_all(&leftover).unwrap();
         remove_version_files(install.path(), Some("0.2.139"));
         assert!(!leftover.exists());
     }
 
-    /// A version folder whose engine runs can't be moved, so it isn't touched:
-    /// never left with its engine and without its scripts.
     #[test]
     fn a_version_in_use_is_kept_whole() {
         let install = tempfile::tempdir().unwrap();
@@ -1092,11 +909,9 @@ mod tests {
     fn only_a_managed_install_without_its_files_is_incomplete() {
         let install = tempfile::tempdir().unwrap();
         let exe = install.path().join("zeron.exe");
-        // Not update-managed: a source build, left alone.
         assert_eq!(incomplete_install(&exe, "0.2.139"), None);
         std::fs::write(install.path().join(CONFIG), "{}").unwrap();
         assert_eq!(incomplete_install(&exe, "0.2.139").as_deref(), Some(install.path()));
-        // A folder without its engine, or its engine alone, is incomplete.
         let files = version_files(install.path(), "0.2.139");
         std::fs::create_dir_all(files.join("ui")).unwrap();
         assert!(incomplete_install(&exe, "0.2.139").is_some());
@@ -1105,7 +920,6 @@ mod tests {
         assert!(incomplete_install(&exe, "0.2.139").is_some());
         std::fs::write(files.join("ui").join("app.luau"), "").unwrap();
         assert_eq!(incomplete_install(&exe, "0.2.139"), None);
-        // Another version's files don't count.
         assert!(incomplete_install(&exe, "0.2.140").is_some());
     }
 
@@ -1132,9 +946,6 @@ mod tests {
         let stage = tempfile::tempdir().unwrap();
         let staged = staged_with(stage.path(), b"new image");
 
-        // The incoming file exists (so the handle can bind to it) and is held
-        // open without delete sharing: the copy succeeds, the swap's final
-        // rename fails after the running image has already been moved aside.
         let incoming = install.path().join(INCOMING);
         std::fs::write(&incoming, b"placeholder").unwrap();
         let lock = NoDeleteHandle::open(&incoming);
@@ -1147,12 +958,9 @@ mod tests {
                 .contains("installing the updated executable"),
             "unexpected error: {error:#}"
         );
-        // The launchable installation is the old executable again, and no
-        // backup is left dangling.
         assert_eq!(std::fs::read(&installed).unwrap(), b"old image");
         assert!(!install.path().join(BACKUP).exists());
 
-        // With the lock released the same swap succeeds end to end.
         swap_into_place(&staged, &installed).unwrap();
         assert_eq!(std::fs::read(&installed).unwrap(), b"new image");
         assert!(!incoming.exists());
@@ -1166,7 +974,6 @@ mod tests {
         std::fs::write(&installed, b"old image").unwrap();
         let stage = tempfile::tempdir().unwrap();
         let staged = staged_with(stage.path(), b"new image");
-        // Corrupt the staged bytes after the sidecar was written.
         std::fs::write(&staged, b"tampered").unwrap();
 
         let error = swap_into_place(&staged, &installed).unwrap_err();
@@ -1185,12 +992,10 @@ mod tests {
         let backup = install.path().join(BACKUP);
         std::fs::write(&backup, b"survivor").unwrap();
 
-        // Installation missing: the backup is promoted back into place.
         recover_from_backup(&installed).unwrap();
         assert_eq!(std::fs::read(&installed).unwrap(), b"survivor");
         assert!(!backup.exists());
 
-        // Installation present: a stale backup is dropped, not applied.
         std::fs::write(&backup, b"stale").unwrap();
         recover_from_backup(&installed).unwrap();
         assert_eq!(std::fs::read(&installed).unwrap(), b"survivor");

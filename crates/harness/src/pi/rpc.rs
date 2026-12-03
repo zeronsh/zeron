@@ -1,5 +1,3 @@
-//! Pi RPC is JSONL, not JSON-RPC 2.0. Responses and events share one ordered
-//! channel: a get_state response is a barrier after preceding lifecycle events.
 use crate::HarnessError;
 use serde_json::Value;
 use std::sync::{
@@ -38,8 +36,6 @@ pub(super) struct Transport {
     pub incoming: mpsc::Receiver<Result<Value, HarnessError>>,
     reader: JoinHandle<()>,
     writer: JoinHandle<()>,
-    /// Ends the writer (and Pi's stdin) once the frames queued are written.
-    /// Only Windows' teardown needs it.
     #[cfg_attr(not(windows), allow(dead_code))]
     close_input: Arc<tokio::sync::Notify>,
 }
@@ -92,10 +88,8 @@ impl Transport {
         let reader = tokio::spawn(async move {
             let mut reader = BufReader::new(output);
             let mut bytes = Vec::new();
-            // Inside an oversized frame: discard through its newline.
             let mut skipping = false;
             loop {
-                // fill_buf bounds allocation before a hostile/noisy peer sends LF.
                 let chunk = match reader.fill_buf().await {
                     Ok([]) => {
                         let _ = tx
@@ -119,8 +113,6 @@ impl Transport {
                     skipping = !complete;
                     continue;
                 }
-                // One oversized frame (a huge tool result) costs that frame,
-                // not the whole run: drop it and pick up at the next line.
                 if bytes.len() + count > max_frame {
                     tracing::warn!(
                         target: "zeron_harness::pi",
@@ -144,8 +136,6 @@ impl Transport {
                                 break;
                             }
                         }
-                        // Stray output (a dependency's console.log) is not a
-                        // reason to end the run.
                         None => tracing::warn!(
                             target: "zeron_harness::pi",
                             "unparseable Pi RPC line skipped"
@@ -167,19 +157,12 @@ impl Transport {
         }
     }
 
-    /// Before Pi's teardown: Windows' gives it its grace to exit on stdin
-    /// EOF, which the writer holds off while any [`Client`] clone (an open
-    /// dialog's) is alive. Unix teardown signals instead; its order is
-    /// unchanged.
     pub fn close_input_for_teardown(&self) {
         #[cfg(windows)]
         self.close_input.notify_one();
     }
 }
 
-/// A frame, tolerating the one thing JS emits that serde_json refuses: a
-/// lone UTF-16 surrogate escape (a string sliced mid-pair), which becomes
-/// U+FFFD instead of costing the frame.
 fn parse_frame(bytes: &[u8]) -> Option<Value> {
     serde_json::from_slice(bytes).ok().or_else(|| {
         let repaired = replace_lone_surrogates(bytes)?;
@@ -187,8 +170,6 @@ fn parse_frame(bytes: &[u8]) -> Option<Value> {
     })
 }
 
-/// `bytes` with each unpaired `\uD800`–`\uDFFF` escape replaced by `\uFFFD`;
-/// `None` when there is none to replace.
 fn replace_lone_surrogates(bytes: &[u8]) -> Option<Vec<u8>> {
     fn unit(bytes: &[u8], at: usize) -> Option<u16> {
         if bytes.get(at..at + 2)? != b"\\u" {
@@ -223,7 +204,6 @@ fn replace_lone_surrogates(bytes: &[u8]) -> Option<Vec<u8>> {
                 out.extend_from_slice(&bytes[at..at + 6]);
                 at += 6;
             }
-            // Any other escape: keep it whole, so `\\u` stays literal text.
             None => {
                 let end = (at + 2).min(bytes.len());
                 out.extend_from_slice(&bytes[at..end]);
@@ -280,7 +260,6 @@ mod tests {
             .await
             .unwrap();
         peer.write_all(b"\n").await.unwrap();
-        // Over the 64-byte bound, arriving in pieces before its newline.
         peer.write_all(format!(r#"{{"type":"huge","text":"{}"#, "x".repeat(100)).as_bytes())
             .await
             .unwrap();

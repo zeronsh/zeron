@@ -1,13 +1,3 @@
-//! The engine's per-plugin state (`.state.json`) and the status decision
-//! table (contract "Engine state").
-//!
-//! A decision binds what was allowed: the author's key (or, for an Unknown
-//! author, the exact content) and the capability record shown at consent
-//! (`capability.rs`). Anything that grows past that record asks again, for
-//! every author but Zeron: a same-key update, an edit to your own plugin.
-//! Own plugins get no automatic decision: one asking for nothing is `on` at
-//! once; one asking for anything waits for Review.
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
@@ -28,28 +18,21 @@ pub struct State {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Decision {
     pub allowed: bool,
-    /// The signing key the decision was made for; `null` for an unknown author.
     #[serde(default)]
     pub author_key: Option<String>,
     #[serde(default)]
     pub permissions: Vec<String>,
-    /// Only when `author_key` is null, or for a decline.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content_hash: Option<String>,
     #[serde(default)]
     pub off: bool,
-    /// The capability record allowed (`capability::record`). None: made
-    /// before records were kept, which allowed its permissions alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grants: Option<serde_json::Value>,
-    /// Updated since it was allowed and bound to content (an Unknown
-    /// author's): waits for you again, whatever it asks.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub reask: bool,
 }
 
 impl Decision {
-    /// What it allowed, as a capability record.
     pub fn allowed_record(&self) -> serde_json::Value {
         self.grants.clone().unwrap_or_else(|| capability::legacy(&self.permissions))
     }
@@ -69,9 +52,6 @@ impl State {
             .map_err(|_| "Couldn't save your plugin choices".to_string())
     }
 
-    /// Forget own ids and decisions whose plugin is gone (`present`: the
-    /// ids with a folder, yours and Zeron's). A stale own id would make a
-    /// stranger's package of that name yours. Whether anything went.
     pub fn prune(&mut self, present: &BTreeSet<String>) -> bool {
         let (own, decisions) = (self.own.len(), self.decisions.len());
         self.own.retain(|id| present.contains(id));
@@ -83,14 +63,11 @@ impl State {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Author {
-    /// This device's own key (or a plugin being made here).
     You,
-    /// One of Zeron's own, shipped inside the app (`SetBuiltinPlugins`).
     Zeron,
     Verified {
         #[serde(skip_serializing_if = "Option::is_none")]
         username: Option<String>,
-        /// Signed on another of your devices: still asked, like anyone's.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         mine: bool,
     },
@@ -125,20 +102,16 @@ pub enum Status {
     Broken,
 }
 
-/// What the table needs to know about a plugin right now.
 pub struct Facts<'a> {
     pub broken: bool,
     pub asked: &'a [String],
     pub author: &'a Author,
-    /// The key its signature checks out with, if it does.
     pub key: Option<&'a str>,
     pub hash: &'a str,
-    /// Its capability record (`capability::record`).
     pub record: &'a serde_json::Value,
 }
 
 impl Facts<'_> {
-    /// The key a decision is recorded against: none for an unknown author.
     pub fn decision_key(&self) -> Option<String> {
         match self.author {
             Author::Unknown { .. } => None,
@@ -146,7 +119,6 @@ impl Facts<'_> {
         }
     }
 
-    /// The decision DecidePlugin records now.
     pub fn record(&self, allow: bool) -> Decision {
         let author_key = self.decision_key();
         Decision {
@@ -166,8 +138,6 @@ pub struct Verdict {
     pub status: Status,
     pub allowed: Vec<String>,
     pub ask: Vec<String>,
-    /// What grew since it was allowed (`capability::Diff`), when that's
-    /// why it waits.
     pub diff: Option<serde_json::Value>,
 }
 
@@ -188,9 +158,6 @@ pub fn decide(facts: &Facts<'_>, decision: Option<&Decision>) -> Verdict {
         ask,
         diff: None,
     };
-    // Allowed before: on (or off) while nothing grew past what was allowed;
-    // otherwise it waits, asking the permissions it lacks (all it asks when
-    // only something else grew), and saying what grew.
     let settled = |d: &Decision| -> Verdict {
         let diff = capability::diff(&d.allowed_record(), facts.record);
         if !d.reask && !diff.grew() {
@@ -214,7 +181,6 @@ pub fn decide(facts: &Facts<'_>, decision: Option<&Decision>) -> Verdict {
         return verdict(Status::Broken, allowed, Vec::new());
     }
 
-    // Declined: stays off until its key, hash, permissions or record change.
     if let Some(d) = decision.filter(|d| !d.allowed) {
         let unchanged = d.author_key == facts.decision_key()
             && d.permissions.iter().cloned().collect::<BTreeSet<_>>() == asked
@@ -231,15 +197,11 @@ pub fn decide(facts: &Facts<'_>, decision: Option<&Decision>) -> Verdict {
     }
 
     match facts.author {
-        // Zeron's own: allowed what it asks as it ships, on unless turned
-        // off (`scan::builtin_entry` settles it; this is its default).
         Author::Zeron => verdict(
             if decision.is_some_and(|d| d.off) { Status::Off } else { Status::On },
             all(),
             Vec::new(),
         ),
-        // Matched by id: an own plugin keeps its decision through re-signs,
-        // and asks again for anything it grows.
         Author::You => match decision {
             Some(d) => settled(d),
             None if asked.is_empty() => verdict(Status::On, Vec::new(), Vec::new()),
@@ -247,16 +209,12 @@ pub fn decide(facts: &Facts<'_>, decision: Option<&Decision>) -> Verdict {
         },
         Author::Verified { .. } => match decision {
             Some(d) if d.author_key.as_deref() == facts.key => settled(d),
-            // Someone else's now.
             Some(_) | None => verdict(Status::Pending, Vec::new(), all()),
         },
         Author::Unknown { .. } => match decision {
-            // Exactly the content allowed (its hash moves only with an
-            // update its own key signed, which waits for you: `reask`).
             Some(d) if d.author_key.is_none() && d.content_hash.as_deref() == Some(facts.hash) => {
                 settled(d)
             }
-            // Allowed, then changed under the user.
             Some(d) => verdict(Status::Tampered, sorted(&d.permissions), all()),
             None => verdict(Status::Pending, Vec::new(), all()),
         },
@@ -275,7 +233,6 @@ mod tests {
         Author::verified("ada")
     }
 
-    /// The record of a plugin asking `asked` and nothing else.
     fn rec(asked: &[String]) -> &'static serde_json::Value {
         let mut record = capability::empty();
         record["permissions"] = serde_json::json!(sorted(asked));
@@ -348,7 +305,6 @@ mod tests {
     fn plugins_status_own_allowed_loads_silently_then_asks_on_any_new_permission() {
         let decision = allowed(&["ui.add"], Some("K"), None);
         let same = perms(&["ui.add"]);
-        // Re-signed with a new hash: still on.
         assert_eq!(
             decide(
                 &facts(&same, &Author::You, Some("K"), "h2"),
@@ -357,7 +313,6 @@ mod tests {
             .status,
             Status::On
         );
-        // Fewer permissions: on.
         let fewer = perms(&[]);
         assert_eq!(
             decide(
@@ -367,7 +322,6 @@ mod tests {
             .status,
             Status::On
         );
-        // A new permission — even for your own plugin.
         let more = perms(&["ui.add", "network"]);
         let v = decide(
             &facts(&more, &Author::You, Some("K"), "h4"),
@@ -376,7 +330,6 @@ mod tests {
         assert_eq!(v.status, Status::Pending);
         assert_eq!(v.ask, perms(&["network"]));
         assert_eq!(v.allowed, perms(&["ui.add"]));
-        // Off stays off.
         let mut off = decision.clone();
         off.off = true;
         assert_eq!(
@@ -388,19 +341,16 @@ mod tests {
     #[test]
     fn plugins_status_native_is_never_auto_allowed() {
         let asked = perms(&["native"]);
-        // Own, no decision: asks.
         let v = decide(&facts(&asked, &Author::You, Some("K"), "h"), None);
         assert_eq!(
             (v.status, v.ask.clone()),
             (Status::Pending, perms(&["native"]))
         );
-        // Own, allowed without native: still asks for native.
         let v = decide(
             &facts(&asked, &Author::You, Some("K"), "h"),
             Some(&allowed(&["ui.add"], Some("K"), None)),
         );
         assert_eq!((v.status, v.ask), (Status::Pending, perms(&["native"])));
-        // Allowed explicitly: on.
         let v = decide(
             &facts(&asked, &Author::You, Some("K"), "h"),
             Some(&allowed(&["native"], Some("K"), None)),
@@ -459,7 +409,6 @@ mod tests {
             Some(&allowed(&["ui.add"], Some("K"), None)),
         );
         assert_eq!((v.status, v.ask), (Status::Pending, perms(&["ui.add"])));
-        // And with no decision at all.
         assert_eq!(
             decide(&facts(&asked, &a, Some("K"), "v2"), None).status,
             Status::Pending
@@ -470,22 +419,18 @@ mod tests {
     fn plugins_status_unknown_author() {
         let asked = perms(&["ui.add"]);
         let a = Author::unknown("x");
-        // No decision.
         assert_eq!(
             decide(&facts(&asked, &a, None, "h"), None).status,
             Status::Pending
         );
-        // Allowed for this exact content.
         let decision = allowed(&["ui.add"], None, Some("h"));
         assert_eq!(
             decide(&facts(&asked, &a, None, "h"), Some(&decision)).status,
             Status::On
         );
-        // Unsigned and changed.
         let v = decide(&facts(&asked, &a, None, "h2"), Some(&decision));
         assert_eq!(v.status, Status::Tampered);
         assert_eq!(v.ask, perms(&["ui.add"]));
-        // Signed by someone when allowed, unknown now.
         let signed = allowed(&["ui.add"], Some("K"), None);
         assert_eq!(
             decide(&facts(&asked, &a, Some("K"), "h"), Some(&signed)).status,
@@ -516,7 +461,6 @@ mod tests {
             decide(&facts(&more, &a, Some("K"), "h"), Some(&declined)).status,
             Status::Pending
         );
-        // Unknown authors decline by hash.
         let u = Author::unknown("x");
         let f = facts(&asked, &u, Some("K"), "h");
         let declined = f.record(false);
@@ -539,9 +483,6 @@ mod tests {
         assert_eq!(json["author_key"], serde_json::Value::Null);
     }
 
-    /// R3 (review PoC): a same-key update, or an edit to your own plugin,
-    /// that swaps the programs it runs, its MCP server or a tool's
-    /// description, asking the same permission names, waited for nobody.
     #[test]
     fn plugins_status_growth_beyond_permission_names_asks_again() {
         let manifest = |extra: serde_json::Value| {
@@ -573,17 +514,14 @@ mod tests {
                 assert!(v.diff.is_some(), "says what grew");
                 assert!(!v.ask.is_empty());
             }
-            // The same powers, new code: still on.
             let f2 = Facts { broken: false, asked: &asked, author: &author, key: Some("K"), hash: "h3", record: &v1_record };
             assert_eq!(decide(&f2, Some(&decision)).status, Status::On);
         }
-        // A decision from before records: anything beyond its names asks once.
         let legacy = allowed(&["commands", "native", "tools"], Some("K"), None);
         let f = Facts { broken: false, asked: &asked, author: &Author::You, key: Some("K"), hash: "h1", record: &v1_record };
         let v = decide(&f, Some(&legacy));
         assert_eq!(v.status, Status::Pending);
         assert_eq!(v.diff.unwrap()["added_commands"], serde_json::json!(["gh"]));
-        // Declined and then grown: asks again.
         let declined = f.record(false);
         assert_eq!(decide(&f, Some(&declined)).status, Status::Off);
         let more = capability::record(&manifest(serde_json::json!({ "commands": ["gh", "sh"] })));
@@ -591,8 +529,6 @@ mod tests {
         assert_eq!(decide(&f, Some(&declined)).status, Status::Pending);
     }
 
-    /// R3: an Unknown author's update moved its content binding silently.
-    /// Now the update keeps it waiting (`reask`) until you decide again.
     #[test]
     fn plugins_status_unknown_author_update_waits() {
         let asked = perms(&["ui.add"]);

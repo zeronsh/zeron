@@ -1,16 +1,3 @@
-//! Changes to the MCP servers that agents ask for (Zeron MCP's
-//! `request_mcp_change`), waiting for the person.
-//!
-//! An agent's Zeron tools run without asking in every chat, and a server
-//! added here reaches every agent on every device (the vault syncs it): so
-//! an agent never changes the servers itself. It asks; the request waits in
-//! this engine (never synced, never over the peer relay) and shows in this
-//! device's app (Settings → MCP, and a notice in the window's corner), which
-//! alone answers it (`ResolveMcpRequest`: local only, not an agent's). A
-//! request carries no secret: a server that signs in does so in the
-//! person's browser once they allow it, and one that takes a key is theirs
-//! to add in Settings → MCP. Allowed, it's done the way the page does it.
-
 use std::time::Duration;
 
 use zeron_proto::{
@@ -21,28 +8,18 @@ use zeron_proto::{
 use super::{McpServers, lock, requested_account_label, strip_mcp_prefix};
 use crate::{new_id, now_ms};
 
-/// At most this many wait at once: an agent looping on a request can't
-/// bury the person in them.
 const MAX_PENDING: usize = 8;
-/// How long an answered request stays readable for the agent that asked
-/// (`GetMcpRequest`); a pending one waits as long as the engine runs.
 const KEEP_ANSWERED: Duration = Duration::from_secs(30 * 60);
-/// What a request may say of itself, at most.
 const MAX_REASON: usize = 300;
 const MAX_NAME: usize = 80;
 const MAX_ARG: usize = 1_000;
 const MAX_ARGS: usize = 64;
 
 impl McpServers {
-    /// An agent's request: checked, then waiting for the person (the same
-    /// one waiting already, when it asks again).
     pub async fn request_change(
         &self,
         params: RequestMcpChangeParams,
     ) -> Result<McpRequestView, String> {
-        // Someone to ask: a Zeron window following this engine's servers.
-        // With none (a Cloud machine, a headless server), a request would
-        // wait for no one, so the agent is told whom to ask instead.
         if self.windows.load(std::sync::atomic::Ordering::Acquire) == 0 {
             return Err(
                 "No Zeron window is open on this device to ask the person in. Ask them to add or \
@@ -94,7 +71,6 @@ impl McpServers {
         Ok(view)
     }
 
-    /// A request as it stands, for the agent that asked.
     pub fn get_request(&self, id: &str) -> Result<McpRequestView, String> {
         let mut requests = lock(&self.requests);
         forget_answered(&mut requests);
@@ -105,8 +81,6 @@ impl McpServers {
             .ok_or_else(|| format!("no MCP request '{id}' (answered over half an hour ago, or never made)"))
     }
 
-    /// The person's answer (this device's app alone): declined, or allowed
-    /// and done as the page does it.
     pub async fn resolve_request(&self, id: &str, approve: bool) -> Result<McpRequestView, String> {
         let change = {
             let requests = lock(&self.requests);
@@ -114,15 +88,11 @@ impl McpServers {
                 .iter()
                 .find(|r| r.id == id)
                 .ok_or_else(|| format!("no MCP request '{id}'"))?;
-            // Answered, or an answer (a second click, another window) under
-            // way: never done twice.
             if request.status != McpRequestStatus::Pending || !lock(&self.answering).insert(id.to_owned()) {
                 return Err("that request was already answered".into());
             }
             request.change.clone()
         };
-        // (Given up with the answer, should its asker go away before it's
-        // done: the request then waits as it did.)
         struct Answering<'a>(&'a McpServers, &'a str);
         impl Drop for Answering<'_> {
             fn drop(&mut self) {
@@ -152,7 +122,6 @@ impl McpServers {
                     request.error = Some(error);
                 }
             }
-            // (Answered now: kept from here for `KEEP_ANSWERED`.)
             request.created_at = now_ms();
             request.clone()
         };
@@ -160,7 +129,6 @@ impl McpServers {
         Ok(view)
     }
 
-    /// The change done: the server it made or changed.
     async fn apply(&self, change: &McpChange) -> Result<String, String> {
         match change {
             McpChange::Add { .. } => {
@@ -188,10 +156,6 @@ impl McpServers {
         }
     }
 
-    /// What a request is to, in words, once it's checked: a preset that
-    /// exists, a remote server on https that signs in (or needs nothing), a
-    /// command (shown to the person as it is), an account name that is one;
-    /// a server to remove or switch that's here.
     fn describe(&self, change: &McpChange) -> Result<String, String> {
         match change {
             McpChange::Add {
@@ -277,9 +241,6 @@ impl McpServers {
         }
     }
 
-    /// The upsert an allowed `Add` makes: a preset's address and sign-in, or
-    /// what was asked; kept in the vault where there is one (a command
-    /// stays on this device).
     fn upsert_for(&self, change: &McpChange) -> Result<UpsertMcpServerRequest, String> {
         let McpChange::Add {
             preset,
@@ -325,7 +286,6 @@ impl McpServers {
         Ok(req)
     }
 
-    /// A server by its id or the name agents know it by.
     fn find_server(&self, key: &str) -> Result<String, String> {
         let key = strip_mcp_prefix(key.trim());
         let servers = self.snapshot().servers;
@@ -341,7 +301,6 @@ impl McpServers {
     }
 }
 
-/// A server's name as asked: one line, not too long.
 fn server_name(name: Option<&str>) -> Result<String, String> {
     let name = name.map(str::trim).unwrap_or_default();
     if name.is_empty() {
@@ -353,7 +312,6 @@ fn server_name(name: Option<&str>) -> Result<String, String> {
     Ok(name.to_owned())
 }
 
-/// Answered requests older than [`KEEP_ANSWERED`] go.
 fn forget_answered(requests: &mut Vec<McpRequestView>) {
     let horizon = now_ms() - KEEP_ANSWERED.as_millis() as i64;
     requests.retain(|r| r.status == McpRequestStatus::Pending || r.created_at >= horizon);
@@ -374,7 +332,6 @@ mod tests {
         (dir, mgr)
     }
 
-    /// A Zeron window following the servers: someone to ask.
     fn window(mgr: &McpServers) -> futures::stream::BoxStream<'static, serde_json::Value> {
         mgr.watch_stream(zeron_rpc::Caller::Local)
     }
@@ -399,7 +356,6 @@ mod tests {
         }
     }
 
-    /// Two windows' answers at once: done by one.
     #[tokio::test]
     async fn a_request_is_done_once_however_many_answer() {
         let (_dir, mgr) = manager();
@@ -408,14 +364,11 @@ mod tests {
         let (a, b) = tokio::join!(mgr.resolve_request(&asked.id, true), mgr.resolve_request(&asked.id, true));
         assert_eq!([a.is_ok(), b.is_ok()].iter().filter(|ok| **ok).count(), 1);
         assert_eq!(mgr.snapshot().servers.len(), 1);
-        // One given up before it's done leaves it waiting.
         let asked = mgr.request_change(ask(add_preset("linear", None))).await.unwrap();
         drop(mgr.resolve_request(&asked.id, true));
         assert!(mgr.resolve_request(&asked.id, false).await.is_ok());
     }
 
-    /// Only this device's window can answer, so only one is someone to ask;
-    /// and what another device or an agent reads holds no key.
     #[tokio::test]
     async fn another_device_is_no_one_to_ask_and_reads_no_key() {
         use futures::StreamExt;
@@ -450,7 +403,6 @@ mod tests {
             let text = serde_json::to_string(&seen).unwrap();
             assert!(!text.contains("-key"), "{caller:?}: {text}");
             assert!(text.contains("https://tools.example"), "{text}");
-            // (The agent that asked reads how it's answered.)
             assert_eq!(seen.requests.is_empty(), matches!(caller, zeron_rpc::Caller::Peer { .. }));
         }
         let streamed = theirs.next().await.unwrap().to_string();
@@ -459,9 +411,6 @@ mod tests {
         assert!(mgr.request_change(ask(add_preset("notion", None))).await.is_err(), "its window closed");
     }
 
-    /// An agent's request waits, changing nothing, until the person answers;
-    /// allowed, it's done; declined, nothing happens. Asking again while it
-    /// waits is the same request.
     #[tokio::test]
     async fn requests_wait_for_the_person_and_are_done_as_answered() {
         let (_dir, mgr) = manager();
@@ -482,7 +431,6 @@ mod tests {
         assert_eq!(mgr.get_request(&asked.id).unwrap().status, McpRequestStatus::Approved);
         assert!(mgr.resolve_request(&asked.id, true).await.is_err(), "answered once");
 
-        // Switched off, then removed, by the name agents know it by.
         let off = mgr
             .request_change(ask(McpChange::SetEnabled { server: "context7".into(), enabled: false }))
             .await
@@ -506,8 +454,6 @@ mod tests {
         assert!(mgr.snapshot().servers.is_empty());
     }
 
-    /// What a request may not be: a server that takes a key, one off https,
-    /// one asked two ways, a preset that isn't, a server that isn't here.
     #[tokio::test]
     async fn requests_that_cant_be_asked_are_refused() {
         let (_dir, mgr) = manager();
@@ -541,7 +487,6 @@ mod tests {
         }
         assert!(mgr.snapshot().requests.is_empty());
 
-        // A custom one that signs in, and a command here, may be asked.
         let remote = mgr
             .request_change(ask(custom("https://mcp.acme.test/mcp", None)))
             .await
@@ -562,7 +507,6 @@ mod tests {
         assert_eq!(local.title, "Files · Docs");
     }
 
-    /// At most `MAX_PENDING` wait at once.
     #[tokio::test]
     async fn only_so_many_wait_at_once() {
         let (_dir, mgr) = manager();
@@ -579,8 +523,6 @@ mod tests {
         assert!(err.contains("wait for the person"), "{err}");
     }
 
-    /// With no Zeron window here (a Cloud machine, a headless server), a
-    /// request would wait for no one: the agent is told whom to ask.
     #[tokio::test]
     async fn with_no_window_to_ask_in_the_agent_is_told_whom_to_ask() {
         let (_dir, mgr) = manager();

@@ -1,17 +1,3 @@
-//! Cloud from a device with no engine (the phone).
-//!
-//! The same edge calls the desktop engine makes for Settings → Cloud
-//! (`crates/engine/src/cloud_client.rs`): the account's status, its session
-//! machines, GitHub through the vault, the vault's agent logins and API keys,
-//! and billing. Every call acts for the signed-in user with their own bearer.
-//!
-//! A Cloud project is a registry row owned by the logical Cloud device, so
-//! the phone writes it directly; a Cloud session is minted by the edge
-//! (`POST /cloud/{org}/sessions`), then its chat row is written hosted on the
-//! session's own machine — what the engine's `createChat {cloud}` does.
-//!
-//! Demo mode answers from fixtures so the screens can be driven offline.
-
 use chrono::Utc;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -24,13 +10,9 @@ use crate::Client;
 use crate::client::SessionTarget;
 use crate::error::{ClientError, Result};
 
-/// Where a session machine checks a repository out (the edge's choice; a
-/// Cloud project's path matches it so the explorer reads alike).
 const CLOUD_HOME: &str = "/home/user";
 
-/// Why a request produced no value.
 enum Failure {
-    /// A read the edge can't route (404 / 501 / 503): "not offered here".
     Missing(ClientError),
     Error(ClientError),
 }
@@ -43,7 +25,6 @@ impl Failure {
     }
 }
 
-/// What a Cloud project needs from its repository to start a session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CloudRepoRef {
     pub full_name: String,
@@ -62,9 +43,6 @@ impl From<&GithubRepo> for CloudRepoRef {
 }
 
 impl Client {
-    // ── account ─────────────────────────────────────────────────────────────
-
-    /// `GET /cloud/{org}`. An edge without Cloud reads as `available: false`.
     pub async fn cloud_status(&self) -> Result<CloudStatus> {
         if self.inner.is_demo() {
             return Ok(demo::status());
@@ -73,16 +51,12 @@ impl Client {
             .cloud_call::<CloudStatus>(reqwest::Method::GET, &["cloud"], &[], None, "Cloud status")
             .await
         {
-            // The edge says whether this account is offered Cloud
-            // (`CLOUD_ACCESS`): never assumed from a 200.
             Ok(status) => Ok(status),
             Err(Failure::Missing(_)) => Ok(CloudStatus::default()),
             Err(Failure::Error(error)) => Err(error),
         }
     }
 
-    /// `POST /cloud/{org}/enable` — Cloud is part of every signed-in account;
-    /// one not set up yet is set up (no machine starts until a chat runs).
     pub async fn cloud_enable(&self) -> Result<CloudStatus> {
         if self.inner.is_demo() {
             return Ok(demo::status());
@@ -98,8 +72,6 @@ impl Client {
         .map_err(Failure::into_error)
     }
 
-    /// The logical Cloud device (what Cloud projects belong to and logins
-    /// are authorized for), setting Cloud up first when it's off.
     pub async fn cloud_device_id(&self) -> Result<String> {
         let mut status = self.cloud_status().await?;
         if !status.available {
@@ -115,7 +87,6 @@ impl Client {
             .ok_or_else(|| ClientError::HostError("Cloud is still being set up.".into()))
     }
 
-    /// `GET /cloud/{org}/sessions`.
     pub async fn cloud_sessions(&self) -> Result<CloudSessions> {
         if self.inner.is_demo() {
             return Ok(CloudSessions {
@@ -134,7 +105,6 @@ impl Client {
             .await
         {
             Ok(sessions) => {
-                // Any read says which machines are updating (`cloud_stage`).
                 self.inner.note_cloud_sessions(&sessions);
                 Ok(CloudSessions {
                     available: true,
@@ -146,8 +116,6 @@ impl Client {
         }
     }
 
-    /// `POST /cloud/{org}/sessions/{chatId}/{wake|sleep}` — `chat_id` is the
-    /// session's own chat (a side chat runs in its parent's machine).
     pub async fn cloud_session_action(&self, chat_id: &str, wake: bool) -> Result<CloudSession> {
         if self.inner.is_demo() {
             return Err(ClientError::Unsupported(
@@ -170,8 +138,6 @@ impl Client {
         .map_err(Failure::into_error)
     }
 
-    /// `DELETE /cloud/{org}/sessions/{chatId}` — the session's machine and
-    /// anything uncommitted on it.
     pub async fn cloud_delete_session(&self, chat_id: &str) -> Result<CloudSession> {
         if self.inner.is_demo() {
             return Err(ClientError::Unsupported(
@@ -189,9 +155,6 @@ impl Client {
         .map_err(Failure::into_error)
     }
 
-    /// Deleted Cloud chats take their machines with them, in the background:
-    /// the chats are already gone. A chat with no machine of its own (a side
-    /// chat in its parent's) has no session, and the edge says so.
     pub(crate) fn delete_cloud_machines(&self, chat_ids: Vec<String>) {
         if chat_ids.is_empty() || self.inner.is_demo() {
             return;
@@ -206,10 +169,6 @@ impl Client {
         });
     }
 
-    // ── GitHub (through the vault) ──────────────────────────────────────────
-
-    /// `GET /vault/{org}/github/repos[?q=]` — the repositories Cloud reaches.
-    /// Not connected reads as an empty list.
     pub async fn github_repos(&self, query: Option<&str>) -> Result<Vec<GithubRepo>> {
         if self.inner.is_demo() {
             return Ok(demo::repos(query));
@@ -248,7 +207,6 @@ impl Client {
         }
     }
 
-    /// `GET /vault/{org}/github/branches?repo=owner/name`.
     pub async fn github_branches(&self, repo: &str) -> Result<Vec<String>> {
         if self.inner.is_demo() {
             return Ok(vec!["main".into(), "develop".into()]);
@@ -270,8 +228,6 @@ impl Client {
         .map_err(Failure::into_error)
     }
 
-    /// `POST /vault/{org}/github/device` — GitHub's device flow: show the
-    /// code, open the page, poll [`Self::github_connect_poll`].
     pub async fn github_connect_start(&self) -> Result<GithubDeviceFlow> {
         if self.inner.is_demo() {
             return Ok(GithubDeviceFlow {
@@ -294,7 +250,6 @@ impl Client {
         .map_err(Failure::into_error)
     }
 
-    /// `POST /vault/{org}/github/device/{flowId}`.
     pub async fn github_connect_poll(&self, flow_id: &str) -> Result<GithubConnectProgress> {
         if self.inner.is_demo() {
             return Ok(GithubConnectProgress {
@@ -315,9 +270,6 @@ impl Client {
         .map_err(Failure::into_error)
     }
 
-    // ── vault: agent logins and keys ────────────────────────────────────────
-
-    /// `GET /vault/{org}` — which providers are connected (GitHub included).
     pub async fn vault_status(&self) -> Result<VaultStatus> {
         if self.inner.is_demo() {
             return Ok(demo::vault());
@@ -335,7 +287,6 @@ impl Client {
         }
     }
 
-    /// `GET /vault/{org}/accounts/{provider}` — every stored login.
     pub async fn vault_accounts(&self, provider: VaultProvider) -> Result<Vec<VaultAccount>> {
         if self.inner.is_demo() {
             return Ok(demo::accounts(provider));
@@ -349,8 +300,6 @@ impl Client {
         .await
     }
 
-    /// `POST /vault/{org}/accounts/{provider}/active {slot}` — the login
-    /// Cloud uses (`None`: none of this provider's).
     pub async fn vault_activate(
         &self,
         provider: VaultProvider,
@@ -368,10 +317,6 @@ impl Client {
         .await
     }
 
-    /// `GET /vault/{org}/accounts/{provider}/{slot}/usage` — a Cloud login's
-    /// plan usage, read by the vault (it alone holds the tokens) and parsed
-    /// as the desktop does: windows and the live plan. `None` when the reply
-    /// carries no window.
     pub async fn vault_usage(
         &self,
         provider: VaultProvider,
@@ -411,7 +356,6 @@ impl Client {
         Ok(zeron_proto::plan_usage::from_reply(harness, &usage.body))
     }
 
-    /// `DELETE /vault/{org}/accounts/{provider}/{slot}`.
     pub async fn vault_forget(
         &self,
         provider: VaultProvider,
@@ -429,10 +373,6 @@ impl Client {
         .await
     }
 
-    /// `PUT /vault/{org}/credentials/{vendor}-key` — the user's own API key
-    /// (any vendor's: `anthropic-key`, `openrouter-key`, …), made its
-    /// vendor's active key. Machines use it wherever no sign-in is in use;
-    /// no sign-in is cleared.
     pub async fn vault_put_api_key(&self, provider: VaultProvider, key: &str) -> Result<()> {
         if !provider.is_api_key() {
             return Err(ClientError::InvalidArgument(format!(
@@ -454,15 +394,10 @@ impl Client {
         if self.inner.is_demo() {
             return Ok(());
         }
-        // The key becomes its vendor's active key; no sign-in is cleared
-        // (several agents share one, so a key for one must not sign the
-        // others out). Machines use it wherever no sign-in is in use.
         self.put_credential(provider, serde_json::json!({ "key": key }), None)
             .await
     }
 
-    /// `PUT /vault/{org}/credentials/{provider}` for the logical Cloud device:
-    /// every session machine (its child) may draw grants from it.
     pub(crate) async fn put_credential(
         &self,
         provider: VaultProvider,
@@ -489,9 +424,6 @@ impl Client {
         .map_err(Failure::into_error)
     }
 
-    // ── billing ─────────────────────────────────────────────────────────────
-
-    /// `GET /cloud/{org}/billing`.
     pub async fn billing_status(&self) -> Result<BillingStatus> {
         if self.inner.is_demo() {
             return Ok(demo::billing());
@@ -512,8 +444,6 @@ impl Client {
         }
     }
 
-    /// A Stripe Checkout page: a plan (`kind = "subscription"`) or extra
-    /// credits (`kind = "credits"`, `packs`).
     pub async fn billing_checkout(
         &self,
         kind: &str,
@@ -531,7 +461,6 @@ impl Client {
             .await
     }
 
-    /// The Stripe customer portal (change or cancel a plan).
     pub async fn billing_portal(&self) -> Result<String> {
         self.billing_link(&["cloud", "billing", "portal"], serde_json::json!({}))
             .await
@@ -547,11 +476,6 @@ impl Client {
             .map_err(Failure::into_error)
     }
 
-    // ── Cloud projects and sessions ─────────────────────────────────────────
-
-    /// Make `repo` a project that lives on Cloud alone (or return the one
-    /// Cloud already has for it). The logical Cloud device has no engine to
-    /// stamp the row, so it's written whole here.
     pub async fn create_cloud_project(&self, repo_full_name: &str) -> Result<String> {
         let device = if self.inner.is_demo() {
             demo::CLOUD_DEVICE.to_owned()
@@ -581,7 +505,6 @@ impl Client {
             git_detected: true,
             git_checked_at: Some(Utc::now()),
             checkout_id: None,
-            // Groups with the clones of the repository on the user's devices.
             repository_id: Some(zeron_proto::view::cloud_repository_id(
                 &state.spaces,
                 repo_full_name,
@@ -595,7 +518,6 @@ impl Client {
         Ok(id)
     }
 
-    /// The repository a project's Cloud sessions clone, when Cloud reaches it.
     pub async fn cloud_repo_for_project(&self, space_id: &str) -> Result<Option<CloudRepoRef>> {
         let (state, _) = self.inner.workspace.state();
         let Some(name) = state
@@ -606,7 +528,6 @@ impl Client {
         else {
             return Ok(None);
         };
-        // Already read (the new-session screen lists them): no round trip.
         if let Some(repo) = crate::lock(&self.inner.cloud_repos).get(&name.to_ascii_lowercase()) {
             return Ok(Some(repo.clone()));
         }
@@ -618,10 +539,6 @@ impl Client {
             .map(CloudRepoRef::from))
     }
 
-    /// Start a session on its own Cloud machine in `space_id`'s repository:
-    /// the edge mints the machine (idempotent per chat), then the chat row is
-    /// written hosted there. Its first message wakes the machine like any
-    /// other send. Returns the chat id.
     pub async fn create_cloud_session(
         &self,
         space_id: &str,
@@ -630,7 +547,6 @@ impl Client {
         title: Option<String>,
     ) -> Result<String> {
         if self.inner.is_demo() {
-            // The demo's machines are its own simulated host.
             return self.create_session(crate::NewSession {
                 target: SessionTarget::Project {
                     space_id: space_id.to_owned(),
@@ -703,10 +619,6 @@ impl Client {
         Ok(chat_id)
     }
 
-    /// Cloud's models for `harness` as the edge lists them (kept there by
-    /// hand, so a new model needs no app release, and no computer or Cloud
-    /// machine is asked); the last list read while the edge is out of reach;
-    /// the curated static list before the first.
     pub async fn cloud_models(&self, harness: &str) -> Vec<crate::catalog::ModelInfo> {
         const CLOUD_CATALOG: &str = "cloud";
         #[derive(Deserialize)]
@@ -731,7 +643,6 @@ impl Client {
                     cache.put_models(CLOUD_CATALOG, &agent, &list);
                 }
             }
-            // Rows and chips pick up newly learned model labels.
             self.inner.recompute_workspace();
         }
         match cache.models(CLOUD_CATALOG, harness) {
@@ -742,8 +653,6 @@ impl Client {
             None => crate::catalog::fallback_models(harness),
         }
     }
-
-    // ── plumbing ────────────────────────────────────────────────────────────
 
     async fn account_list(
         &self,
@@ -763,7 +672,6 @@ impl Client {
             .map_err(Failure::into_error)
     }
 
-    /// `{edge}/{root}/{org}/{rest…}` with the user's bearer.
     async fn cloud_call<T: DeserializeOwned>(
         &self,
         method: reqwest::Method,
@@ -799,7 +707,6 @@ impl Client {
                 zeron_proto::CLOUD_STATES_HEADER,
                 zeron_proto::CLOUD_STATES_UNDERSTOOD,
             )
-            // The vault providers this build parses: the edge lists no other.
             .header(
                 zeron_proto::VAULT_PROVIDERS_HEADER,
                 zeron_proto::vault_providers_understood(),
@@ -820,9 +727,6 @@ impl Client {
         })?;
         if !(200..300).contains(&status) {
             let error = edge_error(status, &bytes, what);
-            // A read the edge can't route is "not offered here". A 503 on
-            // the status read itself is the edge failing for a moment (it
-            // answers that read even unconfigured): an error, to retry.
             let status_read = segments == ["cloud"];
             return Err(if is_read && (matches!(status, 404 | 501) || (status == 503 && !status_read)) {
                 Failure::Missing(error)
@@ -838,8 +742,6 @@ impl Client {
     }
 }
 
-/// The edge's `{error, message}` body, as text a person can act on (the
-/// desktop engine's wording, `cloud_client::edge_error`).
 fn edge_error(status: u16, body: &[u8], what: &str) -> ClientError {
     #[derive(Deserialize)]
     struct EdgeErrorBody {
@@ -881,7 +783,6 @@ fn edge_error(status: u16, body: &[u8], what: &str) -> ClientError {
     }
 }
 
-/// Offline answers for the demo workspace.
 mod demo {
     use zeron_proto::{
         BillingCredits, BillingPack, BillingPlan, BillingStatus, BillingSubscription, CloudState,

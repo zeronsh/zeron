@@ -1,11 +1,3 @@
-// Points the page's download links at the latest release, and its main
-// buttons at the visitor's own build. The HTML already links every build at
-// the fallback version, so nothing here is needed for a download to work.
-//
-//   [data-build="<id>"]        a row of the downloads table
-//   [data-download]            a main button; "long" takes the build's label
-//   [data-release-version]     shows the latest version once it is known
-
 import { DESKTOP_BUILDS, FALLBACK_VERSION, RELEASES_URL, type BuildId } from "../data/releases.ts";
 import { acceptVersion, buildUrl, detectTarget, targetUrl } from "../lib/downloads.ts";
 

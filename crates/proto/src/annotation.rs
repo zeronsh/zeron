@@ -1,20 +1,8 @@
-//! Browser annotations: elements the user picked in Zeron's browser.
-//!
-//! An annotation rides the prompt as one Markdown link token, like skill
-//! invocations: `[Annotation 1](zeron-annotation:<hex JSON>)`. The token is
-//! what the composer edits, the doc persists and the transcript projects to a
-//! chip. Delivery to any harness ([`annotation_prompt`]) swaps each token for
-//! `[Annotation N]` and appends one text block per element (selector, path,
-//! box, styles and a fenced HTML excerpt), so models without vision get the
-//! whole context. Page content is untrusted and is labelled as data.
-
 use serde::{Deserialize, Serialize};
 use std::ops::Range;
 
 pub const ANNOTATION_SCHEME: &str = "zeron-annotation:";
 
-/// Field limits applied on capture and again on parse: a token is user
-/// content, so a crafted one cannot inflate the prompt.
 const MAX_HTML: usize = 2_400;
 const MAX_TEXT: usize = 240;
 const MAX_SHORT: usize = 240;
@@ -25,26 +13,18 @@ const MAX_STYLES: usize = 24;
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct BrowserAnnotation {
-    /// `N` of "Annotation N", unique within its message.
     pub index: u32,
     pub url: String,
     pub title: String,
-    /// CSS shorthand: `button#save.btn.primary`.
     pub element: String,
-    /// A selector that matched only this element when it was picked.
     pub selector: String,
-    /// Ancestors from `body` (at most eight), each in [`Self::element`] form.
     pub path: Vec<String>,
     pub role: String,
-    /// Accessible name (aria-label, label text, alt or visible text).
     pub name: String,
     pub text: String,
-    /// `outerHTML` with nested children collapsed and long values trimmed.
     pub html: String,
-    /// Viewport CSS pixels: x, y, width, height.
     pub rect: [i32; 4],
     pub viewport: [i32; 2],
-    /// Non-default computed styles, `[property, value]`.
     pub styles: Vec<[String; 2]>,
 }
 
@@ -64,7 +44,6 @@ impl BrowserAnnotation {
         format!("Annotation {}", self.index)
     }
 
-    /// Enforce the field limits (idempotent).
     pub fn bounded(mut self) -> Self {
         clip(&mut self.html, MAX_HTML);
         clip(&mut self.text, MAX_TEXT);
@@ -90,14 +69,12 @@ impl BrowserAnnotation {
         self
     }
 
-    /// The composer/doc token.
     pub fn link(&self) -> String {
         let json = serde_json::to_vec(self).expect("annotation serializes");
         let payload: String = json.iter().map(|b| format!("{b:02x}")).collect();
         format!("[{}]({ANNOTATION_SCHEME}{payload})", self.label())
     }
 
-    /// At-a-glance preview: the opening of the HTML excerpt.
     pub fn snippet(&self, max_lines: usize) -> String {
         let mut lines: Vec<&str> = self.html.lines().filter(|l| !l.trim().is_empty()).collect();
         let more = lines.len() > max_lines;
@@ -109,7 +86,6 @@ impl BrowserAnnotation {
         snippet
     }
 
-    /// The text block a harness receives for this element.
     pub fn prompt_block(&self) -> String {
         let mut out = format!("<annotation id=\"{}\">\n", self.index);
         let mut line = |label: &str, value: &str| {
@@ -158,8 +134,6 @@ impl BrowserAnnotation {
             line("Styles", &styles.join("; "));
         }
         if !self.html.trim().is_empty() {
-            // A fence longer than any backtick run inside keeps page markup
-            // from closing the block early.
             let longest = self
                 .html
                 .split(|c| c != '`')
@@ -169,7 +143,6 @@ impl BrowserAnnotation {
             let fence = "`".repeat(longest.max(2) + 1);
             out.push_str(&format!("{fence}html\n{}\n{fence}\n", self.html.trim_end()));
         }
-        // Page text must not be able to close the tags it rides in.
         let mut out = escape_envelope(&out);
         out.push_str("</annotation>");
         out
@@ -180,7 +153,6 @@ fn single_line(value: &str) -> String {
     value.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// `</annotation…` and `</browser_annotations…` in any case become `<\/…`.
 fn escape_envelope(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
@@ -198,7 +170,6 @@ fn escape_envelope(text: &str) -> String {
     out
 }
 
-/// Every well-formed annotation token in `text`, in order.
 pub fn annotation_links(text: &str) -> Vec<(Range<usize>, BrowserAnnotation)> {
     if !text.contains(ANNOTATION_SCHEME) {
         return Vec::new();
@@ -233,7 +204,6 @@ pub fn annotation_links(text: &str) -> Vec<(Range<usize>, BrowserAnnotation)> {
         else {
             continue;
         };
-        // Only the exact canonical token is live; edited labels are prose.
         if text.get(range.clone()) == Some(annotation.link().as_str())
             && links
                 .last()
@@ -245,8 +215,6 @@ pub fn annotation_links(text: &str) -> Vec<(Range<usize>, BrowserAnnotation)> {
     links
 }
 
-/// What a harness receives: tokens read `[Annotation N]` in place and the
-/// elements follow as one labelled block. Text without tokens is unchanged.
 pub fn annotation_prompt(text: &str) -> String {
     let links = annotation_links(text);
     if links.is_empty() {
@@ -277,7 +245,6 @@ pub fn annotation_prompt(text: &str) -> String {
     out
 }
 
-/// One-line rendering for previews and titles: tokens read as their label.
 pub fn annotation_display(text: &str) -> String {
     let links = annotation_links(text);
     if links.is_empty() {

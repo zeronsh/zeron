@@ -1,26 +1,3 @@
-//! WorkspaceHost — owns the per-user workspace **registry** (docs/
-//! registry-sync.md; replaces the Loro workspace doc after the 2026-07/08
-//! wedge incidents): local snapshot persistence, edge room sync
-//! (`/registry/{orgId}/ws` → room `reg1/{orgId}/{userId}`, offline-tolerant —
-//! spaces/sessions are private to their owner, never org-visible), the device
-//! registry row for THIS device, and the typed watch channels the
-//! WatchChats/WatchDevices/WatchSessions/WatchSidebarPreferences RPC streams
-//! are fed from.
-//!
-//! Writer discipline (kept from the doc schema): this host writes its own device row,
-//! its own session-status rows, and rows for chats it hosts; renames/archives are LWW
-//! sets accepted from any device (the Mutate surface).
-//!
-//! Liveness: `lastSeenAt` is a row write on boot/shutdown ONLY — the periodic 15s
-//! heartbeat rides the room's presence frames (memory-only on the DO), so staying
-//! online never grows server state.
-//!
-//! Migration: first boot after the update finds no `registry1` snapshot, reads
-//! the legacy `workspace2` Loro snapshot, and seeds the registry from it as
-//! pending upserts (historical HLCs — live writes always win). The overlay
-//! serves the full sidebar before any server contact; the old `ws4` rooms are
-//! simply never joined again. The legacy snapshot is kept for rollback.
-
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
@@ -36,46 +13,16 @@ use crate::doc_host::EdgeConfig;
 use crate::http_error::describe_http_error;
 use crate::{EngineError, now_ms};
 
-/// Legacy Loro workspace snapshot row — now only read once, as the migration
-/// source for the registry seed. Kept on disk for rollback.
 pub const WORKSPACE_DOC_ID: &str = "workspace2";
-/// Legacy (pre-spaces) snapshot row — best-effort deleted on open.
 const LEGACY_WORKSPACE_DOC_ID: &str = "workspace";
-/// Org used when none is configured (matches the edge's dev-mode `user@org` bearers).
 pub const DEFAULT_ORG_ID: &str = "dev-org";
-/// User used when none is configured (dev mode without a bearer).
 pub const DEFAULT_USER_ID: &str = "dev-user";
-/// Presence beat cadence.
 const PRESENCE_INTERVAL_MS: u64 = 15_000;
-/// Dial-gate thresholds (`peer_liveness`): a device is judged `Dark` — dials
-/// parked with zero network traffic — only on POSITIVE evidence: our registry
-/// room joined and warm past the warm-up window, and the device's freshest
-/// known heartbeat (live map ∪ session cache ∪ durable row) older than the
-/// dark window. m1-laptop shape: offline 6 days, yet hot-dialed in 3-dial
-/// bursts every ~60s for the life of the app.
 const DIAL_GATE_WARMUP_MS: i64 = 60_000;
 const DIAL_GATE_DARK_MS: i64 = 5 * 60_000;
 
-/// A presence heartbeat younger than this marks the device alive (3 missed
-/// beats = offline). Also the "peer is reachable" signal that clears the
-/// peer-dial cooldown.
 const PRESENCE_FRESH_MS: i64 = 45_000;
-/// Relay-status probe cadence. Presence heartbeats ride the registry room, so
-/// any registry pathology (or our own room connection being down) silently
-/// starves them — and every device looks offline while its relay works fine.
-/// Before believing "offline", ask the device's DeviceRoom
-/// (`GET /device/{id}/status` → `hostConnected`), which tracks the host socket
-/// authoritatively and shares no machinery with the registry room. Probes only
-/// run for devices whose heartbeat is stale, so the steady state (healthy
-/// room, fresh beats) sends no extra traffic.
 const RELAY_PROBE_INTERVAL_MS: u64 = 30_000;
-/// How often to ask the relay about a device last heard from `quiet_ms` ago.
-/// A device that just went quiet is most likely a starved heartbeat (what the
-/// probe exists to catch), so it's asked every [`RELAY_PROBE_INTERVAL_MS`]; one
-/// gone for hours or days (a closed laptop, a Cloud machine asleep) is
-/// genuinely offline, and asking every 30 s, for each such device on the
-/// account, was most of a signed-in engine's idle network work. Its coming
-/// back is heard from its own heartbeat and boot stamp, not from this probe.
 fn relay_probe_every(quiet_ms: i64) -> std::time::Duration {
     const MINUTE: i64 = 60_000;
     let secs = match quiet_ms {
@@ -87,25 +34,11 @@ fn relay_probe_every(quiet_ms: i64) -> std::time::Duration {
     std::time::Duration::from_secs(secs)
 }
 
-/// Per-request timeout for a relay-status probe.
 const RELAY_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
-/// Debounce window for local snapshot saves after a change.
 const SNAPSHOT_DEBOUNCE_MS: u64 = 1_000;
-/// Snapshot debounce when only the server's rows changed. Those come back
-/// from the room after a restart (the snapshot's server seq backfills them),
-/// so a save per remote frame bought nothing: on a 5-device account the
-/// registry changed about twice a second, and each save wrote the whole
-/// 2.5 MB snapshot. Local writes keep [`SNAPSHOT_DEBOUNCE_MS`].
 const REMOTE_SNAPSHOT_DEBOUNCE_MS: u64 = 30_000;
 
-/// Initial-join retry backoff (base, cap). A first registry-room join that
-/// fails must not strand the device offline until an app restart — retry until
-/// it lands. Jittered so N devices restarting together don't resynchronize
-/// their retries into a thundering herd on the cold DO.
 pub(crate) const JOIN_RETRY_BASE: std::time::Duration = std::time::Duration::from_millis(500);
-/// 16s, matching the room clients' BACKOFF_CAP: the cap only bounds the dark
-/// window when every event wake (online bus, system wake, token change)
-/// missed, so it trades a few extra dials/minute for a tighter worst case.
 pub(crate) const JOIN_RETRY_CAP: std::time::Duration = std::time::Duration::from_secs(16);
 
 pub(crate) async fn token_changed(changes: &mut Option<tokio::sync::watch::Receiver<u64>>) {
@@ -120,41 +53,20 @@ pub(crate) async fn token_changed(changes: &mut Option<tokio::sync::watch::Recei
 async fn token_revoked(token: &Option<Arc<dyn zeron_rpc::TokenSource>>) -> bool {
     match token {
         Some(token) => matches!(token.token().await, Err(zeron_rpc::TokenError::SignedOut)),
-        // Fixed test/dev URLs have no revocable credential source.
         None => false,
     }
 }
 
-/// Quiet-probe cadence for the registry room: fixed at 15 minutes. One room
-/// per engine, so the fixed cadence costs ~100 DO wakes/day total, and the
-/// probe is deadline-checked — a mute room is detected within
-/// probe cadence + 10s instead of hours (2026-08-04 deaf-socket lesson).
 const REGISTRY_PROBE_QUIET: std::time::Duration = std::time::Duration::from_secs(900);
-/// Deaf-socket escalation: live peer presence dark this long after the
-/// tripwire probe → redial on a fresh socket (see `check_presence_deafness`).
 const PRESENCE_DEAF_REDIAL_MS: i64 = 60_000;
 
-/// State for the presence deafness tripwire. Presence heartbeats ride the
-/// SAME socket and the same DO broadcast fan-out as row updates, so "peers I
-/// was seeing live via this room all went dark at once" is a *delivery*
-/// signal, and it is bounded (~45-60s) at zero server cost — every device
-/// already heartbeats each 15s. The monotonic seen-cache and the relay
-/// status probe deliberately keep devices *fresh-looking* through other
-/// paths; they must never feed this tripwire (they'd mask exactly the
-/// failure it exists to catch — 2026-08-04 deaf-socket incident).
 #[derive(Default)]
 struct PresenceWatch {
-    /// Armed once at least one OTHER device has been seen live via the
-    /// room's presence map this session.
     armed: bool,
-    /// Epoch ms when live peers first all went dark (0 = not dark).
     dark_since_ms: i64,
-    /// The cheap first response (probe) already fired.
     probed: bool,
 }
 
-/// Cheap decorrelation jitter (0–500ms) without pulling in a rng — derived from
-/// the sub-nanosecond wall clock. Mirrors the device relay's `jitter()`.
 pub(crate) fn join_retry_jitter() -> std::time::Duration {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -163,9 +75,6 @@ pub(crate) fn join_retry_jitter() -> std::time::Duration {
     std::time::Duration::from_millis(u64::from(nanos) % 500)
 }
 
-/// A new projectless chat's cwd: the scratch folder the creating client
-/// already picked, else one named for the chat. Older clients send `~` (or
-/// nothing); new chats never run in the host's home.
 fn new_projectless_cwd(
     chat_id: &str,
     requested: Option<&str>,
@@ -177,9 +86,6 @@ fn new_projectless_cwd(
     }
 }
 
-/// This device's advertised capabilities: the binary's, plus
-/// `cloud-session` on a Cloud session machine (device lists hide those and
-/// show the account's one Cloud device instead).
 fn device_capabilities() -> Vec<String> {
     let mut capabilities = zeron_proto::capabilities::current();
     if crate::runner::session().is_some() {
@@ -194,22 +100,11 @@ fn device_capabilities() -> Vec<String> {
 #[derive(Debug, Clone)]
 pub struct WorkspaceHostConfig {
     pub device_id: String,
-    /// Human name for this device's registry row (hostname by default).
     pub device_name: String,
-    /// `std::env::consts::OS`-style platform string.
     pub platform: String,
     pub org_id: String,
-    /// The signed-in user — registries are per-user (`reg1/{orgId}/{userId}`):
-    /// spaces/sessions are private to their owner, never org-visible.
     pub user_id: String,
-    /// When present, the host joins `/registry/{orgId}/ws`. `None` = fully offline
-    /// (local snapshots only; the registry still drives everything device-side).
     pub edge: Option<EdgeConfig>,
-    /// The profile can never attach an edge (`WorkspaceScope::Local`), so
-    /// registry writes fold straight into the local rows instead of queueing
-    /// for acks that will never come. Only then: a replica that may attach
-    /// later must keep its writes as ops — re-seeding folded rows as full
-    /// upserts would revive rows another device deleted meanwhile.
     pub local_only: bool,
 }
 
@@ -223,36 +118,15 @@ struct WorkspaceHostInner {
     spaces_tx: watch::Sender<Vec<Space>>,
     sidebar_preferences_tx: watch::Sender<SidebarPreferencesState>,
     room: Mutex<Option<Arc<RegistryClient>>>,
-    /// [`WorkspaceHost::registry_synced`], published when it changes so
-    /// waiters (the chat sync dispatcher's reconciliation) need not poll it.
     registry_synced_tx: watch::Sender<bool>,
-    /// Bumped on every registry change (local mutation or applied server
-    /// frame) — drives republish + the snapshot debounce in `workspace_task`.
     changed_tx: watch::Sender<u64>,
-    /// Freshest presence heartbeat (ms) we have EVER observed per device. The
-    /// room's presence map forgets entries after its 30s TTL and starts empty
-    /// on a (re)join, so without this cache a receive-side hiccup snaps a
-    /// device's overlay back to its boot-time row `lastSeenAt` — an instant
-    /// (and false) "offline" badge for a host that beat 20s ago.
     presence_seen: Mutex<std::collections::HashMap<String, i64>>,
-    /// Chats whose row this host claimed for a command that outran their
-    /// `createChat` ([`WorkspaceHost::claim_chat`]).
     claimed: Mutex<std::collections::HashSet<String>>,
-    /// Called with a device id whenever its presence heartbeat proves it alive —
-    /// wired to `LinkCache::reset_cooldown` so a peer that comes back is dialed
-    /// immediately instead of waiting out the failure backoff.
     peer_alive: Mutex<Option<PeerAliveHook>>,
-    /// Deaf-socket tripwire state — see `check_presence_deafness`.
     presence_watch: Mutex<PresenceWatch>,
-    /// Epoch ms of the registry room's most recent (re)join — the dial gate's
-    /// warm-up clock (`peer_liveness`): a just-joined room hasn't heard
-    /// anyone's heartbeat yet, and that silence must not read as "offline".
     room_joined_at: std::sync::atomic::AtomicI64,
-    /// A local write since the last snapshot save: only this device holds it.
     local_unsaved: AtomicBool,
-    /// The registry's last whole save and the row deltas on top of it.
     registry_base: Mutex<Option<RegistryBase>>,
-    /// Kind versions the lists were last published at (see `publish_lists`).
     published: Mutex<Option<PublishedVersions>>,
     #[cfg(test)]
     snapshot_saves: std::sync::atomic::AtomicUsize,
@@ -260,8 +134,6 @@ struct WorkspaceHostInner {
     whole_saves: std::sync::atomic::AtomicUsize,
 }
 
-/// The registry's last whole save in this process, and the row deltas saved
-/// on it since (`persist`).
 struct RegistryBase {
     token: u64,
     base_bytes: usize,
@@ -269,15 +141,8 @@ struct RegistryBase {
     delta_rows: usize,
 }
 
-/// Row deltas stay on a whole save until they pass its size (at least this
-/// much) or [`REGISTRY_DELTA_ROWS`] rows; the next save is then whole. (A load
-/// replays them: a few MB of JSON rows at most.)
 const REGISTRY_DELTA_MIN_BUDGET: usize = 1024 * 1024;
 const REGISTRY_DELTA_ROWS: usize = 512;
-/// Row deltas are folded into a whole save once the registry has been quiet
-/// this long, and at the latest this long after the oldest of them: a build
-/// without row deltas (a downgrade after a crash) reads the whole save alone,
-/// so what it can miss stays bounded in time.
 const REGISTRY_COMPACT_WHEN_QUIET: std::time::Duration =
     std::time::Duration::from_secs(if cfg!(test) { 2 } else { 30 });
 const REGISTRY_COMPACT_AT_MOST_EVERY: std::time::Duration =
@@ -291,8 +156,6 @@ struct PublishedVersions {
     spaces: u64,
 }
 
-/// The registry replica a store holds: its whole snapshot plus the row
-/// deltas saved on it. `None` when the store has no registry.
 pub(crate) fn load_registry(store: &DocsStore, device_id: &str) -> Result<Option<RegistryDoc>, EngineError> {
     let Some((base, chain, tail)) = store.load_row_deltas(REGISTRY_DOC_ID)? else {
         return Ok(None);
@@ -305,22 +168,16 @@ pub(crate) fn load_registry(store: &DocsStore, device_id: &str) -> Result<Option
     Ok(Some(doc))
 }
 
-/// "This peer is alive" callback (device id) — see `WorkspaceHost::set_peer_alive_hook`.
 pub type PeerAliveHook = Arc<dyn Fn(&str) + Send + Sync>;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// A chat row's stored harness-native session (see
-/// [`WorkspaceHost::chat_harness_session`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredHarnessSession {
-    /// Empty = the "do not resume" tombstone.
     pub session_id: String,
     pub cwd: Option<String>,
-    /// The harness that minted `session_id`. `None` on rows that predate
-    /// the tag.
     pub harness: Option<HarnessId>,
 }
 
@@ -329,7 +186,6 @@ pub struct WorkspaceHost {
     inner: Arc<WorkspaceHostInner>,
 }
 
-/// A [`WorkspaceHost`] that doesn't keep it alive (see `WeakDocHost`).
 #[derive(Clone)]
 pub(crate) struct WeakWorkspaceHost(Weak<WorkspaceHostInner>);
 
@@ -344,19 +200,11 @@ impl WorkspaceHost {
         WeakWorkspaceHost(Arc::downgrade(&self.inner))
     }
 
-    /// Load (or migrate, or init) the registry, upsert this device's row, start
-    /// the change-driven task, and join the edge registry room when configured.
     pub fn open(store: Arc<DocsStore>, config: WorkspaceHostConfig) -> Result<Self, EngineError> {
         let stored = load_registry(&store, &config.device_id)?;
         let mut doc = match stored {
             Some(doc) => doc,
             None => {
-                // MIGRATION (instant, one-time): seed from the legacy Loro
-                // workspace snapshot when one exists. Seeds are pending upserts
-                // with historical HLCs — the overlay serves the full sidebar
-                // immediately, the room converges on first join, and any live
-                // write beats a migrated value. The legacy snapshot stays on
-                // disk for rollback.
                 let mut doc = RegistryDoc::new(&config.device_id);
                 match store.load_snapshot(WORKSPACE_DOC_ID) {
                     Ok(Some(bytes)) => {
@@ -394,18 +242,9 @@ impl WorkspaceHost {
                 doc
             }
         };
-        // A Local profile never has an edge to ack a pending batch: fold the
-        // queue (a pre-fix snapshot's 178k never-acked batches, or this
-        // boot's migration seeds) into the local rows and keep folding every
-        // write. Otherwise this re-seeds once if local-only writes exist that
-        // no server has seen. The boot save below persists the result.
         doc.set_local_only(config.local_only);
-        // Destructive-break hygiene: the pre-spaces row stays unreachable.
         store.delete_snapshot(LEGACY_WORKSPACE_DOC_ID).ok();
 
-        // Boot: upsert our own device row. A user-set name (RenameDevice is LWW from
-        // any device) survives restarts. The old fallback sentinel is repaired with
-        // the platform-resolved name because it was never a user-selected name.
         let now = Utc::now();
         let existing = doc
             .read_devices()?
@@ -419,11 +258,7 @@ impl WorkspaceHost {
             ),
             platform: config.platform.clone(),
             last_seen_at: Some(now),
-            // First registration stamps `createdAt`; restarts keep the original
-            // (the Devices page "Added …" fragment).
             created_at: existing.and_then(|d| d.created_at).or(Some(now)),
-            // Every boot restamps the running binary's version (fleet staleness
-            // on the Devices page; workspace version — same for every crate).
             version: Some(env!("CARGO_PKG_VERSION").to_string()),
             cursor_sdk_version: Some(zeron_harness::CursorHarness::sdk_version().into()),
             capabilities: device_capabilities(),
@@ -477,15 +312,9 @@ impl WorkspaceHost {
                 whole_saves: std::sync::atomic::AtomicUsize::new(0),
             }),
         };
-        // Persist immediately: after this boot the migration source is never
-        // read again, so the registry snapshot must exist even if the process
-        // dies before the first debounced save.
         if let Err(error) = host.inner.persist(true) {
             tracing::warn!(%error, "registry snapshot save failed");
         }
-        // Reclaim free pages (a bloated store, or the pages a one-time
-        // registry compaction just freed) off the boot path. The store gates
-        // the VACUUM on its own thresholds, so ordinary boots only checkpoint.
         let store = host.inner.store.clone();
         tokio::task::spawn_blocking(move || store.reclaim_free_space());
         host.join_room();
@@ -496,20 +325,15 @@ impl WorkspaceHost {
         Ok(host)
     }
 
-    /// Edge room join — offline-tolerant: a failed join logs and stays local-first.
     fn join_room(&self) {
         let Some(edge) = &self.inner.config.edge else {
             return;
         };
         let org_id = self.inner.config.org_id.clone();
-        // Per-dial URL provider: the bearer is re-read on every (re)connect.
         let url = edge.room_url(format!("/registry/{org_id}/ws"));
         self.spawn_join(url, edge.token_changes(), Some(edge.token.clone()));
     }
 
-    /// Test seam: join a registry room at a fixed WebSocket URL without an
-    /// `EdgeConfig` — integration tests wire hosts to an in-process mock
-    /// server through this. Production always goes through [`Self::join_room`].
     #[doc(hidden)]
     pub fn connect_registry_url(&self, url: &str) {
         self.spawn_join(Arc::new(zeron_sync::StaticUrl(url.to_string())), None, None);
@@ -521,8 +345,6 @@ impl WorkspaceHost {
         mut token_changes: Option<tokio::sync::watch::Receiver<u64>>,
         token: Option<Arc<dyn zeron_rpc::TokenSource>>,
     ) {
-        // A room will ack from here on (the test seam joins edge-less
-        // hosts): queue writes again, re-seeding any folded local-only ones.
         self.mutate(|doc| doc.set_local_only(false));
         let org_id = self.inner.config.org_id.clone();
         let reg = self.inner.reg.clone();
@@ -531,25 +353,15 @@ impl WorkspaceHost {
         tokio::spawn(async move {
             let mut wake = zeron_sync::wake::subscribe();
             let mut online = zeron_sync::wake::subscribe_online();
-            // `RegistryClient` only self-reconnects AFTER a first successful
-            // join; an INITIAL failure (a 500 from an overloaded DO, a token
-            // racing a refresh, an edge deploy) must not end this task and
-            // leave the device offline until an app restart. Retry the first
-            // join on a capped, jittered backoff so a transient blip self-heals.
             let mut backoff = JOIN_RETRY_BASE;
             loop {
                 if weak.upgrade().is_none() {
-                    return; // host dropped
+                    return;
                 }
                 let tuning = RegistryTuning {
                     probe_quiet: REGISTRY_PROBE_QUIET,
                     ..RegistryTuning::default()
                 };
-                // Production path (token present): dual transport — the WS
-                // dials as before, and a plain-HTTPS pull/push seam derived
-                // from the same URL provider bootstraps the doc in ~1 RTT
-                // and keeps syncing at backoff cadence when the socket can't
-                // connect (airplane-wifi networks strip WS upgrades).
                 let result = if token.is_some() {
                     RegistryClient::connect_via_transport(
                         url.clone(),
@@ -579,12 +391,7 @@ impl WorkspaceHost {
                         inner.bump_changed();
                         tracing::info!(org = %org_id, "registry room joined");
                         drop(inner);
-                        // The slot is the sole owner. This lets engine-level
-                        // revocation close the socket synchronously by taking it.
                         drop(client);
-                        // The event pump lives for the client's whole life
-                        // (across its self-reconnects); it ends only when the
-                        // client is dropped at host teardown.
                         loop {
                             tokio::select! {
                                 event = events.recv() => {
@@ -612,8 +419,6 @@ impl WorkspaceHost {
                             "registry room join failed; retrying");
                     }
                 }
-                // Drain stale online events so only successes DURING this
-                // wait cut it short (our own failed dial doesn't count).
                 while online.try_recv().is_ok() {}
                 tokio::select! {
                     _ = tokio::time::sleep(backoff + join_retry_jitter()) => {
@@ -636,20 +441,14 @@ impl WorkspaceHost {
         });
     }
 
-    /// Close the current registry membership before account-scoped state is
-    /// drained. The auth signal prevents an in-flight join from replacing it.
     pub fn disconnect_edge(&self) {
         lock(&self.inner.room).take();
     }
 
-    /// Wire the "peer is alive" signal (fresh presence heartbeat) to a callback —
-    /// the engine points this at `LinkCache::reset_cooldown`.
     pub fn set_peer_alive_hook(&self, hook: PeerAliveHook) {
         *lock(&self.inner.peer_alive) = Some(hook);
     }
 
-    /// Test seam: write a foreign device row (the relay version gate and the
-    /// dial gate read these; production rows arrive via registry sync).
     #[doc(hidden)]
     pub fn upsert_device_row(&self, device: &Device) {
         if let Err(err) = self.mutate(|doc| doc.upsert_device(device)) {
@@ -657,16 +456,6 @@ impl WorkspaceHost {
         }
     }
 
-    /// Dial-gate verdict for `LinkCache` (park dials to registry-dark peers).
-    /// `Dark` requires positive evidence; every ambiguous state — registry
-    /// room down or still in its warm-up window, unknown device, heartbeat in
-    /// the gray zone — stays `Unknown`, because a dead registry room (rows
-    /// down, relay fine: the 2026-08-18 03:45 incident shape) must never
-    /// park the relay. Un-park is presence-driven: heartbeats resume → the
-    /// verdict flips and the peer-alive hook clears any dial cooldown.
-    /// A deleted device row is positive evidence too: nothing answers there
-    /// (a deleted Cloud session's machine was still dialed every few seconds
-    /// by everything that targets its chat).
     pub fn peer_liveness(&self, device_id: &str) -> zeron_rpc::PeerLiveness {
         use zeron_rpc::PeerLiveness::{Dark, Live, Unknown};
         if device_id == self.inner.config.device_id {
@@ -695,8 +484,6 @@ impl WorkspaceHost {
             Some(ms) if now.saturating_sub(ms) >= DIAL_GATE_DARK_MS => Dark,
             Some(_) => Unknown,
             None => {
-                // Never heard this device beat. Silence is only evidence once
-                // OUR room has been joined long enough to have heard it.
                 let joined_at = self
                     .inner
                     .room_joined_at
@@ -704,8 +491,6 @@ impl WorkspaceHost {
                 if joined_at == 0 || now.saturating_sub(joined_at) < DIAL_GATE_WARMUP_MS {
                     return Unknown;
                 }
-                // Fall back to the durable row: a device whose last stamped
-                // sighting is ancient AND which isn't beating now is dark.
                 let row_seen = self
                     .read(|doc| doc.read_devices())
                     .ok()
@@ -732,14 +517,6 @@ impl WorkspaceHost {
             .is_some_and(|room| room.stats().connected)
     }
 
-    /// True once this replica has applied a server state this process (WS
-    /// hello answer or HTTPS pull) — or when no edge is configured at all
-    /// (local-only: the local table IS the whole truth). Destructive repair
-    /// (the orphan sweep) gates on this: a replica that has not heard from
-    /// the server this boot may be arbitrarily behind (gapped cursor,
-    /// pre-heal, offline at boot), and "row absent locally" on such a view
-    /// is not evidence of deletion.
-    /// Follows [`Self::registry_synced`] (it only ever turns true).
     pub fn watch_registry_synced(&self) -> watch::Receiver<bool> {
         self.inner.registry_synced_tx.subscribe()
     }
@@ -753,51 +530,34 @@ impl WorkspaceHost {
             .is_some_and(|room| room.stats().synced)
     }
 
-    /// Probe the registry room's liveness NOW (window-focus sweep). Probes are
-    /// deadline-checked in the client: an unanswered probe tears the session
-    /// down for a fresh socket, so a deaf-receiving room (2026-08-04 incident)
-    /// heals within seconds of the user looking at the app.
     pub fn probe(&self) {
         if let Some(room) = lock(&self.inner.room).as_ref() {
             room.probe();
         }
     }
 
-    /// Registry room introspection for SyncStatus / `zeron sync`.
-    /// `None` = no room yet (edge-less, or the initial join is still retrying).
     pub fn sync_status(&self) -> Option<zeron_sync::RoomStatsSnapshot> {
         lock(&self.inner.room).as_ref().map(|room| room.stats())
     }
 
-    /// The registry room's reconnect posture (next-dial deadline + sticky
-    /// last failure) for the connectivity stream. `None` = no room yet.
     pub fn reconnect_state(&self) -> Option<zeron_sync::ReconnectState> {
         lock(&self.inner.room)
             .as_ref()
             .map(|room| room.reconnect_state())
     }
 
-    /// Whether this engine was configured with edge transports at all
-    /// (`false` = local profile: connectivity is `Disabled`, hide the pill).
     pub fn edge_expected(&self) -> bool {
         self.inner.config.edge.is_some()
     }
 
-    /// The edge this workspace syncs through (`None` = local/offline profile)
-    /// — also where account-scoped HTTP calls (Cloud, vault) go.
     pub fn edge(&self) -> Option<&EdgeConfig> {
         self.inner.config.edge.as_ref()
     }
 
-    /// The workspace org (`ws3/{orgId}/…` rooms, `/cloud/{orgId}` routes).
     pub fn org_id(&self) -> &str {
         &self.inner.config.org_id
     }
 
-    // ── registry access helpers ─────────────────────────────────────────────
-
-    /// Run a mutation under the registry lock, then wake the publish/persist
-    /// task and push the write to the room.
     fn mutate<R>(&self, f: impl FnOnce(&mut RegistryDoc) -> R) -> R {
         let result = f(&mut lock(&self.inner.reg));
         self.inner.local_unsaved.store(true, Ordering::Release);
@@ -812,20 +572,15 @@ impl WorkspaceHost {
         f(&lock(&self.inner.reg))
     }
 
-    /// The chat row as currently known (overlay view).
     pub fn chat(&self, chat_id: &str) -> Result<Option<Chat>, EngineError> {
         Ok(self.read(|doc| doc.chat(chat_id))?)
     }
 
-    /// Whether `chat_id`'s parent is unknown here yet: this host claimed its
-    /// row for a command that arrived first ([`Self::claim_chat`]), and its
-    /// `createChat` hasn't landed ([`RegistryDoc::chat_parent_recorded`]).
     pub fn parent_unknown(&self, chat_id: &str) -> bool {
         lock(&self.inner.claimed).contains(chat_id)
             && !self.read(|doc| doc.chat_parent_recorded(chat_id))
     }
 
-    /// The space row as currently known (overlay view).
     pub fn space(&self, space_id: &str) -> Result<Option<Space>, EngineError> {
         Ok(self.read(|doc| doc.space(space_id))?)
     }
@@ -842,14 +597,10 @@ impl WorkspaceHost {
         Ok(self.read(|doc| doc.read_sessions())?)
     }
 
-    /// How the person runs `harness` on Cloud (Settings → Providers, Cloud):
-    /// the account's choices, which every Cloud machine follows.
     pub fn cloud_agent_choices(&self, harness: HarnessId) -> zeron_doc::CloudAgentChoices {
         self.read(|doc| doc.cloud_agent_choices(harness.as_str()))
     }
 
-    /// Make one of `harness`'s choices on Cloud, for every Cloud machine (a
-    /// person's device's to make: the room refuses a Cloud runner's).
     pub fn set_cloud_agent_choice(&self, harness: HarnessId, choice: zeron_doc::CloudAgentChoice, on: bool) {
         self.mutate(|doc| doc.set_cloud_agent_choice(harness.as_str(), choice, on));
     }
@@ -871,14 +622,10 @@ impl WorkspaceHost {
                 change: zeron_proto::SidebarSectionChange::Import { .. }
             }
         ) {
-            // The UI removes its legacy copy only after this acknowledgement:
-            // a whole save, which every build reads.
             self.inner.persist(true)?;
         }
         Ok(())
     }
-
-    // ── watches (WatchChats / WatchDevices / merged WatchSessions) ──────────
 
     pub fn watch_chats(&self) -> watch::Receiver<Vec<Chat>> {
         self.inner.chats_tx.subscribe()
@@ -888,7 +635,6 @@ impl WorkspaceHost {
         self.inner.devices_tx.subscribe()
     }
 
-    /// Raw workspace session-status rows (all devices').
     pub fn watch_session_rows(&self) -> watch::Receiver<Vec<Session>> {
         self.inner.sessions_tx.subscribe()
     }
@@ -901,7 +647,6 @@ impl WorkspaceHost {
         self.inner.sidebar_preferences_tx.subscribe()
     }
 
-    /// Mutation acknowledgements and watches share the same ordered revision.
     pub fn sidebar_preferences_snapshot(&self) -> SidebarPreferencesState {
         let synced = self.sync_status().is_some_and(|status| status.synced);
         let doc = lock(&self.inner.reg);
@@ -909,7 +654,6 @@ impl WorkspaceHost {
         self.inner.sidebar_preferences_tx.borrow().clone()
     }
 
-    /// [`Self::merged_sessions_watch`], as it stands.
     pub fn merged_sessions(&self, local: &watch::Receiver<Vec<Session>>) -> Vec<Session> {
         merge_sessions(
             &self.inner.config.device_id,
@@ -918,8 +662,6 @@ impl WorkspaceHost {
         )
     }
 
-    /// WatchSessions source: remote devices' rows from the registry merged with
-    /// this engine's live status watch (the local view is fresher for our own runs).
     pub fn merged_sessions_watch(
         &self,
         local: watch::Receiver<Vec<Session>>,
@@ -940,23 +682,17 @@ impl WorkspaceHost {
                     &local.borrow_and_update(),
                 );
                 if tx.send(merged).is_err() {
-                    break; // no receivers left
+                    break;
                 }
             }
         });
         rx
     }
 
-    // ── chat ownership ──────────────────────────────────────────────────────
-
-    /// Whether the chat's row was deleted (on any device). A chat whose row
-    /// hasn't synced in yet is not.
     pub fn chat_deleted(&self, chat_id: &str) -> bool {
         self.read(|doc| doc.chat_deleted(chat_id))
     }
 
-    /// Writer discipline: the chat's host is its row's `deviceId`. Unknown chats
-    /// are claimable — the first run command claims them via [`Self::claim_chat`].
     pub fn is_host(&self, chat_id: &str) -> bool {
         match self.read(|doc| doc.chat(chat_id)) {
             Ok(Some(chat)) => chat.device_id == self.inner.config.device_id,
@@ -968,25 +704,10 @@ impl WorkspaceHost {
         }
     }
 
-    /// Claim-on-first-command: create the chat row under OUR device id when a run
-    /// command arrives for a chat with no row yet. No-op when the row exists.
-    ///
-    /// The claim is a PARTIAL row write (identity/cwd/space only): the command
-    /// plane is nudged and outruns the registry channel, so the client's
-    /// `createChat` for the same chat routinely arrives AFTER the claim with
-    /// older clocks — fields the claim never wrote (`config`, `title`) must
-    /// still land then.
-    ///
-    /// Resolve project cwd claims to a space. A projectless target (`~` from
-    /// older clients, or a scratch folder) mints no project when the run
-    /// outruns createChat on the registry channel; the new row gets its own
-    /// scratch folder either way.
     pub fn claim_chat(&self, chat_id: &str, cwd: Option<&str>) -> Result<(), EngineError> {
         if self.read(|doc| doc.chat(chat_id))?.is_some() {
             return Ok(());
         }
-        // A deleted chat isn't unclaimed: a newer write would bring its row
-        // back (the last words of a run ended by the delete).
         if self.chat_deleted(chat_id) {
             return Ok(());
         }
@@ -1003,12 +724,6 @@ impl WorkspaceHost {
         Ok(())
     }
 
-    /// An own-device space whose path matches, else one at the path's parent
-    /// checkout root, else a freshly created one at that root.
-    ///
-    /// A linked-worktree cwd resolves to the checkout root FIRST: claiming at
-    /// the worktree path itself minted a phantom sidebar space named after the
-    /// worktree folder ("clever-ember") next to the project's real space.
     fn space_for_path(&self, path: &str) -> Result<String, EngineError> {
         let device_id = &self.inner.config.device_id;
         let spaces = self.read(|doc| doc.read_spaces())?;
@@ -1044,8 +759,6 @@ impl WorkspaceHost {
         Ok(space.id)
     }
 
-    /// The chat's configured harness/model row, when present (RunRequest harness
-    /// selection; callers fall back to the engine default).
     pub fn chat_config(&self, chat_id: &str) -> Option<ChatConfig> {
         match self.read(|doc| doc.chat(chat_id)) {
             Ok(chat) => chat.and_then(|c| c.config),
@@ -1056,12 +769,7 @@ impl WorkspaceHost {
         }
     }
 
-    // ── host-side row writes ────────────────────────────────────────────────
-
-    /// Sidebar freshness on message persist: preview = first 120 chars of the last
-    /// message's text. Claims the row first so a pre-workspace chat gains one.
     pub fn note_message(&self, chat_id: &str, text: &str) {
-        // Annotation tokens carry their element as hex; previews read the label.
         let text = zeron_proto::annotation::annotation_display(text);
         let preview: String = text.chars().take(120).collect();
         let result = self.claim_chat(chat_id, None).and_then(|_| {
@@ -1073,13 +781,6 @@ impl WorkspaceHost {
         }
     }
 
-    /// Resume continuity: stamp the chat row with the harness-native session id
-    /// of its latest run and the cwd it was created under. An empty `session_id`
-    /// tombstones the row ("do not resume" after a rejected resume). Best-effort:
-    /// a missing chat row (claim happens on first command) just returns.
-    ///
-    /// `harness` names the provider that minted `session_id`: an id is only
-    /// meaningful to that harness, and resume checks the tag.
     pub fn set_chat_harness_session(
         &self,
         chat_id: &str,
@@ -1096,9 +797,6 @@ impl WorkspaceHost {
         }
     }
 
-    /// The chat row's stored harness session, if stamped. The empty-string
-    /// tombstone passes through — callers must treat it as "explicitly no
-    /// resume" (and must NOT fall back to older sources).
     pub fn chat_harness_session(&self, chat_id: &str) -> Option<StoredHarnessSession> {
         match self.read(|doc| doc.chat(chat_id)) {
             Ok(chat) => {
@@ -1120,10 +818,7 @@ impl WorkspaceHost {
         }
     }
 
-    /// Session-status row upsert (sessions engine transitions land here too, in
-    /// addition to the local watch channel).
     pub fn record_session(&self, session: &Session) {
-        // (A deleted chat's run settling: its status row went with the chat.)
         if self.chat_deleted(&session.chat_id) {
             return;
         }
@@ -1132,13 +827,6 @@ impl WorkspaceHost {
         }
     }
 
-    // ── Mutate surface (LWW writes accepted from any device) ────────────────
-
-    /// Create a chat, usually *in a project*: the project fixes the host device
-    /// and base cwd (`cwd` override = an isolated-worktree path). With no
-    /// `space_id` the chat is project-less: `device_id` picks the host and the
-    /// cwd defaults to the chat's own scratch folder (expanded and created
-    /// host-side when the run spawns).
     pub fn create_chat(
         &self,
         chat_id: &str,
@@ -1150,8 +838,6 @@ impl WorkspaceHost {
         self.create_chat_with_parent(chat_id, space_id, device_id, config, cwd, None)
     }
 
-    /// [`create_chat`](Self::create_chat) recording the creating chat
-    /// (`parentChatId`) — the Zeron MCP's orchestration link.
     pub fn create_chat_with_parent(
         &self,
         chat_id: &str,
@@ -1173,11 +859,6 @@ impl WorkspaceHost {
         )
     }
 
-    /// [`create_chat_with_parent`](Self::create_chat_with_parent) with an
-    /// explicit host: a chat run on Cloud is hosted by its session device,
-    /// not the device owning the project's folder, nor (for a side chat of a
-    /// Cloud chat with no project) the device that asked. `host: None` keeps
-    /// the project's owner, or the named device.
     #[allow(clippy::too_many_arguments)]
     pub fn create_chat_hosted(
         &self,
@@ -1191,7 +872,7 @@ impl WorkspaceHost {
         child_kind: Option<zeron_proto::ChildKind>,
     ) -> Result<(), EngineError> {
         if self.read(|doc| doc.chat(chat_id))?.is_some() {
-            return Ok(()); // idempotent: optimistic client retries never duplicate
+            return Ok(());
         }
         let space = match space_id {
             Some(space_id) => match self.read(|doc| doc.space(space_id))? {
@@ -1201,8 +882,6 @@ impl WorkspaceHost {
             None => None,
         };
         let host_device = match (&space, device_id, host) {
-            // An explicit host always wins: a side chat of a Cloud chat runs
-            // on that machine, never on the computer that asked for it.
             (_, _, Some(host)) => host.to_string(),
             (Some(space), _, None) => space.device_id.clone(),
             (None, Some(device_id), _) => device_id.to_string(),
@@ -1240,15 +919,11 @@ impl WorkspaceHost {
                 last_message_at: None,
                 created_at: Utc::now(),
                 harness_session_id: None,
-                // Born on chat2: a brand-new chat has an empty doc — nothing
-                // to seed, no migration race to lose. Only pre-existing chats
-                // go through the seed+flip path (the host migration sweep).
                 room_gen: Some(2),
                 harness_session_cwd: None,
                 harness_session_harness: None,
                 space_id: space.as_ref().map(|s| s.id.clone()),
                 last_seen_at: None,
-                // (What a child is to its parent: only a child has a kind.)
                 child_kind: child_kind.filter(|_| parent.is_some()),
                 parent_chat_id: parent,
                 sleep: None,
@@ -1257,8 +932,6 @@ impl WorkspaceHost {
         Ok(())
     }
 
-    /// Whether `device_id` creates scratch folders for projectless chats: this
-    /// engine does; a peer must advertise it (older hosts only expand `~`).
     fn hosts_scratch_folders(&self, device_id: &str) -> Result<bool, EngineError> {
         if device_id == self.inner.config.device_id {
             return Ok(true);
@@ -1272,12 +945,6 @@ impl WorkspaceHost {
         }))
     }
 
-    // ── spaces (Mutate surface + owner stamps) ──────────────────────────────
-
-    /// Create a space (any device). Idempotent by id; a live duplicate of the
-    /// same `(deviceId, path)` is a no-op backstop (the UI reuses via
-    /// WatchSpaces). `git_detected` is seeded from the picker's FolderEntry;
-    /// the owning device's SpacesSync re-verifies.
     pub fn create_space(
         &self,
         space_id: &str,
@@ -1311,11 +978,6 @@ impl WorkspaceHost {
         Ok(())
     }
 
-    /// A project that lives only on Cloud: owned by the logical Cloud device
-    /// (which has no engine to stamp it), so its GitHub repository is set
-    /// here. Every session in it runs on a Cloud machine cloning that
-    /// repository. Idempotent like [`Self::create_space`]; also a no-op when
-    /// Cloud already has a project for the repository.
     pub fn create_cloud_space(
         &self,
         space_id: &str,
@@ -1349,7 +1011,6 @@ impl WorkspaceHost {
                 git_detected: true,
                 git_checked_at: Some(Utc::now()),
                 checkout_id: None,
-                // Groups with the clones of the repository on other devices.
                 repository_id: Some(zeron_proto::view::cloud_repository_id(&spaces, github_repo)),
                 github_repo: Some(github_repo.to_string()),
                 icon: None,
@@ -1367,14 +1028,10 @@ impl WorkspaceHost {
         Ok(self.mutate(|doc| doc.set_space_icon(space_id, icon))?)
     }
 
-    /// Hard-delete a space and its chats (registry cascade — one atomic batch).
-    /// The caller (rpc layer) tears down live runs / doc-host handles for the
-    /// returned chat ids.
     pub fn delete_space(&self, space_id: &str) -> Result<DeletedSpace, EngineError> {
         Ok(self.mutate(|doc| doc.delete_space(space_id))?)
     }
 
-    /// A chat put to sleep until `until` (any device; `None` wakes it).
     pub fn set_chat_sleep(
         &self,
         chat_id: &str,
@@ -1383,13 +1040,10 @@ impl WorkspaceHost {
         Ok(self.mutate(|doc| doc.set_chat_sleep(chat_id, until, Utc::now()))?)
     }
 
-    /// A sleeping chat woken early (its host saw it start asking for the
-    /// person, or fail). `false` when it wasn't asleep.
     pub fn wake_chat(&self, chat_id: &str, at: chrono::DateTime<Utc>) -> Result<bool, EngineError> {
         Ok(self.mutate(|doc| doc.wake_chat(chat_id, at))?)
     }
 
-    /// Synced seen marker (any device; LWW + monotonic guard in the doc layer).
     pub fn mark_chat_seen(
         &self,
         chat_id: &str,
@@ -1398,7 +1052,6 @@ impl WorkspaceHost {
         Ok(self.mutate(|doc| doc.set_chat_seen(chat_id, at))?)
     }
 
-    /// Owner-only git stamp (SpacesSync). Refuses rows owned by another device.
     pub fn set_space_git(
         &self,
         space_id: &str,
@@ -1431,11 +1084,6 @@ impl WorkspaceHost {
         }
     }
 
-    /// Cloud projects of `github_repo` that still carry another identity
-    /// than `repository_id` (a full clone's `commit:<root>`) take it, so they
-    /// group with this device's clone. Cloud projects have no engine of their
-    /// own to stamp them; only ever toward the commit form, so a shallow clone
-    /// elsewhere (remote form) can't flip them back. Returns how many moved.
     pub fn align_cloud_spaces(
         &self,
         github_repo: &str,
@@ -1488,41 +1136,27 @@ impl WorkspaceHost {
         Ok(self.mutate(|doc| doc.rename_chat(chat_id, title))?)
     }
 
-    /// Backdate a chat's activity timestamps (epoch ms). Returns false when
-    /// the chat doesn't exist.
     pub fn set_chat_activity(
         &self,
         chat_id: &str,
         last_message_at: Option<i64>,
         created_at: Option<i64>,
     ) -> Result<bool, EngineError> {
-        // Only these fields: a whole-row write would put this device's copy of
-        // the rest back with a newer clock, the generation included.
         Ok(self.mutate(|doc| doc.set_chat_activity(chat_id, last_message_at, created_at))?)
     }
 
-    /// Re-home a chat to another device (tooling/seeds; a future device
-    /// migration flow will drive this). Returns false when the chat doesn't
-    /// exist.
     pub fn set_chat_host(&self, chat_id: &str, device_id: &str) -> Result<bool, EngineError> {
         Ok(self.mutate(|doc| doc.set_chat_host(chat_id, device_id))?)
     }
 
-    /// Upsert a chat row copied verbatim from another profile (local→synced
-    /// import). Same write path as every live mutation, so the row persists
-    /// and pushes like any other; the caller fixes `room_gen` beforehand.
     pub fn import_chat_row(&self, chat: &Chat) -> Result<(), EngineError> {
         Ok(self.mutate(|doc| doc.upsert_chat(chat))?)
     }
 
-    /// Upsert a space row copied verbatim from another profile (local→synced
-    /// import).
     pub fn import_space_row(&self, space: &Space) -> Result<(), EngineError> {
         Ok(self.mutate(|doc| doc.upsert_space(space))?)
     }
 
-    /// Flip the chat's sync room generation (docs/chat2-sync.md M2) — the
-    /// host calls this in the same breath as seeding the chat2 checkpoint.
     pub fn set_chat_room_gen(&self, chat_id: &str, room_gen: u32) -> Result<bool, EngineError> {
         Ok(self.mutate(|doc| doc.set_chat_room_gen(chat_id, room_gen))?)
     }
@@ -1531,15 +1165,10 @@ impl WorkspaceHost {
         Ok(self.mutate(|doc| doc.set_chat_archived(chat_id, archived))?)
     }
 
-    /// LWW full-config replace on the chat row (zeron `SetChatConfig` — the
-    /// composer's mid-session model/reasoning/options changes). Returns false
-    /// when the chat doesn't exist.
     pub fn set_chat_config(&self, chat_id: &str, config: &ChatConfig) -> Result<bool, EngineError> {
         Ok(self.mutate(|doc| doc.set_chat_config(chat_id, config))?)
     }
 
-    /// Tombstone: removes the chats (and session-status) row; the per-chat session
-    /// doc remains untouched.
     pub fn delete_chat(&self, chat_id: &str) -> Result<bool, EngineError> {
         Ok(self.mutate(|doc| doc.delete_chat(chat_id))?)
     }
@@ -1548,16 +1177,10 @@ impl WorkspaceHost {
         Ok(self.mutate(|doc| doc.rename_device(device_id, name))?)
     }
 
-    /// Another device removed from the account: its row tombstoned (see
-    /// `RegistryDoc::delete_device`). The rpc layer refuses this device and
-    /// one that's online; `false` when it was already gone.
     pub fn delete_device(&self, device_id: &str) -> Result<bool, EngineError> {
         Ok(self.mutate(|doc| doc.delete_device(device_id))?)
     }
 
-    // ── git metadata (diff-sync host writes) ────────────────────────────────
-
-    /// HEAD-watcher reconciliation: the branch checked out at the chat's cwd.
     pub fn set_chat_branch(&self, chat_id: &str, branch: &str) -> Result<bool, EngineError> {
         Ok(self.mutate(|doc| doc.set_chat_branch(chat_id, branch))?)
     }
@@ -1570,27 +1193,18 @@ impl WorkspaceHost {
         Ok(self.mutate(|doc| doc.set_chat_source_context(chat_id, context))?)
     }
 
-    /// Retarget a chat onto another folder (mid-session switch to an existing
-    /// worktree). Resume is cwd-scoped — the next run there starts fresh.
     pub fn set_chat_cwd(&self, chat_id: &str, cwd: &str) -> Result<bool, EngineError> {
         Ok(self.mutate(|doc| doc.set_chat_cwd(chat_id, cwd))?)
     }
 
-    /// Canonical checkout identity for the chat's cwd (diff grouping key).
     pub fn set_chat_checkout(&self, chat_id: &str, checkout_id: &str) -> Result<bool, EngineError> {
         Ok(self.mutate(|doc| doc.set_chat_checkout(chat_id, checkout_id))?)
     }
 
-    // ── persistence / teardown ──────────────────────────────────────────────
-
-    /// Persist the snapshot now (shutdown path; bypasses the debounce),
-    /// whole: a build without row deltas then reads all of it.
     pub fn flush(&self) {
         self.inner.save_compacted();
     }
 
-    /// Shutdown: stamp our `lastSeenAt` (the only periodic-ish row write besides
-    /// boot) and flush the snapshot.
     pub fn shutdown(&self) {
         let now = Utc::now();
         let device_id = self.inner.config.device_id.clone();
@@ -1610,7 +1224,6 @@ impl WorkspaceHostInner {
         self.publish_lists(false);
     }
 
-    /// One registry room event; `false` when the client is gone.
     fn on_registry_event(
         &self,
         event: Result<zeron_sync::RegistryEvent, tokio::sync::broadcast::error::RecvError>,
@@ -1618,8 +1231,6 @@ impl WorkspaceHostInner {
         use tokio::sync::broadcast::error::RecvError;
         match event {
             Ok(zeron_sync::RegistryEvent::Connected) => {
-                // Re-join: restart the dial gate's warm-up clock (presence map
-                // is empty again; silence isn't evidence yet).
                 self.room_joined_at
                     .store(now_ms(), std::sync::atomic::Ordering::Relaxed);
                 self.bump_changed();
@@ -1627,18 +1238,12 @@ impl WorkspaceHostInner {
             Ok(zeron_sync::RegistryEvent::Applied) => self.bump_changed(),
             Ok(zeron_sync::RegistryEvent::Presence) => self.publish_presence(),
             Ok(zeron_sync::RegistryEvent::Disconnected) => {}
-            // Events were dropped (the pump fell behind): any of them may
-            // have been an applied frame, and a presence frame no longer
-            // republishes everything. Republish (and save) as for one.
             Err(RecvError::Lagged(_)) => self.bump_changed(),
             Err(RecvError::Closed) => return false,
         }
         true
     }
 
-    /// A presence frame changes only the device overlay (`overlay_presence`):
-    /// every row change also bumps `changed_tx`, which runs the full publish.
-    /// So a heartbeat re-reads the devices alone, not every chat and session.
     fn publish_presence(&self) {
         let devices = lock(&self.reg).read_devices();
         match devices {
@@ -1657,17 +1262,9 @@ impl WorkspaceHostInner {
         if registry_synced {
             self.registry_synced_tx.send_if_modified(|synced| !std::mem::replace(synced, true));
         }
-        // Sidebar pins are viewport state. A Cloud device has no viewport, and
-        // the edge refuses its writes to rows it doesn't own: reconciling here
-        // would rewrite the missing preferences row after every refused push.
         let owns_sidebar = self.config.platform != zeron_proto::CLOUD_PLATFORM;
         let mut published = lock(&self.published);
         let mut doc = lock(&self.reg);
-        // Each list is rebuilt only when a row of its kind changed since it
-        // was last published; reads re-parse only the rows that changed
-        // (`RegistryDoc` keeps them parsed). On a 5-device account the
-        // registry changes ~twice a second, mostly session rows: a full read
-        // of every list for each change was most of the engine's CPU.
         let now = PublishedVersions {
             chats: doc.kind_version(zeron_doc::KIND_CHATS),
             sessions: doc.kind_version(zeron_doc::KIND_SESSIONS),
@@ -1681,8 +1278,6 @@ impl WorkspaceHostInner {
         let sessions = changed(|v| v.sessions).then(|| doc.read_sessions());
         let devices = (clock_tick || changed(|v| v.devices)).then(|| doc.read_devices());
         let spaces = changed(|v| v.spaces).then(|| doc.read_spaces());
-        // Pins reconcile against the chats as they read now: just read, or
-        // (unchanged) as last published.
         let reconciled = match &chats {
             Some(Ok(chats)) => doc.reconcile_sidebar_pins_with(
                 registry_synced && owns_sidebar,
@@ -1699,7 +1294,6 @@ impl WorkspaceHostInner {
         };
         match reconciled {
             Ok(true) => {
-                // Persist and transmit cleanup just like a user mutation.
                 self.local_unsaved.store(true, Ordering::Release);
                 self.bump_changed();
                 if let Some(room) = lock(&self.room).as_ref() {
@@ -1712,8 +1306,6 @@ impl WorkspaceHostInner {
         self.publish_sidebar_preferences(&doc, registry_synced);
         drop(doc);
         let mut failed = false;
-        // Retain the latest value even with no subscribers, but don't wake
-        // every list for unrelated registry/presence changes.
         match chats {
             Some(Ok(chats)) => publish_if_changed(&self.chats_tx, chats),
             Some(Err(err)) => {
@@ -1725,8 +1317,6 @@ impl WorkspaceHostInner {
         match devices {
             Some(Ok(mut devices)) => {
                 self.overlay_presence(&mut devices);
-                // The periodic presence tick also drives time-based expiry.
-                // Unrelated registry writes need no synthetic device event.
                 if clock_tick {
                     self.devices_tx.send_replace(devices);
                 } else {
@@ -1755,11 +1345,9 @@ impl WorkspaceHostInner {
             }
             None => {}
         }
-        // A failed read retries every list on the next publish.
         *published = (!failed).then_some(now);
     }
 
-    /// Called under the registry lock so publications cannot overtake one another.
     fn publish_sidebar_preferences(&self, doc: &RegistryDoc, synced: bool) {
         let preferences = doc.sidebar_preferences();
         let initialized = preferences.is_some();
@@ -1771,8 +1359,6 @@ impl WorkspaceHostInner {
             .map(|p| p.pinned_session_ids)
             .unwrap_or_default();
         self.sidebar_preferences_tx.send_if_modified(|current| {
-            // Readiness is sticky for this host. A caller that sampled stats
-            // before another publisher acquired the lock must not regress it.
             let synced = synced || current.synced;
             if current.synced == synced
                 && current.initialized == initialized
@@ -1792,28 +1378,14 @@ impl WorkspaceHostInner {
         });
     }
 
-    /// Fold the 15s presence heartbeats into the device rows' `lastSeenAt`
-    /// before publishing. The row is written on boot/shutdown ONLY (server-
-    /// state hygiene), so without this overlay every device looks offline
-    /// ~70s after its boot — and a genuinely dead host is indistinguishable
-    /// from slow sync. Fresh remote heartbeats also fire the peer-alive hook
-    /// (dial-cooldown reset).
     fn overlay_presence(&self, devices: &mut [Device]) {
         let mut alive_peers: Vec<String> = Vec::new();
         {
-            // No live room handle is NOT "everyone is offline": the cache (fed
-            // by past heartbeats and the relay-status probe) still overlays —
-            // a dead registry room must never fake an offline badge for
-            // devices whose relay connection is fine.
             let room = lock(&self.room);
             let mut live_map = room
                 .as_ref()
                 .map(|room| room.presence())
                 .unwrap_or_default();
-            // The room never echoes our own beat back to us, so the map
-            // above only ever held our entry from a rejoin's hello state:
-            // after a reset our own `lastSeenAt` froze at that instant while
-            // the heartbeat kept going. Our own sent beat is the self view.
             if let Some(at) = room.as_ref().and_then(|room| room.own_presence()) {
                 let entry = live_map.entry(self.config.device_id.clone()).or_insert(at);
                 *entry = (*entry).max(at);
@@ -1822,11 +1394,6 @@ impl WorkspaceHostInner {
             let now = now_ms();
             let mut live_fresh_peers = 0usize;
             for device in devices.iter_mut() {
-                // Freshest of the live presence entry and the cache: the room
-                // map's 30s TTL (and its empty state right after a rejoin)
-                // must not erase freshness this engine already witnessed — the
-                // device is offline only once heartbeats genuinely stop
-                // arriving for the UI's whole online window.
                 let live = live_map.get(&device.id).copied();
                 if device.id != self.config.device_id
                     && live.is_some_and(|ms| now.saturating_sub(ms) < PRESENCE_FRESH_MS)
@@ -1863,14 +1430,6 @@ impl WorkspaceHostInner {
         }
     }
 
-    /// The deaf-socket tripwire (see [`PresenceWatch`]). LIVE presence
-    /// freshness only — never the seen-cache or relay probe. Escalation
-    /// ladder: first all-dark observation → deadline-checked probe (free on a
-    /// healthy room); still dark [`PRESENCE_DEAF_REDIAL_MS`] later → fresh-
-    /// socket redial (the only cure when the server→client path drops even
-    /// probe answers). Disarms after the redial and re-arms when a peer is
-    /// next seen live, so a genuinely-offline fleet costs one probe + one
-    /// redial, ever.
     fn check_presence_deafness(&self, room: &RegistryClient, live_fresh_peers: usize, now: i64) {
         let mut watch = lock(&self.presence_watch);
         if live_fresh_peers > 0 {
@@ -1909,7 +1468,6 @@ impl WorkspaceHostInner {
         }
     }
 
-    /// Row deltas wait on the last whole save (see `persist`).
     fn row_deltas_outstanding(&self) -> bool {
         lock(&self.registry_base).as_ref().is_some_and(|base| base.delta_rows > 0)
     }
@@ -1920,18 +1478,8 @@ impl WorkspaceHostInner {
         }
     }
 
-    /// Save what changed since the last save: a row delta on the last whole
-    /// save while the deltas stay under budget, else (and when `compact`:
-    /// shutdown, flush) the whole replica. Returns the bytes written.
-    ///
-    /// A local session-status write changes one row; saving the whole
-    /// replica (2.56 MB on a 5-device account) for each was ~all of the
-    /// store's writes.
     fn persist(&self, compact: bool) -> Result<usize, EngineError> {
-        // Keep export and disk write serialized: an older background snapshot
-        // must not overwrite an acknowledged migration's durable snapshot.
         let mut doc = lock(&self.reg);
-        // Cleared before the export: a write after this point is a new one.
         let had_local = self.local_unsaved.swap(false, Ordering::AcqRel);
         let mut base = lock(&self.registry_base);
         let failed = |error: zeron_sync::StoreError| {
@@ -1954,7 +1502,6 @@ impl WorkspaceHostInner {
                     doc.mark_saved();
                     return Ok(delta.len());
                 }
-                // Another full write replaced the base: save whole.
             }
             let bytes = doc.to_bytes()?;
             let token = self
@@ -1982,7 +1529,6 @@ impl WorkspaceHostInner {
         saved
     }
 
-    /// Presence heartbeat — a memory-only frame on the room, never a row write.
     fn presence_tick(&self) {
         if let Some(room) = lock(&self.room).as_ref() {
             room.set_presence(now_ms());
@@ -1990,11 +1536,6 @@ impl WorkspaceHostInner {
     }
 }
 
-/// The parent checkout root of a linked git worktree: `<path>/.git` is a FILE
-/// containing `gitdir: <root>/.git/worktrees/<name>`. `None` for a primary
-/// checkout (`.git` is a directory), a non-repo folder, or any other layout
-/// (bare-repo worktrees have no `<root>` working copy to attribute to). Pure
-/// fs reads — no git subprocess; this runs on the synchronous claim path.
 pub(crate) fn linked_worktree_root(path: &std::path::Path) -> Option<String> {
     let gitfile = path.join(".git");
     if !std::fs::metadata(&gitfile).ok()?.is_file() {
@@ -2007,8 +1548,6 @@ pub(crate) fn linked_worktree_root(path: &std::path::Path) -> Option<String> {
         .trim();
     let mut target = std::path::PathBuf::from(target);
     if target.is_relative() {
-        // Rare (`worktree.useRelativePaths`); canonicalize resolves the
-        // `../..` hops against the real filesystem.
         target = std::fs::canonicalize(path.join(target)).ok()?;
     }
     let worktrees = target.parent()?;
@@ -2019,8 +1558,6 @@ pub(crate) fn linked_worktree_root(path: &std::path::Path) -> Option<String> {
     Some(dot_git.parent()?.to_string_lossy().into_owned())
 }
 
-/// Local live statuses win for this device's chats; every other device's rows come
-/// from the registry. Sorted by chat id (stable stream output).
 fn merge_sessions(device_id: &str, rows: &[Session], local: &[Session]) -> Vec<Session> {
     let mut merged: std::collections::HashMap<String, Session> = rows
         .iter()
@@ -2035,20 +1572,10 @@ fn merge_sessions(device_id: &str, rows: &[Session], local: &[Session]) -> Vec<S
     list
 }
 
-/// Background task: relay-verified presence. Every [`RELAY_PROBE_INTERVAL_MS`],
-/// for each known device whose merged heartbeat freshness has gone stale, ask
-/// its DeviceRoom whether the host socket is live (`/device/{id}/status`); a
-/// positive answer refreshes the presence cache so the overlay keeps the badge
-/// online. The DeviceRoom shares no machinery with the registry room, so a
-/// false "offline" now requires BOTH independent paths to be down — at which
-/// point the device is, for every purpose the app has, genuinely offline.
-/// Steady state (healthy room, fresh heartbeats) probes nothing.
 async fn relay_probe_task(weak: Weak<WorkspaceHostInner>) {
-    // On the beat grid (`zeron_sync::wake`): it wakes with the sockets' pings.
     let mut tick =
         zeron_sync::wake::beat_interval(std::time::Duration::from_millis(RELAY_PROBE_INTERVAL_MS));
     let client = reqwest::Client::new();
-    // When each device was last probed (epoch ms).
     let mut probed: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
     loop {
         tick.tick().await;
@@ -2063,7 +1590,6 @@ async fn relay_probe_task(weak: Weak<WorkspaceHostInner>) {
                 continue;
             };
             let seen = lock(&inner.presence_seen);
-            // (Deleted devices aren't listed: a retired Cloud machine is never asked.)
             probed.retain(|id, _| devices.iter().any(|d| &d.id == id));
             devices
                 .into_iter()
@@ -2094,7 +1620,7 @@ async fn relay_probe_task(weak: Weak<WorkspaceHostInner>) {
             continue;
         }
         let Ok(bearer) = edge.bearer().await else {
-            continue; // no usable token yet
+            continue;
         };
         let mut refreshed = false;
         for device_id in stale {
@@ -2127,30 +1653,20 @@ async fn relay_probe_task(weak: Weak<WorkspaceHostInner>) {
                 refreshed = true;
             }
         }
-        // Presence changed, not a row: republish the devices (a plain publish
-        // skips lists whose rows didn't change).
         if refreshed && let Some(inner) = weak.upgrade() {
             inner.publish_presence();
         }
     }
 }
 
-/// Background task: reacts to registry changes (local mutations and applied
-/// server frames) by re-publishing the watch channels and debouncing snapshots,
-/// and refreshes presence every [`PRESENCE_INTERVAL_MS`]. Holds only a weak
-/// handle so a dropped host tears the task down.
 async fn workspace_task(weak: Weak<WorkspaceHostInner>, mut changed_rx: watch::Receiver<u64>) {
-    // Presence is other devices' and ours to them, through the edge: a
-    // local profile (no edge, this device alone) has none to refresh.
     let synced = weak
         .upgrade()
         .is_some_and(|inner| inner.config.edge.is_some());
-    // On the beat grid, with the sockets' pings (`zeron_sync::wake`).
     let mut presence =
         zeron_sync::wake::beat_interval(std::time::Duration::from_millis(PRESENCE_INTERVAL_MS));
     let mut save_deadline: Option<tokio::time::Instant> = None;
     let mut last_change = tokio::time::Instant::now();
-    // When the oldest row delta not yet in a whole save was written.
     let mut oldest_delta: Option<tokio::time::Instant> = None;
     loop {
         let sleep_until = save_deadline.unwrap_or_else(tokio::time::Instant::now);
@@ -2160,13 +1676,11 @@ async fn workspace_task(weak: Weak<WorkspaceHostInner>, mut changed_rx: watch::R
         tokio::select! {
             changed = changed_rx.changed() => {
                 if changed.is_err() {
-                    break; // host (and its change sender) is gone
+                    break;
                 }
                 last_change = tokio::time::Instant::now();
                 let Some(inner) = weak.upgrade() else { break };
                 inner.publish();
-                // Local writes (and queued ops a re-seed made) are only on
-                // this device until saved; server rows come back by seq.
                 let local = inner.local_unsaved.load(Ordering::Acquire)
                     || lock(&inner.reg).pending_len() > 0;
                 let delay = if local { SNAPSHOT_DEBOUNCE_MS } else { REMOTE_SNAPSHOT_DEBOUNCE_MS };
@@ -2199,9 +1713,6 @@ async fn workspace_task(weak: Weak<WorkspaceHostInner>, mut changed_rx: watch::R
             _ = presence.tick(), if synced => {
                 let Some(inner) = weak.upgrade() else { break };
                 inner.presence_tick();
-                // Re-publish on the same cadence: remote heartbeats decay when a
-                // device goes silent, and watchers (the UI online dot, "host
-                // offline" hints) need a tick to observe that staleness.
                 inner.publish_lists(true);
             }
         }
@@ -2229,12 +1740,6 @@ fn device_name_on_boot(existing_name: Option<&str>, detected_name: &str) -> Stri
         .to_string()
 }
 
-/// Plain-HTTPS registry pull/push derived from the SAME WebSocket URL
-/// provider the dial uses (`wss://…/registry/{org}/ws?token=…&device=…`):
-/// swap the scheme, swap the `/ws` leaf for `/rows` or `/push`, keep the
-/// fresh token+device the provider already mints per attempt. No second
-/// auth path to maintain, and the `?beat=1` keeps presence alive for a
-/// device that can only reach the edge over HTTPS.
 struct WsDerivedRegistryTransport {
     url: Arc<dyn zeron_sync::UrlProvider>,
     client: reqwest::Client,
@@ -2265,9 +1770,6 @@ impl WsDerivedRegistryTransport {
         };
         let new_path = format!("{base}/{leaf}");
         u.set_path(&new_path);
-        // Move the WS URL's ?token= into a bearer header (HTTP supports
-        // headers; query strings can reach request logs). Other params
-        // (device) stay.
         let token = u
             .query_pairs()
             .find(|(k, _)| k == "token")
@@ -2390,9 +1892,6 @@ mod tests {
         }
     }
 
-    /// The event pump falling behind (the broadcast channel overflowed)
-    /// drops events, applied frames among them. That must still republish
-    /// and save: presence frames no longer republish everything.
     #[tokio::test]
     async fn a_lagged_registry_event_pump_still_republishes() {
         use super::*;
@@ -2410,7 +1909,6 @@ mod tests {
             },
         )
         .unwrap();
-        // A real overflow: capacity 2, five sends, the receiver lags.
         let (tx, mut rx) = tokio::sync::broadcast::channel(2);
         for _ in 0..5 {
             tx.send(zeron_sync::RegistryEvent::Applied).unwrap();
@@ -2428,11 +1926,6 @@ mod tests {
         assert!(!host.inner.on_registry_event(Err(tokio::sync::broadcast::error::RecvError::Closed)));
     }
 
-    /// A crash loses nothing local: what is on disk 1.5 s after a local
-    /// write holds it, even while server changes keep arriving (their long
-    /// debounce never delays a local write's save). Read through a second
-    /// store on the same files while the host still runs: exactly what a
-    /// crash at that moment leaves behind.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_crash_after_a_local_write_loses_nothing_local() {
         use super::*;
@@ -2451,17 +1944,14 @@ mod tests {
         )
         .unwrap();
         let on_disk = || {
-            // As a reopen reads it: the whole save plus its row deltas.
             let store = DocsStore::open(dir.path()).unwrap();
             load_registry(&store, "test-device").unwrap().unwrap().read_all().unwrap()
         };
         tokio::time::sleep(std::time::Duration::from_millis(1_500)).await;
 
-        // A server change arrives first and starts its long debounce.
         host.inner.bump_changed();
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         host.create_space("kept", "test-device", "/project", None, false).unwrap();
-        // Server changes keep coming while the local write waits to save.
         for _ in 0..7 {
             host.inner.bump_changed();
             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
@@ -2479,9 +1969,6 @@ mod tests {
         );
     }
 
-    /// Row deltas don't wait on disk indefinitely: once the registry has
-    /// been quiet (and at the latest after a fixed time) they fold into a
-    /// whole save, which a build without row deltas reads in full.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn row_deltas_fold_into_a_whole_save_once_the_registry_is_quiet() {
         use super::*;
@@ -2502,15 +1989,12 @@ mod tests {
         .unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(1_500)).await;
         host.create_space("space", "test-device", "/project", None, false).unwrap();
-        // The debounced save (1 s) writes a row delta...
         tokio::time::sleep(std::time::Duration::from_millis(1_300)).await;
         assert!(store.row_delta_stats(REGISTRY_DOC_ID).unwrap().0 > 0, "no row delta was written");
-        // ...and a quiet registry folds it into a whole save.
         tokio::time::sleep(REGISTRY_COMPACT_WHEN_QUIET + std::time::Duration::from_millis(1_000)).await;
         assert_eq!(store.row_delta_stats(REGISTRY_DOC_ID).unwrap(), (0, 0), "row deltas never folded in");
         let loaded = load_registry(&store, "test-device").unwrap().unwrap();
         assert_eq!(loaded.read_spaces().unwrap()[0].id, "space");
-        // A busy registry still folds them in at the latest bound.
         let whole = host.inner.whole_saves.load(std::sync::atomic::Ordering::Relaxed);
         for i in 0..10 {
             host.rename_space("space", Some(&format!("n{i}"))).unwrap();
@@ -2522,11 +2006,6 @@ mod tests {
         );
     }
 
-    /// A steady stream of session-status changes (every agent turn writes
-    /// one): each change saves as one small row delta, never the whole
-    /// registry, and republishes the session list alone, re-parsing only the
-    /// session that changed. The store then loads back the same replica,
-    /// and a flush folds the deltas into one whole save.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_session_status_stream_saves_and_publishes_only_what_changed() {
         use super::*;
@@ -2588,11 +2067,9 @@ mod tests {
         assert!(!chats.has_changed().unwrap(), "the chat list republished for session changes");
         assert!(sessions.has_changed().unwrap());
 
-        // What's on disk loads back the same.
         let loaded = load_registry(&store, "test-device").unwrap().unwrap();
         assert_eq!(loaded.read_sessions().unwrap(), host.read_sessions().unwrap());
         assert_eq!(loaded.read_chats().unwrap(), host.read_chats().unwrap());
-        // A flush (shutdown, a version change) folds them into a whole save.
         host.flush();
         assert_eq!(store.row_delta_stats(REGISTRY_DOC_ID).unwrap(), (0, 0));
         assert_eq!(whole(), whole_before + 1);
@@ -2600,9 +2077,6 @@ mod tests {
         assert_eq!(loaded.read_sessions().unwrap(), host.read_sessions().unwrap());
     }
 
-    /// Server rows come back from the room after a restart; local writes
-    /// exist only here. So a server frame doesn't save the 2.5 MB snapshot
-    /// within the second, a local write still does, and flush saves at once.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn only_local_registry_writes_save_within_the_second() {
         use super::*;
@@ -2616,36 +2090,29 @@ mod tests {
                 org_id: "test-org".into(),
                 user_id: "test-user".into(),
                 edge: None,
-                // Local-only: writes fold in, nothing waits in `pending` (with
-                // no transport, unsent writes would keep every save prompt).
                 local_only: true,
             },
         )
         .unwrap();
         let saves = || host.inner.snapshot_saves.load(std::sync::atomic::Ordering::Relaxed);
-        // Let boot's own writes settle.
         tokio::time::sleep(std::time::Duration::from_millis(1_500)).await;
         host.flush();
         let base = saves();
 
-        // A server frame applied (RegistryEvent::Applied): no local write.
         host.inner.bump_changed();
         tokio::time::sleep(std::time::Duration::from_millis(1_500)).await;
         assert_eq!(saves(), base, "a server-only change saved within the second");
 
-        // A local write: saved on the 1 s debounce, as before.
         host.create_space("space", "test-device", "/project", None, false).unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(1_500)).await;
         assert_eq!(saves(), base + 1, "a local write must save within the second");
 
-        // A server change first, then a local write: the local deadline wins.
         host.inner.bump_changed();
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         host.rename_space("space", Some("Renamed")).unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(1_500)).await;
         assert_eq!(saves(), base + 2);
 
-        // Shutdown flushes whatever the long debounce still holds.
         host.inner.bump_changed();
         host.flush();
         assert_eq!(saves(), base + 3);
@@ -2729,13 +2196,10 @@ mod tests {
             },
         )
         .unwrap();
-        // Unknown and room-less: ambiguous, never parked.
         assert_eq!(
             host.peer_liveness("cloud-1"),
             zeron_rpc::PeerLiveness::Unknown
         );
-        // The edge tombstones a deleted Cloud session's device: positive
-        // evidence that nothing answers, whatever the room's state.
         let _ = lock(&host.inner.reg).apply_rows(
             1,
             vec![zeron_doc::RegistryRow {
@@ -2752,9 +2216,6 @@ mod tests {
         assert_eq!(host.peer_liveness("laptop"), zeron_rpc::PeerLiveness::Live);
     }
 
-    /// A claimed row doesn't know its parent until the chat's `createChat`
-    /// lands, which records `parentChatId` even when it has none; a row this
-    /// host never claimed always knows it.
     #[tokio::test]
     async fn a_claimed_chat_knows_its_parent_once_its_create_lands() {
         use super::*;
@@ -2859,9 +2320,6 @@ mod tests {
         assert_eq!(*preferences.borrow(), collapsed);
     }
 
-    /// A pre-fix `registry1` snapshot: one never-acked batch per session-row
-    /// touch. Marking each batch in flight as it is written stops the doc
-    /// coalescing; `in_flight` is not persisted, so it reloads all-unsent.
     fn save_bloated_registry(store: &zeron_sync::DocsStore, touches: usize) -> usize {
         use super::*;
 
@@ -2918,7 +2376,6 @@ mod tests {
         .unwrap();
         assert_eq!(host.read(|doc| doc.pending_len()), 0);
         assert_eq!(host.read_sessions().unwrap().len(), 1);
-        // The boot save already persisted the compacted snapshot.
         let saved = store.load_snapshot(REGISTRY_DOC_ID).unwrap().unwrap();
         assert!(saved.len() * 100 < bloated, "{} vs {bloated}", saved.len());
         assert_eq!(
@@ -2928,7 +2385,6 @@ mod tests {
             0
         );
 
-        // The 10 s running-chat heartbeat no longer accumulates anything.
         for i in 0..100 {
             host.record_session(&running_session(Utc::now() + chrono::Duration::seconds(i)));
         }
@@ -2950,14 +2406,11 @@ mod tests {
                 platform: "macos".into(),
                 org_id: "test-org".into(),
                 user_id: "test-user".into(),
-                // Unreachable edge: writes queue (and retry) without acks.
                 edge: Some(EdgeConfig::with_static_token("http://127.0.0.1:1", "test")),
                 local_only: false,
             },
         )
         .unwrap();
-        // The session row and this boot's device row: in flight at most once
-        // plus one coalesced unsent op each.
         assert!(host.read(|doc| doc.pending_ops_len()) <= 4);
         for i in 0..100 {
             host.record_session(&running_session(Utc::now() + chrono::Duration::seconds(i)));
@@ -2983,10 +2436,7 @@ mod tests {
                 .map(|f| std::fs::metadata(dir.path().join(f)).map_or(0, |m| m.len()))
                 .sum::<u64>()
         };
-        // The store opens (and runs its own maintenance) BEFORE the registry
-        // shrinks, exactly as at boot.
         let store = Arc::new(DocsStore::open(dir.path()).unwrap());
-        // ~40 MiB of never-acked writes, built as raw snapshot JSON.
         let mut snapshot: serde_json::Value =
             serde_json::from_slice(&RegistryDoc::new("test-device").to_bytes().unwrap()).unwrap();
         let preview = "x".repeat(8 * 1024);
@@ -3073,15 +2523,12 @@ mod tests {
     #[test]
     fn primary_checkouts_and_plain_folders_resolve_to_none() {
         let dir = tempfile::tempdir().unwrap();
-        // Primary checkout: `.git` is a directory.
         let primary = dir.path().join("primary");
         std::fs::create_dir_all(primary.join(".git")).unwrap();
         assert_eq!(linked_worktree_root(&primary), None);
-        // Not a repo at all.
         let plain = dir.path().join("plain");
         std::fs::create_dir_all(&plain).unwrap();
         assert_eq!(linked_worktree_root(&plain), None);
-        // A `.git` file pointing somewhere that is not `<root>/.git/worktrees/<name>`.
         let odd = dir.path().join("odd");
         std::fs::create_dir_all(&odd).unwrap();
         std::fs::write(odd.join(".git"), "gitdir: /somewhere/else\n").unwrap();

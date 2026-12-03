@@ -1,28 +1,15 @@
--- An empty state: what a list or page shows with nothing in it, saying
--- what would be there and how to get some. A glyph on a quiet tile, a
--- title, a line under it, and an action or two, centred in the room it
--- has. `size = "sm"` for a panel or a list's room (a smaller tile, no
--- second action's worth of space).
---
--- `EmptyState { icon = "inbox", title = "No pull requests", body = "…",
---   action = { label = "New pull request", on_click = … } }`. `title` and
--- `body` may be functions (words that follow a search as it is typed).
-
 local Button = require("@self/button")
 local Icon = require("@self/icon")
 
--- (Its words may be messages, `ui.t`, each drawn as it is.)
 export type Action = { label: string | Message | () -> string, on_click: (() -> ())?, icon: Icon.Name? }
 export type Props = {
 	icon: Icon.Name?,
-	-- Anything in the tile's place (a mark, an illustration).
 	art: Node?,
 	title: string | Message | () -> string,
 	body: (string | Message | () -> string)?,
 	action: Action?,
 	secondary: Action?,
 	size: ("sm" | "md")?,
-	-- Grow into the room it is in (a page's).
 	fill: boolean?,
 }
 
@@ -35,7 +22,6 @@ return function(props: Props): Node
 			w = box,
 			h = box,
 			shrink = 0,
-			-- (Decoration: the title says what the page is.)
 			aria_hidden = true,
 			items = "center",
 			justify = "center",

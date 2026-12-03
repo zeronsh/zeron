@@ -1,18 +1,8 @@
-//! Tool permissions under a run's [`AccessMode`]. Full access answers every
-//! `session/request_permission` with the agent's preferred allow option, as
-//! ACP runs always have. Any other mode goes by the request's
-//! `toolCall.kind`: looking around (read, search, think) is always allowed,
-//! file changes (edit, delete, move) are allowed under auto-accept edits,
-//! and the rest — commands, fetches, an unknown or missing kind — is asked
-//! of the person. Yes allows once, no rejects once, and a permission no one
-//! can be asked about (setup, a control call) is refused.
 use serde_json::{Value, json};
 use zeron_proto::{AccessMode, ToolCall, UserInputQuestion};
 
 use crate::approval::{self, Action};
 
-/// What a permission asks for, from its tool call's `kind`; `None` for
-/// looking around, which no mode asks about.
 fn action(params: &Value) -> Option<Action> {
     match params["toolCall"]["kind"].as_str() {
         Some("read" | "search" | "think") => None,
@@ -21,9 +11,6 @@ fn action(params: &Value) -> Option<Action> {
     }
 }
 
-/// Whether `access` lets the permission in `params` through unasked. Never
-/// in Auto: the agent's reviewer already passed what it approved, so every
-/// request that arrives is one it escalated, whatever its kind.
 pub(super) fn allowed_without_asking(access: AccessMode, params: &Value) -> bool {
     if access == AccessMode::Auto {
         return false;
@@ -31,10 +18,6 @@ pub(super) fn allowed_without_asking(access: AccessMode, params: &Value) -> bool
     action(params).is_none_or(|action| approval::allowed_without_asking(access, action))
 }
 
-/// The answer to a permission: yes selects `allow_once` — never
-/// `allow_always`, which would stop the agent asking — and no `reject_once`
-/// (else `reject_always`). Without such an option the request is
-/// `cancelled`, never answered with another one.
 pub(super) fn outcome(options: &[Value], allow: bool) -> Value {
     let kinds: &[&str] = if allow {
         &["allow_once"]
@@ -51,18 +34,10 @@ pub(super) fn outcome(options: &[Value], allow: bool) -> Value {
     }
 }
 
-/// The stable prefix of the reviewer's note in an approval question:
-/// "<what it asks>. Auto review flagged this: <reason>. Allow it?". The zgx
-/// composer (`approval_parts` in apps/zgx/src/chat.rs) strips this exact
-/// suffix, given the question's `note`, to show the reason apart from the
-/// command; keep the two in step.
 pub(super) const REVIEW_NOTE: &str = " Auto review flagged this: ";
 
-/// Longest reviewer reason kept, in characters.
 const REVIEW_REASON_MAX: usize = 300;
 
-/// The reviewer's reason as one short sentence fragment: newlines folded to
-/// spaces, capped at a character boundary, no closing punctuation.
 fn review_reason(text: &str) -> String {
     let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
     let capped = match flat.char_indices().nth(REVIEW_REASON_MAX) {
@@ -72,10 +47,6 @@ fn review_reason(text: &str) -> String {
     capped.trim_end_matches(['.', '!', '?']).to_owned()
 }
 
-/// What a permission asks the person: the command or the files when the
-/// tool call carries them, else the tool's title. When the agent's reviewer
-/// says why it escalated (`_meta.autoReview.explanation`), the question
-/// carries that reason after [`REVIEW_NOTE`] and as `note`.
 pub(super) fn question(agent: &str, params: &Value) -> UserInputQuestion {
     let mut question = base_question(agent, params);
     let reason = review_reason(
@@ -144,7 +115,6 @@ mod tests {
             );
             assert!(allowed_without_asking(FullAccess, &kind(other)), "{other}");
         }
-        // No kind at all asks like a command would.
         let kindless = permission(json!({ "toolCallId": "t" }));
         assert!(!allowed_without_asking(AutoAcceptEdits, &kindless));
     }
@@ -168,7 +138,6 @@ mod tests {
             question("Grok", &params).question,
             "Grok wants to run `git push`. Auto review flagged this: Force-push is not allowed to auto-run. Allow it?"
         );
-        // Newlines fold, the length is capped, closing punctuation is dropped.
         params["_meta"]["autoReview"]["explanation"] =
             json!(format!("Line one.\nLine two?!{}", "x".repeat(400)));
         let asked = question("Grok", &params).question;
@@ -200,13 +169,11 @@ mod tests {
             |options: &[Value], allow| outcome(options, allow)["outcome"]["optionId"].clone();
         assert_eq!(picked(&options, true), "once");
         assert_eq!(picked(&options, false), "no");
-        // Only a lasting allow on offer: a yes must not grant it.
         assert_eq!(
             outcome(&options[..1], true),
             json!({ "outcome": { "outcome": "cancelled" } })
         );
         assert_eq!(picked(&options[..3], false), "never");
-        // Nothing to refuse with: cancelled, not an allow.
         assert_eq!(
             outcome(&options[..2], false),
             json!({ "outcome": { "outcome": "cancelled" } })

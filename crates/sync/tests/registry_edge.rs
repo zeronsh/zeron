@@ -1,15 +1,3 @@
-//! Live-edge interop: two Rust `RegistryClient`s converge through a REAL
-//! RegistryRoom Durable Object (the TS implementation in
-//! edge/src/registry-room.ts), proving the JSON protocol and the mirrored
-//! merge semantics are byte-compatible across the language boundary.
-//!
-//! Ignored by default — requires the TS edge running (`wrangler dev` in
-//! `edge/` with AUTH_MODE=dev). Run with:
-//!
-//! ```sh
-//! ZERON_EDGE_WS=ws://127.0.0.1:27640 cargo test -p zeron-sync --test registry_edge -- --ignored
-//! ```
-
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -64,7 +52,6 @@ async fn wait_until(mut condition: impl FnMut() -> bool) {
 fn edge_url(org: &str, user: &str) -> String {
     let base = std::env::var("ZERON_EDGE_WS")
         .expect("set ZERON_EDGE_WS to the edge origin, e.g. ws://127.0.0.1:27640");
-    // Dev-mode bearer `user@org` carries the org claim the registry route checks.
     format!("{base}/registry/{org}/ws?token={user}@{org}&device=it")
 }
 
@@ -77,7 +64,6 @@ async fn two_rust_clients_converge_through_a_real_registry_do() {
     let doc_a = Arc::new(Mutex::new(RegistryDoc::new("dev-live-a")));
     let doc_b = Arc::new(Mutex::new(RegistryDoc::new("dev-live-b")));
 
-    // A pushes rows through the real DO.
     {
         let mut doc = doc_a.lock().unwrap();
         doc.upsert_chat(&chat("chat-live", "dev-live-a")).unwrap();
@@ -103,7 +89,6 @@ async fn two_rust_clients_converge_through_a_real_registry_do() {
     client_a.nudge();
     wait_until(|| doc_a.lock().unwrap().pending_len() == 0).await;
 
-    // B joins fresh and receives the full state from the DO's row table.
     let client_b = RegistryClient::connect(&url, doc_b.clone(), "dev-live-b")
         .await
         .expect("b connects to the real DO");
@@ -113,7 +98,6 @@ async fn two_rust_clients_converge_through_a_real_registry_do() {
     })
     .await;
 
-    // Live broadcast: B renames, A observes through the DO fan-out.
     {
         let mut doc = doc_b.lock().unwrap();
         assert!(doc.rename_chat("chat-live", "renamed via DO").unwrap());
@@ -129,8 +113,6 @@ async fn two_rust_clients_converge_through_a_real_registry_do() {
     })
     .await;
 
-    // Concurrent same-field writes settle identically on both sides (the TS
-    // merge and the Rust merge agree on the winner).
     {
         doc_a
             .lock()
@@ -168,11 +150,9 @@ async fn two_rust_clients_converge_through_a_real_registry_do() {
     })
     .await;
 
-    // Presence beats cross the DO.
     client_a.set_presence(987_654);
     wait_until(|| client_b.presence().get("dev-live-a") == Some(&987_654)).await;
 
-    // Probe round-trips against the real room.
     client_a.probe();
     tokio::time::sleep(Duration::from_millis(300)).await;
     let stats = client_a.stats();
@@ -200,7 +180,6 @@ async fn cursor_delta_and_churn_stay_bounded_on_a_real_do() {
     client.nudge();
     wait_until(|| doc.lock().unwrap().pending_len() == 0).await;
 
-    // 500 status flips against the real DO: state must stay 2 rows.
     for i in 0..500i64 {
         {
             let mut d = doc.lock().unwrap();
@@ -234,7 +213,6 @@ async fn cursor_delta_and_churn_stay_bounded_on_a_real_do() {
     let cursor = doc.lock().unwrap().cursor();
     client.shutdown().await;
 
-    // A fresh device full-syncs 2 rows — not 501 updates of history.
     let doc_b = Arc::new(Mutex::new(RegistryDoc::new("dev-churn-b")));
     let client_b = RegistryClient::connect(&url, doc_b.clone(), "dev-churn-b")
         .await

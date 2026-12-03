@@ -1,11 +1,7 @@
-//! The voice call caption's streaming veil (`zeron-veil`), exactly as the
-//! desktop stage runs it. Offsets are UTF-16 so the platform can apply them to
-//! its attributed strings directly.
 use std::sync::Mutex;
 use std::time::Instant;
 use zeron_veil::CaptionVeil;
 
-/// A veiled UTF-16 range of the caption and its opacity (0..1).
 #[derive(Debug, Clone, PartialEq, uniffi::Record)]
 pub struct CaptionSpan {
     pub start: u32,
@@ -15,18 +11,13 @@ pub struct CaptionSpan {
 
 #[derive(Debug, Clone, PartialEq, uniffi::Record)]
 pub struct CaptionFrame {
-    /// The tail of the utterance to show (ellipsized in front when long).
     pub text: String,
     pub spans: Vec<CaptionSpan>,
-    /// The previous utterance while it fades out, and its opacity.
     pub previous: Option<String>,
     pub previous_alpha: f32,
-    /// Something is still fading: ask for the next frame.
     pub animating: bool,
 }
 
-/// One call's caption. Advance it whenever the caption changes and on every
-/// display frame while the last frame was `animating`.
 #[derive(uniffi::Object)]
 pub struct CaptionFader {
     veil: Mutex<CaptionVeil>,
@@ -77,7 +68,6 @@ mod tests {
         let fader = CaptionFader::new(160);
         let frame = fader.frame(Some("a".into()), "Hola 👋 ".into(), false);
         assert_eq!(frame.text, "Hola 👋");
-        // "👋" is two UTF-16 units: the whole caption spans 7 of them.
         assert_eq!(
             frame.spans,
             vec![CaptionSpan {

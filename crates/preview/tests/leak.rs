@@ -1,8 +1,3 @@
-//! Remote-preview churn must not accumulate tasks, streams, or memory. This
-//! drives many mixed requests (small, echo, partially consumed then dropped,
-//! WebSocket) through the proxy on the viewing device over a real WebRTC pair
-//! to a backend on the hosting device and compares live tasks and RSS
-//! against the warmed-up baseline.
 use bytes::Bytes;
 use futures::{SinkExt, StreamExt};
 use http_body_util::{BodyExt, Full, StreamBody, combinators::UnsyncBoxBody};
@@ -160,7 +155,6 @@ async fn remote_preview_churn_does_not_accumulate_tasks_or_memory() {
     let active = Arc::new(AtomicUsize::new(0));
     let backend_port = server(stop.child_token(), active.clone()).await;
 
-    // Hosting device "a" advertises the backend; viewing device "b" proxies.
     let host_catalog =
         Catalog::open(temp.path().join("a.json"), "a".into(), "Desk".into()).unwrap();
     host_catalog
@@ -244,7 +238,6 @@ async fn remote_preview_churn_does_not_accumulate_tasks_or_memory() {
             .await
             .unwrap();
         assert_eq!(echoed.len(), body.len());
-        // A page navigated away mid-download: body dropped after one chunk.
         let mut infinite = client
             .get(format!("{url}/infinite"))
             .send()
@@ -253,7 +246,6 @@ async fn remote_preview_churn_does_not_accumulate_tasks_or_memory() {
             .bytes_stream();
         infinite.next().await.unwrap().unwrap();
         drop(infinite);
-        // A fresh connection abandoned before its response headers arrive.
         let mut early = TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port))
             .await
             .unwrap();
@@ -288,7 +280,6 @@ async fn remote_preview_churn_does_not_accumulate_tasks_or_memory() {
         tokio::time::sleep(Duration::from_millis(300)).await;
     };
 
-    // Warm up: pairs the WebRTC peer and fills connection pools.
     for _ in 0..3 {
         round(client.clone(), url.clone(), hostname.clone()).await;
     }
@@ -317,9 +308,6 @@ async fn remote_preview_churn_does_not_accumulate_tasks_or_memory() {
         tasks_after <= tasks_before + 4,
         "tasks leaked across {iterations} rounds: {tasks_before} -> {tasks_after}"
     );
-    // Re-pairing churn: a laptop that sleeps, roams networks, or loses the
-    // coordinator lease tears the peer down and pairs again. Closed peers
-    // must release their WebRTC state.
     let churn: usize = std::env::var("PREVIEW_LEAK_CHURN")
         .ok()
         .and_then(|v| v.parse().ok())
