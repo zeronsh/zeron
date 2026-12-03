@@ -27,6 +27,8 @@ pub struct HarnessDescriptor {
     pub supports_plan: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub probe_inconclusive: bool,
 }
 
 impl HarnessDescriptor {
@@ -62,6 +64,7 @@ fn describe(harness: &dyn Harness) -> HarnessDescriptor {
         access_modes: harness.access_modes().to_vec(),
         supports_plan: harness.supports_plan(),
         icon: None,
+        probe_inconclusive: false,
     }
 }
 
@@ -808,6 +811,7 @@ impl HarnessRegistry {
 
     pub fn descriptors(&self) -> Vec<HarnessDescriptor> {
         let enabled = self.enabled_set();
+        let disabled = self.prefs().disabled.clone();
         let slots = self.slots();
         self.order()
             .iter()
@@ -825,6 +829,10 @@ impl HarnessRegistry {
                     None => return None,
                 };
                 descriptor.enabled = Some(enabled.contains(id));
+                descriptor.probe_inconclusive = !descriptor.installed
+                    && auto_enabled(*id)
+                    && !disabled.contains(id)
+                    && zeron_harness::shell_env::probe_inconclusive();
                 descriptor.can_install = zeron_harness::install::can_install(*id);
                 if descriptor.icon.is_none()
                     && let Some(agent) = id.registry()
@@ -905,6 +913,7 @@ fn full_registry() -> HarnessRegistry {
     registry.register_lazy(
         HarnessDescriptor {
             icon: None,
+            probe_inconclusive: false,
             id: HarnessId::ClaudeCode,
             name: "Claude Code".into(),
             supports_steering: true,
@@ -928,6 +937,7 @@ fn full_registry() -> HarnessRegistry {
     registry.register_lazy(
         HarnessDescriptor {
             icon: None,
+            probe_inconclusive: false,
             id: HarnessId::Codex,
             name: "Codex".into(),
             supports_steering: true,
@@ -953,6 +963,7 @@ fn full_registry() -> HarnessRegistry {
     registry.register_lazy(
         HarnessDescriptor {
             icon: None,
+            probe_inconclusive: false,
             id: HarnessId::Cursor,
             name: "Cursor".into(),
             supports_steering: true,
@@ -970,6 +981,7 @@ fn full_registry() -> HarnessRegistry {
     registry.register_lazy(
         HarnessDescriptor {
             icon: None,
+            probe_inconclusive: false,
             id: HarnessId::Devin,
             name: "Devin".into(),
             supports_steering: true,
@@ -987,6 +999,7 @@ fn full_registry() -> HarnessRegistry {
     registry.register_lazy(
         HarnessDescriptor {
             icon: None,
+            probe_inconclusive: false,
             id: HarnessId::Grok,
             name: "Grok".into(),
             supports_steering: true,
@@ -1008,6 +1021,7 @@ fn full_registry() -> HarnessRegistry {
     registry.register_lazy(
         HarnessDescriptor {
             icon: None,
+            probe_inconclusive: false,
             id: HarnessId::Hermes,
             name: "Hermes".into(),
             supports_steering: true,
@@ -1025,6 +1039,7 @@ fn full_registry() -> HarnessRegistry {
     registry.register_lazy(
         HarnessDescriptor {
             icon: None,
+            probe_inconclusive: false,
             id: HarnessId::Fx,
             name: "fx".into(),
             supports_steering: true,
@@ -1042,6 +1057,7 @@ fn full_registry() -> HarnessRegistry {
     registry.register_lazy(
         HarnessDescriptor {
             icon: None,
+            probe_inconclusive: false,
             id: HarnessId::Pi,
             name: "Pi".into(),
             supports_steering: true,
@@ -1059,6 +1075,7 @@ fn full_registry() -> HarnessRegistry {
     registry.register_lazy(
         HarnessDescriptor {
             icon: None,
+            probe_inconclusive: false,
             id: HarnessId::Opencode,
             name: "OpenCode".into(),
             supports_steering: true,
@@ -1082,6 +1099,7 @@ fn full_registry() -> HarnessRegistry {
     registry.register_lazy(
         HarnessDescriptor {
             icon: None,
+            probe_inconclusive: false,
             id: HarnessId::Antigravity,
             name: "Antigravity".into(),
             supports_steering: true,
@@ -1099,6 +1117,7 @@ fn full_registry() -> HarnessRegistry {
     registry.register_lazy(
         HarnessDescriptor {
             icon: None,
+            probe_inconclusive: false,
             id: HarnessId::Muse,
             name: "Muse Code".into(),
             supports_steering: true,
@@ -1124,6 +1143,7 @@ mod tests {
     fn mid_turn_steering_requires_support_and_a_step_boundary() {
         let mut descriptor = HarnessDescriptor {
             icon: None,
+            probe_inconclusive: false,
             id: HarnessId::Mock,
             name: "Mock".into(),
             supports_steering: true,
@@ -1154,6 +1174,7 @@ mod tests {
         registry.register_lazy(
             HarnessDescriptor {
                 icon: None,
+                probe_inconclusive: false,
                 id: HarnessId::Mock,
                 name: "Lazy Mock".into(),
                 supports_steering: true,
@@ -1311,6 +1332,7 @@ mod tests {
         registry.register_lazy(
             HarnessDescriptor {
                 icon: None,
+                probe_inconclusive: false,
                 id,
                 name: format!("{id:?}"),
                 supports_steering: true,
@@ -1383,6 +1405,7 @@ mod tests {
         registry.register_lazy(
             HarnessDescriptor {
                 icon: None,
+                probe_inconclusive: false,
                 id: HarnessId::Grok,
                 name: "Grok".into(),
                 supports_steering: true,

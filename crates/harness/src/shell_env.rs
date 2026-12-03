@@ -25,52 +25,95 @@ struct Snapshot {
 }
 
 #[cfg(unix)]
+struct CaptureState {
+    failures: usize,
+    retry_at: Option<std::time::Instant>,
+}
+
+#[cfg(unix)]
 static CACHE: OnceLock<Snapshot> = OnceLock::new();
 
 #[cfg(unix)]
-static CAPTURE_RETRY: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+static CAPTURE_RETRY: std::sync::Mutex<CaptureState> = std::sync::Mutex::new(CaptureState {
+    failures: 0,
+    retry_at: None,
+});
 
 #[cfg(unix)]
 const FAILED_CAPTURE_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(15);
 
 #[cfg(unix)]
+const MAX_FAILED_CAPTURES: usize = 3;
+
+#[cfg(unix)]
+fn disabled_by_env() -> bool {
+    std::env::var_os("ZERON_NO_LOGIN_SHELL").is_some_and(|v| !v.is_empty())
+}
+
+#[cfg(unix)]
 fn snapshot_with(
     cache: &'static OnceLock<Snapshot>,
-    retry: &std::sync::Mutex<Option<std::time::Instant>>,
+    retry: &std::sync::Mutex<CaptureState>,
     cooldown: std::time::Duration,
+    max_failures: usize,
     capture: impl FnOnce() -> Option<Snapshot>,
 ) -> Option<&'static Snapshot> {
     if let Some(snapshot) = cache.get() {
         return Some(snapshot);
     }
-    let mut retry_at = retry
+    let mut state = retry
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some(snapshot) = cache.get() {
         return Some(snapshot);
     }
-    if retry_at.is_some_and(|until| std::time::Instant::now() < until) {
+    if state.failures >= max_failures {
+        return None;
+    }
+    if state.retry_at.is_some_and(|until| std::time::Instant::now() < until) {
         return None;
     }
     match capture() {
         Some(snapshot) => {
             let _ = cache.set(snapshot);
-            *retry_at = None;
+            state.failures = 0;
+            state.retry_at = None;
             cache.get()
         }
         None => {
-            *retry_at = Some(std::time::Instant::now() + cooldown);
+            state.failures = state.failures.saturating_add(1);
+            state.retry_at = (state.failures < max_failures)
+                .then(|| std::time::Instant::now() + cooldown);
             None
         }
     }
 }
 
 #[cfg(unix)]
+fn probe_inconclusive_with(
+    cache: &'static OnceLock<Snapshot>,
+    retry: &std::sync::Mutex<CaptureState>,
+    max_failures: usize,
+) -> bool {
+    if cache.get().is_some() {
+        return false;
+    }
+    let state = retry
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    state.failures > 0 && state.failures < max_failures
+}
+
+#[cfg(unix)]
 fn snapshot() -> Option<&'static Snapshot> {
+    if disabled_by_env() {
+        return None;
+    }
     snapshot_with(
         &CACHE,
         &CAPTURE_RETRY,
         FAILED_CAPTURE_COOLDOWN,
+        MAX_FAILED_CAPTURES,
         unix::capture,
     )
 }
@@ -78,6 +121,20 @@ fn snapshot() -> Option<&'static Snapshot> {
 #[cfg(not(unix))]
 fn snapshot() -> Option<&'static Snapshot> {
     None
+}
+
+pub fn probe_inconclusive() -> bool {
+    #[cfg(unix)]
+    {
+        if disabled_by_env() {
+            return false;
+        }
+        probe_inconclusive_with(&CACHE, &CAPTURE_RETRY, MAX_FAILED_CAPTURES)
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
 }
 
 pub fn login_shell_path() -> Option<&'static OsStr> {
@@ -138,11 +195,11 @@ mod unix {
     use super::{CAPTURED_VARS, Snapshot};
     use std::ffi::OsString;
     use std::io::Read;
+    use std::os::fd::AsRawFd;
     use std::os::unix::ffi::{OsStrExt, OsStringExt};
     use std::os::unix::process::CommandExt;
     use std::path::{Path, PathBuf};
     use std::process::Stdio;
-    use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
     const BEGIN_MARKER: &str = "__ZERON_SHELL_ENV_BEGIN__";
@@ -254,7 +311,7 @@ mod unix {
     }
 
     #[cfg(test)]
-    fn snapshot_path(shell: &Path, timeout: Duration) -> Option<OsString> {
+    pub(super) fn snapshot_path(shell: &Path, timeout: Duration) -> Option<OsString> {
         snapshot_shell(shell, timeout, Instant::now() + timeout * 4)?.path
     }
 
@@ -281,42 +338,69 @@ mod unix {
             let _ = child.kill();
             let _ = child.wait();
         };
-        let buf = Arc::new(Mutex::new(Vec::<u8>::new()));
-        if let Some(mut stdout) = child.stdout.take() {
-            let buf = Arc::clone(&buf);
-            let _ = std::thread::Builder::new()
-                .name("zeron-shell-env-read".into())
-                .spawn(move || {
-                    let mut chunk = [0u8; 8192];
-                    loop {
-                        match stdout.read(&mut chunk) {
-                            Ok(0) | Err(_) => break,
-                            Ok(n) => {
-                                let mut b = buf
-                                    .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                if b.len() >= MAX_OUTPUT {
-                                    break;
-                                }
-                                b.extend_from_slice(&chunk[..n]);
-                            }
-                        }
-                    }
-                });
+        let mut stdout = child.stdout.take();
+        if let Some(ref pipe) = stdout {
+            let fd = pipe.as_raw_fd();
+            unsafe {
+                let flags = libc::fcntl(fd, libc::F_GETFL);
+                if flags >= 0 {
+                    libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+                }
+            }
         }
+        let mut buf = Vec::<u8>::new();
         let deadline = Instant::now() + timeout;
         let mut exited_at: Option<Instant> = None;
         let mut scanned = 0usize;
+        let mut eof = stdout.is_none();
+        let mut chunk = [0u8; 8192];
         loop {
-            {
-                let b = buf
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let from = scanned.saturating_sub(END_MARKER.len());
-                if find_subslice(&b[from..], END_MARKER.as_bytes()).is_some() {
-                    break;
+            if !eof && let Some(ref mut pipe) = stdout {
+                let mut pfd = libc::pollfd {
+                    fd: pipe.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                let ready = unsafe { libc::poll(&mut pfd, 1, 20) };
+                if ready > 0 {
+                    loop {
+                        if buf.len() >= MAX_OUTPUT {
+                            eof = true;
+                            break;
+                        }
+                        match pipe.read(&mut chunk) {
+                            Ok(0) => {
+                                eof = true;
+                                break;
+                            }
+                            Ok(n) => {
+                                let keep = n.min(MAX_OUTPUT - buf.len());
+                                buf.extend_from_slice(&chunk[..keep]);
+                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                            Err(_) => {
+                                eof = true;
+                                break;
+                            }
+                        }
+                    }
+                } else if ready < 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() != std::io::ErrorKind::Interrupted {
+                        eof = true;
+                    }
                 }
-                scanned = b.len();
+            } else {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let from = scanned.saturating_sub(END_MARKER.len());
+            if find_subslice(&buf[from..], END_MARKER.as_bytes()).is_some() {
+                break;
+            }
+            scanned = buf.len();
+            if eof {
+                break;
             }
             match exited_at {
                 Some(at) if at.elapsed() >= EXIT_FLUSH_GRACE => break,
@@ -331,16 +415,12 @@ mod unix {
                     Err(_) => break,
                 },
             }
-            std::thread::sleep(Duration::from_millis(20));
         }
+        drop(stdout);
         if exited_at.is_none() {
-            let _ = child.kill();
-            let _ = child.wait();
+            kill(&mut child);
         }
-        let b = buf
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        b.clone()
+        buf
     }
 
     #[cfg(target_os = "macos")]
@@ -585,10 +665,13 @@ mod tests {
     #[test]
     fn failed_capture_retries_after_cooldown_and_caches_success() {
         static TEST_CACHE: OnceLock<Snapshot> = OnceLock::new();
-        let retry = std::sync::Mutex::new(None);
+        let retry = std::sync::Mutex::new(CaptureState {
+            failures: 0,
+            retry_at: None,
+        });
         let calls = std::sync::atomic::AtomicUsize::new(0);
         let run = |succeed: bool, cooldown: std::time::Duration| {
-            snapshot_with(&TEST_CACHE, &retry, cooldown, || {
+            snapshot_with(&TEST_CACHE, &retry, cooldown, 3, || {
                 calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 succeed.then(|| Snapshot {
                     path: Some(OsString::from("/custom/bin")),
@@ -596,16 +679,67 @@ mod tests {
                 })
             })
         };
+        assert!(!probe_inconclusive_with(&TEST_CACHE, &retry, 3));
         assert!(run(false, std::time::Duration::from_secs(60)).is_none());
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(probe_inconclusive_with(&TEST_CACHE, &retry, 3));
         assert!(run(true, std::time::Duration::from_secs(60)).is_none());
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
-        *retry.lock().unwrap() = Some(std::time::Instant::now());
+        retry.lock().unwrap().retry_at = Some(std::time::Instant::now());
         let found = run(true, std::time::Duration::from_secs(60)).expect("recovered after cooldown");
         assert_eq!(found.path.as_deref(), Some(OsStr::new("/custom/bin")));
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert!(!probe_inconclusive_with(&TEST_CACHE, &retry, 3));
         let cached = run(false, std::time::Duration::from_secs(60)).expect("cached permanently");
         assert_eq!(cached.path.as_deref(), Some(OsStr::new("/custom/bin")));
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_capture_stops_retrying_after_max_attempts_and_releases_pipe_when_descendant_lingers() {
+        use std::os::unix::fs::PermissionsExt;
+        static EXHAUSTED_CACHE: OnceLock<Snapshot> = OnceLock::new();
+        let retry = std::sync::Mutex::new(CaptureState {
+            failures: 0,
+            retry_at: None,
+        });
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        for expected in 1..=2 {
+            assert!(snapshot_with(
+                &EXHAUSTED_CACHE,
+                &retry,
+                std::time::Duration::ZERO,
+                2,
+                || {
+                    calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    None
+                },
+            )
+            .is_none());
+            assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), expected);
+        }
+        assert!(!probe_inconclusive_with(&EXHAUSTED_CACHE, &retry, 2));
+        assert!(snapshot_with(
+            &EXHAUSTED_CACHE,
+            &retry,
+            std::time::Duration::ZERO,
+            2,
+            || {
+                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Some(Snapshot::default())
+            },
+        )
+        .is_none());
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("leaky-shell");
+        std::fs::write(&script, "#!/bin/sh\nsleep 2 &\nexit 0\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let started = std::time::Instant::now();
+        let captured = unix::snapshot_path(&script, std::time::Duration::from_secs(2));
+        assert!(captured.is_none());
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
     }
 }

@@ -1097,9 +1097,10 @@ impl AgentAccounts {
     }
 
     async fn activate_claude(&self, slot: &Slot) -> Result<(), EngineError> {
-        let (live, _) = self.read_claude_credentials().await;
+        let (live, _, target) = self.read_claude_credentials_with_target().await;
         let credentials = compose_claude_credentials(&slot.credentials, live.as_ref());
-        self.write_claude_credentials(&credentials).await?;
+        self.write_claude_credentials_to(&credentials, target.as_ref())
+            .await?;
         let file = &self.inner.config.claude_config_file;
         let cfg = read_json(file);
         if cfg.is_none() && file.exists() {
@@ -1227,7 +1228,7 @@ impl AgentAccounts {
         match harness {
             HarnessId::ClaudeCode => {
                 let _claude_lock = self.claude_refresh_lock().await?;
-                let (live, warning) = self.read_claude_credentials().await;
+                let (live, warning, target) = self.read_claude_credentials_with_target().await;
                 if self.live_account_key(harness, None).await.as_deref()
                     != Some(expected_account_key)
                 {
@@ -1240,7 +1241,8 @@ impl AgentAccounts {
                     if let Some(map) = credentials.as_object_mut() {
                         map.remove("claudeAiOauth");
                     }
-                    self.write_claude_credentials(&credentials).await?;
+                    self.write_claude_credentials_to(&credentials, target.as_ref())
+                        .await?;
                 } else if let Some(warning) = warning {
                     return Err(EngineError::Other(format!(
                         "Couldn't sign Claude out: {warning}"
@@ -3140,43 +3142,80 @@ impl AgentAccounts {
     }
 
     async fn detect_claude(&self) -> (Option<Detected>, Option<String>) {
-        let cfg = read_json_settled(&self.inner.config.claude_config_file).await;
-        let Some(oauth) = cfg.as_ref().and_then(|c| c.get("oauthAccount")).cloned() else {
-            return (None, None);
-        };
-        let Some(email) = str_field(&oauth, "emailAddress") else {
-            return (None, None);
-        };
-        let account_key = str_field(&oauth, "accountUuid").unwrap_or_else(|| email.clone());
-        let (credentials, warning) = self.read_claude_credentials_cached(&account_key).await;
-        let credentials = credentials.filter(|_| warning.is_none());
-        let user_id = cfg.as_ref().and_then(|c| c.get("userID")).cloned();
-        let mut claude_config = serde_json::json!({ "oauthAccount": oauth });
-        if let (Some(uid), Some(map)) = (user_id, claude_config.as_object_mut())
-            && uid.is_string()
-        {
-            map.insert("userID".into(), uid);
+        for attempt in 0..4 {
+            let cfg = read_json(&self.inner.config.claude_config_file);
+            let Some(cfg) = cfg else {
+                if self.inner.config.claude_config_file.exists() && attempt < 3 {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                }
+                return (None, None);
+            };
+            let Some((account_key, email, oauth)) = claude_identity(&cfg) else {
+                return (None, None);
+            };
+            let (cached_hit, credentials, warning) =
+                self.read_claude_credentials_sample(&account_key).await;
+            if !cached_hit
+                && credentials.is_none()
+                && warning.is_none()
+                && self.inner.config.claude_creds_file().exists()
+                && attempt < 3
+            {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                continue;
+            }
+            let after_key = read_json(&self.inner.config.claude_config_file)
+                .and_then(|c| claude_identity(&c).map(|(key, _, _)| key));
+            if after_key.as_deref() != Some(account_key.as_str()) {
+                *lock(&self.inner.claude_credentials) = None;
+                if attempt < 3 {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                }
+                return (None, None);
+            }
+            if !cached_hit {
+                if credentials.is_some() && warning.is_none() {
+                    *lock(&self.inner.claude_credentials) = Some(CachedClaudeCredentials {
+                        account_key: account_key.clone(),
+                        read: (credentials.clone(), None),
+                        at: Instant::now(),
+                    });
+                } else {
+                    *lock(&self.inner.claude_credentials) = None;
+                }
+            }
+            let credentials = credentials.filter(|_| warning.is_none());
+            let user_id = cfg.get("userID").cloned();
+            let mut claude_config = serde_json::json!({ "oauthAccount": oauth });
+            if let (Some(uid), Some(map)) = (user_id, claude_config.as_object_mut())
+                && uid.is_string()
+            {
+                map.insert("userID".into(), uid);
+            }
+            return (
+                Some(Detected {
+                    account_key,
+                    profile: SlotProfile {
+                        email,
+                        display_name: str_field(&oauth, "displayName"),
+                        organization: str_field(&oauth, "organizationName"),
+                        plan: claude_plan(
+                            str_field(&oauth, "organizationType").as_deref(),
+                            str_field(&oauth, "organizationRateLimitTier").as_deref(),
+                        ),
+                        auth_kind: AgentAuthKind::Oauth,
+                    },
+                    credentials,
+                    claude_config: Some(claude_config),
+                    store_key: None,
+                    identity_known: true,
+                }),
+                warning,
+            );
         }
-        (
-            Some(Detected {
-                account_key,
-                profile: SlotProfile {
-                    email,
-                    display_name: str_field(&oauth, "displayName"),
-                    organization: str_field(&oauth, "organizationName"),
-                    plan: claude_plan(
-                        str_field(&oauth, "organizationType").as_deref(),
-                        str_field(&oauth, "organizationRateLimitTier").as_deref(),
-                    ),
-                    auth_kind: AgentAuthKind::Oauth,
-                },
-                credentials,
-                claude_config: Some(claude_config),
-                store_key: None,
-                identity_known: true,
-            }),
-            warning,
-        )
+        (None, None)
     }
 
     async fn detect_antigravity_file(&self) -> Option<Detected> {
@@ -3340,57 +3379,129 @@ impl AgentAccounts {
         serde_json::from_str(&std::fs::read_to_string(file).ok()?).ok()
     }
 
-    async fn read_claude_credentials_cached(
+    async fn read_claude_credentials_sample(
         &self,
         account_key: &str,
-    ) -> (Option<serde_json::Value>, Option<String>) {
+    ) -> (bool, Option<serde_json::Value>, Option<String>) {
         if let Some(cached) = lock(&self.inner.claude_credentials).as_ref()
             && cached.account_key == account_key
             && cached.at.elapsed() < CLAUDE_CREDENTIALS_TTL
         {
-            return cached.read.clone();
+            return (true, cached.read.0.clone(), cached.read.1.clone());
         }
-        let read = self.read_claude_credentials().await;
-        if read.0.is_some() && read.1.is_none() {
+        let (creds, warning, _) = self.read_claude_credentials_once().await;
+        (false, creds, warning)
+    }
+
+    async fn read_claude_credentials_cached(
+        &self,
+        account_key: &str,
+    ) -> (Option<serde_json::Value>, Option<String>) {
+        let (cached_hit, creds, warning) = self.read_claude_credentials_sample(account_key).await;
+        if cached_hit {
+            return (creds, warning);
+        }
+        let after_key = read_json(&self.inner.config.claude_config_file)
+            .and_then(|c| claude_identity(&c).map(|(key, _, _)| key))
+            .unwrap_or_default();
+        if after_key == account_key && creds.is_some() && warning.is_none() {
             *lock(&self.inner.claude_credentials) = Some(CachedClaudeCredentials {
                 account_key: account_key.to_string(),
-                read: read.clone(),
+                read: (creds.clone(), None),
                 at: Instant::now(),
             });
         } else {
             *lock(&self.inner.claude_credentials) = None;
         }
-        read
+        (creds, warning)
     }
 
-    async fn read_claude_credentials(&self) -> (Option<serde_json::Value>, Option<String>) {
+    async fn read_claude_credentials_once(
+        &self,
+    ) -> (
+        Option<serde_json::Value>,
+        Option<String>,
+        Option<KeychainItemTarget>,
+    ) {
         #[cfg(target_os = "macos")]
         if let Some(service) = &self.inner.config.claude_keychain_service {
-            let (creds, warning) = keychain::read_credentials(service).await;
+            let (creds, warning, target) = keychain::read_credentials(service).await;
             if creds.is_some() {
-                return (creds, None);
+                return (creds, None, target);
+            }
+            return (
+                read_json(&self.inner.config.claude_creds_file()),
+                warning,
+                None,
+            );
+        }
+        (read_json(&self.inner.config.claude_creds_file()), None, None)
+    }
+
+    async fn read_claude_credentials_with_target(
+        &self,
+    ) -> (
+        Option<serde_json::Value>,
+        Option<String>,
+        Option<KeychainItemTarget>,
+    ) {
+        #[cfg(target_os = "macos")]
+        if let Some(service) = &self.inner.config.claude_keychain_service {
+            let (creds, warning, target) = keychain::read_credentials(service).await;
+            if creds.is_some() {
+                return (creds, None, target);
             }
             return (
                 read_json_settled(&self.inner.config.claude_creds_file()).await,
                 warning,
+                None,
             );
         }
         (
             read_json_settled(&self.inner.config.claude_creds_file()).await,
             None,
+            None,
         )
     }
 
+    #[cfg(all(test, target_os = "macos"))]
+    async fn read_claude_credentials(&self) -> (Option<serde_json::Value>, Option<String>) {
+        let (creds, warning, _) = self.read_claude_credentials_with_target().await;
+        (creds, warning)
+    }
+
+    #[cfg(all(test, target_os = "macos"))]
     async fn write_claude_credentials(
         &self,
         credentials: &serde_json::Value,
     ) -> Result<(), EngineError> {
+        self.write_claude_credentials_to(credentials, None).await
+    }
+
+    async fn write_claude_credentials_to(
+        &self,
+        credentials: &serde_json::Value,
+        target: Option<&KeychainItemTarget>,
+    ) -> Result<(), EngineError> {
+        let _ = target;
         let json = credentials.to_string();
         #[cfg(target_os = "macos")]
         if let Some(service) = &self.inner.config.claude_keychain_service {
-            match keychain::lookup(service).await {
-                keychain::Lookup::Present => {
-                    keychain::write_credentials(service, &json)
+            if let Some(target) = target {
+                keychain::write_credentials(service, target, &json)
+                    .await
+                    .map_err(|err| {
+                        EngineError::Other(format!(
+                            "macOS Keychain wouldn't update the Claude Code login, so it can't \
+                             be switched here. Run `claude` in a terminal and sign in with \
+                             /login, then refresh. ({err})"
+                        ))
+                    })?;
+                return Ok(());
+            }
+            match keychain::lookup_target(service).await {
+                keychain::TargetLookup::Present(target) => {
+                    keychain::write_credentials(service, &target, &json)
                         .await
                         .map_err(|err| {
                             EngineError::Other(format!(
@@ -3401,16 +3512,25 @@ impl AgentAccounts {
                         })?;
                     return Ok(());
                 }
-                keychain::Lookup::Unknown => {
+                keychain::TargetLookup::Ambiguous => {
+                    return Err(EngineError::Other(
+                        "macOS Keychain holds a Claude Code login under an unrecognized account \
+                         name, so it can't be switched safely here. Run `claude` in a terminal \
+                         and sign in with /login, then refresh."
+                            .into(),
+                    ));
+                }
+                keychain::TargetLookup::Unknown => {
                     return Err(EngineError::Other(
                         "macOS Keychain didn't answer for the Claude Code login — refresh and try \
                          again."
                             .into(),
                     ));
                 }
-                keychain::Lookup::Absent => {
+                keychain::TargetLookup::Absent => {
                     if !self.inner.config.claude_creds_file().exists() {
-                        match keychain::write_credentials(service, &json).await {
+                        let default_target = keychain::default_target();
+                        match keychain::write_credentials(service, &default_target, &json).await {
                             Ok(()) => return Ok(()),
                             Err(err) => {
                                 tracing::warn!(error = %err, "Keychain write failed; using Claude Code's credentials file");
@@ -3969,6 +4089,10 @@ mod keychain {
     pub(super) static SECURITY_OVERRIDE: std::sync::Mutex<Option<std::path::PathBuf>> =
         std::sync::Mutex::new(None);
 
+    #[cfg(test)]
+    pub(super) static SECURITY_TEST_LOCK: tokio::sync::Mutex<()> =
+        tokio::sync::Mutex::const_new(());
+
     fn security_bin() -> std::path::PathBuf {
         #[cfg(test)]
         if let Some(path) = SECURITY_OVERRIDE.lock().unwrap().clone() {
@@ -4002,18 +4126,42 @@ mod keychain {
 
     const ITEM_NOT_FOUND: i32 = 44;
 
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub(super) enum Lookup {
-        Present,
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub(super) enum TargetLookup {
+        Present(KeychainItemTarget),
         Absent,
+        Ambiguous,
         Unknown,
     }
 
-    pub(super) async fn lookup(service: &str) -> Lookup {
-        match exec_code(&["find-generic-password", "-s", service]).await.0 {
-            Some(0) => Lookup::Present,
-            Some(ITEM_NOT_FOUND) => Lookup::Absent,
-            _ => Lookup::Unknown,
+    pub(super) fn default_target() -> KeychainItemTarget {
+        KeychainItemTarget {
+            account: account(),
+            keychain: None,
+        }
+    }
+
+    pub(super) async fn lookup_target(service: &str) -> TargetLookup {
+        let who = account();
+        let (code, stdout, _) =
+            exec_code(&["find-generic-password", "-a", &who, "-s", service]).await;
+        if code == Some(0) {
+            return TargetLookup::Present(KeychainItemTarget {
+                account: who,
+                keychain: parse_keychain_path(&stdout),
+            });
+        }
+        if code != Some(ITEM_NOT_FOUND) {
+            return TargetLookup::Unknown;
+        }
+        let (code, stdout, _) = exec_code(&["find-generic-password", "-s", service]).await;
+        match code {
+            Some(0) => match parse_keychain_item_target(&stdout) {
+                Some(target) => TargetLookup::Present(target),
+                None => TargetLookup::Ambiguous,
+            },
+            Some(ITEM_NOT_FOUND) => TargetLookup::Absent,
+            _ => TargetLookup::Unknown,
         }
     }
 
@@ -4064,11 +4212,27 @@ mod keychain {
 
     pub(super) async fn read_credentials(
         service: &str,
-    ) -> (Option<serde_json::Value>, Option<String>) {
-        match lookup(service).await {
-            Lookup::Present => {}
-            Lookup::Absent => return (None, None),
-            Lookup::Unknown => {
+    ) -> (
+        Option<serde_json::Value>,
+        Option<String>,
+        Option<KeychainItemTarget>,
+    ) {
+        let target = match lookup_target(service).await {
+            TargetLookup::Present(target) => target,
+            TargetLookup::Absent => return (None, None, None),
+            TargetLookup::Ambiguous => {
+                return (
+                    None,
+                    Some(
+                        "A Claude Code login exists in macOS Keychain under an unrecognized \
+                         account name, so it can't be switched safely here. Run `claude` in a \
+                         terminal and sign in with /login, then refresh."
+                            .into(),
+                    ),
+                    None,
+                );
+            }
+            TargetLookup::Unknown => {
                 return (
                     None,
                     Some(
@@ -4076,28 +4240,22 @@ mod keychain {
                          try again."
                             .into(),
                     ),
+                    None,
                 );
             }
-        }
-        let who = account();
-        let (code, stdout, _) = exec_code(&[
+        };
+        let mut args = vec![
             "find-generic-password",
             "-a",
-            &who,
+            target.account.as_str(),
             "-s",
             service,
             "-w",
-        ])
-        .await;
-        let (ok, stdout) = if code == Some(0) {
-            (true, stdout)
-        } else if code == Some(ITEM_NOT_FOUND) {
-            let (fallback_ok, fallback_stdout, _) =
-                exec(&["find-generic-password", "-s", service, "-w"]).await;
-            (fallback_ok, fallback_stdout)
-        } else {
-            (false, stdout)
-        };
+        ];
+        if let Some(kc) = target.keychain.as_deref() {
+            args.push(kc);
+        }
+        let (ok, stdout, _) = exec(&args).await;
         if !ok {
             return (
                 None,
@@ -4106,29 +4264,38 @@ mod keychain {
                      approve the prompt (choose “Always Allow”) and refresh to enable switching."
                         .into(),
                 ),
+                None,
             );
         }
         match serde_json::from_str(stdout.trim()) {
-            Ok(creds) => (Some(creds), None),
+            Ok(creds) => (Some(creds), None, Some(target)),
             Err(_) => (
                 None,
                 Some("The Claude Code Keychain entry could not be parsed.".into()),
+                None,
             ),
         }
     }
 
-    pub(super) async fn write_credentials(service: &str, json: &str) -> Result<(), EngineError> {
-        let (ok, _, stderr) = exec(&[
+    pub(super) async fn write_credentials(
+        service: &str,
+        target: &KeychainItemTarget,
+        json: &str,
+    ) -> Result<(), EngineError> {
+        let mut args = vec![
             "add-generic-password",
             "-U",
             "-a",
-            &account(),
+            target.account.as_str(),
             "-s",
             service,
             "-w",
             json,
-        ])
-        .await;
+        ];
+        if let Some(kc) = target.keychain.as_deref() {
+            args.push(kc);
+        }
+        let (ok, _, stderr) = exec(&args).await;
         if ok {
             Ok(())
         } else {
@@ -4357,6 +4524,70 @@ async fn read_json_settled(file: &Path) -> Option<serde_json::Value> {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     None
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct KeychainItemTarget {
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    account: String,
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    keychain: Option<String>,
+}
+
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+fn parse_quoted_security_value(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let inner = trimmed.strip_prefix('"')?.strip_suffix('"')?;
+    if inner.is_empty() || inner.contains('"') || inner.contains('\\') {
+        return None;
+    }
+    Some(inner.to_string())
+}
+
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+fn parse_keychain_path(stdout: &str) -> Option<String> {
+    let mut path = None;
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("keychain:") {
+            let parsed = parse_quoted_security_value(rest)?;
+            if path.replace(parsed).is_some() {
+                return None;
+            }
+        }
+    }
+    path
+}
+
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+fn parse_keychain_item_target(stdout: &str) -> Option<KeychainItemTarget> {
+    let mut account = None;
+    let mut keychain = None;
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("keychain:") {
+            let parsed = parse_quoted_security_value(rest)?;
+            if keychain.replace(parsed).is_some() {
+                return None;
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("\"acct\"<blob>=") {
+            let parsed = parse_quoted_security_value(rest)?;
+            if account.replace(parsed).is_some() {
+                return None;
+            }
+        }
+    }
+    Some(KeychainItemTarget {
+        account: account?,
+        keychain,
+    })
+}
+
+fn claude_identity(cfg: &serde_json::Value) -> Option<(String, String, serde_json::Value)> {
+    let oauth = cfg.get("oauthAccount")?.clone();
+    let email = str_field(&oauth, "emailAddress")?;
+    let account_key = str_field(&oauth, "accountUuid").unwrap_or_else(|| email.clone());
+    Some((account_key, email, oauth))
 }
 
 #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
@@ -5738,6 +5969,7 @@ mod tests {
     #[tokio::test]
     async fn claude_login_falls_back_to_the_file_when_the_keychain_refuses() {
         use std::os::unix::fs::PermissionsExt;
+        let _guard = keychain::SECURITY_TEST_LOCK.lock().await;
         let dir = tempfile::tempdir().unwrap();
         let security = dir.path().join("security");
         let item = dir.path().join("item-exists");
@@ -5791,6 +6023,91 @@ mod tests {
             !config.claude_creds_file().exists(),
             "no file the Keychain item would shadow"
         );
+
+        *keychain::SECURITY_OVERRIDE.lock().unwrap() = None;
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn claude_keychain_fallback_writes_back_to_selected_item_and_refuses_ambiguous() {
+        use std::os::unix::fs::PermissionsExt;
+        let _guard = keychain::SECURITY_TEST_LOCK.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let security = dir.path().join("security");
+        let log = dir.path().join("calls.log");
+        let mode = dir.path().join("mode");
+        let custom_kc = dir.path().join("custom.keychain-db");
+        std::fs::write(&mode, "distinct").unwrap();
+        std::fs::write(
+            &security,
+            format!(
+                "#!/bin/sh\n\
+                 printf '%s\\n' \"$*\" >> '{}'\n\
+                 MODE=$(cat '{}')\n\
+                 CMD=\"$1\"; shift\n\
+                 HAS_A=0; ACCT=''; HAS_W=0\n\
+                 while [ $# -gt 0 ]; do\n\
+                   case \"$1\" in\n\
+                     -a) HAS_A=1; ACCT=\"$2\"; shift 2 ;;\n\
+                     -w) HAS_W=1; if [ \"$CMD\" = add-generic-password ]; then shift 2; else shift; fi ;;\n\
+                     -s) shift 2 ;;\n\
+                     -U) shift ;;\n\
+                     *) shift ;;\n\
+                   esac\n\
+                 done\n\
+                 if [ \"$CMD\" = find-generic-password ]; then\n\
+                   if [ \"$HAS_A\" -eq 1 ] && [ \"$ACCT\" != \"legacy-user\" ]; then exit 44; fi\n\
+                   if [ \"$HAS_W\" -eq 1 ]; then\n\
+                     printf '%s\\n' '{{\"claudeAiOauth\":{{\"accessToken\":\"at-1\",\"refreshToken\":\"rt-1\",\"expiresAt\":999999}}}}'\n\
+                     exit 0\n\
+                   fi\n\
+                   if [ \"$MODE\" = \"ambiguous\" ]; then\n\
+                     printf 'keychain: \"%s\"\\n    \"acct\"<blob>=<NULL>\\n' '{}'\n\
+                     exit 0\n\
+                   fi\n\
+                   printf 'keychain: \"%s\"\\n    \"acct\"<blob>=\"legacy-user\"\\n' '{}'\n\
+                   exit 0\n\
+                 fi\n\
+                 if [ \"$CMD\" = add-generic-password ]; then\n\
+                   [ \"$ACCT\" = \"legacy-user\" ] && exit 0\n\
+                   exit 1\n\
+                 fi\n\
+                 exit 1\n",
+                log.display(),
+                mode.display(),
+                custom_kc.display(),
+                custom_kc.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&security, std::fs::Permissions::from_mode(0o755)).unwrap();
+        *keychain::SECURITY_OVERRIDE.lock().unwrap() = Some(security);
+
+        let mut config = AgentAccountsConfig::isolated(&dir.path().join("root"));
+        config.claude_keychain_service = Some("Claude Code-credentials-test".into());
+        let accounts = AgentAccounts::new(config.clone());
+        let (read, warning, target) = accounts.read_claude_credentials_with_target().await;
+        assert!(read.is_some());
+        assert!(warning.is_none());
+        let target = target.expect("selected target carried from fallback");
+        assert_eq!(target.account, "legacy-user");
+        assert_eq!(target.keychain.as_deref(), Some(custom_kc.to_str().unwrap()));
+
+        let next = serde_json::json!({ "claudeAiOauth": { "accessToken": "at-2", "refreshToken": "rt-2" } });
+        accounts
+            .write_claude_credentials_to(&next, Some(&target))
+            .await
+            .expect("writes back to exact fallback account and keychain");
+        let calls = std::fs::read_to_string(&log).unwrap();
+        assert!(calls.contains(&format!(
+            "add-generic-password -U -a legacy-user -s Claude Code-credentials-test -w {} {}",
+            next,
+            custom_kc.display()
+        )));
+
+        std::fs::write(&mode, "ambiguous").unwrap();
+        let err = accounts.write_claude_credentials(&next).await.unwrap_err();
+        assert!(err.to_string().contains("unrecognized account"), "{err}");
 
         *keychain::SECURITY_OVERRIDE.lock().unwrap() = None;
     }
@@ -7597,5 +7914,86 @@ mod snapshot_watch_tests {
             "pw-user"
         );
         assert_eq!(resolve_keychain_account(|_| None, || None), "unknown");
+    }
+
+    #[test]
+    fn keychain_target_parser_extracts_account_and_keychain_and_rejects_ambiguous_output() {
+        let sample = "keychain: \"/Users/alice/Library/Keychains/login.keychain-db\"\n\
+                      class: \"genp\"\n\
+                      attributes:\n\
+                          \"acct\"<blob>=\"legacy-alice\"\n\
+                          \"svce\"<blob>=\"Claude Code-credentials\"\n";
+        assert_eq!(
+            parse_keychain_item_target(sample),
+            Some(KeychainItemTarget {
+                account: "legacy-alice".into(),
+                keychain: Some("/Users/alice/Library/Keychains/login.keychain-db".into()),
+            })
+        );
+        assert_eq!(
+            parse_keychain_path(sample).as_deref(),
+            Some("/Users/alice/Library/Keychains/login.keychain-db")
+        );
+        assert_eq!(
+            parse_keychain_path("keychain: \"/a\"\nkeychain: \"/b\"\n"),
+            None
+        );
+        assert_eq!(
+            parse_keychain_item_target("    \"acct\"<blob>=<NULL>\n"),
+            None
+        );
+        assert_eq!(
+            parse_keychain_item_target("    \"acct\"<blob>=0x616263\n"),
+            None
+        );
+        assert_eq!(
+            parse_keychain_item_target(
+                "    \"acct\"<blob>=\"one\"\n    \"acct\"<blob>=\"two\"\n"
+            ),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn detect_claude_resamples_identity_when_account_switches_mid_credentials_rewrite() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = AgentAccountsConfig::isolated(dir.path());
+        write(
+            &config.claude_config_file,
+            &serde_json::json!({ "oauthAccount": { "accountUuid": "u-a", "emailAddress": "a@example.com" } }).to_string(),
+        );
+        write(&config.claude_creds_file(), "{\"claudeAiOauth\":");
+        let cfg_path = config.claude_config_file.clone();
+        let creds_path = config.claude_creds_file();
+        let switcher = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(35)).await;
+            std::fs::write(
+                &creds_path,
+                serde_json::json!({ "claudeAiOauth": { "accessToken": "at-b", "refreshToken": "rt-b", "expiresAt": 99999 } }).to_string(),
+            )
+            .unwrap();
+            std::fs::write(
+                &cfg_path,
+                serde_json::json!({ "oauthAccount": { "accountUuid": "u-b", "emailAddress": "b@example.com" } }).to_string(),
+            )
+            .unwrap();
+        });
+        let accounts = AgentAccounts::new(config);
+        let listed = accounts.list(false).await.unwrap();
+        switcher.await.unwrap();
+        assert_eq!(listed.accounts.len(), 1);
+        assert_eq!(listed.accounts[0].email.as_deref(), Some("b@example.com"));
+        assert!(listed.accounts[0].active);
+        assert!(listed.accounts[0].switchable);
+        let slots = accounts.read_slots(HarnessId::ClaudeCode);
+        assert!(slots.iter().all(|s| s.account_key != "u-a"));
+        let b_slot = slots
+            .iter()
+            .find(|s| s.account_key == "u-b")
+            .expect("B slot saved cleanly");
+        assert_eq!(
+            b_slot.credentials["claudeAiOauth"]["accessToken"].as_str(),
+            Some("at-b")
+        );
     }
 }

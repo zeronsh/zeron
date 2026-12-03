@@ -1275,19 +1275,33 @@ impl Agents {
         }
     }
 
+    fn apply_harness_mutation(&self, target: Option<&str>, list: Vec<Json>) -> bool {
+        remember_icons(&list);
+        if self.target.borrow().as_deref() == target {
+            *self.harnesses.borrow_mut() = list;
+            true
+        } else {
+            false
+        }
+    }
+
     async fn set_enabled(&self, id: String, enabled: bool) -> Result<Value, Outcome> {
+        let target = self.target.borrow().clone();
         match engine::get()
             .call(
                 "SetHarnessEnabled",
-                self.addressed(json!({ "harness": id, "enabled": enabled, "includeRegistry": true })),
+                addressed_to(
+                    target.as_deref(),
+                    json!({ "harness": id, "enabled": enabled, "includeRegistry": true }),
+                ),
             )
             .await
         {
             Ok(Json::Array(list)) => {
-                remember_icons(&list);
-                *self.harnesses.borrow_mut() = list;
-                self.publish();
-                crate::chat::harnesses_changed(self.target.borrow().as_deref());
+                if self.apply_harness_mutation(target.as_deref(), list) {
+                    self.publish();
+                }
+                crate::chat::harnesses_changed(target.as_deref());
                 Ok(Value::Nil)
             }
             Ok(_) => Ok(Value::Nil),
@@ -1428,16 +1442,18 @@ impl Agents {
         if self.installing.borrow().contains(&id) {
             return Err("failed");
         }
+        let target = self.target.borrow().clone();
         self.installing.borrow_mut().push(id.clone());
         self.publish();
-        let result = engine::get().call("InstallHarness", self.addressed(json!({ "harness": id }))).await;
+        let result = engine::get()
+            .call("InstallHarness", addressed_to(target.as_deref(), json!({ "harness": id })))
+            .await;
         self.installing.borrow_mut().retain(|i| *i != id);
         match result {
             Ok(Json::Array(list)) => {
-                remember_icons(&list);
-                *self.harnesses.borrow_mut() = list;
+                self.apply_harness_mutation(target.as_deref(), list);
                 self.publish();
-                crate::chat::harnesses_changed(self.target.borrow().as_deref());
+                crate::chat::harnesses_changed(target.as_deref());
                 Ok(Value::Nil)
             }
             Ok(_) => {
@@ -2054,6 +2070,19 @@ mod tests {
         assert_eq!(keys, vec![String::new()]);
         assert!(agents.device_accounts.borrow()[""].last_forced.is_none());
         assert!(agents.device_accounts.borrow()["cloud"].last_forced.is_some());
+
+        *agents.target.borrow_mut() = Some("device-b".into());
+        *agents.harnesses.borrow_mut() = vec![json!({ "id": "codex" })];
+        assert!(!agents.apply_harness_mutation(
+            Some("device-a"),
+            vec![json!({ "id": "claude-code" })],
+        ));
+        assert_eq!(agents.harnesses.borrow()[0]["id"], "codex");
+        assert!(agents.apply_harness_mutation(
+            Some("device-b"),
+            vec![json!({ "id": "claude-code" })],
+        ));
+        assert_eq!(agents.harnesses.borrow()[0]["id"], "claude-code");
     }
 }
 

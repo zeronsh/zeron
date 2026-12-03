@@ -53,6 +53,7 @@ struct Chats {
     ask_looks: RefCell<HashMap<String, Watch>>,
     remote: RefCell<Option<Remote>>,
     known_remotes: RefCell<HashMap<String, Remote>>,
+    remote_generations: RefCell<HashMap<String, u64>>,
     remote_turn: Cell<u64>,
     remote_settled: Cell<u64>,
     let_go: RefCell<Vec<LetGo>>,
@@ -1246,6 +1247,8 @@ impl Chats {
             }
         }));
         *self.rpc.borrow_mut() = Some(rpc.clone());
+        let turn = self.advance_catalog_turn();
+        self.catalog_state.set(CatalogState::Looking);
         self.ask_looks.borrow_mut().clear();
         let me = self.clone();
         let rpc = rpc.clone();
@@ -1253,11 +1256,11 @@ impl Chats {
             if let Some(here) = engine::local_device(&rpc).await {
                 *me.here.borrow_mut() = Some(here);
             }
-            if rpc.is_closed() {
+            if rpc.is_closed() || me.catalog_turn.get() != turn {
                 return;
             }
             me.reload_remote();
-            me.load_catalog(true, false).await;
+            me.load_catalog_on(rpc, turn, false).await;
         });
     }
 
@@ -1484,21 +1487,38 @@ impl Chats {
         }
     }
 
+    fn advance_catalog_turn(&self) -> u64 {
+        let turn = self.catalog_turn.get().wrapping_add(1);
+        self.catalog_turn.set(turn);
+        turn
+    }
+
     async fn load_catalog(self: &Rc<Self>, restart: bool, force: bool) {
         if !restart && self.catalog_state.get() != CatalogState::Looking {
             return;
         }
-        let turn = self.catalog_turn.get() + 1;
-        self.catalog_turn.set(turn);
+        let Some(rpc) = self.rpc.borrow().clone().filter(|r| !r.is_closed()) else {
+            return;
+        };
+        let turn = self.advance_catalog_turn();
+        self.load_catalog_on(rpc, turn, force).await;
+    }
+
+    async fn load_catalog_on(self: &Rc<Self>, rpc: Rpc, turn: u64, force: bool) {
+        if self.catalog_turn.get() != turn || rpc.is_closed() {
+            return;
+        }
         self.catalog_state.set(CatalogState::Loading);
         let mock = std::env::var("ZERON_ZGX_MOCK").is_ok_and(|v| v == "1");
         let list = match fetch_with_retry(
-            || async move {
-                engine::get()
-                    .call("ListHarnesses", json!({ "includeRegistry": true }))
-                    .await
+            || {
+                let rpc = rpc.clone();
+                async move {
+                    rpc.call("ListHarnesses", json!({ "includeRegistry": true }))
+                        .await
+                }
             },
-            || self.catalog_turn.get() == turn,
+            || self.catalog_turn.get() == turn && !rpc.is_closed(),
             |wait| zgx::timer::sleep(wait),
             MODEL_RETRIES,
         )
@@ -1512,9 +1532,10 @@ impl Chats {
                 return;
             }
         };
-        if self.catalog_turn.get() != turn {
+        if self.catalog_turn.get() != turn || rpc.is_closed() {
             return;
         }
+        let inconclusive_harnesses = has_inconclusive_harness(&list, mock);
         let harnesses: Vec<Json> = list
             .as_array()
             .into_iter()
@@ -1539,27 +1560,30 @@ impl Chats {
         let failed = Rc::new(RefCell::new(Vec::<String>::new()));
         if ids.is_empty() {
             self.catalog_state.set(CatalogState::Ready);
+            if inconclusive_harnesses {
+                self.schedule_harness_retry(rpc, turn);
+            }
             self.publish_catalog();
             return;
         }
         for id in ids {
-            let (me, left, failed) = (self.clone(), left.clone(), failed.clone());
+            let (me, rpc, left, failed) =
+                (self.clone(), rpc.clone(), left.clone(), failed.clone());
             engine::get().spawn(async move {
                 let fetched = fetch_models_with_retry(
                     || {
-                        let id = id.clone();
+                        let (rpc, id) = (rpc.clone(), id.clone());
                         async move {
-                            engine::get()
-                                .call("ListModels", json!({ "harness": id, "force": force }))
+                            rpc.call("ListModels", json!({ "harness": id, "force": force }))
                                 .await
                         }
                     },
-                    || me.catalog_turn.get() == turn,
+                    || me.catalog_turn.get() == turn && !rpc.is_closed(),
                     |wait| zgx::timer::sleep(wait),
                     MODEL_RETRIES,
                 )
                 .await;
-                if me.catalog_turn.get() != turn {
+                if me.catalog_turn.get() != turn || rpc.is_closed() {
                     return;
                 }
                 if !apply_local_models(&mut me.models.borrow_mut(), id.clone(), fetched, force) {
@@ -1570,8 +1594,10 @@ impl Chats {
                 if left.get() == 0 {
                     me.catalog_state.set(CatalogState::Ready);
                     let retry = std::mem::take(&mut *failed.borrow_mut());
-                    if !retry.is_empty() {
-                        me.schedule_missing_retry(turn, retry);
+                    if inconclusive_harnesses {
+                        me.schedule_harness_retry(rpc, turn);
+                    } else if !retry.is_empty() {
+                        me.schedule_missing_retry(rpc, turn, retry);
                     }
                 }
                 me.publish_catalog();
@@ -1579,7 +1605,20 @@ impl Chats {
         }
     }
 
-    fn schedule_missing_retry(self: &Rc<Self>, turn: u64, mut failed: Vec<String>) {
+    fn schedule_harness_retry(self: &Rc<Self>, rpc: Rpc, turn: u64) {
+        let weak = Rc::downgrade(self);
+        engine::get().spawn(async move {
+            zgx::timer::sleep(std::time::Duration::from_secs(16)).await;
+            let Some(me) = weak.upgrade() else { return };
+            if me.catalog_turn.get() != turn || rpc.is_closed() {
+                return;
+            }
+            let next = me.advance_catalog_turn();
+            me.load_catalog_on(rpc, next, false).await;
+        });
+    }
+
+    fn schedule_missing_retry(self: &Rc<Self>, rpc: Rpc, turn: u64, mut failed: Vec<String>) {
         let weak = Rc::downgrade(self);
         engine::get().spawn(async move {
             for &wait in &[
@@ -1589,7 +1628,7 @@ impl Chats {
             ] {
                 zgx::timer::sleep(wait).await;
                 let Some(me) = weak.upgrade() else { return };
-                if me.catalog_turn.get() != turn {
+                if me.catalog_turn.get() != turn || rpc.is_closed() {
                     return;
                 }
                 let missing =
@@ -1599,15 +1638,15 @@ impl Chats {
                 }
                 let mut next_failed = Vec::new();
                 for id in missing {
-                    if me.catalog_turn.get() != turn {
+                    if me.catalog_turn.get() != turn || rpc.is_closed() {
                         return;
                     }
-                    match engine::get()
+                    match rpc
                         .call("ListModels", json!({ "harness": id, "force": false }))
                         .await
                     {
                         Ok(list) => {
-                            if me.catalog_turn.get() != turn {
+                            if me.catalog_turn.get() != turn || rpc.is_closed() {
                                 return;
                             }
                             let list = list.as_array().cloned().unwrap_or_default();
@@ -1671,28 +1710,58 @@ impl Chats {
             || self.harnesses.borrow().iter().any(|h| h["id"].as_str() == Some(harness))
     }
 
+    fn remote_generation(&self, device: &str) -> u64 {
+        self.remote_generations
+            .borrow()
+            .get(known_key(device))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn invalidate_remote(&self, device: &str) {
+        let key = known_key(device).to_owned();
+        let mut gens = self.remote_generations.borrow_mut();
+        let entry = gens.entry(key.clone()).or_insert(0);
+        *entry = entry.wrapping_add(1);
+        self.known_remotes.borrow_mut().remove(&key);
+    }
+
+    fn store_known_remote(&self, remote: Remote, generation: u64) -> bool {
+        if self.remote_generation(&remote.device) != generation {
+            return false;
+        }
+        keep_known(&mut self.known_remotes.borrow_mut(), remote);
+        true
+    }
+
     fn accounts_changed(self: &Rc<Self>, device: &str, harness: &str) {
         let here = self.here.borrow().clone();
         if device.is_empty() || here.as_deref() == Some(device) {
             if !self.picks_from(harness) {
                 return;
             }
+            let Some(rpc) = self.rpc.borrow().clone().filter(|r| !r.is_closed()) else {
+                return;
+            };
+            let turn = self.catalog_turn.get();
             let (me, id) = (self.clone(), harness.to_owned());
             engine::get().spawn(async move {
                 let fetched = fetch_models_with_retry(
                     || {
-                        let id = id.clone();
+                        let (rpc, id) = (rpc.clone(), id.clone());
                         async move {
-                            engine::get()
-                                .call("ListModels", json!({ "harness": id, "force": true }))
+                            rpc.call("ListModels", json!({ "harness": id, "force": true }))
                                 .await
                         }
                     },
-                    || true,
+                    || me.catalog_turn.get() == turn && !rpc.is_closed(),
                     |wait| zgx::timer::sleep(wait),
                     1,
                 )
                 .await;
+                if me.catalog_turn.get() != turn || rpc.is_closed() {
+                    return;
+                }
                 if apply_local_models(&mut me.models.borrow_mut(), id.clone(), fetched, true) {
                     me.publish_catalog();
                 } else {
@@ -1700,7 +1769,7 @@ impl Chats {
                 }
             });
         } else {
-            self.known_remotes.borrow_mut().remove(known_key(device));
+            self.invalidate_remote(device);
             if self.remote.borrow().as_ref().is_some_and(|r| r.device == device) {
                 self.reload_remote();
             }
@@ -1716,7 +1785,7 @@ impl Chats {
                 engine::get().spawn(async move { me.load_catalog(true, false).await });
             }
             Some(device) => {
-                self.known_remotes.borrow_mut().remove(known_key(device));
+                self.invalidate_remote(device);
                 if self.remote.borrow().as_ref().is_some_and(|r| r.device == device) {
                     self.reload_remote();
                 }
@@ -1789,6 +1858,7 @@ impl Chats {
     }
 
     async fn load_remote(self: &Rc<Self>, device: String, turn: u64) {
+        let generation = self.remote_generation(&device);
         let mut tries = 0;
         let list = loop {
             let list = engine::get()
@@ -1858,7 +1928,7 @@ impl Chats {
                     }
                     let all = left.get() == 0;
                     r.ready = all || me.settled(turn);
-                    if all {
+                    if all && me.remote_generation(&device) == generation {
                         let mut kept = r.clone();
                         kept.ready = whole.get();
                         me.known_remotes.borrow_mut().insert(known_key(&device).to_owned(), kept);
@@ -1879,22 +1949,34 @@ impl Chats {
             if self.known_remotes.borrow().get(known_key(&device)).is_some_and(|r| r.ready) {
                 continue;
             }
+            let generation = self.remote_generation(&device);
             let params = json!({ "targetDeviceId": device, "includeRegistry": true });
             let Ok(list) = engine::get().call("ListHarnesses", params).await else { continue };
+            if self.remote_generation(&device) != generation {
+                continue;
+            }
             let harnesses: Vec<Json> = list.as_array().into_iter().flatten().filter(|h| offered(h, &device)).cloned().collect();
             let mut models = HashMap::new();
             let mut whole = true;
+            let mut stale = false;
             for id in harnesses.iter().filter_map(|h| h["id"].as_str()) {
                 let params = json!({ "harness": id, "targetDeviceId": device });
                 match engine::get().call("ListModels", params).await {
                     Ok(list) => {
+                        if self.remote_generation(&device) != generation {
+                            stale = true;
+                            break;
+                        }
                         models.insert(id.to_owned(), list.as_array().cloned().unwrap_or_default());
                     }
                     Err(_) => whole = false,
                 }
             }
+            if stale {
+                continue;
+            }
             crate::agents::remember_icons(&harnesses);
-            keep_known(&mut self.known_remotes.borrow_mut(), Remote { device, harnesses, models, ready: whole });
+            self.store_known_remote(Remote { device, harnesses, models, ready: whole }, generation);
         }
     }
 
@@ -2093,6 +2175,13 @@ fn pending_failed_harnesses(
         })
         .cloned()
         .collect()
+}
+
+fn has_inconclusive_harness(list: &Json, mock: bool) -> bool {
+    list.as_array().into_iter().flatten().any(|h| {
+        let id = h["id"].as_str().unwrap_or_default();
+        (mock || id != "mock") && h["probeInconclusive"].as_bool() == Some(true)
+    })
 }
 
 pub(crate) fn made(params: &Json) {
@@ -7272,6 +7361,51 @@ mod tests {
         assert_eq!(
             pending_failed_harnesses(&["claude-code".into(), "codex".into()], &listed, &models),
             vec!["claude-code".to_owned()]
+        );
+
+        assert!(has_inconclusive_harness(
+            &json!([{ "id": "claude-code", "installed": false, "enabled": false, "probeInconclusive": true }]),
+            false
+        ));
+        assert!(!has_inconclusive_harness(
+            &json!([{ "id": "claude-code", "installed": false, "enabled": false }]),
+            false
+        ));
+        assert!(!has_inconclusive_harness(
+            &json!([{ "id": "mock", "installed": false, "probeInconclusive": true }]),
+            false
+        ));
+
+        let chats = Chats::default();
+        let before_turn = chats.advance_catalog_turn();
+        let after_turn = chats.advance_catalog_turn();
+        assert_ne!(before_turn, after_turn);
+
+        let generation = chats.remote_generation("laptop");
+        chats.invalidate_remote("laptop");
+        assert!(!chats.store_known_remote(
+            Remote {
+                device: "laptop".into(),
+                harnesses: vec![json!({ "id": "codex" })],
+                models: HashMap::new(),
+                ready: true,
+            },
+            generation,
+        ));
+        assert!(!chats.known_remotes.borrow().contains_key("laptop"));
+        let fresh_generation = chats.remote_generation("laptop");
+        assert!(chats.store_known_remote(
+            Remote {
+                device: "laptop".into(),
+                harnesses: vec![json!({ "id": "claude-code" })],
+                models: HashMap::new(),
+                ready: true,
+            },
+            fresh_generation,
+        ));
+        assert_eq!(
+            chats.known_remotes.borrow()["laptop"].harnesses[0]["id"],
+            "claude-code"
         );
     }
 
