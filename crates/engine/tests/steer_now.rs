@@ -661,3 +661,295 @@ async fn steer_writes_user_message_first_and_unsolicited_interrupted_preserves_s
     );
     core.sessions.shutdown().await;
 }
+
+/// Regression for P1 #1 + P2 #1:
+/// 1. A background tool opened before `Steered` whose `ToolResult` arrives after `Steered`
+///    must resolve on the opening assistant segment (not be dropped or duplicated) and must
+///    clear `open_tools` before `Done`.
+/// 2. An idle `stop_turn()` that returned `false` on an earlier turn must never cause a
+///    later unsolicited `Done(Interrupted)` to discard an accepted steer's ledger entry.
+struct BackgroundToolAndIdleStopAgent {
+    redelivered: Arc<Mutex<Vec<String>>>,
+    bg_result_gate: Arc<tokio::sync::Notify>,
+}
+
+#[async_trait]
+impl Harness for BackgroundToolAndIdleStopAgent {
+    fn id(&self) -> HarnessId {
+        HarnessId::Mock
+    }
+    fn display_name(&self) -> &str {
+        "Mock"
+    }
+    fn installed(&self) -> bool {
+        true
+    }
+    fn supports_steering(&self) -> bool {
+        true
+    }
+    fn steering_mode(&self) -> SteeringMode {
+        SteeringMode::StepBoundary
+    }
+    fn reasoning_levels(&self) -> &[ReasoningLevel] {
+        &[ReasoningLevel::Medium]
+    }
+    fn stops_turn_in_place(&self) -> bool {
+        true
+    }
+    fn deterministic_turn_end(&self) -> bool {
+        true
+    }
+    async fn models(&self) -> Result<Vec<Model>, HarnessError> {
+        Ok(vec![])
+    }
+    async fn run(
+        &self,
+        request: RunRequest,
+        mut controls: RunControls,
+    ) -> Result<BoxStream<'static, Result<AgentEvent, HarnessError>>, HarnessError> {
+        let redelivered = self.redelivered.clone();
+        let bg_result_gate = self.bg_result_gate.clone();
+        let (tx, rx) = mpsc::channel(32);
+        tokio::spawn(async move {
+            let _ = tx
+                .send(Ok(AgentEvent::SessionStarted {
+                    harness: HarnessId::Mock,
+                    model: "step".into(),
+                    tools: vec![],
+                    cwd: request.cwd.clone(),
+                    session_id: "bg-sess".into(),
+                    assistant_message_id: "seg-1".into(),
+                }))
+                .await;
+            if request.prompt == "after-idle-stop" {
+                redelivered.lock().unwrap().push(request.prompt.clone());
+                let _ = tx
+                    .send(Ok(AgentEvent::TextDelta {
+                        text: "REDELIVERED_OK".into(),
+                    }))
+                    .await;
+                let _ = tx.send(Ok(done(DoneStatus::Completed))).await;
+                return;
+            }
+            // Turn 1: open background tool, wait for steer, emit Steered, then resolve bg tool!
+            let _ = tx
+                .send(Ok(AgentEvent::ToolCall {
+                    id: "bg-tool-1".into(),
+                    call: ToolCall::Exec {
+                        command: "dispatch-wait".into(),
+                    },
+                }))
+                .await;
+            let _ = tx
+                .send(Ok(AgentEvent::TextDelta {
+                    text: "OPENED_BG".into(),
+                }))
+                .await;
+            let Some(steer1) = controls.steering.recv().await else {
+                return;
+            };
+            let _ = tx
+                .send(Ok(AgentEvent::Steered {
+                    assistant_message_id: None,
+                    next_assistant_message_id: Some("seg-2".into()),
+                }))
+                .await;
+            let _ = tx
+                .send(Ok(AgentEvent::TextDelta {
+                    text: format!("STEER_REPLY:{}", steer1.prompt),
+                }))
+                .await;
+            bg_result_gate.notified().await;
+            let _ = tx
+                .send(Ok(AgentEvent::ToolResult {
+                    id: "bg-tool-1".into(),
+                    is_error: false,
+                    output: Some("bg completed cleanly".into()),
+                    diff: None,
+                    preview_paths: Vec::new(),
+                    image_payloads: Vec::new(),
+                    exit_code: Some(0),
+                }))
+                .await;
+            let _ = tx.send(Ok(done(DoneStatus::Completed))).await;
+
+            // Turn 2: after the caller invokes stop_turn() while idle, accept a new steer
+            // and emit an unsolicited Done(Interrupted) then exit so teardown must redeliver it!
+            let Some(_turn2) = controls.steering.recv().await else {
+                return;
+            };
+            let _ = tx
+                .send(Ok(AgentEvent::Steered {
+                    assistant_message_id: None,
+                    next_assistant_message_id: Some("seg-3".into()),
+                }))
+                .await;
+            let _ = tx
+                .send(Ok(AgentEvent::TextDelta {
+                    text: "TURN2_WORKING".into(),
+                }))
+                .await;
+            let Some(_steer2) = controls.steering.recv().await else {
+                return;
+            };
+            // Unsolicited Done(Interrupted) BEFORE Steered, then stream ends (runtime crash/exit).
+            let _ = tx.send(Ok(done(DoneStatus::Interrupted))).await;
+        });
+        Ok(futures::stream::unfold(rx, |mut rx| async move {
+            rx.recv().await.map(|event| (event, rx))
+        })
+        .boxed())
+    }
+}
+
+#[tokio::test]
+async fn background_tool_result_after_steer_persists_to_opening_segment_and_idle_stop_preserves_later_steer() {
+    let dir = tempfile::tempdir().unwrap();
+    let redelivered = Arc::new(Mutex::new(Vec::new()));
+    let bg_result_gate = Arc::new(tokio::sync::Notify::new());
+    let registry = HarnessRegistry::new();
+    registry.register(Arc::new(BackgroundToolAndIdleStopAgent {
+        redelivered: redelivered.clone(),
+        bg_result_gate: bg_result_gate.clone(),
+    }));
+    let core = EngineCore::assemble(
+        &dir.path().join("engine"),
+        Arc::new(registry),
+        HarnessId::Mock,
+        None,
+    )
+    .unwrap();
+    let cwd = dir.path().to_str().unwrap().to_owned();
+    core.workspace
+        .create_space(CHAT, &core.device_id, &cwd, None, false)
+        .unwrap();
+    core.workspace
+        .create_chat(CHAT, Some(CHAT), None, None, None)
+        .unwrap();
+    core.doc_host
+        .queue_command(
+            CHAT,
+            SessionCommandPayload::Run {
+                message_id: "u1".into(),
+                request: RunRequest {
+                    mcp: None,
+                    prompt: "start bg".into(),
+                    harness: Some(HarnessId::Mock),
+                    model: None,
+                    reasoning: None,
+                    model_options: Default::default(),
+                    cwd: cwd.clone(),
+                    sandbox: SandboxLevel::DangerFullAccess,
+                    auto_approve: true,
+                    access: Default::default(),
+                    plan: false,
+                    code_mode: false,
+                    zeron_mcp_only: false,
+                    attachments: vec![],
+                    worktree: None,
+                    resume: None,
+                    env: Default::default(),
+                    extra_mcp: Vec::new(),
+                    system_instructions: None,
+                    disable_native_subagents: false,
+                },
+            },
+        )
+        .unwrap();
+
+    wait_for(
+        || status(&core) == Some(SessionStatus::Working),
+        "turn 1 working",
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    core.sessions
+        .steer(CHAT, "do two things", Some("u2".into()))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    bg_result_gate.notify_one();
+
+    wait_for(
+        || status(&core) == Some(SessionStatus::Idle),
+        "turn 1 settled after bg tool result",
+    )
+    .await;
+
+    let entries = core
+        .doc_host
+        .open(CHAT)
+        .unwrap()
+        .doc()
+        .read_entries()
+        .unwrap();
+    let opening_seg = entries
+        .iter()
+        .find(|e| {
+            e.parts.iter().any(|p| {
+                matches!(p, zeron_doc::MessagePart::Text { text, .. } if text.contains("OPENED_BG"))
+            })
+        })
+        .expect("opening assistant segment exists");
+    let bg_tools_in_opening: Vec<_> = opening_seg
+        .parts
+        .iter()
+        .filter(|p| matches!(p, zeron_doc::MessagePart::Tool { id, .. } if id == "bg-tool-1"))
+        .collect();
+    assert_eq!(bg_tools_in_opening.len(), 1);
+    match bg_tools_in_opening[0] {
+        zeron_doc::MessagePart::Tool {
+            resolved,
+            is_error,
+            output,
+            ..
+        } => {
+            assert!(*resolved, "background tool must be resolved on its opening segment");
+            assert!(!*is_error);
+            assert_eq!(output.as_deref(), Some("bg completed cleanly"));
+        }
+        _ => unreachable!(),
+    }
+    let steered_seg = entries
+        .iter()
+        .find(|e| {
+            e.parts.iter().any(|p| {
+                matches!(p, zeron_doc::MessagePart::Text { text, .. } if text.contains("STEER_REPLY:do two things"))
+            })
+        })
+        .expect("steered assistant segment exists");
+    assert!(
+        !steered_seg
+            .parts
+            .iter()
+            .any(|p| matches!(p, zeron_doc::MessagePart::Tool { id, .. } if id == "bg-tool-1")),
+        "background tool must not be duplicated into the steered segment"
+    );
+
+    // Part 2: stop_turn() while idle returns false and must not poison a subsequent turn's steer.
+    assert!(
+        !core.sessions.stop_turn(CHAT).await.unwrap(),
+        "idle stop_turn must return false"
+    );
+    core.sessions
+        .steer(CHAT, "start turn 2", Some("u3".into()))
+        .await
+        .unwrap();
+    wait_for(
+        || status(&core) == Some(SessionStatus::Working),
+        "turn 2 working",
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    core.sessions
+        .steer(CHAT, "after-idle-stop", Some("u4".into()))
+        .await
+        .unwrap();
+    wait_for(
+        || !redelivered.lock().unwrap().is_empty() && status(&core) == Some(SessionStatus::Idle),
+        "steer preserved across unsolicited Interrupted and redelivered on teardown",
+    )
+    .await;
+    assert_eq!(*redelivered.lock().unwrap(), vec!["after-idle-stop"]);
+    core.sessions.shutdown().await;
+}

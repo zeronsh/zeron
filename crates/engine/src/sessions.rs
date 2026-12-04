@@ -114,6 +114,7 @@ struct RunHandle {
     stops_turn_in_place: bool,
     steer_stops_tool: bool,
     open_tools: Arc<std::sync::atomic::AtomicUsize>,
+    in_place_stop_requested: Arc<std::sync::atomic::AtomicBool>,
     redeliver_on_stop: Arc<std::sync::atomic::AtomicBool>,
     redeliver: Arc<Mutex<Vec<RoutedSteer>>>,
     started: Arc<std::sync::atomic::AtomicBool>,
@@ -1573,6 +1574,7 @@ impl SessionsEngine {
                     && harness.stops_turn_in_place()
                     && harness.steer_stops_tool(),
                 open_tools: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                in_place_stop_requested: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 redeliver_on_stop: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 redeliver: Arc::new(Mutex::new(Vec::new())),
                 turn: turn.clone(),
@@ -2090,19 +2092,28 @@ impl SessionsEngine {
 
     pub async fn stop_turn(&self, chat_id: &str) -> Result<bool, EngineError> {
         const STOP_SETTLE: std::time::Duration = std::time::Duration::from_secs(15);
-        self.note_user_stop(chat_id);
         let target = lock(&self.inner.runs)
             .get(chat_id)
             .filter(|h| {
                 h.stops_turn_in_place && h.started.load(std::sync::atomic::Ordering::Acquire)
             })
-            .map(|h| (h.run_id.clone(), h.turn.clone(), h.pending_inputs.clone()));
-        let Some((run_id, turn, pending)) = target else {
+            .map(|h| {
+                (
+                    h.run_id.clone(),
+                    h.turn.clone(),
+                    h.pending_inputs.clone(),
+                    h.in_place_stop_requested.clone(),
+                )
+            });
+        let Some((run_id, turn, pending, in_place_stop_requested)) = target else {
+            self.note_user_stop(chat_id);
             return self.terminate(chat_id).await;
         };
         if !self.turn_in_flight(chat_id) {
             return Ok(false);
         }
+        in_place_stop_requested.store(true, std::sync::atomic::Ordering::Release);
+        self.note_user_stop(chat_id);
         let parked: Vec<_> = lock(&pending).drain().map(|(_, tx)| tx).collect();
         for tx in parked {
             let _ = tx.send(Vec::new());
@@ -4485,6 +4496,13 @@ struct WithheldSegment {
     folded: Vec<MessagePart>,
 }
 
+struct PriorOpenSegment {
+    entry_index: usize,
+    written: Vec<MessagePart>,
+    folded: Vec<MessagePart>,
+    withhold_unresolved_execs: bool,
+}
+
 fn parts_have_unresolved_execs(parts: &[MessagePart]) -> bool {
     parts.iter().any(|p| {
         matches!(
@@ -5766,6 +5784,41 @@ fn sync_segment<'a>(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn finish_segment_returning_state<'a>(
+    doc: &'a SessionDoc,
+    writer: Option<SegmentWriter<'a>>,
+    entry_id: &str,
+    device_id: &str,
+    started_at: i64,
+    folded: &[MessagePart],
+    status: MessageStatus,
+    withhold_unresolved_execs: bool,
+) -> Result<(Option<(usize, Vec<MessagePart>)>, Option<WithheldSegment>), DocError> {
+    let rendered = render_parts_with_policy(folded, withhold_unresolved_execs);
+    let state = match writer {
+        Some(w) => Some(w.finish_returning_state(&rendered, status)?),
+        None if !folded.is_empty() => Some(
+            SegmentWriter::begin(doc, entry_id, device_id, started_at)?
+                .finish_returning_state(&rendered, status)?,
+        ),
+        None => None,
+    };
+    let withheld = if withhold_unresolved_execs
+        && parts_have_unresolved_execs(folded)
+        && let Some((entry_index, written)) = state.as_ref()
+    {
+        Some(WithheldSegment {
+            entry_index: *entry_index,
+            written: written.clone(),
+            folded: folded.to_vec(),
+        })
+    } else {
+        None
+    };
+    Ok((state, withheld))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn finish_segment<'a>(
     doc: &'a SessionDoc,
     writer: Option<SegmentWriter<'a>>,
@@ -5776,26 +5829,17 @@ fn finish_segment<'a>(
     status: MessageStatus,
     withhold_unresolved_execs: bool,
 ) -> Result<Option<WithheldSegment>, DocError> {
-    let rendered = render_parts_with_policy(folded, withhold_unresolved_execs);
-    let state = match writer {
-        Some(w) => Some(w.finish_returning_state(&rendered, status)?),
-        None if !folded.is_empty() => Some(
-            SegmentWriter::begin(doc, entry_id, device_id, started_at)?
-                .finish_returning_state(&rendered, status)?,
-        ),
-        None => None,
-    };
-    if withhold_unresolved_execs
-        && parts_have_unresolved_execs(folded)
-        && let Some((entry_index, written)) = state
-    {
-        return Ok(Some(WithheldSegment {
-            entry_index,
-            written,
-            folded: folded.to_vec(),
-        }));
-    }
-    Ok(None)
+    Ok(finish_segment_returning_state(
+        doc,
+        writer,
+        entry_id,
+        device_id,
+        started_at,
+        folded,
+        status,
+        withhold_unresolved_execs,
+    )?
+    .1)
 }
 
 struct RunResumeState {
@@ -6515,7 +6559,8 @@ async fn drive_run(
     let mut self_scheduled = crate::self_schedule::SelfScheduled::default();
     let mut idle_since: Option<tokio::time::Instant> =
         resume_state.idle.then(tokio::time::Instant::now);
-    let mut last_user_stops = resume_state.stops_seen;
+    let mut prior_open_segments: Vec<PriorOpenSegment> = Vec::new();
+    let mut prior_open_tools: HashMap<String, usize> = HashMap::new();
     let mut reap_deferred_until: Option<tokio::time::Instant> = None;
     let mut held_for_background = false;
     let steerable = harness.supports_steering();
@@ -7347,6 +7392,46 @@ async fn drive_run(
         match &event {
             AgentEvent::ToolCall { id, .. } if id == zeron_proto::LIVE_PLAN_TOOL_ID => {}
             AgentEvent::ToolResult { id, .. } if id == zeron_proto::LIVE_PLAN_TOOL_ID => {}
+            AgentEvent::ToolCall { id, .. } | AgentEvent::ToolResult { id, .. }
+                if !in_segment(&folded, id) && prior_open_tools.contains_key(id) =>
+            {
+                let seg_idx = prior_open_tools[id];
+                let seg = &mut prior_open_segments[seg_idx];
+                let event_exec_key = exec_correlator.key_for_event(&chat_id, &event);
+                inner.publish_with_execution_key(&chat_id, &event, event_exec_key.as_deref());
+                fold_event_into_parts(&mut seg.folded, &event);
+                let rendered =
+                    render_parts_with_policy(&seg.folded, seg.withhold_unresolved_execs);
+                if let Err(err) = SegmentWriter::resume(
+                    doc_ref,
+                    seg.entry_index,
+                    std::mem::take(&mut seg.written),
+                )
+                .sync(&rendered)
+                {
+                    tracing::warn!(
+                        chat = %chat_id,
+                        error = %err,
+                        "prior segment background tool sync failed"
+                    );
+                }
+                seg.written = rendered.clone();
+                for withheld in &mut withheld_parent_segments {
+                    if withheld.entry_index == seg.entry_index {
+                        withheld.folded = seg.folded.clone();
+                        withheld.written = rendered.clone();
+                    }
+                }
+                if matches!(&event, AgentEvent::ToolResult { .. }) {
+                    prior_open_tools.remove(id);
+                    closed_tools.insert(id.clone());
+                    if open_tools.remove(id) {
+                        publish_open(&open_tools);
+                    }
+                    inner.update_open_tools_wait_state(&chat_id, open_tools.len());
+                }
+                continue;
+            }
             AgentEvent::ToolCall { id, .. } => {
                 if !in_segment(&folded, id) && seen_tools.contains(id) {
                     continue;
@@ -7377,6 +7462,8 @@ async fn drive_run(
             }
             AgentEvent::Done { .. } => {
                 closed_tools.clear();
+                prior_open_tools.clear();
+                prior_open_segments.clear();
                 if !open_tools.is_empty() {
                     open_tools.clear();
                     publish_open(&open_tools);
@@ -7509,7 +7596,7 @@ async fn drive_run(
                     &frozen_subagent_docs,
                 );
             }
-            match finish_segment(
+            match finish_segment_returning_state(
                 doc_ref,
                 writer.take(),
                 &entry_id,
@@ -7519,8 +7606,34 @@ async fn drive_run(
                 MessageStatus::Complete,
                 cli_grant_active,
             ) {
-                Ok(Some(withheld)) => withheld_parent_segments.push(withheld),
-                Ok(None) => {}
+                Ok((state, withheld)) => {
+                    if let Some(withheld) = withheld {
+                        withheld_parent_segments.push(withheld);
+                    }
+                    if let Some((entry_index, written)) = state {
+                        let open_in_seg: Vec<String> = folded
+                            .iter()
+                            .filter_map(|p| match p {
+                                MessagePart::Tool { id, .. } if open_tools.contains(id) => {
+                                    Some(id.clone())
+                                }
+                                _ => None,
+                            })
+                            .collect();
+                        if !open_in_seg.is_empty() {
+                            let seg_idx = prior_open_segments.len();
+                            for tool_id in open_in_seg {
+                                prior_open_tools.insert(tool_id, seg_idx);
+                            }
+                            prior_open_segments.push(PriorOpenSegment {
+                                entry_index,
+                                written,
+                                folded: folded.clone(),
+                                withhold_unresolved_execs: cli_grant_active,
+                            });
+                        }
+                    }
+                }
                 Err(err) => {
                     tracing::warn!(chat = %chat_id, error = %err, "segment finish failed");
                 }
@@ -7783,26 +7896,28 @@ async fn drive_run(
             }
             let stopped_in_place =
                 *status == DoneStatus::Interrupted && stops_turn_in_place && !interrupted;
-            if stopped_in_place
-                && let Some((ledger, redeliver_on_stop, redeliver)) = lock(&inner.runs)
+            if let Some((ledger, in_place_stop_requested, redeliver_on_stop, redeliver)) =
+                lock(&inner.runs)
                     .get(&chat_id)
                     .filter(|h| h.run_id == run_id)
                     .map(|h| {
                         (
                             h.routed_steers.clone(),
+                            h.in_place_stop_requested.clone(),
                             h.redeliver_on_stop.clone(),
                             h.redeliver.clone(),
                         )
                     })
             {
-                let current_stops = inner.user_stop_count(&chat_id);
-                let user_stopped = current_stops > last_user_stops;
-                last_user_stops = current_stops;
-                if redeliver_on_stop.swap(false, std::sync::atomic::Ordering::AcqRel) {
-                    let cancelled: Vec<RoutedSteer> = lock(&ledger).drain(..).collect();
-                    lock(&redeliver).extend(cancelled);
-                } else if user_stopped {
-                    lock(&ledger).clear();
+                let user_stopped =
+                    in_place_stop_requested.swap(false, std::sync::atomic::Ordering::AcqRel);
+                if stopped_in_place {
+                    if redeliver_on_stop.swap(false, std::sync::atomic::Ordering::AcqRel) {
+                        let cancelled: Vec<RoutedSteer> = lock(&ledger).drain(..).collect();
+                        lock(&redeliver).extend(cancelled);
+                    } else if user_stopped {
+                        lock(&ledger).clear();
+                    }
                 }
             }
             let pending_steer = inner.has_pending_steers(&chat_id, &run_id);
