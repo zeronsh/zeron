@@ -1414,5 +1414,33 @@ describe("admin.zeron.sh MCP server + WorkOS OAuth 2.1", () => {
     const stateSetCookie = longAuthRes.headers.get("set-cookie") ?? "";
     expect(stateSetCookie.length).toBeGreaterThan(20);
     expect(stateSetCookie.length).toBeLessThan(1024);
+
+    // [f_8] Live WorkOS authorization MUST require email_verified === true for exact-email and @domain
+    // ADMIN_ACCESS rules while keeping user_ and org_ rules independent of email verification!
+    await workosControl("__users", {
+      id: "user_unverified_email",
+      email: "spoof@zeron.sh",
+      email_verified: false,
+      first_name: "Unverified",
+      last_name: "User"
+    });
+    const emailDomainEnv: Env = { ...prodEnv, ADMIN_ACCESS: "@zeron.sh, spoof@zeron.sh" };
+    const unverifiedRes = await verifyAdminAllowedLive(emailDomainEnv, {
+      userId: "user_unverified_email",
+      email: "spoof@zeron.sh",
+      orgIds: []
+    });
+    expect(unverifiedRes.allowed).toBe(false);
+    if (!unverifiedRes.allowed) {
+      expect(unverifiedRes.status).toBe(403);
+      expect(unverifiedRes.reason).toBe("forbidden");
+    }
+    const userIdRuleEnv: Env = { ...prodEnv, ADMIN_ACCESS: "user_unverified_email" };
+    const unverifiedByUserId = await verifyAdminAllowedLive(userIdRuleEnv, {
+      userId: "user_unverified_email",
+      email: "spoof@zeron.sh",
+      orgIds: []
+    });
+    expect(unverifiedByUserId.allowed).toBe(true);
   });
 });

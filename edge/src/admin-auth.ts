@@ -246,23 +246,38 @@ export const adminAccessUsesOrgs = (raw: string | undefined): boolean =>
   parseAdminAccess(raw).some((entry) => entry.startsWith("org_"));
 
 /** Evaluate whether a signed-in WorkOS identity is permitted by `ADMIN_ACCESS`.
- * Fail-closed when `ADMIN_ACCESS` is unset outside `AUTH_MODE=dev`. */
+ * Fail-closed when `ADMIN_ACCESS` is unset outside `AUTH_MODE=dev`.
+ * Exact-address and `@domain` rules require `emailVerified === true`; `user_` and `org_` rules
+ * remain independent of email verification. */
 export const isAdminAllowed = (
   env: Pick<Env, "ADMIN_ACCESS" | "AUTH_MODE">,
-  identity: { readonly userId: string; readonly email: string; readonly orgIds?: readonly string[] }
+  identity: {
+    readonly userId: string;
+    readonly email: string;
+    readonly emailVerified?: boolean;
+    readonly orgIds?: readonly string[];
+  }
 ): boolean => {
   const entries = parseAdminAccess(env.ADMIN_ACCESS);
   if (entries.length === 0) return env.AUTH_MODE === "dev";
   const emailLower = identity.email.trim().toLowerCase();
+  const emailVerified = identity.emailVerified === true;
   const orgs = new Set(identity.orgIds ?? []);
   for (const entry of entries) {
     if (entry === "*") return true;
     if (entry.startsWith("user_") && entry === identity.userId) return true;
     if (entry.startsWith("org_") && orgs.has(entry)) return true;
-    if (entry.startsWith("@") && emailLower.endsWith(entry.toLowerCase()) && emailLower.length > entry.length) {
+    if (
+      emailVerified &&
+      entry.startsWith("@") &&
+      emailLower.endsWith(entry.toLowerCase()) &&
+      emailLower.length > entry.length
+    ) {
       return true;
     }
-    if (entry.includes("@") && !entry.startsWith("@") && entry.toLowerCase() === emailLower) return true;
+    if (emailVerified && entry.includes("@") && !entry.startsWith("@") && entry.toLowerCase() === emailLower) {
+      return true;
+    }
   }
   return false;
 };
@@ -293,10 +308,12 @@ export const verifyAdminAllowedLive = async (
 > => {
   if (env.WORKOS_API_KEY) {
     let liveEmail: string;
+    let liveEmailVerified: boolean;
     let liveName: string | null;
     try {
       const profile = await getUser(env.WORKOS_API_KEY, identity.userId);
       liveEmail = profile.email;
+      liveEmailVerified = profile.email_verified === true;
       liveName = [profile.first_name, profile.last_name].filter(Boolean).join(" ").trim() || null;
     } catch (e) {
       if (e instanceof WorkOsAuthFailed && e.status === 404) {
@@ -305,7 +322,14 @@ export const verifyAdminAllowedLive = async (
       return { allowed: false, status: 503, reason: "upstream_unavailable" };
     }
 
-    if (isAdminAllowed(env, { userId: identity.userId, email: liveEmail, orgIds: [] })) {
+    if (
+      isAdminAllowed(env, {
+        userId: identity.userId,
+        email: liveEmail,
+        emailVerified: liveEmailVerified,
+        orgIds: []
+      })
+    ) {
       return { allowed: true, email: liveEmail, name: liveName, orgIds: identity.orgIds ?? [] };
     }
     if (!adminAccessUsesOrgs(env.ADMIN_ACCESS)) {
@@ -314,7 +338,14 @@ export const verifyAdminAllowedLive = async (
     try {
       const orgs = await listOrgs(env.WORKOS_API_KEY, identity.userId);
       const liveOrgIds = orgs.map((o) => o.organizationId);
-      if (isAdminAllowed(env, { userId: identity.userId, email: liveEmail, orgIds: liveOrgIds })) {
+      if (
+        isAdminAllowed(env, {
+          userId: identity.userId,
+          email: liveEmail,
+          emailVerified: liveEmailVerified,
+          orgIds: liveOrgIds
+        })
+      ) {
         return { allowed: true, email: liveEmail, name: liveName, orgIds: liveOrgIds };
       }
       return { allowed: false, status: 403, reason: "forbidden" };
@@ -328,7 +359,7 @@ export const verifyAdminAllowedLive = async (
     return { allowed: false, status: 503, reason: "upstream_unavailable" };
   }
 
-  return isAdminAllowed(env, identity)
+  return isAdminAllowed(env, { ...identity, emailVerified: true })
     ? { allowed: true, email: identity.email, name: identity.name ?? null, orgIds: identity.orgIds ?? [] }
     : { allowed: false, status: 403, reason: "forbidden" };
 };
@@ -632,7 +663,7 @@ export const handleAdminAuthRoute = async (
       const userId = url.searchParams.get("userId")?.trim() || "user_dev_admin";
       const orgId = url.searchParams.get("orgId")?.trim();
       const orgIds = orgId ? [orgId] : [];
-      if (!isAdminAllowed(env, { userId, email, orgIds })) {
+      if (!isAdminAllowed(env, { userId, email, emailVerified: true, orgIds })) {
         return errorPage(
           "Access denied",
           "Your dev account is not listed in ADMIN_ACCESS.",
@@ -794,6 +825,7 @@ export const handleAdminAuthRoute = async (
     const identity = {
       userId: exchanged.user.id,
       email: exchanged.user.email,
+      emailVerified: exchanged.user.emailVerified,
       orgIds
     };
     if (!isAdminAllowed(env, identity)) {

@@ -929,17 +929,53 @@ export const refreshStoredChatGptToken = async (
         (typeof body?.error === "string" && body.error) ||
         `OpenAI token refresh failed (HTTP ${resp.status})`;
       const permanent = resp.status === 400 || resp.status === 401;
-      await env.ERRORS_DB.prepare(
-        `UPDATE admin_connections
-         SET status = ?1, last_error = ?2, updated_at = ?3
-         WHERE id = ?4 AND status = 'connected' AND updated_at = ?5
-           AND EXISTS (
-             SELECT 1 FROM admin_refresh_locks
-             WHERE connection_id = ?4 AND owner_id = ?6 AND expires_at > ?7
-           )`
-      )
-        .bind(permanent ? "needs_reconnect" : "error", errMsg, nextUpdatedAt, row.id, row.updated_at, ownerId, commitNow)
-        .run();
+      if (permanent) {
+        await env.ERRORS_DB.prepare(
+          `UPDATE admin_connections
+           SET status = 'needs_reconnect', last_error = ?1, updated_at = ?2
+           WHERE id = ?3 AND status = 'connected' AND updated_at = ?4
+             AND EXISTS (
+               SELECT 1 FROM admin_refresh_locks
+               WHERE connection_id = ?3 AND owner_id = ?5 AND expires_at > ?6
+             )`
+        )
+          .bind(errMsg, nextUpdatedAt, row.id, row.updated_at, ownerId, commitNow)
+          .run();
+      } else {
+        // Temporary provider failure (429 / 5xx / transient malformed body): keep the connection
+        // in `connected` so future refreshes can recover automatically once the provider heals,
+        // while recording the error and placing the pool entry into cooldown so other accounts take over.
+        await ensurePoolStatsTable(env);
+        const retryAfterSec = Number(resp.headers.get("retry-after") ?? "");
+        const cooldownMs =
+          Number.isFinite(retryAfterSec) && retryAfterSec > 0
+            ? Math.min(Math.max(retryAfterSec * 1000, 15_000), 5 * 60_000)
+            : resp.status === 429
+              ? 60_000
+              : 30_000;
+        const cooldownUntil = commitNow + cooldownMs;
+        await env.ERRORS_DB.batch([
+          env.ERRORS_DB.prepare(
+            `UPDATE admin_connections
+             SET last_error = ?1, updated_at = ?2
+             WHERE id = ?3 AND status = 'connected' AND updated_at = ?4
+               AND EXISTS (
+                 SELECT 1 FROM admin_refresh_locks
+                 WHERE connection_id = ?3 AND owner_id = ?5 AND expires_at > ?6
+               )`
+          ).bind(errMsg.slice(0, 320), nextUpdatedAt, row.id, row.updated_at, ownerId, commitNow),
+          env.ERRORS_DB.prepare(
+            `INSERT INTO admin_chatgpt_pool_stats
+               (connection_id, owner_user_id, owner_email, auth_method, enabled, last_used_at, use_count, error_count, rate_limited_until, last_status_code, updated_at)
+             VALUES (?1, '', NULL, ?2, 1, ?3, 0, 1, ?4, ?5, ?3)
+             ON CONFLICT(connection_id) DO UPDATE SET
+               error_count = admin_chatgpt_pool_stats.error_count + 1,
+               rate_limited_until = MAX(admin_chatgpt_pool_stats.rate_limited_until, excluded.rate_limited_until),
+               last_status_code = excluded.last_status_code,
+               updated_at = excluded.updated_at`
+          ).bind(row.id, normalizeAuthMethod(current.authMethod), commitNow, cooldownUntil, resp.status || 503)
+        ]);
+      }
       return { ok: false, error: errMsg };
     }
 

@@ -32,12 +32,12 @@ import {
   type ResolvedLlmCredential
 } from "./admin-chatgpt";
 import {
+  comparePullRequestFilesChecked,
   fetchRepoFileContent,
   fetchSinglePullRequest,
   findGitHubPullReviewByMarker,
   getBotTokenForRepo,
   listCommitChecks,
-  listPullRequestFilesChecked,
   listRepoDirectory,
   resolveGitHubBotIdentity,
   sanitizeRepoRelativePath,
@@ -87,7 +87,7 @@ import {
   type SpecialistKind,
   type VerifyVerdictInput
 } from "./pr-review-grade";
-import { computePrRebaseSignature, type CommitPatchFingerprint } from "./pr-review-rebase";
+import { computeCompareRebaseSignature, type CommitPatchFingerprint } from "./pr-review-rebase";
 
 export interface ReviewStepEntry {
   readonly ts: number;
@@ -1052,6 +1052,8 @@ export class PrReviewer extends DurableObject<Env> {
   private verifiedSandboxIdInMemory: string | null = null;
   private terminalD1FlushPromise: Promise<boolean> | null = null;
   private verifiedEgressSandboxIdInMemory: string | null = null;
+  private cleanupInFlight: Promise<void> | null = null;
+  private readonly confirmedDeletedSandboxes = new Set<string>();
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -1255,9 +1257,14 @@ export class PrReviewer extends DurableObject<Env> {
     checkpoint?: ReviewCheckpoint | null
   ): PendingSandboxCleanupEntry[] {
     const pending = this.loadPendingCleanup();
-    const byId = new Map<string, PendingSandboxCleanupEntry>(pending.entries.map((e) => [e.sandboxId, e]));
+    const byId = new Map<string, PendingSandboxCleanupEntry>();
+    for (const e of pending.entries) {
+      if (!this.confirmedDeletedSandboxes.has(e.sandboxId)) {
+        byId.set(e.sandboxId, e);
+      }
+    }
     const addCandidate = (id: string | null | undefined, role: "pr_exec" | "egress") => {
-      if (id && !byId.has(id)) {
+      if (id && !this.confirmedDeletedSandboxes.has(id) && !byId.has(id)) {
         byId.set(id, { sandboxId: id, role, createdAt: Date.now() });
       }
     };
@@ -1267,7 +1274,7 @@ export class PrReviewer extends DurableObject<Env> {
       addCandidate(state.boatSandboxId, "pr_exec");
     }
     const targets = Array.from(byId.values());
-    if (targets.length > 0) {
+    if (targets.length > 0 || targets.length !== pending.entries.length) {
       this.savePendingCleanup({ entries: targets, attempts: pending.attempts });
     }
     return targets;
@@ -1278,95 +1285,122 @@ export class PrReviewer extends DurableObject<Env> {
     checkpoint?: ReviewCheckpoint | null,
     reasonLabel = "ephemeral"
   ): Promise<void> {
-    // Persist discovered targets BEFORE checking BOAT_API_KEY or invoking Boat delete so a
-    // temporarily missing credential or API failure never discards sandbox IDs after checkpoint clear.
-    const targets = this.persistPendingCleanupTargets(state, checkpoint);
-    if (targets.length === 0) return;
+    // Persist discovered targets SYNCHRONOUSLY before awaiting any in-flight cleanup or checking
+    // credentials so newly registered sandbox IDs are never lost across concurrent cleanup calls.
+    this.persistPendingCleanupTargets(state, checkpoint);
 
-    if (!this.env.BOAT_API_KEY) {
-      return;
+    // Serialize cleanup attempts per reviewer DO so overlapping alarm, status poll, and cancel
+    // handlers share one single-flight pass and a late failure can NEVER requeue a confirmed-deleted VM.
+    while (this.cleanupInFlight) {
+      await this.cleanupInFlight;
     }
 
-    const provider = new BoatProvider({
-      apiKey: this.env.BOAT_API_KEY,
-      base: this.env.BOAT_API_BASE
-    });
-    const deletedIds = new Set<string>();
-    const failedTargets = new Map<string, PendingSandboxCleanupEntry>();
-    let checkpointChanged = false;
+    const runCleanup = async (): Promise<void> => {
+      const targets = this.persistPendingCleanupTargets(state, checkpoint);
+      if (targets.length === 0) {
+        if (state.boatVmStatus === "cleanup_pending") {
+          state.boatVmStatus = "cleaned";
+        }
+        return;
+      }
 
-    for (const entry of targets) {
-      try {
-        await provider.delete(entry.sandboxId);
-      } catch (err) {
-        if (!isBoatAlreadyDeletedError(err)) {
-          console.error(
-            `PrReviewer Boat VM (${entry.role}) cleanup failed:`,
-            err instanceof Error ? err.message : String(err)
-          );
-          failedTargets.set(entry.sandboxId, entry);
+      if (!this.env.BOAT_API_KEY) {
+        return;
+      }
+
+      const provider = new BoatProvider({
+        apiKey: this.env.BOAT_API_KEY,
+        base: this.env.BOAT_API_BASE
+      });
+      const deletedIds = new Set<string>();
+      const failedTargets = new Map<string, PendingSandboxCleanupEntry>();
+      let checkpointChanged = false;
+
+      for (const entry of targets) {
+        if (this.confirmedDeletedSandboxes.has(entry.sandboxId)) {
+          deletedIds.add(entry.sandboxId);
           continue;
+        }
+        try {
+          await provider.delete(entry.sandboxId);
+        } catch (err) {
+          if (!isBoatAlreadyDeletedError(err)) {
+            console.error(
+              `PrReviewer Boat VM (${entry.role}) cleanup failed:`,
+              err instanceof Error ? err.message : String(err)
+            );
+            failedTargets.set(entry.sandboxId, entry);
+            continue;
+          }
+        }
+
+        deletedIds.add(entry.sandboxId);
+        this.confirmedDeletedSandboxes.add(entry.sandboxId);
+        if (checkpoint && checkpoint.activeSandboxId === entry.sandboxId) {
+          checkpoint.activeSandboxId = null;
+          checkpoint.boatCheckedOut = false;
+          checkpointChanged = true;
+        }
+        if (checkpoint && checkpoint.egressSandboxId === entry.sandboxId) {
+          checkpoint.egressSandboxId = null;
+          checkpointChanged = true;
+        }
+        if (this.verifiedSandboxIdInMemory === entry.sandboxId) {
+          this.verifiedSandboxIdInMemory = null;
+        }
+        if (this.verifiedEgressSandboxIdInMemory === entry.sandboxId) {
+          this.verifiedEgressSandboxIdInMemory = null;
+        }
+        if (
+          entry.role === "pr_exec" &&
+          (checkpoint?.boatUsedByAgent || state.boatSandboxId === entry.sandboxId) &&
+          state.boatVmStatus !== "cleaned"
+        ) {
+          state.boatVmStatus = "cleaned";
+          state.steps.push({
+            ts: Date.now(),
+            stage: "cleanup",
+            message: `Tore down ${reasonLabel} Boat.dev VM (${entry.sandboxId})`
+          });
+          if (state.steps.length > 80) state.steps = state.steps.slice(-80);
         }
       }
 
-      deletedIds.add(entry.sandboxId);
-      if (checkpoint && checkpoint.activeSandboxId === entry.sandboxId) {
-        checkpoint.activeSandboxId = null;
-        checkpoint.boatCheckedOut = false;
-        checkpointChanged = true;
+      if (checkpoint && checkpointChanged) {
+        this.saveCheckpoint(checkpoint);
       }
-      if (checkpoint && checkpoint.egressSandboxId === entry.sandboxId) {
-        checkpoint.egressSandboxId = null;
-        checkpointChanged = true;
+      // Reload the durable queue AFTER awaiting Boat deletions: keep newly registered IDs, drop
+      // confirmed-deleted IDs, and NEVER restore an ID already removed by a confirmed deletion.
+      const latestPending = this.loadPendingCleanup();
+      const mergedById = new Map<string, PendingSandboxCleanupEntry>();
+      for (const entry of latestPending.entries) {
+        if (!deletedIds.has(entry.sandboxId) && !this.confirmedDeletedSandboxes.has(entry.sandboxId)) {
+          mergedById.set(entry.sandboxId, entry);
+        }
       }
-      if (this.verifiedSandboxIdInMemory === entry.sandboxId) {
-        this.verifiedSandboxIdInMemory = null;
+      for (const [id, entry] of failedTargets) {
+        if (!deletedIds.has(id) && !this.confirmedDeletedSandboxes.has(id) && !mergedById.has(id)) {
+          mergedById.set(id, entry);
+        }
       }
-      if (this.verifiedEgressSandboxIdInMemory === entry.sandboxId) {
-        this.verifiedEgressSandboxIdInMemory = null;
-      }
-      if (
-        entry.role === "pr_exec" &&
-        (checkpoint?.boatUsedByAgent || state.boatSandboxId === entry.sandboxId) &&
-        state.boatVmStatus !== "cleaned"
-      ) {
+      const mergedEntries = Array.from(mergedById.values());
+      this.savePendingCleanup({ entries: mergedEntries, attempts: latestPending.attempts });
+      // Keep boatVmStatus in sync with pending terminal cleanup so D1 status reads know whether
+      // to consult the Durable Object for status-driven cleanup recovery.
+      if (mergedEntries.length > 0 && state.status !== "running" && state.status !== "queued") {
+        state.boatVmStatus = "cleanup_pending";
+      } else if (mergedEntries.length === 0 && state.boatVmStatus === "cleanup_pending") {
         state.boatVmStatus = "cleaned";
-        state.steps.push({
-          ts: Date.now(),
-          stage: "cleanup",
-          message: `Tore down ${reasonLabel} Boat.dev VM (${entry.sandboxId})`
-        });
-        if (state.steps.length > 80) state.steps = state.steps.slice(-80);
       }
-    }
+    };
 
-    if (checkpoint && checkpointChanged) {
-      this.saveCheckpoint(checkpoint);
-    }
-    // Reload the durable queue AFTER awaiting Boat deletions and remove ONLY IDs this call
-    // confirmed deleted or already absent so sandboxes registered concurrently during the await
-    // are never clobbered from the retry queue.
-    const latestPending = this.loadPendingCleanup();
-    const mergedById = new Map<string, PendingSandboxCleanupEntry>();
-    for (const entry of latestPending.entries) {
-      if (!deletedIds.has(entry.sandboxId)) {
-        mergedById.set(entry.sandboxId, entry);
+    const p = runCleanup().finally(() => {
+      if (this.cleanupInFlight === p) {
+        this.cleanupInFlight = null;
       }
-    }
-    for (const [id, entry] of failedTargets) {
-      if (!mergedById.has(id)) {
-        mergedById.set(id, entry);
-      }
-    }
-    const mergedEntries = Array.from(mergedById.values());
-    this.savePendingCleanup({ entries: mergedEntries, attempts: latestPending.attempts });
-    // Keep boatVmStatus in sync with pending terminal cleanup so D1 status reads know whether
-    // to consult the Durable Object for status-driven cleanup recovery.
-    if (mergedEntries.length > 0 && state.status !== "running" && state.status !== "queued") {
-      state.boatVmStatus = "cleanup_pending";
-    } else if (mergedEntries.length === 0 && state.boatVmStatus === "cleanup_pending") {
-      state.boatVmStatus = "cleaned";
-    }
+    });
+    this.cleanupInFlight = p;
+    await p;
   }
 
   private async markFailed(
@@ -1940,10 +1974,15 @@ export class PrReviewer extends DurableObject<Env> {
     }
 
     if (url.pathname === "/cancel" && request.method === "POST") {
+      const now = Date.now();
       const state = this.loadState();
-      if (!state) return json({ error: "not_found" }, 404);
+      if (!state) {
+        // Persist an authoritative pre-start cancellation tombstone synchronously so a racing
+        // `/start` request can NEVER initialize or execute a review canceled while queued.
+        this.writeSqlJson("pre_start_canceled", { canceledAt: now }, now);
+        return json({ ok: true, status: "canceled", preStart: true });
+      }
       if (state.status === "running" || state.status === "queued") {
-        const now = Date.now();
         const cp = this.loadCheckpoint();
         state.canceled = true;
         state.status = "canceled";
@@ -1975,12 +2014,75 @@ export class PrReviewer extends DurableObject<Env> {
       }
       const existing = this.loadState();
       if (existing) {
+        if (existing.status === "canceled") {
+          return json({ ok: true, state: existing });
+        }
         const reconciled = await this.reconcileInterruptedIfNeeded(existing);
-        if (reconciled.status === "running" || reconciled.status === "completed") {
+        if (
+          reconciled.status === "running" ||
+          reconciled.status === "completed" ||
+          reconciled.status === "canceled"
+        ) {
           return json({ ok: true, state: reconciled });
         }
       }
       const now = Date.now();
+      const preStartCanceled = this.readSqlJson<{ canceledAt?: number }>("pre_start_canceled");
+      if (preStartCanceled) {
+        const canceledAt = preStartCanceled.canceledAt ?? now;
+        const canceledState: ReviewRuntimeState = {
+          reviewId: payload.reviewId,
+          repo: payload.repo,
+          prNumber: payload.prNumber,
+          headSha: "",
+          baseSha: "",
+          status: "canceled",
+          stage: "canceled",
+          mode: payload.mode,
+          focus: payload.focus ?? null,
+          model: payload.model,
+          provider: "chatgpt",
+          riskTier: null,
+          specialists: [],
+          coverage: null,
+          diffPatchId: null,
+          commitPatchIds: [],
+          carriedFromReviewId: null,
+          carriedFromHeadSha: null,
+          useBoatVm: payload.useBoatVm,
+          boatSandboxId: null,
+          boatVmStatus: "unused",
+          boatLogs: [],
+          summary: null,
+          prImpact: null,
+          score: null,
+          grade: null,
+          penalty: null,
+          findings: [],
+          droppedFindings: [],
+          resolved: [],
+          steps: [
+            { ts: now, stage: "queued", message: `Review queued by ${payload.triggeredByEmail}` },
+            { ts: canceledAt, stage: "canceled", message: "Review canceled before execution started." }
+          ],
+          usage: emptyReviewUsage(),
+          errorMessage: null,
+          postedToGithubAt: null,
+          postedReviewId: null,
+          postedBy: null,
+          startedAt: now,
+          completedAt: canceledAt,
+          lastHeartbeatAt: now,
+          canceled: true
+        };
+        this.runtime = canceledState;
+        this.writeSqlJson("current", canceledState, now);
+        if (this.env.ERRORS_DB) {
+          this.markTerminalD1Dirty();
+          await this.flushPendingTerminalD1();
+        }
+        return json({ ok: true, state: canceledState });
+      }
       const initial: ReviewRuntimeState = {
         reviewId: payload.reviewId,
         repo: payload.repo,
@@ -2177,7 +2279,13 @@ export class PrReviewer extends DurableObject<Env> {
       this.checkCanceled(state);
 
       const [filesRes, fetchedAgentsMd, fetchedPriorReview] = await Promise.all([
-        listPullRequestFilesChecked(botTok.token, payload.repo, payload.prNumber, 10, candidatePr.changedFiles),
+        comparePullRequestFilesChecked(
+          botTok.token,
+          payload.repo,
+          candidatePr.baseSha,
+          candidatePr.headSha,
+          candidatePr.changedFiles
+        ),
         candidatePr.baseSha
           ? fetchRepoFileContent(botTok.token, payload.repo, "AGENTS.md", candidatePr.baseSha).then(
               (v) => v ?? fetchRepoFileContent(botTok.token, payload.repo, "CLAUDE.md", candidatePr.baseSha)
@@ -2196,7 +2304,7 @@ export class PrReviewer extends DurableObject<Env> {
       ]);
       this.checkCanceled(state);
       if (!filesRes.ok) {
-        // Check whether the file count mismatch was caused by a concurrent push before failing.
+        // Check whether the pinned compare failure/count mismatch was caused by a concurrent push before failing.
         const probePr = await fetchSinglePullRequest(botTok.token, payload.repo, payload.prNumber);
         if (
           probePr.ok &&
@@ -2214,16 +2322,11 @@ export class PrReviewer extends DurableObject<Env> {
       }
       const fetchedFiles = filesRes.files;
 
-      const candidateRebaseSig = await computePrRebaseSignature(
+      const candidateRebaseSig = await computeCompareRebaseSignature(
         botTok.token,
         payload.repo,
-        payload.prNumber,
-        fetchedFiles,
-        {
-          expectedHeadSha: candidatePr.headSha,
-          baseSha: candidatePr.baseSha,
-          expectedFileCount: candidatePr.changedFiles
-        }
+        candidatePr.baseSha,
+        candidatePr.headSha
       ).catch(() => ({ diffPatchId: null, commitPatchIds: [] as CommitPatchFingerprint[] }));
       this.checkCanceled(state);
 

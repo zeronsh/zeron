@@ -30,6 +30,7 @@ interface Invitation {
 interface User {
   id: string;
   email: string;
+  email_verified: boolean;
   first_name: string | null;
   last_name: string | null;
   profile_picture_url: string | null;
@@ -99,6 +100,7 @@ export const createWorkOsFake = () => {
       const user: User = {
         id: body.id as string,
         email: body.email as string,
+        email_verified: (body.email_verified as unknown) !== false,
         first_name: (body.first_name as string | undefined) ?? null,
         last_name: (body.last_name as string | undefined) ?? null,
         profile_picture_url: (body.profile_picture_url as string | undefined) ?? null,

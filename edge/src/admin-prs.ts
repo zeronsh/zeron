@@ -408,11 +408,13 @@ const CARRY_CLAIM_STALE_MS = 60_000;
 class CarryRevisionAbortError extends Error {
   readonly stepMessage: string;
   readonly stepDetail?: string;
-  constructor(message: string, detail?: string) {
+  readonly retryable: boolean;
+  constructor(message: string, detail?: string, retryable = false) {
     super(message);
     this.name = "CarryRevisionAbortError";
     this.stepMessage = message;
     this.stepDetail = detail;
+    this.retryable = retryable;
   }
 }
 
@@ -801,38 +803,46 @@ export const syncPullRequestsService = async (
     }
 
     if (options.prNumber) {
-      const priorPrSnap = await env.ERRORS_DB.prepare(
-        `SELECT synced_at FROM admin_pull_requests WHERE repo = ? AND pr_number = ?`
-      )
-        .bind(repo, options.prNumber)
-        .first<{ synced_at: number }>();
-      const expectedSyncedAt = priorPrSnap ? priorPrSnap.synced_at : null;
+      const MAX_SINGLE_PR_SYNC_CAS_RETRIES = 3;
+      let savedPr: GitHubPrSummary | null = null;
+      let fetchFailedError: string | null = null;
 
-      const [single, commentSnapshot] = await Promise.all([
-        fetchSinglePullRequest(bot.token, repo, options.prNumber),
-        listPullRequestCommentsChecked(bot.token, repo, options.prNumber)
-      ]);
-      if (!single.ok) {
-        errors.push({ repo, error: single.error });
-        continue;
-      }
-      const upsertRes = await upsertSyncedPr(env.ERRORS_DB, repo, single.pr, nowMs, { expectedSyncedAt });
-      if (upsertRes.applied && upsertRes.syncedAt !== null) {
-        await applyPrCommentsSnapshotToD1(env.ERRORS_DB, repo, options.prNumber, commentSnapshot, upsertRes.syncedAt);
-      }
-      let carryHeadSha = single.pr.headSha;
-      let carryBaseSha = single.pr.baseSha;
-      if (!upsertRes.applied) {
-        const winner = await env.ERRORS_DB.prepare(
-          `SELECT head_sha, base_sha FROM admin_pull_requests WHERE repo = ? AND pr_number = ?`
+      for (let attempt = 0; attempt < MAX_SINGLE_PR_SYNC_CAS_RETRIES; attempt++) {
+        const priorPrSnap = await env.ERRORS_DB.prepare(
+          `SELECT synced_at FROM admin_pull_requests WHERE repo = ? AND pr_number = ?`
         )
           .bind(repo, options.prNumber)
-          .first<{ head_sha: string; base_sha: string }>();
-        if (winner) {
-          carryHeadSha = winner.head_sha;
-          carryBaseSha = winner.base_sha;
+          .first<{ synced_at: number }>();
+        const expectedSyncedAt = priorPrSnap ? priorPrSnap.synced_at : null;
+
+        const [single, commentSnapshot] = await Promise.all([
+          fetchSinglePullRequest(bot.token, repo, options.prNumber),
+          listPullRequestCommentsChecked(bot.token, repo, options.prNumber)
+        ]);
+        if (!single.ok) {
+          fetchFailedError = single.error;
+          break;
+        }
+        const upsertRes = await upsertSyncedPr(env.ERRORS_DB, repo, single.pr, nowMs, { expectedSyncedAt });
+        if (upsertRes.applied) {
+          if (upsertRes.syncedAt !== null) {
+            await applyPrCommentsSnapshotToD1(env.ERRORS_DB, repo, options.prNumber, commentSnapshot, upsertRes.syncedAt);
+          }
+          savedPr = single.pr;
+          break;
         }
       }
+
+      if (!savedPr) {
+        errors.push({
+          repo,
+          error:
+            fetchFailedError ??
+            `PR ${repo}#${options.prNumber} snapshot write conflicted with concurrent updates after ${MAX_SINGLE_PR_SYNC_CAS_RETRIES} attempts.`
+        });
+        continue;
+      }
+
       const carried = await tryCarryReviewAcrossRebaseService(
         env,
         { via: "token", userId: "system:rebase-carry", email: "rebase-carry@zeron.sh", name: "Rebase Carry" },
@@ -840,8 +850,8 @@ export const syncPullRequestsService = async (
         {
           repo,
           prNumber: options.prNumber,
-          headSha: carryHeadSha,
-          baseSha: carryBaseSha,
+          headSha: savedPr.headSha,
+          baseSha: savedPr.baseSha,
           requestedMode: settings.reviewDepth
         },
         nowMs
@@ -1843,7 +1853,8 @@ export const tryCarryReviewAcrossRebaseService = async (
           if (!livePr.ok) {
             throw new CarryRevisionAbortError(
               "Skipped GitHub auto-post: unable to verify current PR revision",
-              livePr.error
+              livePr.error,
+              true
             );
           }
           if (
@@ -1852,7 +1863,8 @@ export const tryCarryReviewAcrossRebaseService = async (
           ) {
             throw new CarryRevisionAbortError(
               `Skipped GitHub auto-post: PR revision moved during rebase carry (${currentHeadSha.slice(0, 8)} → ${livePr.pr.headSha.slice(0, 8)})`,
-              `Verified ${currentBaseSha.slice(0, 8)}..${currentHeadSha.slice(0, 8)}; current PR is ${livePr.pr.baseSha.slice(0, 8)}..${livePr.pr.headSha.slice(0, 8)}.`
+              `Verified ${currentBaseSha.slice(0, 8)}..${currentHeadSha.slice(0, 8)}; current PR is ${livePr.pr.baseSha.slice(0, 8)}..${livePr.pr.headSha.slice(0, 8)}.`,
+              false
             );
           }
         };
@@ -1875,6 +1887,7 @@ export const tryCarryReviewAcrossRebaseService = async (
         })}\n${reviewMarker}`;
         const hasVerifiedP0 = carriedFindings.some((f) => f.severity === "P0" && f.verified);
 
+        let dispatchAttempted = false;
         try {
           await verifyCarryRevision();
           // Atomically transition from claim -> posting fenced by our ownerToken so a superseded
@@ -1914,7 +1927,8 @@ export const tryCarryReviewAcrossRebaseService = async (
             if (!liveClaim || liveClaim.status !== "running" || liveClaim.stage !== postingStage) {
               throw new CarryRevisionAbortError(
                 "Skipped GitHub auto-post: rebase carry was canceled or superseded before dispatch",
-                `Current carry row state is ${liveClaim ? `${liveClaim.status}/${liveClaim.stage}` : "missing"}.`
+                `Current carry row state is ${liveClaim ? `${liveClaim.status}/${liveClaim.stage}` : "missing"}.`,
+                false
               );
             }
           };
@@ -1924,8 +1938,11 @@ export const tryCarryReviewAcrossRebaseService = async (
             body: md,
             event: hasVerifiedP0 ? "REQUEST_CHANGES" : "COMMENT",
             requireCommitPin: true,
-            beforeDispatch: async () => {
+            beforeDispatch: async (attempt) => {
               await verifyCarryDispatchAuthorized();
+              if (attempt === "initial") {
+                dispatchAttempted = true;
+              }
             }
           });
           if (posted.ok) {
@@ -2004,6 +2021,25 @@ export const tryCarryReviewAcrossRebaseService = async (
               message: err.stepMessage,
               ...(err.stepDetail ? { detail: err.stepDetail } : {})
             });
+            // If a transient GitHub read error aborted BEFORE any initial POST was dispatched,
+            // leave the carry row in retryable `carry_claim_failed` instead of completing locally
+            // with an unsent review, so the next retry cleanly dispatches the requested GitHub post.
+            if (err.retryable && !dispatchAttempted) {
+              const reasonText = err.stepDetail ? `${err.stepMessage}: ${err.stepDetail}` : err.stepMessage;
+              await env.ERRORS_DB.prepare(
+                `UPDATE admin_pr_reviews
+                 SET status = 'failed',
+                     stage = 'carry_claim_failed',
+                     steps_json = ?,
+                     error_message = ?,
+                     completed_at = ?
+                 WHERE id = ? AND status = 'running' AND stage IN (?, ?)`
+              )
+                .bind(JSON.stringify(steps), reasonText, nowMs, reviewId, claimStage, postingStage)
+                .run()
+                .catch(() => undefined);
+              return { carried: false, reason: reasonText };
+            }
           } else {
             throw err;
           }
@@ -2573,31 +2609,38 @@ export const postPrCommentService = async (
   if (!result.ok) return { ok: false, status: 502, error: result.error };
 
   const id = `gh_${kind}_${result.id}`;
-  await env.ERRORS_DB.batch([
-    env.ERRORS_DB.prepare(
-      `INSERT INTO admin_pr_comments
-         (id, repo, pr_number, github_comment_id, kind, author_login, author_avatar, body, path, line, html_url, posted_via_admin, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
-       ON CONFLICT(id) DO UPDATE SET posted_via_admin = 1`
-    ).bind(
-      id,
-      options.repo,
-      options.prNumber,
-      result.id,
-      kind,
-      result.login,
-      result.avatarUrl,
-      text,
-      kind === "inline" ? options.path ?? null : null,
-      kind === "inline" ? options.line ?? null : null,
-      result.htmlUrl,
-      nowMs,
-      nowMs
-    ),
-    env.ERRORS_DB.prepare(
-      `UPDATE admin_pull_requests SET synced_at = MAX(synced_at + 1, ?) WHERE repo = ? AND pr_number = ?`
-    ).bind(nowMs, options.repo, options.prNumber)
-  ]);
+  try {
+    await env.ERRORS_DB.batch([
+      env.ERRORS_DB.prepare(
+        `INSERT INTO admin_pr_comments
+           (id, repo, pr_number, github_comment_id, kind, author_login, author_avatar, body, path, line, html_url, posted_via_admin, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET posted_via_admin = 1`
+      ).bind(
+        id,
+        options.repo,
+        options.prNumber,
+        result.id,
+        kind,
+        result.login,
+        result.avatarUrl,
+        text,
+        kind === "inline" ? options.path ?? null : null,
+        kind === "inline" ? options.line ?? null : null,
+        result.htmlUrl,
+        nowMs,
+        nowMs
+      ),
+      env.ERRORS_DB.prepare(
+        `UPDATE admin_pull_requests SET synced_at = MAX(synced_at + 1, ?) WHERE repo = ? AND pr_number = ?`
+      ).bind(nowMs, options.repo, options.prNumber)
+    ]);
+  } catch (err) {
+    console.error(
+      "postPrCommentService: failed to cache confirmed GitHub comment in D1",
+      err instanceof Error ? err.message : String(err)
+    );
+  }
 
   return {
     ok: true,
@@ -2638,7 +2681,14 @@ export const submitPrReviewService = async (
   },
   nowMs = Date.now()
 ): Promise<
-  | { readonly ok: true; readonly githubReviewId: number; readonly htmlUrl: string; readonly postedAs: string; readonly fallbackWithoutInline?: boolean }
+  | {
+      readonly ok: true;
+      readonly githubReviewId: number;
+      readonly htmlUrl: string;
+      readonly postedAs: string;
+      readonly fallbackWithoutInline?: boolean;
+      readonly cacheWarning?: string;
+    }
   | { readonly ok: false; readonly status: number; readonly error: string }
 > => {
   if (!env.ERRORS_DB) return { ok: false, status: 503, error: "ERRORS_DB is not configured." };
@@ -2796,14 +2846,24 @@ export const submitPrReviewService = async (
       ).bind(nowMs, String(submitted.id), tok.label, options.reviewId, options.repo, options.prNumber)
     );
   }
-  await env.ERRORS_DB.batch(reviewCacheStmts);
+  let cacheWriteFailed = false;
+  try {
+    await env.ERRORS_DB.batch(reviewCacheStmts);
+  } catch (err) {
+    cacheWriteFailed = true;
+    console.error(
+      "submitPrReviewService: failed to cache confirmed GitHub review in D1",
+      err instanceof Error ? err.message : String(err)
+    );
+  }
 
   return {
     ok: true,
     githubReviewId: submitted.id,
     htmlUrl: submitted.htmlUrl,
     postedAs: tok.label,
-    ...(submitted.fallbackWithoutInline ? { fallbackWithoutInline: true } : {})
+    ...(submitted.fallbackWithoutInline ? { fallbackWithoutInline: true } : {}),
+    ...(cacheWriteFailed ? { cacheWarning: "GitHub review posted, but local cache update failed; refresh PR to sync." } : {})
   };
 };
 
@@ -2811,6 +2871,13 @@ export const submitPrReviewService = async (
 
 const MAX_GITHUB_WEBHOOK_BODY_BYTES = 1024 * 1024; // 1 MiB
 const GITHUB_WEBHOOK_SIG_RE = /^sha256=[0-9a-f]{64}$/i;
+const GITHUB_WEBHOOK_DEDUP_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
+const GITHUB_WEBHOOK_PR_COOLDOWN_MS = 10_000; // 10 seconds per (repo, prNumber)
+
+const sha256HexBytes = async (rawBytes: Uint8Array): Promise<string> => {
+  const digest = await crypto.subtle.digest("SHA-256", rawBytes as BufferSource);
+  return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
+};
 
 const verifyGitHubWebhookSig = async (
   secret: string,
@@ -2830,6 +2897,35 @@ const verifyGitHubWebhookSig = async (
     .map((b) => b.toString(16).padStart(2, "0"))
     .join("");
   return constantTimeEqualStrings(`sha256=${hex}`, header.toLowerCase());
+};
+
+const tryAcquireWebhookWindow = async (
+  db: D1Database,
+  key: string,
+  ownerId: string,
+  nowMs: number,
+  ttlMs: number
+): Promise<boolean> => {
+  const res = await db
+    .prepare(
+      `INSERT INTO admin_refresh_locks (connection_id, owner_id, expires_at)
+       VALUES (?1, ?2, ?3)
+       ON CONFLICT(connection_id) DO UPDATE SET
+         owner_id = excluded.owner_id,
+         expires_at = excluded.expires_at
+       WHERE admin_refresh_locks.expires_at <= ?4`
+    )
+    .bind(key, ownerId, nowMs + ttlMs, nowMs)
+    .run();
+  return (res.meta?.changes ?? 0) === 1;
+};
+
+const releaseWebhookWindow = async (db: D1Database, key: string, ownerId: string): Promise<void> => {
+  await db
+    .prepare(`DELETE FROM admin_refresh_locks WHERE connection_id = ?1 AND owner_id = ?2`)
+    .bind(key, ownerId)
+    .run()
+    .catch(() => undefined);
 };
 
 export const handleGitHubWebhook = async (
@@ -2874,12 +2970,83 @@ export const handleGitHubWebhook = async (
     const settings = await loadAdminSettings(env);
     const isSynced = settings.syncedRepos.some((r) => r.toLowerCase() === fullName.toLowerCase());
     const pr = payload.pull_request as Record<string, unknown> | undefined;
-    if (isSynced && pr && typeof pr.number === "number") {
-      await syncPullRequestsService(
-        env,
-        { repos: [fullName], prNumber: pr.number, adminOrigin: url.origin },
-        nowMs
-      ).catch(() => undefined);
+    if (isSynced && pr && typeof pr.number === "number" && Number.isInteger(pr.number) && pr.number > 0) {
+      const ownerId = randomToken(16);
+      const bodyDigest = await sha256HexBytes(rawBytes);
+      const digestKey = `gh_wh_digest:${bodyDigest}`;
+      const rateKey = `gh_wh_pr:${fullName.toLowerCase()}:${pr.number}`;
+
+      // Opportunistically clean expired webhook dedup/cooldown entries.
+      await env.ERRORS_DB.prepare(
+        `DELETE FROM admin_refresh_locks WHERE connection_id LIKE 'gh_wh_%' AND expires_at <= ?1`
+      )
+        .bind(nowMs)
+        .run()
+        .catch(() => undefined);
+
+      // 1. Atomically deduplicate deliveries by authenticated body digest (never unsigned delivery ID alone).
+      let acquiredDigest = false;
+      try {
+        acquiredDigest = await tryAcquireWebhookWindow(
+          env.ERRORS_DB,
+          digestKey,
+          ownerId,
+          nowMs,
+          GITHUB_WEBHOOK_DEDUP_TTL_MS
+        );
+      } catch {
+        return json({ error: "webhook_dedup_unavailable", event }, 503);
+      }
+      if (!acquiredDigest) {
+        return json({ ok: true, event, deduplicated: true });
+      }
+
+      // 2. Enforce a per-PR sync cooldown so replayed old deliveries cannot continuously enqueue work
+      //    after dedup entries expire.
+      let acquiredRate = false;
+      try {
+        acquiredRate = await tryAcquireWebhookWindow(
+          env.ERRORS_DB,
+          rateKey,
+          ownerId,
+          nowMs,
+          GITHUB_WEBHOOK_PR_COOLDOWN_MS
+        );
+      } catch {
+        await releaseWebhookWindow(env.ERRORS_DB, digestKey, ownerId);
+        return json({ error: "webhook_rate_limit_unavailable", event }, 503);
+      }
+      if (!acquiredRate) {
+        await releaseWebhookWindow(env.ERRORS_DB, digestKey, ownerId);
+        return new Response(JSON.stringify({ error: "rate_limited", event }), {
+          status: 429,
+          headers: {
+            "content-type": "application/json; charset=utf-8",
+            "cache-control": "no-store",
+            "retry-after": String(Math.ceil(GITHUB_WEBHOOK_PR_COOLDOWN_MS / 1000))
+          }
+        });
+      }
+
+      try {
+        const syncResult = await syncPullRequestsService(
+          env,
+          { repos: [fullName], prNumber: pr.number, adminOrigin: url.origin },
+          nowMs
+        );
+        if (syncResult.errors.length > 0 || syncResult.syncedCount === 0) {
+          await releaseWebhookWindow(env.ERRORS_DB, digestKey, ownerId);
+          await releaseWebhookWindow(env.ERRORS_DB, rateKey, ownerId);
+          return json({ error: "sync_failed", event, errors: syncResult.errors }, 502);
+        }
+      } catch (err) {
+        await releaseWebhookWindow(env.ERRORS_DB, digestKey, ownerId);
+        await releaseWebhookWindow(env.ERRORS_DB, rateKey, ownerId);
+        return json(
+          { error: "sync_failed", event, message: err instanceof Error ? err.message : String(err) },
+          502
+        );
+      }
     }
   }
   return json({ ok: true, event });
@@ -3076,26 +3243,53 @@ export const handleAdminPrsApi = async (
       return json({ error: "not_found" }, 404);
     }
     let canceledViaDo = false;
+    let doPreStart = false;
     if (!reviewId.startsWith("rev_carry_")) {
       const stub = env.PR_REVIEWERS.get(env.PR_REVIEWERS.idFromName(`rev/${reviewId}`));
       const res = await stub.fetch("https://pr-reviewer.internal/cancel", { method: "POST" });
-      canceledViaDo = res.ok;
+      if (res.ok) {
+        canceledViaDo = true;
+        const body = (await res.json().catch(() => null)) as { preStart?: boolean } | null;
+        doPreStart = body?.preStart === true;
+      }
     }
-    if (!canceledViaDo) {
-      await env.ERRORS_DB.prepare(
-        `UPDATE admin_pr_reviews
-         SET status = 'canceled',
-             stage = CASE
-               WHEN stage LIKE 'carry_posting:%' OR stage = 'posting' OR stage = 'carry_posting_canceled'
-               THEN 'carry_posting_canceled'
-               ELSE 'canceled'
-             END,
-             completed_at = COALESCE(completed_at, ?)
-         WHERE id = ? AND repo = ? AND pr_number = ? AND status IN ('queued', 'running')`
-      )
-        .bind(nowMs, reviewId, ownedReview.repo, ownedReview.pr_number)
-        .run()
-        .catch(() => undefined);
+    if (!canceledViaDo || doPreStart) {
+      let cancelRes: D1Result;
+      try {
+        cancelRes = await env.ERRORS_DB.prepare(
+          `UPDATE admin_pr_reviews
+           SET status = 'canceled',
+               stage = CASE
+                 WHEN stage LIKE 'carry_posting:%' OR stage = 'posting' OR stage = 'carry_posting_canceled'
+                 THEN 'carry_posting_canceled'
+                 ELSE 'canceled'
+               END,
+               completed_at = COALESCE(completed_at, ?)
+           WHERE id = ? AND repo = ? AND pr_number = ? AND status IN ('queued', 'running')`
+        )
+          .bind(nowMs, reviewId, ownedReview.repo, ownedReview.pr_number)
+          .run();
+      } catch {
+        return json({ error: "cancel_failed", message: "Could not persist review cancellation." }, 503);
+      }
+      if ((cancelRes.meta?.changes ?? 0) === 0) {
+        const current = await env.ERRORS_DB.prepare(
+          `SELECT status FROM admin_pr_reviews WHERE id = ? AND repo = ? AND pr_number = ?`
+        )
+          .bind(reviewId, ownedReview.repo, ownedReview.pr_number)
+          .first<{ status: string }>()
+          .catch(() => null);
+        if (!current) {
+          return json({ error: "not_found" }, 404);
+        }
+        if (current.status === "queued" || current.status === "running") {
+          return json(
+            { error: "cancel_failed", message: "Review is still active; please retry cancellation." },
+            503
+          );
+        }
+        return json({ ok: true, status: current.status });
+      }
     }
     return json({ ok: true });
   }

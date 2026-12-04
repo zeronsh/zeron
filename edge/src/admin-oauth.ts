@@ -620,7 +620,7 @@ export const handleAdminOAuthRoute = async (
       const userId = url.searchParams.get("userId")?.trim() || "user_dev_admin";
       const orgId = url.searchParams.get("orgId")?.trim();
       const orgIds = orgId ? [orgId] : [];
-      if (!isAdminAllowed(env, { userId, email, orgIds })) {
+      if (!isAdminAllowed(env, { userId, email, emailVerified: true, orgIds })) {
         return mcpCallbackRedirect(
           redirectUri,
           {
@@ -1059,6 +1059,7 @@ export const handleAdminOAuthRoute = async (
       }
 
       let email = payload.email;
+      let emailVerified = env.AUTH_MODE === "dev" && !env.WORKOS_API_KEY;
       let name = payload.name;
       let orgIds = payload.orgIds;
 
@@ -1067,6 +1068,7 @@ export const handleAdminOAuthRoute = async (
         try {
           const profile = await getUser(env.WORKOS_API_KEY, payload.userId);
           email = profile.email;
+          emailVerified = profile.email_verified === true;
           name = [profile.first_name, profile.last_name].filter(Boolean).join(" ").trim() || null;
         } catch (e) {
           if (e instanceof WorkOsAuthFailed && e.status === 404) {
@@ -1083,9 +1085,11 @@ export const handleAdminOAuthRoute = async (
             return oauthError("temporarily_unavailable", "Could not verify WorkOS organization memberships.", 503);
           }
         }
+      } else if (env.AUTH_MODE !== "dev") {
+        return oauthError("temporarily_unavailable", "WorkOS verification is not configured.", 503);
       }
 
-      if (!isAdminAllowed(env, { userId: payload.userId, email, orgIds })) {
+      if (!isAdminAllowed(env, { userId: payload.userId, email, emailVerified, orgIds })) {
         await revokeRefreshFamily(env.ERRORS_DB, payload.familyId, nowMs, payload.clientId, payload.userId);
         return oauthError("invalid_grant", "Admin access has been revoked.");
       }

@@ -78,17 +78,23 @@ describe("admin WorkOS authorization (ADMIN_ACCESS)", () => {
     expect(isAdminAllowed({ AUTH_MODE: "dev" }, { userId: "user_1", email: "a@zeron.sh" })).toBe(true);
   });
 
-  it("matches by WorkOS user id, exact email, @domain, and org id", () => {
+  it("matches by WorkOS user id, exact email, @domain, and org id (requiring emailVerified for email/domain rules)", () => {
     const env = {
       AUTH_MODE: "workos",
       ADMIN_ACCESS: "user_founder, Alice@Example.com, @zeron.sh, org_staff"
     };
-    expect(isAdminAllowed(env, { userId: "user_founder", email: "other@gmail.com" })).toBe(true);
-    expect(isAdminAllowed(env, { userId: "user_2", email: "alice@example.com" })).toBe(true);
-    expect(isAdminAllowed(env, { userId: "user_3", email: "bob@ZERON.SH" })).toBe(true);
-    expect(isAdminAllowed(env, { userId: "user_4", email: "contractor@ext.io", orgIds: ["org_staff"] })).toBe(true);
-    expect(isAdminAllowed(env, { userId: "user_5", email: "evil@notzeron.sh", orgIds: ["org_other"] })).toBe(false);
-    expect(isAdminAllowed(env, { userId: "user_6", email: "@zeron.sh" })).toBe(false);
+    // user_ and org_ rules remain independent of emailVerified
+    expect(isAdminAllowed(env, { userId: "user_founder", email: "other@gmail.com", emailVerified: false })).toBe(true);
+    expect(
+      isAdminAllowed(env, { userId: "user_4", email: "contractor@ext.io", emailVerified: false, orgIds: ["org_staff"] })
+    ).toBe(true);
+    // Exact email and @domain rules REQUIRE emailVerified === true
+    expect(isAdminAllowed(env, { userId: "user_2", email: "alice@example.com", emailVerified: true })).toBe(true);
+    expect(isAdminAllowed(env, { userId: "user_3", email: "bob@ZERON.SH", emailVerified: true })).toBe(true);
+    expect(isAdminAllowed(env, { userId: "user_2", email: "alice@example.com", emailVerified: false })).toBe(false);
+    expect(isAdminAllowed(env, { userId: "user_3", email: "bob@ZERON.SH" })).toBe(false);
+    expect(isAdminAllowed(env, { userId: "user_5", email: "evil@notzeron.sh", emailVerified: true, orgIds: ["org_other"] })).toBe(false);
+    expect(isAdminAllowed(env, { userId: "user_6", email: "@zeron.sh", emailVerified: true })).toBe(false);
   });
 
   it("signs and verifies session cookies with tamper detection and domain separation", async () => {

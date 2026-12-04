@@ -5925,7 +5925,7 @@ describe("PR Review Dashboard, Settings, ChatGPT & GitHub Connections, PrReviewe
     const origCommentsFetch = globalThis.fetch;
     globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       const u = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
-      if (!injectedNewerCommentSync && u.includes("/repos/zeronsh/zeron/issues/42/comments")) {
+      if (u.includes("/repos/zeronsh/zeron/issues/42/comments")) {
         injectedNewerCommentSync = true;
         // Simulate a newer sync advancing synced_at on PR #42 while this older sync is still fetching GitHub!
         await env.ERRORS_DB.prepare(
@@ -7038,6 +7038,451 @@ describe("PR Review Dashboard, Settings, ChatGPT & GitHub Connections, PrReviewe
       customEnv
     );
     expect(oversizedWebhookRes.status).toBe(413);
+  });
+
+  it("hardening v10: retries single-PR sync CAS misses, keeps 503/429 ChatGPT refreshable, retries pre-dispatch carry aborts, fails loudly on carry cancel DB error, fences pre-start DO cancel, single-flights Boat cleanup, preserves confirmed review on cache failure, and deduplicates/fails webhooks", async () => {
+    const now = Date.now();
+    const customEnv: Env = {
+      ...(env as unknown as Env),
+      AUTH_MODE: "dev",
+      ADMIN_TOKEN: "test-admin-token",
+      ADMIN_SESSION_SECRET: "test-admin-session-secret",
+      GITHUB_WEBHOOK_SECRET: "whsec_test_v10_secret",
+      GITHUB_BOT_TOKEN: "ghs_bot_write_token",
+      BOAT_API_KEY: "boat_key_test"
+    };
+    const origDb = env.ERRORS_DB;
+    const actor = { userId: "u1", email: "alice@zeron.sh", name: "Alice", via: "token" as const };
+    const {
+      syncPullRequestsService,
+      tryCarryReviewAcrossRebaseService,
+      submitPrReviewService
+    } = await import("../../src/admin-prs");
+    const { sha256Base64Url } = await import("../../src/admin-crypto");
+
+    // [f_1] Single-PR sync MUST retry on CAS miss (and save newer revision) rather than dropping it!
+    await fetch("https://api.github.com/__reset", { method: "POST" });
+    await origDb.batch([
+      origDb.prepare("DELETE FROM admin_pull_requests WHERE repo = 'zeronsh/zeron' AND pr_number = 42"),
+      origDb
+        .prepare(
+          `INSERT INTO admin_pull_requests
+             (repo, pr_number, title, state, draft, author_login, head_ref, head_sha, base_ref, base_sha, additions, deletions, changed_files, html_url, created_at, updated_at, synced_at)
+           VALUES ('zeronsh/zeron', 42, 'Old title', 'open', 0, 'alice', 'feat/old', 'old0000000000000000000000000000000000000', 'main', 'base111111111111111111111111111111111111', 1, 0, 1, 'https://github.com/zeronsh/zeron/pull/42', ?, ?, ?)`
+        )
+        .bind(now - 5000, now - 5000, now - 1000)
+    ]);
+    let injectedCasBump = false;
+    const origCasFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const u = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (!injectedCasBump && (init?.method ?? "GET") === "GET" && u.endsWith("/repos/zeronsh/zeron/pulls/42")) {
+        injectedCasBump = true;
+        // Concurrent sync bumps synced_at with stale rev A right before our first CAS commit!
+        await origDb
+          .prepare(
+            "UPDATE admin_pull_requests SET head_sha = 'staleA0000000000000000000000000000000000', synced_at = ? WHERE repo = 'zeronsh/zeron' AND pr_number = 42"
+          )
+          .bind(now - 500)
+          .run();
+      }
+      return origCasFetch(input, init);
+    }) as typeof fetch;
+    let casRetrySyncRes: Awaited<ReturnType<typeof syncPullRequestsService>>;
+    try {
+      casRetrySyncRes = await syncPullRequestsService(
+        customEnv,
+        { repos: ["zeronsh/zeron"], prNumber: 42 },
+        now
+      );
+    } finally {
+      globalThis.fetch = origCasFetch;
+    }
+    expect(injectedCasBump).toBe(true);
+    expect(casRetrySyncRes.errors).toHaveLength(0);
+    expect(casRetrySyncRes.syncedCount).toBe(1);
+    const pr42AfterCasRetry = await origDb
+      .prepare("SELECT head_sha FROM admin_pull_requests WHERE repo = 'zeronsh/zeron' AND pr_number = 42")
+      .first<{ head_sha: string }>();
+    expect(pr42AfterCasRetry?.head_sha).toBe("head222222222222222222222222222222222222");
+
+    // [f_2] Temporary HTTP 503 on refreshStoredChatGptToken MUST keep status='connected' + apply cooldown
+    // so a subsequent refresh after provider recovery succeeds automatically!
+    const tempErrConnId = "chatgpt_user_u1_temp503_v10";
+    const sealedTemp = await sealAdminSecret(customEnv, `chatgpt||${tempErrConnId}`, {
+      accessToken: "expired_tok_v10",
+      refreshToken: "rt_temp_v10",
+      email: "temp503@zeron.sh",
+      accountId: "acc_temp503",
+      expiresAt: now - 10_000,
+      lastRefresh: now - 3_600_000,
+      authMethod: "codex_oauth"
+    });
+    await origDb.batch([
+      origDb.prepare("DELETE FROM admin_connections WHERE id = ?").bind(tempErrConnId),
+      origDb.prepare("DELETE FROM admin_chatgpt_pool_stats WHERE connection_id = ?").bind(tempErrConnId),
+      origDb.prepare("DELETE FROM admin_refresh_locks WHERE connection_id = ?").bind(tempErrConnId),
+      origDb
+        .prepare(
+          `INSERT INTO admin_connections
+             (id, scope, owner_user_id, provider, status, account_label, account_email, account_id, plan, encrypted_payload, expires_at, last_refresh_at, created_at, updated_at)
+           VALUES (?, 'user', 'u1', 'chatgpt', 'connected', 'temp503@zeron.sh', 'temp503@zeron.sh', 'acc_temp503', 'pro', ?, ?, ?, ?, ?)`
+        )
+        .bind(tempErrConnId, sealedTemp, now - 10_000, now - 3_600_000, now - 3_600_000, now - 10_000)
+    ]);
+    let refreshAttempt = 0;
+    const origRefreshFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const u = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (u.includes("auth.openai.com/oauth/token")) {
+        refreshAttempt++;
+        if (refreshAttempt === 1) {
+          return new Response(JSON.stringify({ error: "temporarily_unavailable", error_description: "Upstream 503" }), {
+            status: 503,
+            headers: { "content-type": "application/json", "retry-after": "30" }
+          });
+        }
+        return new Response(
+          JSON.stringify({
+            access_token: "fresh_recovered_tok_v10",
+            refresh_token: "rt_recovered_v10",
+            expires_in: 3600
+          }),
+          { status: 200, headers: { "content-type": "application/json" } }
+        );
+      }
+      return origRefreshFetch(input, init);
+    }) as typeof fetch;
+    try {
+      const firstRef = await refreshStoredChatGptToken(customEnv, now, tempErrConnId);
+      expect(firstRef.ok).toBe(false);
+      const after503 = await origDb
+        .prepare("SELECT status, last_error FROM admin_connections WHERE id = ?")
+        .bind(tempErrConnId)
+        .first<{ status: string; last_error: string | null }>();
+      expect(after503?.status).toBe("connected");
+      expect(after503?.last_error).toContain("Upstream 503");
+      const statsAfter503 = await origDb
+        .prepare("SELECT rate_limited_until, last_status_code FROM admin_chatgpt_pool_stats WHERE connection_id = ?")
+        .bind(tempErrConnId)
+        .first<{ rate_limited_until: number; last_status_code: number | null }>();
+      expect(statsAfter503?.last_status_code).toBe(503);
+      expect((statsAfter503?.rate_limited_until ?? 0) > now).toBe(true);
+
+      // Provider recovers -> next refresh succeeds automatically!
+      const secondRef = await refreshStoredChatGptToken(customEnv, now + 40_000, tempErrConnId);
+      expect(secondRef.ok).toBe(true);
+      if (secondRef.ok) {
+        expect(secondRef.payload.accessToken).toBe("fresh_recovered_tok_v10");
+      }
+    } finally {
+      globalThis.fetch = origRefreshFetch;
+    }
+
+    // [f_3] Transient GitHub read failure inside initial beforeDispatch gate MUST leave carry in retryable
+    // `carry_claim_failed` (NOT completed without posting), so retrying dispatches the GitHub review!
+    await fetch("https://api.github.com/__reset", { method: "POST" });
+    await fetch("https://api.github.com/__set_pr74_mode", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ mode: "rebased_identical" })
+    });
+    const v10CarryHash = await sha256Base64Url(
+      `carry:v2:zeronsh/zeron:74:a029e9fd22222222222222222222222222222222:base749999999999999999999999999999999999`
+    );
+    const v10CarryId = `rev_carry_${v10CarryHash.replace(/[^A-Za-z0-9]/g, "").slice(0, 20)}`;
+    await origDb.batch([
+      origDb.prepare("DELETE FROM admin_pr_reviews WHERE repo = 'zeronsh/zeron' AND pr_number = 74"),
+      origDb
+        .prepare(
+          `INSERT INTO admin_pr_reviews
+             (id, repo, pr_number, head_sha, base_sha, status, stage, mode, model, provider,
+              score, grade, penalty, summary, findings_json, dropped_findings_json, resolved_json, steps_json,
+              coverage_json, use_boat_vm, triggered_by_user_id, triggered_by_email, created_at, started_at, completed_at)
+           VALUES ('rev_pr74_v10_src', 'zeronsh/zeron', 74, '385cc92c11111111111111111111111111111111', 'base740000000000000000000000000000000000',
+                   'completed', 'completed', 'full', 'gpt-6.2-sol', 'openai_api',
+                   5, 'A+', 0, 'Clean v10.', '[]', '[]', '[]', '[]',
+                   '{"requestedMode":"full","effectiveMode":"full","autoEscalated":false,"escalationReasons":[],"triggeredSpecialists":[],"specialistsRun":[],"skippedSpecialists":[],"verifierRan":true}',
+                   0, 'u1', 'alice@zeron.sh', ?, ?, ?)`
+        )
+        .bind(now - 20_000, now - 20_000, now - 15_000)
+    ]);
+    let pr74GetCount = 0;
+    const origGateFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const u = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if ((init?.method ?? "GET") === "GET" && u.endsWith("/repos/zeronsh/zeron/pulls/74")) {
+        pr74GetCount++;
+        // Call 1: initial live PR fetch; Call 2: post-sig verifyPr; Call 3: first verifyCarryRevision (pre-posting);
+        // Call 4: verifyCarryDispatchAuthorized (inside initial beforeDispatch!) -> inject transient 502!
+        if (pr74GetCount === 4) {
+          return new Response(JSON.stringify({ message: "Bad Gateway" }), { status: 502 });
+        }
+      }
+      return origGateFetch(input, init);
+    }) as typeof fetch;
+    let abortedCarryRes: Awaited<ReturnType<typeof tryCarryReviewAcrossRebaseService>>;
+    try {
+      abortedCarryRes = await tryCarryReviewAcrossRebaseService(
+        customEnv,
+        actor,
+        "https://admin.zeron.sh",
+        { repo: "zeronsh/zeron", prNumber: 74, autoPostReviews: true },
+        now + 10
+      );
+    } finally {
+      globalThis.fetch = origGateFetch;
+    }
+    expect(pr74GetCount).toBeGreaterThanOrEqual(4);
+    expect(abortedCarryRes.carried).toBe(false);
+    const abortedRow = await origDb
+      .prepare("SELECT status, stage FROM admin_pr_reviews WHERE id = ?")
+      .bind(v10CarryId)
+      .first<{ status: string; stage: string }>();
+    expect(abortedRow?.status).toBe("failed");
+    expect(abortedRow?.stage).toBe("carry_claim_failed");
+    // Now retry -> succeeds AND posts to GitHub!
+    const retriedAfterGate = await tryCarryReviewAcrossRebaseService(
+      customEnv,
+      actor,
+      "https://admin.zeron.sh",
+      { repo: "zeronsh/zeron", prNumber: 74, autoPostReviews: true },
+      now + 20
+    );
+    expect(retriedAfterGate.carried).toBe(true);
+    if (retriedAfterGate.carried) {
+      expect(retriedAfterGate.review.postedReviewId).toBeTruthy();
+    }
+
+    // [f_4] Carry cancellation MUST return HTTP 503 if D1 update fails instead of returning { ok: true }!
+    const failCancelCarryId = "rev_carry_cancel_db_fail_v10";
+    await origDb
+      .prepare(
+        `INSERT INTO admin_pr_reviews
+           (id, repo, pr_number, head_sha, base_sha, status, stage, mode, model, provider,
+            use_boat_vm, triggered_by_user_id, triggered_by_email, created_at, started_at)
+         VALUES (?, 'zeronsh/zeron', 74, 'a029e9fd22222222222222222222222222222222', 'base749999999999999999999999999999999999',
+                 'running', 'carry_claim:activeOwner', 'full', 'gpt-6.2-sol', 'openai_api', 0, 'u1', 'alice@zeron.sh', ?, ?)`
+      )
+      .bind(failCancelCarryId, now, now)
+      .run();
+    const failCancelDb = new Proxy(origDb, {
+      get(target, prop, receiver) {
+        if (prop === "prepare") {
+          return (sql: string) => {
+            const stmt = target.prepare(sql);
+            if (sql.includes("SET status = 'canceled'")) {
+              return new Proxy(stmt, {
+                get(sTarget, sProp, sReceiver) {
+                  if (sProp === "bind") {
+                    return (...args: unknown[]) => {
+                      const bound = sTarget.bind(...args);
+                      return new Proxy(bound, {
+                        get(bTarget, bProp, bReceiver) {
+                          if (bProp === "run") {
+                            return async () => {
+                              throw new Error("D1_CANCEL_OUTAGE");
+                            };
+                          }
+                          return Reflect.get(bTarget, bProp, bReceiver);
+                        }
+                      });
+                    };
+                  }
+                  return Reflect.get(sTarget, sProp, sReceiver);
+                }
+              });
+            }
+            return stmt;
+          };
+        }
+        return Reflect.get(target, prop, receiver);
+      }
+    });
+    const failedCancelRes = await callAdmin(
+      `https://admin.zeron.sh/api/prs/zeronsh/zeron/74/reviews/${failCancelCarryId}/cancel`,
+      { method: "POST", headers: authHeaders() },
+      { ...customEnv, ERRORS_DB: failCancelDb }
+    );
+    expect(failedCancelRes.status).toBe(503);
+
+    // [f_5] Canceling a queued review BEFORE DO /start initializes MUST persist a pre-start tombstone
+    // so the subsequent /start immediately returns canceled and NEVER schedules an alarm!
+    const preStartRevId = "rev_pre_start_cancel_v10";
+    await origDb
+      .prepare(
+        `INSERT INTO admin_pr_reviews
+           (id, repo, pr_number, head_sha, base_sha, status, stage, mode, model, provider,
+            use_boat_vm, triggered_by_user_id, triggered_by_email, created_at)
+         VALUES (?, 'zeronsh/zeron', 42, '', '', 'queued', 'queued', 'full', 'gpt-6.2-sol', 'openai_api', 0, 'u1', 'alice@zeron.sh', ?)`
+      )
+      .bind(preStartRevId, now)
+      .run();
+    const preCancelHttp = await callAdmin(
+      `https://admin.zeron.sh/api/prs/zeronsh/zeron/42/reviews/${preStartRevId}/cancel`,
+      { method: "POST", headers: authHeaders() },
+      customEnv
+    );
+    expect(preCancelHttp.status).toBe(200);
+    const preStartStub = customEnv.PR_REVIEWERS!.get(customEnv.PR_REVIEWERS!.idFromName(`rev/${preStartRevId}`));
+    const lateStartRes = await preStartStub.fetch("https://pr-reviewer.internal/start", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        reviewId: preStartRevId,
+        repo: "zeronsh/zeron",
+        prNumber: 42,
+        mode: "full",
+        model: "gpt-6.2-sol",
+        reasoningEffort: "medium",
+        enableSpecialists: false,
+        useBoatVm: false,
+        boatMachine: "default",
+        autoPostReviews: false,
+        triggeredByUserId: "u1",
+        triggeredByEmail: "alice@zeron.sh",
+        adminOrigin: "https://admin.zeron.sh"
+      })
+    });
+    expect(lateStartRes.status).toBe(200);
+    const lateStartJson = (await lateStartRes.json()) as { state: { status: string; canceled: boolean } };
+    expect(lateStartJson.state.status).toBe("canceled");
+    expect(lateStartJson.state.canceled).toBe(true);
+    await runInDurableObject(preStartStub, async (_instance, state) => {
+      expect(await state.storage.getAlarm()).toBeNull();
+    });
+
+    // [f_10] submitPrReviewService MUST still return { ok: true, githubReviewId } when local D1 cache batch throws!
+    await fetch("https://api.github.com/__reset", { method: "POST" });
+    const failReviewCacheDb = new Proxy(origDb, {
+      get(target, prop, receiver) {
+        if (prop === "batch") {
+          return async () => {
+            throw new Error("D1_CACHE_OUTAGE");
+          };
+        }
+        return Reflect.get(target, prop, receiver);
+      }
+    });
+    const reviewWithCacheFail = await submitPrReviewService(
+      { ...customEnv, ERRORS_DB: failReviewCacheDb },
+      actor,
+      "https://admin.zeron.sh",
+      { repo: "zeronsh/zeron", prNumber: 42, event: "COMMENT", body: "Published despite cache outage", postAs: "bot" },
+      now + 30
+    );
+    expect(reviewWithCacheFail.ok).toBe(true);
+    if (reviewWithCacheFail.ok) {
+      expect(reviewWithCacheFail.githubReviewId).toBeGreaterThan(0);
+      expect(reviewWithCacheFail.cacheWarning).toBeTruthy();
+    }
+
+    // [f_9 & f_11] GitHub webhook MUST deduplicate repeated signed deliveries by body digest, rate-limit per PR,
+    // AND return 502 (not 200) when sync fails while releasing locks so legitimate redelivery succeeds!
+    const { saveAdminSettings } = await import("../../src/admin-settings");
+    await origDb.prepare("DELETE FROM admin_refresh_locks WHERE connection_id LIKE 'gh_wh_%'").run();
+    await saveAdminSettings(customEnv, { syncedRepos: ["zeronsh/zeron"] }, actor);
+    const signWebhook = async (payloadStr: string): Promise<string> => {
+      const k = await crypto.subtle.importKey(
+        "raw",
+        new TextEncoder().encode("whsec_test_v10_secret"),
+        { name: "HMAC", hash: "SHA-256" },
+        false,
+        ["sign"]
+      );
+      const sig = await crypto.subtle.sign("HMAC", k, new TextEncoder().encode(payloadStr));
+      return (
+        "sha256=" +
+        Array.from(new Uint8Array(sig), (b) => b.toString(16).padStart(2, "0")).join("")
+      );
+    };
+    const whBody1 = JSON.stringify({
+      action: "synchronize",
+      repository: { full_name: "zeronsh/zeron" },
+      pull_request: { number: 42 }
+    });
+    const whSig1 = await signWebhook(whBody1);
+
+    // 1. Failed sync returns 502 and releases dedup/cooldown locks so redelivery can succeed!
+    const failedWhRes = await callAdmin(
+      "https://admin.zeron.sh/webhooks/github",
+      {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-github-event": "pull_request",
+          "x-hub-signature-256": whSig1
+        },
+        body: whBody1
+      },
+      { ...customEnv, GITHUB_BOT_TOKEN: undefined, VAULT: undefined },
+      now + 50
+    );
+    expect(failedWhRes.status).toBe(502);
+
+    // 2. Redelivery with working bot token succeeds with 200 and hits GitHub once
+    await fetch("https://api.github.com/__reset", { method: "POST" });
+    const okWhRes = await callAdmin(
+      "https://admin.zeron.sh/webhooks/github",
+      {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-github-event": "pull_request",
+          "x-hub-signature-256": whSig1
+        },
+        body: whBody1
+      },
+      customEnv,
+      now + 60
+    );
+    expect(okWhRes.status).toBe(200);
+    const ghCallsAfterWh1 = ((await (await fetch("https://api.github.com/__state")).json()) as { calls: unknown[] }).calls.length;
+    expect(ghCallsAfterWh1).toBeGreaterThan(0);
+
+    // 3. Replaying the exact same signed delivery is atomically deduplicated with ZERO extra GitHub calls!
+    const replayWhRes = await callAdmin(
+      "https://admin.zeron.sh/webhooks/github",
+      {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-github-event": "pull_request",
+          "x-hub-signature-256": whSig1
+        },
+        body: whBody1
+      },
+      customEnv,
+      now + 65
+    );
+    expect(replayWhRes.status).toBe(200);
+    expect(((await replayWhRes.json()) as { deduplicated?: boolean }).deduplicated).toBe(true);
+    const ghCallsAfterReplay = ((await (await fetch("https://api.github.com/__state")).json()) as { calls: unknown[] }).calls.length;
+    expect(ghCallsAfterReplay).toBe(ghCallsAfterWh1);
+
+    // 4. A different signed delivery for the same PR within the 10s per-PR cooldown returns 429!
+    const whBody2 = JSON.stringify({
+      action: "edited",
+      repository: { full_name: "zeronsh/zeron" },
+      pull_request: { number: 42 }
+    });
+    const whSig2 = await signWebhook(whBody2);
+    const rateLimitedWhRes = await callAdmin(
+      "https://admin.zeron.sh/webhooks/github",
+      {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-github-event": "pull_request",
+          "x-hub-signature-256": whSig2
+        },
+        body: whBody2
+      },
+      customEnv,
+      now + 70
+    );
+    expect(rateLimitedWhRes.status).toBe(429);
+    expect(rateLimitedWhRes.headers.get("retry-after")).toBeTruthy();
   });
 });
 
