@@ -607,3 +607,81 @@ fn json_round_trips_through_luau() {
         assert_eq!(back, expected);
     }
 }
+
+#[tokio::test]
+async fn reply_is_published_after_busy_and_lease_release() {
+    let dir = folder(&[(
+        "service.luau",
+        r#"
+local zeron = require("./zeron")("svc")
+zeron.serve("ping", function() return "pong" end)
+"#,
+    )]);
+    let pool = MemoryPool::new(64 << 20);
+    let spec = spec(
+        dir.path(),
+        Limits {
+            memory: 32 << 20,
+            ..Limits::default()
+        },
+    );
+    let (vm, loaded) = Vm::start_gated(spec, Arc::new(Echo::default()), Some(pool.clone()), None);
+    loaded.await.unwrap().unwrap();
+    assert_eq!(
+        vm.call(Kind::Method, "ping", json!({}), json!({})).await.unwrap().unwrap(),
+        json!("pong")
+    );
+    assert!(!vm.status().busy());
+    assert!(pool.used() > 0 && pool.used() < (4 << 20), "unexpected pool usage: {}", pool.used());
+    vm.stop();
+    vm.status().wait_ended().await;
+    assert_eq!(pool.used(), 0);
+}
+
+#[tokio::test]
+async fn pool_budget_full_rejects_startup_cleanly_and_preserves_existing_vm() {
+    let dir = folder(&[(
+        "service.luau",
+        r#"
+local zeron = require("./zeron")("svc")
+local kept = {}
+zeron.serve("retain", function()
+	for i = 1, 10 do
+		kept[i] = string.rep(string.char(64 + i), 512 * 1024)
+	end
+	return #kept
+end)
+zeron.serve("ping", function() return "ok" end)
+"#,
+    )]);
+    let pool = MemoryPool::new(6 << 20);
+    let make_spec = || {
+        spec(
+            dir.path(),
+            Limits {
+                memory: 6 << 20,
+                ..Limits::default()
+            },
+        )
+    };
+    let (vm1, loaded1) = Vm::start_gated(make_spec(), Arc::new(Echo::default()), Some(pool.clone()), None);
+    loaded1.await.unwrap().unwrap();
+    assert_eq!(
+        vm1.call(Kind::Method, "retain", json!({}), json!({})).await.unwrap().unwrap(),
+        json!(10)
+    );
+    assert!(pool.used() > (5 << 20) && pool.used() <= (6 << 20), "used={}", pool.used());
+
+    let (vm2, loaded2) = Vm::start_gated(make_spec(), Arc::new(Echo::default()), Some(pool.clone()), None);
+    let err = loaded2.await.unwrap().unwrap_err();
+    assert!(matches!(err, LoadError::BudgetFull(_)), "{err:?}");
+    vm2.status().wait_ended().await;
+
+    assert_eq!(
+        vm1.call(Kind::Method, "ping", json!({}), json!({})).await.unwrap().unwrap(),
+        json!("ok")
+    );
+    vm1.stop();
+    vm1.status().wait_ended().await;
+    assert_eq!(pool.used(), 0);
+}

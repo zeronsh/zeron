@@ -3,8 +3,8 @@ use std::cmp::Ordering as CmpOrdering;
 use std::collections::{BTreeMap, BinaryHeap, HashMap};
 use std::panic::AssertUnwindSafe;
 use std::path::{Component, Path, PathBuf};
-use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::rc::{Rc, Weak as RcWeak};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
@@ -20,6 +20,10 @@ const MAX_DEPTH: usize = 64;
 const OUT_OF_MEMORY: &str = "not enough memory";
 const IDLE_GC_THRESHOLD: usize = 32 << 20;
 const IDLE_GC_GROWTH: usize = 16 << 20;
+const LEASE_STARTUP: usize = 8 << 20;
+const LEASE_BURST: usize = 32 << 20;
+const LEASE_GROW_MARGIN: usize = 8 << 20;
+const MIN_LEASE: usize = 1 << 20;
 const STOPPING_BUDGET: Duration = Duration::from_secs(2);
 
 #[cfg(target_pointer_width = "64")]
@@ -118,82 +122,60 @@ pub struct Described {
     pub listeners: Vec<(String, String, Json)>,
 }
 
-#[derive(Default)]
 pub(crate) struct MemoryPool {
+    limit: usize,
     used: AtomicUsize,
-    waiters: AtomicUsize,
-    generation: AtomicU64,
-    freed: tokio::sync::Notify,
-}
-
-pub(crate) struct MemoryPermit {
-    pool: Arc<MemoryPool>,
-    bytes: usize,
-}
-
-pub(crate) struct MemoryWaiter {
-    pool: Arc<MemoryPool>,
-}
-
-impl Drop for MemoryWaiter {
-    fn drop(&mut self) {
-        self.pool.waiters.fetch_sub(1, Ordering::AcqRel);
-    }
+    vms: AtomicUsize,
 }
 
 impl MemoryPool {
-    pub(crate) fn new() -> Arc<Self> {
-        Arc::new(Self::default())
+    pub(crate) fn new(limit: usize) -> Arc<Self> {
+        Arc::new(Self {
+            limit,
+            used: AtomicUsize::new(0),
+            vms: AtomicUsize::new(0),
+        })
     }
 
-    pub(crate) fn generation(&self) -> u64 {
-        self.generation.load(Ordering::Acquire)
+    pub(crate) fn limit(&self) -> usize {
+        self.limit
     }
 
-    pub(crate) fn freed(&self) -> tokio::sync::futures::Notified<'_> {
-        self.freed.notified()
-    }
-
-    pub(crate) fn waiter(self: &Arc<Self>) -> MemoryWaiter {
-        self.waiters.fetch_add(1, Ordering::AcqRel);
-        MemoryWaiter { pool: self.clone() }
-    }
-
-    pub(crate) fn notify_if_waiting(&self) {
-        if self.waiters.load(Ordering::Acquire) > 0 {
-            self.generation.fetch_add(1, Ordering::Release);
-            self.freed.notify_waiters();
-        }
-    }
-
-    pub(crate) fn try_acquire(self: &Arc<Self>, bytes: usize, limit: usize) -> Option<MemoryPermit> {
-        if limit == 0 {
-            return Some(MemoryPermit {
-                pool: self.clone(),
-                bytes: 0,
-            });
-        }
-        if bytes == 0 {
-            return None;
+    fn acquire_up_to(&self, want: usize, share_pool: bool) -> usize {
+        if self.limit == 0 || want == 0 {
+            return want;
         }
         let mut current = self.used.load(Ordering::Acquire);
         loop {
-            let next = current.checked_add(bytes)?;
-            if next > limit {
-                return None;
+            let avail = self.limit.saturating_sub(current);
+            let cap = if share_pool && self.vms.load(Ordering::Acquire) > 1 {
+                (avail / 2).max(MIN_LEASE.min(avail))
+            } else {
+                avail
+            };
+            let take = want.min(cap);
+            if take == 0 {
+                return 0;
             }
             match self
                 .used
-                .compare_exchange_weak(current, next, Ordering::AcqRel, Ordering::Acquire)
+                .compare_exchange_weak(current, current + take, Ordering::AcqRel, Ordering::Acquire)
             {
-                Ok(_) => {
-                    return Some(MemoryPermit {
-                        pool: self.clone(),
-                        bytes,
-                    });
-                }
+                Ok(_) => return take,
                 Err(actual) => current = actual,
             }
+        }
+    }
+
+    fn charge_exact(&self, bytes: usize) {
+        if self.limit > 0 && bytes > 0 {
+            self.used.fetch_add(bytes, Ordering::AcqRel);
+        }
+    }
+
+    fn release(&self, bytes: usize) {
+        if self.limit > 0 && bytes > 0 {
+            self.used.fetch_sub(bytes, Ordering::AcqRel);
         }
     }
 
@@ -203,12 +185,123 @@ impl MemoryPool {
     }
 }
 
-impl Drop for MemoryPermit {
+struct MemoryLease {
+    pool: Option<Arc<MemoryPool>>,
+    per_vm: usize,
+    leased: Cell<usize>,
+    last_oom_pool_limited: Cell<bool>,
+}
+
+impl MemoryLease {
+    fn new(pool: Option<Arc<MemoryPool>>, per_vm: usize) -> Self {
+        let effective_per_vm = match &pool {
+            Some(p) if p.limit() > 0 && per_vm == 0 => p.limit(),
+            Some(p) if p.limit() > 0 => per_vm.min(p.limit()),
+            _ => per_vm,
+        };
+        if let Some(p) = &pool {
+            p.vms.fetch_add(1, Ordering::AcqRel);
+        }
+        Self {
+            pool,
+            per_vm: effective_per_vm,
+            leased: Cell::new(0),
+            last_oom_pool_limited: Cell::new(false),
+        }
+    }
+
+    fn is_below_per_vm(&self) -> bool {
+        self.pool.as_ref().is_some_and(|p| p.limit() > 0) && self.leased.get() < self.per_vm
+    }
+
+    fn ensure_startup(&self) -> Result<usize, String> {
+        let Some(pool) = self.pool.as_ref().filter(|p| p.limit() > 0) else {
+            return Ok(self.per_vm);
+        };
+        let want = LEASE_STARTUP.min(self.per_vm);
+        let got = pool.acquire_up_to(want, true);
+        let min_needed = MIN_LEASE.min(self.per_vm);
+        if got < min_needed {
+            pool.release(got);
+            return Err(format!(
+                "engine plugin memory budget ({} MiB) is full",
+                pool.limit() >> 20
+            ));
+        }
+        self.leased.set(got);
+        Ok(got)
+    }
+
+    fn prepare_enter(&self, lua: &Lua) {
+        let Some(pool) = self.pool.as_ref().filter(|p| p.limit() > 0) else {
+            return;
+        };
+        self.last_oom_pool_limited.set(false);
+        let live = lua.used_memory().max(1);
+        let mut leased = self.leased.get();
+        if live > leased {
+            pool.charge_exact(live - leased);
+            leased = live;
+            self.leased.set(leased);
+        }
+        let target = self.per_vm;
+        if target > leased {
+            let got = pool.acquire_up_to(target - leased, true);
+            if got > 0 {
+                leased += got;
+                self.leased.set(leased);
+            }
+        }
+        let _ = lua.set_memory_limit(leased.max(1));
+    }
+
+    fn maybe_grow(&self, lua: &Lua) {
+        let Some(pool) = self.pool.as_ref().filter(|p| p.limit() > 0) else {
+            return;
+        };
+        let leased = self.leased.get();
+        if leased >= self.per_vm {
+            return;
+        }
+        let live = lua.used_memory();
+        if live.saturating_add(LEASE_GROW_MARGIN) < leased {
+            return;
+        }
+        let target = live.saturating_add(LEASE_BURST).min(self.per_vm);
+        if target > leased {
+            let got = pool.acquire_up_to(target - leased, false);
+            if got > 0 {
+                let next = leased + got;
+                self.leased.set(next);
+                let _ = lua.set_memory_limit(next.max(1));
+            }
+        }
+    }
+
+    fn shrink(&self, lua: &Lua) {
+        let Some(pool) = self.pool.as_ref().filter(|p| p.limit() > 0) else {
+            return;
+        };
+        let live = lua.used_memory().max(1);
+        let leased = self.leased.get();
+        if live < leased {
+            let _ = lua.set_memory_limit(live);
+            pool.release(leased - live);
+            self.leased.set(live);
+        } else if live > leased {
+            pool.charge_exact(live - leased);
+            self.leased.set(live);
+            let _ = lua.set_memory_limit(live);
+        }
+    }
+}
+
+impl Drop for MemoryLease {
     fn drop(&mut self) {
-        if self.bytes > 0 {
-            self.pool.used.fetch_sub(self.bytes, Ordering::AcqRel);
-            self.pool.generation.fetch_add(1, Ordering::Release);
-            self.pool.freed.notify_waiters();
+        let leased = self.leased.replace(0);
+        if let Some(pool) = &self.pool {
+            pool.release(leased);
+            pool.vms.fetch_sub(1, Ordering::AcqRel);
         }
     }
 }
@@ -220,7 +313,6 @@ pub struct Status {
     stopped: AtomicBool,
     ended: AtomicBool,
     ended_notify: tokio::sync::Notify,
-    pool: Option<Arc<MemoryPool>>,
     #[cfg(test)]
     used_memory: AtomicUsize,
     #[cfg(test)]
@@ -241,7 +333,7 @@ impl std::fmt::Debug for Status {
 }
 
 impl Status {
-    fn new(pool: Option<Arc<MemoryPool>>) -> Self {
+    fn new() -> Self {
         Self {
             in_flight: AtomicUsize::new(0),
             pending: AtomicUsize::new(0),
@@ -249,7 +341,6 @@ impl Status {
             stopped: AtomicBool::new(false),
             ended: AtomicBool::new(false),
             ended_notify: tokio::sync::Notify::new(),
-            pool,
             #[cfg(test)]
             used_memory: AtomicUsize::new(0),
             #[cfg(test)]
@@ -288,14 +379,6 @@ impl Status {
         notified.await;
     }
 
-    fn on_work_done(&self) {
-        if !self.busy()
-            && let Some(pool) = &self.pool
-        {
-            pool.notify_if_waiting();
-        }
-    }
-
     #[cfg(test)]
     pub(crate) fn used_memory(&self) -> usize {
         self.used_memory.load(Ordering::Acquire)
@@ -323,9 +406,7 @@ impl InFlightGuard {
 
 impl Drop for InFlightGuard {
     fn drop(&mut self) {
-        if self.0.in_flight.fetch_sub(1, Ordering::SeqCst) == 1 {
-            self.0.on_work_done();
-        }
+        self.0.in_flight.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -340,9 +421,7 @@ impl PendingOpGuard {
 
 impl Drop for PendingOpGuard {
     fn drop(&mut self) {
-        if self.0.pending.fetch_sub(1, Ordering::SeqCst) == 1 {
-            self.0.on_work_done();
-        }
+        self.0.pending.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -398,6 +477,34 @@ enum ToVm {
     Stop,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum LoadError {
+    Failed(String),
+    BudgetFull(String),
+}
+
+impl LoadError {
+    fn into_message(self) -> String {
+        match self {
+            LoadError::Failed(msg) | LoadError::BudgetFull(msg) => msg,
+        }
+    }
+}
+
+enum LoadedTx {
+    Plain(oneshot::Sender<Result<Described, String>>),
+    Gated(oneshot::Sender<Result<Described, LoadError>>),
+}
+
+impl LoadedTx {
+    fn send(self, result: Result<Described, LoadError>) -> bool {
+        match self {
+            LoadedTx::Plain(tx) => tx.send(result.map_err(LoadError::into_message)).is_ok(),
+            LoadedTx::Gated(tx) => tx.send(result).is_ok(),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Vm {
     mailbox: Arc<Mutex<Option<mpsc::Sender<ToVm>>>>,
@@ -406,27 +513,31 @@ pub struct Vm {
 
 impl Vm {
     pub fn start(spec: Spec, ops: Arc<dyn Ops>) -> (Vm, oneshot::Receiver<Result<Described, String>>) {
-        Self::start_with_permit(spec, ops, None)
-    }
-
-    pub(crate) fn start_with_permit(
-        spec: Spec,
-        ops: Arc<dyn Ops>,
-        permit: Option<MemoryPermit>,
-    ) -> (Vm, oneshot::Receiver<Result<Described, String>>) {
-        Self::start_gated(spec, ops, permit, None)
+        let (loaded_tx, loaded_rx) = oneshot::channel();
+        let vm = Self::spawn(spec, ops, None, None, LoadedTx::Plain(loaded_tx));
+        (vm, loaded_rx)
     }
 
     pub(crate) fn start_gated(
         spec: Spec,
         ops: Arc<dyn Ops>,
-        permit: Option<MemoryPermit>,
+        pool: Option<Arc<MemoryPool>>,
         start_gate: Option<mpsc::Receiver<bool>>,
-    ) -> (Vm, oneshot::Receiver<Result<Described, String>>) {
-        let (tx, rx) = mpsc::channel();
+    ) -> (Vm, oneshot::Receiver<Result<Described, LoadError>>) {
         let (loaded_tx, loaded_rx) = oneshot::channel();
-        let pool = permit.as_ref().map(|p| p.pool.clone());
-        let status = Arc::new(Status::new(pool));
+        let vm = Self::spawn(spec, ops, pool, start_gate, LoadedTx::Gated(loaded_tx));
+        (vm, loaded_rx)
+    }
+
+    fn spawn(
+        spec: Spec,
+        ops: Arc<dyn Ops>,
+        pool: Option<Arc<MemoryPool>>,
+        start_gate: Option<mpsc::Receiver<bool>>,
+        loaded_tx: LoadedTx,
+    ) -> Vm {
+        let (tx, rx) = mpsc::channel();
+        let status = Arc::new(Status::new());
         let mailbox = Arc::new(Mutex::new(Some(tx.clone())));
         let vm = Vm {
             mailbox: mailbox.clone(),
@@ -441,17 +552,16 @@ impl Vm {
                 && !status.stopped.load(Ordering::Acquire);
             if allowed {
                 let outcome = std::panic::catch_unwind(AssertUnwindSafe(move || {
-                    run(spec, ops, rx, tx, thread_mailbox, thread_status, loaded_tx)
+                    run(spec, ops, rx, tx, thread_mailbox, thread_status, pool, loaded_tx)
                 }));
                 if outcome.is_err() {
                     tracing::warn!(%plugin, "plugins: a service's VM crashed");
                 }
             } else {
-                let _ = loaded_tx.send(Err("the service is stopping".into()));
+                loaded_tx.send(Err(LoadError::Failed("the service is stopping".into())));
             }
             status.stopped.store(true, Ordering::SeqCst);
             mailbox.lock().unwrap_or_else(|e| e.into_inner()).take();
-            drop(permit);
             #[cfg(test)]
             status.used_memory.store(0, Ordering::Release);
             status.ended.store(true, Ordering::SeqCst);
@@ -463,7 +573,7 @@ impl Vm {
             vm.status.ended.store(true, Ordering::SeqCst);
             vm.status.ended_notify.notify_waiters();
         }
-        (vm, loaded_rx)
+        vm
     }
 
     pub fn call(&self, kind: Kind, name: &str, args: Json, call: Json) -> oneshot::Receiver<Reply> {
@@ -515,6 +625,7 @@ impl Vm {
 
 struct State {
     replies: RefCell<HashMap<u64, PendingReply>>,
+    ready_replies: RefCell<Vec<(oneshot::Sender<Reply>, Reply)>>,
     next_reply: Cell<u64>,
     next_op: Cell<u64>,
     sleepers: RefCell<BinaryHeap<Sleeper>>,
@@ -562,8 +673,16 @@ impl State {
     }
 
     fn answer(&self, id: u64, reply: Reply) {
-        if let Some(pending) = self.replies.borrow_mut().remove(&id) {
-            let _ = pending.tx.send(reply);
+        if let Some(PendingReply { tx, _guard }) = self.replies.borrow_mut().remove(&id) {
+            drop(_guard);
+            self.ready_replies.borrow_mut().push((tx, reply));
+        }
+    }
+
+    fn flush_replies(&self) {
+        let ready: Vec<_> = self.ready_replies.borrow_mut().drain(..).collect();
+        for (tx, reply) in ready {
+            let _ = tx.send(reply);
         }
     }
 
@@ -591,11 +710,13 @@ fn run(
     tx: mpsc::Sender<ToVm>,
     mailbox: Arc<Mutex<Option<mpsc::Sender<ToVm>>>>,
     status: Arc<Status>,
-    loaded: oneshot::Sender<Result<Described, String>>,
+    pool: Option<Arc<MemoryPool>>,
+    loaded: LoadedTx,
 ) {
     let limits = spec.limits.clone();
     let state = Rc::new(State {
         replies: RefCell::default(),
+        ready_replies: RefCell::default(),
         next_reply: Cell::new(1),
         next_op: Cell::new(1),
         sleepers: RefCell::default(),
@@ -606,24 +727,43 @@ fn run(
         watches: RefCell::default(),
         next_watch: Cell::new(1),
     });
+    let lease = Rc::new(MemoryLease::new(pool, limits.memory));
+    let initial_limit = match lease.ensure_startup() {
+        Ok(limit) => limit,
+        Err(error) => {
+            loaded.send(Err(LoadError::BudgetFull(error)));
+            return;
+        }
+    };
     let deadline: Rc<Cell<Option<Instant>>> = Rc::default();
     let draining: Rc<Cell<bool>> = Rc::default();
-    let (lua, entry) = match setup(&spec, &ops, &tx, &state, &deadline, &draining) {
+    let (lua, entry) = match setup(&spec, initial_limit, &ops, &tx, &state, &deadline, &draining, Rc::downgrade(&lease)) {
         Ok(vm) => vm,
         Err(error) => {
-            let _ = loaded.send(Err(error));
+            let err = if error.contains(OUT_OF_MEMORY) && lease.is_below_per_vm() {
+                LoadError::BudgetFull(error)
+            } else {
+                LoadError::Failed(error)
+            };
+            loaded.send(Err(err));
             return;
         }
     };
     let needs_gc = Cell::new(false);
     let mut idle_gc_at = IDLE_GC_THRESHOLD;
     let enter_with = |budget: Duration, f: &dyn Fn() -> mlua::Result<()>| -> mlua::Result<()> {
+        lease.prepare_enter(&lua);
         let next_deadline = (budget != Duration::MAX)
             .then(|| Instant::now().checked_add(budget))
             .flatten();
         deadline.set(next_deadline);
         let result = f();
         deadline.set(None);
+        if let Err(mlua::Error::MemoryError(_)) = &result {
+            lease.last_oom_pool_limited.set(lease.is_below_per_vm());
+            state.dead.set(true);
+        }
+        lease.shrink(&lua);
         status.touch();
         #[cfg(test)]
         {
@@ -632,9 +772,6 @@ fn run(
             status.peak_used_memory.fetch_max(used, Ordering::AcqRel);
         }
         needs_gc.set(true);
-        if let Err(mlua::Error::MemoryError(_)) = &result {
-            state.dead.set(true);
-        }
         result
     };
     let enter = |stopping: Option<Instant>, f: &dyn Fn() -> mlua::Result<()>| -> mlua::Result<()> {
@@ -648,27 +785,43 @@ fn run(
     let source = match read_source(&spec.dir, &spec.entry) {
         Ok(source) => source,
         Err(error) => {
-            let _ = loaded.send(Err(error));
+            loaded.send(Err(LoadError::Failed(error)));
             return;
         }
     };
     if status.stopped.load(Ordering::Acquire) {
-        let _ = loaded.send(Err("the service is stopping".into()));
+        loaded.send(Err(LoadError::Failed("the service is stopping".into())));
         return;
     }
     let chunk_name = format!("@{}", spec.entry);
     if let Err(error) = enter(None, &|| lua.load(source.as_str()).set_name(chunk_name.as_str()).set_mode(ChunkMode::Text).exec()) {
-        let _ = loaded.send(Err(lua_message(&error)));
+        let msg = lua_message(&error);
+        let err = if lease.last_oom_pool_limited.get() {
+            LoadError::BudgetFull(msg)
+        } else {
+            LoadError::Failed(msg)
+        };
+        loaded.send(Err(err));
         return;
     }
-    let described = match entry.describe.call::<Table>(()).map_err(|e| lua_message(&e)).and_then(|t| describe(&t)) {
+    lease.prepare_enter(&lua);
+    let described = entry.describe.call::<Table>(());
+    let pool_limited = matches!(&described, Err(mlua::Error::MemoryError(_))) && lease.is_below_per_vm();
+    let described = described.map_err(|e| lua_message(&e)).and_then(|t| describe(&t));
+    lease.shrink(&lua);
+    let described = match described {
         Ok(described) => described,
         Err(error) => {
-            let _ = loaded.send(Err(error));
+            let err = if pool_limited {
+                LoadError::BudgetFull(error)
+            } else {
+                LoadError::Failed(error)
+            };
+            loaded.send(Err(err));
             return;
         }
     };
-    if loaded.send(Ok(described)).is_err() {
+    if !loaded.send(Ok(described)) {
         return;
     }
 
@@ -716,6 +869,7 @@ fn run(
                         #[cfg(test)]
                         status.peak_used_memory.fetch_max(before, Ordering::AcqRel);
                         let _ = lua.gc_collect();
+                        lease.shrink(&lua);
                         let live = lua.used_memory();
                         #[cfg(test)]
                         {
@@ -742,7 +896,8 @@ fn run(
             begin_stop(&mut stopping);
         }
         if drain_done(stopping) {
-            if let Some(ToVm::Call { reply, .. }) = message {
+            if let Some(ToVm::Call { reply, guard, .. }) = message {
+                drop(guard);
                 let _ = reply.send(Err(Failure::Stopping));
             }
             draining.set(true);
@@ -759,8 +914,8 @@ fn run(
                 guard,
             }) => {
                 if stopping.is_some() {
-                    let _ = reply.send(Err(Failure::Stopping));
                     drop(guard);
+                    let _ = reply.send(Err(Failure::Stopping));
                 } else {
                     let id = state.next_reply.get();
                     state.next_reply.set(id + 1);
@@ -775,20 +930,24 @@ fn run(
                     {
                         state.answer(id, Err(Failure::Error(lua_message(&error))));
                     }
+                    state.flush_replies();
                 }
             }
             Some(ToVm::Done { op, result, guard }) => {
-                let _pending = guard;
-                let outcome = enter(stopping, &|| {
-                    let (ok, value) = match &result {
-                        Ok(value) => (true, to_lua(&lua, value, 0)?),
-                        Err(why) => (false, Value::String(lua.create_string(why)?)),
-                    };
-                    entry.done.call::<()>((op, ok, value))
-                });
-                if let Err(error) = outcome {
-                    ops.log(&format!("a task failed: {}", lua_message(&error)));
+                {
+                    let _pending = guard;
+                    let outcome = enter(stopping, &|| {
+                        let (ok, value) = match &result {
+                            Ok(value) => (true, to_lua(&lua, value, 0)?),
+                            Err(why) => (false, Value::String(lua.create_string(why)?)),
+                        };
+                        entry.done.call::<()>((op, ok, value))
+                    });
+                    if let Err(error) = outcome {
+                        ops.log(&format!("a task failed: {}", lua_message(&error)));
+                    }
                 }
+                state.flush_replies();
             }
             Some(ToVm::Heard { watch, seen }) if stopping.is_none() => state.heard(watch, seen),
             Some(ToVm::Heard { .. }) => {}
@@ -804,20 +963,24 @@ fn run(
                     begin_stop(&mut stopping);
                     break;
                 }
-                let outcome = enter(stopping, &|| {
-                    let changed = lua.create_table()?;
-                    for (place, paths) in &pending {
-                        let value = match paths {
-                            Some(paths) => Value::Table(lua.create_sequence_from(paths.iter().map(String::as_str))?),
-                            None => Value::Boolean(true),
-                        };
-                        changed.raw_set(place + 1, value)?;
+                {
+                    let _active = PendingOpGuard::new(status.clone());
+                    let outcome = enter(stopping, &|| {
+                        let changed = lua.create_table()?;
+                        for (place, paths) in &pending {
+                            let value = match paths {
+                                Some(paths) => Value::Table(lua.create_sequence_from(paths.iter().map(String::as_str))?),
+                                None => Value::Boolean(true),
+                            };
+                            changed.raw_set(place + 1, value)?;
+                        }
+                        entry.heard.call::<()>((watch, changed))
+                    });
+                    if let Err(error) = outcome {
+                        ops.log(&format!("a watch failed: {}", lua_message(&error)));
                     }
-                    entry.heard.call::<()>((watch, changed))
-                });
-                if let Err(error) = outcome {
-                    ops.log(&format!("a watch failed: {}", lua_message(&error)));
                 }
+                state.flush_replies();
             }
         }
         loop {
@@ -835,20 +998,28 @@ fn run(
                 }
             };
             let Some(Sleeper { op, guard, .. }) = due else { break };
-            let _pending = guard;
-            if let Err(error) = enter(stopping, &|| entry.done.call::<()>((op, true, Value::Nil))) {
-                ops.log(&format!("a task failed: {}", lua_message(&error)));
+            {
+                let _pending = guard;
+                if let Err(error) = enter(stopping, &|| entry.done.call::<()>((op, true, Value::Nil))) {
+                    ops.log(&format!("a task failed: {}", lua_message(&error)));
+                }
             }
+            state.flush_replies();
         }
     }
+    state.flush_replies();
     status.stopped.store(true, Ordering::SeqCst);
     mailbox.lock().unwrap_or_else(|e| e.into_inner()).take();
     state.watches.borrow_mut().clear();
     state.sleepers.borrow_mut().clear();
+    drop(entry);
+    drop(lua);
+    drop(lease);
     state.replies.borrow_mut().clear();
     drop(tx);
     while let Ok(msg) = rx.try_recv() {
-        if let ToVm::Call { reply, .. } = msg {
+        if let ToVm::Call { reply, guard, .. } = msg {
+            drop(guard);
             let _ = reply.send(Err(Failure::Stopping));
         }
     }
@@ -863,13 +1034,16 @@ struct Entry {
     heard: Function,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn setup(
     spec: &Spec,
+    initial_limit: usize,
     ops: &Arc<dyn Ops>,
     tx: &mpsc::Sender<ToVm>,
     state: &Rc<State>,
     deadline: &Rc<Cell<Option<Instant>>>,
     draining: &Rc<Cell<bool>>,
+    lease: RcWeak<MemoryLease>,
 ) -> Result<(Lua, Entry), String> {
     let fail = |e: mlua::Error| lua_message(&e);
     let lua = Lua::new_with(
@@ -877,12 +1051,12 @@ fn setup(
         LuaOptions::default(),
     )
     .map_err(fail)?;
-    lua.set_memory_limit(spec.limits.memory).map_err(fail)?;
+    lua.set_memory_limit(initial_limit).map_err(fail)?;
     let ticks = Cell::new(0u32);
     let watched = deadline.clone();
     let in_drain = draining.clone();
     let cancel = state.status.clone();
-    lua.set_interrupt(move |_| {
+    lua.set_interrupt(move |lua| {
         let tick = ticks.get().wrapping_add(1);
         ticks.set(tick);
         if tick.is_multiple_of(256) {
@@ -896,6 +1070,9 @@ fn setup(
                     "the service ran past its time budget (an endless loop, or too much work at once: await between parts)"
                         .into(),
                 ));
+            }
+            if let Some(lease) = lease.upgrade() {
+                lease.maybe_grow(lua);
             }
         }
         Ok(VmState::Continue)
