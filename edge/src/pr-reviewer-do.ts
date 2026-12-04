@@ -1644,7 +1644,9 @@ export class PrReviewer extends DurableObject<Env> {
           detail: msg.slice(0, 260)
         });
         if (state.steps.length > 80) state.steps = state.steps.slice(-80);
-        await this.persistState(state, { nextAlarmMs: TRANSIENT_RETRY_DELAY_MS });
+        await this.persistState(state, {
+          nextAlarmMs: TRANSIENT_RETRY_DELAY_MS * Math.pow(2, Math.max(0, attempts - 1))
+        });
       } else {
         await this.markFailed(state, checkpoint, msg, Date.now());
       }
@@ -3090,13 +3092,32 @@ export class PrReviewer extends DurableObject<Env> {
       return res;
     };
 
+    const LLM_TURN_RETRY_DELAYS_MS = [2_000, 5_000, 10_000] as const;
+
     const callModel = async (
       cred: ResolvedLlmCredential,
       systemPrompt: string,
       inputItems: Record<string, unknown>[],
       activeTools: readonly LlmToolDef[],
-      retriedAuth = false
+      retriedAuth = false,
+      turnAttempt = 0
     ): Promise<LlmResponseResult> => {
+      const retryTransientTurn = async (reason: string): Promise<LlmResponseResult | null> => {
+        if (turnAttempt >= LLM_TURN_RETRY_DELAYS_MS.length || !isTransientStageError(reason)) {
+          return null;
+        }
+        this.checkCanceled(state);
+        const delayMs = LLM_TURN_RETRY_DELAYS_MS[turnAttempt]!;
+        await this.addStep(
+          state,
+          state.stage,
+          `Upstream LLM transient error; retrying turn (${turnAttempt + 1}/${LLM_TURN_RETRY_DELAYS_MS.length}) in ${Math.round(delayMs / 1000)}s`,
+          reason.slice(0, 220)
+        );
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
+        this.checkCanceled(state);
+        return callModel(cred, systemPrompt, inputItems, activeTools, retriedAuth, turnAttempt + 1);
+      };
       const isChatGpt = cred.kind === "chatgpt";
       const isSiwc = isChatGpt && cred.authMethod === "siwc";
       const isCodexChatGpt = isChatGpt && !isSiwc;
@@ -3158,7 +3179,10 @@ export class PrReviewer extends DurableObject<Env> {
             cooldownMs
           );
           if (next) return callModel(next, systemPrompt, inputItems, activeTools);
-          throw new Error(formatLlmHttpError("chatgpt", vmRes.status, vmRes.bodyText, true, boatVmAvailable));
+          const vmErrMsg = formatLlmHttpError("chatgpt", vmRes.status, vmRes.bodyText, true, boatVmAvailable);
+          const retriedTransient = await retryTransientTurn(vmErrMsg);
+          if (retriedTransient) return retriedTransient;
+          throw new Error(vmErrMsg);
         } catch (err) {
           if (err instanceof LlmResponseParseError) {
             const next = await failoverToNextCredential(
@@ -3168,6 +3192,8 @@ export class PrReviewer extends DurableObject<Env> {
               60_000
             );
             if (next) return callModel(next, systemPrompt, inputItems, activeTools);
+            const retriedTransient = await retryTransientTurn(err.message);
+            if (retriedTransient) return retriedTransient;
           }
           throw err;
         }
@@ -3282,54 +3308,61 @@ export class PrReviewer extends DurableObject<Env> {
           );
           if (next) return callModel(next, systemPrompt, inputItems, activeTools);
         }
-        throw new Error(formatLlmHttpError(cred.kind, resp.status, text, false, boatVmAvailable));
+        const httpErrMsg = formatLlmHttpError(cred.kind, resp.status, text, false, boatVmAvailable);
+        const retriedTransient = await retryTransientTurn(httpErrMsg);
+        if (retriedTransient) return retriedTransient;
+        throw new Error(httpErrMsg);
       }
 
       try {
         return recordModelUsage(await parseResponsesOutput(resp));
       } catch (err) {
-        if (err instanceof LlmResponseParseError && isChatGpt) {
-          if (remainingPool.length > 0) {
-            const next = await failoverToNextCredential(
-              cred,
-              `ChatGPT response failed (${err.kind})`,
-              502,
-              60_000
-            );
-            if (next) return callModel(next, systemPrompt, inputItems, activeTools);
-          }
-          if (creds.fallback) {
-            activeCred = creds.fallback;
-            state.provider = creds.fallback.kind;
-            await this.addStep(
-              state,
-              state.stage,
-              `ChatGPT edge response failed (${err.kind}); switching to configured OpenAI API key`,
-              err.message
-            );
-            return callModel(creds.fallback, systemPrompt, inputItems, activeTools);
-          }
-          if (
-            isCodexChatGpt &&
-            boatVmAvailable &&
-            (err.kind === "html_challenge" || err.kind === "empty_stream" || err.kind === "invalid_json")
-          ) {
-            checkpoint.preferBoatEgress = true;
-            this.saveCheckpoint(checkpoint);
-            await this.addStep(
-              state,
-              state.stage,
-              "Routing ChatGPT API requests via isolated egress relay",
-              err.message
-            );
-            const vmRes = await callViaBoatVm(cred, endpoint, body);
-            if (vmRes.ok) return recordModelUsage(vmRes.result);
-            if (vmRes.status === 401) {
-              const retried = await tryRefreshAndRetry();
-              if (retried) return retried;
+        if (err instanceof LlmResponseParseError) {
+          if (isChatGpt) {
+            if (remainingPool.length > 0) {
+              const next = await failoverToNextCredential(
+                cred,
+                `ChatGPT response failed (${err.kind})`,
+                502,
+                60_000
+              );
+              if (next) return callModel(next, systemPrompt, inputItems, activeTools);
             }
-            throw new Error(formatLlmHttpError("chatgpt", vmRes.status, vmRes.bodyText, true, boatVmAvailable));
+            if (creds.fallback) {
+              activeCred = creds.fallback;
+              state.provider = creds.fallback.kind;
+              await this.addStep(
+                state,
+                state.stage,
+                `ChatGPT edge response failed (${err.kind}); switching to configured OpenAI API key`,
+                err.message
+              );
+              return callModel(creds.fallback, systemPrompt, inputItems, activeTools);
+            }
+            if (
+              isCodexChatGpt &&
+              boatVmAvailable &&
+              (err.kind === "html_challenge" || err.kind === "empty_stream" || err.kind === "invalid_json")
+            ) {
+              checkpoint.preferBoatEgress = true;
+              this.saveCheckpoint(checkpoint);
+              await this.addStep(
+                state,
+                state.stage,
+                "Routing ChatGPT API requests via isolated egress relay",
+                err.message
+              );
+              const vmRes = await callViaBoatVm(cred, endpoint, body);
+              if (vmRes.ok) return recordModelUsage(vmRes.result);
+              if (vmRes.status === 401) {
+                const retried = await tryRefreshAndRetry();
+                if (retried) return retried;
+              }
+              throw new Error(formatLlmHttpError("chatgpt", vmRes.status, vmRes.bodyText, true, boatVmAvailable));
+            }
           }
+          const retriedTransient = await retryTransientTurn(err.message);
+          if (retriedTransient) return retriedTransient;
         }
         throw err;
       }
