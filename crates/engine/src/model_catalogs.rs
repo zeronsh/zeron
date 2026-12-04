@@ -225,15 +225,25 @@ async fn list_inner(
     let (result, fast_disk) = if disk.is_some() && !force {
         match tokio::time::timeout(Duration::from_millis(100), &mut refresh).await {
             Ok(outcome) => (Some(outcome), disk),
-            Err(_) => match check_context(harness.as_ref(), &context, Duration::from_millis(100)).await {
-                ContextCheck::Unchanged => (None, disk),
-                ContextCheck::Changed => {
-                    return Err(HarnessError::Protocol(
-                        "model discovery context changed; retry".into(),
-                    ));
+            Err(_) => {
+                match check_context(harness.as_ref(), &context, Duration::from_millis(100)).await {
+                    ContextCheck::Unchanged => {
+                        match futures::future::FutureExt::now_or_never(&mut refresh) {
+                            Some(outcome) => (Some(outcome), disk),
+                            None => (None, disk),
+                        }
+                    }
+                    ContextCheck::Changed => {
+                        return Err(HarnessError::Protocol(
+                            "model discovery context changed; retry".into(),
+                        ));
+                    }
+                    ContextCheck::Uncheckable => match refresh.await {
+                        Ok(RefreshOutcome::Done(res)) => (Some(Ok(RefreshOutcome::Done(res))), disk),
+                        other => (Some(other), None),
+                    },
                 }
-                ContextCheck::Uncheckable => (Some(refresh.await), None),
-            },
+            }
         }
     } else {
         (Some(refresh.await), disk)
@@ -731,5 +741,99 @@ mod tests {
         let _writer = tokio::time::timeout(Duration::from_secs(2), gate.write())
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn fast_path_retains_disk_after_long_check_and_honors_completed_auth_failure() {
+        struct RaceProbe {
+            mode: std::sync::atomic::AtomicU8,
+            context_reads: std::sync::atomic::AtomicUsize,
+        }
+        #[async_trait::async_trait]
+        impl Harness for RaceProbe {
+            fn id(&self) -> zeron_proto::HarnessId {
+                zeron_proto::HarnessId::ClaudeCode
+            }
+            fn display_name(&self) -> &str {
+                "Claude"
+            }
+            fn supports_steering(&self) -> bool {
+                false
+            }
+            fn steering_mode(&self) -> zeron_proto::SteeringMode {
+                zeron_proto::SteeringMode::TurnBoundary
+            }
+            fn reasoning_levels(&self) -> &[zeron_proto::ReasoningLevel] {
+                &[]
+            }
+            fn model_context(&self) -> Result<Option<ModelContext>, HarnessError> {
+                Ok(Some(context("race-claude")))
+            }
+            async fn resolve_model_context(
+                &self,
+                budget: Duration,
+            ) -> Result<Option<ModelContext>, HarnessError> {
+                let n = self.context_reads.fetch_add(1, SeqCst);
+                let mode = self.mode.load(SeqCst);
+                if mode == 1 && n == 1 && budget <= Duration::from_millis(100) {
+                    return Ok(None);
+                }
+                if mode == 2 && n == 1 && budget <= Duration::from_millis(100) {
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                }
+                Ok(Some(context("race-claude")))
+            }
+            fn fallback_models(&self) -> Vec<Model> {
+                let mut rows = models();
+                rows[0].id = "static".into();
+                rows
+            }
+            async fn models(&self) -> Result<Vec<Model>, HarnessError> {
+                Ok(models())
+            }
+            async fn model_catalog(&self, _force: bool) -> Result<ModelCatalog, HarnessError> {
+                tokio::time::sleep(Duration::from_millis(130)).await;
+                if self.mode.load(SeqCst) == 2 {
+                    return Err(HarnessError::Protocol("authentication required".into()));
+                }
+                Err(HarnessError::Protocol("offline".into()))
+            }
+            async fn run(
+                &self,
+                _: zeron_proto::RunRequest,
+                _: zeron_harness::RunControls,
+            ) -> Result<
+                futures::stream::BoxStream<'static, Result<zeron_proto::AgentEvent, HarnessError>>,
+                HarnessError,
+            > {
+                unreachable!()
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let probe = Arc::new(RaceProbe {
+            mode: 1.into(),
+            context_reads: 0.into(),
+        });
+        let ctx = context("race-claude");
+        let path = location(dir.path(), probe.as_ref(), &ctx);
+        let mut cached = models();
+        cached[0].id = "cached-live".into();
+        save(&path, &ctx, &cached).unwrap();
+
+        assert_eq!(
+            list(dir.path(), probe.clone(), false).await.unwrap()[0].id,
+            "cached-live",
+            "when short check is uncheckable but long check verifies Done with transient error, retain disk fallback"
+        );
+
+        probe.mode.store(2, SeqCst);
+        probe.context_reads.store(0, SeqCst);
+        assert_eq!(
+            list(dir.path(), probe.clone(), false).await.unwrap()[0].id,
+            "static",
+            "when AuthRequired refresh completes during the short context check, honor it instead of returning retired disk"
+        );
+        assert!(!path.exists());
     }
 }

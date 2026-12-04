@@ -203,13 +203,32 @@ fn probe_inconclusive_with(
     retry: &std::sync::Mutex<CaptureState>,
     max_failures: usize,
 ) -> bool {
+    retry_after_ms_with(cache, retry, max_failures).is_some()
+}
+
+#[cfg(unix)]
+fn retry_after_ms_with(
+    cache: &'static OnceLock<Snapshot>,
+    retry: &std::sync::Mutex<CaptureState>,
+    max_failures: usize,
+) -> Option<u64> {
     if cache.get().is_some() {
-        return false;
+        return None;
     }
     let state = retry
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    state.in_flight || (state.failures > 0 && state.failures < max_failures)
+    if state.in_flight {
+        return Some(2_000);
+    }
+    if state.failures > 0 && state.failures < max_failures {
+        let wait_ms = state
+            .retry_at
+            .map(|until| until.saturating_duration_since(std::time::Instant::now()).as_millis() as u64)
+            .unwrap_or(0);
+        return Some(wait_ms.saturating_add(250).max(500));
+    }
+    None
 }
 
 #[cfg(unix)]
@@ -262,6 +281,20 @@ pub fn probe_inconclusive() -> bool {
     #[cfg(not(unix))]
     {
         false
+    }
+}
+
+pub fn retry_after_ms() -> Option<u64> {
+    #[cfg(unix)]
+    {
+        if disabled_by_env() {
+            return None;
+        }
+        retry_after_ms_with(&CACHE, &CAPTURE_RETRY, MAX_FAILED_CAPTURES)
+    }
+    #[cfg(not(unix))]
+    {
+        None
     }
 }
 
@@ -1100,6 +1133,7 @@ mod tests {
             Some(OsStr::new("/fallback/bin"))
         );
         assert!(probe_inconclusive_with(&CONCURRENT_CACHE, &shared.0, 3));
+        assert_eq!(retry_after_ms_with(&CONCURRENT_CACHE, &shared.0, 3), Some(2_000));
         assert!(
             check_started.elapsed() < std::time::Duration::from_millis(200),
             "concurrent lookup must not block on in-flight retry capture"
@@ -1110,6 +1144,7 @@ mod tests {
             Some(OsStr::new("/full/bin"))
         );
         assert!(!probe_inconclusive_with(&CONCURRENT_CACHE, &shared.0, 3));
+        assert_eq!(retry_after_ms_with(&CONCURRENT_CACHE, &shared.0, 3), None);
 
         let dir = tempfile::tempdir().unwrap();
         let script = dir.path().join("leaky-shell");

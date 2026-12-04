@@ -29,6 +29,8 @@ pub struct HarnessDescriptor {
     pub icon: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub probe_inconclusive: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe_retry_after_ms: Option<u64>,
 }
 
 impl HarnessDescriptor {
@@ -65,6 +67,7 @@ fn describe(harness: &dyn Harness) -> HarnessDescriptor {
         supports_plan: harness.supports_plan(),
         icon: None,
         probe_inconclusive: false,
+        probe_retry_after_ms: None,
     }
 }
 
@@ -829,10 +832,10 @@ impl HarnessRegistry {
                     None => return None,
                 };
                 let allowed = auto_enabled(*id) && !disabled.contains(id);
-                let mut probe_inconclusive = false;
+                let mut probe_retry_after_ms = None;
                 if !descriptor.installed && allowed {
-                    let inconclusive = zeron_harness::shell_env::probe_inconclusive();
-                    if !inconclusive
+                    let retry_after = zeron_harness::shell_env::retry_after_ms();
+                    if retry_after.is_none()
                         && !shell_ready_before
                         && zeron_harness::shell_env::has_snapshot()
                     {
@@ -842,11 +845,14 @@ impl HarnessRegistry {
                             None => false,
                         };
                     } else {
-                        probe_inconclusive = inconclusive;
+                        probe_retry_after_ms = retry_after;
                     }
                 }
                 descriptor.enabled = Some(allowed && descriptor.installed);
-                descriptor.probe_inconclusive = !descriptor.installed && allowed && probe_inconclusive;
+                descriptor.probe_inconclusive =
+                    !descriptor.installed && allowed && probe_retry_after_ms.is_some();
+                descriptor.probe_retry_after_ms =
+                    descriptor.probe_inconclusive.then_some(probe_retry_after_ms).flatten();
                 descriptor.can_install = zeron_harness::install::can_install(*id);
                 if descriptor.icon.is_none()
                     && let Some(agent) = id.registry()
@@ -928,6 +934,7 @@ fn full_registry() -> HarnessRegistry {
         HarnessDescriptor {
             icon: None,
             probe_inconclusive: false,
+        probe_retry_after_ms: None,
             id: HarnessId::ClaudeCode,
             name: "Claude Code".into(),
             supports_steering: true,
@@ -952,6 +959,7 @@ fn full_registry() -> HarnessRegistry {
         HarnessDescriptor {
             icon: None,
             probe_inconclusive: false,
+        probe_retry_after_ms: None,
             id: HarnessId::Codex,
             name: "Codex".into(),
             supports_steering: true,
@@ -978,6 +986,7 @@ fn full_registry() -> HarnessRegistry {
         HarnessDescriptor {
             icon: None,
             probe_inconclusive: false,
+        probe_retry_after_ms: None,
             id: HarnessId::Cursor,
             name: "Cursor".into(),
             supports_steering: true,
@@ -996,6 +1005,7 @@ fn full_registry() -> HarnessRegistry {
         HarnessDescriptor {
             icon: None,
             probe_inconclusive: false,
+        probe_retry_after_ms: None,
             id: HarnessId::Devin,
             name: "Devin".into(),
             supports_steering: true,
@@ -1014,6 +1024,7 @@ fn full_registry() -> HarnessRegistry {
         HarnessDescriptor {
             icon: None,
             probe_inconclusive: false,
+        probe_retry_after_ms: None,
             id: HarnessId::Grok,
             name: "Grok".into(),
             supports_steering: true,
@@ -1036,6 +1047,7 @@ fn full_registry() -> HarnessRegistry {
         HarnessDescriptor {
             icon: None,
             probe_inconclusive: false,
+        probe_retry_after_ms: None,
             id: HarnessId::Hermes,
             name: "Hermes".into(),
             supports_steering: true,
@@ -1054,6 +1066,7 @@ fn full_registry() -> HarnessRegistry {
         HarnessDescriptor {
             icon: None,
             probe_inconclusive: false,
+        probe_retry_after_ms: None,
             id: HarnessId::Fx,
             name: "fx".into(),
             supports_steering: true,
@@ -1072,6 +1085,7 @@ fn full_registry() -> HarnessRegistry {
         HarnessDescriptor {
             icon: None,
             probe_inconclusive: false,
+        probe_retry_after_ms: None,
             id: HarnessId::Pi,
             name: "Pi".into(),
             supports_steering: true,
@@ -1090,6 +1104,7 @@ fn full_registry() -> HarnessRegistry {
         HarnessDescriptor {
             icon: None,
             probe_inconclusive: false,
+        probe_retry_after_ms: None,
             id: HarnessId::Opencode,
             name: "OpenCode".into(),
             supports_steering: true,
@@ -1114,6 +1129,7 @@ fn full_registry() -> HarnessRegistry {
         HarnessDescriptor {
             icon: None,
             probe_inconclusive: false,
+        probe_retry_after_ms: None,
             id: HarnessId::Antigravity,
             name: "Antigravity".into(),
             supports_steering: true,
@@ -1132,6 +1148,7 @@ fn full_registry() -> HarnessRegistry {
         HarnessDescriptor {
             icon: None,
             probe_inconclusive: false,
+        probe_retry_after_ms: None,
             id: HarnessId::Muse,
             name: "Muse Code".into(),
             supports_steering: true,
@@ -1158,6 +1175,7 @@ mod tests {
         let mut descriptor = HarnessDescriptor {
             icon: None,
             probe_inconclusive: false,
+        probe_retry_after_ms: None,
             id: HarnessId::Mock,
             name: "Mock".into(),
             supports_steering: true,
@@ -1189,6 +1207,7 @@ mod tests {
             HarnessDescriptor {
                 icon: None,
                 probe_inconclusive: false,
+        probe_retry_after_ms: None,
                 id: HarnessId::Mock,
                 name: "Lazy Mock".into(),
                 supports_steering: true,
@@ -1347,6 +1366,7 @@ mod tests {
             HarnessDescriptor {
                 icon: None,
                 probe_inconclusive: false,
+        probe_retry_after_ms: None,
                 id,
                 name: format!("{id:?}"),
                 supports_steering: true,
@@ -1420,6 +1440,7 @@ mod tests {
             HarnessDescriptor {
                 icon: None,
                 probe_inconclusive: false,
+        probe_retry_after_ms: None,
                 id: HarnessId::Grok,
                 name: "Grok".into(),
                 supports_steering: true,
@@ -2112,6 +2133,7 @@ mod gate_tests {
             HarnessDescriptor {
                 icon: None,
                 probe_inconclusive: false,
+        probe_retry_after_ms: None,
                 id: HarnessId::ClaudeCode,
                 name: "Claude Code".into(),
                 supports_steering: true,

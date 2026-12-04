@@ -1673,7 +1673,7 @@ impl Chats {
         if self.catalog_turn.get() != turn || rpc.is_closed() {
             return;
         }
-        let (harnesses, ids, preserved_ids, inconclusive_harnesses) = {
+        let (harnesses, ids, preserved_ids, inconclusive_retry_ms) = {
             let previous_harnesses = self.harnesses.borrow();
             let previous_models = self.models.borrow();
             merge_harnesses_preserving_inconclusive(
@@ -1699,8 +1699,14 @@ impl Chats {
         let failed = Rc::new(RefCell::new(Vec::<(String, u64)>::new()));
         if probe_ids.is_empty() {
             self.catalog_state.set(CatalogState::Ready);
-            if inconclusive_harnesses {
-                self.schedule_harness_retry(rpc, turn, 2);
+            if let Some(wait_ms) = inconclusive_retry_ms {
+                self.schedule_harness_retry(
+                    rpc,
+                    turn,
+                    HARNESS_RETRY_WAKES,
+                    wait_ms,
+                    std::time::Instant::now() + HARNESS_RETRY_BUDGET,
+                );
             }
             self.publish_catalog();
             return;
@@ -1737,8 +1743,14 @@ impl Chats {
                 if left.get() == 0 {
                     me.catalog_state.set(CatalogState::Ready);
                     let retry = std::mem::take(&mut *failed.borrow_mut());
-                    if inconclusive_harnesses {
-                        me.schedule_harness_retry(rpc.clone(), turn, 2);
+                    if let Some(wait_ms) = inconclusive_retry_ms {
+                        me.schedule_harness_retry(
+                            rpc.clone(),
+                            turn,
+                            HARNESS_RETRY_WAKES,
+                            wait_ms,
+                            std::time::Instant::now() + HARNESS_RETRY_BUDGET,
+                        );
                     }
                     if !retry.is_empty() {
                         me.schedule_missing_retry(rpc, turn, retry);
@@ -1749,18 +1761,28 @@ impl Chats {
         }
     }
 
-    fn schedule_harness_retry(self: &Rc<Self>, rpc: Rpc, turn: u64, remaining: u8) {
-        if remaining == 0 {
+    fn schedule_harness_retry(
+        self: &Rc<Self>,
+        rpc: Rpc,
+        turn: u64,
+        remaining: u8,
+        wait_ms: u64,
+        deadline: std::time::Instant,
+    ) {
+        let Some(wait) =
+            next_harness_retry_delay(remaining, wait_ms, std::time::Instant::now(), deadline)
+        else {
             return;
-        }
+        };
         let weak = Rc::downgrade(self);
         engine::get().spawn(async move {
-            zgx::timer::sleep(std::time::Duration::from_secs(16)).await;
+            zgx::timer::sleep(wait).await;
             let Some(me) = weak.upgrade() else { return };
             if me.catalog_turn.get() != turn || rpc.is_closed() {
                 return;
             }
-            me.retry_inconclusive_harnesses(rpc, turn, remaining - 1).await;
+            me.retry_inconclusive_harnesses(rpc, turn, remaining - 1, deadline)
+                .await;
         });
     }
 
@@ -1769,6 +1791,7 @@ impl Chats {
         rpc: Rpc,
         turn: u64,
         remaining: u8,
+        deadline: std::time::Instant,
     ) {
         if self.catalog_turn.get() != turn || rpc.is_closed() {
             return;
@@ -1793,11 +1816,11 @@ impl Chats {
         if self.catalog_turn.get() != turn || rpc.is_closed() {
             return;
         }
-        let (harnesses, added_ids, next_preserved, still_inconclusive) = {
+        let (harnesses, added_ids, next_preserved, next_retry_ms) = {
             let previous_harnesses = self.harnesses.borrow();
             let previous_models = self.models.borrow();
             let previous_preserved = self.preserved_inconclusive.borrow();
-            let (harnesses, probe_ids, preserved_ids, inconclusive) =
+            let (harnesses, probe_ids, preserved_ids, retry_ms) =
                 merge_harnesses_preserving_inconclusive(
                     &previous_harnesses,
                     &previous_models,
@@ -1809,7 +1832,7 @@ impl Chats {
                 &previous_preserved,
                 &probe_ids,
             );
-            (harnesses, added, preserved_ids, inconclusive)
+            (harnesses, added, preserved_ids, retry_ms)
         };
         let keep_ids: Vec<String> = harnesses
             .iter()
@@ -1819,8 +1842,8 @@ impl Chats {
         *self.harnesses.borrow_mut() = harnesses;
         *self.preserved_inconclusive.borrow_mut() = next_preserved.into_iter().collect();
         self.retain_harnesses(&keep_ids);
-        if still_inconclusive && remaining > 0 {
-            self.schedule_harness_retry(rpc.clone(), turn, remaining);
+        if let Some(wait_ms) = next_retry_ms {
+            self.schedule_harness_retry(rpc.clone(), turn, remaining, wait_ms, deadline);
         }
         let probe_ids: Vec<(String, u64)> = added_ids
             .into_iter()
@@ -2500,16 +2523,35 @@ fn inconclusive_retry_probe_ids(
         .collect()
 }
 
+const HARNESS_RETRY_WAKES: u8 = 8;
+const HARNESS_RETRY_BUDGET: std::time::Duration = std::time::Duration::from_secs(75);
+
+fn next_harness_retry_delay(
+    remaining: u8,
+    wait_ms: u64,
+    now: std::time::Instant,
+    deadline: std::time::Instant,
+) -> Option<std::time::Duration> {
+    if remaining == 0 || now >= deadline {
+        return None;
+    }
+    let wait = std::time::Duration::from_millis(wait_ms.clamp(500, 30_000));
+    if now + wait > deadline {
+        return None;
+    }
+    Some(wait)
+}
+
 fn merge_harnesses_preserving_inconclusive(
     previous_harnesses: &[Json],
     previous_models: &HashMap<String, Vec<Json>>,
     listed: &[Json],
     mock: bool,
-) -> (Vec<Json>, Vec<String>, Vec<String>, bool) {
+) -> (Vec<Json>, Vec<String>, Vec<String>, Option<u64>) {
     let mut harnesses = Vec::new();
     let mut probe_ids = Vec::new();
     let mut preserved_ids = Vec::new();
-    let mut inconclusive = false;
+    let mut retry_after_ms: Option<u64> = None;
     for h in listed {
         let id = h["id"].as_str().unwrap_or_default();
         if id == "mock" {
@@ -2523,7 +2565,11 @@ fn merge_harnesses_preserving_inconclusive(
             harnesses.push(h.clone());
             probe_ids.push(id.to_owned());
         } else if h["probeInconclusive"].as_bool() == Some(true) {
-            inconclusive = true;
+            let delay = h["probeRetryAfterMs"]
+                .as_u64()
+                .unwrap_or(16_000)
+                .clamp(500, 30_000);
+            retry_after_ms = Some(retry_after_ms.map_or(delay, |cur| cur.max(delay)));
             if previous_models.get(id).is_some_and(|m| !m.is_empty())
                 && let Some(prev) = previous_harnesses
                     .iter()
@@ -2534,7 +2580,7 @@ fn merge_harnesses_preserving_inconclusive(
             }
         }
     }
-    (harnesses, probe_ids, preserved_ids, inconclusive)
+    (harnesses, probe_ids, preserved_ids, retry_after_ms)
 }
 
 pub(crate) fn made(params: &Json) {
@@ -7757,21 +7803,40 @@ mod tests {
         let mut prev_models = HashMap::new();
         prev_models.insert("claude-code".into(), list.clone());
         prev_models.insert("codex".into(), vec![json!({ "id": "gpt" })]);
-        let (kept, probe_ids, preserved_ids, inconclusive) =
+        let (kept, probe_ids, preserved_ids, retry_ms) =
             merge_harnesses_preserving_inconclusive(
                 &prev_harnesses,
                 &prev_models,
                 &[
-                    json!({ "id": "claude-code", "installed": false, "enabled": false, "probeInconclusive": true }),
+                    json!({ "id": "claude-code", "installed": false, "enabled": false, "probeInconclusive": true, "probeRetryAfterMs": 2000 }),
                     json!({ "id": "codex", "installed": true, "enabled": true }),
                 ],
                 false,
             );
-        assert!(inconclusive);
+        assert_eq!(retry_ms, Some(2000));
         assert_eq!(probe_ids, vec!["codex".to_owned()]);
         assert_eq!(preserved_ids, vec!["claude-code".to_owned()]);
         assert_eq!(kept.len(), 2);
         assert_eq!(kept[0]["id"], "claude-code");
+
+        let now = std::time::Instant::now();
+        let deadline = now + std::time::Duration::from_secs(75);
+        assert_eq!(
+            next_harness_retry_delay(8, 2000, now, deadline),
+            Some(std::time::Duration::from_secs(2))
+        );
+        assert_eq!(
+            next_harness_retry_delay(7, 15_250, now + std::time::Duration::from_secs(2), deadline),
+            Some(std::time::Duration::from_millis(15_250))
+        );
+        assert_eq!(
+            next_harness_retry_delay(0, 2000, now, deadline),
+            None
+        );
+        assert_eq!(
+            next_harness_retry_delay(3, 15_250, now + std::time::Duration::from_secs(70), deadline),
+            None
+        );
 
         let (conclusive_kept, conclusive_probes, conclusive_preserved, still_inconclusive) =
             merge_harnesses_preserving_inconclusive(
@@ -7783,7 +7848,7 @@ mod tests {
                 ],
                 false,
             );
-        assert!(!still_inconclusive);
+        assert_eq!(still_inconclusive, None);
         assert_eq!(conclusive_probes, vec!["codex".to_owned()]);
         assert!(conclusive_preserved.is_empty());
         assert_eq!(conclusive_kept.len(), 1);
@@ -7795,7 +7860,7 @@ mod tests {
             &[json!({ "id": "mock", "installed": false, "probeInconclusive": true })],
             false,
         );
-        assert!(!mock_inconclusive);
+        assert_eq!(mock_inconclusive, None);
 
         let chats = Chats::default();
         let conn_before = chats.connect_turn.get();

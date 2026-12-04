@@ -4595,6 +4595,66 @@ impl AgentAccounts {
 }
 
 #[cfg(target_os = "macos")]
+pub fn run_keychain_update_helper() -> i32 {
+    keychain::run_update_helper()
+}
+
+#[cfg(any(target_os = "macos", all(unix, test)))]
+async fn run_stdin_helper(
+    bin: &Path,
+    args: &[&str],
+    stdin_bytes: &[u8],
+    timeout: Duration,
+) -> (Option<i32>, String, bool) {
+    let mut child = match tokio::process::Command::new(bin)
+        .args(args)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(err) => return (None, err.to_string(), false),
+    };
+    let stdin = child.stdin.take();
+    let stderr = child.stderr.take();
+    let payload = stdin_bytes.to_vec();
+    let write_in = async move {
+        if let Some(mut pipe) = stdin {
+            let _ = tokio::io::AsyncWriteExt::write_all(&mut pipe, &payload).await;
+            let _ = tokio::io::AsyncWriteExt::shutdown(&mut pipe).await;
+        }
+    };
+    let read_err = async move {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = stderr {
+            let _ = tokio::io::AsyncReadExt::read_to_end(&mut pipe, &mut buf).await;
+        }
+        buf
+    };
+    let outcome = {
+        let run = async { tokio::join!(write_in, child.wait(), read_err) };
+        tokio::time::timeout(timeout, run).await.ok()
+    };
+    match outcome {
+        Some(((), Ok(status), err)) => (
+            status.code(),
+            String::from_utf8_lossy(&err).to_string(),
+            false,
+        ),
+        Some(((), Err(err), _)) => {
+            let _ = child.kill().await;
+            (None, err.to_string(), false)
+        }
+        None => {
+            let _ = child.kill().await;
+            (None, "Keychain update helper timed out".into(), true)
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
 mod keychain {
     use super::*;
 
@@ -4907,7 +4967,6 @@ mod keychain {
         static kSecUseAuthenticationUI: core_foundation::string::CFStringRef;
         static kSecUseAuthenticationUIFail: core_foundation::string::CFStringRef;
         static kSecValueData: core_foundation::string::CFStringRef;
-        fn SecKeychainGetUserInteractionAllowed(state: *mut u8) -> i32;
         fn SecKeychainSetUserInteractionAllowed(state: u8) -> i32;
         fn SecKeychainOpen(
             path_name: *const std::ffi::c_char,
@@ -4924,18 +4983,49 @@ mod keychain {
     const ERR_SEC_NO_SUCH_KEYCHAIN: i32 = -25294;
     const ERR_SEC_INTERACTION_NOT_ALLOWED: i32 = -25308;
 
-    static INTERACTION_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    struct NonInteractiveKeychainGuard {
-        prev_allowed: Option<u8>,
+    #[derive(Serialize, Deserialize)]
+    struct UpdateHelperRequest {
+        service: String,
+        account: String,
+        keychain: String,
+        secret: String,
     }
 
-    impl Drop for NonInteractiveKeychainGuard {
-        fn drop(&mut self) {
-            if let Some(prev) = self.prev_allowed {
-                unsafe {
-                    let _ = SecKeychainSetUserInteractionAllowed(prev);
-                }
+    pub(super) fn run_update_helper() -> i32 {
+        use std::io::Read as _;
+
+        let mut raw = Vec::new();
+        if std::io::stdin()
+            .take(256 * 1024 + 1)
+            .read_to_end(&mut raw)
+            .is_err()
+            || raw.len() > 256 * 1024
+        {
+            eprintln!("invalid keychain update request");
+            return 2;
+        }
+        let Ok(req) = serde_json::from_slice::<UpdateHelperRequest>(&raw) else {
+            eprintln!("malformed keychain update request");
+            return 2;
+        };
+        let target = KeychainItemTarget {
+            account: req.account,
+            keychain: req.keychain,
+        };
+        match update_existing_item_sync(&req.service, &target, &req.secret) {
+            WriteExistingResult::Updated => 0,
+            WriteExistingResult::Missing => ITEM_NOT_FOUND,
+            WriteExistingResult::Ambiguous => {
+                eprintln!("ambiguous keychain item");
+                3
+            }
+            WriteExistingResult::Unknown => {
+                eprintln!("keychain did not answer");
+                4
+            }
+            WriteExistingResult::Failed(err) => {
+                eprintln!("{err}");
+                1
             }
         }
     }
@@ -4954,21 +5044,13 @@ mod keychain {
         let Ok(c_path) = std::ffi::CString::new(target.keychain.as_str()) else {
             return WriteExistingResult::Missing;
         };
-        let _interaction_lock = INTERACTION_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
         unsafe {
-            let mut prev_allowed: u8 = 1;
-            let got_prev = SecKeychainGetUserInteractionAllowed(&mut prev_allowed) == ERR_SEC_SUCCESS;
             let set_status = SecKeychainSetUserInteractionAllowed(0);
             if set_status != ERR_SEC_SUCCESS {
                 return WriteExistingResult::Failed(format!(
                     "Keychain noninteractive mode failed (OSStatus {set_status})"
                 ));
             }
-            let _restore = NonInteractiveKeychainGuard {
-                prev_allowed: got_prev.then_some(prev_allowed),
-            };
             let mut kc_ref: CFTypeRef = std::ptr::null();
             let open_status = SecKeychainOpen(c_path.as_ptr(), &mut kc_ref);
             if open_status != ERR_SEC_SUCCESS || kc_ref.is_null() {
@@ -5042,16 +5124,45 @@ mod keychain {
         if let Some(hook) = UPDATE_EXISTING_OVERRIDE.lock().unwrap().clone() {
             return hook(service, target, json);
         }
-        let service = service.to_owned();
-        let target = target.clone();
-        let json = json.to_owned();
-        match tokio::task::spawn_blocking(move || {
-            update_existing_item_sync(&service, &target, &json)
-        })
-        .await
-        {
-            Ok(result) => result,
-            Err(_) => WriteExistingResult::Unknown,
+        let Ok(exe) = std::env::current_exe() else {
+            return WriteExistingResult::Failed("could not locate keychain update helper".into());
+        };
+        let Ok(payload) = serde_json::to_vec(&UpdateHelperRequest {
+            service: service.to_owned(),
+            account: target.account.clone(),
+            keychain: target.keychain.clone(),
+            secret: json.to_owned(),
+        }) else {
+            return WriteExistingResult::Failed("could not serialize keychain update request".into());
+        };
+        let (code, stderr, timed_out) =
+            run_stdin_helper(&exe, &["--keychain-update-helper"], &payload, EXEC_TIMEOUT).await;
+        if timed_out {
+            let expected = serde_json::from_str::<serde_json::Value>(json)
+                .ok()
+                .and_then(|v| claude_oauth_fingerprint(&v));
+            return match read_credentials(service).await {
+                (Some(live), None, Some(live_target))
+                    if live_target == *target
+                        && expected.is_some()
+                        && claude_oauth_fingerprint(&live) == expected =>
+                {
+                    WriteExistingResult::Updated
+                }
+                (None, None, None) => WriteExistingResult::Missing,
+                _ => WriteExistingResult::Failed(
+                    "macOS Keychain timed out while updating the Claude Code login".into(),
+                ),
+            };
+        }
+        match code {
+            Some(0) => WriteExistingResult::Updated,
+            Some(ITEM_NOT_FOUND) => WriteExistingResult::Missing,
+            _ => WriteExistingResult::Failed(if stderr.trim().is_empty() {
+                "Keychain update helper failed".into()
+            } else {
+                stderr.trim().to_owned()
+            }),
         }
     }
 
@@ -9727,5 +9838,63 @@ mod snapshot_watch_tests {
             ),
             None
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stdin_helper_passes_secret_via_stdin_and_kills_stalled_helper_on_timeout() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let captured_stdin = dir.path().join("stdin.txt");
+        let captured_argv = dir.path().join("argv.txt");
+        let helper = dir.path().join("helper.sh");
+        std::fs::write(
+            &helper,
+            format!(
+                "#!/bin/sh\n\
+                 printf '%s' \"$*\" > '{}'\n\
+                 cat > '{}'\n\
+                 case \"$1\" in\n\
+                   ok) exit 0 ;;\n\
+                   missing) exit 44 ;;\n\
+                   hang) sleep 10 ;;\n\
+                   *) echo 'update failed' >&2; exit 1 ;;\n\
+                 esac\n",
+                captured_argv.display(),
+                captured_stdin.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let secret_payload = br#"{"secret":"top-secret-token"}"#;
+        let (code, _, timed_out) =
+            run_stdin_helper(&helper, &["ok"], secret_payload, Duration::from_secs(2)).await;
+        assert_eq!(code, Some(0));
+        assert!(!timed_out);
+        assert_eq!(std::fs::read(&captured_stdin).unwrap(), secret_payload);
+        assert!(
+            !std::fs::read_to_string(&captured_argv)
+                .unwrap()
+                .contains("top-secret-token")
+        );
+
+        let (code, _, timed_out) =
+            run_stdin_helper(&helper, &["missing"], secret_payload, Duration::from_secs(2)).await;
+        assert_eq!(code, Some(44));
+        assert!(!timed_out);
+
+        let started = Instant::now();
+        let (code, _, timed_out) = run_stdin_helper(
+            &helper,
+            &["hang"],
+            secret_payload,
+            Duration::from_millis(200),
+        )
+        .await;
+        assert_eq!(code, None);
+        assert!(timed_out);
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 }

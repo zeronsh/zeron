@@ -977,6 +977,7 @@ impl Agents {
             let changed = if device.seen { changed_logins(&device.accounts, accounts) } else { Vec::new() };
             device.seen = true;
             device.accounts = accounts.clone();
+            device.rows_version = device.rows_version.wrapping_add(1);
             changed
         };
         self.publish_devices();
@@ -1083,20 +1084,57 @@ impl Agents {
         });
     }
 
-    async fn switch_on(self: Rc<Self>, key: String, id: String, account: String) -> Result<Value, &'static str> {
-        let before = self.device_accounts.borrow().get(&key).map(|d| d.accounts.clone());
-        if let Some(device) = self.device_accounts.borrow_mut().get_mut(&key) {
-            mark_switched(&mut device.accounts, &id, &account);
-            device.next_load = device.next_load.wrapping_add(1);
-            device.applied_load = device.next_load;
+    fn begin_optimistic_switch(&self, key: &str, id: &str, account: &str) -> (Option<Vec<Json>>, Option<u64>) {
+        let mut devices = self.device_accounts.borrow_mut();
+        let Some(device) = devices.get_mut(key) else {
+            return (None, None);
+        };
+        let before = device.accounts.clone();
+        mark_switched(&mut device.accounts, id, account);
+        device.next_load = device.next_load.wrapping_add(1);
+        device.applied_load = device.next_load;
+        device.rows_version = device.rows_version.wrapping_add(1);
+        (Some(before), Some(device.rows_version))
+    }
+
+    fn rollback_optimistic_switch(
+        &self,
+        key: &str,
+        before: Option<Vec<Json>>,
+        optimistic_version: Option<u64>,
+    ) -> bool {
+        let (Some(before), Some(version)) = (before, optimistic_version) else {
+            return false;
+        };
+        let restored = {
+            let mut devices = self.device_accounts.borrow_mut();
+            if let Some(device) = devices.get_mut(key)
+                && device.rows_version == version
+            {
+                device.accounts = before;
+                device.rows_version = device.rows_version.wrapping_add(1);
+                true
+            } else {
+                false
+            }
+        };
+        if restored {
+            self.publish_devices();
         }
+        restored
+    }
+
+    async fn switch_on(self: Rc<Self>, key: String, id: String, account: String) -> Result<Value, &'static str> {
+        let (before, optimistic_version) = self.begin_optimistic_switch(&key, &id, &account);
         self.publish_devices();
         let target = (!key.is_empty()).then_some(key.as_str());
         let params = addressed_to(target, json!({ "harness": id, "accountId": account }));
         match engine::get().call("ActivateAgentAccount", params).await {
             Ok(snapshot) => {
                 if let (Some(before), Some(device)) = (before, self.device_accounts.borrow_mut().get_mut(&key)) {
-                    device.accounts = before;
+                    if Some(device.rows_version) == optimistic_version {
+                        device.accounts = before;
+                    }
                     device.next_load = device.next_load.wrapping_add(1);
                     device.applied_load = device.next_load;
                 }
@@ -1108,10 +1146,7 @@ impl Agents {
             }
             Err(error) => {
                 eprintln!("zeron-zgx: agents: ActivateAgentAccount failed: {error}");
-                if let (Some(before), Some(device)) = (before, self.device_accounts.borrow_mut().get_mut(&key)) {
-                    device.accounts = before;
-                }
-                self.publish_devices();
+                self.rollback_optimistic_switch(&key, before, optimistic_version);
                 Err(fail(&error))
             }
         }
@@ -1694,6 +1729,7 @@ struct DeviceAccounts {
     force_token: u64,
     next_load: u64,
     applied_load: u64,
+    rows_version: u64,
 }
 
 struct ForceReservation {
@@ -2152,6 +2188,7 @@ mod tests {
                     force_token: 0,
                     next_load: 0,
                     applied_load: 0,
+                    rows_version: 0,
                 },
             );
             devices.insert(
@@ -2164,6 +2201,7 @@ mod tests {
                     force_token: 1,
                     next_load: 0,
                     applied_load: 0,
+                    rows_version: 0,
                 },
             );
         }
@@ -2271,6 +2309,38 @@ mod tests {
             "new-acct",
             "reply for a non-selected device must not overwrite Settings target accounts"
         );
+
+        let two_accounts = json!({
+            "accounts": [
+                { "harness": "claude-code", "id": "acct-1", "active": true },
+                { "harness": "claude-code", "id": "acct-2", "active": false }
+            ]
+        });
+        let post_reconnect = json!({
+            "accounts": [
+                { "harness": "claude-code", "id": "acct-3", "active": true }
+            ]
+        });
+        let seed_gen = agents.start_device_load("");
+        assert!(agents.keep_device_if_current("".into(), seed_gen, &two_accounts));
+        let (before_fail, opt_v1) = agents.begin_optimistic_switch("", "claude-code", "acct-2");
+        let _ = agents.take_watched_device_keys();
+        assert!(
+            agents.rollback_optimistic_switch("", before_fail, opt_v1),
+            "failed switch must still roll back if reconnect has not yet applied replacement rows"
+        );
+        assert_eq!(agents.device_accounts.borrow()[""].accounts[0]["active"], true);
+        assert_eq!(agents.device_accounts.borrow()[""].accounts[1]["active"], false);
+
+        let (before_superseded, opt_v2) = agents.begin_optimistic_switch("", "claude-code", "acct-2");
+        let _ = agents.take_watched_device_keys();
+        let reconnect_gen = agents.start_device_load("");
+        assert!(agents.keep_device_if_current("".into(), reconnect_gen, &post_reconnect));
+        assert!(
+            !agents.rollback_optimistic_switch("", before_superseded, opt_v2),
+            "failed switch must not roll back over a newer applied reconnect snapshot"
+        );
+        assert_eq!(agents.device_accounts.borrow()[""].accounts[0]["id"], "acct-3");
 
         *agents.harnesses.borrow_mut() = vec![json!({ "id": "codex" })];
         assert!(!agents.apply_harness_mutation(
