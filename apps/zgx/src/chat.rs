@@ -35,6 +35,7 @@ struct Chats {
     models: RefCell<HashMap<String, Vec<Json>>>,
     catalog: RefCell<Vec<Shared>>,
     catalog_state: Cell<CatalogState>,
+    refreshing: Cell<usize>,
     views: RefCell<Vec<Weak<View>>>,
     listening: RefCell<Vec<engine::lists::Listening>>,
     held_watch: RefCell<Option<Watch>>,
@@ -1025,6 +1026,12 @@ pub fn install(_cx: &mut WindowContext, host: &ScriptHost) {
         engine::get().spawn(async move { c.load_catalog(true).await });
     });
     let c = chats.clone();
+    host.async_action("chat.refresh_models", move |arg| {
+        let c = c.clone();
+        let force = matches!(arg.field("force"), Some(Value::Bool(true)));
+        async move { c.refresh_catalog(force).await.map(|_| Value::Nil) }
+    });
+    let c = chats.clone();
     host.action("chat.catalog_on", move |arg| {
         let device = arg.field("device").map(crate::auth::text).unwrap_or_default();
         c.catalog_on(&device);
@@ -1485,7 +1492,6 @@ impl Chats {
             return;
         }
         self.catalog_state.set(CatalogState::Loading);
-        let mock = std::env::var("ZERON_ZGX_MOCK").is_ok_and(|v| v == "1");
         let list = match engine::get().call("ListHarnesses", json!({ "includeRegistry": true })).await {
             Ok(list) => list,
             Err(error) => {
@@ -1494,19 +1500,7 @@ impl Chats {
                 return;
             }
         };
-        let harnesses: Vec<Json> = list
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|h| {
-                let id = h["id"].as_str().unwrap_or_default();
-                if id == "mock" {
-                    return mock;
-                }
-                h["installed"].as_bool() != Some(false) && h["enabled"].as_bool() != Some(false)
-            })
-            .cloned()
-            .collect();
+        let harnesses = offered_here(&list);
         let ids: Vec<String> = harnesses
             .iter()
             .filter_map(|h| h["id"].as_str().map(Into::into))
@@ -1542,6 +1536,70 @@ impl Chats {
                 me.publish_catalog();
             });
         }
+    }
+
+    async fn refresh_catalog(self: &Rc<Self>, force: bool) -> Result<(), String> {
+        if force && self.remote.borrow().is_some() {
+            self.reload_remote();
+        }
+        if self.catalog_state.get() != CatalogState::Ready {
+            self.load_catalog(true).await;
+            return Ok(());
+        }
+        if !force && self.refreshing.get() > 0 {
+            return Ok(());
+        }
+        struct Refreshing(Rc<Chats>);
+        impl Drop for Refreshing {
+            fn drop(&mut self) {
+                self.0.refreshing.set(self.0.refreshing.get() - 1);
+            }
+        }
+        self.refreshing.set(self.refreshing.get() + 1);
+        let _refreshing = Refreshing(self.clone());
+        self.relist(force).await
+    }
+
+    async fn relist(self: &Rc<Self>, force: bool) -> Result<(), String> {
+        let list = engine::get()
+            .call("ListHarnesses", json!({ "includeRegistry": true }))
+            .await
+            .map_err(|error| {
+                eprintln!("zeron-zgx: chat: the agents didn't list again: {error}");
+                error.to_string()
+            })?;
+        let harnesses = offered_here(&list);
+        let ids: Vec<String> = harnesses.iter().filter_map(|h| h["id"].as_str().map(Into::into)).collect();
+        crate::agents::remember_icons(&harnesses);
+        *self.harnesses.borrow_mut() = harnesses;
+        self.models.borrow_mut().retain(|id, _| ids.contains(id));
+        self.publish_catalog();
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let (done, all_in) = tokio::sync::oneshot::channel::<()>();
+        let done = Rc::new(RefCell::new(Some(done)));
+        let left = Rc::new(Cell::new(ids.len()));
+        for id in ids {
+            let (me, left, done) = (self.clone(), left.clone(), done.clone());
+            engine::get().spawn(async move {
+                match engine::get().call("ListModels", json!({ "harness": id, "force": force })).await {
+                    Ok(list) => {
+                        me.models.borrow_mut().insert(id, list.as_array().cloned().unwrap_or_default());
+                        me.publish_catalog();
+                    }
+                    Err(error) => eprintln!("zeron-zgx: chat: {id}'s models didn't list again: {error}"),
+                }
+                left.set(left.get() - 1);
+                if left.get() == 0
+                    && let Some(done) = done.borrow_mut().take()
+                {
+                    let _ = done.send(());
+                }
+            });
+        }
+        let _ = all_in.await;
+        Ok(())
     }
 
     fn compact_shown(&self, on: bool) {
@@ -6117,6 +6175,21 @@ fn offered(h: &Json, device: &str) -> bool {
     h["id"].as_str() != Some("mock")
         && h["installed"].as_bool() != Some(false)
         && (session_machine || h["enabled"].as_bool() != Some(false))
+}
+
+fn offered_here(list: &Json) -> Vec<Json> {
+    let mock = std::env::var("ZERON_ZGX_MOCK").is_ok_and(|v| v == "1");
+    list.as_array()
+        .into_iter()
+        .flatten()
+        .filter(|h| {
+            if h["id"].as_str() == Some("mock") {
+                return mock;
+            }
+            h["installed"].as_bool() != Some(false) && h["enabled"].as_bool() != Some(false)
+        })
+        .cloned()
+        .collect()
 }
 
 fn stale(updated: &Json) -> bool {

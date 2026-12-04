@@ -1240,6 +1240,7 @@ function M.model_accounts(device: () -> string?): any
 		end,
 		on_accounts_open = function()
 			agents.refresh_device(account_key(device()))
+			require("@app/screens/chat/store").refresh_models(false):after(function() end, function() end)
 		end,
 	}
 end

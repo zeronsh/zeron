@@ -46,8 +46,8 @@ test("a shortcut another screen makes is listed as it makes it", function()
 	expect(k.elsewhere).to_be(true)
 end)
 
-test("Reload Zeron and Reload interface are the app's, with no key of their own", function()
-	for _, id in { "shell.reload", "shell.reload_interface" } do
+test("Reload Zeron, Reload interface and Refresh models are the app's, with no key of their own", function()
+	for _, id in { "shell.reload", "shell.reload_interface", "shell.refresh_models" } do
 		local k = keys.get(id) :: any
 		expect(k).never.to_be_nil()
 		expect(k.group).to_be("App")

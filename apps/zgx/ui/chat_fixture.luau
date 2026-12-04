@@ -702,6 +702,9 @@ ui.command {
 	end,
 }
 stub.load_catalog = function() end
+stub.refresh_models = function(): any
+	return { after = function() end }
+end
 stub.catalog_on = function(device: string?)
 	note(`catalog_on:{device or "here"}`)
 end
