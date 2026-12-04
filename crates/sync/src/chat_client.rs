@@ -77,6 +77,7 @@ pub trait ChatDocSink: Send + Sync + 'static {
     }
     fn apply_checkpoint(&self, bytes: &[u8], cursor: u64) -> Result<(), String>;
     fn contains_frontier(&self, frontier: &[u8]) -> bool;
+    fn observe_checkpoint_frontier(&self, _frontier: &[u8]) {}
     fn advance_cursor(&self, cursor: u64);
 
     fn relay_version(&self) -> Option<Vec<u8>> {
@@ -1060,6 +1061,9 @@ impl Actor {
                 shared.parked_checkpoint_tried = false;
             }
         }
+        if !state_frame.payload.is_empty() {
+            self.sink.observe_checkpoint_frontier(&state_frame.payload);
+        }
         self.flags.room_relay_dirty.store(
             state_frame.header["relayDirty"].as_u64() == Some(1),
             std::sync::atomic::Ordering::Release,
@@ -1652,6 +1656,9 @@ impl Actor {
                     serde_json::from_value::<wire::StateHeader>(state_frame.header.clone())
                 {
                     lock(&shared).server = Some(state);
+                    if !state_frame.payload.is_empty() {
+                        sink.observe_checkpoint_frontier(&state_frame.payload);
+                    }
                     apply_cursor_amnesty(&shared, sink.as_ref(), &state, &amnesty);
                     let repaired_cursor = lock(&shared).cursor;
                     if repaired_cursor < cursor && cursor <= state.head_seq {
@@ -1950,7 +1957,15 @@ impl Actor {
             }
             frame_type::STATE => {
                 if let Ok(state) = serde_json::from_value::<wire::StateHeader>(frame.header) {
-                    lock(&self.shared).server = Some(state);
+                    let mut shared = lock(&self.shared);
+                    shared.server = Some(state);
+                    if !frame.payload.is_empty() && shared.room_frontier != frame.payload {
+                        shared.room_frontier = frame.payload.to_vec();
+                        shared.parked_checkpoint_tried = false;
+                    }
+                }
+                if !frame.payload.is_empty() {
+                    self.sink.observe_checkpoint_frontier(&frame.payload);
                 }
             }
             frame_type::ERROR => {

@@ -9,7 +9,7 @@ use fff_search::file_picker::FilePicker;
 use fff_search::{
     Casing, ContentCacheBudget, DirSearchConfig, FFFMode, FilePickerOptions, FuzzySearchOptions,
     GrepMode, GrepSearchOptions, MixedItemRef, MixedSearchConfig, PaginationArgs, QueryParser,
-    SharedFilePicker, SharedFrecency,
+    SharedFilePicker, SharedFrecency, WatchOptions,
 };
 
 use crate::home_index::HomeIndex;
@@ -107,6 +107,7 @@ impl Drop for Inner {
         for (_, entry) in entries {
             entry.released.store(true, Ordering::Release);
             entry.picker.cancel();
+            entry.picker.shutdown_watches_and_wait();
             if let Ok(mut guard) = entry.picker.write()
                 && let Some(fff) = guard.as_mut()
             {
@@ -123,6 +124,8 @@ struct Entry {
     id: u64,
     picker: SharedFilePicker,
     released: Arc<AtomicBool>,
+    #[cfg(test)]
+    watch_registered: Arc<AtomicBool>,
     last_used: Instant,
     last_rescan: Option<Instant>,
     handled_throttled: usize,
@@ -582,18 +585,26 @@ impl WorkspaceSearch {
                 }
                 entry.picker.clone()
             } else {
-                let (picker, released) = create_picker(root, self.inner.watch)?;
+                let id = self.inner.next_entry_id.fetch_add(1, Ordering::Relaxed);
+                let created = create_picker(
+                    Arc::downgrade(&self.inner),
+                    root,
+                    id,
+                    self.inner.watch,
+                )?;
                 if entries.len() >= MAX_LIVE {
                     evicted = lru_victim(&entries)
                         .and_then(|victim| entries.remove(&victim).map(|entry| (victim, entry)));
                 }
-                let id = self.inner.next_entry_id.fetch_add(1, Ordering::Relaxed);
+                let picker = created.picker;
                 entries.insert(
                     root.to_path_buf(),
                     Entry {
                         id,
                         picker: picker.clone(),
-                        released,
+                        released: created.released,
+                        #[cfg(test)]
+                        watch_registered: created.watch_registered,
                         last_used: now,
                         last_rescan: None,
                         handled_throttled: 0,
@@ -739,12 +750,75 @@ fn needs_overflow_rescan(picker: &SharedFilePicker, handled_throttled: usize) ->
     )
 }
 
-fn create_picker(
+struct CreatedPicker {
+    picker: SharedFilePicker,
+    released: Arc<AtomicBool>,
+    #[cfg(test)]
+    watch_registered: Arc<AtomicBool>,
+}
+
+fn compact_from_watcher(
+    weak: &Weak<Inner>,
     root: &Path,
+    entry_id: u64,
+    picker: &SharedFilePicker,
+    released: &AtomicBool,
+) {
+    if released.load(Ordering::Acquire) {
+        return;
+    }
+    let Some(inner) = weak.upgrade() else {
+        return;
+    };
+    let search = WorkspaceSearch { inner };
+    let now = (search.inner.clock)();
+    let handled_throttled = {
+        let entries = lock(&search.inner.entries);
+        let Some(entry) = entries.get(root) else {
+            return;
+        };
+        if entry.id != entry_id
+            || entry
+                .last_rescan
+                .is_some_and(|at| now.saturating_duration_since(at) < OVERFLOW_RESCAN_COOLDOWN)
+        {
+            return;
+        }
+        entry.handled_throttled
+    };
+    search.maybe_compact_picker(root, entry_id, picker, released, handled_throttled, now);
+}
+
+fn wait_for_watcher_until_released(
+    picker: &SharedFilePicker,
+    released: &AtomicBool,
+    timeout: Duration,
+) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if released.load(Ordering::Acquire) {
+            return false;
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return false;
+        }
+        if picker.wait_for_watcher(left.min(Duration::from_millis(50))) {
+            return !released.load(Ordering::Acquire);
+        }
+    }
+}
+
+fn create_picker(
+    weak: Weak<Inner>,
+    root: &Path,
+    entry_id: u64,
     watch: bool,
-) -> Result<(SharedFilePicker, Arc<AtomicBool>), WorkspaceSearchError> {
+) -> Result<CreatedPicker, WorkspaceSearchError> {
     let picker = SharedFilePicker::default();
     let released = Arc::new(AtomicBool::new(false));
+    #[cfg(test)]
+    let watch_registered = Arc::new(AtomicBool::new(false));
     let started = Instant::now();
     FilePicker::new_with_shared_state(
         picker.clone(),
@@ -766,6 +840,8 @@ fn create_picker(
     tracing::info!(root = %root.display(), "workspace search index created");
     let logged = picker.clone();
     let logged_released = released.clone();
+    #[cfg(test)]
+    let logged_watch_registered = watch_registered.clone();
     let root_for_log = root.to_path_buf();
     let _ = std::thread::Builder::new()
         .name("workspace-search-scan-log".into())
@@ -773,20 +849,60 @@ fn create_picker(
             if !logged.wait_for_scan(SCAN_LOG_WAIT) || logged_released.load(Ordering::Acquire) {
                 return;
             }
-            let Ok(guard) = logged.read() else {
+            {
+                let Ok(guard) = logged.read() else {
+                    return;
+                };
+                if let Some(fff) = guard.as_ref() {
+                    tracing::info!(
+                        root = %root_for_log.display(),
+                        files = fff.live_file_count(),
+                        scan_ms = started.elapsed().as_millis() as u64,
+                        arena_bytes = fff.arena_bytes().0,
+                        "workspace search index scanned"
+                    );
+                }
+            }
+            if !watch || !wait_for_watcher_until_released(&logged, &logged_released, SCAN_LOG_WAIT) {
                 return;
-            };
-            if let Some(fff) = guard.as_ref() {
-                tracing::info!(
-                    root = %root_for_log.display(),
-                    files = fff.live_file_count(),
-                    scan_ms = started.elapsed().as_millis() as u64,
-                    arena_bytes = fff.arena_bytes().0,
-                    "workspace search index scanned"
-                );
+            }
+            let cb_weak = weak.clone();
+            let cb_root = root_for_log.clone();
+            let cb_picker = logged.clone();
+            let cb_released = logged_released.clone();
+            match logged.watch("", WatchOptions::default(), move |_id, _events| {
+                compact_from_watcher(&cb_weak, &cb_root, entry_id, &cb_picker, &cb_released);
+            }) {
+                Ok(watch_id) => {
+                    if logged_released.load(Ordering::Acquire) {
+                        let _ = logged.unwatch(watch_id);
+                        return;
+                    }
+                    #[cfg(test)]
+                    logged_watch_registered.store(true, Ordering::Release);
+                    compact_from_watcher(
+                        &weak,
+                        &root_for_log,
+                        entry_id,
+                        &logged,
+                        &logged_released,
+                    );
+                }
+                Err(error) => {
+                    tracing::debug!(
+                        root = %root_for_log.display(),
+                        %error,
+                        "workspace search overflow watch subscription skipped"
+                    );
+                }
             }
         });
-    Ok((picker, released))
+    Ok(CreatedPicker {
+        picker,
+        released,
+        #[cfg(test)]
+        watch_registered,
+    })
 }
 
 fn release(root: &Path, entry: Entry, reason: &'static str) {
@@ -794,9 +910,11 @@ fn release(root: &Path, entry: Entry, reason: &'static str) {
     let picker = entry.picker;
     entry.released.store(true, Ordering::Release);
     picker.cancel();
+    picker.shutdown_watches();
     let _ = std::thread::Builder::new()
         .name("workspace-search-release".into())
         .spawn(move || {
+            picker.shutdown_watches_and_wait();
             let stats = picker.write().ok().and_then(|mut guard| {
                 guard.as_mut().map(|fff| {
                     let files = fff.live_file_count();
@@ -1294,6 +1412,68 @@ mod tests {
         assert!(!has_pending_rescan(0, 0, 2, 2));
         assert!(has_pending_rescan(OVERFLOW_RESCAN_THRESHOLD, 0, 0, 0));
         assert!(has_pending_rescan(0, OVERFLOW_RESCAN_THRESHOLD, 0, 0));
+    }
+
+    #[test]
+    fn watcher_burst_triggers_compaction_without_acquire_or_reaper() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::write(root.join("seed.txt"), "seed\n").unwrap();
+
+        let search = WorkspaceSearch::with_clock(Arc::new(Instant::now), true, None);
+        let picker = search.acquire(&root, false).unwrap();
+        assert!(picker.wait_for_indexing_complete(Duration::from_secs(10)));
+        assert!(picker.wait_for_watcher(Duration::from_secs(10)));
+
+        let watch_registered = lock(&search.inner.entries)
+            .get(&root)
+            .unwrap()
+            .watch_registered
+            .clone();
+        let reg_deadline = Instant::now() + Duration::from_secs(10);
+        while !watch_registered.load(Ordering::Acquire) {
+            assert!(
+                Instant::now() < reg_deadline,
+                "overflow watch callback did not register in time"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        let burst = OVERFLOW_RESCAN_THRESHOLD + 64;
+        for i in 0..burst {
+            std::fs::write(root.join(format!("burst_{i:04}.txt")), "x").unwrap();
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let compacted = {
+                let rescan_triggered = lock(&search.inner.entries)
+                    .get(&root)
+                    .is_some_and(|entry| entry.last_rescan.is_some());
+                let (overflow_files, live_files, active) = picker
+                    .read()
+                    .ok()
+                    .and_then(|guard| {
+                        guard.as_ref().map(|fff| {
+                            (
+                                fff.get_overflow_files().len(),
+                                fff.live_file_count(),
+                                fff.is_scan_active() || fff.is_post_scan_active(),
+                            )
+                        })
+                    })
+                    .unwrap_or((usize::MAX, 0, true));
+                rescan_triggered && !active && overflow_files == 0 && live_files >= burst
+            };
+            if compacted {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "watcher burst did not trigger compaction rescan without acquire or reaper"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
 }
 

@@ -116,7 +116,7 @@ impl ChatDocSink for EngineChatSink {
     fn pending_updates(&self) -> Result<Vec<(String, Vec<u8>)>, String> {
         let pending = self
             .store
-            .pending_non_rejected_chat_updates(&self.chat_id)
+            .pending_uploadable_chat_updates(&self.chat_id)
             .map_err(|e| e.to_string())?;
         let mut updates = Vec::new();
         for (id, bytes) in pending {
@@ -124,9 +124,12 @@ impl ChatDocSink for EngineChatSink {
                 self.store
                     .reject_chat_update(&self.chat_id, &id)
                     .map_err(|e| e.to_string())?;
-            } else {
-                updates.push((id, bytes));
+                if let Some(handle) = self.handle.upgrade() {
+                    handle.note_checkpoint_barrier();
+                }
+                break;
             }
+            updates.push((id, bytes));
         }
         if let Some(handle) = self.handle.upgrade() {
             updates = handle.uploadable_updates(updates);
@@ -136,7 +139,11 @@ impl ChatDocSink for EngineChatSink {
     fn reject_update(&self, batch_id: &str) -> Result<(), String> {
         self.store
             .reject_chat_update(&self.chat_id, batch_id)
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        if let Some(handle) = self.handle.upgrade() {
+            handle.note_checkpoint_barrier();
+        }
+        Ok(())
     }
     fn persist_update(&self, batch_id: &str, bytes: &[u8]) -> Result<(), String> {
         self.store
@@ -175,10 +182,18 @@ impl ChatDocSink for EngineChatSink {
             self.persist_with_cursor(cursor);
             Ok(())
         };
-        match self.handle.upgrade() {
+        let result = match self.handle.upgrade() {
             Some(handle) => handle.import_transcript(import),
             None => import(),
+        };
+        if result.is_ok()
+            && let Some(handle) = self.handle.upgrade()
+            && handle.has_checkpoint_barrier()
+            && let Ok(meta) = loro::LoroDoc::decode_import_blob_meta(bytes, true)
+        {
+            handle.retire_covered_rejections(&self.store, &meta.partial_end_vv);
         }
+        result
     }
 
     fn contains_frontier(&self, frontier: &[u8]) -> bool {
@@ -196,6 +211,22 @@ impl ChatDocSink for EngineChatSink {
             return false;
         }
         doc.doc().oplog_vv().includes_vv(&vv)
+    }
+
+    fn observe_checkpoint_frontier(&self, frontier: &[u8]) {
+        let Some(handle) = self.handle.upgrade() else {
+            return;
+        };
+        if !handle.has_checkpoint_barrier() || frontier.is_empty() {
+            return;
+        }
+        let Ok(vv) = loro::VersionVector::decode(frontier) else {
+            return;
+        };
+        if vv.is_empty() {
+            return;
+        }
+        handle.retire_covered_rejections(&self.store, &vv);
     }
 
     fn advance_cursor(&self, cursor: u64) {
@@ -269,22 +300,35 @@ impl ChatDocSink for EngineChatSink {
             }
             self.persistence.dirty(false);
             if let Some(handle) = self.handle.upgrade()
-                && handle.republishes_imports()
                 && doc.doc().oplog_vv() != before
-                && let Ok(exported) = export_updates_capped(doc.doc(), &before)
             {
-                match exported {
-                    CappedExport::Chunks(chunks) => {
-                        handle.republish_chunks(&self.store, chunks);
+                if handle.republishes_imports() {
+                    if let Ok(exported) = export_updates_capped(doc.doc(), &before) {
+                        match exported {
+                            CappedExport::Chunks(chunks) => {
+                                handle.republish_chunks(&self.store, chunks);
+                            }
+                            CappedExport::NeedsCheckpoint { blob } => {
+                                tracing::warn!(
+                                    chat = %self.chat_id,
+                                    bytes = blob.len(),
+                                    "chat2: indivisible relay import exceeds row cap; routing to checkpoint recovery"
+                                );
+                                handle.enqueue_checkpoint_obligation(&self.store, blob);
+                            }
+                        }
                     }
-                    CappedExport::NeedsCheckpoint { blob } => {
-                        tracing::warn!(
-                            chat = %self.chat_id,
-                            bytes = blob.len(),
-                            "chat2: indivisible relay import exceeds row cap; routing to checkpoint recovery"
-                        );
-                        handle.enqueue_checkpoint_obligation(&self.store, blob);
-                    }
+                } else if handle.is_relay_host()
+                    && bytes.len() > zeron_sync::chat_client::MAX_PUSH_BYTES / 2
+                    && let Ok(CappedExport::NeedsCheckpoint { blob }) =
+                        export_updates_capped(doc.doc(), &before)
+                {
+                    tracing::warn!(
+                        chat = %self.chat_id,
+                        bytes = blob.len(),
+                        "chat2: indivisible relay import exceeds row cap on relay host; routing to checkpoint recovery"
+                    );
+                    handle.enqueue_checkpoint_obligation(&self.store, blob);
                 }
             }
             RelayImport::Applied
@@ -1141,10 +1185,13 @@ mod open_with_deltas_tests {
         let oversized = vec![0xAB; zeron_sync::chat_client::MAX_PUSH_BYTES + 128];
 
         store
+            .enqueue_chat_update("chat", "ordinary-before", b"before")
+            .unwrap();
+        store
             .enqueue_rejected_chat_update("chat", "already-rejected", &oversized)
             .unwrap();
         store
-            .enqueue_chat_update("chat", "ordinary-1", b"small")
+            .enqueue_chat_update("chat", "ordinary-after", b"after")
             .unwrap();
 
         let db = rusqlite::Connection::open(dir.path().join("docs.sqlite3")).unwrap();
@@ -1155,21 +1202,45 @@ mod open_with_deltas_tests {
         .unwrap();
 
         let updates = sink.pending_updates().unwrap();
-        assert_eq!(updates, vec![("ordinary-1".to_string(), b"small".to_vec())]);
+        assert_eq!(
+            updates,
+            vec![("ordinary-before".to_string(), b"before".to_vec())]
+        );
+
+        store
+            .acknowledge_chat_update("chat", "already-rejected")
+            .unwrap();
+        let unblocked = sink.pending_updates().unwrap();
+        assert_eq!(
+            unblocked,
+            vec![
+                ("ordinary-before".to_string(), b"before".to_vec()),
+                ("ordinary-after".to_string(), b"after".to_vec()),
+            ]
+        );
 
         db.execute_batch("DROP TRIGGER forbid_outbox_update;").unwrap();
         store
             .enqueue_chat_update("chat", "legacy-oversized", &oversized)
             .unwrap();
+        store
+            .enqueue_chat_update("chat", "after-legacy", b"dependent")
+            .unwrap();
 
         let updates = sink.pending_updates().unwrap();
-        assert_eq!(updates, vec![("ordinary-1".to_string(), b"small".to_vec())]);
+        assert_eq!(
+            updates,
+            vec![
+                ("ordinary-before".to_string(), b"before".to_vec()),
+                ("ordinary-after".to_string(), b"after".to_vec()),
+            ]
+        );
         let rejected: Vec<String> = store
             .rejected_chat_updates("chat")
             .unwrap()
             .into_iter()
             .map(|(id, _)| id)
             .collect();
-        assert_eq!(rejected, vec!["already-rejected", "legacy-oversized"]);
+        assert_eq!(rejected, vec!["legacy-oversized"]);
     }
 }

@@ -82,6 +82,43 @@ pub(crate) async fn post_heal_claim(
     }
 }
 
+pub(crate) async fn fetch_chat2_checkpoint_frontier(
+    http: &reqwest::Client,
+    edge_url: &str,
+    chat_id: &str,
+    bearer: &str,
+    after: u64,
+) -> Option<Vec<u8>> {
+    let url = format!(
+        "{}/chat2/{}/rows?after={after}&relay=1",
+        edge_url.trim_end_matches('/'),
+        chat_id
+    );
+    let res = http
+        .get(url)
+        .timeout(std::time::Duration::from_secs(15))
+        .bearer_auth(bearer)
+        .send()
+        .await
+        .ok()?;
+    if !res.status().is_success() {
+        return None;
+    }
+    let body = res.bytes().await.ok()?;
+    if body.len() < 4 {
+        return None;
+    }
+    let len = u32::from_be_bytes([body[0], body[1], body[2], body[3]]) as usize;
+    if 4 + len > body.len() {
+        return None;
+    }
+    let frame = zeron_sync::chat_frames::decode(&body[4..4 + len])?;
+    if frame.kind != zeron_sync::chat_frames::frame_type::STATE || frame.payload.is_empty() {
+        return None;
+    }
+    Some(frame.payload)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

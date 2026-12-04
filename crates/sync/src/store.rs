@@ -492,6 +492,37 @@ impl DocsStore {
         })
     }
 
+    pub fn pending_uploadable_chat_updates(
+        &self,
+        doc_id: &str,
+    ) -> Result<Vec<(String, Vec<u8>)>, StoreError> {
+        store_blocking(|| {
+            let conn = self.conn();
+            let mut stmt = conn.prepare(
+                "SELECT batch_id,bytes FROM chat_outbox \
+                 WHERE doc_id=?1 AND needs_checkpoint=0 \
+                 AND ordinal < COALESCE(\
+                     (SELECT MIN(ordinal) FROM chat_outbox WHERE doc_id=?1 AND needs_checkpoint=1),\
+                     9223372036854775807\
+                 ) \
+                 ORDER BY ordinal",
+            )?;
+            Ok(stmt
+                .query_map(params![doc_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<Result<_, _>>()?)
+        })
+    }
+
+    pub fn has_rejected_chat_updates(&self, doc_id: &str) -> Result<bool, StoreError> {
+        store_blocking(|| {
+            Ok(self.conn().query_row(
+                "SELECT EXISTS(SELECT 1 FROM chat_outbox WHERE doc_id=?1 AND needs_checkpoint=1)",
+                params![doc_id],
+                |row| row.get(0),
+            )?)
+        })
+    }
+
     pub fn has_pending_chat_updates(&self, doc_id: &str) -> Result<bool, StoreError> {
         store_blocking(|| {
             Ok(self.conn().query_row(
@@ -2964,5 +2995,54 @@ mod maintenance_tests {
         db.execute_batch("DROP TRIGGER fail_second_chunk;").unwrap();
         store.enqueue_chat_updates("atomic-chat", &batch).unwrap();
         assert_eq!(store.pending_chat_updates("atomic-chat").unwrap(), batch);
+    }
+
+    #[test]
+    fn pending_uploadable_chat_updates_holds_rows_after_earliest_checkpoint_obligation() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = DocsStore::open(dir.path()).unwrap();
+
+        store
+            .enqueue_chat_update("barrier", "before-1", b"b1")
+            .unwrap();
+        store
+            .enqueue_rejected_chat_update("barrier", "big-1", b"o1")
+            .unwrap();
+        store
+            .enqueue_chat_update("barrier", "after-1", b"a1")
+            .unwrap();
+        store
+            .enqueue_rejected_chat_update("barrier", "big-2", b"o2")
+            .unwrap();
+        store
+            .enqueue_chat_update("barrier", "after-2", b"a2")
+            .unwrap();
+
+        assert!(store.has_rejected_chat_updates("barrier").unwrap());
+        assert_eq!(
+            store.pending_uploadable_chat_updates("barrier").unwrap(),
+            vec![("before-1".to_string(), b"b1".to_vec())]
+        );
+
+        store.acknowledge_chat_update("barrier", "big-1").unwrap();
+        assert!(store.has_rejected_chat_updates("barrier").unwrap());
+        assert_eq!(
+            store.pending_uploadable_chat_updates("barrier").unwrap(),
+            vec![
+                ("before-1".to_string(), b"b1".to_vec()),
+                ("after-1".to_string(), b"a1".to_vec()),
+            ]
+        );
+
+        store.acknowledge_chat_update("barrier", "big-2").unwrap();
+        assert!(!store.has_rejected_chat_updates("barrier").unwrap());
+        assert_eq!(
+            store.pending_uploadable_chat_updates("barrier").unwrap(),
+            vec![
+                ("before-1".to_string(), b"b1".to_vec()),
+                ("after-1".to_string(), b"a1".to_vec()),
+                ("after-2".to_string(), b"a2".to_vec()),
+            ]
+        );
     }
 }
