@@ -33,21 +33,36 @@ data_root="$HOME/.zeron"
 app_root="$data_root/app"
 dest="$app_root/$ver"
 
-if [ -x "$dest/zeron" ]; then
-  echo "zeron $ver already downloaded — relinking."
-else
-  tmp="$(mktemp -d)"
-  trap 'rm -rf "$tmp"' EXIT
-  echo "downloading zeron $ver ($plat-$arch)…"
-  curl -fSL --progress-bar "$BASE/releases/$file" -o "$tmp/$file"
-  mkdir -p "$dest"
-  tar -xzf "$tmp/$file" -C "$dest" --strip-components=1
-fi
+mkdir -p "$app_root"
+tmp="$(mktemp -d)"
+stage="$(mktemp -d "$app_root/.install-$ver-XXXXXX")"
+trap 'rm -rf "$tmp" "$stage"' EXIT
+echo "downloading zeron $ver ($plat-$arch)…"
+curl -fSL --progress-bar "$BASE/releases/$file" -o "$tmp/$file"
+tar -xzf "$tmp/$file" -C "$stage" --strip-components=1
 
-if ! "$dest/zeron" --version >/dev/null; then
+if ! "$stage/zeron" --version >/dev/null; then
   echo "zeron install: the downloaded executable could not start; see the loader error above." >&2
   echo "Install the missing runtime libraries (including ALSA, libasound.so.2), then rerun this installer." >&2
   exit 1
+fi
+
+backup=""
+if [ -e "$dest" ] || [ -L "$dest" ]; then
+  backup="$(mktemp -d "$app_root/.old-$ver-XXXXXX")"
+  mv "$dest" "$backup/prev"
+fi
+if ! mv "$stage" "$dest"; then
+  if [ -n "$backup" ] && [ -e "$backup/prev" ] && [ ! -e "$dest" ]; then
+    mv "$backup/prev" "$dest" || true
+  fi
+  if [ -n "$backup" ]; then
+    rm -rf "$backup"
+  fi
+  exit 1
+fi
+if [ -n "$backup" ]; then
+  rm -rf "$backup"
 fi
 
 ln -sfn "$dest" "$app_root/current"

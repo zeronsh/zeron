@@ -631,7 +631,8 @@ impl Plugins {
         let id_owned = id.to_owned();
         let package_for_task = package.clone();
         let orig_source = source;
-        tokio::spawn(async move {
+        let fresh_shown = fresh.shown();
+        let committed_identity = tokio::spawn(async move {
             let _scan_guard = scan_guard;
             if this.inner.shut_down.load(Ordering::SeqCst) {
                 return Err(failed("Zeron is shutting down"));
@@ -773,8 +774,32 @@ impl Plugins {
             .await
             .map_err(|_| failed("Couldn't finish reinstalling the plugin"))?;
             let (_, committed_identity) = install_res.map_err(failed)?;
+            let expected_sig = super::signing::SigCheck::Valid(package_for_task.key.clone());
             let record = capability::record(&package_for_task.manifest);
+            let mut committed_changed_externally = false;
             let state_result = this.try_update_state_in_pinned(&pinned_root, |state| {
+                let live_matches_committed = pinned_root
+                    .open_child_dir(&id_owned)
+                    .ok()
+                    .is_some_and(|live_child| {
+                        pinned_dir_matches_expected(
+                            &live_child,
+                            &this.inner.plugins_dir.join(&id_owned),
+                            &id_owned,
+                            committed_identity,
+                            &fresh_for_rollback,
+                            &package_for_task.hash,
+                            &expected_sig,
+                        ) && live_child
+                            .has_unexpected_dotfiles_or_empty_dirs(install::SOURCE_FILE)
+                            == Ok(false)
+                    });
+                if !live_matches_committed {
+                    committed_changed_externally = true;
+                    return Err(failed(format!(
+                        "Couldn't finish reinstalling {id_owned} because it changed externally (backup kept in .incoming/{aside_name})"
+                    )));
+                }
                 state.decisions.remove(&id_owned);
                 if author == Author::You && local {
                     let granted = capability::inside_sandbox(&record);
@@ -802,9 +827,19 @@ impl Plugins {
             match state_result {
                 Ok(()) => {
                     install::forget_found_in_pinned(&pinned_root, &id_owned);
+                    let still_committed = pinned_root
+                        .open_child_dir(&id_owned)
+                        .ok()
+                        .is_some_and(|live_child| live_child.identity() == committed_identity);
+                    if !still_committed {
+                        return Err(failed(format!(
+                            "Couldn't confirm reinstalling {id_owned} because it changed externally (backup kept in .incoming/{aside_name})"
+                        )));
+                    }
                     pinned_root.remove_subdir_entry(install::INCOMING_DIR, &aside_name);
-                    Ok(())
+                    Ok(committed_identity)
                 }
+                Err(error) if committed_changed_externally => Err(error),
                 Err(error) => {
                     let has_aside = pinned_root
                         .open_child_dir(install::INCOMING_DIR)
@@ -820,8 +855,6 @@ impl Plugins {
                             &discard_name,
                         ) {
                             Ok(true) => {
-                                let expected_sig =
-                                    super::signing::SigCheck::Valid(package_for_task.key.clone());
                                 let still_unmodified = pinned_root
                                     .open_child_dir(install::INCOMING_DIR)
                                     .ok()
@@ -923,6 +956,19 @@ impl Plugins {
         let entry = self
             .entry(id)
             .ok_or_else(|| failed(format!("There's no plugin {id}")))?;
+        let rescan_matches_committed = entry.item.hash == package.hash
+            && entry.key() == Some(package.key.as_str())
+            && !entry.item.source_indeterminate
+            && entry.item.source.as_ref() == Some(&fresh_shown)
+            && super::snapshot::PinnedRoot::open_existing(&self.inner.plugins_dir)
+                .ok()
+                .and_then(|root| root.open_child_dir(id).ok())
+                .is_some_and(|live| live.identity() == committed_identity);
+        if !rescan_matches_committed {
+            return Err(failed(format!(
+                "{id} changed externally before reinstall finished; check what's installed"
+            )));
+        }
         let change = install::grant_change(&[], &package.manifest.permissions);
         let mut reply = json!({
             "plugin": entry.item,

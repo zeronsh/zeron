@@ -498,21 +498,22 @@ fn gone_with_origins(
                 if old.builtin() {
                     return true;
                 }
-                if user_ready {
-                    let old_root = state
-                        .known_origins
-                        .get(old.id())
-                        .and_then(|k| k.user_root.clone())
-                        .or_else(|| state.confirmed_user_root.clone())
-                        .or_else(|| item_user_root(old));
-                    let new_root = incoming_user_root
-                        .map(str::to_owned)
-                        .or_else(|| item_user_root(new));
-                    if let (Some(prev_root), Some(curr_root)) = (old_root, new_root)
-                        && prev_root != curr_root
-                    {
-                        return false;
-                    }
+                if !user_ready {
+                    return true;
+                }
+                let old_root = state
+                    .known_origins
+                    .get(old.id())
+                    .and_then(|k| k.user_root.clone())
+                    .or_else(|| state.confirmed_user_root.clone())
+                    .or_else(|| item_user_root(old));
+                let new_root = incoming_user_root
+                    .map(str::to_owned)
+                    .or_else(|| item_user_root(new));
+                if let (Some(prev_root), Some(curr_root)) = (old_root, new_root)
+                    && prev_root != curr_root
+                {
+                    return false;
                 }
                 let old_origin = state
                     .known_origins
@@ -730,11 +731,23 @@ fn reconcile_list(
         }
     }
     for item in &mut incoming {
-        if !item.builtin()
-            && (root_differs_unready
-                || item.json["source_indeterminate"].as_bool().unwrap_or(false))
-        {
-            withhold_item(item);
+        if !item.builtin() {
+            let unconfirmed_source =
+                item.json["source_indeterminate"].as_bool().unwrap_or(false);
+            let unready_origin_mismatch = !user_ready
+                && item_confirmed_origin(item).is_some_and(|curr| {
+                    state
+                        .known_origins
+                        .get(item.id())
+                        .is_some_and(|prev| prev.origin != curr)
+                });
+            if root_differs_unready
+                || unconfirmed_source
+                || unready_origin_mismatch
+                || (!user_ready && require_user_confirmation)
+            {
+                withhold_item(item);
+            }
         }
     }
     if state_unreadable {
@@ -772,6 +785,14 @@ fn reconcile_list(
         (id, old, had_sidebar)
     })
     .collect();
+    if !user_ready {
+        for (id, old, _) in &removed {
+            if !old.builtin() {
+                state.known_origins.remove(id);
+            }
+        }
+        return (incoming, removed);
+    }
     let now_auth = authoritative_items(&incoming);
     let live_user_ids: HashSet<String> = now_auth
         .iter()
@@ -783,34 +804,22 @@ fn reconcile_list(
     } else {
         state.known_origins.retain(|id, _| live_user_ids.contains(id));
     }
-    if user_ready && incoming_user_root.is_some() {
+    if incoming_user_root.is_some() {
         state.confirmed_user_root = incoming_user_root.clone();
     }
-    let active_root = if user_ready {
-        incoming_user_root
-            .clone()
-            .or_else(|| state.confirmed_user_root.clone())
-    } else {
-        state.confirmed_user_root.clone()
-    };
+    let active_root = incoming_user_root
+        .clone()
+        .or_else(|| state.confirmed_user_root.clone());
     for item in &now_auth {
         if item.builtin() {
             continue;
         }
         let id = item.id().to_string();
         let sidebar_filter = item_changes_sidebar(item);
-        let item_root = if user_ready {
-            incoming_user_root
-                .clone()
-                .or_else(|| item_user_root(item))
-                .or_else(|| active_root.clone())
-        } else {
-            state
-                .known_origins
-                .get(&id)
-                .and_then(|k| k.user_root.clone())
-                .or_else(|| active_root.clone())
-        };
+        let item_root = incoming_user_root
+            .clone()
+            .or_else(|| item_user_root(item))
+            .or_else(|| active_root.clone());
         if let Some(confirmed) = item_confirmed_origin(item) {
             let changed = state.known_origins.get(&id).is_some_and(|prev| {
                 prev.origin != confirmed
@@ -4727,7 +4736,7 @@ mod tests {
         // A subsequent frame on the SAME Root B (with trailing slash variation) must NOT forget.
         let (_, root_b_again_gone) = reconcile_list(
             &root_b_items,
-            vec![root_b_focus, builtin_git],
+            vec![root_b_focus, builtin_git.clone()],
             &mut root_state,
             Some("/root-b/plugins/"),
             true,
@@ -4737,6 +4746,100 @@ mod tests {
             false,
         );
         assert!(root_b_again_gone.is_empty());
+
+        // 17. Unready cached row (`roots.user: false`) with the same ID but a DIFFERENT
+        //     source (e.g. engine serving temporarily unreadable Root B republishing cached
+        //     rows) MUST be withheld AND MUST NOT trigger `forget()` or overwrite Root A's
+        //     prior origin metadata until a `roots.user: true` frame confirms the change.
+        let root_a_git_focus = item(json!({
+            "id": "focus", "name": "Focus", "builtin": false, "status": "on",
+            "dir": "/root-a/plugins/focus",
+            "snapshot": "/root-a/plugins/.loaded/focus/1", "entry": "init.luau",
+            "allowed": ["ui.change"], "permissions": ["ui.change"],
+            "ui": { "change": ["#sidebar"] },
+            "source": { "kind": "git", "url": "https://repo-a/focus" }
+        }));
+        let root_b_cached_diff_source = item(json!({
+            "id": "focus", "name": "Focus", "builtin": false, "status": "on",
+            "dir": "/root-b/plugins/focus",
+            "snapshot": "/root-b/plugins/.loaded/focus/2", "entry": "init.luau",
+            "allowed": ["ui.add"], "permissions": ["ui.add"],
+            "source": { "kind": "git", "url": "https://repo-b/focus" }
+        }));
+        let mut defer_state = ReconcileState::default();
+        let (a_ready, a_gone) = reconcile_list(
+            &[],
+            vec![root_a_git_focus.clone(), builtin_git.clone()],
+            &mut defer_state,
+            Some("/root-a/plugins"),
+            true,
+            true,
+            false,
+            false,
+            false,
+        );
+        assert!(a_gone.is_empty());
+        let (b_unready_cached, b_unready_gone) = reconcile_list(
+            &a_ready,
+            vec![root_b_cached_diff_source.clone()],
+            &mut defer_state,
+            Some("/root-b/plugins"),
+            false,
+            false,
+            false,
+            false,
+            true,
+        );
+        assert!(
+            b_unready_gone.is_empty(),
+            "unready cached row with different source must NOT call forget() before roots.user=true: {b_unready_gone:?}"
+        );
+        let b_unready_focus = b_unready_cached.iter().find(|i| i.id() == "focus").unwrap();
+        assert!(
+            b_unready_focus.plugin().is_none(),
+            "unready cached row with different source must be withheld until roots.user=true"
+        );
+        assert_eq!(
+            defer_state.confirmed_user_root.as_deref(),
+            Some("/root-a/plugins"),
+            "unready frame must not overwrite confirmed user root"
+        );
+        assert_eq!(
+            defer_state.known_origins.get("focus").map(|k| &k.origin.2),
+            Some(&json!("https://repo-a/focus")),
+            "unready cached row must not overwrite prior known source metadata"
+        );
+        // Reconnecting back to Root A preserves state cleanly with zero forget().
+        let mut reconnect_a_state = defer_state.clone();
+        let (back_to_a, back_to_a_gone) = reconcile_list(
+            &b_unready_cached,
+            vec![root_a_git_focus, builtin_git.clone()],
+            &mut reconnect_a_state,
+            Some("/root-a/plugins"),
+            true,
+            true,
+            false,
+            false,
+            false,
+        );
+        assert!(back_to_a_gone.is_empty());
+        assert!(back_to_a.iter().find(|i| i.id() == "focus").unwrap().plugin().is_some());
+        // Confirming Root B with `roots.user: true` now forgets Root A's state (including sidebar filter).
+        let (b_ready, b_ready_gone) = reconcile_list(
+            &b_unready_cached,
+            vec![root_b_cached_diff_source, builtin_git],
+            &mut defer_state,
+            Some("/root-b/plugins"),
+            true,
+            true,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(b_ready_gone.len(), 1);
+        assert_eq!(b_ready_gone[0].0, "focus");
+        assert!(b_ready_gone[0].2, "sidebar.filter metadata from Root A must survive unready cached frame");
+        assert!(b_ready.iter().find(|i| i.id() == "focus").unwrap().plugin().is_some());
 
         // Authoritative lookup and deduplication ALWAYS select the built-in over a shadowed
         // user plugin regardless of whether the user row's display name sorts before or after

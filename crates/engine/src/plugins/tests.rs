@@ -9736,4 +9736,106 @@ async fn plugins_reinstall_verifies_moved_aside_dir_and_preserves_in_place_edits
         std::fs::read_to_string(backups3[0].join("init.luau")).unwrap(),
         "return 'v1'"
     );
+
+    // Case 4 (f_2): After reinstall commits v2 (with healthy `.state.json`), an external
+    // writer swaps `commit-swap` with a different valid plugin copy before `try_update_state_in_pinned`
+    // runs. Reinstall MUST detect the committed identity mismatch BEFORE modifying saved
+    // decisions, leave the replacement folder, saved decision, and `.incoming` backup intact,
+    // and return a conflict error instead of reporting success.
+    let f4 = fixture();
+    let fake4 = Arc::new(FakeDirectory::default());
+    let ada4 = someone(&f4, &fake4, "ada");
+    let bob4 = someone(&f4, &fake4, "bob");
+    let pkg4 = package_file(
+        &f4,
+        "commit-swap.zeron-plugin",
+        &signed_package(&ada4, "commit-swap", "1.0.0", &["ui.add"], "return 'ada-v1'"),
+    );
+    let pkg4_bob = package_file(
+        &f4,
+        "commit-swap-bob.zeron-plugin",
+        &signed_package(&bob4, "commit-swap", "2.0.0", &["ui.add"], "return 'bob-v2'"),
+    );
+    let installed4 = call(&f4.plugins, methods::INSTALL_PLUGIN, serde_json::json!({ "path": pkg4 }))
+        .await
+        .unwrap();
+    call(
+        &f4.plugins,
+        methods::DECIDE_PLUGIN,
+        serde_json::json!({
+            "id": "commit-swap",
+            "allow": true,
+            "permissions": ["ui.add"],
+            "hash": installed4["plugin"]["hash"],
+        }),
+    )
+    .await
+    .unwrap();
+    std::fs::write(
+        &pkg4,
+        signed_package(&ada4, "commit-swap", "1.0.1", &["ui.add"], "return 'ada-v2'"),
+    )
+    .unwrap();
+
+    let plugins_dir4 = f4.plugins.plugins_dir().to_path_buf();
+    let bob_bytes = std::fs::read(&pkg4_bob).unwrap();
+    let bob_path_str = pkg4_bob.display().to_string();
+    *f4.plugins.inner.install_after_commit_hook.lock().unwrap() = Some(Box::new(move || {
+        std::fs::remove_dir_all(plugins_dir4.join("commit-swap")).unwrap();
+        let parsed_bob = install::parse(bob_bytes).unwrap();
+        let src_bob = install::Source {
+            kind: "file".into(),
+            url: None,
+            path: Some(bob_path_str),
+            git_ref: None,
+            commit: None,
+            version: "2.0.0".into(),
+            installed_at: 300,
+        };
+        install::install(&plugins_dir4, &parsed_bob, &src_bob, None).unwrap();
+    }));
+
+    let err4 = call(
+        &f4.plugins,
+        methods::INSTALL_PLUGIN,
+        serde_json::json!({ "reinstall": "commit-swap" }),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err4.contains("changed externally") && err4.contains(".incoming/commit-swap-reinstall-"),
+        "expected conflict error preserving backup when committed dir swapped before state write, got: {err4}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(f4.plugins.plugins_dir().join("commit-swap").join("init.luau"))
+            .unwrap(),
+        "return 'bob-v2'",
+        "external replacement directory must remain intact"
+    );
+    let persisted4 = status::State::load(f4.plugins.plugins_dir());
+    let decision4 = persisted4
+        .decisions
+        .get("commit-swap")
+        .expect("saved decision must not be cleared when committed dir changed externally");
+    assert!(decision4.allowed);
+    assert_eq!(decision4.author_key.as_deref(), Some(ada4.public().as_str()));
+    let backups4: Vec<PathBuf> = std::fs::read_dir(f4.plugins.plugins_dir().join(install::INCOMING_DIR))
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("commit-swap-reinstall-"))
+        })
+        .collect();
+    assert_eq!(
+        backups4.len(),
+        1,
+        "original backup must stay in .incoming when committed dir changed before state write"
+    );
+    assert_eq!(
+        std::fs::read_to_string(backups4[0].join("init.luau")).unwrap(),
+        "return 'ada-v1'"
+    );
 }

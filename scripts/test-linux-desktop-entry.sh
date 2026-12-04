@@ -8,11 +8,13 @@ VERSION=9.9.9
 fail() { echo "FAIL: $*" >&2; exit 1; }
 
 PKG="zeron-$VERSION-linux-x86_64"
-mkdir -p "$WORK/site/releases" "$WORK/pkg/$PKG" "$WORK/shim"
+mkdir -p "$WORK/site/releases" "$WORK/pkg/$PKG/ui/ds" "$WORK/shim"
 printf '#!/bin/sh\nexit 0\n' >"$WORK/pkg/$PKG/zeron"
 chmod 755 "$WORK/pkg/$PKG/zeron"
 cp "$ROOT/dist/zeron.desktop" "$WORK/pkg/$PKG/zeron.desktop"
 printf 'not-really-a-png' >"$WORK/pkg/$PKG/zeron.png"
+printf 'return "ok"\n' >"$WORK/pkg/$PKG/ui/ds/transcript.luau"
+printf '{"version":"%s","os":"linux","ui":["ds/transcript.luau"]}\n' "$VERSION" >"$WORK/pkg/$PKG/package-manifest.json"
 echo "$VERSION" >"$WORK/site/releases/latest.txt"
 tar -czf "$WORK/site/releases/$PKG.tar.gz" -C "$WORK/pkg" "$PKG"
 printf '#!/bin/sh\ncase "$1" in -s) echo Linux ;; -m) echo x86_64 ;; *) exec /usr/bin/uname "$@" ;; esac\n' >"$WORK/shim/uname"
@@ -68,8 +70,21 @@ for installer in curl tarball; do
   grep -qxF "Exec=$home/.zeron/app/current/zeron %u" "$home/.local/share/applications/zeron.desktop" \
     || fail "$installer: Exec line"
   before="$(cat "$home/.local/share/applications/zeron.desktop")"
+  # Remove a listed UI module while keeping the zeron binary executable, then
+  # rerun the same-version installer and confirm the missing module is restored.
+  [ -f "$home/.zeron/app/$VERSION/ui/ds/transcript.luau" ] \
+    || fail "$installer: initial install missing ui/ds/transcript.luau"
+  rm -f "$home/.zeron/app/$VERSION/ui/ds/transcript.luau"
+  [ -x "$home/.zeron/app/$VERSION/zeron" ] \
+    || fail "$installer: zeron executable missing before repair test"
   run "$home"
   check "$home" "$home/.local/share"
+  [ -f "$home/.zeron/app/$VERSION/ui/ds/transcript.luau" ] \
+    || fail "$installer: same-version reinstall did not restore removed ui/ds/transcript.luau"
+  grep -qxF 'return "ok"' "$home/.zeron/app/$VERSION/ui/ds/transcript.luau" \
+    || fail "$installer: restored ui/ds/transcript.luau had unexpected contents"
+  [ -z "$(find "$home/.zeron/app" -maxdepth 1 -name '.*')" ] \
+    || fail "$installer: left hidden staging/backup dirs in $home/.zeron/app"
   [ "$before" = "$(cat "$home/.local/share/applications/zeron.desktop")" ] || fail "$installer: re-run changed the entry"
 
   home="$WORK/$installer-b/home"; mkdir -p "$home"

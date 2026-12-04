@@ -229,13 +229,39 @@ case "$VERSION" in
   *) DEST="$APP_ROOT/$VERSION" ;;
 esac
 mkdir -p "$APP_ROOT"
-if [ ! -x "$DEST/zeron" ]; then
-  STAGE="$(mktemp -d "$APP_ROOT/.install-$VERSION-XXXXXX")"
-  cp -R "$HERE/." "$STAGE/"
-  rm -rf "$DEST"
-  mv "$STAGE" "$DEST"
+HERE_REAL="$(cd "$HERE" && pwd -P)"
+DEST_REAL=""
+if [ -e "$DEST" ]; then
+  DEST_REAL="$(cd "$DEST" && pwd -P 2>/dev/null || true)"
 fi
-if ! "$DEST/zeron" --version >/dev/null; then
+if [ "$HERE_REAL" != "$DEST_REAL" ]; then
+  STAGE="$(mktemp -d "$APP_ROOT/.install-$VERSION-XXXXXX")"
+  cleanup_stage() { rm -rf "$STAGE"; }
+  trap cleanup_stage EXIT
+  cp -R "$HERE/." "$STAGE/"
+  if ! "$STAGE/zeron" --version >/dev/null; then
+    echo "Zeron could not start; see the loader error above. Install the missing runtime libraries (including ALSA, libasound.so.2), then retry." >&2
+    exit 1
+  fi
+  BACKUP=""
+  if [ -e "$DEST" ] || [ -L "$DEST" ]; then
+    BACKUP="$(mktemp -d "$APP_ROOT/.old-$VERSION-XXXXXX")"
+    mv "$DEST" "$BACKUP/prev"
+  fi
+  if ! mv "$STAGE" "$DEST"; then
+    if [ -n "$BACKUP" ] && [ -e "$BACKUP/prev" ] && [ ! -e "$DEST" ]; then
+      mv "$BACKUP/prev" "$DEST" || true
+    fi
+    if [ -n "$BACKUP" ]; then
+      rm -rf "$BACKUP"
+    fi
+    exit 1
+  fi
+  trap - EXIT
+  if [ -n "$BACKUP" ]; then
+    rm -rf "$BACKUP"
+  fi
+elif ! "$DEST/zeron" --version >/dev/null; then
   echo "Zeron could not start; see the loader error above. Install the missing runtime libraries (including ALSA, libasound.so.2), then retry." >&2
   exit 1
 fi
