@@ -1510,7 +1510,9 @@ end
 -- (Narrowed down to this, at the least, to sit beside Needs you floating.)
 local FLOAT_MIN_W = 480
 -- Clear of the page's sides, and of its foot.
-local FLOAT_SIDE, FLOAT_FOOT = 24, 20
+-- (Its foot: Capture's bar ends where a chat's composer does, its message
+-- line on the same line as theirs: measured, 16 lower than it was.)
+local FLOAT_SIDE, FLOAT_FOOT = 24, 4
 -- Needs you floating (on Board and Chat): its width, and its list's
 -- room before it scrolls.
 local NEEDS_W = 380
