@@ -449,8 +449,9 @@ local function root(): { Item }
 		icon = "restart",
 		shortcut = key_of("shell.reload"),
 		keywords = "reload restart relaunch refresh quit app",
+		deliberate = true,
 		run = function()
-			host.invoke("app.relaunch")
+			host.invoke("app.relaunch", "palette")
 		end,
 	})
 	table.insert(out, {
