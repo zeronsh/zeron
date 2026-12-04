@@ -23,9 +23,9 @@ const IDLE_GC_GROWTH: usize = 16 << 20;
 const STOPPING_BUDGET: Duration = Duration::from_secs(2);
 
 #[cfg(target_pointer_width = "64")]
-const DEFAULT_MEMORY: usize = 512 << 20;
-#[cfg(not(target_pointer_width = "64"))]
 const DEFAULT_MEMORY: usize = 256 << 20;
+#[cfg(not(target_pointer_width = "64"))]
+const DEFAULT_MEMORY: usize = 128 << 20;
 
 #[derive(Debug, Clone)]
 pub struct Limits {
@@ -121,6 +121,7 @@ pub struct Described {
 pub struct Status {
     in_flight: AtomicUsize,
     pending: AtomicUsize,
+    used_memory: AtomicUsize,
     last: Mutex<Instant>,
     stopped: AtomicBool,
     ended: AtomicBool,
@@ -131,6 +132,7 @@ impl Status {
         Self {
             in_flight: AtomicUsize::new(0),
             pending: AtomicUsize::new(0),
+            used_memory: AtomicUsize::new(0),
             last: Mutex::new(Instant::now()),
             stopped: AtomicBool::new(false),
             ended: AtomicBool::new(false),
@@ -145,12 +147,71 @@ impl Status {
         self.in_flight.load(Ordering::SeqCst) > 0 || self.pending.load(Ordering::SeqCst) > 0
     }
 
+    pub fn used_memory(&self) -> usize {
+        self.used_memory.load(Ordering::Relaxed)
+    }
+
     pub fn idle_for(&self) -> Duration {
         self.last.lock().unwrap_or_else(|e| e.into_inner()).elapsed()
     }
 
     pub fn ended(&self) -> bool {
         self.ended.load(Ordering::SeqCst)
+    }
+}
+
+pub(crate) struct MemoryPermit {
+    used: Arc<AtomicUsize>,
+    bytes: usize,
+}
+
+impl MemoryPermit {
+    pub(crate) fn try_acquire(used: &Arc<AtomicUsize>, bytes: usize, max_total: usize) -> Option<Self> {
+        if max_total == 0 || bytes == 0 {
+            return Some(Self {
+                used: used.clone(),
+                bytes: 0,
+            });
+        }
+        let mut cur = used.load(Ordering::Acquire);
+        loop {
+            let next = cur.checked_add(bytes)?;
+            if next > max_total {
+                return None;
+            }
+            match used.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => {
+                    return Some(Self {
+                        used: used.clone(),
+                        bytes,
+                    });
+                }
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+}
+
+impl Drop for MemoryPermit {
+    fn drop(&mut self) {
+        if self.bytes > 0 {
+            self.used.fetch_sub(self.bytes, Ordering::AcqRel);
+        }
+    }
+}
+
+struct InFlightGuard(Arc<Status>);
+
+impl InFlightGuard {
+    fn new(status: Arc<Status>) -> Self {
+        status.in_flight.fetch_add(1, Ordering::SeqCst);
+        Self(status)
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.0.in_flight.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -161,6 +222,7 @@ enum ToVm {
         args: Json,
         call: Json,
         reply: oneshot::Sender<Reply>,
+        guard: InFlightGuard,
     },
     Done {
         op: u64,
@@ -181,6 +243,14 @@ pub struct Vm {
 
 impl Vm {
     pub fn start(spec: Spec, ops: Arc<dyn Ops>) -> (Vm, oneshot::Receiver<Result<Described, String>>) {
+        Self::start_with_permit(spec, ops, None)
+    }
+
+    pub(crate) fn start_with_permit(
+        spec: Spec,
+        ops: Arc<dyn Ops>,
+        permit: Option<MemoryPermit>,
+    ) -> (Vm, oneshot::Receiver<Result<Described, String>>) {
         let (tx, rx) = mpsc::channel();
         let (loaded_tx, loaded_rx) = oneshot::channel();
         let status = Arc::new(Status::new());
@@ -198,6 +268,8 @@ impl Vm {
             if outcome.is_err() {
                 tracing::warn!(%plugin, "plugins: a service's VM crashed");
             }
+            drop(permit);
+            status.used_memory.store(0, Ordering::Relaxed);
             status.ended.store(true, Ordering::SeqCst);
         });
         if spawned.is_err() {
@@ -211,18 +283,16 @@ impl Vm {
         if self.status.stopped.load(Ordering::Acquire) {
             return rx;
         }
-        self.status.in_flight.fetch_add(1, Ordering::SeqCst);
+        let guard = InFlightGuard::new(self.status.clone());
         self.status.touch();
-        let sent = self.tx.send(ToVm::Call {
+        let _ = self.tx.send(ToVm::Call {
             kind,
             name: name.to_owned(),
             args,
             call,
             reply,
+            guard,
         });
-        if sent.is_err() {
-            self.status.in_flight.fetch_sub(1, Ordering::SeqCst);
-        }
         rx
     }
 
@@ -241,7 +311,7 @@ impl Vm {
 }
 
 struct State {
-    replies: RefCell<HashMap<u64, oneshot::Sender<Reply>>>,
+    replies: RefCell<HashMap<u64, (oneshot::Sender<Reply>, InFlightGuard)>>,
     next_reply: Cell<u64>,
     next_op: Cell<u64>,
     sleepers: RefCell<BinaryHeap<Reverse<(Instant, u64)>>>,
@@ -289,8 +359,7 @@ impl State {
     }
 
     fn answer(&self, id: u64, reply: Reply) {
-        if let Some(tx) = self.replies.borrow_mut().remove(&id) {
-            self.status.in_flight.fetch_sub(1, Ordering::SeqCst);
+        if let Some((tx, _guard)) = self.replies.borrow_mut().remove(&id) {
             let _ = tx.send(reply);
         }
     }
@@ -352,6 +421,7 @@ fn run(
         let result = f();
         deadline.set(None);
         status.touch();
+        status.used_memory.store(lua.used_memory(), Ordering::Relaxed);
         needs_gc.set(true);
         if let Err(mlua::Error::MemoryError(_)) = &result {
             state.dead.set(true);
@@ -397,6 +467,9 @@ fn run(
             state.watches.borrow_mut().clear();
         }
     };
+    let drain_done = |stopping: Option<Instant>| -> bool {
+        stopping.is_some_and(|until| state.replies.borrow().is_empty() || Instant::now() >= until)
+    };
     loop {
         if state.dead.get() {
             break;
@@ -404,15 +477,15 @@ fn run(
         if stopping.is_none() && status.stopped.load(Ordering::Acquire) {
             begin_stop(&mut stopping);
         }
-        if let Some(until) = stopping
-            && (state.replies.borrow().is_empty() || Instant::now() >= until)
-        {
+        if drain_done(stopping) {
             draining.set(true);
             let _ = enter_with(limits.slice.min(STOPPING_BUDGET), &|| entry.stopping.call::<()>(()));
             break;
         }
         let mut wake = state.sleepers.borrow().peek().map(|Reverse((at, _))| *at);
-        if let Some(at) = state.watch_due() {
+        if stopping.is_none()
+            && let Some(at) = state.watch_due()
+        {
             wake = Some(wake.map_or(at, |w| w.min(at)));
         }
         if let Some(until) = stopping {
@@ -428,6 +501,7 @@ fn run(
                     if lua.used_memory() > idle_gc_at {
                         let _ = lua.gc_collect();
                         let live = lua.used_memory();
+                        status.used_memory.store(live, Ordering::Relaxed);
                         idle_gc_at = IDLE_GC_THRESHOLD.max(live.saturating_add((live / 2).max(IDLE_GC_GROWTH)));
                     }
                 }
@@ -447,6 +521,12 @@ fn run(
         if stopping.is_none() && status.stopped.load(Ordering::Acquire) {
             begin_stop(&mut stopping);
         }
+        if drain_done(stopping) {
+            drop(message);
+            draining.set(true);
+            let _ = enter_with(limits.slice.min(STOPPING_BUDGET), &|| entry.stopping.call::<()>(()));
+            break;
+        }
         match message {
             Some(ToVm::Call {
                 kind,
@@ -454,14 +534,14 @@ fn run(
                 args,
                 call,
                 reply,
+                guard,
             }) => {
                 if stopping.is_some() {
-                    drop(reply);
-                    status.in_flight.fetch_sub(1, Ordering::SeqCst);
+                    drop((reply, guard));
                 } else {
                     let id = state.next_reply.get();
                     state.next_reply.set(id + 1);
-                    state.replies.borrow_mut().insert(id, reply);
+                    state.replies.borrow_mut().insert(id, (reply, guard));
                     let result = enter(stopping, &|| {
                         let args = to_lua(&lua, &args, 0)?;
                         let call = to_lua(&lua, &call, 0)?;
@@ -487,7 +567,8 @@ fn run(
                     ops.log(&format!("a task failed: {}", lua_message(&error)));
                 }
             }
-            Some(ToVm::Heard { watch, seen }) => state.heard(watch, seen),
+            Some(ToVm::Heard { watch, seen }) if stopping.is_none() => state.heard(watch, seen),
+            Some(ToVm::Heard { .. }) => {}
             Some(ToVm::Stop) => begin_stop(&mut stopping),
             None => {}
         }
@@ -520,9 +601,7 @@ fn run(
             if stopping.is_none() && status.stopped.load(Ordering::Acquire) {
                 begin_stop(&mut stopping);
             }
-            if let Some(until) = stopping
-                && (state.replies.borrow().is_empty() || Instant::now() >= until)
-            {
+            if drain_done(stopping) {
                 break;
             }
             let due = {
@@ -540,7 +619,7 @@ fn run(
         }
     }
     state.replies.borrow_mut().clear();
-    status.in_flight.store(0, Ordering::SeqCst);
+    drop(rx);
     status.pending.store(0, Ordering::SeqCst);
 }
 
@@ -734,6 +813,9 @@ fn natives(
     host.set(
         "watch",
         lua.create_function(move |_, (folders, quiet): (Vec<String>, Option<f64>)| {
+            if watch_state.status.stopped.load(Ordering::Acquire) {
+                return Err(mlua::Error::runtime("the service is stopping"));
+            }
             if folders.is_empty() || folders.iter().any(|f| f.trim().is_empty()) {
                 return Err(mlua::Error::runtime("zeron.watch: the folders to watch"));
             }

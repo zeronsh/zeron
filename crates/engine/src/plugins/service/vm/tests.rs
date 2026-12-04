@@ -213,7 +213,7 @@ async fn running_out_of_memory_ends_the_vm() {
 #[tokio::test]
 async fn default_limits_allow_large_allocations_with_finite_containment() {
     let defaults = Limits::default();
-    assert!(defaults.memory >= (256 << 20));
+    assert!(defaults.memory >= (128 << 20));
     assert!(defaults.slice >= Duration::from_secs(10) && defaults.slice < Duration::MAX);
     let script = r#"
 local zeron = require("./zeron")("svc")
@@ -353,33 +353,129 @@ end)
 }
 
 #[tokio::test]
-async fn idle_gc_reclaims_temporary_heap_while_awaiting_sleep() {
+async fn idle_gc_reclaims_temporary_heap_while_awaiting_native_op() {
+    struct GatedOps {
+        started: Mutex<Option<oneshot::Sender<()>>>,
+        release: Mutex<Option<oneshot::Receiver<()>>>,
+    }
+    impl Ops for GatedOps {
+        fn start(&self, _kind: &str, _args: Json, done: Done) {
+            if let Some(tx) = self.started.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            let release = self.release.lock().unwrap().take();
+            std::thread::spawn(move || {
+                if let Some(rx) = release {
+                    let _ = rx.blocking_recv();
+                }
+                done(Ok(json!({ "ok": true })));
+            });
+        }
+        fn emit(&self, _event: &str, _data: Json) {}
+        fn log(&self, _line: &str) {}
+    }
     let script = r#"
 local zeron = require("./zeron")("svc")
 
-zeron.serve("burst_and_sleep", function()
+zeron.serve("burst_and_wait", function()
 	do
 		local temp = {}
 		local chunk = string.rep("x", 1024)
-		for i = 1, 40000 do
+		for i = 1, 45000 do
 			temp[i] = chunk .. tostring(i)
 		end
 	end
-	zeron.sleep(0.03):await()
+	zeron.run("hold", {}):await()
 	return true
 end)
 "#;
     let dir = folder(&[("service.luau", script)]);
-    let limits = Limits {
-        memory: 96 << 20,
-        ..Limits::default()
-    };
-    let (vm, described, _) = start(dir.path(), limits).await;
-    described.unwrap();
-    for _ in 0..3 {
-        assert_eq!(ask(&vm, "burst_and_sleep", json!({})).await.unwrap().unwrap(), json!(true));
+    let (started_tx, started_rx) = oneshot::channel();
+    let (release_tx, release_rx) = oneshot::channel();
+    let ops = Arc::new(GatedOps {
+        started: Mutex::new(Some(started_tx)),
+        release: Mutex::new(Some(release_rx)),
+    });
+    let (vm, loaded) = Vm::start(spec(dir.path(), Limits::default()), ops);
+    loaded.await.unwrap().unwrap();
+    let call = vm.call(Kind::Method, "burst_and_wait", json!({}), json!({}));
+    tokio::time::timeout(Duration::from_secs(5), started_rx).await.unwrap().unwrap();
+    let mut reclaimed = false;
+    for _ in 0..200 {
+        if vm.status().used_memory() < (16 << 20) {
+            reclaimed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    assert!(!vm.status().ended());
+    assert!(
+        reclaimed,
+        "expected idle GC while awaiting native op, still using {} bytes",
+        vm.status().used_memory()
+    );
+    let _ = release_tx.send(());
+    assert_eq!(tokio::time::timeout(Duration::from_secs(5), call).await.unwrap().unwrap().unwrap(), json!(true));
+    assert!(!vm.status().busy());
+}
+
+#[tokio::test]
+async fn native_completion_is_skipped_when_drain_is_already_finished() {
+    struct GatedOps {
+        started: Mutex<Option<oneshot::Sender<()>>>,
+        release: Mutex<Option<oneshot::Receiver<()>>>,
+        emitted: Mutex<Vec<String>>,
+    }
+    impl Ops for GatedOps {
+        fn start(&self, _kind: &str, _args: Json, done: Done) {
+            if let Some(tx) = self.started.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            let release = self.release.lock().unwrap().take();
+            std::thread::spawn(move || {
+                if let Some(rx) = release {
+                    let _ = rx.blocking_recv();
+                }
+                done(Ok(json!({ "ok": true })));
+            });
+        }
+        fn emit(&self, event: &str, _data: Json) {
+            self.emitted.lock().unwrap().push(event.to_owned());
+        }
+        fn log(&self, _line: &str) {}
+    }
+    let script = r#"
+local zeron = require("./zeron")("svc")
+
+zeron.serve("start_bg", function()
+	zeron.run("bg", {}):after(function()
+		zeron.emit("after_stop", {})
+	end)
+	return true
+end)
+"#;
+    let dir = folder(&[("service.luau", script)]);
+    let (started_tx, started_rx) = oneshot::channel();
+    let (release_tx, release_rx) = oneshot::channel();
+    let ops = Arc::new(GatedOps {
+        started: Mutex::new(Some(started_tx)),
+        release: Mutex::new(Some(release_rx)),
+        emitted: Mutex::new(Vec::new()),
+    });
+    let (vm, loaded) = Vm::start(spec(dir.path(), Limits::default()), ops.clone());
+    loaded.await.unwrap().unwrap();
+    assert_eq!(ask(&vm, "start_bg", json!({})).await.unwrap().unwrap(), json!(true));
+    tokio::time::timeout(Duration::from_secs(5), started_rx).await.unwrap().unwrap();
+    vm.stop();
+    let _ = release_tx.send(());
+    for _ in 0..200 {
+        if vm.status().ended() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(vm.status().ended());
+    assert!(!vm.status().busy());
+    assert!(ops.emitted.lock().unwrap().is_empty());
 }
 
 #[tokio::test]

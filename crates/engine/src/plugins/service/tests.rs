@@ -491,3 +491,43 @@ async fn fetch_never_reaches_this_device_or_metadata_unless_named() {
     let auth = r.ask(&open, "get", json!({ "url": "https://example.invalid/", "headers": { "Authorization": "Bearer x" } })).await;
     assert!(auth.unwrap_err().message.contains("Authorization"));
 }
+
+#[tokio::test]
+async fn a_superseded_safe_call_never_restarts_the_old_version() {
+    let r = rig(Config::default());
+    let v1 = r.plan("1.0.0", V1, &["service"]);
+    r.services.sync(vec![v1.clone()]);
+    until("v1 ready", || r.starts() == 1 && !r.running()).await;
+    assert_eq!(r.ask(&v1, "version", json!({})).await.unwrap(), json!("v1"));
+    let v2 = r.plan("2.0.0", V2, &["service"]);
+    r.services.sync(vec![v2.clone()]);
+    until("v2 loaded", || r.services.status("svc")["version"] == "2.0.0").await;
+    let err = r.ask(&v1, "version", json!({})).await.unwrap_err();
+    assert_eq!(err.reason, reason::INTERRUPTED);
+    assert_eq!(r.ask(&v2, "version", json!({})).await.unwrap(), json!("v2"));
+    assert_eq!(r.services.status("svc")["version"], "2.0.0");
+}
+
+#[tokio::test]
+async fn aggregate_memory_budget_rejects_overlap_until_draining_vm_exits() {
+    let r = rig(Config {
+        limits: Limits {
+            memory: 64 << 20,
+            ..Limits::default()
+        },
+        max_total_memory: 96 << 20,
+        ..Config::default()
+    });
+    let v1 = r.plan("1.0.0", V1, &["service"]);
+    assert_eq!(r.ask(&v1, "version", json!({})).await.unwrap(), json!("v1"));
+    let other_src = V2.replace("\"svc\"", "\"other\"");
+    let mut other = r.plan("1.0.0", &other_src, &["service"]);
+    other.plugin = "other".into();
+    other.name = "Other".into();
+    let refused = r.ask(&other, "version", json!({})).await.unwrap_err();
+    assert_eq!(refused.reason, reason::NOT_LOADED);
+    assert!(refused.message.contains("memory budget"), "{refused:?}");
+    r.services.sync(vec![]);
+    until("budget freed", || r.services.inner.reserved_memory.load(Ordering::Acquire) == 0).await;
+    assert_eq!(r.ask(&other, "version", json!({})).await.unwrap(), json!("v2"));
+}
