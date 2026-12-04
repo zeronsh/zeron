@@ -75,8 +75,9 @@ local function note(what: string)
 end
 
 local due: { () -> () } = {}
+local hold_replies = ui.state("test_hold_stub_replies", false)
 ui.every(16, function()
-	if #due > 0 then
+	if #due > 0 and not hold_replies:peek() then
 		local now = due
 		due = {}
 		for _, f in now do
