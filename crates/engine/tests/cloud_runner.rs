@@ -261,7 +261,12 @@ fn edge_handler(state: Arc<Mutex<Edge>>) -> impl FnMut(&Req) -> (u16, Value) + S
                 let device = b["deviceId"].as_str().unwrap();
                 let provider = b["provider"].as_str().unwrap();
                 let ts = b["ts"].as_i64().unwrap();
-                let message = format!("zeron-vault-grant\n{USER}\n{device}\n{provider}\n{ts}");
+                let subject = if b["forceRefresh"].as_bool() == Some(true) {
+                    format!("{provider}:refresh")
+                } else {
+                    provider.to_owned()
+                };
+                let message = format!("zeron-vault-grant\n{USER}\n{device}\n{subject}\n{ts}");
                 let key = edge.public_keys.get(device).cloned().unwrap_or_default();
                 if !verify(&key, &message, b["sig"].as_str().unwrap()) {
                     return (401, json!({"error": "bad_signature"}));
@@ -2448,6 +2453,35 @@ async fn antigravity_ccpa_proxy_rotates_vault_tokens_mid_turn() {
         Some("antigravity:2"),
         "proxied Antigravity sessions must not append :expiring and trigger 10-minute respawns"
     );
+
+    // Preparing another run with a different upstream creates a separate proxy without
+    // shutting down the live proxy URL still used by the first session.
+    let mut second_request = run_request();
+    second_request.env.insert(
+        "AGY_ACP_CCPA_BASE_URL".into(),
+        "http://127.0.0.1:9".into(),
+    );
+    broker
+        .prepare(HarnessId::Antigravity, &mut second_request)
+        .await
+        .unwrap();
+    let second_proxy_url = second_request
+        .env
+        .get("AGY_ACP_CCPA_BASE_URL")
+        .expect("second proxy URL")
+        .clone();
+    assert_ne!(second_proxy_url, proxy_url);
+    let still_alive = client
+        .post(format!(
+            "{proxy_url}/v1internal:streamGenerateContent?alt=sse"
+        ))
+        .header("authorization", "Bearer ya29.rotated")
+        .header("content-type", "application/json")
+        .body(r#"{"model":"gemini-4-neon"}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(still_alive.status(), reqwest::StatusCode::OK);
 
     broker.shutdown();
     upstream_task.abort();

@@ -1198,16 +1198,17 @@ export class VaultAccount extends DurableObject<Env> {
         return fail("needs_reconnect", `${provider} credential expired; reconnect it`);
       }
       const secret = await this.open(row);
-      if (this.row(slot)?.generation !== row.generation) continue;
+      const latest = this.row(slot);
+      if (!latest || latest.generation !== row.generation) continue;
 
       const now = Date.now();
-      const current = { generation: row.generation, material: adapter.grant(secret, now) };
+      const current = { generation: latest.generation, material: adapter.grant(secret, now) };
       const wantsForceRefresh = forceRefresh && adapter.refreshable(secret) && adapter.refresh !== undefined;
       if (refreshed || (!wantsForceRefresh && !adapter.refreshDue(secret, now))) return ok(current);
       const stillValid = current.material.expiresAt > now;
-      if (stillValid && now - (row.last_attempt_at ?? 0) < REFRESH_BACKOFF_MS) return ok(current);
+      if (stillValid && now - (latest.last_attempt_at ?? 0) < REFRESH_BACKOFF_MS) return ok(current);
 
-      const done = await this.refreshOnce(row, secret);
+      const done = await this.refreshOnce(latest, secret);
       if (done.kind === "ok") {
         refreshed = true;
         continue;

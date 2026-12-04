@@ -159,6 +159,7 @@ export class Vault implements VaultRpc {
       const devices = devicesStub(this.env, userId);
       const verified = await devices.verifyGrant(userId, caller.orgId, {
         provider: request.provider,
+        ...(request.forceRefresh ? { subject: `${request.provider}:refresh` } : {}),
         deviceId: request.deviceId,
         ts: request.ts,
         sig: request.sig

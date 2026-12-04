@@ -52,17 +52,12 @@ impl TokenProvider for BrokerTokenProvider {
 
 pub(super) struct AntigravityProxy {
     base_url: String,
-    fixed_upstream: Option<String>,
     shutdown: CancellationToken,
 }
 
 impl AntigravityProxy {
     pub(super) fn base_url(&self) -> &str {
         &self.base_url
-    }
-
-    pub(super) fn fixed_upstream(&self) -> Option<&str> {
-        self.fixed_upstream.as_deref()
     }
 
     pub(super) async fn start(
@@ -132,7 +127,6 @@ impl AntigravityProxy {
         });
         Ok(Self {
             base_url,
-            fixed_upstream: normalized_fixed,
             shutdown,
         })
     }
@@ -447,20 +441,22 @@ async fn probe_load_code_assist(
     Ok(Err(status))
 }
 
+const SLOT_CHANGED_ERROR: &str = "Antigravity Vault account changed during request";
+
 async fn resolve_upstream_and_grant(
     state: &ProxyState,
     grant: Grant,
     headers: &[(String, String)],
     allow_refresh: bool,
-) -> (String, Grant) {
+) -> Result<(String, Grant), &'static str> {
     if let Some(fixed) = &state.fixed_upstream {
-        return (fixed.clone(), grant);
+        return Ok((fixed.clone(), grant));
     }
     let key = AccountKey::from_grant(&grant);
     if let Some((cached_key, url)) = state.resolved_upstream.lock().await.as_ref()
         && *cached_key == key
     {
-        return (url.clone(), grant);
+        return Ok((url.clone(), grant));
     }
     match probe_load_code_assist(state, &grant.access_token, headers).await {
         Ok(Ok(resolved)) => {
@@ -470,22 +466,32 @@ async fn resolve_upstream_and_grant(
                 "resolved Antigravity CCPA upstream endpoint"
             );
             *state.resolved_upstream.lock().await = Some((key, resolved.clone()));
-            return (resolved, grant);
+            return Ok((resolved, grant));
         }
         Ok(Err(status)) if status == reqwest::StatusCode::UNAUTHORIZED && allow_refresh => {
             tracing::info!(
                 target: "zeron_engine::credentials::antigravity_proxy",
                 "loadCodeAssist returned 401; forcing vault refresh for Antigravity token"
             );
+            let original_slot = grant.slot.clone();
             if let GrantOutcome::Granted(fresh) = state.tokens.get_grant(true).await {
+                if fresh.slot != original_slot {
+                    tracing::warn!(
+                        target: "zeron_engine::credentials::antigravity_proxy",
+                        ?original_slot,
+                        new_slot = ?fresh.slot,
+                        "forced vault refresh switched Antigravity slot during loadCodeAssist; aborting in-flight request"
+                    );
+                    return Err(SLOT_CHANGED_ERROR);
+                }
                 let fresh_key = AccountKey::from_grant(&fresh);
                 if let Ok(Ok(resolved)) =
                     probe_load_code_assist(state, &fresh.access_token, headers).await
                 {
                     *state.resolved_upstream.lock().await = Some((fresh_key, resolved.clone()));
-                    return (resolved, fresh);
+                    return Ok((resolved, fresh));
                 }
-                return (DAILY_CCPA_ENDPOINT.to_owned(), fresh);
+                return Ok((DAILY_CCPA_ENDPOINT.to_owned(), fresh));
             }
         }
         Ok(Err(status)) => {
@@ -503,7 +509,7 @@ async fn resolve_upstream_and_grant(
             );
         }
     }
-    (DAILY_CCPA_ENDPOINT.to_owned(), grant)
+    Ok((DAILY_CCPA_ENDPOINT.to_owned(), grant))
 }
 
 async fn send_upstream(
@@ -650,7 +656,14 @@ async fn handle_connection(stream: TcpStream, state: Arc<ProxyState>) -> std::io
         }
     };
 
-    let (upstream_base, grant) = resolve_upstream_and_grant(&state, grant, &head.headers, true).await;
+    let original_slot = grant.slot.clone();
+    let (upstream_base, grant) =
+        match resolve_upstream_and_grant(&state, grant, &head.headers, true).await {
+            Ok(pair) => pair,
+            Err(reason) => {
+                return write_error_response(&mut stream, 401, "Unauthorized", reason).await;
+            }
+        };
     let url = format!("{upstream_base}{target}");
     let resp = match send_upstream(
         &state.client,
@@ -675,8 +688,24 @@ async fn handle_connection(stream: TcpStream, state: Arc<ProxyState>) -> std::io
             "CCPA returned 401; forcing vault refresh for Antigravity token"
         );
         if let GrantOutcome::Granted(fresh) = state.tokens.get_grant(true).await {
+            if fresh.slot != original_slot {
+                tracing::warn!(
+                    target: "zeron_engine::credentials::antigravity_proxy",
+                    ?original_slot,
+                    new_slot = ?fresh.slot,
+                    "forced vault refresh switched Antigravity slot during CCPA 401 retry; aborting"
+                );
+                return write_error_response(&mut stream, 401, "Unauthorized", SLOT_CHANGED_ERROR)
+                    .await;
+            }
             let (retry_base, fresh) =
-                resolve_upstream_and_grant(&state, fresh, &head.headers, false).await;
+                match resolve_upstream_and_grant(&state, fresh, &head.headers, false).await {
+                    Ok(pair) => pair,
+                    Err(reason) => {
+                        return write_error_response(&mut stream, 401, "Unauthorized", reason)
+                            .await;
+                    }
+                };
             let retry_url = format!("{retry_base}{target}");
             match send_upstream(
                 &state.client,
@@ -707,27 +736,34 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct MockTokenProvider {
-        tokens: std::sync::Mutex<Vec<String>>,
+        grants: std::sync::Mutex<Vec<(String, Option<String>)>>,
         force_refreshes: AtomicUsize,
     }
 
     impl MockTokenProvider {
         fn new(initial: &str) -> Self {
             Self {
-                tokens: std::sync::Mutex::new(vec![initial.to_owned()]),
+                grants: std::sync::Mutex::new(vec![(initial.to_owned(), Some("acct-1".into()))]),
                 force_refreshes: AtomicUsize::new(0),
             }
         }
 
         fn push(&self, token: &str) {
-            self.tokens.lock().unwrap().push(token.to_owned());
+            self.push_with_slot(token, Some("acct-1"));
+        }
+
+        fn push_with_slot(&self, token: &str, slot: Option<&str>) {
+            self.grants
+                .lock()
+                .unwrap()
+                .push((token.to_owned(), slot.map(str::to_owned)));
         }
     }
 
     impl TokenProvider for MockTokenProvider {
         fn get_grant(&self, force_refresh: bool) -> GrantFuture<'_> {
-            let token = {
-                let mut list = self.tokens.lock().unwrap();
+            let (token, slot) = {
+                let mut list = self.grants.lock().unwrap();
                 if force_refresh {
                     self.force_refreshes.fetch_add(1, Ordering::SeqCst);
                     if list.len() > 1 {
@@ -748,7 +784,7 @@ mod tests {
                     subscription_type: None,
                     settings: BTreeMap::new(),
                     generation: 1,
-                    slot: Some("acct-1".into()),
+                    slot,
                 })
             })
         }
@@ -1038,7 +1074,9 @@ mod tests {
             GrantOutcome::Granted(g) => g,
             _ => unreachable!(),
         };
-        let (endpoint, grant) = resolve_upstream_and_grant(&state, initial, &[], true).await;
+        let (endpoint, grant) = resolve_upstream_and_grant(&state, initial, &[], true)
+            .await
+            .expect("same-slot refresh succeeds");
         assert_eq!(endpoint, PROD_CCPA_ENDPOINT);
         assert_eq!(grant.access_token, "ya29.fresh");
         assert_eq!(provider.force_refreshes.load(Ordering::SeqCst), 1);
@@ -1047,5 +1085,67 @@ mod tests {
             vec!["Bearer ya29.expired", "Bearer ya29.fresh"]
         );
         stop_load.cancel();
+    }
+
+    #[tokio::test]
+    async fn aborts_in_flight_request_when_forced_refresh_switches_vault_slot() {
+        let seen_auth = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen_clone = seen_auth.clone();
+        let (upstream_url, stop) = start_mock_upstream(move |req| {
+            let auth = req
+                .headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+                .map(|(_, v)| v.clone())
+                .unwrap_or_default();
+            seen_clone.lock().unwrap().push(auth);
+            (401, vec![], vec![b"expired".to_vec()])
+        })
+        .await;
+
+        // 1. Main CCPA 401 retry refuses to forward under a different Vault slot.
+        let provider = Arc::new(MockTokenProvider::new("ya29.slot1-expired"));
+        provider.push_with_slot("ya29.slot2-other", Some("slot-2"));
+        let proxy = AntigravityProxy::start_with_provider(
+            provider.clone(),
+            Some(upstream_url.clone()),
+            upstream_url.clone(),
+        )
+        .await
+        .unwrap();
+        let client = reqwest::Client::new();
+        let resp = client
+            .post(format!("{}/v1internal:generateContent", proxy.base_url()))
+            .header("content-type", "application/json")
+            .body(r#"{"prompt":"slot-1-only"}"#)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::UNAUTHORIZED);
+        assert_eq!(provider.force_refreshes.load(Ordering::SeqCst), 1);
+        assert_eq!(*seen_auth.lock().unwrap(), vec!["Bearer ya29.slot1-expired"]);
+
+        // 2. loadCodeAssist 401 refresh also refuses when the forced grant switches slots.
+        seen_auth.lock().unwrap().clear();
+        let provider2 = Arc::new(MockTokenProvider::new("ya29.slot1-load"));
+        provider2.push_with_slot("ya29.slot2-load", Some("slot-2"));
+        let state = ProxyState {
+            client: reqwest::Client::new(),
+            tokens: provider2.clone(),
+            secret: "test".into(),
+            fixed_upstream: None,
+            load_code_assist_base: upstream_url,
+            resolved_upstream: Mutex::new(None),
+        };
+        let initial = match provider2.get_grant(false).await {
+            GrantOutcome::Granted(g) => g,
+            _ => unreachable!(),
+        };
+        let err = resolve_upstream_and_grant(&state, initial, &[], true)
+            .await
+            .expect_err("slot change during loadCodeAssist 401 must fail");
+        assert_eq!(err, SLOT_CHANGED_ERROR);
+        assert_eq!(*seen_auth.lock().unwrap(), vec!["Bearer ya29.slot1-load"]);
+        stop.cancel();
     }
 }

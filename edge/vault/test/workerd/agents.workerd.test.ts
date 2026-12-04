@@ -267,7 +267,7 @@ describe("Hermes, Antigravity and Muse sign-ins", () => {
     expect(value(await vault().accounts(ctx.caller, "antigravity"))[0]!.status).toBe("connected");
   });
 
-  it("honors forceRefresh on an OAuth grant while still rate-limiting rapid retries", async () => {
+  it("binds forceRefresh to the device signature and rate-limits rapid retries", async () => {
     const ctx = await setup();
     await put(ctx, "grok", grokMaterial("xai-initial", "xai-rt", Date.now() + 2 * HOUR));
     let refreshes = 0;
@@ -281,17 +281,72 @@ describe("Hermes, Antigravity and Muse sign-ins", () => {
     expect(normal.accessToken).toBe("xai-initial");
     expect(refreshes).toBe(0);
 
-    const forced = value(
-      await vault().grant(ctx.caller, { ...(await signedGrant(ctx.device, ctx.userId, "grok")), forceRefresh: true })
-    );
+    // An ordinary grant proof must be rejected when forceRefresh is true.
+    const downgraded = await vault().grant(ctx.caller, {
+      ...(await signedGrant(ctx.device, ctx.userId, "grok")),
+      forceRefresh: true
+    });
+    expect(downgraded).toMatchObject({ ok: false, error: "bad_signature" });
+    expect(refreshes).toBe(0);
+
+    const signedForceGrant = async () => {
+      const ts = nextTs();
+      return {
+        provider: "grok" as const,
+        deviceId: ctx.device.deviceId,
+        ts,
+        sig: await ctx.device.grantSig(ctx.userId, "grok:refresh", ts),
+        forceRefresh: true as const
+      };
+    };
+
+    // A force-refresh proof must be rejected when forceRefresh is omitted.
+    const tsMismatch = nextTs();
+    const mismatched = await vault().grant(ctx.caller, {
+      provider: "grok",
+      deviceId: ctx.device.deviceId,
+      ts: tsMismatch,
+      sig: await ctx.device.grantSig(ctx.userId, "grok:refresh", tsMismatch)
+    });
+    expect(mismatched).toMatchObject({ ok: false, error: "bad_signature" });
+    expect(refreshes).toBe(0);
+
+    const forced = value(await vault().grant(ctx.caller, await signedForceGrant()));
     expect(forced.accessToken).toBe("xai-forced-1");
     expect(refreshes).toBe(1);
 
     // Immediate second forceRefresh within REFRESH_BACKOFF_MS returns cached fresh token without re-hitting upstream.
-    const throttled = value(
-      await vault().grant(ctx.caller, { ...(await signedGrant(ctx.device, ctx.userId, "grok")), forceRefresh: true })
-    );
+    const throttled = value(await vault().grant(ctx.caller, await signedForceGrant()));
     expect(throttled.accessToken).toBe("xai-forced-1");
+    expect(refreshes).toBe(1);
+  });
+
+  it("enforces backoff on concurrent forced grants after a transient refresh failure", async () => {
+    const ctx = await setup();
+    await put(ctx, "grok", grokMaterial("xai-still-valid", "xai-rt", Date.now() + 2 * HOUR));
+    let refreshes = 0;
+    mockUpstream({
+      [TOKEN_URL]: () => {
+        refreshes += 1;
+        return json({ error: "temporarily_unavailable" }, 503);
+      }
+    });
+    const signedForceGrant = async () => {
+      const ts = nextTs();
+      return {
+        provider: "grok" as const,
+        deviceId: ctx.device.deviceId,
+        ts,
+        sig: await ctx.device.grantSig(ctx.userId, "grok:refresh", ts),
+        forceRefresh: true as const
+      };
+    };
+    const first = value(await vault().grant(ctx.caller, await signedForceGrant()));
+    expect(first.accessToken).toBe("xai-still-valid");
+    expect(refreshes).toBe(1);
+
+    const second = value(await vault().grant(ctx.caller, await signedForceGrant()));
+    expect(second.accessToken).toBe("xai-still-valid");
     expect(refreshes).toBe(1);
   });
 });

@@ -50,14 +50,14 @@ fn tool_output(update: &Value) -> Option<String> {
 
 const DIFF_CONTEXT_LINES: usize = 3;
 
-fn trim_unchanged_diff_edges<'a>(old: &'a str, new: &'a str) -> (&'a str, &'a str) {
+fn trim_unchanged_diff_edges<'a>(old: &'a str, new: &'a str) -> (&'a str, &'a str, Option<usize>) {
     if old.len() <= DIFF_TEXT_CAP && new.len() <= DIFF_TEXT_CAP {
-        return (old, new);
+        return (old, new, None);
     }
     let old_lines: Vec<&str> = old.split_inclusive('\n').collect();
     let new_lines: Vec<&str> = new.split_inclusive('\n').collect();
     if old_lines.len() <= 1 && new_lines.len() <= 1 {
-        return (old, new);
+        return (old, new, None);
     }
     let min_len = old_lines.len().min(new_lines.len());
     let mut prefix = 0;
@@ -84,6 +84,7 @@ fn trim_unchanged_diff_edges<'a>(old: &'a str, new: &'a str) -> (&'a str, &'a st
     (
         slice_lines(old, &old_lines, start_line, old_end_line),
         slice_lines(new, &new_lines, start_line, new_end_line),
+        (start_line > 0).then_some(start_line + 1),
     )
 }
 
@@ -99,20 +100,22 @@ fn tool_diff(update: &Value) -> Option<ToolDiff> {
     }
     let raw_old = diff.get("oldText").and_then(Value::as_str);
     let raw_new = diff.get("newText").and_then(Value::as_str).unwrap_or("");
-    let (old_text, new_text) = match raw_old {
+    let (old_text, new_text, start_line) = match raw_old {
         Some(old) => {
-            let (old_win, new_win) = trim_unchanged_diff_edges(old, raw_new);
+            let (old_win, new_win, start_line) = trim_unchanged_diff_edges(old, raw_new);
             (
                 Some(cap_text(old_win, DIFF_TEXT_CAP)),
                 cap_text(new_win, DIFF_TEXT_CAP),
+                start_line,
             )
         }
-        None => (None, cap_text(raw_new, DIFF_TEXT_CAP)),
+        None => (None, cap_text(raw_new, DIFF_TEXT_CAP), None),
     };
     Some(ToolDiff {
         path,
         old_text,
         new_text,
+        start_line,
     })
 }
 
@@ -628,6 +631,7 @@ mod tests {
                     path: "/w/src/main.rs".into(),
                     old_text: Some("fn old() {}".into()),
                     new_text: "fn new() {}".into(),
+                    start_line: None,
                 }),
                 preview_paths: Vec::new(),
                 image_payloads: Vec::new(),
@@ -1033,6 +1037,7 @@ mod tests {
             panic!("expected resolved diff, got {events:?}");
         };
         let old_win = diff.old_text.as_deref().expect("old_text present");
+        assert_eq!(diff.start_line, Some(2498));
         assert!(old_win.len() < DIFF_TEXT_CAP);
         assert!(diff.new_text.len() < DIFF_TEXT_CAP);
         assert_ne!(old_win, diff.new_text);
@@ -1044,29 +1049,34 @@ mod tests {
         assert!(!old_win.contains("// line 0000"));
         assert!(!old_win.contains("// tail 5\n"));
 
-        // Pure insertion past DIFF_TEXT_CAP preserves the inserted lines and context.
+        // Pure insertion past DIFF_TEXT_CAP preserves the inserted lines, context, and start line.
         let base = format!("{prefix}{suffix}");
         let inserted = format!("{prefix}let brand_new = true;\n{suffix}");
-        let (ins_old, ins_new) = trim_unchanged_diff_edges(&base, &inserted);
+        let (ins_old, ins_new, ins_start) = trim_unchanged_diff_edges(&base, &inserted);
+        assert_eq!(ins_start, Some(2498));
         assert_ne!(ins_old, ins_new);
         assert!(ins_new.contains("let brand_new = true;\n"));
         assert!(!ins_old.contains("let brand_new = true;\n"));
 
-        // Pure deletion past DIFF_TEXT_CAP preserves the deleted lines and context.
-        let (del_old, del_new) = trim_unchanged_diff_edges(&inserted, &base);
+        // Pure deletion past DIFF_TEXT_CAP preserves the deleted lines, context, and start line.
+        let (del_old, del_new, del_start) = trim_unchanged_diff_edges(&inserted, &base);
+        assert_eq!(del_start, Some(2498));
         assert_ne!(del_old, del_new);
         assert!(del_old.contains("let brand_new = true;\n"));
         assert!(!del_new.contains("let brand_new = true;\n"));
 
         // Identical large files still trim to a small identical window.
-        let (same_old, same_new) = trim_unchanged_diff_edges(&old, &old);
+        let (same_old, same_new, _) = trim_unchanged_diff_edges(&old, &old);
         assert_eq!(same_old, same_new);
         assert!(same_old.len() < 256);
 
-        // Small files (<= DIFF_TEXT_CAP) remain verbatim so 1-based line numbers stay exact.
+        // Small files (<= DIFF_TEXT_CAP) remain verbatim with start_line = None.
         let small_old = "a\nb\nc\nd\ne\nf\ng\n";
         let small_new = "a\nb\nc\nd\ne\nf\nh\n";
-        assert_eq!(trim_unchanged_diff_edges(small_old, small_new), (small_old, small_new));
+        assert_eq!(
+            trim_unchanged_diff_edges(small_old, small_new),
+            (small_old, small_new, None)
+        );
     }
 }
 

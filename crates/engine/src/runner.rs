@@ -743,7 +743,12 @@ impl RunnerIdentity {
         force_refresh: bool,
     ) -> GrantRequest {
         let ts = self.next_ts();
-        let message = Self::grant_message(self.user_id(), self.device_id(), provider, ts);
+        let subject = if force_refresh {
+            format!("{provider}:refresh")
+        } else {
+            provider.to_owned()
+        };
+        let message = Self::grant_message(self.user_id(), self.device_id(), &subject, ts);
         GrantRequest {
             provider: provider.into(),
             device_id: self.device_id().into(),

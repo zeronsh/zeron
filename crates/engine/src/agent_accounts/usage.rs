@@ -367,16 +367,6 @@ impl AgentAccounts {
         if let Err(err) = self.write_slot(&updated) {
             tracing::warn!(slot = %slot.id, error = %err, "refreshed Antigravity slot write failed");
         }
-        if let Some(home) = self.inner.config.antigravity_home.as_deref() {
-            let oauth_file = zeron_harness::acp::antigravity_oauth_token_file(home);
-            if let Some(disk) = read_json(&oauth_file)
-                && antigravity_refresh_token(&disk) == antigravity_refresh_token(&refreshed_doc)
-                && let Err(err) =
-                    write_file_atomic(&oauth_file, refreshed_doc.to_string().as_bytes(), true)
-            {
-                tracing::warn!(slot = %slot.id, error = %err, "refreshed Antigravity token disk sync failed");
-            }
-        }
         self.antigravity_usage_with_token(&refreshed_doc, &access_token)
             .await
     }
