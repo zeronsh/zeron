@@ -40,6 +40,7 @@ struct Chats {
     harnesses: RefCell<Vec<Json>>,
     models: RefCell<HashMap<String, Vec<Json>>>,
     harness_revisions: RefCell<HashMap<String, HarnessRevision>>,
+    preserved_inconclusive: RefCell<std::collections::HashSet<String>>,
     catalog: RefCell<Vec<Shared>>,
     catalog_state: Cell<CatalogState>,
     catalog_turn: Cell<u64>,
@@ -1255,8 +1256,7 @@ impl Chats {
             }
         }));
         *self.rpc.borrow_mut() = Some(rpc.clone());
-        let conn_turn = self.connect_turn.get().wrapping_add(1);
-        self.connect_turn.set(conn_turn);
+        let conn_turn = self.advance_connect_turn();
         let turn = self.advance_catalog_turn();
         self.catalog_state.set(CatalogState::Looking);
         self.ask_looks.borrow_mut().clear();
@@ -1502,12 +1502,19 @@ impl Chats {
         }
     }
 
-    fn advance_catalog_turn(&self) -> u64 {
-        let turn = self.catalog_turn.get().wrapping_add(1);
-        self.catalog_turn.set(turn);
+    fn advance_connect_turn(&self) -> u64 {
+        let conn = self.connect_turn.get().wrapping_add(1);
+        self.connect_turn.set(conn);
         for state in self.harness_revisions.borrow_mut().values_mut() {
             state.account_refresh = false;
         }
+        self.preserved_inconclusive.borrow_mut().clear();
+        conn
+    }
+
+    fn advance_catalog_turn(&self) -> u64 {
+        let turn = self.catalog_turn.get().wrapping_add(1);
+        self.catalog_turn.set(turn);
         turn
     }
 
@@ -1519,7 +1526,14 @@ impl Chats {
             .unwrap_or_default()
     }
 
-    fn catalog_probe_revision(&self, id: &str) -> Option<u64> {
+    fn catalog_probe_revision(&self, id: &str, force: bool) -> Option<u64> {
+        if force {
+            let mut revisions = self.harness_revisions.borrow_mut();
+            let entry = revisions.entry(id.to_owned()).or_default();
+            entry.rev = entry.rev.wrapping_add(1);
+            entry.account_refresh = false;
+            return Some(entry.rev);
+        }
         let state = self.harness_revision_state(id);
         (!state.account_refresh).then_some(state.rev)
     }
@@ -1540,6 +1554,15 @@ impl Chats {
     fn account_refresh_current(&self, id: &str, expected_rev: u64) -> bool {
         let state = self.harness_revision_state(id);
         state.account_refresh && state.rev == expected_rev
+    }
+
+    fn clear_account_refresh_if_current(&self, id: &str, expected_rev: u64) {
+        if let Some(entry) = self.harness_revisions.borrow_mut().get_mut(id)
+            && entry.account_refresh
+            && entry.rev == expected_rev
+        {
+            entry.account_refresh = false;
+        }
     }
 
     fn apply_catalog_probe_models(
@@ -1569,6 +1592,7 @@ impl Chats {
         if !self.account_refresh_current(id, expected_rev) {
             return None;
         }
+        self.clear_account_refresh_if_current(id, expected_rev);
         Some(apply_local_models(
             &mut self.models.borrow_mut(),
             id.to_owned(),
@@ -1634,7 +1658,7 @@ impl Chats {
         if self.catalog_turn.get() != turn || rpc.is_closed() {
             return;
         }
-        let (harnesses, ids, inconclusive_harnesses) = {
+        let (harnesses, ids, preserved_ids, inconclusive_harnesses) = {
             let previous_harnesses = self.harnesses.borrow();
             let previous_models = self.models.borrow();
             merge_harnesses_preserving_inconclusive(
@@ -1650,10 +1674,11 @@ impl Chats {
             .collect();
         crate::agents::remember_icons(&harnesses);
         *self.harnesses.borrow_mut() = harnesses;
+        *self.preserved_inconclusive.borrow_mut() = preserved_ids.into_iter().collect();
         self.models.borrow_mut().retain(|id, _| keep_ids.contains(id));
         let probe_ids: Vec<(String, u64)> = ids
             .into_iter()
-            .filter_map(|id| self.catalog_probe_revision(&id).map(|rev| (id, rev)))
+            .filter_map(|id| self.catalog_probe_revision(&id, force).map(|rev| (id, rev)))
             .collect();
         let left = Rc::new(Cell::new(probe_ids.len()));
         let failed = Rc::new(RefCell::new(Vec::<(String, u64)>::new()));
@@ -1753,17 +1778,23 @@ impl Chats {
         if self.catalog_turn.get() != turn || rpc.is_closed() {
             return;
         }
-        let (harnesses, added_ids, still_inconclusive) = {
+        let (harnesses, added_ids, next_preserved, still_inconclusive) = {
             let previous_harnesses = self.harnesses.borrow();
             let previous_models = self.models.borrow();
-            let (harnesses, probe_ids, inconclusive) = merge_harnesses_preserving_inconclusive(
+            let previous_preserved = self.preserved_inconclusive.borrow();
+            let (harnesses, probe_ids, preserved_ids, inconclusive) =
+                merge_harnesses_preserving_inconclusive(
+                    &previous_harnesses,
+                    &previous_models,
+                    list.as_array().map(Vec::as_slice).unwrap_or_default(),
+                    mock,
+                );
+            let added = inconclusive_retry_probe_ids(
                 &previous_harnesses,
-                &previous_models,
-                list.as_array().map(Vec::as_slice).unwrap_or_default(),
-                mock,
+                &previous_preserved,
+                &probe_ids,
             );
-            let added = inconclusive_retry_probe_ids(&previous_harnesses, &probe_ids);
-            (harnesses, added, inconclusive)
+            (harnesses, added, preserved_ids, inconclusive)
         };
         let keep_ids: Vec<String> = harnesses
             .iter()
@@ -1771,13 +1802,14 @@ impl Chats {
             .collect();
         crate::agents::remember_icons(&harnesses);
         *self.harnesses.borrow_mut() = harnesses;
+        *self.preserved_inconclusive.borrow_mut() = next_preserved.into_iter().collect();
         self.models.borrow_mut().retain(|id, _| keep_ids.contains(id));
         if still_inconclusive && remaining > 0 {
             self.schedule_harness_retry(rpc.clone(), turn, remaining);
         }
         let probe_ids: Vec<(String, u64)> = added_ids
             .into_iter()
-            .filter_map(|id| self.catalog_probe_revision(&id).map(|rev| (id, rev)))
+            .filter_map(|id| self.catalog_probe_revision(&id, false).map(|rev| (id, rev)))
             .collect();
         if probe_ids.is_empty() {
             self.publish_catalog();
@@ -1966,7 +1998,7 @@ impl Chats {
             let Some(rpc) = self.rpc.borrow().clone().filter(|r| !r.is_closed()) else {
                 return;
             };
-            let turn = self.catalog_turn.get();
+            let conn = self.connect_turn.get();
             let rev = self.advance_account_refresh_revision(harness);
             let (me, id) = (self.clone(), harness.to_owned());
             engine::get().spawn(async move {
@@ -1979,7 +2011,7 @@ impl Chats {
                         }
                     },
                     || {
-                        me.catalog_turn.get() == turn
+                        me.connect_turn.get() == conn
                             && me.account_refresh_current(&id, rev)
                             && !rpc.is_closed()
                     },
@@ -1987,7 +2019,11 @@ impl Chats {
                     1,
                 )
                 .await;
-                if me.catalog_turn.get() != turn || rpc.is_closed() {
+                if me.connect_turn.get() != conn {
+                    return;
+                }
+                if rpc.is_closed() {
+                    me.clear_account_refresh_if_current(&id, rev);
                     return;
                 }
                 match me.apply_account_refresh_models(&id, rev, fetched) {
@@ -2430,14 +2466,16 @@ fn pending_failed_harnesses(
 
 fn inconclusive_retry_probe_ids(
     previous_harnesses: &[Json],
+    preserved_inconclusive: &std::collections::HashSet<String>,
     probe_ids: &[String],
 ) -> Vec<String> {
     probe_ids
         .iter()
         .filter(|id| {
-            !previous_harnesses
-                .iter()
-                .any(|h| h["id"].as_str() == Some(id.as_str()))
+            preserved_inconclusive.contains(id.as_str())
+                || !previous_harnesses
+                    .iter()
+                    .any(|h| h["id"].as_str() == Some(id.as_str()))
         })
         .cloned()
         .collect()
@@ -2448,9 +2486,10 @@ fn merge_harnesses_preserving_inconclusive(
     previous_models: &HashMap<String, Vec<Json>>,
     listed: &[Json],
     mock: bool,
-) -> (Vec<Json>, Vec<String>, bool) {
+) -> (Vec<Json>, Vec<String>, Vec<String>, bool) {
     let mut harnesses = Vec::new();
     let mut probe_ids = Vec::new();
+    let mut preserved_ids = Vec::new();
     let mut inconclusive = false;
     for h in listed {
         let id = h["id"].as_str().unwrap_or_default();
@@ -2472,10 +2511,11 @@ fn merge_harnesses_preserving_inconclusive(
                     .find(|p| p["id"].as_str() == Some(id))
             {
                 harnesses.push(prev.clone());
+                preserved_ids.push(id.to_owned());
             }
         }
     }
-    (harnesses, probe_ids, inconclusive)
+    (harnesses, probe_ids, preserved_ids, inconclusive)
 }
 
 pub(crate) fn made(params: &Json) {
@@ -7679,13 +7719,16 @@ mod tests {
             .is_empty(),
             "failed probe from an older account revision must be dropped even when models are empty"
         );
+        let mut preserved = std::collections::HashSet::new();
+        preserved.insert("claude-code".to_owned());
         assert_eq!(
             inconclusive_retry_probe_ids(
-                &[json!({ "id": "claude-code" })],
-                &["claude-code".into(), "grok".into()],
+                &[json!({ "id": "claude-code" }), json!({ "id": "codex" })],
+                &preserved,
+                &["claude-code".into(), "codex".into(), "grok".into()],
             ),
-            vec!["grok".to_owned()],
-            "inconclusive harness retry must only probe newly discovered harnesses"
+            vec!["claude-code".to_owned(), "grok".to_owned()],
+            "inconclusive retry must probe newly discovered harnesses and previously preserved harnesses"
         );
 
         let prev_harnesses = vec![
@@ -7695,21 +7738,23 @@ mod tests {
         let mut prev_models = HashMap::new();
         prev_models.insert("claude-code".into(), list.clone());
         prev_models.insert("codex".into(), vec![json!({ "id": "gpt" })]);
-        let (kept, probe_ids, inconclusive) = merge_harnesses_preserving_inconclusive(
-            &prev_harnesses,
-            &prev_models,
-            &[
-                json!({ "id": "claude-code", "installed": false, "enabled": false, "probeInconclusive": true }),
-                json!({ "id": "codex", "installed": true, "enabled": true }),
-            ],
-            false,
-        );
+        let (kept, probe_ids, preserved_ids, inconclusive) =
+            merge_harnesses_preserving_inconclusive(
+                &prev_harnesses,
+                &prev_models,
+                &[
+                    json!({ "id": "claude-code", "installed": false, "enabled": false, "probeInconclusive": true }),
+                    json!({ "id": "codex", "installed": true, "enabled": true }),
+                ],
+                false,
+            );
         assert!(inconclusive);
         assert_eq!(probe_ids, vec!["codex".to_owned()]);
+        assert_eq!(preserved_ids, vec!["claude-code".to_owned()]);
         assert_eq!(kept.len(), 2);
         assert_eq!(kept[0]["id"], "claude-code");
 
-        let (conclusive_kept, conclusive_probes, still_inconclusive) =
+        let (conclusive_kept, conclusive_probes, conclusive_preserved, still_inconclusive) =
             merge_harnesses_preserving_inconclusive(
                 &prev_harnesses,
                 &prev_models,
@@ -7721,10 +7766,11 @@ mod tests {
             );
         assert!(!still_inconclusive);
         assert_eq!(conclusive_probes, vec!["codex".to_owned()]);
+        assert!(conclusive_preserved.is_empty());
         assert_eq!(conclusive_kept.len(), 1);
         assert_eq!(conclusive_kept[0]["id"], "codex");
 
-        let (_, _, mock_inconclusive) = merge_harnesses_preserving_inconclusive(
+        let (_, _, _, mock_inconclusive) = merge_harnesses_preserving_inconclusive(
             &[],
             &HashMap::new(),
             &[json!({ "id": "mock", "installed": false, "probeInconclusive": true })],
@@ -7766,13 +7812,18 @@ mod tests {
             "claude-code"
         );
 
-        let recovery_rev = chats.catalog_probe_revision("claude-code").unwrap();
+        let recovery_rev = chats.catalog_probe_revision("claude-code", false).unwrap();
         let fresh_rev = chats.advance_account_refresh_revision("claude-code");
         assert_ne!(recovery_rev, fresh_rev);
+        chats.advance_catalog_turn();
+        assert!(
+            chats.account_refresh_current("claude-code", fresh_rev),
+            "ordinary catalog restart must not cancel an in-flight account refresh"
+        );
         assert_eq!(
-            chats.catalog_probe_revision("claude-code"),
+            chats.catalog_probe_revision("claude-code", false),
             None,
-            "catalog probe must not claim a revision owned by an account refresh"
+            "ordinary catalog reload must defer to an in-flight account refresh"
         );
         assert!(
             !chats.apply_recovered_models(
@@ -7796,16 +7847,6 @@ mod tests {
         assert_eq!(
             chats.apply_catalog_probe_models(
                 "claude-code",
-                fresh_rev,
-                Some(vec![json!({ "id": "claude-cached-reply" })]),
-                false,
-            ),
-            None,
-            "overlapping cached catalog probe must not commit over an account refresh revision"
-        );
-        assert_eq!(
-            chats.apply_catalog_probe_models(
-                "claude-code",
                 recovery_rev,
                 Some(vec![json!({ "id": "claude-cached-reply" })]),
                 false,
@@ -7821,27 +7862,22 @@ mod tests {
             ),
             "stale recovery must not overwrite newer account models"
         );
-        assert!(
-            !chats.apply_recovered_models(
-                "claude-code",
-                fresh_rev,
-                vec![json!({ "id": "claude-other" })],
-            ),
-            "recovery must not commit on an account refresh revision"
-        );
         assert_eq!(
             chats.models.borrow()["claude-code"][0]["id"],
             "claude-new-account"
         );
 
-        chats.advance_catalog_turn();
+        let inflight_rev = chats.advance_account_refresh_revision("claude-code");
+        assert_eq!(chats.catalog_probe_revision("claude-code", false), None);
+        chats.advance_connect_turn();
+        assert!(!chats.account_refresh_current("claude-code", inflight_rev));
         assert_eq!(
-            chats.catalog_probe_revision("claude-code"),
-            Some(fresh_rev),
-            "new catalog turn releases account-refresh ownership for subsequent refreshes"
+            chats.catalog_probe_revision("claude-code", false),
+            Some(inflight_rev),
+            "reconnect clears account-refresh ownership for subsequent reloads"
         );
 
-        let codex_rev = chats.catalog_probe_revision("codex").unwrap();
+        let codex_rev = chats.catalog_probe_revision("codex", false).unwrap();
         assert!(chats.apply_recovered_models(
             "codex",
             codex_rev,

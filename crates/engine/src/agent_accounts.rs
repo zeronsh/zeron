@@ -1153,32 +1153,8 @@ impl AgentAccounts {
             .as_ref()
             .and_then(|v| v.get("claudeAiOauth"))
             .is_some_and(|v| !v.is_null());
-        if guard_new_oauth
-            && had_live_oauth
-            && let Some(live_creds) = live.as_ref()
-        {
-            let slot_oauth = slot
-                .claude_config
-                .as_ref()
-                .and_then(|c| c.get("oauthAccount"))
-                .cloned()
-                .unwrap_or_else(|| {
-                    serde_json::json!({
-                        "accountUuid": slot.account_key,
-                        "emailAddress": slot.profile.email,
-                    })
-                });
-            let (ownership, _) = self
-                .verify_claude_credential_ownership(
-                    &slot.account_key,
-                    &slot.profile.email,
-                    &slot_oauth,
-                    live_creds,
-                )
-                .await;
-            if ownership != ClaudeCredentialOwnership::Verified {
-                return Err(ActivateClaudeError::CompetingLogin);
-            }
+        if guard_new_oauth && had_live_oauth {
+            return Err(ActivateClaudeError::CompetingLogin);
         }
         let credentials = compose_claude_credentials(&slot.credentials, live.as_ref());
         self.write_claude_credentials_for_source(&credentials, &source)
@@ -3324,8 +3300,6 @@ impl AgentAccounts {
                     .await;
                 match ownership {
                     ClaudeCredentialOwnership::Verified => {
-                        let verified_after_key = read_json(&self.inner.config.claude_config_file)
-                            .and_then(|c| claude_identity(&c).map(|(key, _, _)| key));
                         let sample_changed = if used_async_lookup {
                             let (current_creds, current_warning, current_target) =
                                 self.read_claude_credentials_once().await;
@@ -3336,6 +3310,8 @@ impl AgentAccounts {
                         } else {
                             false
                         };
+                        let verified_after_key = read_json(&self.inner.config.claude_config_file)
+                            .and_then(|c| claude_identity(&c).map(|(key, _, _)| key));
                         if verified_after_key.as_deref() != Some(account_key.as_str())
                             || sample_changed
                         {
@@ -4479,6 +4455,15 @@ mod keychain {
         std::sync::Mutex::new(None);
 
     #[cfg(test)]
+    pub(super) type UpdateExistingHook = std::sync::Arc<
+        dyn Fn(&str, &KeychainItemTarget, &str) -> WriteExistingResult + Send + Sync,
+    >;
+
+    #[cfg(test)]
+    pub(super) static UPDATE_EXISTING_OVERRIDE: std::sync::Mutex<Option<UpdateExistingHook>> =
+        std::sync::Mutex::new(None);
+
+    #[cfg(test)]
     pub(super) static SECURITY_TEST_LOCK: tokio::sync::Mutex<()> =
         tokio::sync::Mutex::const_new(());
 
@@ -4659,7 +4644,15 @@ mod keychain {
                 if attempt == 0 {
                     continue;
                 }
-                return (None, None, None);
+                return (
+                    None,
+                    Some(
+                        "macOS Keychain changed while reading the Claude Code login — refresh to \
+                         try again."
+                            .into(),
+                    ),
+                    None,
+                );
             }
             if code != Some(0) {
                 return (
@@ -4684,11 +4677,97 @@ mod keychain {
         (None, None, None)
     }
 
+    #[link(name = "Security", kind = "framework")]
+    unsafe extern "C" {
+        static kSecClass: core_foundation::string::CFStringRef;
+        static kSecClassGenericPassword: core_foundation::string::CFStringRef;
+        static kSecAttrService: core_foundation::string::CFStringRef;
+        static kSecAttrAccount: core_foundation::string::CFStringRef;
+        static kSecMatchSearchList: core_foundation::string::CFStringRef;
+        static kSecValueData: core_foundation::string::CFStringRef;
+        fn SecKeychainOpen(
+            path_name: *const std::ffi::c_char,
+            keychain: *mut core_foundation::base::CFTypeRef,
+        ) -> i32;
+        fn SecItemUpdate(
+            query: core_foundation::dictionary::CFDictionaryRef,
+            attributes_to_update: core_foundation::dictionary::CFDictionaryRef,
+        ) -> i32;
+    }
+
+    const ERR_SEC_SUCCESS: i32 = 0;
+    const ERR_SEC_ITEM_NOT_FOUND: i32 = -25300;
+    const ERR_SEC_NO_SUCH_KEYCHAIN: i32 = -25294;
+
+    fn update_existing_item_sync(
+        service: &str,
+        target: &KeychainItemTarget,
+        json: &str,
+    ) -> WriteExistingResult {
+        use core_foundation::array::CFArray;
+        use core_foundation::base::{CFType, CFTypeRef, TCFType};
+        use core_foundation::data::CFData;
+        use core_foundation::dictionary::CFDictionary;
+        use core_foundation::string::CFString;
+
+        let Ok(c_path) = std::ffi::CString::new(target.keychain.as_str()) else {
+            return WriteExistingResult::Missing;
+        };
+        unsafe {
+            let mut kc_ref: CFTypeRef = std::ptr::null();
+            let open_status = SecKeychainOpen(c_path.as_ptr(), &mut kc_ref);
+            if open_status != ERR_SEC_SUCCESS || kc_ref.is_null() {
+                return match open_status {
+                    ERR_SEC_NO_SUCH_KEYCHAIN | ERR_SEC_ITEM_NOT_FOUND => {
+                        WriteExistingResult::Missing
+                    }
+                    _ => WriteExistingResult::Failed(format!(
+                        "Keychain open failed (OSStatus {open_status})"
+                    )),
+                };
+            }
+            let keychain = CFType::wrap_under_create_rule(kc_ref);
+            let search_list = CFArray::from_CFTypes(&[keychain]);
+            let query = CFDictionary::from_CFType_pairs(&[
+                (
+                    CFString::wrap_under_get_rule(kSecClass).as_CFType(),
+                    CFString::wrap_under_get_rule(kSecClassGenericPassword).as_CFType(),
+                ),
+                (
+                    CFString::wrap_under_get_rule(kSecAttrService).as_CFType(),
+                    CFString::new(service).as_CFType(),
+                ),
+                (
+                    CFString::wrap_under_get_rule(kSecAttrAccount).as_CFType(),
+                    CFString::new(target.account.as_str()).as_CFType(),
+                ),
+                (
+                    CFString::wrap_under_get_rule(kSecMatchSearchList).as_CFType(),
+                    search_list.as_CFType(),
+                ),
+            ]);
+            let update = CFDictionary::from_CFType_pairs(&[(
+                CFString::wrap_under_get_rule(kSecValueData).as_CFType(),
+                CFData::from_buffer(json.as_bytes()).as_CFType(),
+            )]);
+            match SecItemUpdate(query.as_concrete_TypeRef(), update.as_concrete_TypeRef()) {
+                ERR_SEC_SUCCESS => WriteExistingResult::Updated,
+                ERR_SEC_ITEM_NOT_FOUND | ERR_SEC_NO_SUCH_KEYCHAIN => WriteExistingResult::Missing,
+                status => WriteExistingResult::Failed(format!(
+                    "Keychain update failed (OSStatus {status})"
+                )),
+            }
+        }
+    }
+
     pub(super) async fn write_credentials(
         service: &str,
         target: &KeychainItemTarget,
         json: &str,
     ) -> WriteExistingResult {
+        if crate::runner::is_cloud_platform() {
+            return WriteExistingResult::Failed("a Cloud device has no keychain".into());
+        }
         match lookup_target(service).await {
             TargetLookup::Present(current) if current == *target => {}
             TargetLookup::Present(_) | TargetLookup::Absent => {
@@ -4697,29 +4776,21 @@ mod keychain {
             TargetLookup::Ambiguous => return WriteExistingResult::Ambiguous,
             TargetLookup::Unknown => return WriteExistingResult::Unknown,
         }
-        let (ok, _, stderr) = exec(&[
-            "add-generic-password",
-            "-U",
-            "-a",
-            target.account.as_str(),
-            "-s",
-            service,
-            "-w",
-            json,
-            target.keychain.as_str(),
-        ])
-        .await;
-        if ok {
-            WriteExistingResult::Updated
-        } else {
-            WriteExistingResult::Failed(format!(
-                "Keychain write failed: {}",
-                if stderr.trim().is_empty() {
-                    "unknown error"
-                } else {
-                    stderr.trim()
-                }
-            ))
+        #[cfg(test)]
+        if let Some(hook) = UPDATE_EXISTING_OVERRIDE.lock().unwrap().clone() {
+            return hook(service, target, json);
+        }
+        let service = service.to_owned();
+        let target = target.clone();
+        let json = json.to_owned();
+        match tokio::time::timeout(
+            EXEC_TIMEOUT,
+            tokio::task::spawn_blocking(move || update_existing_item_sync(&service, &target, &json)),
+        )
+        .await
+        {
+            Ok(Ok(result)) => result,
+            _ => WriteExistingResult::Unknown,
         }
     }
 
@@ -6586,17 +6657,25 @@ mod tests {
         assert_eq!(target.keychain, custom_kc.to_str().unwrap());
 
         let next = serde_json::json!({ "claudeAiOauth": { "accessToken": "at-2", "refreshToken": "rt-2" } });
+        let updated = Arc::new(Mutex::new(Vec::<(String, KeychainItemTarget, String)>::new()));
+        let recorded = updated.clone();
+        *keychain::UPDATE_EXISTING_OVERRIDE.lock().unwrap() = Some(Arc::new(move |svc, tgt, json| {
+            lock(&recorded).push((svc.to_owned(), tgt.clone(), json.to_owned()));
+            keychain::WriteExistingResult::Updated
+        }));
         accounts
-            .write_claude_credentials_for_source(&next, &CredentialSource::Keychain(target))
+            .write_claude_credentials_for_source(&next, &CredentialSource::Keychain(target.clone()))
             .await
             .ok()
             .expect("writes back to exact fallback account and keychain");
+        *keychain::UPDATE_EXISTING_OVERRIDE.lock().unwrap() = None;
+        let recorded = lock(&updated).clone();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].0, "Claude Code-credentials-test");
+        assert_eq!(recorded[0].1, target);
+        assert_eq!(recorded[0].2, next.to_string());
         let calls = std::fs::read_to_string(&log).unwrap();
-        assert!(calls.contains(&format!(
-            "add-generic-password -U -a legacy-user -s Claude Code-credentials-test -w {} {}",
-            next,
-            custom_kc.display()
-        )));
+        assert!(!calls.contains("add-generic-password"), "existing-item update must not invoke add-generic-password: {calls}");
 
         assert!(matches!(
             accounts
@@ -6664,10 +6743,17 @@ mod tests {
                    printf 'keychain: \"%s\"\\n    \"acct\"<blob>=\"new-user\"\\n' '{}'\n\
                    exit 0\n\
                  fi\n\
+                 if [ \"$STATE\" = \"vanishing\" ]; then\n\
+                   if [ \"$HAS_W\" -eq 1 ]; then exit 44; fi\n\
+                   if [ \"$HAS_A\" -eq 1 ] && [ \"$ACCT\" != \"new-user\" ]; then exit 44; fi\n\
+                   printf 'keychain: \"%s\"\\n    \"acct\"<blob>=\"new-user\"\\n' '{}'\n\
+                   exit 0\n\
+                 fi\n\
                  exit 44\n",
                 state.display(),
                 state.display(),
                 kc_old.display(),
+                kc_new.display(),
                 kc_new.display(),
                 kc_new.display(),
                 kc_new.display(),
@@ -6702,6 +6788,18 @@ mod tests {
                 .as_deref()
                 .is_some_and(|m| m.contains("denied access")),
             "{denied_warning:?}"
+        );
+
+        std::fs::write(&state, "vanishing").unwrap();
+        let (van_creds, van_warning, van_target) =
+            keychain::read_credentials("Claude Code-credentials-test").await;
+        assert!(van_creds.is_none());
+        assert!(van_target.is_none());
+        assert!(
+            van_warning
+                .as_deref()
+                .is_some_and(|m| m.contains("changed while reading")),
+            "{van_warning:?}"
         );
 
         let log = dir.path().join("create-calls.log");
@@ -6774,8 +6872,25 @@ mod tests {
             Err(StoreWriteError::StoreChanged)
         ));
 
+        let deleted_mid_update_target = KeychainItemTarget {
+            account: "other-user".into(),
+            keychain: kc_new.to_str().unwrap().into(),
+        };
+        *keychain::UPDATE_EXISTING_OVERRIDE.lock().unwrap() =
+            Some(Arc::new(|_, _, _| keychain::WriteExistingResult::Missing));
+        assert!(matches!(
+            accounts
+                .write_claude_credentials_for_source(
+                    &creds,
+                    &CredentialSource::Keychain(deleted_mid_update_target),
+                )
+                .await,
+            Err(StoreWriteError::StoreChanged)
+        ));
+        *keychain::UPDATE_EXISTING_OVERRIDE.lock().unwrap() = None;
+
         let logged = std::fs::read_to_string(&log).unwrap();
-        assert!(!logged.contains(" -U "), "create-only and moved-target writes must not call -U: {logged}");
+        assert!(!logged.contains(" -U "), "create-only and update-only writes must not call -U: {logged}");
 
         *keychain::SECURITY_OVERRIDE.lock().unwrap() = None;
     }

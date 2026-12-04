@@ -890,14 +890,32 @@ impl Agents {
     async fn load_accounts(&self, fresh_usage: bool) {
         let params = self.addressed(json!({ "forceUsage": fresh_usage }));
         let asked_of = self.target.borrow().clone();
+        let key = asked_of.clone().unwrap_or_default();
+        let generation = self.advance_device_load(&key);
         match engine::get().call("ListAgentAccounts", params).await {
             Ok(_) if *self.target.borrow() != asked_of => {}
-            Ok(snapshot) => self.take_accounts(&snapshot),
+            Ok(snapshot) => {
+                self.take_accounts_if_current(&key, generation, &snapshot);
+            }
             Err(error) => eprintln!("zeron-zgx: agents: accounts unavailable: {error}"),
         }
     }
 
+    fn take_accounts_if_current(&self, key: &str, generation: u64, snapshot: &Json) -> bool {
+        if !self.is_current_device_load(key, generation) {
+            return false;
+        }
+        self.apply_accounts_snapshot(key.to_owned(), snapshot);
+        true
+    }
+
     fn take_accounts(&self, snapshot: &Json) {
+        let key = self.target.borrow().clone().unwrap_or_default();
+        self.advance_device_load(&key);
+        self.apply_accounts_snapshot(key, snapshot);
+    }
+
+    fn apply_accounts_snapshot(&self, key: String, snapshot: &Json) {
         let mut by: BTreeMap<String, Vec<Json>> = BTreeMap::new();
         for account in snapshot["accounts"].as_array().into_iter().flatten() {
             if let Some(harness) = account["harness"].as_str() {
@@ -906,8 +924,6 @@ impl Agents {
         }
         *self.accounts.borrow_mut() = by;
         self.publish();
-        let key = self.target.borrow().clone().unwrap_or_default();
-        self.advance_device_load(&key);
         self.keep_device(key, snapshot);
     }
 
@@ -2132,6 +2148,19 @@ mod tests {
             agents.device_accounts.borrow()[""].accounts[0]["id"],
             "new-acct"
         );
+
+        let settings_stale_gen = agents.advance_device_load("");
+        let switch_gen = agents.advance_device_load("");
+        assert!(agents.keep_device_if_current("".into(), switch_gen, &fresh_snapshot));
+        assert!(!agents.take_accounts_if_current("", settings_stale_gen, &stale_snapshot));
+        assert!(agents.is_current_device_load("", switch_gen));
+        assert_eq!(
+            agents.device_accounts.borrow()[""].accounts[0]["id"],
+            "new-acct"
+        );
+        assert!(agents.accounts.borrow().is_empty());
+        assert!(agents.take_accounts_if_current("", switch_gen, &fresh_snapshot));
+        assert_eq!(agents.accounts.borrow()["claude-code"][0]["id"], "new-acct");
 
         *agents.target.borrow_mut() = Some("device-b".into());
         *agents.harnesses.borrow_mut() = vec![json!({ "id": "codex" })];

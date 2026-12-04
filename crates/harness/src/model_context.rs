@@ -207,6 +207,9 @@ fn hash_claude_auth(
 ) -> Result<(), HarnessError> {
     field(hash, b"claude-auth-identity");
     field(hash, config_file.as_os_str().as_encoded_bytes());
+    let mut config_account_uuid: Option<String> = None;
+    let mut config_email: Option<String> = None;
+    let mut config_org_uuid: Option<String> = None;
     match crate::bounded_file::read(config_file, MAX_HASHED_FILE) {
         Ok(bytes) => {
             if let Ok(doc) = serde_json::from_slice::<serde_json::Value>(&bytes)
@@ -215,6 +218,21 @@ fn hash_claude_auth(
                     .and_then(serde_json::Value::as_object)
             {
                 hash.update([1]);
+                config_account_uuid = oauth
+                    .get("accountUuid")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                config_email = oauth
+                    .get("emailAddress")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                config_org_uuid = oauth
+                    .get("organizationUuid")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
                 for key in [
                     "accountUuid",
                     "emailAddress",
@@ -261,6 +279,58 @@ fn hash_claude_auth(
                             .and_then(serde_json::Value::as_str)
                             .is_some_and(|s| !s.is_empty());
                         hash.update([u8::from(has_access)]);
+                        let cred_uuid = oauth
+                            .get("accountUuid")
+                            .or_else(|| oauth.get("account_uuid"))
+                            .and_then(serde_json::Value::as_str)
+                            .filter(|s| !s.is_empty());
+                        let cred_email = oauth
+                            .get("emailAddress")
+                            .or_else(|| oauth.get("email"))
+                            .and_then(serde_json::Value::as_str)
+                            .filter(|s| !s.is_empty());
+                        let cred_org = oauth
+                            .get("organizationUuid")
+                            .or_else(|| oauth.get("organization_uuid"))
+                            .and_then(serde_json::Value::as_str)
+                            .filter(|s| !s.is_empty());
+                        let org_ok = match (cred_org, config_org_uuid.as_deref()) {
+                            (Some(a), Some(b)) => a == b,
+                            _ => true,
+                        };
+                        let ownership_verified = org_ok
+                            && match (cred_uuid, cred_email) {
+                                (Some(u), Some(e)) => {
+                                    config_account_uuid.as_deref() == Some(u)
+                                        && config_email
+                                            .as_deref()
+                                            .is_some_and(|ce| ce.eq_ignore_ascii_case(e))
+                                }
+                                (Some(u), None) => config_account_uuid.as_deref() == Some(u),
+                                (None, Some(e)) => {
+                                    config_account_uuid.is_none()
+                                        && config_email
+                                            .as_deref()
+                                            .is_some_and(|ce| ce.eq_ignore_ascii_case(e))
+                                }
+                                (None, None) => false,
+                            };
+                        hash.update([u8::from(ownership_verified)]);
+                        if !ownership_verified {
+                            for key in ["refreshToken", "accessToken"] {
+                                if let Some(value) = oauth
+                                    .get(key)
+                                    .and_then(serde_json::Value::as_str)
+                                    .filter(|s| !s.is_empty())
+                                {
+                                    hash.update([1]);
+                                    field(hash, key.as_bytes());
+                                    field(hash, value.as_bytes());
+                                } else {
+                                    hash.update([0]);
+                                }
+                            }
+                        }
                         for key in [
                             "subscriptionType",
                             "rateLimitTier",
@@ -485,7 +555,7 @@ mod tests {
         .unwrap();
         std::fs::write(
             &creds,
-            r#"{"claudeAiOauth":{"accessToken":"sk-ant-oat01-old","refreshToken":"sk-ant-ort01-old","expiresAt":1000,"subscriptionType":"max","rateLimitTier":"default_claude_max_20x","scopes":["user:inference","user:profile"]},"mcpOAuth":{"srv":{"accessToken":"mcp-1"}}}"#,
+            r#"{"claudeAiOauth":{"accountUuid":"acc-1","accessToken":"sk-ant-oat01-old","refreshToken":"sk-ant-ort01-old","expiresAt":1000,"subscriptionType":"max","rateLimitTier":"default_claude_max_20x","scopes":["user:inference","user:profile"]},"mcpOAuth":{"srv":{"accessToken":"mcp-1"}}}"#,
         )
         .unwrap();
         let initial = key();
@@ -498,19 +568,49 @@ mod tests {
         .unwrap();
         std::fs::write(
             &creds,
-            r#"{"claudeAiOauth":{"accessToken":"sk-ant-oat01-rotated","refreshToken":"sk-ant-ort01-rotated","expiresAt":9999999,"refreshTokenExpiresAt":19999999,"subscriptionType":"max","rateLimitTier":"default_claude_max_20x","scopes":["user:profile","user:inference"]},"mcpOAuth":{"srv":{"accessToken":"mcp-2"}}}"#,
+            r#"{"claudeAiOauth":{"accountUuid":"acc-1","accessToken":"sk-ant-oat01-rotated","refreshToken":"sk-ant-ort01-rotated","expiresAt":9999999,"refreshTokenExpiresAt":19999999,"subscriptionType":"max","rateLimitTier":"default_claude_max_20x","scopes":["user:profile","user:inference"]},"mcpOAuth":{"srv":{"accessToken":"mcp-2"}}}"#,
         )
         .unwrap();
         assert_eq!(key(), initial);
 
         std::fs::write(
             &creds,
-            r#"{"claudeAiOauth":{"accessToken":"sk-ant-oat01-rotated","refreshToken":"sk-ant-ort01-rotated","expiresAt":9999999,"subscriptionType":"pro","rateLimitTier":"default_claude_pro","scopes":["user:inference","user:profile"]}}"#,
+            r#"{"claudeAiOauth":{"accountUuid":"acc-1","accessToken":"sk-ant-oat01-rotated","refreshToken":"sk-ant-ort01-rotated","expiresAt":9999999,"subscriptionType":"pro","rateLimitTier":"default_claude_pro","scopes":["user:inference","user:profile"]}}"#,
         )
         .unwrap();
         let downgraded = key();
         assert_ne!(downgraded, initial);
 
+        std::fs::write(
+            &creds,
+            r#"{"claudeAiOauth":{"accessToken":"sk-ant-oat01-a","refreshToken":"sk-ant-ort01-a","expiresAt":1000,"subscriptionType":"max","rateLimitTier":"default_claude_max_20x","scopes":["user:inference","user:profile"]}}"#,
+        )
+        .unwrap();
+        let opaque_a = key();
+        std::fs::write(
+            &creds,
+            r#"{"claudeAiOauth":{"accessToken":"sk-ant-oat01-b","refreshToken":"sk-ant-ort01-b","expiresAt":2000,"subscriptionType":"max","rateLimitTier":"default_claude_max_20x","scopes":["user:inference","user:profile"]}}"#,
+        )
+        .unwrap();
+        let split_b_creds_a_cfg = key();
+        assert_ne!(
+            split_b_creds_a_cfg, opaque_a,
+            "unverified file credentials must change hash during split credential-before-config switch"
+        );
+        std::fs::write(
+            &config,
+            r#"{"oauthAccount":{"accountUuid":"acc-2","emailAddress":"b@example.com","organizationUuid":"org-2","organizationType":"claude_max","organizationRateLimitTier":"default_claude_max_20x"}}"#,
+        )
+        .unwrap();
+        let opaque_b = key();
+        assert_ne!(opaque_b, split_b_creds_a_cfg);
+        assert_ne!(opaque_b, opaque_a);
+
+        std::fs::write(
+            &config,
+            r#"{"oauthAccount":{"accountUuid":"acc-1","emailAddress":"a@example.com","organizationUuid":"org-1","organizationType":"claude_max","organizationRateLimitTier":"default_claude_max_20x"}}"#,
+        )
+        .unwrap();
         std::fs::remove_file(&creds).unwrap();
         let keychain_a = key();
         assert_ne!(keychain_a, signed_out);
