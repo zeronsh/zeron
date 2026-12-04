@@ -469,3 +469,195 @@ async fn a_message_from_another_chat_never_stops_the_command() {
     );
     rig.core.sessions.shutdown().await;
 }
+
+struct UnsolicitedCancelAgent {
+    got_steer_with_user_entry: Arc<std::sync::atomic::AtomicBool>,
+    core_doc: Arc<Mutex<Option<zeron_engine::DocHost>>>,
+}
+
+#[async_trait]
+impl Harness for UnsolicitedCancelAgent {
+    fn id(&self) -> HarnessId {
+        HarnessId::Mock
+    }
+    fn display_name(&self) -> &str {
+        "Unsolicited cancel agent"
+    }
+    fn supports_steering(&self) -> bool {
+        true
+    }
+    fn steering_mode(&self) -> SteeringMode {
+        SteeringMode::StepBoundary
+    }
+    fn reasoning_levels(&self) -> &[ReasoningLevel] {
+        &[ReasoningLevel::Medium]
+    }
+    fn deterministic_turn_end(&self) -> bool {
+        true
+    }
+    fn stops_turn_in_place(&self) -> bool {
+        true
+    }
+    async fn models(&self) -> Result<Vec<Model>, HarnessError> {
+        Ok(vec![])
+    }
+    async fn run(
+        &self,
+        request: RunRequest,
+        mut controls: RunControls,
+    ) -> Result<BoxStream<'static, Result<AgentEvent, HarnessError>>, HarnessError> {
+        let seen_before = self.got_steer_with_user_entry.clone();
+        let doc_holder = self.core_doc.clone();
+        let (tx, rx) = mpsc::channel::<Result<AgentEvent, HarnessError>>(32);
+        tokio::spawn(async move {
+            let _ = tx
+                .send(Ok(AgentEvent::SessionStarted {
+                    harness: HarnessId::Mock,
+                    model: "step".into(),
+                    tools: vec![],
+                    cwd: request.cwd.clone(),
+                    session_id: "s-unsolicited".into(),
+                    assistant_message_id: "a0".into(),
+                }))
+                .await;
+            let _ = tx
+                .send(Ok(AgentEvent::TextDelta {
+                    text: "working...".into(),
+                }))
+                .await;
+            let Some(msg) = controls.steering.recv().await else {
+                return;
+            };
+            let user_present = doc_holder
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|dh| dh.open(CHAT).ok())
+                .and_then(|h| h.doc().read_entries().ok())
+                .is_some_and(|entries| {
+                    entries
+                        .iter()
+                        .any(|e| e.role == zeron_doc::MessageRole::User && e.id == "m-order")
+                });
+            seen_before.store(user_present, Ordering::SeqCst);
+            let _ = tx.send(Ok(done(DoneStatus::Interrupted))).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let _ = tx
+                .send(Ok(AgentEvent::Steered {
+                    assistant_message_id: None,
+                    next_assistant_message_id: Some("a1".into()),
+                }))
+                .await;
+            let _ = tx
+                .send(Ok(AgentEvent::TextDelta {
+                    text: format!("ANSWERED:{}", msg.prompt),
+                }))
+                .await;
+            let _ = tx.send(Ok(done(DoneStatus::Completed))).await;
+        });
+        Ok(futures::stream::unfold(rx, |mut rx| async move {
+            rx.recv().await.map(|event| (event, rx))
+        })
+        .boxed())
+    }
+}
+
+#[tokio::test]
+async fn steer_writes_user_message_first_and_unsolicited_interrupted_preserves_steer() {
+    let dir = tempfile::tempdir().unwrap();
+    let seen_before = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let doc_holder = Arc::new(Mutex::new(None));
+    let registry = HarnessRegistry::new();
+    registry.register(Arc::new(UnsolicitedCancelAgent {
+        got_steer_with_user_entry: seen_before.clone(),
+        core_doc: doc_holder.clone(),
+    }));
+    let core = EngineCore::assemble(
+        &dir.path().join("engine"),
+        Arc::new(registry),
+        HarnessId::Mock,
+        None,
+    )
+    .unwrap();
+    *doc_holder.lock().unwrap() = Some(core.doc_host.clone());
+    let cwd = dir.path().to_str().unwrap().to_owned();
+    core.workspace
+        .create_space(CHAT, &core.device_id, &cwd, None, false)
+        .unwrap();
+    core.workspace
+        .create_chat(CHAT, Some(CHAT), None, None, None)
+        .unwrap();
+    core.doc_host
+        .queue_command(
+            CHAT,
+            SessionCommandPayload::Run {
+                message_id: "opening".into(),
+                request: RunRequest {
+                    mcp: None,
+                    prompt: "start".into(),
+                    harness: Some(HarnessId::Mock),
+                    model: None,
+                    reasoning: None,
+                    model_options: Default::default(),
+                    cwd,
+                    sandbox: SandboxLevel::DangerFullAccess,
+                    auto_approve: true,
+                    access: Default::default(),
+                    plan: false,
+                    code_mode: false,
+                    zeron_mcp_only: false,
+                    attachments: vec![],
+                    worktree: None,
+                    resume: None,
+                    env: Default::default(),
+                    extra_mcp: Vec::new(),
+                    system_instructions: None,
+                    disable_native_subagents: false,
+                },
+            },
+        )
+        .unwrap();
+    wait_for(
+        || status(&core) == Some(SessionStatus::Working),
+        "initial turn working",
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    core.sessions
+        .steer(CHAT, "keep going", Some("m-order".into()))
+        .await
+        .unwrap();
+    wait_for(
+        || status(&core) == Some(SessionStatus::Idle),
+        "steered turn completes after unsolicited Interrupted",
+    )
+    .await;
+    assert!(
+        seen_before.load(Ordering::SeqCst),
+        "user message must be written to doc before harness receives SteerMessage"
+    );
+    let entries = core
+        .doc_host
+        .open(CHAT)
+        .unwrap()
+        .doc()
+        .read_entries()
+        .unwrap();
+    let user_idx = entries
+        .iter()
+        .position(|e| e.id == "m-order")
+        .expect("steered user entry");
+    let answer_idx = entries
+        .iter()
+        .position(|e| {
+            e.parts.iter().any(|p| {
+                matches!(p, zeron_doc::MessagePart::Text { text, .. } if text.contains("ANSWERED:keep going"))
+            })
+        })
+        .expect("steered assistant reply");
+    assert!(
+        user_idx < answer_idx,
+        "user message must precede steered assistant reply: {entries:?}"
+    );
+    core.sessions.shutdown().await;
+}

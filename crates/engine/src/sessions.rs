@@ -1347,20 +1347,24 @@ impl SessionsEngine {
                     config: reconfigure.then(|| Box::new(request.clone())),
                 };
                 if let Ok(permit) = steer_tx.reserve().await {
-                    self.inner
-                        .registry
-                        .while_update_clear(harness_id, || {
-                            let mut pending = lock(&ledger);
-                            pending.push_back(RoutedSteer {
-                                prompt: request.prompt.clone(),
-                                message_id: user_id.clone(),
-                                fork_history: bootstrap.is_some(),
-                                after_stop: retiring.load(std::sync::atomic::Ordering::Acquire),
-                                request: Some(Box::new(request.clone())),
-                            });
-                            permit.send(message);
-                        })
-                        .is_some()
+                    let handle = self.doc_handle(chat_id)?;
+                    match self.inner.registry.while_update_clear(harness_id, || {
+                        handle.write_user_message(&user_id, &request.prompt, now_ms())?;
+                        let mut pending = lock(&ledger);
+                        pending.push_back(RoutedSteer {
+                            prompt: request.prompt.clone(),
+                            message_id: user_id.clone(),
+                            fork_history: bootstrap.is_some(),
+                            after_stop: retiring.load(std::sync::atomic::Ordering::Acquire),
+                            request: Some(Box::new(request.clone())),
+                        });
+                        permit.send(message);
+                        Ok::<(), EngineError>(())
+                    }) {
+                        Some(Ok(())) => true,
+                        Some(Err(err)) => return Err(err),
+                        None => false,
+                    }
                 } else {
                     false
                 }
@@ -1377,8 +1381,6 @@ impl SessionsEngine {
                     }
                     lock(&self.inner.last_requests).insert(chat_id.to_string(), request.clone());
                 }
-                let handle = self.doc_handle(chat_id)?;
-                handle.write_user_message(&user_id, &request.prompt, now_ms())?;
                 self.note_turn_start(chat_id, &request.cwd);
                 if self.is_live(chat_id, &run_id) {
                     if bootstrap.is_some() {
@@ -1918,7 +1920,9 @@ impl SessionsEngine {
         let Ok(permit) = steer_tx.reserve().await else {
             return Ok(SteerOutcome::NotSteerable);
         };
-        let accepted = self.inner.registry.while_update_clear(harness_id, || {
+        let handle = self.doc_handle(chat_id)?;
+        match self.inner.registry.while_update_clear(harness_id, || {
+            handle.write_user_message(&user_id, prompt, issued_at.min(now_ms()))?;
             let mut pending = lock(&ledger);
             pending.push_back(RoutedSteer {
                 prompt: prompt.to_string(),
@@ -1928,12 +1932,12 @@ impl SessionsEngine {
                 request: sent_with,
             });
             permit.send(message);
-        });
-        if accepted.is_none() {
-            return Ok(SteerOutcome::DeferredByUpdate);
+            Ok::<(), EngineError>(())
+        }) {
+            None => return Ok(SteerOutcome::DeferredByUpdate),
+            Some(Err(err)) => return Err(err),
+            Some(Ok(())) => {}
         }
-        let handle = self.doc_handle(chat_id)?;
-        handle.write_user_message(&user_id, prompt, issued_at.min(now_ms()))?;
         if let Some(request) = self.last_request(chat_id) {
             self.note_turn_start(chat_id, &request.cwd);
         }
@@ -6511,6 +6515,7 @@ async fn drive_run(
     let mut self_scheduled = crate::self_schedule::SelfScheduled::default();
     let mut idle_since: Option<tokio::time::Instant> =
         resume_state.idle.then(tokio::time::Instant::now);
+    let mut last_user_stops = resume_state.stops_seen;
     let mut reap_deferred_until: Option<tokio::time::Instant> = None;
     let mut held_for_background = false;
     let steerable = harness.supports_steering();
@@ -7790,9 +7795,14 @@ async fn drive_run(
                         )
                     })
             {
-                let cancelled: Vec<RoutedSteer> = lock(&ledger).drain(..).collect();
+                let current_stops = inner.user_stop_count(&chat_id);
+                let user_stopped = current_stops > last_user_stops;
+                last_user_stops = current_stops;
                 if redeliver_on_stop.swap(false, std::sync::atomic::Ordering::AcqRel) {
+                    let cancelled: Vec<RoutedSteer> = lock(&ledger).drain(..).collect();
                     lock(&redeliver).extend(cancelled);
+                } else if user_stopped {
+                    lock(&ledger).clear();
                 }
             }
             let pending_steer = inner.has_pending_steers(&chat_id, &run_id);
@@ -7812,7 +7822,7 @@ async fn drive_run(
                 entry_id = new_id();
                 segment_started = now_ms();
                 saw_session_started = true;
-                idle_since = Some(tokio::time::Instant::now());
+                idle_since = (!pending_steer).then(tokio::time::Instant::now);
                 reap_deferred_until = None;
                 self_continued_turn = false;
                 let outcome = (!pending_steer && turn_was_active).then_some(*status);

@@ -18,7 +18,7 @@ use crate::process::{ChildStdin, ChildStdout};
 use async_trait::async_trait;
 use futures::StreamExt;
 use futures::future::BoxFuture;
-use futures::stream::BoxStream;
+use futures::stream::{BoxStream, FuturesUnordered};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
@@ -1934,6 +1934,7 @@ impl AntigravityPasteLogin {
 struct ChildGuards {
     _scratch: Option<ScratchDir>,
     thoughts_proxy: Option<ccpa_thoughts::ThoughtsProxy>,
+    unified_antigravity_cli: bool,
 }
 
 type Spawned = (ChildGuards, Child, crate::StderrTail, CancellationToken);
@@ -3146,6 +3147,8 @@ impl AcpHarness {
         let guards = ChildGuards {
             _scratch: scratch,
             thoughts_proxy,
+            unified_antigravity_cli: self.spec.id == HarnessId::Antigravity
+                && is_unified_antigravity_cli(&exe),
         };
         Ok((guards, child, stderr_tail, sign_in_prompted))
     }
@@ -3971,6 +3974,7 @@ impl AcpHarness {
         } else {
             None
         };
+        let concurrent_prompt_steer = guards.unified_antigravity_cli;
         tokio::spawn(run_session(Session {
             child,
             guards,
@@ -3986,6 +3990,7 @@ impl AcpHarness {
             effort_values: self.spec.effort_values,
             prompt_complete_extension: self.spec.prompt_complete_extension,
             preempt_steers: self.spec.steering_mode == SteeringMode::StepBoundary,
+            concurrent_prompt_steer,
             devin_selection,
             devin_catalog,
             resend_unstarted: self.spec.drops_unstarted_cancelled_prompt,
@@ -4031,6 +4036,7 @@ struct Session {
     agent_name: &'static str,
     prompt_complete_extension: bool,
     preempt_steers: bool,
+    concurrent_prompt_steer: bool,
     devin_selection: Option<devin_models::Selection>,
     devin_catalog: Option<DevinCatalog>,
     resend_unstarted: bool,
@@ -4532,6 +4538,14 @@ fn stop_outcome(
     }
 }
 
+fn is_cancelled_prompt_error(err: &HarnessError) -> bool {
+    let HarnessError::Protocol(msg) = err else {
+        return false;
+    };
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("cancel") || lower.contains("-32800")
+}
+
 fn prompt_turn(
     client: RpcClient,
     session_id: String,
@@ -4553,6 +4567,7 @@ struct PromptInput {
     text: String,
     images: Vec<Value>,
     instructions_attached: bool,
+    prepared: bool,
 }
 
 impl PromptInput {
@@ -4574,7 +4589,32 @@ impl PromptInput {
             text,
             images,
             instructions_attached,
+            prepared: true,
         }
+    }
+
+    async fn raw(text: String, attachments: &[String], inline_images: bool) -> Self {
+        let mut input = Self::new(text, attachments, inline_images, false).await;
+        input.prepared = false;
+        input
+    }
+
+    fn prepare(
+        &mut self,
+        prompt_instructions: &mut crate::PromptInstructions,
+        prompt_transform: fn(Option<ReasoningLevel>, &str) -> String,
+        reasoning: Option<ReasoningLevel>,
+    ) {
+        if self.prepared {
+            return;
+        }
+        let (delivered, attached) = prompt_instructions.prepare(
+            &self.text,
+            crate::starts_with_slash_command(&self.text),
+        );
+        self.text = prompt_transform(reasoning, &delivered);
+        self.instructions_attached = attached;
+        self.prepared = true;
     }
 
     fn blocks(&self) -> Vec<Value> {
@@ -4583,11 +4623,33 @@ impl PromptInput {
             .collect()
     }
 
-    fn join(prompts: impl IntoIterator<Item = PromptInput>) -> Self {
+    fn join_prepared(
+        prompts: impl IntoIterator<Item = PromptInput>,
+        prompt_instructions: &mut crate::PromptInstructions,
+        prompt_transform: fn(Option<ReasoningLevel>, &str) -> String,
+        reasoning: Option<ReasoningLevel>,
+    ) -> Self {
+        let mut items: Vec<PromptInput> = prompts.into_iter().collect();
+        let any_prepared_attached = items
+            .iter()
+            .any(|p| p.prepared && p.instructions_attached);
+        let mut attached_here = false;
+        for item in &mut items {
+            if item.prepared {
+                continue;
+            }
+            if any_prepared_attached || attached_here {
+                item.text = prompt_transform(reasoning, &item.text);
+                item.prepared = true;
+            } else {
+                item.prepare(prompt_instructions, prompt_transform, reasoning);
+                attached_here |= item.instructions_attached;
+            }
+        }
         let mut texts = Vec::new();
         let mut images = Vec::new();
         let mut instructions_attached = false;
-        for prompt in prompts {
+        for prompt in items {
             texts.push(prompt.text);
             images.extend(prompt.images);
             instructions_attached |= prompt.instructions_attached;
@@ -4596,6 +4658,7 @@ impl PromptInput {
             text: texts.join("\n\n"),
             images,
             instructions_attached,
+            prepared: true,
         }
     }
 }
@@ -5440,12 +5503,21 @@ fn prompt_like_request(
     Box::pin(async move { client.request(method, params).await })
 }
 
-fn track_open_tools(ev: &AgentEvent, open_tools: &mut std::collections::HashSet<String>) {
+fn track_open_tools(
+    ev: &AgentEvent,
+    open_tools: &mut std::collections::HashSet<String>,
+    closed_tools: &mut std::collections::HashSet<String>,
+) {
     match ev {
-        AgentEvent::ToolCall { id, .. } => {
+        AgentEvent::ToolCall { id, .. }
+            if !id.is_empty()
+                && id != zeron_proto::LIVE_PLAN_TOOL_ID
+                && !closed_tools.contains(id) =>
+        {
             open_tools.insert(id.clone());
         }
-        AgentEvent::ToolResult { id, .. } => {
+        AgentEvent::ToolResult { id, .. } if !id.is_empty() => {
+            closed_tools.insert(id.clone());
             open_tools.remove(id);
         }
         _ => {}
@@ -5692,6 +5764,7 @@ async fn run_session(session: Session) {
         agent_name,
         prompt_complete_extension,
         preempt_steers,
+        concurrent_prompt_steer,
         devin_selection,
         devin_catalog,
         resend_unstarted,
@@ -5980,6 +6053,9 @@ async fn run_session(session: Session) {
             current_prompt_id.clone(),
         )
     });
+    let mut superseded_turns: FuturesUnordered<
+        BoxFuture<'static, (bool, Result<Value, HarnessError>)>,
+    > = FuturesUnordered::new();
     let mut queued_steers: VecDeque<PromptInput> = VecDeque::new();
     let mut steering_call: Option<(PromptInput, BoxFuture<'static, Result<Value, HarnessError>>)> =
         None;
@@ -6003,6 +6079,7 @@ async fn run_session(session: Session) {
     let mut starve_deadline: Option<tokio::time::Instant> = None;
     let mut last_update_at = tokio::time::Instant::now();
     let mut open_tools: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut closed_tools: std::collections::HashSet<String> = std::collections::HashSet::new();
     const BUSY_RECENT: Duration = Duration::from_secs(3);
     const CANCEL_FLUSH: Duration = Duration::from_secs(2);
     let mut cancel_flush_deadline: Option<tokio::time::Instant> = None;
@@ -6013,6 +6090,7 @@ async fn run_session(session: Session) {
     macro_rules! quiet {
         () => {
             turn.is_none()
+                && superseded_turns.is_empty()
                 && cancel_flush_deadline.is_none()
                 && queued_steers.is_empty()
                 && steering_call.is_none()
@@ -6048,6 +6126,19 @@ async fn run_session(session: Session) {
             _ = tokio::time::sleep_until(exit_drain_deadline.unwrap_or_else(tokio::time::Instant::now)),
                 if exit_drain_deadline.is_some() => break 'main,
 
+            Some((instructions_attached, res)) = superseded_turns.next(),
+                if !superseded_turns.is_empty() =>
+            {
+                if res.is_ok() && instructions_attached {
+                    prompt_instructions.acknowledge_sent(true);
+                }
+                if let Some(usage) = usage_from_response(&res)
+                    && !send(&event_tx, usage).await
+                {
+                    break 'main;
+                }
+            },
+
             res = async { turn.as_mut().expect("guarded by if").await }, if turn.is_some() => {
                 turn = None;
                 stop_deadline = None;
@@ -6055,11 +6146,22 @@ async fn run_session(session: Session) {
                 if res.is_err() && client.is_closed() {
                     break 'main;
                 }
-                if res.is_ok() && std::mem::take(&mut current_prompt.instructions_attached) {
+                let cancelled_before_progress = res
+                    .as_ref()
+                    .ok()
+                    .and_then(|r| r.get("stopReason"))
+                    .and_then(Value::as_str)
+                    == Some("cancelled")
+                    && progress_seq != prompt_seq;
+                if res.is_ok()
+                    && !cancelled_before_progress
+                    && std::mem::take(&mut current_prompt.instructions_attached)
+                {
                     prompt_instructions.acknowledge_sent(true);
                 }
                 prompt_settled_at = Some(tokio::time::Instant::now());
                 open_tools.clear();
+                closed_tools.clear();
                 starve_deadline = None;
                 prompt_stall_deadline = None;
                 if let Some(id) = current_prompt_id.take() {
@@ -6168,7 +6270,7 @@ async fn run_session(session: Session) {
                 let preempted = std::mem::take(&mut preempt_sent)
                     && !interrupted
                     && !stopped
-                    && res.is_ok()
+                    && (res.is_ok() || res.as_ref().is_err_and(is_cancelled_prompt_error))
                     && !queued_steers.is_empty();
                 preempt_pending = false;
                 if !preempted {
@@ -6222,13 +6324,19 @@ async fn run_session(session: Session) {
                     }
                     done_current = false;
                     open_tools.clear();
+                    closed_tools.clear();
                     last_update_at = tokio::time::Instant::now();
                     prompt_seq += 1;
                     current_prompt_id =
                         prompt_complete_extension.then(|| format!("zeron-p{prompt_seq}"));
                     prompt_stall_deadline =
                         prompt_stall.map(|d| tokio::time::Instant::now() + d);
-                    current_prompt = PromptInput::join(prompts);
+                    current_prompt = PromptInput::join_prepared(
+                        prompts,
+                        &mut prompt_instructions,
+                        prompt_transform,
+                        request.reasoning,
+                    );
                     turn = Some(prompt_turn(
                         client.clone(),
                         session_id.clone(),
@@ -6245,7 +6353,6 @@ async fn run_session(session: Session) {
                     if params.get("sessionId").and_then(Value::as_str).is_some_and(|id| id != session_id) {
                         continue;
                     }
-                    last_update_at = tokio::time::Instant::now();
                     let boilerplate = method == "session/update"
                         && matches!(
                             params
@@ -6255,7 +6362,12 @@ async fn run_session(session: Session) {
                             Some("available_commands_update")
                                 | Some("config_option_update")
                                 | Some("current_mode_update")
+                                | Some("usage_update")
+                                | Some("session_info_update")
                         );
+                    if !boilerplate {
+                        last_update_at = tokio::time::Instant::now();
+                    }
                     if !boilerplate && harness != HarnessId::Antigravity {
                         prompt_stall_deadline = None;
                     }
@@ -6307,7 +6419,7 @@ async fn run_session(session: Session) {
                         session_update_events(&method, &params, &session_id, &mut subagents);
                     let mut saw_turn_progress = false;
                     for ev in events {
-                        track_open_tools(&ev, &mut open_tools);
+                        track_open_tools(&ev, &mut open_tools, &mut closed_tools);
                         if (preempt_sent
                             || stopping
                             || interrupted
@@ -6344,6 +6456,7 @@ async fn run_session(session: Session) {
                         && open_tools.is_empty()
                     {
                         client.notify("session/cancel", Some(cancel_params(harness, &session_id)));
+                        questions.cancel_all(&client);
                         preempt_sent = true;
                         preempt_deadline = Some(tokio::time::Instant::now() + stop_timeout);
                     }
@@ -6428,9 +6541,17 @@ async fn run_session(session: Session) {
                         while let Ok(inc) = incoming.try_recv() {
                             match inc {
                                 Incoming::Notification { method, params } => {
+                                    if params
+                                        .get("sessionId")
+                                        .and_then(Value::as_str)
+                                        .is_some_and(|id| id != session_id)
+                                    {
+                                        continue;
+                                    }
                                     let events =
                                         session_update_events(&method, &params, &session_id, &mut subagents);
                                     for ev in events {
+                                        track_open_tools(&ev, &mut open_tools, &mut closed_tools);
                                         if (preempt_sent
                                             || stopping
                                             || interrupted
@@ -6515,12 +6636,15 @@ async fn run_session(session: Session) {
                     }
                     done_current = false;
                     open_tools.clear();
+                    closed_tools.clear();
                     last_update_at = tokio::time::Instant::now();
                     prompt_seq += 1;
                     current_prompt_id =
                         prompt_complete_extension.then(|| format!("zeron-p{prompt_seq}"));
                     prompt_stall_deadline =
                         prompt_stall.map(|d| tokio::time::Instant::now() + d);
+                    let mut text = text;
+                    text.prepare(&mut prompt_instructions, prompt_transform, request.reasoning);
                     current_prompt = text;
                     turn = Some(prompt_turn(
                         client.clone(),
@@ -6529,8 +6653,13 @@ async fn run_session(session: Session) {
                         current_prompt_id.clone(),
                     ));
                 }
-                while let Some(next_text) = steer_backlog.pop_front() {
+                while let Some(mut next_text) = steer_backlog.pop_front() {
                     if turn.is_some() && !interrupted {
+                        next_text.prepare(
+                            &mut prompt_instructions,
+                            prompt_transform,
+                            request.reasoning,
+                        );
                         let fut = steering_call_future(&client, &session_id, &next_text);
                         steering_call = Some((next_text, fut));
                         break;
@@ -6544,7 +6673,7 @@ async fn run_session(session: Session) {
             ), if cancel_flush_deadline.is_some() && !interrupted => {
                 cancel_flush_deadline = None;
                 if turn.is_none()
-                    && let Some(text) = queued_steers.pop_front()
+                    && let Some(mut text) = queued_steers.pop_front()
                 {
                     let (prev, next) = rotate(&mut assistant_message_id);
                     if !send(
@@ -6560,12 +6689,14 @@ async fn run_session(session: Session) {
                     }
                     done_current = false;
                     open_tools.clear();
+                    closed_tools.clear();
                     last_update_at = tokio::time::Instant::now();
                     prompt_seq += 1;
                     current_prompt_id =
                         prompt_complete_extension.then(|| format!("zeron-p{prompt_seq}"));
                     prompt_stall_deadline =
                         prompt_stall.map(|d| tokio::time::Instant::now() + d);
+                    text.prepare(&mut prompt_instructions, prompt_transform, request.reasoning);
                     current_prompt = text;
                     turn = Some(prompt_turn(
                         client.clone(),
@@ -6616,7 +6747,7 @@ async fn run_session(session: Session) {
                 {
                     break 'main;
                 }
-                if let Some(text) = queued_steers.pop_front() {
+                if let Some(mut text) = queued_steers.pop_front() {
                     let (prev, next) = rotate(&mut assistant_message_id);
                     if !send(
                         &event_tx,
@@ -6631,12 +6762,14 @@ async fn run_session(session: Session) {
                     }
                     done_current = false;
                     open_tools.clear();
+                    closed_tools.clear();
                     last_update_at = tokio::time::Instant::now();
                     prompt_seq += 1;
                     current_prompt_id =
                         prompt_complete_extension.then(|| format!("zeron-p{prompt_seq}"));
                     prompt_stall_deadline =
                         prompt_stall.map(|d| tokio::time::Instant::now() + d);
+                    text.prepare(&mut prompt_instructions, prompt_transform, request.reasoning);
                     current_prompt = text;
                     turn = Some(prompt_turn(
                         client.clone(),
@@ -6650,9 +6783,11 @@ async fn run_session(session: Session) {
             },
 
             _ = tokio::time::sleep(Duration::from_millis(100)),
-                if released.is_none() && !deferred.is_empty() && !interrupted && quiet!() =>
+                if released.is_none() && !deferred.is_empty() && !interrupted =>
             {
-                released = deferred.pop_front();
+                if quiet!() {
+                    released = deferred.pop_front();
+                }
             },
 
             steer = async {
@@ -6736,15 +6871,10 @@ async fn run_session(session: Session) {
                             }
                         }
                     }
-                    let (delivered, steer_instructions_attached) = prompt_instructions.prepare(
-                        &msg.prompt,
-                        crate::starts_with_slash_command(&msg.prompt),
-                    );
-                    let prompt = PromptInput::new(
-                        prompt_transform(request.reasoning, &delivered),
+                    let mut prompt = PromptInput::raw(
+                        msg.prompt,
                         &msg.attachments,
                         inline_images,
-                        steer_instructions_attached,
                     )
                     .await;
                     if turn.is_none() && cancel_flush_deadline.is_some() {
@@ -6779,26 +6909,130 @@ async fn run_session(session: Session) {
                         }
                         done_current = false;
                         open_tools.clear();
+                        closed_tools.clear();
                         last_update_at = tokio::time::Instant::now();
                         prompt_seq += 1;
-                    current_prompt_id =
-                        prompt_complete_extension.then(|| format!("zeron-p{prompt_seq}"));
-                    prompt_stall_deadline =
-                        prompt_stall.map(|d| tokio::time::Instant::now() + d);
-                    current_prompt = prompt;
-                    turn = Some(prompt_turn(
-                        client.clone(),
-                        session_id.clone(),
-                        &current_prompt,
-                        current_prompt_id.clone(),
-                    ));
+                        current_prompt_id =
+                            prompt_complete_extension.then(|| format!("zeron-p{prompt_seq}"));
+                        prompt_stall_deadline =
+                            prompt_stall.map(|d| tokio::time::Instant::now() + d);
+                        prompt.prepare(
+                            &mut prompt_instructions,
+                            prompt_transform,
+                            request.reasoning,
+                        );
+                        current_prompt = prompt;
+                        turn = Some(prompt_turn(
+                            client.clone(),
+                            session_id.clone(),
+                            &current_prompt,
+                            current_prompt_id.clone(),
+                        ));
                     } else if steer_ext {
                         if steering_call.is_some() {
                             steer_backlog.push_back(prompt);
                         } else {
+                            prompt.prepare(
+                                &mut prompt_instructions,
+                                prompt_transform,
+                                request.reasoning,
+                            );
                             let fut = steering_call_future(&client, &session_id, &prompt);
                             steering_call = Some((prompt, fut));
                         }
+                    } else if concurrent_prompt_steer && !stopping && !preempt_sent {
+                        let mut consumer_gone = false;
+                        while let Ok(inc) = incoming.try_recv() {
+                            match inc {
+                                Incoming::Notification { method, params } => {
+                                    if params
+                                        .get("sessionId")
+                                        .and_then(Value::as_str)
+                                        .is_some_and(|id| id != session_id)
+                                    {
+                                        continue;
+                                    }
+                                    let events = session_update_events(
+                                        &method,
+                                        &params,
+                                        &session_id,
+                                        &mut subagents,
+                                    );
+                                    for ev in events {
+                                        track_open_tools(&ev, &mut open_tools, &mut closed_tools);
+                                        if !send(&event_tx, ev).await {
+                                            consumer_gone = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                                Incoming::Request { id, method, params } => {
+                                    for ev in handle_server_request_live(
+                                        &client,
+                                        id,
+                                        &method,
+                                        &params,
+                                        &request_input,
+                                        &session_id,
+                                        &mut questions,
+                                        access,
+                                        agent_name,
+                                    ) {
+                                        if !send(&event_tx, ev).await {
+                                            consumer_gone = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                            if consumer_gone {
+                                break;
+                            }
+                        }
+                        if consumer_gone {
+                            break 'main;
+                        }
+                        let (prev, next) = rotate(&mut assistant_message_id);
+                        if !send(
+                            &event_tx,
+                            AgentEvent::Steered {
+                                assistant_message_id: Some(prev),
+                                next_assistant_message_id: Some(next),
+                            },
+                        )
+                        .await
+                        {
+                            break 'main;
+                        }
+                        if let Some(prev_turn) = turn.take() {
+                            let prev_attached =
+                                std::mem::take(&mut current_prompt.instructions_attached);
+                            superseded_turns
+                                .push(Box::pin(async move { (prev_attached, prev_turn.await) }));
+                        }
+                        done_current = false;
+                        last_update_at = tokio::time::Instant::now();
+                        prompt_seq += 1;
+                        current_prompt_id =
+                            prompt_complete_extension.then(|| format!("zeron-p{prompt_seq}"));
+                        prompt_stall_deadline = if open_tools.is_empty() && questions.is_empty() {
+                            prompt_stall.map(|d| tokio::time::Instant::now() + d)
+                        } else {
+                            None
+                        };
+                        prompt.prepare(
+                            &mut prompt_instructions,
+                            prompt_transform,
+                            request.reasoning,
+                        );
+                        current_prompt = prompt;
+                        turn = Some(prompt_turn(
+                            client.clone(),
+                            session_id.clone(),
+                            &current_prompt,
+                            current_prompt_id.clone(),
+                        ));
                     } else {
                         queued_steers.push_back(prompt);
                         preempt_pending = preempt_steers;
@@ -6807,6 +7041,7 @@ async fn run_session(session: Session) {
                             && open_tools.is_empty()
                         {
                             client.notify("session/cancel", Some(cancel_params(harness, &session_id)));
+                            questions.cancel_all(&client);
                             preempt_sent = true;
                             preempt_deadline = Some(tokio::time::Instant::now() + stop_timeout);
                         }
@@ -6821,6 +7056,7 @@ async fn run_session(session: Session) {
             },
 
             _ = turn_control.stop_requested(), if !interrupted => {
+                superseded_turns.clear();
                 queued_steers.clear();
                 steer_backlog.clear();
                 steering_call = None;
@@ -6849,6 +7085,7 @@ async fn run_session(session: Session) {
             },
 
             _ = interrupt.cancelled(), if !interrupt_sent => {
+                superseded_turns.clear();
                 interrupt_sent = true;
                 interrupted = true;
                 if turn.is_some() {
