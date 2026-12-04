@@ -18,6 +18,7 @@ local motion = require("@ds/motion")
 local boundary = require("@app/screens/shell/boundary")
 local control = require("@ds/control")
 local locale = require("@ds/locale")
+local hue = require("@ds/orch_hue")
 local ds_session_row = require("@ds/session_row")
 local activity = require("@app/screens/shell/activity")
 local plugins = require("@account/plugins")
@@ -1450,8 +1451,9 @@ local orch_rows = ui.computed(function(): { any }
 				needs += 1
 			end
 		end
-		table.insert(out, { id = o.id, name = o.name, hue = o.hue, working = working, total = total, needs = needs, paused = o.paused == true, archived = o.archived == true })
-		table.insert(parts, `{o.id}|{o.name}|{o.hue}|{working}|{total}|{needs}|{o.paused}|{o.archived}`)
+		local face = hue.orchestrator_face(own, needs, working)
+		table.insert(out, { id = o.id, name = o.name, hue = o.hue, working = working, total = total, needs = needs, paused = o.paused == true, archived = o.archived == true, face = face })
+		table.insert(parts, `{o.id}|{o.name}|{o.hue}|{working}|{total}|{needs}|{o.paused}|{o.archived}|{face}`)
 	end
 	local key = table.concat(parts, "\n")
 	if key == orch_rows_key then
@@ -1579,6 +1581,37 @@ local function view_more(more: any): { Node }
 					return shared.orchestrators:get()
 				end,
 				on_click = toggle(shared.orchestrators),
+			},
+			-- (A row each up to three then a grid, a row each, or their faces.)
+			Menu.Row {
+				icon = "magic-stick",
+				label = locale.s("orch.sidebar.view.auto"),
+				checked = function(): boolean
+					return hue.sidebar_view:get() == "auto"
+				end,
+				on_click = function()
+					hue.sidebar_view:set("auto")
+				end,
+			},
+			Menu.Row {
+				icon = "list",
+				label = locale.s("orch.sidebar.view.as_list"),
+				checked = function(): boolean
+					return hue.sidebar_view:get() == "list"
+				end,
+				on_click = function()
+					hue.sidebar_view:set("list")
+				end,
+			},
+			Menu.Row {
+				icon = "widget",
+				label = locale.s("orch.sidebar.view.as_faces"),
+				checked = function(): boolean
+					return hue.sidebar_view:get() == "grid"
+				end,
+				on_click = function()
+					hue.sidebar_view:set("grid")
+				end,
 			},
 			Menu.Row {
 				icon = "archive-minimalistic",

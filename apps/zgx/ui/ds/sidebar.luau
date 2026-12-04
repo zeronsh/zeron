@@ -79,7 +79,11 @@ export type Live<T> = T | State<T> | () -> T
 -- An orchestrator as its sidebar row says it: its hue, its crew working
 -- of all of it, and how many of its things need you.
 -- (`archived`: listed only when archived ones are asked for; quieter.)
-export type OrchRow = { id: string, name: string, hue: number?, working: number, total: number, needs: number, paused: boolean?, archived: boolean? }
+export type OrchRow = { id: string, name: string, hue: number?, working: number, total: number, needs: number, paused: boolean?, archived: boolean?, face: string? }
+-- (An orchestrator's face: its row's (orch_hue.orchestrator_face), else what its counts say.)
+local function face_of(r: OrchRow): string
+	return r.face or (if r.needs > 0 then "waits" elseif r.working > 0 then "working" else "idle")
+end
 -- The Control room's row (its count: what needs you) and the Orchestrators
 -- section under the top, each orchestrator a row.
 export type Orchestration = {
@@ -89,7 +93,7 @@ export type Orchestration = {
 	-- An orchestrator's dot (its hue, `size`, `pulse` while its crew
 	-- works): the caller's, as the Orchestrators section and a crew
 	-- thread's mark wear it.
-	Dot: ((props: { hue: any, size: number, pulse: (() -> boolean)? }) -> Node)?,
+	Dot: ((props: { hue: any, size: number, w: number?, pulse: (() -> boolean)?, state: (() -> string)? }) -> Node)?,
 	control: { count: () -> number, selected: (() -> boolean)?, on_click: (() -> ())? }?,
 	list: Live<{ OrchRow }>?,
 	selected: ((id: string) -> boolean)?,
@@ -167,6 +171,11 @@ export type Props = {
 }
 
 local WIDE, PAD, SLOT = 256, 8, 30
+-- (The orchestrators as a list, or a grid of their faces alone, four
+-- across, larger; kept on this device.)
+local orch_hue = require("@self/orch_hue")
+local orch_view = orch_hue.sidebar_view
+local GRID_GAP = 4
 local MIN_W, MAX_W = 242, 400
 local TALL = 46
 local TITLE = 24
@@ -2054,8 +2063,15 @@ return ui.component(function(props: Props): Node
 						return cur().hue
 					end,
 					size = 8,
+					-- (A face in a project tile's box, so its edges and
+					-- its gap to the name are a project's.)
+					w = 18,
 					pulse = function(): boolean
 						return cur().working > 0 and not quiet()
+					end,
+					-- (Zimmer's faces show what it's doing.)
+					state = function(): string
+						return face_of(cur())
 					end,
 				},
 				words = line(
@@ -2113,6 +2129,108 @@ return ui.component(function(props: Props): Node
 				return r.id
 			end,
 		})
+		-- A tile of the grid: its face alone, large, saying what it does;
+		-- its name on hover (and to assistive technology), what waits on
+		-- it a count at its corner.
+		-- The grid's columns now: none (a list) up to three, then two to four.
+		local function cols(): number
+			return orch_hue.grid_cols(#((list :: any):get() :: { OrchRow }), orch_view:get())
+		end
+		local function orch_tile(now: State<OrchRow>, n: number): Node
+			local function tile_w(): number
+				return (room() - PAD * 2 - GRID_GAP * (n - 1)) / n
+			end
+			local function cur(): OrchRow
+				return now:get()
+			end
+			local function quiet(): boolean
+				return cur().paused == true or cur().archived == true
+			end
+			local function selected(): boolean
+				return o.selected ~= nil and o.selected(cur().id)
+			end
+			local body = ui.button {
+				class = "orchestrator-tile",
+				label = function(): string
+					return cur().name
+				end,
+				tooltip = ui.text { function(): string
+					return cur().name
+				end },
+				relative = true,
+				w = tile_w,
+				h = tile_w,
+				shrink = 0,
+				px = 0,
+				py = 0,
+				items = "center",
+				justify = "center",
+				rounded = "$radius.lg",
+				bg = function(): string
+					return if selected() then "$zeron.menu.selected" else "#00000000"
+				end,
+				hover = { bg = "$hover" },
+				active = { bg = "$pressed" },
+				cursor = "pointer",
+				on_click = function()
+					if o.on_open then
+						o.on_open(now:peek().id)
+					end
+				end,
+				Dot {
+					hue = function(): number?
+						return cur().hue
+					end,
+					size = 8,
+					w = orch_hue.GRID_FACE[n] or 42,
+					pulse = function(): boolean
+						return cur().working > 0 and not quiet()
+					end,
+					state = function(): string
+						return face_of(cur())
+					end,
+				},
+				-- (What needs you shows as its face's sign, a question on its corner: no count
+				-- beside it. The Control room's row counts.)
+			}
+			local menu = o.menu
+			if menu then
+				body = ContextMenu {
+					label = locale.t("ds.sidebar.orchestrator_actions"),
+					ring = "$radius.lg",
+					shrink = 0,
+					items = function()
+						return menu(now:peek().id)
+					end,
+					body,
+				}
+			end
+			return body
+		end
+		-- (Rebuilt when its columns change: a tile's face has one size.)
+		local grid = if railed()
+			then nil
+			else ui.presence(function(): string
+				return tostring(cols())
+			end, function(key: string): Node
+				local n = math.max(tonumber(key) or 4, 2)
+				return ui.each(list, function(_: any, _i: number, now: State<OrchRow>): Node
+					return orch_tile(now, n)
+				end, {
+					key = function(r: OrchRow): string
+						return r.id
+					end,
+					w = function(): number
+						return room() - PAD * 2
+					end,
+					direction = "row",
+					flex_wrap = true,
+					gap = GRID_GAP,
+				})
+			end)
+		local function gridded(): boolean
+			return cols() > 0
+		end
 		local hovered = ui.use_state(false)
 		local title = if railed()
 			then nil
@@ -2189,7 +2307,16 @@ return ui.component(function(props: Props): Node
 						then rows
 						else ui.show(function(): boolean
 							return orch_open:get()
-						end, ui.column { w_full = true, gap = "$zeron.list.gap", shrink = 0, rows, first }),
+						end, ui.column {
+							w_full = true,
+							gap = "$zeron.list.gap",
+							shrink = 0,
+							ui.show(function(): boolean
+								return not gridded()
+							end, rows),
+							ui.show(gridded, ui.div { w_full = true, grid }),
+							first,
+						}),
 				}
 			),
 		}

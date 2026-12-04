@@ -114,6 +114,7 @@ local function sig_of(g: sim.Graph): string
 end
 
 -- A machine's mark, drawn: a screen, a laptop, a cloud.
+
 local function glyph(c: any, kind: string, x: number, y: number, ink: string)
 	if kind == "cloud" then
 		local p = ui.path():arc(x - 3.5, y + 1, 3.5, 90, 180):arc(x, y - 1.5, 4.5, 180, 180):arc(x + 4, y + 1, 3.5, 270, 180):close()
@@ -1651,7 +1652,10 @@ M.View = ui.component(function(props: {
 			if n.kind == "device" then
 				-- (The machine is its tab, drawn with the names.)
 			elseif n.kind == "orchestrator" then
-				c:circle(x, y, r, hue.canvas(n.hue, dim(1, lit)))
+				-- (With the faces on, its face is laid over it: the marker.)
+				if not hue.faces:get() then
+					c:circle(x, y, r, hue.canvas(n.hue, dim(1, lit)))
+				end
 			elseif n.kind == "brain" then
 				-- (An orchestrator's size, quieter: tinted, in a line of its hue.)
 				local k = r * 1.15
@@ -1942,6 +1946,31 @@ M.View = ui.component(function(props: {
 				end,
 				status.StatusIcon { kind = "working", size = 18 },
 			}),
+			-- (An orchestrator's face, doing what it does, where its dot was.)
+			ui.show(function(): boolean
+				return item.kind == "orchestrator" and hue.faces:get()
+			end, function(): Node
+				return ui.div {
+					shrink = 0,
+					opacity = function(): number
+						local over = M.hover:get()
+						if over and graph.index[over] and not sim.neighbors(graph, over)[item.id] then
+							return 0.2
+						end
+						return 1
+					end,
+					hue.Face {
+						hue = function(): number?
+							local n = node()
+							return if n then n.hue else nil
+						end,
+						w = 24,
+						state = function(): string
+							return hue.status_face(if st then st() else nil)
+						end,
+					},
+				}
+			end),
 		}
 	end
 

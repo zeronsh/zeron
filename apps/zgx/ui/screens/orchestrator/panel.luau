@@ -137,6 +137,15 @@ local Body = ui.component(function(p: { props: Props, orch: string }): Node
 	local tasks = scroller("orch-live", Tasks.Tasks(tasks_props), true)
 	local crew = scroller("orch-crew-scroll", CrewList.CrewList {
 		members = props.crew,
+		-- The colour its crew's faces wear.
+		hue = function(): number?
+			for _, o in orchestration.orchestrators:get() do
+				if o.id == id then
+					return o.hue
+				end
+			end
+			return nil
+		end,
 		asks = function(): { any }
 			return (orchestration.now:get() or {}).asks or {}
 		end,

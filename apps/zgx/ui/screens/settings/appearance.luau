@@ -2,6 +2,7 @@
 
 local ds = require("@ds")
 local material = require("@ds/material")
+local FaceChoice = require("@ds/orch_face_choice")
 local math_ = require("@ds/math")
 local appearance = require("@app/screens/shell/appearance")
 local search = require("@app/screens/settings/search")
@@ -27,6 +28,7 @@ search.index(M.ID, ui.t("settings.appearance.title"), ui.t("settings.appearance.
 	{ key = "accent", title = ui.t("settings.appearance.accent.label"), terms = ui.t("settings.appearance.accent.terms") },
 	{ key = "reduce_motion", title = ui.t("settings.appearance.reduce_motion.label"), section = ui.t("settings.appearance.motion"), terms = ui.t("settings.appearance.reduce_motion.terms") },
 	{ key = "glass", title = ui.t("settings.appearance.glass.label"), terms = ui.t("settings.appearance.glass.terms") },
+	{ key = "faces", title = ui.t("settings.appearance.faces.label"), terms = ui.t("settings.appearance.faces.terms") },
 	{ key = "interface_font", title = ui.t("settings.appearance.interface_font.label"), section = ui.t("settings.appearance.fonts"), terms = ui.t("settings.appearance.interface_font.terms") },
 	{ key = "text_size", title = ui.t("settings.appearance.text_size.label"), section = ui.t("settings.appearance.fonts"), terms = ui.t("settings.appearance.text_size.terms") },
 	{ key = "code_font", title = ui.t("settings.appearance.code_font.label"), section = ui.t("settings.appearance.fonts"), terms = ui.t("settings.appearance.code_font.terms") },
@@ -351,6 +353,11 @@ function M.view(): Node
 					label = ui.t("settings.appearance.glass.label"),
 					description = ui.t("settings.appearance.glass.description"),
 					control = ds.Switch { value = material.frosted, label = ui.t("settings.appearance.glass.label") },
+				}),
+				row("faces", {
+					label = ui.t("settings.appearance.faces.label"),
+					description = ui.t("settings.appearance.faces.description"),
+					control = FaceChoice.MaterialChoice { id = "settings-face-material" },
 				}),
 				row("accented", {
 					label = ui.t("settings.appearance.accented.label"),
