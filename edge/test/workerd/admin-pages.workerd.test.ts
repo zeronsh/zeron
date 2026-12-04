@@ -1333,5 +1333,239 @@ describe("Zeron Pages (MCP + Admin API + isolated pages.zeron.sh)", () => {
       title: "Original Title",
       description: "Updated Desc"
     });
+
+    // [f_1] Unversioned PATCH changing visibility to private when a concurrent publish bumped v1 -> v2
+    // MUST record live current_version = 2 (NOT stale v1) in admin_page_audit!
+    const v1Public = await callAdmin(
+      "https://admin.zeron.sh/api/pages",
+      {
+        method: "POST",
+        headers: { authorization: "Bearer test-admin-token-secret", "content-type": "application/json" },
+        body: JSON.stringify({
+          title: "Live Ver Page",
+          slug: "live-ver-audit-page",
+          html: "<!doctype html><html><body><h1>v1</h1></body></html>",
+          visibility: "public"
+        })
+      },
+      customEnv
+    );
+    expect(v1Public.status).toBe(201);
+    const { page: liveVerPage } = (await v1Public.json()) as { page: { id: string } };
+    let bumpedToV2 = false;
+    const liveVerRaceDb = new Proxy(origAuditVisDb, {
+      get(target, prop, receiver) {
+        if (prop === "batch") {
+          return async (stmts: D1PreparedStatement[]) => {
+            if (!bumpedToV2) {
+              bumpedToV2 = true;
+              await mcpCall(customEnv, "publish_page", {
+                pageId: liveVerPage.id,
+                title: "Live Ver Page",
+                html: "<!doctype html><html><body><h1>v2</h1></body></html>"
+              });
+            }
+            return target.batch(stmts);
+          };
+        }
+        return Reflect.get(target, prop, receiver);
+      }
+    });
+    const unpubLiveRes = await callAdmin(
+      `https://admin.zeron.sh/api/pages/${liveVerPage.id}`,
+      {
+        method: "PATCH",
+        headers: { authorization: "Bearer test-admin-token-secret", "content-type": "application/json" },
+        body: JSON.stringify({ visibility: "private" })
+      },
+      { ...customEnv, ERRORS_DB: liveVerRaceDb }
+    );
+    expect(bumpedToV2).toBe(true);
+    expect(unpubLiveRes.status).toBe(200);
+    const liveVerAudit = await origAuditVisDb
+      .prepare("SELECT version, detail_json FROM admin_page_audit WHERE page_id = ? AND action = 'set_visibility' ORDER BY created_at DESC, id DESC LIMIT 1")
+      .bind(liveVerPage.id)
+      .first<{ version: number; detail_json: string }>();
+    expect(liveVerAudit?.version).toBe(2);
+    expect(JSON.parse(liveVerAudit?.detail_json ?? "{}")).toEqual({ from: "public", to: "private" });
+
+    // [f_2] Concurrent PATCH slug rename hitting admin_pages.slug UNIQUE constraint MUST return 409 slug_taken!
+    const slugRaceB = await callAdmin(
+      "https://admin.zeron.sh/api/pages",
+      {
+        method: "POST",
+        headers: { authorization: "Bearer test-admin-token-secret", "content-type": "application/json" },
+        body: JSON.stringify({
+          title: "Slug Race B",
+          slug: "slug-race-b-orig",
+          html: "<!doctype html><html><body><h1>B</h1></body></html>",
+          visibility: "private"
+        })
+      },
+      customEnv
+    );
+    expect(slugRaceB.status).toBe(201);
+    const { page: slugRacePageB } = (await slugRaceB.json()) as { page: { id: string } };
+    let slugClaimedConcurrently = false;
+    const slugRaceDb = new Proxy(origAuditVisDb, {
+      get(target, prop, receiver) {
+        if (prop === "batch") {
+          return async (stmts: D1PreparedStatement[]) => {
+            if (!slugClaimedConcurrently) {
+              slugClaimedConcurrently = true;
+              await origAuditVisDb
+                .prepare("UPDATE admin_pages SET slug = 'contested-slug-r15' WHERE id = ?")
+                .bind(liveVerPage.id)
+                .run();
+            }
+            return target.batch(stmts);
+          };
+        }
+        return Reflect.get(target, prop, receiver);
+      }
+    });
+    const slugConflictPatch = await callAdmin(
+      `https://admin.zeron.sh/api/pages/${slugRacePageB.id}`,
+      {
+        method: "PATCH",
+        headers: { authorization: "Bearer test-admin-token-secret", "content-type": "application/json" },
+        body: JSON.stringify({ slug: "contested-slug-r15" })
+      },
+      { ...customEnv, ERRORS_DB: slugRaceDb }
+    );
+    expect(slugClaimedConcurrently).toBe(true);
+    expect(slugConflictPatch.status).toBe(409);
+    expect(((await slugConflictPatch.json()) as { error: string }).error).toBe("slug_taken");
+
+    // [f_3] True no-op publish MUST NOT report a concurrent replacement version as unchanged: true!
+    const noopHtml1 = "<!doctype html><html><body><h1>Noop V1</h1></body></html>";
+    const noopHtml2 = "<!doctype html><html><body><h1>Replaced V2</h1></body></html>";
+    const noopCreate = await callAdmin(
+      "https://admin.zeron.sh/api/pages",
+      {
+        method: "POST",
+        headers: { authorization: "Bearer test-admin-token-secret", "content-type": "application/json" },
+        body: JSON.stringify({ title: "Noop Page", slug: "noop-race-page", html: noopHtml1, visibility: "private" })
+      },
+      customEnv
+    );
+    expect(noopCreate.status).toBe(201);
+    const { page: noopPage } = (await noopCreate.json()) as { page: { id: string } };
+    let noopReads = 0;
+    const noopRaceDb = new Proxy(origAuditVisDb, {
+      get(target, prop, receiver) {
+        if (prop === "prepare") {
+          return (query: string) => {
+            const stmt = target.prepare(query);
+            if (query.includes("FROM admin_pages WHERE deleted_at IS NULL AND (id = ?1 OR slug = ?1)")) {
+              return new Proxy(stmt, {
+                get(sTarget, sProp, sReceiver) {
+                  if (sProp === "bind") {
+                    return (...args: unknown[]) => {
+                      const bound = sTarget.bind(...args);
+                      return new Proxy(bound, {
+                        get(bTarget, bProp, bReceiver) {
+                          if (bProp === "first") {
+                            return async () => {
+                              noopReads += 1;
+                              if (noopReads === 2) {
+                                // Before the no-op final read, another publish commits V2!
+                                await mcpCall(customEnv, "publish_page", {
+                                  pageId: noopPage.id,
+                                  title: "Noop Page",
+                                  html: noopHtml2
+                                });
+                              }
+                              return bTarget.first();
+                            };
+                          }
+                          return Reflect.get(bTarget, bProp, bReceiver);
+                        }
+                      });
+                    };
+                  }
+                  return Reflect.get(sTarget, sProp, sReceiver);
+                }
+              });
+            }
+            return stmt;
+          };
+        }
+        return Reflect.get(target, prop, receiver);
+      }
+    });
+    const noopRaceRes = await callAdmin(
+      "https://admin.zeron.sh/api/pages",
+      {
+        method: "POST",
+        headers: { authorization: "Bearer test-admin-token-secret", "content-type": "application/json" },
+        body: JSON.stringify({ pageId: noopPage.id, title: "Noop Page", html: noopHtml1 })
+      },
+      { ...customEnv, ERRORS_DB: noopRaceDb }
+    );
+    expect(noopRaceRes.status).toBe(409);
+    expect(((await noopRaceRes.json()) as { error: string }).error).toBe("version_conflict");
+
+    // [f_4] New-content publish with explicit visibility='public' when another admin unpublishes the
+    // page before the batch commits MUST retry against the live private visibility and audit the transition!
+    const visPubCreate = await callAdmin(
+      "https://admin.zeron.sh/api/pages",
+      {
+        method: "POST",
+        headers: { authorization: "Bearer test-admin-token-secret", "content-type": "application/json" },
+        body: JSON.stringify({
+          title: "Vis Pub Audit",
+          slug: "vis-pub-audit-page",
+          html: "<!doctype html><html><body><h1>Public v1</h1></body></html>",
+          visibility: "public"
+        })
+      },
+      customEnv
+    );
+    expect(visPubCreate.status).toBe(201);
+    const { page: visPubPage } = (await visPubCreate.json()) as { page: { id: string } };
+    let unpublishedMidPublish = false;
+    const visPubRaceDb = new Proxy(origAuditVisDb, {
+      get(target, prop, receiver) {
+        if (prop === "batch") {
+          return async (stmts: D1PreparedStatement[]) => {
+            if (!unpublishedMidPublish) {
+              unpublishedMidPublish = true;
+              await origAuditVisDb
+                .prepare("UPDATE admin_pages SET visibility = 'private' WHERE id = ?")
+                .bind(visPubPage.id)
+                .run();
+            }
+            return target.batch(stmts);
+          };
+        }
+        return Reflect.get(target, prop, receiver);
+      }
+    });
+    const visPubRes = await callAdmin(
+      "https://admin.zeron.sh/api/pages",
+      {
+        method: "POST",
+        headers: { authorization: "Bearer test-admin-token-secret", "content-type": "application/json" },
+        body: JSON.stringify({
+          pageId: visPubPage.id,
+          title: "Vis Pub Audit",
+          visibility: "public",
+          html: "<!doctype html><html><body><h1>Public v2</h1></body></html>"
+        })
+      },
+      { ...customEnv, ERRORS_DB: visPubRaceDb }
+    );
+    expect(unpublishedMidPublish).toBe(true);
+    expect(visPubRes.status).toBe(200);
+    const visPubAudit = await origAuditVisDb
+      .prepare("SELECT version, detail_json FROM admin_page_audit WHERE page_id = ? AND action = 'publish' ORDER BY version DESC LIMIT 1")
+      .bind(visPubPage.id)
+      .first<{ version: number; detail_json: string }>();
+    expect(visPubAudit?.version).toBe(2);
+    expect(JSON.parse(visPubAudit?.detail_json ?? "{}")).toMatchObject({
+      visibility: "public",
+      fromVisibility: "private"
+    });
   });
 });

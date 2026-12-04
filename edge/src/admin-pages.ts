@@ -359,6 +359,7 @@ const allocateDerivedSlug = async (db: D1Database, title: string): Promise<strin
 interface AuditEntryInput {
   readonly pageId: string;
   readonly version: number | null;
+  readonly useLivePageVersion?: boolean;
   readonly action: string;
   readonly actor: AdminActor;
   readonly detail: Record<string, unknown> | null;
@@ -397,20 +398,36 @@ const buildConditionalAuditsStmt = (
   const binds: unknown[] = [];
   for (const entry of entries) {
     const base = binds.length;
-    binds.push(
-      `aud_${randomHex(8)}`,
-      entry.pageId,
-      entry.version,
-      entry.action,
-      entry.actor.userId,
-      entry.actor.email,
-      entry.actor.name,
-      entry.detail ? JSON.stringify(entry.detail) : null,
-      entry.nowMs
-    );
-    selects.push(
-      `SELECT ?${base + 1}, ?${base + 2}, ?${base + 3}, ?${base + 4}, ?${base + 5}, ?${base + 6}, ?${base + 7}, ?${base + 8}, ?${base + 9} WHERE changes() > 0`
-    );
+    if (entry.useLivePageVersion) {
+      binds.push(
+        `aud_${randomHex(8)}`,
+        entry.pageId,
+        entry.action,
+        entry.actor.userId,
+        entry.actor.email,
+        entry.actor.name,
+        entry.detail ? JSON.stringify(entry.detail) : null,
+        entry.nowMs
+      );
+      selects.push(
+        `SELECT ?${base + 1}, ?${base + 2}, (SELECT current_version FROM admin_pages WHERE id = ?${base + 2}), ?${base + 3}, ?${base + 4}, ?${base + 5}, ?${base + 6}, ?${base + 7}, ?${base + 8} WHERE changes() > 0`
+      );
+    } else {
+      binds.push(
+        `aud_${randomHex(8)}`,
+        entry.pageId,
+        entry.version,
+        entry.action,
+        entry.actor.userId,
+        entry.actor.email,
+        entry.actor.name,
+        entry.detail ? JSON.stringify(entry.detail) : null,
+        entry.nowMs
+      );
+      selects.push(
+        `SELECT ?${base + 1}, ?${base + 2}, ?${base + 3}, ?${base + 4}, ?${base + 5}, ?${base + 6}, ?${base + 7}, ?${base + 8}, ?${base + 9} WHERE changes() > 0`
+      );
+    }
   }
   return db
     .prepare(
@@ -860,10 +877,24 @@ export const publishPage = async (
                AND current_hash = ?${hashIdx}${casGuardSql}`
           )
           .bind(...bindValues);
-        const batchResults = await db.batch([
-          updateStmt,
-          ...(auditEntries.length > 0 ? [buildConditionalAuditsStmt(db, auditEntries)] : [])
-        ]);
+        let batchResults: D1Result[];
+        try {
+          batchResults = await db.batch([
+            updateStmt,
+            ...(auditEntries.length > 0 ? [buildConditionalAuditsStmt(db, auditEntries)] : [])
+          ]);
+        } catch (err) {
+          const errMsg = err instanceof Error ? err.message : String(err);
+          if (/UNIQUE constraint failed:.*admin_pages\.slug/i.test(errMsg)) {
+            return {
+              ok: false,
+              error: "slug_taken",
+              message: `Slug '${requestedSlug ?? existing.slug}' is already used by another page.`,
+              status: 409
+            };
+          }
+          throw err;
+        }
         const updateRes = batchResults[0];
 
         if ((updateRes?.meta?.changes ?? 0) === 0) {
@@ -887,7 +918,26 @@ export const publishPage = async (
       if (!refreshed) {
         return { ok: false, error: "not_found", message: `Page '${existingRef}' was deleted.`, status: 404 };
       }
-      return { ok: true, page: toSummary(refreshed, url), version: refreshed.current_version, unchanged: true, created: false };
+      // Never report a concurrent content replacement as `unchanged: true`: verify the final
+      // row still matches the version and content hash used for the unchanged-content decision.
+      if (refreshed.current_version !== existing.current_version || refreshed.current_hash !== hash) {
+        if (!metaChanged) {
+          return {
+            ok: false,
+            error: "version_conflict",
+            message: "Page content changed concurrently during publish; please retry.",
+            status: 409
+          };
+        }
+        return {
+          ok: true,
+          page: toSummary(refreshed, url),
+          version: existing.current_version,
+          unchanged: true,
+          created: false
+        };
+      }
+      return { ok: true, page: toSummary(refreshed, url), version: existing.current_version, unchanged: true, created: false };
     }
 
     // Store new content-addressed HTML blob in R2 before updating D1
@@ -896,16 +946,22 @@ export const publishPage = async (
     });
 
     // Allocate the next version and commit the version row, asset links, and live pointer
-    // atomically in one D1 batch, retrying with a fresh MAX(version) allocation if a concurrent
-    // publish collides on the composite (page_id, version) primary key.
+    // atomically in one D1 batch, retrying with a fresh MAX(version) allocation or observed
+    // visibility if a concurrent publish/PATCH races before the batch commits.
     const MAX_VERSION_ALLOC_ATTEMPTS = 5;
     let committedVersion: number | null = null;
     for (let attempt = 0; attempt < MAX_VERSION_ALLOC_ATTEMPTS; attempt++) {
-      const maxRow = await db
-        .prepare("SELECT COALESCE(MAX(version), 0) AS max_ver FROM admin_page_versions WHERE page_id = ?1")
-        .bind(existing.id)
-        .first<{ max_ver: number }>();
-      const nextVersion = Number(maxRow?.max_ver ?? existing.current_version) + 1;
+      const [maxRow, livePage] = await Promise.all([
+        db
+          .prepare("SELECT COALESCE(MAX(version), 0) AS max_ver FROM admin_page_versions WHERE page_id = ?1")
+          .bind(existing.id)
+          .first<{ max_ver: number }>(),
+        findActivePageRow(db, existing.id)
+      ]);
+      if (!livePage) {
+        return { ok: false, error: "not_found", message: `Page '${existingRef}' was deleted.`, status: 404 };
+      }
+      const nextVersion = Number(maxRow?.max_ver ?? livePage.current_version) + 1;
 
       // Only write `slug`, `description`, and `visibility` when explicitly supplied so concurrent
       // PATCH edits (e.g. renames, description edits, or unpublishes) during the R2 upload are preserved.
@@ -927,59 +983,111 @@ export const publishPage = async (
       addUpdate("current_size_bytes", htmlBytes.byteLength);
       addUpdate("updated_at", nowMs);
       updateBinds.push(existing.id);
+      const updateIdIdx = updateBinds.length;
+      let updateVisGuardSql = "";
+      if (requestedVisibility !== undefined) {
+        updateBinds.push(livePage.visibility);
+        updateVisGuardSql = ` AND visibility = ?${updateBinds.length}`;
+      }
 
       const updatePageStmt = db
         .prepare(
           `UPDATE admin_pages
            SET ${updateSet.join(", ")}
-           WHERE id = ?${updateBinds.length} AND deleted_at IS NULL`
+           WHERE id = ?${updateIdIdx} AND deleted_at IS NULL${updateVisGuardSql}`
         )
         .bind(...updateBinds);
 
-      // Gate version insertion on the parent page still being active (deleted_at IS NULL) for BOTH
-      // explicit and inherited description paths so a concurrent delete turns the entire batch into a no-op.
+      // Gate version insertion on the parent page still being active (deleted_at IS NULL) and
+      // matching observed visibility (when visibility is being written) so a concurrent delete or
+      // visibility flip turns the entire batch into a clean no-op instead of leaving orphan rows.
       const insertVersionStmt = hasRequestedDescription
-        ? db
-            .prepare(
-              `INSERT INTO admin_page_versions
-                 (page_id, version, title, description, note, content_hash, size_bytes, created_by_id, created_by_email, created_by_name, created_at)
-               SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11
-               FROM admin_pages
-               WHERE id = ?1 AND deleted_at IS NULL`
-            )
-            .bind(
-              existing.id,
-              nextVersion,
-              title,
-              requestedDescription,
-              note,
-              hash,
-              htmlBytes.byteLength,
-              actor.userId,
-              actor.email,
-              actor.name,
-              nowMs
-            )
-        : db
-            .prepare(
-              `INSERT INTO admin_page_versions
-                 (page_id, version, title, description, note, content_hash, size_bytes, created_by_id, created_by_email, created_by_name, created_at)
-               SELECT ?1, ?2, ?3, description, ?4, ?5, ?6, ?7, ?8, ?9, ?10
-               FROM admin_pages
-               WHERE id = ?1 AND deleted_at IS NULL`
-            )
-            .bind(
-              existing.id,
-              nextVersion,
-              title,
-              note,
-              hash,
-              htmlBytes.byteLength,
-              actor.userId,
-              actor.email,
-              actor.name,
-              nowMs
-            );
+        ? requestedVisibility !== undefined
+          ? db
+              .prepare(
+                `INSERT INTO admin_page_versions
+                   (page_id, version, title, description, note, content_hash, size_bytes, created_by_id, created_by_email, created_by_name, created_at)
+                 SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11
+                 FROM admin_pages
+                 WHERE id = ?1 AND deleted_at IS NULL AND visibility = ?12`
+              )
+              .bind(
+                existing.id,
+                nextVersion,
+                title,
+                requestedDescription,
+                note,
+                hash,
+                htmlBytes.byteLength,
+                actor.userId,
+                actor.email,
+                actor.name,
+                nowMs,
+                livePage.visibility
+              )
+          : db
+              .prepare(
+                `INSERT INTO admin_page_versions
+                   (page_id, version, title, description, note, content_hash, size_bytes, created_by_id, created_by_email, created_by_name, created_at)
+                 SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11
+                 FROM admin_pages
+                 WHERE id = ?1 AND deleted_at IS NULL`
+              )
+              .bind(
+                existing.id,
+                nextVersion,
+                title,
+                requestedDescription,
+                note,
+                hash,
+                htmlBytes.byteLength,
+                actor.userId,
+                actor.email,
+                actor.name,
+                nowMs
+              )
+        : requestedVisibility !== undefined
+          ? db
+              .prepare(
+                `INSERT INTO admin_page_versions
+                   (page_id, version, title, description, note, content_hash, size_bytes, created_by_id, created_by_email, created_by_name, created_at)
+                 SELECT ?1, ?2, ?3, description, ?4, ?5, ?6, ?7, ?8, ?9, ?10
+                 FROM admin_pages
+                 WHERE id = ?1 AND deleted_at IS NULL AND visibility = ?11`
+              )
+              .bind(
+                existing.id,
+                nextVersion,
+                title,
+                note,
+                hash,
+                htmlBytes.byteLength,
+                actor.userId,
+                actor.email,
+                actor.name,
+                nowMs,
+                livePage.visibility
+              )
+          : db
+              .prepare(
+                `INSERT INTO admin_page_versions
+                   (page_id, version, title, description, note, content_hash, size_bytes, created_by_id, created_by_email, created_by_name, created_at)
+                 SELECT ?1, ?2, ?3, description, ?4, ?5, ?6, ?7, ?8, ?9, ?10
+                 FROM admin_pages
+                 WHERE id = ?1 AND deleted_at IS NULL`
+              )
+              .bind(
+                existing.id,
+                nextVersion,
+                title,
+                note,
+                hash,
+                htmlBytes.byteLength,
+                actor.userId,
+                actor.email,
+                actor.name,
+                nowMs
+              );
 
       const publishAuditStmt = buildConditionalAuditsStmt(db, [
         {
@@ -990,8 +1098,8 @@ export const publishPage = async (
           detail: {
             note,
             sizeBytes: htmlBytes.byteLength,
-            ...(requestedVisibility !== undefined && requestedVisibility !== existing.visibility
-              ? { visibility: requestedVisibility }
+            ...(requestedVisibility !== undefined && requestedVisibility !== livePage.visibility
+              ? { visibility: requestedVisibility, fromVisibility: livePage.visibility }
               : {})
           },
           nowMs
@@ -1007,7 +1115,23 @@ export const publishPage = async (
         ]);
         const pageUpdateRes = publishBatch[publishBatch.length - 2];
         if ((pageUpdateRes?.meta?.changes ?? 0) === 0) {
-          return { ok: false, error: "not_found", message: `Page '${existingRef}' was deleted.`, status: 404 };
+          const liveAfter = await findActivePageRow(db, existing.id);
+          if (!liveAfter) {
+            return { ok: false, error: "not_found", message: `Page '${existingRef}' was deleted.`, status: 404 };
+          }
+          if (
+            requestedVisibility !== undefined &&
+            liveAfter.visibility !== livePage.visibility &&
+            attempt + 1 < MAX_VERSION_ALLOC_ATTEMPTS
+          ) {
+            continue;
+          }
+          return {
+            ok: false,
+            error: "version_conflict",
+            message: "Page visibility changed concurrently during publish; please retry.",
+            status: 409
+          };
         }
         committedVersion = nextVersion;
         break;
@@ -1326,6 +1450,7 @@ export const updatePageSettings = async (
       auditEntries.push({
         pageId: current.id,
         version: current.current_version,
+        useLivePageVersion: true,
         action: "set_visibility",
         actor,
         detail: { from: current.visibility, to: requestedVisibility },
@@ -1336,6 +1461,7 @@ export const updatePageSettings = async (
       auditEntries.push({
         pageId: current.id,
         version: current.current_version,
+        useLivePageVersion: true,
         action: "update_meta",
         actor,
         detail: {
@@ -1354,10 +1480,24 @@ export const updatePageSettings = async (
          WHERE id = ?${idParamIdx} AND deleted_at IS NULL${extraGuardsSql}`
       )
       .bind(...bindValues);
-    const settingsBatch = await db.batch([
-      updateStmt,
-      ...(auditEntries.length > 0 ? [buildConditionalAuditsStmt(db, auditEntries)] : [])
-    ]);
+    let settingsBatch: D1Result[];
+    try {
+      settingsBatch = await db.batch([
+        updateStmt,
+        ...(auditEntries.length > 0 ? [buildConditionalAuditsStmt(db, auditEntries)] : [])
+      ]);
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : String(err);
+      if (/UNIQUE constraint failed:.*admin_pages\.slug/i.test(errMsg)) {
+        return {
+          ok: false,
+          error: "slug_taken",
+          message: `Slug '${requestedSlug ?? current.slug}' is already used by another page.`,
+          status: 409
+        };
+      }
+      throw err;
+    }
     const updateRes = settingsBatch[0];
 
     if ((updateRes?.meta?.changes ?? 0) === 0) {

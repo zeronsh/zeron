@@ -231,6 +231,7 @@ interface PendingSandboxCleanupEntry {
   readonly sandboxId: string;
   readonly role: "pr_exec" | "egress";
   readonly createdAt: number;
+  readonly nextAttemptAt?: number;
 }
 
 interface PendingSandboxCleanupState {
@@ -1270,12 +1271,30 @@ export class PrReviewer extends DurableObject<Env> {
     }
   }
 
+  private computeQueueNextAttemptAt(entries: readonly PendingSandboxCleanupEntry[]): number | undefined {
+    if (entries.length === 0) return undefined;
+    let earliest: number | undefined;
+    for (const e of entries) {
+      if (typeof e.nextAttemptAt !== "number") {
+        // At least one untried sandbox is immediately due.
+        return undefined;
+      }
+      earliest = earliest === undefined ? e.nextAttemptAt : Math.min(earliest, e.nextAttemptAt);
+    }
+    return earliest;
+  }
+
   private trackSandboxForCleanup(sandboxId: string, role: "pr_exec" | "egress"): void {
     if (!sandboxId) return;
     const pending = this.loadPendingCleanup();
     if (!pending.entries.some((e) => e.sandboxId === sandboxId)) {
       pending.entries.push({ sandboxId, role, createdAt: Date.now() });
-      this.savePendingCleanup(pending);
+      const nextAttemptAt = this.computeQueueNextAttemptAt(pending.entries);
+      this.savePendingCleanup({
+        entries: pending.entries,
+        attempts: pending.attempts,
+        ...(typeof nextAttemptAt === "number" ? { nextAttemptAt } : {})
+      });
     }
   }
 
@@ -1385,15 +1404,21 @@ export class PrReviewer extends DurableObject<Env> {
       addCandidate(state.boatSandboxId, "pr_exec");
     }
     const targets = Array.from(byId.values());
-    const prevIds = new Set(pending.entries.map((e) => e.sandboxId));
-    const hasNewTarget = targets.some((t) => !prevIds.has(t.sandboxId));
     if (targets.length > 0 || targets.length !== pending.entries.length) {
+      // Preserve queue-level nextAttemptAt only when all remaining entries carry a deadline
+      // (or fallback to existing queue-level deadline when no new target was added to legacy rows).
+      const prevIds = new Set(pending.entries.map((e) => e.sandboxId));
+      const hasNewTarget = targets.some((t) => !prevIds.has(t.sandboxId));
+      const perEntryDeadline = this.computeQueueNextAttemptAt(targets);
+      const nextAttemptAt = hasNewTarget
+        ? undefined
+        : typeof perEntryDeadline === "number"
+          ? perEntryDeadline
+          : pending.nextAttemptAt;
       this.savePendingCleanup({
         entries: targets,
         attempts: pending.attempts,
-        ...(!hasNewTarget && typeof pending.nextAttemptAt === "number"
-          ? { nextAttemptAt: pending.nextAttemptAt }
-          : {})
+        ...(typeof nextAttemptAt === "number" ? { nextAttemptAt } : {})
       });
     }
     return targets;
@@ -1402,7 +1427,8 @@ export class PrReviewer extends DurableObject<Env> {
   private async cleanupBoatSandbox(
     state: ReviewRuntimeState,
     checkpoint?: ReviewCheckpoint | null,
-    reasonLabel = "ephemeral"
+    reasonLabel = "ephemeral",
+    options?: { readonly honorBackoff?: boolean }
   ): Promise<void> {
     // Persist discovered targets SYNCHRONOUSLY before awaiting any in-flight cleanup or checking
     // credentials so newly registered sandbox IDs are never lost across concurrent cleanup calls.
@@ -1410,15 +1436,34 @@ export class PrReviewer extends DurableObject<Env> {
 
     // Serialize cleanup attempts per reviewer DO so overlapping alarm, status poll, and cancel
     // handlers share one single-flight pass and a late failure can NEVER requeue a confirmed-deleted VM.
+    let waitedForInFlight = false;
     while (this.cleanupInFlight) {
+      waitedForInFlight = true;
       await this.cleanupInFlight;
     }
 
+    const respectBackoff = waitedForInFlight || Boolean(options?.honorBackoff);
     const runCleanup = async (): Promise<void> => {
       const targets = this.persistPendingCleanupTargets(state, checkpoint);
       if (targets.length === 0) {
         if (state.boatVmStatus === "cleanup_pending") {
           state.boatVmStatus = "cleaned";
+        }
+        return;
+      }
+
+      const now = Date.now();
+      const loadedBeforePass = this.loadPendingCleanup();
+      const attemptTargets = respectBackoff
+        ? targets.filter((e) => {
+            const entryDeadline =
+              typeof e.nextAttemptAt === "number" ? e.nextAttemptAt : loadedBeforePass.nextAttemptAt;
+            return typeof entryDeadline !== "number" || now >= entryDeadline;
+          })
+        : targets;
+      if (attemptTargets.length === 0) {
+        if (state.status !== "running" && state.status !== "queued") {
+          state.boatVmStatus = "cleanup_pending";
         }
         return;
       }
@@ -1431,10 +1476,16 @@ export class PrReviewer extends DurableObject<Env> {
             nextAttempts < MAX_TERMINAL_RETRY_ATTEMPTS
               ? TERMINAL_RETRY_DELAY_MS * Math.min(4, Math.max(1, nextAttempts))
               : TERMINAL_SLOW_RETRY_DELAY_MS;
+          const failDeadline = Date.now() + retryDelayMs;
+          const attemptedIds = new Set(attemptTargets.map((t) => t.sandboxId));
+          const updatedEntries = latestPending.entries.map((entry) =>
+            attemptedIds.has(entry.sandboxId) ? { ...entry, nextAttemptAt: failDeadline } : entry
+          );
+          const queueDeadline = this.computeQueueNextAttemptAt(updatedEntries);
           this.savePendingCleanup({
-            entries: latestPending.entries,
+            entries: updatedEntries,
             attempts: nextAttempts,
-            nextAttemptAt: Date.now() + retryDelayMs
+            ...(typeof queueDeadline === "number" ? { nextAttemptAt: queueDeadline } : {})
           });
           if (state.status === "completed" || state.status === "failed" || state.status === "canceled") {
             state.boatVmStatus = "cleanup_pending";
@@ -1451,7 +1502,7 @@ export class PrReviewer extends DurableObject<Env> {
       const failedTargets = new Map<string, PendingSandboxCleanupEntry>();
       let checkpointChanged = false;
 
-      for (const entry of targets) {
+      for (const entry of attemptTargets) {
         if (this.confirmedDeletedSandboxes.has(entry.sandboxId)) {
           deletedIds.add(entry.sandboxId);
           continue;
@@ -1504,32 +1555,33 @@ export class PrReviewer extends DurableObject<Env> {
       if (checkpoint && checkpointChanged) {
         this.saveCheckpoint(checkpoint);
       }
-      // Reload the durable queue AFTER awaiting Boat deletions: keep newly registered IDs, drop
-      // confirmed-deleted IDs, and NEVER restore an ID already removed by a confirmed deletion.
+      // Reload the durable queue AFTER awaiting Boat deletions: keep newly registered IDs (with
+      // untried nextAttemptAt=undefined), stamp backoff ONLY on failed targets, drop confirmed-deleted
+      // IDs, and NEVER restore an ID already removed by a confirmed deletion.
       const latestPending = this.loadPendingCleanup();
-      const mergedById = new Map<string, PendingSandboxCleanupEntry>();
-      for (const entry of latestPending.entries) {
-        if (!deletedIds.has(entry.sandboxId) && !this.confirmedDeletedSandboxes.has(entry.sandboxId)) {
-          mergedById.set(entry.sandboxId, entry);
-        }
-      }
-      for (const [id, entry] of failedTargets) {
-        if (!deletedIds.has(id) && !this.confirmedDeletedSandboxes.has(id) && !mergedById.has(id)) {
-          mergedById.set(id, entry);
-        }
-      }
-      const mergedEntries = Array.from(mergedById.values());
       const nextAttempts = failedTargets.size > 0 ? latestPending.attempts + 1 : latestPending.attempts;
       const retryDelayMs =
         nextAttempts < MAX_TERMINAL_RETRY_ATTEMPTS
           ? TERMINAL_RETRY_DELAY_MS * Math.min(4, Math.max(1, nextAttempts))
           : TERMINAL_SLOW_RETRY_DELAY_MS;
-      const nextAttemptAt =
-        mergedEntries.length === 0
-          ? undefined
-          : failedTargets.size > 0
-            ? Date.now() + retryDelayMs
-            : latestPending.nextAttemptAt;
+      const failDeadline = failedTargets.size > 0 ? Date.now() + retryDelayMs : undefined;
+      const mergedById = new Map<string, PendingSandboxCleanupEntry>();
+      for (const entry of latestPending.entries) {
+        if (!deletedIds.has(entry.sandboxId) && !this.confirmedDeletedSandboxes.has(entry.sandboxId)) {
+          const stamped =
+            failedTargets.has(entry.sandboxId) && typeof failDeadline === "number"
+              ? { ...entry, nextAttemptAt: failDeadline }
+              : entry;
+          mergedById.set(entry.sandboxId, stamped);
+        }
+      }
+      for (const [id, entry] of failedTargets) {
+        if (!deletedIds.has(id) && !this.confirmedDeletedSandboxes.has(id) && !mergedById.has(id)) {
+          mergedById.set(id, typeof failDeadline === "number" ? { ...entry, nextAttemptAt: failDeadline } : entry);
+        }
+      }
+      const mergedEntries = Array.from(mergedById.values());
+      const nextAttemptAt = this.computeQueueNextAttemptAt(mergedEntries);
       this.savePendingCleanup({
         entries: mergedEntries,
         attempts: nextAttempts,
@@ -2401,7 +2453,7 @@ export class PrReviewer extends DurableObject<Env> {
           if (backoffDue) {
             const prevVmStatus = live.boatVmStatus;
             const prevStepsLen = live.steps.length;
-            await this.cleanupBoatSandbox(live, null, "orphaned");
+            await this.cleanupBoatSandbox(live, null, "orphaned", { honorBackoff: true });
             if (live.boatVmStatus !== prevVmStatus || live.steps.length !== prevStepsLen) {
               const afterNow = Date.now();
               live.lastHeartbeatAt = afterNow;

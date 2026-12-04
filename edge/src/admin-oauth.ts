@@ -23,7 +23,6 @@ import {
   MCP_CODE_TTL_SECONDS,
   mcpCallbackRedirect,
   parseCookies,
-  PendingMcpLoginStateCapacityError,
   randomToken,
   renderMcpConsentResponse,
   sessionCookieName,
@@ -31,7 +30,6 @@ import {
   signingSecret,
   STATE_TTL_SECONDS,
   stateCookieName,
-  storePendingMcpLoginState,
   verifyAdminAllowedLive,
   verifyCookiePayload,
   WORKOS_AUTHORIZE_URL,
@@ -54,6 +52,8 @@ const ACCESS_TOKEN_TTL_SECONDS = 60 * 60; // 1 hour
 const REFRESH_TOKEN_TTL_SECONDS = 30 * 24 * 60 * 60; // 30 days
 const MAX_REDIRECT_URIS = 10;
 const MAX_REDIRECT_URI_LENGTH = 2048;
+const MAX_CLIENT_STATE_LENGTH = 256;
+const MAX_OAUTH_STATE_COOKIE_BYTES = 4096;
 const OAUTH_UNAUTH_RATE_WINDOW_MS = 60_000;
 const OAUTH_UNAUTH_RATE_MAX_PER_IP = 15;
 const OAUTH_UNAUTH_RATE_MAX_BUCKETS = 2_000;
@@ -228,6 +228,13 @@ const sha256B64Url = async (input: string): Promise<string> => {
   const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(input));
   return b64urlEncode(new Uint8Array(digest));
 };
+
+/**
+ * Compact collision-resistant client identifier key (`cid_<sha256>`, 47 bytes) so huge signed
+ * DCR `client_id` blobs never bloat cookies, consent forms, or OAuth tokens.
+ */
+const canonicalClientIdKey = async (rawClientId: string): Promise<string> =>
+  `cid_${await sha256B64Url(rawClientId)}`;
 
 const MAX_OAUTH_TOKEN_BODY_BYTES = 16 * 1024;
 const MAX_OAUTH_CONSENT_BODY_BYTES = 64 * 1024;
@@ -630,6 +637,13 @@ export const handleAdminOAuthRoute = async (
     // so render pre-consent OAuth protocol errors locally rather than redirecting visitors from
     // the trusted admin origin to an unverified external callback URL.
     const clientState = url.searchParams.get("state") ?? "";
+    if (clientState.length > MAX_CLIENT_STATE_LENGTH) {
+      return errorPage(
+        "Invalid state parameter",
+        `OAuth state parameter exceeds maximum length of ${MAX_CLIENT_STATE_LENGTH} characters.`,
+        400
+      );
+    }
     const responseType = url.searchParams.get("response_type");
     if (responseType !== "code") {
       return errorPage("Unsupported response_type", "Only response_type=code is supported.", 400);
@@ -661,8 +675,9 @@ export const handleAdminOAuthRoute = async (
       scope = "admin";
     }
 
+    const clientIdKey = await canonicalClientIdKey(clientId);
     const mcpState: AdminMcpAuthState = {
-      clientId,
+      clientId: clientIdKey,
       clientName: client.clientName,
       redirectUri,
       clientState,
@@ -747,8 +762,7 @@ export const handleAdminOAuthRoute = async (
       }
     }
 
-    // Rate-limit unauthenticated OAuth login-state creation per caller IP BEFORE touching D1 so
-    // anonymous callers cannot exhaust D1 write/storage capacity by registering public clients.
+    // Rate-limit unauthenticated OAuth authorization starts per caller IP.
     if (!(await checkUnauthOauthStateRateLimit(request, env, nowMs))) {
       return errorPage(
         "Too many sign-in attempts",
@@ -759,43 +773,27 @@ export const handleAdminOAuthRoute = async (
       );
     }
 
-    if (!env.ERRORS_DB) {
-      return errorPage("Database unavailable", "ERRORS_DB is required to start MCP OAuth sign-in.", 503);
-    }
-    try {
-      await assertAdminHardeningSchemaReady(env.ERRORS_DB);
-    } catch (err) {
-      const msg = err instanceof AdminSchemaNotReadyError ? err.message : "Database schema is not ready.";
-      return errorPage("Database migration required", msg, 503);
-    }
-
-    // Store the full MCP authorization request server-side in D1 and put only a compact opaque
-    // reference in the signed state cookie so long redirect URIs never exceed the 4 KiB browser limit.
+    // Carry the pending MCP authorization request in a size-bounded, HMAC-authenticated browser
+    // cookie bound to `workosState` with ZERO D1 writes before WorkOS authentication succeeds, so
+    // anonymous callers can neither exhaust D1 capacity nor lock out legitimate admin sign-ins.
     const workosState = randomToken(24);
-    let mcpStateRef: string;
-    try {
-      mcpStateRef = await storePendingMcpLoginState(env.ERRORS_DB, secret, mcpState, nowMs);
-    } catch (err) {
-      if (err instanceof PendingMcpLoginStateCapacityError) {
-        return errorPage(
-          "Sign-in temporarily busy",
-          "Too many sign-in sessions are currently pending. Wait a moment and try again.",
-          429,
-          "",
-          { "retry-after": "60" }
-        );
-      }
-      throw err;
-    }
     const stateCookie = await signCookiePayload(
       secret,
       {
         state: workosState,
         exp: nowMs + STATE_TTL_SECONDS * 1000,
-        mcpStateRef
+        mcp: mcpState
       },
       "admin_state"
     );
+    const setCookieHeader = formatCookie(stateCookieName(url), stateCookie, url, STATE_TTL_SECONDS);
+    if (new TextEncoder().encode(setCookieHeader).byteLength > MAX_OAUTH_STATE_COOKIE_BYTES) {
+      return errorPage(
+        "Authorization request too large",
+        "The OAuth authorization parameters exceed the maximum supported cookie size.",
+        400
+      );
+    }
     const authorize = new URL(WORKOS_AUTHORIZE_URL);
     authorize.searchParams.set("response_type", "code");
     authorize.searchParams.set("client_id", env.WORKOS_CLIENT_ID);
@@ -804,7 +802,7 @@ export const handleAdminOAuthRoute = async (
     authorize.searchParams.set("state", workosState);
 
     const headers = new Headers({ location: authorize.toString(), "cache-control": "no-store" });
-    headers.append("set-cookie", formatCookie(stateCookieName(url), stateCookie, url, STATE_TTL_SECONDS));
+    headers.append("set-cookie", setCookieHeader);
     return new Response(null, { status: 302, headers });
   }
 
@@ -1045,12 +1043,11 @@ export const handleAdminOAuthRoute = async (
       ) {
         return oauthError("invalid_grant", "Authorization code is invalid or expired.");
       }
-      if (
-        payload.clientId !== clientId ||
-        payload.redirectUri !== redirectUri ||
-        codeRow.client_id !== clientId ||
-        codeRow.user_id !== payload.userId
-      ) {
+      const clientIdKey = await canonicalClientIdKey(clientId);
+      const clientMatches =
+        (payload.clientId === clientIdKey || payload.clientId === clientId) &&
+        codeRow.client_id === payload.clientId;
+      if (!clientMatches || payload.redirectUri !== redirectUri || codeRow.user_id !== payload.userId) {
         return oauthError("invalid_grant", "client_id or redirect_uri mismatch.");
       }
       if (params.resource && normalizeResource(params.resource) !== normalizeResource(payload.resource)) {
@@ -1135,8 +1132,11 @@ export const handleAdminOAuthRoute = async (
       ) {
         return oauthError("invalid_grant", "Refresh token is invalid or expired.");
       }
-      if (params.client_id && params.client_id !== payload.clientId) {
-        return oauthError("invalid_grant", "client_id mismatch.");
+      if (params.client_id) {
+        const presentedClientIdKey = await canonicalClientIdKey(params.client_id);
+        if (params.client_id !== payload.clientId && presentedClientIdKey !== payload.clientId) {
+          return oauthError("invalid_grant", "client_id mismatch.");
+        }
       }
       if (params.resource && normalizeResource(params.resource) !== normalizeResource(payload.resource)) {
         return oauthError("invalid_target", "resource does not match the authorized target.");

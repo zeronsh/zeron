@@ -466,6 +466,29 @@ export const storePendingMcpLoginState = async (
   throw new PendingMcpLoginStateCapacityError();
 };
 
+/**
+ * Atomically record a stateless WorkOS callback `state` nonce as consumed AFTER WorkOS
+ * authenticates the callback code, preventing replay of an already-used MCP login state
+ * cookie while keeping unauthenticated `/oauth/authorize` 100% free of D1 writes.
+ */
+const consumeStatelessMcpStateNonce = async (
+  db: D1Database,
+  workosState: string,
+  expiresAt: number,
+  nowMs: number
+): Promise<boolean> => {
+  const digest = await sha256B64UrlLocal(workosState);
+  const jti = `mcp_state_used:${digest}`;
+  const res = await db
+    .prepare(
+      `INSERT OR IGNORE INTO admin_oauth_codes (jti, client_id, user_id, expires_at, consumed_at, created_at, encrypted_grant)
+       VALUES (?1, 'mcp_state_used', ?2, ?3, ?4, ?4, NULL)`
+    )
+    .bind(jti, MCP_LOGIN_STATE_USER_SENTINEL, expiresAt, nowMs)
+    .run();
+  return (res.meta?.changes ?? 0) === 1;
+};
+
 /** Atomically consume and scrub a server-side pending MCP login state reference during `/auth/callback`. */
 export const consumePendingMcpLoginState = async (
   db: D1Database,
@@ -875,6 +898,33 @@ export const handleAdminAuthRoute = async (
         );
       }
       return errorPage("Sign-in failed", msg, 401, "", { "set-cookie": clearCookie(stateCookieName(url), url) });
+    }
+
+    // For stateless browser-held MCP login state, atomically record the WorkOS state nonce as
+    // single-use AFTER WorkOS identity verification succeeds so replaying the state cookie fails
+    // closed with 400 while unauthenticated callers can never write to D1.
+    if (saved.mcp && saved.state && saved.exp && env.ERRORS_DB) {
+      let consumed = false;
+      try {
+        consumed = await consumeStatelessMcpStateNonce(env.ERRORS_DB, saved.state, saved.exp, nowMs);
+      } catch {
+        return errorPage(
+          "Unable to complete sign-in",
+          "Could not verify single-use login state. Please try signing in again.",
+          503,
+          "",
+          { "set-cookie": clearCookie(stateCookieName(url), url) }
+        );
+      }
+      if (!consumed) {
+        return errorPage(
+          "Sign-in expired",
+          "The MCP login session expired or was already used. Please restart sign-in from your MCP client.",
+          400,
+          "",
+          { "set-cookie": clearCookie(stateCookieName(url), url) }
+        );
+      }
     }
 
     let orgIds: string[] = [];

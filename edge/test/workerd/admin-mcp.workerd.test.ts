@@ -1413,7 +1413,23 @@ describe("admin.zeron.sh MCP server + WorkOS OAuth 2.1", () => {
     expect(longAuthRes.status).toBe(302);
     const stateSetCookie = longAuthRes.headers.get("set-cookie") ?? "";
     expect(stateSetCookie.length).toBeGreaterThan(20);
-    expect(stateSetCookie.length).toBeLessThan(1024);
+    expect(new TextEncoder().encode(stateSetCookie).byteLength).toBeLessThanOrEqual(4096);
+    // Complete WorkOS callback for the 2048-char redirectUri using ONLY the browser cookie (zero D1 writes before auth!)
+    await workosControl("__users", {
+      id: "user_long_redirect_admin",
+      email: "ada@zeron.sh",
+      email_verified: true,
+      first_name: "Ada",
+      last_name: "Admin"
+    });
+    const longWorkosState = new URL(longAuthRes.headers.get("location")!).searchParams.get("state")!;
+    const longStateCookie = extractCookie(longAuthRes, "__Host-zeron_admin_state")!;
+    const longCbRes = await callAdmin(
+      `https://admin.zeron.sh/auth/callback?code=code:user_long_redirect_admin&state=${longWorkosState}`,
+      { headers: { cookie: longStateCookie } },
+      { ...prodEnv, ADMIN_ACCESS: "ada@zeron.sh" }
+    );
+    expect(longCbRes.status).toBe(200);
 
     // [f_8] Live WorkOS authorization MUST require email_verified === true for exact-email and @domain
     // ADMIN_ACCESS rules while keeping user_ and org_ rules independent of email verification!
@@ -1443,11 +1459,10 @@ describe("admin.zeron.sh MCP server + WorkOS OAuth 2.1", () => {
     });
     expect(unverifiedByUserId.allowed).toBe(true);
 
-    // [f_5] Unauthenticated /oauth/authorize state creation MUST be rate-limited per caller IP
-    // (cannot be bypassed by registering distinct public clients), AND pending login-state capacity
-    // + off-path bounded cleanup MUST bound D1 usage!
-    const { cleanupExpiredMcpLoginStates, storePendingMcpLoginState, PendingMcpLoginStateCapacityError } =
-      await import("../../src/admin-auth");
+    // [f_5] Unauthenticated /oauth/authorize MUST stay 100% stateless (ZERO D1 rows written before
+    // WorkOS auth succeeds, so no global anonymous pool can block legitimate MCP sign-ins), while
+    // still rate-limiting per caller IP across distinct dynamically registered public clients!
+    await env.ERRORS_DB.prepare("DELETE FROM admin_oauth_codes WHERE user_id = '__mcp_login_state__'").run();
     const floodIp = "203.0.113.77";
     const reg2Res = await callAdmin(
       "https://admin.zeron.sh/oauth/register",
@@ -1470,10 +1485,12 @@ describe("admin.zeron.sh MCP server + WorkOS OAuth 2.1", () => {
       );
       expect(r.status).toBe(302);
     }
-    const rowsBeforeLimit = await env.ERRORS_DB.prepare(
+    // ZERO D1 rows created by unauthenticated /oauth/authorize calls!
+    const rowsAfterUnauth = await env.ERRORS_DB.prepare(
       "SELECT COUNT(*) AS cnt FROM admin_oauth_codes WHERE user_id = '__mcp_login_state__'"
     ).first<{ cnt: number }>();
-    // 16th request from the same IP (even with a different client_id) MUST hit 429 BEFORE touching D1!
+    expect(rowsAfterUnauth?.cnt).toBe(0);
+    // 16th request from the same IP (even with a different client_id) MUST hit 429!
     const limitedRes = await callAdmin(
       `https://admin.zeron.sh/oauth/authorize?client_id=${encodeURIComponent(secondClientId)}&redirect_uri=${encodeURIComponent(longRedirectUri)}&response_type=code&code_challenge=${validChallenge}&code_challenge_method=S256&state=st_over`,
       { method: "GET", headers: { "cf-connecting-ip": floodIp } },
@@ -1481,12 +1498,15 @@ describe("admin.zeron.sh MCP server + WorkOS OAuth 2.1", () => {
     );
     expect(limitedRes.status).toBe(429);
     expect(limitedRes.headers.get("retry-after")).toBe("60");
-    const rowsAfterLimit = await env.ERRORS_DB.prepare(
-      "SELECT COUNT(*) AS cnt FROM admin_oauth_codes WHERE user_id = '__mcp_login_state__'"
-    ).first<{ cnt: number }>();
-    expect(rowsAfterLimit?.cnt).toBe(rowsBeforeLimit?.cnt);
+    // A legitimate user on a DIFFERENT IP is completely unaffected (no shared global anonymous cap)!
+    const legitUserRes = await callAdmin(
+      `https://admin.zeron.sh/oauth/authorize?client_id=${encodeURIComponent(longClientId)}&redirect_uri=${encodeURIComponent(longRedirectUri)}&response_type=code&code_challenge=${validChallenge}&code_challenge_method=S256&state=st_legit`,
+      { method: "GET", headers: { "cf-connecting-ip": "198.51.100.88" } },
+      prodEnv
+    );
+    expect(legitUserRes.status).toBe(302);
 
-    // Edge RateLimit binding rejection also blocks before D1 even on a fresh caller IP!
+    // Edge RateLimit binding rejection also blocks cleanly with 429!
     const deniedEdgeLimitEnv: Env = {
       ...prodEnv,
       ERROR_INGEST: { limit: async () => ({ success: false }) } as unknown as RateLimit
@@ -1497,25 +1517,5 @@ describe("admin.zeron.sh MCP server + WorkOS OAuth 2.1", () => {
       deniedEdgeLimitEnv
     );
     expect(edgeDeniedRes.status).toBe(429);
-
-    // Capacity cap + off-path bounded cleanup verification
-    await env.ERRORS_DB.prepare("DELETE FROM admin_oauth_codes WHERE user_id = '__mcp_login_state__'").run();
-    const capNow = Date.now();
-    const sampleMcpState = {
-      clientId: longClientId,
-      clientName: "Cap Client",
-      redirectUri: longRedirectUri,
-      codeChallenge: validChallenge,
-      state: "st",
-      resource: "https://admin.zeron.sh/mcp"
-    };
-    await storePendingMcpLoginState(env.ERRORS_DB, "mcp-oauth-hardening-secret", sampleMcpState, capNow, 2);
-    await storePendingMcpLoginState(env.ERRORS_DB, "mcp-oauth-hardening-secret", sampleMcpState, capNow, 2);
-    await expect(
-      storePendingMcpLoginState(env.ERRORS_DB, "mcp-oauth-hardening-secret", sampleMcpState, capNow, 2)
-    ).rejects.toBeInstanceOf(PendingMcpLoginStateCapacityError);
-    // Once expired, off-path cleanup deletes them cleanly!
-    const cleaned = await cleanupExpiredMcpLoginStates(prodEnv, capNow + 3600_000, 100);
-    expect(cleaned).toBe(2);
   });
 });

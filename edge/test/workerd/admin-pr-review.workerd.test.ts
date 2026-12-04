@@ -8920,6 +8920,63 @@ describe("PR Review Dashboard, Settings, ChatGPT & GitHub Connections, PrReviewe
         { method: "POST" }
       );
     }
+
+    // [f_6] Overlapping cleanupBoatSandbox callers where the in-flight pass fails with 503 MUST honor
+    // the recorded per-entry backoff (zero immediate retry of the failed sandbox), while still
+    // immediately cleaning any newly registered untried sandbox ID!
+    const { BoatProvider } = await import("../../src/cloud/providers/boat");
+    await fetch("https://boat.test/__reset", { method: "POST" });
+    const boat = new BoatProvider({ apiKey: customEnv.BOAT_API_KEY!, base: customEnv.BOAT_API_BASE });
+    const failedVm = await boat.create({ machine: "small", ttlSeconds: 900, idempotencyKey: "boat-waiter-fail-v15" });
+    const freshVm = await boat.create({ machine: "small", ttlSeconds: 900, idempotencyKey: "boat-waiter-fresh-v15" });
+    await fetch("https://boat.test/__fail", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ sandboxId: failedVm.sandboxId, op: "delete", status: 503, code: "transient", times: 5 })
+    });
+    const waiterStub = customEnv.PR_REVIEWERS!.get(customEnv.PR_REVIEWERS!.idFromName("rev/rev_cleanup_waiter_v15"));
+    await runInDurableObject(waiterStub, async (instance) => {
+      const doObj = instance as unknown as {
+        writeSqlJson(id: string, value: unknown, ts?: number): void;
+        readSqlJson<T>(id: string): T | null;
+        cleanupBoatSandbox(st: Record<string, unknown>, cp: Record<string, unknown> | null, label: string): Promise<void>;
+      };
+      const st = {
+        reviewId: "rev_cleanup_waiter_v15",
+        repo: "zeronsh/zeron",
+        prNumber: 42,
+        status: "completed",
+        boatSandboxId: failedVm.sandboxId,
+        boatVmStatus: "running",
+        steps: [] as unknown[]
+      };
+      doObj.writeSqlJson(
+        "pending_cleanup",
+        { entries: [{ sandboxId: failedVm.sandboxId, role: "pr_exec", createdAt: now }], attempts: 0 },
+        now
+      );
+      // Launch 1st cleanup on failedVm, and overlap 2nd cleanup that also introduces freshVm!
+      const p1 = doObj.cleanupBoatSandbox(st, null, "orphaned");
+      const p2 = doObj.cleanupBoatSandbox(st, { egressSandboxId: freshVm.sandboxId }, "orphaned");
+      await Promise.all([p1, p2]);
+      const queueAfter = doObj.readSqlJson<{
+        entries: { sandboxId: string; nextAttemptAt?: number }[];
+        attempts: number;
+      }>("pending_cleanup");
+      // failedVm remains backed off (attempts incremented ONCE, NOT twice!), while freshVm was deleted!
+      expect(queueAfter?.entries.map((e) => e.sandboxId)).toEqual([failedVm.sandboxId]);
+      expect(queueAfter?.attempts).toBe(1);
+      expect((queueAfter?.entries[0]?.nextAttemptAt ?? 0) > Date.now()).toBe(true);
+    });
+    const boatCallsV15 = (await (await fetch("https://boat.test/__state")).json()) as {
+      calls: { method: string; path: string }[];
+    };
+    expect(
+      boatCallsV15.calls.filter((c) => c.method === "DELETE" && c.path.includes(failedVm.sandboxId))
+    ).toHaveLength(1);
+    expect(
+      boatCallsV15.calls.filter((c) => c.method === "DELETE" && c.path.includes(freshVm.sandboxId))
+    ).toHaveLength(1);
   });
 });
 
