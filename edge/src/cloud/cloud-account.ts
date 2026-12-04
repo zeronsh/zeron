@@ -1151,15 +1151,18 @@ export class CloudAccount extends DurableObject<Env> {
     if (parent.parentChatId !== undefined) {
       return fail(403, "too_deep", "A delegated chat can't start chats of its own.");
     }
-    // Fast pre-check before awaiting registry checks; `createSession` re-resolves
-    // synchronously against the live parent right before reserving the child row.
-    const pre = this.resolveDelegateMachine(parentChatId, machine);
-    if (!pre.ok) return pre;
+    // Check for an existing session BEFORE applying the parent machine cap so
+    // an idempotent retry for an already-created child returns the existing
+    // session even if the parent was later resized smaller.
     const existing = this.sessions.get(chatId);
     if (existing && existing.parentChatId !== parentChatId) {
       return fail(409, "conflict", "That chat already has a Cloud session.");
     }
     if (!existing) {
+      // Fast pre-check before awaiting registry checks; `createSession` re-resolves
+      // synchronously against the live parent right before reserving a new child row.
+      const pre = this.resolveDelegateMachine(parentChatId, machine);
+      if (!pre.ok) return pre;
       const taken = await this.chatIdTaken(chatId);
       if (taken === undefined) return fail(503, "unavailable", "Couldn't check the chat id; try again.");
       if (taken) return fail(409, "conflict", "That chat id is already in use.");

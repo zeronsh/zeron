@@ -72,7 +72,11 @@ impl EngineRpc {
         let accounts = self.agent_accounts_ref();
         let earlier = accounts.limit_switch(chat_id);
         let probed: &[HarnessId] = if policy.switch_harness { &SWITCH_HARNESSES } else { std::slice::from_ref(&harness) };
-        let listed = self.fresh_accounts(probed).await?;
+        let cancel = self.resumes().cancelled();
+        let listed = tokio::select! {
+            _ = cancel.cancelled() => return None,
+            listed = self.fresh_accounts(probed) => listed?,
+        };
         let now_utc = Utc::now();
         let now = now_utc.timestamp_millis();
         let runnable = |a: &zeron_proto::AgentAccount| accounts.pin_mechanism(a).is_some();
@@ -126,7 +130,13 @@ impl EngineRpc {
 
         // Serialize post-probe revalidation, pin/config commit, and continuation
         // admission against competing turns on this chat.
-        let _admission = self.doc_host_ref().lock_command_admission(chat_id).await.ok()?;
+        let _admission = tokio::select! {
+            _ = cancel.cancelled() => return None,
+            guard = self.doc_host_ref().lock_command_admission(chat_id) => guard.ok()?,
+        };
+        if self.resumes().is_shutting_down() {
+            return None;
+        }
         let current_policy = self.limit_policy(chat_id)?;
         if !current_policy.switch_account || (to_harness != harness && !current_policy.switch_harness) {
             return None;
@@ -211,6 +221,7 @@ impl EngineRpc {
         let Some(existing) = accounts.limit_switch(chat_id) else {
             return false;
         };
+        let cancel = self.resumes().cancelled();
         let now = Utc::now();
         match limit.until {
             Some(until) if until > now => return false,
@@ -218,8 +229,13 @@ impl EngineRpc {
             None => {
                 // Unknown reset deadline: probe the original account to either
                 // record a newly learned reset time or confirm recovery.
-                let Some(listed) = self.fresh_accounts(&[existing.from_harness]).await else {
-                    return false;
+                let harnesses = [existing.from_harness];
+                let listed = tokio::select! {
+                    _ = cancel.cancelled() => return false,
+                    listed = self.fresh_accounts(&harnesses) => match listed {
+                        Some(listed) => listed,
+                        None => return false,
+                    },
                 };
                 let orig = limit
                     .account_slot
@@ -256,7 +272,13 @@ impl EngineRpc {
                 }
             }
         }
-        let _admission = self.doc_host_ref().lock_command_admission(chat_id).await.ok();
+        let _admission = tokio::select! {
+            _ = cancel.cancelled() => return false,
+            guard = self.doc_host_ref().lock_command_admission(chat_id) => guard.ok(),
+        };
+        if self.resumes().is_shutting_down() {
+            return false;
+        }
         let sessions = self.sessions_ref();
         if sessions.turn_in_flight(chat_id) || sessions.holds_background_work(chat_id) {
             return false;

@@ -223,6 +223,10 @@ struct Inner {
     /// (brain.rs `ensure_brain_dump`), so a window's watch and a dump at
     /// once make one, not two.
     brain_dump: Mutex<()>,
+    /// Serializes workflow `startFlow` / `stopFlow` with step transitions and
+    /// their thread/ask side effects so a stopped run can never launch a
+    /// previously claimed step after `stopFlow` commits.
+    flow_gate: Mutex<()>,
 }
 
 /// The newest request ids, oldest dropped past [`CREATED_KEPT`].
@@ -286,6 +290,7 @@ impl Orchestration {
                 created: Mutex::new(CreatedBy::default()),
                 board: board::Board::default(),
                 brain_dump: Mutex::new(()),
+                flow_gate: Mutex::new(()),
             }),
         }
     }
@@ -456,19 +461,29 @@ impl Orchestration {
     }
 
     /// The switch went off (or rotated across a quick `on -> off -> on`):
-    /// cancel the run and retire its coalescer. When `release_held` is true
-    /// (the switch is actually off), let go of queues held for paused cards,
-    /// conditionally at send admission so a subsequent re-enable never sends
-    /// paused work.
+    /// cancel any active run and retire its coalescer. When `release_held` is
+    /// true (the switch is actually off), supersede any earlier cleanup and
+    /// schedule queue release for the latest disable epoch EVEN if there is no
+    /// active run token (e.g. a coalesced `off1 -> on -> off2` transition),
+    /// checking the epoch and shutdown state at send admission.
     fn stop_run(&self, release_held: bool, disabled_epoch: Option<u64>) {
-        let Some(token) = lock(&self.inner.run).take() else { return };
-        token.cancel();
+        let cancelled = if let Some(token) = lock(&self.inner.run).take() {
+            token.cancel();
+            true
+        } else {
+            false
+        };
+        if !cancelled && !release_held {
+            return;
+        }
         let stopped_gen = {
             let mut gen_guard = lock(&self.inner.publish_gen);
             *gen_guard += 1;
             *gen_guard
         };
-        tracing::info!("orchestration: off");
+        if cancelled {
+            tracing::info!("orchestration: off");
+        }
         if !release_held {
             return;
         }
@@ -484,20 +499,23 @@ impl Orchestration {
                     let orch = self.clone();
                     let handle = tokio::spawn(async move {
                         for t in threads {
-                            let allow = || {
-                                if orch.inner.shutdown.load(std::sync::atomic::Ordering::Acquire) {
-                                    return false;
+                            let allow = {
+                                let orch = orch.clone();
+                                move || {
+                                    if orch.inner.shutdown.load(std::sync::atomic::Ordering::Acquire) {
+                                        return false;
+                                    }
+                                    let (on, current_epoch) = orch.switch().state();
+                                    if on {
+                                        return false;
+                                    }
+                                    if let Some(expected) = disabled_epoch
+                                        && current_epoch != expected
+                                    {
+                                        return false;
+                                    }
+                                    orch.current_run_gen() == stopped_gen
                                 }
-                                let (on, current_epoch) = orch.switch().state();
-                                if on {
-                                    return false;
-                                }
-                                if let Some(expected) = disabled_epoch
-                                    && current_epoch != expected
-                                {
-                                    return false;
-                                }
-                                orch.current_run_gen() == stopped_gen
                             };
                             if let Err(error) = rpc.doc_host_ref().release_queue_if(&t, allow).await {
                                 tracing::warn!(%error, thread = %t, "orchestration off: held messages weren't released");
@@ -534,6 +552,11 @@ impl Orchestration {
     /// The board's touched cards and timers (board.rs).
     pub(crate) fn board(&self) -> &board::Board {
         &self.inner.board
+    }
+
+    /// Serialize workflow `startFlow` / `stopFlow` with step transitions.
+    pub(crate) fn lock_flow(&self) -> std::sync::MutexGuard<'_, ()> {
+        lock(&self.inner.flow_gate)
     }
 
     /// Everything, read now.
@@ -1386,10 +1409,11 @@ mod frames_stream_tests {
 
         // Conditional release must refuse when `allow` sees Orchestrators is back on
         // (or a superseded disable generation).
+        let orch_pred = orch.clone();
         let refused = core
             .doc_host
-            .release_queue_if(chat_id, || {
-                let (on, epoch) = orch.switch().state();
+            .release_queue_if(chat_id, move || {
+                let (on, epoch) = orch_pred.switch().state();
                 !on && epoch == 1
             })
             .await
@@ -1492,6 +1516,138 @@ mod frames_stream_tests {
         orch.shutdown().await;
         assert!(super::lock(&orch.inner.cleanup_handles).is_empty());
         assert_eq!(orch.running_tasks(), 0);
+        drop(rpc);
+        core.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn coalesced_off_on_off_schedules_cleanup_even_without_active_run_and_stale_resume_cannot_release_later_pause() {
+        let (bool_tx, bool_rx) = watch::channel(true);
+        let (state_tx, state_rx) = watch::channel((true, 0u64));
+        let sw = super::switch::OrchestrationSwitch::from_state_watch(bool_rx, state_rx);
+        let temp = tempfile::tempdir().unwrap();
+        let core = crate::EngineCore::assemble_with_profile(
+            crate::EngineProfile::local(temp.path()).unwrap(),
+            std::sync::Arc::new(crate::registry::HarnessRegistry::new()),
+            zeron_proto::HarnessId::Codex,
+            None,
+        )
+        .unwrap();
+        let orch = super::Orchestration::with_switch(core.workspace.clone(), sw);
+        let rpc = core.rpc_service();
+        orch.attach_rpc(&rpc);
+
+        let chat_id = "paused-coalesced-thread";
+        let config = zeron_proto::ChatConfig {
+            harness: zeron_proto::HarnessId::Codex,
+            model: None,
+            reasoning: None,
+            model_options: Default::default(),
+            sandbox: zeron_proto::SandboxLevel::WorkspaceWrite,
+            access: Default::default(),
+            plan: false,
+        };
+        core.workspace
+            .create_chat(chat_id, None, Some(&core.device_id), Some(config), None)
+            .unwrap();
+        let now = chrono::Utc::now();
+        core.workspace.write_orchestration(|doc| {
+            doc.upsert_work_item(&zeron_proto::orchestration::WorkItem {
+                id: "card-coalesced".into(),
+                orchestrator_id: None,
+                title: "Paused card".into(),
+                detail: String::new(),
+                state: zeron_proto::orchestration::WorkState::Active,
+                priority: zeron_proto::orchestration::Priority::Normal,
+                progress: None,
+                threads: vec![chat_id.into()],
+                links: vec![],
+                outcome: None,
+                source: None,
+                order: 0.0,
+                created_at: now,
+                updated_at: now,
+                done_at: None,
+                removed: false,
+                removed_at: None,
+                space_id: None,
+                device_id: None,
+                waiting: None,
+                moved_at: None,
+                moved_route_state: None,
+                approved_at: None,
+                paused_at: Some(now),
+                check: None,
+                threads_at: None,
+                flow: None,
+                depends_on: Vec::new(),
+            });
+        });
+
+        // 1. Capture hold_gen during a Resume, then run a LATER Pause before
+        //    the Resume reaches `release_queue_for_hold_gen`: the stale Resume
+        //    must be rejected even if the queue now has a held message.
+        assert!(core.doc_host.hold_queue(chat_id));
+        let ((), resume_gens) = core
+            .doc_host
+            .capture_hold_gens_during(&[chat_id.to_owned()], || Ok::<(), ()>(()))
+            .unwrap();
+        let stale_resume_gen = resume_gens[chat_id];
+        // Later Pause bumps hold_gen and holds a queued message.
+        assert!(core.doc_host.hold_queue(chat_id));
+        let handle = core.doc_host.open(chat_id).unwrap();
+        handle
+            .doc()
+            .insert_queued(
+                0,
+                &zeron_doc::QueuedMessage {
+                    id: "q-later-pause".into(),
+                    text: "must stay held for later pause".into(),
+                    attachments: Vec::new(),
+                    hold_for_turn_end: false,
+                    issued_by: core.device_id.clone(),
+                    issued_at: now.timestamp_millis(),
+                    edited_at: None,
+                    delivery_gate: None,
+                    injected: None,
+                    config: None,
+                },
+            )
+            .unwrap();
+        let stale_release = core
+            .doc_host
+            .release_queue_for_hold_gen(chat_id, Some(stale_resume_gen), || true)
+            .await
+            .unwrap();
+        assert_eq!(stale_release, None, "earlier Resume must not release a later Pause");
+        assert!(core.doc_host.queue_held(chat_id), "queue must remain held");
+        assert_eq!(handle.doc().read_queue().unwrap().len(), 1);
+
+        // 2. Coalesced off1 -> on -> off2: first disable takes the run token;
+        //    a second disable epoch with NO active run token must STILL advance
+        //    `publish_gen` and schedule replacement cleanup that releases the
+        //    held empty queue.
+        let _ = handle.doc().take_queued("q-later-pause");
+        assert!(core.doc_host.queue_held(chat_id));
+        bool_tx.send_replace(false);
+        state_tx.send_replace((false, 1));
+        // Simulate first stop taking the run token (e.g. while epoch already moved to 2).
+        orch.stop_run(false, None);
+        assert!(super::lock(&orch.inner.run).is_none());
+        let gen_before = orch.current_run_gen();
+        state_tx.send_replace((false, 2));
+        orch.stop_run(true, Some(2));
+        assert!(orch.current_run_gen() > gen_before, "second disable must supersede prior epoch");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while core.doc_host.queue_held(chat_id) && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            !core.doc_host.queue_held(chat_id),
+            "second disable epoch must still release held queue even when run token was already taken"
+        );
+
+        orch.shutdown().await;
         drop(rpc);
         core.shutdown().await;
     }

@@ -74,13 +74,16 @@ PY
     plugin_status=0
     out="$("$zgx" test "$stage" 2>&1)" || plugin_status=$?
     printf '%s\n' "$out"
-    # None ran (a zgx.json it refused, a crash), or the runner exited nonzero
-    # after printing only passing lines without a parseable failure: surface a
-    # suite-level failure matching judge()'s `FAIL <name> (<file>)` format.
+    # Confirm the runner actually ran tests AND finished the suite normally
+    # (`zgx test` prints `<p> passed, <f> failed` and exits 0 or 1 on normal
+    # completion; exit > 1 or missing summary indicates an abnormal exit/crash).
+    # Surface abnormal termination unconditionally so an allowlisted FAIL line
+    # printed before a crash can never mask an incomplete suite.
+    summary="$(grep -E '^[0-9]+ passed, [0-9]+ failed$' <<<"$out" | tail -n 1 || true)"
     if ! grep -qE '^(ok|FAIL) ' <<<"$out"; then
       echo "FAIL $id's tests didn't run (plugins-builtin/$id/tests)"
-    elif [ "$plugin_status" -ne 0 ] && ! grep -qE '^FAIL .+ \([^()]+\)$' <<<"$out"; then
-      echo "FAIL $id's test runner exited $plugin_status early (plugins-builtin/$id/tests)"
+    elif [ -z "$summary" ] || [ "$plugin_status" -gt 1 ] || { [ "$plugin_status" -eq 1 ] && [[ "$summary" == *", 0 failed" ]]; }; then
+      echo "FAIL $id's test runner exited $plugin_status abnormally (plugins-builtin/$id/tests)"
     fi
     rm -rf "$stage"
   done
@@ -134,14 +137,19 @@ judge() {
     echo "::notice::known zgx UI failures that passed (delete them from scripts/ci/zgx-known-failures.txt):"
     printf '  %s\n' "$fixed"
   fi
+  # Failed abnormally (no tests ran, runner error/signal/crash): never let the
+  # known-failure allowlist mask an incomplete run.
+  if [ "$status" -gt 1 ]; then
+    echo "::error::zgx test ui exited $status abnormally"
+    exit 1
+  fi
+  if [ "$ran" -eq 0 ] || { [ "$status" -ne 0 ] && [ -z "$failed" ]; }; then
+    echo "::error::zgx test ui exited $status with no test failures to show for it"
+    exit 1
+  fi
   if [ -n "$new" ]; then
     echo "::error::zgx UI tests that failed and aren't known failures:"
     printf '  %s\n' "$new"
-    exit 1
-  fi
-  # Failed for something other than tests (no tests ran, a crash).
-  if [ "$ran" -eq 0 ] || { [ "$status" -ne 0 ] && [ -z "$failed" ]; }; then
-    echo "::error::zgx test ui exited $status with no test failures to show for it"
     exit 1
   fi
 }

@@ -53,7 +53,7 @@ fn failed(message: impl Into<String>) -> RpcError {
 
 enum ClaimedGo {
     Finish(String),
-    Gate(FlowRun, FlowNode),
+    Gate { card_id: String, question: String },
     Role(FlowRun, FlowNode, String),
 }
 
@@ -133,6 +133,7 @@ impl EngineRpc {
     /// doc). Replies `{run}`.
     pub(crate) fn start_flow(&self, id: &str, task: &str) -> Result<Value, RpcError> {
         let orch = self.orchestration().clone();
+        let _flow = orch.lock_flow();
         let task = task.trim();
         if task.is_empty() {
             return Err(RpcError::BadParams("A flow runs for a task: say what it's for".into()));
@@ -223,6 +224,7 @@ impl EngineRpc {
 
     /// `stopFlow`: no step after the one under way.
     pub(crate) fn stop_flow(&self, id: &str) -> Result<Value, RpcError> {
+        let _flow = self.orchestration().lock_flow();
         let now = Utc::now();
         let stopped = self.orchestration().workspace().write_orchestration(|doc| {
             let mut row = doc.orchestrator(id).ok_or_else(|| failed(format!("No orchestrator {id}")))?;
@@ -270,9 +272,25 @@ impl EngineRpc {
         })
     }
 
+    /// The outcomes of the run's steps done so far, read from an open registry
+    /// transaction in the run's order.
+    fn earlier_in_doc(doc: &zeron_doc::RegistryDoc, run: &FlowRun) -> Vec<(String, String)> {
+        model::order(&run.flow)
+            .into_iter()
+            .filter_map(|n| {
+                let card = doc.work_item(run.cards.get(&n.id)?)?;
+                let said = card.outcome.filter(|o| !o.trim().is_empty())?;
+                Some((n.name.clone(), said))
+            })
+            .collect()
+    }
+
     /// Claim advancing `run` onto `node` inside an active registry write
-    /// transaction (mutating `run` in place).
+    /// transaction (mutating `run` in place and committing any gate ask +
+    /// association atomically in `doc`).
     fn claim_go(
+        doc: &mut zeron_doc::RegistryDoc,
+        orchestrator: &str,
         run: &mut FlowRun,
         node: &str,
         counted: Option<&str>,
@@ -285,6 +303,26 @@ impl EngineRpc {
             .find(|n| n.id == node)
             .cloned()
             .ok_or_else(|| failed("The flow's next step went missing"))?;
+        let gate_card = if step.kind == NodeKind::Gate {
+            Some(
+                run.cards
+                    .get(node)
+                    .and_then(|c| doc.work_item(c))
+                    .ok_or_else(|| failed("A gate's card went missing"))?,
+            )
+        } else {
+            None
+        };
+        let role_card_id = if !matches!(step.kind, NodeKind::Finish | NodeKind::Gate) {
+            Some(
+                run.cards
+                    .get(node)
+                    .cloned()
+                    .ok_or_else(|| failed("A step's card went missing"))?,
+            )
+        } else {
+            None
+        };
         if let Some(key) = counted {
             *run.returns.entry(key.to_owned()).or_default() += 1;
         }
@@ -296,14 +334,34 @@ impl EngineRpc {
                 Ok(ClaimedGo::Finish(run.flow.name.clone()))
             }
             NodeKind::Gate => {
+                let card = gate_card.unwrap();
+                let mut options = vec![AskOption { detail: "Go on".into(), ..AskOption::new(APPROVE) }];
+                if run.flow.edges.iter().any(|e| e.from == node && e.condition == Condition::Fail) {
+                    options.push(AskOption { detail: "Send it back".into(), ..AskOption::new(SEND_BACK) });
+                }
+                let earlier = Self::earlier_in_doc(doc, run);
+                let context = earlier.last().map(|(s, said)| format!("{s} said: {}", one_line(said, 300)));
+                let question = if step.instructions.trim().is_empty() {
+                    format!("{}: approve going on?", step.name)
+                } else {
+                    format!("{}: {}", step.name, one_line(&step.instructions, 200))
+                };
+                let ask = Self::build_item_ask(
+                    orchestrator,
+                    &card,
+                    ItemAsk { question: question.clone(), options, context, ..Default::default() },
+                    Some(AskKind::Approval),
+                    zeron_proto::orchestration::AskOrigin::Tool,
+                    now,
+                );
+                doc.upsert_ask(&ask);
                 run.state = RunState::Blocked;
                 run.at = Some(node.to_owned());
-                Ok(ClaimedGo::Gate(run.clone(), step))
+                run.asks.insert(node.to_owned(), ask.id);
+                Ok(ClaimedGo::Gate { card_id: card.id, question: ask.question })
             }
             _ => {
-                let Some(card_id) = run.cards.get(node).cloned() else {
-                    return Err(failed("A step's card went missing"));
-                };
+                let card_id = role_card_id.unwrap();
                 run.state = RunState::Running;
                 run.at = Some(node.to_owned());
                 Ok(ClaimedGo::Role(run.clone(), step, card_id))
@@ -312,10 +370,7 @@ impl EngineRpc {
     }
 
     /// The run `run_id` goes from `expected_at` to step `node` (from
-    /// `came_from`, with what it said, on a return). Claims the transition
-    /// atomically under `run_id` + `expected_at` before creating asks,
-    /// reopening cards, or starting threads so a stopped or replaced run is
-    /// never mutated.
+    /// `came_from`, with what it said, on a return). Caller holds `flow_gate`.
     fn flow_go(
         &self,
         orchestrator: &str,
@@ -326,16 +381,27 @@ impl EngineRpc {
         counted: Option<&str>,
         now: DateTime<Utc>,
     ) -> Result<(), RpcError> {
-        let claimed = self.update_run_if(
-            orchestrator,
-            run_id,
-            |r| r.at.as_deref() == expected_at && r.flow.nodes.iter().any(|n| n.id == node),
-            |r| Self::claim_go(r, node, counted, now),
-        );
+        let claimed = self.orchestration().workspace().write_orchestration(|doc| {
+            let Some(mut row) = doc.orchestrator(orchestrator) else {
+                return Ok::<_, RpcError>(None);
+            };
+            let Some(run) = row.flow_run.as_mut().filter(|r| {
+                r.id == run_id
+                    && matches!(r.state, RunState::Running | RunState::Blocked)
+                    && r.at.as_deref() == expected_at
+                    && r.flow.nodes.iter().any(|n| n.id == node)
+            }) else {
+                return Ok(None);
+            };
+            let claimed = Self::claim_go(doc, orchestrator, run, node, counted, now)?;
+            row.updated_at = now;
+            doc.upsert_orchestrator(&row);
+            Ok(Some(claimed))
+        })?;
         let Some(claimed) = claimed else {
             return Err(failed("Its flow isn't running"));
         };
-        self.flow_apply_claimed(orchestrator, run_id, node, came_from, now, claimed?)
+        self.flow_apply_claimed(orchestrator, run_id, node, came_from, now, claimed)
     }
 
     fn flow_apply_claimed(
@@ -353,28 +419,9 @@ impl EngineRpc {
                 orch.comms().say(CommKind::Report, orchestrator, YOU, &format!("{flow_name} finished"));
                 Ok(())
             }
-            ClaimedGo::Gate(run, step) => {
-                let card = run.cards.get(node).and_then(|c| orch.item(c)).ok_or_else(|| failed("A gate's card went missing"))?;
-                let mut options = vec![AskOption { detail: "Go on".into(), ..AskOption::new(APPROVE) }];
-                if run.flow.edges.iter().any(|e| e.from == node && e.condition == Condition::Fail) {
-                    options.push(AskOption { detail: "Send it back".into(), ..AskOption::new(SEND_BACK) });
-                }
-                let earlier = self.earlier(&run);
-                let context = earlier.last().map(|(s, said)| format!("{s} said: {}", one_line(said, 300)));
-                let question = if step.instructions.trim().is_empty() {
-                    format!("{}: approve going on?", step.name)
-                } else {
-                    format!("{}: {}", step.name, one_line(&step.instructions, 200))
-                };
-                let ask = self.block_with_ask(orchestrator, &card, &question, options, context, AskKind::Approval, "Waiting on you: its gate", now);
-                self.update_run_if(
-                    orchestrator,
-                    run_id,
-                    |r| r.at.as_deref() == Some(node),
-                    |r| {
-                        r.asks.insert(node.to_owned(), ask);
-                    },
-                );
+            ClaimedGo::Gate { card_id, question } => {
+                orch.comms().say(CommKind::Ask, orchestrator, YOU, &question);
+                self.derive_cards(std::slice::from_ref(&card_id), Mover::Engine, now);
                 Ok(())
             }
             ClaimedGo::Role(run, step, card_id) => {
@@ -452,45 +499,10 @@ impl EngineRpc {
             .collect()
     }
 
-    /// An ask raised on `card` (it waits in Needs you for the answer).
-    #[allow(clippy::too_many_arguments)]
-    fn block_with_ask(
-        &self,
-        orchestrator: &str,
-        card: &WorkItem,
-        question: &str,
-        options: Vec<AskOption>,
-        context: Option<String>,
-        kind: AskKind,
-        note: &str,
-        now: DateTime<Utc>,
-    ) -> String {
-        let ask = self.raise_item_ask(
-            orchestrator,
-            card,
-            ItemAsk { question: question.to_owned(), options, context, ..Default::default() },
-            // (A gate's question is the person's to answer: it never closes
-            // itself as the board check's own asks do.)
-            zeron_proto::orchestration::AskOrigin::Tool,
-            now,
-        );
-        // (An approval is what a gate asks.)
-        if kind != AskKind::Decision && kind != AskKind::Question {
-            self.orchestration().workspace().write_orchestration(|doc| {
-                if let Some(mut a) = doc.ask(&ask) {
-                    a.kind = kind;
-                    doc.upsert_ask(&a);
-                }
-            });
-        }
-        let _ = note;
-        self.derive_cards(std::slice::from_ref(&card.id), Mover::Engine, now);
-        ask
-    }
-
     /// A crew thread's report (`file_report`): a flow step's card ends on a
     /// `done` (its way on taken) or waits on the person on `blocked`.
     pub(crate) fn flow_on_report(&self, report: &Report) {
+        let _flow = self.orchestration().lock_flow();
         let Some(card) = report.item_id.as_deref().and_then(|id| self.orchestration().item(id)) else { return };
         let Some(step) = card.flow.clone() else { return };
         // Only a role step's own thread (the one the engine started for it)
@@ -516,37 +528,48 @@ impl EngineRpc {
                 }
             }
             ReportState::Blocked | ReportState::Failed => {
-                // Claim the `Running -> Blocked` transition conditionally on
-                // `(step.run, step.node, report.from_chat)` BEFORE raising any
-                // ask so a concurrent `stopFlow` or replacement run is never
-                // overwritten.
-                let claimed = self.update_run_if(
-                    &report.orchestrator_id,
-                    &step.run,
-                    |r| {
-                        r.state == RunState::Running
+                // Claim the `Running -> Blocked` transition AND commit any
+                // blocker ask + `run.asks` link inside ONE registry write.
+                let question = format!("{} can't go on: {}. What now?", step.step, one_line(&report.summary, 160));
+                let raised_question = self.orchestration().workspace().write_orchestration(|doc| {
+                    let mut row = doc.orchestrator(&report.orchestrator_id)?;
+                    let run = row.flow_run.as_mut().filter(|r| {
+                        r.id == step.run
+                            && r.state == RunState::Running
                             && r.at.as_deref() == Some(step.node.as_str())
                             && r.threads.get(&step.node).map(String::as_str) == Some(report.from_chat.as_str())
-                    },
-                    |r| {
-                        r.state = RunState::Blocked;
-                    },
-                );
-                if claimed.is_none() {
-                    return;
-                }
-                if !self.card_has_open_ask(&card.id) {
-                    let question = format!("{} can't go on: {}. What now?", step.step, one_line(&report.summary, 160));
-                    let ask = self.block_with_ask(&report.orchestrator_id, &card, &question, Vec::new(), None, AskKind::Blocker, "Blocked: its step can't go on", now);
-                    let node = step.node.clone();
-                    self.update_run_if(
-                        &report.orchestrator_id,
-                        &step.run,
-                        |r| r.at.as_deref() == Some(step.node.as_str()),
-                        |r| {
-                            r.asks.insert(node, ask);
-                        },
-                    );
+                    })?;
+                    run.state = RunState::Blocked;
+                    let live_card = doc.work_item(&card.id).unwrap_or_else(|| card.clone());
+                    let has_open_ask = !doc
+                        .asks_where(|a| {
+                            a.state == zeron_proto::orchestration::AskState::Open
+                                && (a.item_id.as_deref() == Some(live_card.id.as_str())
+                                    || (a.item_id.is_none() && live_card.threads.contains(&a.from_chat)))
+                        })
+                        .is_empty();
+                    let ask_question = if !has_open_ask {
+                        let ask = Self::build_item_ask(
+                            &report.orchestrator_id,
+                            &live_card,
+                            ItemAsk { question: question.clone(), ..Default::default() },
+                            Some(AskKind::Blocker),
+                            zeron_proto::orchestration::AskOrigin::Tool,
+                            now,
+                        );
+                        doc.upsert_ask(&ask);
+                        run.asks.insert(step.node.clone(), ask.id);
+                        Some(ask.question)
+                    } else {
+                        None
+                    };
+                    row.updated_at = now;
+                    doc.upsert_orchestrator(&row);
+                    Some(ask_question)
+                });
+                if let Some(Some(ask_question)) = raised_question {
+                    self.orchestration().comms().say(CommKind::Ask, &report.orchestrator_id, YOU, &ask_question);
+                    self.derive_cards(std::slice::from_ref(&card.id), Mover::Engine, now);
                 }
             }
             _ => {}
@@ -554,10 +577,9 @@ impl EngineRpc {
     }
 
     /// Step `card` ended with `result`: atomically claims the transition on
-    /// `run_id` at `step.node` (verifying `from_chat` when crew-driven) AND
-    /// updates/closes `card` inside ONE registry write BEFORE raising asks or
-    /// launching the next step so a concurrent `stopFlow` never leaves a card
-    /// partially closed and the next step's prompt sees this step's outcome.
+    /// `run_id` at `step.node` (verifying `from_chat` when crew-driven),
+    /// updates/closes `card`, and commits any gate/decision ask inside ONE
+    /// registry write. Caller holds `flow_gate`.
     #[allow(clippy::too_many_arguments)]
     fn flow_step_ended(
         &self,
@@ -572,8 +594,7 @@ impl EngineRpc {
         let Some(step) = card.flow.as_ref() else { return Ok(()) };
         let node = step.node.clone();
         enum StepOutcome {
-            NoWay,
-            Exhausted { max: u32 },
+            Asked { question: String },
             Go { to: String, counted: Option<String>, claimed: ClaimedGo },
         }
         let known = self.known_change_requests();
@@ -596,25 +617,76 @@ impl EngineRpc {
             let out = match next {
                 Next::NoWay => {
                     run.state = RunState::Blocked;
-                    if let Some(mut item) = doc.work_item(&card.id) {
+                    let live_card = if let Some(mut item) = doc.work_item(&card.id) {
                         item.outcome = Some(one_line(said, 2000));
                         item.updated_at = now;
                         doc.upsert_work_item(&item);
-                    }
-                    StepOutcome::NoWay
+                        item
+                    } else {
+                        card.clone()
+                    };
+                    let question = format!("{} ended without a pass or fail. Which is it?", step.step);
+                    let options = vec![
+                        AskOption { detail: "Go on".into(), ..AskOption::new(PASS) },
+                        AskOption { detail: "Send it back".into(), ..AskOption::new(FAIL) },
+                    ];
+                    let ask = Self::build_item_ask(
+                        orchestrator,
+                        &live_card,
+                        ItemAsk { question, options, context: Some(one_line(said, 300)), ..Default::default() },
+                        Some(AskKind::Decision),
+                        zeron_proto::orchestration::AskOrigin::Tool,
+                        now,
+                    );
+                    doc.upsert_ask(&ask);
+                    run.asks.insert(node.clone(), ask.id);
+                    StepOutcome::Asked { question: ask.question }
                 }
                 Next::Exhausted { key, max } => {
                     run.state = RunState::Blocked;
                     run.reason = Some(format!("Return limit reached ({key})"));
-                    if let Some(mut item) = doc.work_item(&card.id) {
+                    let live_card = if let Some(mut item) = doc.work_item(&card.id) {
                         item.outcome = Some(one_line(said, 2000));
                         item.updated_at = now;
                         doc.upsert_work_item(&item);
-                    }
-                    StepOutcome::Exhausted { max }
+                        item
+                    } else {
+                        card.clone()
+                    };
+                    let question = format!("{} sent it back {max} times, its limit. What now?", step.step);
+                    let options = vec![
+                        AskOption { detail: "One more return".into(), ..AskOption::new(ONCE_MORE) },
+                        AskOption { detail: "End the run here".into(), ..AskOption::new(STOP) },
+                    ];
+                    let ask = Self::build_item_ask(
+                        orchestrator,
+                        &live_card,
+                        ItemAsk { question, options, context: Some(one_line(said, 300)), ..Default::default() },
+                        Some(AskKind::Decision),
+                        zeron_proto::orchestration::AskOrigin::Tool,
+                        now,
+                    );
+                    doc.upsert_ask(&ask);
+                    run.asks.insert(node.clone(), ask.id);
+                    StepOutcome::Asked { question: ask.question }
                 }
                 Next::Go { to, counted } => {
-                    let claimed = Self::claim_go(run, &to, counted.as_deref(), now)?;
+                    // Validate target exists BEFORE mutating the finished step card
+                    // so a failure never leaves the card partially closed; then
+                    // commit the finished card's outcome BEFORE `claim_go` so any
+                    // gate ask built in `claim_go` sees this step's outcome.
+                    let target = run
+                        .flow
+                        .nodes
+                        .iter()
+                        .find(|n| n.id == to)
+                        .ok_or_else(|| failed("The flow's next step went missing"))?;
+                    if target.kind == NodeKind::Gate && run.cards.get(&to).and_then(|c| doc.work_item(c)).is_none() {
+                        return Err(failed("A gate's card went missing"));
+                    }
+                    if !matches!(target.kind, NodeKind::Finish | NodeKind::Gate) && !run.cards.contains_key(&to) {
+                        return Err(failed("A step's card went missing"));
+                    }
                     let note = if counted.is_some() { "It sent the work back" } else { "Its step is over" };
                     Self::with_card_in_doc(doc, &known, &card.id, now, |card_row, item| {
                         item.outcome = Some(one_line(said, 2000));
@@ -625,6 +697,7 @@ impl EngineRpc {
                             note: Some(note.to_owned()),
                         });
                     });
+                    let claimed = Self::claim_go(doc, orchestrator, run, &to, counted.as_deref(), now)?;
                     StepOutcome::Go { to, counted, claimed }
                 }
             };
@@ -636,37 +709,9 @@ impl EngineRpc {
             return Ok(());
         };
         match outcome {
-            StepOutcome::NoWay => {
-                let question = format!("{} ended without a pass or fail. Which is it?", step.step);
-                let options = vec![
-                    AskOption { detail: "Go on".into(), ..AskOption::new(PASS) },
-                    AskOption { detail: "Send it back".into(), ..AskOption::new(FAIL) },
-                ];
-                let ask = self.block_with_ask(orchestrator, card, &question, options, Some(one_line(said, 300)), AskKind::Decision, "Waiting on you: pass or fail?", now);
-                self.update_run_if(
-                    orchestrator,
-                    run_id,
-                    |r| r.at.as_deref() == Some(node.as_str()),
-                    |r| {
-                        r.asks.insert(node.clone(), ask);
-                    },
-                );
-            }
-            StepOutcome::Exhausted { max } => {
-                let question = format!("{} sent it back {max} times, its limit. What now?", step.step);
-                let options = vec![
-                    AskOption { detail: "One more return".into(), ..AskOption::new(ONCE_MORE) },
-                    AskOption { detail: "End the run here".into(), ..AskOption::new(STOP) },
-                ];
-                let ask = self.block_with_ask(orchestrator, card, &question, options, Some(one_line(said, 300)), AskKind::Decision, "Waiting on you: its return limit is reached", now);
-                self.update_run_if(
-                    orchestrator,
-                    run_id,
-                    |r| r.at.as_deref() == Some(node.as_str()),
-                    |r| {
-                        r.asks.insert(node.clone(), ask);
-                    },
-                );
+            StepOutcome::Asked { question } => {
+                self.orchestration().comms().say(CommKind::Ask, orchestrator, YOU, &question);
+                self.derive_cards(std::slice::from_ref(&card.id), Mover::Engine, now);
             }
             StepOutcome::Go { to, counted, claimed } => {
                 self.derive_cards(std::slice::from_ref(&card.id), Mover::Engine, now);
@@ -680,6 +725,7 @@ impl EngineRpc {
     /// An ask answered (`answerAsk`): on a flow card the run waits on, the
     /// answer leads it on. Whether it did.
     pub(crate) fn flow_on_answer(&self, ask: &zeron_proto::orchestration::Ask, picked: &str) -> bool {
+        let _flow = self.orchestration().lock_flow();
         let Some(card) = ask.item_id.as_deref().and_then(|id| self.orchestration().item(id)) else { return false };
         let Some(step) = card.flow.clone() else { return false };
         let Some(orchestrator) = card.orchestrator_id.clone() else { return false };
@@ -969,6 +1015,70 @@ mod tests {
         assert!(
             rpc.board_card(&run2_worker_card).and_then(|c| c.closed).is_some(),
             "finished step card must be closed atomically with the transition"
+        );
+
+        // Verify a Gate transition commits its Approval ask and `run.asks` link atomically
+        // with Worker's outcome in the context, and stopping prevents any further launch.
+        rpc.stop_flow(&orch_id).unwrap();
+        let gated_flow = Workflow {
+            version: 2,
+            name: "Gated".into(),
+            next_id: 5,
+            nodes: vec![
+                node("1", NodeKind::Entry, "Entry"),
+                node("2", NodeKind::Worker, "Worker"),
+                node("3", NodeKind::Gate, "Review Gate"),
+                node("4", NodeKind::Finish, "Finish"),
+            ],
+            edges: vec![
+                FlowEdge { from: "1".into(), to: "2".into(), condition: Condition::Always, max_retries: None },
+                FlowEdge { from: "2".into(), to: "3".into(), condition: Condition::Always, max_retries: None },
+                FlowEdge { from: "3".into(), to: "4".into(), condition: Condition::Pass, max_retries: None },
+                FlowEdge { from: "3".into(), to: "2".into(), condition: Condition::Fail, max_retries: Some(1) },
+            ],
+        };
+        core.workspace.write_orchestration(|doc| {
+            let mut row = doc.orchestrator(&orch_id).unwrap();
+            row.workflow = Some(gated_flow);
+            doc.upsert_orchestrator(&row);
+        });
+        let run3_id = rpc.start_flow(&orch_id, "Gated task").unwrap()["run"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let run3 = core.orchestration.orchestrator(&orch_id).unwrap().flow_run.unwrap();
+        assert_eq!(run3.id, run3_id);
+        let run3_worker_card = run3.cards["2"].clone();
+        let run3_worker_thread = run3.threads["2"].clone();
+        rpc.flow_on_report(&Report {
+            id: "rep-run3-done".into(),
+            orchestrator_id: orch_id.clone(),
+            from_chat: run3_worker_thread,
+            item_id: Some(run3_worker_card),
+            state: ReportState::Done,
+            summary: "Ready for human review".into(),
+            detail: String::new(),
+            links: Vec::new(),
+            progress: None,
+            at: Utc::now(),
+            result: None,
+        });
+        let run3_at_gate = core.orchestration.orchestrator(&orch_id).unwrap().flow_run.unwrap();
+        assert_eq!(run3_at_gate.state, RunState::Blocked);
+        assert_eq!(run3_at_gate.at.as_deref(), Some("3"));
+        let gate_ask_id = run3_at_gate.asks.get("3").expect("gate ask must be linked atomically");
+        let gate_ask = core
+            .orchestration
+            .state()
+            .asks
+            .into_iter()
+            .find(|a| &a.id == gate_ask_id)
+            .expect("gate ask must exist in orchestration state");
+        assert_eq!(gate_ask.kind, AskKind::Approval);
+        assert!(
+            gate_ask.context.as_deref().is_some_and(|c| c.contains("Ready for human review")),
+            "gate ask context must include just-finished step outcome, got: {:?}",
+            gate_ask.context
         );
 
         core.shutdown().await;

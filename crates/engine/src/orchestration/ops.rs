@@ -332,82 +332,103 @@ impl EngineRpc {
                 {
                     item.orchestrator_id = Some(Some(id.clone()));
                 }
-                let current = item.id.as_deref().and_then(|id| orch.item(id));
-                let created = current.is_none();
                 // Its column is worked out, never set. An agent's `state` is
                 // accepted and ignored; the person's (an older app's drag)
                 // is what they did, below.
                 let wanted = item.state.take().filter(|_| *who == Who::Person);
                 let by = if *who == Who::Person { Mover::You } else { Mover::Agent };
-                // What ends a card, and that it is kept for later, are chosen
-                // when it's made: after that they are the person's. (An agent
-                // that could change a card's finish line could close code
-                // work on its own word; one that could hold a started card
-                // could park it out of the engine's sight. Letting a held
-                // card go only puts it back under the engine's eye: allowed.)
-                let (finish, held) = match (created, who) {
-                    (true, _) => (None, None),
-                    (false, Who::Person) => (item.finish.take(), item.held.take()),
-                    (false, Who::Agent { .. }) => {
-                        let row = self.board_card(item.id.as_deref().unwrap_or_default());
-                        if item.finish.as_ref().is_some_and(|f| row.as_ref().is_none_or(|r| r.finish != *f)) {
-                            return Err(failed(
-                                "A card's finish line is chosen when the card is made: only the person changes it after. To end a card another way, close it with the reason (`item_close`).",
-                            ));
-                        }
-                        if item.held == Some(true) && row.as_ref().is_none_or(|r| !r.held) {
-                            return Err(failed(
-                                "`later: true` is for a new card: only the person holds a card after it's made. If nothing should happen on it now, ask the person or close it with the reason (`item_close`).",
-                            ));
-                        }
-                        item.finish = None;
-                        (None, item.held.take().filter(|held| !held))
-                    }
-                };
                 let threads_given = item.threads.is_some();
-                let id = orch
+                let known = self.known_change_requests();
+                let agent_turn_in_flight = matches!(
+                    who,
+                    Who::Agent { chat, role: ChatRole::Orchestrator { .. } }
+                        if self.sessions_ref().turn_in_flight(chat)
+                );
+                // Authorize ownership, validate finish/held rules, apply the
+                // item patch, apply board-card hold/finish/guest/checking
+                // updates, and commit any embedded ask inside ONE registry
+                // write so concurrent reassignment can never let a stale agent
+                // update clear another board's hold or raise an unauthorized ask.
+                let (id, created, current, ask_raised) = orch
                     .workspace()
-                    .write_orchestration(|doc| -> Result<String, RpcError> {
+                    .write_orchestration(|doc| -> Result<(String, bool, Option<zeron_proto::orchestration::WorkItem>, Option<(String, String, String)>), RpcError> {
                         authorize_upsert_in_doc(doc, who, &item)?;
-                        super::apply_item_patch(doc, item).map_err(RpcError::Failed)
+                        let current = item
+                            .id
+                            .as_deref()
+                            .filter(|id| !id.trim().is_empty())
+                            .and_then(|id| doc.work_item(id));
+                        let created = current.is_none();
+                        // What ends a card, and that it is kept for later, are chosen
+                        // when it's made: after that they are the person's. (An agent
+                        // that could change a card's finish line could close code
+                        // work on its own word; one that could hold a started card
+                        // could park it out of the engine's sight. Letting a held
+                        // card go only puts it back under the engine's eye: allowed.)
+                        let (finish, held) = match (created, who) {
+                            (true, _) => (None, None),
+                            (false, Who::Person) => (item.finish.take(), item.held.take()),
+                            (false, Who::Agent { .. }) => {
+                                let row = item.id.as_deref().and_then(|id| doc.board_card(id));
+                                if item.finish.as_ref().is_some_and(|f| row.as_ref().is_none_or(|r| r.finish != *f)) {
+                                    return Err(failed(
+                                        "A card's finish line is chosen when the card is made: only the person changes it after. To end a card another way, close it with the reason (`item_close`).",
+                                    ));
+                                }
+                                if item.held == Some(true) && row.as_ref().is_none_or(|r| !r.held) {
+                                    return Err(failed(
+                                        "`later: true` is for a new card: only the person holds a card after it's made. If nothing should happen on it now, ask the person or close it with the reason (`item_close`).",
+                                    ));
+                                }
+                                item.finish = None;
+                                (None, item.held.take().filter(|held| !held))
+                            }
+                        };
+                        let id = super::apply_item_patch(doc, item).map_err(RpcError::Failed)?;
+                        // A thread taken off the card is its guest no longer: put
+                        // back by its orchestrator or the person, it is the card's own.
+                        if !created && threads_given && doc.board_card(&id).is_some_and(|row| !row.guests.is_empty()) {
+                            Self::with_card_in_doc(doc, &known, &id, now, |row, item| {
+                                row.guests.retain(|g| item.threads.contains(g));
+                            });
+                        }
+                        if !created && (finish.is_some() || held.is_some()) {
+                            Self::with_card_in_doc(doc, &known, &id, now, |row, _| {
+                                if let Some(finish) = finish {
+                                    row.finish = finish;
+                                }
+                                if let Some(held) = held {
+                                    row.held = held;
+                                }
+                            });
+                        }
+                        // Made inside its orchestrator's turn: that turn is on it
+                        // until it ends.
+                        if created && agent_turn_in_flight {
+                            Self::with_card_in_doc(doc, &known, &id, now, |row, _| {
+                                row.checking = Some(Checking { since: now, why: CheckWhy::Created });
+                            });
+                        }
+                        let ask_raised = match (ask, who) {
+                            (Some(ask), Who::Agent { chat, .. }) => doc.work_item(&id).map(|card| {
+                                let row = Self::build_item_ask(chat, &card, ask, None, AskOrigin::Tool, now);
+                                doc.upsert_ask(&row);
+                                (row.id, chat.clone(), row.question)
+                            }),
+                            (Some(ask), Who::Person) => doc.work_item(&id).map(|card| {
+                                let from = card.orchestrator_id.clone().or(card.threads.first().cloned()).unwrap_or_default();
+                                let row = Self::build_item_ask(&from, &card, ask, None, AskOrigin::Tool, now);
+                                doc.upsert_ask(&row);
+                                (row.id, from, row.question)
+                            }),
+                            (None, _) => None,
+                        };
+                        Ok((id, created, current, ask_raised))
                     })?;
-                // A thread taken off the card is its guest no longer: put
-                // back by its orchestrator or the person, it is the card's own.
-                if !created && threads_given && self.board_card(&id).is_some_and(|row| !row.guests.is_empty()) {
-                    self.with_card(&id, now, |row, item| row.guests.retain(|g| item.threads.contains(g)));
-                }
-                if !created && (finish.is_some() || held.is_some()) {
-                    self.with_card(&id, now, |row, _| {
-                        if let Some(finish) = finish {
-                            row.finish = finish;
-                        }
-                        if let Some(held) = held {
-                            row.held = held;
-                        }
-                    });
-                }
-                // Made inside its orchestrator's turn: that turn is on it
-                // until it ends.
-                if created
-                    && let Who::Agent { chat, role: ChatRole::Orchestrator { .. } } = who
-                    && self.sessions_ref().turn_in_flight(chat)
-                {
-                    self.with_card(&id, now, |row, _| row.checking = Some(Checking { since: now, why: CheckWhy::Created }));
-                }
-                // Its question, raised in the same step.
-                let ask_id = match (ask, who) {
-                    (Some(ask), Who::Agent { chat, .. }) => {
-                        if ask.question.trim().is_empty() {
-                            return Err(RpcError::BadParams("The ask needs a question".into()));
-                        }
-                        orch.item(&id).map(|card| self.raise_item_ask(chat, &card, ask, AskOrigin::Tool, now))
-                    }
-                    (Some(ask), Who::Person) => orch.item(&id).map(|card| {
-                        let from = card.orchestrator_id.clone().or(card.threads.first().cloned()).unwrap_or_default();
-                        self.raise_item_ask(&from, &card, ask, AskOrigin::Tool, now)
-                    }),
-                    (None, _) => None,
-                };
+                let ask_id = ask_raised.map(|(ask_id, from, question)| {
+                    orch.comms().say(CommKind::Ask, &from, YOU, &question);
+                    ask_id
+                });
                 let reply = |extra: Value| match (&ask_id, extra) {
                     (Some(ask_id), Value::Object(mut map)) => {
                         map.insert("askId".into(), json!(ask_id));

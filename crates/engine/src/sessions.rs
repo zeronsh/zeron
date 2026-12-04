@@ -433,6 +433,16 @@ pub struct SessionsEngine {
     inner: Arc<Inner>,
 }
 
+/// Synchronous admission gate carried into [`SessionsEngine::dispatch_if`] so
+/// queue releases can recheck disable epochs and hold generations right at the
+/// synchronous point where the session accepts the prompt (`while_update_clear`
+/// on a retained runtime, or inserting into `runs` on a fresh run), preserving
+/// the global lock order (`queue_gate` -> `update_lock` / `runs`).
+pub(crate) struct DispatchAdmit {
+    pub(crate) check: Box<dyn Fn() -> bool + Send + Sync>,
+    pub(crate) accept: Box<dyn Fn(&mut dyn FnMut() -> bool) -> bool + Send + Sync>,
+}
+
 impl SessionsEngine {
     pub fn new(
         device_id: String,
@@ -1189,8 +1199,10 @@ impl SessionsEngine {
             0,
             None,
             true,
+            None,
         )
         .await
+        .map(|opt| opt.unwrap_or_default())
     }
 
     pub(crate) fn take_voice_bridge(
@@ -1221,6 +1233,32 @@ impl SessionsEngine {
             .await
     }
 
+    /// Like [`Self::dispatch`], carrying `admit` through async dispatch
+    /// preparation to the synchronous point that accepts the prompt. Returns
+    /// `Ok(None)` when `admit` rejects the send without mutating the queue or
+    /// starting/steering the session.
+    pub(crate) async fn dispatch_if(
+        &self,
+        chat_id: &str,
+        harness_id: HarnessId,
+        request: RunRequest,
+        message_id: Option<String>,
+        admit: DispatchAdmit,
+    ) -> Result<Option<String>, EngineError> {
+        self.dispatch_inner(
+            chat_id,
+            harness_id,
+            request,
+            message_id,
+            false,
+            0,
+            None,
+            false,
+            Some(admit),
+        )
+        .await
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn dispatch_with<'a>(
         &'a self,
@@ -1232,16 +1270,21 @@ impl SessionsEngine {
         spawn_attempt: u8,
         stops_seen: Option<u64>,
     ) -> futures::future::BoxFuture<'a, Result<String, EngineError>> {
-        Box::pin(self.dispatch_inner(
-            chat_id,
-            harness_id,
-            request,
-            message_id,
-            startup_retry,
-            spawn_attempt,
-            stops_seen,
-            false,
-        ))
+        Box::pin(async move {
+            self.dispatch_inner(
+                chat_id,
+                harness_id,
+                request,
+                message_id,
+                startup_retry,
+                spawn_attempt,
+                stops_seen,
+                false,
+                None,
+            )
+            .await
+            .map(|opt| opt.unwrap_or_default())
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1255,7 +1298,8 @@ impl SessionsEngine {
         spawn_attempt: u8,
         stops_seen: Option<u64>,
         idle: bool,
-    ) -> Result<String, EngineError> {
+        admit: Option<DispatchAdmit>,
+    ) -> Result<Option<String>, EngineError> {
         let scratch_root = self
             .inner
             .scratch_root
@@ -1272,8 +1316,9 @@ impl SessionsEngine {
         {
             self.inner.drop_revival(chat_id, id);
             tracing::info!(chat = %chat_id, "auto-resume skipped: the chat moved on");
-            return Ok(String::new());
+            return Ok(Some(String::new()));
         }
+        let mut already_admitted = false;
         request.mcp = None;
         request.extra_mcp.clear();
         request.system_instructions = None;
@@ -1321,7 +1366,7 @@ impl SessionsEngine {
         {
             if idle {
                 return if route == Some(false) && harness_id == HarnessId::Codex {
-                    Ok(run_id)
+                    Ok(Some(run_id))
                 } else {
                     Err(EngineError::Other("incompatible live runtime".into()))
                 };
@@ -1362,20 +1407,53 @@ impl SessionsEngine {
                     config: reconfigure.then(|| Box::new(request.clone())),
                 };
                 if let Ok(permit) = steer_tx.reserve().await {
-                    self.inner
-                        .registry
-                        .while_update_clear(harness_id, || {
-                            let mut pending = lock(&ledger);
-                            pending.push_back(RoutedSteer {
-                                prompt: request.prompt.clone(),
-                                message_id: user_id.clone(),
-                                fork_history: bootstrap.is_some(),
-                                after_stop: retiring.load(std::sync::atomic::Ordering::Acquire),
-                                request: Some(Box::new(request.clone())),
+                    if let Some(admit) = admit.as_ref() {
+                        let mut permit = Some(permit);
+                        let mut message = Some(message);
+                        let mut update_blocked = false;
+                        let mut commit = || -> bool {
+                            let sent = self.inner.registry.while_update_clear(harness_id, || {
+                                let mut pending = lock(&ledger);
+                                pending.push_back(RoutedSteer {
+                                    prompt: request.prompt.clone(),
+                                    message_id: user_id.clone(),
+                                    fork_history: bootstrap.is_some(),
+                                    after_stop: retiring.load(std::sync::atomic::Ordering::Acquire),
+                                    request: Some(Box::new(request.clone())),
+                                });
+                                permit.take().unwrap().send(message.take().unwrap());
                             });
-                            permit.send(message);
-                        })
-                        .is_some()
+                            if sent.is_none() {
+                                update_blocked = true;
+                                false
+                            } else {
+                                true
+                            }
+                        };
+                        if (admit.accept)(&mut commit) {
+                            already_admitted = true;
+                            true
+                        } else if !update_blocked {
+                            return Ok(None);
+                        } else {
+                            false
+                        }
+                    } else {
+                        self.inner
+                            .registry
+                            .while_update_clear(harness_id, || {
+                                let mut pending = lock(&ledger);
+                                pending.push_back(RoutedSteer {
+                                    prompt: request.prompt.clone(),
+                                    message_id: user_id.clone(),
+                                    fork_history: bootstrap.is_some(),
+                                    after_stop: retiring.load(std::sync::atomic::Ordering::Acquire),
+                                    request: Some(Box::new(request.clone())),
+                                });
+                                permit.send(message);
+                            })
+                            .is_some()
+                    }
                 } else {
                     false
                 }
@@ -1401,7 +1479,7 @@ impl SessionsEngine {
                     }
                     self.set_status(chat_id, SessionStatus::Working, false);
                     self.inner.note_message(chat_id, &request.prompt);
-                    return Ok(run_id);
+                    return Ok(Some(run_id));
                 }
                 let reclaimed = {
                     let mut ledger = lock(&ledger);
@@ -1411,9 +1489,12 @@ impl SessionsEngine {
                 };
                 if !reclaimed {
                     self.inner.note_message(chat_id, &request.prompt);
-                    return Ok(run_id);
+                    return Ok(Some(run_id));
                 }
                 message_id = Some(user_id);
+            }
+            if !already_admitted && admit.as_ref().is_some_and(|a| !(a.check)()) {
+                return Ok(None);
             }
             if !same_runtime {
                 tracing::info!(
@@ -1430,7 +1511,10 @@ impl SessionsEngine {
                 .is_some_and(|ids| ids.remove(id))
         {
             tracing::info!(chat = %chat_id, "message cancelled by a later Stop: not dispatched");
-            return Ok(String::new());
+            return Ok(Some(String::new()));
+        }
+        if !already_admitted && admit.as_ref().is_some_and(|a| !(a.check)()) {
+            return Ok(None);
         }
         tracing::debug!(target: "first_word", chat = %chat_id, "dispatch: fresh run");
         let harness = self.inner.registry.resolve(harness_id)?;
@@ -1446,7 +1530,8 @@ impl SessionsEngine {
         if !idle && revival.is_none() && !startup_retry && spawn_attempt == 0 {
             self.inner.journal.clear_resume_attempts(chat_id);
         }
-        if !idle {
+        let defer_user_write = !idle && admit.is_some() && !already_admitted;
+        if !idle && !defer_user_write && !already_admitted {
             self.inner
                 .note_provider_switch(chat_id, harness_id, &handle, Some(&user_id));
             handle.write_user_message(&user_id, &request.prompt, now_ms())?;
@@ -1543,71 +1628,109 @@ impl SessionsEngine {
                 .rev()
                 .find(|entry| entry.role == MessageRole::User)
                 .is_some_and(|entry| entry.id != user_id);
-        let mut runs = lock(&self.inner.runs);
-        let stops = self.inner.user_stop_count(chat_id);
-        let moved_on = superseded || (revival.is_some() && runs.contains_key(chat_id));
-        let stopped = stops_seen.is_some_and(|seen| seen != stops);
-        let shutting_down = stops_seen.is_some()
-            && self
-                .inner
-                .shutting_down
-                .load(std::sync::atomic::Ordering::Acquire);
-        let deleted = self.inner.workspace().is_some_and(|ws| ws.chat_deleted(chat_id));
-        if deleted {
-            drop(runs);
-            tracing::info!(chat = %chat_id, "run not started: the chat was deleted");
-            return Ok(String::new());
+        let mut run_handle = Some(RunHandle {
+            voice: (harness_id == HarnessId::Codex).then_some(voice_handle),
+            voice_active: voice_active.clone(),
+            run_id: run_id.clone(),
+            steerable: harness.supports_steering(),
+            runtime_config: RuntimeConfig::new(harness_id, &request, harness.clone()),
+            steer_tx,
+            interrupt_token,
+            stops_turn_in_place: harness.supports_steering() && harness.stops_turn_in_place(),
+            steer_stops_tool: harness.supports_steering()
+                && harness.stops_turn_in_place()
+                && harness.steer_stops_tool(),
+            open_tools: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            redeliver_on_stop: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            redeliver: Arc::new(Mutex::new(Vec::new())),
+            turn: turn.clone(),
+            started: started.clone(),
+            cancel: cancel_tx,
+            engine_tx,
+            pending_inputs,
+            routed_steers: Arc::new(Mutex::new(std::collections::VecDeque::new())),
+            fork_history_sent: fork_history_sent.clone(),
+            retiring: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            shutdown_cut: std::sync::atomic::AtomicBool::new(false),
+            credential,
+            binary,
+            side_chats_only,
+            code_mode,
+            zeron_mcp_only,
+            delegation,
+            extra_mcp_key: self.inner.expected_extra_mcp_key(harness_id, &request),
+            tools_mode: self.inner.zeron_tools_mode(harness_id, &request),
+        });
+        enum FreshBail {
+            Deleted,
+            MovedOn,
+            Abandon { stopped: bool, shutting_down: bool },
         }
-        if moved_on || stopped || shutting_down {
-            drop(runs);
-            if moved_on {
-                tracing::info!(chat = %chat_id, "auto-resume skipped: the chat moved on");
-            } else {
-                tracing::info!(chat = %chat_id, stopped, "start retry abandoned");
-                self.inner.abandon_retry(chat_id, shutting_down && !stopped);
+        let mut fresh_bail: Option<FreshBail> = None;
+        let mut stops = 0u64;
+        let mut commit_fresh = || -> bool {
+            let mut runs = lock(&self.inner.runs);
+            stops = self.inner.user_stop_count(chat_id);
+            let moved_on = superseded || (revival.is_some() && runs.contains_key(chat_id));
+            let stopped = stops_seen.is_some_and(|seen| seen != stops);
+            let shutting_down = stops_seen.is_some()
+                && self
+                    .inner
+                    .shutting_down
+                    .load(std::sync::atomic::Ordering::Acquire);
+            let deleted = self.inner.workspace().is_some_and(|ws| ws.chat_deleted(chat_id));
+            if deleted {
+                fresh_bail = Some(FreshBail::Deleted);
+                return false;
             }
-            return Ok(String::new());
+            if moved_on {
+                fresh_bail = Some(FreshBail::MovedOn);
+                return false;
+            }
+            if stopped || shutting_down {
+                fresh_bail = Some(FreshBail::Abandon { stopped, shutting_down });
+                return false;
+            }
+            if !idle {
+                self.inner.journal.clear_user_stop(chat_id);
+            }
+            runs.insert(chat_id.to_string(), run_handle.take().unwrap());
+            true
+        };
+        let committed = if let Some(admit) = admit.as_ref().filter(|_| !already_admitted) {
+            (admit.accept)(&mut commit_fresh)
+        } else {
+            commit_fresh()
+        };
+        if !committed {
+            return match fresh_bail {
+                Some(FreshBail::Deleted) => {
+                    tracing::info!(chat = %chat_id, "run not started: the chat was deleted");
+                    Ok(Some(String::new()))
+                }
+                Some(FreshBail::MovedOn) => {
+                    tracing::info!(chat = %chat_id, "auto-resume skipped: the chat moved on");
+                    Ok(Some(String::new()))
+                }
+                Some(FreshBail::Abandon { stopped, shutting_down }) => {
+                    tracing::info!(chat = %chat_id, stopped, "start retry abandoned");
+                    self.inner.abandon_retry(chat_id, shutting_down && !stopped);
+                    Ok(Some(String::new()))
+                }
+                None => Ok(None),
+            };
         }
-        if !idle {
-            self.inner.journal.clear_user_stop(chat_id);
+        if defer_user_write {
+            self.inner
+                .note_provider_switch(chat_id, harness_id, &handle, Some(&user_id));
+            if let Err(err) = handle.write_user_message(&user_id, &request.prompt, now_ms()) {
+                let mut runs = lock(&self.inner.runs);
+                if runs.get(chat_id).is_some_and(|h| h.run_id == run_id) {
+                    runs.remove(chat_id);
+                }
+                return Err(err.into());
+            }
         }
-        runs.insert(
-            chat_id.to_string(),
-            RunHandle {
-                voice: (harness_id == HarnessId::Codex).then_some(voice_handle),
-                voice_active: voice_active.clone(),
-                run_id: run_id.clone(),
-                steerable: harness.supports_steering(),
-                runtime_config: RuntimeConfig::new(harness_id, &request, harness.clone()),
-                steer_tx,
-                interrupt_token,
-                stops_turn_in_place: harness.supports_steering() && harness.stops_turn_in_place(),
-                steer_stops_tool: harness.supports_steering()
-                    && harness.stops_turn_in_place()
-                    && harness.steer_stops_tool(),
-                open_tools: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-                redeliver_on_stop: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-                redeliver: Arc::new(Mutex::new(Vec::new())),
-                turn: turn.clone(),
-                started: started.clone(),
-                cancel: cancel_tx,
-                engine_tx,
-                pending_inputs,
-                routed_steers: Arc::new(Mutex::new(std::collections::VecDeque::new())),
-                fork_history_sent: fork_history_sent.clone(),
-                retiring: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-                shutdown_cut: std::sync::atomic::AtomicBool::new(false),
-                credential,
-                binary,
-                side_chats_only,
-                code_mode,
-                zeron_mcp_only,
-                delegation,
-                extra_mcp_key: self.inner.expected_extra_mcp_key(harness_id, &request),
-                tools_mode: self.inner.zeron_tools_mode(harness_id, &request),
-            },
-        );
-        drop(runs);
         self.set_status(
             chat_id,
             if idle {
@@ -1662,7 +1785,7 @@ impl SessionsEngine {
             zeron_mcp_only,
             title,
         ));
-        Ok(run_id)
+        Ok(Some(run_id))
     }
 
     async fn credential_changed(

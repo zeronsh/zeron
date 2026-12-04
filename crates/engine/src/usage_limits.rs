@@ -309,7 +309,8 @@ impl EngineRpc {
                     },
                     None,
                 );
-                if limit.waiting()
+                if !self.resumes().is_shutting_down()
+                    && limit.waiting()
                     && self.on_limit_policy(chat).switch_account
                     && let Some(to) = self.limit_switch(chat, &limit).await
                 {
@@ -332,7 +333,11 @@ impl EngineRpc {
                     && row.running_subagents == 0;
                 let key = boundary(row);
                 let retry_due = entry.hold_until.is_some_and(|h| h <= now);
-                if at_boundary && due_at(&limit) <= now && (entry.boundary.as_ref() != Some(&key) || retry_due) {
+                if !self.resumes().is_shutting_down()
+                    && at_boundary
+                    && due_at(&limit) <= now
+                    && (entry.boundary.as_ref() != Some(&key) || retry_due)
+                {
                     entry.boundary = Some(key);
                     entry.hold_until = None;
                     if self.switch_back_after_reset(chat, &limit).await {
@@ -413,11 +418,15 @@ impl EngineRpc {
             .collect();
         firing.sort();
         let mut resumed = Vec::new();
+        let cancel = self.resumes().cancelled();
         // A chat a restart resume just sent its "[Resumed]" (its cut-off turn,
         // its wait, its subagents, a cut-off send) is left a moment: that
         // turn clears its limit as it starts, and one message is enough.
         let just_resumed = self.resumes().resumed_since(now, TimeDelta::seconds(crate::restart_resume::RESUMED_GRACE_SECS));
         for (_, chat) in firing {
+            if self.resumes().is_shutting_down() {
+                break;
+            }
             let Some(limit) = rows
                 .iter()
                 .find(|r| r.chat_id == chat)
@@ -458,7 +467,13 @@ impl EngineRpc {
             // on this chat, and atomically verify the live row is still idle,
             // waiting on the exact limit generation (`since`), not archived,
             // and neither paused nor queue-held at admission time.
-            let _admission = self.doc_host_ref().lock_command_admission(&chat).await.ok();
+            let _admission = tokio::select! {
+                _ = cancel.cancelled() => break,
+                guard = self.doc_host_ref().lock_command_admission(&chat) => guard.ok(),
+            };
+            if self.resumes().is_shutting_down() {
+                break;
+            }
             let role = orch.map_or(ChatRole::Plain, |o| o.role_of(&chat));
             let gone = self.workspace_host().chat(&chat).ok().flatten().is_none_or(|c| c.archived);
             if gone || matches!(role, ChatRole::BrainDump { .. }) {
@@ -499,7 +514,8 @@ impl EngineRpc {
             let admitted = self.doc_host_ref().with_unheld_queue(
                 &chat,
                 || {
-                    !is_card_paused_live()
+                    !self.resumes().is_shutting_down()
+                        && !is_card_paused_live()
                         && self.sessions_ref().check_limit_waiting(&chat, since)
                             == crate::sessions::LimitDispatchCheck::StillWaiting
                 },
@@ -560,12 +576,13 @@ fn signature(rows: &[Session]) -> Vec<(String, SessionLimit, Boundary)> {
 
 /// The task: re-arm the marked limits, then a pass whenever a limited row
 /// changes or the next reset or resume falls due.
-pub(crate) fn start(resumes: Resumes) {
+pub(crate) fn start(resumes: Resumes) -> Option<tokio::task::JoinHandle<()>> {
     // (Tests drive the passes themselves, at the times they choose.)
     if cfg!(test) {
-        return;
+        return None;
     }
-    tokio::spawn(async move {
+    let cancel = resumes.cancelled();
+    Some(tokio::spawn(async move {
         let Some(rpc) = resumes.rpc() else { return };
         let mut sessions_rx = rpc.sessions_ref().watch_sessions();
         let mut book = LimitBook::default();
@@ -573,15 +590,22 @@ pub(crate) fn start(resumes: Resumes) {
         drop(rpc);
         let mut seen = signature(&sessions_rx.borrow_and_update());
         loop {
+            if resumes.is_shutting_down() {
+                return;
+            }
             let Some(rpc) = resumes.rpc() else { break };
             let now = Utc::now();
             rpc.limits_pass(&mut book, now).await;
+            if resumes.is_shutting_down() {
+                return;
+            }
             let wake = book.next_wake(&rpc.sessions_ref().limited_rows(), now);
             drop(rpc);
             let sleep = tokio::time::sleep((wake - now).to_std().unwrap_or_default());
             tokio::pin!(sleep);
             loop {
                 tokio::select! {
+                    _ = cancel.cancelled() => return,
                     _ = &mut sleep => break,
                     changed = sessions_rx.changed() => {
                         if changed.is_err() {
@@ -596,7 +620,7 @@ pub(crate) fn start(resumes: Resumes) {
                 }
             }
         }
-    });
+    }))
 }
 
 #[cfg(test)]

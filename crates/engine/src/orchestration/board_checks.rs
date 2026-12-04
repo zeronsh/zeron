@@ -248,23 +248,22 @@ impl EngineRpc {
         }
     }
 
-    /// Raise `ask` on `card` from `from` (its asker: the answer goes there).
-    /// Its id.
-    pub(crate) fn raise_item_ask(
-        &self,
+    /// Construct an open [`Ask`] row for `card` without writing it yet.
+    pub(crate) fn build_item_ask(
         from: &str,
         card: &WorkItem,
         ask: ItemAsk,
+        kind: Option<AskKind>,
         origin: AskOrigin,
         now: DateTime<Utc>,
-    ) -> String {
-        let orch = self.orchestration();
-        let row = Ask {
+    ) -> Ask {
+        let default_kind = if ask.options.is_empty() { AskKind::Question } else { AskKind::Decision };
+        Ask {
             id: uuid::Uuid::new_v4().simple().to_string(),
             from_chat: from.to_owned(),
             orchestrator_id: card.orchestrator_id.clone(),
             item_id: Some(card.id.clone()),
-            kind: if ask.options.is_empty() { AskKind::Question } else { AskKind::Decision },
+            kind: kind.unwrap_or(default_kind),
             question: ask.question.trim().to_owned(),
             options: ask.options.into_iter().filter(|o| !o.label.trim().is_empty()).collect(),
             urgent: ask.urgent,
@@ -285,50 +284,69 @@ impl EngineRpc {
             links: Vec::new(),
             context: ask.context.filter(|c| !c.trim().is_empty()),
             deferred_until: None,
-        };
-        orch.workspace().write_orchestration(|doc| doc.upsert_ask(&row));
-        orch.comms().say(CommKind::Ask, from, YOU, &row.question);
-        row.id
-    }
-
-    /// Whether card `id` has an open ask (on it, or from one of its threads
-    /// on no other card).
-    pub(crate) fn card_has_open_ask(&self, id: &str) -> bool {
-        let state = self.orchestration().state();
-        let threads = state.items.iter().find(|i| i.id == id).map(|i| i.threads.clone()).unwrap_or_default();
-        state.asks.iter().any(|a| {
-            a.state == AskState::Open
-                && (a.item_id.as_deref() == Some(id) || (a.item_id.is_none() && threads.contains(&a.from_chat)))
-        })
+        }
     }
 
     /// The person pauses card `id`: its threads stopped (the stop button's
     /// command) and their queues held; it waits in Planned, "Paused by you".
     pub(crate) fn pause_item(&self, id: &str, now: DateTime<Utc>) -> Result<Value, RpcError> {
         let orch = self.orchestration();
-        let card = orch.item(id).filter(|c| !c.removed).ok_or_else(|| RpcError::Failed(format!("No board item {id}")))?;
-        if card.paused() {
-            return Ok(json!({ "id": id }));
+        let initial = orch
+            .item(id)
+            .filter(|c| !c.removed)
+            .ok_or_else(|| RpcError::Failed(format!("No board item {id}")))?;
+        let mut locked_threads = initial.threads.clone();
+        enum PauseAttempt {
+            AlreadyPaused,
+            Paused(WorkItem),
         }
-        if self.board_card(id).is_some_and(|c| c.closed.is_some()) {
-            return Err(RpcError::Failed("That card is done: reopen it first".into()));
+        enum PauseRetry {
+            ThreadsChanged(Vec<String>),
+            Err(RpcError),
         }
-        // Hold the card's queues under `queue_gate` ACROSS committing
-        // `paused_at` so usage-limit continuation admission (`with_unheld_queue`)
-        // cannot observe the card unpaused and enqueue after `paused_at` lands.
-        self.doc_host_ref().hold_queues_during(&card.threads, || {
-            self.with_card(id, now, |row, item| {
-                item.paused_at = Some(now);
-                item.waiting = None;
-                // (Paused, nothing is checked or on its way.)
-                row.stall = None;
-                row.checking = None;
-                row.work_at = row.work_at.filter(|sent| *sent < now);
+        let known = self.known_change_requests();
+        // Acquire sorted `queue_gate`s for the card's threads, verify inside the
+        // registry write that no new thread joined the card (retrying with the
+        // updated set if one did), commit `paused_at`, and hold every locked
+        // queue before releasing the gates.
+        let card = loop {
+            let result = self.doc_host_ref().hold_queues_during_checked(&locked_threads, || {
+                orch.workspace().write_orchestration(|doc| {
+                    let Some(item) = doc.work_item(id).filter(|c| !c.removed) else {
+                        return Err(PauseRetry::Err(RpcError::Failed(format!("No board item {id}"))));
+                    };
+                    if item.paused() {
+                        return Ok(PauseAttempt::AlreadyPaused);
+                    }
+                    if doc.board_card(id).is_some_and(|c| c.closed.is_some()) {
+                        return Err(PauseRetry::Err(RpcError::Failed(
+                            "That card is done: reopen it first".into(),
+                        )));
+                    }
+                    if item.threads.iter().any(|t| !locked_threads.contains(t)) {
+                        return Err(PauseRetry::ThreadsChanged(item.threads.clone()));
+                    }
+                    let mut paused_item = item.clone();
+                    Self::with_card_in_doc(doc, &known, id, now, |row, item| {
+                        item.paused_at = Some(now);
+                        item.waiting = None;
+                        // (Paused, nothing is checked or on its way.)
+                        row.stall = None;
+                        row.checking = None;
+                        row.work_at = row.work_at.filter(|sent| *sent < now);
+                        paused_item = item.clone();
+                    });
+                    Ok(PauseAttempt::Paused(paused_item))
+                })
             });
-        });
-        let latest_threads = orch.item(id).map(|c| c.threads).unwrap_or(card.threads.clone());
-        for t in &latest_threads {
-            self.doc_host_ref().hold_queue(t);
+            match result {
+                Ok(PauseAttempt::AlreadyPaused) => return Ok(json!({ "id": id })),
+                Ok(PauseAttempt::Paused(card)) => break card,
+                Err(PauseRetry::ThreadsChanged(next_threads)) => locked_threads = next_threads,
+                Err(PauseRetry::Err(err)) => return Err(err),
+            }
+        };
+        for t in &card.threads {
             // The stop button's command (a no-op on a thread at rest).
             if let Err(error) = self.doc_host_ref().queue_command(t, zeron_doc::SessionCommandPayload::Interrupt {}) {
                 tracing::warn!(%error, thread = %t, "board: a paused card's thread wasn't stopped");
@@ -367,29 +385,77 @@ impl EngineRpc {
 
     async fn resume_card(&self, id: &str, carry_on: bool, reopened: bool, now: DateTime<Utc>) -> Result<Value, RpcError> {
         let orch = self.orchestration();
-        let card = orch.item(id).filter(|c| !c.removed).ok_or_else(|| RpcError::Failed(format!("No board item {id}")))?;
+        let initial = orch
+            .item(id)
+            .filter(|c| !c.removed)
+            .ok_or_else(|| RpcError::Failed(format!("No board item {id}")))?;
+        let mut locked_threads = initial.threads.clone();
+        enum ResumeRetry {
+            ThreadsChanged(Vec<String>),
+            Err(RpcError),
+        }
+        let known = self.known_change_requests();
+        // Clear `paused_at` and capture each locally hosted thread's `hold_gen`
+        // under their sorted `queue_gate` mutexes so a later `Pause` bumps
+        // `hold_gen` strictly past our captured values and supersedes this Resume.
+        let (card, hold_gens) = loop {
+            let result = self.doc_host_ref().capture_hold_gens_during(&locked_threads, || {
+                orch.workspace().write_orchestration(|doc| {
+                    let Some(item) = doc.work_item(id).filter(|c| !c.removed) else {
+                        return Err(ResumeRetry::Err(RpcError::Failed(format!("No board item {id}"))));
+                    };
+                    if item.threads.iter().any(|t| !locked_threads.contains(t)) {
+                        return Err(ResumeRetry::ThreadsChanged(item.threads.clone()));
+                    }
+                    let mut resumed_item = item.clone();
+                    Self::with_card_in_doc(doc, &known, id, now, |row, item| {
+                        item.paused_at = None;
+                        row.held = false;
+                        resumed_item = item.clone();
+                    });
+                    Ok(resumed_item)
+                })
+            });
+            match result {
+                Ok(ok) => break ok,
+                Err(ResumeRetry::ThreadsChanged(next_threads)) => locked_threads = next_threads,
+                Err(ResumeRetry::Err(err)) => return Err(err),
+            }
+        };
         let live: Vec<String> = card
             .threads
             .iter()
             .filter(|t| self.workspace_host().chat(t).ok().flatten().is_some_and(|c| !c.archived))
             .cloned()
             .collect();
-        self.with_card(id, now, |row, item| {
-            item.paused_at = None;
-            row.held = false;
-        });
         let said = if reopened { "Reopened and started" } else { "Resumed" };
         orch.comms().say(CommKind::Message, YOU, card.orchestrator_id.as_deref().unwrap_or(YOU), &format!("{said}: {}", one_line(&card.title, 80)));
         tracing::info!(card = %id, title = %card.title, carry_on, threads = ?card.threads, "board: the person resumed a paused card");
-        // Its threads' held messages go now, wherever it was taken (a held
-        // queue under a card no longer paused would wait for nothing).
+        // Its threads' held messages go now, bound to the hold_gen captured when
+        // this Resume cleared the pause so an earlier Resume can never release
+        // a later Pause's held queue.
         let mut released = std::collections::HashSet::new();
+        let mut superseded = std::collections::HashSet::new();
         for t in &live {
-            match self.doc_host_ref().release_queue(t).await {
+            let expected_gen = hold_gens.get(t).copied();
+            let orch_check = orch.clone();
+            let card_id = id.to_owned();
+            match self
+                .doc_host_ref()
+                .release_queue_for_hold_gen(t, expected_gen, move || {
+                    orch_check.item(&card_id).is_some_and(|c| !c.removed && !c.paused())
+                })
+                .await
+            {
                 Ok(Some(n)) if n > 0 => {
                     released.insert(t.clone());
                 }
-                Ok(_) => {}
+                Ok(Some(_)) => {}
+                Ok(None) => {
+                    if self.doc_host_ref().is_host(t) {
+                        superseded.insert(t.clone());
+                    }
+                }
                 Err(error) => tracing::warn!(%error, thread = %t, "board: a resumed card's held messages weren't sent"),
             }
         }
@@ -403,8 +469,12 @@ impl EngineRpc {
             self.derive_cards(&[id.to_owned()], Mover::You, now);
             return started;
         }
-        // Each thread carries on (its held messages, else told to).
+        // Each thread carries on (its held messages, else told to), skipping
+        // any thread superseded by a later Pause.
         for t in &live {
+            if superseded.contains(t) {
+                continue;
+            }
             if released.contains(t) {
                 self.work_sent(t, now);
             } else {
@@ -413,7 +483,32 @@ impl EngineRpc {
                 } else {
                     format!("[Resumed] The person resumed \"{}\": carry on where you stopped.", one_line(&card.title, 80))
                 };
-                super::ops::deliver(self, t, &text, None, super::ops::When::Next, Some(zeron_doc::Injected::resumed(&card.id)))?;
+                if self.doc_host_ref().is_host(t) {
+                    let expected_gen = hold_gens.get(t).copied();
+                    let admitted = self
+                        .doc_host_ref()
+                        .with_unheld_queue_for_hold_gen(
+                            t,
+                            expected_gen,
+                            || orch.item(id).is_some_and(|c| !c.removed && !c.paused()),
+                            || {
+                                super::ops::deliver(
+                                    self,
+                                    t,
+                                    &text,
+                                    None,
+                                    super::ops::When::Next,
+                                    Some(zeron_doc::Injected::resumed(&card.id)),
+                                )
+                            },
+                        )
+                        .map_err(|e| RpcError::Failed(e.to_string()))?;
+                    if let Some(res) = admitted {
+                        res?;
+                    }
+                } else if orch.item(id).is_some_and(|c| !c.removed && !c.paused()) {
+                    super::ops::deliver(self, t, &text, None, super::ops::When::Next, Some(zeron_doc::Injected::resumed(&card.id)))?;
+                }
             }
         }
         self.derive_cards(&[id.to_owned()], Mover::You, now);

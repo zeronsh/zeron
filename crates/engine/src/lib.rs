@@ -726,6 +726,7 @@ impl EngineCore {
             .take();
         self.plugins.shutdown();
         self.orchestration.shutdown().await;
+        self.resumes.shutdown().await;
         self.mcp_servers.shutdown();
         self.previews.shutdown().await;
         self.harness_updates.shutdown().await;

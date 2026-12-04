@@ -132,12 +132,19 @@ impl EngineRpc {
         let now: HashMap<String, Session> =
             self.sessions_ref().watch_sessions().borrow().iter().map(|s| (s.chat_id.clone(), s.clone())).collect();
         let mut resumed = Vec::new();
+        let cancel = self.resumes().cancelled();
         for r in to_resume(&before, &waits, &subagents, &now, &self.orchestration_view(), &chats, Utc::now()) {
+            if self.resumes().is_shutting_down() {
+                break;
+            }
             // Serialize eligibility recheck + insertion against both command
             // draining (`command_drain_lock`) and user prompt enqueue
             // (`enqueue_gate` inside `deliver_if_idle`) so a manually restarted
             // chat never receives a redundant engine continuation.
-            let _admission = self.doc_host_ref().lock_command_admission(&r.chat).await.ok();
+            let _admission = tokio::select! {
+                _ = cancel.cancelled() => break,
+                guard = self.doc_host_ref().lock_command_admission(&r.chat) => guard.ok(),
+            };
             let text = match &r.subagents {
                 Some(subs) => zeron_proto::orchestration::prompt_text::resumed_after_restart_subagents(subs),
                 None => zeron_proto::orchestration::prompt_text::resumed_after_restart(&r.waited_on),
@@ -146,7 +153,8 @@ impl EngineRpc {
             let chat_id = r.chat.clone();
             let prev_turn = before_turns.get(&chat_id).cloned();
             let admitted = deliver_if_idle(self, &chat_id, &text, Some(injected), |handle| {
-                if self.doc_host_ref().has_pending_prompt_in(handle)
+                if self.resumes().is_shutting_down()
+                    || self.doc_host_ref().has_pending_prompt_in(handle)
                     || self.sessions_ref().turn_in_flight(&chat_id)
                     || self.sessions_ref().holds_background_work(&chat_id)
                 {
@@ -229,12 +237,22 @@ impl EngineRpc {
         // One per chat: the last message cut off.
         let by_chat: std::collections::BTreeMap<String, String> = cut.into_iter().collect();
         let mut resumed = Vec::new();
+        let cancel = self.resumes().cancelled();
         for (chat, sent) in by_chat {
-            let _admission = self.doc_host_ref().lock_command_admission(&chat).await.ok();
+            if self.resumes().is_shutting_down() {
+                break;
+            }
+            let _admission = tokio::select! {
+                _ = cancel.cancelled() => break,
+                guard = self.doc_host_ref().lock_command_admission(&chat) => guard.ok(),
+            };
             let text = zeron_proto::orchestration::prompt_text::resumed_after_cut_off_send(&sent);
             let injected = zeron_doc::Injected { chat_id: Some(chat.clone()), ..zeron_doc::Injected::of(zeron_doc::injected::RESUMED) };
             let chat_id = chat.clone();
             let admitted = deliver_if_idle(self, &chat_id, &text, Some(injected), |handle| {
+                if self.resumes().is_shutting_down() {
+                    return false;
+                }
                 let already = self.resumes().resumed_since(Utc::now(), TimeDelta::seconds(RESUMED_GRACE_SECS));
                 let state = self.orchestration_view();
                 let paused = state.items.iter().any(|i| !i.removed && i.paused() && i.threads.contains(&chat_id));
@@ -276,9 +294,13 @@ impl EngineRpc {
 /// The task: the start-up resume a moment after the start (with
 /// Orchestrators on, its start-up pass, which wraps it), then the sends the
 /// stop cut off looked for every [`EVERY`].
-pub(crate) fn start(resumes: Resumes) {
+pub(crate) fn start(resumes: Resumes) -> tokio::task::JoinHandle<()> {
+    let cancel = resumes.cancelled();
     tokio::spawn(async move {
-        tokio::time::sleep(AFTER_START).await;
+        tokio::select! {
+            _ = cancel.cancelled() => return,
+            _ = tokio::time::sleep(AFTER_START) => {}
+        }
         if let Some(rpc) = resumes.rpc() {
             let resumed = match rpc.active_orchestration() {
                 Some(orch) if orch.take_start_up() => {
@@ -291,15 +313,21 @@ pub(crate) fn start(resumes: Resumes) {
             tracing::info!(?resumed, "start-up resume");
         }
         resumes.mark_started_up();
+        if resumes.is_shutting_down() {
+            return;
+        }
         let mut tick = tokio::time::interval(EVERY);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         tick.tick().await;
         loop {
-            tick.tick().await;
+            tokio::select! {
+                _ = cancel.cancelled() => break,
+                _ = tick.tick() => {}
+            }
             let Some(rpc) = resumes.rpc() else { break };
             rpc.resume_cut_off_sends().await;
         }
-    });
+    })
 }
 
 #[cfg(test)]

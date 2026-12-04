@@ -1201,6 +1201,43 @@ mod tests {
             "rejected embedded ask must leave the board completely unchanged"
         );
 
+        // 7. Reassigning a held card from Alpha to Beta prevents Alpha from clearing
+        //    its hold (`held: false`) because hold updates run inside the authorized write.
+        let held_item = call(serde_json::json!({
+            "op": "upsertItem",
+            "item": {"title": "Held Alpha card", "orchestratorId": orch_a, "held": true}
+        }))
+        .await["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        rpc.with_card(&held_item, chrono::Utc::now(), |row, _| row.held = true);
+        assert!(rpc.board_card(&held_item).is_some_and(|r| r.held));
+        // Person reassigns the card to Beta.
+        call(serde_json::json!({
+            "op": "upsertItem",
+            "item": {"id": held_item, "orchestratorId": orch_b}
+        }))
+        .await;
+        let stale_unhold = rpc
+            .run_op(
+                &stale_agent_a,
+                OrchestrateOp::UpsertItem {
+                    item: WorkItemPatch {
+                        id: Some(held_item.clone()),
+                        held: Some(false),
+                        ..Default::default()
+                    },
+                    ask: None,
+                },
+            )
+            .await;
+        assert!(stale_unhold.is_err(), "former orchestrator must not clear hold on reassigned card");
+        assert!(
+            rpc.board_card(&held_item).is_some_and(|r| r.held),
+            "reassigned card must remain held"
+        );
+
         core.shutdown().await;
     }
 }

@@ -1421,6 +1421,11 @@ impl DocHost {
         std::mem::take(&mut *lock(&self.inner.cut_off_sends))
     }
 
+    #[cfg(test)]
+    pub(crate) fn record_cut_off_send_for_test(&self, chat_id: &str, prompt: &str) {
+        lock(&self.inner.cut_off_sends).push((chat_id.to_owned(), prompt.to_owned()));
+    }
+
     pub fn hold_queue(&self, chat_id: &str) -> bool {
         if !self.is_host(chat_id) {
             return false;
@@ -1434,11 +1439,16 @@ impl DocHost {
         true
     }
 
-    /// Hold every locally hosted thread in `threads` under their sorted
-    /// `queue_gate` mutexes and run `f` while those gates are held, keeping the
-    /// queues held afterward. Serializes board card-pause registry writes with
-    /// [`Self::with_unheld_queue`] admission checks.
-    pub(crate) fn hold_queues_during(&self, threads: &[String], f: impl FnOnce()) {
+    /// Acquire sorted `queue_gate` mutexes for every locally hosted thread in
+    /// `threads`, run `f`, and ONLY if `f` returns `Ok` hold every locked queue
+    /// (bumping `hold_gen` and setting `queue_paused`) before releasing the
+    /// gates. If `f` returns `Err` (e.g. a card's thread set changed before
+    /// committing `paused_at`), none of the queues are modified.
+    pub(crate) fn hold_queues_during_checked<R, E>(
+        &self,
+        threads: &[String],
+        f: impl FnOnce() -> Result<R, E>,
+    ) -> Result<R, E> {
         let mut sorted: Vec<&str> = threads.iter().map(String::as_str).collect();
         sorted.sort_unstable();
         sorted.dedup();
@@ -1448,13 +1458,40 @@ impl DocHost {
             .filter_map(|t| self.open(t).ok())
             .collect();
         let _guards: Vec<_> = handles.iter().map(|h| lock(&h.queue_gate)).collect();
+        let out = f()?;
         for handle in &handles {
             handle.hold_gen.fetch_add(1, Ordering::AcqRel);
             if !handle.queue_paused.swap(true, Ordering::AcqRel) {
                 handle.publish_queue();
             }
         }
-        f();
+        Ok(out)
+    }
+
+    /// Acquire sorted `queue_gate` mutexes for every locally hosted thread in
+    /// `threads`, run `f`, and if `f` returns `Ok`, capture each locked
+    /// thread's current `hold_gen` before releasing the gates so subsequent
+    /// queue releases are strictly bound to that transition.
+    pub(crate) fn capture_hold_gens_during<R, E>(
+        &self,
+        threads: &[String],
+        f: impl FnOnce() -> Result<R, E>,
+    ) -> Result<(R, HashMap<String, u64>), E> {
+        let mut sorted: Vec<&str> = threads.iter().map(String::as_str).collect();
+        sorted.sort_unstable();
+        sorted.dedup();
+        let handles: Vec<(String, Arc<ChatDocHandle>)> = sorted
+            .into_iter()
+            .filter(|t| self.is_host(t))
+            .filter_map(|t| self.open(t).ok().map(|h| (t.to_owned(), h)))
+            .collect();
+        let _guards: Vec<_> = handles.iter().map(|(_, h)| lock(&h.queue_gate)).collect();
+        let out = f()?;
+        let gens = handles
+            .iter()
+            .map(|(id, h)| (id.clone(), h.hold_gen.load(Ordering::Acquire)))
+            .collect();
+        Ok((out, gens))
     }
 
     pub fn queue_held(&self, chat_id: &str) -> bool {
@@ -1463,21 +1500,37 @@ impl DocHost {
     }
 
     /// Run `f` while holding `chat_id`'s synchronous `queue_gate`, returning
+    /// `Ok(None)` if the queue is already held (`queue_paused`), `pinned_hold_gen`
+    /// no longer matches, or `allow()` returns `false`.
+    pub(crate) fn with_unheld_queue_for_hold_gen<R>(
+        &self,
+        chat_id: &str,
+        pinned_hold_gen: Option<u64>,
+        allow: impl FnOnce() -> bool,
+        f: impl FnOnce() -> R,
+    ) -> Result<Option<R>, EngineError> {
+        let handle = self.open(chat_id)?;
+        let _gate = lock(&handle.queue_gate);
+        if handle.queue_paused.load(Ordering::Acquire)
+            || pinned_hold_gen.is_some_and(|g| handle.hold_gen.load(Ordering::Acquire) != g)
+            || !allow()
+        {
+            return Ok(None);
+        }
+        Ok(Some(f()))
+    }
+
+    /// Run `f` while holding `chat_id`'s synchronous `queue_gate`, returning
     /// `Ok(None)` if the queue is already held (`queue_paused`) or `allow()`
     /// returns `false`. Serializes continuation admission against concurrent
-    /// `hold_queue` / `hold_queues_during` calls without holding locks across `.await`.
+    /// `hold_queue` / `hold_queues_during_checked` calls without holding locks across `.await`.
     pub(crate) fn with_unheld_queue<R>(
         &self,
         chat_id: &str,
         allow: impl FnOnce() -> bool,
         f: impl FnOnce() -> R,
     ) -> Result<Option<R>, EngineError> {
-        let handle = self.open(chat_id)?;
-        let _gate = lock(&handle.queue_gate);
-        if handle.queue_paused.load(Ordering::Acquire) || !allow() {
-            return Ok(None);
-        }
-        Ok(Some(f()))
+        self.with_unheld_queue_for_hold_gen(chat_id, None, allow, f)
     }
 
     pub async fn release_queue(&self, chat_id: &str) -> Result<Option<usize>, EngineError> {
@@ -1485,27 +1538,44 @@ impl DocHost {
     }
 
     /// Like [`Self::release_queue`], carrying `allow` and `hold_gen` all the
-    /// way to dispatch admission: any `stop_turn` runs while the head is still
-    /// safely queued and held, and the final `allow` + `hold_gen` recheck,
-    /// dequeue, and unhold happen atomically under `queue_gate` immediately
-    /// before submitting the request (with zero `.await` in between).
+    /// way into [`SessionsEngine::dispatch_if`]'s synchronous send-acceptance
+    /// point so a concurrent re-enable or pause cannot be bypassed across async
+    /// session preparation.
     pub async fn release_queue_if(
         &self,
         chat_id: &str,
-        allow: impl Fn() -> bool,
+        allow: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Result<Option<usize>, EngineError> {
+        self.release_queue_for_hold_gen(chat_id, None, allow).await
+    }
+
+    /// Like [`Self::release_queue_if`], optionally pinning the expected
+    /// `hold_gen` captured when a Resume cleared a card's pause so an earlier
+    /// Resume can never release a later Pause.
+    pub(crate) async fn release_queue_for_hold_gen(
+        &self,
+        chat_id: &str,
+        pinned_hold_gen: Option<u64>,
+        allow: impl Fn() -> bool + Send + Sync + 'static,
     ) -> Result<Option<usize>, EngineError> {
         if !self.is_host(chat_id) {
             return Ok(None);
         }
+        let allow: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(allow);
         let handle = self.open(chat_id)?;
         let _drain = handle.drain_lock.lock().await;
-        // Phase 1: check predicate, capture hold_gen, and handle empty/gated queue.
+        // Phase 1: check predicate, capture/verify hold_gen, and handle empty/gated queue.
         let expected_hold_gen = {
             let _gate = lock(&handle.queue_gate);
             if !allow() {
                 return Ok(None);
             }
-            let hold_gen = handle.hold_gen.load(Ordering::Acquire);
+            let current_hold_gen = handle.hold_gen.load(Ordering::Acquire);
+            if let Some(pinned) = pinned_hold_gen
+                && current_hold_gen != pinned
+            {
+                return Ok(None);
+            }
             let queue = handle.doc.read_queue()?;
             let Some(head) = queue.first() else {
                 handle.queue_paused.store(false, Ordering::Release);
@@ -1517,7 +1587,7 @@ impl DocHost {
                     "queued message is blocked for editing or review".into(),
                 ));
             }
-            hold_gen
+            current_hold_gen
         };
         let Some(sessions) = self.sessions() else {
             return Err(EngineError::Other("sessions engine not wired".into()));
@@ -1532,10 +1602,10 @@ impl DocHost {
             }
             sessions.stop_turn(chat_id).await?;
         }
-        // Phase 3: atomically recheck `allow` + `hold_gen`, prepare the request
-        // synchronously, dequeue the head, and clear `queue_paused` right before
-        // submitting to `dispatch_with_source_context`.
-        let prepared = {
+        // Phase 3: recheck `allow` + `hold_gen` and prepare the request while
+        // keeping the head safely queued and held until `sessions.dispatch_if`
+        // reaches its synchronous send-acceptance point.
+        let (head_id, count, harness, request) = {
             let _gate = lock(&handle.queue_gate);
             if handle.hold_gen.load(Ordering::Acquire) != expected_hold_gen || !allow() {
                 return Ok(None);
@@ -1599,42 +1669,90 @@ impl DocHost {
             request.resume = None;
             request.attachments = attachments;
             let harness = self.harness_for_request(chat_id, &request);
-            let Some(item) = handle.doc.take_queued(&head_id)? else {
-                return Ok(Some(0));
-            };
-            lock(&handle.held_sends).remove(&item.id);
-            handle.expect_injected(&item.id, self.trusted_row_injected(&item));
-            let was_paused = handle.queue_paused.swap(false, Ordering::AcqRel);
-            handle.publish_queue();
-            (item, count, was_paused, harness, request)
+            (head_id, count, harness, request)
         };
-        let (item, count, was_paused, harness, request) = prepared;
-        let message_id = item.id.clone();
-        if let Err(err) = self
-            .dispatch_with_source_context(&sessions, chat_id, harness, request, Some(message_id))
-            .await
-        {
-            let _gate = lock(&handle.queue_gate);
-            if was_paused {
-                handle.queue_paused.store(true, Ordering::Release);
+        // Phase 4: dispatch with a synchronous admission gate that rechecks
+        // `hold_gen` + `allow()` under `queue_gate` right when the session
+        // commits the steer or inserts the fresh run, dequeuing and unholding
+        // atomically ONLY upon acceptance.
+        let admitted_item: Arc<Mutex<Option<(zeron_doc::QueuedMessage, bool)>>> =
+            Arc::new(Mutex::new(None));
+        let admit = crate::sessions::DispatchAdmit {
+            check: {
+                let handle = handle.clone();
+                let allow = allow.clone();
+                Box::new(move || {
+                    let _gate = lock(&handle.queue_gate);
+                    handle.hold_gen.load(Ordering::Acquire) == expected_hold_gen && allow()
+                })
+            },
+            accept: {
+                let host = self.clone();
+                let handle = handle.clone();
+                let allow = allow.clone();
+                let head_id = head_id.clone();
+                let admitted_item = admitted_item.clone();
+                Box::new(move |commit| {
+                    let _gate = lock(&handle.queue_gate);
+                    if handle.hold_gen.load(Ordering::Acquire) != expected_hold_gen || !allow() {
+                        return false;
+                    }
+                    let Ok(queue) = handle.doc.read_queue() else {
+                        return false;
+                    };
+                    let Some(head) = queue.first() else {
+                        return false;
+                    };
+                    if head.id != head_id || head.delivery_gate.is_some() {
+                        return false;
+                    }
+                    if !commit() {
+                        return false;
+                    }
+                    if let Ok(Some(item)) = handle.doc.take_queued(&head_id) {
+                        lock(&handle.held_sends).remove(&item.id);
+                        handle.expect_injected(&item.id, host.trusted_row_injected(&item));
+                        let was_paused = handle.queue_paused.swap(false, Ordering::AcqRel);
+                        handle.publish_queue();
+                        *lock(&admitted_item) = Some((item, was_paused));
+                    }
+                    true
+                })
+            },
+        };
+        let dispatch_result = self
+            .dispatch_with_source_context_if(&sessions, chat_id, harness, request, Some(head_id), admit)
+            .await;
+        match dispatch_result {
+            Ok(None) => Ok(None),
+            Err(err) => {
+                if let Some((item, was_paused)) = lock(&admitted_item).take() {
+                    let _gate = lock(&handle.queue_gate);
+                    if was_paused && handle.hold_gen.load(Ordering::Acquire) == expected_hold_gen {
+                        handle.queue_paused.store(true, Ordering::Release);
+                    }
+                    let _ = handle.doc.insert_queued(0, &item);
+                    handle.publish_queue();
+                }
+                Err(err)
             }
-            let _ = handle.doc.insert_queued(0, &item);
-            handle.publish_queue();
-            return Err(err);
-        }
-        if let Some(cfg) = &item.config
-            && let Some(ws) = self.workspace()
-        {
-            let mut updated = ws.chat_config(chat_id).unwrap_or_else(|| cfg.clone());
-            updated.harness = cfg.harness;
-            updated.model = cfg.model.clone();
-            updated.reasoning = cfg.reasoning;
-            updated.model_options = cfg.model_options.clone();
-            if let Err(err) = ws.set_chat_config(chat_id, &updated) {
-                tracing::warn!(chat = %chat_id, error = %err, "queued row chat config update failed");
+            Ok(Some(_)) => {
+                if let Some((item, _)) = lock(&admitted_item).take()
+                    && let Some(cfg) = &item.config
+                    && let Some(ws) = self.workspace()
+                {
+                    let mut updated = ws.chat_config(chat_id).unwrap_or_else(|| cfg.clone());
+                    updated.harness = cfg.harness;
+                    updated.model = cfg.model.clone();
+                    updated.reasoning = cfg.reasoning;
+                    updated.model_options = cfg.model_options.clone();
+                    if let Err(err) = ws.set_chat_config(chat_id, &updated) {
+                        tracing::warn!(chat = %chat_id, error = %err, "queued row chat config update failed");
+                    }
+                }
+                Ok(Some(count))
             }
         }
-        Ok(Some(count))
     }
 
     #[doc(hidden)]
@@ -5883,7 +6001,7 @@ impl DocHost {
         })
     }
 
-    fn is_host(&self, chat_id: &str) -> bool {
+    pub(crate) fn is_host(&self, chat_id: &str) -> bool {
         self.workspace().is_none_or(|ws| ws.is_host(chat_id))
     }
 
@@ -6733,10 +6851,35 @@ impl DocHost {
         request: zeron_proto::RunRequest,
         message_id: Option<String>,
     ) -> Result<String, EngineError> {
+        self.stamp_source_context(chat_id, &request.cwd);
+        sessions
+            .dispatch(chat_id, harness, request, message_id)
+            .await
+    }
+
+    pub(crate) async fn dispatch_with_source_context_if(
+        &self,
+        sessions: &SessionsEngine,
+        chat_id: &str,
+        harness: HarnessId,
+        request: zeron_proto::RunRequest,
+        message_id: Option<String>,
+        admit: crate::sessions::DispatchAdmit,
+    ) -> Result<Option<String>, EngineError> {
+        let out = sessions
+            .dispatch_if(chat_id, harness, request.clone(), message_id, admit)
+            .await?;
+        if out.is_some() {
+            self.stamp_source_context(chat_id, &request.cwd);
+        }
+        Ok(out)
+    }
+
+    fn stamp_source_context(&self, chat_id: &str, cwd: &str) {
         if self.workspace().is_some() {
             let host = self.clone();
             let chat_id = chat_id.to_owned();
-            let cwd = request.cwd.clone();
+            let cwd = cwd.to_owned();
             self.spawn_worker(async move {
                 if let Some(workspace) = host.workspace()
                     && let Some(context) = host.capture_source_context(&cwd).await
@@ -6747,9 +6890,6 @@ impl DocHost {
                 tracing::debug!(target: "first_word", chat = %chat_id, "source context: stamped");
             });
         }
-        sessions
-            .dispatch(chat_id, harness, request, message_id)
-            .await
     }
 
     async fn materialize_worktree(

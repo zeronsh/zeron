@@ -448,4 +448,44 @@ mod engine {
         core.shutdown().await;
     }
 
+    #[tokio::test]
+    async fn resumes_shutdown_cancels_blocked_admission_and_joins_without_enqueuing() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = crate::EngineCore::assemble_with_profile(
+            crate::EngineProfile::local(dir.path()).unwrap(),
+            std::sync::Arc::new(crate::registry::HarnessRegistry::new()),
+            HarnessId::Codex,
+            None,
+        )
+        .unwrap();
+        let rpc = core.rpc_service();
+        let chat_id = "chat-cutoff-shutdown";
+        core.workspace
+            .create_chat(chat_id, None, Some(&core.device_id), None, None)
+            .unwrap();
+        core.doc_host.record_cut_off_send_for_test(chat_id, "cut off send");
+
+        // Block `resume_cut_off_sends` on `lock_command_admission`, then call
+        // `core.resumes.shutdown()`: the blocked pass must cancel immediately
+        // without enqueuing a continuation even after the lock is released.
+        let admission_guard = core.doc_host.lock_command_admission(chat_id).await.unwrap();
+        let rpc_pass = rpc.clone();
+        let pass_handle = tokio::spawn(async move { rpc_pass.resume_cut_off_sends().await });
+        tokio::task::yield_now().await;
+
+        core.resumes.shutdown().await;
+        let resumed = tokio::time::timeout(std::time::Duration::from_secs(2), pass_handle)
+            .await
+            .expect("resume_cut_off_sends must observe Resumes shutdown while blocked on admission")
+            .unwrap();
+        assert!(resumed.is_empty(), "cancelled shutdown pass must not resume any chat");
+        drop(admission_guard);
+
+        let handle = core.doc_host.open(chat_id).unwrap();
+        assert!(
+            handle.doc().read_commands().unwrap().is_empty(),
+            "no continuation command may be enqueued after Resumes shutdown"
+        );
+        core.shutdown().await;
+    }
 }
