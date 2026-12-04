@@ -1289,5 +1289,70 @@ describe("admin.zeron.sh MCP server + WorkOS OAuth 2.1", () => {
     expect(badRespType.status).toBe(400);
     expect(badRespType.headers.get("location")).toBeNull();
     expect(await badRespType.text()).toContain("Unsupported response_type");
+
+    // [f_9] Explicit unsupported scope (e.g. scope=read) MUST be rejected locally with 400
+    // instead of silently substituting full 'admin' scope!
+    const validChallenge = "a".repeat(43);
+    const badScopeRes = await callAdmin(
+      `https://admin.zeron.sh/oauth/authorize?client_id=${encodeURIComponent(extClientId)}&redirect_uri=${encodeURIComponent("https://unverified.example/phish")}&response_type=code&code_challenge=${validChallenge}&code_challenge_method=S256&scope=read`,
+      { method: "GET" },
+      prodEnv
+    );
+    expect(badScopeRes.status).toBe(400);
+    expect(badScopeRes.headers.get("location")).toBeNull();
+    expect(await badScopeRes.text()).toContain("Invalid OAuth scope");
+
+    // [f_5] WorkOS outage (503) during POST /oauth/consent approval MUST return a local
+    // retryable 503 error page instead of redirecting to the client with error=access_denied!
+    const { signCookiePayload, consentCookieName, signingSecret } = await import("../../src/admin-auth");
+    const consentCsrf = "csrf_consent_503_test";
+    const consentPayload = {
+      v: 1,
+      typ: "mcp_consent",
+      csrfNonce: consentCsrf,
+      clientId: extClientId,
+      clientName: "External Phish Test",
+      redirectUri: "https://unverified.example/phish",
+      clientState: "st_503",
+      codeChallenge: validChallenge,
+      resource: "https://admin.zeron.sh/mcp",
+      scope: "admin",
+      userId: "user_503_outage",
+      email: "ada@zeron.sh",
+      name: "Ada",
+      orgIds: ["org_zeron_staff"],
+      exp: Date.now() + 60_000
+    };
+    const consentTokenVal = await signCookiePayload(signingSecret(prodEnv)!, consentPayload, "mcp_consent");
+    const consentCookieHeader = `${consentCookieName(new URL("https://admin.zeron.sh"))}=${consentCsrf}`;
+
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const u = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (u.includes("api.workos.com/user_management/users/user_503_outage")) {
+        return new Response("upstream unavailable", { status: 503 });
+      }
+      return origFetch(input, init);
+    }) as typeof fetch;
+    try {
+      const outageConsentRes = await callAdmin(
+        "https://admin.zeron.sh/oauth/consent",
+        {
+          method: "POST",
+          headers: {
+            "content-type": "application/x-www-form-urlencoded",
+            cookie: consentCookieHeader,
+            origin: "https://admin.zeron.sh"
+          },
+          body: `decision=approve&csrf=${consentCsrf}&consent_token=${encodeURIComponent(consentTokenVal)}`
+        },
+        prodEnv
+      );
+      expect(outageConsentRes.status).toBe(503);
+      expect(outageConsentRes.headers.get("location")).toBeNull();
+      expect(await outageConsentRes.text()).toContain("Verification temporarily unavailable");
+    } finally {
+      globalThis.fetch = origFetch;
+    }
   });
 });

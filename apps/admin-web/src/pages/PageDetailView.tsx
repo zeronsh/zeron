@@ -50,7 +50,12 @@ interface PageDetailViewProps {
   error: string | null;
   onBackToDirectory: () => void;
   onUpdateVisibility: (pageId: string, visibility: PageVisibility, expectedVersion?: number) => Promise<void>;
-  onRollback: (pageId: string, version: number) => Promise<void>;
+  onRollback: (
+    pageId: string,
+    version: number,
+    expectedVisibility: PageVisibility,
+    expectedCurrentVersion: number,
+  ) => Promise<void>;
   onDelete: (pageId: string) => Promise<void>;
   onRefresh: () => void;
   onOpenMobileNav: () => void;
@@ -131,6 +136,18 @@ export function PageDetailView(props: PageDetailViewProps) {
     const onMessage = (e: MessageEvent) => {
       if (!iframeRef || e.source !== iframeRef.contentWindow) return;
       if (e.data && typeof e.data === "object" && (e.data as { type?: string }).type === "zeron-page-ready") {
+        const msg = e.data as { pageId?: unknown; version?: unknown; nonce?: unknown };
+        const spec = targetPreviewSpec();
+        // Only mark the preview loaded when an HTTP 200 sandboxed page preview confirms
+        // the exact page ID, version number, and per-load nonce (error pages never emit this).
+        if (
+          spec &&
+          msg.pageId === spec.pageId &&
+          msg.version === spec.version &&
+          msg.nonce === spec.nonce
+        ) {
+          setLoadedPreview(spec);
+        }
         postThemeToFrame(pageTheme());
       }
     };
@@ -141,6 +158,7 @@ export function PageDetailView(props: PageDetailViewProps) {
   const [loadedPreview, setLoadedPreview] = createSignal<{
     pageId: string;
     version: number;
+    nonce: string;
     src: string;
   } | null>(null);
 
@@ -170,30 +188,44 @@ export function PageDetailView(props: PageDetailViewProps) {
     return versions().find((v) => v.version === pv) ?? null;
   });
 
+  const makePreviewNonce = (): string => {
+    try {
+      const bytes = new Uint8Array(12);
+      crypto.getRandomValues(bytes);
+      return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+    } catch {
+      return `${Date.now().toString(16)}${Math.floor(Math.random() * 1e12).toString(16)}`.padEnd(24, "0").slice(0, 24);
+    }
+  };
+
   const targetPreviewSpec = createMemo<{
     pageId: string;
     version: number;
+    nonce: string;
     src: string;
   } | null>(() => {
     const p = page();
     if (!p) return null;
     const version = previewVersion() ?? p.currentVersion;
+    const nonce = makePreviewNonce();
     const qs = new URLSearchParams();
-    // Always request by immutable page ID and explicit version number so live previews
-    // are pinned to a specific document version rather than drifting behind metadata refreshes.
+    // Always request by immutable page ID, explicit version number, and per-load nonce so
+    // live previews are pinned to a specific HTTP 200 document render before enabling sharing.
     qs.set("v", String(version));
     qs.set("_h", previewVersion() !== null ? String(version) : p.currentHash.slice(0, 12));
+    qs.set("_n", nonce);
     if (iframeTick() > 0) qs.set("_r", String(iframeTick()));
     return {
       pageId: p.id,
       version,
+      nonce,
       src: `/api/pages/${encodeURIComponent(p.id)}/raw?${qs.toString()}`,
     };
   });
 
   const iframeSrc = createMemo(() => targetPreviewSpec()?.src ?? "");
 
-  // Clear loaded preview state whenever the requested page/version URL changes until onLoad confirms it.
+  // Clear loaded preview state whenever the requested page/version URL changes until the 200 bridge confirms it.
   createEffect(
     () => targetPreviewSpec()?.src ?? "",
     (nextSrc) => {
@@ -201,12 +233,17 @@ export function PageDetailView(props: PageDetailViewProps) {
     },
   );
 
-  // Exact version whose document has actually finished loading inside the preview iframe.
+  // Exact version whose HTTP 200 document has actually confirmed load inside the preview iframe.
   const loadedPreviewVersion = createMemo<number | null>(() => {
     const spec = targetPreviewSpec();
     const loaded = loadedPreview();
     if (!spec || !loaded) return null;
-    if (loaded.pageId !== spec.pageId || loaded.version !== spec.version || loaded.src !== spec.src) {
+    if (
+      loaded.pageId !== spec.pageId ||
+      loaded.version !== spec.version ||
+      loaded.nonce !== spec.nonce ||
+      loaded.src !== spec.src
+    ) {
       return null;
     }
     return loaded.version;
@@ -241,7 +278,7 @@ export function PageDetailView(props: PageDetailViewProps) {
     if (!p || p.slug !== props.slug || busyAction()) return;
     setBusyAction(true);
     try {
-      await props.onRollback(p.id, version);
+      await props.onRollback(p.id, version, p.visibility, p.currentVersion);
       setPreviewVersion(null);
       setOpenPanel(null);
     } finally {
@@ -810,11 +847,7 @@ export function PageDetailView(props: PageDetailViewProps) {
                 title={p().title}
                 sandbox="allow-scripts allow-popups allow-popups-to-escape-sandbox"
                 referrerpolicy="no-referrer"
-                onLoad={(e) => {
-                  const spec = targetPreviewSpec();
-                  if (spec && e.currentTarget.getAttribute("src") === spec.src) {
-                    setLoadedPreview(spec);
-                  }
+                onLoad={() => {
                   postThemeToFrame(pageTheme());
                 }}
               />

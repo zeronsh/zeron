@@ -985,9 +985,17 @@ export function App() {
     }
   };
 
-  const handleRollbackPage = async (pageId: string, version: number) => {
+  const handleRollbackPage = async (
+    pageId: string,
+    version: number,
+    expectedVisibility: PageVisibility,
+    expectedCurrentVersion: number,
+  ) => {
     try {
-      const updated = await rollbackPageApi(pageId, version);
+      const updated = await rollbackPageApi(pageId, version, {
+        expectedVisibility,
+        expectedCurrentVersion,
+      });
       setPageDetail((prev) => (prev && prev.page.id === pageId ? { ...prev, page: updated } : prev));
       notify("success", `Restored v${version}`, `Live version is now v${version}.`);
       triggerPagesRefresh();
@@ -997,6 +1005,9 @@ export function App() {
         "Could not restore version",
         err instanceof Error ? err.message : String(err),
       );
+      if (err instanceof ApiError && err.status === 409) {
+        triggerPagesRefresh();
+      }
     }
   };
 

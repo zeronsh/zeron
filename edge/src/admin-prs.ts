@@ -17,6 +17,7 @@ import { checkAdminCsrf, constantTimeEqualStrings, randomToken, resolveAdminAuth
 import { getChatGptConnectionStatus } from "./admin-chatgpt";
 import { sha256Base64Url } from "./admin-crypto";
 import {
+  comparePullRequestFilesChecked,
   fetchSinglePullRequest,
   findGitHubPullReviewByMarker,
   getAdminGithubConnectionStatus,
@@ -1081,6 +1082,27 @@ const fetchVerifiedPullRequestFiles = async (
       return { ok: false, pr: fallbackPr, error: beforePr.error };
     }
     fallbackPr = beforePr.pr;
+
+    // Prefer GitHub's immutable commit-SHA 3-dot compare endpoint (PR merge-base semantics) so
+    // changed files and patches are cryptographically bound to (baseSha, headSha) with zero ABA race.
+    if (beforePr.pr.baseSha && beforePr.pr.headSha && beforePr.pr.changedFiles < 300) {
+      const compared = await comparePullRequestFilesChecked(
+        token,
+        repo,
+        beforePr.pr.baseSha,
+        beforePr.pr.headSha,
+        beforePr.pr.changedFiles
+      );
+      if (compared.ok) {
+        return { ok: true, pr: beforePr.pr, files: compared.files };
+      }
+      if (!compared.truncated) {
+        lastError = compared.error;
+        continue;
+      }
+    }
+
+    // Fallback ONLY for huge PRs (>= 300 files) that exceed GitHub's compare 300-file truncation limit.
     const filesRes = await listPullRequestFilesChecked(
       token,
       repo,
@@ -1361,6 +1383,16 @@ export const tryCarryReviewAcrossRebaseService = async (
   if (!bot.ok) {
     return { carried: false, reason: `GitHub token unavailable: ${bot.error}` };
   }
+
+  // Capture the PR row's monotonic synced_at BEFORE verifying against GitHub so carry can only
+  // advance a stored source revision if no newer sync has mutated admin_pull_requests since then.
+  const preVerifyPrRow = await env.ERRORS_DB.prepare(
+    `SELECT synced_at FROM admin_pull_requests WHERE repo = ? AND pr_number = ?`
+  )
+    .bind(options.repo, options.prNumber)
+    .first<{ synced_at: number }>()
+    .catch(() => null);
+  let expectedPreCarrySyncedAt: number | null = preVerifyPrRow ? preVerifyPrRow.synced_at : null;
 
   let currentHeadSha = options.headSha?.trim() || "";
   let currentBaseSha = options.baseSha?.trim() || "";
@@ -1751,15 +1783,30 @@ export const tryCarryReviewAcrossRebaseService = async (
             };
           }
 
+          const verifyCarryDispatchAuthorized = async (): Promise<void> => {
+            await verifyCarryRevision();
+            // Recheck our exact owner-fenced posting stage in D1 immediately before EVERY GitHub
+            // POST (both initial and 422 fallbacks) so a canceled or superseded carry never dispatches.
+            const liveClaim = await env.ERRORS_DB!.prepare(
+              `SELECT status, stage FROM admin_pr_reviews WHERE id = ?`
+            )
+              .bind(reviewId)
+              .first<{ status: string; stage: string }>();
+            if (!liveClaim || liveClaim.status !== "running" || liveClaim.stage !== postingStage) {
+              throw new CarryRevisionAbortError(
+                "Skipped GitHub auto-post: rebase carry was canceled or superseded before dispatch",
+                `Current carry row state is ${liveClaim ? `${liveClaim.status}/${liveClaim.stage}` : "missing"}.`
+              );
+            }
+          };
+
           const posted = await submitGitHubPullReview(writeTok.token, options.repo, options.prNumber, {
             commitId: currentHeadSha,
             body: md,
             event: hasVerifiedP0 ? "REQUEST_CHANGES" : "COMMENT",
             requireCommitPin: true,
-            beforeDispatch: async (attempt) => {
-              if (attempt !== "initial") {
-                await verifyCarryRevision();
-              }
+            beforeDispatch: async () => {
+              await verifyCarryDispatchAuthorized();
             }
           });
           if (posted.ok) {
@@ -1771,13 +1818,19 @@ export const tryCarryReviewAcrossRebaseService = async (
               stage: "posting",
               message: `Posted carried review to GitHub on ${currentHeadSha.slice(0, 8)} as ${postedBy}`
             });
-            await env.ERRORS_DB.prepare(
-              `INSERT INTO admin_pr_comments
-                 (id, repo, pr_number, github_comment_id, kind, author_login, author_avatar, body, review_state, html_url, posted_via_admin, created_at, updated_at)
-               VALUES (?, ?, ?, ?, 'review', ?, ?, ?, ?, ?, 1, ?, ?)
-               ON CONFLICT(id) DO UPDATE SET body = excluded.body, updated_at = excluded.updated_at`
-            )
-              .bind(
+            // Cache the posted review AND advance the parent PR's monotonic synced_at in ONE atomic
+            // D1 batch so an in-flight older comment sync can never prune this review. Also inspect
+            // the pre-bump synced_at atomically so our own bump preserves our carry generation fence.
+            const cacheBatch = await env.ERRORS_DB.batch([
+              env.ERRORS_DB.prepare(
+                `SELECT synced_at FROM admin_pull_requests WHERE repo = ? AND pr_number = ?`
+              ).bind(options.repo, options.prNumber),
+              env.ERRORS_DB.prepare(
+                `INSERT INTO admin_pr_comments
+                   (id, repo, pr_number, github_comment_id, kind, author_login, author_avatar, body, review_state, html_url, posted_via_admin, created_at, updated_at)
+                 VALUES (?, ?, ?, ?, 'review', ?, ?, ?, ?, ?, 1, ?, ?)
+                 ON CONFLICT(id) DO UPDATE SET body = excluded.body, updated_at = excluded.updated_at`
+              ).bind(
                 `gh_review_${posted.id}`,
                 options.repo,
                 options.prNumber,
@@ -1789,9 +1842,25 @@ export const tryCarryReviewAcrossRebaseService = async (
                 posted.htmlUrl,
                 nowMs,
                 nowMs
-              )
-              .run()
-              .catch(() => undefined);
+              ),
+              env.ERRORS_DB.prepare(
+                `UPDATE admin_pull_requests
+                 SET synced_at = MAX(synced_at + 1, ?)
+                 WHERE repo = ? AND pr_number = ?
+                 RETURNING synced_at`
+              ).bind(nowMs, options.repo, options.prNumber)
+            ]).catch(() => null);
+            if (cacheBatch && expectedPreCarrySyncedAt !== null) {
+              const beforeRow = (cacheBatch[0]?.results as { synced_at?: number }[] | undefined)?.[0];
+              const afterRow = (cacheBatch[2]?.results as { synced_at?: number }[] | undefined)?.[0];
+              if (
+                typeof beforeRow?.synced_at === "number" &&
+                beforeRow.synced_at === expectedPreCarrySyncedAt &&
+                typeof afterRow?.synced_at === "number"
+              ) {
+                expectedPreCarrySyncedAt = afterRow.synced_at;
+              }
+            }
           } else {
             steps.push({
               ts: nowMs,
@@ -1851,8 +1920,8 @@ export const tryCarryReviewAcrossRebaseService = async (
       buildInsertIgnorePrStmt(env.ERRORS_DB, options.repo, fetched.pr, nowMs),
       env.ERRORS_DB.prepare(
         `UPDATE admin_pull_requests SET
-           head_sha = CASE WHEN head_sha = '' OR head_sha = ?12 THEN ?9 ELSE head_sha END,
-           base_sha = CASE WHEN base_sha = '' OR head_sha = ?12 THEN ?10 ELSE base_sha END,
+           head_sha = CASE WHEN head_sha = '' OR (head_sha = ?12 AND ?14 IS NOT NULL AND synced_at = ?14) THEN ?9 ELSE head_sha END,
+           base_sha = CASE WHEN base_sha = '' OR (head_sha = ?12 AND ?14 IS NOT NULL AND synced_at = ?14) THEN ?10 ELSE base_sha END,
            synced_at = MAX(synced_at + 1, ?11),
            latest_review_id = ?1,
            latest_score = ?2,
@@ -1867,7 +1936,7 @@ export const tryCarryReviewAcrossRebaseService = async (
            )
            AND (
              ((head_sha = '' OR head_sha = ?9) AND (base_sha = '' OR base_sha = ?10))
-             OR (head_sha = ?12 AND (base_sha = '' OR ?13 = '' OR base_sha = ?13))
+             OR (head_sha = ?12 AND (base_sha = '' OR ?13 = '' OR base_sha = ?13) AND ?14 IS NOT NULL AND synced_at = ?14)
            )
            AND (
              latest_review_id IS NULL
@@ -1894,7 +1963,8 @@ export const tryCarryReviewAcrossRebaseService = async (
         currentBaseSha,
         nowMs,
         prior.head_sha,
-        prior.base_sha
+        prior.base_sha,
+        expectedPreCarrySyncedAt
       ),
       env.ERRORS_DB.prepare(
         `UPDATE admin_pull_requests SET
@@ -2155,6 +2225,33 @@ export const getPrReviewService = async (
     .first<ReviewRow>();
   if (!row) return null;
   const view = rowToReviewView(row);
+
+  // Keep terminal reviews with pending Boat sandbox cleanup eligible for status-driven
+  // DO cleanup retries and missing-alarm repair while leaving settled historical reviews D1-only.
+  const needsTerminalCleanupPoll =
+    view.status !== "queued" &&
+    view.status !== "running" &&
+    !row.id.startsWith("rev_carry_") &&
+    (row.boat_vm_status === "cleanup_pending" || (row.use_boat_vm !== 0 && row.boat_vm_status === "running"));
+
+  if (needsTerminalCleanupPoll && env.PR_REVIEWERS) {
+    try {
+      const stub = env.PR_REVIEWERS.get(env.PR_REVIEWERS.idFromName(`rev/${reviewId}`));
+      const res = await stub.fetch("https://pr-reviewer.internal/status");
+      if (res.ok) {
+        const live = (await res.json()) as Partial<PrReviewRunView>;
+        return {
+          ...view,
+          boatSandboxId: live.boatSandboxId ?? view.boatSandboxId,
+          boatVmStatus: live.boatVmStatus ?? view.boatVmStatus,
+          boatLogs: live.boatLogs ?? view.boatLogs,
+          steps: live.steps ?? view.steps
+        };
+      }
+    } catch {
+      // Return D1 snapshot on transient DO failure
+    }
+  }
 
   // If actively running, overlay fresh live progress from the Durable Object
   if (view.status === "queued" || view.status === "running") {
@@ -2538,13 +2635,13 @@ export const submitPrReviewService = async (
 
   const effectiveEvent = submitted.effectiveEvent ?? options.event;
   const id = `gh_review_${submitted.id}`;
-  await env.ERRORS_DB.prepare(
-    `INSERT INTO admin_pr_comments
-       (id, repo, pr_number, github_comment_id, kind, author_login, author_avatar, body, review_state, html_url, posted_via_admin, created_at, updated_at)
-     VALUES (?, ?, ?, ?, 'review', ?, ?, ?, ?, ?, 1, ?, ?)
-     ON CONFLICT(id) DO UPDATE SET body = excluded.body, updated_at = excluded.updated_at`
-  )
-    .bind(
+  const reviewCacheStmts: D1PreparedStatement[] = [
+    env.ERRORS_DB.prepare(
+      `INSERT INTO admin_pr_comments
+         (id, repo, pr_number, github_comment_id, kind, author_login, author_avatar, body, review_state, html_url, posted_via_admin, created_at, updated_at)
+       VALUES (?, ?, ?, ?, 'review', ?, ?, ?, ?, ?, 1, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET body = excluded.body, updated_at = excluded.updated_at`
+    ).bind(
       id,
       options.repo,
       options.prNumber,
@@ -2556,18 +2653,21 @@ export const submitPrReviewService = async (
       submitted.htmlUrl,
       nowMs,
       nowMs
-    )
-    .run();
-
+    ),
+    env.ERRORS_DB.prepare(
+      `UPDATE admin_pull_requests SET synced_at = MAX(synced_at + 1, ?) WHERE repo = ? AND pr_number = ?`
+    ).bind(nowMs, options.repo, options.prNumber)
+  ];
   if (options.reviewId) {
-    await env.ERRORS_DB.prepare(
-      `UPDATE admin_pr_reviews
-       SET posted_to_github_at = ?, posted_review_id = ?, posted_by = ?
-       WHERE id = ? AND LOWER(repo) = LOWER(?) AND pr_number = ?`
-    )
-      .bind(nowMs, String(submitted.id), tok.label, options.reviewId, options.repo, options.prNumber)
-      .run();
+    reviewCacheStmts.push(
+      env.ERRORS_DB.prepare(
+        `UPDATE admin_pr_reviews
+         SET posted_to_github_at = ?, posted_review_id = ?, posted_by = ?
+         WHERE id = ? AND LOWER(repo) = LOWER(?) AND pr_number = ?`
+      ).bind(nowMs, String(submitted.id), tok.label, options.reviewId, options.repo, options.prNumber)
+    );
   }
+  await env.ERRORS_DB.batch(reviewCacheStmts);
 
   return {
     ok: true,

@@ -202,7 +202,7 @@ interface ReviewRuntimeState {
   carriedFromHeadSha: string | null;
   useBoatVm: boolean;
   boatSandboxId: string | null;
-  boatVmStatus: "unused" | "provisioning" | "running" | "completed" | "failed" | "cleaned";
+  boatVmStatus: "unused" | "provisioning" | "running" | "completed" | "failed" | "cleanup_pending" | "cleaned";
   boatLogs: BoatVmLogEntry[];
   summary: string | null;
   prImpact: PrImpact | null;
@@ -1358,7 +1358,15 @@ export class PrReviewer extends DurableObject<Env> {
         mergedById.set(id, entry);
       }
     }
-    this.savePendingCleanup({ entries: Array.from(mergedById.values()), attempts: latestPending.attempts });
+    const mergedEntries = Array.from(mergedById.values());
+    this.savePendingCleanup({ entries: mergedEntries, attempts: latestPending.attempts });
+    // Keep boatVmStatus in sync with pending terminal cleanup so D1 status reads know whether
+    // to consult the Durable Object for status-driven cleanup recovery.
+    if (mergedEntries.length > 0 && state.status !== "running" && state.status !== "queued") {
+      state.boatVmStatus = "cleanup_pending";
+    } else if (mergedEntries.length === 0 && state.boatVmStatus === "cleanup_pending") {
+      state.boatVmStatus = "cleaned";
+    }
   }
 
   private async markFailed(
@@ -1840,6 +1848,11 @@ export class PrReviewer extends DurableObject<Env> {
     state: ReviewRuntimeState,
     prSummaryUpdate?: PendingD1PrSummaryUpdate
   ): Promise<void> {
+    if (this.loadPendingCleanup().entries.length > 0) {
+      state.boatVmStatus = "cleanup_pending";
+    } else if (state.boatVmStatus === "cleanup_pending") {
+      state.boatVmStatus = "cleaned";
+    }
     this.runtime = state;
     const now = Date.now();
     state.lastHeartbeatAt = now;
@@ -4111,35 +4124,32 @@ export class PrReviewer extends DurableObject<Env> {
                 message: `Posted review to GitHub as ${state.postedBy}${fallbackNotes.length > 0 ? ` (${fallbackNotes.join(", ")})` : ""}`
               });
               if (this.env.ERRORS_DB) {
-                await Promise.all([
+                await this.env.ERRORS_DB.batch([
                   this.env.ERRORS_DB.prepare(
                     `UPDATE admin_pr_reviews SET posted_to_github_at = ?, posted_review_id = ?, posted_by = ? WHERE id = ?`
-                  )
-                    .bind(postedNow, String(posted.id), state.postedBy, payload.reviewId)
-                    .run()
-                    .catch(() => undefined),
+                  ).bind(postedNow, String(posted.id), state.postedBy, payload.reviewId),
                   this.env.ERRORS_DB.prepare(
                     `INSERT INTO admin_pr_comments
                        (id, repo, pr_number, github_comment_id, kind, author_login, author_avatar, body, review_state, html_url, posted_via_admin, created_at, updated_at)
                      VALUES (?, ?, ?, ?, 'review', ?, ?, ?, ?, ?, 1, ?, ?)
                      ON CONFLICT(id) DO UPDATE SET body = excluded.body, updated_at = excluded.updated_at`
-                  )
-                    .bind(
-                      `gh_review_${posted.id}`,
-                      payload.repo,
-                      payload.prNumber,
-                      posted.id,
-                      posted.login || "zeronsh[bot]",
-                      posted.avatarUrl,
-                      md,
-                      effectiveEvent,
-                      posted.htmlUrl,
-                      postedNow,
-                      postedNow
-                    )
-                    .run()
-                    .catch(() => undefined)
-                ]);
+                  ).bind(
+                    `gh_review_${posted.id}`,
+                    payload.repo,
+                    payload.prNumber,
+                    posted.id,
+                    posted.login || "zeronsh[bot]",
+                    posted.avatarUrl,
+                    md,
+                    effectiveEvent,
+                    posted.htmlUrl,
+                    postedNow,
+                    postedNow
+                  ),
+                  this.env.ERRORS_DB.prepare(
+                    `UPDATE admin_pull_requests SET synced_at = MAX(synced_at + 1, ?) WHERE repo = ? AND pr_number = ?`
+                  ).bind(postedNow, payload.repo, payload.prNumber)
+                ]).catch(() => undefined);
               }
             } else {
               state.steps.push({

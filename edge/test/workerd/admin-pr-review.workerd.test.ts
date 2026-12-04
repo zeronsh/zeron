@@ -6108,6 +6108,259 @@ describe("PR Review Dashboard, Settings, ChatGPT & GitHub Connections, PrReviewe
       expect(remainingQueue?.entries.map((e) => e.sandboxId)).toEqual(["sbx_added_during_await"]);
     });
   });
+
+  it("hardening v7: rechecks carry cancel before every GitHub dispatch, fences carry against newer sync returning to source SHA, advances synced_at on review cache, fetches commit-pinned compare diffs, and keeps cleanup_pending terminal reviews DO-polled", async () => {
+    const customEnv = makeEnv();
+    const actor = { via: "token" as const, userId: "u1", email: "alice@zeron.sh", name: "Alice" };
+    const now = Date.now();
+    const {
+      syncPullRequestsService,
+      tryCarryReviewAcrossRebaseService,
+      submitPrReviewService,
+      getPullRequestFilesService,
+      getPrReviewService
+    } = await import("../../src/admin-prs");
+    const { saveAdminSettings } = await import("../../src/admin-settings");
+
+    // [f_6] getPullRequestFilesService MUST fetch immutable /compare/{base}...{head} instead of mutable /pulls/:n/files!
+    await fetch("https://api.github.com/__reset", { method: "POST" });
+    const pinnedFilesRes = await getPullRequestFilesService(customEnv, "zeronsh/zeron", 42, "u1", now);
+    expect(pinnedFilesRes.ok).toBe(true);
+    const ghAfterCompare = (await (await fetch("https://api.github.com/__state")).json()) as {
+      calls: { method: string; path: string }[];
+    };
+    expect(
+      ghAfterCompare.calls.some(
+        (c) =>
+          c.method === "GET" &&
+          c.path.startsWith("/repos/zeronsh/zeron/compare/base111111111111111111111111111111111111...head222222222222222222222222222222222222")
+      )
+    ).toBe(true);
+    expect(
+      ghAfterCompare.calls.some((c) => c.method === "GET" && c.path === "/repos/zeronsh/zeron/pulls/42/files")
+    ).toBe(false);
+
+    // [f_4] submitPrReviewService MUST advance admin_pull_requests.synced_at in the same batch as admin_pr_comments!
+    await saveAdminSettings(customEnv, { syncedRepos: ["zeronsh/zeron"], reviewDepth: "full", autoPostReviews: false }, actor, now);
+    await syncPullRequestsService(customEnv, { repos: ["zeronsh/zeron"], prNumber: 42 }, now);
+    const syncedBeforeReviewPost = (
+      await env.ERRORS_DB.prepare("SELECT synced_at FROM admin_pull_requests WHERE repo = 'zeronsh/zeron' AND pr_number = 42").first<{
+        synced_at: number;
+      }>()
+    )!.synced_at;
+    const submitRes = await submitPrReviewService(
+      customEnv,
+      actor,
+      "https://admin.zeron.sh",
+      { repo: "zeronsh/zeron", prNumber: 42, event: "COMMENT", body: "Looks good", postAs: "bot" },
+      now + 1
+    );
+    expect(submitRes.ok).toBe(true);
+    const syncedAfterReviewPost = (
+      await env.ERRORS_DB.prepare("SELECT synced_at FROM admin_pull_requests WHERE repo = 'zeronsh/zeron' AND pr_number = 42").first<{
+        synced_at: number;
+      }>()
+    )!.synced_at;
+    expect(syncedAfterReviewPost > syncedBeforeReviewPost).toBe(true);
+
+    // [f_1] & [f_3] Carry canceled right after entering postingStage MUST abort inside beforeDispatch (0 POSTs!),
+    // AND a newer sync recording revision A after carry verification MUST block carry from reverting A -> B!
+    await fetch("https://api.github.com/__reset", { method: "POST" });
+    await fetch("https://api.github.com/__set_pr74_mode", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ mode: "original" })
+    });
+    await syncPullRequestsService(customEnv, { repos: ["zeronsh/zeron"], prNumber: 74 }, now + 10);
+    await env.ERRORS_DB.prepare("DELETE FROM admin_pr_reviews WHERE repo = 'zeronsh/zeron' AND pr_number = 74").run();
+    await env.ERRORS_DB.prepare(
+      `INSERT INTO admin_pr_reviews
+         (id, repo, pr_number, head_sha, base_sha, status, stage, mode, model, provider,
+          score, grade, penalty, summary, findings_json, dropped_findings_json, resolved_json, steps_json,
+          coverage_json, use_boat_vm, triggered_by_user_id, triggered_by_email, created_at, started_at, completed_at)
+       VALUES ('rev_pr74_v7_src', 'zeronsh/zeron', 74, '385cc92c11111111111111111111111111111111', 'base740000000000000000000000000000000000',
+               'completed', 'completed', 'full', 'gpt-6.2-sol', 'openai_api',
+               5, 'A+', 0, 'Clean v7 review.', '[]', '[]', '[]', '[]',
+               '{"requestedMode":"full","effectiveMode":"full","autoEscalated":false,"escalationReasons":[],"triggeredSpecialists":[],"specialistsRun":[],"skippedSpecialists":[],"verifierRan":true}',
+               0, 'u1', 'alice@zeron.sh', ?, ?, ?)`
+    )
+      .bind(now - 5000, now - 5000, now - 4000)
+      .run();
+    await fetch("https://api.github.com/__set_pr74_mode", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ mode: "rebased_identical" })
+    });
+
+    // Inject cancellation immediately after enterPostRes transitions stage -> carry_posting:*
+    const origDb = customEnv.ERRORS_DB!;
+    let injectedCancelAfterPostingLease = false;
+    const cancelRaceDb = new Proxy(origDb, {
+      get(target, prop, receiver) {
+        if (prop === "prepare") {
+          return (sql: string) => {
+            const stmt = target.prepare(sql);
+            if (sql.includes("SET stage = ?, started_at = ?") && sql.includes("WHERE id = ? AND status = 'running' AND stage = ?")) {
+              return new Proxy(stmt, {
+                get(sTarget, sProp, sReceiver) {
+                  if (sProp === "bind") {
+                    return (...args: unknown[]) => {
+                      const bound = sTarget.bind(...args);
+                      return new Proxy(bound, {
+                        get(bTarget, bProp, bReceiver) {
+                          if (bProp === "run") {
+                            return async () => {
+                              const res = await bTarget.run();
+                              if (!injectedCancelAfterPostingLease) {
+                                injectedCancelAfterPostingLease = true;
+                                await origDb
+                                  .prepare(
+                                    "UPDATE admin_pr_reviews SET status = 'canceled', stage = 'carry_posting_canceled' WHERE id = ?"
+                                  )
+                                  .bind(args[2])
+                                  .run();
+                              }
+                              return res;
+                            };
+                          }
+                          return Reflect.get(bTarget, bProp, bReceiver);
+                        }
+                      });
+                    };
+                  }
+                  return Reflect.get(sTarget, sProp, sReceiver);
+                }
+              });
+            }
+            return stmt;
+          };
+        }
+        return Reflect.get(target, prop, receiver);
+      }
+    });
+    const canceledBeforePostRes = await tryCarryReviewAcrossRebaseService(
+      { ...customEnv, ERRORS_DB: cancelRaceDb },
+      actor,
+      "https://admin.zeron.sh",
+      { repo: "zeronsh/zeron", prNumber: 74, autoPostReviews: true },
+      now + 20
+    );
+    expect(injectedCancelAfterPostingLease).toBe(true);
+    expect(canceledBeforePostRes.carried).toBe(false);
+    const ghAfterCancelBeforePost = (await (await fetch("https://api.github.com/__state")).json()) as {
+      calls: { method: string; path: string }[];
+    };
+    expect(
+      ghAfterCancelBeforePost.calls.filter((c) => c.method === "POST" && c.path === "/repos/zeronsh/zeron/pulls/74/reviews")
+    ).toHaveLength(0);
+
+    // [f_3] Now test newer sync bumping synced_at on source revision A after carry read preVerifyPrRow:
+    // carry MUST NOT overwrite revision A with B!
+    await origDb.prepare("DELETE FROM admin_pr_reviews WHERE repo = 'zeronsh/zeron' AND pr_number = 74 AND id != 'rev_pr74_v7_src'").run();
+    let injectedNewerSourceSync = false;
+    const syncBumpDb = new Proxy(origDb, {
+      get(target, prop, receiver) {
+        if (prop === "batch") {
+          return async (stmts: D1PreparedStatement[]) => {
+            if (!injectedNewerSourceSync) {
+              injectedNewerSourceSync = true;
+              // Simulate a newer sync re-recording source revision A right before carry's final batch!
+              await origDb
+                .prepare("UPDATE admin_pull_requests SET synced_at = synced_at + 50 WHERE repo = 'zeronsh/zeron' AND pr_number = 74")
+                .run();
+            }
+            return target.batch(stmts);
+          };
+        }
+        return Reflect.get(target, prop, receiver);
+      }
+    });
+    await tryCarryReviewAcrossRebaseService(
+      { ...customEnv, ERRORS_DB: syncBumpDb },
+      actor,
+      "https://admin.zeron.sh",
+      { repo: "zeronsh/zeron", prNumber: 74, autoPostReviews: false },
+      now + 30
+    );
+    expect(injectedNewerSourceSync).toBe(true);
+    const pr74AfterBlockedCarry = await origDb
+      .prepare("SELECT head_sha, latest_review_id FROM admin_pull_requests WHERE repo = 'zeronsh/zeron' AND pr_number = 74")
+      .first<{ head_sha: string; latest_review_id: string | null }>();
+    // Must stay on source revision A because a newer sync recorded A after carry's pre-verification read!
+    expect(pr74AfterBlockedCarry?.head_sha).toBe("385cc92c11111111111111111111111111111111");
+
+    // [f_11] Terminal review with boat_vm_status = 'cleanup_pending' MUST still consult DO /status
+    // on getPrReviewService so pending Boat sandbox cleanup retries and clears to 'cleaned'!
+    const termCleanupId = "rev_terminal_cleanup_poll";
+    await origDb.prepare(
+      `INSERT INTO admin_pr_reviews (id, repo, pr_number, head_sha, base_sha, status, stage, mode, model, provider, use_boat_vm, boat_sandbox_id, boat_vm_status, triggered_by_user_id, triggered_by_email, started_at, completed_at, created_at)
+       VALUES (?, 'zeronsh/zeron', 42, 'head222222222222222222222222222222222222', 'base111111111111111111111111111111111111', 'completed', 'completed', 'deep', 'gpt-6.2-sol', 'openai_api', 1, 'sbx_term_retry', 'cleanup_pending', 'u1', 'alice@zeron.sh', ?, ?, ?)`
+    )
+      .bind(termCleanupId, now, now, now)
+      .run();
+    const termStub = customEnv.PR_REVIEWERS!.get(customEnv.PR_REVIEWERS!.idFromName(`rev/${termCleanupId}`));
+    await runInDurableObject(termStub, async (instance) => {
+      const doObj = instance as unknown as {
+        writeSqlJson(id: string, value: unknown, ts?: number): void;
+      };
+      doObj.writeSqlJson(
+        "current",
+        {
+          reviewId: termCleanupId,
+          repo: "zeronsh/zeron",
+          prNumber: 42,
+          headSha: "head222222222222222222222222222222222222",
+          baseSha: "base111111111111111111111111111111111111",
+          status: "completed",
+          stage: "completed",
+          mode: "deep",
+          focus: null,
+          model: "gpt-6.2-sol",
+          provider: "openai_api",
+          riskTier: "low",
+          specialists: [],
+          coverage: null,
+          diffPatchId: null,
+          commitPatchIds: [],
+          useBoatVm: true,
+          boatSandboxId: "sbx_term_retry",
+          boatVmStatus: "cleanup_pending",
+          boatLogs: [],
+          summary: "Done.",
+          prImpact: "low",
+          score: 5,
+          grade: "A+",
+          penalty: 0,
+          findings: [],
+          droppedFindings: [],
+          resolved: [],
+          steps: [],
+          usage: { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0, reasoningTokens: 0, totalTokens: 0, llmCalls: 0, estimatedCostUsd: 0 },
+          errorMessage: null,
+          postedToGithubAt: null,
+          postedReviewId: null,
+          postedBy: null,
+          startedAt: now,
+          completedAt: now,
+          lastHeartbeatAt: now,
+          canceled: false
+        },
+        now
+      );
+      doObj.writeSqlJson(
+        "pending_cleanup",
+        { entries: [{ sandboxId: "sbx_term_retry", role: "pr_exec", createdAt: now }], attempts: 1 },
+        now
+      );
+    });
+    const polledTerminal = await getPrReviewService(customEnv, termCleanupId, now + 50);
+    expect(polledTerminal?.boatVmStatus).toBe("cleaned");
+    const dbTerminalAfter = await origDb
+      .prepare("SELECT boat_vm_status FROM admin_pr_reviews WHERE id = ?")
+      .bind(termCleanupId)
+      .first<{ boat_vm_status: string }>();
+    expect(dbTerminalAfter?.boat_vm_status).toBe("cleaned");
+  });
 });
 
 

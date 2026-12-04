@@ -585,6 +585,25 @@ export const createAdminReviewFake = () => {
       }
     }
     if (request.method === "GET" && p.startsWith("/repos/zeronsh/zeron/compare/")) {
+      const range = decodeURIComponent(p.slice("/repos/zeronsh/zeron/compare/".length));
+      if (range.includes("stale11111111111111111111111111111111111")) {
+        pr42ShiftPending = false;
+        return json({ message: "Not Found" }, 404);
+      }
+      if (range.includes("head222222222222222222222222222222222222")) {
+        return json({
+          total_commits: 1,
+          commits: [{ sha: "head222222222222222222222222222222222222", commit: { message: "feat: harden token auth" } }],
+          files: sampleFiles42
+        });
+      }
+      if (range.includes("0a47ca2e404548ffda9a7a4e88ff1f8c477333a2")) {
+        return json({
+          total_commits: 1,
+          commits: [{ sha: "0a47ca2e404548ffda9a7a4e88ff1f8c477333a2", commit: { message: "threading: engine wake" } }],
+          files: sampleFiles76
+        });
+      }
       const s = getSamplePr74();
       return json({
         total_commits: s.commits.length,

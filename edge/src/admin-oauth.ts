@@ -585,12 +585,20 @@ export const handleAdminOAuthRoute = async (
       return errorPage("Invalid resource", `resource must be ${mcpResourceUrl(url)}`, 400);
     }
 
-    const requestedScope = url.searchParams.get("scope")?.trim() || "admin";
-    const scope =
-      requestedScope
-        .split(/\s+/)
-        .filter((s) => s === "admin")
-        .join(" ") || "admin";
+    const rawScope = url.searchParams.get("scope");
+    let scope = "admin";
+    if (rawScope !== null && rawScope.trim() !== "") {
+      const requestedScopes = rawScope.trim().split(/\s+/).filter(Boolean);
+      const unsupported = requestedScopes.filter((s) => s !== "admin");
+      if (unsupported.length > 0) {
+        return errorPage(
+          "Invalid OAuth scope",
+          `Unsupported scope(s): ${unsupported.join(", ")}. Only the 'admin' scope is supported.`,
+          400
+        );
+      }
+      scope = "admin";
+    }
 
     const mcpState: AdminMcpAuthState = {
       clientId,
@@ -790,6 +798,16 @@ export const handleAdminOAuthRoute = async (
 
     const access = await verifyAdminAllowedLive(env, payload);
     if (!access.allowed) {
+      if (access.status === 503) {
+        return errorPage(
+          "Verification temporarily unavailable",
+          "Could not verify administrator permissions with WorkOS right now. Please try again in a moment.",
+          503,
+          "",
+          undefined,
+          { href: "/", label: "Return to Zeron Admin" }
+        );
+      }
       return mcpCallbackRedirect(
         payload.redirectUri,
         {

@@ -1337,6 +1337,57 @@ export const compareRepoCommits = async (
   return { ok: true, commits: parseRawCommitRefs(body.commits), files };
 };
 
+/**
+ * Fetch the immutable PR merge-base diff files directly for `(baseSha, headSha)` via
+ * GitHub's 3-dot compare endpoint so changed files & patches are cryptographically bound
+ * to the exact commit SHA pair rather than the mutable PR-number files endpoint.
+ */
+export const comparePullRequestFilesChecked = async (
+  token: string,
+  repo: string,
+  baseSha: string,
+  headSha: string,
+  expectedCount?: number
+): Promise<
+  | { readonly ok: true; readonly files: readonly PrFileSummary[] }
+  | { readonly ok: false; readonly truncated: boolean; readonly error: string }
+> => {
+  if (!baseSha || !headSha) {
+    return { ok: false, truncated: false, error: "Missing base or head SHA for commit-pinned diff lookup." };
+  }
+  const resp = await fetch(
+    `${GITHUB_API}/repos/${repo}/compare/${encodeURIComponent(baseSha)}...${encodeURIComponent(headSha)}`,
+    { headers: ghHeaders(token), signal: AbortSignal.timeout(GITHUB_READ_TIMEOUT_MS) }
+  ).catch(() => null);
+  if (!resp?.ok) {
+    return {
+      ok: false,
+      truncated: false,
+      error: `GitHub commit-pinned diff fetch failed (HTTP ${resp?.status ?? "network"})`
+    };
+  }
+  const body = (await resp.json().catch(() => null)) as Record<string, unknown> | null;
+  if (!body || !Array.isArray(body.files)) {
+    return { ok: false, truncated: false, error: "GitHub compare response did not include a files array." };
+  }
+  const files = parseRawCommitFiles(body.files);
+  if (files.length >= 300 || (typeof expectedCount === "number" && expectedCount >= 300)) {
+    return {
+      ok: false,
+      truncated: true,
+      error: "GitHub compare file list hit the 300-file truncation cap."
+    };
+  }
+  if (typeof expectedCount === "number" && expectedCount >= 0 && files.length !== expectedCount) {
+    return {
+      ok: false,
+      truncated: false,
+      error: `Incomplete commit-pinned diff: expected ${expectedCount} changed file(s), received ${files.length}`
+    };
+  }
+  return { ok: true, files };
+};
+
 const GITHUB_API_ORIGIN = new URL(GITHUB_API).origin;
 const PINNED_REF_RE = /^[A-Za-z0-9._-]{4,128}$/;
 

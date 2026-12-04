@@ -4,9 +4,10 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "npm run card-assets && npm run admin-assets && wrangler dev --port 27640 --var AUTH_MODE:dev",
+    "dev": "npm run migrate:local && npm run card-assets && npm run admin-assets && wrangler dev --port 27640 --var AUTH_MODE:dev",
     "card-assets": "node scripts/card-assets.mjs",
     "admin-assets": "node scripts/admin-assets.mjs",
+    "migrate:local": "wrangler d1 migrations apply ERRORS_DB --local --env=\"\"",
     "migrate:remote": "wrangler d1 migrations apply ERRORS_DB --remote --env=\"\"",
     "migrate:staging": "wrangler d1 migrations apply ERRORS_DB --remote --env staging",
     "deploy": "npm run card-assets && npm run admin-assets && npm run migrate:remote && wrangler deploy --env=\"\"",

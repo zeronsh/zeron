@@ -1001,5 +1001,103 @@ describe("Zeron Pages (MCP + Admin API + isolated pages.zeron.sh)", () => {
       .first<{ cnt: number }>();
     expect(auditCountAfter?.cnt).toBe((auditBefore?.cnt ?? 0) + 1);
     expect(JSON.parse(auditAfter?.detail_json ?? "{}")).toEqual({ from: "public", to: "private" });
+
+    // [f_2] /api/pages/:id/raw?v=N&_n=<nonce> emits the version+nonce ready bridge ONLY on HTTP 200,
+    // and NEVER on HTTP 404 error documents (so broken previews cannot enable Make Public)!
+    const nonce = "a1b2c3d4e5f60718293a4b5c";
+    const okPreviewRes = await callAdmin(
+      `https://admin.zeron.sh/api/pages/${pageId}/raw?v=4&_n=${nonce}`,
+      { headers: { authorization: "Bearer test-admin-token-secret" } },
+      customEnv
+    );
+    expect(okPreviewRes.status).toBe(200);
+    const okPreviewHtml = await okPreviewRes.text();
+    expect(okPreviewHtml).toContain('"type":"zeron-page-ready"');
+    expect(okPreviewHtml).toContain(`"pageId":"${pageId}"`);
+    expect(okPreviewHtml).toContain('"version":4');
+    expect(okPreviewHtml).toContain(`"nonce":"${nonce}"`);
+
+    const missingVerPreview = await callAdmin(
+      `https://admin.zeron.sh/api/pages/${pageId}/raw?v=999&_n=${nonce}`,
+      { headers: { authorization: "Bearer test-admin-token-secret" } },
+      customEnv
+    );
+    expect(missingVerPreview.status).toBe(404);
+    expect(await missingVerPreview.text()).not.toContain("zeron-page-ready");
+
+    // [f_8] Rollback MUST reject with 409 visibility_conflict when the page was made public after rollback began!
+    let injectedRollbackShare = false;
+    const racingRollbackVisDb = new Proxy(origAuditVisDb, {
+      get(target, prop, receiver) {
+        if (prop === "batch") {
+          return async (stmts: D1PreparedStatement[]) => {
+            if (!injectedRollbackShare) {
+              injectedRollbackShare = true;
+              await origAuditVisDb
+                .prepare("UPDATE admin_pages SET visibility = 'public' WHERE id = ?")
+                .bind(pageId)
+                .run();
+            }
+            return target.batch(stmts);
+          };
+        }
+        return Reflect.get(target, prop, receiver);
+      }
+    });
+    const rollbackConflictRes = await callAdmin(
+      `https://admin.zeron.sh/api/pages/${pageId}/rollback`,
+      {
+        method: "POST",
+        headers: { authorization: "Bearer test-admin-token-secret", "content-type": "application/json" },
+        body: JSON.stringify({ version: 1, expectedVisibility: "private", expectedCurrentVersion: 4 })
+      },
+      { ...customEnv, ERRORS_DB: racingRollbackVisDb }
+    );
+    expect(injectedRollbackShare).toBe(true);
+    expect(rollbackConflictRes.status).toBe(409);
+    expect(((await rollbackConflictRes.json()) as { error: string }).error).toBe("visibility_conflict");
+    const pageAfterBlockedRollback = await origAuditVisDb
+      .prepare("SELECT current_version, visibility FROM admin_pages WHERE id = ?")
+      .bind(pageId)
+      .first<{ current_version: number; visibility: string }>();
+    expect(pageAfterBlockedRollback?.current_version).toBe(4);
+    expect(pageAfterBlockedRollback?.visibility).toBe("public");
+
+    // [f_7] Concurrent rollback (without expectedCurrentVersion) retries against the live version and
+    // audits the exact intermediate version it actually replaced (v2 -> v1, NOT stale v4 -> v1)!
+    let injectedConcurrentRollback = false;
+    const racingConcurrentRollbackDb = new Proxy(origAuditVisDb, {
+      get(target, prop, receiver) {
+        if (prop === "batch") {
+          return async (stmts: D1PreparedStatement[]) => {
+            if (!injectedConcurrentRollback) {
+              injectedConcurrentRollback = true;
+              await origAuditVisDb
+                .prepare("UPDATE admin_pages SET current_version = 2 WHERE id = ?")
+                .bind(pageId)
+                .run();
+            }
+            return target.batch(stmts);
+          };
+        }
+        return Reflect.get(target, prop, receiver);
+      }
+    });
+    const concurrentRollbackRes = await callAdmin(
+      `https://admin.zeron.sh/api/pages/${pageId}/rollback`,
+      {
+        method: "POST",
+        headers: { authorization: "Bearer test-admin-token-secret", "content-type": "application/json" },
+        body: JSON.stringify({ version: 1, expectedVisibility: "public" })
+      },
+      { ...customEnv, ERRORS_DB: racingConcurrentRollbackDb }
+    );
+    expect(injectedConcurrentRollback).toBe(true);
+    expect(concurrentRollbackRes.status).toBe(200);
+    const rollbackAudit = await origAuditVisDb
+      .prepare("SELECT detail_json FROM admin_page_audit WHERE page_id = ? AND action = 'rollback' ORDER BY created_at DESC, id DESC LIMIT 1")
+      .bind(pageId)
+      .first<{ detail_json: string }>();
+    expect(JSON.parse(rollbackAudit?.detail_json ?? "{}")).toEqual({ fromVersion: 2, toVersion: 1 });
   });
 });

@@ -1321,7 +1321,11 @@ export const rollbackPage = async (
   idOrSlug: string,
   version: number,
   nowMs = Date.now(),
-  blobs?: R2Bucket
+  blobs?: R2Bucket,
+  options?: {
+    readonly expectedVisibility?: unknown;
+    readonly expectedCurrentVersion?: unknown;
+  }
 ): Promise<
   | { readonly ok: true; readonly page: AdminPageSummary; readonly restoredVersion: number }
   | { readonly ok: false; readonly error: string; readonly message: string; readonly status: number }
@@ -1332,6 +1336,36 @@ export const rollbackPage = async (
   }
   if (!Number.isInteger(version) || version < 1) {
     return { ok: false, error: "invalid_version", message: "version must be a positive integer.", status: 400 };
+  }
+
+  let expectedVisibility: PageVisibility | undefined;
+  if (options?.expectedVisibility !== undefined) {
+    if (options.expectedVisibility !== "private" && options.expectedVisibility !== "public") {
+      return {
+        ok: false,
+        error: "invalid_visibility",
+        message: "expectedVisibility must be 'private' or 'public'.",
+        status: 400
+      };
+    }
+    expectedVisibility = options.expectedVisibility;
+  }
+
+  let expectedCurrentVersion: number | undefined;
+  if (options?.expectedCurrentVersion !== undefined) {
+    if (
+      typeof options.expectedCurrentVersion !== "number" ||
+      !Number.isInteger(options.expectedCurrentVersion) ||
+      options.expectedCurrentVersion < 1
+    ) {
+      return {
+        ok: false,
+        error: "invalid_expected_version",
+        message: "expectedCurrentVersion must be a positive integer.",
+        status: 400
+      };
+    }
+    expectedCurrentVersion = options.expectedCurrentVersion;
   }
 
   const target = await db
@@ -1353,9 +1387,10 @@ export const rollbackPage = async (
       status: 503
     };
   }
+
   // Ensure legacy pre-migration versions have immutable versioned asset links populated
   // in the same atomic transaction that switches `current_version`.
-  const rollbackStmts: D1PreparedStatement[] = [];
+  const assetLinkStmts: D1PreparedStatement[] = [];
   if (blobs) {
     const existingVerAsset = await db
       .prepare("SELECT 1 AS found FROM admin_page_version_assets WHERE page_id = ?1 AND version = ?2 LIMIT 1")
@@ -1364,49 +1399,116 @@ export const rollbackPage = async (
     if (!existingVerAsset) {
       const blob = await blobs.get(pageBlobKey(target.content_hash));
       if (blob) {
-        rollbackStmts.push(...buildVersionAssetLinkStmts(db, existing.id, target.version, await blob.text(), nowMs));
+        assetLinkStmts.push(...buildVersionAssetLinkStmts(db, existing.id, target.version, await blob.text(), nowMs));
       }
     }
   }
-  rollbackStmts.push(
-    db
-      .prepare(
-        `UPDATE admin_pages
-         SET current_version = ?1, current_hash = ?2, current_size_bytes = ?3,
-             title = ?4, description = ?5,
-             updated_by_id = ?6, updated_by_email = ?7, updated_by_name = ?8, updated_at = ?9
-         WHERE id = ?10 AND deleted_at IS NULL`
-      )
-      .bind(
+
+  // Guard rollback by BOTH visibility (rejecting if the page was shared/made public after
+  // rollback began) AND observed current_version (so concurrent rollbacks always audit the exact
+  // version they replaced).
+  let current = existing;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    if (expectedVisibility !== undefined && current.visibility !== expectedVisibility) {
+      return {
+        ok: false,
+        error: "visibility_conflict",
+        message: `Page visibility changed (expected '${expectedVisibility}', live is '${current.visibility}'). Refresh and confirm before restoring v${target.version}.`,
+        status: 409
+      };
+    }
+    if (expectedCurrentVersion !== undefined && current.current_version !== expectedCurrentVersion) {
+      return {
+        ok: false,
+        error: "version_conflict",
+        message: `Page version changed (expected v${expectedCurrentVersion}, live is v${current.current_version}). Refresh before restoring v${target.version}.`,
+        status: 409
+      };
+    }
+
+    const rollbackStmts: D1PreparedStatement[] = [
+      ...assetLinkStmts,
+      db
+        .prepare(
+          `UPDATE admin_pages
+           SET current_version = ?1, current_hash = ?2, current_size_bytes = ?3,
+               title = ?4, description = ?5,
+               updated_by_id = ?6, updated_by_email = ?7, updated_by_name = ?8, updated_at = ?9
+           WHERE id = ?10 AND deleted_at IS NULL AND visibility = ?11 AND current_version = ?12`
+        )
+        .bind(
+          target.version,
+          target.content_hash,
+          target.size_bytes,
+          target.title,
+          target.description,
+          actor.userId,
+          actor.email,
+          actor.name,
+          nowMs,
+          current.id,
+          current.visibility,
+          current.current_version
+        )
+    ];
+    const results = await db.batch(rollbackStmts);
+    const updateRes = results[results.length - 1];
+
+    if ((updateRes?.meta?.changes ?? 0) === 1) {
+      await recordAudit(
+        db,
+        current.id,
         target.version,
-        target.content_hash,
-        target.size_bytes,
-        target.title,
-        target.description,
-        actor.userId,
-        actor.email,
-        actor.name,
-        nowMs,
-        existing.id
-      )
-  );
-  await db.batch(rollbackStmts);
+        "rollback",
+        actor,
+        { fromVersion: current.current_version, toVersion: target.version },
+        nowMs
+      );
+      const refreshed = await findActivePageRow(db, current.id);
+      if (!refreshed) {
+        return { ok: false, error: "not_found", message: `Page '${idOrSlug}' was deleted.`, status: 404 };
+      }
+      return { ok: true, page: toSummary(refreshed, url), restoredVersion: target.version };
+    }
 
-  await recordAudit(
-    db,
-    existing.id,
-    target.version,
-    "rollback",
-    actor,
-    { fromVersion: existing.current_version, toVersion: target.version },
-    nowMs
-  );
-
-  const refreshed = await findActivePageRow(db, existing.id);
-  if (!refreshed) {
-    return { ok: false, error: "not_found", message: `Page '${idOrSlug}' was deleted.`, status: 404 };
+    const live = await findActivePageRow(db, current.id);
+    if (!live) {
+      return { ok: false, error: "not_found", message: `Page '${idOrSlug}' was deleted.`, status: 404 };
+    }
+    if (live.visibility !== current.visibility || (expectedVisibility !== undefined && live.visibility !== expectedVisibility)) {
+      return {
+        ok: false,
+        error: "visibility_conflict",
+        message: `Page visibility changed concurrently to '${live.visibility}'. Refresh and confirm before restoring v${target.version}.`,
+        status: 409
+      };
+    }
+    if (expectedCurrentVersion !== undefined && live.current_version !== expectedCurrentVersion) {
+      return {
+        ok: false,
+        error: "version_conflict",
+        message: `Page version changed concurrently (expected v${expectedCurrentVersion}, live is v${live.current_version}). Refresh before restoring v${target.version}.`,
+        status: 409
+      };
+    }
+    if (live.current_version !== current.current_version && attempt < 2) {
+      current = live;
+      continue;
+    }
+    return {
+      ok: false,
+      error: "version_conflict",
+      message: "Page changed concurrently while restoring version. Retry with fresh page metadata.",
+      status: 409
+    };
   }
-  return { ok: true, page: toSummary(refreshed, url), restoredVersion: target.version };
+
+  return {
+    ok: false,
+    error: "version_conflict",
+    message: "Page changed concurrently while restoring version. Retry with fresh page metadata.",
+    status: 409
+  };
 };
 
 /** Soft-delete (unpublish) a page. Frees its slug immediately for reuse. */
@@ -1537,8 +1639,24 @@ export const uploadPageAsset = async (
   };
 };
 
-/** Small snippet appended to sandboxed HTML for safe external links and host header theme sync. */
-const SANDBOX_BRIDGE_SNIPPET = `<script>(function(){document.addEventListener("click",function(e){var a=e.target&&e.target.closest?e.target.closest("a[href]"):null;if(!a)return;var h=a.getAttribute("href")||"";if(h.startsWith("#"))return;if(/^https?:\\/\\//i.test(h)){a.setAttribute("target","_blank");a.setAttribute("rel","noopener noreferrer");}},true);window.addEventListener("message",function(e){var d=e&&e.data;if(!d||typeof d!=="object"||d.type!=="zeron-page-theme")return;if(d.theme!=="light"&&d.theme!=="dark")return;var r=document.documentElement;r.dataset.theme=d.theme;r.style.colorScheme=d.theme;if(d.hostToggle)r.dataset.hostTheme="1";try{window.dispatchEvent(new CustomEvent("zeron-theme-change",{detail:{theme:d.theme}}));}catch(_){}});try{if(window.parent&&window.parent!==window){window.parent.postMessage({type:"zeron-page-ready"},"*");}}catch(_){}})();</script>`;
+/** Small snippet appended ONLY to HTTP 200 sandboxed HTML for safe external links, theme sync, and verified preview readiness. */
+const buildSandboxBridgeSnippet = (previewMeta?: {
+  readonly pageId: string;
+  readonly version: number;
+  readonly nonce?: string;
+}): string => {
+  const readyPayload = JSON.stringify({
+    type: "zeron-page-ready",
+    ...(previewMeta
+      ? {
+          pageId: previewMeta.pageId,
+          version: previewMeta.version,
+          ...(previewMeta.nonce ? { nonce: previewMeta.nonce } : {})
+        }
+      : {})
+  }).replace(/</g, "\\u003c");
+  return `<script>(function(){document.addEventListener("click",function(e){var a=e.target&&e.target.closest?e.target.closest("a[href]"):null;if(!a)return;var h=a.getAttribute("href")||"";if(h.startsWith("#"))return;if(/^https?:\\/\\//i.test(h)){a.setAttribute("target","_blank");a.setAttribute("rel","noopener noreferrer");}},true);window.addEventListener("message",function(e){var d=e&&e.data;if(!d||typeof d!=="object"||d.type!=="zeron-page-theme")return;if(d.theme!=="light"&&d.theme!=="dark")return;var r=document.documentElement;r.dataset.theme=d.theme;r.style.colorScheme=d.theme;if(d.hostToggle)r.dataset.hostTheme="1";try{window.dispatchEvent(new CustomEvent("zeron-theme-change",{detail:{theme:d.theme}}));}catch(_){}});try{if(window.parent&&window.parent!==window){window.parent.postMessage(${readyPayload},"*");}}catch(_){}})();</script>`;
+};
 
 /**
  * Serve raw page HTML with structural sandbox isolation:
@@ -1556,6 +1674,11 @@ export const serveSandboxedPageHtml = (
   options?: {
     readonly etag?: string;
     readonly extraMediaOrigins?: readonly string[];
+    readonly previewMeta?: {
+      readonly pageId: string;
+      readonly version: number;
+      readonly nonce?: string;
+    };
   }
 ): Response => {
   const pubSources = Array.from(new Set([publicOrigin, "https://pages.zeron.sh"])).join(" ");
@@ -1586,7 +1709,7 @@ export const serveSandboxedPageHtml = (
   };
   if (options?.etag) headers.etag = options.etag;
 
-  const body = status === 200 ? `${html}\n${SANDBOX_BRIDGE_SNIPPET}` : html;
+  const body = status === 200 ? `${html}\n${buildSandboxBridgeSnippet(options?.previewMeta)}` : html;
   return new Response(method === "HEAD" ? null : body, { status, headers });
 };
 
@@ -1749,7 +1872,10 @@ export const handleAdminPagesApi = async (
     }
 
     const vParam = url.searchParams.get("v");
+    const rawNonce = url.searchParams.get("_n")?.trim() ?? "";
+    const previewNonce = /^[a-f0-9]{16,40}$/i.test(rawNonce) ? rawNonce : undefined;
     let contentHash = row.current_hash;
+    let resolvedVersion = row.current_version;
     if (vParam !== null && vParam !== "") {
       const vNum = Number(vParam);
       if (!Number.isInteger(vNum) || vNum < 1) {
@@ -1763,6 +1889,7 @@ export const handleAdminPagesApi = async (
         return serveSandboxedPageHtml("<!doctype html><title>Not Found</title><p>Version not found.</p>", 404, publicPagesOrigin(url), "no-store", request.method);
       }
       contentHash = ver.content_hash;
+      resolvedVersion = vNum;
     }
 
     const blob = await env.BLOBS.get(pageBlobKey(contentHash));
@@ -1773,20 +1900,32 @@ export const handleAdminPagesApi = async (
     const rawHtml = await blob.text();
     const previewHtml = await rewriteAdminPreviewAssetUrls(rawHtml, row.id, url, signingSecret(env), nowMs);
     return serveSandboxedPageHtml(previewHtml, 200, publicPagesOrigin(url), "no-store", request.method, {
-      extraMediaOrigins: [url.origin]
+      extraMediaOrigins: [url.origin],
+      previewMeta: {
+        pageId: row.id,
+        version: resolvedVersion,
+        ...(previewNonce ? { nonce: previewNonce } : {})
+      }
     });
   }
 
   // POST /api/pages/:idOrSlug/rollback
   if (parts.length === 4 && parts[3] === "rollback" && request.method === "POST") {
-    let body: { version?: unknown };
+    let body: { version?: unknown; expectedVisibility?: unknown; expectedCurrentVersion?: unknown };
     try {
-      body = (await request.json()) as { version?: unknown };
+      body = (await request.json()) as {
+        version?: unknown;
+        expectedVisibility?: unknown;
+        expectedCurrentVersion?: unknown;
+      };
     } catch {
       return json({ error: "invalid_json" }, 400);
     }
     const ver = typeof body.version === "number" ? body.version : Number(body.version);
-    const res = await rollbackPage(env.ERRORS_DB, url, auth.actor, idOrSlug, ver, nowMs, env.BLOBS);
+    const res = await rollbackPage(env.ERRORS_DB, url, auth.actor, idOrSlug, ver, nowMs, env.BLOBS, {
+      expectedVisibility: body.expectedVisibility,
+      expectedCurrentVersion: body.expectedCurrentVersion
+    });
     if (!res.ok) return json({ error: res.error, message: res.message }, res.status);
     return json(res);
   }

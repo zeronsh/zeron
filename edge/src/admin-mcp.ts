@@ -523,6 +523,16 @@ const TOOLS: readonly McpToolDefinition[] = [
           type: "integer",
           minimum: 1,
           description: "The version number to restore as the live version."
+        },
+        expectedVisibility: {
+          type: "string",
+          enum: ["private", "public"],
+          description: "Optional visibility guard (fails with 409 if the page's visibility changed concurrently)."
+        },
+        expectedCurrentVersion: {
+          type: "integer",
+          minimum: 1,
+          description: "Optional current version guard (fails with 409 if the live version changed concurrently)."
         }
       },
       required: ["pageId", "version"],
@@ -1136,7 +1146,10 @@ const executeTool = async (
       if (!pageId || version === undefined) {
         return { result: toolError("invalid_arguments", "Both pageId and version are required.") };
       }
-      const res = await rollbackPage(env.ERRORS_DB, url, actor, pageId, version, nowMs, env.BLOBS);
+      const res = await rollbackPage(env.ERRORS_DB, url, actor, pageId, version, nowMs, env.BLOBS, {
+        expectedVisibility: args.expectedVisibility,
+        expectedCurrentVersion: args.expectedCurrentVersion
+      });
       if (!res.ok) return { result: toolError(res.error, res.message) };
       return { result: toolOk(res as unknown as Record<string, unknown>) };
     }

@@ -220,12 +220,24 @@ export async function patchPage(
 export async function rollbackPageApi(
   idOrSlug: string,
   version: number,
+  options?: {
+    expectedVisibility?: import("./types").PageVisibility;
+    expectedCurrentVersion?: number;
+  },
 ): Promise<import("./types").AdminPageSummary> {
   const res = await requestJson<{ page?: import("./types").AdminPageSummary; error?: string; message?: string }>(
     `/api/pages/${encodeURIComponent(idOrSlug)}/rollback`,
     {
       method: "POST",
-      body: JSON.stringify({ version }),
+      body: JSON.stringify({
+        version,
+        ...(options?.expectedVisibility !== undefined
+          ? { expectedVisibility: options.expectedVisibility }
+          : {}),
+        ...(options?.expectedCurrentVersion !== undefined
+          ? { expectedCurrentVersion: options.expectedCurrentVersion }
+          : {}),
+      }),
     },
   );
   if (res.status >= 400 || !res.data?.page) {
