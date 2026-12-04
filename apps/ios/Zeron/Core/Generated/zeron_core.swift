@@ -1086,21 +1086,8 @@ public protocol CoreClientProtocol: AnyObject, Sendable {
     
     func preloadSessions() 
     
-    /**
-     * Direct-path preview failures counted on this phone: a P2P connection
-     * that could not be made, or a link that died under open streams or
-     * tunnels (counted once per dead link, not once per stream) — input to the
-     * relay/TURN decision. On-device only; nothing is sent anywhere.
-     */
     func previewNetworkFailures()  -> UInt64
     
-    /**
-     * Rewrite a reply's `localhost:<port>` link to the preview
-     * service of the device hosting `chat_id`: the target the in-app preview
-     * webview loads, proxied by this phone's CONNECT listener. The error
-     * says why it cannot open (no such service / device offline / no direct
-     * path or proxy).
-     */
     func previewTarget(chatId: String, url: String) throws  -> PreviewTarget
     
     func project(spaceId: String)  -> ProjectView?
@@ -1213,64 +1200,12 @@ public protocol CoreClientProtocol: AnyObject, Sendable {
     
     func forkSideChat(sourceId: String) async throws  -> String
     
-    /**
-     * What each of `paths` is on the computer hosting `chat_id`, in order:
-     * `nil` for one that is missing, blocked, a network share or — a
-     * relative path of a chat with no known folder — can't be anchored.
-     * Paths are as `LinkKind::File` carries them (relative to the chat's
-     * folder, absolute, `~/x`, `../x`). A link is openable when its entry
-     * is a `File`.
-     *
-     * Any number of paths (the host takes 64 per call; this batches). Fails
-     * as a whole when the computer is offline or too old for the call
-     * (`Unsupported`): treat the links as plain text.
-     */
     func pathsMetadata(chatId: String, paths: [String]) async throws  -> [PathMeta?]
     
-    /**
-     * The text of `path` on the computer hosting `chat_id`, read-only: a
-     * `LinkKind::File`'s `path` and `outside`. A path inside the chat's
-     * folder is read there — written relative or absolute — anything else
-     * (outside the folder, `~/x`, `../x`) is read as a plain host file; the
-     * apps need not tell the two apart. A symlink is followed; one that
-     * leads nowhere is `NotAFile`.
-     */
     func readFile(chatId: String, path: String, outside: Bool) async throws  -> FileContent
     
-    /**
-     * The bytes of `path` on the computer hosting `chat_id`, whole, for what
-     * `readFile` can't show as text — a picture above all (`isImage`). Takes
-     * `readFile`'s `path` and `outside` and anchors the path the same way, so
-     * the viewer can ask with what the link carried; it fails with
-     * `readFile`'s errors: `NotFound`, `TooLarge` (over 10 MiB), `Blocked`,
-     * `NetworkPath`, `Offline`, `NotAFile`, `Unsupported` (a computer older
-     * than the call: say it can't be shown, as for any binary file), and
-     * `Other` (a relative path in a chat whose folder is not known, a file
-     * that kept changing while it was read).
-     *
-     * Reads in chunks of about 384 KiB, one round trip each: ask once per
-     * opening, off the main thread.
-     */
     func readFileBytes(chatId: String, path: String, outside: Bool) async throws  -> FileBytes
     
-    /**
-     * What each of `candidates` (at most 64: a reply's Markdown link
-     * targets, inline code, tool-row paths) is and where it goes, on the
-     * computer hosting `chat_id`; one answer per candidate, in order.
-     *
-     * `agent_cmds` are the commands of the exec tool rows above the reply,
-     * oldest first (`cd apps/zgx && cargo test`): the folders the agent went
-     * into are where a bare `src/chat.rs` is looked for first.
-     *
-     * One call for a whole reply: it costs one metadata ask plus at most
-     * eight searches. A `workspaceFile` or `outsideFile` opens with
-     * [`CoreClient::read_file`]; an `ambiguous` is the person's to choose
-     * from `candidates`; a `missing` with `pending` is asked again later.
-     *
-     * Fails as a whole when the computer is offline or too old to answer
-     * (`Unsupported`), or with more than 64 candidates: treat the links as
-     * plain text.
-     */
     func resolveLinks(chatId: String, candidates: [LinkCandidate], agentCmds: [String]) async throws  -> [ResolvedLink]
     
     func deviceActivateAccount(deviceId: String, harness: String, accountId: String) async throws  -> [DeviceAccountInfo]
@@ -1734,12 +1669,6 @@ open func preloadSessions()  {try! rustCall() {
 }
 }
     
-    /**
-     * Direct-path preview failures counted on this phone: a P2P connection
-     * that could not be made, or a link that died under open streams or
-     * tunnels (counted once per dead link, not once per stream) — input to the
-     * relay/TURN decision. On-device only; nothing is sent anywhere.
-     */
 open func previewNetworkFailures() -> UInt64  {
     return try!  FfiConverterUInt64.lift(try! rustCall() {
         uniffiCallStatus in
@@ -1749,13 +1678,6 @@ open func previewNetworkFailures() -> UInt64  {
 })
 }
     
-    /**
-     * Rewrite a reply's `localhost:<port>` link to the preview
-     * service of the device hosting `chat_id`: the target the in-app preview
-     * webview loads, proxied by this phone's CONNECT listener. The error
-     * says why it cannot open (no such service / device offline / no direct
-     * path or proxy).
-     */
 open func previewTarget(chatId: String, url: String)throws  -> PreviewTarget  {
     return try  FfiConverterTypePreviewTarget_lift(try rustCallWithError(FfiConverterTypePreviewError_lift) {
         uniffiCallStatus in
@@ -2484,18 +2406,6 @@ open func forkSideChat(sourceId: String)async throws  -> String  {
         )
 }
     
-    /**
-     * What each of `paths` is on the computer hosting `chat_id`, in order:
-     * `nil` for one that is missing, blocked, a network share or — a
-     * relative path of a chat with no known folder — can't be anchored.
-     * Paths are as `LinkKind::File` carries them (relative to the chat's
-     * folder, absolute, `~/x`, `../x`). A link is openable when its entry
-     * is a `File`.
-     *
-     * Any number of paths (the host takes 64 per call; this batches). Fails
-     * as a whole when the computer is offline or too old for the call
-     * (`Unsupported`): treat the links as plain text.
-     */
 open func pathsMetadata(chatId: String, paths: [String])async throws  -> [PathMeta?]  {
     return
         try  await uniffiRustCallAsync(
@@ -2512,14 +2422,6 @@ open func pathsMetadata(chatId: String, paths: [String])async throws  -> [PathMe
         )
 }
     
-    /**
-     * The text of `path` on the computer hosting `chat_id`, read-only: a
-     * `LinkKind::File`'s `path` and `outside`. A path inside the chat's
-     * folder is read there — written relative or absolute — anything else
-     * (outside the folder, `~/x`, `../x`) is read as a plain host file; the
-     * apps need not tell the two apart. A symlink is followed; one that
-     * leads nowhere is `NotAFile`.
-     */
 open func readFile(chatId: String, path: String, outside: Bool)async throws  -> FileContent  {
     return
         try  await uniffiRustCallAsync(
@@ -2536,20 +2438,6 @@ open func readFile(chatId: String, path: String, outside: Bool)async throws  -> 
         )
 }
     
-    /**
-     * The bytes of `path` on the computer hosting `chat_id`, whole, for what
-     * `readFile` can't show as text — a picture above all (`isImage`). Takes
-     * `readFile`'s `path` and `outside` and anchors the path the same way, so
-     * the viewer can ask with what the link carried; it fails with
-     * `readFile`'s errors: `NotFound`, `TooLarge` (over 10 MiB), `Blocked`,
-     * `NetworkPath`, `Offline`, `NotAFile`, `Unsupported` (a computer older
-     * than the call: say it can't be shown, as for any binary file), and
-     * `Other` (a relative path in a chat whose folder is not known, a file
-     * that kept changing while it was read).
-     *
-     * Reads in chunks of about 384 KiB, one round trip each: ask once per
-     * opening, off the main thread.
-     */
 open func readFileBytes(chatId: String, path: String, outside: Bool)async throws  -> FileBytes  {
     return
         try  await uniffiRustCallAsync(
@@ -2566,24 +2454,6 @@ open func readFileBytes(chatId: String, path: String, outside: Bool)async throws
         )
 }
     
-    /**
-     * What each of `candidates` (at most 64: a reply's Markdown link
-     * targets, inline code, tool-row paths) is and where it goes, on the
-     * computer hosting `chat_id`; one answer per candidate, in order.
-     *
-     * `agent_cmds` are the commands of the exec tool rows above the reply,
-     * oldest first (`cd apps/zgx && cargo test`): the folders the agent went
-     * into are where a bare `src/chat.rs` is looked for first.
-     *
-     * One call for a whole reply: it costs one metadata ask plus at most
-     * eight searches. A `workspaceFile` or `outsideFile` opens with
-     * [`CoreClient::read_file`]; an `ambiguous` is the person's to choose
-     * from `candidates`; a `missing` with `pending` is asked again later.
-     *
-     * Fails as a whole when the computer is offline or too old to answer
-     * (`Unsupported`), or with more than 64 candidates: treat the links as
-     * plain text.
-     */
 open func resolveLinks(chatId: String, candidates: [LinkCandidate], agentCmds: [String])async throws  -> [ResolvedLink]  {
     return
         try  await uniffiRustCallAsync(
@@ -7320,27 +7190,14 @@ public func FfiConverterTypeCloudUsageInfo_lower(_ value: CloudUsageInfo) -> Rus
 }
 
 
-/**
- * A coloured stretch of one line of code. Roles are the transcript's own
- * code colours (`SyntaxKeyword`, `SyntaxString`, …): the viewer paints
- * them with the same palette as a fenced code block.
- */
 public struct CodeSpan: Equatable, Hashable {
-    /**
-     * UTF-16 code units from the start of the line (what `NSRange` and
-     * Kotlin's `String` index by), `end` exclusive.
-     */
     public var start: UInt32
     public var end: UInt32
     public var role: ColorRole
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(
-        /**
-         * UTF-16 code units from the start of the line (what `NSRange` and
-         * Kotlin's `String` index by), `end` exclusive.
-         */start: UInt32, end: UInt32, role: ColorRole) {
+    public init(start: UInt32, end: UInt32, role: ColorRole) {
         self.start = start
         self.end = end
         self.role = role
@@ -8235,49 +8092,16 @@ public func FfiConverterTypeFade_lower(_ value: Fade) -> RustBuffer {
 }
 
 
-/**
- * A file's bytes, read whole from the chat's computer (at most 10 MiB).
- */
 public struct FileBytes: Equatable, Hashable {
     public var bytes: Data
-    /**
-     * `type/subtype` as the chat's computer says it: `image/png`,
-     * `image/jpeg`, `image/gif` or `image/webp` only when the *bytes* are
-     * one (a `logo.png` of zeros is `application/octet-stream`); other
-     * types by the file's name; `application/octet-stream` when unknown.
-     */
     public var mime: String
-    /**
-     * The file's own name.
-     */
     public var name: String
-    /**
-     * Length of the file, `bytes.len()`.
-     */
     public var size: UInt64
-    /**
-     * `mime` is a PNG, JPEG, GIF or WebP: a picture to draw.
-     */
     public var isImage: Bool
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(bytes: Data, 
-        /**
-         * `type/subtype` as the chat's computer says it: `image/png`,
-         * `image/jpeg`, `image/gif` or `image/webp` only when the *bytes* are
-         * one (a `logo.png` of zeros is `application/octet-stream`); other
-         * types by the file's name; `application/octet-stream` when unknown.
-         */mime: String, 
-        /**
-         * The file's own name.
-         */name: String, 
-        /**
-         * Length of the file, `bytes.len()`.
-         */size: UInt64, 
-        /**
-         * `mime` is a PNG, JPEG, GIF or WebP: a picture to draw.
-         */isImage: Bool) {
+    public init(bytes: Data, mime: String, name: String, size: UInt64, isImage: Bool) {
         self.bytes = bytes
         self.mime = mime
         self.name = name
@@ -8334,48 +8158,15 @@ public func FfiConverterTypeFileBytes_lower(_ value: FileBytes) -> RustBuffer {
 }
 
 
-/**
- * A file the chat's computer read, for the read-only viewer.
- */
 public struct FileContent: Equatable, Hashable {
-    /**
-     * The text, LF line endings. `nil` when `binary`.
-     */
     public var text: String?
-    /**
-     * Binary, or not UTF-8: there is no text to show.
-     */
     public var binary: Bool
-    /**
-     * The host cut the text short (today it refuses what it can't send whole:
-     * see `FileError.tooLarge`).
-     */
     public var truncated: Bool
-    /**
-     * How to colour `text`: a name `highlightCode` takes (`rust`, `toml`,
-     * `markdown`, …), from the path or a shebang. `nil` for plain text and
-     * languages the core has no grammar for.
-     */
     public var language: String?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(
-        /**
-         * The text, LF line endings. `nil` when `binary`.
-         */text: String?, 
-        /**
-         * Binary, or not UTF-8: there is no text to show.
-         */binary: Bool, 
-        /**
-         * The host cut the text short (today it refuses what it can't send whole:
-         * see `FileError.tooLarge`).
-         */truncated: Bool, 
-        /**
-         * How to colour `text`: a name `highlightCode` takes (`rust`, `toml`,
-         * `markdown`, …), from the path or a shebang. `nil` for plain text and
-         * languages the core has no grammar for.
-         */language: String?) {
+    public init(text: String?, binary: Bool, truncated: Bool, language: String?) {
         self.text = text
         self.binary = binary
         self.truncated = truncated
@@ -9325,29 +9116,14 @@ public func FfiConverterTypeKeyModifiers_lower(_ value: KeyModifiers) -> RustBuf
 }
 
 
-/**
- * One thing in a reply that may be a link.
- */
 public struct LinkCandidate: Equatable, Hashable {
-    /**
-     * Echoed back in the answer: the app's own key (a span, a row).
-     */
     public var id: String
-    /**
-     * The target or the code, as written (`src/a.rs:12`, `[…](…)`'s href).
-     */
     public var text: String
     public var source: LinkSource
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(
-        /**
-         * Echoed back in the answer: the app's own key (a span, a row).
-         */id: String, 
-        /**
-         * The target or the code, as written (`src/a.rs:12`, `[…](…)`'s href).
-         */text: String, source: LinkSource) {
+    public init(id: String, text: String, source: LinkSource) {
         self.id = id
         self.text = text
         self.source = source
@@ -9398,22 +9174,13 @@ public func FfiConverterTypeLinkCandidate_lower(_ value: LinkCandidate) -> RustB
 }
 
 
-/**
- * A chat a link names.
- */
 public struct LinkChat: Equatable, Hashable {
     public var id: String
-    /**
-     * The workspace the link says the chat belongs to, if it says.
-     */
     public var workspace: String?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(id: String, 
-        /**
-         * The workspace the link says the chat belongs to, if it says.
-         */workspace: String?) {
+    public init(id: String, workspace: String?) {
         self.id = id
         self.workspace = workspace
     }
@@ -9466,19 +9233,13 @@ public struct LinkHit: Equatable, Hashable {
     public var y: Float
     public var w: Float
     public var h: Float
-    /**
-     * The target as written — kept for compatibility; apps dispatch on `kind`.
-     */
     public var url: String
     public var kind: LinkKind
     public var scroller: UInt32?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(x: Float, y: Float, w: Float, h: Float, 
-        /**
-         * The target as written — kept for compatibility; apps dispatch on `kind`.
-         */url: String, kind: LinkKind, scroller: UInt32?) {
+    public init(x: Float, y: Float, w: Float, h: Float, url: String, kind: LinkKind, scroller: UInt32?) {
         self.x = x
         self.y = y
         self.w = w
@@ -9541,29 +9302,14 @@ public func FfiConverterTypeLinkHit_lower(_ value: LinkHit) -> RustBuffer {
 }
 
 
-/**
- * One of an `ambiguous` answer's places.
- */
 public struct LinkPlace: Equatable, Hashable {
-    /**
-     * Relative to the chat's folder, or whole when `outside`.
-     */
     public var path: String
     public var outside: Bool
-    /**
-     * A folder.
-     */
     public var dir: Bool
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(
-        /**
-         * Relative to the chat's folder, or whole when `outside`.
-         */path: String, outside: Bool, 
-        /**
-         * A folder.
-         */dir: Bool) {
+    public init(path: String, outside: Bool, dir: Bool) {
         self.path = path
         self.outside = outside
         self.dir = dir
@@ -9614,49 +9360,22 @@ public func FfiConverterTypeLinkPlace_lower(_ value: LinkPlace) -> RustBuffer {
 }
 
 
-/**
- * One candidate's answer. Which fields are set depends
- * on `kind`; the position (`line`, `column`, `endLine`) is the link's own,
- * on a file.
- */
 public struct LinkResolution: Equatable, Hashable {
     public var kind: LinkResolutionKind
     public var path: String?
     public var line: UInt32?
     public var column: UInt32?
     public var endLine: UInt32?
-    /**
-     * How a `workspaceFile`/`workspaceDir`/`outsideFile` was found.
-     */
     public var how: LinkFound?
     public var chat: LinkChat?
     public var url: String?
     public var loopbackPort: UInt16?
-    /**
-     * `ambiguous`: each place it might be, in step order. Empty otherwise.
-     */
     public var candidates: [LinkPlace]
-    /**
-     * The chat's computer was still building its index of the folder when a
-     * name had to be searched for: not all of it was searched, so a
-     * `missing` is no verdict. Ask again.
-     */
     public var pending: Bool
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(kind: LinkResolutionKind, path: String?, line: UInt32?, column: UInt32?, endLine: UInt32?, 
-        /**
-         * How a `workspaceFile`/`workspaceDir`/`outsideFile` was found.
-         */how: LinkFound?, chat: LinkChat?, url: String?, loopbackPort: UInt16?, 
-        /**
-         * `ambiguous`: each place it might be, in step order. Empty otherwise.
-         */candidates: [LinkPlace], 
-        /**
-         * The chat's computer was still building its index of the folder when a
-         * name had to be searched for: not all of it was searched, so a
-         * `missing` is no verdict. Ask again.
-         */pending: Bool) {
+    public init(kind: LinkResolutionKind, path: String?, line: UInt32?, column: UInt32?, endLine: UInt32?, how: LinkFound?, chat: LinkChat?, url: String?, loopbackPort: UInt16?, candidates: [LinkPlace], pending: Bool) {
         self.kind = kind
         self.path = path
         self.line = line
@@ -10281,23 +10000,13 @@ public func FfiConverterTypeParsedUserMessage_lower(_ value: ParsedUserMessage) 
 }
 
 
-/**
- * A path that exists on the chat's computer. A path that does not is `nil`
- * where `CoreClient.pathsMetadata` lists it.
- */
 public struct PathMeta: Equatable, Hashable {
     public var kind: PathKind
-    /**
-     * Length of a regular file.
-     */
     public var size: UInt64?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(kind: PathKind, 
-        /**
-         * Length of a regular file.
-         */size: UInt64?) {
+    public init(kind: PathKind, size: UInt64?) {
         self.kind = kind
         self.size = size
     }
@@ -10423,39 +10132,14 @@ public func FfiConverterTypePendingSend_lower(_ value: PendingSend) -> RustBuffe
 }
 
 
-/**
- * Where the in-app webview loads a rewritten loopback URL.
- */
 public struct PreviewTarget: Equatable, Hashable {
-    /**
-     * 127.0.0.1 port of this phone's HTTP CONNECT proxy.
-     */
     public var proxyPort: UInt16
-    /**
-     * `http://<hostname>:<proxy_port>` plus the original path, query and
-     * fragment.
-     */
     public var url: String
-    /**
-     * The service's preview hostname (`<device>.<project>.localhost`); the
-     * webview scopes its proxy configuration to it.
-     */
     public var hostname: String
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(
-        /**
-         * 127.0.0.1 port of this phone's HTTP CONNECT proxy.
-         */proxyPort: UInt16, 
-        /**
-         * `http://<hostname>:<proxy_port>` plus the original path, query and
-         * fragment.
-         */url: String, 
-        /**
-         * The service's preview hostname (`<device>.<project>.localhost`); the
-         * webview scopes its proxy configuration to it.
-         */hostname: String) {
+    public init(proxyPort: UInt16, url: String, hostname: String) {
         self.proxyPort = proxyPort
         self.url = url
         self.hostname = hostname
@@ -11132,9 +10816,6 @@ public func FfiConverterTypeRepoRef_lower(_ value: RepoRef) -> RustBuffer {
 }
 
 
-/**
- * A candidate and its answer.
- */
 public struct ResolvedLink: Equatable, Hashable {
     public var id: String
     public var resolution: LinkResolution
@@ -15447,38 +15128,17 @@ public func FfiConverterTypeFadeEdge_lower(_ value: FadeEdge) -> RustBuffer {
 
 
 
-/**
- * Why a file could not be read or described.
- */
 public 
 enum FileError: Swift.Error, Equatable, Hashable, Foundation.LocalizedError {
 
     
     
     case NotFound
-    /**
-     * Over the host's ceiling: 8 MiB for text, 10 MiB for bytes.
-     */
     case TooLarge
-    /**
-     * The host won't serve it (Zeron's own state, or what its OS refuses).
-     */
     case Blocked
-    /**
-     * A network share.
-     */
     case NetworkPath
-    /**
-     * The chat's computer can't be reached.
-     */
     case Offline
-    /**
-     * A folder, FIFO, device or dangling symlink.
-     */
     case NotAFile
-    /**
-     * The chat's computer predates the call and needs a newer Zeron.
-     */
     case Unsupported
     case Other(message: String
     )
@@ -15585,27 +15245,12 @@ public func FfiConverterTypeFileError_lower(_ value: FileError) -> RustBuffer {
 }
 
 
-/**
- * How a place was found (`LinkResolution.how`).
- */
 
 public enum LinkFound: Equatable, Hashable {
     
-    /**
-     * As written, from the chat's folder.
-     */
     case literal
-    /**
-     * Written with a head that repeats the chat's folder's tail.
-     */
     case stripped
-    /**
-     * In a folder the agent `cd`'d into.
-     */
     case agentDir
-    /**
-     * By name, searching the chat's folder.
-     */
     case search
 
 
@@ -15680,51 +15325,19 @@ public func FfiConverterTypeLinkFound_lower(_ value: LinkFound) -> RustBuffer {
 
 
 
-/**
- * What a link target is: apps dispatch on this, never on the
- * URL string, and never hand a target to the OS.
- */
 
 public enum LinkKind: Equatable, Hashable {
     
-    /**
-     * A validated web URL. Only `http(s)` opens in the in-app browser;
-     * `mailto:` goes to the system's mail composer (a target the OS can
-     * handle — never a dead link).
-     */
     case web(url: String
     )
-    /**
-     * Another chat (`zeron-chat:<id>`, `zeron://open/chat/<id>`, a sender
-     * caption); `workspace` when the link names one.
-     */
     case chat(id: String, workspace: String?
     )
-    /**
-     * A file or folder (`zeron-file:`, `file://`, `sandbox:`, plain paths),
-     * `path` as written. It stays text until it is found: ask
-     * `CoreClient.paths_metadata(chatId, [path])` and, for a `File` entry,
-     * open the viewer on `CoreClient.read_file(chatId, path, outside)`;
-     * long-press copies `path`. `outside`: an absolute path, `~/x` or `../x`
-     * — the layout knows no root; `read_file` anchors the path to the chat's
-     * folder and reads it there or on the host.
-     */
     case file(path: String, line: UInt32?, endLine: UInt32?, outside: Bool
     )
-    /**
-     * A loopback web URL — localhost of the machine running the agent,
-     * never of the phone.
-     */
     case localhost(port: UInt16, url: String
     )
-    /**
-     * An image chip's upload, opened full size (`zeron-preview://image?ref=`).
-     */
     case imagePreview(reference: String
     )
-    /**
-     * Not a usable link (`zeron://settings/…`, unknown schemes, invalid).
-     */
     case unknown
 
 
@@ -15826,45 +15439,16 @@ public func FfiConverterTypeLinkKind_lower(_ value: LinkKind) -> RustBuffer {
 
 
 
-/**
- * What a candidate turned out to be.
- */
 
 public enum LinkResolutionKind: Equatable, Hashable {
     
-    /**
-     * A file in the chat's folder: `path` is relative to it.
-     */
     case workspaceFile
-    /**
-     * A folder in the chat's folder: `path` is relative to it.
-     */
     case workspaceDir
-    /**
-     * A file outside the chat's folder: `path` is whole.
-     */
     case outsideFile
-    /**
-     * Another chat: `chat`.
-     */
     case chat
-    /**
-     * A web page or an in-app route: `url` (and `loopbackPort` for
-     * localhost).
-     */
     case web
-    /**
-     * More than one place has it: `candidates`, for the person to choose.
-     */
     case ambiguous
-    /**
-     * Nowhere. With `pending` the chat's computer was still indexing the
-     * folder, so look again later.
-     */
     case missing
-    /**
-     * Not a link at all (draw it as it is).
-     */
     case notLink
 
 
@@ -15963,24 +15547,11 @@ public func FfiConverterTypeLinkResolutionKind_lower(_ value: LinkResolutionKind
 
 
 
-/**
- * Where a candidate came from: what the resolver may do with it.
- */
 
 public enum LinkSource: Equatable, Hashable {
     
-    /**
-     * The target of a Markdown link: always a link, resolved in full.
-     */
     case href
-    /**
-     * Inline code: a link only if it is a path that is found (anything
-     * else is `notLink`).
-     */
     case code
-    /**
-     * The path of a tool row (`Read`, `Edited`): exact, never searched for.
-     */
     case tool
 
 
@@ -16223,17 +15794,11 @@ public func FfiConverterTypeOrbPreset_lower(_ value: OrbPreset) -> RustBuffer {
 
 
 
-/**
- * What a path is on the chat's computer.
- */
 
 public enum PathKind: Equatable, Hashable {
     
     case file
     case directory
-    /**
-     * A socket, FIFO, device, …: there, not viewable.
-     */
     case other
 
 
@@ -16448,25 +16013,13 @@ public func FfiConverterTypePointerPhase_lower(_ value: PointerPhase) -> RustBuf
 
 
 
-/**
- * Why a loopback URL cannot be rewritten for in-app viewing.
- */
 public 
 enum PreviewError: Swift.Error, Equatable, Hashable, Foundation.LocalizedError {
 
     
     
-    /**
-     * No service of the chat's device listens on the URL's port.
-     */
     case NoService
-    /**
-     * The device hosting the chat is not in the preview signaling room.
-     */
     case DeviceOffline
-    /**
-     * Direct connections or the phone's preview proxy are unavailable.
-     */
     case DirectUnavailable
 
     
@@ -21632,14 +21185,6 @@ public func workosAuthorizeUrl(state: String) -> String  {
     )
 })
 }
-/**
- * Colour `text` as `language` (a `FileContent.language`): one list of
- * spans per line, split on `\n`; text outside any span is plain code text.
- * Empty when there is nothing to colour — no language, no grammar, or a
- * source over 1 MiB — and a line past the end has none either.
- *
- * Parses the whole text: call it off the main thread, once per file.
- */
 public func highlightCode(text: String, language: String?) -> [[CodeSpan]]  {
     return try!  FfiConverterSequenceSequenceTypeCodeSpan.lift(try! rustCall() {
         uniffiCallStatus in
@@ -21699,12 +21244,6 @@ public func layoutFixtureMarkdown() -> String  {
     )
 })
 }
-/**
- * Classify one link target that is not a transcript row's link — a visual
- * control's, or a navigation inside the preview webview — so the app
- * dispatches it exactly like a tapped Markdown link: by this
- * kind, never by the URL string.
- */
 public func classifyLink(target: String) -> LinkKind  {
     return try!  FfiConverterTypeLinkKind_lift(try! rustCall() {
         uniffiCallStatus in
@@ -21821,7 +21360,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_zeron_mobile_checksum_func_workos_authorize_url() != 62433) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_func_highlight_code() != 40732) {
+    if (uniffi_zeron_mobile_checksum_func_highlight_code() != 44070) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_zeron_mobile_checksum_func_agent_login_rules() != 61529) {
@@ -21842,7 +21381,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_zeron_mobile_checksum_func_layout_fixture_markdown() != 43451) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_func_classify_link() != 62122) {
+    if (uniffi_zeron_mobile_checksum_func_classify_link() != 40257) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_zeron_mobile_checksum_func_math_font_data() != 25253) {
@@ -21965,10 +21504,10 @@ private let initializationResult: InitializationResult = {
     if (uniffi_zeron_mobile_checksum_method_coreclient_preload_sessions() != 56541) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_method_coreclient_preview_network_failures() != 14129) {
+    if (uniffi_zeron_mobile_checksum_method_coreclient_preview_network_failures() != 27724) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_method_coreclient_preview_target() != 62214) {
+    if (uniffi_zeron_mobile_checksum_method_coreclient_preview_target() != 17330) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_zeron_mobile_checksum_method_coreclient_project() != 50153) {
@@ -22136,16 +21675,16 @@ private let initializationResult: InitializationResult = {
     if (uniffi_zeron_mobile_checksum_method_coreclient_fork_side_chat() != 15979) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_method_coreclient_paths_metadata() != 56054) {
+    if (uniffi_zeron_mobile_checksum_method_coreclient_paths_metadata() != 60427) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_method_coreclient_read_file() != 16917) {
+    if (uniffi_zeron_mobile_checksum_method_coreclient_read_file() != 30277) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_method_coreclient_read_file_bytes() != 10360) {
+    if (uniffi_zeron_mobile_checksum_method_coreclient_read_file_bytes() != 26523) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_method_coreclient_resolve_links() != 63675) {
+    if (uniffi_zeron_mobile_checksum_method_coreclient_resolve_links() != 120) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_zeron_mobile_checksum_method_coreclient_device_activate_account() != 12658) {

@@ -525,14 +525,10 @@ struct HostService {
     chunks: Mutex<std::collections::BTreeMap<(String, u64), String>>,
     committed: Mutex<Vec<(String, String, Vec<u8>)>>,
     spaces: Mutex<Vec<String>>,
-    /// Every file RPC this host answered: method and params, in order.
     file_calls: Mutex<Vec<(String, serde_json::Value)>>,
-    /// `ReadHostFileChunk` calls on `/Users/dev/live/changing.bin`.
     changing_calls: std::sync::atomic::AtomicUsize,
 }
 
-/// The bytes `ReadHostFileChunk` serves for the live host's pictures: two
-/// chunks long.
 fn host_picture() -> Vec<u8> {
     let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
     bytes.extend((0..zeron_proto::HOST_FILE_CHUNK_BYTES as u32 + 1_000).map(|i| (i * 13 % 251) as u8));
@@ -624,8 +620,6 @@ impl zeron_rpc::RpcService for HostService {
                 );
                 return Ok(RpcReply::Stream(Box::pin(stream)));
             }
-            // A host with the file RPCs but not GetPathsMetadata (shapes: crates/proto
-            // entities.rs, refusals: crates/engine workspace_files.rs / host_paths.rs).
             m::READ_WORKSPACE_FILE | m::READ_HOST_FILE => {
                 use zeron_rpc::{RpcError, capability_errors as codes};
                 self.file_calls.lock().unwrap().push((method.to_owned(), params.clone()));
@@ -658,7 +652,6 @@ impl zeron_rpc::RpcService for HostService {
                     (_, _) => return Err(RpcError::Capability(codes::HOST_FILE_NOT_FOUND.into())),
                 }
             }
-            // A host with the bytes call (shapes: crates/proto entities.rs).
             m::READ_HOST_FILE_CHUNK => {
                 use zeron_rpc::{RpcError, capability_errors as codes};
                 self.file_calls.lock().unwrap().push((method.to_owned(), params.clone()));
@@ -677,7 +670,6 @@ impl zeron_rpc::RpcService for HostService {
                     "/old" => return Err(RpcError::UnknownMethod(method.to_owned())),
                     _ => return Err(RpcError::Capability(codes::HOST_FILE_NOT_FOUND.into())),
                 };
-                // The first read of `changing.bin` changes under the reader.
                 let revision = if changing {
                     let call = self.changing_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     if call < 2 { format!("r{call}") } else { "stable".into() }
@@ -1287,9 +1279,6 @@ async fn stalled_wakes_yield_delivery_capacity_to_later_chats() {
     client.shutdown();
 }
 
-/// File reads over the real relay: which RPC each path takes, and the host's
-/// refusals — capability codes, the missing-file failure, an unknown method —
-/// reaching the phone as the file errors a viewer shows.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn file_rpcs_ride_the_device_relay() {
     use zeron_client::FileError;
@@ -1321,12 +1310,10 @@ async fn file_rpcs_ride_the_device_relay() {
         })
     };
 
-    // In the root: relative, or absolute inside the chat's folder (/Users/dev/live).
     let main = read("src/main.rs", false).await.unwrap().unwrap();
     assert_eq!(main.text.as_deref(), Some("fn main() {}\n"));
     let same = read("/Users/dev/live/src/main.rs", true).await.unwrap().unwrap();
     assert_eq!(same, main);
-    // Beyond it: ReadHostFile, with the path as the host should expand it.
     let hosts = read("/etc/hosts", true).await.unwrap().unwrap();
     assert_eq!(hosts.text.as_deref(), Some("127.0.0.1 localhost\n"));
 
@@ -1346,7 +1333,6 @@ async fn file_rpcs_ride_the_device_relay() {
     assert_eq!(calls[0].1["chatId"], CHAT, "a workspace read names the chat, not a root");
     assert!(calls[0].1.get("spaceId").is_none_or(|v| v.is_null()));
 
-    // The host's refusals.
     assert_eq!(read("/huge", true).await.unwrap(), Err(FileError::TooLarge));
     assert_eq!(read("/secret", true).await.unwrap(), Err(FileError::Blocked));
     assert_eq!(read("//share/x", true).await.unwrap(), Err(FileError::NetworkPath));
@@ -1355,8 +1341,6 @@ async fn file_rpcs_ride_the_device_relay() {
     assert_eq!(read("big.bin", false).await.unwrap(), Err(FileError::TooLarge));
     assert_eq!(read("src", false).await.unwrap(), Err(FileError::NotAFile));
 
-    // A live symlink: the workspace read refuses it, and the phone asks again
-    // for the absolute path, which the host resolves.
     service.file_calls.lock().unwrap().clear();
     for path in ["link.md", "linked/x.md"] {
         let linked = read(path, false).await.unwrap().unwrap();
@@ -1377,7 +1361,6 @@ async fn file_rpcs_ride_the_device_relay() {
         ]
     );
 
-    // Bytes: a file of two chunks comes whole, a relative path from the chat's folder.
     service.file_calls.lock().unwrap().clear();
     let bytes = |path: &'static str, outside: bool| {
         let client = client.clone();
@@ -1410,21 +1393,17 @@ async fn file_rpcs_ride_the_device_relay() {
     let hosts = bytes("/etc/hosts", true).await.unwrap().unwrap();
     assert_eq!(hosts.bytes, b"127.0.0.1 localhost\n");
     assert!(!hosts.is_image());
-    // A file that changes between chunks is read again from the start.
     let changing = bytes("/Users/dev/live/changing.bin", true).await.unwrap().unwrap();
     assert_eq!(changing.bytes, host_picture());
     assert_eq!(service.changing_calls.load(std::sync::atomic::Ordering::SeqCst), 4);
-    // The host's refusals are the file errors; an older host is `Unsupported`.
     assert_eq!(bytes("/huge", true).await.unwrap(), Err(FileError::TooLarge));
     assert_eq!(bytes("/secret", true).await.unwrap(), Err(FileError::Blocked));
     assert_eq!(bytes("//share/x", true).await.unwrap(), Err(FileError::NetworkPath));
     assert_eq!(bytes("/nope", true).await.unwrap(), Err(FileError::NotFound));
     assert_eq!(bytes("src", false).await.unwrap(), Err(FileError::NotAFile));
     assert_eq!(bytes("/old", true).await.unwrap(), Err(FileError::Unsupported));
-    // `..` out of the chat's folder is a host read of the parent.
     assert!(matches!(bytes("../x", false).await.unwrap(), Err(FileError::NotFound)));
 
-    // A host without GetPathsMetadata says so (the phone's links stay plain text).
     let c = client.clone();
     let paths = vec!["src/main.rs".to_owned()];
     let listed = zeron_client::runtime::run(async move { Ok(c.paths_metadata(CHAT, &paths).await) })

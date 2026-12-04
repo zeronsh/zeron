@@ -119,8 +119,6 @@ test("a web link keeps its href: the app takes the click, else zgx opens it", fu
 	app:frames(5)
 	expect(app:state("calls")).to_contain("panel:https://example.com/a.rs")
 	expect(#app:opened()).to_be(0)
-	-- With links in the default browser, the host's `open_url` opens it (which
-	-- asks it sound), not the href: nothing opened by zgx itself.
 	app:set_state("test_open_links", "external")
 	app:frames(5)
 	app:click('role:link "the docs"')
@@ -185,8 +183,6 @@ test("a file link: Open, Reveal in Finder on this computer, Copy path", function
 	menu(app, 'role:link ~"chat.rs"')
 	pick(app, "Copy path")
 	expect(app:clipboard()).to_be("/work/atlas/src/chat.rs")
-	-- Outside the chat's folder: open read-only in its panel, or in the
-	-- default app, show in Finder, Copy path (no relative one).
 	menu(app, 'role:link "this one"')
 	expect(shows(app, "Open")).to_be(true)
 	expect(shows(app, "Open in default app")).to_be(true)

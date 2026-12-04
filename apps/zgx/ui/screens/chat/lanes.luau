@@ -239,11 +239,6 @@ function M.open(session: string, lane: { kind: string, id: string, title: string
 	end
 end
 
--- upload first. `session` is the chat whose panel the tab opens in; `owner`
--- (`{ id, cwd?, device? }`) the chat the subagent belongs to when that is
--- another (a side chat's, whose tab it was spawned from): its links are
--- resolved against that chat's folder and device (screens/chat/links/lane),
--- so the tab keeps them as `data.parent_session`.
 function M.open_subagent(session: string, sub: any, owner: { id: string, cwd: string?, device: string? }?)
 	local frozen = sub.status == "done" or sub.status == "failed"
 	local parent: { id: string, cwd: string?, device: string? }? = nil

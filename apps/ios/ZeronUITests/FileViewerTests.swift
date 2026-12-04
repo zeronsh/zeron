@@ -1,8 +1,5 @@
 import XCTest
 
-/// A file link in a reply opens the read-only viewer on the chat's computer
-/// (the demo host's disk: crates/client/src/demo/files.rs), at its line, with
-/// its range highlighted.
 final class FileViewerTests: XCTestCase {
     override func setUp() {
         continueAfterFailure = false
@@ -22,7 +19,6 @@ final class FileViewerTests: XCTestCase {
         add(shot)
     }
 
-    /// Tap the reply's link whose target contains `target`.
     private func openLink(_ app: XCUIApplication, _ target: String) {
         XCTAssertTrue(app.scrollViews["transcript"].waitForExistence(timeout: 10))
         let link = app.descendants(matching: .any)
@@ -71,7 +67,6 @@ final class FileViewerTests: XCTestCase {
         close(app)
     }
 
-    /// A file longer than the screen scrolls to the line, not to the top.
     func testLongFileJumpsToTheLine() {
         let app = launch()
         openLink(app, "crates/mobile/src/long.rs:80-84")
@@ -84,8 +79,6 @@ final class FileViewerTests: XCTestCase {
         close(app)
     }
 
-    /// `\r\n` and bare `\n` lines in one file: every `\n` is a line, as the
-    /// core numbers them, and none shows a stray `\r`.
     func testMixedLineEndingsAreOneLineEach() {
         let app = launch()
         openLink(app, "crates/mobile/src/mixed.rs:6")
@@ -116,9 +109,6 @@ final class FileViewerTests: XCTestCase {
         close(app)
     }
 
-    /// A picture is drawn, not described: fitted, captioned, and zoomable
-    /// with a double-tap. (The demo host's `assets/screenshot.png` is a real
-    /// 96×64 PNG; `assets/logo.png` is zeros and stays "Binary file".)
     func testPictureOpensAsImage() {
         let app = launch()
         openLink(app, "assets/screenshot.png")
@@ -132,8 +122,6 @@ final class FileViewerTests: XCTestCase {
         XCTAssertTrue(caption.label.contains("PNG"), caption.label)
         snapshot(app, "file-viewer-image")
 
-        // Fitted to the screen's width (a 96×64 picture is scaled up), and a
-        // double-tap zooms in on it.
         let fitted = image.frame.width
         XCTAssertGreaterThan(fitted, 200, "fitted to the screen, not left at 96 points")
         image.doubleTap()

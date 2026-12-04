@@ -69,7 +69,6 @@ import kotlin.math.pow
 
 class TranscriptActions(
     val openUrl: (String) -> Unit,
-    /** A transcript link was tapped: dispatch on its core-classified kind, never the URL string. */
     val openLink: (LinkHit) -> Unit = {},
     val loadImage: suspend (String) -> androidx.compose.ui.graphics.ImageBitmap?,
     val showText: (title: String, text: String, mono: Boolean) -> Unit,
@@ -256,7 +255,6 @@ private fun RowHost(
     }
 }
 
-/** The link at a point in row coordinates (the tap target's slack included). */
 private fun linkAt(model: RowModel, x: Float, y: Float): LinkHit? =
     model.display.links.firstOrNull { l ->
         l.scroller == null && x >= l.x - 4 && x <= l.x + l.w + 4 && y >= l.y - 2 && y <= l.y + l.h + 2
@@ -286,8 +284,6 @@ private fun RowMenu(
     val density = LocalDensity.current
     val block = model.display.copyText
     val message = remember(frame, p.index) { frame.messageText(p.index) }
-    // A file link under the finger: plain text whose long-press copies the
-    // path.
     val filePath = (linkAt(model, at.x / density.density, at.y / density.density)?.kind as? LinkKind.File)?.path
     Box(Modifier.offset(with(density) { at.x.toDp() }, with(density) { at.y.toDp() })) {
         val selectable = message ?: block

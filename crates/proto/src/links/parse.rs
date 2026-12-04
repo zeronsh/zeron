@@ -1,55 +1,28 @@
-//! `parse(target, ctx)`: a link target plus its render context →
-//! `LinkRef`. Pure, no I/O. Covers the file schemes (`zeron-file:`, `file://`,
-//! `sandbox:`) and plain absolute/relative paths; chat targets get
-//! `LinkKind::Chat` (via `chat.rs`), validated web/mail targets `LinkKind::Web`,
-//! `vscode|cursor|windsurf://file/<abs>` go through the file pipeline as
-//! `LinkKind::EditorFile`, and other scheme-like targets `LinkKind::Unknown`
-//! — except a URL that fails `web::validate`, which is not a link at all.
-//!
-//! Ported from `apps/zgx/ui/screens/chat/file_links.luau` `resolve`, with these
-//! changes: `sandbox:`, `~/` home inference, `./`/`../` against
-//! `base_dir`, directory targets (`dir`), and ASCII-only trimming.
 
 use super::{chat, detect, position, web, LinkKind, LinkRef};
 use detect::{position_shape, scheme_name, NON_FILE_SCHEMES};
 
-/// Which document the link was written in: joining rules for
-/// bare relative paths differ (a preview's Markdown links join
-/// `base_dir`, chat and inline code join `root`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Doc {
     Chat,
     Preview,
 }
 
-/// Where the target came from — the `source` of a `links.resolve` candidate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Source {
-    /// A Markdown link's target — always a link, resolved fully.
     Href,
-    /// Inline code — detected as a path candidate first.
     Code,
-    /// A tool row's path — exact: never looked up.
     Tool,
 }
 
-/// Render context, built once per transcript / lane / preview,
-/// plus the candidate's source.
 #[derive(Debug, Clone, Copy)]
 pub struct ParseContext<'a> {
-    /// Absolute cwd of the owning chat — the panel's boundary.
     pub root: Option<&'a str>,
-    /// Folder containing the document; equal to `root` for chat.
     pub base_dir: Option<&'a str>,
     pub doc: Doc,
     pub source: Source,
 }
 
-/// Parse `target` into a `LinkRef`. Non-file schemes yield their `LinkKind`
-/// (`Chat`/`Web`/`EditorFile`/`ZeronRoute`/`Unknown`); `None` only when the
-/// target is unusable outright: a web URL failing `web::validate`, bad
-/// percent-encoding, line 0, a backwards range, control characters, or
-/// `.`/`..` segments that climb.
 pub fn parse(target: &str, ctx: &ParseContext) -> Option<LinkRef> {
     let raw = trim_ascii(target);
     if raw.is_empty() {
@@ -59,7 +32,6 @@ pub fn parse(target: &str, ctx: &ParseContext) -> Option<LinkRef> {
     if let Some(mention) = raw.strip_prefix("zeron-file:") {
         return mention_ref(raw, mention);
     }
-    // Chat links: the id is percent-decoded before validation.
     if let Some((id, workspace)) = chat::chat_id_of(raw) {
         return Some(non_path(raw, LinkKind::Chat { id: id.clone(), workspace }, id));
     }
@@ -67,27 +39,20 @@ pub fn parse(target: &str, ctx: &ParseContext) -> Option<LinkRef> {
     let mut editor_file = false;
     let mut body = raw;
     if let Some(rest) = editor_file_rest(raw) {
-        // `vscode|cursor|windsurf://file/<abs>`: the file pipeline with an
-        // editor preference. No `/…` after `file` ⇒ just unknown.
         if !rest.starts_with('/') {
             return Some(non_path(raw, LinkKind::Unknown, raw.to_string()));
         }
         editor_file = true;
         body = rest;
     } else if scheme_is(raw, "mailto") || scheme_is(raw, "http") || scheme_is(raw, "https") {
-        // A URL that fails validation is not a link at all.
         return if web::validate(raw) {
             Some(non_path(raw, LinkKind::Web, raw.to_string()))
         } else {
             None
         };
     } else if web::is_zeron_route(raw) {
-        // `zeron://settings/…`, `zeron://notification/…`: routed inside the
-        // app (`zeron://open/chat/…` was already classified `Chat` above;
-        // one rejected there is `Unknown`, never routed).
         return Some(non_path(raw, LinkKind::ZeronRoute, raw.to_string()));
     } else if let Some(rest) = raw.strip_prefix("sandbox:") {
-        // An absolute path on the chat's machine; openable outside root.
         if !rest.starts_with('/') || rest.starts_with("//") {
             return None;
         }
@@ -107,11 +72,6 @@ pub fn parse(target: &str, ctx: &ParseContext) -> Option<LinkRef> {
         return Some(non_path(raw, LinkKind::Unknown, raw.to_string()));
     }
 
-    // A non-file scheme (`zeron-chat:`, `tel:`, `localhost:`-like) must be
-    // rejected before the position split, or `:12345` reads as a line number.
-    // But when what follows the `:` is exactly a position (`Makefile:12`,
-    // `LICENSE:5`), the target is a path with a line — unless the name is a
-    // known non-file scheme.
     if let Some(name) = scheme_name(body) {
         let rest = &body[name.len() + 1..];
         let position_like = position_shape(rest);
@@ -150,8 +110,6 @@ pub fn parse(target: &str, ctx: &ParseContext) -> Option<LinkRef> {
         }
         absolute = Some(abs);
     } else if path.starts_with("./") || path.starts_with("../") || path == "." || path == ".." {
-        // `./x`, `../x`: the writer named the root — join `base_dir`,
-        // normalize, never look up.
         let base = ctx.base_dir.or(ctx.root)?;
         let abs = join_normalize(base, path);
         if !clean(&abs) {
@@ -162,17 +120,10 @@ pub fn parse(target: &str, ctx: &ParseContext) -> Option<LinkRef> {
         if !clean(path) {
             return None;
         }
-        // A bare relative path: rooted at `root` in chat
-        // and for inline code; a Markdown link in a preview is rooted at the
-        // document's folder (`base_dir`), normalized to an absolute path —
-        // the inside-root step below then turns it relative to `root`. Tool
-        // rows are exact paths: never looked up.
         needs_lookup = ctx.source != Source::Tool;
         if ctx.doc == Doc::Preview && ctx.source == Source::Href {
             let base = ctx.base_dir.or(ctx.root)?;
             absolute = Some(join_normalize(base, path));
-            // Only the inside-root step below sets `relative`: a `base_dir` outside root
-            // means no in-root relative form exists.
             relative = None;
         } else {
             absolute = None;
@@ -180,8 +131,6 @@ pub fn parse(target: &str, ctx: &ParseContext) -> Option<LinkRef> {
         }
     }
 
-    // Inside root: an absolute path inside root also gets its relative form
-    // (comparing with any `/private` prefix and extra `/` removed).
     if let (Some(abs), Some(root)) = (&absolute, ctx.root) {
         if let Some(rel) = inside(abs, root) {
             relative = Some(rel);
@@ -206,7 +155,6 @@ pub fn parse(target: &str, ctx: &ParseContext) -> Option<LinkRef> {
     })
 }
 
-/// A target that is not a file path: `raw` kept, no position, no lookup.
 fn non_path(raw: &str, kind: LinkKind, written: String) -> LinkRef {
     LinkRef {
         raw: raw.to_string(),
@@ -222,8 +170,6 @@ fn non_path(raw: &str, kind: LinkKind, written: String) -> LinkRef {
     }
 }
 
-/// The `/…` after `vscode|cursor|windsurf://file` (scheme case-insensitive),
-/// or `None` when the target is not an editor-file URL.
 fn editor_file_rest(raw: &str) -> Option<&str> {
     const MARK: &[u8] = b"://file";
     for scheme in ["vscode", "cursor", "windsurf"] {
@@ -239,15 +185,12 @@ fn editor_file_rest(raw: &str) -> Option<&str> {
     None
 }
 
-/// `raw` starts with scheme `want` followed by `:` (case-insensitive).
 fn scheme_is(raw: &str, want: &str) -> bool {
     let b = raw.as_bytes();
     let w = want.as_bytes();
     b.len() > w.len() && b[w.len()] == b':' && b[..w.len()].eq_ignore_ascii_case(w)
 }
 
-/// A `zeron-file:` mention: strict percent-decoding that must re-encode
-/// exactly, no scheme-like `:`, no leading `/`; a trailing `/` means a folder.
 fn mention_ref(raw: &str, mention: &str) -> Option<LinkRef> {
     let path = decode(mention)?;
     if encode(&path) != mention || path.contains(':') || path.starts_with('/') {
@@ -272,14 +215,10 @@ fn mention_ref(raw: &str, mention: &str) -> Option<LinkRef> {
     })
 }
 
-/// Trim ASCII whitespace only; a trailing NBSP is a legitimate part of a
-/// macOS file name (t3code `trimAscii`).
 fn trim_ascii(s: &str) -> &str {
     s.trim_matches(|c| matches!(c, ' ' | '\t' | '\r' | '\n'))
 }
 
-/// No `\`, `?` or control characters; no empty (but the leading one of an
-/// absolute path), `.` or `..` segment.
 fn clean(path: &str) -> bool {
     if path.contains('\\') || path.contains('?') || path.chars().any(char::is_control) {
         return false;
@@ -292,9 +231,6 @@ fn clean(path: &str) -> bool {
     true
 }
 
-/// `path` inside `root`: its relative rest — empty string when the target is
-/// the root itself, so the resolver doesn't take it for an outside path.
-/// Compared with any `/private` prefix removed (macOS `/tmp` ↔ `/private/tmp`).
 pub fn inside(path: &str, root: &str) -> Option<String> {
     fn deprivate(p: &str) -> &str {
         p.strip_prefix("/private").unwrap_or(p)
@@ -307,17 +243,11 @@ pub fn inside(path: &str, root: &str) -> Option<String> {
     path.strip_prefix(format!("{root}/").as_str()).map(str::to_string)
 }
 
-/// Whether `root` is a home folder itself: `~`, or `/Users/<u>` /
-/// `/home/<u>` (the rule `parse` infers home by), a trailing `/` allowed. A
-/// chat with no folder of its own works there, and nothing should walk it
-/// for a name (its Desktop, Documents, Downloads ask the person's leave).
 pub fn is_home(root: &str) -> bool {
     let root = root.trim_end_matches('/');
     root == "~" || infer_home(root).is_some_and(|home| home == root)
 }
 
-/// Home inferred from a root like `/Users/<u>/…` or `/home/<u>/…` (t3code
-/// `inferHomeFromCwd`).
 fn infer_home(root: &str) -> Option<&str> {
     let mut parts = root.split('/').filter(|s| !s.is_empty());
     let first = parts.next()?;
@@ -325,7 +255,6 @@ fn infer_home(root: &str) -> Option<&str> {
         return None;
     }
     parts.next()?;
-    // Rebuild `/Users/<u>` / `/home/<u>` without scanning twice.
     let mut len = 0;
     let mut seen = 0;
     for (i, seg) in root.split('/').enumerate() {
@@ -341,8 +270,6 @@ fn infer_home(root: &str) -> Option<&str> {
     Some(&root[..len])
 }
 
-/// Join `base` and a `./`/`../` path, normalizing `.`/`..` segments (POSIX,
-/// no symlink resolution; `..` above `/` clamps).
 fn join_normalize(base: &str, rel: &str) -> String {
     let mut stack: Vec<&str> = Vec::new();
     for part in base.split('/').chain(rel.split('/')) {
@@ -366,8 +293,6 @@ fn hex(c: u8) -> Option<u8> {
     }
 }
 
-/// Strict percent-decoding: every `%` needs two hex digits, the result valid
-/// UTF-8.
 pub(crate) fn decode(raw: &str) -> Option<String> {
     let b = raw.as_bytes();
     let mut out = Vec::with_capacity(b.len());
@@ -387,7 +312,6 @@ pub(crate) fn decode(raw: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-/// As `zeron-file:` encodes: everything but `[A-Za-z0-9-._~/]` percent-encoded.
 fn encode(path: &str) -> String {
     let mut out = String::new();
     for &b in path.as_bytes() {
@@ -434,8 +358,6 @@ mod tests {
         assert!(r.needs_lookup);
         assert_eq!(r.line, Some(12));
         assert!(!r.dir);
-        // In a preview, a Markdown link joins the document's folder; inline
-        // code joins the root.
         let r = parse("a.md", &preview()).unwrap();
         assert_eq!(r.absolute.as_deref(), Some("/Users/me/repo/docs/a.md"));
         assert_eq!(r.relative.as_deref(), Some("docs/a.md"));
@@ -445,10 +367,8 @@ mod tests {
         assert_eq!(r.absolute, None);
         assert_eq!(r.relative.as_deref(), Some("src/a.rs"));
         assert!(r.needs_lookup);
-        // Tool rows are exact paths: no lookup.
         let tool = ParseContext { source: Source::Tool, ..chat() };
         assert!(!parse("src/a.rs", &tool).unwrap().needs_lookup);
-        // A folder.
         let r = parse("src/", &chat()).unwrap();
         assert!(r.dir);
         assert_eq!(r.written, "src");
@@ -460,14 +380,11 @@ mod tests {
         assert_eq!(r.absolute.as_deref(), Some("/tmp/x.log"));
         assert_eq!(r.relative, None, "outside root");
         assert!(!r.needs_lookup);
-        // Inside root → relative too.
         let r = parse("/Users/me/repo/src/a.rs", &chat()).unwrap();
         assert_eq!(r.relative.as_deref(), Some("src/a.rs"));
-        // `/private` prefix compares equal.
         let ctx = ParseContext { root: Some("/tmp"), base_dir: Some("/tmp"), doc: Doc::Chat, source: Source::Href };
         let r = parse("/private/tmp/x.log", &ctx).unwrap();
         assert_eq!(r.relative.as_deref(), Some("x.log"));
-        // Not links.
         assert_eq!(parse("/", &chat()), None);
         assert_eq!(parse("//host/share", &chat()), None);
     }
@@ -477,10 +394,8 @@ mod tests {
         let r = parse("~/notes.md", &chat()).unwrap();
         assert_eq!(r.absolute.as_deref(), Some("/Users/me/notes.md"));
         assert_eq!(r.relative, None);
-        // Linux-style home.
         let ctx = ParseContext { root: Some("/home/me/repo"), base_dir: None, doc: Doc::Chat, source: Source::Href };
         assert_eq!(parse("~/n.md", &ctx).unwrap().absolute.as_deref(), Some("/home/me/n.md"));
-        // No inferable home → not a link.
         let ctx = ParseContext { root: Some("/opt/repo"), base_dir: None, doc: Doc::Chat, source: Source::Href };
         assert_eq!(parse("~/n.md", &ctx), None);
         assert_eq!(parse("~other/n.md", &chat()), None);
@@ -497,12 +412,10 @@ mod tests {
         assert_eq!(r.absolute.as_deref(), Some("/Users/me/repo/src/a.rs"));
         assert_eq!(r.relative.as_deref(), Some("src/a.rs"));
         assert_eq!(r.line, Some(12));
-        // Climbing out of root stays absolute.
         let ctx = ParseContext { root: Some(ROOT), base_dir: Some(ROOT), doc: Doc::Chat, source: Source::Href };
         let r = parse("../elsewhere/b.rs", &ctx).unwrap();
         assert_eq!(r.absolute.as_deref(), Some("/Users/me/elsewhere/b.rs"));
         assert_eq!(r.relative, None);
-        // No base at all → not a link.
         let ctx = ParseContext { root: None, base_dir: None, doc: Doc::Chat, source: Source::Href };
         assert_eq!(parse("./a.rs", &ctx), None);
     }
@@ -518,8 +431,6 @@ mod tests {
 
     #[test]
     fn schemes_rejected_before_positions() {
-        // `:12345` must not read as a line number on a scheme-like target.
-        // A numeric tail is a valid chat id, so `zeron-chat:12345` is a chat.
         assert_eq!(
             parse("zeron-chat:12345", &chat()).unwrap().kind,
             LinkKind::Chat { id: "12345".to_string(), workspace: None }
@@ -528,11 +439,9 @@ mod tests {
         for t in ["tel:123", "localhost:3000", "data:4"] {
             assert_eq!(parse(t, &chat()).unwrap().kind, LinkKind::Unknown, "{t}");
         }
-        // Real schemes have no `.`: `mod.rs:12` stays a file with a line.
         let r = parse("mod.rs:12", &chat()).unwrap();
         assert_eq!(r.written, "mod.rs");
         assert_eq!(r.line, Some(12));
-        // Extensionless names with a line are paths too.
         for t in ["Makefile:12", "Dockerfile:3", "LICENSE:5"] {
             let r = parse(t, &chat()).unwrap();
             assert_eq!(r.written, t.split(':').next().unwrap(), "{t}");
@@ -585,11 +494,9 @@ mod tests {
         assert!(!r.needs_lookup);
         let r = parse("zeron-file:src/a%20b.rs", &chat()).unwrap();
         assert_eq!(r.written, "src/a b.rs");
-        // A folder mention keeps its `/` as `dir`.
         let r = parse("zeron-file:src/", &chat()).unwrap();
         assert!(r.dir);
         assert_eq!(r.written, "src");
-        // Bad encoding / escaping / absolute / schemish are not links.
         assert_eq!(parse("zeron-file:src/a%zz.rs", &chat()), None);
         assert_eq!(parse("zeron-file:src/a%2fb.rs", &chat()), None, "must re-encode exactly");
         assert_eq!(parse("zeron-file:/abs.rs", &chat()), None);
@@ -637,17 +544,15 @@ mod tests {
             "vscode://other/x",
             "zeron://other",
             "zeron:",
-            "ZERON://settings/x", // the prefix is case-sensitive
+            "ZERON://settings/x",
             "zeron://open/chat/abc?workspace=%zz",
             "zeron://open/chat/abc?workspace=",
             "zeron://open/chat/a b",
         ] {
             assert_eq!(parse(t, &chat()).unwrap().kind, LinkKind::Unknown, "{t}");
         }
-        // A URL that fails validation is not a link at all.
         assert_eq!(parse("https://user:pass@example.com", &chat()), None);
         assert_eq!(parse("https://ex ample.com", &chat()), None);
-        // A chat-shaped target with a bad id is not a chat.
         assert_eq!(parse("zeron-chat:a b", &chat()).unwrap().kind, LinkKind::Unknown);
     }
 
@@ -662,21 +567,17 @@ mod tests {
         assert_eq!(r.relative.as_deref(), Some("src/a.rs"));
         assert_eq!(r.line, Some(3));
         assert_eq!(parse("windsurf://file/x", &chat()).unwrap().kind, LinkKind::EditorFile);
-        // Percent-decoding applies.
         let r = parse("vscode://file/Users/me/a%20b.rs", &chat()).unwrap();
         assert_eq!(r.written, "/Users/me/a b.rs");
-        // No path after `file` ⇒ unknown, not a crash into the pipeline.
         assert_eq!(parse("vscode://file", &chat()).unwrap().kind, LinkKind::Unknown);
     }
 
     #[test]
     fn paths_fail_clean() {
-        // Control characters, `?`, `\` and climbing segments fail `clean`.
         assert_eq!(parse("src/a\nb.rs", &chat()), None);
         assert_eq!(parse("src/a?.rs", &chat()), None);
         assert_eq!(parse("src/a\\b.rs", &chat()), None);
         assert_eq!(parse("a/../b.rs", &chat()), None);
-        // Percent-decoding in plain paths.
         let r = parse("src/a%20b.rs", &chat()).unwrap();
         assert_eq!(r.written, "src/a b.rs");
     }

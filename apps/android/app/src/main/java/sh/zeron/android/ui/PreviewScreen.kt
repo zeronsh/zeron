@@ -88,35 +88,16 @@ import uniffi.zeron_core.LinkKind
 import uniffi.zeron_core.PreviewTarget
 import uniffi.zeron_core.classifyLink
 
-/** What the preview screen is doing. */
 sealed interface PreviewStatus {
-    /** Finding the service (retrying while the answer may still be wrong), or checking after a failed load. */
     data object Connecting : PreviewStatus
 
-    /** The page is up. */
     data object Live : PreviewStatus
 
-    /** Why it can't be shown. */
     data class Failed(val failure: PreviewFailure) : PreviewStatus
 }
 
-/** The WebView is to load `url`; a new token is a new request even for the same URL. */
 class PreviewLoad(val url: String, val token: Int)
 
-/**
- * The state behind the preview screen:
- * which target the WebView's proxy points at, what it should load, and why it
- * cannot when it cannot.
- *
- * The phone's proxy port is only ever what `preview_target` says, and it can
- * change (the listener was rebound after the app was suspended or its socket
- * died): so the target is asked for again when the app returns to the
- * foreground, when the network changes, and when the page fails to load through
- * the proxy; a new port reconfigures the proxy and reloads the page where it was.
- * `DeviceOffline` and `DirectUnavailable` can be wrong for a few seconds after
- * signaling reconnects or the proxy rebinds, so they are retried for a grace
- * period before they are shown ([resolvePreview]). Main thread only.
- */
 @Stable
 class PreviewController(
     private val core: CoreClient,
@@ -127,26 +108,21 @@ class PreviewController(
     var status by mutableStateOf<PreviewStatus>(PreviewStatus.Connecting)
         private set
 
-    /** What the proxy is pointed at now. */
     var target by mutableStateOf<PreviewTarget?>(null)
         private set
 
-    /** The page the WebView is to load; null until there is a target. */
     var load by mutableStateOf<PreviewLoad?>(null)
         private set
 
-    /** Bumped to build the WebView anew (its renderer died). */
     var generation by mutableIntStateOf(0)
         private set
 
-    /** The page shown, as the WebView reports it (the phone's proxy URL). */
     var pageUrl by mutableStateOf<String?>(null)
         private set
     var progress by mutableIntStateOf(0)
     var canGoBack by mutableStateOf(false)
     var canGoForward by mutableStateOf(false)
 
-    /** Preview hostname → `host:port` of the link that resolved to it, for the address bar. */
     private val authorities = HashMap<String, String>()
     private val kicks = Channel<Unit>(Channel.CONFLATED)
     private var job: Job? = null
@@ -157,10 +133,8 @@ class PreviewController(
     private var errored = false
     private var diagnosing = false
 
-    /** The link as the agent wrote it, without its scheme. */
     val label: String get() = previewAuthority(original) ?: original
 
-    /** What the address bar says. */
     val address: String
         get() {
             val shown = pageUrl ?: return original.substringAfter("://").trimEnd('/')
@@ -169,7 +143,6 @@ class PreviewController(
 
     fun start() = connect(original, quiet = false)
 
-    /** Retry / reload: look the target up again (the port may have moved) and load the page again. */
     fun retry() {
         if (status == PreviewStatus.Failed(PreviewFailure.WEBVIEW_UNSUPPORTED)) return
         connect(currentOrOriginal(), quiet = status == PreviewStatus.Live)
@@ -177,7 +150,6 @@ class PreviewController(
 
     fun unsupported() = fail(PreviewFailure.WEBVIEW_UNSUPPORTED)
 
-    // Calls rather than assignments: they stand as the branch of a `when` in any position.
     private fun fail(failure: PreviewFailure) {
         status = PreviewStatus.Failed(failure)
     }
@@ -186,13 +158,10 @@ class PreviewController(
         status = PreviewStatus.Live
     }
 
-    /** The WebView refused the proxy rules. */
     fun proxyRejected() = unsupported()
 
-    /** The app came back to the foreground (the core rebinds a dead listener, on a new port, at once). */
     fun onForeground() = environmentChanged()
 
-    /** The network changed: the direct link is re-made, the proxy may have moved. */
     fun onNetworkChanged() = environmentChanged()
 
     private fun environmentChanged() {
@@ -204,7 +173,6 @@ class PreviewController(
         }
     }
 
-    /** A link inside the page to another loopback address (or another port of the proxy): resolve it, then load it. */
     fun navigate(url: String) {
         job?.cancel()
         job = scope.launch {
@@ -218,14 +186,12 @@ class PreviewController(
         }
     }
 
-    /** Whether `url` is already served by what the proxy is pointed at. */
     fun isCurrentOrigin(url: String): Boolean {
         val t = target ?: return false
         val p = urlParts(url) ?: return false
         return p.scheme == "http" && p.host == t.hostname.lowercase() && p.port == t.proxyPort.toInt()
     }
 
-    // ── what the WebView reports ──────────────────────────────────────────
 
     fun pageStarted(url: String?) {
         errored = false
@@ -243,28 +209,19 @@ class PreviewController(
         if (url != null && url.startsWith("http")) pageUrl = url
     }
 
-    /** The main frame failed to load, with the WebView's error code. */
     fun pageFailed(code: Int) {
         errored = true
-        // A connection that couldn't be made: find out why. Anything else
-        // (a redirect loop, a bad URL) is the page's own.
         if (isConnectionError(code)) diagnose(hard = true) else if (status !is PreviewStatus.Failed) fail(PreviewFailure.NOT_ANSWERING)
     }
 
-    /**
-     * The main frame answered with the proxy's own refusal (`400`, `502`, `504`)
-     * — or a dev server's: only a diagnosis that finds the link at fault hides it.
-     */
     fun pageRefused() = diagnose(hard = false)
 
-    /** The WebView's renderer died: build it anew where the page was. */
     fun rendererGone() {
         load = null
         generation++
         retry()
     }
 
-    // ── resolving ─────────────────────────────────────────────────────────
 
     private fun currentOrOriginal(): String {
         val host = target?.hostname?.lowercase()
@@ -274,7 +231,6 @@ class PreviewController(
     private suspend fun resolve(url: String, graceMs: Long): PreviewResolution = resolvePreview(
         graceMs = graceMs,
         now = SystemClock::elapsedRealtime,
-        // A resume or a network change ends the wait and asks again at once.
         pause = { ms -> withTimeoutOrNull(ms) { kicks.receive() } },
         attempt = { withContext(kotlinx.coroutines.Dispatchers.Default) { core.previewTarget(chatId, url) } },
     )
@@ -291,11 +247,9 @@ class PreviewController(
         }
     }
 
-    /** Quietly ask again after a resume: only a moved proxy changes anything. */
     private fun recheck() {
         recheckJob?.cancel()
         recheckJob = scope.launch {
-            // The core rebinds its listener when the app returns; let it.
             delay(400)
             val asked = currentOrOriginal()
             val r = resolve(asked, PREVIEW_DIAGNOSE_GRACE_MS)
@@ -303,14 +257,6 @@ class PreviewController(
         }
     }
 
-    /**
-     * A page failed to load through the proxy. Ask the core again: another
-     * port means the proxy moved (reconfigure and reload); the same port means
-     * the link or the server is at fault, which the core's failure counter
-     * tells apart (it only counts the direct path failing, not a server that
-     * hangs up). `hard`: the page didn't load at all, so it is an error whatever
-     * the cause; otherwise (an HTTP status) the page stays unless the link is at fault.
-     */
     private fun diagnose(hard: Boolean) {
         val shown = target ?: return
         if (diagnosing || status is PreviewStatus.Failed) return
@@ -341,11 +287,6 @@ class PreviewController(
         }
     }
 
-    /**
-     * Point the WebView at `next`. A moved proxy (or host) reloads the page
-     * where it was, on the new port; `loadUrl` loads exactly that URL;
-     * `reload` loads again even when nothing moved.
-     */
     private fun show(next: PreviewTarget, asked: String, loadUrl: String?, reload: Boolean) {
         previewAuthority(asked)?.let { authorities.putIfAbsent(next.hostname.lowercase(), it) }
         val old = target
@@ -359,23 +300,10 @@ class PreviewController(
     }
 
     private companion object {
-        /** Proxy moves followed for one page before it's an error (a listener that keeps dying). */
         const val MAX_PORT_SWITCHES = 3
     }
 }
 
-/**
- * A `localhost:<port>` link of a chat, seen on this phone: the page the chat's
- * computer serves, in a WebView of its own. Its loopback names (the service's
- * preview host, `localhost`, …) go through the phone's preview proxy, which
- * carries only catalog preview hosts, over a direct connection between this
- * phone and that computer; a loopback name it doesn't know is refused, never
- * connected on this phone. Hosts that aren't loopback (a CDN a page loads from)
- * load directly, as they would anywhere (or fail, where the WebView can't
- * limit the proxy: see [PreviewProxyOverride]). Back, forward,
- * reload; failures say which of the computer, the port, or the network is the
- * cause. Links to other sites open in a Custom Tab, never in this view.
- */
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 fun PreviewScreen(
@@ -390,19 +318,12 @@ fun PreviewScreen(
     val scope = rememberCoroutineScope()
     val ctrl = remember(chatId, url) { PreviewController(core, chatId, url, scope) }
     var web by remember { mutableStateOf<WebView?>(null) }
-    // The newest WebView, destroyed by the effect below when the screen goes — not
-    // when Compose releases its node, which may come first and leave nothing to clear.
     val holder = remember { PreviewWebHolder() }
     val device = model.row(chatId)?.deviceId?.let { model.deviceName(it) } ?: "its computer"
 
-    // The proxy override is the process's, not this view's: set while a preview is open.
     DisposableEffect(Unit) {
         PreviewProxyOverride.acquire()
         onDispose {
-            // The last preview to close keeps nothing: cookies, storage and the
-            // HTTP cache are the process's, shared by every preview open at once,
-            // and the app has no other WebView to share them with. The WebView is
-            // still alive here: it is destroyed here, or by the factory that replaces it.
             val last = PreviewProxyOverride.release(context)
             holder.view?.let {
                 if (last) it.clearCache(true)
@@ -418,10 +339,8 @@ fun PreviewScreen(
     LaunchedEffect(ctrl) {
         if (PreviewProxyOverride.supported()) ctrl.start() else ctrl.unsupported()
     }
-    // Back to the foreground, or another network: the proxy may have moved, the link been re-made.
     LaunchedEffect(ctrl) { model.browser.resumes.collect { ctrl.onForeground() } }
     LaunchedEffect(ctrl) { model.networkChanges.collect { ctrl.onNetworkChanged() } }
-    // Load once the WebView applied the proxy for the target (loading before may still use the old one).
     val load = ctrl.load
     LaunchedEffect(web, load?.token) {
         val view = web ?: return@LaunchedEffect
@@ -432,7 +351,6 @@ fun PreviewScreen(
     LifecycleEventEffect(Lifecycle.Event.ON_PAUSE) { web?.onPause() }
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { web?.onResume() }
     val live = ctrl.status == PreviewStatus.Live
-    // Back goes through the page's history first, then leaves.
     BackHandler(enabled = live && ctrl.canGoBack) { web?.goBack() }
 
     Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
@@ -451,7 +369,6 @@ fun PreviewScreen(
         }
         Box(Modifier.weight(1f).fillMaxWidth()) {
             if (ctrl.target != null) {
-                // Rebuilt when its renderer died.
                 key(ctrl.generation) {
                     val externalLink: (Uri) -> Unit = { uri ->
                         try {
@@ -463,13 +380,11 @@ fun PreviewScreen(
                     AndroidView(
                         factory = { ctx ->
                             newPreviewWebView(ctx, ctrl, externalLink).also {
-                                // One whose renderer died is replaced, and destroyed now.
                                 holder.view?.destroy()
                                 holder.view = it
                                 web = it
                             }
                         },
-                        // A WebView that isn't showing the page takes no touches.
                         update = { it.visibility = if (live) android.view.View.VISIBLE else android.view.View.INVISIBLE },
                         onRelease = { if (web === it) web = null },
                         modifier = Modifier.fillMaxSize(),
@@ -479,7 +394,6 @@ fun PreviewScreen(
             if (live && ctrl.progress in 1..99) {
                 LinearProgressIndicator(progress = { ctrl.progress / 100f }, modifier = Modifier.fillMaxWidth().height(2.dp))
             }
-            // Fully qualified: the Box and the Column both are layout scopes.
             androidx.compose.animation.AnimatedVisibility(!live, enter = fadeIn(), exit = fadeOut()) {
                 PreviewNotice(ctrl.status, device, ctrl.label, onRetry = ctrl::retry)
             }
@@ -504,12 +418,10 @@ fun PreviewScreen(
     }
 }
 
-/** The preview's current WebView, outside Compose's state. */
 private class PreviewWebHolder {
     var view: WebView? = null
 }
 
-/** The WebView of a preview: scripts and storage on, nothing else of the device reachable from the page. */
 @SuppressLint("SetJavaScriptEnabled")
 private fun newPreviewWebView(context: android.content.Context, ctrl: PreviewController, openExternal: (Uri) -> Unit): WebView =
     WebView(context).apply {
@@ -518,7 +430,6 @@ private fun newPreviewWebView(context: android.content.Context, ctrl: PreviewCon
         settings.allowFileAccess = false
         settings.allowContentAccess = false
         settings.setSupportMultipleWindows(false)
-        // Private hostnames aren't for Safe Browsing's lookups.
         settings.safeBrowsingEnabled = false
         CookieManager.getInstance().setAcceptThirdPartyCookies(this, false)
         webViewClient = PreviewWebClient(ctrl, openExternal)
@@ -533,18 +444,11 @@ private class PreviewWebClient(
     private val ctrl: PreviewController,
     private val openExternal: (Uri) -> Unit,
 ) : WebViewClient() {
-    /**
-     * Navigations of the page itself stay in the view only on the proxy's own
-     * origin. A loopback address (the agent's `localhost:4000`, or a preview host
-     * on another port) is asked for again through the core, so it lands on the
-     * proxy; another site opens in a Custom Tab; nothing else loads.
-     */
     override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
         if (!request.isForMainFrame) return false
         val url = request.url.toString()
         return when (val kind = classifyLink(url)) {
             is LinkKind.Localhost -> if (ctrl.isCurrentOrigin(kind.url)) false else true.also { ctrl.navigate(kind.url) }
-            // Only a tap leaves for the browser: a script's redirect doesn't open one.
             is LinkKind.Web -> true.also {
                 if (request.hasGesture() && (kind.url.startsWith("http://") || kind.url.startsWith("https://"))) openExternal(request.url)
             }
@@ -578,14 +482,12 @@ private class PreviewWebClient(
         if (request.isForMainFrame && isProxyRefusal(errorResponse.statusCode)) ctrl.pageRefused()
     }
 
-    // Returning false would end the app with the renderer.
     override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
         ctrl.rendererGone()
         return true
     }
 }
 
-/** The preview's cover while it isn't showing a page: connecting, or why it can't. */
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 private fun PreviewNotice(status: PreviewStatus, device: String, authority: String, onRetry: () -> Unit) {
@@ -624,7 +526,6 @@ private fun PreviewNotice(status: PreviewStatus, device: String, authority: Stri
     }
 }
 
-/** The title and the explanation of a failure: the computer, the port or the network. */
 internal fun previewFailureText(failure: PreviewFailure, device: String, authority: String): Pair<String, String> = when (failure) {
     PreviewFailure.DEVICE_OFFLINE ->
         "$device is offline" to "Zeron can't reach $device right now. Start it, or check that it's online, then try again."

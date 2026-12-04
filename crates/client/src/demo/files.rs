@@ -1,19 +1,3 @@
-//! The demo host's files: a small fixed disk answering the file RPCs
-//! (`GetPathsMetadata`, `ReadWorkspaceFile`, `ReadHostFile`,
-//! `ReadHostFileChunk` (a file's bytes), and the name
-//! search `WarmWorkspaceSearch` / `SearchWorkspaceFiles` a link is looked for
-//! by) with the engine's reply shapes and refusals
-//! (crates/engine/src/{workspace_files,host_paths}.rs), so a transcript's
-//! file links open offline.
-//!
-//! The search index is the disk under the chat's root, as the engine's is:
-//! no links, nothing ignored (`target/`) or hidden (`.zeron/`), a folder
-//! implied by a file's path a place of its own. The root
-//! [`BUILDING_ROOT`] never finishes its first scan, for a link to show its
-//! "still looking" state.
-//! One disk for every demo host, since a phone only ever asks the chat's own
-//! device. Folders are whatever the files' parents imply. The home folder is
-//! `/Users/dev`; `~/.zeron/` is Zeron's own state, never served by path.
 
 use zeron_proto::{
     GetPathsMetadataRequest, GetPathsMetadataResult, HostPathKind, HostPathMetadata,
@@ -29,22 +13,15 @@ use crate::client::ClientInner;
 use crate::error::{ClientError, Result};
 
 const HOME: &str = "/Users/dev";
-/// A chat working here has an index still being built (never done).
 const BUILDING_ROOT: &str = "/Users/dev/zeron-ios";
-/// The engine's preview ceiling.
 const MAX_PREVIEW_BYTES: u64 = 8 * 1024 * 1024;
 
 enum Node {
     Text(&'static str),
-    /// Holds a NUL: shown as binary (its bytes are zeros, and no picture).
     Binary(u64),
-    /// A real PNG ([`screenshot_png`]): binary as text, a picture as bytes.
     Image,
-    /// Bigger than the preview ceiling (never allocated).
     Huge(u64),
-    /// Points at nothing.
     DanglingLink,
-    /// Points at an absolute path on the disk.
     Link(&'static str),
 }
 
@@ -53,7 +30,6 @@ const MARKDOWN_RS: &str = "\
 
 use crate::layout::display::LinkKind;
 
-/// Every href is classified once, here.
 pub fn classify(target: &str) -> LinkKind {
     if let Some(url) = web(target) {
         return LinkKind::Web { url };
@@ -369,7 +345,6 @@ fn step_60(x: u32) -> u32 {
 }
 "#;
 
-/// Mixed line endings: `\r\n` on most lines, bare `\n` on two.
 const MIXED_RS: &str = "// mixed endings\r\nfn one() -> u32 {\r\n    1\r\n}\nfn two() -> u32 {\n    2\r\n}\r\n";
 
 const FILES: &[(&str, Node)] = &[
@@ -389,23 +364,19 @@ const FILES: &[(&str, Node)] = &[
         "/Users/dev/zeron/crates/mobile/src/lib.rs",
         Node::Text("pub mod layout;\n"),
     ),
-    // A second `lib.rs`, so a name alone names two files.
     (
         "/Users/dev/zeron/crates/client/src/lib.rs",
         Node::Text("pub mod files;\n"),
     ),
-    // A file longer than a screen, for landing on a line.
     ("/Users/dev/zeron/crates/mobile/src/long.rs", Node::Text(LONG_RS)),
     ("/Users/dev/zeron/crates/mobile/src/mixed.rs", Node::Text(MIXED_RS)),
     ("/Users/dev/zeron/assets/logo.png", Node::Binary(4096)),
-    // A real picture, for the viewers to draw (`logo.png` stays no image).
     ("/Users/dev/zeron/assets/screenshot.png", Node::Image),
     (
         "/Users/dev/zeron/target/debug/zeron",
         Node::Huge(12 * 1024 * 1024),
     ),
     ("/Users/dev/zeron/docs/latest", Node::DanglingLink),
-    // A live link to a file, and one to a folder: `CLAUDE.md` -> `README.md`.
     (
         "/Users/dev/zeron/CLAUDE.md",
         Node::Link("/Users/dev/zeron/README.md"),
@@ -431,11 +402,9 @@ const FILES: &[(&str, Node)] = &[
         "/tmp/build.log",
         Node::Text("compiling zeron-mobile\nerror[E0308]: mismatched types\n"),
     ),
-    // Zeron's own state: listed on the disk, refused by path.
     ("/Users/dev/.zeron/cloud/credentials.json", Node::Text("{}")),
 ];
 
-/// What a path is on the disk.
 enum Entry {
     Folder,
     File(&'static Node),
@@ -452,10 +421,8 @@ fn entry_at(path: &str) -> Option<Entry> {
         .then_some(Entry::Folder)
 }
 
-/// A path with its links followed (the engine canonicalizes before it reads).
 enum Canonical {
     Path(String),
-    /// A link on the way (or at the end) leads nowhere.
     Dangling,
 }
 
@@ -483,8 +450,6 @@ fn canonical(path: &str) -> Canonical {
     Canonical::Path(current)
 }
 
-/// The first link on `path` (the whole path counts), and whether it is the
-/// last component.
 fn link_on(path: &str) -> Option<bool> {
     let mut current = String::new();
     let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
@@ -511,7 +476,6 @@ fn size_of(node: &Node) -> u64 {
     }
 }
 
-/// The demo picture: a 96 × 64 PNG, a few KB.
 pub(crate) fn screenshot_png() -> &'static [u8] {
     static PNG: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
     PNG.get_or_init(|| super::png::gradient(96, 64, 0))
@@ -527,7 +491,6 @@ fn mime_of(path: &str) -> Option<&'static str> {
     }
 }
 
-/// Fold `.` away and refuse `..` (the engine's relative grammar has neither).
 fn join_workspace(cwd: &str, relative: &str) -> std::result::Result<String, &'static str> {
     if relative.is_empty() {
         return Err("path must not be empty");
@@ -633,7 +596,6 @@ fn params<T: serde::de::DeserializeOwned>(method: &str, value: &serde_json::Valu
         .map_err(|e| ClientError::host_failure(method, &format!("bad params: {e}")))
 }
 
-/// Answer one of the file RPCs; `None` for any other method.
 pub(super) fn serve(
     client: &ClientInner,
     method: &str,
@@ -673,7 +635,6 @@ pub(super) fn serve(
                 ClientError::host_failure(method, &format!("bad params: {message}"))
             })?;
             let file = match link_on(&path) {
-                // A link at the end is answered, one on the way refused.
                 Some(true) => reply(&request.path, &Node::DanglingLink, false),
                 Some(false) => {
                     return Err(ClientError::host_failure(
@@ -709,7 +670,6 @@ pub(super) fn serve(
     }))
 }
 
-/// The folder the chat works in, as the engine reads it.
 fn root_of(client: &ClientInner, method: &str, chat_id: &Option<String>) -> Result<String> {
     let chat = chat_id
         .as_deref()
@@ -718,9 +678,6 @@ fn root_of(client: &ClientInner, method: &str, chat_id: &Option<String>) -> Resu
     Ok(expand_home(chat.cwd.as_deref().unwrap_or("~")).trim_end_matches('/').to_owned())
 }
 
-/// What the root's index finds for `query`: the files and folders under it
-/// whose name holds it (any case), by path. An index still being built has
-/// nothing yet.
 fn search_index(root: &str, query: &str, limit: Option<u16>) -> Vec<WorkspaceFileSearchMatch> {
     if root == BUILDING_ROOT {
         return Vec::new();
@@ -779,7 +736,6 @@ fn metadata_of(written: &str) -> Option<HostPathMetadata> {
             size: None,
             mime: None,
         },
-        // A link is never described as a file.
         Entry::File(Node::DanglingLink | Node::Link(_)) => return None,
         Entry::File(node) => HostPathMetadata {
             kind: HostPathKind::File,
@@ -815,11 +771,6 @@ fn read_host(method: &str, written: &str) -> Result<WorkspaceFileText> {
     }
 }
 
-/// `ReadHostFileChunk`: the engine's read of a file's bytes, on the demo
-/// disk. The same refusals as [`read_host`] (a link on the way is followed),
-/// `not_a_file` for what is not a file, `too_large` over the bytes ceiling;
-/// then the engine's chunking from `offset`. The bytes of a text file are
-/// its text, of a binary one zeros, of an image the PNG.
 fn read_chunk(method: &str, written: &str, offset: u64) -> Result<HostFileChunk> {
     use base64::Engine as _;
     let refuse = |code: &str| ClientError::host_failure(method, code);

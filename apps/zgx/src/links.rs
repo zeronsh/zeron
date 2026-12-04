@@ -1,15 +1,3 @@
-//!   zeron://settings/<page>         a page of Settings (`providers`,
-//!                                   `general`…), as a reply may link it
-//!
-//! The scripts' calls (the design is in docs/transcript-browser-links.md):
-//!   links.resolve { ctx, candidates }
-//!       what each link or inline code of a reply is and where it goes:
-//!       `{ [id] = Resolution }` — see `resolve`. A name no earlier
-//!       step finds is searched for in the root (L5): at most eight searches
-//!       a call, a name wanted twice searched once.
-//!   links.open_chat { url }
-//!       a chat's link opened, in this workspace only:
-//!       "opened" | "other_workspace" | "unknown" | "not_ready".
 use std::cell::{Cell, RefCell};
 
 use zeron_proto::links::resolve::{resolve, Candidate, Ctx, Resolution};
@@ -19,13 +7,9 @@ use zgx_script::{ScriptHost, Shared, Value};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Target {
     Chat(String),
-    /// A page of Settings by its id; empty for Settings as it was left.
     Settings(String),
 }
 
-/// The Settings page `zeron://settings/<page>[/…][?…][#…]` names: its first
-/// segment, if that is an id (`providers`, `general`; letters, digits, `-`,
-/// `_`), else empty. A page the app doesn't have shows Settings' first one.
 fn settings_page(rest: &str) -> String {
     let page = rest.split(['/', '?', '#']).next().unwrap_or("");
     if !page.is_empty() && page.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')) {
@@ -80,14 +64,11 @@ pub fn open(url: &str) {
     });
 }
 
-/// What `links.open_chat` says happened.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Opened {
     Opened,
     OtherWorkspace,
-    /// Not a chat link (or one with no usable id).
     Unknown,
-    /// The engine hasn't said which workspace is open yet.
     NotReady,
 }
 
@@ -102,8 +83,6 @@ impl Opened {
     }
 }
 
-/// Whether a link naming `workspace` opens given the open workspace
-/// (`current`, None while not known): a link with none goes where it is.
 fn outcome(workspace: Option<&str>, current: Option<&str>) -> Opened {
     match (workspace, current) {
         (None, _) => Opened::Opened,
@@ -113,8 +92,6 @@ fn outcome(workspace: Option<&str>, current: Option<&str>) -> Opened {
     }
 }
 
-/// `target` told to the shell if `workspace` (when the link names one) is the
-/// open one.
 async fn go(target: Target, workspace: Option<String>) -> Opened {
     let current = match workspace {
         Some(_) => crate::sessions::current_locator().await,
@@ -127,9 +104,6 @@ async fn go(target: Target, workspace: Option<String>) -> Opened {
     opened
 }
 
-/// The chat a link written in a reply names: `zeron-chat:<id>` and
-/// `zeron://open/chat/<id>[?workspace=…]` (the id decoded, and no workspace
-/// meaning this one), or else a banner's own link. Never settings.
 fn chat_target(url: &str) -> Option<(Target, Option<String>)> {
     if let Some((id, workspace)) = chat_link::chat_id_of(url.trim()) {
         return Some((Target::Chat(id), workspace));
@@ -137,7 +111,6 @@ fn chat_target(url: &str) -> Option<(Target, Option<String>)> {
     parse(url).filter(|(target, _)| matches!(target, Target::Chat(_)))
 }
 
-/// `links.open_chat`: the chat `url` names opened here, or why it wasn't.
 async fn open_chat(url: &str) -> Opened {
     match chat_target(url) {
         Some((target, workspace)) => go(target, workspace).await,
@@ -145,15 +118,10 @@ async fn open_chat(url: &str) -> Opened {
     }
 }
 
-/// Where `open_url` sends a URL.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum UrlRoute {
-    /// A web page or `mailto:`: the system's opener.
     Browser,
-    /// `zeron://settings/…`, `zeron://notification/…`: inside the app.
     App,
-    /// Not a link (credentials, whitespace, `\`, a broken `%`, `https:`,
-    /// another scheme): never reaches the system's opener.
     Refused,
 }
 
@@ -164,7 +132,6 @@ pub(crate) fn url_route(url: &str) -> UrlRoute {
     match web::classify(url) {
         web::WebClass::Web | web::WebClass::Mail => UrlRoute::Browser,
         web::WebClass::ZeronRoute => UrlRoute::App,
-        // Editor links go through the file pipeline, never to the OS.
         web::WebClass::EditorFile | web::WebClass::Unknown => UrlRoute::Refused,
     }
 }
@@ -213,13 +180,7 @@ fn tell(target: Target) {
     });
 }
 
-// -- links.resolve ------------------------------------------------------------
-//
-// The resolver itself is `zeron_proto::links::resolve`, shared with mobile;
-// here are the scripts' request, the two asks (`files.rs`) and the answer as
-// scripts' values.
 
-/// A `Resolution` as the scripts get it.
 trait ToValue {
     fn to_value(&self) -> Value;
 }
@@ -276,8 +237,6 @@ fn field_text(value: &Value, key: &str) -> Option<String> {
     value.field(key).map(crate::auth::text).filter(|t| !t.is_empty())
 }
 
-/// `links.resolve`'s request, read: the context, the target for the
-/// metadata call and the candidates.
 fn read_request(arg: &Value) -> Result<(Ctx, Option<String>, Value, Vec<Candidate>), String> {
     let ctx = arg.field("ctx").ok_or("no ctx")?;
     let owner = field_text(ctx, "owner").ok_or("no owner")?;
@@ -332,7 +291,6 @@ async fn resolve_action(arg: Value) -> Result<Value, String> {
     Ok(Value::record(answers.into_iter().map(|(id, resolution)| (id, resolution.to_value()))))
 }
 
-/// The calls above, for a window's scripts.
 pub fn install_calls(host: &ScriptHost) {
     host.async_action("links.resolve", |arg| async move { resolve_action(arg).await });
     host.async_action("links.open_chat", |arg| async move {
@@ -370,8 +328,6 @@ mod tests {
         assert_eq!(last(), (None, Some("providers".into())));
     }
 
-    /// A reply's `zeron://settings/<page>` link (it reaches `open` by
-    /// `open_url`) opens that page of Settings.
     #[test]
     fn a_settings_link_opens_its_page() {
         for (url, page) in [
@@ -379,7 +335,6 @@ mod tests {
             ("zeron://settings/Providers/anthropic?x=1#y", "providers"),
             ("zeron://settings/general/", "general"),
             ("zeron://settings/dev-tools_2#top", "dev-tools_2"),
-            // No page, or one that isn't an id: Settings as it was left.
             ("zeron://settings/", ""),
             ("zeron://settings//x", ""),
             ("zeron://settings/a%20b", ""),
@@ -389,7 +344,6 @@ mod tests {
         }
         assert_eq!(parse("zeron://settings"), None, "not a route without its slash");
         assert_eq!(parse("zeron://settings-x/a"), None);
-        // Never taken for a chat's link.
         assert_eq!(chat_target("zeron://settings/providers"), None);
         open("zeron://settings/providers");
         assert_eq!(last(), (None, Some("providers".into())));
@@ -412,7 +366,6 @@ mod tests {
         assert_eq!(parse("zeron://open/chat/id"), None);
     }
 
-    // -- links.resolve ---------------------------------------------------------
 
     use std::cell::RefCell;
     use std::rc::Rc;
@@ -429,17 +382,11 @@ mod tests {
         }
     }
 
-    /// A filesystem: each whole path it has, and what is there. Records every
-    /// ask of the metadata call.
     struct Disk {
         has: Vec<(&'static str, &'static str)>,
         asks: Rc<RefCell<Vec<Vec<String>>>>,
-        /// What the root's index has (path from the root, kind), searched by
-        /// name as fff does, a name anywhere in a file's: "a.rs" finds
-        /// "ba.rs" too, any case.
         index: Vec<(&'static str, &'static str)>,
         building: bool,
-        /// A search that fails: nothing found, no word of the index.
         broken: bool,
         searches: Rc<RefCell<Vec<Vec<String>>>>,
     }
@@ -449,7 +396,6 @@ mod tests {
             Disk { has: has.to_vec(), asks: Rc::default(), index: vec![], building: false, broken: false, searches: Rc::default() }
         }
 
-        /// A disk whose files are also in the index (as `file`s).
         fn indexed(files: &[&'static str]) -> Disk {
             let mut disk = Disk::new(&[]);
             disk.index = files.iter().map(|p| (*p, "file")).collect();
@@ -496,7 +442,6 @@ mod tests {
                     std::future::ready(Ok(out))
                 },
                 |names| {
-                    // A building index is answered at once, with nothing.
                     let hits = names.iter().map(|n| if self.broken || self.building { Vec::new() } else { self.find(n) }).collect();
                     self.searches.borrow_mut().push(names);
                     std::future::ready(Searched { building: self.building && !self.broken, hits })
@@ -510,7 +455,6 @@ mod tests {
         }
     }
 
-    /// A search that finds nothing, the index ready.
     fn no_search(names: Vec<String>) -> std::future::Ready<Searched> {
         std::future::ready(Searched { building: false, hits: vec![Vec::new(); names.len()] })
     }
@@ -519,7 +463,6 @@ mod tests {
         Ctx { root: Some(root.into()), base_dir: None, doc: Doc::Chat, agent_cmds: vec![], remote: false }
     }
 
-    /// One candidate through a disk, as `source`.
     fn one(disk: &Disk, ctx: &Ctx, text: &str, source: Source) -> Resolution {
         disk.run(ctx, &[("x", text, source)]).unwrap().remove("x").unwrap()
     }
@@ -543,7 +486,6 @@ mod tests {
         for source in [Source::Href, Source::Code, Source::Tool] {
             assert_eq!(one(&disk, &ctx("/work/proj"), "src/a.rs", source), file("src/a.rs", How::Literal), "{source:?}");
         }
-        // Written whole, but inside the root: the same file.
         assert_eq!(
             one(&disk, &ctx("/work/proj"), "/work/proj/src/a.rs", Source::Href),
             file("src/a.rs", How::Literal)
@@ -557,7 +499,6 @@ mod tests {
             one(&disk, &ctx("/w/apps/zgx"), "apps/zgx/src/x.rs", Source::Href),
             file("src/x.rs", How::Stripped)
         );
-        // Found as written wins over stripping.
         let both = Disk::new(&[("/w/apps/zgx/src/x.rs", "file"), ("/w/apps/zgx/apps/zgx/src/x.rs", "file")]);
         assert_eq!(
             one(&both, &ctx("/w/apps/zgx"), "apps/zgx/src/x.rs", Source::Href),
@@ -568,8 +509,6 @@ mod tests {
         assert_eq!(strip_root_tail("/w/apps/zgx", "src/x.rs"), None);
     }
 
-    /// `./` and `../` are where the writer says — from the document's folder —
-    /// and are never looked for anywhere else.
     #[test]
     fn dot_paths_go_from_the_documents_folder() {
         let disk = Disk::new(&[
@@ -582,9 +521,7 @@ mod tests {
         preview.base_dir = Some("/w/proj/docs".into());
         assert_eq!(one(&disk, &preview, "./a.rs", Source::Href), file("docs/a.rs", How::Literal));
         assert_eq!(one(&disk, &preview, "../b/c.rs", Source::Href), file("b/c.rs", How::Literal));
-        // Not at `docs/c.rs`, and `./` doesn't go looking at the root's.
         assert_eq!(one(&disk, &preview, "./c.rs", Source::Href), Resolution::of(Kind::Missing));
-        // A bare name in a preview's link is the document's folder's.
         assert_eq!(one(&disk, &preview, "a.rs", Source::Href), file("docs/a.rs", How::Literal));
     }
 
@@ -596,13 +533,11 @@ mod tests {
             assert_eq!(one(&disk, &ctx("/Users/me/proj"), "~/notes.md", source), outside("/Users/me/notes.md"));
         }
         assert!(disk.asked().is_empty(), "L2 asks the disk nothing for a link or a tool row");
-        // The chat on another machine: the same, said so.
         let mut remote = ctx("/home/dev/proj");
         remote.remote = true;
         let mut expected = Resolution::of(Kind::RemoteOutside);
         expected.path = Some("/tmp/x.log".into());
         assert_eq!(one(&disk, &remote, "/tmp/x.log", Source::Href), expected);
-        // No root at all: nothing is inside it.
         let mut rootless = ctx("");
         rootless.root = None;
         assert_eq!(one(&disk, &rootless, "/tmp/x.log", Source::Href), outside("/tmp/x.log"));
@@ -610,8 +545,6 @@ mod tests {
         assert!(disk.asked().is_empty());
     }
 
-    /// Inline code is a link only if found, outside the root too: asked
-    /// with the rest, `missing` when not there.
     #[test]
     fn code_outside_the_root_is_a_link_only_if_it_is_there() {
         let disk = Disk::new(&[
@@ -627,21 +560,17 @@ mod tests {
         line3.line = Some(3);
         assert_eq!(one(&disk, &c, "sandbox:/Users/me/x/a.rs#L3", Source::Code), line3);
         assert_eq!(one(&disk, &c, "/tmp/nope.log", Source::Code), Resolution::of(Kind::Missing));
-        // A folder outside the root has no kind to be: missing.
         assert_eq!(one(&disk, &c, "/tmp/dir", Source::Code), Resolution::of(Kind::Missing));
-        // Another machine's.
         let mut remote = c.clone();
         remote.remote = true;
         let mut expected = Resolution::of(Kind::RemoteOutside);
         expected.path = Some("/tmp/x.log".into());
         assert_eq!(one(&disk, &remote, "/tmp/x.log", Source::Code), expected);
         assert_eq!(one(&disk, &remote, "/tmp/nope.log", Source::Code), Resolution::of(Kind::Missing));
-        // No root: still asked, not assumed.
         let mut rootless = c.clone();
         rootless.root = None;
         assert_eq!(one(&disk, &rootless, "/tmp/x.log", Source::Code), outside("/tmp/x.log"));
         assert_eq!(one(&disk, &rootless, "/tmp/nope.log", Source::Code), Resolution::of(Kind::Missing));
-        // Still one ask for a reply, with the in-root and the outside paths.
         let reply = Disk::new(&[("/tmp/x.log", "file"), ("/Users/me/proj/a.rs", "file")]);
         let answers = reply
             .run(
@@ -662,7 +591,6 @@ mod tests {
     fn what_is_not_there_is_missing() {
         let disk = Disk::new(&[("/w/proj/src/a.rs", "file")]);
         assert_eq!(one(&disk, &ctx("/w/proj"), "src/nope.rs", Source::Href), Resolution::of(Kind::Missing));
-        // Not a file or folder (a socket): nothing to open.
         let odd = Disk::new(&[("/w/proj/s", "other")]);
         assert_eq!(one(&odd, &ctx("/w/proj"), "s", Source::Href), Resolution::of(Kind::Missing));
     }
@@ -673,7 +601,6 @@ mod tests {
         let mut expected = outside("/Users/me/x/a.rs");
         expected.line = Some(3);
         assert_eq!(one(&disk, &ctx("/w/proj"), "sandbox:/Users/me/x/a.rs#L3", Source::Href), expected);
-        // An editor's link is the same path pipeline.
         let mut editor = outside("/Users/me/x/a.rs");
         editor.line = Some(12);
         assert_eq!(one(&disk, &ctx("/w/proj"), "vscode://file/Users/me/x/a.rs:12", Source::Href), editor);
@@ -701,7 +628,6 @@ mod tests {
         dir.path = Some("src".into());
         dir.how = Some(How::Literal);
         assert_eq!(one(&disk, &ctx("/w/proj"), "src/", Source::Href), dir);
-        // The root itself: its path is empty, not "outside".
         dir.path = Some(String::new());
         assert_eq!(one(&disk, &ctx("/w/proj"), "/w/proj", Source::Href), dir);
     }
@@ -714,11 +640,9 @@ mod tests {
             assert_eq!(one(&disk, &ctx("/w/proj"), text, Source::Code), not, "{text}");
         }
         assert!(disk.asked().is_empty());
-        // An href is a link whatever it looks like: it only waits for the disk.
         assert_eq!(one(&disk, &ctx("/w/proj"), "self.state", Source::Href), Resolution::of(Kind::Missing));
     }
 
-    /// A chat link written in code is a chat link.
     #[test]
     fn chat_links_are_chats() {
         let disk = Disk::new(&[]);
@@ -743,7 +667,6 @@ mod tests {
         expected.url = Some("http://localhost:3000/x?y=1".into());
         expected.loopback_port = Some(3000);
         assert_eq!(web_of("http://localhost:3000/x?y=1"), expected);
-        // A route inside the app goes by `open_url` as a URL.
         let mut route = Resolution::of(Kind::Web);
         route.url = Some("zeron://settings/providers".into());
         assert_eq!(web_of("zeron://settings/providers"), route);
@@ -762,23 +685,18 @@ mod tests {
         assert!(disk.asked().is_empty());
     }
 
-    /// The directories the agent `cd`'d into, newest first; one outside the
-    /// root is an outside file.
     #[test]
     fn a_path_is_looked_for_where_the_agent_went() {
         let disk = Disk::new(&[("/w/apps/zgx/src/chat.rs", "file"), ("/other/lib/q.rs", "file")]);
         let mut with_cd = ctx("/w");
         with_cd.agent_cmds = vec!["cd apps/zgx && cargo test".into()];
         assert_eq!(one(&disk, &with_cd, "src/chat.rs", Source::Code), file("apps/zgx/src/chat.rs", How::AgentDir));
-        // A bare name has no folder to strip, but the directory still serves.
         let bare = Disk::new(&[("/w/apps/zgx/Cargo.toml", "file")]);
         assert_eq!(one(&bare, &with_cd, "Cargo.toml", Source::Href), file("apps/zgx/Cargo.toml", How::AgentDir));
-        // Elsewhere than the root.
         with_cd.agent_cmds = vec!["cd /other/lib".into()];
         let mut expected = outside("/other/lib/q.rs");
         expected.how = Some(How::AgentDir);
         assert_eq!(one(&disk, &with_cd, "q.rs", Source::Href), expected);
-        // The root's own path first, then the stripped one, then the agent's.
         with_cd.agent_cmds = vec!["cd apps/zgx".into()];
         let asked = Disk::new(&[]);
         one(&asked, &with_cd, "apps/zgx/src/a.rs", Source::Href);
@@ -791,27 +709,22 @@ mod tests {
         );
     }
 
-    /// macOS `/var` is `/private/var`: the agent's directory spelled that way
-    /// is still inside the root.
     #[test]
     fn an_agent_directory_inside_the_root_under_its_private_name() {
         let disk = Disk::new(&[("/var/x/proj/sub/a.rs", "file")]);
         let mut c = ctx("/var/x/proj");
         c.agent_cmds = vec!["cd /private/var/x/proj/sub".into()];
         assert_eq!(one(&disk, &c, "a.rs", Source::Href), file("sub/a.rs", How::AgentDir));
-        // The root itself under that name adds no second path to ask.
         c.agent_cmds = vec!["cd /private/var/x/proj".into()];
         let asked = Disk::new(&[]);
         one(&asked, &c, "a.rs", Source::Href);
         assert_eq!(asked.asked(), vec![vec!["/var/x/proj/a.rs".to_string()]]);
-        // The other way round: the root as `/private/…`.
         let disk = Disk::new(&[("/private/var/x/proj/sub/a.rs", "file")]);
         let mut c = ctx("/private/var/x/proj");
         c.agent_cmds = vec!["cd /var/x/proj/sub".into()];
         assert_eq!(one(&disk, &c, "a.rs", Source::Href), file("sub/a.rs", How::AgentDir));
     }
 
-    /// Only the four newest directories are tried; the newest that has it wins.
     #[test]
     fn the_agent_s_directories_are_four_newest_first() {
         let disk = Disk::new(&[("/w/d1/a.rs", "file"), ("/w/d5/a.rs", "file")]);
@@ -824,8 +737,6 @@ mod tests {
         );
     }
 
-    /// A tool row's path is exact: not detected, not stripped, not looked for
-    /// where the agent went.
     #[test]
     fn a_tool_path_is_exact() {
         let disk = Disk::new(&[("/w/apps/zgx/lexer.rs", "file")]);
@@ -835,12 +746,9 @@ mod tests {
         assert_eq!(disk.asked(), vec![vec!["/w/lexer.rs".to_string()]]);
         let there = Disk::new(&[("/w/Makefile", "file")]);
         assert_eq!(one(&there, &c, "Makefile", Source::Tool), file("Makefile", How::Literal));
-        // (`Vec<a.rs>` as a tool path is a path, if a strange one.)
         assert_ne!(one(&there, &c, "x y.rs", Source::Tool).kind, Kind::NotLink);
     }
 
-    /// A reply's links go to the filesystem in one ask, a path twice asked
-    /// once, each answer to its own id.
     #[test]
     fn a_reply_asks_the_disk_once() {
         let disk = Disk::new(&[("/w/src/a.rs", "file"), ("/w/b.rs", "file"), ("/w/src", "dir")]);
@@ -876,13 +784,11 @@ mod tests {
         assert_eq!(answers["6"], outside("/tmp/x"));
         assert_eq!(answers["7"].kind, Kind::WorkspaceDir);
         assert_eq!(answers["8"], Resolution::of(Kind::Missing));
-        // Nothing to look up: no ask at all.
         let none = Disk::new(&[]);
         none.run(&ctx("/w"), &[("a", "self.state", Source::Code), ("b", "/tmp/x", Source::Href)]).unwrap();
         assert!(none.asked().is_empty());
     }
 
-    // -- L5, L6: search, ambiguous, pending ---------------------------------------
 
     fn found_by_search(path: &str) -> Resolution {
         file(path, How::Search)
@@ -894,7 +800,6 @@ mod tests {
         r
     }
 
-    /// `parse.rs` is only one file, found by its name wherever it is.
     #[test]
     fn a_name_only_one_file_has_is_found_by_search() {
         let disk = Disk::indexed(&["crates/proto/src/links/parse.rs", "crates/proto/src/links/reparse.rs", "crates/x/parse.rs.bak"]);
@@ -905,26 +810,21 @@ mod tests {
                 "{source:?}"
             );
         }
-        // A position goes along.
         let mut at = found_by_search("crates/proto/src/links/parse.rs");
         at.line = Some(42);
         at.column = Some(7);
         assert_eq!(one(&disk, &ctx("/w"), "parse.rs:42:7", Source::Code), at);
-        // The folder it was written with has to match, whole names from its end.
         assert_eq!(
             one(&disk, &ctx("/w"), "links/parse.rs", Source::Code),
             found_by_search("crates/proto/src/links/parse.rs")
         );
         assert_eq!(one(&disk, &ctx("/w"), "inks/parse.rs", Source::Href), Resolution::of(Kind::Missing));
         assert_eq!(one(&disk, &ctx("/w"), "proto/parse.rs", Source::Href), Resolution::of(Kind::Missing));
-        // The metadata is asked first, the search only for what it didn't find.
         let there = Disk::new(&[("/w/parse.rs", "file")]);
         assert_eq!(one(&there, &ctx("/w"), "parse.rs", Source::Code), file("parse.rs", How::Literal));
         assert!(there.searched().is_empty());
     }
 
-    /// `lane_tab.luau` is two files (the app's, the template's): the
-    /// person chooses.
     #[test]
     fn a_name_in_two_places_is_ambiguous() {
         let disk = Disk::indexed(&[
@@ -937,25 +837,20 @@ mod tests {
             ("apps/zgx/templates/zeron-v2/screens/chat/lane_tab.luau", false),
         ]);
         assert_eq!(one(&disk, &ctx("/w"), "lane_tab.luau", Source::Code), expected);
-        // The position is the link's, for whichever is chosen.
         let mut at = expected.clone();
         at.line = Some(9);
         assert_eq!(one(&disk, &ctx("/w"), "lane_tab.luau:9", Source::Href), at);
-        // The folder narrows it to one.
         assert_eq!(
             one(&disk, &ctx("/w"), "templates/zeron-v2/screens/chat/lane_tab.luau", Source::Href),
             found_by_search("apps/zgx/templates/zeron-v2/screens/chat/lane_tab.luau")
         );
-        // A name searched once serves two links to it.
         let answers = disk.run(&ctx("/w"), &[("1", "lane_tab.luau", Source::Code), ("2", "chat/lane_tab.luau", Source::Code)]).unwrap();
         assert_eq!(answers["1"].kind, Kind::Ambiguous);
         assert_eq!(answers["2"].kind, Kind::Ambiguous);
         assert_eq!(disk.searched().last().unwrap(), &vec!["lane_tab.luau".to_string()]);
-        // Not one of the answers is a `missing`, and the scripts are told so.
         assert!(!expected.pending);
     }
 
-    /// Exact names first; only when none matches, ignoring the case.
     #[test]
     fn the_name_as_written_wins_over_the_name_in_another_case() {
         let disk = Disk::indexed(&["docs/readme.md", "README.md", "sub/Readme.MD"]);
@@ -969,7 +864,6 @@ mod tests {
         );
     }
 
-    /// A link to a folder is only offered folders.
     #[test]
     fn a_folder_link_is_searched_among_folders() {
         let mut disk = Disk::indexed(&["a/lib.rs"]);
@@ -978,12 +872,9 @@ mod tests {
         dir.path = Some("crates/lib".into());
         dir.how = Some(How::Search);
         assert_eq!(one(&disk, &ctx("/w"), "lib/", Source::Href), dir);
-        // Without the slash a name may be either; a file's name has a file.
         assert_eq!(one(&disk, &ctx("/w"), "lib.rs", Source::Href), found_by_search("a/lib.rs"));
     }
 
-    /// Where the agent `cd`'d comes before the search, and a search is
-    /// then not made at all.
     #[test]
     fn the_agent_s_directory_comes_before_a_search() {
         let mut disk = Disk::new(&[("/w/apps/zgx/src/chat.rs", "file")]);
@@ -992,57 +883,43 @@ mod tests {
         c.agent_cmds = vec!["cd apps/zgx && cargo test".into()];
         assert_eq!(one(&disk, &c, "src/chat.rs", Source::Code), file("apps/zgx/src/chat.rs", How::AgentDir));
         assert!(disk.searched().is_empty());
-        // Without the `cd`, the search finds both: it can't tell.
         assert_eq!(
             one(&disk, &ctx("/w"), "src/chat.rs", Source::Code),
             ambiguous(&[("apps/zgx/src/chat.rs", false), ("crates/ui/src/chat.rs", false)])
         );
-        // A `cd` that doesn't have it leaves it to the search.
         c.agent_cmds = vec!["cd crates".into()];
         let elsewhere = Disk::indexed(&["crates/ui/src/chat.rs"]);
         assert_eq!(one(&elsewhere, &c, "ui/src/chat.rs", Source::Code), file("crates/ui/src/chat.rs", How::Search));
     }
 
-    /// Two of the agent's directories having the name is two places, not
-    /// the newest of them; one spelled two ways is one.
     #[test]
     fn two_agent_directories_with_it_are_ambiguous() {
         let disk = Disk::new(&[("/w/a/x.rs", "file"), ("/w/b/x.rs", "file")]);
         let mut c = ctx("/w");
         c.agent_cmds = vec!["cd /w/a".into(), "cd /w/b".into()];
-        // Newest first.
         assert_eq!(one(&disk, &c, "x.rs", Source::Href), ambiguous(&[("b/x.rs", false), ("a/x.rs", false)]));
-        // Outside the root: said so.
         let away = Disk::new(&[("/o1/x.rs", "file"), ("/o2/x.rs", "file")]);
         c.agent_cmds = vec!["cd /o1".into(), "cd /o2".into()];
         assert_eq!(one(&away, &c, "x.rs", Source::Href), ambiguous(&[("/o2/x.rs", true), ("/o1/x.rs", true)]));
-        // The same directory as `/private/…` is the same place.
         let private = Disk::new(&[("/var/p/sub/x.rs", "file"), ("/private/var/p/sub/x.rs", "file")]);
         let mut c = ctx("/var/p");
         c.agent_cmds = vec!["cd /var/p/sub".into(), "cd /private/var/p/sub".into()];
         assert_eq!(one(&private, &c, "x.rs", Source::Href), file("sub/x.rs", How::AgentDir));
-        // Outside the root, the same: one directory as `/tmp` and as
-        // `/private/tmp`, in either order, is one place.
         let tmp = Disk::new(&[("/tmp/q/x.rs", "file"), ("/private/tmp/q/x.rs", "file")]);
         let mut c = ctx("/w");
         c.agent_cmds = vec!["cd /tmp/q".into(), "cd /private/tmp/q".into()];
         let mut expected = outside("/private/tmp/q/x.rs");
         expected.how = Some(How::AgentDir);
         assert_eq!(one(&tmp, &c, "x.rs", Source::Href), expected, "the newest spelling");
-        // …but `/private` as a name of its own isn't one to strip.
         let own = Disk::new(&[("/privateer/x.rs", "file"), ("/er/x.rs", "file")]);
         c.agent_cmds = vec!["cd /privateer".into(), "cd /er".into()];
         assert_eq!(one(&own, &c, "x.rs", Source::Href), ambiguous(&[("/er/x.rs", true), ("/privateer/x.rs", true)]));
-        // A file in the literal place wins over a second in an agent's.
         let both = Disk::new(&[("/w/x.rs", "file"), ("/w/a/x.rs", "file")]);
         let mut c = ctx("/w");
         c.agent_cmds = vec!["cd /w/a".into()];
         assert_eq!(one(&both, &c, "x.rs", Source::Href), file("x.rs", How::Literal));
     }
 
-    /// An index still being built has told only some of what it will:
-    /// it is not searched, and nothing found is not `missing` but `pending`,
-    /// whatever the index has (the scripts ask again).
     #[test]
     fn a_building_index_is_pending_not_missing() {
         let building = Disk::indexed(&["src/other.rs", "deep/parse.rs"]).building();
@@ -1050,28 +927,21 @@ mod tests {
         pending.pending = true;
         assert_eq!(one(&building, &ctx("/w"), "nope.rs", Source::Code), pending);
         assert_eq!(one(&building, &ctx("/w"), "parse.rs", Source::Code), pending);
-        // Once it is ready, the same names have their answers.
         let ready = Disk::indexed(&["src/other.rs", "deep/parse.rs"]);
         assert_eq!(one(&ready, &ctx("/w"), "nope.rs", Source::Code), Resolution::of(Kind::Missing));
         assert_eq!(one(&ready, &ctx("/w"), "parse.rs", Source::Code), found_by_search("deep/parse.rs"));
-        // What no search was needed for is no one's pending.
         let there = Disk::new(&[("/w/a.rs", "file")]).building();
         assert_eq!(one(&there, &ctx("/w"), "a.rs", Source::Code), file("a.rs", How::Literal));
         assert_eq!(one(&there, &ctx("/w"), "/tmp/x", Source::Href), outside("/tmp/x"));
         assert!(there.searched().is_empty());
-        // The metadata's finds stand while it builds.
         let mixed = Disk::new(&[("/w/a.rs", "file")]).building();
         let answers = mixed.run(&ctx("/w"), &[("1", "a.rs", Source::Code), ("2", "b.rs", Source::Code)]).unwrap();
         assert_eq!(answers["1"], file("a.rs", How::Literal));
         assert_eq!(answers["2"], pending);
-        // Said to the scripts as `pending = true`, and only then.
         assert!(matches!(pending.to_value().field("pending"), Some(Value::Bool(true))));
         assert!(Resolution::of(Kind::Missing).to_value().field("pending").is_none());
     }
 
-    /// A chat with no folder of its own works in the home folder: walking
-    /// it for a name would reach the Desktop, Documents and Downloads, which
-    /// macOS asks leave for. Nothing is searched there; as found nothing.
     #[test]
     fn a_home_folder_is_never_searched() {
         for home in ["/Users/me", "/Users/me/", "/home/dev", "~"] {
@@ -1080,21 +950,16 @@ mod tests {
             assert_eq!(one(&disk, &ctx(home), "Documents/parse.rs", Source::Href), Resolution::of(Kind::Missing), "{home}");
             assert!(disk.searched().is_empty(), "{home}");
         }
-        // What the metadata finds there is found, as ever.
         let there = Disk::new(&[("/Users/me/a.rs", "file")]);
         assert_eq!(one(&there, &ctx("/Users/me"), "a.rs", Source::Code), file("a.rs", How::Literal));
-        // A folder inside home is a root like any.
         let disk = Disk::indexed(&["sub/parse.rs"]);
         assert_eq!(one(&disk, &ctx("/Users/me/proj"), "parse.rs", Source::Code), found_by_search("sub/parse.rs"));
-        // One home's candidates don't spend the call's searches on the rest.
         let both = Disk::indexed(&["x/b.rs"]);
         let answers = both.run(&ctx("/Users/me"), &[("1", "a.rs", Source::Code), ("2", "b.rs", Source::Code)]).unwrap();
         assert_eq!(answers["2"], Resolution::of(Kind::Missing));
         assert!(both.searched().is_empty());
     }
 
-    /// An engine with no search, or one that fails: nothing found, the
-    /// links that were found already stay found.
     #[test]
     fn a_search_that_fails_finds_nothing() {
         let mut disk = Disk::indexed(&["deep/parse.rs"]);
@@ -1106,7 +971,6 @@ mod tests {
         assert_eq!(answers["1"], file("a.rs", How::Literal));
         assert_eq!(answers["2"], Resolution::of(Kind::Missing));
         assert_eq!(answers["3"], Resolution::of(Kind::Missing));
-        // A search that answers for none of the names (nothing at all).
         let candidates = [Candidate { id: "a".into(), text: "parse.rs".into(), source: Source::Code }];
         let answer = block_on(resolve(
             &ctx("/w"),
@@ -1118,8 +982,6 @@ mod tests {
         assert_eq!(answer[0].1, Resolution::of(Kind::Missing));
     }
 
-    /// Eight searches to a call, a name once; a path a tool row
-    /// names, a `./` path, and a path found by the metadata cost none.
     #[test]
     fn a_call_makes_at_most_eight_searches_for_distinct_names() {
         let mut disk = Disk::indexed(&["n0.rs", "d/n1.rs", "d/n8.rs", "d/n9.rs"]);
@@ -1132,7 +994,6 @@ mod tests {
         candidates.push(("here".into(), "here.rs".into(), Source::Code));
         let refs: Vec<(&str, &str, Source)> = candidates.iter().map(|(a, b, c)| (a.as_str(), b.as_str(), *c)).collect();
         let answers = disk.run(&ctx("/w"), &refs).unwrap();
-        // One ask for the lot, with the eight first names, each once.
         assert_eq!(disk.searched().len(), 1);
         assert_eq!(disk.searched()[0], (0..8).map(|n| format!("n{n}.rs")).collect::<Vec<_>>());
         assert_eq!(answers["c0"], found_by_search("n0.rs"));
@@ -1141,25 +1002,20 @@ mod tests {
         let mut at = found_by_search("n0.rs");
         at.line = Some(3);
         assert_eq!(answers["again"], at);
-        // Past the eighth name: not searched, so not found — and not
-        // pending either (the index isn't what stopped it).
         assert_eq!(answers["c8"], Resolution::of(Kind::Missing));
         assert_eq!(answers["c9"], Resolution::of(Kind::Missing));
         assert_eq!(answers["tool"], Resolution::of(Kind::Missing));
         assert_eq!(answers["dot"], Resolution::of(Kind::Missing));
         assert_eq!(answers["here"], file("here.rs", How::Literal));
-        // Only candidates that need none: no search.
         let quiet = Disk::indexed(&["a.rs"]);
         quiet.run(&ctx("/w"), &[("a", "a.rs", Source::Tool), ("b", "./a.rs", Source::Href), ("c", "/tmp/a.rs", Source::Href), ("d", "self.state", Source::Code)]).unwrap();
         assert!(quiet.searched().is_empty());
-        // No root, nowhere to search.
         let mut rootless = ctx("");
         rootless.root = None;
         assert_eq!(one(&quiet, &rootless, "a.rs", Source::Href), Resolution::of(Kind::Missing));
         assert!(quiet.searched().is_empty());
     }
 
-    /// A name with many places offers the first twenty-five of them.
     #[test]
     fn a_search_offers_twenty_five_places_at_most() {
         let paths: Vec<&'static str> = (0..40).map(|n| &*Box::leak(format!("d{n}/mod.rs").into_boxed_str())).collect();
@@ -1172,8 +1028,6 @@ mod tests {
         assert_eq!(places[24].path, "d24/mod.rs");
     }
 
-    /// Folders among the places say so, for a menu that opens a folder
-    /// and a file differently.
     #[test]
     fn a_folder_among_the_places_says_so() {
         let mut disk = Disk::indexed(&[]);
@@ -1281,7 +1135,6 @@ mod tests {
         assert!(chat.field("chat").unwrap().field("workspace").is_none());
     }
 
-    // -- links.open_chat -------------------------------------------------------
 
     #[test]
     fn a_chat_link_opens_only_in_its_workspace() {
@@ -1299,12 +1152,10 @@ mod tests {
     #[test]
     fn open_chat_reads_the_links_a_reply_writes() {
         assert_eq!(chat_target("zeron-chat:c-1"), Some((Target::Chat("c-1".into()), None)));
-        // The id decoded; the workspace kept for the check.
         assert_eq!(
             chat_target("zeron://open/chat/c%2D1?workspace=w%201"),
             Some((Target::Chat("c-1".into()), Some("w 1".into())))
         );
-        // A banner's link too; settings and anything else is no chat.
         assert_eq!(chat_target(&zeron_notify::link("chat-1")), Some((Target::Chat("chat-1".into()), None)));
         assert_eq!(chat_target(&zeron_notify::link(zeron_notify::AGENT_UPDATES_TARGET)), None);
         assert_eq!(chat_target("https://example.com"), None);
@@ -1312,7 +1163,6 @@ mod tests {
         assert_eq!(block_on(open_chat("src/a.rs")), Opened::Unknown);
     }
 
-    // -- open_url ---------------------------------------------------------------
 
     #[test]
     fn open_url_refuses_what_is_not_a_sound_url() {
@@ -1339,7 +1189,6 @@ mod tests {
         ] {
             assert_eq!(url_route(bad), UrlRoute::Refused, "{bad:?}");
         }
-        // The app's own routes still run.
         assert_eq!(url_route("zeron://settings/providers"), UrlRoute::App);
         assert_eq!(url_route("zeron://notification/chat-1"), UrlRoute::App);
         assert_eq!(url_route("zeron://open/chat/c1?workspace=w"), UrlRoute::Refused);

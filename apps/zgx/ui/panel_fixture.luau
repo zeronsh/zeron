@@ -378,8 +378,6 @@ ui.command {
 		Panel.open_file(session:peek(), open_path:peek(), nil, open_at:peek())
 	end,
 }
--- A folder of the chat's, shown in its owner's Files pane (Panel.reveal_dir):
--- `test_reveal_dir` its path from the folder.
 local reveal_dir = ui.state("test_reveal_dir", "")
 ui.command {
 	id = "test.reveal_dir",
@@ -388,8 +386,6 @@ ui.command {
 		Panel.reveal_dir(session:peek().id, reveal_dir:peek(), nil)
 	end,
 }
--- A name to find, put in its owner's Files pane's filter (Panel.find_in_files):
--- `test_find_query` the name.
 local find_query = ui.state("test_find_query", "")
 ui.command {
 	id = "test.find_in_files",
@@ -398,9 +394,6 @@ ui.command {
 		Panel.find_in_files(session:peek().id, find_query:peek(), nil)
 	end,
 }
--- A file outside the chat's folder, opened in its owner's panel
--- (Panel.open_host_file): `test_open_host` its whole path, `test_open_host_device`
--- the device it's on ("": this Mac), `test_open_host_at` where in it.
 local open_host = ui.state("test_open_host", "")
 local open_host_device = ui.state("test_open_host_device", "")
 local open_host_at = ui.state("test_open_host_at", nil :: any)
@@ -412,7 +405,6 @@ ui.command {
 		Panel.open_host_file(session:peek().id, open_host:peek(), if device == "" then nil else device, open_host_at:peek())
 	end,
 }
--- This Mac's id, as the account says it (`sessions.here`): `test_here`.
 local here_id = ui.state("test_here", "")
 ui.command {
 	id = "test.set_here",

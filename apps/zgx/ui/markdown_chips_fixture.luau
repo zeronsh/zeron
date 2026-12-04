@@ -1,10 +1,3 @@
--- ds/markdown's links as a plugin's VM has them (no callbacks from the
--- page) and as a page that names chats and files has them: the same words
--- twice, `plain` with none, `titled` with `link_chip` saying a chat's title
--- now (`rename` changes it) and that one isn't listed (`c9`). `code_old`:
--- inline code with an `open` and no `code` (a path's words make it a link as
--- they always did), `code_new`: with `code`, a link only when it says so
--- (`code_calls`: the words asked, one call each; `code_settle` ends the text).
 
 ui.theme.strict("warn")
 local ds = require("@ds")
@@ -15,8 +8,6 @@ local TEXT = "A [the chat](zeron-chat:c1), [lost](zeron-chat:c9), [file](src/a.r
 
 local title = ui.state("chips_title", "Chat one")
 
--- How the chip of a chat listed, one gone and one the page says nothing of
--- is drawn beyond its name.
 local look = require("@ds/chat_chip_look") :: any
 local function show(l: any): string
 	return `{l.color or "-"}|{l.icon}|{l.tint}`

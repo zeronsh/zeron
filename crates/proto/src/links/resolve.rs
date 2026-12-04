@@ -1,68 +1,39 @@
-//! The resolver behind a reply's links: what
-//! each link or inline code of a reply is and where it goes, as far as the
-//! filesystem says. Pure but for the two asks it is handed — the metadata
-//! of paths and a search of the root by name — so desktop (`apps/zgx`, asking
-//! the engine for the scripts) and mobile (`crates/mobile`, asking a host)
-//! make one decision of the same rules: `is_home` is never searched, at most
-//! eight searches a call, at most twenty-five places offered, the first step
-//! that finds anything decides, and a place reached by two spellings
-//! (`/private/…`) is one.
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 
 use super::{self as proto, cd, chat as chat_link, detect, web, Doc, LinkKind, LinkRef, ParseContext, Source};
 
-/// What a path is on its device: `kind` as the scripts say it ("dir", where
-/// the engine says "directory").
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostMeta {
-    /// `"file"`, `"dir"` or `"other"`.
     pub kind: &'static str,
     pub size: Option<u64>,
     pub mime: Option<String>,
 }
 
-/// One file or folder a name search found: `path` from the root, `kind` as
-/// `HostMeta`'s ("file" | "dir"; a symlink or anything else isn't offered).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NameHit {
     pub path: String,
     pub kind: &'static str,
 }
 
-/// What searching the root for some names found (L5).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Searched {
-    /// The root's index hadn't finished its first scan when asked: nothing
-    /// was searched (a search would wait out the engine's two seconds for
-    /// it), and "found nothing" is no answer.
     pub building: bool,
-    /// Per name asked, in order: what the engine found (at most its 200). A
-    /// name whose search failed has none, like an engine with no search.
     pub hits: Vec<Vec<NameHit>>,
 }
 
-/// The most candidates one call takes.
 pub const MAX_CANDIDATES: usize = 64;
-/// The agent's directories tried for a bare path (L4), newest first.
 pub const MAX_AGENT_DIRS: usize = 4;
-/// The most searches one call makes, a name wanted by several
-/// candidates counted once. A candidate past them is searched for no more
-/// than an old engine's: nothing found.
 pub const MAX_SEARCHES: usize = 8;
-/// The most places a search offers for one link (L5).
 pub const MAX_SEARCH_PLACES: usize = 25;
 
-/// What a reply's links are resolved against, as `links.resolve` gets it.
 #[derive(Debug, Clone)]
 pub struct Ctx {
     pub root: Option<String>,
     pub base_dir: Option<String>,
     pub doc: Doc,
-    /// Exec commands above the reply, oldest first.
     pub agent_cmds: Vec<String>,
-    /// The owner's chat is on another device than the one asking.
     pub remote: bool,
 }
 
@@ -102,7 +73,6 @@ impl Kind {
     }
 }
 
-/// How a target was found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum How {
     Literal,
@@ -122,25 +92,18 @@ impl How {
     }
 }
 
-/// One link's answer.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Resolution {
     pub kind: Kind,
-    /// `workspace_*`: from the root; `outside_*`: whole.
     pub path: Option<String>,
     pub line: Option<u32>,
     pub column: Option<u32>,
     pub end_line: Option<u32>,
     pub how: Option<How>,
-    /// `chat`: the id and the workspace the link names.
     pub chat: Option<(String, Option<String>)>,
-    /// `web`: the validated URL.
     pub url: Option<String>,
     pub loopback_port: Option<u16>,
-    /// `ambiguous`: each place it might be, in step order.
     pub candidates: Option<Vec<Place>>,
-    /// The root's index was still being built when a search was needed: not
-    /// all of it was searched, so a `missing` is no verdict.
     pub pending: bool,
 }
 
@@ -173,36 +136,26 @@ impl Resolution {
     }
 }
 
-/// One of an `ambiguous` answer's places.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Place {
     pub path: String,
-    /// Outside the root (`path` is then whole).
     pub outside: bool,
-    /// A folder.
     pub dir: bool,
 }
 
-/// Where a place to look is, for the answer it gives.
 #[derive(Debug, Clone, PartialEq)]
 enum Spot {
-    /// In the root, as this path from it ("" the root itself).
     Root(String),
-    /// Outside it, by this whole path (an agent's directory elsewhere).
     Outside(String),
 }
 
-/// One place a link might be (an L1, L3 or L4 step).
 #[derive(Debug, Clone)]
 struct Try {
-    /// None for a whole path written outside the root (L2): no step found it.
     how: Option<How>,
     spot: Spot,
-    /// The whole path the metadata is asked for.
     whole: String,
 }
 
-/// A link waiting for the filesystem: its places to look, in order.
 #[derive(Debug, Clone)]
 struct Lookup {
     link: LinkRef,
@@ -214,15 +167,11 @@ enum Plan {
     Lookup(Lookup),
 }
 
-/// `rest` joined onto `root` as a whole path ("" is the root).
 fn join(root: &str, rest: &str) -> String {
     let root = root.trim_end_matches('/');
     if rest.is_empty() { root.to_string() } else { format!("{root}/{rest}") }
 }
 
-/// L3: `written` without the head that repeats the root's tail
-/// (`apps/zgx/src/x.rs` in `/w/apps/zgx` is `src/x.rs`); the longest such
-/// overlap, and only when something is left.
 #[doc(hidden)]
 pub fn strip_root_tail(root: &str, written: &str) -> Option<String> {
     let root: Vec<&str> = root.split('/').filter(|s| !s.is_empty()).collect();
@@ -233,9 +182,6 @@ pub fn strip_root_tail(root: &str, written: &str) -> Option<String> {
         .map(|k| words[k..].join("/"))
 }
 
-/// A candidate's text and what its source allows: `code` is detected as a
-/// path first (a chat link written as code still counts); nothing to
-/// resolve ⇒ `None`.
 fn text_of(candidate: &Candidate) -> Option<&str> {
     if candidate.source != Source::Code {
         return Some(candidate.text.as_str());
@@ -246,8 +192,6 @@ fn text_of(candidate: &Candidate) -> Option<&str> {
     })
 }
 
-/// Steps L0–L2 for one candidate, and the places L1/L3/L4 would look for
-/// the rest. (L5, the search, goes after `tries` find nothing: `resolve`.)
 fn plan(ctx: &Ctx, agent_dirs: &[String], candidate: &Candidate) -> Plan {
     let Some(text) = text_of(candidate) else {
         return Plan::Done(Resolution::not_link());
@@ -262,14 +206,11 @@ fn plan(ctx: &Ctx, agent_dirs: &[String], candidate: &Candidate) -> Plan {
         return Plan::Done(Resolution::not_link());
     };
     match &link.kind {
-        // L0.
         LinkKind::Chat { id, workspace } => {
             let mut done = Resolution::of(Kind::Chat);
             done.chat = Some((id.clone(), workspace.clone()));
             Plan::Done(done)
         }
-        // An app route is `open_url`'s to run: only if it passes what
-        // `open_url` asks (`parse` has not validated these).
         LinkKind::ZeronRoute if !web::validate(&link.raw) => Plan::Done(Resolution::not_link()),
         LinkKind::Web | LinkKind::ZeronRoute => {
             let mut done = Resolution::of(Kind::Web);
@@ -283,9 +224,6 @@ fn plan(ctx: &Ctx, agent_dirs: &[String], candidate: &Candidate) -> Plan {
 }
 
 fn plan_path(ctx: &Ctx, agent_dirs: &[String], link: LinkRef, source: Source) -> Plan {
-    // L2: whole and outside the root (or there is no root): where it is, no
-    // lookup — except inline code, which is a link only if it is found:
-    // asked with the rest, `missing` when it isn't there.
     if let (Some(absolute), None) = (&link.absolute, &link.relative) {
         if source == Source::Code {
             let whole = absolute.clone();
@@ -298,7 +236,6 @@ fn plan_path(ctx: &Ctx, agent_dirs: &[String], link: LinkRef, source: Source) ->
         return Plan::Done(done);
     }
     let Some(root) = ctx.root.as_deref().filter(|r| !r.is_empty()) else {
-        // A path from a root nobody told us.
         return Plan::Done(Resolution::of(Kind::Missing));
     };
     let mut tries: Vec<Try> = Vec::new();
@@ -311,18 +248,15 @@ fn plan_path(ctx: &Ctx, agent_dirs: &[String], link: LinkRef, source: Source) ->
             tries.push(Try { how, spot, whole });
         }
     };
-    // L1: as written, from the root.
     if let Some(relative) = &link.relative {
         add(Some(How::Literal), Spot::Root(relative.clone()));
     }
     if link.needs_lookup {
-        // L3: a head that repeats the root's tail.
         if link.written.contains('/')
             && let Some(rest) = strip_root_tail(root, &link.written)
         {
             add(Some(How::Stripped), Spot::Root(rest));
         }
-        // L4: the directories the agent `cd`'d into.
         for dir in agent_dirs {
             let whole = join(dir, &link.written);
             match proto::inside(&whole, root) {
@@ -334,14 +268,10 @@ fn plan_path(ctx: &Ctx, agent_dirs: &[String], link: LinkRef, source: Source) ->
     Plan::Lookup(Lookup { link, tries })
 }
 
-/// What the try found, if a file or folder is there (anything else — a
-/// socket, nothing — isn't a place to open).
 fn hit<'a>(found: &HashMap<&str, &'a HostMeta>, attempt: &Try) -> Option<&'a HostMeta> {
     found.get(attempt.whole.as_str()).copied().filter(|m| m.kind == "file" || m.kind == "dir")
 }
 
-/// L1–L4's answers for one link, from the metadata: every try that found
-/// something, in step order.
 fn found_places(ctx: &Ctx, lookup: &Lookup, found: &HashMap<&str, &HostMeta>) -> Vec<Resolution> {
     let mut places = Vec::new();
     for attempt in &lookup.tries {
@@ -352,7 +282,6 @@ fn found_places(ctx: &Ctx, lookup: &Lookup, found: &HashMap<&str, &HostMeta>) ->
                 r.path = Some(rest.clone());
                 r
             }
-            // (No outside folders: there's no such kind.)
             Spot::Outside(_) if meta.kind == "dir" => continue,
             Spot::Outside(whole) => {
                 let mut r = Resolution::of(if ctx.remote { Kind::RemoteOutside } else { Kind::OutsideFile });
@@ -369,23 +298,16 @@ fn found_places(ctx: &Ctx, lookup: &Lookup, found: &HashMap<&str, &HostMeta>) ->
     places
 }
 
-/// The last name of `written` (what the index is searched by).
 #[doc(hidden)]
 pub fn basename(written: &str) -> &str {
     written.rsplit('/').next().unwrap_or(written)
 }
 
-/// Whether `path` (from the root) ends with `written` as a whole run of
-/// names, or is it.
 fn ends_with_path(path: &str, written: &str, ignoring_case: bool) -> bool {
     let (path, written) = if ignoring_case { (path.to_lowercase(), written.to_lowercase()) } else { (path.to_string(), written.to_string()) };
     path == written || path.strip_suffix(written.as_str()).is_some_and(|head| head.ends_with('/'))
 }
 
-/// L5: the places among a search's `hits` that end with what was written
-/// (`/<written>`; a bare name is a name exactly): those that match as
-/// written, else those that match ignoring case; a folder only for a link to
-/// one. At most `MAX_SEARCH_PLACES`, in the order the engine ranked them.
 fn search_places(link: &LinkRef, hits: &[NameHit]) -> Vec<Resolution> {
     let fits = |hit: &&NameHit| !link.dir || hit.kind == "dir";
     let pick = |ignoring_case: bool| -> Vec<&NameHit> {
@@ -407,16 +329,9 @@ fn search_places(link: &LinkRef, hits: &[NameHit]) -> Vec<Resolution> {
         .collect()
 }
 
-/// L6, over what the steps found (in step order): the first step that found
-/// anything decides. One place ⇒ it. More than one ⇒ `ambiguous`, for the
-/// person to choose — the newest directory the agent was in is not taken
-/// over the others. None ⇒
-/// `missing`.
 fn conclude(link: &LinkRef, places: Vec<Resolution>) -> Resolution {
     let Some(step) = places.first().map(|p| p.how) else { return Resolution::of(Kind::Missing) };
     let mut places: Vec<Resolution> = places.into_iter().filter(|p| p.how == step).collect();
-    // The same place reached twice (a directory spelled two ways, one of them
-    // `/private/…`, inside the root or out of it).
     let mut seen: Vec<(Kind, String)> = Vec::new();
     places.retain(|p| {
         let path = p.path.as_deref().unwrap_or_default();
@@ -442,22 +357,12 @@ fn conclude(link: &LinkRef, places: Vec<Resolution>) -> Resolution {
     ambiguous
 }
 
-/// A link once the metadata has answered.
 enum Settled {
     Done(Resolution),
-    /// Found by L1–L4, so not searched for.
     Found(Lookup, Vec<Resolution>),
-    /// Found by none of them, and the kind of link a search may find.
     Search(Lookup),
 }
 
-/// Resolve `candidates`: parse and plan each, ask `metadata` once for
-/// every path any of them needs, then settle each in step order; those no
-/// step found are searched for (`search`, once, with at most `MAX_SEARCHES`
-/// names), as inline code or a link may be (a tool row's path is exact).
-/// `metadata` is the filesystem (`files::paths_metadata`), one entry per path
-/// asked, in order; its failure, as `"offline"`, fails the whole call. A
-/// search never fails the call (`files::search_names`).
 pub async fn resolve<F, Fut, S, SFut>(
     ctx: &Ctx,
     candidates: &[Candidate],
@@ -481,7 +386,6 @@ where
     };
     let plans: Vec<(&Candidate, Plan)> = candidates.iter().map(|c| (c, plan(ctx, &agent_dirs, c))).collect();
 
-    // One ask for all of it, a path wanted twice asked once.
     let mut asked: Vec<String> = Vec::new();
     let mut seen: HashSet<&str> = HashSet::new();
     for (_, plan) in &plans {
@@ -504,14 +408,6 @@ where
                 Plan::Done(done) => Settled::Done(done),
                 Plan::Lookup(lookup) => {
                     let places = found_places(ctx, &lookup, &found);
-                    // L5: a link to a place no step found, which wasn't
-                    // written whole (a bare or partial name may be anywhere
-                    // in the root), and isn't a tool row's exact path. Not
-                    // in a home folder (a chat with no folder of its own):
-                    // walking that for a name reaches the Desktop, Documents,
-                    // Downloads, which macOS asks the person's leave for,
-                    // and merely for reading a reply. As if nothing were
-                    // found, like an engine with no search.
                     if places.is_empty()
                         && lookup.link.needs_lookup
                         && candidate.source != Source::Tool
@@ -528,8 +424,6 @@ where
         })
         .collect();
 
-    // The names to search for: each once, the first MAX_SEARCHES in the
-    // order the candidates came.
     let mut names: Vec<String> = Vec::new();
     for (_, settled) in &settled {
         if let Settled::Search(lookup) = settled {
@@ -553,8 +447,6 @@ where
                         .position(|n| n == basename(&lookup.link.written))
                         .and_then(|i| searched.hits.get(i));
                     let mut resolution = conclude(&lookup.link, hits.map(|h| search_places(&lookup.link, h)).unwrap_or_default());
-                    // An index still being built has told only some of what
-                    // it will: not final, whatever was found.
                     resolution.pending = hits.is_some() && searched.building;
                     resolution
                 }
@@ -579,8 +471,6 @@ mod tests {
         }
     }
 
-    /// A disk (whole paths and their kinds) whose root index holds the same,
-    /// searched by name as the engine does; the searches it was asked.
     struct Host {
         disk: Vec<(&'static str, &'static str)>,
         root: &'static str,
@@ -657,13 +547,10 @@ mod tests {
             ],
         );
         let r = host.run(&["cd crates/x"], &[("src/a.rs", Source::Href), ("src/lib.rs", Source::Href), ("src/only.rs", Source::Code)]);
-        // L1: as written.
         assert_eq!((r[0].kind, r[0].how, r[0].path.as_deref()), (Kind::WorkspaceFile, Some(How::Literal), Some("src/a.rs")));
-        // L4 before L5: the agent's folder, though a search would find two.
         assert_eq!((r[1].how, r[1].path.as_deref()), (Some(How::AgentDir), Some("crates/x/src/lib.rs")));
         assert_eq!((r[2].how, r[2].path.as_deref()), (Some(How::AgentDir), Some("crates/x/src/only.rs")));
         assert_eq!(host.searched.borrow().len(), 0, "nothing needed a search");
-        // Without the `cd`, two places ⇒ ambiguous, in index order.
         let r = host.run(&[], &[("src/lib.rs", Source::Href), ("only.rs", Source::Href)]);
         assert_eq!(r[0].kind, Kind::Ambiguous);
         let paths: Vec<&str> = r[0].candidates.as_ref().unwrap().iter().map(|p| p.path.as_str()).collect();
@@ -677,7 +564,6 @@ mod tests {
         host.building = true;
         let r = host.run(&[], &[("a.rs", Source::Href)]);
         assert_eq!((r[0].kind, r[0].pending), (Kind::Missing, true));
-        // A home folder: asked nothing, so nothing is pending either.
         let home = Host::new("/Users/me", &[("/Users/me/notes/a.rs", "file")]);
         let r = home.run(&[], &[("a.rs", Source::Href)]);
         assert_eq!((r[0].kind, r[0].pending), (Kind::Missing, false));
@@ -701,8 +587,6 @@ mod tests {
     fn the_same_place_by_two_spellings_is_one() {
         let host = Host::new("/w/p", &[("/w/p/a/x.rs", "file"), ("/private/w/p/a/x.rs", "file")]);
         let r = host.run(&["cd /private/w/p/a", "cd /w/p/a"], &[("x.rs", Source::Href)]);
-        // Both are the agent's folders, and one is the other under its
-        // `/private` name: one place, so one answer, not an ambiguous two.
         assert_eq!((r[0].kind, r[0].path.as_deref(), r[0].how), (Kind::WorkspaceFile, Some("a/x.rs"), Some(How::AgentDir)));
     }
 
@@ -729,7 +613,6 @@ mod tests {
         assert_eq!(r[0].kind, Kind::Ambiguous);
         let places = r[0].candidates.as_ref().unwrap();
         assert_eq!(places.len(), MAX_SEARCH_PLACES);
-        // The first ones the index gave, in its order.
         assert_eq!(places[0].path, "d0/x.rs");
         assert_eq!(places[24].path, "d24/x.rs");
     }

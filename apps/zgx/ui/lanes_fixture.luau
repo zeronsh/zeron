@@ -41,7 +41,6 @@ end
 
 local NOW = os.time()
 local parent_place = { branch = "main", cwd = "/proj" }
--- A second chat, another folder (`add_chat_2`): what a split's pane reads.
 local with_chat_2 = false
 local children = {
 	{ id = "side-a", parent = "chat-1", title = "Looking at the tests", device = "d", status = "working", updated = NOW - 60, created = NOW - 120, agent = "openai" },
@@ -395,11 +394,6 @@ ui.command { id = "finish", title = "Subagent finishes", run = function()
 	store.messages:set(now)
 end }
 
--- What a lane's links open (screens/chat/links/lane): the host's answers
--- (`links.resolve`, by the words asked) and the panel's calls noted. A lane's
--- slot is `test_link_slot` ("tab1", the first tab opened); `lane_links`
--- gives it a reply with links and a read and an edit, its tools' paths
--- inside its folder and outside it.
 local links_api = require("@app/screens/chat/links/api") :: any
 local RESOLVED: { [string]: any } = {
 	["./a.rs"] = { kind = "workspace_file", path = "src/a.rs", line = 3, how = "literal" },
@@ -407,14 +401,12 @@ local RESOLVED: { [string]: any } = {
 	["file:///proj/src/lexer.rs"] = { kind = "workspace_file", path = "src/lexer.rs", how = "literal" },
 	["file:///Users/me/notes.md"] = { kind = "outside_file", path = "/Users/me/notes.md" },
 	["zeron-chat:chat-1"] = { kind = "chat", chat = { id = "chat-1" } },
-	-- Where the agent moved to (the lane's own commands above the reply).
 	["src/moved.rs:5"] = { kind = "workspace_file", path = "lib/src/moved.rs", line = 5, how = "agent_dir" },
 }
 local resolve_ctx = ui.state("resolve_ctx", "")
 links_api.resolve = function(ctx: any, candidates: { any }): any
 	resolve_ctx:set(`{ctx.owner}|{ctx.device or "-"}|{ctx.root or "-"}|{ctx.base_dir or "-"}|{ctx.doc}`)
 	local answers: { [string]: any } = {}
-	-- (What the agent ran above the reply, as the host is told it.)
 	note(`cmds:{table.concat(ctx.agent_cmds or {}, "|")}`)
 	for _, c in candidates do
 		note(`resolve:{c.source}:{c.text}`)
@@ -436,8 +428,6 @@ end
 panel_stub.open_host_file = function(owner: string, absolute: string, device: string?, at: any)
 	note(`open_host_file:{owner}:{absolute}:{device or ""}{at_word(at)}`)
 end
--- The app's browser tab, as a web link in a lane reaches it (ds/links): whose
--- panel it was asked for is noted.
 local DsLinks = require("@ds/links")
 DsLinks.in_app = function(): boolean
 	return true
@@ -452,8 +442,6 @@ end
 local link_slot = ui.state("test_link_slot", "tab1")
 ui.command { id = "lane_links", title = "A reply with links in a lane", run = function()
 	local reply = "See [dot](./a.rs), [parent](zeron-chat:chat-1) and [docs](https://example.com/a.rs)."
-	-- (The paths a lane's tools say: the lane's folder, the parent's, and a
-	-- file outside both.)
 	local tools = {
 		{ id = "r1", kind = "read", verb = "Read", target = "lexer.rs", path = "/proj/.zeron/worktrees/feature/src/lexer.rs" },
 		{ id = "r2", kind = "read", verb = "Read", target = "parent lexer.rs", path = "/proj/src/lexer.rs" },
@@ -472,8 +460,6 @@ ui.command { id = "lane_links", title = "A reply with links in a lane", run = fu
 		},
 	}
 end }
--- A lane's reply after its agent moved: the tools `cd lib`, then a link to a
--- path written short, which the host finds there.
 ui.command { id = "lane_cd", title = "A lane's reply after a cd", run = function()
 	local reply = "Now [moved](src/moved.rs:5)."
 	lanes.view(link_slot:peek()).messages:push {
@@ -491,21 +477,16 @@ ui.command { id = "lane_cd", title = "A lane's reply after a cd", run = function
 		},
 	}
 end }
--- A split's pane (a chat of its own, in the page's split) beside the panel:
--- `split_pane` shows chat-2's, in /zephyr.
 local split_on = ui.state("test_split_on", false)
 ui.command { id = "split_pane", title = "A split pane for chat-2", run = function()
 	with_chat_2 = true
 	publish()
-	-- (The page watches a pane's chat, not its tab: its session is set here.)
 	lanes.view("split-slot").session:set({ id = "chat-2", state = "ready", project = "p2", device = "d", branch = "main", cwd = "/zephyr" })
 	split_on:set(true)
 end }
 ui.command { id = "go_chat_1", title = "Back to the parent", run = function()
 	route.open_session("chat-1")
 end }
--- A side chat's reply that spawned a subagent (its chip opens the subagent's
--- tab, as a transcript's does).
 ui.command { id = "lane_spawns", title = "A lane's reply spawned a subagent", run = function()
 	lanes.view(link_slot:peek()).messages:push {
 		id = "lane-spawn",
@@ -520,8 +501,6 @@ ui.command { id = "lane_spawns", title = "A lane's reply spawned a subagent", ru
 		},
 	}
 end }
--- A read in a lane whose result kept a picture (its path an app asset, so it
--- loads where a file of the chat's would).
 ui.command { id = "lane_picture", title = "A lane's read kept a picture", run = function()
 	lanes.view(link_slot:peek()).messages:push {
 		id = "lane-picture",
@@ -539,7 +518,6 @@ end }
 ui.command { id = "lane_slot_2", title = "The second lane opened", run = function()
 	link_slot:set("tab2")
 end }
--- (A chat brought on show: the host would watch it; noted here.)
 route.opening = function(id: string)
 	note(`open:{id}`)
 end

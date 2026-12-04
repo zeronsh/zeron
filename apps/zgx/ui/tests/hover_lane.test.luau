@@ -1,5 +1,3 @@
--- (Its file names, paths written as code, are links to the files; the
--- pointer rests on its plain closing words, which no link covers.)
 local TEXT = "Yes. I called Zeron’s `show_image` tool three times to display `components.png`, `workbench.png`, and `zgx-effects.png` from the project.\n\nNothing else ran while they showed.\n\n"
 
 local function settle(app: any)

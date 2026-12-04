@@ -3,31 +3,11 @@ import SafariServices
 import UIKit
 import WebKit
 
-/// A `localhost` page of the computer running the chat, in an in-app
-/// browser.
-///
-/// The page is never loaded from the phone's own loopback. The core rewrites
-/// the link to the owning device's preview service
-/// (`<device>.<project>.localhost:<proxy port>`) and the phone's own HTTP
-/// CONNECT proxy on 127.0.0.1 carries it to that computer over a direct
-/// connection. The webview has a store of its own (nothing persists, nothing
-/// is shared with Safari) and only the preview hostnames are routed through
-/// the proxy, with no failover: if the proxy is down the load fails rather
-/// than going out another way.
-///
-/// The proxy's port is the core's to choose and can change (the OS takes the
-/// listener while the app is suspended); `previewTarget` is asked again when
-/// the screen returns to the foreground, when the network changes, on a
-/// light timer while it is open, and whenever a load fails to connect.
 final class PreviewViewController: UIViewController {
     private enum State: Equatable {
-        /// Waiting for the core (device offline / direct connections not
-        /// ready — not final for a few seconds).
         case connecting
         case loading
         case loaded
-        /// `fromAsk`: the core said so (it may change on its own, so the
-        /// timer keeps asking); otherwise a load failed.
         case failed(PreviewFailure, fromAsk: Bool)
     }
 
@@ -35,31 +15,16 @@ final class PreviewViewController: UIViewController {
     private let chatId: String
     private let resolver: PreviewResolver
     private let delays: [TimeInterval]
-    /// The port of the link that opened the screen: what the address bar
-    /// shows for the preview host.
     private let primaryPort: UInt16
-    /// The loopback port the link named, by (lowercase) preview hostname: what
-    /// the address bar shows and Copy Link writes. Learned when a navigation
-    /// to `localhost:<port>` loads; a hostname reached from inside a page
-    /// has none.
     private var ports: [String: UInt16] = [:]
-    /// The port of the link now being asked for, for `NoService`'s words and
-    /// for `ports` once its host is known.
     private var askedPort: UInt16?
 
-    /// What `previewTarget` is asked next: the link as written, then the page
-    /// the webview is on.
     private var logicalURL: String
     private var state: State = .connecting { didSet { render() } }
-    /// Not-final answers so far in this navigation (the core's "offline" is
-    /// retried before it is shown).
     private var attempt = 0
-    /// Bumped by every new navigation so a retry scheduled for an older one
-    /// does nothing.
     private var generation = 0
     private var hasCommitted = false
     private var configuredPort: UInt16?
-    /// Preview hostnames of the proxy's `matchDomains` (lowercase).
     private var hostnames: [String] = []
     private var failuresAtLoad: UInt64 = 0
 
@@ -101,7 +66,6 @@ final class PreviewViewController: UIViewController {
 
     private var deviceName: String? { app.row(chatId)?.deviceName }
 
-    // MARK: Lifecycle
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -119,11 +83,6 @@ final class PreviewViewController: UIViewController {
         }
     }
 
-    /// Compile the rule list that keeps IP-literal loopback addresses out of
-    /// the page (`matchDomains` only knows names), then go on. A list that
-    /// cannot compile is a bug, not a reason to show nothing: the proxy and
-    /// the navigation policy still hold, only IP-literal subresources are
-    /// unguarded.
     private func blockLoopbackAddresses(then proceed: @escaping () -> Void) {
         WKContentRuleListStore.default().compileContentRuleList(forIdentifier: "zeron-preview-loopback", encodedContentRuleList: PreviewModel.loopbackBlockRules) { [weak self] list, error in
             DispatchQueue.main.async {
@@ -151,7 +110,6 @@ final class PreviewViewController: UIViewController {
         if let activeObserver { NotificationCenter.default.removeObserver(activeObserver) }
     }
 
-    // MARK: Chrome
 
     private func buildChrome() {
         navigationItem.largeTitleDisplayMode = .never
@@ -299,19 +257,14 @@ final class PreviewViewController: UIViewController {
         address.text = shown()
     }
 
-    /// The page on screen as the address bar writes it (before the first
-    /// page, the link that was asked for).
     private func shown() -> String {
         PreviewModel.display(webView.url ?? URL(string: logicalURL), ports: ports, proxyPort: configuredPort)
     }
 
-    /// `http://localhost:<port>/…` for the page on screen — what the link said,
-    /// not the proxy port that the real URL carries.
     private func shareableURL() -> String {
         PreviewModel.shareable(webView.url ?? URL(string: logicalURL), ports: ports) ?? logicalURL
     }
 
-    // MARK: State → overlay
 
     private func render() {
         guard isViewLoaded else { return }
@@ -348,14 +301,9 @@ final class PreviewViewController: UIViewController {
         retryButton.isHidden = !retry
     }
 
-    // MARK: Asking the core
 
-    /// A new destination: the user's, or a link in the page. Starts a fresh
-    /// round of asking (the previous round's pending retries are dropped).
     private func navigate(to url: String) {
         logicalURL = url
-        // A `localhost:<port>` is a service's port; a preview host (a page's
-        // own link, at the proxy's port) says nothing about it.
         if case .localhost(let port, _) = classifyLink(target: url) {
             askedPort = PreviewModel.serviceport(of: url, classified: port)
         } else {
@@ -367,10 +315,6 @@ final class PreviewViewController: UIViewController {
         ask(afterLoadError: nil)
     }
 
-    /// Ask the core where `logicalURL` lives now. `afterLoadError`: the
-    /// direct-failure counter when the load began, set when this is the first
-    /// ask after a load that failed to connect (see
-    /// `PreviewModel.afterLoadError`); the retries it schedules ask without it.
     private func ask(afterLoadError baseline: UInt64?) {
         let gen = generation
         let result = resolver.target(chatId, logicalURL)
@@ -393,8 +337,6 @@ final class PreviewViewController: UIViewController {
             state = .connecting
             DispatchQueue.main.asyncAfter(deadline: .now() + after) { [weak self] in
                 guard let self, self.generation == gen else { return }
-                // Not the first ask after the failed load any more: a
-                // recovery, whatever the port.
                 self.ask(afterLoadError: nil)
             }
         case .fail(let failure):
@@ -402,7 +344,6 @@ final class PreviewViewController: UIViewController {
         }
     }
 
-    /// Route the webview's store through the proxy for these hosts, then load.
     private func load(_ target: PreviewTarget) {
         let host = target.hostname.lowercased()
         if ports[host] == nil, let askedPort { ports[host] = askedPort }
@@ -423,18 +364,11 @@ final class PreviewViewController: UIViewController {
         configuredPort = port
         guard let port = NWEndpoint.Port(rawValue: port) else { return }
         var proxy = ProxyConfiguration(httpCONNECTProxy: .hostPort(host: "127.0.0.1", port: port), tlsOptions: nil)
-        // The preview hosts ride the proxy, and so do the loopback names
-        // (the proxy refuses all but the catalog's preview hosts): nothing a
-        // page fetches reaches this phone's own loopback. No failover to a
-        // direct connection if the proxy is down.
         proxy.matchDomains = hostnames + PreviewModel.loopbackNames
         proxy.allowFailover = false
         store.proxyConfigurations = [proxy]
     }
 
-    /// The page failed to connect: the proxy may have moved, the device may
-    /// have dropped, or the network is the cause. Give the core's counter a
-    /// moment to include this failure, then ask again.
     private func handleLoadError(_ error: Error, failingURL: URL?) {
         guard PreviewModel.isConnectionError(error) else { return }
         let baseline = failuresAtLoad
@@ -448,9 +382,6 @@ final class PreviewViewController: UIViewController {
         }
     }
 
-    /// Try again from the start (button, menu, foreground, network change):
-    /// the proxy is asked about again, and if it is where it was the page
-    /// is simply loaded again.
     private func retry() {
         attempt = 0
         generation += 1
@@ -467,21 +398,17 @@ final class PreviewViewController: UIViewController {
         }
     }
 
-    // MARK: Watching for a moved proxy
 
     private func startWatching() {
         guard timer == nil else { return }
         timer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in self?.tick() }
         activeObserver = NotificationCenter.default.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
-            // The app's own foreground handling (the core re-checks its proxy)
-            // ran first; ask now, the timer asks again.
             self?.refresh()
         }
         let monitor = NWPathMonitor()
         monitor.pathUpdateHandler = { [weak self] _ in
             DispatchQueue.main.async {
                 guard let self else { return }
-                // The first report is the current path, not a change.
                 if self.sawFirstPath { self.refresh() }
                 self.sawFirstPath = true
             }
@@ -499,19 +426,13 @@ final class PreviewViewController: UIViewController {
         activeObserver = nil
     }
 
-    /// The screen came back or the network changed: anything that isn't a
-    /// healthy page asks again from the start; a healthy one checks the port.
     private func refresh() {
         if case .failed = state { retry() } else { tick() }
     }
 
-    /// Cheap (an atomic read in the core): did the proxy move, or did the
-    /// core's answer for a failed ask change?
     private func tick() {
         switch state {
         case .failed(_, fromAsk: true):
-            // Offline / no service / no direct path can clear on their own:
-            // the device returns, the dev server starts, the proxy rebinds.
             if case .success(let target) = resolver.target(chatId, logicalURL) {
                 attempt = 0
                 generation += 1
@@ -519,8 +440,6 @@ final class PreviewViewController: UIViewController {
             }
         case .loading, .loaded:
             if case .success(let target) = resolver.target(chatId, logicalURL), target.proxyPort != configuredPort {
-                // The listener moved: the page's origin (and every request
-                // through the old port) is dead; open the same page again.
                 load(target)
             }
         case .connecting, .failed:
@@ -528,13 +447,7 @@ final class PreviewViewController: UIViewController {
         }
     }
 
-    // MARK: Leaving the preview host
 
-    /// A navigation the page asked for that isn't the preview host at the
-    /// proxy's port: another localhost address goes back through the core
-    /// (the phone's own loopback is never loaded), a web page opens in the
-    /// in-app browser — only for a tap, a script's redirect opens nothing —
-    /// anything else is dead.
     private func leave(to url: URL, tapped: Bool) {
         switch classifyLink(target: url.absoluteString) {
         case .localhost:
@@ -551,7 +464,6 @@ final class PreviewViewController: UIViewController {
     }
 
     private func isPreviewURL(_ url: URL) -> Bool {
-        // A trailing dot names the same host.
         guard url.scheme?.lowercased() == "http", var host = url.host?.lowercased(), let configuredPort else { return false }
         if host.hasSuffix(".") { host.removeLast() }
         guard hostnames.contains(host) else { return false }
@@ -559,11 +471,9 @@ final class PreviewViewController: UIViewController {
     }
 }
 
-// MARK: - Address bar
 
 extension PreviewViewController: UITextFieldDelegate {
     func textFieldDidBeginEditing(_ textField: UITextField) {
-        // Edit what the link said, not the proxy's authority.
         textField.text = shown()
         DispatchQueue.main.async { textField.selectAll(nil) }
     }
@@ -584,12 +494,9 @@ extension PreviewViewController: UITextFieldDelegate {
     }
 }
 
-// MARK: - Webview
 
 extension PreviewViewController: WKNavigationDelegate, WKUIDelegate {
     func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
-        // Frames inside the page are the page's business (they don't leave
-        // the proxy's reach unless the page sends them elsewhere).
         guard navigationAction.targetFrame?.isMainFrame != false else { return decisionHandler(.allow) }
         guard let url = navigationAction.request.url else { return decisionHandler(.cancel) }
         if url.scheme?.lowercased() == "about" { return decisionHandler(.allow) }
@@ -627,7 +534,6 @@ extension PreviewViewController: WKNavigationDelegate, WKUIDelegate {
         webView.reload()
     }
 
-    /// `target=_blank` / `window.open`: the same screen, through the same checks.
     func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration, for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
         if let url = navigationAction.request.url {
             if isPreviewURL(url) { webView.load(URLRequest(url: url)) } else { leave(to: url, tapped: navigationAction.navigationType == .linkActivated) }
@@ -636,8 +542,6 @@ extension PreviewViewController: WKNavigationDelegate, WKUIDelegate {
     }
 
     func webView(_ webView: WKWebView, runJavaScriptAlertPanelWithMessage message: String, initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping () -> Void) {
-        // Something else is on screen (the in-app browser, another alert):
-        // present nothing, but the page must still be answered.
         guard presentedViewController == nil else { return completionHandler() }
         let alert = UIAlertController(title: nil, message: message, preferredStyle: .alert)
         alert.addAction(UIAlertAction(title: "OK", style: .default) { _ in completionHandler() })
@@ -653,7 +557,6 @@ extension PreviewViewController: WKNavigationDelegate, WKUIDelegate {
     }
 }
 
-/// The address field: a pill that takes the bar's whole width.
 private final class AddressField: UITextField {
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -682,12 +585,8 @@ private final class AddressField: UITextField {
     override func placeholderRect(forBounds bounds: CGRect) -> CGRect { bounds.insetBy(dx: 14, dy: 0) }
 }
 
-// MARK: - Opening it
 
 extension UIViewController {
-    /// A localhost link in the transcript of `chatId`'s chat: the page on the
-    /// computer running the chat, in the preview screen. Only ever the chat's
-    /// computer's localhost, never the phone's.
     func presentLocalhostPreview(chatId: String, url: String, port: UInt16, app: AppModel) {
         guard let resolver = app.previewResolver else {
             return Toast.show("Couldn't open the preview. Try again.", in: view.window)

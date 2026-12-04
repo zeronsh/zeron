@@ -1,34 +1,3 @@
-//! This device's preview HTTP CONNECT proxy (docs/preview-networking.md).
-//! It listens on 127.0.0.1 only, on a system-picked port, and its CONNECT
-//! tunnels ride direct P2P streams to the device hosting each preview
-//! service — it never connects to a socket of this phone. The
-//! protocol is plain HTTP CONNECT (not SOCKS5): iOS `ProxyConfiguration` and
-//! Android `ProxyController` both speak it for their matched domains.
-//!
-//! Lifecycle: the proxy starts when direct connections start (a live client
-//! joining signaling) and stops with the client (`ClientInner::cancel`).
-//! Eager, not lazy on the first `preview_target`: the webview configures its
-//! proxy once from the returned target, so a target must already carry the
-//! real port — a lazily bound proxy would fail the first rewrite with
-//! `DirectUnavailable` for no reason.
-//!
-//! A supervisor keeps it alive. The OS can take a backgrounded app's
-//! listening socket (iOS does), and an accept loop can give up after
-//! persistent errors: when the listener ends, the published port goes back to
-//! 0 (`preview_target` answers `DirectUnavailable`) and it rebinds, on a *new*
-//! port, after a growing delay. [`crate::Client::on_foreground`] wakes the
-//! supervisor, which checks that the listener still answers (it sends its own
-//! port an origin-form request and expects the proxy's own 400 — the one
-//! socket of this device this module ever opens) and
-//! rebinds at once if not. A webview configured with the old port must
-//! re-run `preview_target` and reconfigure.
-//!
-//! The port lives in `ClientInner::preview_proxy_port`. There are two
-//! different "preview proxy ports", do not confuse them: this one is the
-//! phone's own CONNECT listener; `Catalog::proxy_port` /
-//! `PreviewSnapshot.proxy_port` are the *desktop daemon's* loopback proxy
-//! port (daemon-owned, stable 7331 or a fallback). The phone never uses the
-//! daemon's port.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -40,10 +9,8 @@ use zeron_preview::viewer::ViewerPeers;
 
 use crate::client::ClientInner;
 
-/// First delay before rebinding a dead listener; doubles up to [`RETRY_MAX`].
 const RETRY_BASE: Duration = Duration::from_secs(1);
 const RETRY_MAX: Duration = Duration::from_secs(30);
-/// A listener that lived this long resets the rebind delay.
 const HEALTHY_FOR: Duration = Duration::from_secs(60);
 
 pub(crate) fn start(inner: &Arc<ClientInner>, viewer: &ViewerPeers) {
@@ -65,9 +32,6 @@ pub(crate) fn start(inner: &Arc<ClientInner>, viewer: &ViewerPeers) {
     ));
 }
 
-/// Keep a [`ViewerProxy`] listening: publish its port while it runs, 0 while
-/// it doesn't, rebind (new port) with backoff when it ends or stops
-/// answering a `recheck`.
 async fn supervise(
     make: impl Fn(CancellationToken) -> ViewerProxy,
     publish: impl Fn(u16),
@@ -118,9 +82,6 @@ async fn supervise(
     }
 }
 
-/// This proxy, and not just something, answers on `port`: an origin-form
-/// request, which only this proxy refuses with its own 400 text. (Another
-/// app that took the freed port would answer differently or not at all.)
 async fn listening(port: u16) -> bool {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let probe = async {
@@ -166,8 +127,6 @@ mod tests {
 
     struct Harness {
         port: Arc<AtomicU16>,
-        /// The running proxy's stop token: cancelling it kills its listener
-        /// as a dead accept loop would.
         listener_stop: Arc<Mutex<Option<CancellationToken>>>,
         recheck: Arc<Notify>,
         cancel: CancellationToken,
@@ -227,7 +186,6 @@ mod tests {
         let first = h.port.load(Ordering::Acquire);
         assert!(listening(first).await);
 
-        // The listener dies (the OS took the socket, accept gave up).
         h.listener_stop.lock().unwrap().take().unwrap().cancel();
         until("rebound", || {
             let now = h.port.load(Ordering::Acquire);
@@ -259,7 +217,6 @@ mod tests {
     #[tokio::test]
     async fn only_this_proxy_passes_the_health_check() {
         use tokio::io::AsyncWriteExt;
-        // Something else that took the port, and answers 400 too.
         let other = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
             .await
             .unwrap();
@@ -272,7 +229,6 @@ mod tests {
             }
         });
         assert!(!listening(port).await);
-        // And a port nothing listens on.
         let closed = {
             let l = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
                 .await

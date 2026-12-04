@@ -106,15 +106,8 @@ final class TranscriptListView: UIScrollView, RowViewDelegate, UIScrollViewDeleg
     var onFollowChange: ((Bool) -> Void)?
     var onAction: ((String) -> Void)?
     var onSubagent: ((String, String, Bool) -> Void)?
-    /// A chat link was tapped (the chat's id). The screen opens it or says
-    /// why it can't (`openLinkedChat`); unset ⇒ nothing happens.
     var onOpenChat: ((String) -> Void)?
-    /// A file link was tapped. The screen opens the viewer on its chat's
-    /// computer (`presentFile`); unset ⇒ nothing happens.
     var onOpenFile: ((FileLink) -> Void)?
-    /// A localhost link was tapped (its port, the URL as written): the page
-    /// of the computer running this transcript's chat, opened in the preview
-    /// screen. Unset ⇒ nothing happens; never the phone's own localhost.
     var onOpenLocalhost: ((UInt16, String) -> Void)?
     var onDistanceFromBottom: ((CGFloat) -> Void)?
     var imageLoader: ((String, UIImageView) -> Void)?
@@ -606,14 +599,10 @@ final class TranscriptListView: UIScrollView, RowViewDelegate, UIScrollViewDeleg
         onSubagent?(docId, title, running)
     }
 
-    /// Dispatch on the core's classification, never the URL string, and
-    /// never hand a target to the OS — `mailto:` is the one
-    /// exception: only the system's mail composer can take it.
     func rowView(_ view: RowView, open hit: LinkHit) {
         guard let vc = findViewController() else { return }
         switch hit.kind {
         case .imagePreview(let reference):
-            // An image chip opens its upload full size, as its thumbnail did.
             Task { @MainActor [weak self, weak view, weak vc] in
                 guard let image = await self?.imageFetcher?(reference), let view, let vc else { return }
                 vc.present(ImageViewer(image: image, source: view), animated: true)
@@ -625,17 +614,13 @@ final class TranscriptListView: UIScrollView, RowViewDelegate, UIScrollViewDeleg
         case .localhost(let port, let url):
             onOpenLocalhost?(port, url)
         case .file(let path, let line, let endLine, let outside):
-            // Opens in the read-only viewer; long-press still copies the path.
             onOpenFile?(FileLink(path: path, line: line, endLine: endLine, outside: outside))
         case .unknown:
             break
         }
     }
 
-    /// A validated web target: `http(s)` in the in-app browser, `mailto:`
-    /// in the system's mail composer; anything else is dead by design.
     private func openWebURL(_ string: String, in vc: UIViewController) {
-        // The core classifies `HTTPS://…` as web too: compare lowercase.
         guard let url = URL(string: string) else { return }
         let scheme = url.scheme?.lowercased()
         if scheme == "http" || scheme == "https" {
@@ -656,10 +641,6 @@ final class TranscriptListView: UIScrollView, RowViewDelegate, UIScrollViewDeleg
         guard let session = engine.visual(id: id) else { return nil }
         let live = VisualView(session: session, scale: traitCollection.displayScale)
         live.openURL = { [weak self] url in
-            // A visual's link is classified like a reply's: a localhost one
-            // is the chat computer's, never the phone's (it must not reach
-            // the in-app browser); the rest is a web target. Nothing here
-            // falls to the OS.
             guard let self, let vc = self.findViewController() else { return }
             if case .localhost(let port, let target) = classifyLink(target: url.absoluteString) {
                 self.onOpenLocalhost?(port, target)
@@ -682,8 +663,6 @@ extension TranscriptListView: UIContextMenuInteractionDelegate {
               let index = frame.indexOf(key: model.display.key)
         else { return nil }
         let block = model.display.copyText
-        // A file link under the finger: plain text whose long-press copies
-        // the path.
         let filePath = row.link(at: row.convert(location, from: self)).flatMap { hit -> String? in
             guard case .file(let path, _, _, _) = hit.kind else { return nil }
             return path

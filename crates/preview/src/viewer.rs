@@ -28,8 +28,6 @@ impl Connector for Refuse {
 #[derive(Clone)]
 pub struct ViewerPeers {
     runtime: tokio::runtime::Handle,
-    /// This device's copy of the room's catalogs: what every connected peer
-    /// serves. Signaling keeps it current; reads here never wait.
     catalog: Catalog,
     peers: Peers,
     wake: Arc<Notify>,
@@ -74,15 +72,10 @@ impl ViewerPeers {
         })
     }
 
-    /// Every service the room knows — this device's and its peers' — as last
-    /// announced (the catalog snapshot the mobile core reads).
     pub fn snapshot(&self) -> PreviewSnapshot {
         self.catalog.snapshot()
     }
 
-    /// The service listening on `port` of `device` — what `localhost:<port>`
-    /// in a chat means on the device hosting it. When several services of
-    /// that device share the port, one the chat `chat` started wins.
     pub fn service_for(
         &self,
         device: &str,
@@ -92,26 +85,14 @@ impl ViewerPeers {
         pick_service(&self.catalog.snapshot().services, device, port, chat)
     }
 
-    /// The service a preview hostname (`<device>.<project>.localhost`) names,
-    /// this device's or a peer's — `None` when unknown or ambiguous between
-    /// peers. A rewritten desktop link carries this name, so it resolves
-    /// directly, without guessing from the port.
     pub fn service_for_hostname(&self, hostname: &str) -> Option<PreviewService> {
         self.catalog.by_hostname(hostname)
     }
 
-    /// `device` is in the signaling room (or is this device). A device not
-    /// in the room cannot be paired with: it is offline for preview purposes.
     pub fn device_online(&self, device: &str) -> bool {
         device == self.catalog.device_id() || self.catalog.remote_known(device)
     }
 
-    /// This device's loopback HTTP CONNECT proxy for the in-app preview
-    /// webview: it validates CONNECT targets against this catalog and
-    /// tunnels them over these peers, never to a socket of this device.
-    /// `stop` ends it; `network_failures` counts failures of the direct path
-    /// (no connection could be made, or the link died under a stream) — a
-    /// local-only diagnostic for the relay/TURN decision.
     pub fn proxy(
         &self,
         stop: CancellationToken,
@@ -183,8 +164,6 @@ impl ViewerPeers {
     }
 }
 
-/// `device_id == device && port == port`; a service the chat started
-/// (`chat_id == chat`) beats another on the same port.
 fn pick_service(
     services: &[PreviewService],
     device: &str,
@@ -270,17 +249,14 @@ mod tests {
         .unwrap();
         let chosen = peers.service_for("laptop", 3000, Some("chat")).unwrap();
         assert_eq!(chosen.hostname, "macbook.my-app-api.localhost");
-        // A rewritten link carrying the preview hostname resolves by name.
         let by_name = peers
             .service_for_hostname("macbook.my-app-api.localhost")
             .unwrap();
         assert_eq!(by_name.port, 3000);
         assert_eq!(by_name.chat_id.as_deref(), Some("chat"));
         assert!(peers.service_for_hostname("macbook.unknown.localhost").is_none());
-        // Without a chat preference the first service on the port answers.
         let any = peers.service_for("laptop", 3000, None).unwrap();
         assert_eq!(any.port, 3000);
-        // Wrong device, wrong port, unknown device: nothing.
         assert!(peers.service_for("laptop", 9999, Some("chat")).is_none());
         assert!(peers.service_for("phone", 3000, None).is_none());
         assert!(peers.service_for("desktop", 3000, None).is_none());

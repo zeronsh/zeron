@@ -1,45 +1,16 @@
-//! Gate for absolute host paths read outside any workspace root
-//! (`GetPathsMetadata`, `ReadHostFile` — see
-//! `docs/transcript-browser-links.md`).
-//!
-//! Like t3code's `serverInternalPaths`: no user-path blocklist — `~/.ssh` or
-//! `.env` are readable after an explicit click — but Zeron's own state is
-//! never served: everything in the engine data dir (credentials under
-//! `cloud/`, the sqlite DBs, device/account state, `plugins/`) except the
-//! real user workspace roots it may hold (`repos/`, `scratch/`, and the
-//! effective worktree root when it resolves inside the data dir) and the
-//! templates folder (`templates/`, the Luau interface copies a person
-//! edits and a reply names, read-only after a click). The dot folders under
-//! `templates/` (`.pending/`, `.removed/`, `.updates/`, `.active.by.json`…)
-//! are open on purpose: they hold only signed packages and metadata, no
-//! credentials. `/proc` of this process and `/dev/fd` are blocked. Network
-//! paths (`//host`, `\\host`, `/\…`, `\/…`) are rejected outright.
-//!
-//! TOCTOU note for callers (`ReadHostFile`): a dangling symlink resolves
-//! lexically here, so the returned path is not fully canonical in that case.
-//! Readers must open the file first, re-resolve the opened path (e.g. via
-//! `/proc/self/fd` or `fstat`), and refuse anything that is not a regular
-//! file — otherwise `/dev/zero`, `/dev/urandom`, or a FIFO would hang or
-//! stream forever.
 
 use std::path::{Component, Path, PathBuf};
 
 use crate::repos::{self, Repos};
 
-/// Why an absolute host path may not be read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HostPathRejection {
-    /// `//host/share`, `\\host\share` (any `/`\`\` mix): network shares are
-    /// never opened.
     Network,
-    /// Zeron-internal state/credentials/DB, this process's `/proc`, `/dev/fd`.
     Internal,
-    /// Not an absolute path after `~` expansion (caller contract violation).
     NotAbsolute,
 }
 
 impl HostPathRejection {
-    /// RPC error code (`ReadHostFile`: `blocked` | `network_path`).
     pub fn code(self) -> &'static str {
         match self {
             Self::Network => zeron_rpc::capability_errors::HOST_FILE_NETWORK_PATH,
@@ -50,8 +21,6 @@ impl HostPathRejection {
     }
 }
 
-/// Blocking policy for workspace-independent host paths: the engine data dir
-/// plus the real user workspace roots, which may live inside it.
 #[derive(Debug, Clone)]
 pub struct HostPathPolicy {
     data_dir: PathBuf,
@@ -59,12 +28,6 @@ pub struct HostPathPolicy {
 }
 
 impl HostPathPolicy {
-    /// `user_roots`: folders that hold user workspaces rather than Zeron
-    /// state — pass the real locations, never hardcoded names. Only roots
-    /// strictly inside the data dir are kept: a root outside it opens
-    /// nothing extra (blocking applies within the data dir only), and one
-    /// equal to or containing it (`~`, `/`, `ZERON_WORKTREES_DIR=$HOME`)
-    /// must never unblock Zeron state.
     pub fn new(data_dir: &Path, user_roots: impl IntoIterator<Item = PathBuf>) -> Self {
         let data_dir = canonicalize_lenient(data_dir);
         Self {
@@ -77,13 +40,6 @@ impl HostPathPolicy {
         }
     }
 
-    /// Policy for this host's engine: clones/created repos, projectless
-    /// scratch folders, the effective worktree root (custom or default,
-    /// `ZERON_WORKTREES_DIR` override already applied by `Repos`) and the
-    /// templates folder (`<data>/templates`, the plugin manager's own
-    /// `TEMPLATES_DIR`): a person's template files are theirs to read after
-    /// a click. `plugins/` and every other folder in the data dir stay
-    /// blocked.
     pub fn from_repos(repos: &Repos) -> Self {
         let data_dir = repos.data_dir();
         let worktrees = PathBuf::from(repos.worktree_settings().effective_directory);
@@ -98,9 +54,6 @@ impl HostPathPolicy {
         )
     }
 
-    /// Validate an absolute host path (`~/` allowed) for
-    /// workspace-independent reads, returning the canonical path (symlinks
-    /// resolved when it exists).
     pub fn resolve(&self, written: &str) -> Result<PathBuf, HostPathRejection> {
         if written.starts_with("//")
             || written.starts_with("\\\\")
@@ -117,7 +70,6 @@ impl HostPathPolicy {
         if !path.is_absolute() {
             return Err(HostPathRejection::NotAbsolute);
         }
-        // Check before canonicalizing too: on Linux `/dev/fd` resolves away.
         if is_dev_fd(&path) {
             return Err(HostPathRejection::Internal);
         }
@@ -129,8 +81,6 @@ impl HostPathPolicy {
             return Err(rejection);
         }
         if canonical.starts_with(&self.data_dir) {
-            // Everything in the data dir is Zeron state except the real user
-            // workspace roots (repos clones, scratch folders, worktrees).
             let in_user_root = self
                 .user_roots
                 .iter()
@@ -143,17 +93,12 @@ impl HostPathPolicy {
     }
 }
 
-/// `GetPathsMetadata`: stat each
-/// written path through the policy, same order; `None` for anything missing,
-/// blocked, or a network path — the batch itself never fails on one bad entry.
 pub fn metadata_of(
     policy: &HostPathPolicy,
     written: &str,
 ) -> Option<zeron_proto::HostPathMetadata> {
     let canonical = policy.resolve(written).ok()?;
     let metadata = std::fs::symlink_metadata(&canonical).ok()?;
-    // A dangling symlink canonicalizes lexically, and a symlink can appear in
-    // the resolve→stat race: never describe the link itself as a file.
     if metadata.file_type().is_symlink() {
         return None;
     }
@@ -177,25 +122,16 @@ pub fn metadata_of(
     })
 }
 
-/// Why reading a host file failed. `code()` is the stable
-/// machine-readable error the wire contract promises; `Io` is an ordinary
-/// failure without one.
 #[derive(Debug)]
 pub enum HostFileError {
     NotFound,
-    /// Over the 8 MiB preview ceiling (`MAX_PREVIEW_FILE_BYTES`), or, for
-    /// `ReadHostFileChunk`, the 10 MiB bytes ceiling.
     TooLarge,
-    /// A folder, FIFO, device or symlink where `ReadHostFileChunk` needs a
-    /// regular file (`ReadHostFile` answers these in its reply instead).
     NotAFile,
     Rejected(HostPathRejection),
     Io(String),
 }
 
 impl From<HostFileError> for zeron_rpc::RpcError {
-    /// The contract cases become stable capability codes; anything
-    /// else is an ordinary failure.
     fn from(error: HostFileError) -> Self {
         use zeron_rpc::RpcError;
         match error {
@@ -218,25 +154,6 @@ impl From<HostFileError> for zeron_rpc::RpcError {
 
 const CHANGED_MESSAGE: &str = "file changed while it was being read; retry";
 
-/// `ReadHostFile`: read one absolute host path through the policy,
-/// independent of any workspace. Same result shape as `ReadWorkspaceFile`,
-/// always read-only — `OutsideWorkspace` when no more specific reason
-/// applies.
-///
-/// TOCTOU posture (module note): bytes ship only when the *open handle* is
-/// the same file — dev/ino, length, mtime — as the `lstat` before and
-/// after the read, and the written path still resolves to the same
-/// canonical path afterwards. A last component raced into a symlink into
-/// `<data_dir>/cloud/…` and back opens a different inode and is refused; a
-/// FIFO or `/dev/zero` swapped in neither blocks nor streams because
-/// `bounded_file` proves the regular-file kind on the handle and the read
-/// is bounded (an over-limit file is `too_large`, never a truncated read).
-/// A concurrent modification gets one retry, like `read_file_blocking`.
-/// Residual gap (accepted, low risk): an intermediate *directory* raced by
-/// rename exchange can relocate the subtree so the same canonical string
-/// briefly names another file between the final lstat and the client's use
-/// of the bytes — that needs write access to the victim's directories, in
-/// which case the file was already within reach.
 pub fn read_file(
     policy: &HostPathPolicy,
     written: &str,
@@ -269,8 +186,6 @@ fn read_file_once(
         }
         Err(error) => return Err(HostFileError::Io(error.to_string())),
     };
-    // A dangling symlink canonicalizes lexically, so the link itself is
-    // still on disk here: never read through it (TOCTOU note).
     if before.file_type().is_symlink() {
         return Ok(crate::workspace_files::non_text_file(
             wire_path,
@@ -290,7 +205,6 @@ fn read_file_once(
     }
     let (bytes, opened) = match open_matching(&canonical, &before) {
         Ok(pair) => pair,
-        // The path was swapped for a FIFO/device between check and open.
         Err(OpenMatchError::NotRegular) => {
             return Ok(crate::workspace_files::non_text_file(
                 wire_path,
@@ -307,11 +221,6 @@ fn read_file_once(
     {
         return Err(HostFileError::Io(CHANGED_MESSAGE.into()));
     }
-    // The written path must still resolve to what was read: the inode
-    // checks catch a component raced into a symlink and back, and this
-    // re-resolve catches the canonical target itself having moved. Resolving
-    // to the same string is not enough — confirm it still names the open
-    // handle's inode.
     match policy.resolve(written) {
         Ok(again) if again == canonical => {
             let current = std::fs::symlink_metadata(&again)
@@ -330,17 +239,6 @@ fn read_file_once(
     Ok(file)
 }
 
-/// `ReadHostFileChunk`: one chunk of a host file's bytes
-/// ([`zeron_proto::HOST_FILE_CHUNK_BYTES`] from `offset`), through the same
-/// path gate and the same open-handle checks as [`read_file`]. Stateless:
-/// every chunk resolves, opens and verifies the file again, so a file that
-/// changes between chunks shows as a different `revision` (and one that is
-/// swapped mid-chunk is refused, as `read_file` refuses it).
-///
-/// A regular file only (`not_a_file` for a folder, FIFO, device or
-/// symlink), at most [`zeron_proto::HOST_FILE_BYTES_MAX`] (`too_large`
-/// above it, from the first chunk on). `offset` past the end gives an empty
-/// last chunk.
 pub fn read_file_chunk(
     policy: &HostPathPolicy,
     written: &str,
@@ -378,8 +276,6 @@ fn read_file_chunk_once(
         }
         Err(error) => return Err(io(error)),
     };
-    // A dangling symlink canonicalizes lexically (module note): the link
-    // itself is on disk here, and is never read through.
     if before.file_type().is_symlink() || !before.is_file() {
         return Err(HostFileError::NotAFile);
     }
@@ -388,7 +284,6 @@ fn read_file_chunk_once(
     }
     let (mut file, opened) = open_verified(&canonical, &before, max)?;
     let size = opened.len();
-    // The first bytes say what a picture is, wherever the chunk starts.
     let mut head = Vec::with_capacity(12);
     (&mut file).take(12).read_to_end(&mut head).map_err(io)?;
     let start = offset.min(size);
@@ -411,8 +306,6 @@ fn read_file_chunk_once(
     {
         return Err(changed());
     }
-    // As `read_file_once`: the written path must still resolve to the file
-    // that was read, and still be allowed to.
     match policy.resolve(written) {
         Ok(again) if again == canonical => {
             let current = std::fs::symlink_metadata(&again).map_err(io)?;
@@ -437,11 +330,6 @@ fn read_file_chunk_once(
     })
 }
 
-/// Open `canonical` for a chunked read, refusing unless the open handle is
-/// the file `before` (an `lstat`) described: a regular file, within `max`,
-/// same dev/ino, length and mtime. The handle is what the chunk is read
-/// from, so a path component raced into a symlink to a credential after the
-/// `lstat` opens a different inode and is refused.
 fn open_verified(
     canonical: &Path,
     before: &std::fs::Metadata,
@@ -449,7 +337,6 @@ fn open_verified(
 ) -> Result<(std::fs::File, std::fs::Metadata), HostFileError> {
     let file = match zeron_harness::bounded_file::open(canonical, max) {
         Ok((file, _)) => file,
-        // Swapped for a FIFO/device between check and open.
         Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => {
             return Err(HostFileError::NotAFile);
         }
@@ -473,11 +360,6 @@ fn open_verified(
     Ok((file, opened))
 }
 
-/// The opaque `revision` of a file's chunks: a hash of what
-/// `same_file_revision` compares — device and inode where there are any,
-/// length and modification time. A different file of the same length and
-/// time (`cp -p`, `touch -r`, an atomic rename) is another revision, so a
-/// reader restarts instead of joining two files.
 fn revision_of(metadata: &std::fs::Metadata) -> String {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -496,11 +378,6 @@ fn revision_of(metadata: &std::fs::Metadata) -> String {
     format!("{}-{:016x}", metadata.len(), hasher.finish())
 }
 
-/// A file's MIME as served with its bytes. A PNG, JPEG, GIF or WebP is
-/// known by its first bytes, whatever it is called; a name that claims one
-/// of those and is not (`logo.png` of zeros) is `application/octet-stream`,
-/// so nobody tries to draw it. Every other type is the extension's, if it
-/// has a known one.
 fn bytes_mime(path: &Path, head: &[u8]) -> String {
     const OPAQUE: &str = "application/octet-stream";
     if let Some((_, mime)) = crate::uploads::raster_signature(head) {
@@ -517,14 +394,10 @@ fn bytes_mime(path: &Path, head: &[u8]) -> String {
 
 #[derive(Debug)]
 enum OpenMatchError {
-    /// A FIFO/device/other non-regular file at open time.
     NotRegular,
     Read(HostFileError),
 }
 
-/// Open `canonical` and read it, refusing unless the open handle is the
-/// same file `before` described (dev/ino, length, mtime) — the check that
-/// catches a path component raced into a symlink to a credential and back.
 fn open_matching(
     canonical: &Path,
     before: &std::fs::Metadata,
@@ -576,8 +449,6 @@ fn open_matching(
     Ok((bytes, opened))
 }
 
-/// MIME for the file kinds a transcript link may preview inline. Not a
-/// blocklist: absent just means the client falls back to extension handling.
 fn mime_by_ext(path: &Path) -> Option<String> {
     let mime = match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
         "png" => "image/png",
@@ -599,7 +470,6 @@ fn mime_by_ext(path: &Path) -> Option<String> {
     Some(mime.into())
 }
 
-/// `/dev/fd`: reading it would expose the engine's own open descriptors.
 fn is_dev_fd(path: &Path) -> bool {
     let mut components = path.components();
     if components.next() != Some(Component::RootDir) {
@@ -614,10 +484,6 @@ fn is_dev_fd(path: &Path) -> bool {
     )
 }
 
-/// This host's `/proc` pid entries: `/proc/self`, `/proc/thread-self` (where
-/// `/dev/fd` ends up on Linux), and **any** numeric `/proc/<pid>` — engine
-/// threads have their own tids, and a child agent process's `environ` holds
-/// the same credentials. `environ`, `mem`, `maps`, `fd/…` are all internal.
 fn is_proc_pid(path: &Path) -> bool {
     let mut components = path.components();
     if components.next() != Some(Component::RootDir) {
@@ -634,9 +500,6 @@ fn is_proc_pid(path: &Path) -> bool {
         || entry.to_str().is_some_and(|e| !e.is_empty() && e.bytes().all(|b| b.is_ascii_digit()))
 }
 
-/// On Windows, canonical UNC shares (`\\?\UNC\host\share`) are network
-/// paths; `\\.\` names a local device (blocked as internal); `\\?\C:\…`
-/// is an ordinary local path.
 fn windows_device_kind(path: &Path) -> Option<HostPathRejection> {
     if !cfg!(windows) {
         return None;
@@ -651,9 +514,6 @@ fn windows_device_kind(path: &Path) -> Option<HostPathRejection> {
     None
 }
 
-/// `std::fs::canonicalize` when the path exists; otherwise canonicalize the
-/// deepest existing ancestor (so symlinks like `/var` → `/private/var` still
-/// resolve) and re-append the rest with `.`/`..` handled lexically.
 fn canonicalize_lenient(path: &Path) -> PathBuf {
     if let Ok(canonical) = std::fs::canonicalize(path) {
         return canonical;
@@ -745,8 +605,6 @@ mod tests {
         for file in [
             dir.path().join("repos").join("repo").join("src/a.rs"),
             dir.path().join("scratch").join("chat").join("notes.md"),
-            // The default worktree root (~/.zeron/worktrees) sits inside the
-            // default data dir: files there are user workspaces.
             dir.path().join("worktrees").join("repo").join("wt").join("x.rs"),
         ] {
             std::fs::create_dir_all(file.parent().unwrap()).unwrap();
@@ -756,8 +614,6 @@ mod tests {
         }
     }
 
-    /// The policy `from_repos` builds: the user roots plus the templates
-    /// folder, named by the plugin manager's constant.
     fn policy_with_templates(dir: &Path) -> HostPathPolicy {
         HostPathPolicy::new(
             dir,
@@ -781,7 +637,6 @@ mod tests {
         assert!(policy.resolve(&written).is_ok(), "{written}");
         assert!(metadata_of(&policy, &written).is_some());
         assert!(read_file(&policy, &written).is_ok());
-        // A missing file under templates is not_found, not blocked.
         let missing = dir.path().join("templates/zeron-bot/app.luau");
         assert!(policy.resolve(&missing.to_string_lossy()).is_ok());
 
@@ -827,7 +682,6 @@ mod tests {
         std::fs::write(dir.path().join("cloud/git-credentials"), b"x").unwrap();
         let templates = dir.path().join("templates");
         std::fs::create_dir_all(&templates).unwrap();
-        // templates/evil → ../ipc-token, templates/evil-dir → ../cloud
         std::os::unix::fs::symlink("../ipc-token", templates.join("evil")).unwrap();
         std::os::unix::fs::symlink("../cloud", templates.join("evil-dir")).unwrap();
         for path in [
@@ -854,7 +708,6 @@ mod tests {
     #[test]
     fn custom_worktree_root_inside_data_dir_allowed() {
         let dir = data_dir();
-        // A custom worktree location inside the data dir is still a user root.
         let custom = dir.path().join("custom-wt");
         let policy = HostPathPolicy::new(
             dir.path(),
@@ -864,7 +717,6 @@ mod tests {
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         std::fs::write(&file, b"x").unwrap();
         assert!(policy.resolve(&file.to_string_lossy()).is_ok());
-        // …while its sibling state stays blocked.
         std::fs::write(dir.path().join("repos.json"), b"[]").unwrap();
         assert_eq!(
             policy.resolve(&dir.path().join("repos.json").to_string_lossy()),
@@ -879,7 +731,6 @@ mod tests {
         std::fs::create_dir_all(&cloud).unwrap();
         std::fs::write(cloud.join("git-credentials"), b"x").unwrap();
         let credentials = cloud.join("git-credentials").to_string_lossy().into_owned();
-        // Misconfigured/edge roots (`~`, `/`, the data dir itself) are dropped.
         for root in [
             dir.path().parent().unwrap().to_path_buf(),
             dir.path().to_path_buf(),
@@ -899,7 +750,6 @@ mod tests {
     fn ssh_and_env_not_blocked() {
         let dir = data_dir();
         let policy = policy(dir.path());
-        // `~/` expands; `~/.ssh/x` is a user file, never blocked.
         let resolved = policy.resolve("~/.ssh/x").unwrap();
         assert!(resolved.ends_with(".ssh/x"), "{}", resolved.display());
         let home = repos::home_dir().join(".env");
@@ -922,7 +772,6 @@ mod tests {
         let dir = data_dir();
         let policy = policy(dir.path());
         let pid = std::process::id().to_string();
-        // An engine thread's own tid must not slip through `/proc/<tid>`.
         let tid = std::fs::read_link("/proc/thread-self")
             .ok()
             .and_then(|target| target.file_name().map(|n| n.to_string_lossy().into_owned()))
@@ -961,7 +810,6 @@ mod tests {
         let cloud = dir.path().join("cloud");
         std::fs::create_dir_all(&cloud).unwrap();
         std::fs::write(cloud.join("git-credentials"), b"x").unwrap();
-        // A link outside the data dir pointing into it still canonicalizes in.
         let outside = tempfile::tempdir().unwrap();
         let link = outside.path().join("innocent");
         #[cfg(unix)]
@@ -1010,7 +858,6 @@ mod tests {
         assert!(metadata_of(&policy, &dir.path().join("docs.sqlite3").to_string_lossy()).is_none());
         assert!(metadata_of(&policy, "//host/share/x").is_none());
         assert!(metadata_of(&policy, "/dev/fd/3").is_none());
-        // A dangling symlink is null, never "other".
         #[cfg(unix)]
         {
             let link_dir = dir.path().join("repos/r");
@@ -1048,10 +895,6 @@ mod tests {
         std::fs::write(&file, b"one").unwrap();
         let canonical = policy.resolve(&file.to_string_lossy()).unwrap();
         let before = std::fs::symlink_metadata(&canonical).unwrap();
-        // The path is replaced between the caller's lstat and the open: the
-        // open handle names a different inode and must not ship its bytes.
-        // Rename the old file aside rather than removing it so its inode
-        // cannot be recycled for the replacement (ext4/tmpfs reuse).
         std::fs::rename(&canonical, file.parent().unwrap().join("aside.md")).unwrap();
         std::fs::write(&canonical, b"two").unwrap();
         let error = open_matching(&canonical, &before).unwrap_err();
@@ -1059,7 +902,6 @@ mod tests {
             matches!(&error, OpenMatchError::Read(HostFileError::Io(message)) if message == CHANGED_MESSAGE),
             "{error:?}"
         );
-        // Sanity: without the swap the same file opens and reads.
         let before = std::fs::symlink_metadata(&canonical).unwrap();
         let (bytes, _) = open_matching(&canonical, &before).unwrap();
         assert_eq!(bytes, b"two");
@@ -1078,8 +920,6 @@ mod tests {
             read.read_only_reason,
             Some(zeron_proto::WorkspaceReadOnlyReason::OutsideWorkspace)
         );
-        // A path component that is a file, not a directory: ENOTDIR reads as
-        // `not_found`, and a plain missing file likewise.
         for written in [
             format!("{}/inner", file.display()),
             dir.path().join("repos/r/gone.md").to_string_lossy().into_owned(),
@@ -1124,7 +964,6 @@ mod tests {
             calls += 1;
             assert_eq!(chunk.size, bytes.len() as u64);
             assert_eq!(chunk.name, "pic.bin");
-            // The first bytes decide, not the name, on every chunk.
             assert_eq!(chunk.mime_type, "image/png");
             assert!(decoded(&chunk).len() <= chunk_bytes);
             joined.extend(decoded(&chunk));
@@ -1136,19 +975,15 @@ mod tests {
         };
         assert_eq!(joined, bytes);
         assert_eq!(calls, 3);
-        // The same file has the same revision whichever chunk is asked.
         assert_eq!(
             read_file_chunk(&policy, &written, 0).unwrap().revision,
             revision
         );
-        // Another offset reads from there: a chunk may be asked again.
         let middle = read_file_chunk(&policy, &written, 5).unwrap();
         assert_eq!(decoded(&middle), bytes[5..5 + chunk_bytes]);
-        // Past the end: an empty last chunk, never an error.
         let past = read_file_chunk(&policy, &written, u64::MAX).unwrap();
         assert!(past.done && past.data.is_empty());
         assert_eq!(past.next_offset, bytes.len() as u64);
-        // A file that changed has another revision.
         std::fs::write(&file, b"short").unwrap();
         let changed = read_file_chunk(&policy, &written, 0).unwrap();
         assert_ne!(changed.revision, revision);
@@ -1162,7 +997,6 @@ mod tests {
         let (dir, policy, file) = chunk_policy_and_file(b"one");
         let written = file.to_string_lossy();
         let first = read_file_chunk(&policy, &written, 0).unwrap().revision;
-        // `cp -p` / `touch -r` and an atomic rename: same length, same mtime.
         let other = dir.path().join("repos/r/other.bin");
         std::fs::write(&other, b"two").unwrap();
         let mtime = std::fs::metadata(&file).unwrap().modified().unwrap();
@@ -1176,7 +1010,6 @@ mod tests {
         let second = read_file_chunk(&policy, &written, 0).unwrap();
         assert_eq!(decoded(&second), b"two");
         assert_ne!(second.revision, first);
-        // And the same file keeps its revision.
         assert_eq!(read_file_chunk(&policy, &written, 0).unwrap().revision, second.revision);
     }
 
@@ -1193,8 +1026,6 @@ mod tests {
         let (_dir, policy, file) = chunk_policy_and_file(b"");
         let max = zeron_proto::HOST_FILE_BYTES_MAX as u64;
         assert_eq!(max, zeron_proto::IMAGE_MAX_BYTES as u64);
-        // Exactly at the cap is served; one more byte is not (sparse files:
-        // no disk is written).
         std::fs::OpenOptions::new()
             .write(true)
             .open(&file)
@@ -1237,13 +1068,10 @@ mod tests {
         assert_eq!(mime_of("a.jpg", jpeg), "image/jpeg");
         assert_eq!(mime_of("a.gif", gif), "image/gif");
         assert_eq!(mime_of("a.webp", webp), "image/webp");
-        // No extension, or the wrong one: the bytes say.
         assert_eq!(mime_of("noext", PNG), "image/png");
         assert_eq!(mime_of("a.png", jpeg), "image/jpeg");
-        // A name that claims a picture the bytes are not.
         assert_eq!(mime_of("logo.png", &[0; 64]), "application/octet-stream");
         assert_eq!(mime_of("a.JPEG", b"not a jpeg"), "application/octet-stream");
-        // Types with no signature here keep their extension's.
         assert_eq!(mime_of("a.svg", b"<svg/>"), "image/svg+xml");
         assert_eq!(mime_of("a.pdf", b"%PDF-1.7"), "application/pdf");
         assert_eq!(mime_of("a.txt", b"hi"), "text/plain");
@@ -1266,7 +1094,6 @@ mod tests {
         assert_eq!(rejected("\\\\host\\share\\x"), HostPathRejection::Network);
         assert_eq!(rejected("relative/pic.png"), HostPathRejection::NotAbsolute);
         assert_eq!(rejected("/dev/fd/0"), HostPathRejection::Internal);
-        // The wire codes are `ReadHostFile`'s.
         for (error, code) in [
             (HostFileError::Rejected(HostPathRejection::Internal), "blocked"),
             (HostFileError::Rejected(HostPathRejection::Network), "network_path"),
@@ -1276,12 +1103,10 @@ mod tests {
             let rpc: zeron_rpc::RpcError = error.into();
             assert!(matches!(&rpc, zeron_rpc::RpcError::Capability(c) if c == code), "{rpc}");
         }
-        // A user's workspace inside the data dir is open, as for `ReadHostFile`.
         let open = dir.path().join("repos/r/a.png");
         std::fs::create_dir_all(open.parent().unwrap()).unwrap();
         std::fs::write(&open, PNG).unwrap();
         assert!(read_file_chunk(&policy, &open.to_string_lossy(), 0).is_ok());
-        // Missing, and a path through a file.
         assert!(matches!(
             read_file_chunk(&policy, &dir.path().join("repos/r/gone.png").to_string_lossy(), 0),
             Err(HostFileError::NotFound)
@@ -1301,7 +1126,6 @@ mod tests {
         std::fs::create_dir_all(state.parent().unwrap()).unwrap();
         std::fs::write(&state, b"secret").unwrap();
         std::fs::create_dir_all(dir.path().join("repos/r")).unwrap();
-        // The file is a link to the state; so is a folder on the way.
         let file_link = dir.path().join("repos/r/pic.png");
         std::os::unix::fs::symlink(&state, &file_link).unwrap();
         let folder_link = dir.path().join("repos/r/dir");
@@ -1318,7 +1142,6 @@ mod tests {
                 "{written}"
             );
         }
-        // A link to an ordinary file elsewhere resolves and reads.
         let elsewhere = tempfile::tempdir().unwrap();
         let target = elsewhere.path().join("t.png");
         std::fs::write(&target, PNG).unwrap();
@@ -1340,11 +1163,7 @@ mod tests {
         let canonical = policy.resolve(&file.to_string_lossy()).unwrap();
         let before = std::fs::symlink_metadata(&canonical).unwrap();
         let max = zeron_proto::HOST_FILE_BYTES_MAX as u64;
-        // Sanity: without the swap the handle opens.
         assert!(open_verified(&canonical, &before, max).is_ok());
-        // Replaced after the lstat (the old file renamed aside so its inode
-        // is not recycled): the handle names another inode, so nothing is
-        // read from it.
         std::fs::rename(&canonical, file.parent().unwrap().join("aside.png")).unwrap();
         std::fs::write(&canonical, b"two").unwrap();
         let error = open_verified(&canonical, &before, max).unwrap_err();
@@ -1352,8 +1171,6 @@ mod tests {
             matches!(&error, HostFileError::Io(message) if message == CHANGED_MESSAGE),
             "{error:?}"
         );
-        // Swapped for a link to Zeron's state: opens the state's inode, which
-        // is not `before`'s, so it is refused as well.
         let state = dir.path().join("cloud/credentials.json");
         std::fs::create_dir_all(state.parent().unwrap()).unwrap();
         std::fs::write(&state, b"secret").unwrap();
@@ -1376,7 +1193,6 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         let fifo = root.join("fifo");
         let c_path = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
-        // SAFETY: a valid NUL-terminated path.
         assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
         let dangling = root.join("dangling");
         std::os::unix::fs::symlink(root.join("gone"), &dangling).unwrap();

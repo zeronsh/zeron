@@ -1,36 +1,3 @@
-//!   files.metadata { target, paths }
-//!                                  what each path is on its device
-//!                                  (GetPathsMetadata, any whole path;
-//!                                  relative ones go from `target.root`):
-//!                                  { { kind = "file"|"dir"|"other", size?,
-//!                                  mime? } | false } (false: not there)
-//!   files.read_host { target, path }
-//!                                  a file anywhere on its device, read-only,
-//!                                  by its whole path (ReadHostFile): like
-//!                                  files.read, plus `absolute`; errors are
-//!                                  the stable codes not_found | too_large |
-//!                                  blocked | network_path | not_a_file | offline
-//!   files.read_bytes { target, path, data? }
-//!                                  a file's bytes on its device (the engine's
-//!                                  ReadHostFileChunk, a chunk at a time, at
-//!                                  most 10 MiB; one that changes under the
-//!                                  read is read again once): { name, mime,
-//!                                  size, image, src? (a picture, kept here
-//!                                  like files.image's), base64? (with `data`,
-//!                                  any file whole) }. Without `data` it stops
-//!                                  at the first chunk of a file that isn't a
-//!                                  picture. A relative `path` goes from
-//!                                  `target.root`. Errors are read_host's codes
-//!                                  and `unsupported` (a device from before
-//!                                  it), `changed`, `garbled`, `no_root`
-//!   files.read_cached { src }      the bytes of a picture kept here by
-//!                                  `files.read_bytes` (`src` as it gave it,
-//!                                  only a file of the picture cache): { base64 };
-//!                                  an error when it's gone
-//!                                  opened in its app: on this Mac only. With
-//!                                  `absolute = true` the path is a whole one
-//!                                  on this Mac, even outside the root — only
-//!                                  ever from someone's click, never render.
 use std::{
     cell::{Cell, RefCell},
     collections::{HashMap, VecDeque},
@@ -356,7 +323,6 @@ impl PictureRead {
     }
 }
 
-/// A name for `bytes` of a picture kept here: a hash of them and their length.
 fn bytes_hash(bytes: &[u8]) -> String {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -364,36 +330,25 @@ fn bytes_hash(bytes: &[u8]) -> String {
     format!("r{:016x}{:x}", hasher.finish(), bytes.len())
 }
 
-/// The kinds of picture `ui.image` draws (what the engine says a file is
-/// from its first bytes).
 fn is_image_mime(mime: &str) -> bool {
     matches!(mime, "image/png" | "image/jpeg" | "image/webp" | "image/gif")
 }
 
-/// A file on its device as `ReadHostFileChunk` brought it.
 #[derive(Debug, Default, PartialEq)]
 struct HostBytes {
-    /// The file's bytes; only its first chunk's when it was asked to stop at
-    /// one that isn't a picture (`size` still says how big the file is).
     bytes: Vec<u8>,
     mime: String,
     name: String,
     size: u64,
 }
 
-/// Why one pass over a file's chunks stopped.
 enum Pass {
-    /// The file changed while it was read (a chunk of another revision or size).
     Changed,
     Failed(String),
 }
 
-/// (A code, as `host_file_error`'s: the screens say it in words.)
 const CHANGED: &str = "changed";
 
-/// An engine failure of `ReadHostFileChunk` as the stable code a script
-/// toasts by: as `host_file_error`'s, and `unsupported` for a device from
-/// before the call (it keeps what it did, which is to say it's not text).
 fn host_bytes_error(error: &str) -> String {
     if error.to_ascii_lowercase().contains("unknown method") {
         return "unsupported".into();
@@ -401,11 +356,6 @@ fn host_bytes_error(error: &str) -> String {
     host_file_error(error)
 }
 
-/// A file's bytes from `device` (this one when none) a chunk at a time,
-/// every chunk of one revision and size, the whole at most
-/// `HOST_FILE_BYTES_MAX`: a file that changes under the read is read again
-/// once, then fails. With `images_only` it stops at the first chunk of a file
-/// that isn't a picture, having asked no more of the device than that.
 async fn read_host_bytes(
     call: &dyn Fn(&str, Json) -> EngineCall,
     device: Option<&str>,
@@ -468,17 +418,12 @@ async fn read_host_bytes_once(
         if chunk["done"].as_bool().unwrap_or(false) {
             return if file.bytes.len() as u64 == size { Ok(file) } else { Err(Pass::Changed) };
         }
-        // (A chunk that brings nothing, or doesn't pick up where this one
-        // ends, would never end.)
         if data.is_empty() || chunk["nextOffset"].as_u64() != Some(file.bytes.len() as u64) {
             return Err(Pass::Changed);
         }
     }
 }
 
-/// What `src` holds, a file directly in the picture cache `dir` (a path that
-/// leads anywhere else, through `..` or a link, is gone as far as a script
-/// can tell); `gone` when it can't be read.
 fn cached_bytes(dir: &Path, src: &str) -> Result<Vec<u8>, String> {
     let gone = || "gone".to_string();
     let dir = dir.canonicalize().map_err(|_| gone())?;
@@ -772,8 +717,6 @@ impl Files {
         Ok(file_value(&file, here, None))
     }
 
-    /// What each path is on the target's device (`files.metadata`):
-    /// one entry per path asked, `false` where there's nothing.
     async fn metadata(&self, arg: Value) -> Result<Value, String> {
         let target = arg.field("target").ok_or("no target")?;
         let paths: Vec<String> = match arg.field("paths") {
@@ -783,18 +726,12 @@ impl Files {
         Ok(metadata_value(&paths_metadata(target, &paths).await?))
     }
 
-    /// A file anywhere on the target's device (`files.read_host`),
-    /// read-only, by its whole path: like `read`, plus `absolute`. Its
-    /// failures are the stable codes a script toasts by (`not_found`,
-    /// `too_large`, `blocked`, `network_path`, `offline`).
     async fn read_host(&self, arg: Value) -> Result<Value, String> {
         let target = arg.field("target").ok_or("no target")?;
         let path = text(arg.field("path"));
         if !host_absolute(&path) && !path.starts_with("~/") {
             return Err("That isn't a whole path on its device.".into());
         }
-        // Not the workspace's: the whole path stands alone, only the device
-        // (`targetDeviceId`) says where it is.
         let mut params = Map::new();
         if let Some(device) = route_to(opt_text(target.field("device"))).await {
             params.insert("targetDeviceId".into(), Json::String(device));
@@ -808,13 +745,6 @@ impl Files {
         Ok(file_value(&file, here, Some(&path)))
     }
 
-    /// A file's bytes on its device (`files.read_bytes`, `ReadHostFileChunk`),
-    /// by its whole path (or, with `target.root`, one of the folder's): an
-    /// image is kept as a file here (`src`, which `ui.image` shows); with
-    /// `data = true` any file comes whole as `base64`. Failures are the stable
-    /// codes of `read_host`, plus `not_a_file`, `unsupported` (a device from
-    /// before the call), `changed` (it kept changing while it was read),
-    /// `garbled` and `no_root` (a relative path with no folder to go from).
     async fn read_bytes(&self, arg: Value) -> Result<Value, String> {
         use base64::Engine as _;
         let target = arg.field("target").ok_or("no target")?;
@@ -846,9 +776,6 @@ impl Files {
         Ok(Value::record(fields))
     }
 
-    /// A picture kept here (`src` of `read_bytes`), whole in base64: what a
-    /// download saves without asking its device again. Only a file directly
-    /// in the picture cache is read, whatever `src` says.
     async fn read_cached(&self, arg: Value) -> Result<Value, String> {
         use base64::Engine as _;
         let bytes = cached_bytes(&image_dir()?, &text(arg.field("src")))?;
@@ -1113,8 +1040,6 @@ impl Files {
         }
     }
 
-    /// With `absolute` the path is a whole one on this Mac — outside the
-    /// root too — which only a click ever asks for, never render.
     async fn show(&self, arg: Value, reveal: bool) -> Result<Value, String> {
         let target = arg.field("target").ok_or("no target")?;
         let local = self.is_local(target).await;
@@ -1284,12 +1209,6 @@ fn inside(root: &Path, relative: &str) -> Result<PathBuf, String> {
     Ok(path)
 }
 
-/// Where `files.reveal` / `files.open_external` go, or why not. Relative:
-/// inside the target's root (`inside`). `absolute`: a whole path on this Mac,
-/// outside the root too — which is the OS opening anything it's given, so a
-/// network path (`\\server\…`, `//host/…`: Windows would reach out to it
-/// and give away its login) is refused as the engine's `HostPathPolicy`
-/// does, and only a path that exists is opened, by its canonical name.
 fn show_path(local: bool, absolute: bool, root: Option<&str>, path: &str) -> Result<PathBuf, String> {
     if !local {
         return Err("That file is on another device".into());
@@ -1306,17 +1225,12 @@ fn show_path(local: bool, absolute: bool, root: Option<&str>, path: &str) -> Res
         return Err("That isn't a whole path on this Mac".into());
     }
     let canonical = std::fs::canonicalize(path).map_err(|_| "That file isn't there".to_string())?;
-    // Windows names a share's file `\\?\UNC\server\…` once resolved.
     if canonical.to_string_lossy().to_ascii_uppercase().starts_with("\\\\?\\UNC\\") {
         return Err(NETWORK.into());
     }
     Ok(canonical)
 }
 
-/// A file read reply (ReadWorkspaceFile / ReadHostFile) as the scripts read
-/// it. `asked` is the whole path a `files.read_host` went by: `absolute` is
-/// the engine's own (canonical) `path`, the one asked only where it's
-/// missing; nil for a workspace read.
 fn file_value(file: &Json, here: bool, asked: Option<&str>) -> Value {
     Value::record([
         ("here", Value::Bool(here)),
@@ -1333,8 +1247,6 @@ fn file_value(file: &Json, here: bool, asked: Option<&str>) -> Value {
     ])
 }
 
-/// What `GetPathsMetadata` says of one path, as `HostMeta` (`kind` as the
-/// scripts say it: "dir", where the engine says "directory").
 fn host_meta(entry: &Json) -> Option<HostMeta> {
     if entry.is_null() {
         return None;
@@ -1358,16 +1270,10 @@ fn meta_value(meta: &HostMeta) -> Value {
     Value::record(fields)
 }
 
-/// `files.metadata`'s list: one entry per path, `false` (Luau has no nil in
-/// an array) where there's nothing.
 fn metadata_value(entries: &[Option<HostMeta>]) -> Value {
     list(entries.iter().map(|entry| entry.as_ref().map_or(Value::Bool(false), meta_value)).collect())
 }
 
-/// A ReadHostFile (or ReadHostFileChunk) failure as its stable code
-/// (`not_found` | `too_large` | `blocked` | `network_path` | `not_a_file` |
-/// `offline`: the engine's is "capability error: <code>"), so a script
-/// toasts the right words; anything else as said.
 fn host_file_error(error: &str) -> String {
     if engine::outcome(error) == "offline" {
         return "offline".into();
@@ -1378,9 +1284,6 @@ fn host_file_error(error: &str) -> String {
     said(error.to_string())
 }
 
-/// `path` as a whole path on its device: whole already (`/…`, `~/…`, a
-/// Windows drive or share), else joined onto the target's root; `None` for
-/// a relative one with no root to go from (and for no path at all).
 fn absolutize(root: Option<&str>, path: &str) -> Option<String> {
     if path.is_empty() {
         return None;
@@ -1392,11 +1295,6 @@ fn absolutize(root: Option<&str>, path: &str) -> Option<String> {
     Some(format!("{}/{path}", root.trim_end_matches('/')))
 }
 
-/// What `paths` are on the target's device (links.rs asks this to check
-/// existence): one entry per path, `None` where there's nothing.
-/// Relative paths go from the target's `root`. Only the device is needed
-/// (`GetPathsMetadata` is no workspace's); a chat or project, when the
-/// target has one, only serves an engine too old for it.
 pub(crate) async fn paths_metadata(target: &Value, paths: &[String]) -> Result<Vec<Option<HostMeta>>, String> {
     let files = FILES.with(Rc::clone);
     let device = route_to(opt_text(target.field("device"))).await;
@@ -1413,10 +1311,6 @@ pub(crate) async fn paths_metadata(target: &Value, paths: &[String]) -> Result<V
 
 type EngineCall = std::pin::Pin<Box<dyn std::future::Future<Output = Result<Json, String>>>>;
 
-/// `paths_metadata` with the engine's call handed in (a test's fake): the
-/// engine asked in batches of at most 64 (`GetPathsMetadata`); an engine
-/// from before it asked by name through `SearchWorkspaceFiles`, inside the
-/// root only (a path outside it is `None`).
 async fn metadata_entries(
     call: &dyn Fn(&str, Json) -> EngineCall,
     device: Option<&str>,
@@ -1426,7 +1320,6 @@ async fn metadata_entries(
 ) -> Result<Vec<Option<HostMeta>>, String> {
     let whole: Vec<Option<String>> = paths.iter().map(|p| absolutize(root, p)).collect();
     let mut entries: Vec<Option<HostMeta>> = vec![None; paths.len()];
-    // (index in `paths`, whole path): what the engine is asked, in order.
     let asked: Vec<(usize, &String)> = whole.iter().enumerate().filter_map(|(i, p)| p.as_ref().map(|p| (i, p))).collect();
     for chunk in asked.chunks(zeron_proto::MAX_GET_PATHS_METADATA) {
         let mut params = Map::new();
@@ -1450,16 +1343,8 @@ async fn metadata_entries(
     Ok(entries)
 }
 
-/// The most searches the fallback makes, however many paths: the rest are
-/// `None` (links ask for a screenful, and an old engine is searched by name,
-/// not stat).
 const MAX_LEGACY_SEARCHES: usize = 8;
 
-/// Metadata from an engine too old for `GetPathsMetadata`: each path inside
-/// the root found by name (`SearchWorkspaceFiles`, one search for all that
-/// share a name, at most `MAX_LEGACY_SEARCHES`) and matched by its exact
-/// relative path. A path outside the root, not searched for, or with no
-/// project or session to search in is `None`; a symlink is "other".
 async fn legacy_metadata(
     call: &dyn Fn(&str, Json) -> EngineCall,
     workspace: Option<&Map<String, Json>>,
@@ -1468,16 +1353,13 @@ async fn legacy_metadata(
 ) -> Result<Vec<Option<HostMeta>>, String> {
     let root = root.filter(|r| !r.is_empty()).map(|r| r.trim_end_matches('/'));
     let mut out: Vec<Option<HostMeta>> = vec![None; whole.len()];
-    // (index, path from the root) of each inside it.
     let mut inside_root: Vec<(usize, &str)> = Vec::new();
     for (i, path) in whole.iter().enumerate() {
         let (Some(root), Some(path)) = (root, path.as_deref()) else { continue };
         let Some(rest) = path.strip_prefix(root) else { continue };
         if rest.is_empty() {
-            // The root itself: a directory.
             out[i] = Some(HostMeta { kind: "dir", size: None, mime: None });
         } else if let Some(relative) = rest.strip_prefix('/').filter(|r| !r.is_empty()) {
-            // ("/a/bc" isn't inside the root "/a/b".)
             inside_root.push((i, relative));
         }
     }
@@ -1517,9 +1399,6 @@ async fn legacy_metadata(
     Ok(out)
 }
 
-/// `names` searched for in the target's root, one search each, together
-/// (ignored files aren't in the index). Never fails: no workspace to
-/// search in, an engine without search or a search that fails find nothing.
 pub(crate) async fn search_names(target: &Value, names: &[String]) -> Searched {
     let files = FILES.with(Rc::clone);
     let workspace = files.params(Some(target)).await.ok();
@@ -1532,13 +1411,6 @@ pub(crate) async fn search_names(target: &Value, names: &[String]) -> Searched {
     search_entries(&call, workspace.as_ref(), names).await
 }
 
-/// `search_names` with the engine's call handed in (a test's fake). The
-/// index is asked about (`WarmWorkspaceSearch`, which doesn't wait) in
-/// the same breath as the searches, for a search can't say it answered from
-/// a half-built index: if it says `building`, the answer is that, at once,
-/// and the searches (which would wait for the scan) are let go; if it says
-/// ready, or an engine doesn't know the call, the searches' answers are
-/// the answer.
 async fn search_entries(
     call: &dyn Fn(&str, Json) -> EngineCall,
     workspace: Option<&Map<String, Json>>,
@@ -1668,8 +1540,6 @@ mod tests {
     use std::cell::RefCell;
     use std::rc::Rc;
 
-    /// An engine fake for metadata: records each call, answers from
-    /// `handler`.
     #[derive(Clone)]
     struct Fake {
         calls: Rc<RefCell<Vec<(String, Json)>>>,
@@ -1684,7 +1554,6 @@ mod tests {
             self.calls.borrow_mut().push((method.to_string(), params.clone()));
             (self.handler)(method, params)
         }
-        /// `metadata_entries`'s boxed call.
         fn caller(&self) -> impl Fn(&str, Json) -> super::EngineCall {
             let fake = self.clone();
             move |method, params| {
@@ -1703,7 +1572,6 @@ mod tests {
 
     fn block_on<F: std::future::Future>(future: F) -> F::Output {
         use std::task::{Context, Poll, Waker};
-        // (Same-thread futures that are ready: a noop waker and a poll loop.)
         let mut cx = Context::from_waker(Waker::noop());
         let mut pinned = Box::pin(future);
         loop {
@@ -1714,8 +1582,6 @@ mod tests {
         }
     }
 
-    /// Entries as the engine sends them, order kept, `directory` read as
-    /// `dir`, null as nothing (Luau's `false`).
     #[test]
     fn metadata_reads_shapes_order_and_kinds() {
         let fake = Fake::of(|_, _| {
@@ -1740,13 +1606,11 @@ mod tests {
         );
         let (method, params) = &fake.calls.borrow()[0];
         assert_eq!(method, "GetPathsMetadata");
-        // Relative paths went from the root; whole ones stayed.
         assert_eq!(params["paths"], json!(["/work/a.rs", "/work/src", "/dev/null", "/work/missing.rs"]));
         assert_eq!(params["targetDeviceId"], json!("d2"), "routed to its device");
         assert!(params.get("chatId").is_none() && params.get("spaceId").is_none(), "no workspace's: {params}");
     }
 
-    /// Past 64 paths the engine is asked in batches, each within its cap.
     #[test]
     fn metadata_over_sixty_four_paths_goes_in_batches() {
         let fake = Fake::of(|_, params| {
@@ -1761,8 +1625,6 @@ mod tests {
         assert_eq!(counts, vec![64, 64, 22]);
     }
 
-    /// An engine too old for GetPathsMetadata: paths inside the root are
-    /// searched by name and matched exactly; outside the root, nothing.
     #[test]
     fn an_old_engine_falls_back_to_search_inside_the_root_only() {
         let fake = Fake::of(|method, params| {
@@ -1788,7 +1650,6 @@ mod tests {
         assert_eq!(out[1].as_ref().map(|m| m.kind), Some("dir"));
         assert_eq!(out[2], None, "outside the root is never searched");
         assert_eq!(out[3], None, "not found");
-        // Outside the root asked nothing.
         let queries: Vec<String> = fake
             .calls
             .borrow()
@@ -1799,9 +1660,6 @@ mod tests {
         assert_eq!(queries, vec!["a.rs", "src", "missing.rs"]);
     }
 
-    /// Paths sharing a name are one search; a symlink is "other"; past eight
-    /// searches the rest of the names aren't asked (`None`); with no project
-    /// or session to search in, nothing is.
     #[test]
     fn the_old_engine_fallback_batches_names_caps_searches_and_needs_a_workspace() {
         let old = |method: &str, params: &Json| -> Result<Json, String> {
@@ -1842,8 +1700,6 @@ mod tests {
         assert!(fake.calls.borrow().iter().all(|(m, _)| m != "SearchWorkspaceFiles"));
     }
 
-    /// The root itself is a directory; a sibling sharing its prefix isn't
-    /// inside it.
     #[test]
     fn the_root_itself_is_a_directory_and_its_prefix_twins_are_outside() {
         let fake = Fake::of(|method, _| {
@@ -1859,7 +1715,6 @@ mod tests {
         assert_eq!(out[1], None);
     }
 
-    /// The engine unreachable: `offline`, as every files call says it.
     #[test]
     fn metadata_offline_is_said_offline() {
         let fake = Fake::of(|_, _| Err("offline".into()));
@@ -1868,8 +1723,6 @@ mod tests {
         assert_eq!(block_on(super::metadata_entries(&call, Some("d2"), Some(&workspace()), Some("/w"), &paths)).err().as_deref(), Some("offline"));
     }
 
-    /// A device serving `bytes` in chunks of `step` as ReadHostFileChunk
-    /// does: `revision` on every chunk, `mime` from the first bytes.
     fn chunk_of(bytes: &[u8], mime: &str, revision: &str, step: usize, offset: u64) -> Json {
         use base64::Engine as _;
         let from = (offset as usize).min(bytes.len());
@@ -1907,7 +1760,6 @@ mod tests {
         let offsets: Vec<u64> = calls.iter().map(|(_, p)| p["offset"].as_u64().unwrap()).collect();
         assert_eq!(offsets, [0, 300, 600, 900]);
         assert!(calls.iter().all(|(_, p)| p["targetDeviceId"] == "d2" && p["path"] == "/tmp/shot.png"));
-        // (This Mac's own engine: no device to route to.)
         let fake = bytes_fake(bytes, "image/png", 1000);
         read_bytes(&fake, None, true).unwrap();
         assert!(fake.calls.borrow()[0].1.get("targetDeviceId").is_none());
@@ -1921,8 +1773,6 @@ mod tests {
         assert_eq!(fake.calls.borrow().len(), 1);
     }
 
-    /// Only a picture is read whole when that is all that's wanted: a file
-    /// that isn't one costs the device its first chunk and no more.
     #[test]
     fn a_file_that_is_not_a_picture_stops_at_its_first_chunk_when_only_pictures_are_wanted() {
         let bytes = vec![0u8; 1000];
@@ -1930,14 +1780,11 @@ mod tests {
         let got = read_bytes(&fake, None, true).unwrap();
         assert_eq!((got.mime.as_str(), got.size, got.bytes.len()), ("application/octet-stream", 1000, 300));
         assert_eq!(fake.calls.borrow().len(), 1);
-        // (Wanted whole, as a download is: every chunk.)
         let fake = bytes_fake(bytes.clone(), "application/octet-stream", 300);
         assert_eq!(read_bytes(&fake, None, false).unwrap().bytes, bytes);
         assert_eq!(fake.calls.borrow().len(), 4);
     }
 
-    /// A file swapped between chunks (another revision, or another size) is
-    /// read from the start once; swapped again, it fails.
     #[test]
     fn a_file_that_changes_while_it_is_read_is_read_again_once() {
         let first: Vec<u8> = vec![1; 500];
@@ -1948,8 +1795,6 @@ mod tests {
         let fake = Fake::of(move |_, params| {
             let offset = params["offset"].as_u64().unwrap_or(0);
             *n.borrow_mut() += 1;
-            // (The first chunk of the first pass is the old file's; every
-            // later one the new file's.)
             let (bytes, revision) = if *n.borrow() == 1 { (&a, "1-a") } else { (&b, "1-b") };
             Ok(chunk_of(bytes, "image/png", revision, 300, offset))
         });
@@ -1958,7 +1803,6 @@ mod tests {
         let offsets: Vec<u64> = fake.calls.borrow().iter().map(|(_, p)| p["offset"].as_u64().unwrap()).collect();
         assert_eq!(offsets, [0, 300, 0, 300]);
 
-        // Changing on every call: two passes, then it says so.
         let n = Rc::new(RefCell::new(0));
         let fake = Fake::of({
             let n = n.clone();
@@ -1974,7 +1818,6 @@ mod tests {
 
     #[test]
     fn a_file_that_grows_or_shrinks_under_the_read_is_a_change() {
-        // Another size with the same revision, mid-read.
         let n = Rc::new(RefCell::new(0));
         let fake = Fake::of({
             let n = n.clone();
@@ -1985,7 +1828,6 @@ mod tests {
             }
         });
         assert_eq!(read_bytes(&fake, None, true).err().as_deref(), Some(super::CHANGED));
-        // Done before the bytes the size promised.
         let fake = Fake::of(|_, _| {
             let mut chunk = chunk_of(&[1; 100], "image/png", "r", 100, 0);
             chunk["size"] = json!(500);
@@ -1994,7 +1836,6 @@ mod tests {
         assert_eq!(read_bytes(&fake, None, true).err().as_deref(), Some(super::CHANGED));
     }
 
-    /// A device that sends nothing, or the same bytes again, never gets read forever.
     #[test]
     fn chunks_that_do_not_move_on_end_the_read() {
         let stuck = Fake::of(|_, _| {
@@ -2022,7 +1863,6 @@ mod tests {
         });
         assert_eq!(read_bytes(&fake, None, true).err().as_deref(), Some("too_large"));
         assert_eq!(fake.calls.borrow().len(), 1);
-        // (At the cap exactly, it's read: 10 MiB in the engine's chunks.)
         let cap = zeron_proto::HOST_FILE_BYTES_MAX;
         let fake = bytes_fake(vec![7; cap], "image/png", zeron_proto::HOST_FILE_CHUNK_BYTES);
         assert_eq!(read_bytes(&fake, None, true).unwrap().bytes.len(), cap);
@@ -2051,7 +1891,6 @@ mod tests {
             ("capability error: not_a_file", "not_a_file"),
             ("offline", "offline"),
             ("relay: device unreachable", "offline"),
-            // (A device from before the call: what it showed then goes on.)
             ("unknown method: ReadHostFileChunk", "unsupported"),
             ("Unknown method ReadHostFileChunk", "unsupported"),
         ] {
@@ -2061,7 +1900,6 @@ mod tests {
         }
     }
 
-    /// A download reads back only what the picture cache holds.
     #[test]
     fn only_a_file_of_the_picture_cache_is_read_back() {
         let root = std::env::temp_dir().join(format!("zgx-cached-{}", std::process::id()));
@@ -2071,7 +1909,6 @@ mod tests {
         std::fs::write(root.join("secret.txt"), "no").unwrap();
         let src = |p: std::path::PathBuf| p.to_string_lossy().into_owned();
         assert_eq!(super::cached_bytes(&cache, &src(cache.join("a.png"))), Ok(vec![1, 2, 3]));
-        // Outside it, up through `..`, a folder, a file that isn't there.
         for other in [root.join("secret.txt"), cache.join("../secret.txt"), cache.clone(), cache.join("b.png")] {
             assert_eq!(super::cached_bytes(&cache, &src(other.clone())), Err("gone".into()), "{other:?}");
         }
@@ -2092,7 +1929,6 @@ mod tests {
         assert!(!super::is_image_mime("image/svg+xml") && !super::is_image_mime("application/octet-stream"));
     }
 
-    /// ReadHostFile failures keep their stable codes for the toast.
     #[test]
     fn host_file_errors_keep_their_codes() {
         for (error, code) in [
@@ -2124,9 +1960,6 @@ mod tests {
         assert!(!super::host_absolute("src/a.rs"));
     }
 
-    /// Only the device and the paths: no root ⇒ relative paths aren't sent
-    /// (one of them would fail the engine's whole batch); none to ask ⇒ the
-    /// engine isn't asked.
     #[test]
     fn metadata_without_a_root_asks_only_whole_paths() {
         let fake = Fake::of(|_, _| Ok(json!({ "entries": [{ "kind": "file" }] })));
@@ -2145,10 +1978,6 @@ mod tests {
         assert!(block_on(super::metadata_entries(&call, None, None, Some("/w"), &[])).unwrap().is_empty());
     }
 
-    /// A name search for links (L5): the index asked about with each name
-    /// searched with the engine's cap, ignored files left out, routed to the
-    /// device; files and folders kept, a symlink dropped, a failed search
-    /// nothing.
     #[test]
     fn a_name_search_asks_the_index_and_each_name() {
         let fake = Fake::of(|method, params| match method {
@@ -2193,9 +2022,6 @@ mod tests {
         assert_eq!(calls.iter().skip(1).map(|(_, p)| p["query"].as_str().unwrap()).collect::<Vec<_>>(), ["a.rs", "bad.rs", "c.rs"]);
     }
 
-    /// An index still building is the whole answer, given at once: the
-    /// searches (which would wait for the scan, two seconds each) are not
-    /// waited for, and what they might have said isn't used.
     #[test]
     fn a_building_index_answers_without_waiting_for_the_searches() {
         let call = |method: &str, _params: Json| -> super::EngineCall {
@@ -2208,7 +2034,6 @@ mod tests {
         let names = vec!["a.rs".to_string(), "b.rs".to_string()];
         let out = block_on(super::search_entries(&call, Some(&workspace()), &names));
         assert_eq!(out, super::Searched { building: true, hits: vec![vec![], vec![]] });
-        // Answered meanwhile or not, building wins.
         let quick = |method: &str, _params: Json| -> super::EngineCall {
             if method == "WarmWorkspaceSearch" {
                 Box::pin(std::future::ready(Ok(json!({ "state": "building" }))))
@@ -2220,8 +2045,6 @@ mod tests {
         assert_eq!(out, super::Searched { building: true, hits: vec![vec![], vec![]] });
     }
 
-    /// An engine that doesn't know the index's call is taken as ready; no
-    /// workspace, nothing searched; a ready index says so.
     #[test]
     fn a_name_search_without_a_warm_call_or_a_workspace() {
         let old = Fake::of(|method, _| match method {
@@ -2239,8 +2062,6 @@ mod tests {
         assert_eq!((out.building, out.hits), (false, vec![vec![], vec![]]));
     }
 
-    /// `files.metadata`'s list as Luau reads it: `false` in an array for
-    /// nothing, `kind` "dir", `size`/`mime` only where there are some.
     #[test]
     fn metadata_value_is_the_scripts_list() {
         use super::{HostMeta, metadata_value};
@@ -2263,9 +2084,6 @@ mod tests {
         );
     }
 
-    /// `files.read_host`'s file: `absolute` is the engine's canonical path
-    /// (the `~/…` asked is only a fallback), `readonly` is the reason, and a
-    /// directory (`notRegularFile`) has no text.
     #[test]
     fn a_host_file_reply_is_the_scripts_file() {
         use super::file_value;
@@ -2282,15 +2100,11 @@ mod tests {
         assert_eq!(file_value(&bare, false, None).field("absolute").unwrap_or(&Value::Nil), &Value::Nil, "a workspace read has none");
     }
 
-    /// Opening a whole path: a network path is refused before the disk is
-    /// asked, a relative or missing one is an error, another device's is
-    /// never this Mac's; a real one opens by its canonical name.
     #[test]
     fn showing_a_whole_path_refuses_what_isnt_this_macs_own_file() {
         use super::show_path;
         let dir = std::env::temp_dir().join(format!("zgx-show-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        // (A temp dir may itself be a link, as macOS's /var is.)
         let dir = std::fs::canonicalize(&dir).unwrap();
         let file = dir.join("a.txt");
         std::fs::write(&file, "x").unwrap();
@@ -2306,7 +2120,6 @@ mod tests {
         assert!(show_path(false, true, None, &name).unwrap_err().contains("another device"));
         assert!(show_path(false, false, Some("/w"), "a.rs").unwrap_err().contains("another device"));
         assert_eq!(show_path(true, true, None, &name).unwrap(), std::fs::canonicalize(&file).unwrap());
-        // Relative, without `absolute`: inside the root, and needs one.
         assert_eq!(show_path(true, false, Some(&dir.to_string_lossy()), "a.txt").unwrap(), file);
         assert!(show_path(true, false, None, "a.txt").is_err());
         std::fs::remove_dir_all(&dir).ok();

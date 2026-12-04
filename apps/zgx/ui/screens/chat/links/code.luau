@@ -1,52 +1,19 @@
--- Inline code that may be a path (`code_links`): a reply's
--- inline codes are asked of the host in one batch, and only those it finds
--- are drawn as links (`self.state`, a file that isn't there, stay code).
---
---   Code.links(ctx, texts) -> promise   `:after(ok, fail)`: `ok({ [text] =
---       Resolution })` for each of `texts` (a `not_link` for what the host
---       says is no path, as it detects first: source "code"), from the
---       cache at once when all are known, else after the frame's one
---       `links.resolve` for what the cache doesn't know. `fail(message)`
---       when the host can't ("offline") for any of them: the words stay
---       code.
---
--- The words of every call in one frame with one context (the text blocks of
--- a reply, built together, each asking for its own) go in the same batch
--- (a reply of text, tools, text is one `links.resolve`; one carries at most
--- 64 candidates, so more words than that go in more calls), and each caller
--- gets its own words' answers. A call that fails doesn't take the answers
--- of the others with it: a caller whose words all came back gets them, one
--- whose words only partly did gets those, one with none gets `fail`.
---
--- What it resolves is the cache's, by the same key as a click on the code
--- (open.luau, source "code"), so a click on code found here asks nothing.
---
--- Words the host couldn't judge yet (`pending`: the folder's index is being
--- built) are asked once more after RETRY_MS, before the batch answers; one
--- still pending stays code (it is never kept: cache.luau), until the
--- folder's frames change (the epoch: ds/markdown asks its code again) or its
--- paragraph is built again (scrolled back to).
 
 local Cache = require("@app/screens/chat/links/cache")
 local api = require("@app/screens/chat/links/api")
 
 local M = {}
 
--- The most candidates one `links.resolve` takes.
 local BATCH = 64
--- How long before a word the host couldn't judge yet is asked again.
 local RETRY_MS = 400
 
 type Waiter = {
-	-- Each of its words by what is asked (its trimmed text).
 	mine: { [string]: string },
 	answers: { [string]: api.Resolution },
 	ok: (any) -> (),
 	fail: ((message: string) -> ())?,
 }
 
--- The frame's words for one context: `results` by trimmed text, `false` for
--- one whose call failed.
 type Batch = {
 	ctx: any,
 	key: string,
@@ -64,7 +31,6 @@ local function trimmed(text: string): string
 	return string.match(text, "^%s*(.-)%s*$") or text
 end
 
--- A promise already kept.
 local function kept(answers: { [string]: api.Resolution }): any
 	return {
 		after = function(_self: any, ok: (any) -> (), _fail: any)
@@ -92,9 +58,6 @@ local function deliver(batch: Batch, w: Waiter)
 	w.ok(w.answers)
 end
 
--- One `links.resolve` of `raws` (each source "code"): `done()` once all
--- are in `batch.results`. The ones still pending after the first ask are
--- asked again once, after RETRY_MS.
 local function call(batch: Batch, raws: { string }, retry: boolean, done: () -> ())
 	local candidates: { api.Candidate } = {}
 	for i, raw in raws do
@@ -152,7 +115,6 @@ local function send(batch: Batch)
 end
 
 local function batch_of(ctx: any): Batch
-	-- (The commands above a reply too: its words are asked with them.)
 	local key = `{ctx.owner}\0{ctx.device or ""}\0{ctx.root or ""}\0{ctx.base_dir or ""}\0{ctx.doc}\0{ctx.agent_key or ""}`
 	local batch = open[key]
 	if batch then
@@ -160,7 +122,6 @@ local function batch_of(ctx: any): Batch
 	end
 	local made: Batch = { ctx = ctx, key = key, raws = {}, has = {}, waiters = {}, results = {}, message = "", done = false }
 	open[key] = made
-	-- (After the frame's other asks have joined it.)
 	ui.after(0, function()
 		send(made)
 	end)
@@ -169,8 +130,6 @@ end
 
 function M.links(ctx: any, texts: { string }): any
 	local answers: { [string]: api.Resolution } = {}
-	-- Each distinct word once: those the cache doesn't know, by their
-	-- trimmed text (the cache's key).
 	local mine: { [string]: string } = {}
 	for _, text in texts do
 		local raw = trimmed(text)

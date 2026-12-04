@@ -1,15 +1,3 @@
--- Download, for a file on another device (screens/files/download): in a
--- link's menu (a file of the chat's folder and one outside it, not a
--- folder, nothing for a chat on this Mac) and in the header of the read-only
--- tab of an outside file; the file read through the host (`files.read`,
--- `files.read_host`) and written where the save dialog says, as the file held
--- it (CRLF and BOM put back); what isn't text (a picture, a binary file, a text
--- too big for the host to read as one) is read as its bytes and written byte
--- for byte, up to 10 MiB; one beyond that, one in an encoding Zeron can't read,
--- one on a device from before the bytes call or one that can't be reached says
--- so and writes nothing.
--- Menus on ui/chat_fixture.luau (`download_turn`), the tab on
--- ui/panel_fixture.luau.
 
 local function until_(app: any, done: () -> boolean)
 	for _ = 1, 40 do
@@ -20,7 +8,6 @@ local function until_(app: any, done: () -> boolean)
 	end
 end
 
--- The menu rows drawn now (a closed menu's are listed `hidden`).
 local function rows(app: any): { string }
 	local out = {}
 	local text = app:tree()
@@ -70,14 +57,12 @@ local function calls(app: any): string
 	return app:state("calls") or ""
 end
 
--- A chat on `device` ("box": another; none: this Mac) with the turn of links.
 local function setup(device: string?): any
 	local app = mount("chat_fixture.luau")
 	app:resize(900, 700)
 	app:command("go_s2")
 	app:frames(30)
 	app:command("set_links")
-	-- (The session on its device first: the turn gives it its folder after.)
 	if device then
 		app:command(`session_on_{device}`)
 		app:frames(10)
@@ -87,8 +72,6 @@ local function setup(device: string?): any
 	return app
 end
 
--- Saves what Download writes to `name` of the app's own folder, picks the
--- entry, and gives back what was written (nil when nothing was).
 local function download(app: any, link: string, name: string): string?
 	app:save_to(name)
 	menu(app, `role:link "{link}"`)
@@ -97,7 +80,6 @@ local function download(app: any, link: string, name: string): string?
 		local ok, text = pcall(function(): string
 			return app:read_file(name)
 		end)
-		-- (An empty file is one being written.)
 		if ok and text ~= "" then
 			return text
 		end
@@ -114,7 +96,6 @@ test("a file on another device: Open, Download, Copy path; no Reveal in Finder",
 	expect(shows(app, "Copy path")).to_be(true)
 	expect(shows(app, "Reveal in Finder")).to_be(false)
 	shut(app)
-	-- Outside the chat's folder: the same.
 	menu(app, 'role:link "log"')
 	expect(shows(app, "Open")).to_be(true)
 	expect(shows(app, "Download…")).to_be(true)
@@ -169,8 +150,6 @@ test("Download writes the file as it was: CRLF line endings and a BOM put back",
 	expect(app:error()).to_be(nil)
 end)
 
--- What a download wrote, read back as bytes: `\u{...}` isn't how a string of
--- bytes that aren't UTF-8 goes through, so compared by each byte's number.
 local function byte_list(text: string?): string
 	local out = {}
 	for i = 1, #(text or "") do
@@ -181,11 +160,9 @@ end
 
 test("Download of a picture and of a binary file writes their bytes as they are", function()
 	local app = setup("box")
-	-- A file of the folder, read by its path from the folder's root.
 	expect(byte_list(download(app, "picture", "logo.png"))).to_be("0,80,75,3,4,13,10,26,10,195,169,0,1")
 	expect(calls(app)).to_contain("read:box:assets/logo.png")
 	expect(calls(app)).to_contain("read_bytes:box:/work/atlas:assets/logo.png:data")
-	-- One outside it, by its whole path.
 	expect(byte_list(download(app, "blob", "blob.bin"))).to_be("0,1,2,3,127,0,13,10,226,130,172,0")
 	expect(calls(app)).to_contain("read_bytes:box:/work/atlas:/var/log/blob.bin:data")
 	expect(app:wait('"Saved blob.bin"', { timeout_ms = 3000 })).to_be(true)
@@ -250,7 +227,6 @@ end)
 
 test("Download with the save dialog cancelled writes nothing and says nothing", function()
 	local app = setup("box")
-	-- (No `save_to`: the dialog is dismissed.)
 	menu(app, 'role:link "text"')
 	pick(app, "Download…")
 	app:frames(20)
@@ -260,8 +236,6 @@ test("Download with the save dialog cancelled writes nothing and says nothing", 
 	expect(app:error()).to_be(nil)
 end)
 
--- The read-only tab of a file outside the folder (ui/panel_fixture.luau over
--- ui/files_stub.luau's `read_host`: /tmp/outside/…), opened as a link does.
 local function open_tab(path: string, device: string?): any
 	local app = mount("panel_fixture.luau")
 	app:resize(900, 640)
@@ -281,7 +255,6 @@ test("the tab of a file on another device has Download: it saves the text that s
 	local app = open_tab("/tmp/outside/other.log", "mac-2")
 	expect(app:wait('role:textbox "other.log"', { timeout_ms = 15000 })).to_be(true)
 	expect(app:wait('#host-file-bar >> role:button "Download"', { timeout_ms = 3000 })).to_be(true)
-	-- (Nothing to open or reveal there.)
 	expect(bar_has(app, "Open in Default App")).to_be(false)
 	expect(bar_has(app, "Reveal in Finder")).to_be(false)
 	app:save_to("other.log")
@@ -313,15 +286,12 @@ test("the tab of one too big, a folder or one that's gone has no Download", func
 		local app = open_tab(path, "mac-2")
 		local name = string.match(path, "[^/]+$")
 		expect(app:wait("#host-file-bar", { timeout_ms = 15000 })).to_be(true)
-		-- (Read, and settled: its state shows before the check.)
 		expect(app:wait(`~"{name}"`, { timeout_ms = 15000 })).to_be(true)
 		app:frames(20)
 		expect(bar_has(app, "Download")).to_be(false)
 	end
 end)
 
--- Clicks Download in the tab of `path` on another device and reads what was
--- written to `name` (nil when nothing was).
 local function tab_download(path: string, name: string): (any, string?)
 	local app = open_tab(path, "mac-2")
 	expect(app:wait('#host-file-bar >> role:button "Download"', { timeout_ms = 15000 })).to_be(true)
@@ -343,7 +313,6 @@ end
 test("the tab of a picture or a binary file on another device has Download: it saves the bytes as they are", function()
 	local app, text = tab_download("/tmp/outside/shot.png", "shot.png")
 	expect(byte_list(text)).to_be("0,80,75,3,4,13,10,26,10,195,169,0,1")
-	-- (The picture kept here, not the device asked again.)
 	expect(app:state("test_files_calls")).to_contain("read_cached:assets/favicons/zgx.png")
 	expect(app:state("test_files_calls")).never.to_contain(":data")
 	local other, blob = tab_download("/tmp/outside/blob.bin", "blob.bin")
@@ -381,14 +350,12 @@ test("the tab of a file over the host's 8 MiB that isn't a picture downloads as 
 end)
 
 test("the tab's Download of bytes that can't be read says why and writes nothing", function()
-	-- (The tab showed: the file's gone by the time Download asks.)
 	local app = open_tab("/tmp/outside/odd.png", "mac-2")
 	expect(app:wait('"odd.png isn\'t text"', { timeout_ms = 15000 })).to_be(true)
 	expect(app:wait('#host-file-bar >> role:button "Download"', { timeout_ms = 3000 })).to_be(true)
 	app:frames(10)
 	app:save_to("odd.png")
 	app:click('#host-file-bar >> role:button "Download"')
-	-- (Its whole bytes asked for, and nothing to save.)
 	for _ = 1, 40 do
 		if string.find(app:state("test_files_calls") or "", ":data", 1, true) then
 			break

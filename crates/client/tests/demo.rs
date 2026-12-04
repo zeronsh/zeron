@@ -710,8 +710,6 @@ fn delegation_lists_its_children_as_subagents_and_answers_them_in_their_own_chat
     assert!(session.composer().live.can_interrupt);
 }
 
-/// What the demo host's disk holds, from the phone: a transcript's file
-/// links read where they are, in the chat's root or beyond it.
 mod files {
     use super::*;
     use zeron_client::{FileError, FileRead, PathKind, PathMeta};
@@ -736,15 +734,12 @@ mod files {
     #[test]
     fn a_file_in_the_chats_root_reads_by_relative_or_absolute_path() {
         let (client, _dir) = demo(fast());
-        // chat-veil works in /Users/dev/zeron.
         let relative = text(read(&client, "chat-veil", MARKDOWN_RS, false));
         assert!(relative.starts_with("//! Markdown to display rows.\n"), "{relative}");
         assert!(relative.contains("pub fn classify"));
-        // `./`, and the layout's flag for an absolute path (always `outside`).
         assert_eq!(text(read(&client, "chat-veil", &format!("./{MARKDOWN_RS}"), false)), relative);
         let absolute = format!("/Users/dev/zeron/{MARKDOWN_RS}");
         assert_eq!(text(read(&client, "chat-veil", &absolute, true)), relative);
-        // A projectless chat works in the host's home.
         assert_eq!(
             text(read(&client, "chat-home", "notes/todo.md", false)),
             "# Todo\n\n- [ ] ship the viewer\n- [x] read files from the phone\n"
@@ -754,21 +749,16 @@ mod files {
     #[test]
     fn a_live_symlink_in_the_root_reads_as_its_target() {
         let (client, _dir) = demo(fast());
-        // `CLAUDE.md` -> `README.md`: the workspace read refuses a link, the
-        // host's read resolves it — by relative path and by absolute path.
         let readme = text(read(&client, "chat-veil", "README.md", false));
         assert_eq!(text(read(&client, "chat-veil", "CLAUDE.md", false)), readme);
         assert_eq!(text(read(&client, "chat-veil", "./CLAUDE.md", false)), readme);
         assert_eq!(text(read(&client, "chat-veil", "/Users/dev/zeron/CLAUDE.md", true)), readme);
-        // A link to a folder on the way to the file.
         let lib = text(read(&client, "chat-veil", "crates/mobile/src/lib.rs", false));
         assert_eq!(text(read(&client, "chat-veil", "mobile/src/lib.rs", false)), lib);
         assert_eq!(text(read(&client, "chat-veil", "/Users/dev/zeron/mobile/src/lib.rs", true)), lib);
-        // The link to a folder is a folder; a link to nothing is not a file.
         assert_eq!(read(&client, "chat-veil", "mobile", false), Err(FileError::NotAFile));
         assert_eq!(read(&client, "chat-veil", "docs/latest", false), Err(FileError::NotAFile));
         assert_eq!(read(&client, "chat-veil", "/Users/dev/zeron/docs/latest", true), Err(FileError::NotAFile));
-        // Metadata says what the read finds.
         let found = meta(&client, "chat-veil", &["CLAUDE.md", "mobile/src/lib.rs", "mobile", "docs/latest"]).unwrap();
         assert_eq!(found[0].as_ref().map(|m| m.kind), Some(PathKind::File));
         assert_eq!(found[0].as_ref().and_then(|m| m.size), Some(readme.len() as u64));
@@ -782,10 +772,8 @@ mod files {
         let (client, _dir) = demo(fast());
         let todo = text(read(&client, "chat-veil", "/Users/dev/notes/todo.md", true));
         assert!(todo.starts_with("# Todo"));
-        // The three ways a reply points at the same file outside the folder.
         assert_eq!(text(read(&client, "chat-veil", "~/notes/todo.md", true)), todo);
         assert_eq!(text(read(&client, "chat-veil", "../notes/todo.md", true)), todo);
-        // A sibling checkout whose name starts like the root's is outside it.
         assert!(text(read(&client, "chat-veil", "/Users/dev/zeron-ios/README.md", true)).contains("Zeron iOS"));
         assert!(text(read(&client, "chat-veil", "/tmp/build.log", true)).contains("E0308"));
     }
@@ -794,33 +782,25 @@ mod files {
     fn what_cannot_be_shown_says_why() {
         let (client, _dir) = demo(fast());
         let missing = |chat, path, outside| read(&client, chat, path, outside);
-        // Gone, in the root and beyond it.
         assert_eq!(missing("chat-veil", "src/nope.rs", false), Err(FileError::NotFound));
         assert_eq!(missing("chat-veil", "/tmp/nope.log", true), Err(FileError::NotFound));
         assert_eq!(missing("chat-veil", "../../../nope", true), Err(FileError::NotFound));
-        // A binary has no text.
         for (path, outside) in [("assets/logo.png", false), ("/Users/dev/zeron/assets/logo.png", true)] {
             let png = missing("chat-veil", path, outside).unwrap();
             assert!(png.binary && png.text.is_none() && !png.truncated, "{path}");
         }
-        // Over the host's preview ceiling — through ReadWorkspaceFile's reply,
-        // and (from another checkout) through ReadHostFile's error.
         assert_eq!(missing("chat-veil", "target/debug/zeron", false), Err(FileError::TooLarge));
         assert_eq!(
             missing("chat-ios-scroll", "/Users/dev/zeron/target/debug/zeron", true),
             Err(FileError::TooLarge)
         );
-        // Folders and a dangling link are not files, on either path.
         assert_eq!(missing("chat-veil", "crates/mobile", false), Err(FileError::NotAFile));
         assert_eq!(missing("chat-veil", "/tmp", true), Err(FileError::NotAFile));
         assert_eq!(missing("chat-veil", "docs/latest", false), Err(FileError::NotAFile));
-        // Zeron's own state and network shares are never served.
         assert_eq!(missing("chat-veil", "~/.zeron/cloud/credentials.json", true), Err(FileError::Blocked));
         assert_eq!(missing("chat-veil", "//server/share/a.txt", true), Err(FileError::NetworkPath));
-        // A chat whose computer is away can't read; one that isn't a chat can't either.
         assert_eq!(missing("chat-blog", "draft.md", false), Err(FileError::Offline));
         assert!(matches!(missing("no-such-chat", "a.rs", false), Err(FileError::Other(_))));
-        // `..` out of the root is a host read of the parent, not a root read.
         assert_eq!(missing("chat-veil", "../x", false), Err(FileError::NotFound));
         assert!(text(read(&client, "chat-veil", "../zeron-ios/README.md", false)).contains("Zeron iOS"));
     }
@@ -837,7 +817,6 @@ mod files {
     #[test]
     fn a_picture_comes_as_bytes_and_a_binary_that_is_none_says_so() {
         let (client, _dir) = demo(fast());
-        // The same picture however it is written.
         let shot = bytes(&client, "chat-veil", "assets/screenshot.png", false).unwrap();
         for (path, outside) in [
             ("/Users/dev/zeron/assets/screenshot.png", true),
@@ -847,7 +826,6 @@ mod files {
         ] {
             let same = bytes(&client, "chat-veil", path, outside);
             if path.starts_with("~/..") {
-                // `~/..` leaves the home folder: no such path.
                 assert!(matches!(same, Err(FileError::Other(_))), "{path}");
             } else {
                 assert_eq!(same.as_ref(), Ok(&shot), "{path}");
@@ -856,13 +834,11 @@ mod files {
         assert_eq!((shot.name.as_str(), shot.mime.as_str()), ("screenshot.png", "image/png"));
         assert!(shot.is_image());
         assert_eq!(shot.size, shot.bytes.len() as u64);
-        // A real PNG: signature, IHDR of 96 × 64, and IEND.
         assert_eq!(&shot.bytes[..8], b"\x89PNG\r\n\x1a\n");
         assert_eq!(&shot.bytes[12..16], b"IHDR");
         assert_eq!(u32::from_be_bytes(shot.bytes[16..20].try_into().unwrap()), 96);
         assert_eq!(u32::from_be_bytes(shot.bytes[20..24].try_into().unwrap()), 64);
         assert_eq!(&shot.bytes[shot.bytes.len() - 8..shot.bytes.len() - 4], b"IEND");
-        // Its metadata and its text read agree it is a file with no text.
         let found = meta(&client, "chat-veil", &["assets/screenshot.png"]).unwrap();
         assert_eq!(
             found,
@@ -870,12 +846,10 @@ mod files {
         );
         assert!(read(&client, "chat-veil", "assets/screenshot.png", false).unwrap().binary);
 
-        // `logo.png` is bytes, but no picture.
         let logo = bytes(&client, "chat-veil", "assets/logo.png", false).unwrap();
         assert_eq!(logo.bytes, vec![0; 4096]);
         assert_eq!(logo.mime, "application/octet-stream");
         assert!(!logo.is_image());
-        // Text is its bytes too, with its name's type; through a link as well.
         let readme = bytes(&client, "chat-veil", "README.md", false).unwrap();
         assert_eq!((readme.mime.as_str(), readme.name.as_str()), ("text/markdown", "README.md"));
         assert!(readme.bytes.starts_with(b"# Zeron"));
@@ -890,16 +864,12 @@ mod files {
         let refused = |chat, path, outside| bytes(&client, chat, path, outside).unwrap_err();
         assert_eq!(refused("chat-veil", "assets/nope.png", false), FileError::NotFound);
         assert_eq!(refused("chat-veil", "/tmp/nope.png", true), FileError::NotFound);
-        // Over the host's ceiling (here the 12 MiB binary).
         assert_eq!(refused("chat-veil", "target/debug/zeron", false), FileError::TooLarge);
-        // Folders, and a link that leads nowhere, are not files.
         assert_eq!(refused("chat-veil", "crates/mobile", false), FileError::NotAFile);
         assert_eq!(refused("chat-veil", "/tmp", true), FileError::NotAFile);
         assert_eq!(refused("chat-veil", "docs/latest", false), FileError::NotAFile);
-        // Zeron's own state and network shares are never served.
         assert_eq!(refused("chat-veil", "~/.zeron/cloud/credentials.json", true), FileError::Blocked);
         assert_eq!(refused("chat-veil", "//server/share/a.png", true), FileError::NetworkPath);
-        // Away, or no such chat.
         assert_eq!(refused("chat-blog", "draft.md", false), FileError::Offline);
         assert!(matches!(refused("no-such-chat", "a.png", false), FileError::Other(_)));
     }
@@ -913,15 +883,15 @@ mod files {
             &client,
             "chat-veil",
             &[
-                "README.md",                           // relative to the root
-                "nope.rs",                             // missing
-                "crates/mobile",                       // a folder
-                "/tmp/build.log",                      // absolute, elsewhere
-                "~/.zeron/cloud/credentials.json",     // Zeron's own: hidden
-                "../notes/todo.md",                    // from the root's parent
-                "docs/latest",                         // a dangling link is no file
-                "//server/share/x",                    // a network share
-                "/Users/dev/zeron/assets/logo.png",    // absolute, inside
+                "README.md",
+                "nope.rs",
+                "crates/mobile",
+                "/tmp/build.log",
+                "~/.zeron/cloud/credentials.json",
+                "../notes/todo.md",
+                "docs/latest",
+                "//server/share/x",
+                "/Users/dev/zeron/assets/logo.png",
                 "~/notes/todo.md",
             ],
         )
@@ -949,7 +919,6 @@ mod files {
     fn metadata_handles_any_number_of_paths_and_none() {
         let (client, _dir) = demo(fast());
         assert_eq!(meta(&client, "chat-veil", &[]).unwrap(), []);
-        // The host takes 64 at a time; the client batches and keeps the order.
         let mut paths: Vec<String> = (0..150).map(|i| format!("missing/{i}.rs")).collect();
         paths[0] = "README.md".into();
         paths[70] = "Cargo.toml".into();
@@ -959,16 +928,11 @@ mod files {
         assert_eq!(found.len(), 150);
         let present: Vec<usize> = found.iter().enumerate().filter(|(_, m)| m.is_some()).map(|(i, _)| i).collect();
         assert_eq!(present, [0, 70, 149]);
-        // A chat whose computer is away can't be asked; one that isn't a chat can't either.
         assert_eq!(meta(&client, "chat-blog", &["a.rs"]), Err(FileError::Offline));
         assert!(matches!(meta(&client, "no-such-chat", &["a.rs"]), Err(FileError::Other(_))));
     }
 }
 
-/// Where a reply's files really are, asked of the demo host: the desktop's
-/// resolver (L0–L6) from the phone — the cases that need more than
-/// the path as written (agent `cd`, a name alone, a name in two places, an
-/// index still being built, a home folder).
 mod links {
     use super::*;
     use zeron_client::FileError;
@@ -993,7 +957,6 @@ mod links {
         zeron_client::runtime::shared().block_on(client.resolve_links(chat, &candidates, &cmds))
     }
 
-    /// One candidate's answer.
     fn one(client: &Client, chat: &str, cmds: &[&str], text: &str, source: Source) -> Resolution {
         let mut answers = ask(client, chat, cmds, &[("x", text, source)]).unwrap();
         assert_eq!(answers.len(), 1);
@@ -1013,7 +976,6 @@ mod links {
             assert_eq!(r.path.as_deref(), Some("crates/mobile/src/lib.rs"));
             assert_eq!((r.how, r.line), (Some(How::Literal), Some(7)));
         }
-        // Written whole, but inside the root.
         let r = one(&client, "chat-veil", &[], "/Users/dev/zeron/README.md", Source::Href);
         assert_eq!((r.kind, r.path.as_deref()), (Kind::WorkspaceFile, Some("README.md")));
     }
@@ -1021,7 +983,6 @@ mod links {
     #[test]
     fn a_bare_path_is_looked_for_where_the_agent_went() {
         let (client, _dir) = demo(fast());
-        // `src/lib.rs` is not at the root; the agent `cd`'d into crates/mobile.
         let cmds = ["cargo build", "cd crates/mobile && cargo test"];
         for source in [Source::Href, Source::Code] {
             let r = one(&client, "chat-veil", &cmds, "src/lib.rs", source);
@@ -1029,7 +990,6 @@ mod links {
             assert_eq!(r.path.as_deref(), Some("crates/mobile/src/lib.rs"));
             assert_eq!(r.how, Some(How::AgentDir));
         }
-        // It takes the folder before a search, which would have found two.
         let none = one(&client, "chat-veil", &[], "src/lib.rs", Source::Href);
         assert_eq!(none.kind, Kind::Ambiguous);
     }
@@ -1045,27 +1005,21 @@ mod links {
         );
         assert_eq!(r.line, Some(3), "the position is the link's, whichever is chosen");
         assert!(!r.pending);
-        // A name only one file has: found by search, taken for the person.
         let r = one(&client, "chat-veil", &[], "markdown.rs:12", Source::Code);
         assert_eq!(r.kind, Kind::WorkspaceFile);
         assert_eq!(r.path.as_deref(), Some("crates/mobile/src/layout/markdown.rs"));
         assert_eq!((r.how, r.line), (Some(How::Search), Some(12)));
-        // The index leaves out what is ignored: `target/debug/zeron` isn't a place.
         assert_eq!(one(&client, "chat-veil", &[], "zeron", Source::Href).kind, Kind::Missing);
-        // A name nowhere.
         let r = one(&client, "chat-veil", &[], "nope.rs", Source::Href);
         assert_eq!((r.kind, r.pending), (Kind::Missing, false));
-        // A tool row's path is exact: never searched for.
         assert_eq!(one(&client, "chat-veil", &[], "markdown.rs", Source::Tool).kind, Kind::Missing);
     }
 
     #[test]
     fn an_index_still_being_built_is_pending_not_missing() {
         let (client, _dir) = demo(fast());
-        // chat-ios-scroll works in /Users/dev/zeron-ios, which never finishes its scan.
         let r = one(&client, "chat-ios-scroll", &[], "lib.rs", Source::Href);
         assert_eq!((r.kind, r.pending), (Kind::Missing, true));
-        // What the filesystem knows needs no index.
         let r = one(&client, "chat-ios-scroll", &[], "README.md", Source::Href);
         assert_eq!((r.kind, r.path.as_deref(), r.pending), (Kind::WorkspaceFile, Some("README.md"), false));
     }
@@ -1073,8 +1027,6 @@ mod links {
     #[test]
     fn a_home_folder_is_never_searched() {
         let (client, _dir) = demo(fast());
-        // chat-home has no folder of its own: it works in the home folder, where
-        // `todo.md` (in notes/) is — a search would find it.
         let r = one(&client, "chat-home", &[], "todo.md", Source::Href);
         assert_eq!((r.kind, r.pending), (Kind::Missing, false));
         let r = one(&client, "chat-home", &[], "notes/todo.md", Source::Href);
@@ -1123,10 +1075,8 @@ mod links {
     fn the_whole_call_fails_as_a_file_read_does() {
         let (client, _dir) = demo(fast());
         let c = [("x", "a.rs", Source::Href)];
-        // The chat's computer is away; the chat isn't one.
         assert_eq!(ask(&client, "chat-blog", &[], &c).unwrap_err(), FileError::Offline);
         assert!(matches!(ask(&client, "no-such-chat", &[], &c), Err(FileError::Other(_))));
-        // More than a reply's worth.
         let many: Vec<(String, &str, Source)> =
             (0..65).map(|i| (format!("c{i}"), "README.md", Source::Href)).collect();
         let many: Vec<(&str, &str, Source)> = many.iter().map(|(i, t, s)| (i.as_str(), *t, *s)).collect();

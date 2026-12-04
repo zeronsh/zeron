@@ -1,86 +1,3 @@
--- One transcript's links, as a view hands them to ds/markdown and ds/activity:
--- `for_view(ctx)` returns the callbacks, all optional for a
--- reader of them (a plugin's VM without them keeps the old behaviour).
---
---   Links.for_view(ctx, opts?) -> {
---     owner,                      the chat that owns the words (ds/markdown's
---                                 `ctx.owner`): a string, for a `ctx` that is
---                                 one Ctx; nil for a function (its owner can
---                                 change: ask `owner_of()`)
---     owner_of(),                 the owner now
---     web_owner(),                the chat whose panel a web link opens in (a
---                                 transcript's `link_owner`; ds/markdown's
---                                 `owner`): the owner, or the chat a lane
---                                 is a tab of
---     open(target, mods?, source?), a click: resolved and opened (open.luau);
---                                 `source`: "href" (the default), "code" or "tool"
---     open_path(target, mods?),   the same for a tool row's path (ds/activity;
---                                 the exact path, no lookup)
---     link_menu(target),          a link's context menu (screens/chat/link_menu
---                                 by Open.menu): its entries, or a
---                                 `Links.Later` while the host says what
---                                 the link names
---     path_menu(target),          the same for a tool row's path (ds/activity),
---                                 resolved as `open_path` does (source "tool")
---     link_chip(target),          a file, a skill or a chat drawn as a chip
---                                 (screens/chat/link_chips)
---     open_code(target, mods?),   the same for an inline code the host found
---                                 to be a path (source "code": the cache
---                                 `code_links` filled)
---     code_menu(target)           its context menu, as `link_menu` (source "code")
---     code_tip(target)            its tooltip, as `link_tip`
---     code_links(texts),          a promise of `{ [text] = Resolution }`
---                                 for a reply's inline codes, one
---                                 `links.resolve` for what the cache doesn't
---                                 know (code.luau); nil without a chat
---     code_epoch(),               a word that changes when the owner's folder
---                                 does (read as a state): what `code_links`
---                                 said may then be asked again
---     code,                       `code_links`, `code_epoch`, `open_code` and
---                                 `code_menu` as one table (`links`, `epoch`,
---                                 `open`, `menu`: ds/markdown's `code`)
---     busy(),                     the target a click is waiting for past 300
---                                 ms, "" when none (a view marks its cursor
---                                 busy by it; read as a state)
---     link_tip(target, label?),   a promise of a link's tooltip text
---                                 (Open.tip; its first line is what the link
---                                 names, a second a quieter word on how it
---                                 was found), nil for none. A web link's:
---                                 its host (bold), its address, and where
---                                 localhost goes for its chat; `label`: the
---                                 words it is written with
---     path_tip(target),           the same for a tool row's path (ds/activity)
---     of_reply(id),               this view for one reply: its context with
---                                 the commands the agent ran above it
---                                 (`agent_cmds`, links/agent), so a path it
---                                 wrote short is looked for where the agent
---                                 had moved to; ds/transcript's `link_reply`.
---                                 Without `opts.messages`, the view itself
---   }
---
--- `link_tip` (and `code_tip`) is not drawn yet: a span of ds/markdown has
--- no tooltip or hover event in the pinned zgx, so nothing calls it for a
--- Markdown link until zgx has them; ds/activity's rows (`path_tip`) are
--- nodes and can show it.
---
--- `opts.messages`: the chat's transcript as the page has it (a function, read
--- when a reply's commands are asked for), for `of_reply`.
---
--- `ctx`: a Ctx (context.luau) or a function giving one, read at each use
--- (a page that follows the session on show: its Ctx is built again only
--- when what it holds changes, so it is one table meanwhile). `opts.session`:
--- the session record the old menu and chips read (`harness`, …); without
--- it, one made of the Ctx. `opts.before(ctx, target)`: called as a click
--- (or a menu's Open) begins, before anything is looked up (a lane brings its
--- chat on show: links/lane).
---
---   Links.for_view(function()
---     return Context.build(store.session:peek())
---   end, { session = function() return store.session:peek() end })
---
--- Modules beside it: context (what links resolve against), open (a click),
--- cache (what they resolved to), api (the host calls), lane (a side chat's,
--- a subagent's or a split pane's: whose they are).
 
 local Links = require("@ds/links")
 local Context = require("@app/screens/chat/links/context")
@@ -96,7 +13,6 @@ local M = {}
 M.context = Context
 M.open = Open
 
--- What ds/markdown draws inline code as links by (its `code`).
 export type CodeView = {
 	links: (texts: { string }) -> any,
 	epoch: () -> string,
@@ -185,14 +101,11 @@ function M.for_view(ctx: Context.Ctx | () -> Context.Ctx?, opts: ViewOptions?): 
 	end
 	local function code_epoch(): string
 		local c = current()
-		-- (Which chat's folder, on which device, and its frames.)
 		return if c then `{c.owner}|{c.device or ""}|{c.root or ""}|{Cache.epoch(c)}` else ""
 	end
 	local code_menu = LinkMenu(open_code, session, current, "code")
 	local messages = if opts then opts.messages else nil
 	local view: View
-	-- This view for one reply: its Ctx is this one's with the commands above
-	-- the reply (the same table while neither changes).
 	local function of_reply(reply: string): View
 		if not messages then
 			return view

@@ -1,32 +1,18 @@
-//! Line positions at the end of a file target: `:12`, `:12:5`,
-//! `:12-20`, `#L12`, `#L12C5`, `#L12-L20`. A line 0 or a backwards range makes
-//! the whole target not a link (`Split::Invalid`); anything else after `#`
-//! (a heading anchor) or a non-numeric `:` tail stays in the path.
-//!
-//! Ported from `apps/zgx/ui/screens/chat/file_links.luau` `fragment`/`suffix`.
 
-/// Where in a file a target points.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Position {
     pub line: u32,
     pub column: Option<u32>,
-    /// A range's last line (`path:10-12`, `#L10-L12`); never equal to `line`.
     pub end_line: Option<u32>,
 }
 
-/// The result of splitting a position off a target.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Split {
-    /// No position; the path is the whole input.
     Plain(String),
-    /// The path plus where in it.
     At(String, Position),
-    /// Line 0 or a backwards range: not a link at all.
     Invalid,
 }
 
-/// Split `#…` fragment and `:line` suffix positions off `target`. The
-/// fragment wins when both are present (as in the Luau original).
 pub fn split(target: &str) -> Split {
     let (path, pos) = match fragment(target) {
         Frag::Invalid => return Split::Invalid,
@@ -53,7 +39,6 @@ fn digits(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
 }
 
-/// `12` or `12C5` (zeros included — the caller rejects them).
 fn line_column(s: &str) -> Option<(u32, Option<u32>)> {
     if let Some((l, c)) = s.split_once('C') {
         if digits(l) && digits(c) {
@@ -67,9 +52,6 @@ fn line_column(s: &str) -> Option<(u32, Option<u32>)> {
     None
 }
 
-/// A `#…` fragment: the path before it and its line. `Plain` also covers
-/// fragments that are not positions (`#heading` — dropped from the path — and
-/// `#` with a `/`, which stays part of the path).
 fn fragment(target: &str) -> Frag {
     let Some((path, frag)) = target.rsplit_once('#') else {
         return Frag::Plain(target.to_string());
@@ -109,7 +91,6 @@ fn fragment(target: &str) -> Frag {
     Frag::At(path.to_string(), Position { line, column, end_line })
 }
 
-/// A `:12`, `:12:5` or `:12-20` suffix, as `fragment`.
 fn suffix(target: &str) -> Frag {
     let Some(idx) = target.rfind(':') else {
         return Frag::Plain(target.to_string());
@@ -120,7 +101,6 @@ fn suffix(target: &str) -> Frag {
         if !digits(a) || !digits(b) {
             return Frag::Plain(target.to_string());
         }
-        // Overflow past u32: no position, not an invalid link.
         let (Some(start), Some(finish)) = (a.parse::<u32>().ok(), b.parse::<u32>().ok()) else {
             return Frag::Plain(target.to_string());
         };
@@ -139,7 +119,6 @@ fn suffix(target: &str) -> Frag {
         if n == 0 {
             return Frag::Invalid;
         }
-        // `<path>:<line>:<column>`.
         if let Some(idx2) = before.rfind(':') {
             let mid = &before[idx2 + 1..];
             if digits(mid) {
@@ -187,7 +166,6 @@ mod tests {
 
     #[test]
     fn overflowing_numbers_are_not_positions() {
-        // `digits` passes but the value does not fit u32: no position, no panic.
         assert_eq!(split("a.rs:99999999999"), Split::Plain("a.rs:99999999999".into()));
         assert_eq!(split("a.rs:5:99999999999"), Split::Plain("a.rs:5:99999999999".into()));
         assert_eq!(split("a.rs:1-99999999999"), Split::Plain("a.rs:1-99999999999".into()));
@@ -204,17 +182,12 @@ mod tests {
 
     #[test]
     fn non_positions_stay_or_drop() {
-        // A heading anchor is dropped from the path, no position.
         assert_eq!(split("a.rs#heading"), Split::Plain("a.rs".into()));
         assert_eq!(split("a.rs#"), Split::Plain("a.rs".into()));
-        // A `#` fragment with a `/` is part of the path.
         assert_eq!(split("a.rs#/x"), Split::Plain("a.rs#/x".into()));
-        // A non-numeric `:` tail is part of the path.
         assert_eq!(split("a.rs:abc"), Split::Plain("a.rs:abc".into()));
         assert_eq!(split("a.rs:1x-2"), Split::Plain("a.rs:1x-2".into()));
-        // No position at all.
         assert_eq!(split("src/a.rs"), Split::Plain("src/a.rs".into()));
-        // The fragment wins over a suffix.
         assert_eq!(split("a.rs:7#L12"), Split::At("a.rs".into(), pos(12, None, None)));
     }
 }

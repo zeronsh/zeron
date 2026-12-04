@@ -27,7 +27,6 @@ export type File = {
 	readonly: string?,
 	truncated: boolean?,
 	here: boolean?,
-	-- `read_host`'s: the file's whole path on its device.
 	absolute: string?,
 }
 
@@ -59,8 +58,6 @@ function M.read(target: Target, path: string): any
 	return ui.call("files.read", { target = target, path = path })
 end
 
--- A file by its whole path on the target's device, whatever folder it's in
--- (`target.device`; the chat and folder don't matter). Read-only.
 function M.read_host(target: Target, path: string): any
 	return ui.call("files.read_host", { target = target, path = path })
 end
@@ -94,14 +91,10 @@ function M.create(target: Target, path: string, dir: boolean, checkout: string):
 	return ui.call("files.create", { target = target, path = path, dir = dir, checkout = checkout })
 end
 
--- A file's bytes on its device (src/files.rs `files.read_bytes`): a picture
--- as `src`, a file I want whole (`data`) as `base64`.
 function M.read_bytes(target: Target, path: string, data: boolean?): any
 	return ui.call("files.read_bytes", { target = target, path = path, data = data })
 end
 
--- A picture kept here by `read_bytes` (its `src`), whole: `{ base64 }`; an error
--- when it's gone from the cache.
 function M.read_cached(src: string): any
 	return ui.call("files.read_cached", { src = src })
 end

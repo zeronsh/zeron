@@ -14,11 +14,8 @@ export type Props = {
 	now: (() -> Now?)?,
 	id: string?,
 	open: ((target: string, mods: any?) -> ())?,
-	-- The chat whose panel its web links belong to (ds/markdown's `owner`).
 	owner: (string | () -> string?)?,
 	link_menu: ((target: string) -> Markdown.LinkMenu?)?,
-	-- What a link is drawn as (ds/markdown's `link_chip`): a chat linked is a
-	-- chip with its title now.
 	link_chip: ((target: string) -> Markdown.LinkChip?)?,
 	pictures: ReplyPicture.Pictures?,
 	find: any?,

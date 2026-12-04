@@ -133,8 +133,6 @@ struct Slot {
     receive_credit: AtomicUsize,
 }
 struct Inner {
-    /// Unique per mux in this process, increasing: lets a caller tell one
-    /// connection's death from the next's.
     id: u64,
     slots: Mutex<HashMap<u32, Arc<Slot>>>,
     outgoing: mpsc::Sender<Frame>,
@@ -188,7 +186,6 @@ impl Mux {
             slot.cancel.cancel();
         }
     }
-    /// This connection's process-unique, increasing id.
     pub fn id(&self) -> u64 {
         self.0.id
     }

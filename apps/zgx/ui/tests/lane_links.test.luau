@@ -1,11 +1,3 @@
--- What a lane's transcript links and its tool rows name opens as its owner's
--- (screens/chat/links/lane): a side chat's links are resolved against where
--- it works. It has no panel of its own (the page can't be on a side chat), so
--- they open in the panel it is a tab of: as the panel's own paths when that
--- reads the same folder, as read-only file tabs by their whole path when it
--- reads another. A subagent's are its parent's. On ui/lanes_fixture.luau,
--- whose parent `chat-1` works in /proj and whose side chat `side-a` in
--- /proj/.zeron/worktrees/feature.
 
 local function calls(app: any): string
 	return tostring(app:state("calls") or "")
@@ -26,12 +18,9 @@ test("a side chat in another folder is resolved where it works, opened read-only
 	local app = open_side()
 	app:click('.side-chat-tab >> role:link "dot"')
 	app:frames(10)
-	-- (As the lane's chat: its folder, which is not the panel's.)
 	expect(app:state("resolve_ctx")).to_be("side-a|-|/proj/.zeron/worktrees/feature|/proj/.zeron/worktrees/feature|chat")
 	expect(calls(app)).to_contain("open_host_file:chat-1:/proj/.zeron/worktrees/feature/src/a.rs:@3")
-	-- (Not the parent's own `src/a.rs`, which is another file.)
 	expect(calls(app)).never.to_contain("open_file:")
-	-- (Nothing moved: the panel it is a tab of is the one on show.)
 	expect(calls(app)).never.to_contain("open:")
 	expect(app:state("route_session")).to_be("chat-1")
 	expect(app:error()).to_be(nil)
@@ -41,7 +30,6 @@ test("a web link in a side chat opens the browser tab of the panel it is a tab o
 	local app = open_side()
 	app:click('.side-chat-tab >> role:link "docs"')
 	app:frames(10)
-	-- (The side chat has no panel: the one it is a tab of, chat-1's.)
 	expect(calls(app)).to_contain("panel_for:chat-1:https://example.com/a.rs")
 	expect(calls(app)).never.to_contain("panel_for:side-a")
 	expect(app:state("route_session")).to_be("chat-1")
@@ -54,11 +42,9 @@ test("a side chat's reply is resolved with the commands its own agent ran above 
 	app:frames(30)
 	app:click('.side-chat-tab >> role:link "moved"')
 	app:frames(10)
-	-- (The lane's own transcript's, not the page's.)
 	expect(calls(app)).to_contain("cmds:cd lib && make")
 	expect(calls(app)).to_contain("resolve:href:src/moved.rs:5")
 	expect(calls(app)).to_contain("open_host_file:chat-1:/proj/.zeron/worktrees/feature/lib/src/moved.rs:@5")
-	-- (A reply with no command above it: none.)
 	app:click('.side-chat-tab >> role:link "dot"')
 	app:frames(10)
 	expect(calls(app)).to_contain("cmds:,resolve:href:./a.rs")
@@ -88,7 +74,6 @@ test("a side chat in the parent's folder opens as the panel's own path", functio
 	local app = mount("lanes_fixture.luau")
 	app:resize(1200, 900)
 	app:frames(30)
-	-- (The parent in the side chat's own worktree: one folder.)
 	app:command("parent_in_worktree")
 	app:frames(10)
 	app:click('#session-lanes >> role:button "Open side chat Looking at the tests"')
@@ -97,7 +82,6 @@ test("a side chat in the parent's folder opens as the panel's own path", functio
 	app:frames(30)
 	app:click('.side-chat-tab >> role:link "dot"')
 	app:frames(10)
-	-- (Resolved as the side chat's, opened as the panel's own path.)
 	expect(app:state("resolve_ctx")).to_be("side-a|-|/proj/.zeron/worktrees/feature|/proj/.zeron/worktrees/feature|chat")
 	expect(calls(app)).to_contain("open_file:chat-1:src/a.rs@3")
 	expect(calls(app)).never.to_contain("open_host_file")
@@ -171,7 +155,6 @@ test("a split pane's links are its own chat's, its own panel brought on show fir
 	expect(calls(app)).to_contain("open_file:chat-2:src/a.rs@3")
 	expect(calls(app)).never.to_contain("open_host_file")
 	expect(app:state("route_session")).to_be("chat-2")
-	-- A chat's link doesn't bring the pane on show (it opens that chat).
 	app:command("go_chat_1")
 	app:frames(10)
 	expect(app:state("route_session")).to_be("chat-1")
@@ -189,13 +172,11 @@ test("a subagent spawned in a side chat's tab belongs to that side chat, not the
 	app:click('.side-chat-tab >> role:button "Open subagent inner scan"')
 	app:frames(30)
 	expect(app:has(".subagent-tab")).to_be(true)
-	-- (Its tab is the second one opened.)
 	app:command("lane_slot_2")
 	app:command("lane_links")
 	app:frames(30)
 	app:click('.subagent-tab >> role:link "dot"')
 	app:frames(10)
-	-- Resolved as the side chat's (its folder), read-only in the panel it is in.
 	expect(app:state("resolve_ctx")).to_be("side-a|-|/proj/.zeron/worktrees/feature|/proj/.zeron/worktrees/feature|chat")
 	expect(calls(app)).to_contain("open_host_file:chat-1:/proj/.zeron/worktrees/feature/src/a.rs:@3")
 	expect(calls(app)).never.to_contain("open_file:")
@@ -235,7 +216,6 @@ test("a subagent of the chat on show shows its tools' pictures as it did", funct
 	expect(app:error()).to_be(nil)
 end)
 
--- The window's one menu host: its rows drawn now (a closed menu's are `hidden`).
 local function menu_rows(app: any): { string }
 	local out = {}
 	local text = app:tree()
@@ -274,7 +254,6 @@ test("a tool row's file in a lane has the file menu, resolved once for menu, too
 	until_(app, function(): boolean
 		return #menu_rows(app) > 0
 	end)
-	-- (A file of the lane's folder, which is this Mac's.)
 	expect(shows(app, "Open")).to_be(true)
 	expect(shows(app, "Copy path")).to_be(true)
 	app:click('role:menuitem "Open"')
@@ -282,9 +261,7 @@ test("a tool row's file in a lane has the file menu, resolved once for menu, too
 		return #menu_rows(app) == 0
 	end)
 	app:frames(5)
-	-- (Open in the menu is the click's: the panel the lane is a tab of.)
 	expect(calls(app)).to_contain("open_host_file:chat-1:/proj/.zeron/worktrees/feature/src/lexer.rs:")
-	-- (The pointer resting on it asks the tooltip, from the same answer.)
 	app:hover('.side-chat-tab >> "lexer.rs"')
 	app:frames(40)
 	app:click('.side-chat-tab >> "lexer.rs"')

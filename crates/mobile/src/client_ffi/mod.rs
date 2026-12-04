@@ -487,11 +487,6 @@ impl CoreClient {
         self.client.warm_direct(&chat_id);
     }
 
-    /// Rewrite a reply's `localhost:<port>` link to the preview
-    /// service of the device hosting `chat_id`: the target the in-app preview
-    /// webview loads, proxied by this phone's CONNECT listener. The error
-    /// says why it cannot open (no such service / device offline / no direct
-    /// path or proxy).
     pub fn preview_target(
         &self,
         chat_id: String,
@@ -503,10 +498,6 @@ impl CoreClient {
             .map_err(Into::into)
     }
 
-    /// Direct-path preview failures counted on this phone: a P2P connection
-    /// that could not be made, or a link that died under open streams or
-    /// tunnels (counted once per dead link, not once per stream) — input to the
-    /// relay/TURN decision. On-device only; nothing is sent anywhere.
     pub fn preview_network_failures(&self) -> u64 {
         self.client.preview_network_failures()
     }

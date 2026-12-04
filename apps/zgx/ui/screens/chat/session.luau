@@ -9,7 +9,6 @@ local TurnGlue = require("@app/screens/chat/turn_glue")
 local shared = require("@app/screens/chat/shared")
 local prefs = require("@app/screens/settings/prefs")
 local ReplyImages = require("@app/screens/chat/reply_images")
--- What its links open (screens/chat/links): one view for the page.
 local Links = require("@app/screens/chat/links")
 local Find = require("@app/screens/chat/find")
 
@@ -77,10 +76,6 @@ end
 
 local function Session(id: Id?): Node
 	local which = resolve(id :: any)
-	-- What a reply links or a prompt mentions, opened where it is (a file in
-	-- the session's panel, a chat, the web: screens/chat/links/open). Its
-	-- context is the page's session (`which()`, its folder and device from the
-	-- session on show once that is it), built again only when it changes.
 	local links = Links.for_view(function(): any
 		local id = which()
 		local s = store.session:peek()
@@ -89,7 +84,6 @@ local function Session(id: Id?): Node
 		session = function(): any
 			return store.session:peek()
 		end,
-		-- (A reply's links know the commands the agent ran above it.)
 		messages = function(): { any }
 			return store.messages:peek()
 		end,
@@ -270,15 +264,12 @@ local function Session(id: Id?): Node
 							end
 						end,
 						open_link = links.open,
-						-- A tool row's file (ds/activity): its exact path, its menu.
 						open_path = links.open_path,
 						path_menu = links.path_menu,
 						path_tip = links.path_tip,
 						link_owner = links.web_owner,
 						link_chip = links.link_chip,
 						link_menu = links.link_menu,
-						-- A reply's inline code that is a path, a link once found, and the
-						-- busy cursor of a link waiting for the host.
 						link_code = links.code,
 						link_busy = links.busy,
 						link_reply = links.of_reply,

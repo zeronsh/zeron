@@ -121,11 +121,6 @@ return function(): Node
 	runs["shell.previous_session"] = function()
 		step(-1)
 	end
-	-- A web link in a chat (ds/markdown's): the panel's browser tab of the
-	-- chat that owns the link (`owner`: a lane's or a split pane's own, else
-	-- the session showing, or the plugin page showing: its own panel), with
-	-- browser. (ds/markdown hands the owner on from the page's.)
-	-- browser panel" or a click with ⌥ held; `in_app`: where its Open goes.)
 	Links.panel = function(url: string, owner: string?): boolean
 		local panel: any = boundary.load("@app/screens/panel")
 		local session = owner or route.session:peek()
@@ -150,9 +145,6 @@ return function(): Node
 		end
 		return (Links.panel :: (string, string?) -> boolean)(url, owner)
 	end
-	-- A link to localhost is its chat's machine's, not this one's: it goes
-	-- through its dev server's preview (screens/chat/links/loopback), by
-	-- every road a link opens.
 	Loopback.install()
 	local function panel_call(name: string): () -> ()
 		return function()

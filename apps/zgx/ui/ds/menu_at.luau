@@ -6,9 +6,6 @@ export type Entry = ContextMenu.Entry
 
 local hosts: { (x: number, y: number) -> boolean } = {}
 local pending: { Entry } = {}
--- Which opening is the latest (each `show` that opens one counts), and
--- whether the host's menu is open now: for a menu shown for what isn't
--- known yet, replaced by its entries only while it is still the one open.
 local opened = 0
 local showing = ui.state("menu_at_open", false)
 
@@ -36,10 +33,6 @@ function M.show(e: PointerEvent, entries: { Entry }?): { Node }?
 	return rows(entries)
 end
 
--- Where the pointer last was over what tracks it (`MenuAt.track` as a
--- paragraph's `on_pointer_move`), in the window's points: a click isn't
--- told where it was, and a menu a click opens (a link that asks which of
--- several it means) belongs there.
 local pointer_x: number? = nil
 local pointer_y: number? = nil
 
@@ -47,8 +40,6 @@ function M.track(e: PointerEvent)
 	pointer_x, pointer_y = e.x, e.y
 end
 
--- Opens `entries` where the pointer last was (the window's middle if it
--- never was over anything that tracks it: a link followed from the keys).
 function M.show_at_pointer(entries: { Entry }?): { Node }?
 	local x, y = pointer_x, pointer_y
 	if x == nil or y == nil then
@@ -58,7 +49,6 @@ function M.show_at_pointer(entries: { Entry }?): { Node }?
 	return M.show({ x = x :: number, y = y :: number, local_x = 0, local_y = 0 } :: any, entries)
 end
 
--- The latest opening's number, and whether the host's menu shows now.
 function M.serial(): number
 	return opened
 end

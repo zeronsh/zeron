@@ -1,8 +1,3 @@
--- What a reply names opens where it is: a path written as code opens the
--- file in the chat's panel (code that isn't a path stays code), another
--- chat's own link (`zeron://open/chat/…`, bare or as a link) opens that
--- chat, and a tool's file row opens the file it read or edited. On
--- ui/chat_fixture.luau (`nav_turn`), in a chat whose folder is /work/atlas.
 
 local ChatLinks = require("../screens/chat/chat_links")
 
@@ -16,8 +11,6 @@ test("a chat's link names its chat, a mention too; nothing else does", function(
 	expect(ChatLinks.id_of("src/chat.rs")).to_be(nil)
 end)
 
--- (The turn is over: what a reply's inline code is asked about only then,
--- tests/inline_code_links.)
 local function open(app: any)
 	app:resize(900, 760)
 	app:command("go_s2")
@@ -34,7 +27,6 @@ test("a path in code that is a file opens it at its line; other code isn't a lin
 	app:click('#transcript >> role:link "src/parse.rs:12"')
 	app:frames(5)
 	expect(app:state("calls")).to_contain("open_file:s2:src/parse.rs")
-	-- (A name nothing in the folder has stays code, as `self.state` does.)
 	expect(app:has('#transcript >> role:link "Cargo.toml"')).to_be(false)
 	expect(app:has('#transcript >> role:link "self.state"')).to_be(false)
 	expect(app:has('#transcript >> role:link "1.2/3.4"')).to_be(false)
@@ -45,8 +37,6 @@ test("another chat's link, bare or as a link, opens that chat", function()
 	local app = mount("chat_fixture.luau")
 	open(app)
 	expect(app:state("route_session")).to_be("s2")
-	-- (Each says the chat's title now, however it was written: the link's
-	-- own words, or none.)
 	expect(app:has('#transcript >> role:link "the long one"')).to_be(false)
 	app:click('#transcript >> role:link "Long chat"[2]')
 	app:frames(10)
@@ -73,7 +63,6 @@ test("a tool's file row opens the file it read or edited", function()
 	expect(app:error()).to_be(nil)
 end)
 
--- Frames until `ok()`, at most `n`: time moves with them.
 local function until_(app: any, n: number, ok: () -> boolean): boolean
 	for _ = 1, n do
 		if ok() then
@@ -91,7 +80,6 @@ test("a tool's row asks the host for its exact path, as a tool's", function()
 	app:frames(5)
 	expect(app:state("calls")).to_contain("source:tool:file:///work/atlas/src/lexer.rs")
 	expect(app:state("calls")).never.to_contain("source:href:file:///work/atlas/src/lexer.rs")
-	-- (A reply's inline code is code's, asked as the reply showed it.)
 	app:click('#transcript >> role:link "src/parse.rs:12"')
 	app:frames(5)
 	expect(app:state("calls")).to_contain("source:code:src/parse.rs:12")
@@ -106,7 +94,6 @@ test("a tool's row tooltip is the owner's once the pointer is on it, its path be
 	app:hover('#transcript >> "lexer.rs"')
 	expect(app:wait('"Here: file:///work/atlas/src/lexer.rs"', { timeout_ms = 5000 })).to_be(true)
 	expect(app:state("calls")).to_contain("tip:s2:file:///work/atlas/src/lexer.rs")
-	-- (A row not hovered has not been asked.)
 	expect(app:state("calls")).never.to_contain("tip:s2:docs/notes.md")
 	expect(app:error()).to_be(nil)
 end)
@@ -132,7 +119,6 @@ test("a tooltip's late answer for a row the pointer left is let go, the new row'
 	expect(until_(app, 120, function(): boolean
 		return string.find(app:state("calls") :: string, "tip:s2:docs/notes.md", 1, true) ~= nil
 	end)).to_be(true)
-	-- (The first row's answer arrives last, late.)
 	app:command("tip_release")
 	expect(app:wait('"Held: docs/notes.md"', { timeout_ms = 5000 })).to_be(true)
 	expect(app:has('"Held: file:///work/atlas/src/lexer.rs"')).to_be(false)
@@ -145,15 +131,12 @@ test("a tooltip is asked for once the pointer has rested, not as it passes", fun
 	open(app)
 	app:hover('#transcript >> "lexer.rs"')
 	app:hover('#transcript >> "notes.md"')
-	-- (Moved on at once: only where it rested is asked.)
 	app:frames(40)
 	expect(app:wait('"Here: docs/notes.md"', { timeout_ms = 5000 })).to_be(true)
 	expect(app:state("calls")).never.to_contain("tip:s2:file:///work/atlas/src/lexer.rs")
 	expect(app:error()).to_be(nil)
 end)
 
--- A reply's links are resolved by the host (stubbed in the fixture:
--- `RESOLVED`) and opened as what they came out as (screens/chat/links/open).
 local function links(app: any)
 	app:resize(900, 760)
 	app:command("go_s2")
@@ -171,11 +154,9 @@ test("a link is resolved with the owner's context, once, then opened where it is
 	links(app)
 	app:click('#transcript >> role:link "dot"')
 	app:frames(5)
-	-- (`./a.rs` resolved against the chat's root: the host's answer.)
 	expect(app:state("resolve_ctx")).to_be("s2|-|/work/atlas|/work/atlas|chat")
 	expect(calls(app)).to_contain("resolve:./a.rs")
 	expect(calls(app)).to_contain("open_file:s2:src/a.rs")
-	-- Clicked again: from the cache, no second lookup.
 	app:click('#transcript >> role:link "dot"')
 	app:frames(5)
 	local _, looked = string.gsub(calls(app), "resolve:%./a%.rs", "")
@@ -221,7 +202,6 @@ test("without the read-only tab, a file outside the folder says where it is", fu
 	expect(app:error()).to_be(nil)
 end)
 
--- (The test driver's click holds no key: the view's `open` is told them.)
 local function held(app: any, mod: string, target: string)
 	app:set_state("test_link_target", target)
 	app:set_state("test_link_mod", mod)
@@ -246,7 +226,6 @@ end)
 test("a chat's link goes to the host: its own workspace opens, another's says so", function()
 	local app = mount("chat_fixture.luau")
 	links(app)
-	-- (Its chip says the chat's title now: the link wrote `enc`.)
 	app:click('#transcript >> role:link "Long chat"')
 	app:frames(10)
 	expect(calls(app)).to_contain("open_chat:zeron-chat:%73%31")
@@ -326,14 +305,11 @@ test("a link waiting past 300 ms shows busy, and past 2 s gives up", function()
 	app:click('#transcript >> role:link "dot"')
 	app:frames(5)
 	expect(app:state("chat_links_busy")).to_be("")
-	-- Past 300 ms: the link it waits for is the busy one.
 	expect(until_(app, 120, function(): boolean
 		return app:state("chat_links_busy") == "./a.rs"
 	end)).to_be(true)
-	-- Past 2 s: given up, the busy mark gone, and said.
 	expect(app:wait('"Looking took too long"', { timeout_ms = 3000 })).to_be(true)
 	expect(app:state("chat_links_busy")).to_be("")
-	-- (Its answer coming late changes nothing.)
 	app:command("links_release")
 	app:frames(5)
 	expect(calls(app)).never.to_contain("open_file:")

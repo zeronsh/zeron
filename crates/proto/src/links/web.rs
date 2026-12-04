@@ -1,34 +1,17 @@
-//! Web link validation and classification: `validate` (no
-//! credentials, whitespace, `\`, control characters or bad `%XX`; a non-empty
-//! host when there is an authority), `loopback_port` (localhost, 127.0.0.1,
-//! `[::1]`, 0.0.0.0, `*.localhost`), `classify` (web / mail / editor-file /
-//! zeron-route / unknown). Pure, no I/O.
 
-/// `zeron://settings/…` or `zeron://notification/…` — the prefixes
-/// `apps/zgx/src/links.rs` routes inside the app, compared case-sensitively.
-/// `zeron://open/chat/…` is a chat link, anything else `zeron:` unknown.
 pub(crate) fn is_zeron_route(url: &str) -> bool {
     url.starts_with("zeron://settings/") || url.starts_with("zeron://notification/")
 }
 
-/// What a URL-shaped target is. `Chat` is not a variant:
-/// chat targets are classified by `chat::chat_id_of` before web ever runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WebClass {
-    /// `https?://`.
     Web,
-    /// `mailto:`.
     Mail,
-    /// `vscode|cursor|windsurf://file/<abs>` — the file pipeline with an
-    /// editor preference.
     EditorFile,
-    /// `zeron://…` / `zeron-chat:` — routed inside the app.
     ZeronRoute,
-    /// Any other scheme: not a usable link (menu only copies it).
     Unknown,
 }
 
-/// Classify a URL-shaped target by scheme (case-insensitive).
 pub fn classify(url: &str) -> WebClass {
     let Some(colon) = url.find(':') else {
         return WebClass::Unknown;
@@ -43,7 +26,6 @@ pub fn classify(url: &str) -> WebClass {
         || scheme.eq_ignore_ascii_case(b"cursor")
         || scheme.eq_ignore_ascii_case(b"windsurf")
     {
-        // `scheme://file/<abs>`: the authority is exactly `file`.
         let authority = rest
             .strip_prefix("//")
             .and_then(|r| r.split(['/', '?', '#']).next())
@@ -56,23 +38,17 @@ pub fn classify(url: &str) -> WebClass {
     }
 }
 
-/// Parity with the shipping app: reject credentials
-/// (`user:pass@`), whitespace, `\`, control characters and bad `%XX`; a
-/// `scheme://` URL needs a non-empty host. A target that fails is not a link
-/// at all — it must never fall through to the system opener.
 pub fn validate(url: &str) -> bool {
     if url.is_empty()
         || url.chars().any(|c| {
             c.is_whitespace()
                 || c.is_control()
                 || c == '\\'
-                // Cf bidi controls: a spoofed direction flip must never open.
                 || matches!(c, '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
         })
     {
         return false;
     }
-    // Every `%` needs two hex digits.
     let b = url.as_bytes();
     let mut i = 0;
     while i < b.len() {
@@ -88,7 +64,6 @@ pub fn validate(url: &str) -> bool {
             i += 1;
         }
     }
-    // A scheme: alpha then alnum/`+`/`-`/`.`, then `:`.
     let Some(colon) = url.find(':') else {
         return false;
     };
@@ -100,7 +75,6 @@ pub fn validate(url: &str) -> bool {
         return false;
     }
     let rest = &url[colon + 1..];
-    // `http`/`https` are URLs with an authority, `mailto:` needs a target.
     if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") {
         if !rest.starts_with("//") {
             return false;
@@ -108,8 +82,6 @@ pub fn validate(url: &str) -> bool {
     } else if scheme.eq_ignore_ascii_case("mailto") && rest.is_empty() {
         return false;
     }
-    // With an authority (`://`): no credentials, a non-empty host, a numeric
-    // port in range.
     if let Some(rest) = rest.strip_prefix("//") {
         let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
         if authority.is_empty() || authority.contains('@') {
@@ -119,7 +91,6 @@ pub fn validate(url: &str) -> bool {
         if host.is_empty() || host.contains('%') {
             return false;
         }
-        // A bracketed host must be real IPv6.
         if authority.starts_with('[') && host.parse::<std::net::Ipv6Addr>().is_err() {
             return false;
         }
@@ -135,9 +106,6 @@ pub fn validate(url: &str) -> bool {
     true
 }
 
-/// The port a loopback URL points at: `localhost`,
-/// `127.0.0.1`, `[::1]`, `0.0.0.0`, `*.localhost`. The explicit port, else the
-/// scheme default for `http`/`https`; `None` for non-loopback targets.
 pub fn loopback_port(url: &str) -> Option<u16> {
     let sep = url.find("://")?;
     let scheme = &url[..sep];
@@ -169,17 +137,12 @@ pub fn loopback_port(url: &str) -> Option<u16> {
     }
 }
 
-/// IPv4 loopback/unspecified: `127.0.0.0/8` in dotted digits only (so
-/// `127.evil.com` is not loopback), shorthand like `127.1` included; `0` and
-/// `0.0.0.0`.
 fn ipv4_loopback_or_unspecified(h: &str) -> bool {
     h == "0"
         || h == "0.0.0.0"
         || (h.starts_with("127.") && h[4..].bytes().all(|b| b.is_ascii_digit() || b == b'.'))
 }
 
-/// `(host, port)` of an authority, brackets of `[v6]` removed. Any userinfo
-/// is dropped first (`validate` rejects it anyway).
 fn split_host_port(authority: &str) -> (&str, Option<&str>) {
     let authority = authority.rsplit('@').next().unwrap_or(authority);
     if let Some(rest) = authority.strip_prefix('[')

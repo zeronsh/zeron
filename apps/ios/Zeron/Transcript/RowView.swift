@@ -65,7 +65,6 @@ final class RowView: UIView {
             e.accessibilityTraits = .link
             switch l.kind {
             case .chat: e.accessibilityLabel = "Open chat"
-            // A file draws as plain text; its path is what Copy path copies.
             case .file(let path, _, _, _):
                 e.accessibilityLabel = path
                 e.accessibilityTraits = .staticText

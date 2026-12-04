@@ -1,12 +1,8 @@
 import UIKit
 
-/// A picture inside the file viewer: fitted to the screen, pinch to zoom, drag
-/// to pan, double-tap to zoom in on a point (and again to fit). Light and dark
-/// are the viewer's own background; the picture keeps its pixels.
 final class ZoomableImageView: UIScrollView, UIScrollViewDelegate {
     private let imageView: UIImageView
     private let imageSize: CGSize
-    /// The size the last fit was computed for: a rotation fits again.
     private var fittedFor = CGSize.zero
     private var wasFitted = true
 
@@ -31,10 +27,8 @@ final class ZoomableImageView: UIScrollView, UIScrollViewDelegate {
 
     required init?(coder: NSCoder) { fatalError() }
 
-    /// The picture's own accessibility element.
     var picture: UIImageView { imageView }
 
-    /// The zoom that shows the whole picture.
     private var fitScale: CGFloat {
         guard imageSize.width > 0, imageSize.height > 0, bounds.width > 0, bounds.height > 0 else { return 1 }
         return min(bounds.width / imageSize.width, bounds.height / imageSize.height)
@@ -47,7 +41,6 @@ final class ZoomableImageView: UIScrollView, UIScrollViewDelegate {
             let stayFitted = fittedFor == .zero || wasFitted
             fittedFor = bounds.size
             minimumZoomScale = fit
-            // A small picture can still be looked at closely.
             maximumZoomScale = max(fit * 6, 4)
             if stayFitted {
                 zoomScale = fit
@@ -58,7 +51,6 @@ final class ZoomableImageView: UIScrollView, UIScrollViewDelegate {
         center()
     }
 
-    /// Keep a picture smaller than the screen in the middle of it.
     private func center() {
         let x = max(0, (bounds.width - contentSize.width) / 2)
         let y = max(0, (bounds.height - contentSize.height) / 2)

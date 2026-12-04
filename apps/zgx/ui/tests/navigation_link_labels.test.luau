@@ -1,8 +1,3 @@
--- What a link says of itself: its context menu by what it resolved to, a
--- chat's chip with the title the chat has now (and dim when it isn't
--- listed), a link's tooltip text, and what a copy of selected text puts on
--- the clipboard. On ui/chat_fixture.luau's `links_turn` (the host's answers
--- stubbed there: `RESOLVED`), in a chat whose folder is /work/atlas.
 
 local function setup(): any
 	local app = mount("chat_fixture.luau")
@@ -18,8 +13,6 @@ local function calls(app: any): string
 	return app:state("calls") :: string
 end
 
--- ── Menus ─────────────────────────────────────────────────────────────
--- (A closed menu's rows are listed `hidden`: what shows is what isn't.)
 local function rows(app: any): { string }
 	local out = {}
 	local text = app:tree()
@@ -84,7 +77,6 @@ test("a file in the folder: Open, Reveal in Finder, Copy path, Copy relative pat
 	for _, name in { "Open", "Reveal in Finder", "Copy path", "Copy relative path" } do
 		expect(shows(app, name)).to_be(true)
 	end
-	-- (Not there yet: Download is another device's, "Open in" needs a list of editors.)
 	expect(shows(app, "Download")).to_be(false)
 	expect(shows(app, "Open in")).to_be(false)
 	pick(app, "Copy path")
@@ -92,7 +84,6 @@ test("a file in the folder: Open, Reveal in Finder, Copy path, Copy relative pat
 	menu(app, link("dot"))
 	pick(app, "Copy relative path")
 	expect(app:clipboard()).to_be("src/a.rs")
-	-- A choice does what the click does.
 	menu(app, link("dot"))
 	pick(app, "Open")
 	expect(calls(app)).to_contain("open_file:s2:src/a.rs")
@@ -104,7 +95,6 @@ end)
 
 test("a link focused from the keys opens its menu with Shift+F10", function()
 	local app = setup()
-	-- Tab on to the first link of the reply.
 	local focused = false
 	for _ = 1, 40 do
 		app:key("Tab")
@@ -138,7 +128,6 @@ test("a file of a chat on another device: Open and Copy path, no Finder", functi
 	expect(shows(app, "Copy relative path")).to_be(false)
 	expect(shows(app, "Download")).to_be(false)
 	shut(app)
-	-- One outside the folder, there: read in the panel, no default app.
 	menu(app, link("home"))
 	expect(shows(app, "Open")).to_be(true)
 	expect(shows(app, "Open in default app")).to_be(false)
@@ -277,17 +266,14 @@ test("a device that can't be reached still has the words to copy", function()
 	expect(app:error()).to_be(nil)
 end)
 
--- ── Chat chips ────────────────────────────────────────────────────────
 test("a chat's chip says the title it has now, and follows its renaming", function()
 	local app = setup()
-	-- (`enc` wrote its own words; the chip says the chat's.)
 	expect(app:has(link("Long chat"))).to_be(true)
 	expect(app:has(link("enc"))).to_be(false)
 	app:command("rename_s1")
 	app:frames(10)
 	expect(app:has(link("Renamed chat"))).to_be(true)
 	expect(app:has(link("Long chat"))).to_be(false)
-	-- Still opens that chat.
 	app:click(link("Renamed chat"))
 	app:frames(10)
 	expect(app:state("route_session")).to_be("s1")
@@ -296,18 +282,14 @@ end)
 
 test("a chat that isn't listed keeps the words its link wrote, as a chip of its own", function()
 	local app = setup()
-	-- (`ghost` was never a chat; `other` is one of another workspace.)
 	expect(app:has(link("ghost"))).to_be(true)
 	app:command("drop_s1")
 	app:frames(10)
-	-- The chat gone from the list: its chip says what the link wrote of it
-	-- (`enc`), not a title it no longer has.
 	expect(app:has(link("Long chat"))).to_be(false)
 	expect(app:has(link("enc"))).to_be(true)
 	expect(app:error()).to_be(nil)
 end)
 
--- ── Tooltips ──────────────────────────────────────────────────────────
 local function tip(app: any, target: string, source: string?): string
 	app:set_state("tip_text", "")
 	app:set_state("test_tip_target", target)
@@ -334,9 +316,7 @@ test("a file outside the folder: its whole path and that it is outside; the rest
 	expect(tip(app, "~/notes.md")).to_be("/Users/me/notes.md\nOutside this chat's folder · opens in its default app")
 	expect(tip(app, "src/nope.rs")).to_be("Not found in atlas")
 	expect(tip(app, "lane_tab.luau")).to_be("2 files match · click to choose")
-	-- (Not a link: nothing to say.)
 	expect(tip(app, "#section")).to_be("-")
-	-- A tool row's path asks the same, as the exact path.
 	expect(tip(app, "file:///work/atlas/src/lexer.rs", "tool")).to_be("src/lexer.rs")
 	expect(app:error()).to_be(nil)
 end)
@@ -357,7 +337,6 @@ test("a chat's tooltip is its title now; one not listed says it isn't here", fun
 	app:frames(5)
 	expect(tip(app, "zeron-chat:s1")).to_be("Renamed chat")
 	expect(tip(app, "zeron-chat:ghost")).to_contain("isn't here any more")
-	-- (A chat's tooltip asks no host: the list says.)
 	expect(calls(app)).never.to_contain("resolve:zeron-chat:s1")
 	expect(app:error()).to_be(nil)
 end)
@@ -380,7 +359,6 @@ test("a device that can't be reached gives its tooltip no text, with the reason"
 	expect(app:error()).to_be(nil)
 end)
 
--- ── Copy ──────────────────────────────────────────────────────────────
 test("selected text with links copies the words the agent wrote, not what they resolve to", function()
 	local app = setup()
 	app:click(link("dot"))
@@ -388,12 +366,9 @@ test("selected text with links copies the words the agent wrote, not what they r
 	expect(app:command("select-all")).to_be_truthy()
 	expect(app:command("copy")).to_be_truthy()
 	local text = app:clipboard() :: string
-	-- The links' own words…
 	for _, written in { "dot", "up", "home", "box", "main", "gone", "dir", "amb" } do
 		expect(text).to_contain(written)
 	end
-	-- …and none of the paths they came to. (A chat's chip is the exception:
-	-- it says the chat's title now, and that is what is copied.)
 	for _, resolved in { "src/a.rs", "/work/b/c.rs", "/Users/me/notes.md", "crates/b/src", "ui/screens/chat/lane_tab.luau" } do
 		expect(text).never.to_contain(resolved)
 	end
@@ -401,7 +376,6 @@ test("selected text with links copies the words the agent wrote, not what they r
 	expect(app:error()).to_be(nil)
 end)
 
--- ── The tool row's menu ───────────────────────────────────────────────
 test("a tool row's path has the file menu: Reveal in Finder, Copy relative path", function()
 	local app = mount("chat_fixture.luau")
 	app:resize(900, 760)
@@ -428,7 +402,6 @@ test("a tool row's menu resolves its path as a tool's, once, with the same cache
 	app:frames(3)
 	local _, looked = string.gsub(calls(app), "resolve:file:///work/atlas/src/lexer%.rs", "")
 	expect(looked).to_be(1)
-	-- (The same path asked as a tool's tooltip: from the cache.)
 	expect(tip(app, "file:///work/atlas/src/lexer.rs", "tool")).to_be("src/lexer.rs")
 	local _, again = string.gsub(calls(app), "resolve:file:///work/atlas/src/lexer%.rs", "")
 	expect(again).to_be(1)
@@ -439,7 +412,6 @@ test("an answer that comes the moment the menu is asked for still replaces its '
 	local app = setup()
 	app:set_state("links_hold", true)
 	app:right_click(link("dot"))
-	-- (Before the menu has had a frame to open.)
 	app:command("links_release")
 	until_(app, function()
 		return shows(app, "Copy path")

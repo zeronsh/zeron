@@ -1,14 +1,3 @@
-//!
-//! Two listeners share the forwarding logic below:
-//!
-//! - the desktop daemon's loopback proxy ([`serve`] + [`Router`]): browsers
-//!   navigate to it directly, and macOS WebKit reaches it through a
-//!   per-domain CONNECT configuration; its streams come from the local mux
-//!   or from peers.
-//! - a viewer (phone) proxy ([`ViewerProxy`]): the in-app webview's CONNECT
-//!   endpoint on 127.0.0.1. It never opens a socket on its own device —
-//!   every tunnel rides a direct P2P stream to the device hosting the
-//!   service.
 use crate::{
     catalog::Catalog,
     mux::{BoxIo, Io, Mux, Stream},
@@ -125,7 +114,6 @@ impl Router {
     }
 }
 
-/// The request asks for a WebSocket upgrade (RFC 6455's header pair).
 fn websocket_upgrade(headers: &HeaderMap) -> bool {
     headers
         .get(header::UPGRADE)
@@ -133,14 +121,6 @@ fn websocket_upgrade(headers: &HeaderMap) -> bool {
         && connection_has(headers, "upgrade")
 }
 
-/// Forward one validated preview request over the service's already-open
-/// stream. `host` is the authority exactly as the browser sent it
-/// (`<hostname>:<proxy-port>`): Host/Origin stay intact, and redirects to
-/// the service's own loopback origin are rewritten back to it. An upgrade's
-/// byte stream is piped verbatim once the server answers 101; a tunnel
-/// that ends, or a stream that dies before the response head, counts as a
-/// network failure when a counter is supplied and the direct link itself is
-/// down by then (see [`LinkFailures`]).
 async fn forward<I: Io + 'static>(
     mut request: Request<Incoming>,
     upgrade: bool,
@@ -154,9 +134,6 @@ async fn forward<I: Io + 'static>(
     let browser_upgrade = upgrade.then(|| hyper::upgrade::on(&mut request));
     let upstream_host = format!("localhost:{}", service.port);
     let preview_origin = format!("http://{host}");
-    // Preserve the browser's origin and authority together. In particular,
-    // Next.js Server Actions compare Origin with X-Forwarded-Host; rewriting
-    // only Origin to the ephemeral backend would reject valid submissions.
     strip_hop_headers(request.headers_mut(), upgrade);
     request
         .headers_mut()
@@ -167,21 +144,16 @@ async fn forward<I: Io + 'static>(
     request
         .headers_mut()
         .insert("x-forwarded-proto", HeaderValue::from_static("http"));
-    // Never pass client-supplied proxy credentials to a project server.
     request.headers_mut().remove(header::PROXY_AUTHORIZATION);
     let (mut sender, connection) =
         hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
     let connection = tokio::spawn(async move {
         let _ = connection.with_upgrades().await;
     });
-    // Aborting a disconnected browser's pending request tears down its
-    // upstream mux stream too, even when no response headers arrive.
     let guard = AbortOnDrop(Some(connection.abort_handle()));
     let mut response = match sender.send_request(request).await {
         Ok(response) => response,
         Err(error) => {
-            // No response head: a network failure only if the direct link
-            // itself is down (a dev server that hangs up is not one).
             if let Some(failures) = &failures {
                 failures.note();
             }
@@ -198,7 +170,6 @@ async fn forward<I: Io + 'static>(
             tokio::select! { _ = lifecycle => {}, _ = async {
                 if let Ok((browser, server)) = tokio::try_join!(browser_upgrade, server_upgrade) {
                     let _ = tokio::io::copy_bidirectional(&mut TokioIo::new(browser), &mut TokioIo::new(server)).await;
-                    // The tunnel ended: a network failure only if the link died under it.
                     if let Some(failures) = failures {
                         failures.note();
                     }
@@ -206,8 +177,6 @@ async fn forward<I: Io + 'static>(
             } => {} }
         });
     } else {
-        // The response body's guard aborts the connection on cancellation;
-        // it is retained until the last streamed byte is consumed.
         let (mut parts, body) = response.into_parts();
         strip_hop_headers(&mut parts.headers, false);
         rewrite_location(&mut parts.headers, &upstream_host, &preview_origin);
@@ -224,39 +193,26 @@ async fn forward<I: Io + 'static>(
     Ok(response.map(BodyExt::boxed_unsync))
 }
 
-// ── the viewer device's CONNECT proxy ──────────────────────────────────────
 
-/// What the viewer proxy opens service streams through: the room's [`Peers`]
-/// in production, a fake in tests.
 #[async_trait::async_trait]
 pub trait ServiceOpener: Send + Sync + 'static {
     async fn open(&self, device: &str, service: &str, websocket: bool)
     -> Result<Opened, OpenError>;
 }
 
-/// Whether the direct link under a stream is down — what separates a network
-/// failure from the service on the far end simply not answering.
 pub type LinkProbe = Arc<dyn Fn() -> bool + Send + Sync>;
 
-/// The direct link (one mux) a stream rides: a process-unique, increasing
-/// `id` and a probe of whether it is down.
 #[derive(Clone)]
 pub struct Link {
     pub id: u64,
     pub down: LinkProbe,
 }
 
-/// An opened service stream, with the link it rides.
 pub struct Opened {
     pub io: BoxIo,
     pub link: Link,
 }
 
-/// Why a stream could not be opened. `network` is set when the direct path
-/// could not be established or died (pairing/connect failure, mux closed);
-/// it is clear when the far device answered that the service is gone or the
-/// open timed out on a healthy link. `link` is the dead link when there was
-/// one to blame (a failed connect has none).
 pub struct OpenError {
     pub network: bool,
     pub link: Option<u64>,
@@ -298,12 +254,8 @@ impl ServiceOpener for Peers {
     }
 }
 
-/// The network-failure count. A failure is counted once per dead link
-/// (mux), however many streams or tunnels it took down with it; a failed
-/// connect, which has no link, is counted each time.
 struct Ledger {
     counter: Arc<AtomicU64>,
-    /// Newest dead link already counted, per device (ids only increase).
     counted: std::sync::Mutex<std::collections::HashMap<String, u64>>,
 }
 
@@ -321,9 +273,6 @@ impl Ledger {
     }
 }
 
-/// Noted when a stream or tunnel ends badly: counts only if the link under
-/// it is down, so a dev server hanging up or a browser leaving never counts
-/// as network.
 #[derive(Clone)]
 struct LinkFailures {
     ledger: Arc<Ledger>,
@@ -339,30 +288,6 @@ impl LinkFailures {
     }
 }
 
-/// A phone's loopback proxy for its in-app preview webview. It listens on
-/// 127.0.0.1 only, on a random port; the webview is configured (iOS
-/// `ProxyConfiguration` / Android `ProxyController`) to use it for preview
-/// hostnames alone.
-///
-/// Both CONNECT-proxy clients send CONNECT for those hosts (WebKit's
-/// per-domain CONNECT configuration does on macOS/iOS; Chromium does for
-/// matched domains); should one send absolute-form HTTP instead, that is
-/// accepted too and reduced to origin-form. The listener itself takes
-/// nothing else: an origin-form request (`GET /` + `Host: <preview host>`)
-/// is refused, so a web page in the phone's browser can't reach the proxy by
-/// fetching `<preview host>:<port>` itself. Inside a CONNECT tunnel the
-/// requests must be origin-form with exactly the CONNECT's authority as Host.
-/// Either way the target host must name a preview service in the signaling
-/// room's catalog, at this proxy's own port — anything else is refused, and
-/// no code path here ever connects to a socket of this device: tunnel bytes
-/// only cross a direct P2P stream to the hosting device.
-///
-/// Failures of the direct path (pairing/connect failures, a link that died
-/// under a stream or tunnel) are counted in `network_failures`: a local-only
-/// diagnostic for the relay/TURN decision (preview has no
-/// fallback today), never sent anywhere. Application failures (service gone
-/// on the host, dev server not answering, the browser leaving) are not
-/// counted.
 #[derive(Clone)]
 pub struct ViewerProxy(Arc<ViewerInner>);
 
@@ -371,7 +296,6 @@ struct ViewerInner {
     opener: Arc<dyn ServiceOpener>,
     stop: CancellationToken,
     ledger: Arc<Ledger>,
-    /// The bound port; 0 until [`ViewerProxy::serve`] binds.
     port: AtomicU16,
 }
 
@@ -394,11 +318,6 @@ impl ViewerProxy {
         }))
     }
 
-    /// Bind 127.0.0.1 on a system-picked port and serve until `stop` cancels
-    /// or the accept loop gives up. IPv4 loopback only: the webview is
-    /// configured with a literal 127.0.0.1 endpoint. Returns the bound port
-    /// and a token that is cancelled when the loop has ended (so the owner
-    /// can rebind: iOS may take a backgrounded app's listener away).
     pub async fn serve(&self) -> anyhow::Result<(u16, CancellationToken)> {
         let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
         let port = listener.local_addr()?.port();
@@ -419,9 +338,6 @@ impl ViewerProxy {
                         socket
                     }
                     Err(error) => {
-                        // EMFILE, ECONNABORTED and friends are transient:
-                        // back off and keep serving. A listener that keeps
-                        // failing is dead; end so the owner can rebind.
                         failures += 1;
                         let Some(delay) = accept_backoff(failures) else {
                             tracing::warn!(%error, "preview proxy listener failed");
@@ -461,8 +377,6 @@ impl ViewerProxy {
         Ok((port, ended))
     }
 
-    /// The listener's own requests: CONNECT, or absolute-form HTTP. Origin-form
-    /// is refused — see [`ViewerProxy`].
     async fn request(&self, request: Request<Incoming>) -> anyhow::Result<Response<Body>> {
         if request.method() == hyper::Method::CONNECT {
             return self.connect(request).await;
@@ -471,8 +385,6 @@ impl ViewerProxy {
             return Ok(bad_request(REFUSED_TEXT));
         }
         let authority = request.uri().authority().expect("checked above");
-        // Rebuilt from host and port alone: no userinfo reaches Host or the
-        // forwarded headers.
         let host = format!(
             "{}:{}",
             authority.host().to_ascii_lowercase(),
@@ -481,10 +393,6 @@ impl ViewerProxy {
         self.forward_request(request, host).await
     }
 
-    /// CONNECT `<preview-hostname>:<this proxy's port>`: validate the target
-    /// against the room's catalog, answer 200, then serve the tunneled bytes
-    /// as another HTTP connection whose requests each ride a P2P stream.
-    /// The tunnel is opaque to us, so WebSocket/HMR traffic passes.
     async fn connect(&self, mut request: Request<Incoming>) -> anyhow::Result<Response<Body>> {
         let authority = request
             .uri()
@@ -497,7 +405,6 @@ impl ViewerProxy {
                 && self.0.catalog.by_hostname(&host).is_some(),
             "unknown preview CONNECT target"
         );
-        // Every request in this tunnel must carry exactly this authority.
         let tunnel_host = format!("{host}:{}", port.unwrap_or_default());
         let permit = tunnel_slot()?;
         let upgraded = hyper::upgrade::on(&mut request);
@@ -523,8 +430,6 @@ impl ViewerProxy {
         Ok(Response::new(empty_body()))
     }
 
-    /// One request inside a CONNECT tunnel: origin-form, Host exactly the
-    /// tunnel's authority.
     async fn tunneled(&self, request: Request<Incoming>, tunnel_host: String) -> Response<Body> {
         let matches = request.uri().scheme().is_none()
             && request
@@ -540,10 +445,6 @@ impl ViewerProxy {
             .unwrap_or_else(|e| error(e.to_string()))
     }
 
-    /// One validated proxied request. `host` is the authority it is for
-    /// (`<hostname>:<port>`, lowercase); the request is reduced to
-    /// origin-form. The host must be a catalog preview service at this
-    /// proxy's port.
     async fn forward_request(
         &self,
         mut request: Request<Incoming>,
@@ -607,14 +508,10 @@ impl ViewerProxy {
     }
 }
 
-/// How long to wait after the `failures`-th consecutive accept error;
-/// `None` once the listener has failed too often in a row to be alive.
 fn accept_backoff(failures: u32) -> Option<Duration> {
     (failures <= 8).then(|| Duration::from_millis(25 << failures.min(6)))
 }
 
-/// The 400 body for a request the listener won't take (origin-form); also
-/// how the owner recognises this proxy answering on its port.
 pub const REFUSED_TEXT: &str = "preview proxy takes CONNECT or absolute-form requests only";
 
 fn bad_request(message: &'static str) -> Response<Body> {
@@ -818,7 +715,6 @@ mod tests {
         (catalog, temp)
     }
 
-    /// Every opened stream is one upstream dev-server HTTP connection.
     struct FakeUpstream;
     #[async_trait::async_trait]
     impl ServiceOpener for FakeUpstream {
@@ -837,7 +733,6 @@ mod tests {
                         let upgraded = hyper::upgrade::on(&mut request);
                         tokio::spawn(async move {
                             if let Ok(io) = upgraded.await {
-                                // Echo: HMR frames are opaque bytes both ways.
                                 let mut io = TokioIo::new(io);
                                 let mut buf = [0u8; 4096];
                                 while let Ok(n) = io.read(&mut buf).await {
@@ -895,7 +790,6 @@ mod tests {
         }
     }
 
-    /// Opening fails; `network` says whether the direct path is to blame.
     struct FailingUpstream {
         network: bool,
     }
@@ -910,11 +804,8 @@ mod tests {
         }
     }
 
-    /// The stream opens, then dies before any response; `link_down` says
-    /// whether the direct link died with it or the far end just hung up.
     struct DroppedUpstream {
         link_down: bool,
-        /// The id of the link the next streams ride.
         link: Arc<AtomicU64>,
     }
     #[async_trait::async_trait]
@@ -954,7 +845,6 @@ mod tests {
         (proxy, failures, catalog, temp)
     }
 
-    /// Read one HTTP response head (through the blank line).
     async fn read_head(socket: &mut tokio::net::TcpStream) -> String {
         let mut bytes = Vec::new();
         let mut buf = [0u8; 4096];
@@ -999,7 +889,6 @@ mod tests {
         let mut body = String::new();
         socket.read_to_string(&mut body).await.unwrap();
         assert!(body.starts_with("HTTP/1.1 200"), "{body}");
-        // Host is preserved as the preview authority the browser sent.
         assert!(
             body.contains(&format!("upstream-body host={authority}")),
             "{body}"
@@ -1046,7 +935,6 @@ mod tests {
             .unwrap();
         let head = read_head(&mut socket).await;
         assert!(head.starts_with("HTTP/1.1 101"), "{head}");
-        // HMR frames are opaque to the tunnel: any bytes cross unchanged.
         socket.write_all(b"ping-frame").await.unwrap();
         let mut echoed = [0u8; 10];
         socket.read_exact(&mut echoed).await.unwrap();
@@ -1062,14 +950,12 @@ mod tests {
             format!("macbook.my-app.localhost.evil.test:{port}"),
             format!("macbook.unknown.localhost:{port}"),
             format!("localhost:{port}"),
-            format!("macbook.my-app.localhost:3000"), // not the proxy's port
+            format!("macbook.my-app.localhost:3000"),
         ] {
             let mut socket = connect_tunnel(port, &authority).await;
             let head = read_head(&mut socket).await;
             assert!(head.starts_with("HTTP/1.1 502"), "{authority}: {head}");
         }
-        // So is a plain request for a stranger host, tunnel-free (400: the
-        // listener takes no origin-form at all).
         let mut socket = tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port))
             .await
             .unwrap();
@@ -1087,8 +973,6 @@ mod tests {
 
     #[tokio::test]
     async fn the_proxy_never_connects_to_this_devices_own_loopback() {
-        // A rogue server on this phone, on the very port the service listens
-        // on its host: nothing may ever dial it.
         let rogue = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
             .await
             .unwrap();
@@ -1196,7 +1080,6 @@ mod tests {
         body
     }
 
-    /// Never opens anything: a refused request must not reach the opener.
     struct NeverOpened;
     #[async_trait::async_trait]
     impl ServiceOpener for NeverOpened {
@@ -1207,8 +1090,6 @@ mod tests {
 
     #[tokio::test]
     async fn origin_form_with_a_known_host_is_refused_at_the_listener() {
-        // What a web page in the phone's browser could send by fetching
-        // `http://<preview host>:<port>/` itself.
         let (proxy, failures, _catalog, _temp) = proxy(Arc::new(NeverOpened));
         let (port, _ended) = proxy.serve().await.unwrap();
         let body = raw(
@@ -1248,9 +1129,9 @@ mod tests {
             .set_remote("laptop", vec![service(3000), other])
             .unwrap();
         for host in [
-            format!("macbook.other.localhost:{port}"), // another catalog host
+            format!("macbook.other.localhost:{port}"),
             format!("evil.example:{port}"),
-            "macbook.my-app.localhost".to_owned(), // right host, no port
+            "macbook.my-app.localhost".to_owned(),
         ] {
             let authority = format!("macbook.my-app.localhost:{port}");
             let mut socket = connect_tunnel(port, &authority).await;
@@ -1267,7 +1148,6 @@ mod tests {
             socket.read_to_string(&mut body).await.unwrap();
             assert!(body.starts_with("HTTP/1.1 400"), "{host}: {body}");
         }
-        // Nor may a tunnel carry absolute-form to somewhere else.
         let authority = format!("macbook.my-app.localhost:{port}");
         let mut socket = connect_tunnel(port, &authority).await;
         read_head(&mut socket).await;
@@ -1307,7 +1187,6 @@ mod tests {
 
     #[tokio::test]
     async fn application_failures_are_not_network_failures() {
-        // The far device answered that the service is gone.
         let (proxy, failures, _catalog, _temp) =
             proxy(Arc::new(FailingUpstream { network: false }));
         let (port, _ended) = proxy.serve().await.unwrap();
@@ -1326,7 +1205,6 @@ mod tests {
         assert!(body.starts_with("HTTP/1.1 502"), "{body}");
         assert_eq!(failures.load(Ordering::Relaxed), 0);
 
-        // The dev server hangs up without answering; the link is healthy.
         let (proxy, failures, _catalog, _temp) = proxy_for_service_on(
             Arc::new(DroppedUpstream {
                 link_down: false,
@@ -1381,7 +1259,6 @@ mod tests {
         let authority = format!("macbook.my-app.localhost:{port}");
         let mut socket = connect_tunnel(port, &authority).await;
         read_head(&mut socket).await;
-        // Several requests on separate streams, all on the one dead link.
         for _ in 0..5 {
             let mut tunnel = connect_tunnel(port, &authority).await;
             read_head(&mut tunnel).await;
@@ -1397,7 +1274,6 @@ mod tests {
             assert!(body.starts_with("HTTP/1.1 502"), "{body}");
         }
         assert_eq!(failures.load(Ordering::Relaxed), 1);
-        // The device reconnects (a new link) and that one dies too.
         link.store(8, Ordering::Relaxed);
         let mut tunnel = connect_tunnel(port, &authority).await;
         read_head(&mut tunnel).await;

@@ -44,7 +44,6 @@ sealed interface InspectorPage {
     data class Terminal(val terminalId: String?, val chat: String? = null) : InspectorPage
     data class Subagent(val parent: String, val doc: String, val title: String, val running: Boolean) : InspectorPage
     data class SideChat(val id: String) : InspectorPage
-    /** A `localhost` link of `chat`: the page its computer serves. */
     data class Preview(val chat: String, val url: String) : InspectorPage
 }
 

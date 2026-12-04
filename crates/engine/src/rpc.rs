@@ -1,8 +1,3 @@
-//!   link followed),
-//!   `ReadHostFileChunk {path, offset}` → `{name, mimeType, data, size,
-//!   revision, nextOffset, done}`: the bytes of one absolute host path in
-//!   384 KiB chunks, at most 10 MiB, through `ReadHostFile`'s path gate
-//!   (`not_found` | `too_large` | `blocked` | `network_path` | `not_a_file`).
 mod agent_gate;
 mod device_stats;
 mod remote_plugins;
@@ -621,9 +616,6 @@ struct PublishImageParams {
     data: String,
 }
 
-/// Host paths can sit on unresponsive mounts (`/Volumes/…`, NFS/SMB, `/net`):
-/// run the stat/canonicalize work off the tokio worker, bounded like the
-/// workspace-file RPCs. Shared by GetPathsMetadata and ReadHostFile.
 async fn host_path_blocking<T: Send + 'static>(
     timeout_message: &str,
     work: impl FnOnce() -> T + Send + 'static,
@@ -5279,8 +5271,6 @@ impl RpcService for EngineRpc {
                 }
                 let repos = self.repos.clone();
                 let result = host_path_blocking("paths metadata timed out", move || {
-                    // Cheap enough to build per request: picks up worktree-root
-                    // setting changes without a restart.
                     let policy = crate::host_paths::HostPathPolicy::from_repos(&repos);
                     let entries = request
                         .paths
@@ -5296,8 +5286,6 @@ impl RpcService for EngineRpc {
                 let request: zeron_proto::ReadHostFileRequest = parse_params(params)?;
                 let repos = self.repos.clone();
                 let result = host_path_blocking("host file read timed out", move || {
-                    // Cheap enough to build per request: picks up worktree-root
-                    // setting changes without a restart.
                     let policy = crate::host_paths::HostPathPolicy::from_repos(&repos);
                     crate::host_paths::read_file(&policy, &request.path)
                 })
@@ -6695,8 +6683,6 @@ mod tests {
         std::fs::create_dir(&sub).unwrap();
         let state = temp.path().join("docs.sqlite3");
         std::fs::write(&state, b"x").unwrap();
-        // The templates folder is open for reading (`from_repos` adds it);
-        // `plugins/` beside it is Zeron state and stays null.
         let template = temp.path().join("templates/x/zeron-template.json");
         std::fs::create_dir_all(template.parent().unwrap()).unwrap();
         std::fs::write(&template, b"{}").unwrap();
@@ -6708,10 +6694,10 @@ mod tests {
             sub.to_string_lossy().into_owned(),
             template.to_string_lossy().into_owned(),
             outside.path().join("missing.rs").to_string_lossy().into_owned(),
-            state.to_string_lossy().into_owned(), // Zeron state: blocked
-            plugin.to_string_lossy().into_owned(), // plugins/: blocked
-            "//host/share/x".into(),               // network path
-            "relative/path.rs".into(),            // not absolute
+            state.to_string_lossy().into_owned(),
+            plugin.to_string_lossy().into_owned(),
+            "//host/share/x".into(),
+            "relative/path.rs".into(),
         ];
         let reply = rpc
             .handle(methods::GET_PATHS_METADATA, serde_json::json!({ "paths": paths }))
@@ -6730,7 +6716,6 @@ mod tests {
         for (index, entry) in entries.iter().enumerate().skip(3) {
             assert!(entry.is_null(), "entry {index}: {entry}");
         }
-        // `~/` expands at the RPC boundary; exactly 64 paths is accepted.
         let mut full: Vec<String> = vec!["~".into()];
         full.extend((0..63).map(|i| format!("/tmp/zeron-missing-{i}")));
         let reply = rpc
@@ -6743,7 +6728,6 @@ mod tests {
         let entries = value["entries"].as_array().unwrap();
         assert_eq!(entries.len(), 64);
         assert_eq!(entries[0]["kind"], "directory");
-        // 1..=64 paths: empty and oversized batches are request errors.
         for paths in [
             serde_json::json!([]),
             serde_json::json!(vec!["/tmp/x"; 65]),
@@ -6786,10 +6770,8 @@ mod tests {
         };
         assert_eq!(value["text"], "hello\n");
         assert_eq!(value["encoding"], "utf8");
-        // Always read-only: an ordinary file outside any workspace.
         assert_eq!(value["readOnlyReason"], "outsideWorkspace");
         assert_eq!(value["checkoutId"], "");
-        // Binary content classifies exactly like a workspace read.
         let binary = outside.path().join("blob.bin");
         std::fs::write(&binary, b"a\0b").unwrap();
         let reply = rpc
@@ -6822,7 +6804,6 @@ mod tests {
             );
         }
 
-        // Missing file, and a path walking through a file (ENOTDIR).
         expect_capability(
             &rpc,
             outside.path().join("gone.rs").to_string_lossy().into_owned().into(),
@@ -6835,26 +6816,20 @@ mod tests {
             capability_errors::HOST_FILE_NOT_FOUND,
         )
         .await;
-        // Over the 8 MiB ceiling.
         let large = outside.path().join("large.bin");
         std::fs::write(&large, vec![b'x'; 8 * 1024 * 1024 + 1]).unwrap();
         expect_capability(&rpc, large.to_string_lossy().into(), capability_errors::HOST_FILE_TOO_LARGE).await;
-        // Zeron state in the engine data dir is blocked.
         let state = temp.path().join("docs.sqlite3");
         std::fs::write(&state, b"x").unwrap();
         expect_capability(&rpc, state.to_string_lossy().into(), capability_errors::HOST_FILE_BLOCKED).await;
-        // Network paths and non-absolute paths.
         expect_capability(&rpc, "//host/share/x".into(), capability_errors::HOST_FILE_NETWORK_PATH).await;
         expect_capability(&rpc, "relative/path.rs".into(), capability_errors::HOST_FILE_BLOCKED).await;
 
-        // A directory, a FIFO and a dangling symlink never hang and are
-        // refused as non-text reads, not read through.
         let mut fixtures = vec![(outside.path().to_path_buf(), "notRegularFile")];
         #[cfg(unix)]
         {
             let fifo = outside.path().join("fifo");
             let c_path = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
-            // SAFETY: a valid NUL-terminated path.
             assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
             fixtures.push((fifo, "notRegularFile"));
             let dangling = outside.path().join("dangling");
@@ -6937,7 +6912,6 @@ mod tests {
             );
         }
         assert_eq!(joined, bytes);
-        // `offset` is optional: the first chunk.
         let omitted = rpc
             .handle(
                 methods::READ_HOST_FILE_CHUNK,
@@ -6950,7 +6924,6 @@ mod tests {
         };
         assert_eq!(omitted["data"], first["data"]);
 
-        // The refusals are `ReadHostFile`'s codes, and nothing is sent.
         let state = temp.path().join("docs.sqlite3");
         std::fs::write(&state, b"secret").unwrap();
         let large = outside.path().join("large.bin");

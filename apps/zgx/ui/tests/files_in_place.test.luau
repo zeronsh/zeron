@@ -390,7 +390,6 @@ test("a Markdown preview shows its pictures, read from the device", function()
 		return string.find(calls(app), "image:shot.png@c1", 1, true) ~= nil
 	end)).to_be(true)
 	expect(app:wait('role:button "View shot"', { timeout_ms = 15000 })).to_be(true)
-	-- (Its links open in the chat's panel: tests/files_preview_links.test.luau.)
 end)
 
 test("a Markdown preview's task boxes tick the file's own tasks", function()

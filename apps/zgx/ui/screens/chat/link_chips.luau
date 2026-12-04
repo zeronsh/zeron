@@ -4,10 +4,6 @@ local FileLinks = require("@app/screens/chat/file_links")
 local ChatLinks = require("@app/screens/chat/chat_links")
 local Invocations = require("@app/screens/chat/invocations")
 
--- Whether `label` names the file `target` links to, as a path does: the
--- same file (its path, or a tail of it from a folder, `a.rs` for
--- `src/a.rs`) and, where the label has a place in it (`:12`, `#L12`), the
--- same place.
 local function names(label: string, target: string, root: string?): boolean
 	local to = FileLinks.resolve(target, root)
 	local said = FileLinks.resolve(label, root)
@@ -30,13 +26,10 @@ return function(session: () -> any?): (target: string, label: string?) -> Chip?
 	return function(target: string, label: string?): Chip?
 		local chat = ChatLinks.chip_id(target)
 		if chat then
-			-- (Read as a state: the chip follows the chat's renaming.)
 			local found = ChatLinks.listed(chat)
 			if found == nil then
 				return { chat = { unresolved = true } }
 			end
-			-- (A list still loading says nothing yet; an untitled chat keeps
-			-- the words the link was written with.)
 			return { chat = { title = if found and string.find(found.title, "%S") then ChatLinks.title(found.title) else nil } }
 		end
 		local s = session()
