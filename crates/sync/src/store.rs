@@ -828,7 +828,11 @@ impl DocsStore {
         store_blocking(|| self.acknowledge_chat_update_blocking(doc_id, batch_id))
     }
 
-    pub fn acknowledge_chat_updates(&self, doc_id: &str, batch_ids: &[String]) -> Result<(), StoreError> {
+    pub fn retire_non_rejected_chat_updates(
+        &self,
+        doc_id: &str,
+        batch_ids: &[String],
+    ) -> Result<(), StoreError> {
         if batch_ids.is_empty() {
             return Ok(());
         }
@@ -848,6 +852,14 @@ impl DocsStore {
             })?;
             Ok(())
         })
+    }
+
+    pub fn acknowledge_chat_updates(
+        &self,
+        doc_id: &str,
+        batch_ids: &[String],
+    ) -> Result<(), StoreError> {
+        self.retire_non_rejected_chat_updates(doc_id, batch_ids)
     }
 
     fn acknowledge_chat_update_blocking(

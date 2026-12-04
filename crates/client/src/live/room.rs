@@ -2,13 +2,15 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
+use base64::Engine as _;
 use futures::future::BoxFuture;
 use loro::VersionVector;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, broadcast};
 use tokio_util::sync::CancellationToken;
 use zeron_doc::SessionDoc;
 use zeron_proto::relay_gen::RELAY_ROOM_GEN;
 use zeron_sync::chat_client::{ChatTransport, EnqueueReplayResult, RowImportOutcome};
+use zeron_sync::chat_export::{CappedExport, OwnOpsOrder};
 use zeron_sync::chat_relay::{RelayHandle, RelayImport, RelayPolicy};
 use zeron_sync::{
     ChatClient, ChatDocSink, ChatEvent, CheckpointFetcher, DocsStore, SyncError, UrlProvider,
@@ -240,6 +242,28 @@ pub(crate) struct RelayRoute {
 }
 
 const DEFER_PATIENCE: Duration = Duration::from_secs(8);
+const VIEWER_PENDING_RETRY_BASE: Duration = Duration::from_secs(1);
+const VIEWER_PENDING_RETRY_CAP: Duration = Duration::from_secs(30);
+const VIEWER_CHECKPOINT_RETRY_BASE: Duration = Duration::from_secs(2);
+const VIEWER_CHECKPOINT_RETRY_CAP: Duration = Duration::from_secs(60);
+const VIEWER_CHECKPOINT_SINGLE_MAX: usize = 32 * 1024 * 1024;
+const VIEWER_CHECKPOINT_PART_BYTES: usize = 8 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ViewerCheckpointError {
+    TooLarge,
+    Conflict,
+    Transient,
+}
+
+trait CheckpointPoster: Send + Sync + 'static {
+    fn post_checkpoint(
+        &self,
+        seq_covered: u64,
+        frontier: Vec<u8>,
+        snapshot: Vec<u8>,
+    ) -> BoxFuture<'static, Result<(), ViewerCheckpointError>>;
+}
 
 struct ViewerPending {
     batch_id: String,
@@ -250,6 +274,8 @@ struct ViewerPending {
 struct BarrierState {
     blocked: AtomicBool,
     pending: Mutex<Vec<ViewerPending>>,
+    wake: Arc<Notify>,
+    checkpoint_too_large_vv: Mutex<Option<VersionVector>>,
 }
 
 impl BarrierState {
@@ -257,6 +283,8 @@ impl BarrierState {
         Self {
             blocked: AtomicBool::new(blocked),
             pending: Mutex::new(Vec::new()),
+            wake: Arc::new(Notify::new()),
+            checkpoint_too_large_vv: Mutex::new(None),
         }
     }
 }
@@ -464,59 +492,158 @@ impl ViewerSink {
         };
         if retired || flushed_any {
             self.release_checkpoint_barrier_locked(&slot);
+            self.barrier.wake.notify_one();
         }
     }
 
+    fn wake_checkpoint_if_parked_for_size(&self) {
+        if !self.barrier.blocked.load(Ordering::Acquire) {
+            return;
+        }
+        let Some(doc) = self.doc.upgrade() else {
+            return;
+        };
+        let mut parked = lock(&self.barrier.checkpoint_too_large_vv);
+        if parked
+            .as_ref()
+            .is_some_and(|vv| *vv != doc.doc().oplog_vv())
+        {
+            *parked = None;
+            drop(parked);
+            self.barrier.wake.notify_one();
+        }
+    }
+
+    fn can_viewer_checkpoint_locked(&self, client: &ChatClient) -> bool {
+        if !self.barrier.blocked.load(Ordering::Acquire) {
+            return false;
+        }
+        if self.relay && client.relay_answer() != Some(false) {
+            return false;
+        }
+        if !client.caught_up() || !client.stats().server_known {
+            return false;
+        }
+        let Some(doc) = self.doc.upgrade() else {
+            return false;
+        };
+        if lock(&self.barrier.checkpoint_too_large_vv)
+            .as_ref()
+            .is_some_and(|vv| *vv == doc.doc().oplog_vv())
+        {
+            return false;
+        }
+        let has_in_memory_obligation = lock(&self.barrier.pending)
+            .iter()
+            .any(|entry| entry.needs_checkpoint);
+        has_in_memory_obligation
+            || self
+                .store
+                .has_rejected_chat_updates(&self.chat_id)
+                .unwrap_or(false)
+    }
+
+    fn prepare_viewer_checkpoint(&self) -> Option<(u64, VersionVector, Vec<u8>, Vec<u8>)> {
+        let slot = lock(&self.slot);
+        if slot.tearing_down {
+            return None;
+        }
+        let client = slot.client.as_ref()?;
+        if !self.can_viewer_checkpoint_locked(client) {
+            return None;
+        }
+        let stats = client.stats();
+        let floor = stats.seq_floor.min(stats.head_seq);
+        let seq_covered = stats.cursor.min(stats.head_seq).max(floor);
+        drop(slot);
+        let doc = self.doc.upgrade()?;
+        let vv = doc.doc().oplog_vv();
+        let frontier = vv.encode();
+        if frontier.is_empty() {
+            return None;
+        }
+        let snapshot = doc.export_snapshot().ok()?;
+        if snapshot.is_empty() {
+            return None;
+        }
+        Some((seq_covered, vv, frontier, snapshot))
+    }
+
+    fn handle_local_export(
+        &self,
+        exported: CappedExport,
+        shortcut: Option<&(RelayHandle, Arc<AtomicBool>)>,
+    ) {
+        self.wake_checkpoint_if_parked_for_size();
+        match exported {
+            CappedExport::NeedsCheckpoint { blob } => {
+                self.handle_oversized_update(crate::new_id(), &blob, shortcut);
+            }
+            CappedExport::Chunks(chunks) => {
+                if chunks.is_empty() {
+                    return;
+                }
+                let batches: Vec<(String, Vec<u8>)> = chunks
+                    .into_iter()
+                    .map(|bytes| (crate::new_id(), bytes))
+                    .collect();
+                self.handle_local_batches(batches, shortcut);
+            }
+        }
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
     fn handle_local_update(
         &self,
         batch_id: String,
         bytes: &[u8],
         shortcut: Option<&(RelayHandle, Arc<AtomicBool>)>,
     ) {
-        let mut slot = lock(&self.slot);
+        self.wake_checkpoint_if_parked_for_size();
         if bytes.len() > zeron_sync::chat_client::MAX_PUSH_BYTES {
-            let mut flushed_any = false;
-            {
-                let mut pending = lock(&self.barrier.pending);
-                self.barrier.blocked.store(true, Ordering::Release);
-                let client_flushed = !slot.tearing_down
-                    && slot
-                        .client
-                        .as_ref()
-                        .is_none_or(ChatClient::flush_undurable);
-                let flush_result = if client_flushed {
-                    flush_pending_to_store_locked(
-                        &self.store,
-                        &self.chat_id,
-                        &self.barrier,
-                        &mut pending,
-                    )
-                } else {
-                    Err(())
-                };
-                match flush_result {
-                    Ok(flushed) => {
-                        flushed_any = flushed;
-                        if let Err(err) = self
-                            .store
-                            .enqueue_rejected_chat_update(&self.chat_id, &batch_id, bytes)
-                        {
-                            tracing::warn!(
-                                chat = %self.chat_id,
-                                error = %err,
-                                "outbox rejection write failed; retaining checkpoint obligation"
-                            );
-                            pending.push(ViewerPending {
-                                batch_id,
-                                bytes: bytes.to_vec(),
-                                needs_checkpoint: true,
-                            });
-                        }
-                    }
-                    Err(()) => {
+            self.handle_oversized_update(batch_id, bytes, shortcut);
+        } else {
+            self.handle_local_batches(vec![(batch_id, bytes.to_vec())], shortcut);
+        }
+    }
+
+    fn handle_oversized_update(
+        &self,
+        batch_id: String,
+        bytes: &[u8],
+        shortcut: Option<&(RelayHandle, Arc<AtomicBool>)>,
+    ) {
+        let mut slot = lock(&self.slot);
+        let mut flushed_any = false;
+        {
+            let mut pending = lock(&self.barrier.pending);
+            self.barrier.blocked.store(true, Ordering::Release);
+            let client_flushed = !slot.tearing_down
+                && slot
+                    .client
+                    .as_ref()
+                    .is_none_or(ChatClient::flush_undurable);
+            let flush_result = if client_flushed {
+                flush_pending_to_store_locked(
+                    &self.store,
+                    &self.chat_id,
+                    &self.barrier,
+                    &mut pending,
+                )
+            } else {
+                Err(())
+            };
+            match flush_result {
+                Ok(flushed) => {
+                    flushed_any = flushed;
+                    if let Err(err) = self
+                        .store
+                        .enqueue_rejected_chat_update(&self.chat_id, &batch_id, bytes)
+                    {
                         tracing::warn!(
                             chat = %self.chat_id,
-                            "outbox rejection write deferred behind pending retry queue"
+                            error = %err,
+                            "outbox rejection write failed; retaining checkpoint obligation"
                         );
                         pending.push(ViewerPending {
                             batch_id,
@@ -525,26 +652,57 @@ impl ViewerSink {
                         });
                     }
                 }
+                Err(()) => {
+                    tracing::warn!(
+                        chat = %self.chat_id,
+                        "outbox rejection write deferred behind pending retry queue"
+                    );
+                    pending.push(ViewerPending {
+                        batch_id,
+                        bytes: bytes.to_vec(),
+                        needs_checkpoint: true,
+                    });
+                }
             }
-            if flushed_any && slot.client.is_none() {
-                slot.has_unsent_durable = true;
-            }
-            if flushed_any && slot.client.is_some() {
-                self.release_checkpoint_barrier_locked(&slot);
-            }
-            if let Some((relay, _)) = shortcut {
-                relay.local_update(bytes.to_vec(), false);
-            }
-            self.persister.dirty(false);
+        }
+        if flushed_any && slot.client.is_none() {
+            slot.has_unsent_durable = true;
+        }
+        if flushed_any && slot.client.is_some() {
+            self.release_checkpoint_barrier_locked(&slot);
+        }
+        drop(slot);
+        self.barrier.wake.notify_one();
+        if let Some((relay, _)) = shortcut {
+            relay.local_update(bytes.to_vec(), false);
+        }
+        self.persister.dirty(false);
+    }
+
+    fn handle_local_batches(
+        &self,
+        batches: Vec<(String, Vec<u8>)>,
+        shortcut: Option<&(RelayHandle, Arc<AtomicBool>)>,
+    ) {
+        if batches.is_empty() {
             return;
         }
-
+        let relay_chunks: Vec<Vec<u8>> = if shortcut
+            .is_some_and(|(_, relayed)| relayed.load(Ordering::Acquire))
+        {
+            batches.iter().map(|(_, bytes)| bytes.clone()).collect()
+        } else {
+            Vec::new()
+        };
+        let mut slot = lock(&self.slot);
         let mut persisted = false;
         let mut flushed_any = false;
+        let mut wake_needed = false;
         loop {
             let mut pending = lock(&self.barrier.pending);
+            let mut client_flushed = true;
             if !persisted {
-                let client_flushed = !slot.tearing_down
+                client_flushed = !slot.tearing_down
                     && slot
                         .client
                         .as_ref()
@@ -561,10 +719,7 @@ impl ViewerSink {
                 };
                 if let Ok(flushed) = flush_result {
                     flushed_any |= flushed;
-                    match self
-                        .store
-                        .enqueue_chat_update(&self.chat_id, &batch_id, bytes)
-                    {
+                    match self.store.enqueue_chat_updates(&self.chat_id, &batches) {
                         Ok(()) => persisted = true,
                         Err(err) => {
                             tracing::warn!(chat = %self.chat_id, error = %err, "outbox enqueue failed");
@@ -577,25 +732,25 @@ impl ViewerSink {
             }
             if flushed_any && slot.client.is_some() {
                 if !persisted {
-                    pending.push(ViewerPending {
-                        batch_id,
-                        bytes: bytes.to_vec(),
-                        needs_checkpoint: false,
-                    });
+                    for (batch_id, bytes) in &batches {
+                        pending.push(ViewerPending {
+                            batch_id: batch_id.clone(),
+                            bytes: bytes.clone(),
+                            needs_checkpoint: false,
+                        });
+                    }
+                    wake_needed = true;
                 }
                 drop(pending);
                 self.release_checkpoint_barrier_locked(&slot);
                 break;
             }
             let blocked = self.barrier.blocked.load(Ordering::Acquire);
-            if !blocked && !slot.tearing_down && pending.is_empty() {
+            if !blocked && !slot.tearing_down && client_flushed && pending.is_empty() {
                 match &slot.client {
                     Some(client) if persisted => {
                         let epoch_before = client.rejection_epoch();
-                        match client.enqueue_replay_prefix(
-                            epoch_before,
-                            vec![(batch_id.clone(), bytes.to_vec())],
-                        ) {
+                        match client.enqueue_replay_prefix(epoch_before, batches.clone()) {
                             EnqueueReplayResult::Enqueued | EnqueueReplayResult::Deferred => break,
                             EnqueueReplayResult::StaleEpoch => {
                                 drop(pending);
@@ -605,18 +760,21 @@ impl ViewerSink {
                     }
                     Some(client) => {
                         let epoch_before = client.rejection_epoch();
-                        match client.enqueue_live_undurable(
+                        match client.enqueue_replay_with_undurable(
                             epoch_before,
-                            batch_id.clone(),
-                            bytes.to_vec(),
+                            Vec::new(),
+                            batches.clone(),
                         ) {
                             EnqueueReplayResult::Enqueued => break,
                             EnqueueReplayResult::Deferred => {
-                                pending.push(ViewerPending {
-                                    batch_id,
-                                    bytes: bytes.to_vec(),
-                                    needs_checkpoint: false,
-                                });
+                                for (batch_id, bytes) in &batches {
+                                    pending.push(ViewerPending {
+                                        batch_id: batch_id.clone(),
+                                        bytes: bytes.clone(),
+                                        needs_checkpoint: false,
+                                    });
+                                }
+                                wake_needed = true;
                                 break;
                             }
                             EnqueueReplayResult::StaleEpoch => {
@@ -629,32 +787,42 @@ impl ViewerSink {
                         if persisted {
                             slot.has_unsent_durable = true;
                         } else {
-                            pending.push(ViewerPending {
-                                batch_id,
-                                bytes: bytes.to_vec(),
-                                needs_checkpoint: false,
-                            });
+                            for (batch_id, bytes) in &batches {
+                                pending.push(ViewerPending {
+                                    batch_id: batch_id.clone(),
+                                    bytes: bytes.clone(),
+                                    needs_checkpoint: false,
+                                });
+                            }
+                            wake_needed = true;
                         }
                         break;
                     }
                 }
             } else {
                 if !persisted {
-                    pending.push(ViewerPending {
-                        batch_id,
-                        bytes: bytes.to_vec(),
-                        needs_checkpoint: false,
-                    });
+                    for (batch_id, bytes) in &batches {
+                        pending.push(ViewerPending {
+                            batch_id: batch_id.clone(),
+                            bytes: bytes.clone(),
+                            needs_checkpoint: false,
+                        });
+                    }
+                    wake_needed = true;
                 } else if slot.client.is_none() {
                     slot.has_unsent_durable = true;
                 }
                 break;
             }
         }
-        if let Some((relay, relayed)) = shortcut
-            && relayed.load(Ordering::Acquire)
-        {
-            relay.local_update(bytes.to_vec(), false);
+        drop(slot);
+        if wake_needed {
+            self.barrier.wake.notify_one();
+        }
+        if let Some((relay, _)) = shortcut {
+            for bytes in relay_chunks {
+                relay.local_update(bytes, false);
+            }
         }
         self.persister.dirty(false);
     }
@@ -712,6 +880,7 @@ impl ViewerSink {
         match doc.import(bytes) {
             Ok(status) if status.pending.is_some() => RowImportOutcome::PendingDependencies,
             Ok(_) => {
+                self.wake_checkpoint_if_parked_for_size();
                 self.persister.applied(cursor, urgent);
                 (self.on_applied)();
                 RowImportOutcome::Applied
@@ -746,6 +915,10 @@ impl ChatDocSink for ViewerSink {
             .map_err(|e| e.to_string())
     }
 
+    fn on_update_persisted(&self) {
+        self.barrier.wake.notify_one();
+    }
+
     fn acknowledge_update(&self, batch_id: &str) -> Result<(), String> {
         let persister = self.persister.clone();
         let store = self.store.clone();
@@ -761,11 +934,14 @@ impl ChatDocSink for ViewerSink {
     }
 
     fn reject_update(&self, batch_id: &str) -> Result<(), String> {
-        let _pending = lock(&self.barrier.pending);
-        self.store
-            .reject_chat_update(&self.chat_id, batch_id)
-            .map_err(|e| e.to_string())?;
-        self.barrier.blocked.store(true, Ordering::Release);
+        {
+            let _pending = lock(&self.barrier.pending);
+            self.store
+                .reject_chat_update(&self.chat_id, batch_id)
+                .map_err(|e| e.to_string())?;
+            self.barrier.blocked.store(true, Ordering::Release);
+        }
+        self.barrier.wake.notify_one();
         Ok(())
     }
 
@@ -773,18 +949,21 @@ impl ChatDocSink for ViewerSink {
         if updates.is_empty() {
             return;
         }
-        let mut pending = lock(&self.barrier.pending);
-        let mut parked: Vec<ViewerPending> = updates
-            .into_iter()
-            .map(|(batch_id, bytes)| ViewerPending {
-                batch_id,
-                bytes,
-                needs_checkpoint: false,
-            })
-            .collect();
-        parked.append(&mut *pending);
-        *pending = parked;
-        self.barrier.blocked.store(true, Ordering::Release);
+        {
+            let mut pending = lock(&self.barrier.pending);
+            let mut parked: Vec<ViewerPending> = updates
+                .into_iter()
+                .map(|(batch_id, bytes)| ViewerPending {
+                    batch_id,
+                    bytes,
+                    needs_checkpoint: false,
+                })
+                .collect();
+            parked.append(&mut *pending);
+            *pending = parked;
+            self.barrier.blocked.store(true, Ordering::Release);
+        }
+        self.barrier.wake.notify_one();
     }
 
     fn resume_after_rejection(&self) {
@@ -1092,6 +1271,97 @@ impl ChatTransport for ChatHttp {
     }
 }
 
+impl CheckpointPoster for ChatHttp {
+    fn post_checkpoint(
+        &self,
+        seq_covered: u64,
+        frontier: Vec<u8>,
+        snapshot: Vec<u8>,
+    ) -> BoxFuture<'static, Result<(), ViewerCheckpointError>> {
+        let bearer = self.bearer.clone();
+        let checkpoint_url = urls::chat_checkpoint(&self.edge, &self.chat_id);
+        let part_url = urls::chat_checkpoint_part(&self.edge, &self.chat_id);
+        Box::pin(async move {
+            let frontier_b64 = base64::engine::general_purpose::STANDARD.encode(&frontier);
+            let len = snapshot.len();
+            if len <= VIEWER_CHECKPOINT_SINGLE_MAX {
+                let _permit = zeron_sync::budget::shared()
+                    .http(zeron_sync::budget::Priority::Interactive)
+                    .await
+                    .map_err(|_| ViewerCheckpointError::Transient)?;
+                let token = bearer
+                    .get()
+                    .await
+                    .map_err(|_| ViewerCheckpointError::Transient)?;
+                let url = format!("{checkpoint_url}?seqCovered={seq_covered}");
+                let response = crate::auth::http()
+                    .post(url)
+                    .bearer_auth(&token)
+                    .header("x-chat2-frontier", &frontier_b64)
+                    .timeout(Duration::from_secs(300))
+                    .body(snapshot)
+                    .send()
+                    .await
+                    .map_err(|_| ViewerCheckpointError::Transient)?;
+                return match response.status().as_u16() {
+                    200..=299 => Ok(()),
+                    413 => Err(ViewerCheckpointError::TooLarge),
+                    409 => Err(ViewerCheckpointError::Conflict),
+                    _ => Err(ViewerCheckpointError::Transient),
+                };
+            }
+            for offset in (0..len).step_by(VIEWER_CHECKPOINT_PART_BYTES) {
+                let _permit = zeron_sync::budget::shared()
+                    .http(zeron_sync::budget::Priority::Interactive)
+                    .await
+                    .map_err(|_| ViewerCheckpointError::Transient)?;
+                let token = bearer
+                    .get()
+                    .await
+                    .map_err(|_| ViewerCheckpointError::Transient)?;
+                let end = (offset + VIEWER_CHECKPOINT_PART_BYTES).min(len);
+                let response = crate::auth::http()
+                    .post(format!("{part_url}?offset={offset}"))
+                    .bearer_auth(&token)
+                    .timeout(Duration::from_secs(300))
+                    .body(snapshot[offset..end].to_vec())
+                    .send()
+                    .await
+                    .map_err(|_| ViewerCheckpointError::Transient)?;
+                match response.status().as_u16() {
+                    200..=299 => {}
+                    413 => return Err(ViewerCheckpointError::TooLarge),
+                    409 => return Err(ViewerCheckpointError::Conflict),
+                    _ => return Err(ViewerCheckpointError::Transient),
+                }
+            }
+            let _permit = zeron_sync::budget::shared()
+                .http(zeron_sync::budget::Priority::Interactive)
+                .await
+                .map_err(|_| ViewerCheckpointError::Transient)?;
+            let token = bearer
+                .get()
+                .await
+                .map_err(|_| ViewerCheckpointError::Transient)?;
+            let url = format!("{checkpoint_url}?seqCovered={seq_covered}&staged={len}");
+            let response = crate::auth::http()
+                .post(url)
+                .bearer_auth(&token)
+                .header("x-chat2-frontier", &frontier_b64)
+                .timeout(Duration::from_secs(300))
+                .send()
+                .await
+                .map_err(|_| ViewerCheckpointError::Transient)?;
+            match response.status().as_u16() {
+                200..=299 => Ok(()),
+                413 => Err(ViewerCheckpointError::TooLarge),
+                409 => Err(ViewerCheckpointError::Conflict),
+                _ => Err(ViewerCheckpointError::Transient),
+            }
+        })
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct RoomStatus {
     pub connected: AtomicBool,
@@ -1211,13 +1481,24 @@ impl Room {
             .map_or_else(|| Arc::new(Mutex::new(deps.route.host.clone())), |r| r.host.clone());
 
         let publish_sink = sink.clone();
+        let publish_doc = Arc::downgrade(doc);
+        let own_order = Mutex::new(OwnOpsOrder::new(doc.doc()));
         let shortcut = relay
             .as_ref()
             .map(|r| (r.handle.clone(), r.relayed.clone()));
         let local_updates = doc
             .doc()
             .subscribe_local_update(Box::new(move |bytes: &Vec<u8>| {
-                publish_sink.handle_local_update(crate::new_id(), bytes, shortcut.as_ref());
+                let exported = match publish_doc.upgrade() {
+                    Some(doc) => lock(&own_order).order(doc.doc(), bytes),
+                    None if bytes.len() > zeron_sync::chat_client::MAX_PUSH_BYTES => {
+                        CappedExport::NeedsCheckpoint {
+                            blob: bytes.clone(),
+                        }
+                    }
+                    None => CappedExport::Chunks(vec![bytes.clone()]),
+                };
+                publish_sink.handle_local_export(exported, shortcut.as_ref());
                 true
             }));
 
@@ -1318,8 +1599,8 @@ impl Room {
                 }
                 backoff = (backoff * 2).min(JOIN_RETRY_CAP);
             };
-            let mut events = client.events();
-            {
+            let events = client.events();
+            let room_status = {
                 let Some(room) = weak.upgrade() else { return };
                 let mut slot = lock(&room.slot);
                 if slot.tearing_down {
@@ -1329,39 +1610,19 @@ impl Room {
                 slot.client = Some(client);
                 slot.has_unsent_durable = false;
                 sink.release_checkpoint_barrier_locked(&slot);
-            }
+                room.status.clone()
+            };
             on_status();
-            loop {
-                let event = tokio::select! {
-                    _ = cancel.cancelled() => return,
-                    event = events.recv() => event,
-                };
-                let Some(room) = weak.upgrade() else { return };
-                match event {
-                    Ok(ChatEvent::Connected) => {
-                        room.status.connected.store(true, Ordering::Release);
-                        *lock(&room.status.last_failure) = None;
-                        if !lock(&sink.barrier.pending).is_empty() {
-                            sink.release_checkpoint_barrier();
-                        }
-                        on_status();
-                    }
-                    Ok(ChatEvent::CaughtUp { .. }) => {
-                        room.status.connected.store(true, Ordering::Release);
-                        room.status.caught_up.store(true, Ordering::Release);
-                        on_applied();
-                        on_status();
-                    }
-                    Ok(ChatEvent::Disconnected) => {
-                        room.status.connected.store(false, Ordering::Release);
-                        on_status();
-                    }
-                    Ok(ChatEvent::Applied) => on_applied(),
-                    Ok(_) => {}
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => on_applied(),
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
-                }
-            }
+            run_room_event_loop(
+                sink,
+                room_status,
+                cancel,
+                events,
+                http,
+                on_applied,
+                on_status,
+            )
+            .await;
         });
     }
 
@@ -1413,6 +1674,227 @@ impl Drop for Room {
         self.cancel.cancel();
         self.sink.teardown_flush();
         self.persister.flush();
+    }
+}
+
+async fn run_room_event_loop(
+    sink: Arc<ViewerSink>,
+    status: Arc<RoomStatus>,
+    cancel: CancellationToken,
+    mut events: broadcast::Receiver<ChatEvent>,
+    poster: Arc<dyn CheckpointPoster>,
+    on_applied: Arc<dyn Fn() + Send + Sync>,
+    on_status: Arc<dyn Fn() + Send + Sync>,
+) {
+    let mut pending_backoff = VIEWER_PENDING_RETRY_BASE;
+    let mut pending_retry_at: Option<tokio::time::Instant> = None;
+    let mut checkpoint_backoff = VIEWER_CHECKPOINT_RETRY_BASE;
+    let mut checkpoint_retry_at: Option<tokio::time::Instant> = None;
+    let mut checkpoint_task: Option<
+        tokio::task::JoinHandle<(u64, VersionVector, usize, Result<(), ViewerCheckpointError>)>,
+    > = None;
+
+    let drain_pending = |sink: &ViewerSink,
+                         retry_at: &mut Option<tokio::time::Instant>,
+                         backoff: &mut Duration,
+                         escalate: bool| {
+        if !lock(&sink.barrier.pending).is_empty() {
+            sink.release_checkpoint_barrier();
+        }
+        if lock(&sink.barrier.pending).is_empty() {
+            *retry_at = None;
+            *backoff = VIEWER_PENDING_RETRY_BASE;
+        } else if escalate {
+            *backoff = (*backoff * 2).min(VIEWER_PENDING_RETRY_CAP);
+            *retry_at = Some(tokio::time::Instant::now() + *backoff);
+        } else if retry_at.is_none() {
+            *retry_at = Some(tokio::time::Instant::now() + *backoff);
+        }
+    };
+
+    let start_checkpoint = |sink: &ViewerSink,
+                            poster: &Arc<dyn CheckpointPoster>,
+                            task: &mut Option<
+                                tokio::task::JoinHandle<(
+                                    u64,
+                                    VersionVector,
+                                    usize,
+                                    Result<(), ViewerCheckpointError>,
+                                )>,
+                            >,
+                            retry_at: &mut Option<tokio::time::Instant>,
+                            backoff: &mut Duration| {
+        if task.is_some() {
+            return;
+        }
+        if let Some((seq_covered, vv, frontier, snapshot)) = sink.prepare_viewer_checkpoint() {
+            *retry_at = None;
+            let len = snapshot.len();
+            let poster = poster.clone();
+            *task = Some(tokio::spawn(async move {
+                let res = poster.post_checkpoint(seq_covered, frontier, snapshot).await;
+                (seq_covered, vv, len, res)
+            }));
+        } else if !sink.barrier.blocked.load(Ordering::Acquire) {
+            *retry_at = None;
+            *backoff = VIEWER_CHECKPOINT_RETRY_BASE;
+        }
+    };
+
+    drain_pending(&sink, &mut pending_retry_at, &mut pending_backoff, false);
+    start_checkpoint(
+        &sink,
+        &poster,
+        &mut checkpoint_task,
+        &mut checkpoint_retry_at,
+        &mut checkpoint_backoff,
+    );
+
+    loop {
+        tokio::select! {
+            _ = cancel.cancelled() => {
+                if let Some(task) = checkpoint_task.take() {
+                    task.abort();
+                }
+                return;
+            }
+            done = async { checkpoint_task.as_mut().unwrap().await }, if checkpoint_task.is_some() => {
+                checkpoint_task = None;
+                match done {
+                    Ok((seq_covered, vv, len, Ok(()))) => {
+                        if let Some(client) = lock(&sink.slot).client.as_ref() {
+                            client.note_checkpoint(seq_covered, len as u64);
+                        }
+                        *lock(&sink.barrier.checkpoint_too_large_vv) = None;
+                        sink.retire_covered_rejections(&vv);
+                        checkpoint_backoff = VIEWER_CHECKPOINT_RETRY_BASE;
+                        checkpoint_retry_at = None;
+                        drain_pending(&sink, &mut pending_retry_at, &mut pending_backoff, false);
+                        start_checkpoint(
+                            &sink,
+                            &poster,
+                            &mut checkpoint_task,
+                            &mut checkpoint_retry_at,
+                            &mut checkpoint_backoff,
+                        );
+                    }
+                    Ok((_, vv, _, Err(ViewerCheckpointError::TooLarge))) => {
+                        *lock(&sink.barrier.checkpoint_too_large_vv) = Some(vv);
+                        checkpoint_retry_at = None;
+                    }
+                    Ok((_, _, _, Err(ViewerCheckpointError::Conflict))) => {
+                        if let Some(client) = lock(&sink.slot).client.as_ref() {
+                            client.redial();
+                        }
+                        if sink.barrier.blocked.load(Ordering::Acquire) {
+                            checkpoint_retry_at = Some(tokio::time::Instant::now() + checkpoint_backoff);
+                            checkpoint_backoff = (checkpoint_backoff * 2).min(VIEWER_CHECKPOINT_RETRY_CAP);
+                        }
+                    }
+                    Ok((_, _, _, Err(ViewerCheckpointError::Transient))) | Err(_) => {
+                        if sink.barrier.blocked.load(Ordering::Acquire) {
+                            checkpoint_retry_at = Some(tokio::time::Instant::now() + checkpoint_backoff);
+                            checkpoint_backoff = (checkpoint_backoff * 2).min(VIEWER_CHECKPOINT_RETRY_CAP);
+                        }
+                    }
+                }
+            }
+            _ = sink.barrier.wake.notified() => {
+                drain_pending(&sink, &mut pending_retry_at, &mut pending_backoff, false);
+                if checkpoint_retry_at.is_none() {
+                    start_checkpoint(
+                        &sink,
+                        &poster,
+                        &mut checkpoint_task,
+                        &mut checkpoint_retry_at,
+                        &mut checkpoint_backoff,
+                    );
+                } else if !sink.barrier.blocked.load(Ordering::Acquire) {
+                    checkpoint_retry_at = None;
+                    checkpoint_backoff = VIEWER_CHECKPOINT_RETRY_BASE;
+                }
+            }
+            _ = async { tokio::time::sleep_until(pending_retry_at.unwrap()).await }, if pending_retry_at.is_some() => {
+                pending_retry_at = None;
+                drain_pending(&sink, &mut pending_retry_at, &mut pending_backoff, true);
+            }
+            _ = async { tokio::time::sleep_until(checkpoint_retry_at.unwrap()).await }, if checkpoint_retry_at.is_some() => {
+                checkpoint_retry_at = None;
+                start_checkpoint(
+                    &sink,
+                    &poster,
+                    &mut checkpoint_task,
+                    &mut checkpoint_retry_at,
+                    &mut checkpoint_backoff,
+                );
+            }
+            event = events.recv() => {
+                match event {
+                    Ok(ChatEvent::Connected) => {
+                        status.connected.store(true, Ordering::Release);
+                        *lock(&status.last_failure) = None;
+                        drain_pending(&sink, &mut pending_retry_at, &mut pending_backoff, false);
+                        start_checkpoint(
+                            &sink,
+                            &poster,
+                            &mut checkpoint_task,
+                            &mut checkpoint_retry_at,
+                            &mut checkpoint_backoff,
+                        );
+                        on_status();
+                    }
+                    Ok(ChatEvent::CaughtUp { .. }) => {
+                        status.connected.store(true, Ordering::Release);
+                        status.caught_up.store(true, Ordering::Release);
+                        drain_pending(&sink, &mut pending_retry_at, &mut pending_backoff, false);
+                        start_checkpoint(
+                            &sink,
+                            &poster,
+                            &mut checkpoint_task,
+                            &mut checkpoint_retry_at,
+                            &mut checkpoint_backoff,
+                        );
+                        on_applied();
+                        on_status();
+                    }
+                    Ok(ChatEvent::Disconnected) => {
+                        status.connected.store(false, Ordering::Release);
+                        on_status();
+                    }
+                    Ok(ChatEvent::Applied) => {
+                        drain_pending(&sink, &mut pending_retry_at, &mut pending_backoff, false);
+                        on_applied();
+                    }
+                    Ok(ChatEvent::PushRejected) => {
+                        start_checkpoint(
+                            &sink,
+                            &poster,
+                            &mut checkpoint_task,
+                            &mut checkpoint_retry_at,
+                            &mut checkpoint_backoff,
+                        );
+                    }
+                    Ok(_) => {}
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        drain_pending(&sink, &mut pending_retry_at, &mut pending_backoff, false);
+                        start_checkpoint(
+                            &sink,
+                            &poster,
+                            &mut checkpoint_task,
+                            &mut checkpoint_retry_at,
+                            &mut checkpoint_backoff,
+                        );
+                        on_applied();
+                    }
+                    Err(broadcast::error::RecvError::Closed) => {
+                        if let Some(task) = checkpoint_task.take() {
+                            task.abort();
+                        }
+                        return;
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -2181,5 +2663,354 @@ mod tests {
             vec![("batch-b".to_string(), bytes_b)]
         );
         server.abort();
+    }
+
+    struct MockCheckpointPoster {
+        posts: Arc<Mutex<Vec<(u64, Vec<u8>, Vec<u8>)>>>,
+        reject_413: Arc<AtomicBool>,
+    }
+
+    impl CheckpointPoster for MockCheckpointPoster {
+        fn post_checkpoint(
+            &self,
+            seq_covered: u64,
+            frontier: Vec<u8>,
+            snapshot: Vec<u8>,
+        ) -> BoxFuture<'static, Result<(), ViewerCheckpointError>> {
+            let posts = self.posts.clone();
+            let reject_413 = self.reject_413.clone();
+            Box::pin(async move {
+                posts.lock().unwrap().push((seq_covered, frontier, snapshot));
+                if reject_413.load(Ordering::Acquire) {
+                    Err(ViewerCheckpointError::TooLarge)
+                } else {
+                    Ok(())
+                }
+            })
+        }
+    }
+
+    #[test]
+    fn viewer_splits_oversized_multi_op_update_into_capped_causal_chunks() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(DocsStore::open(dir.path()).unwrap());
+        let doc = Arc::new(SessionDoc::from_doc(loro::LoroDoc::new()));
+        let mut sink = sink(store.clone(), &doc, "viewer-chunked");
+        sink.relay = false;
+
+        let mut own_order = OwnOpsOrder::new(doc.doc());
+        let make_blob = |mut seed: u64| -> String {
+            (0..450_000)
+                .map(|_| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    (33 + (seed % 90) as u8) as char
+                })
+                .collect()
+        };
+        let first_val = make_blob(0x1111_2222_3333_4444);
+        let second_val = make_blob(0x5555_6666_7777_8888);
+        let third_val = make_blob(0x9999_aaaa_bbbb_cccc);
+        let map = doc.doc().get_map("parts");
+        map.insert("a", first_val.as_str()).unwrap();
+        map.insert("b", second_val.as_str()).unwrap();
+        map.insert("c", third_val.as_str()).unwrap();
+        doc.doc().commit();
+        let raw = doc.doc().export(loro::ExportMode::all_updates()).unwrap();
+        assert!(raw.len() > zeron_sync::chat_client::MAX_PUSH_BYTES);
+
+        let exported = own_order.order(doc.doc(), &raw);
+        assert!(matches!(exported, CappedExport::Chunks(ref c) if c.len() >= 2));
+        sink.handle_local_export(exported, None);
+
+        assert!(!sink.barrier.blocked.load(Ordering::Acquire));
+        assert!(store.rejected_chat_updates("viewer-chunked").unwrap().is_empty());
+        let uploadable = store
+            .pending_uploadable_chat_updates("viewer-chunked")
+            .unwrap();
+        assert!(uploadable.len() >= 2);
+        let restored = loro::LoroDoc::new();
+        for (_, chunk) in uploadable {
+            assert!(chunk.len() <= zeron_sync::chat_client::MAX_PUSH_BYTES);
+            restored.import(&chunk).unwrap();
+        }
+        assert_eq!(
+            restored
+                .get_map("parts")
+                .get("c")
+                .unwrap()
+                .into_value()
+                .unwrap()
+                .into_string()
+                .unwrap()
+                .as_ref(),
+            third_val.as_str()
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn viewer_posts_checkpoint_for_indivisible_oversized_edit_in_non_relay_room() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(DocsStore::open(dir.path()).unwrap());
+        let doc = Arc::new(SessionDoc::from_doc(loro::LoroDoc::new()));
+        let mut s = sink(store.clone(), &doc, "viewer-non-relay-cp");
+        s.relay = false;
+        let sink = Arc::new(s);
+
+        let (ws_url, server) = spawn_mock_chat_ws().await;
+        let client = ChatClient::connect(
+            &ws_url,
+            sink.clone(),
+            Arc::new(EmptyFetcher),
+            "viewer-dev",
+            0,
+        )
+        .await
+        .unwrap();
+        let events = client.events();
+        lock(&sink.slot).client = Some(client);
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !lock(&sink.slot)
+                .client
+                .as_ref()
+                .is_some_and(ChatClient::caught_up)
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("viewer should catch up");
+
+        let posts = Arc::new(Mutex::new(Vec::new()));
+        let reject_413 = Arc::new(AtomicBool::new(false));
+        let poster = Arc::new(MockCheckpointPoster {
+            posts: posts.clone(),
+            reject_413: reject_413.clone(),
+        });
+        let cancel = CancellationToken::new();
+        let status = Arc::new(RoomStatus::default());
+        let loop_task = tokio::spawn(run_room_event_loop(
+            sink.clone(),
+            status,
+            cancel.clone(),
+            events,
+            poster,
+            Arc::new(|| {}),
+            Arc::new(|| {}),
+        ));
+
+        let mut big = String::with_capacity(zeron_sync::chat_client::MAX_PUSH_BYTES + 200_000);
+        for i in 0..70_000u32 {
+            use std::fmt::Write;
+            let _ = write!(&mut big, "{i:08x}-{}", i.wrapping_mul(2654435761));
+        }
+        doc.doc().get_text("t").insert(0, &big).unwrap();
+        doc.doc().commit();
+        let oversized_bytes = doc.doc().export(loro::ExportMode::all_updates()).unwrap();
+        assert!(oversized_bytes.len() > zeron_sync::chat_client::MAX_PUSH_BYTES);
+
+        let (_, small_bytes) = update("followup-after-oversized");
+        sink.handle_local_update("oversized-o".into(), &oversized_bytes, None);
+        sink.handle_local_update("small-s".into(), &small_bytes, None);
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while sink.has_pending_pushes() || posts.lock().unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("non-relay viewer should post checkpoint and upload dependent edit");
+
+        assert!(!sink.barrier.blocked.load(Ordering::Acquire));
+        assert!(
+            store
+                .rejected_chat_updates("viewer-non-relay-cp")
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(posts.lock().unwrap().len(), 1);
+        let posted_snapshot = posts.lock().unwrap()[0].2.clone();
+        let restored = loro::LoroDoc::new();
+        restored.import(&posted_snapshot).unwrap();
+        assert_eq!(restored.get_text("t").to_string(), big);
+
+        cancel.cancel();
+        let _ = loop_task.await;
+        sink.teardown_flush();
+        let pushed = server.await.unwrap();
+        assert_eq!(pushed, vec!["small-s".to_string()]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn viewer_drains_retry_queue_when_outbox_writes_recover_on_same_connection() {
+        use futures::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message as WsMessage;
+        use zeron_sync::chat_frames::{decode, encode, frame_type};
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(DocsStore::open(dir.path()).unwrap());
+        let doc = Arc::new(SessionDoc::from_doc(loro::LoroDoc::new()));
+        let mut s = sink(store.clone(), &doc, "viewer-drain-recover");
+        s.relay = false;
+        let sink = Arc::new(s);
+
+        let quota_sent = Arc::new(Notify::new());
+        let quota_sent_srv = quota_sent.clone();
+        let ack_lead = Arc::new(Notify::new());
+        let ack_lead_srv = ack_lead.clone();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut pushed = Vec::new();
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let mut seq = 0u64;
+            let mut sent_quota = false;
+            while let Some(Ok(msg)) = ws.next().await {
+                let WsMessage::Binary(raw) = msg else {
+                    continue;
+                };
+                let Some(frame) = decode(&raw) else {
+                    continue;
+                };
+                match frame.kind {
+                    frame_type::HELLO => {
+                        let state = encode(
+                            frame_type::STATE,
+                            &serde_json::json!({
+                                "headSeq": seq,
+                                "seqFloor": 0,
+                                "checkpointSeq": 0,
+                                "checkpointSize": 0,
+                                "rowCount": 0,
+                                "rowBytes": 0
+                            }),
+                            &[],
+                        );
+                        let _ = ws.send(WsMessage::Binary(state)).await;
+                    }
+                    frame_type::ROWS_REQ => {
+                        let done = encode(
+                            frame_type::ROWS_DONE,
+                            &serde_json::json!({"headSeq": seq}),
+                            &[],
+                        );
+                        let _ = ws.send(WsMessage::Binary(done)).await;
+                    }
+                    frame_type::PUSH => {
+                        let id = frame.header["batchId"].as_str().unwrap_or("").to_owned();
+                        if id == "lead-0" && !sent_quota {
+                            sent_quota = true;
+                            let quota = encode(
+                                frame_type::ERROR,
+                                &serde_json::json!({
+                                    "code": "quota",
+                                    "message": "wait",
+                                    "batchId": "lead-0"
+                                }),
+                                &[],
+                            );
+                            let _ = ws.send(WsMessage::Binary(quota)).await;
+                            quota_sent_srv.notify_one();
+                            ack_lead_srv.notified().await;
+                            seq += 1;
+                            let ack = encode(
+                                frame_type::ACK,
+                                &serde_json::json!({"batchId": "lead-0", "seq": seq}),
+                                &[],
+                            );
+                            let _ = ws.send(WsMessage::Binary(ack)).await;
+                        } else {
+                            pushed.push(id.clone());
+                            seq += 1;
+                            let ack = encode(
+                                frame_type::ACK,
+                                &serde_json::json!({"batchId": id, "seq": seq}),
+                                &[],
+                            );
+                            let _ = ws.send(WsMessage::Binary(ack)).await;
+                            if pushed.iter().any(|b| b == "edit-b") {
+                                break;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            pushed
+        });
+
+        let client = ChatClient::connect(
+            &format!("ws://{addr}"),
+            sink.clone(),
+            Arc::new(EmptyFetcher),
+            "viewer-dev",
+            0,
+        )
+        .await
+        .unwrap();
+        let events = client.events();
+        lock(&sink.slot).client = Some(client);
+
+        let cancel = CancellationToken::new();
+        let status = Arc::new(RoomStatus::default());
+        let poster = Arc::new(MockCheckpointPoster {
+            posts: Arc::new(Mutex::new(Vec::new())),
+            reject_413: Arc::new(AtomicBool::new(false)),
+        });
+        let loop_task = tokio::spawn(run_room_event_loop(
+            sink.clone(),
+            status,
+            cancel.clone(),
+            events,
+            poster,
+            Arc::new(|| {}),
+            Arc::new(|| {}),
+        ));
+
+        let (_, lead_bytes) = update("lead");
+        let (_, bytes_a) = update("edit-a");
+        let (_, bytes_b) = update("edit-b");
+
+        sink.handle_local_update("lead-0".into(), &lead_bytes, None);
+        quota_sent.notified().await;
+        while lock(&sink.slot)
+            .client
+            .as_ref()
+            .is_some_and(|c| c.stats().rejected == 0)
+        {
+            tokio::task::yield_now().await;
+        }
+
+        store
+            .exec_sql_for_test(
+                "CREATE TRIGGER fail_viewer_recover BEFORE INSERT ON chat_outbox \
+                 BEGIN SELECT RAISE(FAIL, 'simulated outbox failure'); END;",
+            )
+            .unwrap();
+
+        sink.handle_local_update("edit-a".into(), &bytes_a, None);
+        sink.handle_local_update("edit-b".into(), &bytes_b, None);
+        assert_eq!(lock(&sink.barrier.pending).len(), 1);
+        assert_eq!(lock(&sink.barrier.pending)[0].batch_id, "edit-b");
+
+        store
+            .exec_sql_for_test("DROP TRIGGER fail_viewer_recover;")
+            .unwrap();
+        ack_lead.notify_one();
+
+        let pushed = tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("edit-b must drain from viewer retry queue on same connection after SQLite recovers")
+            .unwrap();
+        assert_eq!(pushed, vec!["edit-a".to_string(), "edit-b".to_string()]);
+        assert!(lock(&sink.barrier.pending).is_empty());
+
+        cancel.cancel();
+        let _ = loop_task.await;
+        sink.teardown_flush();
     }
 }

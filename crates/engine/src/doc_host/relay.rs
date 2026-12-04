@@ -367,7 +367,11 @@ impl DocHost {
                         }
                         let saved = handle.persistence.as_ref().is_some_and(|p| p.is_clean());
                         let retired = state.retirable(saved);
-                        if let Err(err) = host.inner.store.acknowledge_chat_updates(&handle.chat_id, &retired) {
+                        if let Err(err) = host
+                            .inner
+                            .store
+                            .retire_non_rejected_chat_updates(&handle.chat_id, &retired)
+                        {
                             tracing::warn!(%err, "chat relay: outbox retirement failed");
                         }
                         if let Some(through) = state.retirable_journal(saved)
@@ -2350,5 +2354,46 @@ mod tests {
 
         host.shutdown_workers().await;
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn relay_retirement_preserves_batch_rejected_after_adoption() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = zeron_sync::DocsStore::open(dir.path()).unwrap();
+        store
+            .enqueue_chat_update("relay-adopt-reject", "batch-a", &[1, 2, 3])
+            .unwrap();
+        store
+            .enqueue_chat_update("relay-adopt-reject", "batch-b", &[4, 5, 6])
+            .unwrap();
+
+        let state = state();
+        state.relaying.store(true, Ordering::Release);
+        let pending = store
+            .pending_non_rejected_chat_updates("relay-adopt-reject")
+            .unwrap();
+        assert_eq!(state.adopt_unrelayed(pending), 2);
+
+        store
+            .reject_chat_update("relay-adopt-reject", "batch-a")
+            .unwrap();
+
+        let _ = state.retirable(false);
+        let retired = state.retirable(true);
+        assert_eq!(retired.len(), 2);
+
+        store
+            .retire_non_rejected_chat_updates("relay-adopt-reject", &retired)
+            .unwrap();
+
+        let still_rejected = store.rejected_chat_updates("relay-adopt-reject").unwrap();
+        assert_eq!(still_rejected.len(), 1);
+        assert_eq!(still_rejected[0].0, "batch-a");
+        assert!(
+            store
+                .pending_non_rejected_chat_updates("relay-adopt-reject")
+                .unwrap()
+                .is_empty()
+        );
     }
 }

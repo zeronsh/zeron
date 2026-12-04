@@ -64,6 +64,7 @@ pub trait ChatDocSink: Send + Sync + 'static {
     fn persist_update(&self, _batch_id: &str, _bytes: &[u8]) -> Result<(), String> {
         Ok(())
     }
+    fn on_update_persisted(&self) {}
     fn acknowledge_update(&self, _batch_id: &str) -> Result<(), String> {
         Ok(())
     }
@@ -345,6 +346,8 @@ fn ensure_durable(
     match sink.persist_update(&pending.batch_id, &pending.bytes) {
         Ok(()) => {
             pending.durable = true;
+            drop(shared);
+            sink.on_update_persisted();
             DurablePush::Ready
         }
         Err(err) => {
