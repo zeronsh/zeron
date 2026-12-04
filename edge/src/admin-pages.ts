@@ -1123,7 +1123,18 @@ export const updatePageSettings = async (
     requestedVisibility = patch.visibility;
   }
 
-  // Bind public visibility promotion strictly to the version the caller reviewed.
+  // Require an explicit expectedVersion whenever making a page public so callers cannot
+  // accidentally expose a newer unreviewed version by omitting the version pin.
+  if (requestedVisibility === "public" && expectedVersion === undefined) {
+    return {
+      ok: false,
+      error: "expected_version_required",
+      message: "expectedVersion is required when setting page visibility to 'public'.",
+      status: 400
+    };
+  }
+
+  // Bind visibility/metadata updates strictly to the version the caller reviewed when supplied.
   if (expectedVersion !== undefined && existing.current_version !== expectedVersion) {
     return {
       ok: false,
@@ -1169,65 +1180,99 @@ export const updatePageSettings = async (
     requestedSlug = normalized;
   }
 
-  // Only include explicitly supplied fields in SET so concurrent PATCHes on disjoint fields
-  // (e.g. visibility-only vs description-only) never overwrite each other from stale snapshots.
-  const setClauses: string[] = [];
-  const bindValues: unknown[] = [];
-  const addAssignment = (col: string, val: unknown) => {
-    bindValues.push(val);
-    setClauses.push(`${col} = ?${bindValues.length}`);
-  };
+  // Compare-and-swap on observed visibility (and expectedVersion when supplied) with bounded
+  // retry so an interleaved visibility flip can never be silently overwritten without an audit entry.
+  let current = existing;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    if (expectedVersion !== undefined && current.current_version !== expectedVersion) {
+      return {
+        ok: false,
+        error: "version_conflict",
+        message: `Page version changed (expected v${expectedVersion}, live is v${current.current_version}). Review the latest version before making it public.`,
+        status: 409
+      };
+    }
 
-  const visibilityChanged = requestedVisibility !== undefined && requestedVisibility !== existing.visibility;
-  const titleChanged = requestedTitle !== undefined && requestedTitle !== existing.title;
-  const descriptionChanged = hasRequestedDescription && requestedDescription !== existing.description;
-  const slugChanged = requestedSlug !== undefined && requestedSlug !== existing.slug;
+    // Only include explicitly supplied fields in SET so concurrent PATCHes on disjoint fields
+    // (e.g. visibility-only vs description-only) never overwrite each other from stale snapshots.
+    const setClauses: string[] = [];
+    const bindValues: unknown[] = [];
+    const addAssignment = (col: string, val: unknown) => {
+      bindValues.push(val);
+      setClauses.push(`${col} = ?${bindValues.length}`);
+    };
 
-  if (requestedVisibility !== undefined) addAssignment("visibility", requestedVisibility);
-  if (requestedTitle !== undefined) addAssignment("title", requestedTitle);
-  if (hasRequestedDescription) addAssignment("description", requestedDescription);
-  if (requestedSlug !== undefined) addAssignment("slug", requestedSlug);
+    const visibilityChanged = requestedVisibility !== undefined && requestedVisibility !== current.visibility;
+    const titleChanged = requestedTitle !== undefined && requestedTitle !== current.title;
+    const descriptionChanged = hasRequestedDescription && requestedDescription !== current.description;
+    const slugChanged = requestedSlug !== undefined && requestedSlug !== current.slug;
 
-  if (setClauses.length > 0 && (visibilityChanged || titleChanged || descriptionChanged || slugChanged)) {
+    if (requestedVisibility !== undefined) addAssignment("visibility", requestedVisibility);
+    if (requestedTitle !== undefined) addAssignment("title", requestedTitle);
+    if (hasRequestedDescription) addAssignment("description", requestedDescription);
+    if (requestedSlug !== undefined) addAssignment("slug", requestedSlug);
+
+    if (setClauses.length === 0 || !(visibilityChanged || titleChanged || descriptionChanged || slugChanged)) {
+      break;
+    }
+
     addAssignment("updated_by_id", actor.userId);
     addAssignment("updated_by_email", actor.email);
     addAssignment("updated_by_name", actor.name);
     addAssignment("updated_at", nowMs);
-    bindValues.push(existing.id);
+    bindValues.push(current.id);
     const idParamIdx = bindValues.length;
 
+    let extraGuardsSql = "";
     // Require current_version to match whenever promoting to public or when expectedVersion is supplied
     // so a concurrently published private replacement version can never become public inadvertently.
     const guardVersion =
       expectedVersion !== undefined
         ? expectedVersion
         : requestedVisibility === "public"
-          ? existing.current_version
+          ? current.current_version
           : undefined;
-    let versionGuardSql = "";
     if (guardVersion !== undefined) {
       bindValues.push(guardVersion);
-      versionGuardSql = ` AND current_version = ?${bindValues.length}`;
+      extraGuardsSql += ` AND current_version = ?${bindValues.length}`;
+    }
+    // Whenever this UPDATE writes visibility, CAS against the observed visibility so an
+    // interleaved visibility change is detected and audited on retry instead of silently undone.
+    if (requestedVisibility !== undefined) {
+      bindValues.push(current.visibility);
+      extraGuardsSql += ` AND visibility = ?${bindValues.length}`;
     }
 
     const updateRes = await db
       .prepare(
         `UPDATE admin_pages
          SET ${setClauses.join(", ")}
-         WHERE id = ?${idParamIdx} AND deleted_at IS NULL${versionGuardSql}`
+         WHERE id = ?${idParamIdx} AND deleted_at IS NULL${extraGuardsSql}`
       )
       .bind(...bindValues)
       .run();
 
     if ((updateRes.meta?.changes ?? 0) === 0) {
-      const live = await findActivePageRow(db, existing.id);
+      const live = await findActivePageRow(db, current.id);
       if (!live) {
         return { ok: false, error: "not_found", message: `Page '${idOrSlug}' was deleted.`, status: 404 };
+      }
+      if (guardVersion !== undefined && live.current_version !== guardVersion) {
+        return {
+          ok: false,
+          error: "version_conflict",
+          message: `Page version changed concurrently (expected v${guardVersion}, live is v${live.current_version}). Review the latest version before making it public.`,
+          status: 409
+        };
+      }
+      if (requestedVisibility !== undefined && live.visibility !== current.visibility && attempt < 2) {
+        current = live;
+        continue;
       }
       return {
         ok: false,
         error: "version_conflict",
-        message: `Page version changed concurrently (expected v${guardVersion ?? existing.current_version}, live is v${live.current_version}). Review the latest version before making it public.`,
+        message: `Page changed concurrently while updating settings. Retry with fresh page metadata.`,
         status: 409
       };
     }
@@ -1235,19 +1280,19 @@ export const updatePageSettings = async (
     if (visibilityChanged && requestedVisibility) {
       await recordAudit(
         db,
-        existing.id,
-        existing.current_version,
+        current.id,
+        current.current_version,
         "set_visibility",
         actor,
-        { from: existing.visibility, to: requestedVisibility },
+        { from: current.visibility, to: requestedVisibility },
         nowMs
       );
     }
     if (titleChanged || descriptionChanged || slugChanged) {
       await recordAudit(
         db,
-        existing.id,
-        existing.current_version,
+        current.id,
+        current.current_version,
         "update_meta",
         actor,
         {
@@ -1258,6 +1303,7 @@ export const updatePageSettings = async (
         nowMs
       );
     }
+    break;
   }
 
   const refreshed = await findActivePageRow(db, existing.id);
@@ -1469,27 +1515,17 @@ export const uploadPageAsset = async (
   const key = pageAssetKey(assetId);
   await blobs.put(key, bytes, { httpMetadata: { contentType: ct } });
 
-  const stmts: D1PreparedStatement[] = [
-    db
-      .prepare(
-        `INSERT INTO admin_page_assets (id, content_type, size_bytes, r2_key, uploaded_by_id, uploaded_by_email, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)`
-      )
-      .bind(assetId, ct, bytes.byteLength, key, actor.userId, actor.email, nowMs)
-  ];
-  if (linkedPageId) {
-    stmts.push(
-      db
-        .prepare(
-          `INSERT OR IGNORE INTO admin_page_version_assets (page_id, version, asset_id, created_at)
-           SELECT id, current_version, ?2, ?3
-           FROM admin_pages
-           WHERE id = ?1 AND deleted_at IS NULL`
-        )
-        .bind(linkedPageId, assetId, nowMs)
-    );
-  }
-  await db.batch(stmts);
+  // Stage uploaded assets privately in admin_page_assets ONLY; never attach them to a live
+  // page version at upload time. Public serving grants in admin_page_version_assets are created
+  // exclusively by publishPage/rollbackPage when a published version actually references the asset.
+  void linkedPageId;
+  await db
+    .prepare(
+      `INSERT INTO admin_page_assets (id, content_type, size_bytes, r2_key, uploaded_by_id, uploaded_by_email, created_at)
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)`
+    )
+    .bind(assetId, ct, bytes.byteLength, key, actor.userId, actor.email, nowMs)
+    .run();
 
   return {
     ok: true,

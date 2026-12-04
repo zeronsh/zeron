@@ -795,12 +795,12 @@ export async function fetchPullRequestFiles(
   repo: string,
   prNumber: number,
   options?: { headSha?: string; baseSha?: string; signal?: AbortSignal },
-): Promise<import("./types").PrFileSummary[]> {
+): Promise<{ files: import("./types").PrFileSummary[]; headSha?: string; baseSha?: string }> {
   const qs = new URLSearchParams({ onlyFiles: "1" });
   if (options?.headSha) qs.set("headSha", options.headSha);
   if (options?.baseSha) qs.set("baseSha", options.baseSha);
   const res = await requestJson<
-    { files?: import("./types").PrFileSummary[]; error?: string; message?: string }
+    { files?: import("./types").PrFileSummary[]; headSha?: string; baseSha?: string; error?: string; message?: string }
   >(
     `/api/prs/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/${prNumber}?${qs.toString()}`,
     { signal: options?.signal },
@@ -808,7 +808,11 @@ export async function fetchPullRequestFiles(
   if (res.status >= 400) {
     throw new ApiError(res.status, res.data?.error ?? `http_${res.status}`, res.data?.message);
   }
-  return res.data?.files ?? [];
+  return {
+    files: res.data?.files ?? [],
+    headSha: res.data?.headSha,
+    baseSha: res.data?.baseSha,
+  };
 }
 
 export async function triggerPrReviewApi(
@@ -917,6 +921,8 @@ export async function postPrCommentApi(
     path?: string;
     line?: number;
     side?: "LEFT" | "RIGHT";
+    headSha?: string;
+    baseSha?: string;
     postAs?: "auto" | "user" | "bot";
     githubLogin?: string;
   },

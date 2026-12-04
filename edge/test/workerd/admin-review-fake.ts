@@ -616,11 +616,24 @@ export const createAdminReviewFake = () => {
     }
 
     if (
+      request.method === "GET" &&
+      (p === "/users/zeronsh[bot]" || p === "/users/zeronsh%5Bbot%5D" || p === "/users/zeronsh%5bbot%5d")
+    ) {
+      return json({
+        id: 101,
+        login: "zeronsh[bot]",
+        type: "Bot",
+        avatar_url: "https://avatars.githubusercontent.com/u/101?v=4"
+      });
+    }
+
+    if (
       request.method === "POST" &&
       (p === "/repos/zeronsh/zeron/pulls/76/reviews" || p === "/repos/zeronsh/zeron/pulls/74/reviews")
     ) {
       const b = (body ?? {}) as { body?: string; event?: string; commit_id?: string };
       const prNum = p.includes("/76/") ? 76 : 74;
+      const user = resolveUserFromAuth(request.headers.get("authorization") ?? "");
       const id = nextReviewId++;
       const created = {
         id,
@@ -629,7 +642,12 @@ export const createAdminReviewFake = () => {
         body: b.body ?? "",
         commit_id: b.commit_id ?? "",
         submitted_at: new Date().toISOString(),
-        user: { login: "zeronsh[bot]", avatar_url: "https://avatars.githubusercontent.com/u/101?v=4" }
+        user: {
+          id: user ? 202 : 101,
+          login: user?.login ?? "zeronsh[bot]",
+          type: user ? "User" : "Bot",
+          avatar_url: user?.avatar ?? "https://avatars.githubusercontent.com/u/101?v=4"
+        }
       };
       submittedReviews.push({ prNumber: prNum, review: created });
       return json(created);
@@ -805,8 +823,14 @@ export const createAdminReviewFake = () => {
         html_url: `https://github.com/zeronsh/zeron/pull/42#pullrequestreview-${id}`,
         state: b.event ?? "COMMENTED",
         body: b.body ?? "",
+        commit_id: b.commit_id ?? "",
         submitted_at: new Date().toISOString(),
-        user: { login, avatar_url: user?.avatar ?? "https://avatars.githubusercontent.com/u/101?v=4" }
+        user: {
+          id: user ? 202 : 101,
+          login,
+          type: user ? "User" : "Bot",
+          avatar_url: user?.avatar ?? "https://avatars.githubusercontent.com/u/101?v=4"
+        }
       };
       submittedReviews.push({ prNumber: 42, review: created });
       return json(created);

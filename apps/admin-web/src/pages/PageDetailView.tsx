@@ -49,7 +49,7 @@ interface PageDetailViewProps {
   loading: boolean;
   error: string | null;
   onBackToDirectory: () => void;
-  onUpdateVisibility: (pageId: string, visibility: PageVisibility, expectedVersion: number) => Promise<void>;
+  onUpdateVisibility: (pageId: string, visibility: PageVisibility, expectedVersion?: number) => Promise<void>;
   onRollback: (pageId: string, version: number) => Promise<void>;
   onDelete: (pageId: string) => Promise<void>;
   onRefresh: () => void;
@@ -138,11 +138,18 @@ export function PageDetailView(props: PageDetailViewProps) {
     return () => window.removeEventListener("message", onMessage);
   });
 
-  // Reset preview version and popovers whenever navigating to a different page
+  const [loadedPreview, setLoadedPreview] = createSignal<{
+    pageId: string;
+    version: number;
+    src: string;
+  } | null>(null);
+
+  // Reset preview version, loaded preview state, and popovers whenever navigating to a different page
   createEffect(
     () => props.slug,
     () => {
       setPreviewVersion(null);
+      setLoadedPreview(null);
       setOpenPanel(null);
       setConfirmDelete(false);
     },
@@ -163,15 +170,46 @@ export function PageDetailView(props: PageDetailViewProps) {
     return versions().find((v) => v.version === pv) ?? null;
   });
 
-  const iframeSrc = createMemo(() => {
+  const targetPreviewSpec = createMemo<{
+    pageId: string;
+    version: number;
+    src: string;
+  } | null>(() => {
     const p = page();
-    if (!p) return "";
-    const pv = previewVersion();
+    if (!p) return null;
+    const version = previewVersion() ?? p.currentVersion;
     const qs = new URLSearchParams();
-    if (pv !== null) qs.set("v", String(pv));
-    qs.set("_h", pv !== null ? String(pv) : p.currentHash.slice(0, 12));
+    // Always request by immutable page ID and explicit version number so live previews
+    // are pinned to a specific document version rather than drifting behind metadata refreshes.
+    qs.set("v", String(version));
+    qs.set("_h", previewVersion() !== null ? String(version) : p.currentHash.slice(0, 12));
     if (iframeTick() > 0) qs.set("_r", String(iframeTick()));
-    return `/api/pages/${encodeURIComponent(p.slug)}/raw?${qs.toString()}`;
+    return {
+      pageId: p.id,
+      version,
+      src: `/api/pages/${encodeURIComponent(p.id)}/raw?${qs.toString()}`,
+    };
+  });
+
+  const iframeSrc = createMemo(() => targetPreviewSpec()?.src ?? "");
+
+  // Clear loaded preview state whenever the requested page/version URL changes until onLoad confirms it.
+  createEffect(
+    () => targetPreviewSpec()?.src ?? "",
+    (nextSrc) => {
+      setLoadedPreview((cur) => (cur && cur.src === nextSrc ? cur : null));
+    },
+  );
+
+  // Exact version whose document has actually finished loading inside the preview iframe.
+  const loadedPreviewVersion = createMemo<number | null>(() => {
+    const spec = targetPreviewSpec();
+    const loaded = loadedPreview();
+    if (!spec || !loaded) return null;
+    if (loaded.pageId !== spec.pageId || loaded.version !== spec.version || loaded.src !== spec.src) {
+      return null;
+    }
+    return loaded.version;
   });
 
   const togglePanel = (panel: Exclude<OpenPanel, null>) => {
@@ -182,11 +220,17 @@ export function PageDetailView(props: PageDetailViewProps) {
   const handleSetVisibility = async (next: PageVisibility) => {
     const p = page();
     if (!p || p.slug !== props.slug || p.visibility === next || busyAction()) return;
+    let expectedVersion: number | undefined;
+    if (next === "public") {
+      // Only allow making public once the target preview document has actually loaded,
+      // and bind the request to that loaded version rather than unrendered metadata.
+      const loadedVer = loadedPreviewVersion();
+      if (loadedVer === null) return;
+      expectedVersion = loadedVer;
+    }
     setBusyAction(true);
     try {
-      // Bind public visibility promotion to the exact version the admin is currently viewing.
-      const viewedVersion = previewVersion() ?? p.currentVersion;
-      await props.onUpdateVisibility(p.id, next, viewedVersion);
+      await props.onUpdateVisibility(p.id, next, expectedVersion);
     } finally {
       setBusyAction(false);
     }
@@ -512,13 +556,25 @@ export function PageDetailView(props: PageDetailViewProps) {
                       <button
                         type="button"
                         class={{ "pages-vis-option": true, selected: p().visibility === "public" }}
-                        disabled={busyAction()}
+                        disabled={
+                          busyAction() ||
+                          (p().visibility !== "public" && loadedPreviewVersion() === null)
+                        }
+                        title={
+                          p().visibility !== "public" && loadedPreviewVersion() === null
+                            ? "Wait for the current preview version to finish loading before making public."
+                            : undefined
+                        }
                         onClick={() => void handleSetVisibility("public")}
                       >
                         <span class="pages-vis-option-icon is-public"><GlobeIcon size={14} /></span>
                         <span class="pages-vis-option-copy">
                           <strong>Public</strong>
-                          <span>Anyone with the link on pages.zeron.sh (isolated layout, hides admin).</span>
+                          <span>
+                            {p().visibility !== "public" && loadedPreviewVersion() === null
+                              ? `Loading v${targetPreviewSpec()?.version ?? p().currentVersion} preview before sharing…`
+                              : "Anyone with the link on pages.zeron.sh (isolated layout, hides admin)."}
+                          </span>
                         </span>
                         <Show when={p().visibility === "public"}>
                           <CheckIcon size={13} class="pages-vis-check" />
@@ -754,7 +810,13 @@ export function PageDetailView(props: PageDetailViewProps) {
                 title={p().title}
                 sandbox="allow-scripts allow-popups allow-popups-to-escape-sandbox"
                 referrerpolicy="no-referrer"
-                onLoad={() => postThemeToFrame(pageTheme())}
+                onLoad={(e) => {
+                  const spec = targetPreviewSpec();
+                  if (spec && e.currentTarget.getAttribute("src") === spec.src) {
+                    setLoadedPreview(spec);
+                  }
+                  postThemeToFrame(pageTheme());
+                }}
               />
             )}
           </Show>

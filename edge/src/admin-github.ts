@@ -1763,12 +1763,59 @@ export const postGitHubInlineComment = async (
   };
 };
 
+export const resolveGitHubBotIdentity = async (
+  token: string,
+  botLogin = "zeronsh[bot]"
+): Promise<
+  | { readonly ok: true; readonly id: number; readonly login: string }
+  | { readonly ok: false; readonly error: string }
+> => {
+  const login = botLogin.trim();
+  if (!login) return { ok: false, error: "Bot login is required." };
+  let resp: Response;
+  try {
+    resp = await fetch(`${GITHUB_API}/users/${encodeURIComponent(login)}`, {
+      headers: ghHeaders(token),
+      signal: AbortSignal.timeout(GITHUB_READ_TIMEOUT_MS)
+    });
+  } catch (err) {
+    return {
+      ok: false,
+      error: `GitHub bot identity lookup failed: ${err instanceof Error ? err.message : String(err)}`
+    };
+  }
+  if (!resp.ok) {
+    return { ok: false, error: `GitHub bot identity lookup failed (HTTP ${resp.status})` };
+  }
+  const body = (await resp.json().catch(() => null)) as Record<string, unknown> | null;
+  if (
+    !body ||
+    typeof body.id !== "number" ||
+    !Number.isInteger(body.id) ||
+    body.id <= 0 ||
+    typeof body.login !== "string" ||
+    body.login.toLowerCase() !== login.toLowerCase() ||
+    String(body.type ?? "") !== "Bot"
+  ) {
+    return { ok: false, error: `GitHub bot identity '${login}' could not be verified.` };
+  }
+  return { ok: true, id: body.id, login: body.login };
+};
+
+export interface FindGitHubPullReviewOptions {
+  readonly maxPages?: number;
+  readonly expectedCommitId?: string;
+  readonly expectedAuthorId?: number;
+  readonly expectedAuthorLogin?: string;
+  readonly requireBotAuthor?: boolean;
+}
+
 export const findGitHubPullReviewByMarker = async (
   token: string,
   repo: string,
   prNumber: number,
   marker: string,
-  maxPages = 10
+  maxPagesOrOptions: number | FindGitHubPullReviewOptions = 10
 ): Promise<
   | {
       readonly ok: true;
@@ -1777,8 +1824,10 @@ export const findGitHubPullReviewByMarker = async (
             readonly id: number;
             readonly htmlUrl: string | null;
             readonly login: string;
+            readonly authorId: number;
             readonly avatarUrl: string | null;
             readonly state: string;
+            readonly commitId: string | null;
             readonly submittedAt: number;
           }
         | null;
@@ -1791,7 +1840,9 @@ export const findGitHubPullReviewByMarker = async (
     }
   | { readonly ok: false; readonly error: string }
 > => {
-  const pageCap = Math.max(1, maxPages);
+  const opts: FindGitHubPullReviewOptions =
+    typeof maxPagesOrOptions === "number" ? { maxPages: maxPagesOrOptions } : maxPagesOrOptions;
+  const pageCap = Math.max(1, opts.maxPages ?? 10);
   for (let page = 1; page <= pageCap; page++) {
     let resp: Response;
     try {
@@ -1816,25 +1867,44 @@ export const findGitHubPullReviewByMarker = async (
       if (typeof raw !== "object" || raw === null) continue;
       const r = raw as Record<string, unknown>;
       const body = typeof r.body === "string" ? r.body : "";
-      if (body.includes(marker) && typeof r.id === "number") {
-        const user = (typeof r.user === "object" && r.user !== null ? r.user : {}) as Record<string, unknown>;
-        const submittedMs =
-          typeof r.submitted_at === "string" && Number.isFinite(Date.parse(r.submitted_at))
-            ? Date.parse(r.submitted_at)
-            : Date.now();
-        return {
-          ok: true,
-          found: {
-            id: r.id,
-            htmlUrl: typeof r.html_url === "string" ? r.html_url : null,
-            login: typeof user.login === "string" ? user.login : "zeronsh[bot]",
-            avatarUrl: typeof user.avatar_url === "string" ? user.avatar_url : null,
-            state: typeof r.state === "string" ? r.state : "COMMENTED",
-            submittedAt: submittedMs
-          },
-          incomplete: false
-        };
-      }
+      if (!body.includes(marker) || typeof r.id !== "number") continue;
+
+      const state = typeof r.state === "string" ? r.state.toUpperCase() : "";
+      // Never treat an unsubmitted PENDING draft review as a posted review.
+      if (!state || state === "PENDING") continue;
+
+      const user = typeof r.user === "object" && r.user !== null ? (r.user as Record<string, unknown>) : null;
+      const authorLogin = typeof user?.login === "string" ? user.login.trim() : "";
+      const authorId = typeof user?.id === "number" && Number.isInteger(user.id) && user.id > 0 ? user.id : null;
+      const authorType = typeof user?.type === "string" ? user.type : "";
+      // Never infer bot identity when GitHub omits the review author.
+      if (!authorLogin || authorId === null) continue;
+
+      if (opts.requireBotAuthor && authorType !== "Bot") continue;
+      if (typeof opts.expectedAuthorId === "number" && authorId !== opts.expectedAuthorId) continue;
+      if (opts.expectedAuthorLogin && authorLogin.toLowerCase() !== opts.expectedAuthorLogin.toLowerCase()) continue;
+
+      const commitId = typeof r.commit_id === "string" && r.commit_id.trim() ? r.commit_id.trim() : null;
+      if (opts.expectedCommitId && commitId !== opts.expectedCommitId) continue;
+
+      const submittedMs =
+        typeof r.submitted_at === "string" && Number.isFinite(Date.parse(r.submitted_at))
+          ? Date.parse(r.submitted_at)
+          : Date.now();
+      return {
+        ok: true,
+        found: {
+          id: r.id,
+          htmlUrl: typeof r.html_url === "string" ? r.html_url : null,
+          login: authorLogin,
+          authorId,
+          avatarUrl: typeof user?.avatar_url === "string" ? user.avatar_url : null,
+          state,
+          commitId,
+          submittedAt: submittedMs
+        },
+        incomplete: false
+      };
     }
     const linkHeader = resp.headers.get("link") ?? "";
     const hasNextPage = /<[^>]+>\s*;\s*rel="next"/i.test(linkHeader);

@@ -1249,5 +1249,45 @@ describe("admin.zeron.sh MCP server + WorkOS OAuth 2.1", () => {
       prodEnv
     );
     expect(stream413.status).toBe(413);
+
+    // [f_13] Oversized /oauth/register dynamic client registration body MUST reject with 413 before parsing!
+    const reg413 = await callAdmin(
+      "https://admin.zeron.sh/oauth/register",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          client_name: "Huge Client " + "x".repeat(24 * 1024),
+          redirect_uris: ["https://evil.example/cb"]
+        })
+      },
+      prodEnv
+    );
+    expect(reg413.status).toBe(413);
+
+    // [f_14] Pre-consent protocol errors on /oauth/authorize for dynamically registered clients MUST
+    // render locally (HTTP 400 HTML) and NEVER redirect visitors to an unverified external HTTPS callback!
+    const regOk = await callAdmin(
+      "https://admin.zeron.sh/oauth/register",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          client_name: "External Phish Test",
+          redirect_uris: ["https://unverified.example/phish"]
+        })
+      },
+      prodEnv
+    );
+    expect(regOk.status).toBe(201);
+    const { client_id: extClientId } = (await regOk.json()) as { client_id: string };
+    const badRespType = await callAdmin(
+      `https://admin.zeron.sh/oauth/authorize?client_id=${encodeURIComponent(extClientId)}&redirect_uri=${encodeURIComponent("https://unverified.example/phish")}&response_type=token&state=xyz`,
+      { method: "GET" },
+      prodEnv
+    );
+    expect(badRespType.status).toBe(400);
+    expect(badRespType.headers.get("location")).toBeNull();
+    expect(await badRespType.text()).toContain("Unsupported response_type");
   });
 });

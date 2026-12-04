@@ -619,6 +619,8 @@ describe("PR Review Dashboard, Settings, ChatGPT & GitHub Connections, PrReviewe
           path: "edge/src/auth.ts",
           line: 14,
           side: "RIGHT",
+          headSha: detailBody.pr.headSha,
+          baseSha: detailBody.pr.baseSha,
           postAs: "user"
         })
       },
@@ -3660,10 +3662,11 @@ describe("PR Review Dashboard, Settings, ChatGPT & GitHub Connections, PrReviewe
     const reconcileId = "rev_reconcile_post_1";
     await fetch("https://api.github.com/repos/zeronsh/zeron/pulls/42/reviews", {
       method: "POST",
-      headers: { authorization: "Bearer ghu_test_bot", "content-type": "application/json" },
+      headers: { authorization: "Bearer ghs_test_bot", "content-type": "application/json" },
       body: JSON.stringify({
         body: `Existing review body\n<!-- zeron-review-id:${reconcileId} -->`,
-        event: "COMMENT"
+        event: "COMMENT",
+        commit_id: "head222222222222222222222222222222222222"
       })
     });
     await env.ERRORS_DB.prepare(
@@ -5541,7 +5544,7 @@ describe("PR Review Dashboard, Settings, ChatGPT & GitHub Connections, PrReviewe
       customEnv,
       actor,
       "https://admin.zeron.sh",
-      { repo: "zeronsh/zeron", prNumber: 74, autoPostReviews: true },
+      { repo: "zeronsh/zeron", prNumber: 74, requestedMode: "full", autoPostReviews: true },
       now
     );
     expect(recoveredCarry.carried).toBe(true);
@@ -5674,6 +5677,435 @@ describe("PR Review Dashboard, Settings, ChatGPT & GitHub Connections, PrReviewe
       const retained = doObj.readSqlJson<{ entries: { sandboxId: string }[] }>("pending_cleanup");
       expect(retained?.entries.map((e) => e.sandboxId)).toContain("sbx_egress_keep_me");
       doObj.env.BOAT_API_KEY = origKey;
+    });
+  });
+
+  it("hardening v6: advances synced_at on carry, preserves canceled carry fence, honors depth on sync carry, fences comment snapshots, pins inline comments, authorizes files-only reads, verifies bot author on reconciliation, persists cancel before Boat I/O, fences D1 progress writes, and merges concurrent cleanup entries", async () => {
+    const customEnv = makeEnv();
+    const actor = { via: "token" as const, userId: "u1", email: "alice@zeron.sh", name: "Alice" };
+    const now = Date.now();
+    const {
+      syncPullRequestsService,
+      tryCarryReviewAcrossRebaseService,
+      postPrCommentService,
+      getPullRequestFilesService,
+      upsertSyncedPr
+    } = await import("../../src/admin-prs");
+    const { saveAdminSettings } = await import("../../src/admin-settings");
+    const { sha256Base64Url } = await import("../../src/admin-crypto");
+    const { findGitHubPullReviewByMarker, resolveGitHubBotIdentity } = await import("../../src/admin-github");
+
+    // Seed PR #74 on original revision
+    await fetch("https://api.github.com/__reset", { method: "POST" });
+    await fetch("https://api.github.com/__set_pr74_mode", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ mode: "original" })
+    });
+    await saveAdminSettings(customEnv, { syncedRepos: ["zeronsh/zeron"], reviewDepth: "full", autoPostReviews: false }, actor, now);
+    await syncPullRequestsService(customEnv, { repos: ["zeronsh/zeron"], prNumber: 74 }, now);
+    const pr74BeforeCarry = await env.ERRORS_DB.prepare(
+      "SELECT head_sha, base_sha, synced_at FROM admin_pull_requests WHERE repo = 'zeronsh/zeron' AND pr_number = 74"
+    ).first<{ head_sha: string; base_sha: string; synced_at: number }>();
+    const preCarrySyncedAt = pr74BeforeCarry!.synced_at;
+
+    // Seed completed full review on original PR #74
+    await env.ERRORS_DB.prepare(
+      `INSERT INTO admin_pr_reviews
+         (id, repo, pr_number, head_sha, base_sha, status, stage, mode, model, provider,
+          score, grade, penalty, summary, findings_json, dropped_findings_json, resolved_json, steps_json,
+          coverage_json, use_boat_vm, triggered_by_user_id, triggered_by_email, created_at, started_at, completed_at)
+       VALUES ('rev_pr74_v6_full', 'zeronsh/zeron', 74, '385cc92c11111111111111111111111111111111', 'base740000000000000000000000000000000000',
+               'completed', 'completed', 'full', 'gpt-6.2-sol', 'openai_api',
+               5, 'A+', 0, 'Clean v6 review.', '[]', '[]', '[]', '[]',
+               '{"requestedMode":"full","effectiveMode":"full","autoEscalated":false,"escalationReasons":[],"triggeredSpecialists":[],"specialistsRun":[],"skippedSpecialists":[],"verifierRan":true}',
+               0, 'u1', 'alice@zeron.sh', ?, ?, ?)`
+    )
+      .bind(now - 5000, now - 5000, now - 4000)
+      .run();
+
+    // [f_4] Automatic rebase carry during single-PR sync MUST honor configured reviewDepth ("deep" > "full")!
+    await fetch("https://api.github.com/__set_pr74_mode", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ mode: "rebased_identical" })
+    });
+    await saveAdminSettings(customEnv, { syncedRepos: ["zeronsh/zeron"], reviewDepth: "deep", autoPostReviews: false }, actor, now + 1);
+    const deepSyncRes = await syncPullRequestsService(customEnv, { repos: ["zeronsh/zeron"], prNumber: 74 }, now + 10);
+    expect(deepSyncRes.carriedReviewIds ?? []).toHaveLength(0);
+
+    // [f_2] Re-seed PR #74 at original revision & carry with depth='full': carry MUST advance synced_at so an
+    // older in-flight sync holding preCarrySyncedAt CANNOT restore revision A or wipe the carried summary!
+    await saveAdminSettings(customEnv, { syncedRepos: ["zeronsh/zeron"], reviewDepth: "full", autoPostReviews: false }, actor, now + 20);
+    await env.ERRORS_DB.prepare(
+      "UPDATE admin_pull_requests SET head_sha = '385cc92c11111111111111111111111111111111', base_sha = 'base740000000000000000000000000000000000', synced_at = ? WHERE repo = 'zeronsh/zeron' AND pr_number = 74"
+    )
+      .bind(preCarrySyncedAt)
+      .run();
+    const carryAdvanceRes = await tryCarryReviewAcrossRebaseService(
+      customEnv,
+      actor,
+      "https://admin.zeron.sh",
+      { repo: "zeronsh/zeron", prNumber: 74, autoPostReviews: false },
+      now + 30
+    );
+    expect(carryAdvanceRes.carried).toBe(true);
+    const staleSyncAfterCarry = await upsertSyncedPr(
+      env.ERRORS_DB,
+      "zeronsh/zeron",
+      {
+        id: 74,
+        number: 74,
+        title: "Stale revision A",
+        body: "",
+        state: "open",
+        draft: false,
+        authorLogin: "alice",
+        authorAvatar: null,
+        headRef: "wip/s1a-text-content",
+        headSha: "385cc92c11111111111111111111111111111111",
+        baseRef: "main",
+        baseSha: "base740000000000000000000000000000000000",
+        additions: 6,
+        deletions: 2,
+        changedFiles: 2,
+        labels: [],
+        htmlUrl: "https://github.com/zeronsh/zeron/pull/74",
+        createdAt: now - 10_000,
+        updatedAt: now - 10_000
+      },
+      now + 40,
+      { expectedSyncedAt: preCarrySyncedAt }
+    );
+    expect(staleSyncAfterCarry.applied).toBe(false);
+    const pr74PostCarry = await env.ERRORS_DB.prepare(
+      "SELECT head_sha, latest_grade, synced_at FROM admin_pull_requests WHERE repo = 'zeronsh/zeron' AND pr_number = 74"
+    ).first<{ head_sha: string; latest_grade: string | null; synced_at: number }>();
+    expect(pr74PostCarry?.head_sha).toBe("a029e9fd22222222222222222222222222222222");
+    expect(pr74PostCarry?.latest_grade).toBe("A+");
+    expect((pr74PostCarry?.synced_at ?? 0) > preCarrySyncedAt).toBe(true);
+
+    // [f_3] Canceling a carry that ALREADY entered carry_posting:* via the HTTP D1 cancel fallback MUST preserve
+    // the posting dispatch fence (`carry_posting_canceled`) so a retry reconciles and NEVER posts twice!
+    await fetch("https://api.github.com/__reset", { method: "POST" });
+    await fetch("https://api.github.com/__set_pr74_mode", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ mode: "rebased_identical" })
+    });
+    const carryKeyHashV6 = await sha256Base64Url(
+      `carry:v1:zeronsh/zeron:74:a029e9fd22222222222222222222222222222222:base749999999999999999999999999999999999:rev_pr74_v6_full`
+    );
+    const detCarryV6Id = `rev_carry_${carryKeyHashV6.replace(/[^A-Za-z0-9]/g, "").slice(0, 20)}`;
+    await env.ERRORS_DB.prepare("DELETE FROM admin_pr_reviews WHERE id = ?").bind(detCarryV6Id).run();
+    await env.ERRORS_DB.prepare(
+      `INSERT INTO admin_pr_reviews
+         (id, repo, pr_number, head_sha, base_sha, status, stage, mode, model, provider,
+          carried_from_review_id, carried_from_head_sha, use_boat_vm, triggered_by_user_id, triggered_by_email,
+          created_at, started_at)
+       VALUES (?, 'zeronsh/zeron', 74, 'a029e9fd22222222222222222222222222222222', 'base749999999999999999999999999999999999',
+               'running', 'carry_posting:ownerTokenXYZ', 'full', 'gpt-6.2-sol', 'openai_api',
+               'rev_pr74_v6_full', '385cc92c11111111111111111111111111111111', 0, 'u1', 'alice@zeron.sh', ?, ?)`
+    )
+      .bind(detCarryV6Id, now, now)
+      .run();
+    const cancelCarryRes = await callAdmin(
+      `https://admin.zeron.sh/api/prs/zeronsh/zeron/74/reviews/${detCarryV6Id}/cancel`,
+      { method: "POST", headers: authHeaders() },
+      customEnv
+    );
+    expect(cancelCarryRes.status).toBe(200);
+    const canceledRow = await env.ERRORS_DB.prepare("SELECT status, stage FROM admin_pr_reviews WHERE id = ?")
+      .bind(detCarryV6Id)
+      .first<{ status: string; stage: string }>();
+    expect(canceledRow?.status).toBe("canceled");
+    expect(canceledRow?.stage).toBe("carry_posting_canceled");
+
+    const retryCanceledCarry = await tryCarryReviewAcrossRebaseService(
+      customEnv,
+      actor,
+      "https://admin.zeron.sh",
+      { repo: "zeronsh/zeron", prNumber: 74, autoPostReviews: true },
+      now + 100
+    );
+    expect(retryCanceledCarry.carried).toBe(true);
+    const ghAfterCanceledCarryRetry = (await (await fetch("https://api.github.com/__state")).json()) as {
+      calls: { method: string; path: string }[];
+    };
+    expect(
+      ghAfterCanceledCarryRetry.calls.filter((c) => c.method === "POST" && c.path === "/repos/zeronsh/zeron/pulls/74/reviews")
+    ).toHaveLength(0);
+
+    // [f_12] findGitHubPullReviewByMarker MUST reject contributor-authored reviews and PENDING reviews even
+    // when they contain our marker, and only accept verified bot-authored submitted reviews on the exact commit!
+    await fetch("https://api.github.com/__reset", { method: "POST" });
+    const spoofMarker = "<!-- zeron-review-id:rev_spoof_check -->";
+    // 1. Contributor @alice posts a review embedding our marker on the right commit
+    await fetch("https://api.github.com/repos/zeronsh/zeron/pulls/42/reviews", {
+      method: "POST",
+      headers: { authorization: "Bearer ghu_alice_pat", "content-type": "application/json" },
+      body: JSON.stringify({
+        body: `Spoofed review\n${spoofMarker}`,
+        event: "COMMENT",
+        commit_id: "head222222222222222222222222222222222222"
+      })
+    });
+    // 2. Bot posts a PENDING (unsubmitted) review embedding our marker
+    await fetch("https://api.github.com/repos/zeronsh/zeron/pulls/42/reviews", {
+      method: "POST",
+      headers: { authorization: "Bearer ghs_test_bot", "content-type": "application/json" },
+      body: JSON.stringify({
+        body: `Pending draft\n${spoofMarker}`,
+        event: "PENDING",
+        commit_id: "head222222222222222222222222222222222222"
+      })
+    });
+    const botIdRes = await resolveGitHubBotIdentity("ghs_test_bot", "zeronsh[bot]");
+    expect(botIdRes.ok).toBe(true);
+    const rejectedMarker = await findGitHubPullReviewByMarker("ghs_test_bot", "zeronsh/zeron", 42, spoofMarker, {
+      expectedCommitId: "head222222222222222222222222222222222222",
+      expectedAuthorId: botIdRes.ok ? botIdRes.id : -1,
+      expectedAuthorLogin: "zeronsh[bot]",
+      requireBotAuthor: true
+    });
+    expect(rejectedMarker.ok).toBe(true);
+    if (rejectedMarker.ok) {
+      expect(rejectedMarker.found).toBeNull();
+    }
+
+    // [f_9] Inline diff comments MUST require headSha and reject with 409 (no fallback!) when PR moved!
+    const missingShaInline = await postPrCommentService(
+      customEnv,
+      actor,
+      {
+        repo: "zeronsh/zeron",
+        prNumber: 42,
+        body: "Missing pin",
+        path: "edge/src/auth.ts",
+        line: 14,
+        side: "RIGHT",
+        postAs: "bot"
+      },
+      now
+    );
+    expect(missingShaInline.ok).toBe(false);
+    if (!missingShaInline.ok) expect(missingShaInline.status).toBe(400);
+
+    const staleShaInline = await postPrCommentService(
+      customEnv,
+      actor,
+      {
+        repo: "zeronsh/zeron",
+        prNumber: 42,
+        body: "Stale diff comment",
+        path: "edge/src/auth.ts",
+        line: 14,
+        side: "RIGHT",
+        headSha: "stale00000000000000000000000000000000000",
+        baseSha: "base111111111111111111111111111111111111",
+        postAs: "bot"
+      },
+      now
+    );
+    expect(staleShaInline.ok).toBe(false);
+    if (!staleShaInline.ok) expect(staleShaInline.status).toBe(409);
+
+    // [f_5] Older in-flight comment snapshot MUST NOT overwrite/prune newer synced comments when
+    // another sync advances the PR's monotonic `synced_at` before the older sync writes!
+    await fetch("https://api.github.com/__reset", { method: "POST" });
+    await syncPullRequestsService(customEnv, { repos: ["zeronsh/zeron"], prNumber: 42 }, now + 200);
+    await env.ERRORS_DB.prepare(
+      `INSERT OR REPLACE INTO admin_pr_comments
+         (id, repo, pr_number, github_comment_id, kind, author_login, author_avatar, body, html_url, posted_via_admin, created_at, updated_at)
+       VALUES ('gh_issue_999001', 'zeronsh/zeron', 42, 999001, 'issue', 'alice', NULL, 'Newer synced comment', 'https://github.com/zeronsh/zeron/pull/42#issuecomment-999001', 0, ?, ?)`
+    )
+      .bind(now + 201, now + 201)
+      .run();
+    let injectedNewerCommentSync = false;
+    const origCommentsFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const u = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (!injectedNewerCommentSync && u.includes("/repos/zeronsh/zeron/issues/42/comments")) {
+        injectedNewerCommentSync = true;
+        // Simulate a newer sync advancing synced_at on PR #42 while this older sync is still fetching GitHub!
+        await env.ERRORS_DB.prepare(
+          "UPDATE admin_pull_requests SET synced_at = synced_at + 100 WHERE repo = 'zeronsh/zeron' AND pr_number = 42"
+        ).run();
+      }
+      return origCommentsFetch(input, init);
+    }) as typeof fetch;
+    try {
+      await syncPullRequestsService(customEnv, { repos: ["zeronsh/zeron"], prNumber: 42 }, now + 205);
+    } finally {
+      globalThis.fetch = origCommentsFetch;
+    }
+    expect(injectedNewerCommentSync).toBe(true);
+    const newerCommentSurvives = await env.ERRORS_DB.prepare(
+      "SELECT id FROM admin_pr_comments WHERE id = 'gh_issue_999001'"
+    ).first<{ id: string }>();
+    expect(newerCommentSurvives?.id).toBe("gh_issue_999001");
+
+    // [f_11] getPullRequestFilesService MUST enforce the fail-closed external-repo policy (never bypassing
+    // via unverified personal tokens when Vault/external authorization rejects)!
+    const unverifiedExternalFiles = await getPullRequestFilesService(
+      customEnv,
+      "other-org/private-secret",
+      1,
+      "u1",
+      now
+    );
+    expect(unverifiedExternalFiles.ok).toBe(false);
+    if (!unverifiedExternalFiles.ok) {
+      expect(unverifiedExternalFiles.status).toBe(403);
+    }
+
+    // [f_7], [f_8], [f_16] PrReviewer DO:
+    //  - POST /cancel persists canceled status + clears checkpoint BEFORE awaiting Boat deletion
+    //  - Non-terminal progress D1 writes cannot overwrite an already-terminal D1 row
+    //  - cleanupBoatSandbox reloads pending_cleanup after Boat delete and preserves newly registered sandboxes!
+    const v6DoId = "rev_do_hardening_v6";
+    await env.ERRORS_DB.prepare(
+      `INSERT INTO admin_pr_reviews (id, repo, pr_number, head_sha, base_sha, status, stage, mode, model, provider, use_boat_vm, triggered_by_user_id, triggered_by_email, started_at, created_at)
+       VALUES (?, 'zeronsh/zeron', 42, 'head222222222222222222222222222222222222', 'base111111111111111111111111111111111111', 'canceled', 'canceled', 'deep', 'gpt-6.2-sol', 'openai_api', 1, 'u1', 'alice@zeron.sh', ?, ?)`
+    )
+      .bind(v6DoId, now, now)
+      .run();
+    const v6Stub = customEnv.PR_REVIEWERS!.get(customEnv.PR_REVIEWERS!.idFromName(`rev/${v6DoId}`));
+    await runInDurableObject(v6Stub, async (instance) => {
+      const doObj = instance as unknown as {
+        writeSqlJson(id: string, value: unknown, ts?: number): void;
+        readSqlJson<T>(id: string): T | null;
+        writeStateRowToD1(st: Record<string, unknown>): Promise<boolean>;
+        cleanupBoatSandbox(st: Record<string, unknown>, cp: null, label: string): Promise<void>;
+        fetch(req: Request): Promise<Response>;
+      };
+
+      // [f_8] A delayed progress write (status: 'running') MUST NOT overwrite the terminal 'canceled' row in D1!
+      await doObj.writeStateRowToD1({
+        reviewId: v6DoId,
+        repo: "zeronsh/zeron",
+        prNumber: 42,
+        headSha: "head222222222222222222222222222222222222",
+        baseSha: "base111111111111111111111111111111111111",
+        status: "running",
+        stage: "analyzing",
+        mode: "deep",
+        model: "gpt-6.2-sol",
+        provider: "openai_api",
+        riskTier: "low",
+        specialists: [],
+        coverage: null,
+        diffPatchId: null,
+        commitPatchIds: [],
+        useBoatVm: true,
+        boatSandboxId: null,
+        boatVmStatus: "running",
+        boatLogs: [],
+        summary: null,
+        prImpact: null,
+        score: null,
+        grade: null,
+        penalty: null,
+        findings: [],
+        droppedFindings: [],
+        resolved: [],
+        steps: [],
+        usage: { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0, reasoningTokens: 0, totalTokens: 0, llmCalls: 0, estimatedCostUsd: 0 },
+        errorMessage: null,
+        postedToGithubAt: null,
+        postedReviewId: null,
+        postedBy: null,
+        startedAt: now,
+        completedAt: null
+      });
+      const rowAfterProgress = await env.ERRORS_DB.prepare("SELECT status, stage FROM admin_pr_reviews WHERE id = ?")
+        .bind(v6DoId)
+        .first<{ status: string; stage: string }>();
+      expect(rowAfterProgress?.status).toBe("canceled");
+      expect(rowAfterProgress?.stage).toBe("canceled");
+
+      // [f_7] & [f_16] Seed running review with checkpoint + sandbox; intercept Boat DELETE to assert that:
+      //  (a) DO SQLite `current` is ALREADY 'canceled' and `checkpoint` is ALREADY null when Boat DELETE runs!
+      //  (b) A second sandbox added to `pending_cleanup` DURING the Boat DELETE await is PRESERVED afterward!
+      const runningState = {
+        reviewId: v6DoId,
+        repo: "zeronsh/zeron",
+        prNumber: 42,
+        headSha: "head222222222222222222222222222222222222",
+        baseSha: "base111111111111111111111111111111111111",
+        status: "running",
+        stage: "analyzing",
+        mode: "deep",
+        model: "gpt-6.2-sol",
+        provider: "openai_api",
+        riskTier: "low",
+        specialists: [],
+        coverage: null,
+        diffPatchId: null,
+        commitPatchIds: [],
+        useBoatVm: true,
+        boatSandboxId: "sbx_cancel_first",
+        boatVmStatus: "running",
+        boatLogs: [],
+        summary: null,
+        prImpact: null,
+        score: null,
+        grade: null,
+        penalty: null,
+        findings: [],
+        droppedFindings: [],
+        resolved: [],
+        steps: [],
+        usage: { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0, reasoningTokens: 0, totalTokens: 0, llmCalls: 0, estimatedCostUsd: 0 },
+        errorMessage: null,
+        postedToGithubAt: null,
+        postedReviewId: null,
+        postedBy: null,
+        startedAt: now,
+        completedAt: null,
+        lastHeartbeatAt: now,
+        canceled: false
+      };
+      doObj.writeSqlJson("current", runningState, now);
+      doObj.writeSqlJson("checkpoint", { stage: "analyzing", activeSandboxId: "sbx_cancel_first" }, now);
+      doObj.writeSqlJson("pending_cleanup", { entries: [{ sandboxId: "sbx_cancel_first", role: "pr_exec", createdAt: now }], attempts: 0 }, now);
+
+      const origFetch = globalThis.fetch;
+      let sawDurableCancelBeforeBoat = false;
+      let sawClearedCheckpointBeforeBoat = false;
+      globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const u = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (u.includes("/sandboxes/sbx_cancel_first") && (init?.method ?? "GET") === "DELETE") {
+          const curInSql = doObj.readSqlJson<{ status: string }>("current");
+          const cpInSql = doObj.readSqlJson<unknown>("checkpoint");
+          sawDurableCancelBeforeBoat = curInSql?.status === "canceled";
+          sawClearedCheckpointBeforeBoat = cpInSql === null;
+          // Concurrently register a NEW sandbox while this deletion is awaiting Boat I/O!
+          const existingQ = doObj.readSqlJson<{ entries: unknown[]; attempts: number }>("pending_cleanup") ?? { entries: [], attempts: 0 };
+          doObj.writeSqlJson(
+            "pending_cleanup",
+            {
+              entries: [...existingQ.entries, { sandboxId: "sbx_added_during_await", role: "egress", createdAt: now + 5 }],
+              attempts: existingQ.attempts
+            },
+            now + 5
+          );
+          return new Response(null, { status: 204 });
+        }
+        return origFetch(input, init);
+      }) as typeof fetch;
+
+      try {
+        const cancelResp = await doObj.fetch(new Request("https://pr-reviewer.internal/cancel", { method: "POST" }));
+        expect(cancelResp.status).toBe(200);
+      } finally {
+        globalThis.fetch = origFetch;
+      }
+
+      expect(sawDurableCancelBeforeBoat).toBe(true);
+      expect(sawClearedCheckpointBeforeBoat).toBe(true);
+      const remainingQueue = doObj.readSqlJson<{ entries: { sandboxId: string }[] }>("pending_cleanup");
+      expect(remainingQueue?.entries.map((e) => e.sandboxId)).toEqual(["sbx_added_during_await"]);
     });
   });
 });

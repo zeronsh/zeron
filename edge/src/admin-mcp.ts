@@ -495,7 +495,7 @@ const TOOLS: readonly McpToolDefinition[] = [
         expectedVersion: {
           type: "integer",
           minimum: 1,
-          description: "Optional optimistic version guard (recommended when setting visibility='public' so a concurrently published version is not exposed inadvertently)."
+          description: "Optimistic version guard. Required when setting visibility='public' so a concurrently published version is not exposed inadvertently."
         }
       },
       required: ["pageId"],
@@ -744,6 +744,14 @@ const TOOLS: readonly McpToolDefinition[] = [
         path: { type: "string", description: "Optional file path for an inline diff comment." },
         line: { type: "integer", minimum: 1, description: "Optional 1-indexed line number for an inline diff comment." },
         side: { type: "string", enum: ["LEFT", "RIGHT"], description: "Diff side for inline comments (default RIGHT)." },
+        headSha: {
+          type: "string",
+          description: "Head commit SHA of the diff being commented on (required for inline comments to prevent stale-line misattachment)."
+        },
+        baseSha: {
+          type: "string",
+          description: "Optional base commit SHA of the diff being commented on; verified alongside headSha before posting inline."
+        },
         postAs: {
           type: "string",
           enum: ["user", "bot", "auto"],
@@ -1310,6 +1318,8 @@ const executeTool = async (
           path: strArg(args, "path"),
           line: numArg(args, "line"),
           side: strArg(args, "side") as "LEFT" | "RIGHT" | undefined,
+          headSha: strArg(args, "headSha"),
+          baseSha: strArg(args, "baseSha"),
           postAs: (strArg(args, "postAs") as "user" | "bot" | "auto" | undefined) ?? "auto",
           githubLogin: strArg(args, "githubLogin")
         },

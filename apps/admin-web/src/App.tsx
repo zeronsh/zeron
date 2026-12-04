@@ -956,8 +956,9 @@ export function App() {
   const handleUpdatePageVisibility = async (
     pageId: string,
     visibility: PageVisibility,
-    expectedVersion: number,
+    expectedVersion?: number,
   ) => {
+    if (visibility === "public" && typeof expectedVersion !== "number") return;
     try {
       const updated = await patchPage(pageId, {
         visibility,

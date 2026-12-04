@@ -312,8 +312,8 @@ describe("Zeron Pages (MCP + Admin API + isolated pages.zeron.sh)", () => {
     expect(adminRawText).toContain("Latency Benchmark");
     expect(adminRawText).toContain('setAttribute("target","_blank")');
 
-    // Toggle visibility to public via admin HTTP API
-    const patchRes = await callAdmin(
+    // Toggle visibility to public via admin HTTP API (requires explicit expectedVersion)
+    const missingVerRes = await callAdmin(
       "https://admin.zeron.sh/api/pages/latency-bench",
       {
         method: "PATCH",
@@ -322,6 +322,21 @@ describe("Zeron Pages (MCP + Admin API + isolated pages.zeron.sh)", () => {
           "content-type": "application/json"
         },
         body: JSON.stringify({ visibility: "public" })
+      },
+      customEnv
+    );
+    expect(missingVerRes.status).toBe(400);
+    expect(((await missingVerRes.json()) as { error: string }).error).toBe("expected_version_required");
+
+    const patchRes = await callAdmin(
+      "https://admin.zeron.sh/api/pages/latency-bench",
+      {
+        method: "PATCH",
+        headers: {
+          authorization: "Bearer test-admin-token-secret",
+          "content-type": "application/json"
+        },
+        body: JSON.stringify({ visibility: "public", expectedVersion: 1 })
       },
       customEnv
     );
@@ -550,7 +565,7 @@ describe("Zeron Pages (MCP + Admin API + isolated pages.zeron.sh)", () => {
         {
           method: "PATCH",
           headers: { authorization: "Bearer test-admin-token-secret", "content-type": "application/json" },
-          body: JSON.stringify({ visibility: "public" })
+          body: JSON.stringify({ visibility: "public", expectedVersion: 1 })
         },
         customEnv
       ),
@@ -868,5 +883,123 @@ describe("Zeron Pages (MCP + Admin API + isolated pages.zeron.sh)", () => {
     );
     expect(validPublicPatch.status).toBe(200);
     expect((await callPublic("https://pages.zeron.sh/vis-race-page", { method: "GET" }, customEnv)).status).toBe(200);
+
+    // [f_1] MCP update_page MUST also require expectedVersion when setting visibility='public'
+    await callAdmin(
+      `https://admin.zeron.sh/api/pages/${pageId}`,
+      {
+        method: "PATCH",
+        headers: { authorization: "Bearer test-admin-token-secret", "content-type": "application/json" },
+        body: JSON.stringify({ visibility: "private" })
+      },
+      customEnv
+    );
+    const mcpMissingVer = await mcpCall(customEnv, "update_page", {
+      pageId,
+      visibility: "public"
+    });
+    expect(mcpMissingVer.result?.isError).toBe(true);
+
+    // [f_6] Staging an asset upload with pageId pointing to an already-PUBLIC page MUST NOT expose
+    // the asset publicly until a new version referencing that asset is actually published!
+    const pubAgain = await callAdmin(
+      `https://admin.zeron.sh/api/pages/${pageId}`,
+      {
+        method: "PATCH",
+        headers: { authorization: "Bearer test-admin-token-secret", "content-type": "application/json" },
+        body: JSON.stringify({ visibility: "public", expectedVersion: 4 })
+      },
+      customEnv
+    );
+    expect(pubAgain.status).toBe(200);
+    const stagedUpload = await mcpCall(customEnv, "upload_page_asset", {
+      pageId,
+      contentType: "image/svg+xml",
+      dataBase64: btoa('<svg xmlns="http://www.w3.org/2000/svg"><text>draft-only</text></svg>')
+    });
+    const stagedAssetUrl = String(stagedUpload.result?.structuredContent?.url ?? "");
+    expect(stagedAssetUrl).toMatch(/^https:\/\/pages\.zeron\.sh\/a\/as_[a-f0-9]+$/);
+    // Must stay 404 on public host before being published in a version!
+    expect((await callPublic(stagedAssetUrl, { method: "GET" }, customEnv)).status).toBe(404);
+
+    // [f_10] Concurrent PATCH carrying visibility='private' + title edit while another PATCH flips
+    // private->public MUST retry from fresh snapshot and audit the real public->private transition!
+    await callAdmin(
+      `https://admin.zeron.sh/api/pages/${pageId}`,
+      {
+        method: "PATCH",
+        headers: { authorization: "Bearer test-admin-token-secret", "content-type": "application/json" },
+        body: JSON.stringify({ visibility: "private" })
+      },
+      customEnv
+    );
+    const origAuditVisDb = customEnv.ERRORS_DB!;
+    let injectedVisFlip = false;
+    const racingAuditVisDb = new Proxy(origAuditVisDb, {
+      get(target, prop, receiver) {
+        if (prop === "prepare") {
+          return (query: string) => {
+            const stmt = target.prepare(query);
+            if (query.includes("UPDATE admin_pages") && query.includes("AND visibility = ?") && !injectedVisFlip) {
+              return new Proxy(stmt, {
+                get(sTarget, sProp, sReceiver) {
+                  if (sProp === "bind") {
+                    return (...args: unknown[]) => {
+                      const bound = sTarget.bind(...args);
+                      return new Proxy(bound, {
+                        get(bTarget, bProp, bReceiver) {
+                          if (bProp === "run") {
+                            return async () => {
+                              if (!injectedVisFlip) {
+                                injectedVisFlip = true;
+                                // Interleave a concurrent private -> public flip before this UPDATE commits!
+                                await origAuditVisDb
+                                  .prepare("UPDATE admin_pages SET visibility = 'public' WHERE id = ?")
+                                  .bind(pageId)
+                                  .run();
+                              }
+                              return bTarget.run();
+                            };
+                          }
+                          return Reflect.get(bTarget, bProp, bReceiver);
+                        }
+                      });
+                    };
+                  }
+                  return Reflect.get(sTarget, sProp, sReceiver);
+                }
+              });
+            }
+            return stmt;
+          };
+        }
+        return Reflect.get(target, prop, receiver);
+      }
+    });
+    const auditBefore = await origAuditVisDb
+      .prepare("SELECT COUNT(*) AS cnt FROM admin_page_audit WHERE page_id = ? AND action = 'set_visibility'")
+      .bind(pageId)
+      .first<{ cnt: number }>();
+    const auditVisRaceRes = await callAdmin(
+      `https://admin.zeron.sh/api/pages/${pageId}`,
+      {
+        method: "PATCH",
+        headers: { authorization: "Bearer test-admin-token-secret", "content-type": "application/json" },
+        body: JSON.stringify({ title: "Retried Visibility Title", visibility: "private" })
+      },
+      { ...customEnv, ERRORS_DB: racingAuditVisDb }
+    );
+    expect(injectedVisFlip).toBe(true);
+    expect(auditVisRaceRes.status).toBe(200);
+    const auditAfter = await origAuditVisDb
+      .prepare("SELECT action, detail_json FROM admin_page_audit WHERE page_id = ? AND action = 'set_visibility' ORDER BY created_at DESC, id DESC LIMIT 1")
+      .bind(pageId)
+      .first<{ action: string; detail_json: string }>();
+    const auditCountAfter = await origAuditVisDb
+      .prepare("SELECT COUNT(*) AS cnt FROM admin_page_audit WHERE page_id = ? AND action = 'set_visibility'")
+      .bind(pageId)
+      .first<{ cnt: number }>();
+    expect(auditCountAfter?.cnt).toBe((auditBefore?.cnt ?? 0) + 1);
+    expect(JSON.parse(auditAfter?.detail_json ?? "{}")).toEqual({ from: "public", to: "private" });
   });
 });

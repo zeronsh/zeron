@@ -261,7 +261,7 @@
   // Staging: the whole stack beside production on this account — its own
   // Workers, Durable Objects, R2 buckets and Workflows (Workflow names are
   // account-wide, hence the prefix), WorkOS's test environment (its own
-  // users and orgs), Stripe in test mode and Boat. Deploy: `npx wrangler deploy --env staging` (vault first).
+  // users and orgs), Stripe in test mode and Boat. Deploy: `npm run deploy:staging` (runs D1 migrations on zeron-errors-staging first; deploy vault first).
   // Secrets: as production's Cloud list above, set with `--env staging`.
   "env": {
     "staging": {

@@ -27,9 +27,10 @@ import {
   listRepoPullRequests,
   postGitHubInlineComment,
   postGitHubIssueComment,
-  resolveAllAdminGithubTokens,
   resolveCommentPostingToken,
+  resolveGitHubBotIdentity,
   submitGitHubPullReview,
+  type GitHubPrCommentItem,
   type GitHubPrSummary
 } from "./admin-github";
 import { isValidReasoningEffort, loadAdminSettings, type BoatMachineClass, type ReasoningEffort } from "./admin-settings";
@@ -295,8 +296,12 @@ const parseCoverageJson = (raw: string | null | undefined): ReviewCoverage | nul
   return parsed as unknown as ReviewCoverage;
 };
 
-const normalizePublicReviewStage = (stage: string): string =>
-  stage.startsWith("carry_claim:") || stage.startsWith("carry_posting:") ? "posting" : stage;
+const normalizePublicReviewStage = (stage: string): string => {
+  if (stage.startsWith("carry_claim:") || stage.startsWith("carry_posting:")) return "posting";
+  if (stage === "carry_posting_canceled") return "canceled";
+  if (stage === "carry_posting_failed") return "failed";
+  return stage;
+};
 
 const rowToReviewView = (row: ReviewRow): PrReviewRunView => ({
   id: row.id,
@@ -370,7 +375,15 @@ const markOrphanedReviewFailedInD1 = async (
   await db
     .prepare(
       `UPDATE admin_pr_reviews
-       SET status = 'failed', stage = 'failed', error_message = ?, completed_at = ?, steps_json = ?
+       SET status = 'failed',
+           stage = CASE
+             WHEN stage LIKE 'carry_posting:%' OR stage = 'posting' OR stage = 'carry_posting_failed'
+             THEN 'carry_posting_failed'
+             ELSE 'failed'
+           END,
+           error_message = ?,
+           completed_at = ?,
+           steps_json = ?
        WHERE id = ? AND status IN ('queued', 'running')`
     )
     .bind(message, nowMs, JSON.stringify(steps.slice(-80)), row.id)
@@ -471,10 +484,12 @@ const buildUpsertSyncedPrStmt = (
   repo: string,
   pr: GitHubPrSummary,
   nowMs: number,
-  expectedSyncedAt?: number
+  expectedSyncedAt?: number,
+  returningSyncedAt = false
 ): D1PreparedStatement => {
   const fenceClause =
     typeof expectedSyncedAt === "number" ? `\n       WHERE admin_pull_requests.synced_at <= ?` : "";
+  const returningClause = returningSyncedAt ? "\n       RETURNING synced_at" : "";
   const binds: unknown[] = [
     repo,
     pr.number,
@@ -562,7 +577,7 @@ const buildUpsertSyncedPrStmt = (
          labels_json = excluded.labels_json,
          html_url = excluded.html_url,
          updated_at = excluded.updated_at,
-         synced_at = MAX(excluded.synced_at, admin_pull_requests.synced_at + 1)${fenceClause}`
+         synced_at = MAX(excluded.synced_at, admin_pull_requests.synced_at + 1)${fenceClause}${returningClause}`
     )
     .bind(...binds);
 };
@@ -571,7 +586,8 @@ const buildInsertIgnorePrStmt = (
   db: D1Database,
   repo: string,
   pr: GitHubPrSummary,
-  nowMs: number
+  nowMs: number,
+  returningSyncedAt = false
 ): D1PreparedStatement =>
   db
     .prepare(
@@ -579,7 +595,7 @@ const buildInsertIgnorePrStmt = (
          (repo, pr_number, github_id, title, body, state, draft, author_login, author_avatar,
           head_ref, head_sha, base_ref, base_sha, additions, deletions, changed_files,
           labels_json, html_url, created_at, updated_at, synced_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)${returningSyncedAt ? "\n       RETURNING synced_at" : ""}`
     )
     .bind(
       repo,
@@ -611,14 +627,16 @@ export const upsertSyncedPr = async (
   pr: GitHubPrSummary,
   nowMs: number,
   options?: { readonly expectedSyncedAt?: number | null }
-): Promise<{ readonly applied: boolean }> => {
+): Promise<{ readonly applied: boolean; readonly syncedAt: number | null }> => {
   if (options && "expectedSyncedAt" in options && options.expectedSyncedAt === null) {
     // Row did not exist prior to this fetch: insert-only so a newer concurrent sync is never regressed.
-    const res = await buildInsertIgnorePrStmt(db, repo, pr, nowMs).run();
-    return { applied: (res.meta?.changes ?? 0) > 0 };
+    const row = await buildInsertIgnorePrStmt(db, repo, pr, nowMs, true).first<{ synced_at: number }>();
+    return row ? { applied: true, syncedAt: row.synced_at } : { applied: false, syncedAt: null };
   }
-  const res = await buildUpsertSyncedPrStmt(db, repo, pr, nowMs, options?.expectedSyncedAt ?? undefined).run();
-  return { applied: (res.meta?.changes ?? 0) > 0 };
+  const row = await buildUpsertSyncedPrStmt(db, repo, pr, nowMs, options?.expectedSyncedAt ?? undefined, true).first<{
+    synced_at: number;
+  }>();
+  return row ? { applied: true, syncedAt: row.synced_at } : { applied: false, syncedAt: null };
 };
 
 const runBatchedD1 = async (db: D1Database, stmts: readonly D1PreparedStatement[]): Promise<void> => {
@@ -628,13 +646,27 @@ const runBatchedD1 = async (db: D1Database, stmts: readonly D1PreparedStatement[
   }
 };
 
-const syncPrCommentsToD1 = async (
+interface CheckedCommentsSnapshot {
+  readonly comments: readonly GitHubPrCommentItem[];
+  readonly completeKinds: {
+    readonly issue: boolean;
+    readonly inline: boolean;
+    readonly review: boolean;
+  };
+}
+
+/**
+ * Apply a pre-fetched GitHub comment snapshot to D1 strictly fenced against the owning
+ * PR row's monotonic `synced_at` generation so an older in-flight snapshot can never
+ * recreate deleted comments or prune comments written by a newer sync/post.
+ */
+const applyPrCommentsSnapshotToD1 = async (
   db: D1Database,
-  token: string,
   repo: string,
-  prNumber: number
+  prNumber: number,
+  snapshot: CheckedCommentsSnapshot,
+  fencedSyncedAt: number
 ): Promise<void> => {
-  const snapshot = await listPullRequestCommentsChecked(token, repo, prNumber);
   const stmts: D1PreparedStatement[] = [];
   const liveIdsByKind: Record<"issue" | "inline" | "review", Set<string>> = {
     issue: new Set<string>(),
@@ -650,11 +682,19 @@ const syncPrCommentsToD1 = async (
         .prepare(
           `INSERT INTO admin_pr_comments
              (id, repo, pr_number, github_comment_id, kind, author_login, author_avatar, body, path, line, review_state, html_url, posted_via_admin, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+           SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 0, ?13, ?14
+           WHERE EXISTS (
+             SELECT 1 FROM admin_pull_requests
+             WHERE repo = ?2 AND pr_number = ?3 AND synced_at = ?15
+           )
            ON CONFLICT(id) DO UPDATE SET
              body = excluded.body,
              review_state = excluded.review_state,
-             updated_at = excluded.updated_at`
+             updated_at = excluded.updated_at
+           WHERE EXISTS (
+             SELECT 1 FROM admin_pull_requests
+             WHERE repo = ?2 AND pr_number = ?3 AND synced_at = ?15
+           )`
         )
         .bind(
           id,
@@ -670,12 +710,14 @@ const syncPrCommentsToD1 = async (
           c.reviewState,
           c.htmlUrl,
           c.createdAt,
-          c.updatedAt
+          c.updatedAt,
+          fencedSyncedAt
         )
     );
   }
 
-  // Only prune deleted GitHub comments for streams whose pagination completed cleanly with no errors.
+  // Only prune deleted GitHub comments for streams whose pagination completed cleanly with no errors,
+  // and guard every DELETE by the same monotonic PR `synced_at` fence.
   const completeKinds = (["issue", "inline", "review"] as const).filter((k) => snapshot.completeKinds[k]);
   if (completeKinds.length > 0) {
     const cached = await db
@@ -690,8 +732,15 @@ const syncPrCommentsToD1 = async (
       if (!liveIdsByKind[kind].has(row.id)) {
         stmts.push(
           db
-            .prepare(`DELETE FROM admin_pr_comments WHERE id = ? AND repo = ? AND pr_number = ?`)
-            .bind(row.id, repo, prNumber)
+            .prepare(
+              `DELETE FROM admin_pr_comments
+               WHERE id = ?1 AND repo = ?2 AND pr_number = ?3
+                 AND EXISTS (
+                   SELECT 1 FROM admin_pull_requests
+                   WHERE repo = ?2 AND pr_number = ?3 AND synced_at = ?4
+                 )`
+            )
+            .bind(row.id, repo, prNumber, fencedSyncedAt)
         );
       }
     }
@@ -747,15 +796,18 @@ export const syncPullRequestsService = async (
         .first<{ synced_at: number }>();
       const expectedSyncedAt = priorPrSnap ? priorPrSnap.synced_at : null;
 
-      const single = await fetchSinglePullRequest(bot.token, repo, options.prNumber);
+      const [single, commentSnapshot] = await Promise.all([
+        fetchSinglePullRequest(bot.token, repo, options.prNumber),
+        listPullRequestCommentsChecked(bot.token, repo, options.prNumber)
+      ]);
       if (!single.ok) {
         errors.push({ repo, error: single.error });
         continue;
       }
-      const [upsertRes] = await Promise.all([
-        upsertSyncedPr(env.ERRORS_DB, repo, single.pr, nowMs, { expectedSyncedAt }),
-        syncPrCommentsToD1(env.ERRORS_DB, bot.token, repo, options.prNumber)
-      ]);
+      const upsertRes = await upsertSyncedPr(env.ERRORS_DB, repo, single.pr, nowMs, { expectedSyncedAt });
+      if (upsertRes.applied && upsertRes.syncedAt !== null) {
+        await applyPrCommentsSnapshotToD1(env.ERRORS_DB, repo, options.prNumber, commentSnapshot, upsertRes.syncedAt);
+      }
       let carryHeadSha = single.pr.headSha;
       let carryBaseSha = single.pr.baseSha;
       if (!upsertRes.applied) {
@@ -777,7 +829,8 @@ export const syncPullRequestsService = async (
           repo,
           prNumber: options.prNumber,
           headSha: carryHeadSha,
-          baseSha: carryBaseSha
+          baseSha: carryBaseSha,
+          requestedMode: settings.reviewDepth
         },
         nowMs
       ).catch(() => ({ carried: false as const, reason: "rebase_check_error" }));
@@ -1060,53 +1113,38 @@ export const getPullRequestFilesService = async (
   env: Env,
   repo: string,
   prNumber: number,
-  userId?: string,
-  nowMs = Date.now(),
+  _userId?: string,
+  _nowMs = Date.now(),
   expectedRevision?: { readonly headSha?: string; readonly baseSha?: string }
 ): Promise<
   | { readonly ok: true; readonly files: readonly PrFileSummary[]; readonly headSha: string; readonly baseSha: string }
   | { readonly ok: false; readonly status: number; readonly error: string }
 > => {
-  const verifyAndReturn = (
-    fetched: Awaited<ReturnType<typeof fetchVerifiedPullRequestFiles>>
-  ):
-    | { readonly ok: true; readonly files: readonly PrFileSummary[]; readonly headSha: string; readonly baseSha: string }
-    | { readonly ok: false; readonly status: number; readonly error: string } => {
-    if (!fetched.ok) return { ok: false, status: 502, error: fetched.error };
-    if (
-      (expectedRevision?.headSha && fetched.pr.headSha !== expectedRevision.headSha) ||
-      (expectedRevision?.baseSha && fetched.pr.baseSha !== expectedRevision.baseSha)
-    ) {
-      return {
-        ok: false,
-        status: 409,
-        error: `PR revision changed (current ${fetched.pr.baseSha.slice(0, 8)}..${fetched.pr.headSha.slice(0, 8)}). Refresh PR details.`
-      };
-    }
-    return { ok: true, files: fetched.files, headSha: fetched.pr.headSha, baseSha: fetched.pr.baseSha };
-  };
-
+  // Always resolve credentials through the fail-closed repository authorization policy
+  // (never bypass external-repo ownership/write verification or Vault error fail-closed guards).
   const bot = await getBotTokenForRepo(env, { repo, permissions: "read" });
-  if (bot.ok) {
-    return verifyAndReturn(await fetchVerifiedPullRequestFiles(bot.token, repo, prNumber));
+  if (!bot.ok) {
+    const isForbidden =
+      bot.error.includes("ownership-verified") ||
+      bot.error.includes("write") ||
+      bot.error.includes("owner") ||
+      bot.error.includes("forbidden");
+    return { ok: false, status: isForbidden ? 403 : 502, error: bot.error };
   }
 
-  let lastError = bot.error;
-  if (userId) {
-    const accounts = await resolveAllAdminGithubTokens(env, userId, nowMs);
-    const ownerLower = (repo.split("/")[0] ?? "").toLowerCase();
-    const ordered = [
-      ...accounts.filter((a) => a.login.toLowerCase() === ownerLower),
-      ...accounts.filter((a) => a.login.toLowerCase() !== ownerLower)
-    ];
-    for (const acc of ordered) {
-      const res = verifyAndReturn(await fetchVerifiedPullRequestFiles(acc.token, repo, prNumber));
-      if (res.ok || res.status === 409) return res;
-      lastError = res.error;
-    }
+  const fetched = await fetchVerifiedPullRequestFiles(bot.token, repo, prNumber);
+  if (!fetched.ok) return { ok: false, status: 502, error: fetched.error };
+  if (
+    (expectedRevision?.headSha && fetched.pr.headSha !== expectedRevision.headSha) ||
+    (expectedRevision?.baseSha && fetched.pr.baseSha !== expectedRevision.baseSha)
+  ) {
+    return {
+      ok: false,
+      status: 409,
+      error: `PR revision changed (current ${fetched.pr.baseSha.slice(0, 8)}..${fetched.pr.headSha.slice(0, 8)}). Refresh PR details.`
+    };
   }
-
-  return { ok: false, status: 502, error: lastError };
+  return { ok: true, files: fetched.files, headSha: fetched.pr.headSha, baseSha: fetched.pr.baseSha };
 };
 
 interface CommentRow {
@@ -1207,16 +1245,20 @@ export const getPullRequestDetailService = async (
       if (verifiedPr) {
         const shouldRefreshPr = !prRow || wantRefresh || (wantFiles && (prRow.head_sha !== verifiedPr.headSha || prRow.base_sha !== verifiedPr.baseSha));
         if (shouldRefreshPr) {
-          await Promise.all([
-            upsertSyncedPr(db, repo, verifiedPr, nowMs, { expectedSyncedAt }),
-            !prRow || wantRefresh ? syncPrCommentsToD1(db, bot.token, repo, prNumber) : Promise.resolve()
-          ]);
+          const wantCommentsRefresh = !prRow || wantRefresh;
+          const commentSnapshot = wantCommentsRefresh
+            ? await listPullRequestCommentsChecked(bot.token, repo, prNumber)
+            : null;
+          const upsertRes = await upsertSyncedPr(db, repo, verifiedPr, nowMs, { expectedSyncedAt });
+          if (commentSnapshot && upsertRes.applied && upsertRes.syncedAt !== null) {
+            await applyPrCommentsSnapshotToD1(db, repo, prNumber, commentSnapshot, upsertRes.syncedAt);
+          }
           const [refreshedPr, refreshedComments] = await Promise.all([
             db
               .prepare(`SELECT * FROM admin_pull_requests WHERE repo = ? AND pr_number = ?`)
               .bind(repo, prNumber)
               .first<PrRow>(),
-            !prRow || wantRefresh
+            wantCommentsRefresh
               ? db
                   .prepare(`SELECT * FROM admin_pr_comments WHERE repo = ? AND pr_number = ? ORDER BY created_at ASC LIMIT 200`)
                   .bind(repo, prNumber)
@@ -1341,16 +1383,18 @@ export const tryCarryReviewAcrossRebaseService = async (
     return { carried: false, reason: "Latest completed review is already pinned to the current head commit." };
   }
 
+  const settings = await loadAdminSettings(env);
   const priorCoverage = parseCoverageJson(prior.coverage_json);
   const priorMode: ReviewDepth =
     priorCoverage?.effectiveMode ??
     (prior.mode === "quick" || prior.mode === "deep" ? prior.mode : "full");
   const depthRank: Record<ReviewDepth, number> = { quick: 0, full: 1, deep: 2 };
+  const effectiveRequestedMode: ReviewDepth = options.requestedMode ?? settings.reviewDepth;
 
-  if (options.requestedMode && depthRank[options.requestedMode] > depthRank[priorMode]) {
+  if (depthRank[effectiveRequestedMode] > depthRank[priorMode]) {
     return {
       carried: false,
-      reason: `Requested deeper review mode (${options.requestedMode}) than prior review (${priorMode}).`
+      reason: `Configured or requested deeper review mode (${effectiveRequestedMode}) than prior review (${priorMode}).`
     };
   }
   const reqFocus = options.focus?.trim() ?? "";
@@ -1421,7 +1465,6 @@ export const tryCarryReviewAcrossRebaseService = async (
     return { carried: false, reason: check.reason };
   }
 
-  const settings = await loadAdminSettings(env);
   const autoPost =
     typeof options.autoPostReviews === "boolean" ? options.autoPostReviews : settings.autoPostReviews;
 
@@ -1553,10 +1596,10 @@ export const tryCarryReviewAcrossRebaseService = async (
         reason: "Rebase carry is already in progress for this revision."
       };
     }
-    // If a prior claim had already entered posting (or failed after entering posting),
-    // recovery MUST reconcile that dispatch rather than grant concurrent permission to post twice.
+    // If a prior claim had already entered posting (whether timed out, failed, or canceled after
+    // entering posting), recovery MUST reconcile that dispatch rather than dispatch twice.
     const priorEnteredPosting =
-      existingClaim.stage.startsWith("carry_posting:") ||
+      existingClaim.stage.startsWith("carry_posting") ||
       existingClaim.stage === "posting" ||
       existingClaim.status === "failed";
     const reclaimedStage = priorEnteredPosting ? postingStage : claimStage;
@@ -1599,30 +1642,49 @@ export const tryCarryReviewAcrossRebaseService = async (
           detail: writeTok.error
         });
       } else if (reconcileOnly) {
-        const existingRes = await findGitHubPullReviewByMarker(
+        const botIdentity = await resolveGitHubBotIdentity(
           writeTok.token,
-          options.repo,
-          options.prNumber,
-          reviewMarker
+          writeTok.identityLabel || "zeronsh[bot]"
         );
-        if (existingRes.ok && existingRes.found) {
-          postedToGithubAt = existingRes.found.submittedAt;
-          postedReviewId = String(existingRes.found.id);
-          postedBy = existingRes.found.login || "zeronsh[bot]";
-          steps.push({
-            ts: nowMs,
-            stage: "posting",
-            message: `Reconciled existing carried GitHub review #${existingRes.found.id} posted by ${postedBy}`
-          });
-        } else {
+        if (!botIdentity.ok) {
           steps.push({
             ts: nowMs,
             stage: "posting",
             message: "Skipped duplicate GitHub auto-post during carry recovery",
-            detail: !existingRes.ok
-              ? existingRes.error
-              : "A previous carry attempt already entered posting; keeping carried review in dashboard without dispatching a concurrent duplicate."
+            detail: `Unable to verify bot identity for reconciliation: ${botIdentity.error}`
           });
+        } else {
+          const existingRes = await findGitHubPullReviewByMarker(
+            writeTok.token,
+            options.repo,
+            options.prNumber,
+            reviewMarker,
+            {
+              expectedCommitId: currentHeadSha,
+              expectedAuthorId: botIdentity.id,
+              expectedAuthorLogin: botIdentity.login,
+              requireBotAuthor: true
+            }
+          );
+          if (existingRes.ok && existingRes.found) {
+            postedToGithubAt = existingRes.found.submittedAt;
+            postedReviewId = String(existingRes.found.id);
+            postedBy = existingRes.found.login;
+            steps.push({
+              ts: nowMs,
+              stage: "posting",
+              message: `Reconciled existing carried GitHub review #${existingRes.found.id} posted by ${postedBy}`
+            });
+          } else {
+            steps.push({
+              ts: nowMs,
+              stage: "posting",
+              message: "Skipped duplicate GitHub auto-post during carry recovery",
+              detail: !existingRes.ok
+                ? existingRes.error
+                : "A previous carry attempt already entered posting; keeping carried review in dashboard without dispatching a concurrent duplicate."
+            });
+          }
         }
       } else {
         const verifyCarryRevision = async (): Promise<void> => {
@@ -1791,6 +1853,7 @@ export const tryCarryReviewAcrossRebaseService = async (
         `UPDATE admin_pull_requests SET
            head_sha = CASE WHEN head_sha = '' OR head_sha = ?12 THEN ?9 ELSE head_sha END,
            base_sha = CASE WHEN base_sha = '' OR head_sha = ?12 THEN ?10 ELSE base_sha END,
+           synced_at = MAX(synced_at + 1, ?11),
            latest_review_id = ?1,
            latest_score = ?2,
            latest_grade = ?3,
@@ -1843,7 +1906,14 @@ export const tryCarryReviewAcrossRebaseService = async (
     const errMsg = err instanceof Error ? err.message : String(err);
     await env.ERRORS_DB.prepare(
       `UPDATE admin_pr_reviews
-       SET status = 'failed', stage = 'failed', error_message = ?, completed_at = ?
+       SET status = 'failed',
+           stage = CASE
+             WHEN stage LIKE 'carry_posting:%' OR stage = 'carry_posting_failed'
+             THEN 'carry_posting_failed'
+             ELSE 'failed'
+           END,
+           error_message = ?,
+           completed_at = ?
        WHERE id = ? AND status = 'running' AND stage IN (?, ?)`
     )
       .bind(`Rebase carry failed: ${errMsg}`, Date.now(), reviewId, claimStage, postingStage)
@@ -2185,6 +2255,8 @@ export const postPrCommentService = async (
     readonly path?: string;
     readonly line?: number;
     readonly side?: "LEFT" | "RIGHT";
+    readonly headSha?: string;
+    readonly baseSha?: string;
     readonly postAs?: "user" | "bot" | "auto";
     readonly githubLogin?: string;
   },
@@ -2214,25 +2286,50 @@ export const postPrCommentService = async (
 
   if (options.path && options.line) {
     kind = "inline";
-    const prRow = await env.ERRORS_DB.prepare(
-      `SELECT head_sha FROM admin_pull_requests WHERE repo = ? AND pr_number = ?`
-    )
-      .bind(options.repo, options.prNumber)
-      .first<{ head_sha: string }>();
-    let headSha = prRow?.head_sha ?? "";
-    if (!headSha) {
-      const fetched = await fetchSinglePullRequest(tok.token, options.repo, options.prNumber);
-      if (fetched.ok) headSha = fetched.pr.headSha;
+    const expectedHeadSha = options.headSha?.trim() || "";
+    const expectedBaseSha = options.baseSha?.trim() || "";
+    if (!expectedHeadSha) {
+      return {
+        ok: false,
+        status: 400,
+        error: "headSha is required when posting an inline diff comment so it stays pinned to the viewed diff."
+      };
     }
+
+    const verifyInlineRevision = async (): Promise<
+      { readonly ok: true } | { readonly ok: false; readonly status: number; readonly error: string }
+    > => {
+      const livePr = await fetchSinglePullRequest(tok.token, options.repo, options.prNumber);
+      if (!livePr.ok) {
+        return { ok: false, status: 502, error: `Unable to verify PR revision before posting inline comment: ${livePr.error}` };
+      }
+      if (
+        livePr.pr.headSha !== expectedHeadSha ||
+        (expectedBaseSha && livePr.pr.baseSha !== expectedBaseSha)
+      ) {
+        return {
+          ok: false,
+          status: 409,
+          error: `PR revision changed since this diff was viewed (viewed ${expectedBaseSha ? `${expectedBaseSha.slice(0, 8)}..` : ""}${expectedHeadSha.slice(0, 8)}, current ${livePr.pr.baseSha.slice(0, 8)}..${livePr.pr.headSha.slice(0, 8)}). Refresh the diff before commenting.`
+        };
+      }
+      return { ok: true };
+    };
+
+    const preCheck = await verifyInlineRevision();
+    if (!preCheck.ok) return preCheck;
+
     const inline = await postGitHubInlineComment(tok.token, options.repo, options.prNumber, {
       body: text,
-      commitId: headSha,
+      commitId: expectedHeadSha,
       path: options.path,
       line: options.line,
       side: options.side ?? "RIGHT"
     });
     if (!inline.ok && inline.status === 422) {
-      // Fallback to issue comment referencing file:line if line is outside diff hunk
+      // Never fall back to an issue comment if the PR revision changed underneath the inline attempt.
+      const fallbackCheck = await verifyInlineRevision();
+      if (!fallbackCheck.ok) return fallbackCheck;
       kind = "issue";
       result = await postGitHubIssueComment(
         tok.token,
@@ -2250,13 +2347,13 @@ export const postPrCommentService = async (
   if (!result.ok) return { ok: false, status: 502, error: result.error };
 
   const id = `gh_${kind}_${result.id}`;
-  await env.ERRORS_DB.prepare(
-    `INSERT INTO admin_pr_comments
-       (id, repo, pr_number, github_comment_id, kind, author_login, author_avatar, body, path, line, html_url, posted_via_admin, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
-     ON CONFLICT(id) DO UPDATE SET body = excluded.body, updated_at = excluded.updated_at`
-  )
-    .bind(
+  await env.ERRORS_DB.batch([
+    env.ERRORS_DB.prepare(
+      `INSERT INTO admin_pr_comments
+         (id, repo, pr_number, github_comment_id, kind, author_login, author_avatar, body, path, line, html_url, posted_via_admin, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET body = excluded.body, updated_at = excluded.updated_at`
+    ).bind(
       id,
       options.repo,
       options.prNumber,
@@ -2270,8 +2367,11 @@ export const postPrCommentService = async (
       result.htmlUrl,
       nowMs,
       nowMs
-    )
-    .run();
+    ),
+    env.ERRORS_DB.prepare(
+      `UPDATE admin_pull_requests SET synced_at = MAX(synced_at + 1, ?) WHERE repo = ? AND pr_number = ?`
+    ).bind(nowMs, options.repo, options.prNumber)
+  ]);
 
   return {
     ok: true,
@@ -2725,7 +2825,13 @@ export const handleAdminPrsApi = async (
     if (!res.ok) {
       await env.ERRORS_DB.prepare(
         `UPDATE admin_pr_reviews
-         SET status = 'canceled', stage = 'canceled', completed_at = COALESCE(completed_at, ?)
+         SET status = 'canceled',
+             stage = CASE
+               WHEN stage LIKE 'carry_posting:%' OR stage = 'posting' OR stage = 'carry_posting_canceled'
+               THEN 'carry_posting_canceled'
+               ELSE 'canceled'
+             END,
+             completed_at = COALESCE(completed_at, ?)
          WHERE id = ? AND repo = ? AND pr_number = ? AND status IN ('queued', 'running')`
       )
         .bind(nowMs, reviewId, repo, prNumber)
@@ -2742,6 +2848,8 @@ export const handleAdminPrsApi = async (
       readonly path?: string;
       readonly line?: number;
       readonly side?: "LEFT" | "RIGHT";
+      readonly headSha?: string;
+      readonly baseSha?: string;
       readonly postAs?: "user" | "bot" | "auto";
       readonly githubLogin?: string;
     } | null;
@@ -2756,6 +2864,8 @@ export const handleAdminPrsApi = async (
         path: body.path,
         line: typeof body.line === "number" ? body.line : undefined,
         side: body.side,
+        headSha: typeof body.headSha === "string" ? body.headSha : undefined,
+        baseSha: typeof body.baseSha === "string" ? body.baseSha : undefined,
         postAs: body.postAs ?? "user",
         githubLogin: typeof body.githubLogin === "string" ? body.githubLogin : undefined
       },

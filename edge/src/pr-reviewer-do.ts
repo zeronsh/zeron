@@ -39,6 +39,7 @@ import {
   listCommitChecks,
   listPullRequestFilesChecked,
   listRepoDirectory,
+  resolveGitHubBotIdentity,
   sanitizeRepoRelativePath,
   searchRepoCode,
   submitGitHubPullReview,
@@ -1249,11 +1250,10 @@ export class PrReviewer extends DurableObject<Env> {
     }
   }
 
-  private async cleanupBoatSandbox(
+  private persistPendingCleanupTargets(
     state: ReviewRuntimeState,
-    checkpoint?: ReviewCheckpoint | null,
-    reasonLabel = "ephemeral"
-  ): Promise<void> {
+    checkpoint?: ReviewCheckpoint | null
+  ): PendingSandboxCleanupEntry[] {
     const pending = this.loadPendingCleanup();
     const byId = new Map<string, PendingSandboxCleanupEntry>(pending.entries.map((e) => [e.sandboxId, e]));
     const addCandidate = (id: string | null | undefined, role: "pr_exec" | "egress") => {
@@ -1266,13 +1266,22 @@ export class PrReviewer extends DurableObject<Env> {
     if (state.boatSandboxId && state.boatVmStatus !== "cleaned") {
       addCandidate(state.boatSandboxId, "pr_exec");
     }
-
     const targets = Array.from(byId.values());
-    if (targets.length === 0) return;
+    if (targets.length > 0) {
+      this.savePendingCleanup({ entries: targets, attempts: pending.attempts });
+    }
+    return targets;
+  }
 
+  private async cleanupBoatSandbox(
+    state: ReviewRuntimeState,
+    checkpoint?: ReviewCheckpoint | null,
+    reasonLabel = "ephemeral"
+  ): Promise<void> {
     // Persist discovered targets BEFORE checking BOAT_API_KEY or invoking Boat delete so a
     // temporarily missing credential or API failure never discards sandbox IDs after checkpoint clear.
-    this.savePendingCleanup({ entries: targets, attempts: pending.attempts });
+    const targets = this.persistPendingCleanupTargets(state, checkpoint);
+    if (targets.length === 0) return;
 
     if (!this.env.BOAT_API_KEY) {
       return;
@@ -1282,7 +1291,8 @@ export class PrReviewer extends DurableObject<Env> {
       apiKey: this.env.BOAT_API_KEY,
       base: this.env.BOAT_API_BASE
     });
-    const remaining: PendingSandboxCleanupEntry[] = [];
+    const deletedIds = new Set<string>();
+    const failedTargets = new Map<string, PendingSandboxCleanupEntry>();
     let checkpointChanged = false;
 
     for (const entry of targets) {
@@ -1294,11 +1304,12 @@ export class PrReviewer extends DurableObject<Env> {
             `PrReviewer Boat VM (${entry.role}) cleanup failed:`,
             err instanceof Error ? err.message : String(err)
           );
-          remaining.push(entry);
+          failedTargets.set(entry.sandboxId, entry);
           continue;
         }
       }
 
+      deletedIds.add(entry.sandboxId);
       if (checkpoint && checkpoint.activeSandboxId === entry.sandboxId) {
         checkpoint.activeSandboxId = null;
         checkpoint.boatCheckedOut = false;
@@ -1332,7 +1343,22 @@ export class PrReviewer extends DurableObject<Env> {
     if (checkpoint && checkpointChanged) {
       this.saveCheckpoint(checkpoint);
     }
-    this.savePendingCleanup({ entries: remaining, attempts: pending.attempts });
+    // Reload the durable queue AFTER awaiting Boat deletions and remove ONLY IDs this call
+    // confirmed deleted or already absent so sandboxes registered concurrently during the await
+    // are never clobbered from the retry queue.
+    const latestPending = this.loadPendingCleanup();
+    const mergedById = new Map<string, PendingSandboxCleanupEntry>();
+    for (const entry of latestPending.entries) {
+      if (!deletedIds.has(entry.sandboxId)) {
+        mergedById.set(entry.sandboxId, entry);
+      }
+    }
+    for (const [id, entry] of failedTargets) {
+      if (!mergedById.has(id)) {
+        mergedById.set(id, entry);
+      }
+    }
+    this.savePendingCleanup({ entries: Array.from(mergedById.values()), attempts: latestPending.attempts });
   }
 
   private async markFailed(
@@ -1346,10 +1372,19 @@ export class PrReviewer extends DurableObject<Env> {
     state.stage = "failed";
     state.errorMessage = failReason;
     state.completedAt = state.completedAt ?? now;
+    state.lastHeartbeatAt = now;
     state.steps.push({ ts: now, stage: "failed", message: failReason });
     if (state.steps.length > 80) state.steps = state.steps.slice(-80);
-    await this.cleanupBoatSandbox(state, checkpoint, "orphaned");
+    // Persist terminal failure state, queued sandbox cleanup targets, cleared checkpoint, and
+    // dirty D1 marker SYNCHRONOUSLY before awaiting Boat I/O so a DO restart can never resume it.
+    this.persistPendingCleanupTargets(state, checkpoint);
     this.clearCheckpoint();
+    this.runtime = state;
+    this.writeSqlJson("current", state, now);
+    if (this.env.ERRORS_DB) {
+      this.markTerminalD1Dirty();
+    }
+    await this.cleanupBoatSandbox(state, null, "orphaned");
     await this.persistTerminalState(state);
     return state;
   }
@@ -1618,8 +1653,15 @@ export class PrReviewer extends DurableObject<Env> {
     }
   }
 
-  private buildStateRowUpdateStmt(db: D1Database, state: ReviewRuntimeState): D1PreparedStatement {
+  private buildStateRowUpdateStmt(
+    db: D1Database,
+    state: ReviewRuntimeState,
+    options?: { readonly guardNonTerminal?: boolean }
+  ): D1PreparedStatement {
     const u = state.usage ?? emptyReviewUsage();
+    const nonTerminalGuard = options?.guardNonTerminal
+      ? " AND status NOT IN ('completed', 'failed', 'canceled')"
+      : "";
     return db
       .prepare(
         `UPDATE admin_pr_reviews SET
@@ -1660,7 +1702,7 @@ export class PrReviewer extends DurableObject<Env> {
            posted_by = COALESCE(?, posted_by),
            started_at = ?,
            completed_at = ?
-         WHERE id = ?`
+         WHERE id = ?${nonTerminalGuard}`
       )
       .bind(
         state.headSha,
@@ -1719,7 +1761,8 @@ export class PrReviewer extends DurableObject<Env> {
   private async writeStateRowToD1(state: ReviewRuntimeState): Promise<boolean> {
     if (!this.env.ERRORS_DB) return true;
     try {
-      await this.buildStateRowUpdateStmt(this.env.ERRORS_DB, state).run();
+      // Progress writes MUST NEVER overwrite an already-terminal D1 row (completed/failed/canceled).
+      await this.buildStateRowUpdateStmt(this.env.ERRORS_DB, state, { guardNonTerminal: true }).run();
       return true;
     } catch (err) {
       console.error("PrReviewer D1 sync error:", err instanceof Error ? err.message : String(err));
@@ -1885,14 +1928,26 @@ export class PrReviewer extends DurableObject<Env> {
       const state = this.loadState();
       if (!state) return json({ error: "not_found" }, 404);
       if (state.status === "running" || state.status === "queued") {
+        const now = Date.now();
+        const cp = this.loadCheckpoint();
         state.canceled = true;
         state.status = "canceled";
         state.stage = "canceled";
-        state.completedAt = Date.now();
-        state.steps.push({ ts: Date.now(), stage: "canceled", message: "Review canceled by admin." });
+        state.completedAt = now;
+        state.lastHeartbeatAt = now;
+        state.steps.push({ ts: now, stage: "canceled", message: "Review canceled by admin." });
         if (state.steps.length > 80) state.steps = state.steps.slice(-80);
-        await this.cleanupBoatSandbox(state, this.loadCheckpoint(), "ephemeral");
+        // Persist canceled state, pending cleanup targets, cleared checkpoint, and dirty D1
+        // marker SYNCHRONOUSLY before awaiting Boat I/O so repeated cancel requests and DO
+        // restarts always observe durable cancellation and can never resume the review.
+        this.persistPendingCleanupTargets(state, cp);
         this.clearCheckpoint();
+        this.runtime = state;
+        this.writeSqlJson("current", state, now);
+        if (this.env.ERRORS_DB) {
+          this.markTerminalD1Dirty();
+        }
+        await this.cleanupBoatSandbox(state, null, "ephemeral");
         await this.persistTerminalState(state);
       }
       return json({ ok: true, status: state.status });
@@ -3917,13 +3972,25 @@ export class PrReviewer extends DurableObject<Env> {
         let lookupIncomplete = false;
 
         // If a previous posting attempt was interrupted mid-flight, reconcile existing GitHub reviews
-        // by our stable review marker before deciding whether to dispatch a new submission.
+        // by our stable review marker, verified bot author ID, and reviewed commit SHA before
+        // deciding whether to dispatch a new submission.
+        const reviewedHeadShaForLookup = checkpoint.pr?.headSha || state.headSha;
         if (checkpoint.postAttempted) {
+          const botIdentity = await resolveGitHubBotIdentity(freshWriteTok.token, "zeronsh[bot]");
+          if (!botIdentity.ok) {
+            throw new Error(`HTTP 503 verifying bot identity for review reconciliation: ${botIdentity.error}`);
+          }
           const existingRes = await findGitHubPullReviewByMarker(
             freshWriteTok.token,
             payload.repo,
             payload.prNumber,
-            reviewMarker
+            reviewMarker,
+            {
+              expectedCommitId: reviewedHeadShaForLookup || undefined,
+              expectedAuthorId: botIdentity.id,
+              expectedAuthorLogin: botIdentity.login,
+              requireBotAuthor: true
+            }
           );
           if (!existingRes.ok) {
             throw new Error(`HTTP 503 reconciling prior GitHub review post: ${existingRes.error}`);
@@ -3935,7 +4002,7 @@ export class PrReviewer extends DurableObject<Env> {
         if (reconciledExisting) {
           state.postedToGithubAt = reconciledExisting.submittedAt;
           state.postedReviewId = String(reconciledExisting.id);
-          state.postedBy = reconciledExisting.login || "zeronsh[bot]";
+          state.postedBy = reconciledExisting.login;
           this.writeSqlJson("current", state);
           state.steps.push({
             ts: Date.now(),

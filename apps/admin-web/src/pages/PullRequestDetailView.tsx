@@ -1063,6 +1063,11 @@ export function PullRequestDetailView(props: PullRequestDetailViewProps) {
   let detailReqSeq = 0;
   let filesReqSeq = 0;
 
+  const [diffRevision, setDiffRevision] = createSignal<{
+    headSha: string;
+    baseSha: string;
+  } | null>(null);
+
   const loadDiffFiles = async (force = false) => {
     if (!force && (filesLoaded() || filesLoading())) return;
     const seq = ++filesReqSeq;
@@ -1070,15 +1075,22 @@ export function PullRequestDetailView(props: PullRequestDetailViewProps) {
     setFilesLoading(true);
     setFilesError(null);
     try {
-      const files = await fetchPullRequestFiles(props.owner, props.repo, props.prNumber, {
+      const res = await fetchPullRequestFiles(props.owner, props.repo, props.prNumber, {
         headSha: currentPr?.headSha || undefined,
         baseSha: currentPr?.baseSha || undefined,
       });
       if (seq !== filesReqSeq) return;
-      setDiffFiles(files);
+      setDiffFiles(res.files);
+      setDiffRevision(
+        res.headSha
+          ? { headSha: res.headSha, baseSha: res.baseSha ?? currentPr?.baseSha ?? "" }
+          : currentPr?.headSha
+            ? { headSha: currentPr.headSha, baseSha: currentPr.baseSha }
+            : null,
+      );
       setFilesLoaded(true);
-      if (files.length > 0 && !activeFile()) {
-        setActiveFile(files[0]!.filename);
+      if (res.files.length > 0 && !activeFile()) {
+        setActiveFile(res.files[0]!.filename);
       }
     } catch (err) {
       if (seq !== filesReqSeq) return;
@@ -1116,6 +1128,9 @@ export function PullRequestDetailView(props: PullRequestDetailViewProps) {
       setDetail(res);
       if (wantFilesNow) {
         setDiffFiles(res.files);
+        setDiffRevision(
+          res.pr.headSha ? { headSha: res.pr.headSha, baseSha: res.pr.baseSha } : null,
+        );
         setFilesLoaded(true);
         if (res.files.length > 0 && !activeFile()) {
           setActiveFile(res.files[0]!.filename);
@@ -1141,6 +1156,7 @@ export function PullRequestDetailView(props: PullRequestDetailViewProps) {
     () => {
       filesReqSeq++;
       setDetail(null);
+      setDiffRevision(null);
       setTab("activity");
       setDescExpanded(false);
       setActiveFile(null);
@@ -1497,7 +1513,7 @@ export function PullRequestDetailView(props: PullRequestDetailViewProps) {
     }
   };
 
-  const handlePostFindingInline = async (finding: ReviewFinding) => {
+  const handlePostFindingInline = async (finding: ReviewFinding, run: PrReviewRun) => {
     setPostingFindingId(finding.id);
     try {
       const res = await postPrCommentApi(props.owner, props.repo, props.prNumber, {
@@ -1505,6 +1521,8 @@ export function PullRequestDetailView(props: PullRequestDetailViewProps) {
         path: finding.path,
         line: finding.line,
         side: "RIGHT",
+        headSha: run.headSha || detail()?.pr.headSha || undefined,
+        baseSha: run.baseSha || detail()?.pr.baseSha || undefined,
         postAs: postAs(),
         githubLogin: selectedGithubLoginForApi(),
       });
@@ -1556,6 +1574,7 @@ export function PullRequestDetailView(props: PullRequestDetailViewProps) {
     e.preventDefault();
     const draft = inlineDraft();
     if (!draft || !draft.body.trim()) return;
+    const rev = diffRevision() ?? (detail()?.pr.headSha ? { headSha: detail()!.pr.headSha, baseSha: detail()!.pr.baseSha } : null);
     setPostingInline(true);
     try {
       const res = await postPrCommentApi(props.owner, props.repo, props.prNumber, {
@@ -1563,6 +1582,8 @@ export function PullRequestDetailView(props: PullRequestDetailViewProps) {
         path: draft.path,
         line: draft.line,
         side: draft.side,
+        headSha: rev?.headSha || undefined,
+        baseSha: rev?.baseSha || undefined,
         postAs: postAs(),
         githubLogin: selectedGithubLoginForApi(),
       });
@@ -2050,7 +2071,12 @@ export function PullRequestDetailView(props: PullRequestDetailViewProps) {
                                       postingFindingId={postingFindingId()}
                                       publishingId={publishingId()}
                                       onJumpToFile={jumpToDiffFile}
-                                      onPostInline={(f) => void handlePostFindingInline(f)}
+                                      onPostInline={(f) =>
+                                        void handlePostFindingInline(
+                                          f,
+                                          (item as Extract<TimelineItem, { kind: "review" }>).review,
+                                        )
+                                      }
                                       onPublishToGithub={(r) =>
                                         void handlePublishReviewToGitHub(r)
                                       }

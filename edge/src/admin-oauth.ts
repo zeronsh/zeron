@@ -482,8 +482,16 @@ export const handleAdminOAuthRoute = async (
       redirect_uris?: unknown;
       token_endpoint_auth_method?: unknown;
     };
+    const bounded = await readBoundedRequestBytes(request, MAX_OAUTH_TOKEN_BODY_BYTES);
+    if (!bounded.ok) {
+      if (bounded.tooLarge) {
+        return oauthError("invalid_client_metadata", "Registration payload exceeds maximum allowed size.", 413);
+      }
+      return oauthError("invalid_client_metadata", "Request body could not be read.");
+    }
     try {
-      body = (await request.json()) as typeof body;
+      const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(bounded.bytes);
+      body = JSON.parse(text) as typeof body;
     } catch {
       return oauthError("invalid_client_metadata", "Request body must be valid JSON.");
     }
@@ -557,40 +565,24 @@ export const handleAdminOAuthRoute = async (
       return errorPage("Invalid redirect_uri", "The redirect_uri does not match this registered client.", 400);
     }
 
+    // Dynamically registered clients are unverified before WorkOS sign-in and explicit consent,
+    // so render pre-consent OAuth protocol errors locally rather than redirecting visitors from
+    // the trusted admin origin to an unverified external callback URL.
     const clientState = url.searchParams.get("state") ?? "";
     const responseType = url.searchParams.get("response_type");
     if (responseType !== "code") {
-      return mcpCallbackRedirect(
-        redirectUri,
-        { error: "unsupported_response_type", error_description: "Only response_type=code is supported.", state: clientState },
-        url,
-        false
-      );
+      return errorPage("Unsupported response_type", "Only response_type=code is supported.", 400);
     }
 
     const codeChallenge = url.searchParams.get("code_challenge")?.trim() ?? "";
     const codeChallengeMethod = url.searchParams.get("code_challenge_method")?.trim() ?? "";
     if (codeChallengeMethod !== "S256" || !/^[A-Za-z0-9_-]{43,128}$/.test(codeChallenge)) {
-      return mcpCallbackRedirect(
-        redirectUri,
-        {
-          error: "invalid_request",
-          error_description: "PKCE with code_challenge_method=S256 is required.",
-          state: clientState
-        },
-        url,
-        false
-      );
+      return errorPage("Invalid PKCE request", "PKCE with code_challenge_method=S256 is required.", 400);
     }
 
     const resource = isAllowedResource(url.searchParams.get("resource"), url);
     if (!resource) {
-      return mcpCallbackRedirect(
-        redirectUri,
-        { error: "invalid_target", error_description: `resource must be ${mcpResourceUrl(url)}`, state: clientState },
-        url,
-        false
-      );
+      return errorPage("Invalid resource", `resource must be ${mcpResourceUrl(url)}`, 400);
     }
 
     const requestedScope = url.searchParams.get("scope")?.trim() || "admin";
