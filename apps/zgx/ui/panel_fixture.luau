@@ -306,6 +306,22 @@ local Panel = require("@app/screens/panel")
 local Workspace = require("@app/screens/files/workspace")
 
 local session = ui.state("test_panel_session", { id = "chat-1", cwd = "/proj" } :: any)
+
+local oapi = require("@app/screens/panel/task_output_api") :: any
+oapi.read = function(_session: string, _task: string): any
+	return settle({ text = "listening on :5173\n" })
+end
+oapi.stop = function(_session: string, _task: string): any
+	return settle(true)
+end
+ui.command {
+	id = "test.open_output",
+	title = "Open Command Output",
+	run = function()
+		local TaskOutput = require("@app/screens/panel/task_output")
+		TaskOutput.open(session:peek().id, { id = "b1", name = "dev server", command = "npm run dev", since = os.time() - 30 })
+	end,
+}
 local generation = ui.state("test_panel_generation", 1)
 local panel_closed = ui.state("test_panel_closed", 0)
 local visible = ui.state("test_panel_visible", true)

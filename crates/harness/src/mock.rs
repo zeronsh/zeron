@@ -1083,6 +1083,11 @@ fn background_run(
                 _ = interrupt.cancelled() => break,
                 id = turn.background_stop_requested() => {
                     tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                    turn.note_background_end(&id, zeron_proto::BackgroundTaskEnd {
+                        at: chrono::Utc::now(),
+                        status: zeron_proto::BackgroundTaskStatus::Stopped,
+                        exit_code: Some(143),
+                    });
                     listed.retain(|task| task.id != id);
                     turn.set_background_processes(listed.clone());
                     turn.set_background(listed.len());

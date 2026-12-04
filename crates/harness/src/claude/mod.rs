@@ -1523,6 +1523,11 @@ async fn run_session(session: Session) {
                                 turn.set_background(system.tasks.as_ref().map_or(0, Vec::len));
                                 turn.set_background_agents(background::agents(system.tasks.as_deref()));
                             }
+                            "task_notification" => {
+                                if let Some(task) = system.task_id.as_deref().filter(|t| !t.is_empty()) {
+                                    turn.note_background_end(task, background::task_end(system.status.as_deref()));
+                                }
+                            }
                             "init" => {
                                 if !turn_open {
                                     turn.note_wake();

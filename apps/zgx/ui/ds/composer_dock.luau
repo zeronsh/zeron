@@ -1115,8 +1115,9 @@ local function task_row(t: Task, row: State<Task>, now: State<number>, props: Pr
 		return row:get().ended ~= nil
 	end
 	local agent = t.kind == "agent"
-	local glyph: Icon.Name = if t.kind == "terminal" then "terminal" elseif agent then "side-chat" else "action-play"
-	local opens = agent and props.on_open_task ~= nil
+	local process = t.kind == "process"
+	local glyph: Icon.Name = if agent then "side-chat" else "terminal"
+	local opens = (agent or process) and props.on_open_task ~= nil
 	local function open()
 		if props.on_open_task then
 			props.on_open_task(t.id)
@@ -1133,7 +1134,7 @@ local function task_row(t: Task, row: State<Task>, now: State<number>, props: Pr
 		hover = { bg = "$hover" },
 	}
 	if opens then
-		p.label = locale.t("ds.composer_dock.open_agent", { name = t.name })
+		p.label = locale.t(if agent then "ds.composer_dock.open_agent" else "ds.composer_dock.open_output", { name = t.name })
 		p.cursor = "pointer"
 		p.focus = control.ring
 		p.active = { bg = "$pressed" }
@@ -1161,6 +1162,14 @@ local function task_row(t: Task, row: State<Task>, now: State<number>, props: Pr
 					done = status.StatusIcon { kind = "done", size = 14 },
 					failed = status.StatusIcon { kind = "failed", size = 14 },
 				})
+				elseif process then ui.switch(function(): string
+					local r = row:get()
+					return if not r.ended then "running" elseif r.failed then "failed" else "done"
+				end, {
+					running = Icon { name = glyph, size = 14 },
+					done = status.StatusIcon { kind = "done", size = 14 },
+					failed = status.StatusIcon { kind = "failed", size = 14 },
+				})
 				else Icon { name = glyph, size = 14 },
 		},
 		FadeText {
@@ -1181,7 +1190,7 @@ local function task_row(t: Task, row: State<Task>, now: State<number>, props: Pr
 			function(): string
 				local e = row:get().ended
 				if e then
-					return e
+					return if process and e == "ended" then locale.s("ds.composer_dock.ended") else e
 				end
 				local since = row:get().since
 				return if since then status.elapsed(now:get() - since) else ""
@@ -1215,6 +1224,11 @@ local function task_row(t: Task, row: State<Task>, now: State<number>, props: Pr
 				if agent then ui.div { w = 6, shrink = 0 } else nil
 			)
 		)
+		if not agent then
+			table.insert(parts, ui.show(function(): boolean
+				return row:get().ended ~= nil
+			end, ui.div { w = 6, shrink = 0 }))
+		end
 	else
 		table.insert(parts, ui.div { w = 6, shrink = 0 })
 	end
@@ -1775,9 +1789,6 @@ local function build(props: Props): ({ Tab }, State<Tray?>, { [string]: number }
 			end
 			local show_finished = ui.use_state(false)
 			local function finished_count(): number
-				if not agents then
-					return 0
-				end
 				local n = 0
 				for _, t in list() do
 					if t.ended then
@@ -1832,7 +1843,7 @@ local function build(props: Props): ({ Tab }, State<Tray?>, { [string]: number }
 				local out: { Listed } = {}
 				local done: { Task } = {}
 				for _, t in list() do
-					if agents and t.ended then
+					if t.ended then
 						table.insert(done, t)
 					else
 						table.insert(out, { kind = "task", task = t } :: Listed)
