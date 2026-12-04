@@ -247,6 +247,10 @@ local Page = ui.component(function(props: { of: () -> string? }): Node
 				pulse = function(): boolean
 					return working:get() > 0 and not paused()
 				end,
+				-- (Zimmer's faces show what it's doing.)
+				state = function(): string
+					return hue.orchestrator_face(own_chat(), needs:get(), working:get())
+				end,
 			},
 			ui.column {
 				grow = 1,

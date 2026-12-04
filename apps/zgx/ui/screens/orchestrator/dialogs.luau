@@ -16,6 +16,10 @@ local flows = require("@app/screens/orchestrator/flows")
 local Flow = require("@ds/orch_flow")
 local OrchChips = require("@ds/orch_chips")
 local data = require("@ds/orch_data")
+-- (Zimmer's faces.)
+local FaceChoice = require("@ds/orch_face_choice")
+local orch_hue = require("@ds/orch_hue")
+local orch_face = require("@ds/orch_face")
 
 local M = {}
 
@@ -190,6 +194,58 @@ end
 -- is answered asks nothing more. Closed unsent (Cancel, Escape, a click
 -- outside), what was typed is there again as it reopens; sent, it starts
 -- empty.
+-- Who it looks like, its face and colour as Zimmer's agents choose
+-- theirs: the face large and moving beside the colours, the ten faces under.
+local function FaceSection(id: string, face: State<string>, hue: State<number>, owner: () -> string?): Node
+	local function hue_now(): number
+		return hue:get()
+	end
+	return ui.column {
+		id = id,
+		w_full = true,
+		gap = "$space.3",
+		ds.SectionTitle { ui.t("orch.dialog.face") :: any },
+		ui.row {
+			w_full = true,
+			gap = "$space.4",
+			items = "center",
+			FaceChoice.Preview { hue = hue_now, face = function(): string
+				return face:get()
+			end },
+			ui.column {
+				grow = 1,
+				min_w = 0,
+				gap = "$space.2",
+				ds.Text { ui.t("orch.dialog.colour") :: any, style = "caption", tone = "secondary" },
+				FaceChoice.ColourChoice {
+					id = `{id}-colour`,
+					value = hue_now,
+					on_pick = function(angle: number)
+						hue:set(orchestration.free_hue(owner(), angle))
+					end,
+				},
+				ds.Text { ui.t("orch.dialog.material") :: any, style = "caption", tone = "secondary" },
+				ui.row {
+					gap = "$space.3",
+					items = "center",
+					FaceChoice.MaterialChoice { id = `{id}-material` },
+					ds.Text { ui.t("orch.dialog.material_hint") :: any, style = "caption", tone = "tertiary" },
+				},
+			},
+		},
+		FaceChoice.FaceChoice {
+			id = `{id}-faces`,
+			hue = hue_now,
+			value = function(): string
+				return face:get()
+			end,
+			on_pick = function(look: string)
+				face:set(look)
+			end,
+		},
+	}
+end
+
 local function NewDialog(): Node
 	local name = ui.state("orch_new_name", "")
 	local goal = ui.state("orch_new_goal", "")
@@ -203,6 +259,9 @@ local function NewDialog(): Node
 	local crew_rules = ui.state("orch_new_crew_rules", "")
 	local crew_model = ui.state("orch_new_crew_model", SAME :: string)
 	local busy = ui.state("orch_new_busy", false)
+	-- Its face and colour: drawn afresh each opening, changed if you like.
+	local face = ui.state("orch_new_face", "kawaii")
+	local hue = ui.state("orch_new_hue", 285)
 	-- How tall its fields stand (the dialog scrolls them past the window).
 	local fields_h = ui.state("orch_new_fields_h", 480)
 	-- What its flow starts from (screens/orchestrator/flows' starters), and
@@ -228,6 +287,9 @@ local function NewDialog(): Node
 				end
 				busy:set(false)
 				request:set(request_id())
+				local pick = orch_hue.FACE_HUES[math.random(1, #orch_hue.FACE_HUES)]
+				hue:set(orchestration.free_hue(nil, pick[1] :: number))
+				face:set(orch_face.looks[math.random(2, #orch_face.looks)])
 			end)
 		end
 	end)
@@ -285,6 +347,7 @@ local function NewDialog(): Node
 		end
 		local n_limit = limit:peek()
 		local chosen_flow = if start:peek() == flows.IMPORTED then imported:peek() else flows.starter(start:peek())
+		local chosen_face, chosen_hue = face:peek(), hue:peek()
 		actions
 			.create({
 				name = string.sub(n, 1, 80),
@@ -306,6 +369,10 @@ local function NewDialog(): Node
 			:after(function(reply: any)
 				-- Its flow, kept for it by its id.
 				local id = if type(reply) == "table" then reply.id elseif type(reply) == "string" then reply else nil
+				-- Its face and colour, as chosen.
+				if type(id) == "string" then
+					actions.update(id, { face = chosen_face, hue = orchestration.free_hue(id, chosen_hue) })
+				end
 				if chosen_flow and type(id) == "string" then
 					flows.set(id, chosen_flow)
 					-- And its plan in its notes, to follow until the engine
@@ -484,6 +551,9 @@ local function NewDialog(): Node
 						return not named()
 					end, ui.div { id = "orch-new-name-needed", ds.Hint { ui.t("orch.dialog.name_needed") :: any } }),
 				},
+				FaceSection("orch-new-face", face, hue, function(): string?
+					return nil
+				end),
 				ds.TextArea {
 					value = goal,
 					label = ui.t("orch.dialog.what_for") :: any,
@@ -662,6 +732,9 @@ local function SettingsSheet(): Node
 	local weekdays = ui.state("orch_set_weekdays", false)
 	local prompt = ui.state("orch_set_prompt", "")
 	local at_error = ui.state("orch_set_at_error", false)
+	-- Its face and colour.
+	local face = ui.state("orch_set_face", "")
+	local hue = ui.state("orch_set_hue", 0)
 	-- Opened: the orchestrator's fields as they are.
 	ui.effect(function()
 		if not actions.settings_open:get() then
@@ -695,6 +768,8 @@ local function SettingsSheet(): Node
 			weekdays:set(w ~= nil and w.weekdays_only == true)
 			prompt:set((w and w.prompt) or "")
 			at_error:set(false)
+			hue:set(o.hue or 0)
+			face:set(if o.face and o.face ~= "" then o.face else orch_face.face_for(orch_hue.seed_of(o.id or "")))
 		end)
 	end)
 	local function save()
@@ -718,6 +793,14 @@ local function SettingsSheet(): Node
 		put("rules", rules:peek(), o.rules)
 		put("crewRules", crew_rules:peek(), o.crew_rules)
 		put("notes", notes:peek(), o.notes)
+		-- Its face, once changed from the one it wears, and its hue.
+		local drawn = orch_face.face_for(orch_hue.seed_of(o.id or ""))
+		if face:peek() ~= (if o.face and o.face ~= "" then o.face else drawn) then
+			fields.face = face:peek()
+		end
+		if hue:peek() ~= o.hue then
+			fields.hue = hue:peek()
+		end
 		-- The crew's policy, whole, when any of it moved.
 		local chosen: { string } = {}
 		for d, on in devices:peek() do
@@ -797,6 +880,9 @@ local function SettingsSheet(): Node
 			w_full = true,
 			gap = "$space.4",
 			ds.TextField { value = name, label = ui.t("orch.dialog.name"), w_full = true },
+			FaceSection("orch-settings-face", face, hue, function(): string?
+				return actions.settings_of:get()
+			end),
 			ds.TextArea { value = goal, label = ui.t("orch.dialog.what_for") :: any, rows = 2, max_rows = 4, w_full = true },
 			-- Who reads each, said under it: the rules only the orchestrator
 			-- (its instructions), the crew rules every crew thread (with the

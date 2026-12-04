@@ -28,6 +28,8 @@ local Name = require("@ds/orch_name")
 local Fold = require("@ds/orch_fold")
 local data = require("@self/orch_data")
 local Fit = require("@self/orch_crew_fit")
+-- (Each thread wears a face of its own in its orchestrator's colour.)
+local orch_hue = require("@self/orch_hue")
 
 export type Member = { member: { [string]: any }, chat: { [string]: any }? }
 export type Props = {
@@ -39,6 +41,8 @@ export type Props = {
 	on_toggle: (group: string, open: boolean) -> (),
 	on_open: (chat_id: string) -> (),
 	room: (() -> number)?,
+	-- Its orchestrator's hue, the colour its crew's faces wear.
+	hue: (() -> number?)?,
 }
 
 local M = {}
@@ -233,19 +237,29 @@ function M.CrewList(props: Props): Node
 			gap = "$space.2",
 			items = "center",
 			ui.div {
-				w = 16,
+				w = 24,
 				shrink = 0,
 				items = "center",
 				justify = "center",
+				-- (Its kind as a class, what tests read, on a mark of no size: a class is a string,
+				-- and the face beside it isn't built again as the kind changes.)
 				ui.presence(function(): string
 					return M.kind_of(m(), asked:get())
 				end, function(kind: string): Node
-					-- (Its kind as a class: what tests read.)
-					if kind == "idle" then
-						return ui.div { class = "orch-status-idle", color = "$text.tertiary", Icon { name = "clock-circle", size = 14 } }
-					end
-					return ui.div { class = `orch-status-{kind}`, status.StatusIcon { kind = kind :: any, size = 14 } }
+					return ui.div { class = `orch-status-{kind}`, absolute = true, w = 0, h = 0 }
 				end),
+				orch_hue.Face {
+					hue = function(): number?
+						return if props.hue then props.hue() else nil
+					end,
+					seed = orch_hue.seed_of(id),
+					w = 24,
+					state = function(): string
+						local k = M.kind_of(m(), asked:get())
+						return if k == "input" or k == "approval" then "waits" else orch_hue.chat_face(m().chat)
+					end,
+					label = id,
+				},
 			},
 			ui.text {
 				title,
@@ -270,7 +284,7 @@ function M.CrewList(props: Props): Node
 		}
 		local line2 = ui.row {
 			w_full = true,
-			pl = ui.raw(24, "under the name, past the status icon"),
+			pl = ui.raw(32, "under the name, past its face"),
 			gap = "$space.3",
 			items = "center",
 			class = "orch-crew-row-line",

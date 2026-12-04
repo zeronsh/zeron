@@ -221,6 +221,13 @@ local LAYOUT_SLACK = 0.12
 -- A chat asking for the person; one the sidebar draws its working ring
 -- for (waiting on its own work too); one it draws a glyph for, by it.
 local NEED: { [string]: boolean } = { input = true }
+
+-- (An orchestrator's face in place of its hub, while the faces are on
+-- (ds/orch_hue): as wide as the hub's fill, playing its thread's state.)
+local FACE_W = 38
+local function faced(): boolean
+	return hue.faces:get()
+end
 local RINGED: { [string]: boolean } = { working = true, waiting = true }
 local GLYPHED: { [string]: boolean } = { input = true, approval = true, failed = true, limited = true }
 -- (Where a chat's glyph sits: up and right of its middle.)
@@ -1370,6 +1377,8 @@ M.View = ui.component(function(props: {
 				else
 					c:circle(nx, ny, R_BRAIN, p.brain)
 				end
+			elseif n.kind == "orchestrator" and faced() then
+				-- (Its face, laid over it: the marker.)
 			elseif n.kind == "orchestrator" or n.kind == "machine" then
 				-- (Its outline in its hue, following its shape; a gap; its
 				-- machine's fill.)
@@ -1437,6 +1446,8 @@ M.View = ui.component(function(props: {
 					moving_drawn += 1
 					if n.kind == "brain" then
 						c:circle(x[i], y[i], R_BRAIN, p.brain)
+					elseif n.kind == "orchestrator" and faced() then
+						-- (Its face: the marker.)
 					elseif n.kind == "orchestrator" or n.kind == "machine" then
 						c:circle(x[i], y[i], R_HUB, node_edge[i])
 						c:circle(x[i], y[i], draw.HUB_GAP_D / 2, p.bg)
@@ -2477,6 +2488,32 @@ M.View = ui.component(function(props: {
 			end,
 			w = 8,
 			h = 8,
+			items = "center",
+			justify = "center",
+			-- (An orchestrator's face where its hub was, at the map's zoom.)
+			ui.show(function(): boolean
+				return item.kind == "orchestrator" and faced()
+			end, function(): Node
+				return ui.div {
+					shrink = 0,
+					scale = function(): number
+						return view:get().zoom
+					end,
+					hue.Face {
+						hue = function(): number?
+							version:get()
+							local i = fmodel.index[item.id]
+							local n = i and fmodel.nodes[i]
+							return if n then n.hue else nil
+						end,
+						w = FACE_W,
+						state = function(): string
+							props.world()
+							return hue.chat_face(chats_now[item.id])
+						end,
+					},
+				}
+			end),
 		}
 	end
 
