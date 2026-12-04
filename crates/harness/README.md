@@ -73,8 +73,8 @@ drops an inherited `META_API_KEY` and sets `MUSE_NO_AUTO_UPDATE=1`.
 
 `droid::DroidHarness` drives
 `droid exec --input-format stream-jsonrpc --output-format stream-jsonrpc`
-(never ACP); [src/droid/PROTOCOL.md](src/droid/PROTOCOL.md) is the wire as
-observed on Droid 1.10.0. A runtime is one process with one session
+(never ACP). See [the protocol notes](src/droid/PROTOCOL.md) for wire
+observations and the scope of the Droid 1.27.0 probes. A runtime is one process with one session
 (`droid.initialize_session`, or `droid.load_session` by id). Before every
 prompt the request's settings are sent and must come back in the
 `settings_updated` notification carrying that request's id; turns end only on
@@ -83,18 +83,28 @@ prompt the request's settings are sent and must come back in the
 transcript is read from the history Droid writes under
 `<home>/.factory/sessions`. Supervised, Auto-accept edits and Full access map
 to autonomy Off, Medium and High; Medium also runs medium-risk local commands
-unprompted.
+unprompted. Zeron's reviewer-backed Auto mode is not offered.
 
 Droid owns its sign-in (`droid`, then `/login`, or `FACTORY_API_KEY`): Zeron
 has no sign-in, account switching or usage meters for it. The ACP registry's
 `factory-droid` is no longer listed; one added earlier stays, as an agent that
-has left the registry.
+has left the registry. Native Droid runs on a device with the CLI installed,
+not in Zeron Cloud. Coding sessions use the engine's CLI tools or its stdio
+MCP fallback. Title processes disable user, project, and plugin hooks and
+refuse to prompt if any tool remains available. Organization-managed hooks
+can still run.
 
-`tests/droid.rs` drives a synthetic peer (`tests/fixtures/droid_rpc.rs`). The
+`tests/droid.rs` drives a synthetic peer (`tests/fixtures/droid_rpc.rs`) with
+`--features native-fixture`. The
 ignored `tests/droid_live.rs` runs the real CLI in temporary directories: it
 needs `DROID_LIVE_EXECUTABLE` and `FACTORY_API_KEY`, and spends tokens.
 
-## Verification
+```sh
+DROID_LIVE_EXECUTABLE="$(command -v droid)" \
+  cargo test --locked -p zeron-harness --test droid_live -- --ignored --test-threads=1
+```
+
+## Installer verification
 
 The `installer-fixture` feature exposes an explicit command injection seam for
 integration tests. The engine's command environment override is compiled only

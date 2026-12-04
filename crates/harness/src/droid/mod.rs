@@ -5,6 +5,7 @@ mod subagents;
 
 use std::{
     collections::{BTreeMap, HashSet, VecDeque},
+    io::Write as _,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -21,12 +22,12 @@ use tokio::{
     time::Instant,
 };
 use zeron_proto::{
-    AccessMode, AgentEvent, DoneStatus, HarnessId, Model, ReasoningLevel, RunRequest, SteeringMode,
-    UserInputAnswer, UserInputQuestion,
+    AccessMode, AgentEvent, DoneStatus, HarnessId, McpServer, Model, ReasoningLevel, RunRequest,
+    SteeringMode, UserInputAnswer, UserInputQuestion,
 };
 
 use crate::{
-    Harness, HarnessError, RunControls, SteerMessage,
+    Harness, HarnessError, PromptInstructions, RunControls, SteerMessage,
     jsonrpc::{Incoming, RpcClient},
     process::{Command, Stdio, owned::Child},
 };
@@ -36,6 +37,12 @@ const RPC_TIMEOUT: Duration = Duration::from_secs(30);
 const START_TIMEOUT: Duration = Duration::from_secs(120);
 const STOP_TIMEOUT: Duration = Duration::from_secs(10);
 const SESSION_NOTIFICATION: &str = "droid.session_notification";
+const NATIVE_SUBAGENT_TOOLS: &[(&str, &str)] = &[
+    ("task-cli", "Task"),
+    ("task-output-cli", "TaskOutput"),
+    ("task-stop-cli", "TaskStop"),
+    ("spawn-agent", "SpawnAgent"),
+];
 
 pub struct DroidHarness {
     executable: Option<PathBuf>,
@@ -99,6 +106,7 @@ impl DroidHarness {
             &context.binary_path,
             &std::env::current_dir()?,
             &BTreeMap::new(),
+            false,
         )?;
         let result = host.call("droid.list_models", json!({}), RPC_TIMEOUT).await;
         host.shutdown(self.kill_grace).await;
@@ -145,8 +153,7 @@ impl Harness for DroidHarness {
         launch_matches(live, next)
             && live.model == next.model
             && live.reasoning == next.reasoning
-            && live.access == next.access
-            && live.auto_approve == next.auto_approve
+            && dialogs::access(live) == dialogs::access(next)
             && live.plan == next.plan
     }
     fn reconfigures_in_place(&self, live: &RunRequest, next: &RunRequest) -> bool {
@@ -198,6 +205,8 @@ impl Harness for DroidHarness {
         request.attachments.clear();
         request.mcp = None;
         request.extra_mcp.clear();
+        request.env.remove(McpServer::RUN_FILE_ENV);
+        request.system_instructions = None;
         request.model_options.clear();
         request.auto_approve = false;
         request.access = AccessMode::Supervised;
@@ -218,10 +227,12 @@ impl DroidHarness {
         controls: RunControls,
         launch: Launch,
     ) -> Result<BoxStream<'static, Result<AgentEvent, HarnessError>>, HarnessError> {
+        let params = launch.params(&request)?;
         let mut host = Host::spawn(
             &self.resolve_executable()?,
             Path::new(&request.cwd),
             &request.env,
+            launch.is_title(),
         )?;
         let (tx, rx) = mpsc::channel(256);
         let grace = self.kill_grace;
@@ -233,6 +244,7 @@ impl DroidHarness {
             interrupt,
             turn,
         } = controls;
+        turn.set_agent_pid(host.child.id());
         tokio::spawn(async move {
             let _lease = execution_lease;
             let consumer = tx.clone();
@@ -244,13 +256,13 @@ impl DroidHarness {
             };
             tokio::pin!(abandoned);
             let opened = tokio::select! {
-                opened = open(&mut host, &launch, &request, &tx) => Some(opened),
+                opened = open(&mut host, &launch, &params, &request, &tx) => Some(opened),
                 _ = &mut abandoned => None,
             };
             match opened {
-                Some(Ok((session_id, settings))) => {
+                Some(Ok(session)) => {
                     let mut runner =
-                        Runner::new(&mut host, launch, tx, request, turn, session_id, settings);
+                        Runner::new(&mut host, launch, tx, request, turn.clone(), session);
                     let result = tokio::select! {
                         result = runner.run(&mut steering) => result,
                         _ = &mut abandoned => {
@@ -266,6 +278,7 @@ impl DroidHarness {
                 None => {}
             }
             host.shutdown(grace).await;
+            turn.set_agent_pid(None);
         });
         Ok(
             futures::stream::unfold((rx, request_input), |(mut rx, input)| async move {
@@ -290,14 +303,23 @@ fn launch_matches(live: &RunRequest, next: &RunRequest) -> bool {
         && live.env == next.env
         && live.mcp == next.mcp
         && live.extra_mcp == next.extra_mcp
+        && instructions_text(live) == instructions_text(next)
+        && live.disable_native_subagents == next.disable_native_subagents
+        && live.zeron_mcp_only == next.zeron_mcp_only
         && crate::same_model_options(&live.model_options, &next.model_options)
+}
+
+fn instructions_text(request: &RunRequest) -> Option<&str> {
+    request
+        .system_instructions
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
 }
 
 enum Launch {
     Coding,
-    Title {
-        models: Vec<Model>,
-    },
+    Title { models: Vec<Model> },
 }
 
 impl Launch {
@@ -305,23 +327,40 @@ impl Launch {
         matches!(self, Self::Title { .. })
     }
 
-    fn params(&self, request: &RunRequest) -> Value {
-        match self {
+    fn params(&self, request: &RunRequest) -> Result<Value, HarnessError> {
+        Ok(match self {
             Self::Coding => {
+                if request.zeron_mcp_only {
+                    return Err(HarnessError::Protocol(
+                        "Droid cannot hide its own MCP servers".into(),
+                    ));
+                }
                 let mut params = json!({ "toolExecutionMode": "direct_only" });
-                let servers: Vec<_> = request
-                    .mcp
-                    .iter()
-                    .chain(&request.extra_mcp)
-                    .map(|server| {
-                        json!({
-                            "name": server.name, "command": server.command,
-                            "args": server.args, "env": server.env,
-                        })
-                    })
-                    .collect();
+                let mut servers = Vec::new();
+                for server in request.mcp.iter().chain(&request.extra_mcp) {
+                    if server.command.trim().is_empty() {
+                        return Err(HarnessError::Protocol(
+                            "Droid MCP requires a stdio command or an engine-provided proxy".into(),
+                        ));
+                    }
+                    servers.push(json!({
+                        "name": server.name,
+                        "command": server.command,
+                        "args": server.args,
+                        "env": server.env,
+                    }));
+                }
                 if !servers.is_empty() {
                     params["mcpServers"] = json!(servers);
+                    params["blockOnMcpLoad"] = json!(true);
+                }
+                if request.disable_native_subagents {
+                    params["disabledToolIds"] = json!(
+                        NATIVE_SUBAGENT_TOOLS
+                            .iter()
+                            .map(|(_, name)| *name)
+                            .collect::<Vec<_>>()
+                    );
                 }
                 params
             }
@@ -336,7 +375,7 @@ impl Launch {
                 "blockOnStartupLoad": true,
                 "blockOnMcpLoad": true,
             }),
-        }
+        })
     }
 
     fn reported(&self) -> &'static [&'static str] {
@@ -353,13 +392,20 @@ struct Host {
     incoming: mpsc::Receiver<Incoming>,
     tail: crate::StderrTail,
     stderr: tokio::task::JoinHandle<()>,
+    _title_settings: Option<tempfile::NamedTempFile>,
 }
 
 impl Host {
-    fn spawn(exe: &Path, cwd: &Path, env: &BTreeMap<String, String>) -> Result<Self, HarnessError> {
+    fn spawn(
+        exe: &Path,
+        cwd: &Path,
+        env: &BTreeMap<String, String>,
+        title: bool,
+    ) -> Result<Self, HarnessError> {
         let mut command = Command::new(exe);
         crate::process::owned::configure(&mut command);
         crate::compose_child_path(&mut command, exe);
+        command.env_remove(McpServer::RUN_FILE_ENV);
         crate::apply_run_env(&mut command, env);
         command
             .args([
@@ -375,6 +421,17 @@ impl Host {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        let title_settings = if title {
+            let mut file = tempfile::Builder::new()
+                .prefix("zeron-droid-title-")
+                .suffix(".json")
+                .tempfile()?;
+            file.write_all(br#"{"hooks":{"hooksDisabled":true}}"#)?;
+            command.arg("--settings").arg(file.path());
+            Some(file)
+        } else {
+            None
+        };
         let mut child = Child::new(command.spawn().map_err(|error| {
             crate::executable::spawn_error(error, Some(cwd), || crate::executable::binary_hint(exe))
         })?);
@@ -397,6 +454,7 @@ impl Host {
             incoming,
             tail,
             stderr,
+            _title_settings: title_settings,
         })
     }
 
@@ -409,7 +467,7 @@ impl Host {
                     let detail = self
                         .tail
                         .snapshot()
-                        .map(|tail| format!(": {tail}"))
+                        .map(|tail| format!(": {}", crate::redact_secrets(&tail)))
                         .unwrap_or_default();
                     Err(HarnessError::Protocol(format!("Droid stdout closed{detail}")))
                 }
@@ -457,13 +515,19 @@ impl Drop for Host {
     }
 }
 
+struct Session {
+    id: String,
+    settings: Value,
+    resumed: bool,
+}
+
 async fn open(
     host: &mut Host,
     launch: &Launch,
+    params: &Value,
     request: &RunRequest,
     tx: &mpsc::Sender<Output>,
-) -> Result<(String, Value), HarnessError> {
-    let params = launch.params(request);
+) -> Result<Session, HarnessError> {
     let opening = |mut session: Value| {
         for (key, value) in params.as_object().into_iter().flatten() {
             session[key] = value.clone();
@@ -490,6 +554,7 @@ async fn open(
         }
         None => None,
     };
+    let resumed = loaded.is_some();
     let (id, session) = match loaded {
         Some(loaded) => loaded,
         None => {
@@ -506,10 +571,8 @@ async fn open(
             (id, session)
         }
     };
-    if session["cwd"]
-        .as_str()
-        .is_some_and(|cwd| Path::new(cwd) != Path::new(&request.cwd))
-    {
+    let cwd = session["cwd"].as_str().map(Path::new);
+    if cwd.map_or(resumed, |cwd| cwd != Path::new(&request.cwd)) {
         return Err(HarnessError::Protocol(
             "Droid restored a different working directory; refusing to prompt".into(),
         ));
@@ -522,7 +585,11 @@ async fn open(
             )));
         }
     }
-    Ok((id, settings.clone()))
+    Ok(Session {
+        id,
+        settings: settings.clone(),
+        resumed,
+    })
 }
 
 fn failed(error: &HarnessError, session_id: Option<String>) -> AgentEvent {
@@ -545,6 +612,7 @@ enum Output {
 #[derive(Default)]
 struct Turn {
     id: Option<String>,
+    first_request: String,
     error: Option<String>,
     text: bool,
     stop_by: Option<Instant>,
@@ -565,6 +633,8 @@ struct Runner<'a> {
     acknowledgements: FuturesUnordered<BoxFuture<'static, Result<Value, HarnessError>>>,
     dialogs: dialogs::Dialogs,
     deliveries: HashSet<String>,
+    instructions: PromptInstructions,
+    instruction_request: Option<String>,
     children: subagents::Subagents,
 }
 
@@ -575,9 +645,20 @@ impl<'a> Runner<'a> {
         tx: mpsc::Sender<Output>,
         request: RunRequest,
         control: crate::TurnControl,
-        session_id: String,
-        settings: Value,
+        session: Session,
     ) -> Self {
+        let Session {
+            id: session_id,
+            settings,
+            resumed,
+        } = session;
+        let mut instructions = PromptInstructions::new(
+            HarnessId::Droid,
+            instructions_text(&request),
+            resumed.then_some(session_id.as_str()),
+            false,
+        );
+        instructions.bind_session_id(&session_id);
         Self {
             children: subagents::Subagents::new(&request.env, &request.cwd, &session_id),
             host,
@@ -594,6 +675,8 @@ impl<'a> Runner<'a> {
             acknowledgements: FuturesUnordered::new(),
             dialogs: Default::default(),
             deliveries: HashSet::new(),
+            instructions,
+            instruction_request: None,
         }
     }
 
@@ -605,10 +688,7 @@ impl<'a> Runner<'a> {
         &mut self,
         steering: &mut mpsc::Receiver<SteerMessage>,
     ) -> Result<(), HarnessError> {
-        self.configure().await?;
-        if self.launch.is_title() {
-            self.verify_no_tools().await?;
-        }
+        self.configure(true).await?;
         self.emit(AgentEvent::SessionStarted {
             harness: HarnessId::Droid,
             model: string(&self.settings, "modelId").into(),
@@ -618,11 +698,14 @@ impl<'a> Runner<'a> {
             assistant_message_id: self.assistant.clone(),
         })
         .await;
-        self.turn = Some(Turn::default());
-        self.send_message(
+        let first_request = self.send_message(
             self.request.prompt.clone(),
             self.request.attachments.clone(),
         );
+        self.turn = Some(Turn {
+            first_request,
+            ..Turn::default()
+        });
         let mut queued = VecDeque::new();
         let mut mailbox_open = !self.launch.is_title();
         let mut child_poll = tokio::time::interval(subagents::POLL);
@@ -665,11 +748,12 @@ impl<'a> Runner<'a> {
                 message = steering.recv(), if mailbox_open => match message {
                     Some(message) if self.turn.is_none() => self.prompt(message).await?,
                     Some(message)
-                        if stop_by.is_some() || message.config.is_some() || !queued.is_empty() =>
+                        if stop_by.is_some() || message.config.is_some()
+                            || self.instruction_request.is_some() || !queued.is_empty() =>
                     {
                         queued.push_back(message);
                     }
-                    Some(message) => self.follow_up(message.prompt, message.attachments),
+                    Some(message) => { self.follow_up(message.prompt, message.attachments); }
                     None => mailbox_open = false,
                 },
                 _ = overdue(stop_by) => {
@@ -691,6 +775,9 @@ impl<'a> Runner<'a> {
     }
 
     fn send_message(&mut self, text: String, images: Vec<String>) -> String {
+        let (text, attached) = self
+            .instructions
+            .prepare(&text, crate::starts_with_slash_command(&text));
         let mut params = json!({ "text": text });
         if !images.is_empty() {
             params["imagePaths"] = json!(images);
@@ -700,21 +787,33 @@ impl<'a> Runner<'a> {
             .client
             .request_with_id("droid.add_user_message", params);
         self.track(response);
+        if attached {
+            self.instruction_request = Some(id.clone());
+        }
         id
     }
 
-    fn follow_up(&mut self, text: String, images: Vec<String>) {
+    fn follow_up(&mut self, text: String, images: Vec<String>) -> String {
         let id = self.send_message(text, images);
-        self.deliveries.insert(id);
+        self.deliveries.insert(id.clone());
+        id
     }
 
     async fn prompt(&mut self, message: SteerMessage) -> Result<(), HarnessError> {
         if let Some(config) = message.config {
+            if !launch_matches(&self.request, &config) {
+                return Err(HarnessError::Protocol(
+                    "Droid launch policy changed; restart the session to apply it".into(),
+                ));
+            }
             self.request = *config;
         }
-        self.configure().await?;
-        self.turn = Some(Turn::default());
-        self.follow_up(message.prompt, message.attachments);
+        self.configure(false).await?;
+        let first_request = self.follow_up(message.prompt, message.attachments);
+        self.turn = Some(Turn {
+            first_request,
+            ..Turn::default()
+        });
         Ok(())
     }
 
@@ -731,7 +830,7 @@ impl<'a> Runner<'a> {
         );
     }
 
-    async fn configure(&mut self) -> Result<(), HarnessError> {
+    async fn configure(&mut self, startup: bool) -> Result<(), HarnessError> {
         let wanted = settings(&self.launch, &self.request, &self.settings)?;
         let (id, ack) = self
             .host
@@ -750,25 +849,49 @@ impl<'a> Runner<'a> {
                 )));
             }
         }
+        let checked = self.launch.is_title() || self.request.disable_native_subagents;
+        let has_mcp = self.request.mcp.is_some() || !self.request.extra_mcp.is_empty();
+        if checked || (startup && has_mcp) {
+            self.load_tool_catalog(checked).await?;
+        }
         Ok(())
     }
 
-    async fn verify_no_tools(&mut self) -> Result<(), HarnessError> {
+    async fn load_tool_catalog(&mut self, checked: bool) -> Result<(), HarnessError> {
         let catalog = self
             .host
             .call("droid.list_tools", json!({}), START_TIMEOUT)
             .await?;
         let tools = catalog["tools"]
             .as_array()
-            .ok_or_else(|| HarnessError::Protocol("Droid returned no title tool catalog".into()))?;
-        if tools
-            .iter()
-            .any(|tool| tool["currentlyAllowed"].as_bool() != Some(false))
+            .filter(|tools| !tools.is_empty())
+            .ok_or_else(|| HarnessError::Protocol("Droid returned no tool catalog".into()))?;
+        if checked
+            && tools.iter().any(|tool| {
+                let id = string(tool, "id");
+                let name = string(tool, "llmId");
+                let allowed = tool["currentlyAllowed"].as_bool();
+                id.is_empty()
+                    || allowed.is_none()
+                    || ((self.launch.is_title()
+                        || NATIVE_SUBAGENT_TOOLS
+                            .iter()
+                            .any(|(denied_id, denied_name)| {
+                                id == *denied_id || id == *denied_name || name == *denied_name
+                            }))
+                        && allowed == Some(true))
+            })
         {
             return Err(HarnessError::Protocol(
-                "Droid title tools remain enabled or their availability is unknown".into(),
+                if self.launch.is_title() {
+                    "Droid title tools remain enabled or their availability is unknown"
+                } else {
+                    "Droid native subagents remain enabled or their availability is unknown"
+                }
+                .into(),
             ));
         }
+        self.normalizer.set_mcp_aliases(tools);
         Ok(())
     }
 
@@ -833,7 +956,15 @@ impl<'a> Runner<'a> {
             }
             "create_message" => self.consumed(notification).await,
             "queued_messages_discarded" => {
-                let lost = normalize::discarded(notification)
+                let discarded = normalize::discarded(notification);
+                if self
+                    .instruction_request
+                    .as_deref()
+                    .is_some_and(|id| discarded.contains(&id))
+                {
+                    self.instruction_request = None;
+                }
+                let lost = discarded
                     .into_iter()
                     .filter(|id| self.deliveries.remove(*id))
                     .count();
@@ -870,8 +1001,19 @@ impl<'a> Runner<'a> {
         else {
             return;
         };
-        if let Some(turn) = self.turn.as_mut().filter(|turn| turn.id.is_none()) {
-            turn.id = message["id"].as_str().map(str::to_owned);
+        let Some(message_id) = message["id"].as_str().filter(|id| !id.is_empty()) else {
+            return;
+        };
+        if let Some(turn) = self
+            .turn
+            .as_mut()
+            .filter(|turn| turn.first_request == request && turn.id.is_none())
+        {
+            turn.id = Some(message_id.to_owned());
+        }
+        if self.instruction_request.as_deref() == Some(request) {
+            self.instruction_request = None;
+            self.instructions.acknowledge_sent(true);
         }
         if self.deliveries.remove(request) {
             let previous = std::mem::replace(&mut self.assistant, uuid::Uuid::new_v4().to_string());
@@ -892,6 +1034,9 @@ impl<'a> Runner<'a> {
             return;
         }
         self.completed.extend(id.map(str::to_owned));
+        if self.instruction_request.as_deref() == Some(turn.first_request.as_str()) {
+            self.instruction_request = None;
+        }
         let mut error = turn.error.clone();
         if notification["reason"] == "model_authentication_failed" {
             let message = normalize::authentication_error(

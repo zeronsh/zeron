@@ -100,9 +100,10 @@ pub(super) fn offered(params: &Value, option: &str) -> bool {
 }
 
 pub(super) fn access(request: &zeron_proto::RunRequest) -> AccessMode {
-    match request.effective_access() {
-        AccessMode::Auto => AccessMode::Supervised,
-        mode => mode,
+    if request.access == AccessMode::Auto {
+        AccessMode::Supervised
+    } else {
+        request.effective_access()
     }
 }
 

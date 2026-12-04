@@ -2600,6 +2600,7 @@ mod tests {
         remote_dark: bool,
         extra_chats: Vec<Value>,
         catalog_error: Option<&'static str>,
+        native_droid: bool,
         reads: Mutex<Vec<(String, Value)>>,
         stats: Option<Value>,
     }
@@ -2722,6 +2723,9 @@ mod tests {
                     {"id":"codex", "name":"Remote Codex", "installed":true},
                     {"id":"cursor", "name":"Disabled Cursor", "installed":true, "enabled":false}
                 ])),
+                methods::LIST_HARNESSES if self.native_droid => RpcReply::Value(json!([
+                    {"id":"droid","name":"Factory Droid","installed":true,"accessModes":["supervised","auto-accept-edits","full-access"]}
+                ])),
                 methods::LIST_HARNESSES => RpcReply::Value(json!([
                     { "id": "claude-code", "name": "Claude Code", "supportsSteering": true,
                       "steeringMode": "step-boundary", "reasoningLevels": [], "installed": true, "enabled": true,
@@ -2732,6 +2736,9 @@ mod tests {
                 methods::LIST_MODELS if remote => RpcReply::Value(json!([
                     {"id":"remote-model", "label":"Remote model"}
                 ])),
+                methods::LIST_MODELS if self.native_droid && params["harness"] == "droid" => {
+                    RpcReply::Value(json!([{"id":"gpt-5.4-mini","label":"GPT-5.4 Mini"}]))
+                }
                 methods::LIST_MODELS => RpcReply::Value(json!([
                     { "id": "opus", "label": "Opus" }, { "id": "sonnet", "label": "Sonnet" }
                 ])),
@@ -3664,6 +3671,38 @@ mod tests {
         assert!(created["model"].is_null(), "{created}");
         let writes = world.writes.lock().unwrap();
         assert!(writes[0].1["config"]["model"].is_null());
+    }
+
+    #[tokio::test]
+    async fn delegated_droid_inherits_only_a_model_offered_by_the_device() {
+        for model in ["gpt-5.4-mini", "not-offered"] {
+            let world = Arc::new(World {
+                native_droid: true,
+                extra_chats: vec![json!({
+                    "id":"chat-factory","deviceId":"dev-local","title":"Factory chat",
+                    "archived":false,"spaceId":"space-1",
+                    "config":{"harness":"droid","model":model,"sandbox":"workspace-write"},
+                    "createdAt":"2026-09-01T00:00:00Z"
+                })],
+                ..Default::default()
+            });
+            let factory = tools_from(&world, "chat-factory");
+            let created = factory
+                .call("create_chat", json!({"harness":"droid"}))
+                .await
+                .unwrap();
+            if model == "gpt-5.4-mini" {
+                assert_eq!(created["model"], model);
+            } else {
+                assert!(created["model"].is_null());
+            }
+            assert!(
+                factory
+                    .call("create_chat", json!({"cloud":true,"harness":"droid"}))
+                    .await
+                    .is_err()
+            );
+        }
     }
 
     #[tokio::test]

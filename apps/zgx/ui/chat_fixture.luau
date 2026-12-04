@@ -2,6 +2,7 @@ ui.theme.strict("warn")
 local ds = require("@ds")
 ds.setup()
 local store = require("@app/screens/chat/store")
+local Transcript = require("@ds/transcript")
 local route = require("@app/screens/shell/route")
 local chat = require("@app/screens/chat")
 local sessions = require("@account/sessions")
@@ -1319,6 +1320,15 @@ TRANSCRIPTS.s6 = {
 }
 META.s6 = { title = "Switched agents", project = "atlas", model = "sonnet", effort = "medium", access = "full", plan = false }
 seed()
+ui.command {
+	id = "native_droid_switch",
+	title = "Switch to native Droid without a catalog",
+	run = function()
+		local row = assert(Transcript.switch_row(nil, "devin", "droid", "native-droid"))
+		assert(row.to_mark == "droid")
+		store.messages:push(row)
+	end,
+}
 ui.command {
 	id = "group_grows",
 	title = "A third tool joins the open group",

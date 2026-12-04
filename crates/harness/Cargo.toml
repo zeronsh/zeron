@@ -50,6 +50,7 @@ zip.workspace = true
 tar = "0.4"
 flate2 = "1"
 bzip2 = "0.6"
+tempfile.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
@@ -60,4 +61,3 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Globali
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
 zeron-doc.workspace = true
-tempfile.workspace = true

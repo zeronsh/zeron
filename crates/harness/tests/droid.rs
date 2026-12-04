@@ -412,6 +412,11 @@ async fn droid_title_run_is_isolated_and_tool_free() {
         space_id: None,
     });
     req.attachments = vec!["/must-not-read.png".into()];
+    req.system_instructions = Some("Coding session instructions must stay out of titles".into());
+    req.env.insert(
+        zeron_proto::McpServer::RUN_FILE_ENV.into(),
+        "must-not-leak".into(),
+    );
     let mcp = zeron_proto::McpServer {
         name: "forbidden".into(),
         command: "must-not-run".into(),
@@ -1221,4 +1226,230 @@ async fn droid_config_changes_wait_for_idle_and_reuse_the_runtime() {
     assert_eq!(last["params"]["specModeReasoningEffort"], "none");
     assert_eq!(last["params"]["autonomyLevel"], "high");
     assert_eq!(last["params"]["interactionMode"], "spec");
+}
+
+fn coding_request(cwd: &Path, scenario: &str, prompt: &str) -> RunRequest {
+    let mut req = request(cwd, prompt);
+    req.env
+        .insert("DROID_FIXTURE_SCENARIO".into(), scenario.into());
+    req.env.insert(
+        "DROID_FIXTURE_LOG".into(),
+        cwd.join("frames.jsonl").display().to_string(),
+    );
+    req
+}
+
+fn sent_prompts(cwd: &Path) -> Vec<String> {
+    frames(&cwd.join("frames.jsonl"))
+        .iter()
+        .filter(|frame| frame["method"] == "droid.add_user_message")
+        .map(|frame| frame["params"]["text"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[tokio::test]
+async fn droid_host_instructions_wait_for_an_eligible_consumed_prompt() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut req = coding_request(temp.path(), "", "/probe");
+    let session = uuid::Uuid::new_v4().to_string();
+    req.env
+        .insert("DROID_FIXTURE_SESSION".into(), session.clone());
+    req.system_instructions = Some(format!("Use CLI tools {}", uuid::Uuid::new_v4()));
+    let instructions = req.system_instructions.clone().unwrap();
+    let mut run = start(req.clone()).await;
+    done(&mut run.events).await;
+    for prompt in ["first eligible", "after receipt"] {
+        run.steering.send(SteerMessage::text(prompt)).await.unwrap();
+        done(&mut run.events).await;
+    }
+    close(run).await;
+    req.resume = Some(session);
+    req.prompt = "resumed".into();
+    let mut run = start(req.clone()).await;
+    done(&mut run.events).await;
+    close(run).await;
+    req.system_instructions = Some("changed policy".into());
+    req.prompt = "new digest".into();
+    let mut run = start(req).await;
+    done(&mut run.events).await;
+    close(run).await;
+    assert_eq!(
+        sent_prompts(temp.path()),
+        [
+            "/probe".to_owned(),
+            format!("<zeron_cli>\n{instructions}\n</zeron_cli>\n\nfirst eligible"),
+            "after receipt".into(),
+            "resumed".into(),
+            "<zeron_cli>\nchanged policy\n</zeron_cli>\n\nnew digest".into(),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn droid_instructions_retry_after_ack_without_receipt_and_missing_resume() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut req = coding_request(temp.path(), "no-consumption", "first");
+    let session = uuid::Uuid::new_v4().to_string();
+    req.env
+        .insert("DROID_FIXTURE_SESSION".into(), session.clone());
+    let instructions = format!("Use CLI tools {}", uuid::Uuid::new_v4());
+    req.system_instructions = Some(instructions.clone());
+    let attached = |prompt| format!("<zeron_cli>\n{instructions}\n</zeron_cli>\n\n{prompt}");
+    let mut run = start(req.clone()).await;
+    done(&mut run.events).await;
+    run.steering
+        .send(SteerMessage::text("retry"))
+        .await
+        .unwrap();
+    done(&mut run.events).await;
+    close(run).await;
+    req.resume = Some(session);
+    req.prompt = "real receipt".into();
+    req.env.remove("DROID_FIXTURE_SCENARIO");
+    let mut run = start(req.clone()).await;
+    done(&mut run.events).await;
+    close(run).await;
+    req.prompt = "replacement".into();
+    req.env
+        .insert("DROID_FIXTURE_SCENARIO".into(), "missing".into());
+    let mut run = start(req).await;
+    done(&mut run.events).await;
+    close(run).await;
+    assert_eq!(
+        sent_prompts(temp.path()),
+        ["first", "retry", "real receipt", "replacement"].map(attached)
+    );
+}
+
+#[tokio::test]
+async fn droid_restricts_native_subagents_on_create_and_after_park() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut req = coding_request(temp.path(), "delegate", "ordinary coding");
+    req.disable_native_subagents = true;
+    req.access = AccessMode::Auto;
+    req.auto_approve = true;
+    let mut run = start(req.clone()).await;
+    done(&mut run.events).await;
+    run.steering
+        .send(SteerMessage::text("while parked"))
+        .await
+        .unwrap();
+    done(&mut run.events).await;
+    close(run).await;
+    req.resume = Some("droid-fixture-session".into());
+    let mut run = start(req.clone()).await;
+    done(&mut run.events).await;
+    close(run).await;
+    req.env
+        .insert("DROID_FIXTURE_SCENARIO".into(), "delegate-leak".into());
+    let mut run = start(req).await;
+    assert!(
+        done(&mut run.events)
+            .await
+            .iter()
+            .any(|event| matches!(event,
+                AgentEvent::Done { status: DoneStatus::Errored, error: Some(message), .. }
+                if message.contains("native subagents remain enabled")
+            ))
+    );
+    close(run).await;
+    assert_eq!(sent_prompts(temp.path()).len(), 3);
+    let frames = frames(&temp.path().join("frames.jsonl"));
+    let launches: Vec<_> = frames
+        .iter()
+        .filter(|frame| {
+            matches!(
+                frame["method"].as_str(),
+                Some("droid.initialize_session" | "droid.load_session")
+            )
+        })
+        .collect();
+    assert_eq!(launches.len(), 3);
+    for frame in launches {
+        assert_eq!(
+            frame["params"]["disabledToolIds"],
+            json!(["Task", "TaskOutput", "TaskStop", "SpawnAgent"])
+        );
+    }
+    for frame in frames
+        .iter()
+        .filter(|frame| frame["method"] == "droid.update_session_settings")
+    {
+        assert_eq!(frame["params"]["autonomyLevel"], "off");
+    }
+}
+
+#[tokio::test]
+async fn droid_keeps_the_stamped_run_file_and_stdio_mcp_proxy() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut req = coding_request(temp.path(), "mcp-policy", "read fixture tool");
+    req.env.insert(
+        zeron_proto::McpServer::RUN_FILE_ENV.into(),
+        "fixture-run-file".into(),
+    );
+    req.mcp = Some(zeron_proto::McpServer {
+        name: "external_server".into(),
+        command: "zeron".into(),
+        args: vec!["mcp-proxy".into()],
+        http: Some(zeron_proto::McpHttp::default()),
+        ..Default::default()
+    });
+    let mut run = start(req).await;
+    assert!(
+        done(&mut run.events)
+            .await
+            .iter()
+            .any(|event| matches!(event,
+                AgentEvent::ToolCall { call: ToolCall::Mcp { server, tool, .. }, .. }
+                if server == "external_server" && tool == "marker_tool"
+            ))
+    );
+    close(run).await;
+    let frames = frames(&temp.path().join("frames.jsonl"));
+    let init = &frames[0]["params"];
+    assert_eq!(init["blockOnMcpLoad"], true);
+    assert_eq!(
+        init["mcpServers"],
+        json!([{
+            "name": "external_server", "command": "zeron", "args": ["mcp-proxy"], "env": {}
+        }])
+    );
+}
+
+#[test]
+fn droid_launch_policy_restarts_only_when_current_settings_cannot_apply() {
+    let harness = harness();
+    let temp = tempfile::tempdir().unwrap();
+    let req = request(temp.path(), "hello");
+    assert!(harness.authoritative_prompt_end());
+    assert!(!harness.deterministic_turn_end());
+    let mut next = req.clone();
+    next.access = AccessMode::Auto;
+    assert!(harness.same_runtime(&req, &next));
+    next.model = Some("other model".into());
+    assert!(!harness.same_runtime(&req, &next));
+    assert!(harness.reconfigures_in_place(&req, &next));
+
+    for mutate in [
+        (|next: &mut RunRequest| next.system_instructions = Some("instructions".into()))
+            as fn(&mut RunRequest),
+        |next| next.disable_native_subagents = true,
+        |next| next.zeron_mcp_only = true,
+        |next| {
+            next.env.insert(
+                zeron_proto::McpServer::RUN_FILE_ENV.into(),
+                "new-file".into(),
+            );
+        },
+        |next| {
+            next.env
+                .insert("FACTORY_API_KEY".into(), "test-value".into());
+        },
+        |next| next.extra_mcp.push(zeron_proto::McpServer::default()),
+    ] {
+        let mut next = req.clone();
+        mutate(&mut next);
+        assert!(!harness.same_runtime(&req, &next));
+        assert!(!harness.reconfigures_in_place(&req, &next));
+    }
 }

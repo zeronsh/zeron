@@ -1157,6 +1157,9 @@ mod tests {
         );
         assert_eq!(after.access_modes, AccessMode::ALL);
         assert!(after.supports_plan);
+        assert!(!zeron_harness::supports_zeron_mcp_only(HarnessId::Droid));
+        let cloud = registry_for_platform(zeron_proto::CLOUD_PLATFORM);
+        assert!(cloud.descriptors().iter().all(|d| d.id != HarnessId::Droid));
     }
 
     #[test]

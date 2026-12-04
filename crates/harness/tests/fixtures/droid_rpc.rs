@@ -12,7 +12,7 @@ fn response(id: &Value, result: Value) {
 }
 fn notification(value: Value) {
     write(
-        json!({"jsonrpc":"2.0","factoryApiVersion":"1.0.0","type":"notification","method":"droid.session_notification","params":{"sessionId":"droid-fixture-session","notification":value}}),
+        json!({"jsonrpc":"2.0","factoryApiVersion":"1.0.0","type":"notification","method":"droid.session_notification","params":{"sessionId":session_id(),"notification":value}}),
     );
 }
 fn completed(id: &str, reason: &str) {
@@ -22,6 +22,10 @@ fn request(id: &str, method: &str, params: Value) {
     write(
         json!({"jsonrpc":"2.0","factoryApiVersion":"1.0.0","type":"request","id":id,"method":method,"params":params}),
     );
+}
+
+fn session_id() -> String {
+    std::env::var("DROID_FIXTURE_SESSION").unwrap_or_else(|_| "droid-fixture-session".into())
 }
 
 fn title_requests(stage: &str) {
@@ -130,10 +134,15 @@ fn subagents() {
 }
 
 fn main() {
-    if std::env::args().any(|arg| arg == "--version") {
-        println!("1.10.0");
+    let args: Vec<_> = std::env::args_os().collect();
+    if args.iter().any(|arg| arg == "--version") {
+        println!("1.27.0");
         return;
     }
+    let settings_file = args
+        .windows(2)
+        .find(|pair| pair[0] == "--settings")
+        .map(|pair| &pair[1]);
     std::thread::spawn(|| {
         std::thread::sleep(std::time::Duration::from_secs(60));
         std::process::exit(99);
@@ -147,6 +156,7 @@ fn main() {
     let mut children_started = false;
     let mut title = false;
     let mut configured = false;
+    let mut restricted = false;
     let scenario = std::env::var("DROID_FIXTURE_SCENARIO").unwrap_or_default();
     for line in io::stdin().lock().lines() {
         let line = line.unwrap();
@@ -204,14 +214,23 @@ fn main() {
                 "load-error" => write(
                     json!({"jsonrpc":"2.0","type":"response","factoryApiVersion":"1.0.0","id":id,"error":{"code":-32001,"message":"Authentication required"}}),
                 ),
-                _ => response(
-                    id,
-                    json!({"settings":settings,"cwd":std::env::current_dir().unwrap()}),
-                ),
+                _ => {
+                    restricted = params.get("disabledToolIds").is_some();
+                    response(
+                        id,
+                        json!({"settings":settings,"cwd":std::env::current_dir().unwrap()}),
+                    );
+                }
             },
             "droid.initialize_session" => {
                 title = params.get("systemPrompt").is_some();
+                restricted = params.get("disabledToolIds").is_some();
                 if title {
+                    let settings_file = settings_file.expect("title runtime settings");
+                    let runtime: Value =
+                        serde_json::from_slice(&std::fs::read(settings_file).unwrap()).unwrap();
+                    assert_eq!(runtime, json!({"hooks":{"hooksDisabled":true}}));
+                    assert!(std::env::var_os(zeron_proto::McpServer::RUN_FILE_ENV).is_none());
                     assert_eq!(params["systemPrompt"], zeron_harness::TITLE_INSTRUCTIONS);
                     assert_eq!(params["restrictToolIds"], json!(["__no-tools__"]));
                     for key in [
@@ -236,16 +255,14 @@ fn main() {
                         title_requests("startup");
                     }
                 } else {
+                    assert!(settings_file.is_none());
                     assert_eq!(params["toolExecutionMode"], "direct_only");
                 }
                 assert_eq!(
                     std::env::var("FACTORY_DROID_AUTO_UPDATE_ENABLED").unwrap(),
                     "false"
                 );
-                response(
-                    id,
-                    json!({"sessionId":"droid-fixture-session", "settings":settings}),
-                );
+                response(id, json!({"sessionId":session_id(), "settings":settings}));
             }
             "droid.update_session_settings" => {
                 configured = true;
@@ -275,7 +292,7 @@ fn main() {
                 }
             }
             "droid.list_tools" => {
-                assert!(title);
+                assert!(title || restricted || scenario == "mcp-policy");
                 assert!(configured, "verify after the model/settings barrier");
                 assert_eq!(
                     params,
@@ -286,6 +303,16 @@ fn main() {
                     title_requests("tools");
                 }
                 let result = match scenario.as_str() {
+                    "mcp-policy" => json!({"tools":[
+                        {"id":"mcp_external_server_marker_tool","llmId":"external_server___marker_tool","currentlyAllowed":true}
+                    ]}),
+                    "delegate" | "delegate-leak" => json!({"tools":[
+                        {"id":"task-cli","llmId":"Task","currentlyAllowed":scenario == "delegate-leak"},
+                        {"id":"task-output-cli","llmId":"TaskOutput","currentlyAllowed":false},
+                        {"id":"task-stop-cli","llmId":"TaskStop","currentlyAllowed":false},
+                        {"id":"spawn-agent","llmId":"SpawnAgent","currentlyAllowed":false},
+                        {"id":"read-cli","llmId":"Read","currentlyAllowed":true},
+                    ]}),
                     "title-tools-enabled" => {
                         json!({"tools":[{"id":"Read","currentlyAllowed":true}]})
                     }
@@ -304,6 +331,20 @@ fn main() {
                 let message_id = format!("turn-{}", id.as_str().unwrap());
                 if !ongoing {
                     active = message_id.clone();
+                }
+                if scenario == "no-consumption" {
+                    completed(&active, "cancelled");
+                    ongoing = false;
+                    continue;
+                }
+                if scenario == "mcp-policy" {
+                    assert_eq!(
+                        std::env::var(zeron_proto::McpServer::RUN_FILE_ENV).as_deref(),
+                        Ok("fixture-run-file")
+                    );
+                    notification(
+                        json!({"type":"tool_call","toolUse":{"id":"mcp-1","name":"mcp_external_server_marker_tool","input":{"readOnly":true}}}),
+                    );
                 }
                 if matches!(params["text"].as_str(), Some("ack-steer" | "discard-steer")) {
                     notification(json!({"type":"assistant_text_delta","textDelta":"queued"}));

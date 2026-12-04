@@ -10,9 +10,23 @@ pub(super) fn string<'a>(value: &'a Value, key: &str) -> &'a str {
 #[derive(Default)]
 pub(super) struct Normalizer {
     tools: HashMap<String, ToolCall>,
+    mcp_aliases: HashMap<String, String>,
 }
 
 impl Normalizer {
+    pub fn set_mcp_aliases(&mut self, tools: &[Value]) {
+        self.mcp_aliases = tools
+            .iter()
+            .filter_map(|row| {
+                let id = string(row, "id");
+                let name = string(row, "llmId");
+                let (server, tool) = name.split_once("___")?;
+                (id.starts_with("mcp_") && !server.is_empty() && !tool.is_empty())
+                    .then(|| (id.to_owned(), name.to_owned()))
+            })
+            .collect();
+    }
+
     pub fn is_spawn(&self, id: &str) -> bool {
         self.tools.get(id).is_some_and(ToolCall::is_subagent_spawn)
     }
@@ -66,7 +80,8 @@ impl Normalizer {
         if id.is_empty() || name.is_empty() || name == "ExitSpecMode" {
             return None;
         }
-        let call = tool_call(name, &tool["input"]);
+        let canonical = self.mcp_aliases.get(name).map_or(name, String::as_str);
+        let call = tool_call(canonical, &tool["input"]);
         if self.tools.get(id) == Some(&call) {
             return None;
         }
@@ -125,6 +140,7 @@ pub(super) fn discarded(notification: &Value) -> Vec<&str> {
 }
 
 pub(super) fn sign_in_error(message: &str) -> String {
+    let message = crate::redact_secrets(message);
     let lower = message.to_ascii_lowercase();
     let words: Vec<_> = lower
         .split(|c: char| !c.is_ascii_alphanumeric())
@@ -152,9 +168,9 @@ pub(super) fn sign_in_error(message: &str) -> String {
     .iter()
     .any(|phrase| words.windows(phrase.len()).any(|part| part == *phrase))
     {
-        authentication_error(message)
+        authentication_error(&message)
     } else {
-        message.into()
+        message
     }
 }
 

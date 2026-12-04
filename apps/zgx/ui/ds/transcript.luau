@@ -2436,6 +2436,7 @@ local KNOWN_HARNESSES: { [string]: { label: string, mark: Mark.Name } } = {
 	["hermes"] = { label = "Hermes", mark = "hermes" },
 	["antigravity"] = { label = "Antigravity", mark = "antigravity" },
 	["muse"] = { label = "Muse", mark = "muse" },
+	["droid"] = { label = "Factory Droid", mark = "droid" },
 	["mock"] = { label = "Mock", mark = "claude" },
 }
 

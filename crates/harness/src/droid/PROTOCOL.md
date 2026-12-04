@@ -1,8 +1,9 @@
 # Factory Droid native protocol
 
-Observed on 2026-11-13 with `droid 1.10.0` (title sessions on 2026-11-14)
-against the `@factory/droid-sdk 0.11.0` declarations.
-`tests/fixtures/droid_rpc.rs` encodes these frame shapes.
+Coding turns and title inference were first observed with `droid 1.10.0`
+and `@factory/droid-sdk 0.11.0`. Credential-free startup, catalog, load,
+MCP registration, and title hook probes ran on `droid 1.27.0`.
+`tests/fixtures/droid_rpc.rs` covers the adapter's wire handling.
 
 ## Transport
 
@@ -12,6 +13,13 @@ the project's cwd: newline-delimited JSON-RPC 2.0 with string ids,
 every outgoing frame (the SDK's legacy API version, not the CLI's
 `factoryProtocolVersion`). `FACTORY_DROID_AUTO_UPDATE_ENABLED=false` keeps
 the CLI from updating itself under a session.
+
+Droid 1.27.0 returned both `factoryApiVersion: "1.0.0"` and
+`factoryProtocolVersion: "1.394.0"`. The latter is not sent as the outgoing
+API version. `droid exec --help` marks session flags such as `--model`,
+`--auto`, `--use-spec`, and `--only-tools` as ineffective in `stream-jsonrpc`.
+Set session policy over RPC. A process setting such as the `--settings` file
+is separate.
 
 ## Sessions and settings
 
@@ -37,7 +45,25 @@ every requested value must match it before a prompt is sent.
 Plan is `spec`, otherwise `auto`. Supervised is `off`, Auto-accept edits
 `medium`, Full access (and legacy auto_approve) `high`. Medium is broader than
 Zeron's label: Droid also runs medium-risk reversible local commands
-unprompted. The `auto` model requires effort `none`.
+unprompted. Zeron's separate reviewer-backed Auto mode is unsupported and
+falls back to Supervised at the adapter. The `auto` model requires effort `none`.
+
+## Zeron tools
+
+Coding sessions receive the engine-owned `ZERON_RUN_FILE` when available.
+The adapter prepends host instructions to the first eligible prompt, without
+changing a native slash command. It records delivery by provider session ID
+after the matching `create_message` receipt, not after the RPC ACK. A fresh
+replacement or a different instruction digest requires delivery again.
+
+For stdio fallback or host-provided stdio servers, startup passes `mcpServers`
+and `blockOnMcpLoad: true`. The engine can supply a stdio proxy for its HTTP
+endpoint. An HTTP-only descriptor is rejected rather than treated as stdio.
+On 1.27.0, the registered test server appeared on create and reload. Its
+catalog used `id: "mcp_external_server_marker_tool"` and
+`llmId: "external_server___marker_tool"` for the same tool. The adapter maps
+the catalogued alias to the same transcript tool. The probe did not exercise
+an authenticated MCP tool call.
 
 ## Turns
 
@@ -79,6 +105,13 @@ then reports `child_session_available {childSessionId, toolUseId,
 description}` and `child_session_settled {childSessionId, status}`; either
 may repeat, and a status other than `completed` or `cancelled` is a failure.
 A child may outlive the parent's turn.
+
+When the engine disables native subagents, coding startup and restore pass
+`disabledToolIds: ["Task", "TaskOutput", "TaskStop", "SpawnAgent"]`. Droid
+1.27.0 disabled those entries and left Read and Execute usable in a clean
+home. The adapter checks the effective tool catalog before a restricted
+prompt. This is not an isolation guarantee for user, project, plugin, or
+organization MCP servers, and Droid does not offer Only Zeron's MCP servers.
 
 No child event stream arrives over exec. Droid writes each child's history to
 `<home>/.factory/sessions/<cwd encoding>/<child UUID>.jsonl`, `<home>` being
@@ -122,3 +155,9 @@ servers still load, so that check is the isolation boundary.
 
 `privacyLevel: "private"` is accepted but not echoed. Title sessions persist
 under `~/.factory/sessions` and may sync to Factory history.
+
+Only title processes get a temporary `--settings` file containing
+`{"hooks":{"hooksDisabled":true}}`. On Droid 1.27.0, a project
+`UserPromptSubmit` canary ran in the control process and did not run with
+this setting. Factory documents that organization-managed hooks can still
+run. Coding processes do not receive the title settings file.

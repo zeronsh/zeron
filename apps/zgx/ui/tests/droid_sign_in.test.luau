@@ -1,4 +1,3 @@
-
 test("Factory Droid's card says how it signs in, and offers no sign-in", function()
 	local app = mount("providers_fixture.luau")
 	app:resize(680, 1400)
