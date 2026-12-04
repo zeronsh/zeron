@@ -1,4 +1,4 @@
-name: Rust
+name: zgx Rust
 
 # Every pull request push and every push to main, in four stages:
 #
@@ -15,11 +15,11 @@ name: Rust
 #   result  "CI result": passes when every job passed or was skipped, fails on
 #           a failure or a cancellation. The one check to require.
 #
-# Beside it: perf-base.yml builds perf's binaries for each push to main, for
+# Beside it: zgx-framework-perf-base.yml builds perf's binaries for each push to main, for
 # pull requests to measure against without building their base, and
-# ci-caches.yml keeps the 10 GB of Actions cache for what main restores.
+# zgx-framework-ci-caches.yml keeps the 10 GB of Actions cache for what main restores.
 #
-# Admission is shared with zeronsh/zeron. Both repositories' CI runs on the
+# Admission is shared with zeron's own CI. Both run on the
 # organization's one pool of hosted runners (20 jobs at once, 5 of them
 # macOS). GitHub starts any queued job when a runner frees up, so under load
 # every run got some of its jobs going and held those runners while the rest
@@ -28,10 +28,10 @@ name: Rust
 # then all of its jobs start; each runner is released when its job ends. Runs
 # are served first come, first served, across both repositories: the admit
 # job's name carries the run's reservation (`admit [linux=3 windows=1
-# macos=1] #123`), which every waiting run, here and in zeron, reads.
-# zeron's runs list this workflow as a peer by its file name (ci.yml): keep
-# it. admit.py is zeron's scripts/ci/admit.py, vendored unchanged: change it
-# there first (see its header). zeron's docs/reference/ci.md has the details.
+# macos=1] #123`), which every waiting run reads. zeron's workflows in this
+# repository count as "outside" runs holding what they run (CI_SEE_OUTSIDE).
+# admit.py is zeron's scripts/ci/admit.py, vendored unchanged: change it
+# there first (see its header). docs/reference/ci.md has the details.
 #
 # Labels on a pull request (adding one needs the triage role):
 #   ci:perf      run perf even though the change doesn't touch what it measures
@@ -47,20 +47,28 @@ name: Rust
 #   CI_ADMISSION         off: start every run at once (the kill switch)
 #   CI_DEBOUNCE_SECONDS  a pull request run waits this long for further pushes first (60)
 #   CI_LOCK_HOURS        how long a ci:lock label holds runners (6)
-#   CI_PEERS             the other repositories in the queue (zeronsh/zeron:ci.yml)
+#   CI_PEERS             other repositories in the queue (none: zeron's CI is in this one)
 #   CI_SEE_OUTSIDE       off: ignore runs of other workflows (releases, the site)
 # Admission never blocks CI: after 2 hours, or when the API fails, a run starts.
+# Only for changes to zgx (zgx/) or its workflows: zeron's own changes run
+# zeron's CI (ci.yml, pr-ci.yml).
 on:
   push:
     branches: [main]
+    paths:
+      - "zgx/**"
+      - ".github/workflows/zgx-framework-*.yml"
   pull_request:
+    paths:
+      - "zgx/**"
+      - ".github/workflows/zgx-framework-*.yml"
   # Everything, on any branch.
   workflow_dispatch:
 # A newer push to a PR supersedes its running check (and a waiting one stops
 # waiting). On main every run finishes (a full signal per commit, and the
 # caches and perf binaries it saves); a newer push waits, replacing any run
 # still waiting. perf's base binaries for the commits skipped that way come
-# from perf-base.yml, which builds them for every push to main.
+# from zgx-framework-perf-base.yml, which builds them for every push to main.
 # A cancelled run still runs its `CI result` job (`if: always()`), and the
 # next run in the group waits for it. If that ever holds new runs up, zeron's
 # answer is a group per run, with ci-supersede.yml force-cancelling the older
@@ -76,6 +84,10 @@ env:
   # default (`ZGX_RENDERER=auto`): tests and probes test the GPU renderer
   # (lavapipe, WARP); raster-window and the *-raster probes the raster.
   ZGX_RENDERER: gpu
+# zgx's root, which was this repository's root before zgx moved into zeron.
+defaults:
+  run:
+    working-directory: zgx
 jobs:
   # Named `plan`: admission (admit.py) leaves a job of that name out of reservations.
   plan:
@@ -94,7 +106,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          sparse-checkout: .github
+          # zgx's CI scripts, and the root's workflows and actions its tests check.
+          sparse-checkout: |
+            zgx/.github
+            .github/workflows
+            .github/actions
       - name: Planner and admission tests
         run: python3 -m unittest discover -s .github/ci -p 'test_*.py'
       - id: plan
@@ -120,7 +136,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          sparse-checkout: .github/ci
+          sparse-checkout: zgx/.github/ci
       - env:
           GITHUB_TOKEN: ${{ github.token }}
           CI_RESERVATION: ${{ needs.plan.outputs.reservation }}
@@ -133,7 +149,7 @@ jobs:
           # The other repository with admitted CI on the same runners: one queue, one budget.
           # (Read with this token: it's public. Its other workflows, and this repository's,
           # count as holding what they run; CI_SEE_OUTSIDE=off ignores them.)
-          CI_PEERS: ${{ vars.CI_PEERS || 'zeronsh/zeron:ci.yml' }}
+          CI_PEERS: ${{ vars.CI_PEERS }}
           CI_SEE_OUTSIDE: ${{ vars.CI_SEE_OUTSIDE }}
           # The pull request's head as this run tests it: a newer push supersedes the run.
           CI_PR: ${{ needs.plan.outputs.pr }}
@@ -179,7 +195,7 @@ jobs:
         id: apt-cache
         with:
           path: ~/apt-archives
-          key: apt-u26-${{ runner.arch }}-${{ steps.apt-key.outputs.month }}-${{ hashFiles('.github/linux-packages.txt') }}
+          key: apt-u26-${{ runner.arch }}-${{ steps.apt-key.outputs.month }}-${{ hashFiles('zgx/.github/linux-packages.txt') }}
           # A changed package list still starts from the last month's .debs
           # of the same image.
           restore-keys: apt-u26-${{ runner.arch }}-
@@ -196,6 +212,9 @@ jobs:
           key: ${{ steps.apt-cache.outputs.cache-primary-key }}
       - uses: Swatinem/rust-cache@v2
         with:
+          # zeron's own rust-cache entries are v0-rust-*: these are zgx's alone.
+          prefix-key: zgx-framework-v0-rust
+          workspaces: zgx -> target
           # Built against 26.04's system libraries (WebKitGTK, GTK).
           key: u26
           cache-on-failure: true
@@ -285,7 +304,7 @@ jobs:
         if: ${{ !cancelled() && steps.linux-packages.outcome == 'success' }}
         with:
           path: ~/zgx-vulkan-loader/build/loader
-          key: vulkan-loader-u26-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/build_vulkan_loader.sh') }}
+          key: vulkan-loader-u26-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('zgx/scripts/build_vulkan_loader.sh') }}
       - name: Build private patched Vulkan loader
         if: ${{ !cancelled() && steps.linux-packages.outcome == 'success' && steps.vulkan-loader.outputs.cache-hit != 'true' }}
         run: scripts/build_vulkan_loader.sh ~/zgx-vulkan-loader
@@ -550,7 +569,7 @@ jobs:
   perf:
     needs: [plan, admit]
     if: fromJSON(needs.plan.outputs.jobs).perf
-    # ubuntu-24.04, as perf-base.yml's: the gate compares counts made on one
+    # ubuntu-24.04, as zgx-framework-perf-base.yml's: the gate compares counts made on one
     # image, and its base binaries were built there (gate-bin-u24).
     runs-on: ubuntu-24.04
     # With the base's binaries not cached, both sides build: the head's took
@@ -593,6 +612,9 @@ jobs:
       # about a minute and a half of each build.
       - uses: Swatinem/rust-cache@v2
         with:
+          # zeron's own rust-cache entries are v0-rust-*: these are zgx's alone.
+          prefix-key: zgx-framework-v0-rust
+          workspaces: zgx -> target
           key: perf-gate
           cache-on-failure: true
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -656,7 +678,7 @@ jobs:
           path: ${{ runner.temp }}/gate-bin
           key: gate-bin-u24-${{ github.sha }}
       - run: rm -rf "$RUNNER_TEMP/gate-bin"
-      # The base's binaries as main kept them (perf-base.yml, or main's own
+      # The base's binaries as main kept them (zgx-framework-perf-base.yml, or main's own
       # perf job): the base's own, or else those of the newest kept commit
       # that differs from it in nothing perf builds (a docs-only push keeps
       # none), stamped as the base's. None found, and the gate builds the base.
@@ -702,7 +724,7 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
       - name: Comment
-        if: github.event_name == 'pull_request' && hashFiles('perf.md') != ''
+        if: github.event_name == 'pull_request' && hashFiles('zgx/perf.md') != ''
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
@@ -727,7 +749,7 @@ jobs:
           set -o pipefail
           inline=0
           sources='^crates/zgx(-gpu|-script|-fx|-components|-3d)?/.*\.rs$|^vendor/.*\.rs$|^Cargo\.(lock|toml)$|^scripts/perf/inline_scopes\.'
-          if ! git diff --name-only "$BASE" HEAD | grep -qE "$sources"; then
+          if ! git diff --relative --name-only "$BASE" HEAD | grep -qE "$sources"; then
             echo "### Inlining: skipped, no change to what zgx, zgx-gpu and zgx-script compile" >> "$GITHUB_STEP_SUMMARY"
             echo "inline=0" >> "$GITHUB_ENV"
             exit 0
@@ -759,6 +781,9 @@ jobs:
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
         with:
+          # zeron's own rust-cache entries are v0-rust-*: these are zgx's alone.
+          prefix-key: zgx-framework-v0-rust
+          workspaces: zgx -> target
           cache-on-failure: true
           save-if: ${{ github.ref == 'refs/heads/main' }}
       # Also here: a change to macOS-only code runs this job without the Linux one.
@@ -881,6 +906,9 @@ jobs:
           components: rustfmt
       - uses: Swatinem/rust-cache@v2
         with:
+          # zeron's own rust-cache entries are v0-rust-*: these are zgx's alone.
+          prefix-key: zgx-framework-v0-rust
+          workspaces: zgx -> target
           cache-on-failure: true
           save-if: ${{ github.ref == 'refs/heads/main' }}
       # Also here: a change to Windows-only code runs this job without the Linux one.
@@ -1077,7 +1105,7 @@ jobs:
         shell: bash
         run: |
           sources='^crates/zgx(-video|-gpu|-script|-3d|-run|-desktop|-components|-fx|-terminal)?/|^comparisons/workload/|^vendor/|^Cargo\.(lock|toml)$|^\.github/workflows/ci\.yml$'
-          if [ "${{ github.event_name }}" = pull_request ] && ! git diff --name-only HEAD^1 HEAD | grep -qE "$sources"; then
+          if [ "${{ github.event_name }}" = pull_request ] && ! git diff --name-only HEAD^1 HEAD | sed -n -e 's|^zgx/||p' -e 's|^\.github/workflows/zgx-framework-ci\.yml$|.github/workflows/ci.yml|p' | grep -qE "$sources"; then
             echo "### Video: skipped, no change to what zgx-video compiles" >> "$GITHUB_STEP_SUMMARY"
             echo "run=false" >> "$GITHUB_OUTPUT"
           else

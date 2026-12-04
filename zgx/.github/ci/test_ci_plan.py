@@ -9,6 +9,8 @@ import unittest
 
 HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
+# zgx's workflows, at the root of zeron's repository (zgx is its `zgx/`).
+WORKFLOWS = ROOT.parent / ".github/workflows"
 sys.path.insert(0, str(HERE))
 
 import plan  # noqa: E402
@@ -96,6 +98,35 @@ class RuleTests(unittest.TestCase):
             glob = plan._glob(pattern)
             self.assertTrue(any(glob.match(f) for f in files), pattern)
 
+    def test_zgx_path(self):
+        cases = [
+            ("zgx/crates/zgx/src/layout.rs", "crates/zgx/src/layout.rs"), ("zgx/Cargo.lock", "Cargo.lock"),
+            ("zgx/.github/ci/plan.py", ".github/ci/plan.py"), ("zgx/.github/apt-install.sh", ".github/apt-install.sh"),
+            (".github/workflows/zgx-framework-ci.yml", ".github/workflows/ci.yml"),
+            (".github/workflows/zgx-framework-perf-base.yml", ".github/workflows/perf-base.yml"),
+            (".github/workflows/zgx-framework-ci-caches.yml", ".github/workflows/ci-caches.yml"),
+            (".github/workflows/zgx-framework-release.yml", ".github/workflows/release.yml"),
+            (".github/workflows/zgx-framework-site.yml", ".github/workflows/site.yml"),
+            (".github/workflows/zgx-framework-changelog.yml", ".github/workflows/changelog.yml"),
+            (".github/workflows/zgx-framework-d3d12.yml", ".github/workflows/d3d12-debug-layer.yml"),
+            # zeron's own, its workflows among them.
+            ("Cargo.lock", None), ("apps/zgx/Cargo.lock", None), (".github/workflows/ci.yml", None),
+            (".github/workflows/zgx-build.yml", None), ("zgxx/a.rs", None), ("zgx", None),
+        ]
+        for path, expected in cases:
+            self.assertEqual(plan.zgx_path(path), expected, path)
+        # The workflows as their old selves: ci.yml everything, the others nothing.
+        self.assertEqual(set(plan.jobs_for(plan.zgx_path(".github/workflows/zgx-framework-ci.yml"))), set(ALL))
+        for name in ("perf-base", "ci-caches", "release", "site", "changelog", "d3d12"):
+            self.assertEqual(plan.jobs_for(plan.zgx_path(f".github/workflows/zgx-framework-{name}.yml")), NONE, name)
+
+    def test_workflows_are_mapped(self):
+        """Each of zgx's workflows at the repository's root is one `zgx_path` knows, and the other way."""
+        if not (WORKFLOWS / "zgx-framework-ci.yml").is_file():
+            self.skipTest("no full checkout (the plan job's sparse one needs .github/workflows)")
+        found = {f".github/workflows/{p.name}" for p in WORKFLOWS.glob("zgx-framework-*.yml")}
+        self.assertEqual(found, set(plan.WORKFLOWS))
+
     def test_glob(self):
         self.assertTrue(plan._glob("crates/*/tests/**").match("crates/zgx/tests/a/b.rs"))
         self.assertFalse(plan._glob("crates/*/tests/**").match("crates/zgx/src/tests/b.rs"))
@@ -144,12 +175,26 @@ class SelectTests(unittest.TestCase):
             self.assertTrue(all(jobs.values()), event)
 
     def test_renames_count_both_paths(self):
-        paths = plan.paths_of([{"filename": "docs/x.md", "previous_filename": "crates/zgx/src/x.md"}])
+        paths = plan.paths_of([{"filename": "zgx/docs/x.md", "previous_filename": "zgx/crates/zgx/src/x.md"}])
         self.assertEqual(paths, ["docs/x.md", "crates/zgx/src/x.md"])
+        # Into zgx from zeron's: only the side in zgx.
+        paths = plan.paths_of([{"filename": "zgx/crates/zgx/src/x.rs", "previous_filename": "apps/x.rs"}])
+        self.assertEqual(paths, ["crates/zgx/src/x.rs"])
+
+    def test_zerons_files_run_nothing(self):
+        paths = plan.paths_of([{"filename": f} for f in (
+            "apps/zgx/src/main.rs", "scripts/ci/plan.py", ".github/workflows/ci.yml", "Cargo.lock", "zgxx/a.rs")])
+        self.assertEqual(paths, [])
+        for event in ("pull_request", "push"):
+            jobs, _ = plan.select(paths, event)
+            self.assertFalse(any(jobs.values()), event)
 
     def test_workflow_jobs_match(self):
         """ci.yml's jobs are plan.JOBS, each gated on the plan and admission, all in the result's needs."""
-        text = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        workflow = WORKFLOWS / "zgx-framework-ci.yml"
+        if not workflow.is_file():
+            self.skipTest("no full checkout (the plan job's sparse one needs .github/workflows)")
+        text = workflow.read_text(encoding="utf-8")
         for job, runner in plan.JOBS.items():
             block = re.search(rf"^  {job}:\n((?:    .*\n|\s*\n)*)", text, re.M)
             self.assertIsNotNone(block, job)

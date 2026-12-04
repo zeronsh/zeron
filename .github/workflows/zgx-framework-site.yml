@@ -1,5 +1,5 @@
-name: Site
-# zgx.zeron.sh: built from website/ and the repository's docs, deployed to
+name: zgx Site
+# zgx.zeron.sh: built from zgx/website/ and zgx's docs, deployed to
 # Cloudflare Pages. The deploy steps wait for the Cloudflare secrets: without
 # them the site still builds, so a broken page fails here first.
 #
@@ -10,34 +10,38 @@ on:
   push:
     branches: [main]
     paths:
-      - "website/**"
-      - "docs/**"
-      - "README.md"
-      - "CHANGELOG.md"
-      - "changelog.d/**"
-      - "scripts/changelog.py"
-      - "Cargo.toml"
-      - "site/data.json"
-      - "site/windows/data.json"
-      - "site/micro.jsonl"
-      - "scripts/build_site.py"
-      - "scripts/perf/README.md"
-      - "crates/zgx-script/src/bin/zgx.rs"
-      - "crates/zgx-script/src/lint.rs"
-      - "crates/zgx-script/types/zgx.d.luau"
-      - "crates/zgx-run/src/main.rs"
-      - ".github/workflows/site.yml"
+      - "zgx/website/**"
+      - "zgx/docs/**"
+      - "zgx/README.md"
+      - "zgx/CHANGELOG.md"
+      - "zgx/changelog.d/**"
+      - "zgx/scripts/changelog.py"
+      - "zgx/Cargo.toml"
+      - "zgx/site/data.json"
+      - "zgx/site/windows/data.json"
+      - "zgx/site/micro.jsonl"
+      - "zgx/scripts/build_site.py"
+      - "zgx/scripts/perf/README.md"
+      - "zgx/crates/zgx-script/src/bin/zgx.rs"
+      - "zgx/crates/zgx-script/src/lint.rs"
+      - "zgx/crates/zgx-script/types/zgx.d.luau"
+      - "zgx/crates/zgx-run/src/main.rs"
+      - ".github/workflows/zgx-framework-site.yml"
   pull_request:
     paths:
-      - "website/**"
-      - "docs/**"
-      - ".github/workflows/site.yml"
+      - "zgx/website/**"
+      - "zgx/docs/**"
+      - ".github/workflows/zgx-framework-site.yml"
   workflow_dispatch:
 concurrency:
   group: site-${{ github.ref }}
   cancel-in-progress: true
 permissions:
   contents: read
+# zgx's root, which was this repository's root before zgx moved into zeron.
+defaults:
+  run:
+    working-directory: zgx
 jobs:
   site:
     runs-on: ubuntu-latest
@@ -48,14 +52,14 @@ jobs:
       CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
     defaults:
       run:
-        working-directory: website
+        working-directory: zgx/website
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 24
           cache: npm
-          cache-dependency-path: website/package-lock.json
+          cache-dependency-path: zgx/website/package-lock.json
       - run: npm ci
       - run: npm run check
       - run: npm run build
@@ -66,7 +70,7 @@ jobs:
         with:
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          workingDirectory: website
+          workingDirectory: zgx/website
           # The project, once: after the first run this says it already exists.
           preCommands: wrangler pages project create zgx-site --production-branch main || echo "zgx-site exists"
           command: pages deploy dist --project-name zgx-site --branch main --commit-dirty=true
@@ -102,7 +106,7 @@ jobs:
             echo "$records" | jq -e '.result[] | select(.type == "CNAME" and .content == "zgx-site.pages.dev")' >/dev/null \
               || echo "::warning::zgx.zeron.sh has a DNS record that is not a CNAME to zgx-site.pages.dev; left as it is"
           else
-            cf -X POST "$api/zones/$zone/dns_records" --data '{"type":"CNAME","name":"zgx","content":"zgx-site.pages.dev","proxied":true,"comment":"Cloudflare Pages zgx-site (.github/workflows/site.yml)"}' \
+            cf -X POST "$api/zones/$zone/dns_records" --data '{"type":"CNAME","name":"zgx","content":"zgx-site.pages.dev","proxied":true,"comment":"Cloudflare Pages zgx-site (.github/workflows/zgx-framework-site.yml)"}' \
               | jq -c '{success, errors, record: (.result // {} | {name, content, proxied})}'
           fi
           domain="$api/accounts/$CLOUDFLARE_ACCOUNT_ID/pages/projects/zgx-site/domains/zgx.zeron.sh"

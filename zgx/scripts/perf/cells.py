@@ -82,6 +82,9 @@ def build(spec):
     if not SRC.exists():
         run(['git', '-C', ROOT, 'worktree', 'add', '--detach', SRC, 'HEAD'])
     run(['git', '-C', SRC, 'fetch', '-q', 'origin'])
+    # zgx in the worktree, which is the whole repository (zeron's: zgx is its `zgx/`).
+    zgx = SRC / subprocess.run(['git', '-C', ROOT, 'rev-parse', '--show-prefix'], capture_output=True,
+                               text=True).stdout.strip()
     done = set()
     for cell in spec['cells'].values():
         out = build_dir(spec, cell)
@@ -95,14 +98,14 @@ def build(spec):
         env = {k: v for k, v in os.environ.items() if k != 'CARGO_TARGET_DIR'}
         env['CARGO_INCREMENTAL'] = '0'
         run(['cargo', 'build', '-q', '--profile', 'dist', '--locked', '-p', 'zgx-run', '-p', 'zgx-script', '--bin', 'zgx-run', '--bin', 'zgx'],
-            cwd=SRC, env=env)
+            cwd=zgx, env=env)
         run(['cargo', 'build', '-q', '--profile', 'dist', '--locked', '-p', 'zgx-desktop']
-            + [a for e in EXAMPLES for a in ('--example', e)], cwd=SRC, env=env)
+            + [a for e in EXAMPLES for a in ('--example', e)], cwd=zgx, env=env)
         out.mkdir(parents=True, exist_ok=True)
         for name in ['zgx-run', 'zgx']:
-            stage_copy(SRC / 'target/dist' / name, out / name)
+            stage_copy(zgx / 'target/dist' / name, out / name)
         for name in EXAMPLES:
-            stage_copy(SRC / 'target/dist/examples' / name, out / name)
+            stage_copy(zgx / 'target/dist/examples' / name, out / name)
         head = subprocess.run(['git', '-C', SRC, 'rev-parse', 'HEAD'], capture_output=True, text=True).stdout.strip()
         (out / 'built-from.txt').write_text(f"base {spec['base']}\n" + ''.join(f'merged {m}\n' for m in cell.get('merge', [])) + f'head {head}\n')
         print('built', out, flush=True)

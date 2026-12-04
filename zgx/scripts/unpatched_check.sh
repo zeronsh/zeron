@@ -12,12 +12,14 @@
 # directory, loses the section (and its lockfile the vendored crates, the
 # rest as locked).
 set -eu
-cd "$(git rev-parse --show-toplevel)"
+# zgx's root, zeron's `zgx/` (not the repository's).
+cd "$(dirname "$0")/.."
 target="${CARGO_TARGET_DIR:-$PWD/target}"
 mkdir -p "$target"
 copy="$(cd "$target" && pwd)/unpatched"
 rm -rf "$copy"
 mkdir -p "$copy"
+# Run here (zgx/), it archives zgx's tree alone, at the archive's root.
 git archive HEAD | tar -x -C "$copy"
 cd "$copy"
 awk '/^\[/ { skip = ($0 == "[patch.crates-io]") } !skip' Cargo.toml > Cargo.toml.new

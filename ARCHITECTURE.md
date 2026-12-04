@@ -6,6 +6,7 @@ Zeron is a local-first, multi-device controller for coding agents (Claude Code, 
 - **Local-first with optional CRDT sync:** sessions and workspace metadata are Loro CRDT documents persisted locally in SQLite. When signed in, the same documents sync through Cloudflare Durable Objects; offline local profiles never open online transports.
 - **Rust on devices, TypeScript at the edge:** Durable Objects stay TypeScript (decision + evidence: `docs/research/durable-objects-language.md`). Engines, harnesses, sync, layout/math/visual runtimes, and desktop/mobile cores are Rust.
 - **ZGX desktop app (`apps/zgx`):** the desktop app for macOS (Apple silicon, macOS 13+), Linux, and Windows is built on `zgx` — a GPU-rendered Rust host running a hot-reloading Luau UI (`apps/zgx/ui/`) with first-class templates, signed plugins, and separated themes. (The earlier GPUI frontend in `crates/ui` has been retired.)
+- **zgx itself (`zgx/`):** the GUI framework the desktop app is built on, with its history, its own Cargo workspace, docs (`zgx/AGENTS.md`), site and CI (`.github/workflows/zgx-framework-*.yml`). It was the separate zeronsh/zgx repository until 2026-12.
 - **Headed or headless:** the desktop app talks to a detached background `zeron-engine` process over localhost IPC; Linux servers and Cloud sandboxes run the same engine headless (`zeron headless`).
 
 ## 1. Topology

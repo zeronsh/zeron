@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
-"""Which Actions cache entries to delete (.github/workflows/ci-caches.yml).
+"""Which Actions cache entries to delete (zgx-framework-ci-caches.yml).
 
     gh cache list --limit 1000 --json id,key,ref,createdAt | prune_caches.py
 
-Prints `<id> <why>` for each entry to delete:
+Prints `<id> <why>` for each entry to delete. The repository is zeron's, its
+cache zeron's CI's too: only entries zgx's workflows save (`ours`: their
+keys start with one of OURS) are ever deleted, and of them:
 
   - entries saved from any ref but main (pull requests, tags): no other ref
     reads them, and they push main's out of the repository's 10 GB;
-  - Swatinem/rust-cache entries (`v0-rust-<job>-<os>-<arch>-<env>-<lock>`)
+  - Swatinem/rust-cache entries (`<RUST_PREFIX>-<job>-<os>-<arch>-<env>-<lock>`)
     that a newer entry of the same job, OS and architecture on main
     supersedes. A run restores the newest of them anyway (its own exact key
     aside), and each is 0.8 to 1.7 GB: two of each filled the 10 GB, and
@@ -24,8 +26,16 @@ import re
 import sys
 
 MAIN = "refs/heads/main"
-RUST = re.compile(r"(v0-rust-.+)-[0-9a-f]{8}-[0-9a-f]{8}")
+# zgx's rust-cache steps' `prefix-key` (rust-cache's own default, v0-rust, is
+# zeron's: its `windows` cache and zgx's windows job's had one key).
+RUST_PREFIX = "zgx-framework-v0-rust"
+RUST = re.compile(rf"({RUST_PREFIX}-.+)-[0-9a-f]{{8}}-[0-9a-f]{{8}}")
 GATE_BIN = "gate-bin-"
+# How each key zgx's workflows save starts (the zgx-framework-*.yml at the
+# repository's root; test_prune_caches.py checks them). Anything else is
+# zeron's, left alone.
+OURS = (f"{RUST_PREFIX}-", GATE_BIN, "apt-u26-", "apt-perf-", "luau-tools-", "vulkan-loader-",
+        "terminal-programs-", "wasm-bindgen-cli-", "wasi-sdk-", "ffmpeg-choco-")
 # A few hours of main's pushes on a busy day: about 1.6 GB.
 KEEP_GATE_BIN = 8
 
@@ -37,11 +47,18 @@ def family(key: str) -> str | None:
     return match.group(1) if match else None
 
 
+def ours(key: str) -> bool:
+    """Whether a zgx workflow saved the entry (anything else is zeron's)."""
+    return key.startswith(OURS)
+
+
 def to_delete(entries: list[dict]) -> list[tuple[int, str]]:
     out: list[tuple[int, str]] = []
     newest: dict[str, dict] = {}
     gate_bins = 0
     for entry in sorted(entries, key=lambda e: e["createdAt"], reverse=True):
+        if not ours(entry["key"]):
+            continue
         if entry["ref"] != MAIN:
             out.append((entry["id"], f"saved from {entry['ref']}"))
             continue

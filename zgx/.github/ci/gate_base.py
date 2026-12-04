@@ -47,9 +47,13 @@ def kept(repo: str) -> list[str]:
 
 
 def changed(a: str, b: str) -> list[str] | None:
+    """zgx's files that differ between `a` and `b`, as plan's rules name
+    them: git names them from the repository's root (zeron's)."""
     result = subprocess.run(["git", "diff", "--name-only", "--no-renames", a, b],
                             capture_output=True, text=True)
-    return result.stdout.split() if result.returncode == 0 else None
+    if result.returncode != 0:
+        return None
+    return [p for p in map(plan.zgx_path, result.stdout.split()) if p is not None]
 
 
 def choose(base: str, candidates: list[str], diff=changed) -> str | None:

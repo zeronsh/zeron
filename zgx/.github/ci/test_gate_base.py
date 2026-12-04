@@ -1,9 +1,11 @@
 """gate_base.py: which of main's kept perf binaries a perf run measures against."""
 
 import pathlib
+import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
@@ -23,6 +25,19 @@ class GateBaseTests(unittest.TestCase):
         # Linux-only code is linked into the binaries though perf doesn't run it.
         diffs[("c2", "b")] = ["crates/zgx-desktop/src/x11_startup.rs"]
         self.assertEqual(gate_base.choose("b", ["c3", "c2", "c1"], diff), "c1")
+
+    def test_changed_is_zgxs_files(self):
+        """git names files from zeron's root: zgx's as plan's rules do, zeron's not at all."""
+        def changed(code, listed):
+            done = subprocess.CompletedProcess([], code, stdout=listed)
+            with mock.patch.object(gate_base.subprocess, "run", return_value=done):
+                return gate_base.changed("a", "b")
+        listed = "zgx/crates/zgx/src/a.rs\napps/zgx/src/main.rs\n.github/workflows/zgx-framework-ci.yml\n"
+        self.assertEqual(changed(0, listed), ["crates/zgx/src/a.rs", ".github/workflows/ci.yml"])
+        self.assertEqual(changed(0, "apps/x.rs\n"), [])
+        self.assertIsNone(changed(128, ""))
+        # Commits that differ only in zeron's files share perf's binaries.
+        self.assertEqual(gate_base.choose("b", ["c1"], lambda a, b: []), "c1")
 
     def test_adopt(self):
         with tempfile.TemporaryDirectory() as d:

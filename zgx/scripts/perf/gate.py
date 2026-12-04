@@ -4,7 +4,7 @@
     python3 scripts/perf/gate.py BASE [--threshold 1.0] [--markdown out.md]
 
 Builds this checkout and BASE (a revision, checked out in a worktree under
-/tmp/zgx-perf at a path as long as this checkout's, `base_checkout`) into
+/tmp/zgx-perf, its zgx at a path as long as this checkout's, `base_checkout`) into
 one target directory, runs each scene under
 valgrind's cachegrind without cache simulation, and compares the counted
 instructions (`I refs`): exact, and the same on any machine of the
@@ -69,6 +69,10 @@ import sys
 import time
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
+# Where zgx is in a checkout of its repository (`zgx/`, in zeron's): a
+# worktree of a revision checks the whole repository out.
+PREFIX = subprocess.run(['git', 'rev-parse', '--show-prefix'], cwd=ROOT, capture_output=True,
+                        text=True).stdout.strip()
 
 
 def work_dir(root, environ=os.environ):
@@ -444,9 +448,10 @@ def runs_scene(checkout, env, package=None, example=None):
 
 def stamp(checkout):
     """What `checkout`'s binaries are built from: its commit and the
-    compiler. A checkout with changes of its own has none to match."""
+    compiler. A checkout with changes of its own (zgx's: not the rest of
+    zeron's) has none to match."""
     git = lambda *a: subprocess.run(['git', *a], cwd=checkout, capture_output=True, text=True, check=True).stdout
-    if git('status', '--porcelain', '--untracked-files=no').strip():
+    if git('status', '--porcelain', '--untracked-files=no', '--', '.').strip():
         return None
     rustc = subprocess.run(['rustc', '-vV'], cwd=checkout, capture_output=True, text=True, check=True).stdout
     return git('rev-parse', 'HEAD') + rustc
@@ -852,13 +857,13 @@ def layout_lines(found):
 
 
 def base_checkout():
-    """Where the base is checked out to build: a path exactly as long as
-    the head's checkout. A binary keeps the path its sources were built
-    at (panics' locations, `file!`), and app-code's count follows that
+    """Where the base's worktree goes: zgx in it (`PREFIX`) at a path
+    exactly as long as the head's. A binary keeps the path its sources were
+    built at (panics' locations, `file!`), and app-code's count follows that
     path's length, by about 8,000 instructions a character (two builds of
     one commit, 10 characters apart: 81,632; of equal length: 94), so a
     base built elsewhere read as +0.09% on every change."""
-    want = len(str(ROOT.resolve()))
+    want = len(str(ROOT.resolve())) - len(PREFIX)
     # Named for this checkout: another checkout's gate (of the same
     # length) shares /tmp, and the work directory may be shared too.
     tag = hashlib.sha1(str(ROOT.resolve()).encode()).hexdigest()
@@ -1046,15 +1051,24 @@ def main():
     # Both sides build into one target directory: CI's (ZGX_GATE_TARGET)
     # sits in the workspace's, where its cache keeps the dependencies.
     target = pathlib.Path(os.environ.get('ZGX_GATE_TARGET', WORK / 'gate-target')).resolve()
-    base = base_checkout()
+    worktree = base_checkout()
+    base = worktree / PREFIX
     # A worktree left from a run before (or registered, its directory gone
     # with a reboot's /tmp): this checkout's, as `base_checkout` names it.
     subprocess.run(['git', 'worktree', 'prune'], cwd=ROOT)
-    if base.exists():
-        subprocess.run(['git', 'worktree', 'remove', '--force', str(base)], cwd=ROOT)
-        shutil.rmtree(base, ignore_errors=True)
-    subprocess.run(['git', 'worktree', 'add', '--detach', str(base), args.base], cwd=ROOT, check=True,
+    if worktree.exists():
+        subprocess.run(['git', 'worktree', 'remove', '--force', str(worktree)], cwd=ROOT)
+        shutil.rmtree(worktree, ignore_errors=True)
+    subprocess.run(['git', 'worktree', 'add', '--detach', str(worktree), args.base], cwd=ROOT, check=True,
                    capture_output=True)
+    # A base from before zgx moved into zeron's repository (under zgx/) has
+    # no zgx to count: the pull request that moved it is measured against one.
+    if args.stage != 'head' and not (base / 'Cargo.toml').is_file():
+        note = f'No zgx at the base ({args.base[:12]}): nothing to measure against.'
+        print(note, flush=True)
+        if args.markdown:
+            args.markdown.write_text(f'### Instruction counts\n\n{note}\n')
+        return
     cache = os.environ.get('ZGX_GATE_BIN_CACHE')
     cache = pathlib.Path(cache) if cache else None
     # The base's from the cache, before the head's take its place there.

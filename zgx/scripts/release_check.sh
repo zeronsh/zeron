@@ -51,7 +51,8 @@
 # what scripts/extract_thai_dictionary.py extracts from the locked ICU4X
 # data, and zgx's package carries its Unicode licence.
 set -eu
-cd "$(git rev-parse --show-toplevel)"
+# zgx's root, zeron's `zgx/` (not the repository's).
+cd "$(dirname "$0")/.."
 # `--allow-dirty`: check uncommitted changes too (a release itself is clean).
 dirty=""
 if [ "${1:-}" = --allow-dirty ]; then dirty=--allow-dirty; fi

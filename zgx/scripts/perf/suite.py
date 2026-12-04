@@ -200,7 +200,9 @@ def behind(revision):
 
 
 def worktree(slot, revision):
-    """A checkout of `revision` in `slot`, made once and moved after."""
+    """A checkout of `revision` in `slot`, made once and moved after, and
+    zgx in it: the worktree is the whole repository (zeron's, zgx its
+    `zgx/`)."""
     lag, remote = behind(revision)
     if lag:
         print(f'warning: {revision} is {lag} commits behind {remote} (as last fetched): '
@@ -216,7 +218,9 @@ def worktree(slot, revision):
                        capture_output=True)
     else:
         subprocess.run(['git', 'checkout', '--quiet', '--detach', sha], cwd=path, check=True)
-    return path, sha[:10]
+    prefix = subprocess.run(['git', 'rev-parse', '--show-prefix'], cwd=ROOT, capture_output=True,
+                            text=True).stdout.strip()
+    return path / prefix, sha[:10]
 
 
 def ab(args):

@@ -1,20 +1,25 @@
-# A release's checks, publishing nothing: on a version tag (`v0.1.0`), or by
+# A release's checks, publishing nothing: on a version tag (`zgx-v0.1.0`), or by
 # hand, every published crate (zgx's own and its forks) is packaged and built
 # from its package against crates.io, without the workspace's [patch]
 # section, as an app depending on zgx builds it, on each platform (each has
 # fallbacks of its own: Wayland popups, Direct3D 12 adapters). Nothing is
 # uploaded. scripts/release_check.sh; see docs/releasing.md. Not run on pull
 # requests: CI's time is unchanged.
-name: Release dry run
+name: zgx Release dry run
 
 on:
   push:
-    tags: ["v*"]
+    # zgx-vX.Y.Z: zeron's own releases are tagged vX.Y.Z.
+    tags: ["zgx-v*"]
   workflow_dispatch:
 
 permissions:
   contents: read
 
+# zgx's root, which was this repository's root before zgx moved into zeron.
+defaults:
+  run:
+    working-directory: zgx
 jobs:
   dry-run:
     strategy:
@@ -28,6 +33,7 @@ jobs:
     defaults:
       run:
         shell: bash
+        working-directory: zgx
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -39,6 +45,9 @@ jobs:
       # it pushed main's out of the repository's 10 GB.
       - uses: Swatinem/rust-cache@v2
         with:
+          # zeron's own rust-cache entries are v0-rust-*: these are zgx's alone.
+          prefix-key: zgx-framework-v0-rust
+          workspaces: zgx -> target
           save-if: false
       # macOS's terminals build Ghostty with Zig 0.16, as a user's build does
       # (zgx-ghostty-sys), and the check builds every feature its platform has.
@@ -56,8 +65,8 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/')
         run: |
           version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
-          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
-            echo "the tag $GITHUB_REF_NAME is not v$version, the workspace's version" >&2
+          if [ "$GITHUB_REF_NAME" != "zgx-v$version" ]; then
+            echo "the tag $GITHUB_REF_NAME is not zgx-v$version, the workspace's version" >&2
             exit 1
           fi
       - name: Package and build every published crate as crates.io will (no upload)

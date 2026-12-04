@@ -64,4 +64,5 @@ The interface is built once; Rust re-runs only what reads state that changed. `z
 - `docs/composition.md`, `docs/styling.md`, `docs/layout.md` (Rust views).
 - `docs/agents/inspect.md`: `zgx-run --inspect` and `zgx inspect`, to see and drive a running Luau app (its tree, states, errors; clicks, typing, keys) by the targets tests use.
 - `docs/validation.md` (what is verified, on which platform), `docs/ROADMAP.md`, `docs/windows.md`, `docs/linux.md`.
-- `.github/workflows/ci.yml`: Linux, perf, macOS and Windows jobs, each when a PR or push can affect it (`.github/ci/plan.py`); its header explains the runner queue shared with zeron, the `ci:*` labels and the variables.
+- zgx lives in zeron's repository (zeronsh/zeron) under `zgx/`, its own Cargo workspace; pull requests go there. Commands here run from `zgx/`. Its history came with it: an old `(zeronsh/zgx#N)` in a commit is a pull request of the former zgx repository.
+- `../.github/workflows/zgx-framework-ci.yml`: Linux, perf, macOS and Windows jobs, each when a PR or push can affect it (`.github/ci/plan.py`); its header explains the runner queue shared with zeron's CI, the `ci:*` labels and the variables. Its other workflows are `../.github/workflows/zgx-framework-*.yml`.

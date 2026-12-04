@@ -128,9 +128,14 @@ def check(args):
     text = CHANGELOG.read_text(encoding="utf-8")
     render(text, found)
     if args.base:
-        old = subprocess.run(["git", "show", f"{args.base}:CHANGELOG.md"], cwd=ROOT,
-                             capture_output=True, text=True, check=True).stdout
-        if unreleased(old) != unreleased(text) and not releases(text) - releases(old):
+        # `./`: from ROOT, zgx (zeron's `zgx/`), not the repository's root.
+        subprocess.run(["git", "rev-parse", "--verify", f"{args.base}^{{commit}}"], cwd=ROOT,
+                       capture_output=True, check=True)
+        shown = subprocess.run(["git", "show", f"{args.base}:./CHANGELOG.md"], cwd=ROOT,
+                               capture_output=True, text=True)
+        # None at a base from before zgx moved into zeron's repository.
+        old = shown.stdout if shown.returncode == 0 else None
+        if old is not None and unreleased(old) != unreleased(text) and not releases(text) - releases(old):
             raise Invalid(
                 "CHANGELOG.md's Unreleased section changed: an entry goes in a file of its own, "
                 "changelog.d/<pr-or-slug>.md (scripts/changelog.py says how), so pull requests "

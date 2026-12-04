@@ -121,24 +121,25 @@ class BuildTests(unittest.TestCase):
 class BaseTests(unittest.TestCase):
     HOT = "scene::<impl in crates/zgx/src/scene.rs>::walk"
 
-    def commit(self, root, callees):
-        """A commit of `root` whose `walk` inlines `callees` (cargo's
-        stand-in reads them back); its sha."""
+    def commit(self, repo, root, callees):
+        """A commit of `repo` whose `walk` (in its tree `root`) inlines
+        `callees` (cargo's stand-in reads them back); its sha."""
         lib = root / "crates/zgx/src/lib.rs"
         lib.parent.mkdir(parents=True, exist_ok=True)
         lib.write_text("".join(f"{name}\n" for name in callees))
-        git = ["git", "-C", str(root), "-c", "user.name=t", "-c", "user.email=t@t"]
-        if not (root / ".git").exists():
-            subprocess.run(["git", "init", "-q", str(root)], check=True)
+        git = ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t"]
+        if not (repo / ".git").exists():
+            subprocess.run(["git", "init", "-q", str(repo)], check=True)
         subprocess.run([*git, "add", "-A"], check=True)
         subprocess.run([*git, "commit", "-qm", "x"], check=True)
         return subprocess.run([*git, "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
 
-    def said(self, target):
-        """What the check prints, run as CI runs it: from the tree, with
-        `--target` and `--base`, on two commits that inline differently.
-        Cargo's stand-in writes the MIR of the tree it runs in under
-        CARGO_TARGET_DIR, from that tree if it is relative."""
+    def said(self, target, prefix=""):
+        """What the check prints, run as CI runs it: from the tree (at
+        `prefix` in its repository), with `--target` and `--base`, on two
+        commits that inline differently. Cargo's stand-in writes the MIR of
+        the tree it runs in under CARGO_TARGET_DIR, from that tree if it is
+        relative."""
         real = subprocess.run
 
         def run(command, *args, **options):
@@ -153,11 +154,12 @@ class BaseTests(unittest.TestCase):
                 "fn scene::<impl at crates/zgx/src/scene.rs:1:1: 1:2>::walk(_1: &S) -> () {\n" + scopes + "}\n")
 
         with tempfile.TemporaryDirectory() as tmp:
-            root = pathlib.Path(tmp).resolve() / "head"
+            repo = pathlib.Path(tmp).resolve() / "head"
+            root = repo / prefix
             closure = "Option::<u8>::map::<u8, {closure@crates/zgx/src/scene.rs:%d:3: %d:9}>"
-            base = self.commit(root, ["kept", closure % (10, 10), "lost", "lost", "lost", "lost"])
-            self.commit(root, ["kept", closure % (12, 12), "gained"])
-            record = root.parent / "list.txt"
+            base = self.commit(repo, root, ["kept", closure % (10, 10), "lost", "lost", "lost", "lost"])
+            self.commit(repo, root, ["kept", closure % (12, 12), "gained"])
+            record = repo.parent / "list.txt"
             record.write_text(f"# rustc 1.0\nzgx\t6\t7\t{self.HOT}\n")
             printed, here = io.StringIO(), os.getcwd()
             argv = ["inline_scopes.py", "--root", str(root), "--list", str(record),
@@ -174,8 +176,8 @@ class BaseTests(unittest.TestCase):
                     os.chdir(here)
             return printed.getvalue()
 
-    def named(self, target):
-        said = self.said(target)
+    def named(self, target, prefix=""):
+        said = self.said(target, prefix)
         self.assertIn("inlines 3 scopes, 6 recorded", said)
         # The closure, moved two lines, is no change.
         self.assertIn("inlines now gained; no longer lost x4\n", said)
@@ -188,6 +190,10 @@ class BaseTests(unittest.TestCase):
     def test_an_absolute_target_reads_the_base_from_its_own_build(self):
         with tempfile.TemporaryDirectory() as target:
             self.named(pathlib.Path(target).resolve() / "perf-gate")
+
+    def test_the_base_is_zgx_in_its_worktree(self):
+        # zgx is zeron's `zgx/`: the base's worktree is the whole repository.
+        self.named(pathlib.Path("target/perf-gate"), "zgx")
 
 
 if __name__ == "__main__":

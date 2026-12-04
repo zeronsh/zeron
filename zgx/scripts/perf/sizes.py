@@ -9,9 +9,9 @@ Builds this checkout and BASE, each with `cargo build --release --locked`:
 - `zgx-run` with its default features less `scene3d` and `gltf` (what a UI
   app links).
 
-BASE is checked out in a worktree at a path as long as this checkout's
-(`base_dir`), since a binary keeps its sources' paths and their length moves
-its size. It is built into a target directory of its own.
+BASE is checked out in a worktree, its zgx at a path as long as this
+checkout's (`base_dir`), since a binary keeps its sources' paths and their
+length moves its size. It is built into a target directory of its own.
 
 For each binary, it compares:
 - **stripped size:** a copy run through `strip`. On macOS it moves in
@@ -74,9 +74,10 @@ NUMBERED = re.compile(r'^(_anon\.[0-9a-f]+\.\d+|GCC_except_table\d+|ltmp\d+|l_an
 
 
 def base_dir():
-    """A directory for the base exactly as long as this checkout's path
-    (as gate.py's `base_checkout`, under a name of sizes' own)."""
-    want = len(str(ROOT.resolve()))
+    """A directory for the base's worktree, its zgx (`gate.PREFIX`) exactly
+    as long as this checkout's path (as gate.py's `base_checkout`, under a
+    name of sizes' own)."""
+    want = len(str(ROOT.resolve())) - len(gate.PREFIX)
     tag = hashlib.sha1(str(ROOT.resolve()).encode()).hexdigest()
     for parent in (WORK, pathlib.Path('/tmp')):
         room = want - len(str(parent.resolve())) - 1
@@ -287,13 +288,14 @@ def main():
     parser.add_argument('--keep', action='store_true', help="keep the base's worktree")
     args = parser.parse_args()
     nm, size, objcopy = llvm_nm(), llvm_tool('llvm-size'), llvm_tool('llvm-objcopy')
-    base = base_dir()
+    worktree = base_dir()
+    base = worktree / gate.PREFIX
     same_lengths(ROOT, base)
     same_lengths(WORK / 'sizes-target-head', WORK / 'sizes-target-base')
-    if base.exists():
-        subprocess.run(['git', 'worktree', 'remove', '--force', str(base)], cwd=ROOT, capture_output=True)
-        shutil.rmtree(base, ignore_errors=True)
-    subprocess.run(['git', 'worktree', 'add', '--detach', str(base), args.base], cwd=ROOT, check=True,
+    if worktree.exists():
+        subprocess.run(['git', 'worktree', 'remove', '--force', str(worktree)], cwd=ROOT, capture_output=True)
+        shutil.rmtree(worktree, ignore_errors=True)
+    subprocess.run(['git', 'worktree', 'add', '--detach', str(worktree), args.base], cwd=ROOT, check=True,
                    capture_output=True)
     scratch = WORK / 'sizes'
     scratch.mkdir(parents=True, exist_ok=True)
@@ -302,7 +304,7 @@ def main():
         base_names = build(base, WORK / 'sizes-target-base', scratch / 'base')
     finally:
         if not args.keep:
-            subprocess.run(['git', 'worktree', 'remove', '--force', str(base)], cwd=ROOT, capture_output=True)
+            subprocess.run(['git', 'worktree', 'remove', '--force', str(worktree)], cwd=ROOT, capture_output=True)
     lines, changed = [], []
     for name in head_names:
         if name not in base_names:

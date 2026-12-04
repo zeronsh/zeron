@@ -1,4 +1,4 @@
-name: Perf base binaries
+name: zgx Perf base binaries
 
 # perf's binaries for every commit pushed to main, kept for pull requests to
 # measure against (CI's perf job, .github/ci/gate_base.py): without them a
@@ -17,6 +17,9 @@ name: Perf base binaries
 on:
   push:
     branches: [main]
+    paths:
+      - "zgx/**"
+      - ".github/workflows/zgx-framework-*.yml"
 
 permissions:
   contents: read
@@ -32,6 +35,10 @@ env:
   CARGO_PROFILE_DEV_DEBUG: "0"
   CARGO_PROFILE_TEST_DEBUG: "0"
 
+# zgx's root, which was this repository's root before zgx moved into zeron.
+defaults:
+  run:
+    working-directory: zgx
 jobs:
   # Named `perf`, as CI's job: the dependency cache's key includes the job's name.
   perf:
@@ -69,6 +76,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         if: steps.needed.outputs.build != 'false'
         with:
+          workspaces: zgx -> target
+          # zeron's own rust-cache entries are v0-rust-*: these are zgx's alone.
+          prefix-key: zgx-framework-v0-rust
           key: perf-gate
           save-if: false
       # The base argument is unused by the head stage: HEAD keeps the

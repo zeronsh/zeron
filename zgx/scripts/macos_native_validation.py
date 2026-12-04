@@ -71,8 +71,9 @@ def main():
         # Preserve the actual working tree, including local fixes. Hardware output
         # deliberately excludes serial numbers, UUIDs, network and account details.
         results['git_head'] = run('git-head', ['git', 'rev-parse', 'HEAD']).strip()
-        results['git_status'] = run('git-status', ['git', 'status', '--porcelain=v1'])
-        run('source-diff', ['git', 'diff', '--binary', 'HEAD'])
+        # zgx's changes, not the rest of zeron's (zgx is its `zgx/`).
+        results['git_status'] = run('git-status', ['git', 'status', '--porcelain=v1', '--', '.'])
+        run('source-diff', ['git', 'diff', '--binary', 'HEAD', '--', '.'])
         results['source_diff_sha256'] = hashlib.sha256((args.output / 'source-diff.log').read_bytes()).hexdigest()
         paths = subprocess.check_output(['git', 'ls-files', '-z', '--cached', '--others', '--exclude-standard'], cwd=root).split(b'\0')
         source_hashes = {}

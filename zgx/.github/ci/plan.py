@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Which of ci.yml's jobs a change needs, and the runners they will take.
 
-Run by the `plan` job of .github/workflows/ci.yml. It lists the changed
-files (a pull request's from the API; a push's from the compare of `before`
-and `after`) and gives each one the jobs it can affect, by the first rule in
+Run by the `plan` job of the repository's
+.github/workflows/zgx-framework-ci.yml (`ci.yml` to the rules). It lists the
+changed files (a pull request's from the API; a push's from the compare of
+`before` and `after`), keeps zgx's (`zgx_path`: zeron's are none of its
+jobs'), and gives each one the jobs it can affect, by the first rule in
 RULES that matches it. A file no rule matches runs every job, as does a
 change it cannot list (too many files, the API failing, a manual run): when
 unsure, everything runs.
@@ -257,13 +259,31 @@ def compare_files(repo: str, base: str, head: str) -> list[str] | None:
 
 
 def paths_of(files: list[dict]) -> list[str]:
-    """Each file's path, and a renamed file's old path too (it left that place)."""
+    """Each file's path, and a renamed file's old path too (it left that place),
+    as zgx's (`zgx_path`): zeron's own files are none of them."""
     paths = []
     for f in files:
         paths.append(f["filename"])
         if f.get("previous_filename"):
             paths.append(f["previous_filename"])
-    return paths
+    return [p for p in map(zgx_path, paths) if p is not None]
+
+
+# zgx is zeron's repository's `zgx/`, and the API and git name a change's
+# files from the repository's root. zgx's workflows are at that root
+# (GitHub reads them nowhere else), renamed: each counts as the file it was.
+PREFIX = "zgx/"
+WORKFLOWS = {f".github/workflows/zgx-framework-{new}.yml": f".github/workflows/{old}.yml" for new, old in (
+    ("ci", "ci"), ("perf-base", "perf-base"), ("ci-caches", "ci-caches"), ("release", "release"),
+    ("site", "site"), ("changelog", "changelog"), ("d3d12", "d3d12-debug-layer"))}
+
+
+def zgx_path(path: str) -> str | None:
+    """`path` (from the repository's root) as the rules name it, or None
+    for a file of zeron's, which no job here tests."""
+    if path in WORKFLOWS:
+        return WORKFLOWS[path]
+    return path[len(PREFIX):] if path.startswith(PREFIX) else None
 
 
 def main() -> int:

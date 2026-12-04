@@ -1,4 +1,4 @@
-name: Changelog
+name: zgx Changelog
 # An unreleased entry is a file of its own in changelog.d/ (scripts/changelog.py):
 # edits to CHANGELOG.md's Unreleased section conflicted pull request against pull
 # request. This fails one that makes such an edit (a release, which turns
@@ -8,16 +8,20 @@ on:
   pull_request:
     types: [opened, synchronize, reopened, labeled, unlabeled]
     paths:
-      - "CHANGELOG.md"
-      - "changelog.d/**"
-      - "scripts/changelog.py"
-      - ".github/workflows/changelog.yml"
+      - "zgx/CHANGELOG.md"
+      - "zgx/changelog.d/**"
+      - "zgx/scripts/changelog.py"
+      - ".github/workflows/zgx-framework-changelog.yml"
 permissions:
   contents: read
 # A new push to a pull request cancels the check still waiting for its old head.
 concurrency:
   group: changelog-${{ github.ref }}
   cancel-in-progress: true
+# zgx's root, which was this repository's root before zgx moved into zeron.
+defaults:
+  run:
+    working-directory: zgx
 jobs:
   changelog:
     runs-on: ubuntu-latest

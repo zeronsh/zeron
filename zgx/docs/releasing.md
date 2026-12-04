@@ -1,12 +1,12 @@
 # Releasing
 
-zgx 0.2.0 is on crates.io (published 2026-11-25 to 27, tag `v0.2.0`; 0.1.0, the first, on 2026-10-25). This is how a release goes, and what it checks.
+zgx 0.2.0 is on crates.io (published 2026-11-25 to 27, tag `v0.2.0`; 0.1.0, the first, on 2026-10-25). This is how a release goes, and what it checks. Since zgx moved into zeron's repository (under `zgx/`), its tags are `zgx-v<version>`: zeron's own releases are `v<version>`. The tags before, `v0.1.0` to `v0.2.0`, are in the former zeronsh/zgx repository.
 
 ## Version scheme
 
 - Every published crate shares one version, the workspace's (`[workspace.package] version` in `Cargo.toml`). Path dependencies between them name it (`version = "0.1.2"`), as crates.io needs.
 - It follows [semver](https://semver.org) as Cargo reads it before 1.0: `0.MINOR.PATCH`, where a new minor may break apps (each break listed in `CHANGELOG.md` with what to check and how to migrate) and a patch does not.
-- A release is a tag `v<version>` on `main` (`v0.2.0`), made once its changelog section is written: `scripts/changelog.py assemble --version 0.2.0 --date <date>` puts `changelog.d/`'s entries into `CHANGELOG.md`'s "Unreleased", which becomes `## 0.2.0 (date)`, and deletes them (`release_check.sh` fails a release commit that leaves any). A breaking release gathers what apps must change in a "Migrating from <previous>" block at the section's top, its entries moved there by hand in the release commit, each once and none lost.
+- A release is a tag `zgx-v<version>` on `main` (`zgx-v0.3.0`), made once its changelog section is written: `scripts/changelog.py assemble --version 0.2.0 --date <date>` puts `changelog.d/`'s entries into `CHANGELOG.md`'s "Unreleased", which becomes `## 0.2.0 (date)`, and deletes them (`release_check.sh` fails a release commit that leaves any). A breaking release gathers what apps must change in a "Migrating from <previous>" block at the section's top, its entries moved there by hand in the release commit, each once and none lost.
 - A fix to a release already out (a patch with nothing else in it) branches from that release's tag, not from `main`, whose later changes would each need their semver check and dry run: `release-0.1.2` is `v0.1.1` and the fix, tagged `v0.1.2` on that branch and published from it, the fix then brought to `main` by its own pull request (as 0.1.2 was).
 - The oldest Rust the workspace builds with is `rust-version` (1.95: `AtomicU64::try_update`). CI's Linux job checks it: its no-default-features check runs on that toolchain.
 
@@ -63,7 +63,7 @@ Where a patch adds an API zgx calls (winit's `xdg_surface`, `text_drop` and `Sel
 
 ## What a release checks
 
-`.github/workflows/release.yml` runs on a `v*` tag, or by hand (Actions → Release dry run), on Linux, macOS and Windows (each has fallbacks of its own to build). It checks that the tag is the workspace's version, then runs `scripts/release_check.sh`:
+`.github/workflows/zgx-framework-release.yml` runs on a `zgx-v*` tag, or by hand (Actions → Release dry run), on Linux, macOS and Windows (each has fallbacks of its own to build). It checks that the tag is the workspace's version, then runs `scripts/release_check.sh`:
 
 1. Each fork is packaged and built from its package, against crates.io.
 2. Every published workspace crate is packaged and built from its package, in dependency order (`cargo publish --workspace --dry-run`). That build leaves the workspace's `[patch.crates-io]` out: winit, wgpu-hal and AccessKit come from crates.io, as an app depending on zgx gets them, so what only builds with a vendored patch fails it. The forks, which crates.io has only once the release publishes them, are given from `vendor/` (`--config 'patch.crates-io.zgx-cosmic-text.path="vendor/cosmic-text"'`) for that run alone.
@@ -85,7 +85,7 @@ Not automated, on purpose: publishing needs a crates.io token, and is done by ha
 
 crates.io's index can stop taking new versions for everyone while uploads still succeed (2026-10-26, about four hours from 04:46 UTC; its status page said operational): the API lists the version, the index (`https://index.crates.io/zg/x-/<crate>?cb=<anything>`, past its cache) answers 404, and nothing depending on it publishes. Check that other crates' newest versions are missing too before blaming ours; a version bump doesn't help (zgx-harfrust 0.5.2 and 0.5.3 both waited). Wait, and go on once it answers.
 
-Once every crate is in the index, and the new project below builds from crates.io and runs, tag the commit (`v<version>`), make a GitHub release from its changelog section's head (the summary, highlights and migrating notes; the whole section can be too long for one) with a link to `CHANGELOG.md` at the tag (its links absolute, `https://github.com/zeronsh/zgx/blob/v<version>/…`: a release resolves no relative ones), and check a new project, with no lockfile, builds from crates.io alone and runs: `cargo add zgx zgx-desktop zgx-script zgx-run`, a `main` calling `zgx_run::run` on an `app.luau`, launched to its window. Building is not enough: 0.1.0 and 0.1.1 built in a new project and panicked as their first script loaded (luau0-src 0.22.1, resolved afresh; the release check's third step now runs one).
+Once every crate is in the index, and the new project below builds from crates.io and runs, tag the commit (`zgx-v<version>`), make a GitHub release from its changelog section's head (the summary, highlights and migrating notes; the whole section can be too long for one) with a link to `CHANGELOG.md` at the tag (its links absolute, `https://github.com/zeronsh/zeron/blob/zgx-v<version>/zgx/…`: a release resolves no relative ones), and check a new project, with no lockfile, builds from crates.io alone and runs: `cargo add zgx zgx-desktop zgx-script zgx-run`, a `main` calling `zgx_run::run` on an `app.luau`, launched to its window. Building is not enough: 0.1.0 and 0.1.1 built in a new project and panicked as their first script loaded (luau0-src 0.22.1, resolved afresh; the release check's third step now runs one).
 
 A crate on crates.io can't be deleted, only yanked: a version published is published for good.
 

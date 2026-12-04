@@ -188,8 +188,9 @@ def main():
                     limitations='No matched reference apps, presented-frame, GPU/WindowServer allocation, energy, latency, long-run leak or universal resource-minimum claim. Model update rate is not display cadence.')
     try:
         metadata['commit'] = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=root, text=True).strip()
-        metadata['git_status'] = subprocess.check_output(['git', 'status', '--porcelain=v1'], cwd=root, text=True)
-        diff = subprocess.check_output(['git', 'diff', '--binary', 'HEAD'], cwd=root)
+        # zgx's changes, not the rest of zeron's (zgx is its `zgx/`).
+        metadata['git_status'] = subprocess.check_output(['git', 'status', '--porcelain=v1', '--', '.'], cwd=root, text=True)
+        diff = subprocess.check_output(['git', 'diff', '--binary', 'HEAD', '--', '.'], cwd=root)
         (args.output / 'source.diff').write_bytes(diff)
         metadata['source_diff_sha256'] = hashlib.sha256(diff).hexdigest()
         paths = subprocess.check_output(['git', 'ls-files', '-z', '--cached', '--others', '--exclude-standard'], cwd=root).split(b'\0')

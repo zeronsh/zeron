@@ -1,11 +1,11 @@
-name: CI caches
+name: zgx CI caches
 
 # Keeps the repository's 10 GB of Actions cache for what main's CI restores:
 # deletes rust-cache entries a newer one of the same job supersedes, entries
 # saved from refs other than main, and perf's kept binaries but the newest
 # few (.github/ci/prune_caches.py says which, and why). Before, two
 # generations of each rust cache filled it, and perf's kept base binaries
-# (gate-bin-<sha>) were evicted within hours. perf-base.yml prunes the same
+# (gate-bin-<sha>) were evicted within hours. zgx-framework-perf-base.yml prunes the same
 # way after each push to main; this catches the rest.
 
 on:
@@ -20,6 +20,10 @@ concurrency:
   group: ci-caches
   cancel-in-progress: false
 
+# zgx's root, which was this repository's root before zgx moved into zeron.
+defaults:
+  run:
+    working-directory: zgx
 jobs:
   prune:
     runs-on: ubuntu-latest
@@ -27,7 +31,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          sparse-checkout: .github/ci
+          sparse-checkout: zgx/.github/ci
       - env:
           GH_TOKEN: ${{ github.token }}
         run: |

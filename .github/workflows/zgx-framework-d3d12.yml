@@ -1,4 +1,4 @@
-name: Direct3D 12 debug layer
+name: zgx Direct3D 12 debug layer
 # Manual only: installing Windows' Graphics Tools, which carry the debug
 # layer, takes minutes. Run it after a change to the Direct3D 12 path
 # (crates/zgx-gpu, vendor/wgpu-hal/src/dx12): frames on WARP under the debug
@@ -8,6 +8,10 @@ on:
 env:
   CARGO_PROFILE_DEV_DEBUG: "0"
   CARGO_PROFILE_TEST_DEBUG: "0"
+# zgx's root, which was this repository's root before zgx moved into zeron.
+defaults:
+  run:
+    working-directory: zgx
 jobs:
   debug-layer:
     runs-on: windows-latest
@@ -17,6 +21,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
+          # zeron's own rust-cache entries are v0-rust-*: these are zgx's alone.
+          prefix-key: zgx-framework-v0-rust
+          workspaces: zgx -> target
           save-if: false
       - run: Add-WindowsCapability -Online -Name Tools.Graphics.DirectX~~~~0.0.1.0
         shell: pwsh

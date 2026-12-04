@@ -12,3 +12,8 @@ __pycache__/
 # An app's generated types (`zgx types`, `zgx check`).
 .zgx/
 crates/zgx-video/examples/showcase/score.wav
+
+# Names the repository root ignores everywhere, which zgx tracks (its Luau
+# build scripts in vendor/mlua-sys/build/, its CLAUDE.md).
+!build/
+!CLAUDE.md

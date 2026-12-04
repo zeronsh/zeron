@@ -164,11 +164,14 @@ def measure(root, target, wanted, crates=CRATES):
 
 
 def at(root, ref, target, wanted, crates):
-    """`wanted` as the tree at `ref` has them (a worktree of its own)."""
+    """`wanted` as the tree at `ref` has them (a worktree of its own, of the
+    whole repository: `root` is its `zgx/` in zeron's)."""
     tree = target / "inline-scopes-base"
+    prefix = subprocess.run(["git", "rev-parse", "--show-prefix"], cwd=root, check=True, capture_output=True,
+                            text=True).stdout.strip()
     subprocess.run(["git", "worktree", "add", "-q", "--detach", str(tree), ref], cwd=root, check=True)
     try:
-        return measure(tree, target, wanted, crates)
+        return measure(tree / prefix, target, wanted, crates)
     finally:
         subprocess.run(["git", "worktree", "remove", "--force", str(tree)], cwd=root, check=True)
 
