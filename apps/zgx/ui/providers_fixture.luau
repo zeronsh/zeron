@@ -22,6 +22,9 @@ local function agent(id: string, name: string, mark: string, accounts: { Account
 	}
 end
 
+local droid = agent("droid", "Factory Droid", "droid", {})
+droid.own_sign_in = true
+
 local model: { any } = {
 	agent("claude-code", "Claude Code", "claude", {}),
 	agent("codex", "Codex", "openai", {
@@ -31,6 +34,7 @@ local model: { any } = {
 	agent("grok", "Grok", "grok", {}),
 	agent("devin", "Devin", "devin", {}),
 	agent("pi", "Pi", "pi", {}),
+	droid,
 }
 
 local function publish()

@@ -159,6 +159,7 @@ export type CardProps = {
 	on_dismiss_reset: ((a: Account) -> ())?,
 	on_remove: ((a: Account) -> ())?,
 	sign_in_only: boolean?,
+	own_sign_in: boolean?,
 	login_note: (() -> string?)?,
 	terminal: (() -> boolean)?,
 	on_terminal: (() -> ())?,
@@ -610,6 +611,13 @@ local function method_rows(provider: Provider, c: CardProps, first: Node): Node
 end
 
 local function add(provider: Provider, empty: () -> boolean, on_add: (() -> ())?, sign_in_only: boolean?, c: CardProps?): Node
+	if c and c.own_sign_in then
+		return Settings.Row {
+			label = locale.t("ds.provider_card.own_sign_in", { name = provider.name }),
+			description = locale.t("ds.provider_card.own_sign_in_hint", { agent = provider.id }),
+			lead = M.disc(Icon { name = "lock-keyhole-unlocked", size = 16 }),
+		}
+	end
 	if sign_in_only then
 		local function sign_in(): Node
 			local row = Settings.Row {
