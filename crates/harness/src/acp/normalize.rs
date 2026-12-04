@@ -132,9 +132,15 @@ fn arg_from_title(title: &str) -> Option<String> {
 }
 
 pub(super) fn typed_call(update: &Value) -> ToolCall {
+    typed_call_with_kind(update, None)
+}
+
+fn typed_call_with_kind(update: &Value, remembered_kind: Option<&str>) -> ToolCall {
     let kind = update
         .get("kind")
         .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .or(remembered_kind)
         .unwrap_or("other");
     let title = str_field(update, "title");
     let raw = update.get("rawInput").filter(|v| !v.is_null());
@@ -299,7 +305,15 @@ pub(super) fn typed_call(update: &Value) -> ToolCall {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn map_update(update: &Value) -> Vec<AgentEvent> {
+    map_update_with_kinds(update, &mut std::collections::HashMap::new())
+}
+
+pub(crate) fn map_update_with_kinds(
+    update: &Value,
+    tool_kinds: &mut std::collections::HashMap<String, String>,
+) -> Vec<AgentEvent> {
     let kind = update
         .get("sessionUpdate")
         .and_then(Value::as_str)
@@ -314,17 +328,37 @@ pub(crate) fn map_update(update: &Value) -> Vec<AgentEvent> {
         "user_message_chunk" => Vec::new(),
         "tool_call" => {
             let id = str_field(update, "toolCallId");
+            if !id.is_empty()
+                && let Some(tool_kind) = update
+                    .get("kind")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+            {
+                tool_kinds.insert(id.clone(), tool_kind.to_owned());
+            }
             let mut events = vec![AgentEvent::ToolCall {
                 id: id.clone(),
                 call: typed_call(update),
             }];
-            if let Some(resolved) = resolved_result(update, id) {
+            if let Some(resolved) = resolved_result(update, id.clone()) {
+                tool_kinds.remove(&id);
                 events.push(resolved);
             }
             events
         }
         "tool_call_update" => {
             let id = str_field(update, "toolCallId");
+            if !id.is_empty()
+                && let Some(tool_kind) = update
+                    .get("kind")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+            {
+                tool_kinds.insert(id.clone(), tool_kind.to_owned());
+            }
+            let remembered_kind = (!id.is_empty())
+                .then(|| tool_kinds.get(&id).map(String::as_str))
+                .flatten();
             let mut events = Vec::new();
             if update.get("kind").is_some()
                 || update.get("title").is_some()
@@ -333,10 +367,11 @@ pub(crate) fn map_update(update: &Value) -> Vec<AgentEvent> {
             {
                 events.push(AgentEvent::ToolCall {
                     id: id.clone(),
-                    call: typed_call(update),
+                    call: typed_call_with_kind(update, remembered_kind),
                 });
             }
-            if let Some(resolved) = resolved_result(update, id) {
+            if let Some(resolved) = resolved_result(update, id.clone()) {
+                tool_kinds.remove(&id);
                 events.push(resolved);
             }
             events
@@ -866,6 +901,59 @@ mod tests {
                 AgentEvent::ToolResult { is_error: false, .. },
             ] if name == "Agent: Viz probe"
         ));
+    }
+
+    #[test]
+    fn partial_tool_call_update_without_kind_preserves_remembered_tool_kind() {
+        let mut kinds = std::collections::HashMap::new();
+        let opened = json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "call-exec-1",
+            "kind": "execute",
+            "title": "cargo test",
+        });
+        assert_eq!(
+            map_update_with_kinds(&opened, &mut kinds),
+            vec![AgentEvent::ToolCall {
+                id: "call-exec-1".into(),
+                call: ToolCall::Exec {
+                    command: "cargo test".into(),
+                },
+            }]
+        );
+        let partial = json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "call-exec-1",
+            "title": "cargo test --lib",
+            "status": "in_progress",
+        });
+        assert_eq!(
+            map_update_with_kinds(&partial, &mut kinds),
+            vec![AgentEvent::ToolCall {
+                id: "call-exec-1".into(),
+                call: ToolCall::Exec {
+                    command: "cargo test --lib".into(),
+                },
+            }]
+        );
+        let completed = json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "call-exec-1",
+            "status": "completed",
+        });
+        assert_eq!(
+            map_update_with_kinds(&completed, &mut kinds),
+            vec![AgentEvent::ToolResult {
+                id: "call-exec-1".into(),
+                is_error: false,
+                output: None,
+                diff: None,
+                preview_paths: Vec::new(),
+                image_payloads: Vec::new(),
+                exit_code: None,
+            }]
+        );
+        assert!(kinds.is_empty(), "completed tool should be evicted from kind cache");
     }
 }
 

@@ -2586,38 +2586,70 @@ impl AgentAccounts {
                     "That code looks empty — paste the authorization code or callback URL.".into(),
                 ));
             }
-            let Some(LoginFlow::AntigravityPaste {
-                login,
-                home,
-                capture,
-                catalog,
-                ..
-            }) = self.remove_flow(login_id)
-            else {
+            if trimmed.contains(['\r', '\n']) {
                 return Err(EngineError::Other(
-                    "This sign-in attempt expired — start again.".into(),
+                    "Paste a single-line authorization code or callback URL.".into(),
                 ));
-            };
-            let shred = ShredOnDrop(home);
-            let Some(paste) = login.lock().await.take() else {
+            }
+            if trimmed.starts_with("https://accounts.google.com/") {
                 return Err(EngineError::Other(
-                    "This sign-in attempt already completed — start again.".into(),
+                    "That's the sign-in link, not the callback URL or code from Google — finish signing in and paste the code shown.".into(),
                 ));
+            }
+            let (login, home, capture, catalog) = match lock(&self.inner.flows).get(login_id) {
+                Some(LoginFlow::AntigravityPaste {
+                    login,
+                    home,
+                    capture,
+                    catalog,
+                    ..
+                }) => (login.clone(), home.clone(), capture.clone(), catalog.clone()),
+                _ => {
+                    return Err(EngineError::Other(
+                        "This sign-in attempt expired — start again.".into(),
+                    ));
+                }
             };
-            paste
-                .complete(trimmed)
-                .await
-                .map_err(|e| EngineError::Other(e.to_string()))?;
-            let mut upload = antigravity_capture(&shred.0)
-                .map_err(EngineError::Other)?
-                .ok_or_else(|| {
-                    EngineError::Other(
+            {
+                let mut guard = login.lock().await;
+                if let Some(paste) = guard.take() {
+                    if let Err(err) = paste.complete(trimmed).await {
+                        if let Some(LoginFlow::AntigravityPaste { home, .. }) =
+                            self.remove_flow(login_id)
+                        {
+                            drop(ShredOnDrop(home));
+                        }
+                        return Err(EngineError::Other(err.to_string()));
+                    }
+                } else if antigravity_capture(&home).ok().flatten().is_none() {
+                    return Err(EngineError::Other(
+                        "This sign-in attempt already completed — start again.".into(),
+                    ));
+                }
+            }
+            let mut upload = match antigravity_capture(&home) {
+                Ok(Some(upload)) => upload,
+                Ok(None) => {
+                    if let Some(LoginFlow::AntigravityPaste { home, .. }) =
+                        self.remove_flow(login_id)
+                    {
+                        drop(ShredOnDrop(home));
+                    }
+                    return Err(EngineError::Other(
                         "Antigravity reported a successful sign-in, but saved no Google login."
                             .into(),
-                    )
-                })?;
+                    ));
+                }
+                Err(err) => {
+                    if let Some(LoginFlow::AntigravityPaste { home, .. }) =
+                        self.remove_flow(login_id)
+                    {
+                        drop(ShredOnDrop(home));
+                    }
+                    return Err(EngineError::Other(err));
+                }
+            };
             if let Some(capture) = capture {
-                let kept = SignInHome::keep(HarnessId::Antigravity, shred, catalog);
                 if let Some(email) = self
                     .google_email(&upload["material"]["antigravityToken"])
                     .await
@@ -2625,11 +2657,20 @@ impl AgentAccounts {
                     upload["profile"] = serde_json::json!({ "email": email });
                 }
                 let outcome = capture(upload).await;
-                kept.after_upload(&outcome);
+                if outcome.is_ok() {
+                    if let Some(LoginFlow::AntigravityPaste { home, .. }) =
+                        self.remove_flow(login_id)
+                    {
+                        let kept = SignInHome::keep(HarnessId::Antigravity, ShredOnDrop(home), catalog);
+                        kept.after_upload(&outcome);
+                    }
+                }
                 outcome.map_err(EngineError::Other)?;
             } else {
                 let token = upload["material"]["antigravityToken"].clone();
-                drop(shred);
+                if let Some(LoginFlow::AntigravityPaste { home, .. }) = self.remove_flow(login_id) {
+                    drop(ShredOnDrop(home));
+                }
                 let email = self.antigravity_email(&token).await;
                 let detected = antigravity_file_login(&token, email).ok_or_else(|| {
                     EngineError::Other("Antigravity saved a Google login zeron can't read.".into())
@@ -4196,12 +4237,23 @@ fn antigravity_file_login(token: &serde_json::Value, email: Option<String>) -> O
         str_field(token, "client_id")?;
         r
     };
-    let digest = Sha256::digest(refresh.as_bytes());
+    let normalized_email = email
+        .as_deref()
+        .map(str::trim)
+        .filter(|e| !e.is_empty())
+        .map(str::to_owned);
+    let account_key = match normalized_email.as_deref() {
+        Some(addr) => format!("google:{}", addr.to_ascii_lowercase()),
+        None => {
+            let digest = Sha256::digest(refresh.as_bytes());
+            format!("google:{}", &crate::repos::hex(&digest)[..16])
+        }
+    };
     Some(Detected {
-        account_key: format!("google:{}", &crate::repos::hex(&digest)[..16]),
-        identity_known: email.is_some(),
+        account_key,
+        identity_known: normalized_email.is_some(),
         profile: SlotProfile {
-            email: email.unwrap_or_else(|| "Google account".into()),
+            email: normalized_email.unwrap_or_else(|| "Google account".into()),
             display_name: None,
             organization: None,
             plan: None,

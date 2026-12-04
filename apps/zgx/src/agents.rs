@@ -1102,13 +1102,19 @@ impl Agents {
             }
         }
         if start["mode"].as_str() == Some("paste-code") {
-            if let Some(url) = start["url"].as_str().filter(|u| !u.is_empty() && openable(u))
+            let page = start["url"]
+                .as_str()
+                .filter(|u| !u.is_empty() && openable(u));
+            if let Some(url) = page
                 && let Err(error) = crate::auth::open_sign_in(url)
             {
                 eprintln!("zeron-zgx: agents: the browser didn't open: {error}");
             }
-            if let Some(login) = self.logins.borrow_mut().get_mut(&id) {
+            if let Some(login) = self.logins.borrow_mut().get_mut(&id)
+                && login.generation == generation
+            {
                 login.code = true;
+                login.page = page.map(str::to_owned);
             }
             self.publish();
             return Ok(Value::Nil);

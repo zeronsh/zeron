@@ -2424,7 +2424,7 @@ async fn antigravity_ccpa_proxy_rotates_vault_tokens_mid_turn() {
         "expected loopback proxy URL, got {proxy_url}"
     );
 
-    rig.grant("antigravity", 200, google("ya29.rotated", 3600, 2));
+    rig.grant("antigravity", 200, google("ya29.rotated", 40 * 60, 2));
 
     let client = reqwest::Client::new();
     let resp = client
@@ -2442,6 +2442,11 @@ async fn antigravity_ccpa_proxy_rotates_vault_tokens_mid_turn() {
     assert_eq!(
         *seen_auth.lock().unwrap(),
         vec!["Bearer ya29.initial", "Bearer ya29.rotated"]
+    );
+    assert_eq!(
+        broker.credential(HarnessId::Antigravity).await.as_deref(),
+        Some("antigravity:2"),
+        "proxied Antigravity sessions must not append :expiring and trigger 10-minute respawns"
     );
 
     broker.shutdown();

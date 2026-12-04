@@ -170,7 +170,8 @@ export class Vault implements VaultRpc {
         request.deviceId,
         verified.value.parentId,
         request.repo,
-        caller.kind === "runner" ? request.inheritFrom : undefined
+        caller.kind === "runner" ? request.inheritFrom : undefined,
+        request.forceRefresh
       );
       await this.audit(userId, {
         event: grant.ok ? "grant" : "grant_denied",

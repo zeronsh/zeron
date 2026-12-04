@@ -22,6 +22,9 @@ pub(super) const PROXIED_TOKEN_EXPIRY_RFC3339: &str = "2099-01-01T00:00:00Z";
 const PROD_CCPA_ENDPOINT: &str = "https://cloudcode-pa.googleapis.com";
 const DAILY_CCPA_ENDPOINT: &str = "https://daily-cloudcode-pa.googleapis.com";
 const MAX_HEADER_BYTES: usize = 64 * 1024;
+const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
+const CLIENT_READ_TIMEOUT: Duration = Duration::from_secs(30);
+const UPSTREAM_READ_TIMEOUT: Duration = Duration::from_secs(300);
 const LOAD_CODE_ASSIST_TIMEOUT: Duration = Duration::from_secs(10);
 
 type GrantFuture<'a> = Pin<Box<dyn Future<Output = GrantOutcome> + Send + 'a>>;
@@ -49,12 +52,17 @@ impl TokenProvider for BrokerTokenProvider {
 
 pub(super) struct AntigravityProxy {
     base_url: String,
+    fixed_upstream: Option<String>,
     shutdown: CancellationToken,
 }
 
 impl AntigravityProxy {
     pub(super) fn base_url(&self) -> &str {
         &self.base_url
+    }
+
+    pub(super) fn fixed_upstream(&self) -> Option<&str> {
+        self.fixed_upstream.as_deref()
     }
 
     pub(super) async fn start(
@@ -81,13 +89,15 @@ impl AntigravityProxy {
         let shutdown = CancellationToken::new();
         let client = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(30))
+            .read_timeout(UPSTREAM_READ_TIMEOUT)
             .build()
             .map_err(std::io::Error::other)?;
+        let normalized_fixed = fixed_upstream.map(|u| u.trim_end_matches('/').to_owned());
         let state = Arc::new(ProxyState {
             client,
             tokens,
             secret,
-            fixed_upstream: fixed_upstream.map(|u| u.trim_end_matches('/').to_owned()),
+            fixed_upstream: normalized_fixed.clone(),
             load_code_assist_base: load_code_assist_base.trim_end_matches('/').to_owned(),
             resolved_upstream: Mutex::new(None),
         });
@@ -120,7 +130,11 @@ impl AntigravityProxy {
                 }
             }
         });
-        Ok(Self { base_url, shutdown })
+        Ok(Self {
+            base_url,
+            fixed_upstream: normalized_fixed,
+            shutdown,
+        })
     }
 }
 
@@ -162,15 +176,17 @@ fn generate_secret() -> std::io::Result<String> {
     Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes))
 }
 
-struct ParsedRequest {
+struct ParsedHead {
     method: String,
     target: String,
     headers: Vec<(String, String)>,
-    body: Vec<u8>,
+    content_length: Option<usize>,
+    is_chunked: bool,
 }
 
-async fn read_http_request(stream: &mut TcpStream) -> std::io::Result<Option<ParsedRequest>> {
-    let mut reader = BufReader::new(stream);
+async fn read_http_head<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+) -> std::io::Result<Option<ParsedHead>> {
     let mut request_line = String::new();
     if reader.read_line(&mut request_line).await? == 0 {
         return Ok(None);
@@ -221,22 +237,35 @@ async fn read_http_request(stream: &mut TcpStream) -> std::io::Result<Option<Par
         }
     }
 
-    let body = if is_chunked {
-        read_chunked_body(&mut reader).await?
-    } else if let Some(len) = content_length {
-        let mut buf = vec![0u8; len];
-        reader.read_exact(&mut buf).await?;
-        buf
-    } else {
-        Vec::new()
-    };
-
-    Ok(Some(ParsedRequest {
+    Ok(Some(ParsedHead {
         method,
         target,
         headers,
-        body,
+        content_length,
+        is_chunked,
     }))
+}
+
+async fn read_http_body<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    content_length: Option<usize>,
+    is_chunked: bool,
+) -> std::io::Result<Vec<u8>> {
+    if is_chunked {
+        read_chunked_body(reader).await
+    } else if let Some(len) = content_length {
+        if len > MAX_BODY_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "HTTP body too large",
+            ));
+        }
+        let mut buf = vec![0u8; len];
+        reader.read_exact(&mut buf).await?;
+        Ok(buf)
+    } else {
+        Ok(Vec::new())
+    }
 }
 
 async fn read_chunked_body<R: tokio::io::AsyncBufRead + Unpin>(
@@ -269,8 +298,17 @@ async fn read_chunked_body<R: tokio::io::AsyncBufRead + Unpin>(
             }
             break;
         }
+        let next_len = out.len().checked_add(size).ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "HTTP body too large")
+        })?;
+        if next_len > MAX_BODY_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "HTTP body too large",
+            ));
+        }
         let start = out.len();
-        out.resize(start + size, 0);
+        out.resize(next_len, 0);
         reader.read_exact(&mut out[start..]).await?;
         let mut crlf = [0u8; 2];
         reader.read_exact(&mut crlf).await?;
@@ -298,7 +336,22 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
+fn normalize_target_path(target: &str) -> &str {
+    if target.starts_with('/') {
+        return target;
+    }
+    if let Some(after_scheme) = target
+        .strip_prefix("http://")
+        .or_else(|| target.strip_prefix("https://"))
+        && let Some(slash) = after_scheme.find('/')
+    {
+        return &after_scheme[slash..];
+    }
+    target
+}
+
 fn validate_and_strip_target<'a>(target: &'a str, secret: &str) -> Option<&'a str> {
+    let target = normalize_target_path(target);
     let after_slash = target.strip_prefix('/')?;
     let (candidate_secret, rest_without_slash) = after_slash.split_once('/')?;
     if !constant_time_eq(candidate_secret.as_bytes(), secret.as_bytes()) {
@@ -362,21 +415,11 @@ fn endpoint_from_load_code_assist(load_response: &Value) -> &'static str {
     }
 }
 
-async fn resolve_upstream(
+async fn probe_load_code_assist(
     state: &ProxyState,
-    grant: &Grant,
+    access_token: &str,
     headers: &[(String, String)],
-) -> String {
-    if let Some(fixed) = &state.fixed_upstream {
-        return fixed.clone();
-    }
-    let key = AccountKey::from_grant(grant);
-    let mut cached = state.resolved_upstream.lock().await;
-    if let Some((cached_key, url)) = cached.as_ref()
-        && *cached_key == key
-    {
-        return url.clone();
-    }
+) -> Result<Result<String, reqwest::StatusCode>, reqwest::Error> {
     let ua = headers
         .iter()
         .find(|(k, _)| k.eq_ignore_ascii_case("user-agent"))
@@ -388,29 +431,67 @@ async fn resolve_upstream(
             state.load_code_assist_base
         ))
         .timeout(LOAD_CODE_ASSIST_TIMEOUT)
-        .bearer_auth(&grant.access_token)
+        .bearer_auth(access_token)
         .header("content-type", "application/json")
         .body(r#"{"metadata":{"ideType":"ANTIGRAVITY"}}"#);
     if let Some(ua) = ua {
         req = req.header("user-agent", ua);
     }
-    match req.send().await {
-        Ok(resp) if resp.status().is_success() => {
-            if let Ok(json) = resp.json::<Value>().await {
-                let resolved = endpoint_from_load_code_assist(&json).to_owned();
-                tracing::debug!(
-                    target: "zeron_engine::credentials::antigravity_proxy",
-                    endpoint = %resolved,
-                    "resolved Antigravity CCPA upstream endpoint"
-                );
-                *cached = Some((key, resolved.clone()));
-                return resolved;
-            }
-        }
-        Ok(resp) => {
+    let resp = req.send().await?;
+    let status = resp.status();
+    if status.is_success()
+        && let Ok(json) = resp.json::<Value>().await
+    {
+        return Ok(Ok(endpoint_from_load_code_assist(&json).to_owned()));
+    }
+    Ok(Err(status))
+}
+
+async fn resolve_upstream_and_grant(
+    state: &ProxyState,
+    grant: Grant,
+    headers: &[(String, String)],
+    allow_refresh: bool,
+) -> (String, Grant) {
+    if let Some(fixed) = &state.fixed_upstream {
+        return (fixed.clone(), grant);
+    }
+    let key = AccountKey::from_grant(&grant);
+    if let Some((cached_key, url)) = state.resolved_upstream.lock().await.as_ref()
+        && *cached_key == key
+    {
+        return (url.clone(), grant);
+    }
+    match probe_load_code_assist(state, &grant.access_token, headers).await {
+        Ok(Ok(resolved)) => {
             tracing::debug!(
                 target: "zeron_engine::credentials::antigravity_proxy",
-                status = %resp.status(),
+                endpoint = %resolved,
+                "resolved Antigravity CCPA upstream endpoint"
+            );
+            *state.resolved_upstream.lock().await = Some((key, resolved.clone()));
+            return (resolved, grant);
+        }
+        Ok(Err(status)) if status == reqwest::StatusCode::UNAUTHORIZED && allow_refresh => {
+            tracing::info!(
+                target: "zeron_engine::credentials::antigravity_proxy",
+                "loadCodeAssist returned 401; forcing vault refresh for Antigravity token"
+            );
+            if let GrantOutcome::Granted(fresh) = state.tokens.get_grant(true).await {
+                let fresh_key = AccountKey::from_grant(&fresh);
+                if let Ok(Ok(resolved)) =
+                    probe_load_code_assist(state, &fresh.access_token, headers).await
+                {
+                    *state.resolved_upstream.lock().await = Some((fresh_key, resolved.clone()));
+                    return (resolved, fresh);
+                }
+                return (DAILY_CCPA_ENDPOINT.to_owned(), fresh);
+            }
+        }
+        Ok(Err(status)) => {
+            tracing::debug!(
+                target: "zeron_engine::credentials::antigravity_proxy",
+                %status,
                 "loadCodeAssist returned non-2xx; defaulting to daily CCPA endpoint"
             );
         }
@@ -422,7 +503,7 @@ async fn resolve_upstream(
             );
         }
     }
-    DAILY_CCPA_ENDPOINT.to_owned()
+    (DAILY_CCPA_ENDPOINT.to_owned(), grant)
 }
 
 async fn send_upstream(
@@ -499,30 +580,65 @@ async fn stream_chunked_response(
     stream.flush().await
 }
 
-async fn handle_connection(mut stream: TcpStream, state: Arc<ProxyState>) -> std::io::Result<()> {
-    let Some(req) = read_http_request(&mut stream).await? else {
-        return Ok(());
+async fn handle_connection(stream: TcpStream, state: Arc<ProxyState>) -> std::io::Result<()> {
+    let mut reader = BufReader::new(stream);
+    let head = match tokio::time::timeout(CLIENT_READ_TIMEOUT, read_http_head(&mut reader)).await {
+        Ok(Ok(Some(head))) => head,
+        Ok(Ok(None)) => return Ok(()),
+        Ok(Err(err)) => return Err(err),
+        Err(_) => {
+            let mut stream = reader.into_inner();
+            let _ = write_error_response(&mut stream, 408, "Request Timeout", "Read timed out")
+                .await;
+            return Ok(());
+        }
     };
 
-    if req
+    if head
         .headers
         .iter()
         .any(|(k, _)| k.eq_ignore_ascii_case("origin"))
     {
+        let mut stream = reader.into_inner();
         return write_error_response(&mut stream, 403, "Forbidden", "Origin not allowed").await;
     }
-    if let Some((_, host)) = req
+    if let Some((_, host)) = head
         .headers
         .iter()
         .find(|(k, _)| k.eq_ignore_ascii_case("host"))
         && !is_loopback_host(host)
     {
+        let mut stream = reader.into_inner();
         return write_error_response(&mut stream, 403, "Forbidden", "Non-loopback Host").await;
     }
-    let Some(target) = validate_and_strip_target(&req.target, &state.secret) else {
+    let Some(target) = validate_and_strip_target(&head.target, &state.secret).map(str::to_owned)
+    else {
+        let mut stream = reader.into_inner();
         return write_error_response(&mut stream, 403, "Forbidden", "Invalid CCPA proxy path")
             .await;
     };
+
+    let body = match tokio::time::timeout(
+        CLIENT_READ_TIMEOUT,
+        read_http_body(&mut reader, head.content_length, head.is_chunked),
+    )
+    .await
+    {
+        Ok(Ok(body)) => body,
+        Ok(Err(err)) if err.to_string().contains("body too large") => {
+            let mut stream = reader.into_inner();
+            return write_error_response(&mut stream, 413, "Payload Too Large", "Body too large")
+                .await;
+        }
+        Ok(Err(err)) => return Err(err),
+        Err(_) => {
+            let mut stream = reader.into_inner();
+            let _ = write_error_response(&mut stream, 408, "Request Timeout", "Read timed out")
+                .await;
+            return Ok(());
+        }
+    };
+    let mut stream = reader.into_inner();
 
     let grant = match state.tokens.get_grant(false).await {
         GrantOutcome::Granted(grant) => grant,
@@ -534,15 +650,15 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<ProxyState>) -> std
         }
     };
 
-    let upstream_base = resolve_upstream(&state, &grant, &req.headers).await;
+    let (upstream_base, grant) = resolve_upstream_and_grant(&state, grant, &head.headers, true).await;
     let url = format!("{upstream_base}{target}");
     let resp = match send_upstream(
         &state.client,
-        &req.method,
+        &head.method,
         &url,
-        &req.headers,
+        &head.headers,
         &grant.access_token,
-        req.body.clone(),
+        body.clone(),
     )
     .await
     {
@@ -559,15 +675,16 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<ProxyState>) -> std
             "CCPA returned 401; forcing vault refresh for Antigravity token"
         );
         if let GrantOutcome::Granted(fresh) = state.tokens.get_grant(true).await {
-            let retry_base = resolve_upstream(&state, &fresh, &req.headers).await;
+            let (retry_base, fresh) =
+                resolve_upstream_and_grant(&state, fresh, &head.headers, false).await;
             let retry_url = format!("{retry_base}{target}");
             match send_upstream(
                 &state.client,
-                &req.method,
+                &head.method,
                 &retry_url,
-                &req.headers,
+                &head.headers,
                 &fresh.access_token,
-                req.body,
+                body,
             )
             .await
             {
@@ -635,6 +752,28 @@ mod tests {
                 })
             })
         }
+    }
+
+    #[allow(dead_code)]
+    struct ParsedRequest {
+        method: String,
+        target: String,
+        headers: Vec<(String, String)>,
+        body: Vec<u8>,
+    }
+
+    async fn read_http_request(stream: &mut TcpStream) -> std::io::Result<Option<ParsedRequest>> {
+        let mut reader = BufReader::new(stream);
+        let Some(head) = read_http_head(&mut reader).await? else {
+            return Ok(None);
+        };
+        let body = read_http_body(&mut reader, head.content_length, head.is_chunked).await?;
+        Ok(Some(ParsedRequest {
+            method: head.method,
+            target: head.target,
+            headers: head.headers,
+            body,
+        }))
     }
 
     async fn start_mock_upstream<F>(handler: F) -> (String, CancellationToken)
@@ -814,5 +953,99 @@ mod tests {
         assert_eq!(bad_path.status(), reqwest::StatusCode::FORBIDDEN);
 
         stop_upstream.cancel();
+    }
+
+    #[tokio::test]
+    async fn rejects_forbidden_headers_before_reading_body_and_caps_body_size() {
+        let provider = Arc::new(MockTokenProvider::new("ya29.ok"));
+        let proxy = AntigravityProxy::start_with_provider(
+            provider,
+            Some("http://127.0.0.1:1".into()),
+            "http://127.0.0.1:1".into(),
+        )
+        .await
+        .unwrap();
+        let without_scheme = proxy.base_url().strip_prefix("http://").unwrap();
+        let (addr, secret) = without_scheme.split_once('/').unwrap();
+
+        // Send Origin header with huge Content-Length and NO body — proxy must reject with 403 immediately.
+        let mut sock = TcpStream::connect(addr).await.unwrap();
+        let req = format!(
+            "POST /{secret}/v1internal:generateContent HTTP/1.1\r\nHost: {addr}\r\nOrigin: https://evil.example\r\nContent-Length: 999999999\r\n\r\n"
+        );
+        sock.write_all(req.as_bytes()).await.unwrap();
+        let mut resp = String::new();
+        tokio::time::timeout(Duration::from_secs(3), sock.read_to_string(&mut resp))
+            .await
+            .expect("forbidden request must not block waiting for body")
+            .unwrap();
+        assert!(resp.starts_with("HTTP/1.1 403"), "unexpected response: {resp}");
+
+        // Valid headers + oversized Content-Length must reject with 413.
+        let mut sock = TcpStream::connect(addr).await.unwrap();
+        let too_big = MAX_BODY_BYTES + 1;
+        let req = format!(
+            "POST /{secret}/v1internal:generateContent HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {too_big}\r\n\r\n"
+        );
+        sock.write_all(req.as_bytes()).await.unwrap();
+        let mut resp = String::new();
+        tokio::time::timeout(Duration::from_secs(3), sock.read_to_string(&mut resp))
+            .await
+            .expect("oversized body must be rejected immediately")
+            .unwrap();
+        assert!(resp.starts_with("HTTP/1.1 413"), "unexpected response: {resp}");
+    }
+
+    #[tokio::test]
+    async fn refreshes_token_when_load_code_assist_returns_401() {
+        let seen_load_auth = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen_clone = seen_load_auth.clone();
+        let (load_base, stop_load) = start_mock_upstream(move |req| {
+            let auth = req
+                .headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+                .map(|(_, v)| v.clone())
+                .unwrap_or_default();
+            seen_clone.lock().unwrap().push(auth.clone());
+            if auth == "Bearer ya29.expired" {
+                (
+                    401,
+                    vec![("content-type".into(), "application/json".into())],
+                    vec![b"{}".to_vec()],
+                )
+            } else {
+                (
+                    200,
+                    vec![("content-type".into(), "application/json".into())],
+                    vec![b"{\"paidTier\":{\"usesGcpTos\":true}}".to_vec()],
+                )
+            }
+        })
+        .await;
+
+        let provider = Arc::new(MockTokenProvider::new("ya29.expired"));
+        provider.push("ya29.fresh");
+        let state = ProxyState {
+            client: reqwest::Client::new(),
+            tokens: provider.clone(),
+            secret: "sec".into(),
+            fixed_upstream: None,
+            load_code_assist_base: load_base,
+            resolved_upstream: Mutex::new(None),
+        };
+        let initial = match provider.get_grant(false).await {
+            GrantOutcome::Granted(g) => g,
+            _ => unreachable!(),
+        };
+        let (endpoint, grant) = resolve_upstream_and_grant(&state, initial, &[], true).await;
+        assert_eq!(endpoint, PROD_CCPA_ENDPOINT);
+        assert_eq!(grant.access_token, "ya29.fresh");
+        assert_eq!(provider.force_refreshes.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            *seen_load_auth.lock().unwrap(),
+            vec!["Bearer ya29.expired", "Bearer ya29.fresh"]
+        );
+        stop_load.cancel();
     }
 }

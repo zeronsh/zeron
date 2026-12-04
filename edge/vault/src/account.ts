@@ -482,7 +482,8 @@ export class VaultAccount extends DurableObject<Env> {
     deviceId: string,
     parentId?: string,
     repo?: string,
-    inheritFrom?: string
+    inheritFrom?: string,
+    forceRefresh?: boolean
   ): Promise<VaultResult<Grant>> {
     const owner = this.claim(userId, provider);
     if (owner) return Promise.resolve(owner);
@@ -501,7 +502,7 @@ export class VaultAccount extends DurableObject<Env> {
       if (!active) {
         return fail("not_found", this.rows().length > 0 ? `no ${provider} account is active` : `no ${provider} credential`);
       }
-      const usable = await this.usableMaterial(active.slot, allowed);
+      const usable = await this.usableMaterial(active.slot, allowed, Boolean(forceRefresh));
       if (!usable.ok) return usable;
       return ok(this.toGrant(usable.value.generation, usable.value.material, active.slot));
     });
@@ -1180,7 +1181,8 @@ export class VaultAccount extends DurableObject<Env> {
 
   private async usableMaterial(
     slot: string,
-    authorize: (row: AccountRow) => VaultFailure | undefined
+    authorize: (row: AccountRow) => VaultFailure | undefined,
+    forceRefresh = false
   ): Promise<VaultResult<{ readonly generation: number; readonly material: GrantMaterial }>> {
     const adapter = this.adapter();
     const { provider } = this;
@@ -1200,7 +1202,8 @@ export class VaultAccount extends DurableObject<Env> {
 
       const now = Date.now();
       const current = { generation: row.generation, material: adapter.grant(secret, now) };
-      if (refreshed || !adapter.refreshDue(secret, now)) return ok(current);
+      const wantsForceRefresh = forceRefresh && adapter.refreshable(secret) && adapter.refresh !== undefined;
+      if (refreshed || (!wantsForceRefresh && !adapter.refreshDue(secret, now))) return ok(current);
       const stillValid = current.material.expiresAt > now;
       if (stillValid && now - (row.last_attempt_at ?? 0) < REFRESH_BACKOFF_MS) return ok(current);
 

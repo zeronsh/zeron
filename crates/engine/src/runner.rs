@@ -633,6 +633,8 @@ pub struct GrantRequest {
     pub sig: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub repo: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub force_refresh: Option<bool>,
 }
 
 impl RunnerIdentity {
@@ -731,6 +733,15 @@ impl RunnerIdentity {
     }
 
     pub fn grant_request(&self, provider: &str, repo: Option<&str>) -> GrantRequest {
+        self.grant_request_with_refresh(provider, repo, false)
+    }
+
+    pub fn grant_request_with_refresh(
+        &self,
+        provider: &str,
+        repo: Option<&str>,
+        force_refresh: bool,
+    ) -> GrantRequest {
         let ts = self.next_ts();
         let message = Self::grant_message(self.user_id(), self.device_id(), provider, ts);
         GrantRequest {
@@ -739,6 +750,7 @@ impl RunnerIdentity {
             ts,
             sig: self.sign(&message),
             repo: repo.map(str::to_owned),
+            force_refresh: force_refresh.then_some(true),
         }
     }
 
