@@ -11,10 +11,7 @@ use std::{
     collections::{HashMap, HashSet},
     net::SocketAddr,
     path::PathBuf,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 use tokio_util::sync::CancellationToken;
@@ -136,6 +133,7 @@ impl ProbeMemory {
 #[derive(Clone)]
 pub struct PreviewService(Arc<Inner>);
 struct TaskRegistry {
+    started: bool,
     closed: bool,
     handles: Vec<tokio::task::JoinHandle<()>>,
 }
@@ -143,7 +141,6 @@ struct TaskRegistry {
 struct Inner {
     catalog: Catalog,
     stop: CancellationToken,
-    started: AtomicBool,
     tasks: Mutex<TaskRegistry>,
     callback_routes: CallbackRoutes,
     callback_tunnels: CallbackTunnels,
@@ -252,8 +249,8 @@ impl PreviewService {
             scan_wake: Arc::new(tokio::sync::Notify::new()),
             catalog: Catalog::open(file, device_id, device_name)?,
             stop: CancellationToken::new(),
-            started: AtomicBool::new(false),
             tasks: Mutex::new(TaskRegistry {
+                started: false,
                 closed: false,
                 handles: Vec::new(),
             }),
@@ -348,12 +345,6 @@ impl PreviewService {
         projects: Projects,
         signaling: Option<signaling::Config>,
     ) -> std::io::Result<()> {
-        if self.0.stop.is_cancelled() {
-            return Ok(());
-        }
-        if self.0.started.swap(true, Ordering::SeqCst) {
-            return Ok(());
-        }
         let connector = Arc::new(LocalConnector(
             self.0.catalog.clone(),
             self.0.callback_routes.clone(),
@@ -361,14 +352,12 @@ impl PreviewService {
             self.0.scan_wake.clone(),
         ));
         let mut tasks = self.0.tasks.lock().unwrap();
-        if tasks.closed || self.0.stop.is_cancelled() {
-            self.0.started.store(false, Ordering::SeqCst);
+        if tasks.started || tasks.closed || self.0.stop.is_cancelled() {
             return Ok(());
         }
         let local = match mux::local(connector.clone(), self.0.stop.child_token()) {
             Ok(local) => local,
             Err(error) => {
-                self.0.started.store(false, Ordering::SeqCst);
                 if tasks.closed || self.0.stop.is_cancelled() {
                     return Ok(());
                 }
@@ -511,6 +500,7 @@ impl PreviewService {
                 self.signing_in(),
             )));
         }
+        tasks.started = true;
         Ok(())
     }
     pub fn stop(&self) {
@@ -877,6 +867,23 @@ mod tests {
         let _guard = handle.enter();
         let result = futures::executor::block_on(service.start(Arc::new(Scope::default), None));
         assert!(result.is_err());
-        assert!(!service.0.started.load(Ordering::SeqCst));
+        assert!(!service.0.tasks.lock().unwrap().started);
+        let barrier = std::sync::Barrier::new(2);
+        let (r1, r2) = std::thread::scope(|scope| {
+            let t1 = scope.spawn(|| {
+                let _guard = handle.enter();
+                barrier.wait();
+                futures::executor::block_on(service.start(Arc::new(Scope::default), None))
+            });
+            let t2 = scope.spawn(|| {
+                let _guard = handle.enter();
+                barrier.wait();
+                futures::executor::block_on(service.start(Arc::new(Scope::default), None))
+            });
+            (t1.join().unwrap(), t2.join().unwrap())
+        });
+        assert!(r1.is_err());
+        assert!(r2.is_err());
+        assert!(!service.0.tasks.lock().unwrap().started);
     }
 }

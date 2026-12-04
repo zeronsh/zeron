@@ -147,26 +147,38 @@ fn is_sqlite_busy(err: &rusqlite::Error) -> bool {
     )
 }
 
-fn retry_on_busy_for<T>(
+fn retry_locked_conn<T>(
+    mutex: &Mutex<Connection>,
     deadline: Duration,
-    op: &mut impl FnMut(Duration) -> rusqlite::Result<T>,
+    op: &mut impl FnMut(&mut Connection) -> rusqlite::Result<T>,
 ) -> Result<T, StoreError> {
-    let started = Instant::now();
+    let deadline_at = Instant::now() + deadline;
     let mut backoff = BUSY_RETRY_INITIAL_BACKOFF;
+    let mut last_busy: Option<rusqlite::Error> = None;
     loop {
-        let remaining = deadline.saturating_sub(started.elapsed());
-        match op(remaining) {
+        let mut conn = mutex.lock().unwrap_or_else(PoisonError::into_inner);
+        let remaining = deadline_at.saturating_duration_since(Instant::now());
+        if let Some(prev) = last_busy.take()
+            && remaining.is_zero()
+        {
+            return Err(prev.into());
+        }
+        let guard = BusyTimeoutRestore::bounded(&mut conn, remaining);
+        match op(guard.conn) {
             Ok(value) => return Ok(value),
             Err(err) if is_sqlite_busy(&err) => {
-                let left = deadline.saturating_sub(started.elapsed());
+                drop(guard);
+                drop(conn);
+                let left = deadline_at.saturating_duration_since(Instant::now());
                 if left <= backoff {
                     return Err(err.into());
                 }
                 std::thread::sleep(backoff);
-                if started.elapsed() >= deadline {
+                if Instant::now() >= deadline_at {
                     return Err(err.into());
                 }
                 backoff = (backoff * 2).min(BUSY_RETRY_MAX_BACKOFF);
+                last_busy = Some(err);
             }
             Err(err) => return Err(err.into()),
         }
@@ -403,22 +415,14 @@ impl DocsStore {
         deadline: Duration,
         op: &mut impl FnMut(&mut Connection) -> rusqlite::Result<T>,
     ) -> Result<T, StoreError> {
-        retry_on_busy_for(deadline, &mut |remaining| {
-            let mut conn = self.conn();
-            let guard = BusyTimeoutRestore::bounded(&mut conn, remaining);
-            op(guard.conn)
-        })
+        retry_locked_conn(&self.conn, deadline, op)
     }
 
     fn retry_snap_conn<T>(
         &self,
         mut op: impl FnMut(&mut Connection) -> rusqlite::Result<T>,
     ) -> Result<T, StoreError> {
-        retry_on_busy_for(BUSY_RETRY_DEADLINE, &mut |remaining| {
-            let mut conn = self.snap_conn();
-            let guard = BusyTimeoutRestore::bounded(&mut conn, remaining);
-            op(guard.conn)
-        })
+        retry_locked_conn(&self.snap_conn, BUSY_RETRY_DEADLINE, &mut op)
     }
 
     fn enqueue_chat_update_blocking(
@@ -2815,5 +2819,54 @@ mod maintenance_tests {
             .pragma_query_value(None, "busy_timeout", |r| r.get(0))
             .unwrap();
         assert_eq!(restored_ms, STORE_BUSY_TIMEOUT.as_millis() as i64);
+    }
+
+    #[test]
+    fn retry_conn_skips_sql_when_mutex_wait_consumes_deadline() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(DocsStore::open(dir.path()).unwrap());
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let (start_tx, start_rx) = std::sync::mpsc::channel();
+        let (waiting_tx, waiting_rx) = std::sync::mpsc::channel();
+
+        let holder_store = store.clone();
+        let holder = std::thread::spawn(move || {
+            start_rx.recv().unwrap();
+            let _ = waiting_tx.send(());
+            let _guard = holder_store.conn();
+            std::thread::sleep(Duration::from_millis(260));
+        });
+
+        let started = Instant::now();
+        let attempts_cb = attempts.clone();
+        let err = store
+            .retry_conn_for(Duration::from_millis(120), &mut |_conn| {
+                let count = attempts_cb.fetch_add(1, Ordering::SeqCst) + 1;
+                if count == 1 {
+                    let _ = start_tx.send(());
+                    waiting_rx.recv().unwrap();
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err::<(), _>(rusqlite::Error::SqliteFailure(
+                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+                    None,
+                ))
+            })
+            .unwrap_err();
+        let elapsed = started.elapsed();
+        holder.join().unwrap();
+
+        assert!(matches!(err, StoreError::Sqlite(ref e) if is_sqlite_busy(e)));
+        assert!(elapsed >= Duration::from_millis(200));
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            1,
+            "retry must not execute SQL after mutex wait exceeds deadline"
+        );
     }
 }

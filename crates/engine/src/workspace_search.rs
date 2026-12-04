@@ -125,6 +125,7 @@ struct Entry {
     released: Arc<AtomicBool>,
     last_used: Instant,
     last_rescan: Option<Instant>,
+    handled_throttled: usize,
     warmed: bool,
 }
 
@@ -428,12 +429,13 @@ impl WorkspaceSearch {
         {
             return false;
         }
+        let observed_throttled = entry.picker.rescan_stats().throttled;
         if entry
             .picker
             .trigger_full_rescan_async(&SharedFrecency::noop())
             .is_ok()
         {
-            entry.picker.reset_rescan_stats();
+            entry.handled_throttled = entry.handled_throttled.max(observed_throttled);
             entry.last_rescan = Some(now);
             drop(entries);
             tracing::info!(
@@ -451,9 +453,10 @@ impl WorkspaceSearch {
         entry_id: u64,
         picker: &SharedFilePicker,
         released: &AtomicBool,
+        handled_throttled: usize,
         now: Instant,
     ) {
-        if released.load(Ordering::Acquire) || !needs_overflow_rescan(picker) {
+        if released.load(Ordering::Acquire) || !needs_overflow_rescan(picker, handled_throttled) {
             return;
         }
         let _ = self.submit_compaction_rescan(root, entry_id, now);
@@ -461,7 +464,7 @@ impl WorkspaceSearch {
 
     pub(crate) fn compact_overflowing_entries(&self) {
         let now = (self.inner.clock)();
-        let candidates: Vec<(PathBuf, u64, SharedFilePicker, Arc<AtomicBool>)> = {
+        let candidates: Vec<(PathBuf, u64, SharedFilePicker, Arc<AtomicBool>, usize)> = {
             let entries = lock(&self.inner.entries);
             if entries.is_empty() {
                 return;
@@ -479,12 +482,13 @@ impl WorkspaceSearch {
                         entry.id,
                         entry.picker.clone(),
                         entry.released.clone(),
+                        entry.handled_throttled,
                     )
                 })
                 .collect()
         };
-        for (root, entry_id, picker, released) in candidates {
-            self.maybe_compact_picker(&root, entry_id, &picker, &released, now);
+        for (root, entry_id, picker, released, handled_throttled) in candidates {
+            self.maybe_compact_picker(&root, entry_id, &picker, &released, handled_throttled, now);
         }
     }
 
@@ -563,7 +567,7 @@ impl WorkspaceSearch {
         self.start_reaper();
         let now = (self.inner.clock)();
         let mut evicted = None;
-        let mut rescan_candidate: Option<(u64, Arc<AtomicBool>)> = None;
+        let mut rescan_candidate: Option<(u64, Arc<AtomicBool>, usize)> = None;
         let picker = {
             let mut entries = lock(&self.inner.entries);
             if let Some(entry) = entries.get_mut(root) {
@@ -573,7 +577,8 @@ impl WorkspaceSearch {
                     .last_rescan
                     .is_none_or(|at| now.saturating_duration_since(at) >= OVERFLOW_RESCAN_COOLDOWN)
                 {
-                    rescan_candidate = Some((entry.id, entry.released.clone()));
+                    rescan_candidate =
+                        Some((entry.id, entry.released.clone(), entry.handled_throttled));
                 }
                 entry.picker.clone()
             } else {
@@ -591,6 +596,7 @@ impl WorkspaceSearch {
                         released,
                         last_used: now,
                         last_rescan: None,
+                        handled_throttled: 0,
                         warmed: warm,
                     },
                 );
@@ -600,8 +606,8 @@ impl WorkspaceSearch {
         if let Some((victim, entry)) = evicted {
             release(&victim, entry, "capacity");
         }
-        if let Some((entry_id, released)) = rescan_candidate {
-            self.maybe_compact_picker(root, entry_id, &picker, &released, now);
+        if let Some((entry_id, released, handled_throttled)) = rescan_candidate {
+            self.maybe_compact_picker(root, entry_id, &picker, &released, handled_throttled, now);
         }
         Ok(picker)
     }
@@ -703,7 +709,18 @@ fn overflow_counts(fff: &FilePicker) -> (usize, usize) {
     (overflow_files, overflow_dirs)
 }
 
-fn needs_overflow_rescan(picker: &SharedFilePicker) -> bool {
+fn has_pending_rescan(
+    overflow_files: usize,
+    overflow_dirs: usize,
+    throttled: usize,
+    handled_throttled: usize,
+) -> bool {
+    overflow_files >= OVERFLOW_RESCAN_THRESHOLD
+        || overflow_dirs >= OVERFLOW_RESCAN_THRESHOLD
+        || throttled > handled_throttled
+}
+
+fn needs_overflow_rescan(picker: &SharedFilePicker, handled_throttled: usize) -> bool {
     let Ok(guard) = picker.read() else {
         return false;
     };
@@ -714,9 +731,12 @@ fn needs_overflow_rescan(picker: &SharedFilePicker) -> bool {
         return false;
     }
     let (overflow_files, overflow_dirs) = overflow_counts(fff);
-    overflow_files >= OVERFLOW_RESCAN_THRESHOLD
-        || overflow_dirs >= OVERFLOW_RESCAN_THRESHOLD
-        || picker.rescan_stats().throttled > 0
+    has_pending_rescan(
+        overflow_files,
+        overflow_dirs,
+        picker.rescan_stats().throttled,
+        handled_throttled,
+    )
 }
 
 fn create_picker(
@@ -1204,7 +1224,7 @@ mod tests {
             let fff = guard.as_mut().unwrap();
             assert!(fff.handle_create_or_modify(&file).is_some());
         }
-        assert!(needs_overflow_rescan(&picker));
+        assert!(needs_overflow_rescan(&picker, 0));
 
         search.compact_overflowing_entries();
         let deadline = Instant::now() + Duration::from_secs(20);
@@ -1270,6 +1290,10 @@ mod tests {
             Some(t1)
         );
         let _ = replacement.wait_for_indexing_complete(Duration::from_secs(10));
+        assert!(has_pending_rescan(0, 0, 2, 1));
+        assert!(!has_pending_rescan(0, 0, 2, 2));
+        assert!(has_pending_rescan(OVERFLOW_RESCAN_THRESHOLD, 0, 0, 0));
+        assert!(has_pending_rescan(0, OVERFLOW_RESCAN_THRESHOLD, 0, 0));
     }
 }
 
