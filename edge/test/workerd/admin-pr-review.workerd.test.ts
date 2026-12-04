@@ -5526,7 +5526,7 @@ describe("PR Review Dashboard, Settings, ChatGPT & GitHub Connections, PrReviewe
     });
     await env.ERRORS_DB.prepare("DELETE FROM admin_pr_reviews WHERE repo = 'zeronsh/zeron' AND pr_number = 74 AND id != 'rev_pr74_full_v5'").run();
     const carryKeyHash = await sha256Base64Url(
-      `carry:v1:zeronsh/zeron:74:a029e9fd22222222222222222222222222222222:base749999999999999999999999999999999999:rev_pr74_full_v5`
+      `carry:v2:zeronsh/zeron:74:a029e9fd22222222222222222222222222222222:base749999999999999999999999999999999999`
     );
     const detCarryId = `rev_carry_${carryKeyHash.replace(/[^A-Za-z0-9]/g, "").slice(0, 20)}`;
     await env.ERRORS_DB.prepare(
@@ -5794,7 +5794,7 @@ describe("PR Review Dashboard, Settings, ChatGPT & GitHub Connections, PrReviewe
       body: JSON.stringify({ mode: "rebased_identical" })
     });
     const carryKeyHashV6 = await sha256Base64Url(
-      `carry:v1:zeronsh/zeron:74:a029e9fd22222222222222222222222222222222:base749999999999999999999999999999999999:rev_pr74_v6_full`
+      `carry:v2:zeronsh/zeron:74:a029e9fd22222222222222222222222222222222:base749999999999999999999999999999999999`
     );
     const detCarryV6Id = `rev_carry_${carryKeyHashV6.replace(/[^A-Za-z0-9]/g, "").slice(0, 20)}`;
     await env.ERRORS_DB.prepare("DELETE FROM admin_pr_reviews WHERE id = ?").bind(detCarryV6Id).run();
@@ -6622,7 +6622,7 @@ describe("PR Review Dashboard, Settings, ChatGPT & GitHub Connections, PrReviewe
       .bind(now - 5000, now - 5000, now - 4000)
       .run();
     const receiptCarryHash = await sha256Base64Url(
-      `carry:v1:zeronsh/zeron:74:a029e9fd22222222222222222222222222222222:base749999999999999999999999999999999999:rev_pr74_v8_receipt`
+      `carry:v2:zeronsh/zeron:74:a029e9fd22222222222222222222222222222222:base749999999999999999999999999999999999`
     );
     const receiptCarryId = `rev_carry_${receiptCarryHash.replace(/[^A-Za-z0-9]/g, "").slice(0, 20)}`;
 
@@ -6666,6 +6666,378 @@ describe("PR Review Dashboard, Settings, ChatGPT & GitHub Connections, PrReviewe
     expect(receiptRow?.status).toBe("completed");
     expect(receiptRow?.posted_review_id).toBeTruthy();
     expect(receiptRow?.posted_by).toBe("zeronsh[bot]");
+  });
+
+  it("hardening v9: rejects unverified off-diff rebase findings, retries pre-dispatch carry timeouts, binds cancel to PR, deduplicates carry by target revision, syncs ChatGPT pool authMethod, and bounds webhook reads", async () => {
+    const now = Date.now();
+    const customEnv: Env = {
+      ...(env as unknown as Env),
+      AUTH_MODE: "dev",
+      ADMIN_TOKEN: "test-admin-token",
+      ADMIN_SESSION_SECRET: "test-admin-session-secret",
+      GITHUB_WEBHOOK_SECRET: "whsec_test_v9_secret",
+      GITHUB_BOT_TOKEN: "ghs_bot_write_token",
+      BOAT_API_KEY: "boat_key_test"
+    };
+    const origDb = env.ERRORS_DB;
+    const actor = { userId: "u1", email: "alice@zeron.sh", name: "Alice", via: "token" as const };
+
+    // [f_1] Off-hunk findings (primary OR alsoAt) MUST fail closed even when ZERO hunk coordinates shifted!
+    const { remapCarriedFindingsForRebase } = await import("../../src/pr-review-rebase");
+    const { sha256Base64Url, sealAdminSecret } = await import("../../src/admin-crypto");
+    const { getPrReviewService, tryCarryReviewAcrossRebaseService } = await import("../../src/admin-prs");
+    const identicalPatchFiles = [
+      {
+        filename: "src/dom/text_content.odin",
+        status: "modified",
+        additions: 2,
+        deletions: 1,
+        changes: 3,
+        patch: ["@@ -10,3 +10,4 @@", "   line10", "-  old11", "+  new11", "+  new12", "   line13"].join("\n")
+      }
+    ];
+    const offDiffPrimary = remapCarriedFindingsForRebase(
+      [
+        {
+          id: "f_off_primary",
+          path: "src/dom/text_content.odin",
+          line: 80,
+          severity: "P2",
+          category: "correctness",
+          title: "Off-hunk primary finding",
+          impact: "Might shift on rebase",
+          scenario: "Base branch inserts lines between hunk and line 80",
+          fix: "Check line 80",
+          evidence: "src/dom/text_content.odin:80",
+          verified: true
+        }
+      ],
+      identicalPatchFiles,
+      identicalPatchFiles
+    );
+    expect(offDiffPrimary.ok).toBe(false);
+
+    const offDiffAlsoAt = remapCarriedFindingsForRebase(
+      [
+        {
+          id: "f_off_also",
+          path: "src/dom/text_content.odin",
+          line: 11,
+          severity: "P2",
+          category: "correctness",
+          title: "In-hunk primary with off-hunk alsoAt",
+          impact: "Secondary location might shift on rebase",
+          scenario: "Secondary location lies below last hunk",
+          fix: "Check both locations",
+          evidence: "src/dom/text_content.odin:11",
+          verified: true,
+          alsoAt: [{ path: "src/dom/text_content.odin", line: 80 }]
+        }
+      ],
+      identicalPatchFiles,
+      identicalPatchFiles
+    );
+    expect(offDiffAlsoAt.ok).toBe(false);
+
+    // [f_2] A pre-dispatch carry_claim timeout marked failed via getPrReviewService MUST preserve
+    // `carry_claim_failed` and STILL dispatch the GitHub auto-post on retry!
+    await fetch("https://api.github.com/__reset", { method: "POST" });
+    await fetch("https://api.github.com/__set_pr74_mode", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ mode: "rebased_identical" })
+    });
+    const carryRevHash = await sha256Base64Url(
+      `carry:v2:zeronsh/zeron:74:a029e9fd22222222222222222222222222222222:base749999999999999999999999999999999999`
+    );
+    const detRevCarryId = `rev_carry_${carryRevHash.replace(/[^A-Za-z0-9]/g, "").slice(0, 20)}`;
+    await origDb.batch([
+      origDb.prepare("DELETE FROM admin_pr_reviews WHERE repo = 'zeronsh/zeron' AND pr_number = 74"),
+      origDb
+        .prepare(
+          `INSERT INTO admin_pr_reviews
+             (id, repo, pr_number, head_sha, base_sha, status, stage, mode, model, provider,
+              score, grade, penalty, summary, findings_json, dropped_findings_json, resolved_json, steps_json,
+              coverage_json, use_boat_vm, triggered_by_user_id, triggered_by_email, created_at, started_at, completed_at)
+           VALUES ('rev_pr74_v9_src', 'zeronsh/zeron', 74, '385cc92c11111111111111111111111111111111', 'base740000000000000000000000000000000000',
+                   'completed', 'completed', 'full', 'gpt-6.2-sol', 'openai_api',
+                   5, 'A+', 0, 'Clean.', '[]', '[]', '[]', '[]',
+                   '{"requestedMode":"full","effectiveMode":"full","autoEscalated":false,"escalationReasons":[],"triggeredSpecialists":[],"specialistsRun":[],"skippedSpecialists":[],"verifierRan":true}',
+                   0, 'u1', 'alice@zeron.sh', ?, ?, ?)`
+        )
+        .bind(now - 200_000, now - 200_000, now - 190_000),
+      origDb
+        .prepare(
+          `INSERT INTO admin_pr_reviews
+             (id, repo, pr_number, head_sha, base_sha, status, stage, mode, model, provider,
+              carried_from_review_id, carried_from_head_sha, use_boat_vm, triggered_by_user_id, triggered_by_email,
+              created_at, started_at)
+           VALUES (?, 'zeronsh/zeron', 74, 'a029e9fd22222222222222222222222222222222', 'base749999999999999999999999999999999999',
+                   'running', 'carry_claim:stalledPrePost', 'full', 'gpt-6.2-sol', 'openai_api',
+                   'rev_pr74_v9_src', '385cc92c11111111111111111111111111111111', 0, 'u1', 'alice@zeron.sh', ?, ?)`
+        )
+        .bind(detRevCarryId, now - 120_000, now - 120_000)
+    ]);
+    const timedOutPrePost = await getPrReviewService(customEnv, detRevCarryId, now);
+    expect(timedOutPrePost?.status).toBe("failed");
+    expect(timedOutPrePost?.stage).toBe("carry_claim_failed");
+    const retriedPrePost = await tryCarryReviewAcrossRebaseService(
+      customEnv,
+      actor,
+      "https://admin.zeron.sh",
+      { repo: "zeronsh/zeron", prNumber: 74, autoPostReviews: true },
+      now + 50
+    );
+    expect(retriedPrePost.carried).toBe(true);
+    if (retriedPrePost.carried) {
+      expect(retriedPrePost.review.postedReviewId).toBeTruthy();
+    }
+    const ghAfterPrePostRetry = (await (await fetch("https://api.github.com/__state")).json()) as {
+      calls: { method: string; path: string }[];
+    };
+    expect(
+      ghAfterPrePostRetry.calls.filter((c) => c.method === "POST" && c.path === "/repos/zeronsh/zeron/pulls/74/reviews")
+    ).toHaveLength(1);
+
+    // [f_4] Two overlapping carry requests selecting DIFFERENT completed prior reviews on the old head
+    // MUST share one target-revision claim ID and post AT MOST ONE GitHub review!
+    await fetch("https://api.github.com/__reset", { method: "POST" });
+    await fetch("https://api.github.com/__set_pr74_mode", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ mode: "rebased_identical" })
+    });
+    await origDb.batch([
+      origDb.prepare("DELETE FROM admin_pr_reviews WHERE repo = 'zeronsh/zeron' AND pr_number = 74"),
+      origDb
+        .prepare(
+          `INSERT INTO admin_pr_reviews
+             (id, repo, pr_number, head_sha, base_sha, status, stage, mode, model, provider,
+              score, grade, penalty, summary, findings_json, dropped_findings_json, resolved_json, steps_json,
+              coverage_json, use_boat_vm, triggered_by_user_id, triggered_by_email, created_at, started_at, completed_at)
+           VALUES ('rev_pr74_v9_src_X', 'zeronsh/zeron', 74, '385cc92c11111111111111111111111111111111', 'base740000000000000000000000000000000000',
+                   'completed', 'completed', 'full', 'gpt-6.2-sol', 'openai_api',
+                   5, 'A+', 0, 'Source X.', '[]', '[]', '[]', '[]',
+                   '{"requestedMode":"full","effectiveMode":"full","autoEscalated":false,"escalationReasons":[],"triggeredSpecialists":[],"specialistsRun":[],"skippedSpecialists":[],"verifierRan":true}',
+                   0, 'u1', 'alice@zeron.sh', ?, ?, ?)`
+        )
+        .bind(now - 10_000, now - 10_000, now - 9_000)
+    ]);
+    let injectedSecondSource = false;
+    let carryBObservedPromise: Promise<Awaited<ReturnType<typeof tryCarryReviewAcrossRebaseService>>> | null = null;
+    const origOverlapFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const u = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (!injectedSecondSource && (init?.method ?? "GET") === "GET" && u.endsWith("/repos/zeronsh/zeron/pulls/74")) {
+        injectedSecondSource = true;
+        // Insert a newer completed review Y for the old head while carry A has already selected X,
+        // and immediately start carry B which selects Y!
+        await origDb
+          .prepare(
+            `INSERT INTO admin_pr_reviews
+               (id, repo, pr_number, head_sha, base_sha, status, stage, mode, model, provider,
+                score, grade, penalty, summary, findings_json, dropped_findings_json, resolved_json, steps_json,
+                coverage_json, use_boat_vm, triggered_by_user_id, triggered_by_email, created_at, started_at, completed_at)
+             VALUES ('rev_pr74_v9_src_Y', 'zeronsh/zeron', 74, '385cc92c11111111111111111111111111111111', 'base740000000000000000000000000000000000',
+                     'completed', 'completed', 'full', 'gpt-6.2-sol', 'openai_api',
+                     5, 'A+', 0, 'Source Y.', '[]', '[]', '[]', '[]',
+                     '{"requestedMode":"full","effectiveMode":"full","autoEscalated":false,"escalationReasons":[],"triggeredSpecialists":[],"specialistsRun":[],"skippedSpecialists":[],"verifierRan":true}',
+                     0, 'u1', 'alice@zeron.sh', ?, ?, ?)`
+          )
+          .bind(now - 5_000, now - 5_000, now - 4_000)
+          .run();
+        carryBObservedPromise = tryCarryReviewAcrossRebaseService(
+          customEnv,
+          actor,
+          "https://admin.zeron.sh",
+          { repo: "zeronsh/zeron", prNumber: 74, autoPostReviews: true },
+          now + 100
+        );
+      }
+      return origOverlapFetch(input, init);
+    }) as typeof fetch;
+    let carryARes: Awaited<ReturnType<typeof tryCarryReviewAcrossRebaseService>>;
+    try {
+      carryARes = await tryCarryReviewAcrossRebaseService(
+        customEnv,
+        actor,
+        "https://admin.zeron.sh",
+        { repo: "zeronsh/zeron", prNumber: 74, autoPostReviews: true },
+        now + 95
+      );
+    } finally {
+      globalThis.fetch = origOverlapFetch;
+    }
+    const carryBRes = carryBObservedPromise ? await carryBObservedPromise : null;
+    expect(injectedSecondSource).toBe(true);
+    expect(carryARes.carried || carryBRes?.carried).toBe(true);
+    const carriedRowsV9 = await origDb
+      .prepare("SELECT id FROM admin_pr_reviews WHERE repo = 'zeronsh/zeron' AND pr_number = 74 AND id LIKE 'rev_carry_%'")
+      .all<{ id: string }>();
+    expect(carriedRowsV9.results).toHaveLength(1);
+    const ghAfterOverlapSources = (await (await fetch("https://api.github.com/__state")).json()) as {
+      calls: { method: string; path: string }[];
+    };
+    expect(
+      ghAfterOverlapSources.calls.filter((c) => c.method === "POST" && c.path === "/repos/zeronsh/zeron/pulls/74/reviews")
+    ).toHaveLength(1);
+
+    // [f_3] POST /api/prs/:owner/:repo/:number/reviews/:reviewId/cancel MUST verify review belongs to (repo, prNumber)
+    // BEFORE calling the reviewer Durable Object!
+    const crossPrRevId = "rev_pr42_bound_cancel_v9";
+    await origDb
+      .prepare(
+        `INSERT INTO admin_pr_reviews
+           (id, repo, pr_number, head_sha, base_sha, status, stage, mode, model, provider,
+            use_boat_vm, triggered_by_user_id, triggered_by_email, created_at, started_at)
+         VALUES (?, 'zeronsh/zeron', 42, 'head222222222222222222222222222222222222', 'base111111111111111111111111111111111111',
+                 'running', 'analyzing', 'full', 'gpt-6.2-sol', 'openai_api', 0, 'u1', 'alice@zeron.sh', ?, ?)`
+      )
+      .bind(crossPrRevId, now, now)
+      .run();
+    let doCancelCalled = false;
+    const spyReviewersEnv: Env = {
+      ...customEnv,
+      PR_REVIEWERS: {
+        idFromName: customEnv.PR_REVIEWERS!.idFromName.bind(customEnv.PR_REVIEWERS!),
+        get: (id: DurableObjectId) => {
+          const stub = customEnv.PR_REVIEWERS!.get(id);
+          return new Proxy(stub, {
+            get(target, prop, receiver) {
+              if (prop === "fetch") {
+                return (...args: Parameters<DurableObjectStub["fetch"]>) => {
+                  doCancelCalled = true;
+                  return target.fetch(...args);
+                };
+              }
+              return Reflect.get(target, prop, receiver);
+            }
+          });
+        }
+      } as unknown as DurableObjectNamespace
+    };
+    const wrongPrCancelRes = await callAdmin(
+      `https://admin.zeron.sh/api/prs/zeronsh/zeron/999/reviews/${crossPrRevId}/cancel`,
+      { method: "POST", headers: authHeaders() },
+      spyReviewersEnv
+    );
+    expect(wrongPrCancelRes.status).toBe(404);
+    expect(doCancelCalled).toBe(false);
+    const stillRunningRow = await origDb
+      .prepare("SELECT status FROM admin_pr_reviews WHERE id = ?")
+      .bind(crossPrRevId)
+      .first<{ status: string }>();
+    expect(stillRunningRow?.status).toBe("running");
+
+    // [f_5] Pooled ChatGPT endpoint selection MUST trust decrypted payload.authMethod over mismatched pool stats!
+    const syncConnId = "chatgpt_user_u1_siwc_sync_v9";
+    const sealedSiwc = await sealAdminSecret(customEnv, `chatgpt||${syncConnId}`, {
+      accessToken: "sk_siwc_token_v9",
+      refreshToken: "rt_siwc_v9",
+      email: "siwc-v9@zeron.sh",
+      accountId: "acc_siwc_v9",
+      expiresAt: now + 3_600_000,
+      lastRefresh: now,
+      authMethod: "siwc"
+    });
+    await origDb.batch([
+      origDb.prepare("DELETE FROM admin_connections WHERE provider = 'chatgpt'"),
+      origDb.prepare("DELETE FROM admin_chatgpt_pool_stats"),
+      origDb
+        .prepare(
+          `INSERT INTO admin_connections
+             (id, scope, owner_user_id, provider, status, account_label, account_email, account_id, plan, encrypted_payload, expires_at, last_refresh_at, created_at, updated_at)
+           VALUES (?, 'user', 'u1', 'chatgpt', 'connected', 'siwc-v9@zeron.sh', 'siwc-v9@zeron.sh', 'acc_siwc_v9', 'pro', ?, ?, ?, ?, ?)`
+        )
+        .bind(syncConnId, sealedSiwc, now + 3_600_000, now, now, now),
+      // Intentionally write stale/disagreeing `codex_oauth` in pool stats to simulate legacy drift
+      origDb
+        .prepare(
+          `INSERT INTO admin_chatgpt_pool_stats
+             (connection_id, owner_user_id, owner_email, auth_method, enabled, last_used_at, use_count, error_count, rate_limited_until, updated_at)
+           VALUES (?, 'u1', 'alice@zeron.sh', 'codex_oauth', 1, 0, 0, 0, 0, ?)`
+        )
+        .bind(syncConnId, now)
+    ]);
+    const poolRes = await resolveAdminLlmPool(customEnv, now);
+    expect(poolRes.pool).toHaveLength(1);
+    const siwcCred = poolRes.pool[0];
+    expect(siwcCred?.kind).toBe("chatgpt");
+    if (siwcCred?.kind === "chatgpt") {
+      expect(siwcCred.authMethod).toBe("siwc");
+      expect(siwcCred.apiEndpoint).toBe("https://api.openai.com/v1/responses");
+    }
+
+    // [f_6] GitHub webhook MUST reject missing secret / missing signature BEFORE reading body,
+    // and enforce a 1 MiB byte cap via bounded streaming!
+    let unauthBodyRead = false;
+    const unauthStream = new ReadableStream<Uint8Array>(
+      {
+        pull(controller) {
+          unauthBodyRead = true;
+          controller.enqueue(new TextEncoder().encode('{"action":"opened"}'));
+          controller.close();
+        }
+      },
+      { highWaterMark: 0 }
+    );
+    const noSigRes = await callAdmin(
+      "https://admin.zeron.sh/webhooks/github",
+      { method: "POST", headers: { "content-type": "application/json" }, body: unauthStream },
+      customEnv
+    );
+    expect(noSigRes.status).toBe(401);
+    expect(unauthBodyRead).toBe(false);
+
+    let noSecretBodyRead = false;
+    const noSecretStream = new ReadableStream<Uint8Array>(
+      {
+        pull(controller) {
+          noSecretBodyRead = true;
+          controller.enqueue(new TextEncoder().encode('{"action":"opened"}'));
+          controller.close();
+        }
+      },
+      { highWaterMark: 0 }
+    );
+    const noSecretRes = await callAdmin(
+      "https://admin.zeron.sh/webhooks/github",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-hub-signature-256": `sha256=${"a".repeat(64)}` },
+        body: noSecretStream
+      },
+      { ...customEnv, GITHUB_WEBHOOK_SECRET: undefined }
+    );
+    expect(noSecretRes.status).toBe(503);
+    expect(noSecretBodyRead).toBe(false);
+
+    // Oversized streamed webhook (> 1 MiB) with well-formed signature header MUST return 413!
+    let chunkIndex = 0;
+    const chunkBytes = new Uint8Array(300 * 1024);
+    const oversizedWebhookStream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (chunkIndex < 5) {
+          chunkIndex++;
+          controller.enqueue(chunkBytes);
+        } else {
+          controller.close();
+        }
+      }
+    });
+    const oversizedWebhookRes = await callAdmin(
+      "https://admin.zeron.sh/webhooks/github",
+      {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-hub-signature-256": `sha256=${"b".repeat(64)}`
+        },
+        body: oversizedWebhookStream
+      },
+      customEnv
+    );
+    expect(oversizedWebhookRes.status).toBe(413);
   });
 });
 

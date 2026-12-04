@@ -544,27 +544,19 @@ export const remapCarriedFindingsForRebase = (
     for (let i = 0; i < pHunks.length; i++) {
       const ph = pHunks[i]!;
       const ch = cHunks[i]!;
-      const phEnd = ph.newStart + Math.max(1, ph.newCount) - 1;
+      if (ph.newCount <= 0) continue;
+      const phEnd = ph.newStart + ph.newCount - 1;
       if (line >= ph.newStart && line <= phEnd) {
         return { ok: true, line: ch.newStart + (line - ph.newStart) };
       }
     }
 
-    // Off-diff line in a changed file: only safe to keep unchanged if ZERO hunk coordinates shifted in this file.
-    const zeroShift = pHunks.every(
-      (ph, idx) =>
-        ph.oldStart === cHunks[idx]!.oldStart &&
-        ph.oldCount === cHunks[idx]!.oldCount &&
-        ph.newStart === cHunks[idx]!.newStart &&
-        ph.newCount === cHunks[idx]!.newCount
-    );
-    if (!zeroShift) {
-      return {
-        ok: false,
-        reason: `Finding at ${path}:${line} lies outside shifted hunks and cannot be remapped unambiguously across rebase.`
-      };
-    }
-    return { ok: true, line };
+    // Fail closed for any off-hunk location: even when all hunk coordinates remain unchanged,
+    // base-branch insertions outside the hunks' context can shift off-diff lines on the new head.
+    return {
+      ok: false,
+      reason: `Finding at ${path}:${line} lies outside matched diff hunks and cannot be verified across rebase.`
+    };
   };
 
   const remapped: ReviewFinding[] = [];

@@ -58,6 +58,7 @@ import {
   type PrRebaseSignature
 } from "./pr-review-rebase";
 import type { BoatVmLogEntry, ReviewStepEntry, StartReviewPayload } from "./pr-reviewer-do";
+import { readCapped } from "./read-capped";
 
 export interface SyncedPullRequestView {
   readonly repo: string;
@@ -384,6 +385,8 @@ const markOrphanedReviewFailedInD1 = async (
            stage = CASE
              WHEN stage LIKE 'carry_posting:%' OR stage = 'posting' OR stage = 'carry_posting_failed'
              THEN 'carry_posting_failed'
+             WHEN stage LIKE 'carry_claim:%' OR stage = 'carry_claim_failed'
+             THEN 'carry_claim_failed'
              ELSE 'failed'
            END,
            error_message = ?,
@@ -1540,11 +1543,12 @@ export const tryCarryReviewAcrossRebaseService = async (
   }
   const carriedFindingsJson = JSON.stringify(carriedFindings);
 
-  // Deterministic review ID keyed by (repo, prNumber, currentHeadSha, currentBaseSha, prior.id)
-  // acts as a durable primary-key claim in admin_pr_reviews BEFORE any GitHub submission so
-  // overlapping carry requests never create duplicate rows or duplicate GitHub reviews.
+  // Deterministic review ID keyed strictly by target revision (repo, prNumber, currentHeadSha, currentBaseSha)
+  // acts as a durable primary-key claim and GitHub reconciliation marker BEFORE any GitHub submission so
+  // overlapping carry requests — even if they selected different completed source reviews — never create
+  // duplicate rows or post duplicate bot reviews for the same PR revision.
   const carryKeyHash = await sha256Base64Url(
-    `carry:v1:${options.repo.toLowerCase()}:${options.prNumber}:${currentHeadSha}:${currentBaseSha}:${prior.id}`
+    `carry:v2:${options.repo.toLowerCase()}:${options.prNumber}:${currentHeadSha}:${currentBaseSha}`
   );
   const reviewId = `rev_carry_${carryKeyHash.replace(/[^A-Za-z0-9]/g, "").slice(0, 20)}`;
   const reviewMarker = `<!-- zeron-review-id:${reviewId} -->`;
@@ -1644,6 +1648,11 @@ export const tryCarryReviewAcrossRebaseService = async (
     .run();
 
   let reconcileOnly = false;
+  let finalScore = prior.score;
+  let finalGrade = prior.grade;
+  let finalFindings: readonly ReviewFinding[] = carriedFindings;
+  let finalSourceHeadSha = prior.head_sha;
+  let finalSourceBaseSha = prior.base_sha;
   if ((claimRes.meta?.changes ?? 0) === 0) {
     const existingClaim = await env.ERRORS_DB.prepare(`SELECT * FROM admin_pr_reviews WHERE id = ?`)
       .bind(reviewId)
@@ -1664,20 +1673,83 @@ export const tryCarryReviewAcrossRebaseService = async (
         reason: "Rebase carry is already in progress for this revision."
       };
     }
-    // If a prior claim had already entered posting (whether timed out, failed, or canceled after
-    // entering posting), recovery MUST reconcile that dispatch rather than dispatch twice.
+    // Only treat a prior claim as reconciliation-only if it already entered posting (or failed
+    // under a legacy stage without pre-post provenance). A known pre-post failure (`carry_claim_failed`),
+    // stale `carry_claim:*`, or pre-post `canceled` never dispatched to GitHub and may safely post on retry.
     const priorEnteredPosting =
       existingClaim.stage.startsWith("carry_posting") ||
       existingClaim.stage === "posting" ||
-      existingClaim.status === "failed";
-    const reclaimedStage = priorEnteredPosting ? postingStage : claimStage;
-    const reclaimRes = await env.ERRORS_DB.prepare(
-      `UPDATE admin_pr_reviews
-       SET status = 'running', stage = ?, error_message = NULL, started_at = ?, completed_at = NULL
-       WHERE id = ? AND status = ? AND stage = ? AND COALESCE(started_at, created_at) = ?`
-    )
-      .bind(reclaimedStage, claimNow, reviewId, existingClaim.status, existingClaim.stage, startedAt)
-      .run();
+      (existingClaim.status === "failed" && existingClaim.stage !== "carry_claim_failed");
+    const reclaimRes = priorEnteredPosting
+      ? await env.ERRORS_DB.prepare(
+          `UPDATE admin_pr_reviews
+           SET status = 'running', stage = ?, error_message = NULL, started_at = ?, completed_at = NULL
+           WHERE id = ? AND status = ? AND stage = ? AND COALESCE(started_at, created_at) = ?`
+        )
+          .bind(postingStage, claimNow, reviewId, existingClaim.status, existingClaim.stage, startedAt)
+          .run()
+      : await env.ERRORS_DB.prepare(
+          `UPDATE admin_pr_reviews
+           SET status = 'running',
+               stage = ?,
+               mode = ?,
+               focus = ?,
+               model = ?,
+               provider = ?,
+               risk_tier = ?,
+               specialists_json = ?,
+               coverage_json = ?,
+               diff_patch_id = ?,
+               commit_patch_ids_json = ?,
+               carried_from_review_id = ?,
+               carried_from_head_sha = ?,
+               summary = ?,
+               pr_impact = ?,
+               score = ?,
+               grade = ?,
+               penalty = ?,
+               findings_json = ?,
+               dropped_findings_json = ?,
+               resolved_json = ?,
+               steps_json = ?,
+               error_message = NULL,
+               triggered_by_user_id = ?,
+               triggered_by_email = ?,
+               started_at = ?,
+               completed_at = NULL
+           WHERE id = ? AND status = ? AND stage = ? AND COALESCE(started_at, created_at) = ?`
+        )
+          .bind(
+            claimStage,
+            priorMode,
+            prior.focus,
+            prior.model,
+            prior.provider,
+            prior.risk_tier,
+            prior.specialists_json,
+            JSON.stringify(carriedCoverage),
+            check.diffPatchId,
+            JSON.stringify(currentSig.commitPatchIds),
+            prior.id,
+            prior.head_sha,
+            prior.summary,
+            prior.pr_impact,
+            prior.score,
+            prior.grade,
+            prior.penalty,
+            carriedFindingsJson,
+            prior.dropped_findings_json,
+            prior.resolved_json,
+            JSON.stringify(steps),
+            actor.userId,
+            actor.email,
+            claimNow,
+            reviewId,
+            existingClaim.status,
+            existingClaim.stage,
+            startedAt
+          )
+          .run();
     if ((reclaimRes.meta?.changes ?? 0) !== 1) {
       const latestClaim = await env.ERRORS_DB.prepare(`SELECT * FROM admin_pr_reviews WHERE id = ?`)
         .bind(reviewId)
@@ -1693,6 +1765,17 @@ export const tryCarryReviewAcrossRebaseService = async (
       };
     }
     reconcileOnly = priorEnteredPosting;
+    if (priorEnteredPosting) {
+      finalScore = existingClaim.score;
+      finalGrade = existingClaim.grade;
+      finalFindings = safeJson<ReviewFinding[]>(existingClaim.findings_json, []);
+      if (existingClaim.carried_from_head_sha) {
+        finalSourceHeadSha = existingClaim.carried_from_head_sha;
+        if (existingClaim.carried_from_review_id !== prior.id) {
+          finalSourceBaseSha = "";
+        }
+      }
+    }
   }
 
   let postedToGithubAt: number | null = null;
@@ -1931,10 +2014,10 @@ export const tryCarryReviewAcrossRebaseService = async (
     steps.push({
       ts: nowMs,
       stage: "completed",
-      message: `Carried ${prior.grade ?? "—"} (${prior.score ?? 0}/5) across rebase without re-running LLM ($0.00)`
+      message: `Carried ${finalGrade ?? "—"} (${finalScore ?? 0}/5) across rebase without re-running LLM ($0.00)`
     });
 
-    const counts = gradeFindings(carriedFindings).counts;
+    const counts = gradeFindings(finalFindings).counts;
     // Finalize the claimed carry review (strictly fenced by our ownerToken), insert the PR row
     // ONLY if absent, conditionally promote the PR summary ONLY if our review finalized to completed
     // and the PR row still matches the verified target (or advances from verified source), and update
@@ -1996,8 +2079,8 @@ export const tryCarryReviewAcrossRebaseService = async (
            )`
       ).bind(
         reviewId,
-        prior.score,
-        prior.grade,
+        finalScore,
+        finalGrade,
         counts.p0,
         counts.p1,
         counts.p2,
@@ -2006,8 +2089,8 @@ export const tryCarryReviewAcrossRebaseService = async (
         currentHeadSha,
         currentBaseSha,
         nowMs,
-        prior.head_sha,
-        prior.base_sha,
+        finalSourceHeadSha,
+        finalSourceBaseSha,
         expectedPreCarrySyncedAt
       ),
       env.ERRORS_DB.prepare(
@@ -2024,6 +2107,8 @@ export const tryCarryReviewAcrossRebaseService = async (
            stage = CASE
              WHEN stage LIKE 'carry_posting:%' OR stage = 'carry_posting_failed'
              THEN 'carry_posting_failed'
+             WHEN stage LIKE 'carry_claim:%' OR stage = 'carry_claim_failed'
+             THEN 'carry_claim_failed'
              ELSE 'failed'
            END,
            error_message = ?,
@@ -2724,8 +2809,15 @@ export const submitPrReviewService = async (
 
 // ── GitHub Webhook (`POST /webhooks/github`) ─────────────────────────────────
 
-const verifyGitHubWebhookSig = async (secret: string, rawBody: string, header: string | null): Promise<boolean> => {
-  if (!header || !header.startsWith("sha256=")) return false;
+const MAX_GITHUB_WEBHOOK_BODY_BYTES = 1024 * 1024; // 1 MiB
+const GITHUB_WEBHOOK_SIG_RE = /^sha256=[0-9a-f]{64}$/i;
+
+const verifyGitHubWebhookSig = async (
+  secret: string,
+  rawBytes: Uint8Array,
+  header: string
+): Promise<boolean> => {
+  if (!GITHUB_WEBHOOK_SIG_RE.test(header)) return false;
   const key = await crypto.subtle.importKey(
     "raw",
     new TextEncoder().encode(secret),
@@ -2733,11 +2825,11 @@ const verifyGitHubWebhookSig = async (secret: string, rawBody: string, header: s
     false,
     ["sign"]
   );
-  const sig = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(rawBody));
+  const sig = await crypto.subtle.sign("HMAC", key, rawBytes as BufferSource);
   const hex = Array.from(new Uint8Array(sig))
     .map((b) => b.toString(16).padStart(2, "0"))
     .join("");
-  return constantTimeEqualStrings(`sha256=${hex}`, header);
+  return constantTimeEqualStrings(`sha256=${hex}`, header.toLowerCase());
 };
 
 export const handleGitHubWebhook = async (
@@ -2747,24 +2839,31 @@ export const handleGitHubWebhook = async (
   nowMs = Date.now()
 ): Promise<Response | undefined> => {
   if (url.pathname !== "/webhooks/github" || request.method !== "POST") return undefined;
-  if (!env.ERRORS_DB) return json({ error: "db_not_configured" }, 503);
-
-  const rawBody = await request.text();
-  if (env.GITHUB_WEBHOOK_SECRET) {
-    const valid = await verifyGitHubWebhookSig(
-      env.GITHUB_WEBHOOK_SECRET,
-      rawBody,
-      request.headers.get("x-hub-signature-256")
-    );
-    if (!valid) return json({ error: "invalid_signature" }, 401);
-  } else {
+  if (!env.ERRORS_DB) {
+    request.body?.cancel().catch(() => {});
+    return json({ error: "db_not_configured" }, 503);
+  }
+  if (!env.GITHUB_WEBHOOK_SECRET) {
+    request.body?.cancel().catch(() => {});
     return json({ error: "webhook_secret_not_configured" }, 503);
   }
+  const sigHeader = request.headers.get("x-hub-signature-256") ?? "";
+  if (!GITHUB_WEBHOOK_SIG_RE.test(sigHeader)) {
+    request.body?.cancel().catch(() => {});
+    return json({ error: "invalid_signature" }, 401);
+  }
+
+  const rawBytes = await readCapped(request, MAX_GITHUB_WEBHOOK_BODY_BYTES);
+  if (rawBytes === undefined) {
+    return json({ error: "payload_too_large" }, 413);
+  }
+  const valid = await verifyGitHubWebhookSig(env.GITHUB_WEBHOOK_SECRET, rawBytes, sigHeader);
+  if (!valid) return json({ error: "invalid_signature" }, 401);
 
   const event = request.headers.get("x-github-event") ?? "";
   let payload: Record<string, unknown>;
   try {
-    payload = JSON.parse(rawBody) as Record<string, unknown>;
+    payload = JSON.parse(new TextDecoder().decode(rawBytes)) as Record<string, unknown>;
   } catch {
     return json({ error: "bad_json" }, 400);
   }
@@ -2964,9 +3063,25 @@ export const handleAdminPrsApi = async (
   if (parts.length === 6 && parts[3] === "reviews" && parts[5] === "cancel" && request.method === "POST") {
     const reviewId = decodeURIComponent(parts[4]!);
     if (!env.PR_REVIEWERS) return json({ error: "unavailable" }, 503);
-    const stub = env.PR_REVIEWERS.get(env.PR_REVIEWERS.idFromName(`rev/${reviewId}`));
-    const res = await stub.fetch("https://pr-reviewer.internal/cancel", { method: "POST" });
-    if (!res.ok) {
+    const ownedReview = await env.ERRORS_DB.prepare(
+      `SELECT id, repo, pr_number FROM admin_pr_reviews WHERE id = ?`
+    )
+      .bind(reviewId)
+      .first<{ id: string; repo: string; pr_number: number }>();
+    if (
+      !ownedReview ||
+      ownedReview.repo.toLowerCase() !== repo.toLowerCase() ||
+      ownedReview.pr_number !== prNumber
+    ) {
+      return json({ error: "not_found" }, 404);
+    }
+    let canceledViaDo = false;
+    if (!reviewId.startsWith("rev_carry_")) {
+      const stub = env.PR_REVIEWERS.get(env.PR_REVIEWERS.idFromName(`rev/${reviewId}`));
+      const res = await stub.fetch("https://pr-reviewer.internal/cancel", { method: "POST" });
+      canceledViaDo = res.ok;
+    }
+    if (!canceledViaDo) {
       await env.ERRORS_DB.prepare(
         `UPDATE admin_pr_reviews
          SET status = 'canceled',
@@ -2978,7 +3093,7 @@ export const handleAdminPrsApi = async (
              completed_at = COALESCE(completed_at, ?)
          WHERE id = ? AND repo = ? AND pr_number = ? AND status IN ('queued', 'running')`
       )
-        .bind(nowMs, reviewId, repo, prNumber)
+        .bind(nowMs, reviewId, ownedReview.repo, ownedReview.pr_number)
         .run()
         .catch(() => undefined);
     }

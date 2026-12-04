@@ -475,7 +475,7 @@ export const getChatGptConnectionStatus = async (
     const useCount = Number(row.stats_use_count ?? 0) || 0;
     const errorCount = Number(row.stats_error_count ?? 0) || 0;
     const lastUsedAt = row.stats_last_used_at && row.stats_last_used_at > 0 ? row.stats_last_used_at : null;
-    const authMethod = normalizeAuthMethod(row.stats_auth_method ?? opened?.authMethod);
+    const authMethod = normalizeAuthMethod(opened?.authMethod ?? row.stats_auth_method);
     const status: ChatGptPoolAccountItem["status"] =
       row.status === "connected" ? "connected" : row.status === "needs_reconnect" ? "needs_reconnect" : "error";
 
@@ -619,23 +619,23 @@ const saveChatGptPayload = async (
   const target = await findMatchingExistingRowId(env, actor, fullPayload);
   const sealed = await sealAdminSecret(env, aadForChatGptRow(target.id), fullPayload);
 
-  await env.ERRORS_DB.prepare(
-    `INSERT INTO admin_connections
-       (id, scope, owner_user_id, provider, status, account_label, account_email, account_id, plan, encrypted_payload, expires_at, last_refresh_at, last_error, created_at, updated_at)
-     VALUES (?, ?, ?, 'chatgpt', 'connected', ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)
-     ON CONFLICT(id) DO UPDATE SET
-       status = 'connected',
-       account_label = excluded.account_label,
-       account_email = excluded.account_email,
-       account_id = excluded.account_id,
-       plan = excluded.plan,
-       encrypted_payload = excluded.encrypted_payload,
-       expires_at = excluded.expires_at,
-       last_refresh_at = excluded.last_refresh_at,
-       last_error = NULL,
-       updated_at = excluded.updated_at`
-  )
-    .bind(
+  await env.ERRORS_DB.batch([
+    env.ERRORS_DB.prepare(
+      `INSERT INTO admin_connections
+         (id, scope, owner_user_id, provider, status, account_label, account_email, account_id, plan, encrypted_payload, expires_at, last_refresh_at, last_error, created_at, updated_at)
+       VALUES (?, ?, ?, 'chatgpt', 'connected', ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET
+         status = 'connected',
+         account_label = excluded.account_label,
+         account_email = excluded.account_email,
+         account_id = excluded.account_id,
+         plan = excluded.plan,
+         encrypted_payload = excluded.encrypted_payload,
+         expires_at = excluded.expires_at,
+         last_refresh_at = excluded.last_refresh_at,
+         last_error = NULL,
+         updated_at = excluded.updated_at`
+    ).bind(
       target.id,
       target.scope,
       target.ownerUserId,
@@ -648,24 +648,20 @@ const saveChatGptPayload = async (
       fullPayload.lastRefresh,
       nowMs,
       nowMs
-    )
-    .run();
-
-  await env.ERRORS_DB.prepare(
-    `INSERT INTO admin_chatgpt_pool_stats
-       (connection_id, owner_user_id, owner_email, auth_method, enabled, last_used_at, use_count, error_count, rate_limited_until, last_status_code, updated_at)
-     VALUES (?, ?, ?, ?, 1, 0, 0, 0, 0, NULL, ?)
-     ON CONFLICT(connection_id) DO UPDATE SET
-       owner_user_id = CASE WHEN excluded.owner_user_id != '' THEN excluded.owner_user_id ELSE admin_chatgpt_pool_stats.owner_user_id END,
-       owner_email = COALESCE(excluded.owner_email, admin_chatgpt_pool_stats.owner_email),
-       auth_method = excluded.auth_method,
-       enabled = 1,
-       rate_limited_until = 0,
-       updated_at = excluded.updated_at`
-  )
-    .bind(target.id, actor.userId, actor.email || null, authMethod, nowMs)
-    .run()
-    .catch(() => undefined);
+    ),
+    env.ERRORS_DB.prepare(
+      `INSERT INTO admin_chatgpt_pool_stats
+         (connection_id, owner_user_id, owner_email, auth_method, enabled, last_used_at, use_count, error_count, rate_limited_until, last_status_code, updated_at)
+       VALUES (?, ?, ?, ?, 1, 0, 0, 0, 0, NULL, ?)
+       ON CONFLICT(connection_id) DO UPDATE SET
+         owner_user_id = CASE WHEN excluded.owner_user_id != '' THEN excluded.owner_user_id ELSE admin_chatgpt_pool_stats.owner_user_id END,
+         owner_email = COALESCE(excluded.owner_email, admin_chatgpt_pool_stats.owner_email),
+         auth_method = excluded.auth_method,
+         enabled = 1,
+         rate_limited_until = 0,
+         updated_at = excluded.updated_at`
+    ).bind(target.id, actor.userId, actor.email || null, authMethod, nowMs)
+  ]);
 
   return target.id;
 };
@@ -1085,7 +1081,7 @@ export const resolveAdminLlmPool = async (
         continue;
       }
     }
-    const authMethod = normalizeAuthMethod(row.stats_auth_method ?? payload.authMethod);
+    const authMethod = normalizeAuthMethod(payload.authMethod ?? row.stats_auth_method);
     const cred: ResolvedLlmCredential = {
       kind: "chatgpt",
       connectionId: row.id,
