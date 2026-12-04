@@ -1213,6 +1213,7 @@ public protocol CoreClientProtocol: AnyObject, Sendable {
     
     func forkSideChat(sourceId: String) async throws  -> String
     
+    /**
      * What each of `paths` is on the computer hosting `chat_id`, in order:
      * `nil` for one that is missing, blocked, a network share or — a
      * relative path of a chat with no known folder — can't be anchored.
@@ -1223,6 +1224,7 @@ public protocol CoreClientProtocol: AnyObject, Sendable {
      * Any number of paths (the host takes 64 per call; this batches). Fails
      * as a whole when the computer is offline or too old for the call
      * (`Unsupported`): treat the links as plain text.
+     */
     func pathsMetadata(chatId: String, paths: [String]) async throws  -> [PathMeta?]
     
     /**
@@ -1271,8 +1273,6 @@ public protocol CoreClientProtocol: AnyObject, Sendable {
      */
     func resolveLinks(chatId: String, candidates: [LinkCandidate], agentCmds: [String]) async throws  -> [ResolvedLink]
     
-    /**
-     */
     func deviceActivateAccount(deviceId: String, harness: String, accountId: String) async throws  -> [DeviceAccountInfo]
     
     func deviceAgentAccounts(deviceId: String) async throws  -> [DeviceAccountInfo]
@@ -2484,6 +2484,7 @@ open func forkSideChat(sourceId: String)async throws  -> String  {
         )
 }
     
+    /**
      * What each of `paths` is on the computer hosting `chat_id`, in order:
      * `nil` for one that is missing, blocked, a network share or — a
      * relative path of a chat with no known folder — can't be anchored.
@@ -2494,6 +2495,7 @@ open func forkSideChat(sourceId: String)async throws  -> String  {
      * Any number of paths (the host takes 64 per call; this batches). Fails
      * as a whole when the computer is offline or too old for the call
      * (`Unsupported`): treat the links as plain text.
+     */
 open func pathsMetadata(chatId: String, paths: [String])async throws  -> [PathMeta?]  {
     return
         try  await uniffiRustCallAsync(
@@ -2598,8 +2600,6 @@ open func resolveLinks(chatId: String, candidates: [LinkCandidate], agentCmds: [
         )
 }
     
-    /**
-     */
 open func deviceActivateAccount(deviceId: String, harness: String, accountId: String)async throws  -> [DeviceAccountInfo]  {
     return
         try  await uniffiRustCallAsync(
@@ -7320,9 +7320,11 @@ public func FfiConverterTypeCloudUsageInfo_lower(_ value: CloudUsageInfo) -> Rus
 }
 
 
+/**
  * A coloured stretch of one line of code. Roles are the transcript's own
  * code colours (`SyntaxKeyword`, `SyntaxString`, …): the viewer paints
  * them with the same palette as a fenced code block.
+ */
 public struct CodeSpan: Equatable, Hashable {
     /**
      * UTF-16 code units from the start of the line (what `NSRange` and
@@ -7389,8 +7391,6 @@ public func FfiConverterTypeCodeSpan_lower(_ value: CodeSpan) -> RustBuffer {
 }
 
 
-/**
- */
 public struct ComposerState: Equatable, Hashable {
     public var chatId: String
     public var revision: UInt64
@@ -8235,6 +8235,7 @@ public func FfiConverterTypeFade_lower(_ value: Fade) -> RustBuffer {
 }
 
 
+/**
  * A file's bytes, read whole from the chat's computer (at most 10 MiB).
  */
 public struct FileBytes: Equatable, Hashable {
@@ -8335,6 +8336,7 @@ public func FfiConverterTypeFileBytes_lower(_ value: FileBytes) -> RustBuffer {
 
 /**
  * A file the chat's computer read, for the read-only viewer.
+ */
 public struct FileContent: Equatable, Hashable {
     /**
      * The text, LF line endings. `nil` when `binary`.
@@ -8427,8 +8429,6 @@ public func FfiConverterTypeFileContent_lower(_ value: FileContent) -> RustBuffe
 }
 
 
-/**
- */
 public struct FileMatch: Equatable, Hashable {
     public var path: String
     public var isDir: Bool
@@ -9325,7 +9325,9 @@ public func FfiConverterTypeKeyModifiers_lower(_ value: KeyModifiers) -> RustBuf
 }
 
 
+/**
  * One thing in a reply that may be a link.
+ */
 public struct LinkCandidate: Equatable, Hashable {
     /**
      * Echoed back in the answer: the app's own key (a span, a row).
@@ -9459,8 +9461,6 @@ public func FfiConverterTypeLinkChat_lower(_ value: LinkChat) -> RustBuffer {
 }
 
 
-/**
- */
 public struct LinkHit: Equatable, Hashable {
     public var x: Float
     public var y: Float
@@ -11132,7 +11132,9 @@ public func FfiConverterTypeRepoRef_lower(_ value: RepoRef) -> RustBuffer {
 }
 
 
+/**
  * A candidate and its answer.
+ */
 public struct ResolvedLink: Equatable, Hashable {
     public var id: String
     public var resolution: LinkResolution
@@ -11187,8 +11189,6 @@ public func FfiConverterTypeResolvedLink_lower(_ value: ResolvedLink) -> RustBuf
 }
 
 
-/**
- */
 public struct Rgba: Equatable, Hashable {
     public var r: Float
     public var g: Float
@@ -15447,6 +15447,7 @@ public func FfiConverterTypeFadeEdge_lower(_ value: FadeEdge) -> RustBuffer {
 
 
 
+/**
  * Why a file could not be read or described.
  */
 public 
@@ -15682,6 +15683,7 @@ public func FfiConverterTypeLinkFound_lower(_ value: LinkFound) -> RustBuffer {
 /**
  * What a link target is: apps dispatch on this, never on the
  * URL string, and never hand a target to the OS.
+ */
 
 public enum LinkKind: Equatable, Hashable {
     
@@ -16047,8 +16049,6 @@ public func FfiConverterTypeLinkSource_lower(_ value: LinkSource) -> RustBuffer 
 
 
 
-/**
- */
 
 public enum MathFace: Equatable, Hashable {
     
@@ -21632,12 +21632,14 @@ public func workosAuthorizeUrl(state: String) -> String  {
     )
 })
 }
+/**
  * Colour `text` as `language` (a `FileContent.language`): one list of
  * spans per line, split on `\n`; text outside any span is plain code text.
  * Empty when there is nothing to colour — no language, no grammar, or a
  * source over 1 MiB — and a line past the end has none either.
  *
  * Parses the whole text: call it off the main thread, once per file.
+ */
 public func highlightCode(text: String, language: String?) -> [[CodeSpan]]  {
     return try!  FfiConverterSequenceSequenceTypeCodeSpan.lift(try! rustCall() {
         uniffiCallStatus in
@@ -21647,8 +21649,6 @@ public func highlightCode(text: String, language: String?) -> [[CodeSpan]]  {
     )
 })
 }
-/**
- */
 public func agentLoginRules(harness: String) -> AgentLoginRules  {
     return try!  FfiConverterTypeAgentLoginRules_lift(try! rustCall() {
         uniffiCallStatus in
@@ -21699,10 +21699,12 @@ public func layoutFixtureMarkdown() -> String  {
     )
 })
 }
+/**
  * Classify one link target that is not a transcript row's link — a visual
  * control's, or a navigation inside the preview webview — so the app
  * dispatches it exactly like a tapped Markdown link: by this
  * kind, never by the URL string.
+ */
 public func classifyLink(target: String) -> LinkKind  {
     return try!  FfiConverterTypeLinkKind_lift(try! rustCall() {
         uniffiCallStatus in
@@ -21711,8 +21713,6 @@ public func classifyLink(target: String) -> LinkKind  {
     )
 })
 }
-/**
- */
 public func mathFontData(index: UInt8) -> Data  {
     return try!  FfiConverterData.lift(try! rustCall() {
         uniffiCallStatus in
