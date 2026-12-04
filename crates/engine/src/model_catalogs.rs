@@ -66,15 +66,18 @@ fn save(path: &Path, context: &ModelContext, models: &[Model]) -> std::io::Resul
     }
     result
 }
-#[derive(Default)]
-struct PathGuard {
+struct PathCommitSlot {
+    committed: std::sync::Mutex<u64>,
+}
+
+struct PathEntry {
     in_flight: usize,
-    committed: u64,
+    slot: Arc<PathCommitSlot>,
 }
 
 struct CommitState {
     next_gen: u64,
-    paths: std::collections::HashMap<PathBuf, PathGuard>,
+    paths: std::collections::HashMap<PathBuf, PathEntry>,
 }
 
 fn commit_state() -> &'static std::sync::Mutex<CommitState> {
@@ -90,6 +93,7 @@ fn commit_state() -> &'static std::sync::Mutex<CommitState> {
 struct PathCommitGuard {
     path: PathBuf,
     generation: u64,
+    slot: Arc<PathCommitSlot>,
 }
 
 impl PathCommitGuard {
@@ -99,8 +103,19 @@ impl PathCommitGuard {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.next_gen = state.next_gen.wrapping_add(1).max(1);
         let generation = state.next_gen;
-        state.paths.entry(path.clone()).or_default().in_flight += 1;
-        Self { path, generation }
+        let entry = state.paths.entry(path.clone()).or_insert_with(|| PathEntry {
+            in_flight: 0,
+            slot: Arc::new(PathCommitSlot {
+                committed: std::sync::Mutex::new(0),
+            }),
+        });
+        entry.in_flight += 1;
+        let slot = entry.slot.clone();
+        Self {
+            path,
+            generation,
+            slot,
+        }
     }
 }
 
@@ -110,9 +125,9 @@ impl Drop for PathCommitGuard {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let remove = match state.paths.get_mut(&self.path) {
-            Some(guard) => {
-                guard.in_flight = guard.in_flight.saturating_sub(1);
-                guard.in_flight == 0
+            Some(entry) => {
+                entry.in_flight = entry.in_flight.saturating_sub(1);
+                entry.in_flight == 0
             }
             None => false,
         };
@@ -122,19 +137,16 @@ impl Drop for PathCommitGuard {
     }
 }
 
-fn commit_for_path(path: &Path, generation: u64, apply: impl FnOnce() -> bool) {
-    let mut state = commit_state()
+fn commit_with_slot(slot: &PathCommitSlot, generation: u64, apply: impl FnOnce() -> bool) {
+    let mut committed = slot
+        .committed
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(guard) = state.paths.get(path)
-        && guard.committed > generation
-    {
+    if *committed > generation {
         return;
     }
-    if apply()
-        && let Some(guard) = state.paths.get_mut(path)
-    {
-        guard.committed = generation;
+    if apply() {
+        *committed = generation;
     }
 }
 
@@ -246,6 +258,17 @@ async fn list_inner(
             .map_err(|error| {
                 HarnessError::Protocol(format!("model discovery task failed: {error}"))
             })?;
+            if harness
+                .resolve_model_context(Duration::from_millis(1500))
+                .await
+                .ok()
+                .flatten()
+                .is_some()
+            {
+                return Err(HarnessError::Protocol(
+                    "model discovery context changed; retry".into(),
+                ));
+            }
             let catalog = match result {
                 Ok(catalog) if !catalog.models.is_empty() => catalog,
                 Err(error) if !CatalogFailure::classify(&error).allows_stale() => {
@@ -341,8 +364,9 @@ async fn list_inner(
                 if retire || to_save.is_some() {
                     let commit_path = path.clone();
                     let commit_context = context.clone();
+                    let commit_slot = guard.slot.clone();
                     let _ = tokio::task::spawn_blocking(move || {
-                        commit_for_path(&commit_path, commit_gen, || {
+                        commit_with_slot(&commit_slot, commit_gen, || {
                             if retire {
                                 match std::fs::remove_file(&commit_path) {
                                     Ok(()) => true,
@@ -903,6 +927,21 @@ mod tests {
         probe.auth_fail.store(false, SeqCst);
 
         probe.delay.store(true, SeqCst);
+        let became_verifiable = async {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            probe.uncheckable.store(false, SeqCst);
+        };
+        let (recheck_err, _) =
+            tokio::join!(list(dir.path(), probe.clone(), false), became_verifiable);
+        assert!(
+            recheck_err
+                .unwrap_err()
+                .to_string()
+                .contains("context changed; retry"),
+            "when context becomes verifiable during uncached Claude discovery, return retryable context-change error"
+        );
+        probe.uncheckable.store(true, SeqCst);
+
         probe.started.store(false, SeqCst);
         let uncached_gate = Arc::new(tokio::sync::RwLock::new(()));
         let uncached_lease = Arc::new(uncached_gate.clone().read_owned().await);
@@ -1142,10 +1181,32 @@ mod tests {
 
         for idx in 0..80 {
             let other = dir.path().join(format!("other-{idx}.json"));
-            let guard = PathCommitGuard::enter(other.clone());
-            commit_for_path(&other, guard.generation, || true);
+            let guard = PathCommitGuard::enter(other);
+            commit_with_slot(&guard.slot, guard.generation, || true);
             drop(guard);
         }
+
+        let path_a = dir.path().join("slow-path-a.json");
+        let path_b = dir.path().join("fast-path-b.json");
+        let guard_a = PathCommitGuard::enter(path_a);
+        let slot_a = guard_a.slot.clone();
+        let gen_a = guard_a.generation;
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let slow_commit = std::thread::spawn(move || {
+            commit_with_slot(&slot_a, gen_a, || {
+                entered_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                true
+            });
+        });
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let guard_b = PathCommitGuard::enter(path_b);
+        commit_with_slot(&guard_b.slot, guard_b.generation, || true);
+        drop(guard_b);
+        release_tx.send(()).unwrap();
+        slow_commit.join().unwrap();
+        drop(guard_a);
 
         probe.release_post_check.notify_one();
         assert_eq!(refresh_a.await.unwrap().unwrap()[0].id, "static");

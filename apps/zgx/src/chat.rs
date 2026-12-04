@@ -1670,8 +1670,8 @@ impl Chats {
         )
         .await
         {
-            Some(list) => list,
-            None => {
+            FetchOutcome::Ok(list) => list,
+            FetchOutcome::Exhausted | FetchOutcome::Cancelled => {
                 if self.catalog_turn.get() == turn {
                     self.catalog_state.set(CatalogState::Looking);
                 }
@@ -1699,6 +1699,15 @@ impl Chats {
         *self.harnesses.borrow_mut() = harnesses;
         *self.preserved_inconclusive.borrow_mut() = preserved_ids.into_iter().collect();
         self.retain_harnesses(&keep_ids);
+        if let Some(wait_ms) = inconclusive_retry_ms {
+            self.schedule_harness_retry(
+                rpc.clone(),
+                turn,
+                HARNESS_RETRY_WAKES,
+                wait_ms,
+                std::time::Instant::now() + HARNESS_RETRY_BUDGET,
+            );
+        }
         let probe_ids: Vec<(String, u64)> = ids
             .into_iter()
             .filter_map(|id| self.catalog_probe_revision(&id).map(|rev| (id, rev)))
@@ -1707,15 +1716,6 @@ impl Chats {
         let failed = Rc::new(RefCell::new(Vec::<(String, u64)>::new()));
         if probe_ids.is_empty() {
             self.catalog_state.set(CatalogState::Ready);
-            if let Some(wait_ms) = inconclusive_retry_ms {
-                self.schedule_harness_retry(
-                    rpc,
-                    turn,
-                    HARNESS_RETRY_WAKES,
-                    wait_ms,
-                    std::time::Instant::now() + HARNESS_RETRY_BUDGET,
-                );
-            }
             self.publish_catalog();
             return;
         }
@@ -1751,15 +1751,6 @@ impl Chats {
                 if left.get() == 0 {
                     me.catalog_state.set(CatalogState::Ready);
                     let retry = std::mem::take(&mut *failed.borrow_mut());
-                    if let Some(wait_ms) = inconclusive_retry_ms {
-                        me.schedule_harness_retry(
-                            rpc.clone(),
-                            turn,
-                            HARNESS_RETRY_WAKES,
-                            wait_ms,
-                            std::time::Instant::now() + HARNESS_RETRY_BUDGET,
-                        );
-                    }
                     if !retry.is_empty() {
                         me.schedule_missing_retry(rpc, turn, retry);
                     }
@@ -1805,7 +1796,7 @@ impl Chats {
             return;
         }
         let mock = std::env::var("ZERON_ZGX_MOCK").is_ok_and(|v| v == "1");
-        let Some(list) = fetch_with_retry(
+        let list = match fetch_with_retry(
             || {
                 let rpc = rpc.clone();
                 async move {
@@ -1818,8 +1809,21 @@ impl Chats {
             MODEL_RETRIES,
         )
         .await
-        else {
-            return;
+        {
+            FetchOutcome::Ok(list) => list,
+            FetchOutcome::Exhausted => {
+                if self.catalog_turn.get() == turn && !rpc.is_closed() {
+                    self.schedule_harness_retry(
+                        rpc,
+                        turn,
+                        remaining,
+                        HARNESS_RETRY_FAILURE_DELAY_MS,
+                        deadline,
+                    );
+                }
+                return;
+            }
+            FetchOutcome::Cancelled => return,
         };
         if self.catalog_turn.get() != turn || rpc.is_closed() {
             return;
@@ -2439,7 +2443,7 @@ impl Chats {
         if !self.on_remote_generation(&device, turn, generation) {
             return;
         }
-        let Some(list) = fetch_with_retry(
+        let list = match fetch_with_retry(
             || {
                 let device = device.clone();
                 async move {
@@ -2456,8 +2460,22 @@ impl Chats {
             MODEL_RETRIES,
         )
         .await
-        else {
-            return;
+        {
+            FetchOutcome::Ok(list) => list,
+            FetchOutcome::Exhausted => {
+                if self.on_remote_generation(&device, turn, generation) {
+                    self.schedule_remote_harness_retry(
+                        device,
+                        turn,
+                        generation,
+                        remaining,
+                        HARNESS_RETRY_FAILURE_DELAY_MS,
+                        deadline,
+                    );
+                }
+                return;
+            }
+            FetchOutcome::Cancelled => return,
         };
         if !self.on_remote_generation(&device, turn, generation) {
             return;
@@ -2749,12 +2767,21 @@ pub(crate) fn harnesses_changed(device: Option<&str>) {
     CHATS.with(|c| c.clone().harnesses_changed(device));
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum FetchOutcome<T> {
+    Ok(T),
+    Exhausted,
+    Cancelled,
+}
+
+const HARNESS_RETRY_FAILURE_DELAY_MS: u64 = 16_000;
+
 async fn fetch_with_retry<F, Fut, S, SFut>(
     mut fetch: F,
     current: impl Fn() -> bool,
     mut sleep: S,
     retries: usize,
-) -> Option<Json>
+) -> FetchOutcome<Json>
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = Result<Json, String>>,
@@ -2763,23 +2790,26 @@ where
 {
     let mut tries = 0;
     loop {
+        if !current() {
+            return FetchOutcome::Cancelled;
+        }
         let reply = fetch().await;
         if !current() {
-            return None;
+            return FetchOutcome::Cancelled;
         }
         match reply {
-            Ok(value) => return Some(value),
+            Ok(value) => return FetchOutcome::Ok(value),
             Err(error) => {
                 eprintln!("zeron-zgx: chat: the agents didn't list: {error}");
                 if tries == retries {
-                    return None;
+                    return FetchOutcome::Exhausted;
                 }
             }
         }
         sleep(RETRY_AFTER[tries.min(RETRY_AFTER.len() - 1)]).await;
         tries += 1;
         if !current() {
-            return None;
+            return FetchOutcome::Cancelled;
         }
     }
 }
@@ -8626,6 +8656,39 @@ mod tests {
         chats.remote_turn.set(4);
         chats.invalidate_remote("laptop");
         assert!(!chats.on_remote_generation("laptop", 4, laptop_gen));
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let exhausted = rt.block_on(fetch_with_retry(
+            || async { Err("temporary forwarding error".to_owned()) },
+            || true,
+            |_| async {},
+            2,
+        ));
+        assert_eq!(
+            exhausted,
+            FetchOutcome::Exhausted,
+            "exhausted RPC retries while still current must be distinguishable from cancellation"
+        );
+        let attempts = std::cell::Cell::new(0usize);
+        let cancelled = rt.block_on(fetch_with_retry(
+            || {
+                attempts.set(attempts.get() + 1);
+                async { Err("temporary forwarding error".to_owned()) }
+            },
+            || attempts.get() < 1,
+            |_| async {},
+            2,
+        ));
+        assert_eq!(cancelled, FetchOutcome::Cancelled);
+        let ok = rt.block_on(fetch_with_retry(
+            || async { Ok(json!([])) },
+            || true,
+            |_| async {},
+            1,
+        ));
+        assert_eq!(ok, FetchOutcome::Ok(json!([])));
     }
 
     #[test]
