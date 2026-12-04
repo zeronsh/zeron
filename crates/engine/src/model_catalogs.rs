@@ -66,11 +66,15 @@ fn save(path: &Path, context: &ModelContext, models: &[Model]) -> std::io::Resul
     }
     result
 }
-const MAX_COMMIT_GUARDS: usize = 64;
+#[derive(Default)]
+struct PathGuard {
+    in_flight: usize,
+    committed: u64,
+}
 
 struct CommitState {
     next_gen: u64,
-    paths: std::collections::VecDeque<(PathBuf, u64)>,
+    paths: std::collections::HashMap<PathBuf, PathGuard>,
 }
 
 fn commit_state() -> &'static std::sync::Mutex<CommitState> {
@@ -78,34 +82,59 @@ fn commit_state() -> &'static std::sync::Mutex<CommitState> {
     STATE.get_or_init(|| {
         std::sync::Mutex::new(CommitState {
             next_gen: 0,
-            paths: std::collections::VecDeque::new(),
+            paths: std::collections::HashMap::new(),
         })
     })
 }
 
-fn next_commit_generation() -> u64 {
-    let mut state = commit_state()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    state.next_gen = state.next_gen.wrapping_add(1).max(1);
-    state.next_gen
+struct PathCommitGuard {
+    path: PathBuf,
+    generation: u64,
+}
+
+impl PathCommitGuard {
+    fn enter(path: PathBuf) -> Self {
+        let mut state = commit_state()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.next_gen = state.next_gen.wrapping_add(1).max(1);
+        let generation = state.next_gen;
+        state.paths.entry(path.clone()).or_default().in_flight += 1;
+        Self { path, generation }
+    }
+}
+
+impl Drop for PathCommitGuard {
+    fn drop(&mut self) {
+        let mut state = commit_state()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let remove = match state.paths.get_mut(&self.path) {
+            Some(guard) => {
+                guard.in_flight = guard.in_flight.saturating_sub(1);
+                guard.in_flight == 0
+            }
+            None => false,
+        };
+        if remove {
+            state.paths.remove(&self.path);
+        }
+    }
 }
 
 fn commit_for_path(path: &Path, generation: u64, apply: impl FnOnce() -> bool) {
     let mut state = commit_state()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some((_, committed)) = state.paths.iter().find(|(p, _)| p == path)
-        && *committed > generation
+    if let Some(guard) = state.paths.get(path)
+        && guard.committed > generation
     {
         return;
     }
-    if apply() {
-        state.paths.retain(|(p, _)| p != path);
-        if state.paths.len() >= MAX_COMMIT_GUARDS {
-            state.paths.pop_front();
-        }
-        state.paths.push_back((path.to_path_buf(), generation));
+    if apply()
+        && let Some(guard) = state.paths.get_mut(path)
+    {
+        guard.committed = generation;
     }
 }
 
@@ -275,13 +304,16 @@ async fn list_inner(
     }
     let path = location(root, harness.as_ref(), &context);
     let disk = context.cacheable.then(|| read(&path, &context)).flatten();
-    let commit_gen = next_commit_generation();
+    let commit_guard = context
+        .cacheable
+        .then(|| PathCommitGuard::enter(path.clone()));
     let mut refresh = tokio::spawn({
         let harness = harness.clone();
         let context = context.clone();
         let path = path.clone();
         async move {
             let _lease = lease;
+            let commit_guard = commit_guard;
             let result = harness
                 .model_catalog_with_context(force, Some(&context))
                 .await;
@@ -290,7 +322,8 @@ async fn list_inner(
                 ContextCheck::Changed => return RefreshOutcome::ContextChanged,
                 ContextCheck::Uncheckable => return RefreshOutcome::Uncheckable,
             }
-            if context.cacheable {
+            if let Some(ref guard) = commit_guard {
+                let commit_gen = guard.generation;
                 let retire = match &result {
                     Err(error) => {
                         let code = CatalogFailure::classify(error);
@@ -306,12 +339,12 @@ async fn list_inner(
                     _ => None,
                 };
                 if retire || to_save.is_some() {
-                    let path = path.clone();
-                    let context = context.clone();
+                    let commit_path = path.clone();
+                    let commit_context = context.clone();
                     let _ = tokio::task::spawn_blocking(move || {
-                        commit_for_path(&path, commit_gen, || {
+                        commit_for_path(&commit_path, commit_gen, || {
                             if retire {
-                                match std::fs::remove_file(&path) {
+                                match std::fs::remove_file(&commit_path) {
                                     Ok(()) => true,
                                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                                         true
@@ -322,10 +355,10 @@ async fn list_inner(
                                     }
                                 }
                             } else if let Some((is_live, models)) = to_save {
-                                if !is_live && read(&path, &context).is_some() {
+                                if !is_live && read(&commit_path, &commit_context).is_some() {
                                     return false;
                                 }
-                                match save(&path, &context, &models) {
+                                match save(&commit_path, &commit_context, &models) {
                                     Ok(()) => true,
                                     Err(error) => {
                                         tracing::warn!(%error, "Could not persist model catalog");
@@ -338,6 +371,13 @@ async fn list_inner(
                         });
                     })
                     .await;
+                    match check_context(harness.as_ref(), &context, Duration::from_millis(1500))
+                        .await
+                    {
+                        ContextCheck::Unchanged => {}
+                        ContextCheck::Changed => return RefreshOutcome::ContextChanged,
+                        ContextCheck::Uncheckable => return RefreshOutcome::Uncheckable,
+                    }
                 }
             }
             RefreshOutcome::Done(result)
@@ -1100,12 +1140,84 @@ mod tests {
         assert_eq!(list(dir.path(), probe.clone(), true).await.unwrap(), models());
         assert_eq!(read(&path, &ctx), Some(models()));
 
+        for idx in 0..80 {
+            let other = dir.path().join(format!("other-{idx}.json"));
+            let guard = PathCommitGuard::enter(other.clone());
+            commit_for_path(&other, guard.generation, || true);
+            drop(guard);
+        }
+
         probe.release_post_check.notify_one();
         assert_eq!(refresh_a.await.unwrap().unwrap()[0].id, "static");
         assert_eq!(
             read(&path, &ctx),
             Some(models()),
-            "an older AuthRequired refresh resuming after a newer save must not delete the newer disk catalog"
+            "an older AuthRequired refresh resuming after churn and a newer save must not delete the newer disk catalog"
+        );
+        assert!(
+            !commit_state()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .paths
+                .contains_key(&path),
+            "path commit guard must be discarded once no in-flight refreshes remain for that path"
+        );
+    }
+
+    #[tokio::test]
+    async fn context_change_during_disk_commit_returns_retryable_error() {
+        struct PostCommitSwitchProbe {
+            reads: std::sync::atomic::AtomicUsize,
+        }
+        #[async_trait::async_trait]
+        impl Harness for PostCommitSwitchProbe {
+            fn id(&self) -> zeron_proto::HarnessId {
+                zeron_proto::HarnessId::ClaudeCode
+            }
+            fn display_name(&self) -> &str {
+                "Claude"
+            }
+            fn supports_steering(&self) -> bool {
+                false
+            }
+            fn steering_mode(&self) -> zeron_proto::SteeringMode {
+                zeron_proto::SteeringMode::TurnBoundary
+            }
+            fn reasoning_levels(&self) -> &[zeron_proto::ReasoningLevel] {
+                &[]
+            }
+            fn model_context(&self) -> Result<Option<ModelContext>, HarnessError> {
+                let n = self.reads.fetch_add(1, SeqCst);
+                let hash = if n >= 2 { "account-b" } else { "account-a" };
+                Ok(Some(context(hash)))
+            }
+            async fn models(&self) -> Result<Vec<Model>, HarnessError> {
+                Ok(models())
+            }
+            async fn model_catalog(&self, _force: bool) -> Result<ModelCatalog, HarnessError> {
+                Ok(ModelCatalog {
+                    models: models(),
+                    source: "live",
+                })
+            }
+            async fn run(
+                &self,
+                _: zeron_proto::RunRequest,
+                _: zeron_harness::RunControls,
+            ) -> Result<
+                futures::stream::BoxStream<'static, Result<zeron_proto::AgentEvent, HarnessError>>,
+                HarnessError,
+            > {
+                unreachable!()
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let probe = Arc::new(PostCommitSwitchProbe { reads: 0.into() });
+        let err = list(dir.path(), probe, true).await.unwrap_err();
+        assert!(
+            err.to_string().contains("context changed; retry"),
+            "login switch during blocking disk commit must return context-change retry instead of old account's models: {err}"
         );
     }
 }

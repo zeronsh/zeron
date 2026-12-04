@@ -41,6 +41,10 @@ pub(crate) fn context_opt_with_budget(
     let claude_root = claude_env_dir
         .clone()
         .unwrap_or_else(|| home.join(".claude"));
+    let claude_config_file = claude_env_dir
+        .as_ref()
+        .map(|dir| dir.join(".claude.json"))
+        .unwrap_or_else(|| home.join(".claude.json"));
     let files = match id {
         HarnessId::Codex => vec![root("CODEX_HOME", home.join(".codex")).join("auth.json")],
         HarnessId::ClaudeCode => vec![claude_root.join("settings.json")],
@@ -138,6 +142,7 @@ pub(crate) fn context_opt_with_budget(
         match hash_claude_auth(
             &mut hash,
             &claude_root,
+            &claude_config_file,
             read_claude_keychain(claude_env_dir.as_deref(), keychain_budget),
         )? {
             ClaudeAuthHash::Cacheable => {}
@@ -826,12 +831,46 @@ enum ClaudeAuthHash {
     Uncheckable,
 }
 
+enum ClaudeConfigOrg {
+    Known(Option<String>),
+    Unreadable,
+}
+
+fn read_claude_config_org(config_file: &Path) -> ClaudeConfigOrg {
+    match crate::bounded_file::read(config_file, MAX_HASHED_FILE) {
+        Ok(bytes) => {
+            let Ok(doc) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+                return ClaudeConfigOrg::Unreadable;
+            };
+            let org = doc
+                .get("oauthAccount")
+                .and_then(|v| v.as_object())
+                .and_then(|oa| {
+                    non_empty_str(
+                        oa,
+                        &["organizationUuid", "organization_uuid", "org_uuid", "orgUuid"],
+                    )
+                })
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty());
+            ClaudeConfigOrg::Known(org)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => ClaudeConfigOrg::Known(None),
+        Err(_) => ClaudeConfigOrg::Unreadable,
+    }
+}
+
 fn hash_claude_auth(
     hash: &mut Sha256,
     claude_root: &Path,
+    claude_config_file: &Path,
     keychain: KeychainRead,
 ) -> Result<ClaudeAuthHash, HarnessError> {
     field(hash, b"claude-active-auth");
+    let cfg_org = match read_claude_config_org(claude_config_file) {
+        ClaudeConfigOrg::Known(org) => org,
+        ClaudeConfigOrg::Unreadable => return Ok(ClaudeAuthHash::Uncheckable),
+    };
     let (store_tag, raw_bytes) = match keychain {
         KeychainRead::Present(bytes) => (b"keychain".as_slice(), Some(bytes)),
         KeychainRead::Unverified => return Ok(ClaudeAuthHash::Uncheckable),
@@ -868,7 +907,8 @@ fn hash_claude_auth(
                 oauth,
                 &["organizationUuid", "organization_uuid", "org_uuid", "orgUuid"],
             )
-            .map(str::to_owned);
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
             let embedded_email =
                 non_empty_str(oauth, &["emailAddress", "email"]).map(str::to_owned);
             let identity = if embedded_account.is_some() || embedded_email.is_some() {
@@ -884,13 +924,20 @@ fn hash_claude_auth(
             let Some((account, org, email)) = identity else {
                 hash.update([3]);
                 field(hash, store_tag);
+                field(hash, cfg_org.as_deref().unwrap_or_default().as_bytes());
                 field(hash, &bytes);
                 return Ok(ClaudeAuthHash::UncacheableSample);
             };
+            if let (Some(cred_org), Some(active_org)) = (org.as_deref(), cfg_org.as_deref())
+                && cred_org != active_org
+            {
+                return Ok(ClaudeAuthHash::Uncheckable);
+            }
             hash.update([2]);
             field(hash, store_tag);
             field(hash, account.as_deref().unwrap_or_default().as_bytes());
             field(hash, org.as_deref().unwrap_or_default().as_bytes());
+            field(hash, cfg_org.as_deref().unwrap_or_default().as_bytes());
             field(hash, email.as_deref().unwrap_or_default().as_bytes());
             field(
                 hash,
@@ -1024,9 +1071,10 @@ mod tests {
     #[test]
     fn claude_auth_handles_token_rotation_unverified_bypass_and_keychain_switches() {
         let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join(".claude.json");
         let hash_for = |keychain: KeychainRead| -> Option<(String, bool)> {
             let mut hash = Sha256::new();
-            match hash_claude_auth(&mut hash, dir.path(), keychain).unwrap() {
+            match hash_claude_auth(&mut hash, dir.path(), &config_path, keychain).unwrap() {
                 ClaudeAuthHash::Cacheable => Some((format!("{:x}", hash.finalize()), true)),
                 ClaudeAuthHash::UncacheableSample => Some((format!("{:x}", hash.finalize()), false)),
                 ClaudeAuthHash::Uncheckable => None,
@@ -1197,6 +1245,54 @@ mod tests {
             Some((zeron_h1.clone(), true)),
             "plan change must invalidate catalog hash"
         );
+
+        let account_only_creds = serde_json::json!({
+            "claudeAiOauth": {
+                "accessToken": "mc-same-acct-at-1",
+                "refreshToken": "mc-same-acct-rt-1",
+                "expiresAt": 5000,
+                "scopes": ["user:inference"],
+                "subscriptionType": "max",
+                "accountUuid": "same-account-uuid"
+            }
+        });
+        std::fs::write(&creds_path, account_only_creds.to_string()).unwrap();
+        std::fs::write(
+            &config_path,
+            r#"{"oauthAccount":{"accountUuid":"same-account-uuid","organizationUuid":" org-alpha "}}"#,
+        )
+        .unwrap();
+        let (org_alpha_h, org_alpha_cacheable) =
+            hash_for(KeychainRead::Absent).expect("account-only creds with org-alpha hashes");
+        assert!(org_alpha_cacheable);
+        std::fs::write(
+            &config_path,
+            r#"{"oauthAccount":{"accountUuid":"same-account-uuid","organizationUuid":"org-beta"}}"#,
+        )
+        .unwrap();
+        let (org_beta_h, org_beta_cacheable) =
+            hash_for(KeychainRead::Absent).expect("account-only creds with org-beta hashes");
+        assert!(org_beta_cacheable);
+        assert_ne!(
+            org_alpha_h, org_beta_h,
+            "switching oauthAccount organization under the same accountUuid must invalidate the catalog key"
+        );
+        std::fs::write(&creds_path, zeron_authored_1.to_string()).unwrap();
+        assert_eq!(
+            hash_for(KeychainRead::Absent),
+            None,
+            "mismatch between credential organizationUuid and config organizationUuid must be uncheckable"
+        );
+        std::fs::write(
+            &creds_path,
+            r#"{"claudeAiOauth":{"accessToken":"mc-opaque-cfg-only-at","refreshToken":"mc-opaque-cfg-only-rt","expiresAt":1000}}"#,
+        )
+        .unwrap();
+        assert!(
+            !hash_for(KeychainRead::Absent).unwrap().1,
+            "config organizationUuid alone must never make an opaque credential cacheable"
+        );
+        std::fs::remove_file(&config_path).unwrap();
 
         let kc_acct_a = serde_json::json!({
             "claudeAiOauth": {

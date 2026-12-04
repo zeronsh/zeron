@@ -901,10 +901,13 @@ impl Agents {
         }
     }
 
-    fn take_accounts(&self, snapshot: &Json) {
-        let key = self.target.borrow().clone().unwrap_or_default();
+    fn take_accounts_for(&self, key: String, snapshot: &Json) {
         self.invalidate_device_loads(&key);
-        self.apply_accounts_snapshot(key, snapshot);
+        if self.target.borrow().as_deref().unwrap_or_default() == key {
+            self.apply_accounts_snapshot(key, snapshot);
+        } else {
+            self.keep_device(key, snapshot);
+        }
     }
 
     fn apply_accounts_snapshot(&self, key: String, snapshot: &Json) {
@@ -1255,12 +1258,7 @@ impl Agents {
             Ok(snapshot) => {
                 if snapshot["accounts"].as_array().is_some() {
                     guard.clear();
-                    self.invalidate_device_loads(&key);
-                    if self.target.borrow().as_deref().unwrap_or_default() == key {
-                        self.take_accounts(&snapshot);
-                    } else {
-                        self.keep_device(key.clone(), &snapshot);
-                    }
+                    self.take_accounts_for(key, &snapshot);
                 } else {
                     drop(guard);
                 }
@@ -1314,12 +1312,13 @@ impl Agents {
             _ => return Err("cancelled"),
         };
         let params = addressed_to(device.as_deref(), json!({ "loginId": login_id, "code": code.trim() }));
+        let key = device.unwrap_or_default();
         match engine::get().call("CompleteAgentLogin", params).await {
             Ok(snapshot) => {
                 if self.login_generation(&id) != generation {
                     return Err("cancelled");
                 }
-                self.take_accounts(&snapshot);
+                self.take_accounts_for(key, &snapshot);
                 self.settle(&id, generation, false);
                 self.load_accounts(true).await;
                 Ok(Value::Nil)
@@ -1555,7 +1554,7 @@ impl Agents {
         let params = json!({ "harness": id, "provider": provider, "key": key, "name": name });
         match engine::get().call("AddAgentApiKey", params).await {
             Ok(snapshot) => {
-                self.take_accounts(&snapshot);
+                self.take_accounts_for(String::new(), &snapshot);
                 Ok(Value::Nil)
             }
             Err(error) if engine::outcome(&error) == "offline" => Err("offline".into()),
@@ -1575,10 +1574,12 @@ impl Agents {
     }
 
     async fn rename(&self, id: String, account: String, name: String) -> Result<Value, String> {
-        let params = self.addressed(json!({ "harness": id, "accountId": account, "name": name }));
+        let key = self.target.borrow().clone().unwrap_or_default();
+        let target = (!key.is_empty()).then_some(key.as_str());
+        let params = addressed_to(target, json!({ "harness": id, "accountId": account, "name": name }));
         match engine::get().call("RenameAgentAccount", params).await {
             Ok(snapshot) => {
-                self.take_accounts(&snapshot);
+                self.take_accounts_for(key, &snapshot);
                 Ok(Value::Nil)
             }
             Err(error) if engine::outcome(&error) == "offline" => Err("offline".into()),
@@ -1593,12 +1594,7 @@ impl Agents {
         let params = addressed_to(target, json!({ "harness": id, "accountId": account }));
         match engine::get().call(method, params).await {
             Ok(snapshot) => {
-                self.invalidate_device_loads(&key);
-                if self.target.borrow().as_deref().unwrap_or_default() == key {
-                    self.take_accounts(&snapshot);
-                } else {
-                    self.keep_device(key, &snapshot);
-                }
+                self.take_accounts_for(key, &snapshot);
                 Ok(Value::Nil)
             }
             Err(error) => {
@@ -2560,6 +2556,34 @@ mod tests {
             vec![json!({ "id": "claude-code" })],
         ));
         assert_eq!(agents.harnesses.borrow()[0]["id"], "claude-code");
+
+        *agents.target.borrow_mut() = Some("device-b".into());
+        let device_a_load = agents.start_device_load("device-a");
+        let device_b_load = agents.start_device_load("device-b");
+        let device_a_renamed = json!({
+            "accounts": [{ "harness": "claude-code", "id": "renamed-on-a", "active": true }]
+        });
+        let device_b_fresh = json!({
+            "accounts": [{ "harness": "claude-code", "id": "fresh-on-b", "active": true }]
+        });
+        agents.take_accounts_for("device-a".into(), &device_a_renamed);
+        assert!(
+            !agents.is_current_device_load("device-a", device_a_load),
+            "mutation reply for device A must invalidate device A's older load"
+        );
+        assert!(
+            agents.is_current_device_load("device-b", device_b_load),
+            "mutation reply for device A arriving after switching to device B must not invalidate device B's load"
+        );
+        assert_eq!(
+            agents.device_accounts.borrow()["device-a"].accounts[0]["id"],
+            "renamed-on-a"
+        );
+        assert!(
+            agents.keep_device_if_current("device-b".into(), device_b_load, &device_b_fresh),
+            "device B's in-flight load must still apply cleanly"
+        );
+        assert_eq!(agents.accounts.borrow()["claude-code"][0]["id"], "fresh-on-b");
     }
 
     #[test]
