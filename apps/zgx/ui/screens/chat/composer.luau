@@ -28,6 +28,7 @@ local Appshots = require("@app/screens/chat/appshots")
 local Carried = require("@app/screens/chat/carried")
 local ComposerAtoms = require("@ds/composer_atoms")
 local Completions = require("@app/screens/chat/completions")
+local TrayMemory = require("@app/screens/chat/tray_memory")
 
 local DOCK: SpringOptions = { stiffness = 730, damping = 54 }
 local Dock = require("@app/screens/chat/dock")
@@ -95,7 +96,8 @@ local function same_pick(a: { [string]: any }?, b: { [string]: any }?): boolean
 	end
 	return true
 end
-local TRAY = ui.state("chat_tray", nil :: ("todos" | "tasks" | "queue")?)
+local TRAY = ui.state("chat_tray", nil :: string?)
+local TRAY_LAST = ui.state("chat_tray_last", nil :: string?)
 
 local function Composer(): Node
 	local session_id = ui.computed(function(): string?
@@ -478,6 +480,16 @@ local function Composer(): Node
 		end,
 	}
 	local ask, queue = asks.ask, asks.queue
+	TrayMemory.bind {
+		chat = function(): string?
+			return session_id:get()
+		end,
+		open = TRAY,
+		last = TRAY_LAST,
+		archived = function(): { { id: string } }
+			return sessions.archived:get()
+		end,
+	}
 	local tasks = ui.computed(function(): { any }
 		local out: { any } = {}
 		local shown = store.session:get()
@@ -1066,6 +1078,10 @@ local function Composer(): Node
 			open_model = shared.open_model,
 			model_open = model_open,
 			tray = TRAY,
+			tray_last = TRAY_LAST,
+			tray_scope = function(): string?
+				return session_id:get()
+			end,
 			aside = function(): number?
 				return shared.pill_width_of("jump", shared.at_foot:get()):get()
 			end,
