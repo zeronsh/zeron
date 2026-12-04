@@ -1200,8 +1200,6 @@ fn refs_value(found: &Json) -> Value {
 
 impl Chats {
     fn connected(self: &Rc<Self>, rpc: &Rpc) {
-        let me = self.clone();
-        engine::get().spawn(async move { me.look_ahead().await });
         let mut listening = Vec::new();
         let weak = Rc::downgrade(self);
         listening.push(engine::lists::listen(rpc, "WatchSessions", move |frame| {
@@ -1264,6 +1262,8 @@ impl Chats {
         let turn = self.advance_catalog_turn();
         self.catalog_state.set(CatalogState::Looking);
         self.ask_looks.borrow_mut().clear();
+        let prefetch = self.clone();
+        engine::get().spawn(async move { prefetch.look_ahead(conn_turn).await });
         let me = self.clone();
         let rpc = rpc.clone();
         engine::get().spawn(async move {
@@ -2027,8 +2027,8 @@ impl Chats {
         self.known_remotes.borrow_mut().remove(&key);
     }
 
-    fn store_known_remote(&self, remote: Remote, generation: u64) -> bool {
-        if self.remote_generation(&remote.device) != generation {
+    fn store_known_remote(&self, remote: Remote, generation: u64, conn_turn: u64) -> bool {
+        if self.connect_turn.get() != conn_turn || self.remote_generation(&remote.device) != generation {
             return false;
         }
         keep_known(&mut self.known_remotes.borrow_mut(), remote);
@@ -2588,19 +2588,28 @@ impl Chats {
         }
     }
 
-    async fn look_ahead(self: &Rc<Self>) {
+    async fn look_ahead(self: &Rc<Self>, conn_turn: u64) {
         zgx::timer::sleep(LOOK_AHEAD_AFTER).await;
+        if self.connect_turn.get() != conn_turn {
+            return;
+        }
         let cloud = crate::sessions::uses_cloud().then(|| CLOUD.to_owned());
         if cloud.is_some() {
             crate::agents::look_ahead_device(CLOUD);
         }
         for device in cloud.into_iter().chain(crate::sessions::other_devices_online()) {
+            if self.connect_turn.get() != conn_turn {
+                return;
+            }
             if self.known_remotes.borrow().get(known_key(&device)).is_some_and(|r| r.ready) {
                 continue;
             }
             let generation = self.remote_generation(&device);
             let params = json!({ "targetDeviceId": device, "includeRegistry": true });
             let Ok(list) = engine::get().call("ListHarnesses", params).await else { continue };
+            if self.connect_turn.get() != conn_turn {
+                return;
+            }
             if self.remote_generation(&device) != generation {
                 continue;
             }
@@ -2622,20 +2631,32 @@ impl Chats {
                 let params = json!({ "harness": id, "targetDeviceId": device });
                 match engine::get().call("ListModels", params).await {
                     Ok(list) => {
+                        if self.connect_turn.get() != conn_turn {
+                            return;
+                        }
                         if self.remote_generation(&device) != generation {
                             stale = true;
                             break;
                         }
                         models.insert(id.to_owned(), list.as_array().cloned().unwrap_or_default());
                     }
-                    Err(_) => whole = false,
+                    Err(_) => {
+                        if self.connect_turn.get() != conn_turn {
+                            return;
+                        }
+                        whole = false;
+                    }
                 }
             }
-            if stale {
+            if stale || self.connect_turn.get() != conn_turn {
                 continue;
             }
             crate::agents::remember_icons(&harnesses);
-            self.store_known_remote(Remote { device, harnesses, models, ready: whole }, generation);
+            self.store_known_remote(
+                Remote { device, harnesses, models, ready: whole },
+                generation,
+                conn_turn,
+            );
         }
     }
 
@@ -8243,6 +8264,7 @@ mod tests {
         assert_eq!(chats.connect_turn.get(), conn_before);
 
         let generation = chats.remote_generation("laptop");
+        let prefetch_conn = chats.connect_turn.get();
         chats.invalidate_remote("laptop");
         assert!(!chats.store_known_remote(
             Remote {
@@ -8252,6 +8274,7 @@ mod tests {
                 ready: true,
             },
             generation,
+            prefetch_conn,
         ));
         assert!(!chats.known_remotes.borrow().contains_key("laptop"));
         let fresh_generation = chats.remote_generation("laptop");
@@ -8263,11 +8286,29 @@ mod tests {
                 ready: true,
             },
             fresh_generation,
+            prefetch_conn,
         ));
         assert_eq!(
             chats.known_remotes.borrow()["laptop"].harnesses[0]["id"],
             "claude-code"
         );
+        let pre_reconnect_conn = chats.connect_turn.get();
+        let desktop_gen = chats.remote_generation("desktop");
+        chats.advance_connect_turn();
+        assert!(
+            !chats.store_known_remote(
+                Remote {
+                    device: "desktop".into(),
+                    harnesses: vec![json!({ "id": "codex" })],
+                    models: HashMap::new(),
+                    ready: true,
+                },
+                desktop_gen,
+                pre_reconnect_conn,
+            ),
+            "reconnect must reject pre-reconnect remote prefetch results even when device generation did not change"
+        );
+        assert!(!chats.known_remotes.borrow().contains_key("desktop"));
 
         let recovery_rev = chats.catalog_probe_revision("claude-code").unwrap();
         let fresh_rev = chats.advance_account_refresh_revision("claude-code");

@@ -66,6 +66,49 @@ fn save(path: &Path, context: &ModelContext, models: &[Model]) -> std::io::Resul
     }
     result
 }
+const MAX_COMMIT_GUARDS: usize = 64;
+
+struct CommitState {
+    next_gen: u64,
+    paths: std::collections::VecDeque<(PathBuf, u64)>,
+}
+
+fn commit_state() -> &'static std::sync::Mutex<CommitState> {
+    static STATE: std::sync::OnceLock<std::sync::Mutex<CommitState>> = std::sync::OnceLock::new();
+    STATE.get_or_init(|| {
+        std::sync::Mutex::new(CommitState {
+            next_gen: 0,
+            paths: std::collections::VecDeque::new(),
+        })
+    })
+}
+
+fn next_commit_generation() -> u64 {
+    let mut state = commit_state()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    state.next_gen = state.next_gen.wrapping_add(1).max(1);
+    state.next_gen
+}
+
+fn commit_for_path(path: &Path, generation: u64, apply: impl FnOnce() -> bool) {
+    let mut state = commit_state()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((_, committed)) = state.paths.iter().find(|(p, _)| p == path)
+        && *committed > generation
+    {
+        return;
+    }
+    if apply() {
+        state.paths.retain(|(p, _)| p != path);
+        if state.paths.len() >= MAX_COMMIT_GUARDS {
+            state.paths.pop_front();
+        }
+        state.paths.push_back((path.to_path_buf(), generation));
+    }
+}
+
 enum ContextCheck {
     Unchanged,
     Changed,
@@ -232,6 +275,7 @@ async fn list_inner(
     }
     let path = location(root, harness.as_ref(), &context);
     let disk = context.cacheable.then(|| read(&path, &context)).flatten();
+    let commit_gen = next_commit_generation();
     let mut refresh = tokio::spawn({
         let harness = harness.clone();
         let context = context.clone();
@@ -247,23 +291,53 @@ async fn list_inner(
                 ContextCheck::Uncheckable => return RefreshOutcome::Uncheckable,
             }
             if context.cacheable {
-                if let Err(error) = &result {
-                    let code = CatalogFailure::classify(error);
-                    tracing::warn!(%code, %error, "Model discovery failed");
-                    if !code.allows_stale() {
-                        if let Err(error) = std::fs::remove_file(&path)
-                            && error.kind() != std::io::ErrorKind::NotFound
-                        {
-                            tracing::warn!(%error, "Could not retire model catalog");
-                        }
+                let retire = match &result {
+                    Err(error) => {
+                        let code = CatalogFailure::classify(error);
+                        tracing::warn!(%code, %error, "Model discovery failed");
+                        !code.allows_stale()
                     }
-                }
-                if let Ok(catalog) = &result
-                    && (catalog.source == "live"
-                        || (catalog.source == "cache" && read(&path, &context).is_none()))
-                    && let Err(error) = save(&path, &context, &catalog.models)
-                {
-                    tracing::warn!(%error, "Could not persist model catalog");
+                    Ok(_) => false,
+                };
+                let to_save = match &result {
+                    Ok(catalog) if catalog.source == "live" || catalog.source == "cache" => {
+                        Some((catalog.source == "live", catalog.models.clone()))
+                    }
+                    _ => None,
+                };
+                if retire || to_save.is_some() {
+                    let path = path.clone();
+                    let context = context.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        commit_for_path(&path, commit_gen, || {
+                            if retire {
+                                match std::fs::remove_file(&path) {
+                                    Ok(()) => true,
+                                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                                        true
+                                    }
+                                    Err(error) => {
+                                        tracing::warn!(%error, "Could not retire model catalog");
+                                        false
+                                    }
+                                }
+                            } else if let Some((is_live, models)) = to_save {
+                                if !is_live && read(&path, &context).is_some() {
+                                    return false;
+                                }
+                                match save(&path, &context, &models) {
+                                    Ok(()) => true,
+                                    Err(error) => {
+                                        tracing::warn!(%error, "Could not persist model catalog");
+                                        false
+                                    }
+                                }
+                            } else {
+                                false
+                            }
+                        });
+                    })
+                    .await;
                 }
             }
             RefreshOutcome::Done(result)
@@ -937,5 +1011,101 @@ mod tests {
             "when AuthRequired refresh completes during the short context check, honor it instead of returning retired disk"
         );
         assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn older_auth_failure_never_deletes_newer_saved_catalog() {
+        struct OrderedCommitProbe {
+            probes: std::sync::atomic::AtomicUsize,
+            paused_post_check: tokio::sync::Notify,
+            release_post_check: tokio::sync::Notify,
+            pause_next_context: std::sync::atomic::AtomicBool,
+        }
+        #[async_trait::async_trait]
+        impl Harness for OrderedCommitProbe {
+            fn id(&self) -> zeron_proto::HarnessId {
+                zeron_proto::HarnessId::ClaudeCode
+            }
+            fn display_name(&self) -> &str {
+                "Claude"
+            }
+            fn supports_steering(&self) -> bool {
+                false
+            }
+            fn steering_mode(&self) -> zeron_proto::SteeringMode {
+                zeron_proto::SteeringMode::TurnBoundary
+            }
+            fn reasoning_levels(&self) -> &[zeron_proto::ReasoningLevel] {
+                &[]
+            }
+            fn model_context(&self) -> Result<Option<ModelContext>, HarnessError> {
+                Ok(Some(context("ordered-claude")))
+            }
+            async fn resolve_model_context(
+                &self,
+                _budget: Duration,
+            ) -> Result<Option<ModelContext>, HarnessError> {
+                if self.pause_next_context.swap(false, SeqCst) {
+                    self.paused_post_check.notify_one();
+                    self.release_post_check.notified().await;
+                }
+                self.model_context()
+            }
+            fn fallback_models(&self) -> Vec<Model> {
+                let mut rows = models();
+                rows[0].id = "static".into();
+                rows
+            }
+            async fn models(&self) -> Result<Vec<Model>, HarnessError> {
+                Ok(models())
+            }
+            async fn model_catalog(&self, _force: bool) -> Result<ModelCatalog, HarnessError> {
+                let call = self.probes.fetch_add(1, SeqCst);
+                if call == 0 {
+                    self.pause_next_context.store(true, SeqCst);
+                    return Err(HarnessError::Protocol("authentication required".into()));
+                }
+                Ok(ModelCatalog {
+                    models: models(),
+                    source: "live",
+                })
+            }
+            async fn run(
+                &self,
+                _: zeron_proto::RunRequest,
+                _: zeron_harness::RunControls,
+            ) -> Result<
+                futures::stream::BoxStream<'static, Result<zeron_proto::AgentEvent, HarnessError>>,
+                HarnessError,
+            > {
+                unreachable!()
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let probe = Arc::new(OrderedCommitProbe {
+            probes: 0.into(),
+            paused_post_check: tokio::sync::Notify::new(),
+            release_post_check: tokio::sync::Notify::new(),
+            pause_next_context: false.into(),
+        });
+        let ctx = context("ordered-claude");
+        let path = location(dir.path(), probe.as_ref(), &ctx);
+
+        let root_a = dir.path().to_path_buf();
+        let probe_a = probe.clone();
+        let refresh_a = tokio::spawn(async move { list(&root_a, probe_a, true).await });
+        probe.paused_post_check.notified().await;
+
+        assert_eq!(list(dir.path(), probe.clone(), true).await.unwrap(), models());
+        assert_eq!(read(&path, &ctx), Some(models()));
+
+        probe.release_post_check.notify_one();
+        assert_eq!(refresh_a.await.unwrap().unwrap()[0].id, "static");
+        assert_eq!(
+            read(&path, &ctx),
+            Some(models()),
+            "an older AuthRequired refresh resuming after a newer save must not delete the newer disk catalog"
+        );
     }
 }

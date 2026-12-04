@@ -93,7 +93,7 @@ static CREATE_NEW_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_
 
 #[derive(Clone)]
 enum IdentityLookup {
-    Known(String, SlotProfile),
+    Known(String, SlotProfile, Option<String>),
     Failed(Instant),
 }
 
@@ -597,6 +597,7 @@ impl Default for ProbeEndpoints {
 
 struct CachedClaudeCredentials {
     account_key: String,
+    org_uuid: Option<String>,
     read: (Option<serde_json::Value>, Option<String>),
     at: Instant,
 }
@@ -3411,8 +3412,15 @@ impl AgentAccounts {
             let Some((account_key, email, oauth)) = claude_identity(&cfg) else {
                 return (None, None);
             };
-            let (cached_hit, credentials, warning, sample_target) =
-                self.read_claude_credentials_sample(&account_key).await;
+            let org_uuid = str_field(&oauth, "organizationUuid");
+            let reread_scope = || {
+                read_json(&self.inner.config.claude_config_file).and_then(|c| {
+                    claude_identity(&c).map(|(key, _, oa)| (key, str_field(&oa, "organizationUuid")))
+                })
+            };
+            let (cached_hit, credentials, warning, sample_target) = self
+                .read_claude_credentials_sample(&account_key, org_uuid.as_deref())
+                .await;
             if !cached_hit
                 && credentials.is_none()
                 && warning.is_none()
@@ -3422,9 +3430,7 @@ impl AgentAccounts {
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 continue;
             }
-            let after_key = read_json(&self.inner.config.claude_config_file)
-                .and_then(|c| claude_identity(&c).map(|(key, _, _)| key));
-            if after_key.as_deref() != Some(account_key.as_str()) {
+            if reread_scope() != Some((account_key.clone(), org_uuid.clone())) {
                 *lock(&self.inner.claude_credentials) = None;
                 if attempt < 3 {
                     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -3451,17 +3457,16 @@ impl AgentAccounts {
                         } else {
                             false
                         };
-                        let verified_after_key = read_json(&self.inner.config.claude_config_file)
-                            .and_then(|c| claude_identity(&c).map(|(key, _, _)| key));
-                        if verified_after_key.as_deref() != Some(account_key.as_str())
-                            || sample_changed
-                        {
+                        let verified_after_scope = reread_scope();
+                        let scope_matches =
+                            verified_after_scope == Some((account_key.clone(), org_uuid.clone()));
+                        if !scope_matches || sample_changed {
                             *lock(&self.inner.claude_credentials) = None;
                             if attempt < 3 {
                                 tokio::time::sleep(Duration::from_millis(50)).await;
                                 continue;
                             }
-                            if verified_after_key.as_deref() != Some(account_key.as_str()) {
+                            if !scope_matches {
                                 return (None, None);
                             }
                             credentials = None;
@@ -3488,10 +3493,11 @@ impl AgentAccounts {
                     zeron_harness::model_context::remember_verified_claude_binding(
                         creds,
                         &account_key,
-                        str_field(&oauth, "organizationUuid").as_deref(),
+                        org_uuid.as_deref(),
                     );
                     *lock(&self.inner.claude_credentials) = Some(CachedClaudeCredentials {
                         account_key: account_key.clone(),
+                        org_uuid: org_uuid.clone(),
                         read: (credentials.clone(), None),
                         at: Instant::now(),
                     });
@@ -3549,7 +3555,7 @@ impl AgentAccounts {
         let fingerprint = format!("antigravity:{}", crate::repos::hex(&Sha256::digest(refresh.as_bytes())));
         let cached = lock(&self.inner.identities).get(&fingerprint).cloned();
         match cached {
-            Some(IdentityLookup::Known(_, profile)) => return Some(profile.email),
+            Some(IdentityLookup::Known(_, profile, _)) => return Some(profile.email),
             Some(IdentityLookup::Failed(at)) if at.elapsed() < IDENTITY_RETRY => return None,
             _ => {}
         }
@@ -3564,6 +3570,7 @@ impl AgentAccounts {
                     plan: None,
                     auth_kind: AgentAuthKind::Oauth,
                 },
+                None,
             ),
             None => IdentityLookup::Failed(Instant::now()),
         };
@@ -3661,8 +3668,13 @@ impl AgentAccounts {
             return Ok(());
         };
         let id = slot_id_for(harness, &d.account_key);
+        let claude_org = |cfg: Option<&serde_json::Value>| {
+            cfg.and_then(|cc| cc.get("oauthAccount"))
+                .and_then(|oa| str_field(oa, "organizationUuid"))
+        };
         if harness == HarnessId::ClaudeCode
             && let Some(existing) = self.read_slot(harness, &id)
+            && claude_org(existing.claude_config.as_ref()) == claude_org(d.claude_config.as_ref())
             && claude_login_is_older(credentials, &existing.credentials)
         {
             tracing::warn!(slot = %id, "live Claude login is older than its slot; slot kept");
@@ -3709,13 +3721,20 @@ impl AgentAccounts {
         if access.is_none() && refresh.is_none() {
             return (ClaudeCredentialOwnership::Unverified, false);
         }
+        let cfg_org = str_field(oauth_account, "organizationUuid");
         if let (Some(cred_org), Some(cfg_org)) = (
             str_field(oauth, "organizationUuid").or_else(|| str_field(oauth, "organization_uuid")),
-            str_field(oauth_account, "organizationUuid"),
+            cfg_org.as_deref(),
         ) && cred_org != cfg_org
         {
             return (ClaudeCredentialOwnership::Mismatch, false);
         }
+        let slot_org = |slot: &Slot| {
+            slot.claude_config
+                .as_ref()
+                .and_then(|cc| cc.get("oauthAccount"))
+                .and_then(|oa| str_field(oa, "organizationUuid"))
+        };
         let slots = self.read_slots(HarnessId::ClaudeCode);
         let token_matches_slot = |slot: &Slot| {
             let Some(saved) = slot.credentials.get("claudeAiOauth") else {
@@ -3732,7 +3751,7 @@ impl AgentAccounts {
             .iter()
             .any(|slot| {
                 slot.credentials_verified
-                    && slot.account_key != account_key
+                    && (slot.account_key != account_key || slot_org(slot) != cfg_org)
                     && token_matches_slot(slot)
             })
         {
@@ -3762,6 +3781,7 @@ impl AgentAccounts {
             .any(|slot| {
                 slot.credentials_verified
                     && slot.account_key == account_key
+                    && slot_org(slot) == cfg_org
                     && token_matches_slot(slot)
             })
         {
@@ -3776,16 +3796,18 @@ impl AgentAccounts {
         );
         let cached = lock(&self.inner.identities).get(&fingerprint).cloned();
         let mut used_async_lookup = false;
-        let (profile_key, profile) = match cached {
-            Some(IdentityLookup::Known(key, profile)) => (key, profile),
+        let (profile_key, profile, profile_org) = match cached {
+            Some(IdentityLookup::Known(key, profile, org)) => (key, profile, org),
             Some(IdentityLookup::Failed(at)) if at.elapsed() < IDENTITY_RETRY => {
                 return (ClaudeCredentialOwnership::Unverified, false);
             }
             _ => {
                 used_async_lookup = true;
-                let known = self.anthropic_identity("claude-code", &access).await;
+                let known = self.anthropic_identity_with_org("claude-code", &access).await;
                 let lookup = match &known {
-                    Some((key, profile)) => IdentityLookup::Known(key.clone(), profile.clone()),
+                    Some((key, profile, org)) => {
+                        IdentityLookup::Known(key.clone(), profile.clone(), org.clone())
+                    }
                     None => IdentityLookup::Failed(Instant::now()),
                 };
                 let mut identities = lock(&self.inner.identities);
@@ -3799,11 +3821,16 @@ impl AgentAccounts {
                 }
                 identities.insert(fingerprint, lookup);
                 match known {
-                    Some(pair) => pair,
+                    Some(triple) => triple,
                     None => return (ClaudeCredentialOwnership::Unverified, true),
                 }
             }
         };
+        if let (Some(ref p_org), Some(ref c_org)) = (profile_org, cfg_org)
+            && p_org != c_org
+        {
+            return (ClaudeCredentialOwnership::Mismatch, used_async_lookup);
+        }
         let profile_uuid = profile_key.strip_prefix("claude-code:");
         let uuid_matches = profile_uuid == Some(account_key);
         let email_matches = profile.email.eq_ignore_ascii_case(email);
@@ -3821,6 +3848,7 @@ impl AgentAccounts {
     async fn read_claude_credentials_sample(
         &self,
         account_key: &str,
+        org_uuid: Option<&str>,
     ) -> (
         bool,
         Option<serde_json::Value>,
@@ -3829,6 +3857,7 @@ impl AgentAccounts {
     ) {
         if let Some(cached) = lock(&self.inner.claude_credentials).as_ref()
             && cached.account_key == account_key
+            && cached.org_uuid.as_deref() == org_uuid
             && cached.at.elapsed() < CLAUDE_CREDENTIALS_TTL
         {
             return (true, cached.read.0.clone(), cached.read.1.clone(), None);
@@ -4510,16 +4539,18 @@ impl AgentAccounts {
         if cfg.is_none() && file.exists() {
             return false;
         }
-        let live_key = cfg.as_ref().and_then(|cfg| {
+        let live_scope = cfg.as_ref().and_then(|cfg| {
             let oauth = cfg.get("oauthAccount")?;
-            str_field(oauth, "accountUuid").or_else(|| str_field(oauth, "emailAddress"))
+            let key = str_field(oauth, "accountUuid").or_else(|| str_field(oauth, "emailAddress"))?;
+            Some((key, str_field(oauth, "organizationUuid")))
         });
-        if live_key.as_deref() == Some(slot.account_key.as_str()) {
+        if live_scope.as_ref().map(|(k, _)| k.as_str()) == Some(slot.account_key.as_str()) {
             return false;
         }
-        let (live, warning) = match live_key.as_deref() {
-            Some(key) => {
-                let (_, creds, warning, _) = self.read_claude_credentials_sample(key).await;
+        let (live, warning) = match live_scope.as_ref() {
+            Some((key, org)) => {
+                let (_, creds, warning, _) =
+                    self.read_claude_credentials_sample(key, org.as_deref()).await;
                 (creds, warning)
             }
             None => {
@@ -9883,5 +9914,97 @@ mod snapshot_watch_tests {
         assert_eq!(code, None);
         assert!(timed_out);
         assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[tokio::test]
+    async fn claude_org_switch_discards_cached_credentials_and_verifies_fresh_org() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = AgentAccountsConfig::isolated(dir.path());
+        std::fs::create_dir_all(config.claude_creds_file().parent().unwrap()).unwrap();
+        std::fs::write(
+            &config.claude_config_file,
+            serde_json::json!({
+                "oauthAccount": {
+                    "accountUuid": "org-switch-user",
+                    "organizationUuid": "org-a",
+                    "emailAddress": "user@example.com"
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            config.claude_creds_file(),
+            serde_json::json!({
+                "claudeAiOauth": {
+                    "accessToken": "at-org-a",
+                    "refreshToken": "rt-org-a",
+                    "expiresAt": now_ms() + 60_000,
+                    "accountUuid": "org-switch-user",
+                    "organizationUuid": "org-a"
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let accounts = AgentAccounts::new(config.clone());
+        let first = accounts.list(false).await.unwrap();
+        assert_eq!(first.accounts.len(), 1);
+        assert!(first.accounts[0].switchable);
+        let slot_id = slot_id_for(HarnessId::ClaudeCode, "org-switch-user");
+        let saved_a = accounts.read_slot(HarnessId::ClaudeCode, &slot_id).unwrap();
+        assert_eq!(
+            saved_a.credentials["claudeAiOauth"]["accessToken"].as_str(),
+            Some("at-org-a")
+        );
+
+        std::fs::write(
+            &config.claude_config_file,
+            serde_json::json!({
+                "oauthAccount": {
+                    "accountUuid": "org-switch-user",
+                    "organizationUuid": "org-b",
+                    "emailAddress": "user@example.com"
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mid_switch = accounts.list(false).await.unwrap();
+        assert_eq!(mid_switch.accounts.len(), 1);
+        let saved_mid = accounts.read_slot(HarnessId::ClaudeCode, &slot_id).unwrap();
+        assert_eq!(
+            saved_mid.claude_config.as_ref().and_then(|c| c["oauthAccount"]["organizationUuid"].as_str()),
+            Some("org-a"),
+            "switching organization before credentials rotate must not reuse cached org-a credentials under org-b"
+        );
+
+        std::fs::write(
+            config.claude_creds_file(),
+            serde_json::json!({
+                "claudeAiOauth": {
+                    "accessToken": "at-org-b",
+                    "refreshToken": "rt-org-b",
+                    "expiresAt": now_ms() + 30_000,
+                    "accountUuid": "org-switch-user",
+                    "organizationUuid": "org-b"
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let after_switch = accounts.list(false).await.unwrap();
+        assert_eq!(after_switch.accounts.len(), 1);
+        assert!(after_switch.accounts[0].switchable);
+        let saved_b = accounts.read_slot(HarnessId::ClaudeCode, &slot_id).unwrap();
+        assert_eq!(
+            saved_b.credentials["claudeAiOauth"]["accessToken"].as_str(),
+            Some("at-org-b")
+        );
+        assert_eq!(
+            saved_b.claude_config.as_ref().and_then(|c| c["oauthAccount"]["organizationUuid"].as_str()),
+            Some("org-b")
+        );
     }
 }
