@@ -339,9 +339,22 @@ impl Commands {
         let ring = lock(&command.output);
         let start = ring.bytes.len().saturating_sub(MAX_READ);
         let newest: Vec<u8> = ring.bytes.range(start..).copied().collect();
+        let ended = command.ended().map(|end| zeron_proto::BackgroundTaskEnd {
+            at: chrono::Utc::now()
+                - chrono::Duration::from_std(end.at.elapsed()).unwrap_or_default(),
+            status: match (end.stopped, end.code) {
+                (true, _) => zeron_proto::BackgroundTaskStatus::Stopped,
+                (false, Some(0)) => zeron_proto::BackgroundTaskStatus::Completed,
+                (false, Some(_)) => zeron_proto::BackgroundTaskStatus::Failed,
+                (false, None) => zeron_proto::BackgroundTaskStatus::Ended,
+            },
+            exit_code: end.code,
+        });
         Ok(zeron_proto::BackgroundTaskOutput {
             text: String::from_utf8_lossy(&newest).into_owned(),
             truncated: ring.written > newest.len() as u64,
+            ended,
+            unavailable: false,
         })
     }
 
@@ -913,7 +926,9 @@ mod tests {
             seen.contains("ready")
         })
         .await;
-        assert!(commands.tail(&id).unwrap().text.contains("ready"));
+        let live = commands.tail(&id).unwrap();
+        assert!(live.text.contains("ready"));
+        assert_eq!(live.ended, None, "still running");
         assert_eq!(commands.read(&id).unwrap().output.as_deref(), Some(""));
         assert_eq!(commands.list(Some("chat-a")).len(), 1);
         assert!(commands.list(Some("chat-b")).is_empty());
@@ -921,6 +936,12 @@ mod tests {
         let stopped = commands.stop(&id).await.unwrap();
         assert_eq!(stopped.status, "stopped");
         assert_eq!(commands.running(), 0);
+        let last = commands.tail(&id).unwrap();
+        assert!(last.text.contains("ready"), "its output outlives it");
+        assert_eq!(
+            last.ended.unwrap().status,
+            zeron_proto::BackgroundTaskStatus::Stopped
+        );
         tokio::time::sleep(Duration::from_millis(1500)).await;
         assert!(!marker.exists(), "a child outlived its stop");
         assert!(commands.stop("cmd-nope").await.is_err());
@@ -943,6 +964,11 @@ mod tests {
                 .unwrap();
             ended = listed[0]["status"] == "exited";
         }
+        let last = commands.tail(&id).unwrap().ended.unwrap();
+        assert_eq!(
+            (last.status, last.exit_code),
+            (zeron_proto::BackgroundTaskStatus::Failed, Some(4))
+        );
         let read = commands.read(&id).unwrap();
         assert_eq!(
             (read.exit_code, read.output.as_deref()),
@@ -1202,5 +1228,11 @@ mod windows_tests {
         let stopped = commands.stop(&id).await.unwrap();
         assert_eq!(stopped.status, "stopped");
         assert_eq!(commands.running(), 0);
+        let last = commands.tail(&id).unwrap();
+        assert!(last.text.contains("ready"), "its output outlives it");
+        assert_eq!(
+            last.ended.unwrap().status,
+            zeron_proto::BackgroundTaskStatus::Stopped
+        );
     }
 }

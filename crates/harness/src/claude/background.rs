@@ -27,6 +27,16 @@ pub(super) fn agents(tasks: Option<&[Value]>) -> Vec<zeron_proto::WaitingOn> {
         .collect()
 }
 
+/// A `task_notification`'s status as how the task ended. Claude says
+/// whether it completed, failed or was stopped, not its exit code.
+pub(super) fn task_end(status: Option<&str>) -> zeron_proto::BackgroundTaskEnd {
+    zeron_proto::BackgroundTaskEnd {
+        at: Utc::now(),
+        status: status.map_or(zeron_proto::BackgroundTaskStatus::Ended, zeron_proto::BackgroundTaskStatus::from_word),
+        exit_code: None,
+    }
+}
+
 #[derive(Default)]
 pub(super) struct BackgroundShells {
     commands: Vec<(String, String)>,

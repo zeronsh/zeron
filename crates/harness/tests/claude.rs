@@ -2010,7 +2010,18 @@ async fn background_shells_are_listed_read_and_stopped() {
     })
     .await
     .expect("the stopped shell leaves the list");
-    assert!(turn.background_output("bgsh").is_none());
+    let last = turn
+        .background_output("bgsh")
+        .expect("a stopped shell keeps its final output");
+    assert_eq!(last.text, "listening on :5173\nready in 412 ms");
+    assert!(!last.unavailable);
+    let ended = last.ended.expect("and says how it ended");
+    assert_eq!(ended.status, zeron_proto::BackgroundTaskStatus::Stopped);
+    assert_eq!(ended.exit_code, None, "Claude reports no exit code");
+    assert!(
+        !turn.stop_background_process("bgsh"),
+        "an ended shell can't be stopped again"
+    );
 }
 
 #[tokio::test]
