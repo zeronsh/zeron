@@ -24,6 +24,12 @@ thread_local! {
     static CHATS: Rc<Chats> = Rc::new(Chats::default());
 }
 
+#[derive(Clone, Copy, Default)]
+struct HarnessRevision {
+    rev: u64,
+    account_refresh: bool,
+}
+
 #[derive(Default)]
 struct Chats {
     held: RefCell<Vec<Json>>,
@@ -33,7 +39,7 @@ struct Chats {
     here: RefCell<Option<String>>,
     harnesses: RefCell<Vec<Json>>,
     models: RefCell<HashMap<String, Vec<Json>>>,
-    harness_revisions: RefCell<HashMap<String, u64>>,
+    harness_revisions: RefCell<HashMap<String, HarnessRevision>>,
     catalog: RefCell<Vec<Shared>>,
     catalog_state: Cell<CatalogState>,
     catalog_turn: Cell<u64>,
@@ -1499,22 +1505,80 @@ impl Chats {
     fn advance_catalog_turn(&self) -> u64 {
         let turn = self.catalog_turn.get().wrapping_add(1);
         self.catalog_turn.set(turn);
+        for state in self.harness_revisions.borrow_mut().values_mut() {
+            state.account_refresh = false;
+        }
         turn
     }
 
-    fn harness_revision(&self, id: &str) -> u64 {
-        self.harness_revisions.borrow().get(id).copied().unwrap_or(0)
+    fn harness_revision_state(&self, id: &str) -> HarnessRevision {
+        self.harness_revisions
+            .borrow()
+            .get(id)
+            .copied()
+            .unwrap_or_default()
     }
 
-    fn advance_harness_revision(&self, id: &str) -> u64 {
+    fn catalog_probe_revision(&self, id: &str) -> Option<u64> {
+        let state = self.harness_revision_state(id);
+        (!state.account_refresh).then_some(state.rev)
+    }
+
+    fn catalog_probe_current(&self, id: &str, expected_rev: u64) -> bool {
+        let state = self.harness_revision_state(id);
+        !state.account_refresh && state.rev == expected_rev
+    }
+
+    fn advance_account_refresh_revision(&self, id: &str) -> u64 {
         let mut revisions = self.harness_revisions.borrow_mut();
-        let entry = revisions.entry(id.to_owned()).or_insert(0);
-        *entry = entry.wrapping_add(1);
-        *entry
+        let entry = revisions.entry(id.to_owned()).or_default();
+        entry.rev = entry.rev.wrapping_add(1);
+        entry.account_refresh = true;
+        entry.rev
+    }
+
+    fn account_refresh_current(&self, id: &str, expected_rev: u64) -> bool {
+        let state = self.harness_revision_state(id);
+        state.account_refresh && state.rev == expected_rev
+    }
+
+    fn apply_catalog_probe_models(
+        &self,
+        id: &str,
+        expected_rev: u64,
+        fetched: Option<Vec<Json>>,
+        force: bool,
+    ) -> Option<bool> {
+        if !self.catalog_probe_current(id, expected_rev) {
+            return None;
+        }
+        Some(apply_local_models(
+            &mut self.models.borrow_mut(),
+            id.to_owned(),
+            fetched,
+            force,
+        ))
+    }
+
+    fn apply_account_refresh_models(
+        &self,
+        id: &str,
+        expected_rev: u64,
+        fetched: Option<Vec<Json>>,
+    ) -> Option<bool> {
+        if !self.account_refresh_current(id, expected_rev) {
+            return None;
+        }
+        Some(apply_local_models(
+            &mut self.models.borrow_mut(),
+            id.to_owned(),
+            fetched,
+            true,
+        ))
     }
 
     fn apply_recovered_models(&self, id: &str, expected_rev: u64, list: Vec<Json>) -> bool {
-        if list.is_empty() || self.harness_revision(id) != expected_rev {
+        if list.is_empty() || !self.catalog_probe_current(id, expected_rev) {
             return false;
         }
         let mut models = self.models.borrow_mut();
@@ -1546,8 +1610,11 @@ impl Chats {
             || {
                 let rpc = rpc.clone();
                 async move {
-                    rpc.call("ListHarnesses", json!({ "includeRegistry": true }))
-                        .await
+                    rpc.call(
+                        "ListHarnesses",
+                        json!({ "includeRegistry": true, "refresh": force }),
+                    )
+                    .await
                 }
             },
             || self.catalog_turn.get() == turn && !rpc.is_closed(),
@@ -1584,9 +1651,13 @@ impl Chats {
         crate::agents::remember_icons(&harnesses);
         *self.harnesses.borrow_mut() = harnesses;
         self.models.borrow_mut().retain(|id, _| keep_ids.contains(id));
-        let left = Rc::new(Cell::new(ids.len()));
+        let probe_ids: Vec<(String, u64)> = ids
+            .into_iter()
+            .filter_map(|id| self.catalog_probe_revision(&id).map(|rev| (id, rev)))
+            .collect();
+        let left = Rc::new(Cell::new(probe_ids.len()));
         let failed = Rc::new(RefCell::new(Vec::<(String, u64)>::new()));
-        if ids.is_empty() {
+        if probe_ids.is_empty() {
             self.catalog_state.set(CatalogState::Ready);
             if inconclusive_harnesses {
                 self.schedule_harness_retry(rpc, turn, 2);
@@ -1594,8 +1665,7 @@ impl Chats {
             self.publish_catalog();
             return;
         }
-        for id in ids {
-            let rev = self.harness_revision(&id);
+        for (id, rev) in probe_ids {
             let (me, rpc, left, failed) =
                 (self.clone(), rpc.clone(), left.clone(), failed.clone());
             engine::get().spawn(async move {
@@ -1609,7 +1679,7 @@ impl Chats {
                     },
                     || {
                         me.catalog_turn.get() == turn
-                            && me.harness_revision(&id) == rev
+                            && me.catalog_probe_current(&id, rev)
                             && !rpc.is_closed()
                     },
                     |wait| zgx::timer::sleep(wait),
@@ -1619,9 +1689,7 @@ impl Chats {
                 if me.catalog_turn.get() != turn || rpc.is_closed() {
                     return;
                 }
-                if me.harness_revision(&id) == rev
-                    && !apply_local_models(&mut me.models.borrow_mut(), id.clone(), fetched, force)
-                {
+                if me.apply_catalog_probe_models(&id, rev, fetched, force) == Some(false) {
                     eprintln!("zeron-zgx: chat: {id}'s models didn't list after retries");
                     failed.borrow_mut().push((id, rev));
                 }
@@ -1707,14 +1775,17 @@ impl Chats {
         if still_inconclusive && remaining > 0 {
             self.schedule_harness_retry(rpc.clone(), turn, remaining);
         }
-        if added_ids.is_empty() {
+        let probe_ids: Vec<(String, u64)> = added_ids
+            .into_iter()
+            .filter_map(|id| self.catalog_probe_revision(&id).map(|rev| (id, rev)))
+            .collect();
+        if probe_ids.is_empty() {
             self.publish_catalog();
             return;
         }
-        let left = Rc::new(Cell::new(added_ids.len()));
+        let left = Rc::new(Cell::new(probe_ids.len()));
         let failed = Rc::new(RefCell::new(Vec::<(String, u64)>::new()));
-        for id in added_ids {
-            let rev = self.harness_revision(&id);
+        for (id, rev) in probe_ids {
             let (me, rpc, left, failed) =
                 (self.clone(), rpc.clone(), left.clone(), failed.clone());
             engine::get().spawn(async move {
@@ -1728,7 +1799,7 @@ impl Chats {
                     },
                     || {
                         me.catalog_turn.get() == turn
-                            && me.harness_revision(&id) == rev
+                            && me.catalog_probe_current(&id, rev)
                             && !rpc.is_closed()
                     },
                     |wait| zgx::timer::sleep(wait),
@@ -1738,9 +1809,7 @@ impl Chats {
                 if me.catalog_turn.get() != turn || rpc.is_closed() {
                     return;
                 }
-                if me.harness_revision(&id) == rev
-                    && !apply_local_models(&mut me.models.borrow_mut(), id.clone(), fetched, false)
-                {
+                if me.apply_catalog_probe_models(&id, rev, fetched, false) == Some(false) {
                     eprintln!("zeron-zgx: chat: {id}'s models didn't list after retries");
                     failed.borrow_mut().push((id, rev));
                 }
@@ -1788,7 +1857,7 @@ impl Chats {
                     if me.catalog_turn.get() != turn || rpc.is_closed() {
                         return;
                     }
-                    if me.harness_revision(&id) != rev {
+                    if !me.catalog_probe_current(&id, rev) {
                         continue;
                     }
                     match rpc
@@ -1799,7 +1868,7 @@ impl Chats {
                             if me.catalog_turn.get() != turn || rpc.is_closed() {
                                 return;
                             }
-                            if me.harness_revision(&id) != rev {
+                            if !me.catalog_probe_current(&id, rev) {
                                 continue;
                             }
                             let list = list.as_array().cloned().unwrap_or_default();
@@ -1811,7 +1880,7 @@ impl Chats {
                         }
                         Err(error) => {
                             eprintln!("zeron-zgx: chat: {id}'s models still didn't list: {error}");
-                            if me.harness_revision(&id) == rev {
+                            if me.catalog_probe_current(&id, rev) {
                                 next_failed.push((id, rev));
                             }
                         }
@@ -1898,7 +1967,7 @@ impl Chats {
                 return;
             };
             let turn = self.catalog_turn.get();
-            let rev = self.advance_harness_revision(harness);
+            let rev = self.advance_account_refresh_revision(harness);
             let (me, id) = (self.clone(), harness.to_owned());
             engine::get().spawn(async move {
                 let fetched = fetch_models_with_retry(
@@ -1911,23 +1980,22 @@ impl Chats {
                     },
                     || {
                         me.catalog_turn.get() == turn
-                            && me.harness_revision(&id) == rev
+                            && me.account_refresh_current(&id, rev)
                             && !rpc.is_closed()
                     },
                     |wait| zgx::timer::sleep(wait),
                     1,
                 )
                 .await;
-                if me.catalog_turn.get() != turn
-                    || me.harness_revision(&id) != rev
-                    || rpc.is_closed()
-                {
+                if me.catalog_turn.get() != turn || rpc.is_closed() {
                     return;
                 }
-                if apply_local_models(&mut me.models.borrow_mut(), id.clone(), fetched, true) {
-                    me.publish_catalog();
-                } else {
-                    eprintln!("zeron-zgx: chat: {id}'s models didn't list again");
+                match me.apply_account_refresh_models(&id, rev, fetched) {
+                    Some(true) => me.publish_catalog(),
+                    Some(false) => {
+                        eprintln!("zeron-zgx: chat: {id}'s models didn't list again");
+                    }
+                    None => {}
                 }
             });
         } else {
@@ -2345,12 +2413,14 @@ fn pending_failed_harnesses(
     failed: &[(String, u64)],
     listed: &[Json],
     models: &HashMap<String, Vec<Json>>,
-    revisions: &HashMap<String, u64>,
+    revisions: &HashMap<String, HarnessRevision>,
 ) -> Vec<(String, u64)> {
     failed
         .iter()
         .filter(|(id, rev)| {
-            revisions.get(id.as_str()).copied().unwrap_or(0) == *rev
+            let state = revisions.get(id.as_str()).copied().unwrap_or_default();
+            !state.account_refresh
+                && state.rev == *rev
                 && listed.iter().any(|h| h["id"].as_str() == Some(id.as_str()))
                 && models.get(id.as_str()).is_none_or(Vec::is_empty)
         })
@@ -7592,7 +7662,13 @@ mod tests {
             ),
             vec![("claude-code".to_owned(), 0)]
         );
-        revisions.insert("claude-code".into(), 1);
+        revisions.insert(
+            "claude-code".into(),
+            HarnessRevision {
+                rev: 1,
+                account_refresh: true,
+            },
+        );
         assert!(
             pending_failed_harnesses(
                 &[("claude-code".into(), 0)],
@@ -7690,9 +7766,14 @@ mod tests {
             "claude-code"
         );
 
-        let recovery_rev = chats.harness_revision("claude-code");
-        let fresh_rev = chats.advance_harness_revision("claude-code");
+        let recovery_rev = chats.catalog_probe_revision("claude-code").unwrap();
+        let fresh_rev = chats.advance_account_refresh_revision("claude-code");
         assert_ne!(recovery_rev, fresh_rev);
+        assert_eq!(
+            chats.catalog_probe_revision("claude-code"),
+            None,
+            "catalog probe must not claim a revision owned by an account refresh"
+        );
         assert!(
             !chats.apply_recovered_models(
                 "claude-code",
@@ -7703,12 +7784,35 @@ mod tests {
         );
         assert!(chats.models.borrow().get("claude-code").is_none());
 
-        assert!(apply_local_models(
-            &mut chats.models.borrow_mut(),
-            "claude-code".into(),
-            Some(vec![json!({ "id": "claude-new-account" })]),
-            true,
-        ));
+        assert_eq!(
+            chats.apply_account_refresh_models(
+                "claude-code",
+                fresh_rev,
+                Some(vec![json!({ "id": "claude-new-account" })]),
+            ),
+            Some(true),
+            "forced account refresh reply commits first"
+        );
+        assert_eq!(
+            chats.apply_catalog_probe_models(
+                "claude-code",
+                fresh_rev,
+                Some(vec![json!({ "id": "claude-cached-reply" })]),
+                false,
+            ),
+            None,
+            "overlapping cached catalog probe must not commit over an account refresh revision"
+        );
+        assert_eq!(
+            chats.apply_catalog_probe_models(
+                "claude-code",
+                recovery_rev,
+                Some(vec![json!({ "id": "claude-cached-reply" })]),
+                false,
+            ),
+            None,
+            "older catalog probe reply delivered second must not overwrite forced refresh"
+        );
         assert!(
             !chats.apply_recovered_models(
                 "claude-code",
@@ -7723,14 +7827,21 @@ mod tests {
                 fresh_rev,
                 vec![json!({ "id": "claude-other" })],
             ),
-            "recovery must only fill missing models"
+            "recovery must not commit on an account refresh revision"
         );
         assert_eq!(
             chats.models.borrow()["claude-code"][0]["id"],
             "claude-new-account"
         );
 
-        let codex_rev = chats.harness_revision("codex");
+        chats.advance_catalog_turn();
+        assert_eq!(
+            chats.catalog_probe_revision("claude-code"),
+            Some(fresh_rev),
+            "new catalog turn releases account-refresh ownership for subsequent refreshes"
+        );
+
+        let codex_rev = chats.catalog_probe_revision("codex").unwrap();
         assert!(chats.apply_recovered_models(
             "codex",
             codex_rev,

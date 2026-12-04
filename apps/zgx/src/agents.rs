@@ -785,7 +785,10 @@ impl Agents {
             self.publish();
         }
         match engine::get()
-            .call("ListHarnesses", self.addressed(json!({ "includeRegistry": true })))
+            .call(
+                "ListHarnesses",
+                self.addressed(json!({ "includeRegistry": true, "refresh": true })),
+            )
             .await
         {
             Ok(Json::Array(list)) if self.loading.get() == run => {
@@ -904,6 +907,7 @@ impl Agents {
         *self.accounts.borrow_mut() = by;
         self.publish();
         let key = self.target.borrow().clone().unwrap_or_default();
+        self.advance_device_load(&key);
         self.keep_device(key, snapshot);
     }
 
@@ -920,6 +924,28 @@ impl Agents {
         for shared in self.device_shared.borrow().iter() {
             shared.set(value.clone());
         }
+    }
+
+    fn advance_device_load(&self, key: &str) -> u64 {
+        let mut devices = self.device_accounts.borrow_mut();
+        let device = devices.entry(key.to_owned()).or_default();
+        device.load_generation = device.load_generation.wrapping_add(1);
+        device.load_generation
+    }
+
+    fn is_current_device_load(&self, key: &str, generation: u64) -> bool {
+        self.device_accounts
+            .borrow()
+            .get(key)
+            .is_some_and(|device| device.load_generation == generation)
+    }
+
+    fn keep_device_if_current(&self, key: String, generation: u64, snapshot: &Json) -> bool {
+        if !self.is_current_device_load(&key, generation) {
+            return false;
+        }
+        self.keep_device(key, snapshot);
+        true
     }
 
     fn keep_device(&self, key: String, snapshot: &Json) {
@@ -963,6 +989,7 @@ impl Agents {
             .filter(|(_, device)| device.asked)
             .map(|(key, device)| {
                 device.last_forced = None;
+                device.load_generation = device.load_generation.wrapping_add(1);
                 key.clone()
             })
             .collect()
@@ -977,7 +1004,7 @@ impl Agents {
     }
 
     fn load_device(self: &Rc<Self>, key: String, force: bool) {
-        let (paint_first, forced_at) = {
+        let (paint_first, forced_at, generation) = {
             let mut devices = self.device_accounts.borrow_mut();
             let device = devices.entry(key.clone()).or_default();
             let forced_at = if force {
@@ -990,22 +1017,36 @@ impl Agents {
             } else {
                 None
             };
-            (force && device.accounts.is_empty(), forced_at)
+            device.load_generation = device.load_generation.wrapping_add(1);
+            (force && device.accounts.is_empty(), forced_at, device.load_generation)
         };
         let me = self.clone();
         engine::get().spawn(async move {
             let target = (!key.is_empty()).then_some(key.as_str());
             let params = |force: bool| addressed_to(target, json!({ "forceUsage": force }));
-            if paint_first && let Ok(snapshot) = engine::get().call("ListAgentAccounts", params(false)).await {
-                me.keep_device(key.clone(), &snapshot);
+            if paint_first {
+                if !me.is_current_device_load(&key, generation) {
+                    return;
+                }
+                if let Ok(snapshot) = engine::get().call("ListAgentAccounts", params(false)).await
+                    && !me.keep_device_if_current(key.clone(), generation, &snapshot)
+                {
+                    return;
+                }
             }
-            let forced_ok = if let Ok(snapshot) = engine::get().call("ListAgentAccounts", params(force)).await {
-                me.keep_device(key.clone(), &snapshot);
-                true
-            } else {
-                false
-            };
-            if !forced_ok && let Some(started_at) = forced_at {
+            if !me.is_current_device_load(&key, generation) {
+                return;
+            }
+            let forced_ok =
+                if let Ok(snapshot) = engine::get().call("ListAgentAccounts", params(force)).await {
+                    me.keep_device_if_current(key.clone(), generation, &snapshot)
+                } else {
+                    false
+                };
+            if !forced_ok
+                && me.is_current_device_load(&key, generation)
+                && let Some(started_at) = forced_at
+            {
                 me.clear_failed_force(&key, started_at);
             }
         });
@@ -1015,6 +1056,7 @@ impl Agents {
         let before = self.device_accounts.borrow().get(&key).map(|d| d.accounts.clone());
         if let Some(device) = self.device_accounts.borrow_mut().get_mut(&key) {
             mark_switched(&mut device.accounts, &id, &account);
+            device.load_generation = device.load_generation.wrapping_add(1);
         }
         self.publish_devices();
         let target = (!key.is_empty()).then_some(key.as_str());
@@ -1023,6 +1065,7 @@ impl Agents {
             Ok(snapshot) => {
                 if let (Some(before), Some(device)) = (before, self.device_accounts.borrow_mut().get_mut(&key)) {
                     device.accounts = before;
+                    device.load_generation = device.load_generation.wrapping_add(1);
                 }
                 self.keep_device(key.clone(), &snapshot);
                 if self.target.borrow().as_deref().unwrap_or_default() == key {
@@ -1615,6 +1658,7 @@ struct DeviceAccounts {
     seen: bool,
     asked: bool,
     last_forced: Option<Instant>,
+    load_generation: u64,
 }
 
 fn changed_logins(before: &[Json], after: &[Json]) -> Vec<String> {
@@ -2050,6 +2094,7 @@ mod tests {
                     seen: false,
                     asked: true,
                     last_forced: Some(started),
+                    load_generation: 0,
                 },
             );
             devices.insert(
@@ -2059,17 +2104,34 @@ mod tests {
                     seen: false,
                     asked: false,
                     last_forced: Some(started),
+                    load_generation: 0,
                 },
             );
         }
         agents.clear_failed_force("", started);
         assert!(agents.device_accounts.borrow()[""].last_forced.is_none());
 
+        let stale_gen = agents.advance_device_load("");
         agents.device_accounts.borrow_mut().get_mut("").unwrap().last_forced = Some(started);
         let keys = agents.take_watched_device_keys();
         assert_eq!(keys, vec![String::new()]);
         assert!(agents.device_accounts.borrow()[""].last_forced.is_none());
         assert!(agents.device_accounts.borrow()["cloud"].last_forced.is_some());
+        assert!(!agents.is_current_device_load("", stale_gen));
+
+        let fresh_gen = agents.advance_device_load("");
+        let fresh_snapshot = json!({
+            "accounts": [{ "harness": "claude-code", "id": "new-acct", "active": true }]
+        });
+        let stale_snapshot = json!({
+            "accounts": [{ "harness": "claude-code", "id": "old-acct", "active": true }]
+        });
+        assert!(agents.keep_device_if_current("".into(), fresh_gen, &fresh_snapshot));
+        assert!(!agents.keep_device_if_current("".into(), stale_gen, &stale_snapshot));
+        assert_eq!(
+            agents.device_accounts.borrow()[""].accounts[0]["id"],
+            "new-acct"
+        );
 
         *agents.target.borrow_mut() = Some("device-b".into());
         *agents.harnesses.borrow_mut() = vec![json!({ "id": "codex" })];

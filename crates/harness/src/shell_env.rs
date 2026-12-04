@@ -62,6 +62,33 @@ fn disabled_by_env() -> bool {
 }
 
 #[cfg(unix)]
+fn record_failed_capture(state: &mut CaptureState, cooldown: std::time::Duration) {
+    state.failures = state.failures.saturating_add(1);
+    state.retry_at = Some(std::time::Instant::now() + cooldown);
+}
+
+#[cfg(unix)]
+fn allow_explicit_retry_with(
+    cache: &'static OnceLock<Snapshot>,
+    retry: &std::sync::Mutex<CaptureState>,
+    max_failures: usize,
+) {
+    if cache.get().is_some() {
+        return;
+    }
+    let mut state = retry
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if state.failures >= max_failures
+        && state
+            .retry_at
+            .is_none_or(|until| std::time::Instant::now() >= until)
+    {
+        state.failures = max_failures.saturating_sub(1);
+    }
+}
+
+#[cfg(unix)]
 fn snapshot_with(
     cache: &'static OnceLock<Snapshot>,
     fallback: &'static OnceLock<Snapshot>,
@@ -94,15 +121,11 @@ fn snapshot_with(
         }
         CaptureOutcome::Fallback(snapshot) => {
             let _ = fallback.set(snapshot);
-            state.failures = state.failures.saturating_add(1);
-            state.retry_at = (state.failures < max_failures)
-                .then(|| std::time::Instant::now() + cooldown);
+            record_failed_capture(&mut state, cooldown);
             fallback.get()
         }
         CaptureOutcome::Failed => {
-            state.failures = state.failures.saturating_add(1);
-            state.retry_at = (state.failures < max_failures)
-                .then(|| std::time::Instant::now() + cooldown);
+            record_failed_capture(&mut state, cooldown);
             fallback.get()
         }
     }
@@ -151,6 +174,13 @@ pub fn has_snapshot() -> bool {
     #[cfg(not(unix))]
     {
         false
+    }
+}
+
+pub fn allow_explicit_retry() {
+    #[cfg(unix)]
+    if !disabled_by_env() {
+        allow_explicit_retry_with(&CACHE, &CAPTURE_RETRY, MAX_FAILED_CAPTURES);
     }
 }
 
@@ -805,6 +835,65 @@ mod tests {
         )
         .is_none());
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+        retry.lock().unwrap().retry_at =
+            Some(std::time::Instant::now() + std::time::Duration::from_secs(60));
+        allow_explicit_retry_with(&EXHAUSTED_CACHE, &retry, 2);
+        assert!(snapshot_with(
+            &EXHAUSTED_CACHE,
+            &EXHAUSTED_FALLBACK,
+            &retry,
+            std::time::Duration::from_secs(60),
+            2,
+            || {
+                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                CaptureOutcome::Full(Snapshot {
+                    path: Some(OsString::from("/recovered/bin")),
+                    vars: Vec::new(),
+                })
+            },
+        )
+        .is_none());
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+        retry.lock().unwrap().retry_at = Some(std::time::Instant::now());
+        allow_explicit_retry_with(&EXHAUSTED_CACHE, &retry, 2);
+        let recovered = snapshot_with(
+            &EXHAUSTED_CACHE,
+            &EXHAUSTED_FALLBACK,
+            &retry,
+            std::time::Duration::from_secs(60),
+            2,
+            || {
+                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                CaptureOutcome::Full(Snapshot {
+                    path: Some(OsString::from("/recovered/bin")),
+                    vars: Vec::new(),
+                })
+            },
+        )
+        .expect("explicit retry after cooldown recovers login-shell PATH");
+        assert_eq!(
+            recovered.path.as_deref(),
+            Some(OsStr::new("/recovered/bin"))
+        );
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 3);
+
+        allow_explicit_retry_with(&EXHAUSTED_CACHE, &retry, 2);
+        let kept = snapshot_with(
+            &EXHAUSTED_CACHE,
+            &EXHAUSTED_FALLBACK,
+            &retry,
+            std::time::Duration::ZERO,
+            2,
+            || {
+                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                CaptureOutcome::Failed
+            },
+        )
+        .expect("successful capture stays cached for process lifetime");
+        assert_eq!(kept.path.as_deref(), Some(OsStr::new("/recovered/bin")));
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 3);
 
         let dir = tempfile::tempdir().unwrap();
         let script = dir.path().join("leaky-shell");

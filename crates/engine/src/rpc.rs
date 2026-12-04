@@ -2379,12 +2379,21 @@ where
     install()
         .await
         .map_err(|error| RpcError::Failed(error.to_string()))?;
+    zeron_harness::shell_env::allow_explicit_retry();
     Ok(registry.descriptors())
 }
 
 fn include_registry(params: &serde_json::Value) -> bool {
     params
         .get("includeRegistry")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+}
+
+fn refresh_harnesses(params: &serde_json::Value) -> bool {
+    params
+        .get("refresh")
+        .or_else(|| params.get("force"))
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false)
 }
@@ -3353,6 +3362,9 @@ impl RpcService for EngineRpc {
             methods::LIST_CLOUD_BRANCHES => Box::pin(self.cloud_branches(params)).await,
             methods::ENGINE_READY => RpcReply::value(&serde_json::json!({ "ready": true })),
             methods::LIST_HARNESSES => {
+                if refresh_harnesses(&params) {
+                    zeron_harness::shell_env::allow_explicit_retry();
+                }
                 RpcReply::value(&self.registry.descriptors_for(include_registry(&params)))
             }
             methods::INSTALL_HARNESS => {
@@ -3426,6 +3438,9 @@ impl RpcService for EngineRpc {
             methods::SET_HARNESS_ENABLED => {
                 let include = include_registry(&params);
                 let p: SetHarnessEnabledParams = parse_params(params)?;
+                if p.enabled {
+                    zeron_harness::shell_env::allow_explicit_retry();
+                }
                 update_harness_enabled(&self.registry, p.harness, p.enabled).await?;
                 if let Some(coordinator) = &self.harness_updates {
                     coordinator.refresh_enabled();
@@ -3434,6 +3449,9 @@ impl RpcService for EngineRpc {
             }
             methods::LIST_MODELS => {
                 let p: ListModelsParams = parse_params(params)?;
+                if p.force {
+                    zeron_harness::shell_env::allow_explicit_retry();
+                }
                 let lease = std::sync::Arc::new(self.registry.execution_lease(p.harness).await);
                 let harness = self
                     .registry
