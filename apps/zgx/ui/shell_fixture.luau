@@ -106,6 +106,15 @@ ui.command {
 		panel_closed:set(require("@app/screens/panel").close_active_tab())
 	end,
 }
+local v2_commands = ui.state("fixture_v2_panel_commands", {} :: { [string]: boolean })
+ui.command {
+	id = "fixture.v2_panel_commands",
+	title = "Show Files and Toggle Terminal in Zeron v2",
+	run = function()
+		local panel = require("@app/templates/zeron-v2/screens/panel")
+		v2_commands:set({ files = panel.show_files(), terminal = panel.toggle_terminal() })
+	end,
+}
 require("./settings_stub")
 
 local stub_actions = actions :: any

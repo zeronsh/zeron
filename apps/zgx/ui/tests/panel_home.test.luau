@@ -85,6 +85,20 @@ test("Settings keeps terminal and close shortcuts out of the session panel", fun
 	expect(kinds(app, "a1")).to_be("files")
 end)
 
+test("the v2 panel declines Files and Terminal commands in Settings", function()
+	local app = mount("shell_fixture.luau")
+	app:resize(1200, 800)
+	app:frames(30)
+	show_chat(app, "Fix the build")
+	app:command("shell.settings")
+	expect(app:wait("#shell-settings")).to_be(true)
+	app:command("fixture.v2_panel_commands")
+	local handled = app:state("fixture_v2_panel_commands") :: any
+	expect(handled.files).to_be(false)
+	expect(handled.terminal).to_be(false)
+	expect(kinds(app, "a1")).to_be("")
+end)
+
 test("the home's letter keys work from + in the strip", function()
 	local app = mount("shell_fixture.luau")
 	app:resize(1200, 800)

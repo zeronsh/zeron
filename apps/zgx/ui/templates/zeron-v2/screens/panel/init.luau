@@ -137,17 +137,23 @@ function M.press_moved()
 	pressed_in = false
 end
 
-local function route_key(): string?
+local function route_key(chats_only: boolean?): string?
 	local ok, route = pcall(function(): any
 		return (require :: any)("@app/screens/shell/route")
 	end)
-	if not ok or not route then
-		return nil
+	if ok and route then
+		if chats_only and route.current and route.current:peek().name == "settings" then
+			return nil
+		end
+		local session = if route.session then route.session:peek() else nil
+		local project = if route.project then route.project:peek() else nil
+		local page = if route.page then route.page:peek() else nil
+		local k = state.key(session, project, page)
+		if k then
+			return k
+		end
 	end
-	local session = if route.session then route.session:peek() else nil
-	local project = if route.project then route.project:peek() else nil
-	local page = if route.page then route.page:peek() else nil
-	return state.key(session, project, page)
+	return if shown_key then shown_key() else nil
 end
 
 local function panel_open(): boolean
@@ -163,7 +169,7 @@ local function set_panel(on: boolean)
 end
 
 local function toggle_kind(kind: state.Kind): boolean
-	local k = route_key() or (if shown_key then shown_key() else nil)
+	local k = route_key(true)
 	if not k then
 		return false
 	end
@@ -190,7 +196,7 @@ local function toggle_kind(kind: state.Kind): boolean
 end
 
 local function show_kind(kind: state.Kind): boolean
-	local k = route_key() or (if shown_key then shown_key() else nil)
+	local k = route_key(true)
 	if not k then
 		return false
 	end
@@ -207,7 +213,7 @@ function M.show_files(): boolean
 end
 
 function M.show_terminal(): boolean
-	local k = route_key() or (if shown_key then shown_key() else nil)
+	local k = route_key()
 	if not k then
 		return false
 	end
