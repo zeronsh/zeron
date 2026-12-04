@@ -460,7 +460,7 @@ async fn r13_new_keys_on_other_devices_are_noticed_at_start() {
     .expect("noticed at start");
     assert_eq!(found["new_keys"][0]["key"], "B-KEY");
     assert!(notices.lock().unwrap().iter().any(|n| n.contains("A new signing key was added")));
-    f.plugins.shutdown();
+    f.plugins.shutdown().await;
 }
 
 #[tokio::test]

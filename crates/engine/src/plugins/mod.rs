@@ -995,6 +995,7 @@ struct Inner {
     themes: Arc<Slot>,
     kick: Mutex<Option<mpsc::UnboundedSender<Kick>>>,
     tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    shut_down: AtomicBool,
     /// Guards both user and built-in filesystem watch subscriptions against
     /// racing with `shutdown()`: a blocking `install_watch`/`watch_builtin`
     /// job finishing after `shutdown()` drops its subscription immediately.
@@ -1694,6 +1695,7 @@ impl Plugins {
                 themes: Arc::new(Slot::default()),
                 kick: Mutex::new(None),
                 tasks: Mutex::new(Vec::new()),
+                shut_down: AtomicBool::new(false),
                 watch_lifecycle: Mutex::new(WatchLifecycle::default()),
                 root: Mutex::new(None),
                 bundled_install,
@@ -1836,6 +1838,7 @@ impl Plugins {
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             return;
         };
+        self.inner.shut_down.store(false, Ordering::SeqCst);
         {
             let _io = lock(&self.inner.state_io);
             if !self.inner.user_root_initialized.load(Ordering::SeqCst)
@@ -1985,8 +1988,13 @@ impl Plugins {
         drop(discarded);
     }
 
-    pub fn shutdown(&self) {
-        lock(&self.inner.transient_retry).pending = false;
+    pub async fn shutdown(&self) {
+        self.inner.shut_down.store(true, Ordering::SeqCst);
+        {
+            let mut retry = lock(&self.inner.transient_retry);
+            retry.pending = false;
+            retry.scheduled = false;
+        }
         let (prev_user, prev_builtin) = {
             let mut lc = lock(&self.inner.watch_lifecycle);
             lc.active = false;
@@ -1998,6 +2006,7 @@ impl Plugins {
         for task in lock(&self.inner.tasks).drain(..) {
             task.abort();
         }
+        let _scan_guard = Arc::clone(&self.inner.scan_lock).lock_owned().await;
         self.inner.tools.drop_pending();
         self.inner.services.shutdown();
         self.inner.agents.shutdown();
@@ -2006,6 +2015,9 @@ impl Plugins {
     }
 
     fn kick(&self, kick: Kick) {
+        if self.inner.shut_down.load(Ordering::SeqCst) {
+            return;
+        }
         if let Some(tx) = lock(&self.inner.kick).as_ref() {
             let _ = tx.send(kick);
         }
@@ -2382,7 +2394,12 @@ impl Plugins {
         let synced_advance = self.sync_revocation_epoch_from_disk();
         let epoch_advanced = revoked_during_reg || synced_advance;
         if epoch_advanced {
-            if let Some(ref old_key) = old_key {
+            if let Some(ref old_key) = old_key
+                && signing::load_key(&self.inner.data_dir)
+                    .map(|k| k.public())
+                    .as_deref()
+                    != Some(old_key.as_str())
+            {
                 let cached = {
                     let mut cache = lock(&self.inner.cache);
                     cache.0.insert(
@@ -2581,11 +2598,13 @@ impl Plugins {
         // `auto_resign` signer (dropped strictly before any `.await`).
         let epoch_record_result = {
             let _resign_guard = lock(&self.inner.resign_io);
+            let still_current = signing::load_key(&self.inner.data_dir)
+                .is_some_and(|current| current.public() == key);
+            if !still_current {
+                return true;
+            }
             let record_res = self.record_key_revocation_epoch_live();
             if record_res.is_ok() {
-                // Revoked already and revocation generation is now durable:
-                // nothing to revoke on the edge, just never sign with the
-                // old key again.
                 signing::delete_key(&self.inner.data_dir);
                 let _ = std::fs::remove_file(self.inner.data_dir.join(keys::REGISTRATION_FILE));
             }
@@ -3879,8 +3898,14 @@ impl Plugins {
     }
 
     fn schedule_transient_retry(&self) {
+        if self.inner.shut_down.load(Ordering::SeqCst) {
+            return;
+        }
         let delay_to_spawn = {
             let mut r = lock(&self.inner.transient_retry);
+            if self.inner.shut_down.load(Ordering::SeqCst) {
+                return;
+            }
             r.pending = true;
             r.epoch = r.epoch.wrapping_add(1);
             if !r.scheduled
@@ -4224,7 +4249,13 @@ impl Plugins {
     }
 
     pub async fn rescan(&self) {
+        if self.inner.shut_down.load(Ordering::SeqCst) {
+            return;
+        }
         let guard = Arc::clone(&self.inner.scan_lock).lock_owned().await;
+        if self.inner.shut_down.load(Ordering::SeqCst) {
+            return;
+        }
         let this = self.clone();
         // Run the blocking scan and publication in a spawned task that owns
         // `scan_lock` so cancelling/dropping an RPC caller stops waiting
@@ -4237,13 +4268,22 @@ impl Plugins {
     }
 
     async fn rescan_with_guard(&self, _guard: tokio::sync::OwnedMutexGuard<()>) {
+        if self.inner.shut_down.load(Ordering::SeqCst) {
+            return;
+        }
         let mut published_outcome: Option<ScanOutcome> = None;
         for attempt in 0..2 {
+            if self.inner.shut_down.load(Ordering::SeqCst) {
+                return;
+            }
             let this = self.clone();
             let Ok(mut outcome) = tokio::task::spawn_blocking(move || this.scan_blocking()).await
             else {
                 return;
             };
+            if self.inner.shut_down.load(Ordering::SeqCst) {
+                return;
+            }
             if outcome.root_changed {
                 if attempt == 0 {
                     continue;
@@ -4290,61 +4330,73 @@ impl Plugins {
             if let Some(hook) = lock(&self.inner.publish_before_snapshot_lock_hook).take() {
                 hook();
             }
-            // Serialize scan publication against concurrent signing-key
-            // revocation epoch advances: if the live revocation epoch advanced
-            // (or entered a pending/unreadable reset state) after this scan
-            // authorized entries, discard it before updating `snapshot` or
-            // notifying watchers so revoked grants are never published.
-            let stale_revocation = {
+            enum PublishResult {
+                Published,
+                StaleRevocation,
+                ShutDown,
+            }
+            // Serialize scan publication against shutdown and concurrent
+            // signing-key revocation epoch advances under `snapshot`.
+            let publish_result = {
                 let mut snap = lock(&self.inner.snapshot);
-                let live_epoch_now = self.inner.revocation_epoch.load(Ordering::SeqCst);
-                let pending_reset_now = self
-                    .inner
-                    .revocation_epoch_unreadable
-                    .load(Ordering::SeqCst)
-                    || self.inner.revocation_write_pending.load(Ordering::SeqCst);
-                let revocation_advanced = live_epoch_now > outcome.live_epoch_at_scan
-                    || (!outcome.stripped_for_revocation && pending_reset_now);
-                if revocation_advanced {
-                    true
+                if self.inner.shut_down.load(Ordering::SeqCst) {
+                    PublishResult::ShutDown
                 } else {
-                    let changed = snap.revision == 0
-                        || snap.roots_ready != outcome.roots_ready
-                        || snap.builtin_integrity_failed != outcome.builtin_integrity_failed
-                        || snap.state_unreadable != outcome.state_unreadable
-                        || snap.entries.len() != outcome.entries.len()
-                        || snap.entries.iter().zip(&outcome.entries).any(|(a, b)| {
-                            serde_json::to_value(&a.item).ok() != serde_json::to_value(&b.item).ok()
-                        });
-                    if changed {
-                        snap.revision += 1;
+                    let live_epoch_now = self.inner.revocation_epoch.load(Ordering::SeqCst);
+                    let pending_reset_now = self
+                        .inner
+                        .revocation_epoch_unreadable
+                        .load(Ordering::SeqCst)
+                        || self.inner.revocation_write_pending.load(Ordering::SeqCst);
+                    let revocation_advanced = live_epoch_now > outcome.live_epoch_at_scan
+                        || (!outcome.stripped_for_revocation && pending_reset_now);
+                    if revocation_advanced {
+                        PublishResult::StaleRevocation
+                    } else {
+                        let changed = snap.revision == 0
+                            || snap.roots_ready != outcome.roots_ready
+                            || snap.builtin_integrity_failed != outcome.builtin_integrity_failed
+                            || snap.state_unreadable != outcome.state_unreadable
+                            || snap.entries.len() != outcome.entries.len()
+                            || snap.entries.iter().zip(&outcome.entries).any(|(a, b)| {
+                                serde_json::to_value(&a.item).ok()
+                                    != serde_json::to_value(&b.item).ok()
+                            });
+                        if changed {
+                            snap.revision += 1;
+                        }
+                        snap.entries = std::mem::take(&mut outcome.entries);
+                        if outcome.scanned_user_root.is_some() || outcome.roots_ready.0 {
+                            snap.user_root_pin = matched_user_pin;
+                        }
+                        snap.revocation_epoch = outcome.revocation_epoch;
+                        snap.roots_ready = outcome.roots_ready;
+                        snap.builtin_integrity_failed = outcome.builtin_integrity_failed;
+                        snap.state_unreadable = outcome.state_unreadable;
+                        self.inner.scanned.store(true, Ordering::SeqCst);
+                        self.publish_list_locked(&snap);
+                        PublishResult::Published
                     }
-                    snap.entries = std::mem::take(&mut outcome.entries);
-                    if outcome.scanned_user_root.is_some() || outcome.roots_ready.0 {
-                        snap.user_root_pin = matched_user_pin;
-                    }
-                    snap.revocation_epoch = outcome.revocation_epoch;
-                    snap.roots_ready = outcome.roots_ready;
-                    snap.builtin_integrity_failed = outcome.builtin_integrity_failed;
-                    snap.state_unreadable = outcome.state_unreadable;
-                    self.inner.scanned.store(true, Ordering::SeqCst);
-                    // Publish under the same `snapshot` lock so concurrent key
-                    // notices and rescans can never overwrite a newer revision
-                    // in `list_tx`.
-                    self.publish_list_locked(&snap);
-                    false
                 }
             };
-            if stale_revocation {
-                if attempt == 0 {
-                    continue;
+            match publish_result {
+                PublishResult::ShutDown => return,
+                PublishResult::StaleRevocation => {
+                    if attempt == 0 {
+                        continue;
+                    }
+                    self.schedule_transient_retry();
+                    self.kick(Kick::Rescan);
+                    return;
                 }
-                self.schedule_transient_retry();
-                self.kick(Kick::Rescan);
-                return;
+                PublishResult::Published => {
+                    published_outcome = Some(outcome);
+                    break;
+                }
             }
-            published_outcome = Some(outcome);
-            break;
+        }
+        if self.inner.shut_down.load(Ordering::SeqCst) {
+            return;
         }
         let Some(outcome) = published_outcome else {
             self.schedule_transient_retry();
@@ -4353,6 +4405,9 @@ impl Plugins {
         self.publish_tools();
         self.sync_services();
         self.spawn_lookups(outcome.owed);
+        if self.inner.shut_down.load(Ordering::SeqCst) {
+            return;
+        }
         if outcome.keeps && !self.inner.sweep_scheduled.swap(true, Ordering::SeqCst) {
             let weak = Arc::downgrade(&self.inner);
             tokio::spawn(async move {
@@ -4493,6 +4548,9 @@ impl Plugins {
     }
 
     fn spawn_lookups(&self, keys_owed: Vec<String>) {
+        if self.inner.shut_down.load(Ordering::SeqCst) {
+            return;
+        }
         let (Some(directory), Some(account)) = (self.directory(), self.account()) else {
             return;
         };
@@ -5289,11 +5347,20 @@ impl Plugins {
                 }
                 let p: BuiltinParams = parse_params(params)?;
                 let dir = PathBuf::from(p.dir.trim());
+                if self.inner.shut_down.load(Ordering::SeqCst) {
+                    return Err(failed("Zeron is shutting down"));
+                }
                 let guard = Arc::clone(&self.inner.scan_lock).lock_owned().await;
+                if self.inner.shut_down.load(Ordering::SeqCst) {
+                    return Err(failed("Zeron is shutting down"));
+                }
                 let this = self.clone();
                 let dev = p.dev;
                 let dev_env = std::env::var(DEV_BUILTIN_PLUGINS_ENV).ok();
                 let value = tokio::spawn(async move {
+                    if this.inner.shut_down.load(Ordering::SeqCst) {
+                        return Err(failed("Zeron is shutting down"));
+                    }
                     let bundled_install = this.inner.bundled_install.clone();
                     let bundled_package = this.inner.bundled_package.clone();
                     let existing_packaged = lock(&this.inner.builtin_root)
@@ -5319,16 +5386,13 @@ impl Plugins {
                     })
                     .await
                     .map_err(|_| failed("Zeron's own plugins: couldn't verify folder"))?;
+                    if this.inner.shut_down.load(Ordering::SeqCst) {
+                        return Err(failed("Zeron is shutting down"));
+                    }
                     let root = match resolved {
                         Ok(root) => root,
                         Err(err) => {
                             if this.inner.bundled_install.is_some() || had_existing_packaged {
-                                // Publish a corrective `builtin_integrity_failed`
-                                // frame so any already-open desktop window unloads
-                                // stale built-ins immediately instead of waiting
-                                // (including standalone engines whose registered
-                                // package's manifest outside `plugins-builtin/`
-                                // was damaged).
                                 this.rescan_with_guard(guard).await;
                             }
                             return Err(failed(err));
@@ -6600,6 +6664,9 @@ impl Plugins {
     }
 
     fn sync_services(&self) {
+        if self.inner.shut_down.load(Ordering::SeqCst) {
+            return;
+        }
         let (plans, on): (Vec<Plan>, HashSet<String>) = {
             let snap = lock(&self.inner.snapshot);
             let effective: Vec<Entry> = snap

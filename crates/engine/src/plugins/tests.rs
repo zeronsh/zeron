@@ -324,7 +324,7 @@ async fn plugins_watcher_re_signs_own_plugin_on_save() {
     tokio::time::sleep(Duration::from_millis(1200)).await;
     assert_eq!(std::fs::read(dir.join(MANIFEST_FILE)).unwrap(), bytes);
     assert_eq!(item(&f.plugins, "live").await["status"], "on");
-    f.plugins.shutdown();
+    f.plugins.shutdown().await;
 }
 
 #[tokio::test]
@@ -4162,7 +4162,7 @@ async fn plugins_readonly_dir_prune_failure_schedules_retry_and_flushes_dirty_st
     .await
     .expect("concurrent dirty-state retry must flush once plugins_dir becomes writable");
 
-    plugins.shutdown();
+    plugins.shutdown().await;
 }
 
 #[cfg(unix)]
@@ -4254,7 +4254,7 @@ async fn plugins_transient_cache_read_error_schedules_retry_and_recovers_subscri
     .expect("transient cache read error must schedule a retry and republish recovered snapshot");
 
     assert_eq!(recovered_snapshot, initial_snapshot);
-    f.plugins.shutdown();
+    f.plugins.shutdown().await;
 }
 
 #[cfg(unix)]
@@ -5860,7 +5860,7 @@ async fn plugins_round22_journal_scrub_root_swap_probe_resign_and_reinstall_roll
             SigCheck::Valid(own_key),
             "re-signed folder must carry a valid signature matching edited init.luau"
         );
-        f2.plugins.shutdown();
+        f2.plugins.shutdown().await;
 
         // Also verify that if a pending rollback journal revokes ownership on
         // RO FS, `auto_resign` drops the plugin ID from `deferred_resign` and
@@ -6397,7 +6397,7 @@ async fn plugins_round23_root_swap_key_rotation_pinned_sign_rollback_and_deferre
                 .is_some_and(|d| d.permissions.iter().any(|p| p == "messages.send")),
             "persisted .state.json must have revoked messages.send stripped"
         );
-        f3.plugins.shutdown();
+        f3.plugins.shutdown().await;
     }
 }
 
@@ -6572,7 +6572,7 @@ async fn plugins_round24_revocation_epoch_deferred_state_and_scrub_invariants() 
             );
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
-        restarted.shutdown();
+        restarted.shutdown().await;
     }
 
     // 3. Finding #3: Registration discovering `RegisterError::Revoked` MUST
@@ -6951,7 +6951,7 @@ async fn plugins_round24_revocation_epoch_deferred_state_and_scrub_invariants() 
                 "transient child-open EACCES in auto_resign must retain plugin ID in deferred_resign"
             );
         }
-        restarted8.shutdown();
+        restarted8.shutdown().await;
     }
 }
 
@@ -7182,7 +7182,7 @@ async fn plugins_round25_set_off_race_pinned_scan_root_pin_and_resign_durability
             );
             std::fs::remove_dir_all(f3.plugins.plugins_dir()).unwrap();
         }
-        f3.plugins.shutdown();
+        f3.plugins.shutdown().await;
         assert!(lock(&f3.plugins.inner.user_root_pin).is_none());
         assert!(lock(&f3.plugins.inner.deferred_root_states).is_empty());
     }
@@ -7255,7 +7255,7 @@ async fn plugins_round25_set_off_race_pinned_scan_root_pin_and_resign_durability
             );
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
-        restarted.shutdown();
+        restarted.shutdown().await;
     }
 
     // 5. Finding #5: Transient failures AFTER `open_child_dir` (key-load I/O
@@ -7502,7 +7502,7 @@ async fn plugins_round26_retention_pin_resign_races_missing_key_legacy_reload_an
             );
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
-        restarted.shutdown();
+        restarted.shutdown().await;
     }
 
     // 4. Finding #7: Legacy `.state.json` (already-current epoch, empty
@@ -7572,7 +7572,7 @@ async fn plugins_round26_retention_pin_resign_races_missing_key_legacy_reload_an
             );
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
-        restarted.shutdown();
+        restarted.shutdown().await;
     }
 
     // 5. Finding #10: Built-in `SET_PLUGIN_OFF` MUST check the reviewed root
@@ -8707,7 +8707,7 @@ async fn plugins_shutdown_prevents_in_flight_install_watch_from_leaking_subscrip
         .unwrap();
 
     // Shutdown runs while the blocking `install_watch` job is still in flight.
-    f.plugins.shutdown();
+    f.plugins.shutdown().await;
     release_tx.send(()).unwrap();
     let _ = tokio::time::timeout(std::time::Duration::from_secs(5), done_rx).await;
     // Allow `install_watch` to finish its post-hook lifecycle check & drop.
@@ -8720,4 +8720,83 @@ async fn plugins_shutdown_prevents_in_flight_install_watch_from_leaking_subscrip
         "in-flight install_watch finishing after shutdown must NOT store a leaked subscription"
     );
     assert!(lc.builtin.is_none());
+}
+
+#[tokio::test]
+async fn plugins_shutdown_quiesces_detached_scan_and_prevents_post_shutdown_publication() {
+    let f = fixture();
+    f.plugins.start();
+    f.plugins.rescan().await;
+    let rev_before = f.plugins.inner.list_tx.borrow()["revision"]
+        .as_u64()
+        .unwrap_or(0);
+
+    // Add a signed plugin from an unknown author so a post-shutdown scan would
+    // both publish a new list entry and try to spawn key lookups if unguarded.
+    let other_dir = f.data.join("other-key-dir");
+    std::fs::create_dir_all(&other_dir).unwrap();
+    let other_key = signing::load_or_create_key(&other_dir).unwrap();
+    write_plugin(
+        f.plugins.plugins_dir(),
+        "late-scan-plugin",
+        serde_json::json!({ "name": "Late", "permissions": [] }),
+        Some(&other_key),
+    );
+
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    *f.plugins.inner.scan_before_prune_hook.lock().unwrap() = Some(Box::new(move || {
+        let _ = entered_tx.send(());
+        let _ = release_rx.recv();
+    }));
+
+    // Trigger worker rescan and wait until the detached blocking scan is in flight.
+    f.plugins.kick(Kick::Rescan);
+    tokio::time::timeout(std::time::Duration::from_secs(5), entered_rx)
+        .await
+        .expect("worker scan reached scan_before_prune_hook")
+        .unwrap();
+
+    // Start shutdown while the detached scan is blocked inside `scan_blocking`.
+    // Shutdown must wait for the detached scan to drain rather than completing early.
+    let plugins_shutdown = f.plugins.clone();
+    let shutdown_task = tokio::spawn(async move {
+        plugins_shutdown.shutdown().await;
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+    assert!(
+        !shutdown_task.is_finished(),
+        "shutdown must wait for in-flight detached scan holding scan_lock"
+    );
+
+    // Release the detached scan; shutdown must now complete without the scan
+    // publishing to snapshot/list_tx or spawning lookups.
+    release_tx.send(()).unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), shutdown_task)
+        .await
+        .expect("shutdown completes once detached scan drains")
+        .unwrap();
+
+    let list_after = f.plugins.inner.list_tx.borrow().clone();
+    assert_eq!(
+        list_after["revision"].as_u64().unwrap_or(0),
+        rev_before,
+        "detached scan drained during shutdown must not publish a new revision"
+    );
+    assert!(
+        !list_after["plugins"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["id"] == "late-scan-plugin"),
+        "detached scan drained during shutdown must not publish new entries"
+    );
+    assert!(
+        f.plugins.inner.lookups.lock().unwrap().is_empty(),
+        "detached scan drained during shutdown must not spawn lookups"
+    );
+    assert!(
+        f.plugins.inner.user_root_pin.lock().unwrap().is_none(),
+        "shutdown teardown must leave user_root_pin cleared"
+    );
 }
