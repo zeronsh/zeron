@@ -9487,3 +9487,89 @@ async fn plugins_reinstall_rejects_stale_target_replaced_during_fetch() {
     assert!(decision.allowed);
     assert_eq!(decision.author_key.as_deref(), Some(bob.public().as_str()));
 }
+
+#[tokio::test]
+async fn plugins_reinstall_rollback_preserves_externally_replaced_folder_and_keeps_backup() {
+    let f = fixture();
+    let fake = Arc::new(FakeDirectory::default());
+    let ada = someone(&f, &fake, "ada");
+    let pkg_path = package_file(
+        &f,
+        "rollback-conflict.zeron-plugin",
+        &signed_package(&ada, "rollback-conflict", "1.0.0", &["ui.add"], "return 'v1'"),
+    );
+    call(
+        &f.plugins,
+        methods::INSTALL_PLUGIN,
+        serde_json::json!({ "path": pkg_path }),
+    )
+    .await
+    .unwrap();
+    std::fs::write(
+        &pkg_path,
+        signed_package(&ada, "rollback-conflict", "1.0.1", &["ui.add"], "return 'v2'"),
+    )
+    .unwrap();
+
+    // After reinstall commits v2 into the pinned root and before `try_update_state_in_pinned`
+    // runs, simulate an external writer replacing `rollback-conflict` with a brand-new folder
+    // AND force the state update to fail so rollback runs.
+    let plugins_dir = f.plugins.plugins_dir().to_path_buf();
+    let plugins_for_hook = f.plugins.clone();
+    *f.plugins.inner.install_after_commit_hook.lock().unwrap() = Some(Box::new(move || {
+        let live = plugins_dir.join("rollback-conflict");
+        let external = plugins_dir.join(".external-staging");
+        std::fs::create_dir_all(&external).unwrap();
+        std::fs::write(external.join("init.luau"), "return 'external-sync'").unwrap();
+        std::fs::remove_dir_all(&live).unwrap();
+        std::fs::rename(&external, &live).unwrap();
+        std::fs::write(plugins_dir.join(status::STATE_FILE), b"{not valid json").unwrap();
+        plugins_for_hook
+            .inner
+            .state_unreadable
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }));
+
+    let err = call(
+        &f.plugins,
+        methods::INSTALL_PLUGIN,
+        serde_json::json!({ "reinstall": "rollback-conflict" }),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err.contains("replaced externally") && err.contains("backup kept in .incoming/"),
+        "rollback conflict must report the external replacement and retained backup, got: {err}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(
+            f.plugins
+                .plugins_dir()
+                .join("rollback-conflict")
+                .join("init.luau")
+        )
+        .unwrap(),
+        "return 'external-sync'",
+        "reinstall rollback must never delete a newer folder written by an external writer"
+    );
+    let backups: Vec<PathBuf> = std::fs::read_dir(f.plugins.plugins_dir().join(install::INCOMING_DIR))
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("rollback-conflict-reinstall-"))
+        })
+        .collect();
+    assert_eq!(
+        backups.len(),
+        1,
+        "original backup must be preserved in .incoming on rollback conflict: {backups:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(backups[0].join("init.luau")).unwrap(),
+        "return 'v1'",
+        "retained .incoming backup must hold the original v1 plugin"
+    );
+}

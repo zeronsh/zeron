@@ -711,7 +711,7 @@ impl Plugins {
                 if let Some(hook) = before_commit {
                     hook();
                 }
-                let res = install::install_in_pinned(
+                let res = install::install_in_pinned_with_identity(
                     &plugins_dir,
                     &pinned_root,
                     &staged,
@@ -734,7 +734,7 @@ impl Plugins {
             })
             .await
             .map_err(|_| failed("Couldn't finish reinstalling the plugin"))?;
-            install_res.map_err(failed)?;
+            let (_, committed_identity) = install_res.map_err(failed)?;
             let record = capability::record(&package_for_task.manifest);
             let state_result = this.try_update_state_in_pinned(&pinned_root, |state| {
                 state.decisions.remove(&id_owned);
@@ -774,12 +774,56 @@ impl Plugins {
                         .and_then(|inc| inc.child_missing(&aside_name).ok())
                         == Some(false);
                     if has_aside {
-                        let _ = pinned_root.remove_child_dir(&id_owned);
-                        let _ = pinned_root.move_subdir_entry_to_child(
-                            install::INCOMING_DIR,
-                            &aside_name,
+                        let discard_name = format!("{id_owned}-discard-{}", crate::new_id());
+                        match pinned_root.move_child_dir_to_subdir_if_identity(
                             &id_owned,
-                        );
+                            committed_identity,
+                            install::INCOMING_DIR,
+                            &discard_name,
+                        ) {
+                            Ok(true) => {
+                                pinned_root
+                                    .remove_subdir_entry(install::INCOMING_DIR, &discard_name);
+                                if pinned_root
+                                    .move_subdir_entry_to_child(
+                                        install::INCOMING_DIR,
+                                        &aside_name,
+                                        &id_owned,
+                                    )
+                                    .is_err()
+                                {
+                                    tracing::warn!(
+                                        plugin = %id_owned,
+                                        backup = %aside_name,
+                                        "plugins: reinstall rollback skipped restoring backup because another folder now occupies the plugin name"
+                                    );
+                                    return Err(failed(format!(
+                                        "{error}; couldn't restore the previous {id_owned} folder because it was replaced externally (backup kept in .incoming/{aside_name})"
+                                    )));
+                                }
+                            }
+                            Ok(false) => {
+                                tracing::warn!(
+                                    plugin = %id_owned,
+                                    backup = %aside_name,
+                                    "plugins: reinstall rollback preserved externally modified plugin folder and kept backup"
+                                );
+                                return Err(failed(format!(
+                                    "{error}; couldn't roll back {id_owned} because it was replaced externally (backup kept in .incoming/{aside_name})"
+                                )));
+                            }
+                            Err(rollback_err) => {
+                                tracing::warn!(
+                                    plugin = %id_owned,
+                                    backup = %aside_name,
+                                    error = %rollback_err,
+                                    "plugins: reinstall rollback failed to move committed folder aside; keeping backup"
+                                );
+                                return Err(failed(format!(
+                                    "{error}; couldn't roll back {id_owned} ({rollback_err}; backup kept in .incoming/{aside_name})"
+                                )));
+                            }
+                        }
                     }
                     Err(error)
                 }

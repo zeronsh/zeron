@@ -143,7 +143,44 @@ describe("error scrubbing & fingerprinting", () => {
     expect(normalizeLocationForFingerprint("PUT /blob/chat_1/attachments/up_99")).toBe(
       "PUT /blob/:id/attachments/:uploadId"
     );
+    expect(normalizeLocationForFingerprint("GET /blob/chat-a/attachments/upload-a/")).toBe(
+      "GET /blob/:id/attachments/:uploadId"
+    );
+    expect(normalizeLocationForFingerprint("GET //blob//chat-b/attachments/upload-b/")).toBe(
+      "GET /blob/:id/attachments/:uploadId"
+    );
+    expect(
+      computeFingerprint(
+        "worker_error",
+        "edge",
+        "Error: R2 get failed",
+        "GET /blob/chat-a/attachments/upload-a/"
+      )
+    ).toBe(
+      computeFingerprint(
+        "worker_error",
+        "edge",
+        "Error: R2 get failed",
+        "GET /blob/chat-b/attachments/upload-b"
+      )
+    );
+    expect(
+      computeFingerprint(
+        "worker_error",
+        "edge",
+        "Error: R2 get failed",
+        "GET /blob/chat-a/attachments/upload-a/"
+      )
+    ).toBe(
+      computeFingerprint(
+        "worker_error",
+        "edge",
+        "Error: R2 get failed",
+        "GET /blob/chat-c/attachments/upload-c/"
+      )
+    );
     expect(normalizeLocationForFingerprint("GET /blob/chat_1/tool-part-7")).toBe("GET /blob/:id/:partId");
+    expect(normalizeLocationForFingerprint("GET /blob/chat_1/tool-part-7/")).toBe("GET /blob/:id/:partId");
     expect(
       normalizeLocationForFingerprint("GET /custom/550e8400-e29b-41d4-a716-446655440000/items")
     ).toBe("GET /custom/<uuid>/items");

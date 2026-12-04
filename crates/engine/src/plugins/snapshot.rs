@@ -2388,6 +2388,87 @@ impl PinnedRoot {
         }
     }
 
+    pub fn move_child_dir_to_subdir_if_identity(
+        &self,
+        child: &str,
+        expected: DirIdentity,
+        subdir: &str,
+        dest_name: &str,
+    ) -> Result<bool, String> {
+        validate_component(child, "plugin folder name")?;
+        validate_component(subdir, "directory name")?;
+        validate_component(dest_name, "destination folder name")?;
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsFd as _;
+            let child_cstr = unix_nofollow::cstr_name(std::ffi::OsStr::new(child))
+                .map_err(|e| e.to_string())?;
+            let subdir_cstr = unix_nofollow::cstr_name(std::ffi::OsStr::new(subdir))
+                .map_err(|e| e.to_string())?;
+            let dest_cstr = unix_nofollow::cstr_name(std::ffi::OsStr::new(dest_name))
+                .map_err(|e| e.to_string())?;
+            let child_fd = match unix_nofollow::openat_dir_nofollow(self.root.as_fd(), &child_cstr) {
+                Ok(fd) => fd,
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::NotFound
+                        || matches!(e.raw_os_error(), Some(libc::ELOOP) | Some(libc::ENOTDIR)) =>
+                {
+                    return Ok(false);
+                }
+                Err(e) => return Err(e.to_string()),
+            };
+            let live_id = unix_nofollow::fd_identity(child_fd.as_fd()).map_err(|e| e.to_string())?;
+            if live_id != expected {
+                return Ok(false);
+            }
+            let sub_fd = unix_nofollow::ensure_child_dir_nofollow(self.root.as_fd(), &subdir_cstr)
+                .map_err(|e| e.to_string())?;
+            match unix_nofollow::rename_noreplace_between_dirs(
+                self.root.as_fd(),
+                &child_cstr,
+                sub_fd.as_fd(),
+                &dest_cstr,
+            ) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+                Err(e) => return Err(e.to_string()),
+            }
+            drop(child_fd);
+            let moved_id =
+                unix_nofollow::lstat_identity(sub_fd.as_fd(), &dest_cstr).map_err(|e| e.to_string())?;
+            if moved_id != expected {
+                let _ = unix_nofollow::rename_noreplace_between_dirs(
+                    sub_fd.as_fd(),
+                    &dest_cstr,
+                    self.root.as_fd(),
+                    &child_cstr,
+                );
+                return Ok(false);
+            }
+            let _ = unix_nofollow::sync_dir_fd(sub_fd.as_fd());
+            let _ = unix_nofollow::sync_dir_fd(self.root.as_fd());
+            Ok(true)
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsHandle as _;
+            let child_u16 = win_nofollow::encode_name(std::ffi::OsStr::new(child));
+            let subdir_u16 = win_nofollow::encode_name(std::ffi::OsStr::new(subdir));
+            let dest_u16 = win_nofollow::encode_name(std::ffi::OsStr::new(dest_name));
+            let sub_h =
+                win_nofollow::ensure_child_dir_nofollow(self.root.as_handle(), &subdir_u16)
+                    .map_err(|e| e.to_string())?;
+            win_nofollow::rename_child_dir_between_if_identity(
+                self.root.as_handle(),
+                &child_u16,
+                expected,
+                sub_h.as_handle(),
+                &dest_u16,
+            )
+            .map_err(|e| e.to_string())
+        }
+    }
+
     pub fn move_subdir_entry_to_child(
         &self,
         subdir: &str,
@@ -2407,7 +2488,7 @@ impl PinnedRoot {
                 .map_err(|e| e.to_string())?;
             let child_cstr = unix_nofollow::cstr_name(std::ffi::OsStr::new(child))
                 .map_err(|e| e.to_string())?;
-            unix_nofollow::rename_between_dirs(
+            unix_nofollow::rename_noreplace_between_dirs(
                 sub.root.as_fd(),
                 &src_cstr,
                 self.root.as_fd(),
@@ -4248,21 +4329,22 @@ mod unix_nofollow {
         }
     }
 
-    /// Rename `from` to `to` directly inside `dir_fd` without replacing an
-    /// existing destination (`RENAME_EXCL` on macOS, `RENAME_NOREPLACE` on Linux).
-    pub(super) fn rename_noreplace_at(
-        dir_fd: BorrowedFd<'_>,
+    /// Rename `from` inside `from_dir` to `to` inside `to_dir` without replacing
+    /// an existing destination (`RENAME_EXCL` on macOS, `RENAME_NOREPLACE` on Linux).
+    pub(super) fn rename_noreplace_between_dirs(
+        from_dir: BorrowedFd<'_>,
         from: &CStr,
+        to_dir: BorrowedFd<'_>,
         to: &CStr,
     ) -> io::Result<()> {
         #[cfg(target_os = "macos")]
         {
-            // SAFETY: `dir_fd` is open and `from`/`to` are NUL-terminated.
+            // SAFETY: `from_dir`/`to_dir` are open and `from`/`to` are NUL-terminated.
             let rc = unsafe {
                 libc::renameatx_np(
-                    dir_fd.as_raw_fd(),
+                    from_dir.as_raw_fd(),
                     from.as_ptr(),
-                    dir_fd.as_raw_fd(),
+                    to_dir.as_raw_fd(),
                     to.as_ptr(),
                     libc::RENAME_EXCL,
                 )
@@ -4275,12 +4357,12 @@ mod unix_nofollow {
         }
         #[cfg(target_os = "linux")]
         {
-            // SAFETY: `dir_fd` is open and `from`/`to` are NUL-terminated.
+            // SAFETY: `from_dir`/`to_dir` are open and `from`/`to` are NUL-terminated.
             let rc = unsafe {
                 libc::renameat2(
-                    dir_fd.as_raw_fd(),
+                    from_dir.as_raw_fd(),
                     from.as_ptr(),
-                    dir_fd.as_raw_fd(),
+                    to_dir.as_raw_fd(),
                     to.as_ptr(),
                     libc::RENAME_NOREPLACE,
                 )
@@ -4293,12 +4375,22 @@ mod unix_nofollow {
         }
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         {
-            let _ = (dir_fd, from, to);
+            let _ = (from_dir, from, to_dir, to);
             Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "atomic no-replace rename is unsupported on this platform",
             ))
         }
+    }
+
+    /// Rename `from` to `to` directly inside `dir_fd` without replacing an
+    /// existing destination (`RENAME_EXCL` on macOS, `RENAME_NOREPLACE` on Linux).
+    pub(super) fn rename_noreplace_at(
+        dir_fd: BorrowedFd<'_>,
+        from: &CStr,
+        to: &CStr,
+    ) -> io::Result<()> {
+        rename_noreplace_between_dirs(dir_fd, from, dir_fd, to)
     }
 
     pub(super) fn lstat_at(dir_fd: BorrowedFd<'_>, name: &CStr) -> io::Result<libc::stat> {
@@ -5046,6 +5138,42 @@ mod win_nofollow {
         rename_open_handle(handle.as_handle(), to_parent, to_name, false)
     }
 
+    pub(super) fn rename_child_dir_between_if_identity(
+        from_parent: BorrowedHandle<'_>,
+        from_name: &[u16],
+        expected: DirIdentity,
+        to_parent: BorrowedHandle<'_>,
+        to_name: &[u16],
+    ) -> io::Result<bool> {
+        let handle = match open_child_nofollow(
+            from_parent,
+            from_name,
+            DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+            FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
+        ) {
+            Ok(h) => h,
+            Err(e)
+                if e.kind() == io::ErrorKind::NotFound
+                    || matches!(
+                        e.raw_os_error(),
+                        Some(ERROR_DIRECTORY | ERROR_DELETE_PENDING | ERROR_REPARSE_POINT_ENCOUNTERED)
+                    ) =>
+            {
+                return Ok(false);
+            }
+            Err(e) => return Err(e),
+        };
+        let attrs = handle_attrs(handle.as_handle())?;
+        if !attrs_is_real_dir(attrs) {
+            return Ok(false);
+        }
+        if handle_identity(handle.as_handle())? != expected {
+            return Ok(false);
+        }
+        rename_open_handle(handle.as_handle(), to_parent, to_name, false)?;
+        Ok(true)
+    }
+
     pub(super) fn create_private_file_for_rename(
         parent: BorrowedHandle<'_>,
         name: &[u16],
@@ -5721,25 +5849,6 @@ mod win_nofollow {
             }
         }
         unreachable!()
-    }
-
-    pub(super) fn rename_child_dir_between(
-        from_parent: BorrowedHandle<'_>,
-        from_name: &[u16],
-        to_parent: BorrowedHandle<'_>,
-        to_name: &[u16],
-    ) -> io::Result<()> {
-        let handle = open_child_nofollow(
-            from_parent,
-            from_name,
-            DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
-            FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
-        )?;
-        let attrs = handle_attrs(handle.as_handle())?;
-        if !attrs_is_real_dir(attrs) {
-            return Err(io::Error::other("not a real directory"));
-        }
-        rename_open_handle(handle.as_handle(), to_parent, to_name, false)
     }
 
     /// Delete child `name` under `parent` ONLY if the opened handle confirms it

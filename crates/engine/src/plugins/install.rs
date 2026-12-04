@@ -279,6 +279,17 @@ pub fn install_in_pinned(
     source: &Source,
     rotated_from: Option<&str>,
 ) -> Result<Option<Replaced>, String> {
+    install_in_pinned_with_identity(plugins_dir, pinned_root, package, source, rotated_from)
+        .map(|(replaced, _)| replaced)
+}
+
+pub fn install_in_pinned_with_identity(
+    plugins_dir: &Path,
+    pinned_root: &super::snapshot::PinnedRoot,
+    package: &Package,
+    source: &Source,
+    rotated_from: Option<&str>,
+) -> Result<(Option<Replaced>, super::snapshot::DirIdentity), String> {
     if !pinned_root.root_matches_path(plugins_dir) {
         return Err(super::PLUGINS_ROOT_UNAVAILABLE_ERROR.to_string());
     }
@@ -318,7 +329,8 @@ pub fn install_in_pinned(
             return Err("Couldn't make room for it".to_string());
         }
     }
-    let staged = incoming.join(format!("{id}-{}", crate::new_id()));
+    let staged_name = format!("{id}-{}", crate::new_id());
+    let staged = incoming.join(&staged_name);
     let result = stage(&staged, package, source)
         .map_err(|err| match err {
             StageError::MissingParent => super::PLUGINS_ROOT_UNAVAILABLE_ERROR.to_string(),
@@ -339,6 +351,12 @@ pub fn install_in_pinned(
                 }
                 return Err("It changed while it was being installed".to_string());
             }
+            let staged_identity = pinned_root
+                .open_child_dir(INCOMING_DIR)
+                .ok()
+                .and_then(|inc| inc.open_child_dir(&staged_name).ok())
+                .map(|d| d.identity())
+                .ok_or_else(|| super::PLUGINS_ROOT_UNAVAILABLE_ERROR.to_string())?;
             if replaced.is_some() {
                 let old = incoming.join(format!("{id}-old-{}", crate::new_id()));
                 std::fs::rename(&dir, &old).map_err(|err| {
@@ -369,7 +387,7 @@ pub fn install_in_pinned(
                 if pinned_root.root_matches_path(plugins_dir) {
                     let _ = std::fs::remove_dir_all(&old);
                 }
-                Ok(())
+                Ok(staged_identity)
             } else {
                 std::fs::rename(&staged, &dir).map_err(|err| {
                     if err.kind() == std::io::ErrorKind::NotFound
@@ -380,7 +398,8 @@ pub fn install_in_pinned(
                     } else {
                         "Couldn't install it".to_string()
                     }
-                })
+                })?;
+                Ok(staged_identity)
             }
         });
     if result.is_err() {
@@ -391,7 +410,7 @@ pub fn install_in_pinned(
             return Err(super::PLUGINS_ROOT_UNAVAILABLE_ERROR.to_string());
         }
     }
-    result.map(|()| replaced)
+    result.map(|dir_identity| (replaced, dir_identity))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

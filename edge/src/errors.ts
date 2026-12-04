@@ -152,8 +152,8 @@ const ROUTE_PATTERNS: ReadonlyArray<readonly [RegExp, string]> = [
   [/^\/device\/[^/]+(\/.*)?$/, "/device/:id$1"],
   [/^\/preview\/[^/]+\/ws$/, "/preview/:orgId/ws"],
   [/^\/preview\/[^/]+(\/.*)?$/, "/preview/:orgId$1"],
-  [/^\/plugin-keys\/[^/]+\/?$/, "/plugin-keys/:key"],
-  [/^\/plugin-keys\/?$/, "/plugin-keys"],
+  [/^\/plugin-keys\/[^/]+$/, "/plugin-keys/:key"],
+  [/^\/plugin-keys$/, "/plugin-keys"],
   [/^\/(chat2|session)\/[^/]+(\/.*)?$/, "/$1/:id$2"],
   [/^\/(tail|stats|diff|snapshot|append)\/[^/]+(\/.*)?$/, "/$1/:id$2"],
   [/^\/(workspace|registry)\/[^/]+(\/.*)?$/, "/$1/:orgId$2"],
@@ -164,8 +164,8 @@ const ROUTE_PATTERNS: ReadonlyArray<readonly [RegExp, string]> = [
   [/^\/blob\/[^/]+\/attachments\/[^/]+$/, "/blob/:id/attachments/:uploadId"],
   [/^\/blob\/[^/]+\/[^/]+$/, "/blob/:id/:partId"],
   [/^\/attachments\/[^/]+$/, "/attachments/:id"],
-  [/^\/auth\/me\/images\/[^/]+\/?$/, "/auth/me/images/:key"],
-  [/^\/auth\/avatars\/[^/]+\/?$/, "/auth/avatars/:key"],
+  [/^\/auth\/me\/images\/[^/]+$/, "/auth/me/images/:key"],
+  [/^\/auth\/avatars\/[^/]+$/, "/auth/avatars/:key"],
   [/^\/auth\/orgs\/[^/]+\/(members|invitations)\/[^/]+(\/.*)?$/, "/auth/orgs/:orgId/$1/:id$2"],
   [/^\/auth\/orgs\/[^/]+(\/.*)?$/, "/auth/orgs/:orgId$1"],
   [/^\/(cards|c)\/[^/]+(\/.*)?$/, "/$1/:username$2"],
@@ -176,12 +176,14 @@ const ROUTE_PATTERNS: ReadonlyArray<readonly [RegExp, string]> = [
  * errors on `/device/cloud-<uuid>/status`, `/preview/<orgId>/ws`, etc. group
  * into a single issue per route template. */
 export const normalizeRoutePathForFingerprint = (path: string): string => {
+  const segments = path.split("/").filter(Boolean);
+  const canonical = segments.length === 0 ? "/" : `/${segments.join("/")}`;
   for (const [pattern, replacement] of ROUTE_PATTERNS) {
-    if (pattern.test(path)) {
-      return path.replace(pattern, replacement).replace(UUID_RE, "<uuid>");
+    if (pattern.test(canonical)) {
+      return canonical.replace(pattern, replacement).replace(UUID_RE, "<uuid>");
     }
   }
-  return path.replace(UUID_RE, "<uuid>");
+  return canonical.replace(UUID_RE, "<uuid>");
 };
 
 /** Normalize a source frame or HTTP route location for issue fingerprinting. */

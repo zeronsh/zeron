@@ -863,6 +863,18 @@ fn transient_retry_delay(attempt: u32) -> Duration {
     }
 }
 
+#[derive(Default)]
+struct RevocationEpochLedger {
+    recorded: HashSet<String>,
+    pending_retry: HashSet<String>,
+}
+
+impl RevocationEpochLedger {
+    fn mark_pending_recorded(&mut self) {
+        self.recorded.extend(self.pending_retry.drain());
+    }
+}
+
 struct Inner {
     data_dir: PathBuf,
     plugins_dir: PathBuf,
@@ -966,7 +978,7 @@ struct Inner {
     /// their in-memory publication under `snapshot` so an older successful read
     /// can never overwrite a newer read failure (or vice versa). Lock order is
     /// always `resign_io` -> `state_io` -> `state` -> `revocation_epoch_io` -> `snapshot`.
-    revocation_epoch_io: Mutex<()>,
+    revocation_epoch_io: Mutex<RevocationEpochLedger>,
     revocation_epoch: AtomicU64,
     /// True when `<data_dir>/plugin-revocation-epoch` could not be read or
     /// parsed (fail closed: strip outside-sandbox grants and refuse re-signing
@@ -1683,7 +1695,7 @@ impl Plugins {
                 journal_pending: AtomicBool::new(journal_pending),
                 deferred_resign: Mutex::new(initial_deferred_resign),
                 deferred_root_states: Mutex::new(HashMap::new()),
-                revocation_epoch_io: Mutex::new(()),
+                revocation_epoch_io: Mutex::new(RevocationEpochLedger::default()),
                 revocation_epoch: AtomicU64::new(revocation_epoch),
                 revocation_epoch_unreadable: AtomicBool::new(revocation_epoch_unreadable),
                 revocation_write_pending: AtomicBool::new(false),
@@ -2407,7 +2419,7 @@ impl Plugins {
         let account = account.to_owned();
         let step_up = lock(&self.inner.step_up).clone().and_then(|f| f());
         let old_key = signing::load_key(&self.inner.data_dir).map(|k| k.public());
-        let mut revoked_during_reg = false;
+        let mut revoked_keys: Vec<String> = Vec::new();
         let result = keys::ensure_registered_checked(
             &self.inner.data_dir,
             directory,
@@ -2415,10 +2427,12 @@ impl Plugins {
             &account,
             step_up.as_deref(),
             Some(&self.inner.resign_io),
-            || {
-                self.record_key_revocation_epoch_live()?;
-                revoked_during_reg = true;
-                Ok(())
+            |revoked_key| {
+                let newly = self.record_key_revocation_epoch_live_for(revoked_key)?;
+                if newly {
+                    revoked_keys.push(revoked_key.to_owned());
+                }
+                Ok(newly)
             },
             || {
                 self.publish_tools();
@@ -2429,28 +2443,37 @@ impl Plugins {
         // Always refresh the device revocation generation from disk (including
         // on Err, e.g. when attempt 1 observed RegisterError::Revoked, bumped
         // the epoch, rotated the key, and attempt 2 then failed) and combine
-        // with `revoked_during_reg` (since `record_key_revocation_epoch_live`
+        // with `revoked_keys` (since `record_key_revocation_epoch_live_for`
         // already published the new live epoch before awaiting attempt 2) so
         // both revocation paths run the exact same outside-sandbox reset protocol.
         let synced_advance = self.sync_revocation_epoch_from_disk();
-        let epoch_advanced = revoked_during_reg || synced_advance;
+        let epoch_advanced = !revoked_keys.is_empty() || synced_advance;
         if epoch_advanced {
-            if let Some(ref old_key) = old_key
-                && signing::load_key(&self.inner.data_dir)
-                    .map(|k| k.public())
-                    .as_deref()
-                    != Some(old_key.as_str())
+            let current_key = signing::load_key(&self.inner.data_dir).map(|k| k.public());
+            let mut to_invalidate: Vec<String> = revoked_keys;
+            if let Some(old_key) = old_key
+                && !to_invalidate.contains(&old_key)
             {
+                to_invalidate.push(old_key);
+            }
+            let retired: Vec<String> = to_invalidate
+                .into_iter()
+                .filter(|k| current_key.as_deref() != Some(k.as_str()))
+                .collect();
+            if !retired.is_empty() {
                 let cached = {
                     let mut cache = lock(&self.inner.cache);
-                    cache.0.insert(
-                        old_key.clone(),
-                        keys::CachedKey::from_lookup(&keys::Lookup::Unknown, &account, now_secs()),
-                    );
+                    let now = now_secs();
+                    for retired_key in &retired {
+                        cache.0.insert(
+                            retired_key.clone(),
+                            keys::CachedKey::from_lookup(&keys::Lookup::Unknown, &account, now),
+                        );
+                    }
                     cache.clone()
                 };
                 cached.save(&self.inner.data_dir);
-                lock(&self.inner.new_keys).retain(|row| row.key != *old_key);
+                lock(&self.inner.new_keys).retain(|row| !retired.contains(&row.key));
             }
             self.run_blocking_in_shutdown_barrier(|this| {
                 this.apply_revocation_reset_and_seed_resign();
@@ -2465,6 +2488,10 @@ impl Plugins {
             }
             Ok(false) => {
                 if epoch_advanced {
+                    if signing::load_key(&self.inner.data_dir).is_some() {
+                        self.run_blocking_in_shutdown_barrier(|this| this.resign_all_own())
+                            .await;
+                    }
                     self.kick(Kick::Rescan);
                 }
             }
@@ -2587,17 +2614,23 @@ impl Plugins {
         changed
     }
 
-    /// Durably advance `<data_dir>/plugin-revocation-epoch`, publish the new
+    /// Durably advance `<data_dir>/plugin-revocation-epoch` for `key` if that
+    /// public key has not already been recorded as revoked, publish the new
     /// live revocation generation (or set the fail-closed pending flag on write
     /// failure), and immediately strip + publish withdrawal of any already-live
     /// owned outside-sandbox grants under `snapshot` while serialized by
-    /// `revocation_epoch_io`. Callers serializing against `auto_resign` and key
-    /// rotation/deletion must already hold `self.inner.resign_io`
-    /// (`resign_io -> revocation_epoch_io -> snapshot`).
-    fn record_key_revocation_epoch_live(&self) -> Result<u64, String> {
-        let _epoch_io = lock(&self.inner.revocation_epoch_io);
+    /// `revocation_epoch_io`. Returns `Ok(true)` if this call newly recorded
+    /// `key`'s revocation, or `Ok(false)` if `key` was already recorded.
+    fn record_key_revocation_epoch_live_for(&self, key: &str) -> Result<bool, String> {
+        let mut ledger = lock(&self.inner.revocation_epoch_io);
+        if ledger.recorded.contains(key) {
+            return Ok(false);
+        }
         match record_key_revocation_epoch(&self.inner.data_dir) {
             Ok(epoch) => {
+                ledger.recorded.insert(key.to_owned());
+                ledger.pending_retry.remove(key);
+                ledger.mark_pending_recorded();
                 // Synchronize the in-memory epoch advance and immediate
                 // withdrawal of already-published grants with `snapshot`
                 // publication so neither in-flight scans nor existing desktop
@@ -2613,9 +2646,10 @@ impl Plugins {
                     .revocation_write_pending
                     .store(false, Ordering::SeqCst);
                 self.invalidate_published_own_outside_sandbox_locked(&mut snap);
-                Ok(epoch)
+                Ok(true)
             }
             Err(error) => {
+                ledger.pending_retry.insert(key.to_owned());
                 let mut snap = lock(&self.inner.snapshot);
                 self.inner
                     .revocation_write_pending
@@ -2623,6 +2657,34 @@ impl Plugins {
                 self.invalidate_published_own_outside_sandbox_locked(&mut snap);
                 Err(error)
             }
+        }
+    }
+
+    fn retry_stale_pending_revocations(&self) {
+        let mut ledger = lock(&self.inner.revocation_epoch_io);
+        if ledger.pending_retry.is_empty() {
+            return;
+        }
+        let current_key = signing::load_key(&self.inner.data_dir).map(|k| k.public());
+        if current_key
+            .as_deref()
+            .is_some_and(|cur| ledger.pending_retry.contains(cur))
+        {
+            return;
+        }
+        if let Ok(epoch) = record_key_revocation_epoch(&self.inner.data_dir) {
+            ledger.mark_pending_recorded();
+            let mut snap = lock(&self.inner.snapshot);
+            self.inner
+                .revocation_epoch
+                .fetch_max(epoch, Ordering::SeqCst);
+            self.inner
+                .revocation_epoch_unreadable
+                .store(false, Ordering::SeqCst);
+            self.inner
+                .revocation_write_pending
+                .store(false, Ordering::SeqCst);
+            self.invalidate_published_own_outside_sandbox_locked(&mut snap);
         }
     }
 
@@ -2636,23 +2698,23 @@ impl Plugins {
         // or the old key needed to rediscover revocation.
         // Serialize epoch advance + old key deletion against any in-flight
         // `auto_resign` signer (dropped strictly before any `.await`).
-        let epoch_record_result = {
+        let (still_current, record_res) = {
             let _resign_guard = lock(&self.inner.resign_io);
             let still_current = signing::load_key(&self.inner.data_dir)
                 .is_some_and(|current| current.public() == key);
-            if !still_current {
-                return true;
-            }
-            let record_res = self.record_key_revocation_epoch_live();
-            if record_res.is_ok() {
+            let record_res = self.record_key_revocation_epoch_live_for(key);
+            if still_current && record_res.is_ok() {
                 signing::delete_key(&self.inner.data_dir);
                 let _ = std::fs::remove_file(self.inner.data_dir.join(keys::REGISTRATION_FILE));
             }
-            record_res
+            (still_current, record_res)
         };
+        if !still_current && matches!(record_res, Ok(false)) {
+            return true;
+        }
         self.publish_tools();
         self.sync_services();
-        if let Err(error) = epoch_record_result {
+        if let Err(error) = record_res {
             tracing::warn!(
                 %error,
                 "plugins: couldn't durably record key revocation generation; keeping old key until retry"
@@ -3480,7 +3542,7 @@ impl Plugins {
     /// `revocation_epoch_io` so an older successful read can never clear a newer
     /// read failure (or vice versa).
     fn sync_revocation_epoch_from_disk(&self) -> bool {
-        let _epoch_io = lock(&self.inner.revocation_epoch_io);
+        let mut ledger = lock(&self.inner.revocation_epoch_io);
         let read_result = read_revocation_epoch(&self.inner.data_dir);
         #[cfg(test)]
         if let Some(hook) = lock(&self.inner.sync_epoch_before_snapshot_hook).take() {
@@ -3497,6 +3559,7 @@ impl Plugins {
                     .revocation_epoch
                     .fetch_max(disk_epoch, Ordering::SeqCst);
                 if disk_epoch > prev {
+                    ledger.mark_pending_recorded();
                     self.inner
                         .revocation_write_pending
                         .store(false, Ordering::SeqCst);
@@ -3576,6 +3639,9 @@ impl Plugins {
         {
             self.schedule_transient_retry();
             return Err("Couldn't read signing key revocation state".to_string());
+        }
+        if self.inner.revocation_write_pending.load(Ordering::SeqCst) {
+            self.retry_stale_pending_revocations();
         }
         if self.inner.revocation_write_pending.load(Ordering::SeqCst) {
             self.schedule_transient_retry();
