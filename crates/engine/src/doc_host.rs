@@ -3636,15 +3636,31 @@ impl DocHost {
         payload: SessionCommandPayload,
         transfers: Vec<crate::uploads::AttachmentTransfer>,
     ) -> Result<String, EngineError> {
+        self.queue_command_once(chat_id, payload, transfers)
+            .map(|(id, _)| id)
+    }
+
+    /// Queue a command unless it repeats a send of the same message id already
+    /// in this chat; then the earlier send's id, and `true`.
+    pub fn queue_command_once(
+        &self,
+        chat_id: &str,
+        payload: SessionCommandPayload,
+        transfers: Vec<crate::uploads::AttachmentTransfer>,
+    ) -> Result<(String, bool), EngineError> {
         tracing::debug!(target: "first_word", chat = %chat_id, "queue command");
         let handle = self.open(chat_id)?;
+        if let Some(earlier) = self.earlier_send_of(&handle, &payload)? {
+            tracing::info!(chat = %chat_id, earlier = %earlier, "resend of a message already sent: not queued again");
+            return Ok((earlier, true));
+        }
         if matches!(
             payload,
             SessionCommandPayload::Run { .. } | SessionCommandPayload::Steer { .. }
         ) && let Some(id) = self.hold_if_needed(chat_id, &payload, &transfers)?
         {
             self.unarchive_on_send(chat_id);
-            return Ok(id);
+            return Ok((id, false));
         }
         let id = new_id();
         let now = now_ms();
@@ -3672,7 +3688,7 @@ impl DocHost {
         }
         self.nudge_remote_host(chat_id);
         self.spawn_command_delivery(chat_id, entry, transfers);
-        Ok(id)
+        Ok((id, false))
     }
 
     fn unarchive_on_send(&self, chat_id: &str) {
@@ -5581,6 +5597,7 @@ impl DocHost {
                 }
                 CommandDisposition::Expired => {
                     self.resolve_command(handle, &entry.id, SessionCommandStatus::Expired, None);
+                    self.report_undelivered(handle, &entry, SessionCommandStatus::Expired, None);
                 }
                 CommandDisposition::Superseded => {
                     self.resolve_command(handle, &entry.id, SessionCommandStatus::Superseded, None);
@@ -5599,6 +5616,7 @@ impl DocHost {
                         Err(err) => (SessionCommandStatus::Rejected, Some(err.to_string())),
                     };
                     self.resolve_command(handle, &entry.id, status, resolution.as_deref());
+                    self.report_undelivered(handle, &entry, status, resolution.as_deref());
                 }
             }
             lock(&self.inner.executing).remove(&entry.id);
@@ -5774,6 +5792,13 @@ impl DocHost {
         entry: &SessionCommandEntry,
     ) -> Result<(SessionCommandStatus, Option<String>), EngineError> {
         let chat_id = &handle.chat_id;
+        if self.repeats_delivered_send(handle, entry) {
+            tracing::info!(chat = %chat_id, command = %entry.id, "repeat of a message already delivered: not run again");
+            return Ok((
+                SessionCommandStatus::Superseded,
+                Some("already delivered by an earlier send".into()),
+            ));
+        }
         if let Some(message_id) = self.cancelled_by_stop(handle, entry) {
             let (prompt, attachments) = match &entry.payload {
                 SessionCommandPayload::Run { request, .. } => {
@@ -8024,3 +8049,7 @@ mod remote_delivery;
 
 #[path = "doc_host_attachments.rs"]
 mod attachment_store;
+
+#[path = "doc_host_pickup.rs"]
+mod send_pickup;
+pub use send_pickup::{CommandPickup, PickupStatus};

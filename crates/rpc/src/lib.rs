@@ -58,6 +58,7 @@ pub mod methods {
     pub const LIST_SKILLS: &str = "ListSkills";
     pub const LIST_COMMANDS: &str = "ListCommands";
     pub const QUEUE_COMMAND: &str = "QueueCommand";
+    pub const COMMAND_PICKUP: &str = "CommandPickup";
     pub const WARM_START: &str = "WarmStart";
     pub const WARM_STOP: &str = "WarmStop";
     pub const TAKE_PROJECT_ACTION_SETUP: &str = "TakeProjectActionSetup";
@@ -405,6 +406,7 @@ pub fn agent_allowed(method: &str) -> bool {
             | methods::MUTATE
             | methods::QUEUE_MESSAGE
             | methods::QUEUE_COMMAND
+            | methods::COMMAND_PICKUP
             | methods::PUBLISH_VISUAL
             | methods::PUBLISH_IMAGE
             | methods::AWAIT_BACKGROUND
