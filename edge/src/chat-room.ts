@@ -1249,7 +1249,8 @@ export class ChatRoom implements DurableObject {
       const prefix = `backup/chat2/${this.ctx.id.toString()}`;
       const checkpointObject = inline ? undefined : `${prefix}/checkpoint-${rev}.bin`;
       const prevObject = getMeta(sql, "backupCheckpointObject");
-      if (checkpointObject) {
+      const alreadyUploaded = checkpointObject !== undefined && prevObject === checkpointObject;
+      if (checkpointObject && !alreadyUploaded) {
         await this.env.BLOBS.put(
           checkpointObject,
           this.blobs

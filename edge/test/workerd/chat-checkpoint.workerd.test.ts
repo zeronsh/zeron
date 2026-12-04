@@ -180,3 +180,50 @@ it("backs up a same-head recovery checkpoint that advances checkpointRev", async
   expect(snap2.frontier).toBe("AgEUAgY=");
   expect(snap2.checkpointSize).toBe(48);
 });
+
+it("does not reuse checkpoint ETags across a room reset", async () => {
+  const stub = env.CHAT_ROOMS.get(env.CHAT_ROOMS.idFromName("reset-etag-uniqueness"));
+  const beforeBody = new Uint8Array(64).fill(0x19);
+  const firstPost = await stub.fetch("https://chat/checkpoint?seqCovered=0", {
+    method: "POST",
+    headers: { [AUTH_USER_HEADER]: "user", "x-chat2-frontier": "AQEU" },
+    body: beforeBody
+  });
+  expect(firstPost.status).toBe(200);
+  await firstPost.arrayBuffer();
+
+  const beforeGet = await stub.fetch("https://chat/checkpoint", {
+    headers: { [AUTH_USER_HEADER]: "user" }
+  });
+  expect(beforeGet.status).toBe(200);
+  const etagBeforeReset = beforeGet.headers.get("etag")!;
+  await beforeGet.arrayBuffer();
+
+  const reset = await stub.fetch("https://chat/reset", {
+    method: "POST",
+    headers: { [AUTH_USER_HEADER]: "user" }
+  });
+  expect(reset.status).toBe(200);
+  await reset.arrayBuffer();
+
+  const afterBody = new Uint8Array(96).fill(0x82);
+  const afterPost = await stub.fetch("https://chat/checkpoint?seqCovered=0", {
+    method: "POST",
+    headers: { [AUTH_USER_HEADER]: "user", "x-chat2-frontier": "AQIG" },
+    body: afterBody
+  });
+  expect(afterPost.status).toBe(200);
+  await afterPost.arrayBuffer();
+
+  const resumeWithPreResetEtag = await stub.fetch("https://chat/checkpoint", {
+    headers: {
+      [AUTH_USER_HEADER]: "user",
+      range: "bytes=16-",
+      "if-range": etagBeforeReset
+    }
+  });
+  expect(resumeWithPreResetEtag.status).toBe(200);
+  const etagAfterReset = resumeWithPreResetEtag.headers.get("etag")!;
+  expect(etagAfterReset).not.toBe(etagBeforeReset);
+  expect(new Uint8Array(await resumeWithPreResetEtag.arrayBuffer())).toEqual(afterBody);
+});

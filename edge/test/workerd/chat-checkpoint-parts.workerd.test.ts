@@ -108,10 +108,21 @@ it("backs a large checkpoint up as an object of its own, streamed", async () => 
   const latest = await env.BLOBS.get(`backup/chat2/${id}/latest.json`);
   const json = (await latest!.json()) as Record<string, unknown>;
   expect(json.checkpoint).toBeNull();
-  expect(json.checkpointObject).toBe(`backup/chat2/${id}/checkpoint-1.bin`);
+  const obj1Key = json.checkpointObject as string;
+  expect(obj1Key).toMatch(new RegExp(`^backup/chat2/${id}/checkpoint-[^/]+\\.bin$`));
   expect(json.checkpointSize).toBe(size);
-  const object = await env.BLOBS.get(`backup/chat2/${id}/checkpoint-1.bin`);
+  const object = await env.BLOBS.get(obj1Key);
   expect(await check(new Response(object!.body), 0)).toEqual({ length: size, wrongAt: -1 });
+
+  await runInDurableObject(stub, async (instance, state) => {
+    appendRow(state.storage.sql, "host", "row-3", new Uint8Array([3]), 0);
+    setMeta(state.storage.sql, "backupDirty", "1");
+    await (instance as unknown as { backup(): Promise<void> }).backup();
+  });
+  const latestRowsOnly = await env.BLOBS.get(`backup/chat2/${id}/latest.json`);
+  const jsonRowsOnly = (await latestRowsOnly!.json()) as Record<string, unknown>;
+  expect(jsonRowsOnly.checkpointObject).toBe(obj1Key);
+  expect(await env.BLOBS.get(obj1Key)).not.toBeNull();
 
   const size2 = MAX_CHECKPOINT_PART_BYTES + 512;
   const rev2Bytes = new Uint8Array(size2).fill(0x7a);
@@ -127,10 +138,12 @@ it("backs a large checkpoint up as an object of its own, streamed", async () => 
   });
   const latest2 = await env.BLOBS.get(`backup/chat2/${id}/latest.json`);
   const json2 = (await latest2!.json()) as Record<string, unknown>;
-  expect(json2.checkpointObject).toBe(`backup/chat2/${id}/checkpoint-2.bin`);
+  const obj2Key = json2.checkpointObject as string;
+  expect(obj2Key).toMatch(new RegExp(`^backup/chat2/${id}/checkpoint-[^/]+\\.bin$`));
+  expect(obj2Key).not.toBe(obj1Key);
   expect(json2.checkpointSize).toBe(size2);
-  expect(await env.BLOBS.get(`backup/chat2/${id}/checkpoint-1.bin`)).toBeNull();
-  const object2 = await env.BLOBS.get(`backup/chat2/${id}/checkpoint-2.bin`);
+  expect(await env.BLOBS.get(obj1Key)).toBeNull();
+  const object2 = await env.BLOBS.get(obj2Key);
   expect(new Uint8Array(await object2!.arrayBuffer())).toEqual(rev2Bytes);
 });
 

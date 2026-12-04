@@ -597,6 +597,7 @@ pub struct ChatDocHandle {
     writers: Arc<AtomicUsize>,
     pub(crate) persistence: Option<Arc<crate::chat_persistence::ChatPersistence>>,
     chat2_pending_local: Mutex<Vec<PendingLocalUpdate>>,
+    relay_import_publish: Mutex<RelayImportPublishState>,
     publication_failed: AtomicBool,
     checkpoint_barrier: AtomicBool,
     checkpoint_barrier_lock: Mutex<()>,
@@ -607,6 +608,36 @@ pub struct ChatDocHandle {
     reopen: Mutex<ReopenRefresh>,
     sync_caught_up_logged: AtomicBool,
     _sub: loro::Subscription,
+}
+
+#[derive(Default)]
+struct RelayImportPublishState {
+    in_flight: usize,
+    deferred: Vec<crate::chat2_host::CappedExport>,
+}
+
+pub(crate) struct RelayImportPublishGuard {
+    handle: Arc<ChatDocHandle>,
+    store: Arc<DocsStore>,
+}
+
+impl Drop for RelayImportPublishGuard {
+    fn drop(&mut self) {
+        loop {
+            let batch = {
+                let mut state = lock(&self.handle.relay_import_publish);
+                if state.in_flight == 1 && !state.deferred.is_empty() {
+                    std::mem::take(&mut state.deferred)
+                } else {
+                    state.in_flight = state.in_flight.saturating_sub(1);
+                    return;
+                }
+            };
+            for exported in batch {
+                self.handle.publish_local_export(&self.store, exported);
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1069,6 +1100,117 @@ impl ChatDocHandle {
             && let Some(client) = client
         {
             client.notify_checkpoint_needed();
+        }
+    }
+
+    pub(crate) fn begin_relay_import_publish(
+        self: &Arc<Self>,
+        store: Arc<DocsStore>,
+    ) -> RelayImportPublishGuard {
+        lock(&self.relay_import_publish).in_flight += 1;
+        RelayImportPublishGuard {
+            handle: self.clone(),
+            store,
+        }
+    }
+
+    fn publish_local_export(
+        &self,
+        store: &DocsStore,
+        exported: crate::chat2_host::CappedExport,
+    ) {
+        let client_guard = lock(&self.chat2);
+        let relay_state = lock(&self.relay).clone();
+        match exported {
+            crate::chat2_host::CappedExport::Chunks(chunks) => {
+                if self.publication_failed.load(Ordering::Acquire) {
+                    self.flush_pending_local_with_client(
+                        store,
+                        client_guard.as_ref(),
+                        relay_state.as_ref(),
+                    );
+                }
+                let batches: Vec<(String, Vec<u8>)> = chunks
+                    .into_iter()
+                    .map(|bytes| (uuid::Uuid::new_v4().to_string(), bytes))
+                    .collect();
+                if self.publication_failed.load(Ordering::Acquire) {
+                    let mut pending = lock(&self.chat2_pending_local);
+                    for (batch_id, bytes) in batches {
+                        pending.push(PendingLocalUpdate {
+                            batch_id,
+                            bytes,
+                            kind: PendingLocalKind::Local,
+                        });
+                    }
+                    self.publication_failed.store(true, Ordering::Release);
+                    drop(pending);
+                    self.sync_kick.notify_one();
+                } else {
+                    match store.enqueue_chat_updates(&self.chat_id, &batches) {
+                        Ok(()) => {
+                            let epoch_before = client_guard
+                                .as_ref()
+                                .map(|client| client.rejection_epoch());
+                            let blocked = {
+                                let _barrier = lock(&self.checkpoint_barrier_lock);
+                                self.checkpoint_barrier.load(Ordering::Acquire)
+                            };
+                            let mut live_batches = Vec::new();
+                            for (batch_id, bytes) in batches {
+                                if relay_state.as_ref().is_some_and(|state| {
+                                    state.publish_local(&batch_id, &bytes)
+                                }) {
+                                    continue;
+                                }
+                                if !blocked {
+                                    live_batches.push((batch_id, bytes));
+                                }
+                            }
+                            if !live_batches.is_empty()
+                                && let Some(client) = &*client_guard
+                                && client.enqueue_replay_prefix(
+                                    epoch_before.unwrap_or(0),
+                                    live_batches,
+                                ) == zeron_sync::chat_client::EnqueueReplayResult::StaleEpoch
+                            {
+                                self.release_checkpoint_barrier_with_client(
+                                    store,
+                                    Some(client),
+                                    relay_state.as_ref(),
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            let mut pending = lock(&self.chat2_pending_local);
+                            for (batch_id, bytes) in batches {
+                                pending.push(PendingLocalUpdate {
+                                    batch_id,
+                                    bytes,
+                                    kind: PendingLocalKind::Local,
+                                });
+                            }
+                            self.publication_failed.store(true, Ordering::Release);
+                            drop(pending);
+                            self.sync_kick.notify_one();
+                            tracing::error!(chat = %self.chat_id, %err, "chat2: durable outbox write failed");
+                        }
+                    }
+                }
+            }
+            crate::chat2_host::CappedExport::NeedsCheckpoint { blob } => {
+                tracing::warn!(
+                    chat = %self.chat_id,
+                    bytes = blob.len(),
+                    "chat2: indivisible local update exceeds row cap; routing to checkpoint recovery"
+                );
+                self.enqueue_checkpoint_obligation_with_client(
+                    store,
+                    &client_guard,
+                    relay_state.as_ref(),
+                    blob,
+                );
+            }
         }
     }
 
@@ -2316,6 +2458,7 @@ impl DocHost {
             writers: Arc::new(AtomicUsize::new(0)),
             persistence,
             chat2_pending_local: Mutex::new(Vec::new()),
+            relay_import_publish: Mutex::new(RelayImportPublishState::default()),
             publication_failed: AtomicBool::new(false),
             checkpoint_barrier: AtomicBool::new(
                 self.inner.config.edge.is_some()
@@ -2361,112 +2504,23 @@ impl DocHost {
                 }
                 let weak_push = Arc::downgrade(&handle);
                 let publication_store = self.inner.store.clone();
-                let publication_chat = chat_id.to_string();
-                let publication_kick = self.inner.sync_kick.clone();
                 let own_order = Mutex::new(crate::chat2_host::OwnOpsOrder::new(doc.doc()));
                 let sub = doc
                     .doc()
                     .subscribe_local_update(Box::new(move |bytes: &Vec<u8>| {
                         if let Some(handle) = weak_push.upgrade() {
                             handle.wake_checkpoint_if_parked_for_size();
-                            let client_guard = lock(&handle.chat2);
-                            let relay_state = lock(&handle.relay).clone();
-                            match lock(&own_order).order(handle.doc.doc(), bytes) {
-                                crate::chat2_host::CappedExport::Chunks(chunks) => {
-                                    if handle.publication_failed.load(Ordering::Acquire) {
-                                        handle.flush_pending_local_with_client(
-                                            &publication_store,
-                                            client_guard.as_ref(),
-                                            relay_state.as_ref(),
-                                        );
-                                    }
-                                    let batches: Vec<(String, Vec<u8>)> = chunks
-                                        .into_iter()
-                                        .map(|bytes| (uuid::Uuid::new_v4().to_string(), bytes))
-                                        .collect();
-                                    if handle.publication_failed.load(Ordering::Acquire) {
-                                        let mut pending = lock(&handle.chat2_pending_local);
-                                        for (batch_id, bytes) in batches {
-                                            pending.push(PendingLocalUpdate {
-                                                batch_id,
-                                                bytes,
-                                                kind: PendingLocalKind::Local,
-                                            });
-                                        }
-                                        handle.publication_failed.store(true, Ordering::Release);
-                                        drop(pending);
-                                        publication_kick.notify_one();
-                                    } else {
-                                        match publication_store
-                                            .enqueue_chat_updates(&publication_chat, &batches)
-                                        {
-                                            Ok(()) => {
-                                                let epoch_before = client_guard
-                                                    .as_ref()
-                                                    .map(|client| client.rejection_epoch());
-                                                let blocked = {
-                                                    let _barrier =
-                                                        lock(&handle.checkpoint_barrier_lock);
-                                                    handle.checkpoint_barrier.load(Ordering::Acquire)
-                                                };
-                                                let mut live_batches = Vec::new();
-                                                for (batch_id, bytes) in batches {
-                                                    if relay_state.as_ref().is_some_and(|state| {
-                                                        state.publish_local(&batch_id, &bytes)
-                                                    }) {
-                                                        continue;
-                                                    }
-                                                    if !blocked {
-                                                        live_batches.push((batch_id, bytes));
-                                                    }
-                                                }
-                                                if !live_batches.is_empty()
-                                                    && let Some(client) = &*client_guard
-                                                    && client.enqueue_replay_prefix(
-                                                        epoch_before.unwrap_or(0),
-                                                        live_batches,
-                                                    ) == zeron_sync::chat_client::EnqueueReplayResult::StaleEpoch
-                                                {
-                                                    handle.release_checkpoint_barrier_with_client(
-                                                        &publication_store,
-                                                        Some(client),
-                                                        relay_state.as_ref(),
-                                                    );
-                                                }
-                                            }
-                                            Err(err) => {
-                                                let mut pending = lock(&handle.chat2_pending_local);
-                                                for (batch_id, bytes) in batches {
-                                                    pending.push(PendingLocalUpdate {
-                                                        batch_id,
-                                                        bytes,
-                                                        kind: PendingLocalKind::Local,
-                                                    });
-                                                }
-                                                handle
-                                                    .publication_failed
-                                                    .store(true, Ordering::Release);
-                                                drop(pending);
-                                                publication_kick.notify_one();
-                                                tracing::error!(chat = %publication_chat, %err, "chat2: durable outbox write failed");
-                                            }
-                                        }
-                                    }
+                            let exported = {
+                                let mut order = lock(&own_order);
+                                let exported = order.order(handle.doc.doc(), bytes);
+                                let mut state = lock(&handle.relay_import_publish);
+                                if state.in_flight > 0 {
+                                    state.deferred.push(exported);
+                                    return true;
                                 }
-                                crate::chat2_host::CappedExport::NeedsCheckpoint { blob } => {
-                                    tracing::warn!(
-                                        chat = %publication_chat,
-                                        bytes = blob.len(),
-                                        "chat2: indivisible local update exceeds row cap; routing to checkpoint recovery"
-                                    );
-                                    handle.enqueue_checkpoint_obligation_with_client(
-                                        &publication_store,
-                                        &client_guard,
-                                        relay_state.as_ref(),
-                                        blob,
-                                    );
-                                }
-                            }
+                                exported
+                            };
+                            handle.publish_local_export(&publication_store, exported);
                         }
                         true
                     }));
@@ -8282,6 +8336,72 @@ mod publication_eviction_tests {
         let same = host.open("local").unwrap();
         assert!(Arc::ptr_eq(&handle, &same));
         assert!(handle.sync_requested.load(Ordering::Acquire));
+        host.shutdown_workers().await;
+    }
+
+    #[tokio::test]
+    async fn local_updates_during_relay_import_wait_behind_registered_checkpoint_obligation() {
+        let _budget_guard = SYNC_TEST_LOCK.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(DocsStore::open(dir.path()).unwrap());
+        let host = DocHost::new(
+            store.clone(),
+            DocHostConfig {
+                device_id: "writer".into(),
+                default_harness: HarnessId::Mock,
+                edge: Some(EdgeConfig::with_static_token("http://127.0.0.1:1", "test")),
+            },
+        );
+        let handle = host.open_local("relay-import-defer").unwrap();
+        for (id, _) in store.pending_chat_updates("relay-import-defer").unwrap() {
+            store.acknowledge_chat_update("relay-import-defer", &id).unwrap();
+        }
+        assert!(store.pending_chat_updates("relay-import-defer").unwrap().is_empty());
+
+        let guard = handle.begin_relay_import_publish(store.clone());
+
+        let remote = loro::LoroDoc::new();
+        remote.set_peer_id(777).unwrap();
+        remote.get_text("body").insert(0, "oversized-prerequisite").unwrap();
+        remote.commit();
+        let remote_bytes = remote.export(loro::ExportMode::all_updates()).unwrap();
+        handle.doc.import_with(&remote_bytes, "").unwrap();
+
+        handle
+            .doc
+            .doc()
+            .get_text("body")
+            .insert(22, "-dependent-local")
+            .unwrap();
+        handle.doc.doc().commit();
+
+        assert!(
+            store.pending_chat_updates("relay-import-defer").unwrap().is_empty(),
+            "dependent local row must wait until relay import registers recovery"
+        );
+
+        handle.enqueue_checkpoint_obligation(&store, remote_bytes);
+        drop(guard);
+
+        assert!(handle.has_checkpoint_barrier());
+        assert!(
+            store
+                .pending_uploadable_chat_updates("relay-import-defer")
+                .unwrap()
+                .is_empty(),
+            "rejected obligation must precede dependent local row in outbox"
+        );
+        assert_eq!(
+            store.rejected_chat_updates("relay-import-defer").unwrap().len(),
+            1
+        );
+        assert_eq!(
+            store
+                .pending_non_rejected_chat_updates("relay-import-defer")
+                .unwrap()
+                .len(),
+            1
+        );
         host.shutdown_workers().await;
     }
 

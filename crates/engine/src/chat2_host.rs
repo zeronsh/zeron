@@ -336,7 +336,10 @@ impl ChatDocSink for EngineChatSink {
             RelayImport::Applied
         };
         match self.handle.upgrade() {
-            Some(handle) => handle.import_transcript(import),
+            Some(handle) => {
+                let _publish_guard = handle.begin_relay_import_publish(self.store.clone());
+                handle.import_transcript(import)
+            }
             None => import(),
         }
     }
