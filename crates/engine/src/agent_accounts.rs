@@ -976,8 +976,14 @@ impl AgentAccounts {
         harness: HarnessId,
         account_id: &str,
     ) -> Result<AgentAccountsSnapshot, EngineError> {
-        let activated = self.activate_unpublished(harness, account_id).await;
-        self.published(activated)
+        let accounts = self.clone();
+        let account_id = account_id.to_owned();
+        tokio::spawn(async move {
+            let activated = accounts.activate_unpublished(harness, &account_id).await;
+            accounts.published(activated)
+        })
+        .await
+        .map_err(|err| EngineError::Other(format!("account activation task failed: {err}")))?
     }
 
     async fn activate_unpublished(
@@ -1098,9 +1104,22 @@ impl AgentAccounts {
             return Ok(slot);
         }
         match self.refresh_claude_slot(&slot).await {
-            Ok(Some(_)) => Ok(self
-                .read_slot(HarnessId::ClaudeCode, &slot.id)
-                .unwrap_or(slot)),
+            Ok(Some(_)) => {
+                let refreshed = self
+                    .read_slot(HarnessId::ClaudeCode, &slot.id)
+                    .unwrap_or(slot);
+                zeron_harness::model_context::remember_verified_claude_binding(
+                    &refreshed.credentials,
+                    &refreshed.account_key,
+                    refreshed
+                        .claude_config
+                        .as_ref()
+                        .and_then(|cc| cc.get("oauthAccount"))
+                        .and_then(|oa| str_field(oa, "organizationUuid"))
+                        .as_deref(),
+                );
+                Ok(refreshed)
+            }
             Err(ProbeError::Unauthorized { .. }) => Err(EngineError::Other(format!(
                 "The saved Claude login for {} has expired. Sign in to it again with Add \
                  account, then switch.",
@@ -1207,7 +1226,17 @@ impl AgentAccounts {
             }
         }
         write_file_atomic(file, merged.to_string().as_bytes(), false)
-            .map_err(ActivateClaudeError::Failed)
+            .map_err(ActivateClaudeError::Failed)?;
+        zeron_harness::model_context::remember_verified_claude_binding(
+            &credentials,
+            &slot.account_key,
+            slot.claude_config
+                .as_ref()
+                .and_then(|cc| cc.get("oauthAccount"))
+                .and_then(|oa| str_field(oa, "organizationUuid"))
+                .as_deref(),
+        );
+        Ok(())
     }
 
     fn activate_codex(&self, slot: &Slot) -> Result<(), EngineError> {
@@ -1409,8 +1438,14 @@ impl AgentAccounts {
         harness: HarnessId,
         account_id: &str,
     ) -> Result<AgentAccountsSnapshot, EngineError> {
-        let forgotten = self.forget_unpublished(harness, account_id).await;
-        self.published(forgotten)
+        let accounts = self.clone();
+        let account_id = account_id.to_owned();
+        tokio::spawn(async move {
+            let forgotten = accounts.forget_unpublished(harness, &account_id).await;
+            accounts.published(forgotten)
+        })
+        .await
+        .map_err(|err| EngineError::Other(format!("account removal task failed: {err}")))?
     }
 
     async fn forget_unpublished(
@@ -2886,12 +2921,17 @@ impl AgentAccounts {
             .split(' ')
             .map(str::to_string)
             .collect();
+        let org_uuid = str_field(p_org, "uuid").or_else(|| str_field(t_org, "uuid"));
         let mut oauth = serde_json::json!({
             "accessToken": access_token,
             "refreshToken": refresh_token,
             "expiresAt": now_ms() + expires_in * 1000,
             "scopes": scopes,
+            "accountUuid": account_uuid,
         });
+        if let (Some(org_uuid), Some(map)) = (&org_uuid, oauth.as_object_mut()) {
+            map.insert("organizationUuid".into(), serde_json::json!(org_uuid));
+        }
         if let (Some(sub), Some(map)) = (subscription_type, oauth.as_object_mut()) {
             map.insert("subscriptionType".into(), serde_json::json!(sub));
         }
@@ -2909,7 +2949,7 @@ impl AgentAccounts {
         let mut oauth_account = serde_json::json!({
             "accountUuid": account_uuid,
             "emailAddress": email,
-            "organizationUuid": str_field(p_org, "uuid").or_else(|| str_field(t_org, "uuid")),
+            "organizationUuid": org_uuid,
             "organizationName": org_name,
             "displayName": display_name,
         });
@@ -2939,9 +2979,19 @@ impl AgentAccounts {
             created_at: None,
             store_key: None,
         };
-        let _ops = self.inner.ops.lock().await;
-        self.write_slot(&slot)?;
-        self.adopt_if_live(&slot).await
+        zeron_harness::model_context::remember_verified_claude_binding(
+            &slot.credentials,
+            &slot.account_key,
+            org_uuid.as_deref(),
+        );
+        let accounts = self.clone();
+        tokio::spawn(async move {
+            let _ops = accounts.inner.ops.lock().await;
+            accounts.write_slot(&slot)?;
+            accounts.adopt_if_live(&slot).await
+        })
+        .await
+        .map_err(|err| EngineError::Other(format!("account login commit failed: {err}")))?
     }
 
     pub async fn poll_login(&self, login_id: &str) -> Result<AgentLoginPoll, EngineError> {
@@ -3000,13 +3050,20 @@ impl AgentAccounts {
             SpawnedCompletion::ExitSuccess => None,
         };
         if let Some(detected) = detected {
-            let _ops = self.inner.ops.lock().await;
-            self.snapshot_detected(harness, &detected)?;
-            let id = slot_id_for(harness, &detected.account_key);
-            if let Some(slot) = self.read_slots(harness).into_iter().find(|s| s.id == id) {
-                self.adopt_if_live(&slot).await?;
-            }
-            self.cancel_login(login_id);
+            let accounts = self.clone();
+            let login_id = login_id.to_owned();
+            tokio::spawn(async move {
+                let _ops = accounts.inner.ops.lock().await;
+                accounts.snapshot_detected(harness, &detected)?;
+                let id = slot_id_for(harness, &detected.account_key);
+                if let Some(slot) = accounts.read_slots(harness).into_iter().find(|s| s.id == id) {
+                    accounts.adopt_if_live(&slot).await?;
+                }
+                accounts.cancel_login(&login_id);
+                Ok::<_, EngineError>(())
+            })
+            .await
+            .map_err(|err| EngineError::Other(format!("account login commit failed: {err}")))??;
             return Ok(AgentLoginPoll {
                 code: None,
                 status: AgentLoginStatus::Done,
@@ -3341,7 +3398,14 @@ impl AgentAccounts {
                 }
             }
             if !cached_hit {
-                if credentials.is_some() && warning.is_none() {
+                if let Some(ref creds) = credentials
+                    && warning.is_none()
+                {
+                    zeron_harness::model_context::remember_verified_claude_binding(
+                        creds,
+                        &account_key,
+                        str_field(&oauth, "organizationUuid").as_deref(),
+                    );
                     *lock(&self.inner.claude_credentials) = Some(CachedClaudeCredentials {
                         account_key: account_key.clone(),
                         read: (credentials.clone(), None),
@@ -9270,6 +9334,120 @@ mod snapshot_watch_tests {
             Some("at-a2")
         );
 
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn cancelling_claude_activate_keeps_locks_and_completes_config_update() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let dir = tempfile::tempdir().unwrap();
+        let config = AgentAccountsConfig::isolated(dir.path());
+        write(
+            &config.claude_config_file,
+            &serde_json::json!({
+                "oauthAccount": { "accountUuid": "u-a", "emailAddress": "a@example.com" }
+            })
+            .to_string(),
+        );
+        write(
+            &config.claude_creds_file(),
+            &serde_json::json!({
+                "claudeAiOauth": {
+                    "accessToken": "at-a-live",
+                    "refreshToken": "rt-a-live",
+                    "expiresAt": now_ms() + 3_600_000,
+                    "accountUuid": "u-a"
+                }
+            })
+            .to_string(),
+        );
+
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let token_url = format!("http://{}/v1/oauth/token", listener.local_addr().unwrap());
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut req = vec![0u8; 4096];
+            let _ = socket.read(&mut req).await;
+            let _ = entered_tx.send(());
+            let _ = release_rx.await;
+            let body = serde_json::json!({
+                "access_token": "at-b-fresh",
+                "refresh_token": "rt-b-fresh",
+                "expires_in": 3600
+            })
+            .to_string();
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = socket.write_all(reply.as_bytes()).await;
+        });
+
+        let accounts = AgentAccounts::with_endpoints(
+            config.clone(),
+            ProbeEndpoints {
+                claude_token: token_url,
+                claude_profile: "http://127.0.0.1:9/profile".into(),
+                ..Default::default()
+            },
+            Default::default(),
+        );
+        let slot_b_id = slot_id_for(HarnessId::ClaudeCode, "u-b");
+        accounts
+            .write_slot(&Slot {
+                id: slot_b_id.clone(),
+                harness: HarnessId::ClaudeCode,
+                account_key: "u-b".into(),
+                profile: SlotProfile {
+                    email: "b@example.com".into(),
+                    display_name: None,
+                    organization: None,
+                    plan: None,
+                    auth_kind: AgentAuthKind::Oauth,
+                },
+                credentials: serde_json::json!({
+                    "claudeAiOauth": {
+                        "accessToken": "at-b-expired",
+                        "refreshToken": "rt-b-old",
+                        "expiresAt": now_ms() - 60_000,
+                        "accountUuid": "u-b"
+                    }
+                }),
+                claude_config: Some(serde_json::json!({
+                    "oauthAccount": { "accountUuid": "u-b", "emailAddress": "b@example.com" }
+                })),
+                saved_at: now_ms(),
+                created_at: None,
+                store_key: None,
+            })
+            .unwrap();
+
+        let caller = tokio::spawn({
+            let accounts = accounts.clone();
+            let slot_b_id = slot_b_id.clone();
+            async move { accounts.activate(HarnessId::ClaudeCode, &slot_b_id).await }
+        });
+        tokio::time::timeout(Duration::from_secs(5), entered_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        caller.abort();
+        let _ = caller.await;
+        assert!(
+            accounts.inner.ops.try_lock().is_err(),
+            "operation lock must remain held until the detached activation completes"
+        );
+        let _ = release_tx.send(());
+        let _ops = tokio::time::timeout(Duration::from_secs(5), accounts.inner.ops.lock())
+            .await
+            .expect("detached activation completes and releases locks");
+        let creds = read_json(&config.claude_creds_file()).unwrap();
+        assert_eq!(creds["claudeAiOauth"]["accessToken"].as_str(), Some("at-b-fresh"));
+        let cfg = read_json(&config.claude_config_file).unwrap();
+        assert_eq!(cfg["oauthAccount"]["accountUuid"].as_str(), Some("u-b"));
         server.abort();
     }
 }

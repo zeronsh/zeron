@@ -118,10 +118,51 @@ async fn list_inner(
         tracing::warn!(code = %failure.code, error = %failure, "Model discovery context unavailable");
         HarnessError::from(failure)
     })? else {
-        return harness
-            .model_catalog(force)
-            .await
-            .map(|catalog| overlay(catalog, None));
+        let result = tokio::spawn({
+            let harness = harness.clone();
+            async move {
+                let _lease = lease;
+                harness.model_catalog(force).await
+            }
+        })
+        .await;
+        if !matches!(harness.model_context(), Ok(None)) {
+            return Err(HarnessError::Protocol(
+                "model discovery context changed; retry".into(),
+            ));
+        }
+        let catalog = match result {
+            Ok(Ok(catalog)) if !catalog.models.is_empty() => catalog,
+            Ok(Err(error)) if !CatalogFailure::classify(&error).allows_stale() => {
+                if harness.id() == zeron_proto::HarnessId::ClaudeCode
+                    && CatalogFailure::classify(&error) == CatalogFailureCode::AuthRequired
+                {
+                    ModelCatalog {
+                        models: harness.fallback_models(),
+                        source: "static",
+                    }
+                } else {
+                    return Err(CatalogFailure::from(error).into());
+                }
+            }
+            other => {
+                tracing::warn!(error = ?other, harness = ?harness.id(), "Model discovery unavailable without cache context");
+                let models = harness.fallback_models();
+                if models.is_empty() {
+                    return match other {
+                        Ok(Err(error)) => Err(error),
+                        _ => Err(HarnessError::Protocol(
+                            "model catalog unavailable; retry".into(),
+                        )),
+                    };
+                }
+                ModelCatalog {
+                    models,
+                    source: "static",
+                }
+            }
+        };
+        return Ok(overlay(catalog, None));
     };
     let path = location(root, harness.as_ref(), &context);
     let disk = read(&path, &context);
@@ -477,5 +518,105 @@ mod tests {
         for value in ["broken".to_owned(), serde_json::json!({"schema_version":SCHEMA + 1,"fetched_at":0,"binary_version":"1.0.0","catalog":models()}).to_string(), serde_json::json!({"schema_version":1,"fetched_at":0,"binary_version":"1.0.0","catalog":models()}).to_string(), serde_json::json!({"schema_version":SCHEMA,"fetched_at":0,"binary_version":"1.0.0","catalog":[]}).to_string()] {
             std::fs::write(&path, value).unwrap(); assert!(read(&path, &context).is_none());
         }
+    }
+
+    #[tokio::test]
+    async fn none_context_bypasses_disk_cache_holds_lease_and_uses_fallback_on_error() {
+        struct UnverifiedProbe {
+            fail: std::sync::atomic::AtomicBool,
+            delay: std::sync::atomic::AtomicBool,
+            started: std::sync::atomic::AtomicBool,
+        }
+        #[async_trait::async_trait]
+        impl Harness for UnverifiedProbe {
+            fn id(&self) -> zeron_proto::HarnessId {
+                zeron_proto::HarnessId::ClaudeCode
+            }
+            fn display_name(&self) -> &str {
+                "Claude"
+            }
+            fn supports_steering(&self) -> bool {
+                false
+            }
+            fn steering_mode(&self) -> zeron_proto::SteeringMode {
+                zeron_proto::SteeringMode::TurnBoundary
+            }
+            fn reasoning_levels(&self) -> &[zeron_proto::ReasoningLevel] {
+                &[]
+            }
+            fn model_context(&self) -> Result<Option<ModelContext>, HarnessError> {
+                Ok(None)
+            }
+            fn fallback_models(&self) -> Vec<Model> {
+                let mut rows = models();
+                rows[0].id = "static".into();
+                rows
+            }
+            async fn models(&self) -> Result<Vec<Model>, HarnessError> {
+                Ok(models())
+            }
+            async fn model_catalog(&self, _force: bool) -> Result<ModelCatalog, HarnessError> {
+                self.started.store(true, SeqCst);
+                if self.delay.load(SeqCst) {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+                if self.fail.load(SeqCst) {
+                    return Err(HarnessError::Protocol("offline".into()));
+                }
+                Ok(ModelCatalog {
+                    models: models(),
+                    source: "live",
+                })
+            }
+            async fn run(
+                &self,
+                _: zeron_proto::RunRequest,
+                _: zeron_harness::RunControls,
+            ) -> Result<
+                futures::stream::BoxStream<'static, Result<zeron_proto::AgentEvent, HarnessError>>,
+                HarnessError,
+            > {
+                unreachable!()
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let probe = Arc::new(UnverifiedProbe {
+            fail: false.into(),
+            delay: false.into(),
+            started: false.into(),
+        });
+        assert_eq!(list(dir.path(), probe.clone(), false).await.unwrap(), models());
+        assert!(!dir.path().join("model-catalogs").exists());
+
+        probe.fail.store(true, SeqCst);
+        assert_eq!(
+            list(dir.path(), probe.clone(), false).await.unwrap()[0].id,
+            "static"
+        );
+
+        probe.fail.store(false, SeqCst);
+        probe.delay.store(true, SeqCst);
+        probe.started.store(false, SeqCst);
+        let gate = Arc::new(tokio::sync::RwLock::new(()));
+        let lease = Arc::new(gate.clone().read_owned().await);
+        let root = dir.path().to_path_buf();
+        let task = tokio::spawn({
+            let probe = probe.clone();
+            async move { list_with_lease(&root, probe, false, Some(lease)).await }
+        });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !probe.started.load(SeqCst) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        task.abort();
+        let _ = task.await;
+        assert!(gate.try_write().is_err());
+        let _writer = tokio::time::timeout(Duration::from_secs(2), gate.write())
+            .await
+            .unwrap();
     }
 }

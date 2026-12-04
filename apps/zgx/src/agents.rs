@@ -916,8 +916,9 @@ impl Agents {
     }
 
     fn apply_accounts_snapshot(&self, key: String, snapshot: &Json) {
+        let Some(accounts) = snapshot["accounts"].as_array() else { return };
         let mut by: BTreeMap<String, Vec<Json>> = BTreeMap::new();
-        for account in snapshot["accounts"].as_array().into_iter().flatten() {
+        for account in accounts {
             if let Some(harness) = account["harness"].as_str() {
                 by.entry(harness.into()).or_default().push(account.clone());
             }
@@ -960,7 +961,11 @@ impl Agents {
         if !self.is_current_device_load(&key, generation) {
             return false;
         }
-        self.keep_device(key, snapshot);
+        if self.target.borrow().as_deref().unwrap_or_default() == key {
+            self.apply_accounts_snapshot(key, snapshot);
+        } else {
+            self.keep_device(key, snapshot);
+        }
         true
     }
 
@@ -1063,9 +1068,10 @@ impl Agents {
             if !me.is_current_device_load(&key, generation) {
                 return;
             }
-            if let Ok(snapshot) = engine::get().call("ListAgentAccounts", params(force)).await {
+            if let Ok(snapshot) = engine::get().call("ListAgentAccounts", params(force)).await
+                && me.keep_device_if_current(key.clone(), generation, &snapshot)
+            {
                 reservation.keep();
-                me.keep_device_if_current(key.clone(), generation, &snapshot);
             }
         });
     }
@@ -2210,19 +2216,61 @@ mod tests {
         );
 
         let settings_stale_gen = agents.advance_device_load("");
-        let switch_gen = agents.advance_device_load("");
-        assert!(agents.keep_device_if_current("".into(), switch_gen, &fresh_snapshot));
+        let (_, watched_token, watched_gen) = agents.reserve_device_load("", true).unwrap();
+        let watched_token = watched_token.unwrap();
         assert!(!agents.take_accounts_if_current("", settings_stale_gen, &stale_snapshot));
-        assert!(agents.is_current_device_load("", switch_gen));
+        let mut watched_reservation = ForceReservation {
+            agents: agents.clone(),
+            key: String::new(),
+            token: Some(watched_token),
+        };
+        assert!(agents.keep_device_if_current("".into(), watched_gen, &fresh_snapshot));
+        watched_reservation.keep();
+        drop(watched_reservation);
+        assert!(agents.is_current_device_load("", watched_gen));
+        assert!(agents.device_accounts.borrow()[""].last_forced.is_some());
         assert_eq!(
             agents.device_accounts.borrow()[""].accounts[0]["id"],
             "new-acct"
         );
-        assert!(agents.accounts.borrow().is_empty());
-        assert!(agents.take_accounts_if_current("", switch_gen, &fresh_snapshot));
-        assert_eq!(agents.accounts.borrow()["claude-code"][0]["id"], "new-acct");
+        assert_eq!(
+            agents.accounts.borrow()["claude-code"][0]["id"],
+            "new-acct",
+            "accepted watched load for the Settings target must update Settings too"
+        );
+
+        let _ = agents.take_watched_device_keys();
+        let (_, discarded_token, discarded_gen) = agents.reserve_device_load("", true).unwrap();
+        let discarded_token = discarded_token.unwrap();
+        let newer_settings_gen = agents.advance_device_load("");
+        let mut discarded_reservation = ForceReservation {
+            agents: agents.clone(),
+            key: String::new(),
+            token: Some(discarded_token),
+        };
+        if agents.keep_device_if_current("".into(), discarded_gen, &stale_snapshot) {
+            discarded_reservation.keep();
+        }
+        drop(discarded_reservation);
+        assert!(
+            agents.device_accounts.borrow()[""].last_forced.is_none(),
+            "discarded stale watched snapshot must release its force throttle"
+        );
+        assert!(agents.is_current_device_load("", newer_settings_gen));
 
         *agents.target.borrow_mut() = Some("device-b".into());
+        let other_gen = agents.advance_device_load("");
+        assert!(agents.keep_device_if_current("".into(), other_gen, &stale_snapshot));
+        assert_eq!(
+            agents.device_accounts.borrow()[""].accounts[0]["id"],
+            "old-acct"
+        );
+        assert_eq!(
+            agents.accounts.borrow()["claude-code"][0]["id"],
+            "new-acct",
+            "watched load for a different device must not overwrite Settings target accounts"
+        );
+
         *agents.harnesses.borrow_mut() = vec![json!({ "id": "codex" })];
         assert!(!agents.apply_harness_mutation(
             Some("device-a"),

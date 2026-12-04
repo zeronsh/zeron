@@ -352,7 +352,7 @@ pub(crate) mod jsonrpc;
 pub(crate) mod lossy_lines;
 pub mod mock;
 pub mod muse;
-mod model_context;
+pub mod model_context;
 pub mod opencode;
 pub mod pi;
 pub mod process;

@@ -1618,6 +1618,16 @@ impl Chats {
         true
     }
 
+    fn needs_missing_recovery(&self, id: &str, expected_rev: u64) -> bool {
+        self.catalog_probe_current(id, expected_rev)
+            && self
+                .harnesses
+                .borrow()
+                .iter()
+                .any(|h| h["id"].as_str() == Some(id))
+            && self.models.borrow().get(id).is_none_or(Vec::is_empty)
+    }
+
     async fn load_catalog(self: &Rc<Self>, restart: bool, force: bool) {
         if !restart && self.catalog_state.get() != CatalogState::Looking {
             return;
@@ -2035,6 +2045,10 @@ impl Chats {
                     Some(true) => me.publish_catalog(),
                     Some(false) => {
                         eprintln!("zeron-zgx: chat: {id}'s models didn't list again");
+                        if me.needs_missing_recovery(&id, rev) {
+                            let turn = me.catalog_turn.get();
+                            me.schedule_missing_retry(rpc, turn, vec![(id, rev)]);
+                        }
                     }
                     None => {}
                 }
@@ -7888,6 +7902,43 @@ mod tests {
             None
         );
         assert!(chats.models.borrow().get("claude-code").is_none());
+
+        *chats.harnesses.borrow_mut() = vec![json!({ "id": "claude-code" })];
+        let superseded_startup_rev = chats.catalog_probe_revision("claude-code").unwrap();
+        let failed_refresh_rev = chats.advance_account_refresh_revision("claude-code");
+        assert_eq!(
+            chats.apply_account_refresh_models("claude-code", failed_refresh_rev, None),
+            Some(false)
+        );
+        assert!(
+            chats.needs_missing_recovery("claude-code", failed_refresh_rev),
+            "failed authoritative account refresh with empty models must schedule recovery under its current revision"
+        );
+        assert!(
+            !chats.needs_missing_recovery("claude-code", superseded_startup_rev),
+            "superseded startup probe must stay ineligible for recovery"
+        );
+        assert!(
+            !chats.apply_recovered_models(
+                "claude-code",
+                superseded_startup_rev,
+                vec![json!({ "id": "claude-old-probe" })],
+            ),
+            "superseded startup probe results must still be rejected"
+        );
+        assert!(
+            chats.apply_recovered_models(
+                "claude-code",
+                failed_refresh_rev,
+                vec![json!({ "id": "claude-recovered-after-refresh" })],
+            ),
+            "recovery under the failed account refresh revision must commit"
+        );
+        assert_eq!(
+            chats.models.borrow()["claude-code"][0]["id"],
+            "claude-recovered-after-refresh"
+        );
+        assert!(!chats.needs_missing_recovery("claude-code", failed_refresh_rev));
 
         let inflight_rev = chats.advance_account_refresh_revision("claude-code");
         assert_eq!(chats.catalog_probe_revision("claude-code"), None);

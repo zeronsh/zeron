@@ -589,9 +589,18 @@ impl ClaudeHarness {
     }
 
     async fn initialize(&self) -> Result<Value, HarnessError> {
+        if self.model_context()?.is_none() {
+            return self.probe_initialize(None).await;
+        }
         self.initialize
             .get(
-                || self.model_context().map(|c| c.unwrap().key()),
+                || {
+                    self.model_context()?.map(|c| c.key()).ok_or_else(|| {
+                        HarnessError::Protocol(
+                            "Harness credentials changed during model discovery; retry".into(),
+                        )
+                    })
+                },
                 || self.probe_initialize(None),
             )
             .await
@@ -842,22 +851,57 @@ impl Harness for ClaudeHarness {
     }
 
     fn model_context(&self) -> Result<Option<crate::ModelContext>, HarnessError> {
-        crate::model_context::context(self.id(), &self.resolve_executable()?, &[]).map(Some)
+        crate::model_context::context_opt(self.id(), &self.resolve_executable()?, &[])
     }
     fn fallback_models(&self) -> Vec<Model> {
-        let cli = self.model_context().ok().flatten().and_then(|c| c.binary_version);
+        let cli = self
+            .resolve_executable()
+            .ok()
+            .and_then(|p| crate::executable::binary_version(&p).map(|v| v.to_string()));
         catalog::fallback_models(cli.as_deref())
     }
     async fn model_catalog(&self, force: bool) -> Result<crate::ModelCatalog, HarnessError> {
-        self.model_context()?.unwrap().log();
+        let Some(ctx) = self.model_context()? else {
+            let cli = self
+                .resolve_executable()
+                .ok()
+                .and_then(|p| crate::executable::binary_version(&p).map(|v| v.to_string()));
+            let response = tokio::time::timeout(Duration::from_secs(35), self.probe_initialize(None))
+                .await
+                .map_err(|_| {
+                    HarnessError::from(crate::CatalogFailure {
+                        code: crate::CatalogFailureCode::Timeout,
+                        message: "Harness model discovery timed out".into(),
+                    })
+                })??;
+            let models = catalog::with_discovered_models_for(
+                catalog::configured_models(),
+                &response,
+                cli.as_deref(),
+            )?;
+            return Ok(crate::ModelCatalog {
+                models,
+                source: "live",
+            });
+        };
+        ctx.log();
         self.models_cache
             .get_with_timeout(
                 force,
                 Duration::from_secs(35),
-                || self.model_context().map(|c| c.unwrap().key()),
+                || {
+                    self.model_context()?.map(|c| c.key()).ok_or_else(|| {
+                        HarnessError::Protocol(
+                            "Harness credentials changed during model discovery; retry".into(),
+                        )
+                    })
+                },
                 || async {
                     let response = self.initialize().await?;
-                    let cli = self.model_context()?.and_then(|c| c.binary_version);
+                    let cli = self
+                        .resolve_executable()
+                        .ok()
+                        .and_then(|p| crate::executable::binary_version(&p).map(|v| v.to_string()));
                     catalog::with_discovered_models_for(
                         catalog::configured_models(),
                         &response,

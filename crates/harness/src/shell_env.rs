@@ -252,6 +252,11 @@ pub fn prewarm() {
 }
 
 #[cfg(unix)]
+pub(crate) fn set_fd_nonblocking(fd: std::os::fd::RawFd) -> bool {
+    unix::set_nonblocking(fd)
+}
+
+#[cfg(unix)]
 mod unix {
     use super::{CAPTURED_VARS, CaptureOutcome, Snapshot};
     use std::ffi::OsString;
@@ -275,12 +280,26 @@ mod unix {
             return CaptureOutcome::Failed;
         }
         let deadline = Instant::now() + TOTAL_BUDGET;
+        let mut earlier_shell_timed_out = false;
         for shell in user_shells() {
             if Instant::now() >= deadline {
                 break;
             }
-            if let Some(snapshot) = snapshot_shell(&shell, ATTEMPT_TIMEOUT, deadline) {
-                return CaptureOutcome::Full(snapshot);
+            let (outcome, timed_out) = snapshot_shell(&shell, ATTEMPT_TIMEOUT, deadline);
+            match outcome {
+                CaptureOutcome::Full(snapshot) => {
+                    return if earlier_shell_timed_out {
+                        CaptureOutcome::Fallback(snapshot)
+                    } else {
+                        CaptureOutcome::Full(snapshot)
+                    };
+                }
+                CaptureOutcome::Fallback(snapshot) => {
+                    return CaptureOutcome::Fallback(snapshot);
+                }
+                CaptureOutcome::Failed => {
+                    earlier_shell_timed_out |= timed_out;
+                }
             }
             tracing::debug!(shell = %shell.display(), "login shell produced no environment");
         }
@@ -356,24 +375,43 @@ mod unix {
         }
     }
 
-    fn snapshot_shell(shell: &Path, timeout: Duration, deadline: Instant) -> Option<Snapshot> {
+    fn snapshot_shell(shell: &Path, timeout: Duration, deadline: Instant) -> (CaptureOutcome, bool) {
         let script = script(shell);
-        for flags in attempt_flag_sets(shell) {
+        let mut preferred_timed_out = false;
+        let mut any_timed_out = false;
+        for (idx, flags) in attempt_flag_sets(shell).into_iter().enumerate() {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 break;
             }
-            let output = run_and_capture(shell, &flags, &script, timeout.min(remaining));
+            let (output, timed_out) = run_and_capture(shell, &flags, &script, timeout.min(remaining));
+            any_timed_out |= timed_out;
             if let Some(snapshot) = parse_snapshot(&output) {
-                return Some(snapshot);
+                let outcome = if idx > 0 && preferred_timed_out {
+                    CaptureOutcome::Fallback(snapshot)
+                } else {
+                    CaptureOutcome::Full(snapshot)
+                };
+                return (outcome, any_timed_out);
+            }
+            if idx == 0 && timed_out {
+                preferred_timed_out = true;
             }
         }
-        None
+        (CaptureOutcome::Failed, any_timed_out)
     }
 
     #[cfg(test)]
     pub(super) fn snapshot_path(shell: &Path, timeout: Duration) -> Option<OsString> {
-        snapshot_shell(shell, timeout, Instant::now() + timeout * 4)?.path
+        match snapshot_shell(shell, timeout, Instant::now() + timeout * 4).0 {
+            CaptureOutcome::Full(s) | CaptureOutcome::Fallback(s) => s.path,
+            CaptureOutcome::Failed => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn snapshot_outcome(shell: &Path, timeout: Duration) -> CaptureOutcome {
+        snapshot_shell(shell, timeout, Instant::now() + timeout * 4).0
     }
 
     pub(super) fn set_nonblocking(fd: std::os::fd::RawFd) -> bool {
@@ -396,7 +434,7 @@ mod unix {
         }
     }
 
-    fn run_and_capture(shell: &Path, flags: &[&str], script: &str, timeout: Duration) -> Vec<u8> {
+    fn run_and_capture(shell: &Path, flags: &[&str], script: &str, timeout: Duration) -> (Vec<u8>, bool) {
         let mut cmd = std::process::Command::new(shell);
         cmd.args(flags)
             .arg(script)
@@ -412,7 +450,7 @@ mod unix {
             });
         }
         let Ok(mut child) = cmd.spawn() else {
-            return Vec::new();
+            return (Vec::new(), false);
         };
         let kill = |child: &mut std::process::Child| {
             unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
@@ -421,12 +459,12 @@ mod unix {
         };
         let Some(pipe) = child.stdout.take() else {
             kill(&mut child);
-            return Vec::new();
+            return (Vec::new(), false);
         };
         if !set_nonblocking(pipe.as_raw_fd()) {
             drop(pipe);
             kill(&mut child);
-            return Vec::new();
+            return (Vec::new(), false);
         }
         let mut stdout = Some(pipe);
         let mut buf = Vec::<u8>::new();
@@ -518,7 +556,7 @@ mod unix {
                 let _ = child.wait();
             }
         }
-        buf
+        (buf, timed_out)
     }
 
     #[cfg(target_os = "macos")]
@@ -700,7 +738,11 @@ exit 1
                 ),
             );
             let start = Instant::now();
-            let path = snapshot_path(&shell, Duration::from_secs(3)).unwrap();
+            let outcome = snapshot_outcome(&shell, Duration::from_secs(1));
+            let CaptureOutcome::Fallback(snapshot) = outcome else {
+                panic!("interactive timeout fallback must stay retryable as Fallback");
+            };
+            let path = snapshot.path.unwrap();
             assert!(
                 path.to_string_lossy()
                     .starts_with("/zeron-test/fallback/bin"),
