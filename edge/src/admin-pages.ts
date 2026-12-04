@@ -968,7 +968,7 @@ export const publishPage = async (
     // atomically in one D1 batch, retrying with a fresh MAX(version) allocation or observed
     // visibility if a concurrent publish/PATCH races before the batch commits.
     const MAX_VERSION_ALLOC_ATTEMPTS = 5;
-    let committedVersion: number | null = null;
+    let committedRow: PageRow | null = null;
     for (let attempt = 0; attempt < MAX_VERSION_ALLOC_ATTEMPTS; attempt++) {
       const [maxRow, livePage] = await Promise.all([
         db
@@ -1024,7 +1024,8 @@ export const publishPage = async (
         .prepare(
           `UPDATE admin_pages
            SET ${updateSet.join(", ")}
-           WHERE id = ?${updateIdIdx} AND deleted_at IS NULL${updateVisGuardSql}`
+           WHERE id = ?${updateIdIdx} AND deleted_at IS NULL${updateVisGuardSql}
+           RETURNING *`
         )
         .bind(...updateBinds);
 
@@ -1110,7 +1111,8 @@ export const publishPage = async (
           publishAuditStmt
         ]);
         const pageUpdateRes = publishBatch[publishBatch.length - 2];
-        if ((pageUpdateRes?.meta?.changes ?? 0) === 0) {
+        const updatedLiveRow = (pageUpdateRes?.results?.[0] as PageRow | undefined) ?? null;
+        if (!updatedLiveRow) {
           const liveAfter = await findActivePageRow(db, existing.id);
           if (!liveAfter) {
             return { ok: false, error: "not_found", message: `Page '${existingRef}' was deleted.`, status: 404 };
@@ -1138,7 +1140,7 @@ export const publishPage = async (
             status: 409
           };
         }
-        committedVersion = nextVersion;
+        committedRow = updatedLiveRow;
         break;
       } catch (err) {
         const errMsg = err instanceof Error ? err.message : String(err);
@@ -1169,7 +1171,7 @@ export const publishPage = async (
       }
     }
 
-    if (committedVersion === null) {
+    if (!committedRow) {
       return {
         ok: false,
         error: "version_conflict",
@@ -1177,13 +1179,14 @@ export const publishPage = async (
         status: 409
       };
     }
-    const nextVersion = committedVersion;
 
-    const refreshed = await findActivePageRow(db, existing.id);
-    if (!refreshed) {
-      return { ok: false, error: "not_found", message: `Page '${existingRef}' was deleted.`, status: 404 };
-    }
-    return { ok: true, page: toSummary(refreshed, url), version: nextVersion, unchanged: false, created: false };
+    return {
+      ok: true,
+      page: toSummary(committedRow, url),
+      version: committedRow.current_version,
+      unchanged: false,
+      created: false
+    };
   }
 
   // Create new page

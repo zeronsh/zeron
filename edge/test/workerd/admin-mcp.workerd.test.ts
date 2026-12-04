@@ -1520,5 +1520,144 @@ describe("admin.zeron.sh MCP server + WorkOS OAuth 2.1", () => {
       deniedEdgeLimitEnv
     );
     expect(edgeDeniedRes.status).toBe(429);
+
+    // [f_7] Reject dynamic registrations whose encoded client_id would exceed the Worker URL budget
+    const tenLongRedirectUris = Array.from(
+      { length: 10 },
+      (_, idx) => `https://client-${idx}.example.com/cb?pad=${"z".repeat(1450)}`
+    );
+    const oversizedRegRes = await callAdmin(
+      "https://admin.zeron.sh/oauth/register",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          client_name: "Oversized Client ID",
+          redirect_uris: tenLongRedirectUris
+        })
+      },
+      prodEnv
+    );
+    expect(oversizedRegRes.status).toBe(400);
+    expect(((await oversizedRegRes.json()) as { error: string }).error).toBe("invalid_client_metadata");
+
+    // [f_2] Authorization code consumption + refresh family creation MUST be atomic in one D1 batch:
+    // a transient D1 failure returns 503 temporarily_unavailable and leaves the code redeemable on retry!
+    const atomicVerifier = "atomic-pkce-verifier-value-with-plenty-of-entropy-1234567890";
+    const atomicChallenge = b64urlEncode(
+      new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(atomicVerifier)))
+    );
+    const atomicRedirect = "https://client.example.com/atomic-cb";
+    const atomicRegRes = await callAdmin(
+      "https://admin.zeron.sh/oauth/register",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ client_name: "Atomic Exchange Client", redirect_uris: [atomicRedirect] })
+      },
+      prodEnv
+    );
+    expect(atomicRegRes.status).toBe(201);
+    const { client_id: atomicClientId } = (await atomicRegRes.json()) as { client_id: string };
+    const atomicAuthRes = await callAdmin(
+      `https://admin.zeron.sh/oauth/authorize?client_id=${encodeURIComponent(atomicClientId)}&redirect_uri=${encodeURIComponent(atomicRedirect)}&response_type=code&code_challenge=${atomicChallenge}&code_challenge_method=S256&state=st_atomic`,
+      { method: "GET", headers: { "cf-connecting-ip": "198.51.100.99" } },
+      prodEnv
+    );
+    expect(atomicAuthRes.status).toBe(302);
+    const atomicWorkosState = new URL(atomicAuthRes.headers.get("location")!).searchParams.get("state")!;
+    const atomicStateCookie = extractCookie(atomicAuthRes, "__Host-zeron_admin_state")!;
+    const atomicCbRes = await callAdmin(
+      `https://admin.zeron.sh/auth/callback?code=code:user_long_redirect_admin&state=${atomicWorkosState}`,
+      { headers: { cookie: atomicStateCookie } },
+      { ...prodEnv, ADMIN_ACCESS: "ada@zeron.sh" }
+    );
+    expect(atomicCbRes.status).toBe(200);
+    const atomicConsentHtml = await atomicCbRes.text();
+    const atomicConsentCookie = extractCookie(atomicCbRes, "__Host-zeron_admin_consent")!;
+    const atomicCsrf = parseHiddenInput(atomicConsentHtml, "csrf");
+    const atomicConsentToken = parseHiddenInput(atomicConsentHtml, "consent_token");
+    const atomicApproveRes = await callAdmin(
+      "https://admin.zeron.sh/oauth/consent",
+      {
+        method: "POST",
+        headers: {
+          "content-type": "application/x-www-form-urlencoded",
+          origin: "https://admin.zeron.sh",
+          cookie: atomicConsentCookie
+        },
+        body: new URLSearchParams({ decision: "approve", csrf: atomicCsrf, consent_token: atomicConsentToken }).toString()
+      },
+      { ...prodEnv, ADMIN_ACCESS: "ada@zeron.sh" }
+    );
+    expect(atomicApproveRes.status).toBe(302);
+    const atomicCode = new URL(atomicApproveRes.headers.get("location")!).searchParams.get("code")!;
+    expect(atomicCode).toBeTruthy();
+
+    const origDb = env.ERRORS_DB;
+    let injectedExchangeFailure = false;
+    const flakyExchangeDb = new Proxy(origDb, {
+      get(target, prop, receiver) {
+        if (prop === "batch") {
+          return async (stmts: D1PreparedStatement[]) => {
+            if (!injectedExchangeFailure) {
+              injectedExchangeFailure = true;
+              throw new Error("D1_TRANSIENT_CODE_EXCHANGE_FAILURE");
+            }
+            return target.batch(stmts);
+          };
+        }
+        return Reflect.get(target, prop, receiver);
+      }
+    });
+    const tokenForm = () =>
+      new URLSearchParams({
+        grant_type: "authorization_code",
+        code: atomicCode,
+        client_id: atomicClientId,
+        redirect_uri: atomicRedirect,
+        code_verifier: atomicVerifier
+      }).toString();
+
+    const failedExchangeRes = await callAdmin(
+      "https://admin.zeron.sh/oauth/token",
+      {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: tokenForm()
+      },
+      { ...prodEnv, ADMIN_ACCESS: "ada@zeron.sh", ERRORS_DB: flakyExchangeDb }
+    );
+    expect(injectedExchangeFailure).toBe(true);
+    expect(failedExchangeRes.status).toBe(503);
+    expect(((await failedExchangeRes.json()) as { error: string }).error).toBe("temporarily_unavailable");
+
+    // Retry after D1 recovers MUST succeed with the exact same code!
+    const retryExchangeRes = await callAdmin(
+      "https://admin.zeron.sh/oauth/token",
+      {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: tokenForm()
+      },
+      { ...prodEnv, ADMIN_ACCESS: "ada@zeron.sh" }
+    );
+    expect(retryExchangeRes.status).toBe(200);
+    const tokenBody = (await retryExchangeRes.json()) as { access_token?: string; refresh_token?: string };
+    expect(tokenBody.access_token).toBeTruthy();
+    expect(tokenBody.refresh_token).toBeTruthy();
+
+    // Replaying the now-consumed code MUST still fail with 400 invalid_grant!
+    const replayExchangeRes = await callAdmin(
+      "https://admin.zeron.sh/oauth/token",
+      {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: tokenForm()
+      },
+      { ...prodEnv, ADMIN_ACCESS: "ada@zeron.sh" }
+    );
+    expect(replayExchangeRes.status).toBe(400);
+    expect(((await replayExchangeRes.json()) as { error: string }).error).toBe("invalid_grant");
   });
 });

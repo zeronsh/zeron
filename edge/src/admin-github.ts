@@ -144,8 +144,12 @@ export interface VerifiedExternalRepo {
   readonly fullName: string;
   readonly ownerUserId: string;
   readonly ownerGithubLogin: string;
+  readonly githubRepoId: number | null;
   readonly verifiedAt: number;
 }
+
+const parsePositiveRepoId = (value: unknown): number | null =>
+  typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : null;
 
 export const lookupVerifiedExternalRepo = async (
   env: Env,
@@ -155,7 +159,7 @@ export const lookupVerifiedExternalRepo = async (
   const key = repo.trim().toLowerCase();
   if (!key) return null;
   const row = await env.ERRORS_DB.prepare(
-    `SELECT repo, full_name, owner_user_id, owner_github_login, verified_at
+    `SELECT repo, full_name, owner_user_id, owner_github_login, github_repo_id, verified_at
      FROM admin_verified_repos WHERE repo = ?`
   )
     .bind(key)
@@ -164,6 +168,7 @@ export const lookupVerifiedExternalRepo = async (
       full_name: string;
       owner_user_id: string;
       owner_github_login: string;
+      github_repo_id: number | null;
       verified_at: number;
     }>()
     .catch(() => null);
@@ -173,6 +178,7 @@ export const lookupVerifiedExternalRepo = async (
     fullName: row.full_name,
     ownerUserId: row.owner_user_id,
     ownerGithubLogin: row.owner_github_login,
+    githubRepoId: parsePositiveRepoId(row.github_repo_id),
     verifiedAt: row.verified_at
   };
 };
@@ -185,12 +191,13 @@ export const listVerifiedExternalReposStrict = async (
   }
   const map = new Map<string, VerifiedExternalRepo>();
   const rows = await env.ERRORS_DB.prepare(
-    `SELECT repo, full_name, owner_user_id, owner_github_login, verified_at FROM admin_verified_repos`
+    `SELECT repo, full_name, owner_user_id, owner_github_login, github_repo_id, verified_at FROM admin_verified_repos`
   ).all<{
     repo: string;
     full_name: string;
     owner_user_id: string;
     owner_github_login: string;
+    github_repo_id: number | null;
     verified_at: number;
   }>();
   for (const row of rows.results ?? []) {
@@ -199,6 +206,7 @@ export const listVerifiedExternalReposStrict = async (
       fullName: row.full_name,
       ownerUserId: row.owner_user_id,
       ownerGithubLogin: row.owner_github_login,
+      githubRepoId: parsePositiveRepoId(row.github_repo_id),
       verifiedAt: row.verified_at
     });
   }
@@ -210,35 +218,51 @@ export const listVerifiedExternalRepos = async (env: Env): Promise<Map<string, V
   return listVerifiedExternalReposStrict(env).catch(() => new Map());
 };
 
+export const buildRecordVerifiedExternalRepoStmt = (
+  db: D1Database,
+  entry: VerifiedExternalRepo
+): D1PreparedStatement =>
+  db
+    .prepare(
+      `INSERT INTO admin_verified_repos (repo, full_name, owner_user_id, owner_github_login, github_repo_id, verified_at)
+       VALUES (?, ?, ?, ?, ?, ?)
+       ON CONFLICT(repo) DO UPDATE SET
+         full_name = excluded.full_name,
+         owner_user_id = excluded.owner_user_id,
+         owner_github_login = excluded.owner_github_login,
+         github_repo_id = excluded.github_repo_id,
+         verified_at = excluded.verified_at`
+    )
+    .bind(
+      entry.repo.toLowerCase(),
+      entry.fullName,
+      entry.ownerUserId,
+      entry.ownerGithubLogin,
+      entry.githubRepoId,
+      entry.verifiedAt
+    );
+
 export const recordVerifiedExternalRepo = async (
   env: Env,
   entry: VerifiedExternalRepo
 ): Promise<void> => {
   if (!env.ERRORS_DB) return;
-  await env.ERRORS_DB.prepare(
-    `INSERT INTO admin_verified_repos (repo, full_name, owner_user_id, owner_github_login, verified_at)
-     VALUES (?, ?, ?, ?, ?)
-     ON CONFLICT(repo) DO UPDATE SET
-       full_name = excluded.full_name,
-       owner_user_id = excluded.owner_user_id,
-       owner_github_login = excluded.owner_github_login,
-       verified_at = excluded.verified_at`
-  )
-    .bind(entry.repo.toLowerCase(), entry.fullName, entry.ownerUserId, entry.ownerGithubLogin, entry.verifiedAt)
-    .run();
+  await buildRecordVerifiedExternalRepoStmt(env.ERRORS_DB, entry).run();
 };
 
 /**
  * Verify that the GitHub user token owns or has write/maintain/admin permissions
- * on `repo` (`owner/name`). Prevents admins from adding arbitrary third-party
- * customer repositories that happen to have Zeron Bot installed.
+ * on `repo` (`owner/name`), optionally asserting immutable GitHub repository ID
+ * identity. Prevents admins from adding arbitrary third-party customer
+ * repositories or silently inheriting approval across replaced repositories.
  */
 export const verifyAdminOwnsGithubRepo = async (
   token: string,
   expectedLogin: string,
-  repo: string
+  repo: string,
+  expectedRepoId?: number
 ): Promise<
-  | { readonly ok: true; readonly fullName: string; readonly ownerLogin: string; readonly private: boolean }
+  | { readonly ok: true; readonly fullName: string; readonly ownerLogin: string; readonly repoId: number; readonly private: boolean }
   | { readonly ok: false; readonly error: string; readonly status: number }
 > => {
   const trimmed = repo.trim();
@@ -263,13 +287,22 @@ export const verifyAdminOwnsGithubRepo = async (
     return { ok: false, error: `GitHub repo verification failed for ${trimmed} (HTTP ${resp.status}).`, status: 502 };
   }
   const body = (await resp.json().catch(() => null)) as {
+    id?: unknown;
     full_name?: unknown;
     private?: unknown;
     owner?: { login?: unknown };
     permissions?: { admin?: unknown; maintain?: unknown; push?: unknown };
   } | null;
-  if (!body || typeof body.full_name !== "string") {
+  const repoId = parsePositiveRepoId(body?.id);
+  if (!body || typeof body.full_name !== "string" || repoId === null) {
     return { ok: false, error: `Unexpected GitHub response while verifying ${trimmed}.`, status: 502 };
+  }
+  if (typeof expectedRepoId === "number" && repoId !== expectedRepoId) {
+    return {
+      ok: false,
+      error: `GitHub repository "${body.full_name}" (id ${repoId}) no longer matches the originally approved repository (id ${expectedRepoId}). Re-verify it in Admin Settings before syncing.`,
+      status: 403
+    };
   }
   const ownerLogin = typeof body.owner?.login === "string" ? body.owner.login : trimmed.split("/")[0] ?? "";
   const isOwner = ownerLogin.toLowerCase() === expectedLogin.trim().toLowerCase();
@@ -288,6 +321,7 @@ export const verifyAdminOwnsGithubRepo = async (
     ok: true,
     fullName: body.full_name,
     ownerLogin,
+    repoId,
     private: body.private === true
   };
 };
@@ -401,6 +435,13 @@ export const getBotTokenForRepo = async (
       error: `Repository "${repo}" is outside zeronsh and has not been ownership-verified in Admin Settings.`
     };
   }
+  if (verified.githubRepoId === null) {
+    return {
+      ok: false,
+      error: `External repository "${verified.fullName}" must be re-verified in Admin Settings to bind its immutable GitHub repository ID.`
+    };
+  }
+  const expectedRepoId = verified.githubRepoId;
 
   const ownerProof = await resolveAdminGithubToken(env, verified.ownerUserId, Date.now(), verified.ownerGithubLogin);
   if (!ownerProof.ok) {
@@ -418,12 +459,13 @@ export const getBotTokenForRepo = async (
     | { readonly ok: false; readonly error: string }
   > => {
     // Before ever returning the personal token for an external repo read fallback, perform a live
-    // GitHub ownership/write-access verification so a former owner downgraded to read-only cannot
-    // continue syncing private external repository data.
+    // GitHub ownership/write-access + immutable repo ID verification so a former owner downgraded
+    // to read-only OR a replacement repository under the same name cannot inherit prior approval.
     const liveOwnership = await verifyAdminOwnsGithubRepo(
       ownerProof.token,
       ownerProof.login,
-      verified.fullName
+      verified.fullName,
+      expectedRepoId
     );
     if (!liveOwnership.ok) {
       return { ok: false, error: liveOwnership.error };
@@ -441,7 +483,8 @@ export const getBotTokenForRepo = async (
       const res = await env.VAULT.adminGithubBotToken({
         repo: verified.fullName,
         permissions: options.permissions,
-        ownerProofToken: ownerProof.token
+        ownerProofToken: ownerProof.token,
+        expectedRepoId
       });
       if (res.ok) {
         return { ok: true, token: res.value.token, expiresAt: res.value.expiresAt, identityLabel: "zeronsh[bot]" };

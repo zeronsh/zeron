@@ -1394,7 +1394,14 @@ export const getPullRequestDetailService = async (
       .bind(repo, prNumber)
       .all<ReviewRow>(),
     db
-      .prepare(`SELECT * FROM admin_pr_comments WHERE repo = ? AND pr_number = ? ORDER BY created_at ASC LIMIT 200`)
+      .prepare(
+        `SELECT * FROM (
+           SELECT * FROM admin_pr_comments
+           WHERE repo = ? AND pr_number = ?
+           ORDER BY created_at DESC, id DESC
+           LIMIT 200
+         ) ORDER BY created_at ASC, id ASC`
+      )
       .bind(repo, prNumber)
       .all<CommentRow>(),
     options.userId ? getChatGptConnectionStatus(env, options.userId) : Promise.resolve(null),
@@ -1459,7 +1466,14 @@ export const getPullRequestDetailService = async (
               .first<PrRow>(),
             wantCommentsRefresh
               ? db
-                  .prepare(`SELECT * FROM admin_pr_comments WHERE repo = ? AND pr_number = ? ORDER BY created_at ASC LIMIT 200`)
+                  .prepare(
+                    `SELECT * FROM (
+                       SELECT * FROM admin_pr_comments
+                       WHERE repo = ? AND pr_number = ?
+                       ORDER BY created_at DESC, id DESC
+                       LIMIT 200
+                     ) ORDER BY created_at ASC, id ASC`
+                  )
                   .bind(repo, prNumber)
                   .all<CommentRow>()
               : Promise.resolve(commentRows)

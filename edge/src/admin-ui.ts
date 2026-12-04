@@ -136,6 +136,13 @@ export const handleAdminDashboard = async (
   const contributorsApi = await handleAdminContributorsApi(request, env, url, nowMs);
   if (contributorsApi) return contributorsApi;
 
+  if (
+    (request.method === "GET" || request.method === "HEAD") &&
+    (url.pathname === "/admin/" || url.pathname === "/admin/index.html")
+  ) {
+    return serveDashboardHtml(env, url);
+  }
+
   if ((request.method === "GET" || request.method === "HEAD") && url.pathname.startsWith("/admin/") && env.ASSETS) {
     const assetRes = await env.ASSETS.fetch(request);
     if (assetRes.status !== 404) return assetRes;

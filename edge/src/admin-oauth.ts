@@ -52,6 +52,7 @@ const ACCESS_TOKEN_TTL_SECONDS = 60 * 60; // 1 hour
 const REFRESH_TOKEN_TTL_SECONDS = 30 * 24 * 60 * 60; // 30 days
 const MAX_REDIRECT_URIS = 10;
 const MAX_REDIRECT_URI_LENGTH = 2048;
+const MAX_MCP_CLIENT_ID_LENGTH = 8192;
 const MAX_CLIENT_STATE_LENGTH = 256;
 const MAX_OAUTH_STATE_COOKIE_BYTES = 4096;
 const OAUTH_UNAUTH_RATE_WINDOW_MS = 60_000;
@@ -595,6 +596,12 @@ export const handleAdminOAuthRoute = async (
       iat
     };
     const clientId = `${MCP_CLIENT_PREFIX}${await signCookiePayload(secret, payload, "mcp_client")}`;
+    if (clientId.length > MAX_MCP_CLIENT_ID_LENGTH) {
+      return oauthError(
+        "invalid_client_metadata",
+        "Registered client metadata produces a client_id that exceeds the maximum supported URL budget; reduce the number or length of redirect_uris."
+      );
+    }
     return oauthJson(
       {
         client_id: clientId,
@@ -1073,33 +1080,50 @@ export const handleAdminOAuthRoute = async (
           : oauthError("invalid_grant", "Admin access has been revoked.");
       }
 
-      // Atomically consume the single-use authorization code and scrub its sealed grant payload in D1.
-      const consumed = await env.ERRORS_DB.prepare(
-        `UPDATE admin_oauth_codes
-         SET consumed_at = ?1, encrypted_grant = NULL
-         WHERE jti = ?2 AND client_id = ?3 AND user_id = ?4
-           AND consumed_at IS NULL AND expires_at > ?1`
-      )
-        .bind(nowMs, codeDigest, payload.clientId, payload.userId)
-        .run();
-      if ((consumed.meta?.changes ?? 0) !== 1) {
-        return oauthError("invalid_grant", "Authorization code has already been used or expired.");
-      }
-
+      // Atomically consume the single-use authorization code, scrub its sealed grant payload,
+      // and create the refresh token family + initial refresh token in ONE D1 batch transaction
+      // so a transient D1 failure can never invalidate an authorization code without issuing tokens.
       const familyId = randomToken(18);
       const refreshJti = randomToken(24);
       const refreshExp = nowMs + REFRESH_TOKEN_TTL_SECONDS * 1000;
-      await env.ERRORS_DB.batch([
-        env.ERRORS_DB.prepare(
-          `INSERT INTO admin_oauth_refresh_families (family_id, client_id, user_id, revoked_at, created_at)
-           VALUES (?1, ?2, ?3, NULL, ?4)`
-        ).bind(familyId, payload.clientId, payload.userId, nowMs),
-        env.ERRORS_DB.prepare(
-          `INSERT INTO admin_oauth_refresh_tokens
-             (jti, family_id, client_id, user_id, expires_at, rotated_at, revoked_at, replaced_by, created_at)
-           VALUES (?1, ?2, ?3, ?4, ?5, NULL, NULL, NULL, ?6)`
-        ).bind(refreshJti, familyId, payload.clientId, payload.userId, refreshExp, nowMs)
-      ]);
+      let exchangeBatch: D1Result[];
+      try {
+        exchangeBatch = await env.ERRORS_DB.batch([
+          env.ERRORS_DB.prepare(
+            `UPDATE admin_oauth_codes
+             SET consumed_at = ?1, encrypted_grant = NULL
+             WHERE jti = ?2 AND client_id = ?3 AND user_id = ?4
+               AND consumed_at IS NULL AND expires_at > ?1`
+          ).bind(nowMs, codeDigest, payload.clientId, payload.userId),
+          env.ERRORS_DB.prepare(
+            `INSERT INTO admin_oauth_refresh_families (family_id, client_id, user_id, revoked_at, created_at)
+             SELECT ?1, ?2, ?3, NULL, ?4
+             WHERE changes() > 0`
+          ).bind(familyId, payload.clientId, payload.userId, nowMs),
+          env.ERRORS_DB.prepare(
+            `INSERT INTO admin_oauth_refresh_tokens
+               (jti, family_id, client_id, user_id, expires_at, rotated_at, revoked_at, replaced_by, created_at)
+             SELECT ?1, ?2, ?3, ?4, ?5, NULL, NULL, NULL, ?6
+             WHERE EXISTS (
+               SELECT 1 FROM admin_oauth_refresh_families
+               WHERE family_id = ?2 AND client_id = ?3 AND user_id = ?4
+             )`
+          ).bind(refreshJti, familyId, payload.clientId, payload.userId, refreshExp, nowMs)
+        ]);
+      } catch {
+        return oauthError(
+          "temporarily_unavailable",
+          "Temporary database error while exchanging authorization code. Please retry.",
+          503
+        );
+      }
+      if (
+        (exchangeBatch[0]?.meta?.changes ?? 0) !== 1 ||
+        (exchangeBatch[1]?.meta?.changes ?? 0) !== 1 ||
+        (exchangeBatch[2]?.meta?.changes ?? 0) !== 1
+      ) {
+        return oauthError("invalid_grant", "Authorization code has already been used or expired.");
+      }
 
       return oauthJson(
         await mintTokenPair(

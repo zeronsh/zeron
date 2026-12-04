@@ -222,10 +222,28 @@ export class VaultStub extends WorkerEntrypoint {
       }
     };
   }
-  adminGithubBotToken(request: { repo?: string; owner?: string; permissions?: "read" | "write"; ownerProofToken?: string }) {
+  adminGithubBotToken(request: {
+    repo?: string;
+    owner?: string;
+    permissions?: "read" | "write";
+    ownerProofToken?: string;
+    expectedRepoId?: number;
+  }) {
     vaultCalls.push({ method: "adminGithubBotToken", args: [request] });
     const owner = (request.owner ?? request.repo?.split("/")[0] ?? "zeronsh").toLowerCase();
     if (owner !== "zeronsh") {
+      const hasValidRepoId =
+        typeof request.expectedRepoId === "number" &&
+        Number.isSafeInteger(request.expectedRepoId) &&
+        request.expectedRepoId > 0;
+      if (!hasValidRepoId) {
+        return {
+          ok: false,
+          error: "forbidden",
+          message: `External repo "${request.repo ?? owner}" requires expectedRepoId.`,
+          status: 403
+        };
+      }
       if (request.ownerProofToken && owner === "alice-work" && request.repo && request.ownerProofToken.includes("alice_work")) {
         return {
           ok: false,
@@ -241,6 +259,14 @@ export class VaultStub extends WorkerEntrypoint {
             error: "not_found",
             message: `Zeron GitHub App is not installed on "${owner}"`,
             status: 404
+          };
+        }
+        if (request.repo.toLowerCase() === "alice-gh/personal-app" && request.expectedRepoId !== 5001) {
+          return {
+            ok: false,
+            error: "forbidden",
+            message: `Repository ID mismatch for "${request.repo}" (expected ${request.expectedRepoId}, live 5001).`,
+            status: 403
           };
         }
         return {

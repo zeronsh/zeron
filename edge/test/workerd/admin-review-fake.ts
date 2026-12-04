@@ -33,6 +33,8 @@ export const createAdminReviewFake = () => {
   let pr42FailPage2 = false;
   let pr42ReviewPages = 0;
   let noBotAppReadOnly = false;
+  let noBotAppRepoId = 5002;
+  let personalAppRepoId = 5001;
   let pr42ShiftBaseOn422 = false;
   let pr42BaseOverride: string | null = null;
   let pr42FailNextGet = false;
@@ -302,6 +304,8 @@ export const createAdminReviewFake = () => {
       pr42FailPage2 = false;
       pr42ReviewPages = 0;
       noBotAppReadOnly = false;
+      noBotAppRepoId = 5002;
+      personalAppRepoId = 5001;
       pr42ShiftBaseOn422 = false;
       pr42BaseOverride = null;
       pr42FailNextGet = false;
@@ -312,6 +316,13 @@ export const createAdminReviewFake = () => {
       const b = (body ?? {}) as { readOnly?: boolean };
       noBotAppReadOnly = Boolean(b.readOnly);
       return json({ ok: true, noBotAppReadOnly });
+    }
+    if (p === "/__set_no_bot_repo_id" && request.method === "POST") {
+      const b = (body ?? {}) as { repoId?: number };
+      if (typeof b.repoId === "number" && Number.isSafeInteger(b.repoId) && b.repoId > 0) {
+        noBotAppRepoId = b.repoId;
+      }
+      return json({ ok: true, noBotAppRepoId });
     }
     if (p === "/__shift_pr42_base_on_422" && request.method === "POST") {
       pr42ShiftBaseOn422 = true;
@@ -429,8 +440,10 @@ export const createAdminReviewFake = () => {
         return json({ message: "Not Found" }, user ? 404 : 401);
       }
       const fullName = p.slice("/repos/".length);
+      const repoId = fullName === "alice-gh/personal-app" ? personalAppRepoId : noBotAppRepoId;
       if (fullName === "alice-gh/no-bot-app" && noBotAppReadOnly) {
         return json({
+          id: repoId,
           full_name: fullName,
           private: true,
           owner: { login: "transferred-owner" },
@@ -438,6 +451,7 @@ export const createAdminReviewFake = () => {
         });
       }
       return json({
+        id: repoId,
         full_name: fullName,
         private: fullName.endsWith("personal-app"),
         owner: { login: "alice-gh" },
@@ -451,6 +465,7 @@ export const createAdminReviewFake = () => {
         return json({ message: "Not Found" }, user ? 404 : 401);
       }
       return json({
+        id: 6001,
         full_name: "alice-work/side-project",
         private: true,
         owner: { login: "alice-work" },

@@ -4,6 +4,7 @@ import errorsMigrationSql from "../../migrations/0001_errors.sql?raw";
 import pagesMigrationSql from "../../migrations/0002_pages.sql?raw";
 import oauthAssetsMigrationSql from "../../migrations/0004_admin_oauth_and_assets.sql?raw";
 import hardeningMigrationSql from "../../migrations/0009_admin_hardening.sql?raw";
+import wranglerConfigRaw from "../../wrangler.jsonc?raw";
 import { handleAdminDashboard } from "../../src/admin-ui";
 import type { Env } from "../../src/env";
 import { handlePublicPagesHost, isPublicPagesHost } from "../../src/public-pages";
@@ -1755,5 +1756,111 @@ describe("Zeron Pages (MCP + Admin API + isolated pages.zeron.sh)", () => {
       .first<{ current_version: number; visibility: string }>();
     expect(liveAfterImplicitReject?.current_version).toBe(1);
     expect(liveAfterImplicitReject?.visibility).toBe("public");
+
+    // [f_1] Content-changing publish MUST return the exact committed v2 snapshot via RETURNING *
+    // even if a concurrent publish commits v3 (or deletes the page) immediately after v2's batch!
+    const snapBase = await callAdmin(
+      "https://admin.zeron.sh/api/pages",
+      {
+        method: "POST",
+        headers: { authorization: "Bearer test-admin-token-secret", "content-type": "application/json" },
+        body: JSON.stringify({
+          title: "Snapshot Base V1",
+          slug: "snapshot-r17-v1",
+          html: "<!doctype html><html><body><h1>V1</h1></body></html>",
+          visibility: "private"
+        })
+      },
+      customEnv
+    );
+    expect(snapBase.status).toBe(201);
+    const { page: snapPage } = (await snapBase.json()) as { page: { id: string } };
+    let racedV3AfterV2 = false;
+    const afterV2RaceDb = new Proxy(origAuditVisDb, {
+      get(target, prop, receiver) {
+        if (prop === "batch") {
+          return async (stmts: D1PreparedStatement[]) => {
+            const res = await target.batch(stmts);
+            if (!racedV3AfterV2) {
+              racedV3AfterV2 = true;
+              await mcpCall(customEnv, "publish_page", {
+                pageId: snapPage.id,
+                title: "Later V3 Overwrite",
+                html: "<!doctype html><html><body><h1>V3 Overwrite</h1></body></html>",
+                visibility: "public"
+              });
+            }
+            return res;
+          };
+        }
+        return Reflect.get(target, prop, receiver);
+      }
+    });
+    const v2SnapRes = await callAdmin(
+      "https://admin.zeron.sh/api/pages",
+      {
+        method: "POST",
+        headers: { authorization: "Bearer test-admin-token-secret", "content-type": "application/json" },
+        body: JSON.stringify({
+          pageId: snapPage.id,
+          title: "Committed V2 Title",
+          html: "<!doctype html><html><body><h1>V2</h1></body></html>",
+          visibility: "private"
+        })
+      },
+      { ...customEnv, ERRORS_DB: afterV2RaceDb }
+    );
+    expect(racedV3AfterV2).toBe(true);
+    expect(v2SnapRes.status).toBe(200);
+    const v2SnapBody = (await v2SnapRes.json()) as {
+      unchanged: boolean;
+      version: number;
+      page: { currentVersion: number; title: string; visibility: string };
+    };
+    expect(v2SnapBody.unchanged).toBe(false);
+    expect(v2SnapBody.version).toBe(2);
+    expect(v2SnapBody.page.currentVersion).toBe(2);
+    expect(v2SnapBody.page.title).toBe("Committed V2 Title");
+    expect(v2SnapBody.page.visibility).toBe("private");
+
+    // [f_6] Wrangler configures run_worker_first for /admin and /admin/* so pages.zeron.sh
+    // never serves the Admin SPA static bundle, while admin.zeron.sh serves /admin/* with headers!
+    expect(wranglerConfigRaw).toMatch(/"run_worker_first"\s*:\s*\[\s*"\/admin"\s*,\s*"\/admin\/\*"\s*\]/);
+    const fakeAssets: Fetcher = {
+      fetch: async (input: RequestInfo | URL) => {
+        const u = new URL(typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url);
+        if (u.pathname === "/admin/index.html" || u.pathname === "/admin/") {
+          return new Response("<!doctype html><html><body><div id='admin-root'></div></body></html>", {
+            status: 200,
+            headers: { "content-type": "text/html; charset=utf-8" }
+          });
+        }
+        if (u.pathname === "/admin/assets/app.js") {
+          return new Response("console.log('admin-bundle');", {
+            status: 200,
+            headers: { "content-type": "application/javascript; charset=utf-8" }
+          });
+        }
+        return new Response("not found", { status: 404 });
+      }
+    } as unknown as Fetcher;
+    const assetsEnv: Env = { ...customEnv, ASSETS: fakeAssets };
+    for (const blockedPath of ["/admin", "/admin/", "/admin/index.html", "/admin/assets/app.js"]) {
+      const pagesAdminRes = await callPublic(`https://pages.zeron.sh${blockedPath}`, { method: "GET" }, assetsEnv);
+      expect(pagesAdminRes.status).toBe(404);
+      const bodyText = await pagesAdminRes.text();
+      expect(bodyText).not.toContain("admin-root");
+      expect(bodyText).not.toContain("admin-bundle");
+    }
+    for (const spaPath of ["/admin", "/admin/", "/admin/index.html"]) {
+      const adminSpaRes = await callAdmin(`https://admin.zeron.sh${spaPath}`, { method: "GET" }, assetsEnv);
+      expect(adminSpaRes.status).toBe(200);
+      expect(adminSpaRes.headers.get("x-frame-options")).toBe("DENY");
+      expect(adminSpaRes.headers.get("content-security-policy")).toContain("frame-ancestors 'none'");
+      expect(await adminSpaRes.text()).toContain("admin-root");
+    }
+    const adminJsRes = await callAdmin("https://admin.zeron.sh/admin/assets/app.js", { method: "GET" }, assetsEnv);
+    expect(adminJsRes.status).toBe(200);
+    expect(await adminJsRes.text()).toContain("admin-bundle");
   });
 });

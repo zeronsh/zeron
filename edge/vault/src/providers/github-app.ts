@@ -285,15 +285,19 @@ export const listInstallationRepos = async (
   return out;
 };
 
-/** Mint an installation access token for either a single repo or the whole installation. */
+/** Mint an installation access token for either a single repo (by immutable ID or name) or the whole installation. */
 export const mintBotInstallationToken = async (
   jwt: string,
   installationId: number,
-  options: { readonly repository?: string; readonly readOnly: boolean },
+  options: { readonly repositoryId?: number; readonly repository?: string; readonly readOnly: boolean },
   fetchFn: FetchFn
 ): Promise<InstallationToken> => {
   const payload: Record<string, unknown> = {};
-  if (options.repository) payload.repositories = [options.repository];
+  if (typeof options.repositoryId === "number" && Number.isSafeInteger(options.repositoryId) && options.repositoryId > 0) {
+    payload.repository_ids = [options.repositoryId];
+  } else if (options.repository) {
+    payload.repositories = [options.repository];
+  }
   if (options.readOnly) {
     payload.permissions = { contents: "read", metadata: "read", pull_requests: "read" };
   }

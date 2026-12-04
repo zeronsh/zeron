@@ -572,7 +572,11 @@ export class Vault implements VaultRpc {
     }
   }
 
-  private async verifyGithubRepoOwnership(ownerProofToken: string, repo: string): Promise<boolean> {
+  private async verifyGithubRepoOwnership(
+    ownerProofToken: string,
+    repo: string,
+    expectedRepoId: number
+  ): Promise<{ readonly ok: true; readonly repoId: number } | { readonly ok: false; readonly reason: string }> {
     const ghHeaders = {
       accept: "application/vnd.github+json",
       authorization: `Bearer ${ownerProofToken}`,
@@ -582,26 +586,46 @@ export class Vault implements VaultRpc {
     const resp = await fetch(`https://api.github.com/repos/${repo}`, {
       headers: ghHeaders
     }).catch(() => null);
-    if (!resp || !resp.ok) return false;
+    if (!resp || !resp.ok) {
+      return { ok: false, reason: `Connected GitHub account does not own or have write access to "${repo}"` };
+    }
     const body = (await resp.json().catch(() => null)) as {
+      id?: unknown;
       full_name?: unknown;
       owner?: { login?: unknown };
       permissions?: { admin?: unknown; maintain?: unknown; push?: unknown };
     } | null;
-    if (!body) return false;
+    const repoId =
+      typeof body?.id === "number" && Number.isSafeInteger(body.id) && body.id > 0 ? body.id : null;
+    if (!body || repoId === null) {
+      return { ok: false, reason: `GitHub did not return a valid repository ID for "${repo}"` };
+    }
+    if (repoId !== expectedRepoId) {
+      return {
+        ok: false,
+        reason: `GitHub repository "${repo}" (id ${repoId}) does not match expected approved repository ID ${expectedRepoId}`
+      };
+    }
     if (
       body.permissions?.admin === true ||
       body.permissions?.maintain === true ||
       body.permissions?.push === true
     ) {
-      return true;
+      return { ok: true, repoId };
     }
     const repoOwner = typeof body.owner?.login === "string" ? body.owner.login.toLowerCase() : "";
-    if (!repoOwner) return false;
+    if (!repoOwner) {
+      return { ok: false, reason: `Connected GitHub account does not own or have write access to "${repo}"` };
+    }
     const userResp = await fetch("https://api.github.com/user", { headers: ghHeaders }).catch(() => null);
-    if (!userResp || !userResp.ok) return false;
+    if (!userResp || !userResp.ok) {
+      return { ok: false, reason: `Connected GitHub account does not own or have write access to "${repo}"` };
+    }
     const user = (await userResp.json().catch(() => null)) as { login?: unknown } | null;
-    return typeof user?.login === "string" && user.login.toLowerCase() === repoOwner;
+    if (typeof user?.login === "string" && user.login.toLowerCase() === repoOwner) {
+      return { ok: true, repoId };
+    }
+    return { ok: false, reason: `Connected GitHub account does not own or have write access to "${repo}"` };
   }
 
   async adminGithubBotToken(request: AdminGithubBotTokenRequest): Promise<VaultResult<AdminGithubBotToken>> {
@@ -617,23 +641,27 @@ export class Vault implements VaultRpc {
     }
     const owner = (repo ? repo.split("/")[0]! : request?.owner?.trim() || "zeronsh").toLowerCase();
     const allowedOwners = this.allowedAdminGithubOwners();
+    let verifiedExternalRepoId: number | undefined;
     if (!allowedOwners.has(owner)) {
       const proofToken = request?.ownerProofToken?.trim();
-      if (!repo || !proofToken) {
+      const expectedRepoId =
+        typeof request?.expectedRepoId === "number" &&
+        Number.isSafeInteger(request.expectedRepoId) &&
+        request.expectedRepoId > 0
+          ? request.expectedRepoId
+          : null;
+      if (!repo || !proofToken || expectedRepoId === null) {
         return fail(
           "forbidden",
-          `Zeron Admin is restricted to first-party GitHub organizations unless repository ownership is verified; "${owner}" is not permitted`,
+          `Zeron Admin is restricted to first-party GitHub organizations unless repository ownership and immutable repository ID are verified; "${owner}" is not permitted`,
           403
         );
       }
-      const owned = await this.verifyGithubRepoOwnership(proofToken, repo);
-      if (!owned) {
-        return fail(
-          "forbidden",
-          `Connected GitHub account does not own or have write access to "${repo}"`,
-          403
-        );
+      const owned = await this.verifyGithubRepoOwnership(proofToken, repo, expectedRepoId);
+      if (!owned.ok) {
+        return fail("forbidden", owned.reason, 403);
       }
+      verifiedExternalRepoId = owned.repoId;
     }
     const repoName = repo ? repo.split("/")[1]! : undefined;
     try {
@@ -648,7 +676,11 @@ export class Vault implements VaultRpc {
         jwt,
         match.id,
         {
-          ...(repoName ? { repository: repoName } : {}),
+          ...(verifiedExternalRepoId !== undefined
+            ? { repositoryId: verifiedExternalRepoId }
+            : repoName
+              ? { repository: repoName }
+              : {}),
           readOnly: request?.permissions === "read"
         },
         fetch

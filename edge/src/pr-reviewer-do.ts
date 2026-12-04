@@ -1428,7 +1428,7 @@ export class PrReviewer extends DurableObject<Env> {
     state: ReviewRuntimeState,
     checkpoint?: ReviewCheckpoint | null,
     reasonLabel = "ephemeral",
-    options?: { readonly honorBackoff?: boolean }
+    options?: { readonly honorBackoff?: boolean; readonly allowEarliestFallback?: boolean }
   ): Promise<void> {
     // Persist discovered targets SYNCHRONOUSLY before awaiting any in-flight cleanup or checking
     // credentials so newly registered sandbox IDs are never lost across concurrent cleanup calls.
@@ -1454,13 +1454,30 @@ export class PrReviewer extends DurableObject<Env> {
 
       const now = Date.now();
       const loadedBeforePass = this.loadPendingCleanup();
-      const attemptTargets = respectBackoff
-        ? targets.filter((e) => {
-            const entryDeadline =
-              typeof e.nextAttemptAt === "number" ? e.nextAttemptAt : loadedBeforePass.nextAttemptAt;
-            return typeof entryDeadline !== "number" || now >= entryDeadline;
-          })
-        : targets;
+      const hasPerEntryDeadlines = targets.some((t) => typeof t.nextAttemptAt === "number");
+      const deadlineOf = (e: PendingSandboxCleanupEntry): number | undefined =>
+        typeof e.nextAttemptAt === "number"
+          ? e.nextAttemptAt
+          : hasPerEntryDeadlines
+            ? undefined
+            : loadedBeforePass.nextAttemptAt;
+      let attemptTargets: PendingSandboxCleanupEntry[];
+      if (respectBackoff) {
+        const dueTargets = targets.filter((e) => {
+          const entryDeadline = deadlineOf(e);
+          return typeof entryDeadline !== "number" || now >= entryDeadline;
+        });
+        if (dueTargets.length > 0) {
+          attemptTargets = dueTargets;
+        } else if (options?.allowEarliestFallback && !waitedForInFlight) {
+          const minDeadline = Math.min(...targets.map((e) => deadlineOf(e) ?? now));
+          attemptTargets = targets.filter((e) => (deadlineOf(e) ?? now) <= minDeadline + 1_000);
+        } else {
+          attemptTargets = [];
+        }
+      } else {
+        attemptTargets = targets;
+      }
       if (attemptTargets.length === 0) {
         if (state.status !== "running" && state.status !== "queued") {
           state.boatVmStatus = "cleanup_pending";
@@ -1628,7 +1645,7 @@ export class PrReviewer extends DurableObject<Env> {
     if (this.env.ERRORS_DB) {
       this.markTerminalD1Dirty();
     }
-    await this.cleanupBoatSandbox(state, null, "orphaned");
+    await this.cleanupBoatSandbox(state, null, "orphaned", { honorBackoff: true });
     await this.persistTerminalState(state);
     return state;
   }
@@ -1820,9 +1837,10 @@ export class PrReviewer extends DurableObject<Env> {
     const hasCleanup = pendingCleanup.entries.length > 0;
     const hasD1 = Boolean(pendingD1);
 
-    let cleanupDue =
+    const cleanupWallClockDue =
       hasCleanup &&
       (typeof pendingCleanup.nextAttemptAt !== "number" || now >= pendingCleanup.nextAttemptAt);
+    let cleanupDue = cleanupWallClockDue;
     let d1Due =
       hasD1 &&
       (typeof pendingD1?.nextAttemptAt !== "number" || now >= pendingD1.nextAttemptAt);
@@ -1838,11 +1856,15 @@ export class PrReviewer extends DurableObject<Env> {
       if (hasD1 && d1At <= earliest + 1_000) d1Due = true;
     }
 
+    const cleanupEarlyFired = cleanupDue && !cleanupWallClockDue;
     const d1DeadlineBeforeCleanup = pendingD1?.nextAttemptAt;
     if (cleanupDue) {
       const prevVmStatus = state.boatVmStatus;
       const prevStepsLen = state.steps.length;
-      await this.cleanupBoatSandbox(state, null, "orphaned");
+      await this.cleanupBoatSandbox(state, null, "orphaned", {
+        honorBackoff: true,
+        allowEarliestFallback: cleanupEarlyFired
+      });
       if (state.boatVmStatus !== prevVmStatus || state.steps.length !== prevStepsLen) {
         const afterNow = Date.now();
         state.lastHeartbeatAt = afterNow;

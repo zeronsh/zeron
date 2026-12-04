@@ -5,6 +5,7 @@
 import { checkAdminCsrf, parseAdminAccess, resolveAdminAuth, type AdminActor } from "./admin-auth";
 import { getChatGptConnectionStatus } from "./admin-chatgpt";
 import {
+  buildRecordVerifiedExternalRepoStmt,
   getAdminGithubConnectionStatus,
   isFirstPartyOwner,
   isFirstPartyRepo,
@@ -12,7 +13,6 @@ import {
   listAdminOwnedGithubRepos,
   listVerifiedExternalRepos,
   listVerifiedExternalReposStrict,
-  recordVerifiedExternalRepo,
   resolveAllAdminGithubTokens,
   verifyAdminOwnsGithubRepo,
   type AdminPersonalGithubRepo,
@@ -110,7 +110,9 @@ const parseReposJson = (raw: string, verifiedExternal: ReadonlyMap<string, Verif
         clean.push(trimmed);
       } else {
         const verified = verifiedExternal.get(trimmed.toLowerCase());
-        if (verified) clean.push(verified.fullName);
+        if (verified && typeof verified.githubRepoId === "number" && verified.githubRepoId > 0) {
+          clean.push(verified.fullName);
+        }
       }
     }
     return clean.length > 0 ? [...new Set(clean)] : [...DEFAULT_ADMIN_SETTINGS.syncedRepos];
@@ -211,8 +213,9 @@ export const saveAdminSettings = async (
   if (!env.ERRORS_DB) throw new Error("ERRORS_DB is not configured.");
 
   let validatedRepos: string[] | undefined;
+  const newlyVerifiedRecords: VerifiedExternalRepo[] = [];
   if (Array.isArray(patch.syncedRepos)) {
-    const verifiedMap = await listVerifiedExternalRepos(env);
+    const verifiedMap = await listVerifiedExternalReposStrict(env);
     let cachedUserAccounts: readonly ResolvedAdminGithubToken[] | null = null;
     const seen = new Set<string>();
     const clean: string[] = [];
@@ -231,13 +234,19 @@ export const saveAdminSettings = async (
       }
 
       const existingVerified = verifiedMap.get(key);
-      if (existingVerified) {
+      if (
+        existingVerified &&
+        typeof existingVerified.githubRepoId === "number" &&
+        Number.isSafeInteger(existingVerified.githubRepoId) &&
+        existingVerified.githubRepoId > 0
+      ) {
         seen.add(key);
         clean.push(existingVerified.fullName);
         continue;
       }
 
-      // External repo outside zeronsh: verify ownership via any of the calling admin's connected GitHub accounts
+      // External repo outside zeronsh (or legacy approval missing immutable github_repo_id):
+      // verify ownership via any of the calling admin's connected GitHub accounts
       if (cachedUserAccounts === null) {
         cachedUserAccounts = await resolveAllAdminGithubTokens(env, actor.userId, nowMs);
       }
@@ -257,6 +266,7 @@ export const saveAdminSettings = async (
 
       let matchedAccount: ResolvedAdminGithubToken | null = null;
       let matchedFullName: string | null = null;
+      let matchedRepoId: number | null = null;
       let lastError: { status: number; error: string } | null = null;
 
       for (const account of orderedAccounts) {
@@ -264,12 +274,13 @@ export const saveAdminSettings = async (
         if (verified.ok) {
           matchedAccount = account;
           matchedFullName = verified.fullName;
+          matchedRepoId = verified.repoId;
           break;
         }
         lastError = { status: verified.status, error: verified.error };
       }
 
-      if (!matchedAccount || !matchedFullName) {
+      if (!matchedAccount || !matchedFullName || matchedRepoId === null) {
         const loginsList = cachedUserAccounts.map((a) => `@${a.login}`).join(", ");
         const errMsg =
           cachedUserAccounts.length > 1
@@ -283,9 +294,10 @@ export const saveAdminSettings = async (
         fullName: matchedFullName,
         ownerUserId: actor.userId,
         ownerGithubLogin: matchedAccount.login,
+        githubRepoId: matchedRepoId,
         verifiedAt: nowMs
       };
-      await recordVerifiedExternalRepo(env, record);
+      newlyVerifiedRecords.push(record);
       verifiedMap.set(record.repo, record);
       seen.add(record.repo);
       clean.push(record.fullName);
@@ -342,16 +354,38 @@ export const saveAdminSettings = async (
   conflictUpdates.push("updated_by = excluded.updated_by");
   conflictUpdates.push("updated_at = excluded.updated_at");
 
-  await env.ERRORS_DB.prepare(
-    `INSERT INTO admin_settings
-       (id, synced_repos_json, auto_sync_enabled, default_model, default_reasoning_effort,
-        review_depth, enable_specialists, enable_boat_vm, boat_machine,
-        auto_post_reviews, custom_instructions, updated_by, updated_at)
-     VALUES ('default', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-     ON CONFLICT(id) DO UPDATE SET
-       ${conflictUpdates.join(",\n       ")}`
-  )
-    .bind(
+  const stmts: D1PreparedStatement[] = [];
+  if (validatedRepos !== undefined) {
+    const keptExternalKeys = validatedRepos
+      .filter((r) => !isAllowedAdminRepo(r))
+      .map((r) => r.toLowerCase());
+    for (const record of newlyVerifiedRecords) {
+      if (keptExternalKeys.includes(record.repo)) {
+        stmts.push(buildRecordVerifiedExternalRepoStmt(env.ERRORS_DB, record));
+      }
+    }
+    if (keptExternalKeys.length === 0) {
+      stmts.push(env.ERRORS_DB.prepare(`DELETE FROM admin_verified_repos`));
+    } else {
+      const placeholders = keptExternalKeys.map(() => "?").join(", ");
+      stmts.push(
+        env.ERRORS_DB.prepare(`DELETE FROM admin_verified_repos WHERE repo NOT IN (${placeholders})`).bind(
+          ...keptExternalKeys
+        )
+      );
+    }
+  }
+
+  stmts.push(
+    env.ERRORS_DB.prepare(
+      `INSERT INTO admin_settings
+         (id, synced_repos_json, auto_sync_enabled, default_model, default_reasoning_effort,
+          review_depth, enable_specialists, enable_boat_vm, boat_machine,
+          auto_post_reviews, custom_instructions, updated_by, updated_at)
+       VALUES ('default', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET
+         ${conflictUpdates.join(",\n       ")}`
+    ).bind(
       JSON.stringify(insertVals.syncedRepos),
       insertVals.autoSyncEnabled ? 1 : 0,
       insertVals.defaultModel,
@@ -365,7 +399,9 @@ export const saveAdminSettings = async (
       actor.email,
       nowMs
     )
-    .run();
+  );
+
+  await env.ERRORS_DB.batch(stmts);
 
   return loadAdminSettings(env);
 };

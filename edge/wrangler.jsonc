@@ -45,10 +45,14 @@
   "rules": [{ "type": "Text", "globs": ["**/*.sh"], "fallthrough": true }],
   // Static files at /card/* (apps/card-web) and /admin/* (apps/admin-web),
   // copied into public/ by `npm run card-assets` and `npm run admin-assets`
-  // before a deploy; the folder isn't committed. Paths that aren't files fall
-  // through to the worker, and `ASSETS` lets the worker serve `/admin/index.html`
-  // at `/` on `admin.zeron.sh` with strict security headers.
-  "assets": { "directory": "public", "binding": "ASSETS" },
+  // before a deploy; the folder isn't committed. `/admin/*` runs the Worker
+  // first so `pages.zeron.sh` enforces host isolation before static assets are
+  // served, while `admin.zeron.sh` serves `/admin/*` via `env.ASSETS`.
+  "assets": {
+    "directory": "public",
+    "binding": "ASSETS",
+    "run_worker_first": ["/admin", "/admin/*"]
+  },
   // Browser Run draws each card's still picture (src/card-image.ts).
   "browser": { "binding": "BROWSER" },
   // loro-crdt's default entry loads its WASM via URL fetch, which workerd

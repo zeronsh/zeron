@@ -473,6 +473,12 @@ export interface AdminGithubBotTokenRequest {
    * minted token to that single repository.
    */
   readonly ownerProofToken?: string;
+  /**
+   * Immutable GitHub numeric repository ID required for external repos outside
+   * first-party `zeronsh`. Vault verifies GitHub returns this exact ID and
+   * scopes the minted installation token via `repository_ids`.
+   */
+  readonly expectedRepoId?: number;
 }
 
 export interface AdminGithubBotToken {

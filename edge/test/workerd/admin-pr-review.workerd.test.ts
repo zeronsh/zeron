@@ -9,6 +9,7 @@ import verifiedReposMigrationSql from "../../migrations/0006_verified_repos.sql?
 import chatgptPoolMigrationSql from "../../migrations/0007_chatgpt_pool.sql?raw";
 import reviewCoverageRebaseMigrationSql from "../../migrations/0008_pr_review_coverage_and_rebase.sql?raw";
 import hardeningMigrationSql from "../../migrations/0009_admin_hardening.sql?raw";
+import verifiedRepoIdMigrationSql from "../../migrations/0010_verified_repo_id.sql?raw";
 import {
   recordChatGptAccountUsage,
   refreshStoredChatGptToken,
@@ -138,6 +139,7 @@ describe("PR Review Dashboard, Settings, ChatGPT & GitHub Connections, PrReviewe
     await applySql(env.ERRORS_DB, chatgptPoolMigrationSql);
     await applySql(env.ERRORS_DB, reviewCoverageRebaseMigrationSql);
     await applySql(env.ERRORS_DB, hardeningMigrationSql);
+    await applySql(env.ERRORS_DB, verifiedRepoIdMigrationSql);
   });
 
   beforeEach(async () => {
@@ -4188,8 +4190,8 @@ describe("PR Review Dashboard, Settings, ChatGPT & GitHub Connections, PrReviewe
     const { saveAdminSettings, loadAdminSettings } = await import("../../src/admin-settings");
     // Simulate Admin A starting a syncedRepos-only save (which awaits GitHub ownership verification)
     // while Admin B concurrently disables autoPostReviews.
-    const actorA = { userId: "usr_admin_1", email: "alice@zeron.sh", displayName: "Alice" };
-    const actorB = { userId: "usr_admin_2", email: "bob@zeron.sh", displayName: "Bob" };
+    const actorA = { via: "token" as const, userId: "admin-token", email: "alice@zeron.sh", name: "Alice" };
+    const actorB = { via: "token" as const, userId: "usr_admin_2", email: "bob@zeron.sh", name: "Bob" };
     const [resA, resB] = await Promise.all([
       saveAdminSettings(customEnv, { syncedRepos: ["zeronsh/zeron", "alice-gh/no-bot-app"] }, actorA),
       saveAdminSettings(customEnv, { autoPostReviews: false }, actorB)
@@ -9061,6 +9063,256 @@ describe("PR Review Dashboard, Settings, ChatGPT & GitHub Connections, PrReviewe
         doObj.env.ERRORS_DB = origDoDb;
       }
     });
+  });
+
+  it("enforces Round 17 hardening: latest 200 PR comments, per-VM cleanup backoff on alarm, and immutable GitHub repo ID binding", async () => {
+    const customEnv = makeEnv();
+    const now = Date.now();
+
+    // [f_3] PR detail endpoint returns the LATEST 200 cached comments in chronological order
+    // (NOT stuck at the oldest 200 entries once a thread exceeds 200 entries).
+    await env.ERRORS_DB.prepare(
+      `INSERT INTO admin_pull_requests (
+         repo, pr_number, title, body, state, draft, author_login, author_avatar,
+         head_ref, head_sha, base_ref, base_sha, additions, deletions, changed_files,
+         labels_json, html_url, created_at, updated_at, synced_at
+       ) VALUES (?, ?, ?, ?, 'open', 0, 'alice', NULL, 'feat/long', 'sha_long_head', 'main', 'sha_long_base', 10, 2, 1, '[]', 'https://github.com/zeronsh/zeron/pull/901', ?, ?, ?)`
+    )
+      .bind("zeronsh/zeron", 901, "Long comment thread PR", "Body", now - 300_000, now, now)
+      .run();
+    const commentInsertStmts: D1PreparedStatement[] = [];
+    for (let i = 1; i <= 205; i += 1) {
+      commentInsertStmts.push(
+        env.ERRORS_DB.prepare(
+          `INSERT INTO admin_pr_comments (
+             id, repo, pr_number, github_comment_id, kind, author_login, author_avatar,
+             body, path, line, review_state, html_url, created_at, updated_at
+           ) VALUES (?, ?, ?, ?, 'issue', 'alice', NULL, ?, NULL, NULL, NULL, NULL, ?, ?)`
+        ).bind(
+          `zeronsh/zeron#901:issue:${i}`,
+          "zeronsh/zeron",
+          901,
+          10000 + i,
+          `Comment #${i}`,
+          now - 250_000 + i * 1000,
+          now - 250_000 + i * 1000
+        )
+      );
+    }
+    await env.ERRORS_DB.batch(commentInsertStmts);
+    const detailRes = await callAdmin(
+      "https://admin.zeron.sh/api/prs/zeronsh/zeron/901",
+      { method: "GET", headers: authHeaders() },
+      customEnv
+    );
+    expect(detailRes.status).toBe(200);
+    const detailBody = (await detailRes.json()) as { comments: { body: string }[] };
+    expect(detailBody.comments).toHaveLength(200);
+    expect(detailBody.comments[0]?.body).toBe("Comment #6");
+    expect(detailBody.comments[199]?.body).toBe("Comment #205");
+
+    // [f_4] Cleanup alarm MUST honor per-VM nextAttemptAt deadlines: an untried or earlier-due
+    // sandbox MUST NOT pull a backed-off sandbox out of slow backoff!
+    const { BoatProvider } = await import("../../src/cloud/providers/boat");
+    await fetch("https://boat.test/__reset", { method: "POST" });
+    const boat = new BoatProvider({ apiKey: customEnv.BOAT_API_KEY!, base: customEnv.BOAT_API_BASE });
+    const backedOffId = (await boat.create({ machine: "small", ttlSeconds: 900, idempotencyKey: "r17-backed-off" })).sandboxId;
+    const untriedId = (await boat.create({ machine: "small", ttlSeconds: 900, idempotencyKey: "r17-untried" })).sandboxId;
+    const soonId = (await boat.create({ machine: "small", ttlSeconds: 900, idempotencyKey: "r17-soon" })).sandboxId;
+    const laterId = (await boat.create({ machine: "small", ttlSeconds: 900, idempotencyKey: "r17-later" })).sandboxId;
+    const boatEnv = customEnv;
+
+    const baseTerminalState = (reviewId: string, boatSandboxId: string) => ({
+      reviewId,
+      repo: "zeronsh/zeron",
+      prNumber: 42,
+      headSha: "head222222222222222222222222222222222222",
+      baseSha: "base111111111111111111111111111111111111",
+      status: "completed",
+      stage: "completed",
+      mode: "quick",
+      focus: null,
+      model: "gpt-6.2-sol",
+      provider: "openai_api",
+      riskTier: "low",
+      specialists: [],
+      coverage: null,
+      diffPatchId: null,
+      commitPatchIds: [],
+      carriedFromReviewId: null,
+      carriedFromHeadSha: null,
+      useBoatVm: true,
+      boatSandboxId,
+      boatVmStatus: "cleanup_pending",
+      boatLogs: [],
+      summary: "Done",
+      prImpact: "low",
+      score: 5,
+      grade: "A+",
+      penalty: 0,
+      findings: [],
+      droppedFindings: [],
+      resolved: [],
+      steps: [],
+      usage: { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0, reasoningTokens: 0, totalTokens: 0, llmCalls: 0, estimatedCostUsd: 0 },
+      errorMessage: null,
+      postedToGithubAt: null,
+      postedReviewId: null,
+      postedBy: null,
+      startedAt: now,
+      completedAt: now,
+      lastHeartbeatAt: now,
+      canceled: false
+    });
+
+    // Case A: mixed queue with one untried sandbox + one backed-off sandbox (+240s)
+    const mixedStub = boatEnv.PR_REVIEWERS!.get(boatEnv.PR_REVIEWERS!.idFromName("rev/rev_cleanup_alarm_mixed_r17"));
+    const futureBackoff = Date.now() + 240_000;
+    await runInDurableObject(mixedStub, async (instance, state) => {
+      const doObj = instance as unknown as {
+        writeSqlJson(id: string, value: unknown, ts?: number): void;
+        readSqlJson<T>(id: string): T | null;
+      };
+      doObj.writeSqlJson("current", baseTerminalState("rev_cleanup_alarm_mixed_r17", backedOffId), now);
+      doObj.writeSqlJson(
+        "pending_cleanup",
+        {
+          entries: [
+            { sandboxId: backedOffId, role: "pr_exec", createdAt: now, nextAttemptAt: futureBackoff },
+            { sandboxId: untriedId, role: "egress", createdAt: now }
+          ],
+          attempts: 3
+        },
+        now
+      );
+      await instance.alarm();
+      const after = doObj.readSqlJson<{ entries: { sandboxId: string; nextAttemptAt?: number }[]; nextAttemptAt?: number }>("pending_cleanup");
+      expect(after?.entries.map((e) => e.sandboxId)).toEqual([backedOffId]);
+      expect(after?.entries[0]?.nextAttemptAt).toBe(futureBackoff);
+      expect(after?.nextAttemptAt).toBe(futureBackoff);
+      await state.storage.deleteAlarm();
+    });
+    const boatAfterMixed = (await (await fetch("https://boat.test/__state")).json()) as {
+      calls: { method: string; path: string }[];
+    };
+    expect(boatAfterMixed.calls.filter((c) => c.method === "DELETE" && c.path.includes(untriedId))).toHaveLength(1);
+    expect(boatAfterMixed.calls.filter((c) => c.method === "DELETE" && c.path.includes(backedOffId))).toHaveLength(0);
+
+    // Case B: early-fired alarm with two backed-off sandboxes (+15s vs +240s) ONLY attempts the +15s one!
+    const earlyStub = boatEnv.PR_REVIEWERS!.get(boatEnv.PR_REVIEWERS!.idFromName("rev/rev_cleanup_alarm_early_r17"));
+    const soonDeadline = Date.now() + 15_000;
+    const laterDeadline = Date.now() + 240_000;
+    await runInDurableObject(earlyStub, async (instance, state) => {
+      const doObj = instance as unknown as {
+        writeSqlJson(id: string, value: unknown, ts?: number): void;
+        readSqlJson<T>(id: string): T | null;
+      };
+      doObj.writeSqlJson("current", baseTerminalState("rev_cleanup_alarm_early_r17", laterId), now);
+      doObj.writeSqlJson(
+        "pending_cleanup",
+        {
+          entries: [
+            { sandboxId: soonId, role: "egress", createdAt: now, nextAttemptAt: soonDeadline },
+            { sandboxId: laterId, role: "pr_exec", createdAt: now, nextAttemptAt: laterDeadline }
+          ],
+          attempts: 2,
+          nextAttemptAt: soonDeadline
+        },
+        now
+      );
+      await instance.alarm();
+      const after = doObj.readSqlJson<{ entries: { sandboxId: string; nextAttemptAt?: number }[] }>("pending_cleanup");
+      expect(after?.entries.map((e) => e.sandboxId)).toEqual([laterId]);
+      expect(after?.entries[0]?.nextAttemptAt).toBe(laterDeadline);
+      await state.storage.deleteAlarm();
+    });
+    const boatAfterEarly = (await (await fetch("https://boat.test/__state")).json()) as {
+      calls: { method: string; path: string }[];
+    };
+    expect(boatAfterEarly.calls.filter((c) => c.method === "DELETE" && c.path.includes(soonId))).toHaveLength(1);
+    expect(boatAfterEarly.calls.filter((c) => c.method === "DELETE" && c.path.includes(laterId))).toHaveLength(0);
+
+    // [f_5] External repository approvals MUST bind to GitHub's immutable numeric repository ID:
+    // replaced repositories under the same owner/name and legacy rows missing github_repo_id fail closed!
+    const connectGh = await callAdmin(
+      "https://admin.zeron.sh/api/connections/github/pat",
+      {
+        method: "POST",
+        headers: authHeaders({ "content-type": "application/json" }),
+        body: JSON.stringify({ token: "ghp_test_admin_personal_token_12345" })
+      },
+      customEnv
+    );
+    expect(connectGh.status).toBe(200);
+
+    const approveExt = await callAdmin(
+      "https://admin.zeron.sh/api/settings",
+      {
+        method: "PATCH",
+        headers: authHeaders({ "content-type": "application/json" }),
+        body: JSON.stringify({ syncedRepos: ["zeronsh/zeron", "alice-gh/no-bot-app", "alice-gh/personal-app"] })
+      },
+      customEnv
+    );
+    expect(approveExt.status).toBe(200);
+    const storedVerified = await env.ERRORS_DB.prepare(
+      "SELECT repo, github_repo_id FROM admin_verified_repos ORDER BY repo ASC"
+    ).all<{ repo: string; github_repo_id: number | null }>();
+    expect(storedVerified.results).toEqual([
+      { repo: "alice-gh/no-bot-app", github_repo_id: 5002 },
+      { repo: "alice-gh/personal-app", github_repo_id: 5001 }
+    ]);
+
+    const { getBotTokenForRepo } = await import("../../src/admin-github");
+    const { loadAdminSettings } = await import("../../src/admin-settings");
+    expect((await getBotTokenForRepo(customEnv, { repo: "alice-gh/no-bot-app", permissions: "read" })).ok).toBe(true);
+    expect((await getBotTokenForRepo(customEnv, { repo: "alice-gh/personal-app", permissions: "read" })).ok).toBe(true);
+
+    // Replace alice-gh/no-bot-app with a brand-new private repo (id=9999) still owned by @alice-gh:
+    await fetch("https://api.github.com/__set_no_bot_repo_id", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ repoId: 9999 })
+    });
+    const replacedTok = await getBotTokenForRepo(customEnv, { repo: "alice-gh/no-bot-app", permissions: "read" });
+    expect(replacedTok.ok).toBe(false);
+    if (!replacedTok.ok) {
+      expect(replacedTok.error).toContain("9999");
+      expect(replacedTok.error).toContain("5002");
+    }
+
+    // Legacy approval row with github_repo_id = NULL MUST also fail closed and be excluded from active settings!
+    await env.ERRORS_DB.prepare(
+      "UPDATE admin_verified_repos SET github_repo_id = NULL WHERE repo = ?"
+    )
+      .bind("alice-gh/no-bot-app")
+      .run();
+    const legacyTok = await getBotTokenForRepo(customEnv, { repo: "alice-gh/no-bot-app", permissions: "read" });
+    expect(legacyTok.ok).toBe(false);
+    if (!legacyTok.ok) {
+      expect(legacyTok.error).toContain("re-verified");
+    }
+    const settingsWithLegacy = await loadAdminSettings(customEnv);
+    expect(settingsWithLegacy.syncedRepos).not.toContain("alice-gh/no-bot-app");
+
+    // Re-verifying via PATCH /api/settings binds the new immutable repo ID (9999) and restores access!
+    const reverifyRes = await callAdmin(
+      "https://admin.zeron.sh/api/settings",
+      {
+        method: "PATCH",
+        headers: authHeaders({ "content-type": "application/json" }),
+        body: JSON.stringify({ syncedRepos: ["zeronsh/zeron", "alice-gh/no-bot-app"] })
+      },
+      customEnv
+    );
+    expect(reverifyRes.status).toBe(200);
+    const reVerifiedRow = await env.ERRORS_DB.prepare(
+      "SELECT repo, github_repo_id FROM admin_verified_repos ORDER BY repo ASC"
+    ).all<{ repo: string; github_repo_id: number | null }>();
+    // alice-gh/personal-app was removed from syncedRepos so its stale approval was revoked atomically!
+    expect(reVerifiedRow.results).toEqual([{ repo: "alice-gh/no-bot-app", github_repo_id: 9999 }]);
+    expect((await getBotTokenForRepo(customEnv, { repo: "alice-gh/no-bot-app", permissions: "read" })).ok).toBe(true);
+    expect((await getBotTokenForRepo(customEnv, { repo: "alice-gh/personal-app", permissions: "read" })).ok).toBe(false);
   });
 });
 
