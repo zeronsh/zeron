@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BinaryHeap, HashMap};
 use std::panic::AssertUnwindSafe;
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
@@ -121,6 +121,8 @@ pub struct Described {
 #[derive(Default)]
 pub(crate) struct MemoryPool {
     used: AtomicUsize,
+    generation: AtomicU64,
+    freed: tokio::sync::Notify,
 }
 
 pub(crate) struct MemoryPermit {
@@ -131,6 +133,14 @@ pub(crate) struct MemoryPermit {
 impl MemoryPool {
     pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self::default())
+    }
+
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn freed(&self) -> tokio::sync::futures::Notified<'_> {
+        self.freed.notified()
     }
 
     pub(crate) fn try_acquire(self: &Arc<Self>, bytes: usize, limit: usize) -> Option<MemoryPermit> {
@@ -171,6 +181,8 @@ impl Drop for MemoryPermit {
     fn drop(&mut self) {
         if self.bytes > 0 {
             self.pool.used.fetch_sub(self.bytes, Ordering::AcqRel);
+            self.pool.generation.fetch_add(1, Ordering::Release);
+            self.pool.freed.notify_waiters();
         }
     }
 }
@@ -182,6 +194,7 @@ pub struct Status {
     last: Mutex<Instant>,
     stopped: AtomicBool,
     ended: AtomicBool,
+    ended_notify: tokio::sync::Notify,
     #[cfg(test)]
     used_memory: AtomicUsize,
     #[cfg(test)]
@@ -198,6 +211,7 @@ impl Status {
             last: Mutex::new(Instant::now()),
             stopped: AtomicBool::new(false),
             ended: AtomicBool::new(false),
+            ended_notify: tokio::sync::Notify::new(),
             #[cfg(test)]
             used_memory: AtomicUsize::new(0),
             #[cfg(test)]
@@ -221,6 +235,19 @@ impl Status {
 
     pub fn ended(&self) -> bool {
         self.ended.load(Ordering::SeqCst)
+    }
+
+    pub(crate) async fn wait_ended(&self) {
+        if self.ended() {
+            return;
+        }
+        let notified = self.ended_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if self.ended() {
+            return;
+        }
+        notified.await;
     }
 
     #[cfg(test)]
@@ -358,9 +385,11 @@ impl Vm {
             #[cfg(test)]
             status.used_memory.store(0, Ordering::Release);
             status.ended.store(true, Ordering::SeqCst);
+            status.ended_notify.notify_waiters();
         });
         if spawned.is_err() {
             vm.status.ended.store(true, Ordering::SeqCst);
+            vm.status.ended_notify.notify_waiters();
         }
         (vm, loaded_rx)
     }
@@ -1094,9 +1123,13 @@ fn describe(table: &Table) -> Result<Described, String> {
     let timers: Table = table.get("timers").map_err(fail)?;
     for timer in timers.sequence_values::<Table>() {
         let timer = timer.map_err(fail)?;
+        let seconds: f64 = timer.get("seconds").map_err(fail)?;
+        if !seconds.is_finite() || seconds < 0.0 {
+            return Err("zeron.every: timer interval must be a finite non-negative number".into());
+        }
         described
             .timers
-            .push((timer.get("key").map_err(fail)?, timer.get("seconds").map_err(fail)?));
+            .push((timer.get("key").map_err(fail)?, seconds));
     }
     if let Ok(listeners) = table.get::<Table>("listeners") {
         for listener in listeners.sequence_values::<Table>() {

@@ -532,3 +532,112 @@ async fn aggregate_memory_budget_caps_concurrent_service_vms() {
     until("v1 released permit", || r.services.inner.memory.used() == 0).await;
     assert_eq!(r.ask(&other, "version", json!({})).await.unwrap(), json!("v2"));
 }
+
+#[tokio::test]
+async fn stale_call_and_queued_timer_cannot_recreate_retired_service() {
+    let r = rig(Config::default());
+    let plan = r.plan("1.0.0", TICKS, &["service"]);
+    r.services.sync(vec![plan.clone()]);
+    until("timer service discovered", || r.starts() == 1).await;
+    let old_slot = r.services.slot("svc");
+
+    r.services.sync(vec![]);
+    assert!(r.services.status("svc").is_null());
+    until("retired vm freed permit", || r.services.inner.memory.used() == 0).await;
+
+    let stale_call = r.ask(&plan, "ticks", json!({})).await.unwrap_err();
+    assert_eq!(stale_call.reason, reason::OFF, "{stale_call:?}");
+    assert!(r.services.status("svc").is_null());
+
+    let stale_timer = r
+        .services
+        .call_slot(
+            old_slot,
+            &plan,
+            Kind::Timer,
+            "every-1",
+            Json::Null,
+            json!({ "kind": "timer" }),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(stale_timer.reason, reason::OFF, "{stale_timer:?}");
+    assert!(r.services.status("svc").is_null());
+    assert_eq!(r.services.inner.memory.used(), 0);
+}
+
+#[tokio::test]
+async fn deferred_timer_discovery_retries_when_memory_capacity_returns() {
+    let r = rig(Config {
+        idle: Duration::from_secs(60),
+        limits: Limits {
+            memory: 64 << 20,
+            ..Limits::default()
+        },
+        max_total_memory: 64 << 20,
+        ..Config::default()
+    });
+    let other_src = V1.replace("\"svc\"", "\"other\"");
+    let mut other = r.plan("other-1.0.0", &other_src, &["service"]);
+    other.plugin = "other".into();
+    other.name = "Other".into();
+    assert_eq!(r.ask(&other, "version", json!({})).await.unwrap(), json!("v1"));
+    assert_eq!(r.services.inner.memory.used(), 64 << 20);
+
+    let timer_plan = r.plan("1.0.0", TICKS, &["service"]);
+    r.services.sync(vec![other.clone(), timer_plan.clone()]);
+    until("timer discovery deferred", || {
+        lock(&r.services.slot("svc").state).deferred_load.is_some()
+    })
+    .await;
+    assert_eq!(r.starts(), 0);
+
+    r.services.sync(vec![timer_plan]);
+    until("timer service discovered after capacity returned", || r.starts() == 1).await;
+    assert_eq!(lock(&r.services.slot("svc").state).timers.len(), 1);
+}
+
+#[tokio::test]
+async fn safe_retry_waits_for_failed_vm_permit_at_full_budget() {
+    let r = rig(Config {
+        limits: Limits {
+            memory: 8 << 20,
+            slice: Duration::from_secs(20),
+            ..Limits::default()
+        },
+        max_total_memory: 8 << 20,
+        ..Config::default()
+    });
+    let plan = r.plan("1.0.0", FLAKY, &["service"]);
+    assert_eq!(r.ask(&plan, "safe", json!({})).await.unwrap(), json!("safe ran"));
+    assert_eq!(r.starts(), 2);
+}
+
+#[tokio::test]
+async fn invalid_timer_interval_refuses_load_and_releases_permit() {
+    for expr in ["0/0", "math.huge", "-math.huge", "-5"] {
+        let r = rig(Config {
+            limits: Limits {
+                memory: 64 << 20,
+                ..Limits::default()
+            },
+            max_total_memory: 64 << 20,
+            ..Config::default()
+        });
+        let src = format!(
+            "local zeron = require(\"./zeron\")(\"svc\")\nzeron.every({expr}, function() end)\nzeron.serve(\"ping\", function() return \"pong\" end)\n"
+        );
+        let plan = r.plan("1.0.0", &src, &["service"]);
+        let err = r.ask(&plan, "ping", json!({})).await.unwrap_err();
+        assert_eq!(err.reason, reason::NOT_LOADED, "{expr}: {err:?}");
+        until("failed invalid timer released permit", || {
+            r.services.inner.memory.used() == 0
+        })
+        .await;
+    }
+    let r = rig(Config::default());
+    let huge_finite = "local zeron = require(\"./zeron\")(\"svc\")\nzeron.every(1e308, function() end)\nzeron.serve(\"ping\", function() return \"pong\" end)\n";
+    let plan = r.plan("1.0.0", huge_finite, &["service"]);
+    assert_eq!(r.ask(&plan, "ping", json!({})).await.unwrap(), json!("pong"));
+}
