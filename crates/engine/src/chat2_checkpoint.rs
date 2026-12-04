@@ -15,6 +15,13 @@ pub(crate) enum CheckpointPost {
     Failed(String),
 }
 
+fn acked_upload_id(body: &str, expected: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .and_then(|v| v.get("upload").and_then(|u| u.as_str()).map(|s| s == expected))
+        .unwrap_or(false)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn post_chat2_checkpoint(
     http: &reqwest::Client,
@@ -30,7 +37,7 @@ pub(crate) async fn post_chat2_checkpoint(
     let frontier = base64::engine::general_purpose::STANDARD.encode(frontier);
     let send = |request: reqwest::RequestBuilder| async move {
         match request.timeout(std::time::Duration::from_secs(300)).bearer_auth(bearer).send().await {
-            Ok(res) if res.status().is_success() => Ok(()),
+            Ok(res) if res.status().is_success() => Ok(res.text().await.unwrap_or_default()),
             Ok(res) => {
                 let status = res.status().as_u16();
                 Err(CheckpointPost::Rejected(status, res.text().await.unwrap_or_default()))
@@ -41,22 +48,29 @@ pub(crate) async fn post_chat2_checkpoint(
     let len = snapshot.len();
     if chat2_checkpoint_parts(len) == 1 {
         let url = format!("{base}/checkpoint?seqCovered={seq_covered}{commit_flags}");
-        return send(http.post(url).header("x-chat2-frontier", frontier).body(snapshot)).await;
+        send(http.post(url).header("x-chat2-frontier", frontier).body(snapshot)).await?;
+        return Ok(());
     }
     let upload = uuid::Uuid::new_v4().to_string();
     let snapshot = bytes::Bytes::from(snapshot);
     for offset in (0..len).step_by(CHAT2_CHECKPOINT_PART_BYTES) {
         let part = snapshot.slice(offset..(offset + CHAT2_CHECKPOINT_PART_BYTES).min(len));
-        send(
+        let body = send(
             http.post(format!("{base}/checkpoint-part?offset={offset}&upload={upload}"))
                 .body(part),
         )
         .await?;
+        if !acked_upload_id(&body, &upload) {
+            return Err(CheckpointPost::Failed(
+                "edge did not acknowledge multipart upload id".into(),
+            ));
+        }
     }
     let url = format!(
         "{base}/checkpoint?seqCovered={seq_covered}&staged={len}&upload={upload}{commit_flags}"
     );
-    send(http.post(url).header("x-chat2-frontier", frontier)).await
+    send(http.post(url).header("x-chat2-frontier", frontier)).await?;
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -138,7 +152,14 @@ mod tests {
 
     type Heard = Arc<Mutex<Vec<(String, Vec<u8>)>>>;
 
-    async fn fake_edge(old: bool) -> (String, Heard) {
+    #[derive(Clone, Copy)]
+    enum EdgeMode {
+        Current,
+        NoParts,
+        LegacySharedSlot,
+    }
+
+    async fn fake_edge(mode: EdgeMode) -> (String, Heard) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let heard: Heard = Arc::default();
@@ -175,10 +196,31 @@ mod tests {
                         }
                         let body = buf[head_end..head_end + len].to_vec();
                         buf.drain(..head_end + len);
-                        let refuse = old && target.contains("/checkpoint-part");
+                        let is_part = target.contains("/checkpoint-part");
+                        let refuse = matches!(mode, EdgeMode::NoParts) && is_part;
+                        let reply_body = if !refuse
+                            && is_part
+                            && matches!(mode, EdgeMode::Current)
+                            && let Some(upload) = target.split("&upload=").nth(1)
+                        {
+                            let upload = upload.split('&').next().unwrap_or(upload);
+                            format!(r#"{{"ok":true,"staged":{},"upload":"{upload}"}}"#, body.len())
+                        } else if !refuse && is_part {
+                            format!(r#"{{"ok":true,"staged":{}}}"#, body.len())
+                        } else {
+                            "{}".to_owned()
+                        };
                         lock(&log).push((target, body));
                         let status = if refuse { "404 Not Found" } else { "200 OK" };
-                        let _ = socket.write_all(format!("HTTP/1.1 {status}\r\ncontent-length: 2\r\n\r\n{{}}").as_bytes()).await;
+                        let _ = socket
+                            .write_all(
+                                format!(
+                                    "HTTP/1.1 {status}\r\ncontent-length: {}\r\n\r\n{reply_body}",
+                                    reply_body.len()
+                                )
+                                .as_bytes(),
+                            )
+                            .await;
                     }
                 });
             }
@@ -212,7 +254,7 @@ mod tests {
     async fn a_checkpoint_past_one_request_goes_in_parts_and_lands_whole() {
         let (doc, snapshot) = whale();
         assert!(snapshot.len() > CHAT2_CHECKPOINT_SINGLE_MAX);
-        let (url, heard) = fake_edge(false).await;
+        let (url, heard) = fake_edge(EdgeMode::Current).await;
         let http = reqwest::Client::new();
         let posted = post_chat2_checkpoint(&http, &url, "chat-1", "bearer", 42, b"\x01", "&atFloor=1", snapshot.clone()).await;
         assert_eq!(posted, Ok(()));
@@ -254,7 +296,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_small_one_is_one_request_and_an_old_edge_refuses_parts() {
-        let (url, heard) = fake_edge(true).await;
+        let (url, heard) = fake_edge(EdgeMode::NoParts).await;
         let http = reqwest::Client::new();
         let small = vec![7u8; 1024];
         assert_eq!(post_chat2_checkpoint(&http, &url, "c", "b", 3, b"\x01", "", small.clone()).await, Ok(()));
@@ -267,6 +309,18 @@ mod tests {
         );
         let heard = lock(&heard).clone();
         assert_eq!(heard.len(), 1, "stops at the first part refused");
+        assert!(heard[0].0.starts_with("/chat2/c/checkpoint-part?offset=0&upload="));
+    }
+
+    #[tokio::test]
+    async fn an_edge_ignoring_upload_id_aborts_before_committing_shared_slot() {
+        let (url, heard) = fake_edge(EdgeMode::LegacySharedSlot).await;
+        let http = reqwest::Client::new();
+        let large = vec![5u8; CHAT2_CHECKPOINT_SINGLE_MAX + 1];
+        let result = post_chat2_checkpoint(&http, &url, "c", "b", 3, b"\x01", "", large).await;
+        assert!(matches!(result, Err(CheckpointPost::Failed(_))));
+        let heard = lock(&heard).clone();
+        assert_eq!(heard.len(), 1, "must stop after unacknowledged part 0 without committing");
         assert!(heard[0].0.starts_with("/chat2/c/checkpoint-part?offset=0&upload="));
     }
 

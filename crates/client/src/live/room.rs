@@ -1216,7 +1216,6 @@ where
 {
     let mut got: Vec<u8> = Vec::new();
     let mut seen_etag: Option<String> = None;
-    let mut seen_seq: Option<String> = None;
     let mut last_failure = None;
     for _attempt in 0..4 {
         let _permit = zeron_sync::budget::shared()
@@ -1228,9 +1227,12 @@ where
             .bearer_auth(&token)
             .timeout(Duration::from_secs(300));
         if !got.is_empty() {
-            request = request.header("range", format!("bytes={}-", got.len()));
             if let Some(etag) = &seen_etag {
-                request = request.header("if-range", etag);
+                request = request
+                    .header("range", format!("bytes={}-", got.len()))
+                    .header("if-range", etag);
+            } else {
+                got.clear();
             }
         }
         let response = match request.send().await {
@@ -1245,44 +1247,21 @@ where
             .get("etag")
             .and_then(|v| v.to_str().ok())
             .map(str::to_owned);
-        let seq = response
-            .headers()
-            .get("x-chat2-checkpoint-seq")
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_owned);
         match response.status().as_u16() {
             200 => {
                 got.clear();
                 seen_etag = etag;
-                seen_seq = seq;
             }
             206 => {
-                let etag_mismatch = (etag.is_some()
-                    && seen_etag.is_some()
-                    && etag != seen_etag)
-                    || (seen_etag.is_some() && etag.is_none());
-                let seq_mismatch = etag.is_none()
-                    && seen_etag.is_none()
-                    && seq.is_some()
-                    && seen_seq.is_some()
-                    && seq != seen_seq;
-                if etag_mismatch || seq_mismatch {
+                if seen_etag.is_none() || etag != seen_etag {
                     got.clear();
                     seen_etag = None;
-                    seen_seq = None;
                     continue;
-                }
-                if etag.is_some() {
-                    seen_etag = etag;
-                }
-                if seq.is_some() {
-                    seen_seq = seq;
                 }
             }
             416 if !got.is_empty() => {
                 got.clear();
                 seen_etag = None;
-                seen_seq = None;
                 continue;
             }
             404 => return Err(SyncError::Protocol("no checkpoint".into())),
@@ -1392,6 +1371,112 @@ impl ChatTransport for ChatHttp {
     }
 }
 
+fn acked_upload_id(body: &str, expected: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .and_then(|v| v.get("upload").and_then(|u| u.as_str()).map(|s| s == expected))
+        .unwrap_or(false)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn post_checkpoint_http<F, Fut>(
+    checkpoint_url: &str,
+    part_url: &str,
+    device: &str,
+    seq_covered: u64,
+    frontier: Vec<u8>,
+    snapshot: Vec<u8>,
+    single_max: usize,
+    part_bytes: usize,
+    mut get_token: F,
+) -> Result<(), ViewerCheckpointError>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<String, SyncError>>,
+{
+    let frontier_b64 = base64::engine::general_purpose::STANDARD.encode(&frontier);
+    let len = snapshot.len();
+    if len <= single_max {
+        let _permit = zeron_sync::budget::shared()
+            .http(zeron_sync::budget::Priority::Interactive)
+            .await
+            .map_err(|_| ViewerCheckpointError::Transient)?;
+        let token = get_token()
+            .await
+            .map_err(|_| ViewerCheckpointError::Transient)?;
+        let url = format!("{checkpoint_url}?seqCovered={seq_covered}&notify=1&device={device}");
+        let response = crate::auth::http()
+            .post(url)
+            .bearer_auth(&token)
+            .header("x-chat2-frontier", &frontier_b64)
+            .timeout(Duration::from_secs(300))
+            .body(snapshot)
+            .send()
+            .await
+            .map_err(|_| ViewerCheckpointError::Transient)?;
+        return match response.status().as_u16() {
+            200..=299 => Ok(()),
+            413 => Err(ViewerCheckpointError::TooLarge),
+            409 => Err(ViewerCheckpointError::Conflict),
+            _ => Err(ViewerCheckpointError::Transient),
+        };
+    }
+    let upload = crate::new_id();
+    for offset in (0..len).step_by(part_bytes) {
+        let _permit = zeron_sync::budget::shared()
+            .http(zeron_sync::budget::Priority::Interactive)
+            .await
+            .map_err(|_| ViewerCheckpointError::Transient)?;
+        let token = get_token()
+            .await
+            .map_err(|_| ViewerCheckpointError::Transient)?;
+        let end = (offset + part_bytes).min(len);
+        let response = crate::auth::http()
+            .post(format!("{part_url}?offset={offset}&upload={upload}"))
+            .bearer_auth(&token)
+            .timeout(Duration::from_secs(300))
+            .body(snapshot[offset..end].to_vec())
+            .send()
+            .await
+            .map_err(|_| ViewerCheckpointError::Transient)?;
+        match response.status().as_u16() {
+            200..=299 => {
+                let body = response.text().await.unwrap_or_default();
+                if !acked_upload_id(&body, &upload) {
+                    return Err(ViewerCheckpointError::Transient);
+                }
+            }
+            413 => return Err(ViewerCheckpointError::TooLarge),
+            409 => return Err(ViewerCheckpointError::Conflict),
+            _ => return Err(ViewerCheckpointError::Transient),
+        }
+    }
+    let _permit = zeron_sync::budget::shared()
+        .http(zeron_sync::budget::Priority::Interactive)
+        .await
+        .map_err(|_| ViewerCheckpointError::Transient)?;
+    let token = get_token()
+        .await
+        .map_err(|_| ViewerCheckpointError::Transient)?;
+    let url = format!(
+        "{checkpoint_url}?seqCovered={seq_covered}&staged={len}&upload={upload}&notify=1&device={device}"
+    );
+    let response = crate::auth::http()
+        .post(url)
+        .bearer_auth(&token)
+        .header("x-chat2-frontier", &frontier_b64)
+        .timeout(Duration::from_secs(300))
+        .send()
+        .await
+        .map_err(|_| ViewerCheckpointError::Transient)?;
+    match response.status().as_u16() {
+        200..=299 => Ok(()),
+        413 => Err(ViewerCheckpointError::TooLarge),
+        409 => Err(ViewerCheckpointError::Conflict),
+        _ => Err(ViewerCheckpointError::Transient),
+    }
+}
+
 impl CheckpointPoster for ChatHttp {
     fn post_checkpoint(
         &self,
@@ -1404,85 +1489,21 @@ impl CheckpointPoster for ChatHttp {
         let part_url = urls::chat_checkpoint_part(&self.edge, &self.chat_id);
         let device = urls::encode(&self.device_id);
         Box::pin(async move {
-            let frontier_b64 = base64::engine::general_purpose::STANDARD.encode(&frontier);
-            let len = snapshot.len();
-            if len <= VIEWER_CHECKPOINT_SINGLE_MAX {
-                let _permit = zeron_sync::budget::shared()
-                    .http(zeron_sync::budget::Priority::Interactive)
-                    .await
-                    .map_err(|_| ViewerCheckpointError::Transient)?;
-                let token = bearer
-                    .get()
-                    .await
-                    .map_err(|_| ViewerCheckpointError::Transient)?;
-                let url = format!("{checkpoint_url}?seqCovered={seq_covered}&notify=1&device={device}");
-                let response = crate::auth::http()
-                    .post(url)
-                    .bearer_auth(&token)
-                    .header("x-chat2-frontier", &frontier_b64)
-                    .timeout(Duration::from_secs(300))
-                    .body(snapshot)
-                    .send()
-                    .await
-                    .map_err(|_| ViewerCheckpointError::Transient)?;
-                return match response.status().as_u16() {
-                    200..=299 => Ok(()),
-                    413 => Err(ViewerCheckpointError::TooLarge),
-                    409 => Err(ViewerCheckpointError::Conflict),
-                    _ => Err(ViewerCheckpointError::Transient),
-                };
-            }
-            let upload = crate::new_id();
-            for offset in (0..len).step_by(VIEWER_CHECKPOINT_PART_BYTES) {
-                let _permit = zeron_sync::budget::shared()
-                    .http(zeron_sync::budget::Priority::Interactive)
-                    .await
-                    .map_err(|_| ViewerCheckpointError::Transient)?;
-                let token = bearer
-                    .get()
-                    .await
-                    .map_err(|_| ViewerCheckpointError::Transient)?;
-                let end = (offset + VIEWER_CHECKPOINT_PART_BYTES).min(len);
-                let response = crate::auth::http()
-                    .post(format!("{part_url}?offset={offset}&upload={upload}"))
-                    .bearer_auth(&token)
-                    .timeout(Duration::from_secs(300))
-                    .body(snapshot[offset..end].to_vec())
-                    .send()
-                    .await
-                    .map_err(|_| ViewerCheckpointError::Transient)?;
-                match response.status().as_u16() {
-                    200..=299 => {}
-                    413 => return Err(ViewerCheckpointError::TooLarge),
-                    409 => return Err(ViewerCheckpointError::Conflict),
-                    _ => return Err(ViewerCheckpointError::Transient),
-                }
-            }
-            let _permit = zeron_sync::budget::shared()
-                .http(zeron_sync::budget::Priority::Interactive)
-                .await
-                .map_err(|_| ViewerCheckpointError::Transient)?;
-            let token = bearer
-                .get()
-                .await
-                .map_err(|_| ViewerCheckpointError::Transient)?;
-            let url = format!(
-                "{checkpoint_url}?seqCovered={seq_covered}&staged={len}&upload={upload}&notify=1&device={device}"
-            );
-            let response = crate::auth::http()
-                .post(url)
-                .bearer_auth(&token)
-                .header("x-chat2-frontier", &frontier_b64)
-                .timeout(Duration::from_secs(300))
-                .send()
-                .await
-                .map_err(|_| ViewerCheckpointError::Transient)?;
-            match response.status().as_u16() {
-                200..=299 => Ok(()),
-                413 => Err(ViewerCheckpointError::TooLarge),
-                409 => Err(ViewerCheckpointError::Conflict),
-                _ => Err(ViewerCheckpointError::Transient),
-            }
+            post_checkpoint_http(
+                &checkpoint_url,
+                &part_url,
+                &device,
+                seq_covered,
+                frontier,
+                snapshot,
+                VIEWER_CHECKPOINT_SINGLE_MAX,
+                VIEWER_CHECKPOINT_PART_BYTES,
+                move || {
+                    let bearer = bearer.clone();
+                    async move { bearer.get().await }
+                },
+            )
+            .await
         })
     }
 }
@@ -3700,5 +3721,108 @@ mod tests {
         sink.teardown_flush();
         let pushed = server.await.unwrap();
         assert_eq!(pushed, vec!["small-gen2".to_string()]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn viewer_multipart_aborts_when_edge_ignores_upload_id() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let heard = Arc::new(Mutex::new(Vec::<String>::new()));
+        let heard_srv = heard.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else { return };
+                let heard_srv = heard_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 65536];
+                    let Ok(n) = stream.read(&mut buf).await else { return };
+                    let head = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let target = head.split_whitespace().nth(1).unwrap_or_default().to_owned();
+                    heard_srv.lock().unwrap().push(target);
+                    let body = r#"{"ok":true,"staged":16}"#;
+                    let reply = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(reply.as_bytes()).await;
+                });
+            }
+        });
+
+        let cp_url = format!("http://{addr}/chat2/legacy-edge/checkpoint");
+        let part_url = format!("http://{addr}/chat2/legacy-edge/checkpoint-part");
+        let result = post_checkpoint_http(
+            &cp_url,
+            &part_url,
+            "viewer-1",
+            3,
+            vec![1, 1, 20],
+            vec![7u8; 40],
+            16,
+            16,
+            || async { Ok("token".to_owned()) },
+        )
+        .await;
+        assert_eq!(result, Err(ViewerCheckpointError::Transient));
+        let targets = heard.lock().unwrap().clone();
+        assert_eq!(targets.len(), 1);
+        assert!(targets[0].starts_with("/chat2/legacy-edge/checkpoint-part?offset=0&upload="));
+        server.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn viewer_checkpoint_resume_restarts_from_zero_when_old_edge_omits_etag() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let first = vec![0x11u8; 64];
+        let replacement = vec![0x22u8; 96];
+        let first_srv = first.clone();
+        let replacement_srv = replacement.clone();
+        let seen_ranges = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+        let seen_ranges_srv = seen_ranges.clone();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for attempt in 0..2 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let range = req.lines().find_map(|line| {
+                    line.to_ascii_lowercase()
+                        .strip_prefix("range:")
+                        .map(|_| line.split_once(':').map(|(_, v)| v.trim().to_owned()).unwrap())
+                });
+                seen_ranges_srv.lock().unwrap().push(range);
+                if attempt == 0 {
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nx-chat2-checkpoint-seq: 5\r\nconnection: close\r\n\r\n",
+                        first_srv.len()
+                    );
+                    let _ = stream.write_all(head.as_bytes()).await;
+                    let _ = stream.write_all(&first_srv[..24]).await;
+                    let _ = stream.shutdown().await;
+                } else {
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nx-chat2-checkpoint-seq: 5\r\nconnection: close\r\n\r\n",
+                        replacement_srv.len()
+                    );
+                    let _ = stream.write_all(head.as_bytes()).await;
+                    let _ = stream.write_all(&replacement_srv).await;
+                    let _ = stream.shutdown().await;
+                }
+            }
+        });
+
+        let url = format!("http://{addr}/chat2/old-edge-no-etag/checkpoint");
+        let fetched = fetch_checkpoint_with_resume(&url, || async { Ok("token".to_owned()) })
+            .await
+            .unwrap();
+        server.await.unwrap();
+        assert_eq!(fetched, replacement);
+        assert_eq!(seen_ranges.lock().unwrap().as_slice(), &[None, None]);
     }
 }

@@ -201,7 +201,8 @@ export class ChatRoom implements DurableObject {
     if (url.pathname === "/checkpoint-part" && request.method === "POST") {
       const offset = Number(url.searchParams.get("offset") ?? "");
       if (!Number.isSafeInteger(offset) || offset < 0) return json({ error: "bad_offset" }, 400);
-      const stagedBlob = stagedCheckpointBlob(url.searchParams.get("upload"));
+      const uploadParam = url.searchParams.get("upload");
+      const stagedBlob = stagedCheckpointBlob(uploadParam);
       if (!stagedBlob) return json({ error: "bad_upload" }, 400);
       const body = await readCapped(request, MAX_CHECKPOINT_PART_BYTES);
       if (!body) return json({ error: "too_large" }, 413);
@@ -234,14 +235,17 @@ export class ChatRoom implements DurableObject {
       uploads[stagedBlob] = now;
       this.saveStagedUploads(uploads);
       await this.syncStagedUploadAlarm();
-      return json({ ok: true, staged: staged + body.byteLength });
+      return json({
+        ok: true,
+        staged: staged + body.byteLength,
+        ...(uploadParam !== null ? { upload: uploadParam } : {})
+      });
     }
 
     if (url.pathname === "/checkpoint" && request.method === "GET") {
       const size = this.blobs.size(CHECKPOINT_BLOB);
       if (size === undefined) return json({ error: "not_found" }, 404);
-      const rev = getMeta(sql, "checkpointRev")
-        ?? `${getMeta(sql, "checkpointSeq") ?? "0"}-${getMeta(sql, "checkpointAt") ?? "0"}-${size}`;
+      const rev = this.currentCheckpointRev(size);
       const etag = `"${rev}"`;
       const ifRange = request.headers.get("if-range")?.trim();
       const rangeAllowed = ifRange === undefined || ifRange === etag;
@@ -262,7 +266,9 @@ export class ChatRoom implements DurableObject {
       if (range !== null) {
         headers.set("content-range", `bytes ${range}-${size - 1}/${size}`);
       }
-      const body = this.blobs.stream(CHECKPOINT_BLOB, range ?? 0).pipeThrough(new FixedLengthStream(size - (range ?? 0)));
+      const body = this.blobs
+        .stream(CHECKPOINT_BLOB, range ?? 0, () => this.currentCheckpointRev() === rev)
+        .pipeThrough(new FixedLengthStream(size - (range ?? 0)));
       return new Response(body, { status: range !== null ? 206 : 200, headers });
     }
 
@@ -1201,11 +1207,21 @@ export class ChatRoom implements DurableObject {
     }
   }
 
+  private currentCheckpointRev(knownSize?: number): string {
+    const sql = this.ctx.storage.sql;
+    const rev = getMeta(sql, "checkpointRev");
+    if (rev !== undefined) return rev;
+    const size = knownSize ?? this.blobs.size(CHECKPOINT_BLOB);
+    if (size === undefined) return "";
+    return `${getMeta(sql, "checkpointSeq") ?? "0"}-${getMeta(sql, "checkpointAt") ?? "0"}-${size}`;
+  }
+
   private async backup(): Promise<void> {
     const sql = this.ctx.storage.sql;
     if (getMeta(sql, "backupDirty") !== "1") return;
     const head = headSeq(sql);
-    if (head > Number(getMeta(sql, "backupSeq") ?? "0")) {
+    const rev = this.currentCheckpointRev();
+    if (head > Number(getMeta(sql, "backupSeq") ?? "0") || rev !== (getMeta(sql, "backupRev") ?? "")) {
       const rows = [...rowsAfter(sql, 0)].map((row) => ({
         seq: row.seq,
         device: row.device,
@@ -1219,8 +1235,14 @@ export class ChatRoom implements DurableObject {
       if (!inline) {
         await this.env.BLOBS.put(
           `${prefix}/checkpoint.bin`,
-          this.blobs.stream(CHECKPOINT_BLOB).pipeThrough(new FixedLengthStream(size))
+          this.blobs
+            .stream(CHECKPOINT_BLOB, 0, () => this.currentCheckpointRev() === rev)
+            .pipeThrough(new FixedLengthStream(size))
         );
+      }
+      if (this.currentCheckpointRev() !== rev) {
+        setMeta(sql, "backupDue", String(Date.now() + 60_000));
+        return;
       }
       const frontier = this.blobs.get(FRONTIER_BLOB);
       await this.env.BLOBS.put(
@@ -1235,8 +1257,9 @@ export class ChatRoom implements DurableObject {
         })
       );
       setMeta(sql, "backupSeq", String(head));
+      setMeta(sql, "backupRev", rev);
     }
-    if (headSeq(sql) === head) {
+    if (headSeq(sql) === head && this.currentCheckpointRev() === rev) {
       setMeta(sql, "backupDirty", "0");
       sql.exec("DELETE FROM meta WHERE key='backupDue'");
     } else {

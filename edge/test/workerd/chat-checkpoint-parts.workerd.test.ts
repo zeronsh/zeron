@@ -132,10 +132,22 @@ it("isolates interleaved multipart uploads by upload id and drops stale staged b
   };
 
   expect((await postPart(0, "bad/id", new Uint8Array(4))).status).toBe(400);
-  expect((await postPart(0, "upload-a", new Uint8Array(8).fill(0xaa))).status).toBe(200);
-  expect((await postPart(0, "upload-b", new Uint8Array(8).fill(0xbb))).status).toBe(200);
-  expect((await postPart(8, "upload-a", new Uint8Array(8).fill(0xac))).status).toBe(200);
-  expect((await postPart(8, "upload-b", new Uint8Array(8).fill(0xbd))).status).toBe(200);
+  expect(await postPart(0, "upload-a", new Uint8Array(8).fill(0xaa))).toEqual({
+    status: 200,
+    body: { ok: true, staged: 8, upload: "upload-a" }
+  });
+  expect(await postPart(0, "upload-b", new Uint8Array(8).fill(0xbb))).toEqual({
+    status: 200,
+    body: { ok: true, staged: 8, upload: "upload-b" }
+  });
+  expect(await postPart(8, "upload-a", new Uint8Array(8).fill(0xac))).toEqual({
+    status: 200,
+    body: { ok: true, staged: 16, upload: "upload-a" }
+  });
+  expect(await postPart(8, "upload-b", new Uint8Array(8).fill(0xbd))).toEqual({
+    status: 200,
+    body: { ok: true, staged: 16, upload: "upload-b" }
+  });
 
   expect((await commit("upload-a", 16, "AQEU")).status).toBe(200);
   const expectedA = new Uint8Array(16);
