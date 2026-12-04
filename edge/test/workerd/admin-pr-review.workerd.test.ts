@@ -8977,6 +8977,90 @@ describe("PR Review Dashboard, Settings, ChatGPT & GitHub Connections, PrReviewe
     expect(
       boatCallsV15.calls.filter((c) => c.method === "DELETE" && c.path.includes(freshVm.sandboxId))
     ).toHaveLength(1);
+
+    // [f_4] Overlapping alarm() waiting on an in-flight terminal D1 flush MUST recheck the backoff
+    // recorded by the failing flush instead of immediately issuing a second failing D1 batch!
+    const d1WaiterStub = customEnv.PR_REVIEWERS!.get(customEnv.PR_REVIEWERS!.idFromName("rev/rev_d1_alarm_waiter_v16"));
+    await runInDurableObject(d1WaiterStub, async (instance, state) => {
+      const doObj = instance as unknown as {
+        writeSqlJson(id: string, value: unknown, ts?: number): void;
+        readSqlJson<T>(id: string): T | null;
+        flushPendingTerminalD1(opts?: { incrementAttempts?: boolean }): Promise<boolean>;
+        env: { ERRORS_DB?: D1Database };
+      };
+      const origDoDb = doObj.env.ERRORS_DB!;
+      doObj.writeSqlJson(
+        "current",
+        {
+          reviewId: "rev_d1_alarm_waiter_v16",
+          repo: "zeronsh/zeron",
+          prNumber: 42,
+          headSha: "head222222222222222222222222222222222222",
+          baseSha: "base111111111111111111111111111111111111",
+          status: "completed",
+          stage: "completed",
+          mode: "quick",
+          focus: null,
+          model: "gpt-6.2-sol",
+          provider: "openai_api",
+          riskTier: "low",
+          specialists: [],
+          coverage: null,
+          diffPatchId: null,
+          commitPatchIds: [],
+          carriedFromReviewId: null,
+          carriedFromHeadSha: null,
+          useBoatVm: false,
+          boatSandboxId: null,
+          boatVmStatus: "unused",
+          boatLogs: [],
+          summary: "Done",
+          prImpact: "low",
+          score: 5,
+          grade: "A+",
+          penalty: 0,
+          findings: [],
+          droppedFindings: [],
+          resolved: [],
+          steps: [],
+          usage: { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0, reasoningTokens: 0, totalTokens: 0, llmCalls: 0, estimatedCostUsd: 0 },
+          errorMessage: null,
+          postedToGithubAt: null,
+          postedReviewId: null,
+          postedBy: null,
+          startedAt: now,
+          completedAt: now,
+          lastHeartbeatAt: now,
+          canceled: false
+        },
+        now
+      );
+      doObj.writeSqlJson("pending_d1_sync", { attempts: 1, generation: 1 }, now);
+      let d1Batches = 0;
+      doObj.env.ERRORS_DB = new Proxy(origDoDb, {
+        get(target, prop, receiver) {
+          if (prop === "batch") {
+            return async () => {
+              d1Batches += 1;
+              await new Promise((r) => setTimeout(r, 30));
+              throw new Error("D1_ALARM_WAITER_OUTAGE_V16");
+            };
+          }
+          return Reflect.get(target, prop, receiver);
+        }
+      });
+      try {
+        const firstFlush = doObj.flushPendingTerminalD1();
+        const overlapAlarm = instance.alarm();
+        await Promise.all([firstFlush, overlapAlarm]);
+        // Only ONE D1 batch ran; the overlapping alarm respected the backoff written by firstFlush!
+        expect(d1Batches).toBe(1);
+        expect(await state.storage.getAlarm()).not.toBeNull();
+        await state.storage.deleteAlarm();
+      } finally {
+        doObj.env.ERRORS_DB = origDoDb;
+      }
+    });
   });
 });
 

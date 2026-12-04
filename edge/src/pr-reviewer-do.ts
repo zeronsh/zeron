@@ -1780,6 +1780,7 @@ export class PrReviewer extends DurableObject<Env> {
       return !this.loadPendingD1Sync();
     };
 
+    let waitedForInFlight = false;
     if (this.terminalD1FlushPromise) {
       if (options?.joinInFlight) {
         // Status callers share the in-flight flush outcome (including backoff on failure)
@@ -1787,12 +1788,13 @@ export class PrReviewer extends DurableObject<Env> {
         return await this.terminalD1FlushPromise.catch(() => false);
       }
       while (this.terminalD1FlushPromise) {
+        waitedForInFlight = true;
         await this.terminalD1FlushPromise.catch(() => false);
         if (!this.loadPendingD1Sync()) return true;
       }
     }
 
-    if (options?.honorBackoff) {
+    if (options?.honorBackoff || waitedForInFlight) {
       const latestPending = this.loadPendingD1Sync();
       if (!latestPending) return true;
       if (typeof latestPending.nextAttemptAt === "number" && Date.now() < latestPending.nextAttemptAt) {
@@ -1836,6 +1838,7 @@ export class PrReviewer extends DurableObject<Env> {
       if (hasD1 && d1At <= earliest + 1_000) d1Due = true;
     }
 
+    const d1DeadlineBeforeCleanup = pendingD1?.nextAttemptAt;
     if (cleanupDue) {
       const prevVmStatus = state.boatVmStatus;
       const prevStepsLen = state.steps.length;
@@ -1850,8 +1853,15 @@ export class PrReviewer extends DurableObject<Env> {
     }
 
     const d1AfterCleanup = this.loadPendingD1Sync();
-    if (d1AfterCleanup && (d1Due || typeof d1AfterCleanup.nextAttemptAt !== "number")) {
-      await this.flushPendingTerminalD1({ incrementAttempts: true });
+    if (d1AfterCleanup) {
+      const afterCleanupNow = Date.now();
+      const backoffUpdatedDuringCleanup =
+        typeof d1AfterCleanup.nextAttemptAt === "number" &&
+        d1AfterCleanup.nextAttemptAt > afterCleanupNow &&
+        d1AfterCleanup.nextAttemptAt !== d1DeadlineBeforeCleanup;
+      if (!backoffUpdatedDuringCleanup && (d1Due || typeof d1AfterCleanup.nextAttemptAt !== "number")) {
+        await this.flushPendingTerminalD1({ incrementAttempts: true });
+      }
     }
 
     await this.syncAlarm(state, Date.now(), undefined, { throwOnError: true });

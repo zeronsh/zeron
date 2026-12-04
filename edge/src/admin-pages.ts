@@ -633,20 +633,35 @@ const buildVersionAssetLinkStmts = (
   pageId: string,
   version: number,
   html: string,
-  nowMs: number
+  nowMs: number,
+  options?: { readonly expectedContentHash?: string; readonly expectedVisibility?: string }
 ): D1PreparedStatement[] => {
   const assetIds = extractReferencedAssetIds(html);
-  return assetIds.map((assetId) =>
-    db
+  return assetIds.map((assetId) => {
+    const binds: unknown[] = [pageId, version, assetId, nowMs];
+    let extraPredicates = "";
+    if (options?.expectedContentHash) {
+      binds.push(options.expectedContentHash);
+      extraPredicates += ` AND v.content_hash = ?${binds.length}`;
+    }
+    if (options?.expectedVisibility) {
+      binds.push(options.expectedVisibility);
+      extraPredicates += ` AND p.visibility = ?${binds.length}`;
+    }
+    return db
       .prepare(
         `INSERT OR IGNORE INTO admin_page_version_assets (page_id, version, asset_id, created_at)
          SELECT ?1, ?2, ?3, ?4
          WHERE EXISTS (
-           SELECT 1 FROM admin_page_versions WHERE page_id = ?1 AND version = ?2
+           SELECT 1 FROM admin_page_versions v
+           JOIN admin_pages p ON p.id = v.page_id
+           WHERE v.page_id = ?1
+             AND v.version = ?2
+             AND p.deleted_at IS NULL${extraPredicates}
          )`
       )
-      .bind(pageId, version, assetId, nowMs)
-  );
+      .bind(...binds);
+  });
 };
 
 interface AdminAssetPreviewPayload {
@@ -865,8 +880,8 @@ export const publishPage = async (
         }
 
         // Bind unchanged-content metadata/visibility updates strictly to the observed version,
-        // content hash, and metadata/visibility values, and commit the audit entries in the SAME
-        // D1 transaction so a page can never become public or change metadata without its audit record.
+        // content hash, and metadata/visibility values, returning the exact updated row atomically
+        // alongside its conditional audit entries so a subsequent publish cannot mix versions in the response.
         const updateStmt = db
           .prepare(
             `UPDATE admin_pages
@@ -874,7 +889,8 @@ export const publishPage = async (
              WHERE id = ?${idIdx}
                AND deleted_at IS NULL
                AND current_version = ?${verIdx}
-               AND current_hash = ?${hashIdx}${casGuardSql}`
+               AND current_hash = ?${hashIdx}${casGuardSql}
+             RETURNING *`
           )
           .bind(...bindValues);
         let batchResults: D1Result[];
@@ -895,9 +911,9 @@ export const publishPage = async (
           }
           throw err;
         }
-        const updateRes = batchResults[0];
+        const updatedRow = (batchResults[0]?.results?.[0] as PageRow | undefined) ?? null;
 
-        if ((updateRes?.meta?.changes ?? 0) === 0) {
+        if (!updatedRow) {
           const live = await findActivePageRow(db, existing.id);
           if (!live) {
             return { ok: false, error: "not_found", message: `Page '${existingRef}' was deleted.`, status: 404 };
@@ -910,40 +926,43 @@ export const publishPage = async (
             status: 409
           };
         }
-      }
 
-      // Unchanged content: immutable asset links for `existing.current_version` were already
-      // committed atomically with that version; never rewrite live links from a no-op publish.
-      const refreshed = await findActivePageRow(db, existing.id);
-      if (!refreshed) {
-        return { ok: false, error: "not_found", message: `Page '${existingRef}' was deleted.`, status: 404 };
-      }
-      // Never report a concurrent content replacement as `unchanged: true`: verify the final
-      // row still matches the version and content hash used for the unchanged-content decision.
-      if (refreshed.current_version !== existing.current_version || refreshed.current_hash !== hash) {
-        if (!metaChanged) {
-          return {
-            ok: false,
-            error: "version_conflict",
-            message: "Page content changed concurrently during publish; please retry.",
-            status: 409
-          };
-        }
         return {
           ok: true,
-          page: toSummary(refreshed, url),
-          version: existing.current_version,
+          page: toSummary(updatedRow, url),
+          version: updatedRow.current_version,
           unchanged: true,
           created: false
         };
       }
-      return { ok: true, page: toSummary(refreshed, url), version: existing.current_version, unchanged: true, created: false };
+
+      // True no-op (unchanged content & metadata): verify the live row still matches the
+      // version and content hash used for the unchanged decision so a concurrent replacement
+      // is never reported as `unchanged: true`.
+      const refreshed = await findActivePageRow(db, existing.id);
+      if (!refreshed) {
+        return { ok: false, error: "not_found", message: `Page '${existingRef}' was deleted.`, status: 404 };
+      }
+      if (refreshed.current_version !== existing.current_version || refreshed.current_hash !== hash) {
+        return {
+          ok: false,
+          error: "version_conflict",
+          message: "Page content changed concurrently during publish; please retry.",
+          status: 409
+        };
+      }
+      return { ok: true, page: toSummary(refreshed, url), version: refreshed.current_version, unchanged: true, created: false };
     }
 
     // Store new content-addressed HTML blob in R2 before updating D1
     await blobs.put(pageBlobKey(hash), htmlBytes, {
       httpMetadata: { contentType: "text/html; charset=utf-8" }
     });
+
+    // If this content-changing publish initially observed a private page and did NOT request
+    // public visibility, require the page to remain private through commit so a concurrent
+    // version-pinned promotion of the prior version never exposes replacement draft HTML.
+    const mustStayPrivate = requestedVisibility === undefined && existing.visibility === "private";
 
     // Allocate the next version and commit the version row, asset links, and live pointer
     // atomically in one D1 batch, retrying with a fresh MAX(version) allocation or observed
@@ -961,7 +980,18 @@ export const publishPage = async (
       if (!livePage) {
         return { ok: false, error: "not_found", message: `Page '${existingRef}' was deleted.`, status: 404 };
       }
+      if (mustStayPrivate && livePage.visibility !== "private") {
+        return {
+          ok: false,
+          error: "visibility_conflict",
+          message:
+            "Page became public concurrently during publish; review and retry with explicit visibility to avoid unintentionally exposing draft HTML.",
+          status: 409
+        };
+      }
       const nextVersion = Number(maxRow?.max_ver ?? livePage.current_version) + 1;
+      const guardedVisibility: string | undefined =
+        requestedVisibility !== undefined ? livePage.visibility : mustStayPrivate ? "private" : undefined;
 
       // Only write `slug`, `description`, and `visibility` when explicitly supplied so concurrent
       // PATCH edits (e.g. renames, description edits, or unpublishes) during the R2 upload are preserved.
@@ -985,8 +1015,8 @@ export const publishPage = async (
       updateBinds.push(existing.id);
       const updateIdIdx = updateBinds.length;
       let updateVisGuardSql = "";
-      if (requestedVisibility !== undefined) {
-        updateBinds.push(livePage.visibility);
+      if (guardedVisibility !== undefined) {
+        updateBinds.push(guardedVisibility);
         updateVisGuardSql = ` AND visibility = ?${updateBinds.length}`;
       }
 
@@ -998,96 +1028,59 @@ export const publishPage = async (
         )
         .bind(...updateBinds);
 
-      // Gate version insertion on the parent page still being active (deleted_at IS NULL) and
-      // matching observed visibility (when visibility is being written) so a concurrent delete or
-      // visibility flip turns the entire batch into a clean no-op instead of leaving orphan rows.
+      // Gate version insertion AND asset-link insertion on the exact same active-page and
+      // observed-visibility predicates (plus content_hash on asset links) so a skipped publish
+      // leaves both `admin_page_versions` and `admin_page_version_assets` completely untouched.
+      const insertVersionBinds: unknown[] = hasRequestedDescription
+        ? [
+            existing.id,
+            nextVersion,
+            title,
+            requestedDescription,
+            note,
+            hash,
+            htmlBytes.byteLength,
+            actor.userId,
+            actor.email,
+            actor.name,
+            nowMs
+          ]
+        : [
+            existing.id,
+            nextVersion,
+            title,
+            note,
+            hash,
+            htmlBytes.byteLength,
+            actor.userId,
+            actor.email,
+            actor.name,
+            nowMs
+          ];
+      let insertVisGuardSql = "";
+      if (guardedVisibility !== undefined) {
+        insertVersionBinds.push(guardedVisibility);
+        insertVisGuardSql = ` AND visibility = ?${insertVersionBinds.length}`;
+      }
       const insertVersionStmt = hasRequestedDescription
-        ? requestedVisibility !== undefined
-          ? db
-              .prepare(
-                `INSERT INTO admin_page_versions
-                   (page_id, version, title, description, note, content_hash, size_bytes, created_by_id, created_by_email, created_by_name, created_at)
-                 SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11
-                 FROM admin_pages
-                 WHERE id = ?1 AND deleted_at IS NULL AND visibility = ?12`
-              )
-              .bind(
-                existing.id,
-                nextVersion,
-                title,
-                requestedDescription,
-                note,
-                hash,
-                htmlBytes.byteLength,
-                actor.userId,
-                actor.email,
-                actor.name,
-                nowMs,
-                livePage.visibility
-              )
-          : db
-              .prepare(
-                `INSERT INTO admin_page_versions
-                   (page_id, version, title, description, note, content_hash, size_bytes, created_by_id, created_by_email, created_by_name, created_at)
-                 SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11
-                 FROM admin_pages
-                 WHERE id = ?1 AND deleted_at IS NULL`
-              )
-              .bind(
-                existing.id,
-                nextVersion,
-                title,
-                requestedDescription,
-                note,
-                hash,
-                htmlBytes.byteLength,
-                actor.userId,
-                actor.email,
-                actor.name,
-                nowMs
-              )
-        : requestedVisibility !== undefined
-          ? db
-              .prepare(
-                `INSERT INTO admin_page_versions
-                   (page_id, version, title, description, note, content_hash, size_bytes, created_by_id, created_by_email, created_by_name, created_at)
-                 SELECT ?1, ?2, ?3, description, ?4, ?5, ?6, ?7, ?8, ?9, ?10
-                 FROM admin_pages
-                 WHERE id = ?1 AND deleted_at IS NULL AND visibility = ?11`
-              )
-              .bind(
-                existing.id,
-                nextVersion,
-                title,
-                note,
-                hash,
-                htmlBytes.byteLength,
-                actor.userId,
-                actor.email,
-                actor.name,
-                nowMs,
-                livePage.visibility
-              )
-          : db
-              .prepare(
-                `INSERT INTO admin_page_versions
-                   (page_id, version, title, description, note, content_hash, size_bytes, created_by_id, created_by_email, created_by_name, created_at)
-                 SELECT ?1, ?2, ?3, description, ?4, ?5, ?6, ?7, ?8, ?9, ?10
-                 FROM admin_pages
-                 WHERE id = ?1 AND deleted_at IS NULL`
-              )
-              .bind(
-                existing.id,
-                nextVersion,
-                title,
-                note,
-                hash,
-                htmlBytes.byteLength,
-                actor.userId,
-                actor.email,
-                actor.name,
-                nowMs
-              );
+        ? db
+            .prepare(
+              `INSERT INTO admin_page_versions
+                 (page_id, version, title, description, note, content_hash, size_bytes, created_by_id, created_by_email, created_by_name, created_at)
+               SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11
+               FROM admin_pages
+               WHERE id = ?1 AND deleted_at IS NULL${insertVisGuardSql}`
+            )
+            .bind(...insertVersionBinds)
+        : db
+            .prepare(
+              `INSERT INTO admin_page_versions
+                 (page_id, version, title, description, note, content_hash, size_bytes, created_by_id, created_by_email, created_by_name, created_at)
+               SELECT ?1, ?2, ?3, description, ?4, ?5, ?6, ?7, ?8, ?9, ?10
+               FROM admin_pages
+               WHERE id = ?1 AND deleted_at IS NULL${insertVisGuardSql}`
+            )
+            .bind(...insertVersionBinds);
 
       const publishAuditStmt = buildConditionalAuditsStmt(db, [
         {
@@ -1109,7 +1102,10 @@ export const publishPage = async (
       try {
         const publishBatch = await db.batch([
           insertVersionStmt,
-          ...buildVersionAssetLinkStmts(db, existing.id, nextVersion, input.html, nowMs),
+          ...buildVersionAssetLinkStmts(db, existing.id, nextVersion, input.html, nowMs, {
+            expectedContentHash: hash,
+            ...(guardedVisibility !== undefined ? { expectedVisibility: guardedVisibility } : {})
+          }),
           updatePageStmt,
           publishAuditStmt
         ]);
@@ -1118,6 +1114,15 @@ export const publishPage = async (
           const liveAfter = await findActivePageRow(db, existing.id);
           if (!liveAfter) {
             return { ok: false, error: "not_found", message: `Page '${existingRef}' was deleted.`, status: 404 };
+          }
+          if (mustStayPrivate && liveAfter.visibility !== "private") {
+            return {
+              ok: false,
+              error: "visibility_conflict",
+              message:
+                "Page became public concurrently during publish; review and retry with explicit visibility to avoid unintentionally exposing draft HTML.",
+              status: 409
+            };
           }
           if (
             requestedVisibility !== undefined &&

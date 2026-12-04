@@ -1567,5 +1567,193 @@ describe("Zeron Pages (MCP + Admin API + isolated pages.zeron.sh)", () => {
       visibility: "public",
       fromVisibility: "private"
     });
+
+    // [f_1] Losing private publish MUST NOT attach its secret assets to a concurrent winning public v2!
+    const leakBase = await callAdmin(
+      "https://admin.zeron.sh/api/pages",
+      {
+        method: "POST",
+        headers: { authorization: "Bearer test-admin-token-secret", "content-type": "application/json" },
+        body: JSON.stringify({
+          title: "Asset Leak Guard",
+          slug: "asset-leak-guard-r16",
+          html: "<!doctype html><html><body><h1>Private v1</h1></body></html>",
+          visibility: "private"
+        })
+      },
+      customEnv
+    );
+    expect(leakBase.status).toBe(201);
+    const { page: leakPage } = (await leakBase.json()) as { page: { id: string } };
+    const secretUpload = await mcpCall(customEnv, "upload_page_asset", {
+      pageId: leakPage.id,
+      contentType: "image/svg+xml",
+      dataBase64: btoa('<svg xmlns="http://www.w3.org/2000/svg"><text>TOP_SECRET_PRIVATE_ONLY</text></svg>')
+    });
+    const secretAssetUrl = String(secretUpload.result?.structuredContent?.url ?? "");
+    const secretAssetId = secretAssetUrl.split("/").pop()!;
+    let winningPublicCommitted = false;
+    const losingAssetRaceDb = new Proxy(origAuditVisDb, {
+      get(target, prop, receiver) {
+        if (prop === "batch") {
+          return async (stmts: D1PreparedStatement[]) => {
+            if (!winningPublicCommitted) {
+              winningPublicCommitted = true;
+              // Winning public publish commits v2 BEFORE the losing private publish's batch runs!
+              await mcpCall(customEnv, "publish_page", {
+                pageId: leakPage.id,
+                title: "Public v2 Winner",
+                visibility: "public",
+                html: "<!doctype html><html><body><h1>Public v2 (NO secret asset)</h1></body></html>"
+              });
+            }
+            return target.batch(stmts);
+          };
+        }
+        return Reflect.get(target, prop, receiver);
+      }
+    });
+    const losingPrivPublish = await callAdmin(
+      "https://admin.zeron.sh/api/pages",
+      {
+        method: "POST",
+        headers: { authorization: "Bearer test-admin-token-secret", "content-type": "application/json" },
+        body: JSON.stringify({
+          pageId: leakPage.id,
+          title: "Private Draft v2",
+          visibility: "private",
+          html: `<!doctype html><html><body><img src="${secretAssetUrl}"/></body></html>`
+        })
+      },
+      { ...customEnv, ERRORS_DB: losingAssetRaceDb }
+    );
+    expect(winningPublicCommitted).toBe(true);
+    // Even if retry commits v3 as private, v2 MUST NEVER have secretAssetId linked!
+    const v2SecretLink = await origAuditVisDb
+      .prepare("SELECT asset_id FROM admin_page_version_assets WHERE page_id = ? AND version = 2 AND asset_id = ?")
+      .bind(leakPage.id, secretAssetId)
+      .first<{ asset_id: string }>();
+    expect(v2SecretLink).toBeNull();
+    // Roll back to public v2 (or if still at v2) and verify secretAssetUrl stays strictly 404 on pages.zeron.sh!
+    expect(losingPrivPublish.status).toBe(200);
+    await origAuditVisDb
+      .prepare("UPDATE admin_pages SET current_version = 2, visibility = 'public' WHERE id = ?")
+      .bind(leakPage.id)
+      .run();
+    expect((await callPublic(secretAssetUrl, { method: "GET" }, customEnv)).status).toBe(404);
+
+    // [f_2] Unchanged-content metadata update MUST return the exact updated v1 snapshot via RETURNING *
+    // (NOT a subsequent v2's summary paired with version: 1 and unchanged: true)!
+    const retHtml = "<!doctype html><html><body><h1>Consistent v1</h1></body></html>";
+    const retCreate = await callAdmin(
+      "https://admin.zeron.sh/api/pages",
+      {
+        method: "POST",
+        headers: { authorization: "Bearer test-admin-token-secret", "content-type": "application/json" },
+        body: JSON.stringify({ title: "Old Title", slug: "consistent-ret-r16", html: retHtml, visibility: "private" })
+      },
+      customEnv
+    );
+    expect(retCreate.status).toBe(201);
+    const { page: retPage } = (await retCreate.json()) as { page: { id: string } };
+    let publishedV2AfterBatch = false;
+    const afterBatchV2Db = new Proxy(origAuditVisDb, {
+      get(target, prop, receiver) {
+        if (prop === "batch") {
+          return async (stmts: D1PreparedStatement[]) => {
+            const res = await target.batch(stmts);
+            if (!publishedV2AfterBatch) {
+              publishedV2AfterBatch = true;
+              await mcpCall(customEnv, "publish_page", {
+                pageId: retPage.id,
+                title: "Later V2",
+                html: "<!doctype html><html><body><h1>Different v2</h1></body></html>"
+              });
+            }
+            return res;
+          };
+        }
+        return Reflect.get(target, prop, receiver);
+      }
+    });
+    const consistentRes = await callAdmin(
+      "https://admin.zeron.sh/api/pages",
+      {
+        method: "POST",
+        headers: { authorization: "Bearer test-admin-token-secret", "content-type": "application/json" },
+        body: JSON.stringify({ pageId: retPage.id, title: "Updated V1 Title", html: retHtml })
+      },
+      { ...customEnv, ERRORS_DB: afterBatchV2Db }
+    );
+    expect(publishedV2AfterBatch).toBe(true);
+    expect(consistentRes.status).toBe(200);
+    const consistentBody = (await consistentRes.json()) as {
+      unchanged: boolean;
+      version: number;
+      page: { currentVersion: number; title: string };
+    };
+    expect(consistentBody.unchanged).toBe(true);
+    expect(consistentBody.version).toBe(1);
+    expect(consistentBody.page.currentVersion).toBe(1);
+    expect(consistentBody.page.title).toBe("Updated V1 Title");
+
+    // [f_3] Content-changing publish observing a private page and omitting visibility MUST return
+    // 409 visibility_conflict if another admin promotes v1 to public before commit!
+    const implicitBase = await callAdmin(
+      "https://admin.zeron.sh/api/pages",
+      {
+        method: "POST",
+        headers: { authorization: "Bearer test-admin-token-secret", "content-type": "application/json" },
+        body: JSON.stringify({
+          title: "Implicit Private",
+          slug: "implicit-priv-r16",
+          html: "<!doctype html><html><body><h1>Approved v1</h1></body></html>",
+          visibility: "private"
+        })
+      },
+      customEnv
+    );
+    expect(implicitBase.status).toBe(201);
+    const { page: implicitPage } = (await implicitBase.json()) as { page: { id: string } };
+    let promotedDuringPublish = false;
+    const implicitPromoDb = new Proxy(origAuditVisDb, {
+      get(target, prop, receiver) {
+        if (prop === "batch") {
+          return async (stmts: D1PreparedStatement[]) => {
+            if (!promotedDuringPublish) {
+              promotedDuringPublish = true;
+              await origAuditVisDb
+                .prepare("UPDATE admin_pages SET visibility = 'public' WHERE id = ?")
+                .bind(implicitPage.id)
+                .run();
+            }
+            return target.batch(stmts);
+          };
+        }
+        return Reflect.get(target, prop, receiver);
+      }
+    });
+    const implicitRes = await callAdmin(
+      "https://admin.zeron.sh/api/pages",
+      {
+        method: "POST",
+        headers: { authorization: "Bearer test-admin-token-secret", "content-type": "application/json" },
+        body: JSON.stringify({
+          pageId: implicitPage.id,
+          title: "Unapproved Draft v2",
+          html: "<!doctype html><html><body><h1>Unapproved Draft v2</h1></body></html>"
+        })
+      },
+      { ...customEnv, ERRORS_DB: implicitPromoDb }
+    );
+    expect(promotedDuringPublish).toBe(true);
+    expect(implicitRes.status).toBe(409);
+    expect(((await implicitRes.json()) as { error: string }).error).toBe("visibility_conflict");
+    const liveAfterImplicitReject = await origAuditVisDb
+      .prepare("SELECT current_version, visibility FROM admin_pages WHERE id = ?")
+      .bind(implicitPage.id)
+      .first<{ current_version: number; visibility: string }>();
+    expect(liveAfterImplicitReject?.current_version).toBe(1);
+    expect(liveAfterImplicitReject?.visibility).toBe("public");
   });
 });

@@ -315,6 +315,8 @@ describe("admin.zeron.sh MCP server + WorkOS OAuth 2.1", () => {
       prodEnv
     );
     expect(badOriginConsent.status).toBe(403);
+    // [f_5] Cross-site consent rejection MUST NOT delete the pending consent cookie!
+    expect(badOriginConsent.headers.get("set-cookie")).toBeNull();
 
     const nullOriginCrossSite = await callAdmin(
       "https://admin.zeron.sh/oauth/consent",
@@ -335,6 +337,7 @@ describe("admin.zeron.sh MCP server + WorkOS OAuth 2.1", () => {
       prodEnv
     );
     expect(nullOriginCrossSite.status).toBe(403);
+    expect(nullOriginCrossSite.headers.get("set-cookie")).toBeNull();
 
     const nullOriginNoSecFetch = await callAdmin(
       "https://admin.zeron.sh/oauth/consent",

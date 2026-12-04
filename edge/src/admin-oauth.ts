@@ -816,12 +816,14 @@ export const handleAdminOAuthRoute = async (
     const origin = request.headers.get("origin");
     const secFetchSite = request.headers.get("sec-fetch-site");
     if (secFetchSite && secFetchSite !== "same-origin") {
+      // Do NOT emit Set-Cookie on cross-site rejections so an unrelated origin cannot clear
+      // an admin's active consent cookie via a top-level cross-site POST navigation.
       return errorPage(
         "Cross-site request blocked",
         "Consent form must be submitted directly from Zeron Admin.",
         403,
         "",
-        { "set-cookie": clearConsentHeader },
+        {},
         { href: "/", label: "Return to Zeron Admin" }
       );
     }
@@ -835,7 +837,7 @@ export const handleAdminOAuthRoute = async (
         "Consent form must be submitted from Zeron Admin.",
         403,
         "",
-        { "set-cookie": clearConsentHeader },
+        {},
         { href: "/", label: "Return to Zeron Admin" }
       );
     }
@@ -847,7 +849,7 @@ export const handleAdminOAuthRoute = async (
         "Consent submission exceeded maximum allowed size.",
         413,
         "",
-        { "set-cookie": clearConsentHeader },
+        {},
         { href: "/", label: "Return to Zeron Admin" }
       );
     }
@@ -859,23 +861,30 @@ export const handleAdminOAuthRoute = async (
     const decision = params?.decision;
 
     const payload = await verifyCookiePayload<AdminMcpConsentPayload>(secret, consentToken, "mcp_consent");
-    if (
-      !payload ||
-      payload.v !== 1 ||
-      payload.typ !== "mcp_consent" ||
-      typeof payload.exp !== "number" ||
-      payload.exp <= nowMs ||
-      !cookieNonce ||
-      !formCsrf ||
-      !(await constantTimeEqualStrings(cookieNonce, payload.csrfNonce)) ||
-      !(await constantTimeEqualStrings(formCsrf, payload.csrfNonce))
-    ) {
+    const payloadUnexpired = Boolean(
+      payload && payload.v === 1 && payload.typ === "mcp_consent" && typeof payload.exp === "number" && payload.exp > nowMs
+    );
+    const csrfMatches = Boolean(
+      payloadUnexpired &&
+        payload &&
+        cookieNonce &&
+        formCsrf &&
+        (await constantTimeEqualStrings(cookieNonce, payload.csrfNonce)) &&
+        (await constantTimeEqualStrings(formCsrf, payload.csrfNonce))
+    );
+    if (!payloadUnexpired || !payload || !csrfMatches) {
+      // Only clear the cookie when the consent session itself is expired/absent, not when an
+      // unverified submission fails the CSRF/token check against a potentially valid pending flow.
+      const clearHeaders: Record<string, string> =
+        !cookieNonce || (payload && typeof payload.exp === "number" && payload.exp <= nowMs)
+          ? { "set-cookie": clearConsentHeader }
+          : {};
       return errorPage(
         "Authorization session expired",
         "Your consent session expired or could not be verified. Please restart sign-in from your MCP client.",
         400,
         "",
-        { "set-cookie": clearConsentHeader },
+        clearHeaders,
         { href: "/", label: "Return to Zeron Admin" }
       );
     }
