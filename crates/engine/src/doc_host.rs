@@ -306,6 +306,10 @@ struct DocHostInner {
     transfers: watch::Sender<Vec<zeron_proto::TransferProgress>>,
     connectivity_grace: Mutex<DegradeGrace>,
     executing: Mutex<HashSet<String>>,
+    /// The outcome of a command run from a peer relay before its doc row
+    /// synced here, written to the row once it lands
+    /// ([`DocHost::resolve_relayed`]).
+    relayed_outcomes: Mutex<HashMap<String, (SessionCommandStatus, Option<String>)>>,
     links: OnceLock<Arc<zeron_rpc::LinkCache>>,
     http: reqwest::Client,
     held_active: Mutex<HashSet<String>>,
@@ -1115,6 +1119,7 @@ impl DocHost {
                 store_looks: Mutex::new(HashMap::new()),
                 connectivity_grace: Mutex::new(DegradeGrace::default()),
                 executing: Mutex::new(HashSet::new()),
+                relayed_outcomes: Mutex::new(HashMap::new()),
                 links: OnceLock::new(),
                 http: reqwest::Client::builder()
                     .pool_max_idle_per_host(2)
@@ -4940,21 +4945,74 @@ impl DocHost {
             Ok(false) => Ok("duplicate"),
             Ok(true) => match disposition {
                 CommandDisposition::Skip => Ok("duplicate"),
-                CommandDisposition::Expired => Ok("expired"),
-                CommandDisposition::Superseded => Ok("superseded"),
+                CommandDisposition::Expired => {
+                    self.resolve_relayed(&handle, &entry.id, SessionCommandStatus::Expired, None);
+                    Ok("expired")
+                }
+                CommandDisposition::Superseded => {
+                    self.resolve_relayed(&handle, &entry.id, SessionCommandStatus::Superseded, None);
+                    Ok("superseded")
+                }
                 CommandDisposition::Execute => match {
                     if _prompt_guard.is_some() {
                         self.await_earlier_controls(&handle, &entry.id).await;
                     }
                     self.execute(&sessions, &handle, &entry).await
                 } {
-                    Ok(_) => Ok("executed"),
-                    Err(err) => Err(err),
+                    Ok((status, resolution)) => {
+                        // Consumed here: its row says so as soon as the turn
+                        // has it, or the dead-command sweep would take it for
+                        // one a crash cut off.
+                        self.resolve_relayed(&handle, &entry.id, status, resolution.as_deref());
+                        Ok("executed")
+                    }
+                    Err(err) => {
+                        let why = err.to_string();
+                        self.resolve_relayed(&handle, &entry.id, SessionCommandStatus::Rejected, Some(&why));
+                        Err(err)
+                    }
                 },
             },
         };
         lock(&self.inner.executing).remove(&entry.id);
         result
+    }
+
+    /// A relayed command's outcome written to its doc row, or kept until the
+    /// row syncs here (its sender relays it when its rows haven't flushed).
+    fn resolve_relayed(
+        &self,
+        handle: &ChatDocHandle,
+        command_id: &str,
+        status: SessionCommandStatus,
+        resolution: Option<&str>,
+    ) {
+        let row_here = handle
+            .doc
+            .read_commands()
+            .is_ok_and(|commands| commands.iter().any(|c| c.id == command_id));
+        if row_here {
+            self.resolve_command(handle, command_id, status, resolution);
+        } else {
+            lock(&self.inner.relayed_outcomes)
+                .insert(command_id.to_owned(), (status, resolution.map(str::to_owned)));
+        }
+    }
+
+    /// Whether a consumed command's message is already in the transcript:
+    /// it was delivered, whatever its row says.
+    fn command_delivered(&self, handle: &ChatDocHandle, entry: &SessionCommandEntry) -> bool {
+        let message_id = match &entry.payload {
+            SessionCommandPayload::Run { message_id, .. } => message_id.clone(),
+            SessionCommandPayload::Steer { message_id, .. } => {
+                message_id.clone().unwrap_or_else(|| entry.id.clone())
+            }
+            _ => return false,
+        };
+        handle
+            .doc
+            .read_entries_shared()
+            .is_ok_and(|entries| entries.iter().any(|e| e.id == message_id && e.role == MessageRole::User))
     }
 
     async fn push_attachments(
@@ -5480,22 +5538,38 @@ impl DocHost {
                 })
             };
             for c in &commands {
-                if c.status == SessionCommandStatus::Pending
-                    && !skipped.contains(&c.id)
-                    && is_processed(&c.id)
-                    && !lock(&self.inner.executing).contains(&c.id)
-                    && still_pending(&c.id)
+                if c.status != SessionCommandStatus::Pending
+                    || skipped.contains(&c.id)
+                    || !is_processed(&c.id)
                 {
-                    tracing::warn!(chat = %handle.chat_id, command = %c.id,
-                        "command consumed but never resolved (crash mid-execute?); rejecting");
-                    self.resolve_command(
-                        handle,
-                        &c.id,
-                        SessionCommandStatus::Rejected,
-                        Some("interrupted before completion — retry to send again"),
-                    );
-                    skipped.insert(c.id.clone());
+                    continue;
                 }
+                // Claimed like an execution, so two drains of one chat
+                // decide it once.
+                if !lock(&self.inner.executing).insert(c.id.clone()) {
+                    continue;
+                }
+                skipped.insert(c.id.clone());
+                if still_pending(&c.id) {
+                    let relayed = lock(&self.inner.relayed_outcomes).remove(&c.id);
+                    if let Some((status, resolution)) = relayed {
+                        self.resolve_command(handle, &c.id, status, resolution.as_deref());
+                    } else if self.command_delivered(handle, c) {
+                        tracing::info!(chat = %handle.chat_id, command = %c.id,
+                            "command consumed and delivered but unresolved; marking applied");
+                        self.resolve_command(handle, &c.id, SessionCommandStatus::Applied, None);
+                    } else {
+                        tracing::warn!(chat = %handle.chat_id, command = %c.id,
+                            "command consumed but never resolved (crash mid-execute?); rejecting");
+                        self.resolve_command(
+                            handle,
+                            &c.id,
+                            SessionCommandStatus::Rejected,
+                            Some("interrupted before completion — retry to send again"),
+                        );
+                    }
+                }
+                lock(&self.inner.executing).remove(&c.id);
             }
             let Some(entry) = commands
                 .iter()
