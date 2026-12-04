@@ -113,6 +113,7 @@ local strip_offsets = ui.state("panel_strip_offsets", {} :: { [string]: number }
 
 local focus_in: string? = nil
 local claimed = false
+local close_gen: { [string]: number } = {}
 local closer: ((id: string) -> ())? = nil
 local held_id: ((k: string) -> string?)? = nil
 local finish_hold: ((key: string) -> ())? = nil
@@ -560,13 +561,14 @@ M.Panel = ui.component(function(props: Props): Node
 	end
 
 	local asking = ui.use_state(false)
-	local asked = ui.use_state(nil :: { key: string, id: string, title: string, why: string }?)
+	local asked = ui.use_state(nil :: { key: string, id: string, title: string, why: string, gen: number }?)
 	ui.effect(function()
 		if not asking:get() and asked:peek() then
 			asked:set(nil)
 		end
 	end)
-	local function let_go(tab: Tab)
+	local function let_go(k: string, tab: Tab)
+		close_gen[`{k}\0{tab.id}`] = nil
 		if tab.kind == "terminal" and Terminal and Terminal.close then
 			Terminal.close(tab)
 		elseif tab.kind == "browser" and Browser then
@@ -591,7 +593,7 @@ M.Panel = ui.component(function(props: Props): Node
 		if cur then
 			state.close(l.key, l.tab.id)
 		end
-		let_go(cur or l.tab)
+		let_go(l.key, cur or l.tab)
 	end
 	local function finish(k: string)
 		local l = leaving:peek()
@@ -615,7 +617,7 @@ M.Panel = ui.component(function(props: Props): Node
 			local cur = state.find(k, id)
 			if cur then
 				state.close(k, id)
-				let_go(cur)
+				let_go(k, cur)
 			end
 			return
 		end
@@ -646,27 +648,37 @@ M.Panel = ui.component(function(props: Props): Node
 			end
 		end
 		state.close(k, id)
-		let_go(tab)
+		let_go(k, tab)
 	end
 	local function close(id: string)
 		local k = key:peek()
-		if not k or release_held(k, id) then
+		if not k then
+			return
+		end
+		local request = `{k}\0{id}`
+		local gen = (close_gen[request] or 0) + 1
+		close_gen[request] = gen
+		if release_held(k, id) then
 			return
 		end
 		local tab = state.find(k, id)
 		if not tab then
+			close_gen[request] = nil
 			return
 		end
 		local title, dirty = title_of(tab)
 		if dirty then
-			asked:set({ key = k, id = id, title = title, why = "unsaved" })
+			asked:set({ key = k, id = id, title = title, why = "unsaved", gen = gen })
 			asking:set(true)
 		elseif tab.kind == "terminal" and Terminal and Terminal.closing then
 			Terminal.closing(tab, function(busy: boolean)
+				if close_gen[request] ~= gen then
+					return
+				end
 				if not busy then
 					close_now(k, id)
 				elseif not disposed then
-					asked:set({ key = k, id = id, title = title, why = "running" })
+					asked:set({ key = k, id = id, title = title, why = "running", gen = gen })
 					asking:set(true)
 				end
 			end)
@@ -1373,7 +1385,7 @@ M.Panel = ui.component(function(props: Props): Node
 				label = ui.t("common.close") :: any,
 				on_click = function()
 					local a = asked:peek()
-					if a and not (disposed and a.why == "running") then
+					if a and close_gen[`{a.key}\0{a.id}`] == a.gen and not (disposed and a.why == "running") then
 						close_now(a.key, a.id)
 					end
 				end,
