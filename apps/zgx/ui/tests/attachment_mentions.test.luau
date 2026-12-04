@@ -243,7 +243,7 @@ test("dragged in from the panel, a file and a side chat are mentioned as what's 
 	})
 	page:frames(30)
 	local tree = page:tree("#dragged1")
-	expect(tree).to_contain("see notes.md Look into the flake")
+	expect(tree).to_contain("see notes.md Long chat")
 	expect(tree).never.to_contain("zeron-")
 	expect(page:error()).to_be_nil()
 end)

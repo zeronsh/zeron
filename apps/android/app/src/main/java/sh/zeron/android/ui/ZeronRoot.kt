@@ -104,11 +104,13 @@ object Routes {
     const val WELCOME = "welcome?step={step}"
     const val TERMINAL = "terminal/{chat}?id={id}"
     const val SUBAGENT = "subagent/{parent}/{doc}?title={title}&running={running}"
+    const val PREVIEW = "preview/{chat}?url={url}"
     fun chat(id: String) = "chat/$id"
     fun providers(target: String?) = "providers" + (target?.let { "?target=${Uri.encode(it)}" } ?: "")
     fun accounts(target: String, signIn: Boolean) = "accounts/${Uri.encode(target)}?signin=$signIn"
     fun welcome(step: String?) = "welcome" + (step?.let { "?step=${Uri.encode(it)}" } ?: "")
     fun terminal(chat: String, id: String?) = "terminal/${Uri.encode(chat)}" + (id?.let { "?id=${Uri.encode(it)}" } ?: "")
+    fun preview(chat: String, url: String) = "preview/${Uri.encode(chat)}?url=${Uri.encode(url)}"
     fun subagent(parent: String, doc: String, title: String, running: Boolean) =
         "subagent/${Uri.encode(parent)}/${Uri.encode(doc)}?title=${Uri.encode(title)}&running=$running"
 }
@@ -184,6 +186,7 @@ private fun MainNav(model: AppModel) {
             onOpenSideChat = { side -> if (beside) shell.push(id, InspectorPage.SideChat(side)) else nav.navigate(Routes.chat(side)) },
             onOpenChat = { chat -> if (beside) shell.select(chat) else nav.navigate(Routes.chat(chat)) },
             onOpenTerminal = { chat, terminal -> if (beside) shell.push(chat, InspectorPage.Terminal(terminal)) else nav.navigate(Routes.terminal(chat, terminal)) },
+            onOpenPreview = { chat, url -> if (beside) shell.push(id, InspectorPage.Preview(chat, url)) else nav.navigate(Routes.preview(chat, url)) },
             onOpenSubagent = { parent, doc, title, running ->
                 if (beside) shell.push(id, InspectorPage.Subagent(parent, doc, title, running)) else nav.navigate(Routes.subagent(parent, doc, title, running))
             },
@@ -285,6 +288,14 @@ private fun MainNav(model: AppModel) {
                 onBack = { nav.popBackStack() },
                 script = if (model.launch.terminalDemo) TERMINAL_DEMO else emptyList(),
             )
+        }
+        composable(
+            Routes.PREVIEW,
+            arguments = listOf(navArgument("chat") { type = NavType.StringType }, navArgument("url") { type = NavType.StringType; nullable = true }),
+        ) { entry ->
+            val chat = entry.arguments?.getString("chat") ?: return@composable
+            val url = entry.arguments?.getString("url") ?: return@composable
+            PreviewScreen(model, chat, url, onBack = { nav.popBackStack() })
         }
         composable(
             Routes.SUBAGENT,
@@ -452,7 +463,7 @@ private fun androidx.compose.foundation.layout.BoxScope.Toasts(model: AppModel, 
     val inset = when (entry?.destination?.route) {
         Routes.HOME -> 96.dp
         Routes.CHAT, Routes.NEW -> 96.dp
-        Routes.TERMINAL, Routes.SUBAGENT -> 72.dp
+        Routes.TERMINAL, Routes.SUBAGENT, Routes.PREVIEW -> 72.dp
         Routes.WELCOME -> 120.dp
         else -> 16.dp
     }

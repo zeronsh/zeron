@@ -49,6 +49,16 @@ local function add_to_chat_fn(): ((paths: { string }, root: string?) -> ())?
 end
 local add_to_chat = add_to_chat_fn()
 
+local function chat_links(): (any, any)
+	local ok, context, open = pcall(function(): (any, any)
+		return (require :: any)("@app/screens/chat/links/context"), (require :: any)("@app/screens/chat/links/open")
+	end)
+	if ok and context and open then
+		return context, open
+	end
+	return nil, nil
+end
+
 local LIMIT = 8 * 1024 * 1024
 
 local tree_shown = ui.persist("files_tree", true)
@@ -166,8 +176,10 @@ local function notice(w: Workspace): Node
 end
 
 local function folder(w: Workspace, v: View, props: Props, here: () -> Where?): Node
+	local where = here
 	local draft = ui.state(`files_comment:{v.id}`, nil :: { path: string, line: number, editing: string? }?)
 	local draft_text = ui.state(`files_comment_text:{v.id}`, "")
+	local tree_over = ui.state(`files_tree_over:{v.id}`, false)
 	local reveal_line = ui.state(`files_reveal:{v.id}`, nil :: any)
 	ui.effect(function()
 		local want = Workspace.lines:get()[v.id]
@@ -176,6 +188,33 @@ local function folder(w: Workspace, v: View, props: Props, here: () -> Where?): 
 			ui.batch(function()
 				Workspace.lines:set_key(v.id, nil)
 				reveal_line:set(want.at)
+			end)
+		end
+	end)
+	ui.effect(function()
+		local want = Workspace.dirs:get()[v.id]
+		if want then
+			ui.batch(function()
+				Workspace.dirs:set_key(v.id, nil)
+				Workspace.place_dir(w, want)
+				tree_shown:set(true)
+				if FilesPane.narrow(w.pane_room:peek()) then
+					tree_over:set(true)
+				end
+				v.reveal:set(want)
+			end)
+		end
+	end)
+	ui.effect(function()
+		local want = Workspace.filters:get()[v.id]
+		if want then
+			ui.batch(function()
+				Workspace.filters:set_key(v.id, nil)
+				w.filter:set(want)
+				tree_shown:set(true)
+				if FilesPane.narrow(w.pane_room:peek()) then
+					tree_over:set(true)
+				end
 			end)
 		end
 	end)
@@ -254,11 +293,29 @@ local function folder(w: Workspace, v: View, props: Props, here: () -> Where?): 
 	local function open_external(path: string)
 		Workspace.open_external(w, path)
 	end
+	local link_ctx: any = nil
+	local function link_context(document: string): any
+		local mine = where()
+		local t = if mine and mine.key == w.key then mine.target else w.target
+		local context = chat_links()
+		if not context or not t.chat or not t.root then
+			return nil
+		end
+		local dir = Workspace.parent_of(document)
+		local now = context.build({ id = t.chat, cwd = t.root, device = t.device }, {
+			doc = "preview",
+			base_dir = if dir == "" then t.root else `{t.root}/{dir}`,
+		})
+		if not context.same(link_ctx, now) then
+			link_ctx = now
+		end
+		return link_ctx
+	end
 	local pane = FilesPane {
 		id = "files-pane",
 		hook = "files.pane",
 		shown = tree_shown,
-		over = ui.state(`files_tree_over:{v.id}`, false),
+		over = tree_over,
 		room = w.pane_room,
 		head = "line",
 		w_full = true,
@@ -413,7 +470,16 @@ local function folder(w: Workspace, v: View, props: Props, here: () -> Where?): 
 			picture = function(path: string, src: string): string?
 				return Workspace.picture(w, path, src)
 			end,
-			on_link = function(path: string, target: string)
+			on_link = function(path: string, target: string, source: any)
+				if Workspace.in_document(target) then
+					return
+				end
+				local ctx = link_context(path)
+				local _, open = chat_links()
+				if ctx and open then
+					(open.open :: any)(target, ctx, nil, if source == "code" then "code" else nil)
+					return
+				end
 				local to = Workspace.relative(path, target)
 				if not to or to == path then
 					return
@@ -551,6 +617,8 @@ M.Tab = Folder
 M.tab_file = Workspace.view_file
 M.show_in_tab = Workspace.show_in_view
 M.show_line = Workspace.show_line
+M.show_dir = Workspace.show_dir
+M.show_filter = Workspace.show_filter
 
 function M.close_tab(id: string)
 	Workspace.release(id)

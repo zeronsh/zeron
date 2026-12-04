@@ -105,7 +105,45 @@ ui/          Sign-in and the welcome pages, sessions (a Material 3 bottom
              TabletShell: large screens (≥ 700dp wide) put the sessions
              sidebar beside the open session and its companions in an
              inspector column (iPad's split); Settings is a dialog there.
+             PreviewScreen: a chat's `localhost` links (see below).
 ```
+
+## Localhost previews
+
+A `localhost:<port>` link in a reply (or a visual control's) opens the preview
+screen (`ui/PreviewScreen.kt`), never a browser: the core classifies the link
+(`LinkKind.Localhost`, `classifyLink` for the ones that aren't transcript
+links) and `CoreClient.previewTarget(chatId, url)` rewrites it to the chat's
+computer's preview host, `http://<device>.<project>.localhost:<proxy_port>`.
+The page loads in a `WebView` of its own whose traffic goes through the
+phone's own HTTP CONNECT proxy (`docs/preview-networking.md`, "Phone viewer
+proxy"), which carries each request over a direct P2P stream to that computer —
+no relay, no TURN.
+
+- **`ProxyController` is process-wide** (`core/PreviewProxy.kt`): the override
+  is set when a preview screen opens and cleared (`clearProxyOverride`) when
+  the last one closes, so it affects every WebView of the app while a preview
+  is open. The app has no other WebView (web links use Custom Tabs, which run
+  in the browser's process). The rules route only loopback names through the
+  proxy (`PROXY_OVERRIDE_REVERSE_BYPASS`; without it, everything of the
+  process does and other hosts fail): the proxy refuses every loopback name it
+  doesn't know. Limit: a DNS name that merely resolves to loopback
+  (`ip6-localhost`, `127.0.0.1.nip.io`) is not a loopback name to the WebView
+  and connects directly, as it does in any browser.
+- `res/xml/network_security_config.xml` allows cleartext for `localhost` and its
+  subdomains only (the preview is plain `http://`).
+- The proxy's port is only what `previewTarget` says and can change. The
+  screen asks again on returning to the foreground, on a network change and
+  when a page fails through the proxy; a new port re-applies the override and
+  reloads the page where it was. `DeviceOffline` and `DirectUnavailable` are
+  retried for ~8 s before they are shown (the room's catalogs arrive after
+  signaling reconnects; a dead listener is rebound after a delay).
+- Failures say their cause: the computer is offline; nothing serves the port
+  any more; the computer is reachable but the page didn't answer; or the
+  network doesn't allow the direct connection (the core's
+  `previewNetworkFailures` counter rose, or `DirectUnavailable`).
+- Links in the page to other sites open in a Custom Tab; to another loopback
+  port they are resolved through the core again; nothing else loads.
 
 The core links C++ (`libc++_shared.so` ships beside it: `build-core.sh` passes
 `--link-libcxx-shared` to cargo-ndk).

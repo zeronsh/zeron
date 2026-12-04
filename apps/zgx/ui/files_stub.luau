@@ -212,14 +212,186 @@ stub.create = function(target: api.Target, path: string, dir: boolean, _checkout
 	end
 	return settle({ status = "applied" })
 end
-stub.reveal = function(_target: api.Target, path: string): any
-	note(`reveal:{path}`)
+stub.reveal = function(_target: api.Target, path: string, absolute: boolean?): any
+	note(`{if absolute then "reveal_abs" else "reveal"}:{path}`)
 	return settle(nil)
 end
-stub.open_external = function(_target: api.Target, path: string): any
-	note(`open_external:{path}`)
+stub.open_external = function(_target: api.Target, path: string, absolute: boolean?): any
+	note(`{if absolute then "open_external_abs" else "open_external"}:{path}`)
 	return settle(nil)
 end
+
+do
+	local links_api = (require :: any)("@app/screens/chat/links/api")
+	local links_ctx = ui.state("test_links_ctx", "")
+	local function whole_of(base: string, written: string): string?
+		local parts = string.split(base, "/")
+		for _, part in string.split(written, "/") do
+			if part == ".." then
+				if #parts <= 1 then
+					return nil
+				end
+				table.remove(parts)
+			elseif part ~= "" and part ~= "." then
+				table.insert(parts, part)
+			end
+		end
+		return table.concat(parts, "/")
+	end
+	links_api.resolve = function(ctx: any, candidates: { any }): any
+		links_ctx:set(`{ctx.owner}|{ctx.device or "-"}|{ctx.root or "-"}|{ctx.base_dir or "-"}|{ctx.doc}`)
+		local answers: { [string]: any } = {}
+		for _, c in candidates do
+			note(`links:{c.source}:{c.text}`)
+			local written = string.gsub(c.text, "#.*$", "")
+			local line = string.match(written, ":(%d+)$")
+			written = string.gsub(written, ":%d+$", "")
+			local explicit = string.match(written, "^%.%.?/") ~= nil
+			local base = if c.source == "code" and not explicit then ctx.root else ctx.base_dir
+			local whole = if string.sub(written, 1, 1) == "/" then written else whole_of(base or ctx.root, written)
+			local root = ctx.root .. "/"
+			if not whole then
+				answers[c.id] = { kind = "missing" }
+			elseif whole == ctx.root then
+				answers[c.id] = { kind = "workspace_dir", path = "" }
+			elseif string.sub(whole, 1, #root) ~= root then
+				answers[c.id] = { kind = "outside_file", path = whole }
+			else
+				local rel = string.sub(whole, #root + 1)
+				local dir = string.sub(rel, -1) == "/"
+				rel = string.gsub(rel, "/+$", "")
+				local is_dir = dir
+				if not is_dir and not disk[rel] then
+					local under = rel .. "/"
+					for path in disk do
+						if string.sub(path, 1, #under) == under then
+							is_dir = true
+							break
+						end
+					end
+				end
+				if is_dir then
+					answers[c.id] = { kind = "workspace_dir", path = rel }
+				elseif disk[rel] then
+					answers[c.id] = { kind = "workspace_file", path = rel, line = tonumber(line), how = "literal" }
+				else
+					answers[c.id] = { kind = "missing" }
+				end
+			end
+		end
+		return settle(answers)
+	end
+end
+
+local outside: { [string]: string } = {
+	["/tmp/outside/notes.md"] = "# Outside\n\nA note kept elsewhere.\n",
+	["/tmp/outside/build.log"] = lines("build", 300),
+	["/tmp/outside/other.log"] = "other\n",
+}
+local function canonical(path: string): string
+	return (string.gsub(path, "^/tmp/", "/private/tmp/"))
+end
+local BYTES_OF: { [string]: string } = {
+	["/tmp/outside/fake.png"] = "binary",
+	["/tmp/outside/old.png"] = "unsupported",
+	["/tmp/outside/old.bin"] = "unsupported",
+	["/tmp/outside/vanished.png"] = "not_found",
+	["/tmp/outside/swapped.png"] = "not_a_file",
+	["/tmp/outside/mega.bin"] = "too_large",
+	["/tmp/outside/odd.png"] = "the device said something odd",
+	["/tmp/outside/changing.png"] = "changed",
+	["/tmp/outside/gone-cache.png"] = "picture",
+}
+local BIG: { [string]: string } = {
+	["/tmp/outside/nine.png"] = "picture",
+	["/tmp/outside/nine.bin"] = "binary",
+	["/tmp/outside/twenty.png"] = "too_large",
+	["/tmp/outside/huge.log"] = "too_large",
+}
+local PICTURES: { [string]: boolean } = {
+	["/tmp/outside/shot.png"] = true,
+	["/tmp/outside/nine.png"] = true,
+	["/tmp/outside/gone-cache.png"] = true,
+}
+local function kept_of(path: string): string
+	return if path == "/tmp/outside/gone-cache.png" then "assets/favicons/flint.png" else "assets/favicons/zgx.png"
+end
+local BINARY_BASE64 = "AFBLAwQNChoKw6kAAQ=="
+stub.read_bytes = function(target: api.Target, path: string, data: boolean?): any
+	note(`read_bytes:{target.device or "here"}:{path}:{if data then "data" else "image"}`)
+	if target.device == "off" then
+		return settle(nil, "offline")
+	end
+	local failed = BYTES_OF[path] or BIG[path]
+	if failed and failed ~= "binary" and failed ~= "picture" then
+		return settle(nil, failed)
+	end
+	local image = PICTURES[path] == true
+	local file: { [string]: any } = {
+		name = string.match(path, "[^/]+$"),
+		mime = if image then "image/png" else "application/octet-stream",
+		size = 14,
+		image = image,
+	}
+	if data then
+		file.base64 = BINARY_BASE64
+	elseif image then
+		file.src = kept_of(path)
+	end
+	return settle(file)
+end
+stub.read_cached = function(src: string): any
+	note(`read_cached:{src}`)
+	if src == "assets/favicons/flint.png" then
+		return settle(nil, "gone")
+	end
+	return settle({ base64 = BINARY_BASE64 })
+end
+stub.read_host = function(target: api.Target, path: string): any
+	note(`read_host:{target.device or "here"}:{path}`)
+	if target.device == "off" then
+		return settle(nil, "offline")
+	elseif path == "/tmp/outside/huge.log" or path == "~/huge.log" or BIG[path] then
+		return settle(nil, "too_large")
+	elseif path == "/etc/zeron/secret" then
+		return settle(nil, "blocked")
+	elseif path == "//share/x.txt" then
+		return settle(nil, "network_path")
+	end
+	local here = target.device == nil
+	local common = { checkout = nil, path = canonical(path), absolute = canonical(path), here = here, truncated = false }
+	local function file(extra: { [string]: any }): any
+		local f = table.clone(common)
+		for k, v in extra do
+			f[k] = v
+		end
+		return settle(f)
+	end
+	if path == "/tmp/outside/dir" then
+		return file({ readonly = "notRegularFile" })
+	elseif path == "/tmp/outside/mid.log" then
+		local mid = lines("mid", 5)
+		return file({ text = mid, hash = hash(mid), size = 2 * 1024 * 1024, encoding = "utf8", line_ending = "lf", readonly = "tooLarge" })
+	elseif path == "/tmp/outside/blob.bin" then
+		return file({ encoding = "binary", size = 4096 })
+	elseif path == "/tmp/outside/shot.png" then
+		return file({ encoding = "binary", size = 1, absolute = if here then "assets/favicons/zgx.png" else nil })
+	elseif BYTES_OF[path] ~= nil then
+		return file({ encoding = "binary", size = 14 })
+	end
+	local text = outside[path]
+	if not text then
+		return settle(nil, "not_found")
+	end
+	return file({ text = text, hash = hash(text), size = #text, encoding = "utf8", line_ending = "lf" })
+end
+ui.command {
+	id = "outside_gone",
+	title = "/tmp/outside/build.log removed",
+	run = function()
+		outside["/tmp/outside/build.log"] = nil
+	end,
+}
 stub.search = function(_target: api.Target, query: string): any
 	note(`search:{query}`)
 	local found: { { path: string, dir: boolean } } = {}
@@ -293,6 +465,23 @@ ui.command {
 		disk["docs/guide.md"] = "# Guide\n\n- [ ] Write it\n- [x] Plan it\n\n```\n- [ ] not a task\n```\n\n![shot](../shot.png)\n\nSee [the notes](../notes.md).\n"
 		disk["shot.png"] = "png"
 		tell({ { kind = "created", path = "docs/guide.md" }, { kind = "created", path = "shot.png" } })
+	end,
+}
+ui.command {
+	id = "disk_md_preview",
+	title = "A document linking source files",
+	run = function()
+		disk["docs/x.md"] = "# Title\n\nSee [the source](../src/a.rs:12), [the folder](../src/), [the notes](../notes.md#intro), "
+			.. "[deep](../src/deep/), [root](../), [outside](/tmp/outside/notes.md), [no such](../src/nope.rs) and [up](#tieu-de).\n\n## Tieu de\n\nAlso `src/a.rs`.\n"
+		disk["src/a.rs"] = lines("fn", 30)
+		tell({ { kind = "created", path = "docs/x.md" }, { kind = "created", path = "src/a.rs" } })
+	end,
+}
+ui.command {
+	id = "another_chat_pane",
+	title = "Another chat's pane on the folder",
+	run = function()
+		Workspace.get("here:/proj", { chat = "chat-2", root = "/proj" }, "proj")
 	end,
 }
 ui.command {

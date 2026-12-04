@@ -133,6 +133,7 @@ struct Slot {
     receive_credit: AtomicUsize,
 }
 struct Inner {
+    id: u64,
     slots: Mutex<HashMap<u32, Arc<Slot>>>,
     outgoing: mpsc::Sender<Frame>,
     ids: AtomicU32,
@@ -150,7 +151,9 @@ impl Mux {
     ) -> Self {
         let (outgoing, mut output) = mpsc::channel::<Frame>(64);
         let parity = if initiator { 1 } else { 0 };
+        static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let mux = Self(Arc::new(Inner {
+            id: NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             slots: Mutex::new(HashMap::new()),
             outgoing,
             ids: AtomicU32::new(if initiator { 1 } else { 2 }),
@@ -182,6 +185,9 @@ impl Mux {
         for (_, slot) in self.0.slots.lock().unwrap().drain() {
             slot.cancel.cancel();
         }
+    }
+    pub fn id(&self) -> u64 {
+        self.0.id
     }
     pub async fn closed(&self) {
         self.0.stop.cancelled().await;

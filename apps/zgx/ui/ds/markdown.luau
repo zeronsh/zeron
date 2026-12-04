@@ -8,16 +8,26 @@ local ToggleButton = require("@self/toggle_button")
 local Syntax = require("@self/syntax")
 local Motion = require("@self/motion")
 local Links = require("@ds/links")
+local MenuAt = require("@ds/menu_at")
 local Rail = require("@self/rail")
 local FileIcon = require("@self/file_icons")
 local Math = require("@self/math")
 local Mermaid = require("@self/mermaid")
 local MarkdownFind = require("@self/markdown_find")
+local ChatChipLook = require("@self/chat_chip_look")
 local AttachmentMentions = require("@self/attachment_mentions")
 local locale = require("@self/locale")
 local look = require("@self/look")
 
 export type LinkEntry = Links.Entry
+export type LinkMenu = Links.Menu
+export type Code = {
+	links: (texts: { string }) -> any,
+	epoch: (() -> string)?,
+	open: ((target: string, mods: Links.Mods?) -> ())?,
+	menu: ((target: string) -> Links.Menu?)?,
+}
+export type LinkChip = { file: boolean?, skill: string?, chat: { title: string?, unresolved: boolean? }? }
 export type Props = {
 	veil: boolean?,
 	veil_seed: boolean?,
@@ -27,9 +37,14 @@ export type Props = {
 	track: ((block: Ref) -> () -> ())?,
 	image: ((src: string) -> string?)?,
 	image_size: ((src: string) -> (number?, number?))?,
-	open: ((target: string) -> ())?,
-	link_menu: ((target: string) -> { Links.Entry }?)?,
-	link_chip: ((target: string) -> { file: boolean?, skill: string? }?)?,
+	open: ((target: string, mods: Links.Mods?, source: string?) -> ())?,
+	owner: (string | () -> string?)?,
+	link_menu: ((target: string) -> Links.Menu?)?,
+	link_chip: ((target: string, label: string?) -> LinkChip?)?,
+	code: Code?,
+	settled: (() -> boolean)?,
+	busy: (() -> string)?,
+	link_tip: ((target: string, label: string?) -> any)?,
 	attached: { [string]: { kind: string, icon: string? } }?,
 	task: ((k: number, done: boolean) -> ())?,
 	window: { key: string, view: Ref, offset: State<number>, live: (() -> boolean)?, at_end: State<boolean>?, row: Ref? }?,
@@ -271,14 +286,30 @@ local function veil_pieces(fading: { VeilChunk }, from: number, to: number, piec
 	end
 end
 
+type Codes = {
+	links: (texts: { string }) -> any,
+	epoch: (() -> string)?,
+	open: ((target: string, mods: Links.Mods?) -> ())?,
+	menu: ((target: string) -> Links.Menu?)?,
+	settled: (() -> boolean)?,
+	found: State<{ [string]: boolean }>,
+	asked: { [string]: boolean },
+	queue: { string },
+	queued: boolean,
+	epoch_seen: string,
+}
+
 type Ctx = {
 	veil: Veil?,
 	veil_seed: boolean?,
 	image: ((src: string) -> string?)?,
 	image_size: ((src: string) -> (number?, number?))?,
-	open: ((target: string) -> ())?,
-	link_menu: ((target: string) -> { Links.Entry }?)?,
-	link_chip: ((target: string) -> { file: boolean?, skill: string? }?)?,
+	open: ((target: string, mods: Links.Mods?, source: string?) -> ())?,
+	owner: (string | () -> string?)?,
+	link_menu: ((target: string) -> Links.Menu?)?,
+	link_chip: ((target: string, label: string?) -> LinkChip?)?,
+	codes: Codes?,
+	busy: (() -> string)?,
 	attached: { [string]: { kind: string, icon: string? } }?,
 	task: ((k: number, done: boolean) -> ())?,
 	tasks: { [any]: number },
@@ -373,7 +404,47 @@ local function size_of(ctx: Ctx?): (string, string)
 end
 
 local function opens(a: string): boolean
-	return string.match(a, "^https?://") ~= nil or string.match(a, "^mailto:") ~= nil
+	return Links.web(a)
+end
+
+local function owner_of(ctx: Ctx?): string?
+	local owner = if ctx then ctx.owner else nil
+	if type(owner) == "function" then
+		return (owner :: () -> string?)()
+	end
+	return owner :: string?
+end
+
+local CODE_PATH_EXT = {}
+for ext in string.gmatch(
+	"rs luau lua ts tsx js jsx mjs cjs mts cts json jsonc toml yaml yml md mdx txt py rb go java kt kts swift m mm c cc cpp cxx h hh hpp cs fs php sh bash zsh fish ps1 sql html htm css scss sass less vue svelte astro xml plist gradle proto graphql gql lock env ini cfg conf csv tsv ipynb dart ex exs erl hs ml scala clj zig nim sol tf hcl nix dockerfile makefile cmake bzl wgsl glsl hlsl metal svg png jpg jpeg gif webp pdf",
+	"%S+"
+) do
+	CODE_PATH_EXT[ext] = true
+end
+local function code_path(text: string): boolean
+	if #text < 3 or #text > 400 or string.find(text, "%s") or string.find(text, "://", 1, true) then
+		return false
+	end
+	local path = string.gsub(text, "#L%d+.*$", "")
+	path = string.gsub(path, ":%d+[%-:]?%d*$", "")
+	if not string.match(path, "^[%w%._%-/~@+]+$") or string.find(path, "//", 1, true) then
+		return false
+	end
+	local name = string.match(path, "([^/]+)$")
+	if not name then
+		return false
+	end
+	local ext = string.match(name, "^.+%.([%w]+)$")
+	if not ext or string.match(name, "^%.+$") then
+		return false
+	end
+	ext = string.lower(ext)
+	local folder = string.find(path, "/", 1, true) ~= nil
+	if folder then
+		return not string.match(ext, "^%d+$")
+	end
+	return CODE_PATH_EXT[ext] == true
 end
 
 local CHIP_PADDING = { 2, 7, 2 }
@@ -391,8 +462,12 @@ local function chip_icon(icon: { [string]: any }): { [string]: any }
 	return icon
 end
 
-local function mention_chip(span: { [any]: any }, target: string, name: string)
-	local chat = string.match(target, "^zeron%-chat:") ~= nil
+local function mention_chip(span: { [any]: any }, target: string, name: string, shown: LinkChip?)
+	local chat = string.match(target, "^zeron%-chat:") ~= nil or string.match(target, "^zeron://open/chat/") ~= nil
+	local about = if chat and shown then shown.chat else nil
+	if about and about.title then
+		name = about.title
+	end
 	local dir = string.sub(target, -1) == "/"
 	local file = string.match(string.match(target, "^[^#]*") or target, "([^/]+)/?$") or name
 	file = string.match(file, "^(.-):%d") or file
@@ -405,9 +480,13 @@ local function mention_chip(span: { [any]: any }, target: string, name: string)
 	span[1] = name
 	span.padding = chip_padding(span)
 	span.radius = CHIP_RADIUS
-	span.icon = if chat
-		then chip_icon { src = "assets/icons/ui/side-chat.svg", tint = "$zeron.chip.glyph" }
-		else chip_icon { src = `assets/icons/files/{set}/{FileIcon.of(if string.find(file, ".", 1, true) or dir then file else name, dir)}.svg` }
+	if chat then
+		local look = ChatChipLook(about)
+		span.color = look.color
+		span.icon = chip_icon { src = look.icon, tint = look.tint }
+		return
+	end
+	span.icon = chip_icon { src = `assets/icons/files/{set}/{FileIcon.of(if string.find(file, ".", 1, true) or dir then file else name, dir)}.svg` }
 end
 
 local ATTACHED = "%(attachment: ([^%)\n]+)%)"
@@ -504,20 +583,39 @@ local function trimmed(url: string): string
 		end
 	end
 end
+local CHAT_URL = "zeron://open/chat/[%w_%-]+[%w%-%._~:/%?#@!%$&'%*%+,;=%%]*"
+local function next_url(text: string, at: number): (number?, number?)
+	local s, e = string.find(text, URL, at)
+	local cs, ce = string.find(text, CHAT_URL, at)
+	if cs and (not s or cs < s) then
+		return cs, ce
+	end
+	return s, e
+end
+local function link_target(prev: MarkdownRun?, text: string, at: number): boolean
+	local tail = if prev and not prev.a and not prev.c and not prev.img and type(prev.x) == "string"
+		then string.sub(prev.x, -2)
+		else ""
+	return string.sub(tail .. string.sub(text, 1, at - 1), -2) == "]("
+end
 local function autolinked(list: { MarkdownRun }): { MarkdownRun }
 	local out: { MarkdownRun }? = nil
 	for i, r in list do
 		local pieces: { MarkdownRun }? = nil
-		if not r.a and not r.c and not r.img and type(r.x) == "string" and string.find(r.x, "https?://") then
+		if not r.a and not r.c and not r.img and type(r.x) == "string" and (string.find(r.x, "https?://") or string.find(r.x, "zeron://open/chat/", 1, true)) then
 			pieces = {}
 			local at, copied = 1, 1
 			while true do
-				local s, e = string.find(r.x, URL, at)
+				local s, e = next_url(r.x, at)
 				if not s then
 					break
 				end
 				local url = trimmed(string.sub(r.x, s, e :: number))
-				if #url > #"https://" then
+				if
+					#url > #"https://"
+					and (string.sub(url, 1, 8) ~= "zeron://" or #url > #"zeron://open/chat/")
+					and not link_target(list[i - 1], r.x, s)
+				then
 					if s > copied then
 						local before = table.clone(r)
 						before.x = string.sub(r.x, copied, s - 1)
@@ -557,6 +655,104 @@ end
 
 local PENDING_LINK = "zgx:pending-link"
 
+local CODE_LINKS: { [string]: boolean } = {
+	workspace_file = true,
+	workspace_dir = true,
+	outside_file = true,
+	remote_outside = true,
+	chat = true,
+	ambiguous = true,
+}
+
+local function codes_ready(codes: Codes): boolean
+	local settled = codes.settled
+	return settled == nil or settled()
+end
+
+local function codes_flush(codes: Codes)
+	codes.queued = false
+	local texts = codes.queue
+	codes.queue = {}
+	if #texts == 0 then
+		return
+	end
+	local ok, promise = pcall(codes.links, texts)
+	if not ok or promise == nil then
+		return
+	end
+	promise:after(function(answers: any)
+		local found = table.clone(codes.found:peek())
+		local changed = false
+		for _, text in texts do
+			local r = if type(answers) == "table" then answers[text] else nil
+			if r == nil then
+				codes.asked[text] = nil
+			else
+				local yes = CODE_LINKS[r.kind] == true
+				if found[text] ~= yes then
+					found[text] = yes
+					changed = true
+				end
+			end
+		end
+		if changed then
+			pcall(function()
+				codes.found:set(found)
+			end)
+		end
+	end, function()
+		for _, text in texts do
+			codes.asked[text] = nil
+		end
+	end)
+end
+
+local function codes_want(codes: Codes, texts: { string })
+	if not codes_ready(codes) then
+		return
+	end
+	local epoch = if codes.epoch then codes.epoch() else ""
+	if epoch ~= codes.epoch_seen then
+		codes.epoch_seen = epoch
+		table.clear(codes.asked)
+	end
+	for _, text in texts do
+		if not codes.asked[text] then
+			codes.asked[text] = true
+			table.insert(codes.queue, text)
+		end
+	end
+	if #codes.queue > 0 and not codes.queued then
+		codes.queued = true
+		ui.after(0, function()
+			codes_flush(codes)
+		end)
+	end
+end
+
+local function link_labels(list: { MarkdownRun }): { [number]: string }
+	local says: { [number]: string } = {}
+	local i = 1
+	while i <= #list do
+		local a = list[i].a
+		if a then
+			local j, words = i, {}
+			while j <= #list and list[j].a == a do
+				table.insert(words, list[j].x)
+				j += 1
+			end
+			local whole = table.concat(words)
+			for k = i, j - 1 do
+				says[k] = whole
+			end
+			i = j
+		else
+			i += 1
+		end
+	end
+	return says
+end
+
 local function runs_now(list: { MarkdownRun }, style: { [string]: any }?, ctx: Ctx?, veil_id: string?): Node
 	list = attached_runs(autolinked(list), ctx)
 	local size, line = size_of(ctx)
@@ -580,6 +776,9 @@ local function runs_now(list: { MarkdownRun }, style: { [string]: any }?, ctx: C
 		f.n += #marks
 	end
 	local pos = 0
+	local drawn: { [string]: boolean } = {}
+	local says = if ctx and ctx.link_chip then link_labels(list) else {}
+	local codes = if ctx then ctx.codes else nil
 	local veil = if ctx then ctx.veil else nil
 	local fading: { VeilChunk } = {}
 	if veil and veil_id then
@@ -638,8 +837,12 @@ local function runs_now(list: { MarkdownRun }, style: { [string]: any }?, ctx: C
 			table.insert(props, ui.span(rest))
 		end
 	end
-	for _, run in list do
+	for index, run in list do
 		local r = run
+		if run.a and run.x == run.a and string.match(run.a, "^zeron://open/chat/") then
+			r = table.clone(run)
+			r.x = locale.s("ds.markdown.chat_link")
+		end
 		if run.img then
 			r = table.clone(run)
 			r.x = if run.x ~= "" then run.x else (string.match(run.img, "([^/]+)$") or run.img)
@@ -662,9 +865,43 @@ local function runs_now(list: { MarkdownRun }, style: { [string]: any }?, ctx: C
 			span.padding = { 4, 1 }
 			span.radius = ui.raw(4.5, "Zeron's inline code corner")
 			span.text_size = inline
+			local open = if ctx then ctx.open else nil
+			local act = if codes then (codes.open or open) else open
+			local is_path = if codes then codes.found:peek()[r.x] == true else (open ~= nil and not r.a and code_path(r.x))
+			if act and not r.a and is_path then
+				local target = r.x
+				local asked = if codes and codes.menu then codes.menu elseif ctx then ctx.link_menu else nil
+				if codes then
+					span.underline = true
+					span.underline_style = "dotted"
+					span.underline_color = "$text.secondary"
+					span.underline_thickness = 1
+					span.hover = { underline = true, color = "$accent" }
+				else
+					span.underline = false
+					span.hover = { underline = true }
+				end
+				drawn[target] = true
+				span.underline_offset = 4
+				span.href = target
+				local source = if codes then nil else "code"
+				span.on_click = function(e: ClickEvent): boolean
+					(act :: any)(target, Links.mods(e), source)
+					return true
+				end
+				span.context_menu = Links.menu_for(target, function(): { Links.Entry }?
+					local own = if asked then asked(target) else nil
+					if own ~= nil and (Links.later(own) or #(own :: { Links.Entry }) > 0) then
+						return own
+					end
+					return Links.other(target, function()
+						(act :: any)(target, nil, source)
+					end)
+				end)
+			end
 		end
 		local pending = r.a == PENDING_LINK
-		local chip = if r.a and not pending and ctx and ctx.link_chip and not opens(r.a) then ctx.link_chip(r.a) else nil
+		local chip = if r.a and not pending and ctx and ctx.link_chip and not opens(r.a) then ctx.link_chip(r.a, says[index]) else nil
 		local named = (r :: any).attached
 		if named and ctx and ctx.attached and ctx.attached[named] then
 			attachment_chip(span, named, ctx.attached[named])
@@ -679,6 +916,16 @@ local function runs_now(list: { MarkdownRun }, style: { [string]: any }?, ctx: C
 			attachment_chip(span, r.x, { kind = "file", icon = "cursor" })
 		elseif chip and chip.skill then
 			invocation_chip(span, "$" .. chip.skill)
+		elseif r.a and not pending and Links.inert(r.a) then
+			span.underline = true
+			span.underline_style = "dotted"
+			span.underline_offset = 4
+			local target = r.a
+			if Links.can_copy then
+				span.context_menu = Links.menu_for(target, function(): { Links.Entry }?
+					return Links.other(target, nil)
+				end)
+			end
 		elseif r.a then
 			span.color = accented_ink(span.color)
 			span.underline = true
@@ -688,30 +935,34 @@ local function runs_now(list: { MarkdownRun }, style: { [string]: any }?, ctx: C
 				if
 					string.match(r.a, "^zeron%-file:")
 					or string.match(r.a, "^zeron%-chat:")
+					or string.match(r.a, "^zeron://open/chat/")
 					or (chip and chip.file)
 				then
-					mention_chip(span, r.a, r.x)
+					mention_chip(span, r.a, r.x, chip)
 				end
 				local target = r.a
 				local open = if ctx then ctx.open else nil
 				local asked = if ctx then ctx.link_menu else nil
 				if opens(target) then
 					span.href = target
-					span.on_click = function(): boolean
-						return Links.take(target)
+					span.on_click = function(e: ClickEvent): boolean
+						return Links.take(target, owner_of(ctx), Links.mods(e))
 					end
 				elseif open then
+					drawn[target] = true
 					span.href = target
-					span.on_click = function(): boolean
-						open(target)
+					span.on_click = function(e: ClickEvent): boolean
+						open(target, Links.mods(e))
 						return true
 					end
 				end
 				if opens(target) or open or asked then
 					span.context_menu = Links.menu_for(target, function(): { Links.Entry }?
 						local own = if asked then asked(target) else nil
-						if own ~= nil or opens(target) then
+						if own ~= nil then
 							return own
+						elseif opens(target) then
+							return Links.web_items(target, owner_of(ctx), says[index])
 						end
 						return Links.other(target, if open
 							then function()
@@ -729,6 +980,16 @@ local function runs_now(list: { MarkdownRun }, style: { [string]: any }?, ctx: C
 			emit(span, r.x)
 		end
 	end
+	local busy = if ctx then ctx.busy else nil
+	if busy and next(drawn) ~= nil then
+		local waiting = busy()
+		if waiting ~= "" and drawn[waiting] then
+			props.cursor = "progress"
+		end
+	end
+	if next(drawn) ~= nil then
+		props.on_pointer_move = MenuAt.track
+	end
 	return ui.rich(props)
 end
 
@@ -738,26 +999,65 @@ local TABLE_SHARE = 40
 
 local function runs(list: { MarkdownRun }, style: { [string]: any }?, ctx: Ctx?, veil_id: string?): Node
 	local asked = if ctx then ctx.link_chip else nil
-	if not asked then
+	local codes = if ctx then ctx.codes else nil
+	local busy = if ctx then ctx.busy else nil
+	if not asked and not codes and not busy then
 		return runs_now(list, style, ctx, veil_id)
 	end
-	local targets: { string } = {}
-	for _, r in list do
-		if r.a and r.a ~= PENDING_LINK and not opens(r.a) and not string.match(r.a, "^zeron%-") then
-			table.insert(targets, r.a)
+	local labels = if asked then link_labels(list) else {}
+	local targets: { { string } } = {}
+	local texts: { string } = {}
+	local seen: { [string]: boolean } = {}
+	local watch: { [string]: boolean } = {}
+	for i, r in list do
+		if asked and r.a and r.a ~= PENDING_LINK and not opens(r.a) and (not string.match(r.a, "^zeron%-") or string.match(r.a, "^zeron%-chat:")) then
+			table.insert(targets, { r.a, labels[i] })
+		end
+		if r.c and not r.a and not seen[r.x] then
+			seen[r.x] = true
+			table.insert(texts, r.x)
+		end
+		if busy and r.a and r.a ~= PENDING_LINK and not opens(r.a) then
+			watch[r.a] = true
 		end
 	end
-	if #targets == 0 then
+	if not codes then
+		texts = {}
+	elseif busy then
+		for _, text in texts do
+			watch[text] = true
+		end
+	end
+	if #targets == 0 and #texts == 0 and next(watch) == nil then
 		return runs_now(list, style, ctx, veil_id)
 	end
 	return ui.presence(function(): string
 		local says: { string } = {}
-		for _, target in targets do
-			local chip = asked(target)
-			table.insert(says, if chip == nil then "-" elseif chip.skill then `s:{chip.skill}` else "f")
+		for _, t in targets do
+			local chip = (asked :: any)(t[1], t[2])
+			table.insert(says, if chip == nil then "-" elseif chip.skill then `s:{chip.skill}` elseif chip.chat then `c:{chip.chat.title or ""}:{chip.chat.unresolved == true}` else "f")
+		end
+		if codes and #texts > 0 then
+			local found = codes.found:get()
+			local ready = codes_ready(codes)
+			local out = { if ready then "r" else "w", if codes.epoch then codes.epoch() else "" }
+			for _, text in texts do
+				local yes = found[text]
+				table.insert(out, if yes == nil then "-" elseif yes then "1" else "0")
+			end
+			table.insert(says, table.concat(out, ","))
+		end
+		if busy then
+			local waiting = busy()
+			if waiting ~= "" and watch[waiting] then
+				table.insert(says, "busy")
+			end
 		end
 		return table.concat(says, "|")
 	end, function(): Node
+		if codes and #texts > 0 then
+			codes_want(codes, texts)
+		end
 		return runs_now(list, style, ctx, veil_id)
 	end)
 end
@@ -1579,11 +1879,41 @@ local function own_list(): State<{ any }>
 	return list
 end
 
+local top_found = 0
+local function own_found(): State<{ [string]: boolean }>
+	local ok, made = pcall(function(): State<{ [string]: boolean }>
+		return ui.use_state({} :: { [string]: boolean })
+	end)
+	if ok then
+		return made
+	end
+	top_found += 1
+	local found = ui.state(`markdown_code_found_{top_found}`, {} :: { [string]: boolean })
+	found:set({})
+	return found
+end
+
 return function(props: Props): Node
 	local text = props.text
 	local opts: MarkdownOptions = { key = props.key, breaks = props.breaks }
-	local ctx: Ctx? = if props.image or props.open or props.link_menu or props.link_chip or props.attached or props.task or props.pictures or props.small
-		then { image = props.image, image_size = props.image_size, open = props.open, link_menu = props.link_menu, link_chip = props.link_chip, attached = props.attached, task = props.task, tasks = {}, pictures = props.pictures, group = props.group, small = props.small }
+	local codes: Codes? = nil
+	local code = props.code
+	if code and code.links then
+		codes = {
+			links = code.links,
+			epoch = code.epoch,
+			open = code.open,
+			menu = code.menu,
+			settled = props.settled,
+			found = own_found(),
+			asked = {},
+			queue = {},
+			queued = false,
+			epoch_seen = "",
+		}
+	end
+	local ctx: Ctx? = if props.image or props.open or props.owner or props.link_menu or props.link_chip or codes or props.busy or props.attached or props.task or props.pictures or props.small
+		then { image = props.image, image_size = props.image_size, open = props.open, owner = props.owner, link_menu = props.link_menu, link_chip = props.link_chip, codes = codes, busy = props.busy, attached = props.attached, task = props.task, tasks = {}, pictures = props.pictures, group = props.group, small = props.small }
 		else nil
 	if type(text) == "function" then
 		ctx = ctx or { tasks = {} }

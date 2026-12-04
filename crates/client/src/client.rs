@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
@@ -73,6 +73,15 @@ pub(crate) struct ClientInner {
     pub(crate) remote_terminals: zeron_term_link::remote::RemoteTerminals,
     pub(crate) terminals_wake: Arc<tokio::sync::Notify>,
     backgrounded_at: Mutex<Option<std::time::Instant>>,
+    pub(crate) preview_proxy_port: AtomicU16,
+    pub(crate) preview_network_failures: Arc<AtomicU64>,
+    pub(crate) preview_proxy_recheck: Arc<tokio::sync::Notify>,
+}
+
+impl ClientInner {
+    pub(crate) fn set_preview_proxy_port(&self, port: u16) {
+        self.preview_proxy_port.store(port, Ordering::Release);
+    }
 }
 
 impl Drop for ClientInner {
@@ -711,6 +720,9 @@ impl Client {
             remote_terminals: Default::default(),
             terminals_wake: Arc::new(tokio::sync::Notify::new()),
             backgrounded_at: Mutex::new(None),
+            preview_proxy_port: AtomicU16::new(0),
+            preview_network_failures: Arc::new(AtomicU64::new(0)),
+            preview_proxy_recheck: Arc::new(tokio::sync::Notify::new()),
             credentials: credentials.clone(),
             config,
         });
@@ -1746,6 +1758,7 @@ impl Client {
 
     pub fn on_foreground(&self) {
         self.inner.foreground.store(true, Ordering::Release);
+        self.inner.preview_proxy_recheck.notify_one();
         if !self.inner.is_demo() {
             zeron_sync::wake::set_resting(false);
         }

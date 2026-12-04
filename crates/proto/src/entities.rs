@@ -843,6 +843,68 @@ pub struct WarmWorkspaceSearchResult {
     pub state: WorkspaceSearchIndexState,
 }
 
+pub const MAX_GET_PATHS_METADATA: usize = 64;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GetPathsMetadataRequest {
+    pub paths: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HostPathKind {
+    File,
+    Directory,
+    Other,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostPathMetadata {
+    pub kind: HostPathKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mime: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GetPathsMetadataResult {
+    pub entries: Vec<Option<HostPathMetadata>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReadHostFileRequest {
+    pub path: String,
+}
+
+pub const HOST_FILE_BYTES_MAX: usize = crate::IMAGE_MAX_BYTES;
+pub const HOST_FILE_CHUNK_BYTES: usize = WORKSPACE_IMAGE_CHUNK_BYTES;
+const _: () = assert!(HOST_FILE_CHUNK_BYTES % 3 == 0);
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReadHostFileChunkRequest {
+    pub path: String,
+    #[serde(default)]
+    pub offset: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostFileChunk {
+    pub name: String,
+    pub mime_type: String,
+    pub data: String,
+    pub size: u64,
+    pub revision: String,
+    pub next_offset: u64,
+    pub done: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReadWorkspaceFileRequest {

@@ -15,9 +15,7 @@ local Dock = require("@app/screens/chat/dock")
 local CloudTray = require("@app/screens/chat/cloud_tray")
 local LinkNotice = require("@app/screens/chat/link_notice")
 local ReplyImages = require("@app/screens/chat/reply_images")
-local FileLinks = require("@app/screens/chat/file_links")
-local LinkChips = require("@app/screens/chat/link_chips")
-local LinkMenu = require("@app/screens/chat/link_menu")
+local LaneLinks = require("@app/screens/chat/links/lane")
 local boundary = require("@app/screens/shell/boundary")
 local Quote = require("@ds/quote")
 local Draft = require("@ds/draft_text")
@@ -965,6 +963,10 @@ M.Tab = ui.component(function(props: { tab: any }): Node
 		if s then
 			return { id = s.id, device = s.device, cwd = s.cwd, here = sessions.here:get() }
 		end
+		local ps = data.parent_session
+		if type(ps) == "table" and type(ps.id) == "string" then
+			return { id = ps.id, device = ps.device, cwd = ps.cwd, here = sessions.here:get() }
+		end
 		local parent = data.parent
 		local open = store.session:get()
 		if not parent or not open or open.id ~= parent or open.state == "missing" then
@@ -979,23 +981,19 @@ M.Tab = ui.component(function(props: { tab: any }): Node
 		local s = route.session:peek()
 		return if s then s.id else nil
 	end
-	local function open_link(target: string)
-		local other = string.match(target, "^zeron%-chat:([%w%-_]+)$")
-		if other then
-			route.open_session(other)
-			return
-		end
-		local s = view.session:peek()
-		local r = FileLinks.resolve(target, if s then s.cwd else nil)
-		local panel: any = boundary.load("@app/screens/panel")
-		local home = home_session()
-		if split and r and not r.outside then
-			route.open_session(chat)
-		end
-		if r and not r.outside and panel and panel.open_file and home then
-			(panel.open_file :: any)(home, r.path, route.project:peek(), { line = r.line, column = r.column, end_line = r.end_line })
-		end
-	end
+	local lane: LaneLinks.Lane = {
+		kind = tab.kind,
+		chat = chat,
+		parent = data.parent,
+		parent_session = data.parent_session,
+		split = split,
+		session = function(): any
+			return view.session:peek()
+		end,
+	}
+	local links = LaneLinks.view(lane, function(): { any }
+		return view.messages:peek()
+	end)
 	local draft = ui.state(`chat_lane_draft_{chat}`, "")
 	local quotes = ui.state(`chat_lane_quotes_{chat}`, {} :: { [string]: string })
 	local function quote(q: any)
@@ -1070,25 +1068,28 @@ M.Tab = ui.component(function(props: { tab: any }): Node
 		on_open_subagent = function(sub: any)
 			local home = home_session()
 			if home then
-				lanes.open_subagent(home, sub)
+				lanes.open_subagent(home, sub, (LaneLinks.owner(lane)))
 			end
 		end,
-		open_link = open_link,
+		open_link = links.open,
+		open_path = links.open_path,
+		path_menu = links.path_menu,
+		path_tip = links.path_tip,
+		link_owner = links.web_owner,
 		chat_of = Shared.chat_of,
 		open_sender = function(chat: string, title: string)
 			local home = home_session()
 			if chat == home then
-				open_link(`zeron-chat:{chat}`)
+				links.open(`zeron-chat:{chat}`)
 			elseif home then
 				lanes.open(home, { kind = "side_chat", id = chat, title = title })
 			end
 		end,
-		link_menu = LinkMenu(open_link, function(): any
-			return view.session:peek()
-		end),
-		link_chip = LinkChips(function(): any
-			return view.session:peek()
-		end),
+		link_menu = links.link_menu,
+		link_chip = links.link_chip,
+		link_code = links.code,
+		link_busy = links.busy,
+		link_reply = links.of_reply,
 		was_at_end = if split then anchor:peek() == nil else nil,
 	}
 	end
