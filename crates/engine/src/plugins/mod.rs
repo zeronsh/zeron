@@ -2251,6 +2251,7 @@ impl Plugins {
         let account = account.to_owned();
         let step_up = lock(&self.inner.step_up).clone().and_then(|f| f());
         let old_key = signing::load_key(&self.inner.data_dir).map(|k| k.public());
+        let mut revoked_during_reg = false;
         let result = keys::ensure_registered_checked(
             &self.inner.data_dir,
             directory,
@@ -2258,13 +2259,21 @@ impl Plugins {
             &account,
             step_up.as_deref(),
             Some(&self.inner.resign_io),
+            || {
+                self.record_key_revocation_epoch_live()?;
+                revoked_during_reg = true;
+                Ok(())
+            },
         )
         .await;
         // Always refresh the device revocation generation from disk (including
         // on Err, e.g. when attempt 1 observed RegisterError::Revoked, bumped
-        // the epoch, rotated the key, and attempt 2 then failed) so both
-        // revocation paths run the exact same outside-sandbox reset protocol.
-        let epoch_advanced = self.sync_revocation_epoch_from_disk();
+        // the epoch, rotated the key, and attempt 2 then failed) and combine
+        // with `revoked_during_reg` (since `record_key_revocation_epoch_live`
+        // already published the new live epoch before awaiting attempt 2) so
+        // both revocation paths run the exact same outside-sandbox reset protocol.
+        let synced_advance = self.sync_revocation_epoch_from_disk();
+        let epoch_advanced = revoked_during_reg || synced_advance;
         if epoch_advanced {
             if let Some(ref old_key) = old_key {
                 let cached = {
@@ -2300,9 +2309,6 @@ impl Plugins {
                     %error,
                     "plugins: couldn't durably record key revocation during registration; holding old key until retry"
                 );
-                self.inner
-                    .revocation_write_pending
-                    .store(true, Ordering::SeqCst);
                 let this = self.clone();
                 let _ = tokio::task::spawn_blocking(move || {
                     this.strip_in_memory_outside_sandbox();
@@ -2387,6 +2393,40 @@ impl Plugins {
         true
     }
 
+    /// Durably advance `<data_dir>/plugin-revocation-epoch` and publish the new
+    /// live revocation generation (or set the fail-closed pending flag on write
+    /// failure) under `snapshot` while serialized by `revocation_epoch_io`.
+    /// Callers serializing against `auto_resign` and key rotation/deletion must
+    /// already hold `self.inner.resign_io` (`resign_io -> revocation_epoch_io -> snapshot`).
+    fn record_key_revocation_epoch_live(&self) -> Result<u64, String> {
+        let _epoch_io = lock(&self.inner.revocation_epoch_io);
+        match record_key_revocation_epoch(&self.inner.data_dir) {
+            Ok(epoch) => {
+                // Synchronize the in-memory epoch advance with `snapshot`
+                // publication so an in-flight scan built under an earlier
+                // epoch can never publish stale grants after revocation.
+                let _snap = lock(&self.inner.snapshot);
+                self.inner
+                    .revocation_epoch
+                    .fetch_max(epoch, Ordering::SeqCst);
+                self.inner
+                    .revocation_epoch_unreadable
+                    .store(false, Ordering::SeqCst);
+                self.inner
+                    .revocation_write_pending
+                    .store(false, Ordering::SeqCst);
+                Ok(epoch)
+            }
+            Err(error) => {
+                let _snap = lock(&self.inner.snapshot);
+                self.inner
+                    .revocation_write_pending
+                    .store(true, Ordering::SeqCst);
+                Err(error)
+            }
+        }
+    }
+
     async fn own_key_revoked(&self, key: &str) -> bool {
         tracing::warn!("plugins: this device's signing key was revoked elsewhere; making a new one");
         // What runs outside their sandbox was allowed your own plugins as
@@ -2399,34 +2439,7 @@ impl Plugins {
         // `auto_resign` signer (dropped strictly before any `.await`).
         let epoch_record_result = {
             let _resign_guard = lock(&self.inner.resign_io);
-            let record_res = {
-                let _epoch_io = lock(&self.inner.revocation_epoch_io);
-                match record_key_revocation_epoch(&self.inner.data_dir) {
-                    Ok(epoch) => {
-                        // Synchronize the in-memory epoch advance with `snapshot`
-                        // publication so an in-flight scan built under an earlier
-                        // epoch can never publish stale grants after revocation.
-                        let _snap = lock(&self.inner.snapshot);
-                        self.inner
-                            .revocation_epoch
-                            .fetch_max(epoch, Ordering::SeqCst);
-                        self.inner
-                            .revocation_epoch_unreadable
-                            .store(false, Ordering::SeqCst);
-                        self.inner
-                            .revocation_write_pending
-                            .store(false, Ordering::SeqCst);
-                        Ok(())
-                    }
-                    Err(error) => {
-                        let _snap = lock(&self.inner.snapshot);
-                        self.inner
-                            .revocation_write_pending
-                            .store(true, Ordering::SeqCst);
-                        Err(error)
-                    }
-                }
-            };
+            let record_res = self.record_key_revocation_epoch_live();
             if record_res.is_ok() {
                 // Revoked already and revocation generation is now durable:
                 // nothing to revoke on the edge, just never sign with the

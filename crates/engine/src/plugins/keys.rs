@@ -443,19 +443,31 @@ pub async fn ensure_registered(
     account: &str,
     step_up: Option<&str>,
 ) -> Result<bool, String> {
-    ensure_registered_checked(data_dir, directory, device_id, account, step_up, None)
-        .await
-        .map_err(RegisterAttemptError::into_string)
+    ensure_registered_checked(
+        data_dir,
+        directory,
+        device_id,
+        account,
+        step_up,
+        None,
+        || super::record_key_revocation_epoch(data_dir).map(|_| ()),
+    )
+    .await
+    .map_err(RegisterAttemptError::into_string)
 }
 
-pub(super) async fn ensure_registered_checked(
+pub(super) async fn ensure_registered_checked<F>(
     data_dir: &Path,
     directory: &dyn KeyDirectory,
     device_id: &str,
     account: &str,
     step_up: Option<&str>,
     rotate_lock: Option<&std::sync::Mutex<()>>,
-) -> Result<bool, RegisterAttemptError> {
+    mut record_revocation: F,
+) -> Result<bool, RegisterAttemptError>
+where
+    F: FnMut() -> Result<(), String> + Send,
+{
     let mut key =
         super::signing::load_or_create_key(data_dir).map_err(RegisterAttemptError::Other)?;
     let registration = Registration::load(data_dir);
@@ -490,7 +502,7 @@ pub(super) async fn ensure_registered_checked(
                 let _rotate_guard =
                     rotate_lock.map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
                 if error == RegisterError::Revoked {
-                    super::record_key_revocation_epoch(data_dir)
+                    record_revocation()
                         .map_err(RegisterAttemptError::RevocationRecordFailed)?;
                 }
                 key = super::signing::rotate_key(data_dir).map_err(RegisterAttemptError::Other)?;

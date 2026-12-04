@@ -12,9 +12,11 @@
 //!
 //! Each failure is told once (`Failures::fail` answers whether it's new).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
+use sha2::Digest as _;
 use zgx_script::Plugin;
 
 /// Normalize a path string for exact entry-path comparison across macOS
@@ -199,14 +201,22 @@ pub struct MissingSnapshots {
     pending: HashMap<String, PendingRescan>,
     /// Pairs whose in-flight `ListPlugins` rescan was superseded by an engine
     /// reconnect (`connect()`) or an unready root, waiting for the active
-    /// connection's ready root to either confirm the file is back on disk or
-    /// reissue a fresh rescan.
+    /// connection's ready root to reissue a fresh `ListPlugins` rescan.
     reconnect_reissue: HashMap<String, PathBuf>,
     verified_reload: HashMap<String, (PathBuf, u64)>,
     exhausted: HashSet<(String, PathBuf)>,
 }
 
 impl MissingSnapshots {
+    /// Whether `(id, entry)` is currently awaiting an authoritative engine
+    /// rescan or desktop byte verification and MUST be withheld from `want`,
+    /// network grants, and `ScriptHost` loading until verified.
+    pub fn is_withheld(&self, id: &str, entry: &Path) -> bool {
+        self.pending.get(id).is_some_and(|p| p.entry == entry)
+            || self.reconnect_reissue.get(id).is_some_and(|e| e == entry)
+            || self.verified_reload.get(id).is_some_and(|(e, _)| e == entry)
+    }
+
     fn mint_token(&mut self) -> u64 {
         self.next_token = self.next_token.wrapping_add(1);
         if self.next_token == 0 {
@@ -321,11 +331,10 @@ impl MissingSnapshots {
     }
 
     /// Drain any `reconnect_reissue` pairs whose plugin is in `ready_want`
-    /// (i.e. its root has reported ready on the new connection, and it was not
-    /// already restored on disk by `take_verified_reload`) and re-register them
-    /// as `pending` with fresh unique tokens for a rescan on the active
-    /// connection. Pairs whose root is still unready stay queued in
-    /// `reconnect_reissue` until that root becomes ready.
+    /// (i.e. its root has reported ready on the active connection) and
+    /// re-register them as `pending` with fresh unique tokens for a fresh
+    /// engine `ListPlugins` rescan. Pairs whose root is still unready stay
+    /// queued in `reconnect_reissue` (and withheld) until that root reports ready.
     pub fn take_reconnect_reissues(&mut self, ready_want: &[Plugin]) -> Vec<RescanRequest> {
         let mut reissue = Vec::new();
         let ready_ids: Vec<(String, PathBuf)> = self
@@ -379,37 +388,26 @@ impl MissingSnapshots {
         }
     }
 
-    /// Clear any verified restorations that are now back on disk and return
-    /// whether at least one wanted plugin needs a forced reload even if
-    /// `loaded == want`. Never consumes `pending` rescans before `ListPlugins`
-    /// has answered, and only consumes `reconnect_reissue` entries once their
-    /// root has reported ready (`ready_ids`).
-    pub fn take_verified_reload(&mut self, want: &[Plugin], ready_ids: &HashSet<&str>) -> bool {
-        self.take_verified_reload_with(want, ready_ids, |path| path.is_file())
-    }
-
-    pub(crate) fn take_verified_reload_with(
+    /// Clear any `verified_reload` entries whose restored snapshot passes
+    /// `verify(plugin)` (handle-anchored per-file SHA-256 verification against
+    /// the engine's approved content hash) and return whether at least one
+    /// wanted plugin needs a forced reload even if `loaded == want`.
+    ///
+    /// Never consumes `pending` or `reconnect_reissue` entries: deferred
+    /// entries MUST stay withheld until a fresh engine `ListPlugins` rescan
+    /// succeeds (`rescan_succeeded`) and desktop byte verification passes here.
+    pub fn take_verified_reload_with(
         &mut self,
         want: &[Plugin],
-        ready_ids: &HashSet<&str>,
-        exists: impl Fn(&Path) -> bool,
+        verify: impl Fn(&Plugin) -> bool,
     ) -> bool {
         let mut restored = false;
         for plugin in want {
             if let Some((missing_entry, _)) = self.verified_reload.get(&plugin.name)
                 && missing_entry == &plugin.entry
-                && exists(&plugin.entry)
+                && verify(plugin)
             {
                 self.verified_reload.remove(&plugin.name);
-                restored = true;
-            } else if let Some(missing_entry) = self.reconnect_reissue.get(&plugin.name)
-                && missing_entry == &plugin.entry
-                && ready_ids.contains(plugin.name.as_str())
-                && exists(&plugin.entry)
-            {
-                self.reconnect_reissue.remove(&plugin.name);
-                self.exhausted
-                    .insert((plugin.name.clone(), plugin.entry.clone()));
                 restored = true;
             }
         }
@@ -461,6 +459,801 @@ impl MissingSnapshots {
         }
         unresolved
     }
+}
+
+const LOADED_DIR: &str = ".loaded";
+const MANIFEST_FILE: &str = "zeron-plugin.json";
+const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
+const MAX_SNAPSHOT_FILES: usize = 2_000;
+const MAX_SNAPSHOT_BYTES: u64 = 50 * 1024 * 1024;
+const MAX_SNAPSHOT_DEPTH: usize = 32;
+const MAX_SNAPSHOT_ENTRIES: usize = MAX_SNAPSHOT_FILES * 2 + 16;
+
+#[derive(Default)]
+struct WalkedSnapshot {
+    manifest: Option<Vec<u8>>,
+    files: BTreeMap<String, String>,
+    entries_seen: usize,
+    total_bytes: u64,
+}
+
+fn validate_component(name: &str, what: &str) -> Result<(), String> {
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains('\0')
+    {
+        return Err(format!("invalid {what}"));
+    }
+    Ok(())
+}
+
+fn validate_rel_entry(rel: &str) -> Result<(), String> {
+    if rel.is_empty() || rel.starts_with('/') || rel.contains('\\') || rel.contains('\0') {
+        return Err("invalid snapshot entry path".into());
+    }
+    for part in rel.split('/') {
+        if part.is_empty() || part == "." || part == ".." || part.starts_with('.') {
+            return Err("invalid snapshot entry path".into());
+        }
+    }
+    Ok(())
+}
+
+fn validate_sha256_hex(hash: &str) -> Result<(), String> {
+    if hash.len() != 64
+        || !hash
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Err("invalid approved snapshot hash".into());
+    }
+    Ok(())
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    bytes
+        .iter()
+        .fold(String::with_capacity(bytes.len() * 2), |mut s, b| {
+            let _ = write!(s, "{b:02x}");
+            s
+        })
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    hex_lower(&sha2::Sha256::digest(bytes))
+}
+
+fn write_canonical_json(value: &serde_json::Value, out: &mut Vec<u8>) {
+    match value {
+        serde_json::Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+            out.push(b'{');
+            for (i, key) in keys.into_iter().enumerate() {
+                if i > 0 {
+                    out.push(b',');
+                }
+                out.extend(serde_json::to_vec(key).unwrap_or_default());
+                out.push(b':');
+                write_canonical_json(&map[key], out);
+            }
+            out.push(b'}');
+        }
+        serde_json::Value::Array(items) => {
+            out.push(b'[');
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push(b',');
+                }
+                write_canonical_json(item, out);
+            }
+            out.push(b']');
+        }
+        scalar => out.extend(serde_json::to_vec(scalar).unwrap_or_default()),
+    }
+}
+
+fn canonical_json(value: &serde_json::Value) -> Vec<u8> {
+    let mut out = Vec::new();
+    write_canonical_json(value, &mut out);
+    out
+}
+
+fn content_hash_from_manifest(
+    manifest_bytes: &[u8],
+    files: &BTreeMap<String, String>,
+) -> Result<String, String> {
+    let mut raw: serde_json::Value =
+        serde_json::from_slice(manifest_bytes).map_err(|_| "snapshot manifest is not valid JSON")?;
+    let Some(obj) = raw.as_object_mut() else {
+        return Err("snapshot manifest is not a JSON object".into());
+    };
+    obj.remove("signature");
+    let files_val = serde_json::Value::Object(
+        files
+            .iter()
+            .map(|(k, v)| (k.clone(), serde_json::Value::String(v.clone())))
+            .collect(),
+    );
+    let mut payload = canonical_json(&raw);
+    payload.push(b'\n');
+    payload.extend(canonical_json(&files_val));
+    Ok(sha256_hex(&payload))
+}
+
+fn read_bounded(file: &mut std::fs::File, max_bytes: usize) -> Result<Vec<u8>, String> {
+    let mut buf = Vec::new();
+    let mut limited = file.take((max_bytes as u64).saturating_add(1));
+    limited
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("couldn't read snapshot file: {e}"))?;
+    if buf.len() > max_bytes {
+        return Err("snapshot manifest exceeds size limit".into());
+    }
+    Ok(buf)
+}
+
+fn hash_file_bounded(file: &mut std::fs::File, total_bytes: &mut u64) -> Result<String, String> {
+    let mut hasher = sha2::Sha256::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        let n = file
+            .read(&mut buf)
+            .map_err(|e| format!("couldn't read snapshot file: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        *total_bytes = total_bytes.saturating_add(n as u64);
+        if *total_bytes > MAX_SNAPSHOT_BYTES {
+            return Err("snapshot exceeds size limit".into());
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex_lower(&hasher.finalize()))
+}
+
+#[cfg(unix)]
+mod unix_verify {
+    use std::ffi::{CStr, CString, OsStr};
+    use std::io;
+    use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, FromRawFd as _, OwnedFd};
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::path::Path;
+
+    use super::{
+        LOADED_DIR, MANIFEST_FILE, MAX_MANIFEST_BYTES, MAX_SNAPSHOT_DEPTH, MAX_SNAPSHOT_ENTRIES,
+        MAX_SNAPSHOT_FILES, WalkedSnapshot, hash_file_bounded, read_bounded,
+    };
+
+    struct DirGuard(*mut libc::DIR);
+    impl Drop for DirGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` was opened by `fdopendir` and has not been closed yet.
+                unsafe {
+                    libc::closedir(self.0);
+                }
+            }
+        }
+    }
+
+    fn clear_errno() {
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "tvos",
+            target_os = "watchos",
+            target_os = "visionos",
+            target_os = "freebsd"
+        ))]
+        // SAFETY: returns this thread's `errno` location.
+        unsafe {
+            *libc::__error() = 0;
+        }
+        #[cfg(any(target_os = "netbsd", target_os = "openbsd", target_os = "android"))]
+        // SAFETY: returns this thread's `errno` location.
+        unsafe {
+            *libc::__errno() = 0;
+        }
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "dragonfly",
+            target_os = "emscripten",
+            target_os = "hurd",
+            target_os = "redox"
+        ))]
+        // SAFETY: returns this thread's `errno` location.
+        unsafe {
+            *libc::__errno_location() = 0;
+        }
+    }
+
+    fn cstr_path(path: &Path) -> io::Result<CString> {
+        CString::new(path.as_os_str().as_bytes())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains interior NUL"))
+    }
+
+    fn cstr_name(name: &OsStr) -> io::Result<CString> {
+        CString::new(name.as_bytes())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "name contains interior NUL"))
+    }
+
+    fn open_dir_nofollow(path: &Path) -> io::Result<OwnedFd> {
+        let c = cstr_path(path)?;
+        let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        // SAFETY: `c` is NUL-terminated.
+        let fd = unsafe { libc::open(c.as_ptr(), flags) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `fd` is a newly opened owned descriptor.
+        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    }
+
+    fn openat_dir_nofollow(dir_fd: BorrowedFd<'_>, name: &CStr) -> io::Result<OwnedFd> {
+        let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        // SAFETY: `dir_fd` is valid and `name` is NUL-terminated.
+        let fd = unsafe { libc::openat(dir_fd.as_raw_fd(), name.as_ptr(), flags) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `fd` is a newly opened owned descriptor.
+        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    }
+
+    fn lstat_at(dir_fd: BorrowedFd<'_>, name: &CStr) -> io::Result<libc::stat> {
+        let mut st = std::mem::MaybeUninit::<libc::stat>::zeroed();
+        // SAFETY: `dir_fd` is valid, `name` is NUL-terminated, `st` is writable.
+        if unsafe {
+            libc::fstatat(
+                dir_fd.as_raw_fd(),
+                name.as_ptr(),
+                st.as_mut_ptr(),
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        } != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `fstatat` initialized `st` on success.
+        Ok(unsafe { st.assume_init() })
+    }
+
+    fn openat_regular_file_nofollow(dir_fd: BorrowedFd<'_>, name: &CStr) -> io::Result<std::fs::File> {
+        let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK;
+        // SAFETY: `dir_fd` is valid and `name` is NUL-terminated.
+        let fd = unsafe { libc::openat(dir_fd.as_raw_fd(), name.as_ptr(), flags) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `fd` is a newly opened owned descriptor.
+        let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+        let mut st = std::mem::MaybeUninit::<libc::stat>::zeroed();
+        // SAFETY: `owned` is valid and `st` is writable.
+        if unsafe { libc::fstat(owned.as_raw_fd(), st.as_mut_ptr()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `fstat` initialized `st` on success.
+        let st = unsafe { st.assume_init() };
+        if (st.st_mode as u32 & libc::S_IFMT as u32) != libc::S_IFREG as u32 {
+            return Err(io::Error::other("not a regular file"));
+        }
+        // SAFETY: clear `O_NONBLOCK` now that `owned` is verified to be a regular file.
+        unsafe {
+            let cur = libc::fcntl(owned.as_raw_fd(), libc::F_GETFL);
+            if cur >= 0 {
+                let _ = libc::fcntl(owned.as_raw_fd(), libc::F_SETFL, cur & !libc::O_NONBLOCK);
+            }
+        }
+        Ok(std::fs::File::from(owned))
+    }
+
+    fn for_each_dir_entry_fd(
+        dir_fd: BorrowedFd<'_>,
+        mut visit: impl FnMut(&CStr) -> Result<(), String>,
+    ) -> Result<(), String> {
+        // SAFETY: dup `dir_fd` so `fdopendir`/`closedir` owns its own handle.
+        let dup = unsafe { libc::fcntl(dir_fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
+        if dup < 0 {
+            return Err(io::Error::last_os_error().to_string());
+        }
+        // SAFETY: rewind the duplicated directory stream before reading.
+        unsafe { libc::lseek(dup, 0, libc::SEEK_SET) };
+        // SAFETY: `dup` is a valid directory descriptor; on error we close it.
+        let dirp = unsafe { libc::fdopendir(dup) };
+        if dirp.is_null() {
+            let err = io::Error::last_os_error();
+            unsafe { libc::close(dup) };
+            return Err(err.to_string());
+        }
+        let _guard = DirGuard(dirp);
+        loop {
+            clear_errno();
+            // SAFETY: `dirp` is a valid open `DIR*` kept alive by `_guard`.
+            let ent = unsafe { libc::readdir(dirp) };
+            if ent.is_null() {
+                let err = io::Error::last_os_error();
+                if err.raw_os_error().is_some_and(|code| code != 0) {
+                    return Err(err.to_string());
+                }
+                break;
+            }
+            // SAFETY: `d_name` is a NUL-terminated C string within `dirent`.
+            let name = unsafe { CStr::from_ptr((*ent).d_name.as_ptr()) };
+            if name.to_bytes() != b"." && name.to_bytes() != b".." {
+                visit(name)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn walk_fd(
+        dir_fd: BorrowedFd<'_>,
+        prefix: &str,
+        depth: usize,
+        out: &mut WalkedSnapshot,
+    ) -> Result<(), String> {
+        if depth > MAX_SNAPSHOT_DEPTH {
+            return Err("snapshot directory depth exceeds limit".into());
+        }
+        for_each_dir_entry_fd(dir_fd, |cname| {
+            out.entries_seen = out.entries_seen.saturating_add(1);
+            if out.entries_seen > MAX_SNAPSHOT_ENTRIES {
+                return Err("snapshot has too many entries".into());
+            }
+            let name = cname
+                .to_str()
+                .map_err(|_| "snapshot contains non-UTF-8 name".to_string())?;
+            let rel = if prefix.is_empty() {
+                name.to_owned()
+            } else {
+                format!("{prefix}/{name}")
+            };
+            if name.starts_with('.') {
+                return Err(format!("{rel} is not allowed in snapshot"));
+            }
+            let st = lstat_at(dir_fd, cname).map_err(|e| e.to_string())?;
+            let kind = st.st_mode as u32 & libc::S_IFMT as u32;
+            if kind == libc::S_IFLNK as u32 {
+                return Err(format!("{rel} is a symlink"));
+            }
+            if kind == libc::S_IFDIR as u32 {
+                if depth >= MAX_SNAPSHOT_DEPTH {
+                    return Err("snapshot directory depth exceeds limit".into());
+                }
+                let sub = openat_dir_nofollow(dir_fd, cname).map_err(|e| e.to_string())?;
+                walk_fd(sub.as_fd(), &rel, depth + 1, out)?;
+            } else if kind == libc::S_IFREG as u32 {
+                let mut file =
+                    openat_regular_file_nofollow(dir_fd, cname).map_err(|e| e.to_string())?;
+                if rel == MANIFEST_FILE {
+                    out.manifest = Some(read_bounded(&mut file, MAX_MANIFEST_BYTES)?);
+                } else {
+                    if out.files.len() >= MAX_SNAPSHOT_FILES {
+                        return Err("snapshot has too many files".into());
+                    }
+                    let digest = hash_file_bounded(&mut file, &mut out.total_bytes)?;
+                    out.files.insert(rel, digest);
+                }
+            } else {
+                return Err(format!("{rel} is not a regular file"));
+            }
+            Ok(())
+        })
+    }
+
+    pub(super) fn walk_snapshot_under(
+        plugins_dir: &Path,
+        id: &str,
+        hash_dir: &str,
+    ) -> Result<WalkedSnapshot, String> {
+        let loaded_cstr = cstr_name(OsStr::new(LOADED_DIR)).map_err(|e| e.to_string())?;
+        let id_cstr = cstr_name(OsStr::new(id)).map_err(|e| e.to_string())?;
+        let hash_cstr = cstr_name(OsStr::new(hash_dir)).map_err(|e| e.to_string())?;
+        let plugins_fd = open_dir_nofollow(plugins_dir).map_err(|e| e.to_string())?;
+        let loaded_fd =
+            openat_dir_nofollow(plugins_fd.as_fd(), &loaded_cstr).map_err(|e| e.to_string())?;
+        let id_fd =
+            openat_dir_nofollow(loaded_fd.as_fd(), &id_cstr).map_err(|e| e.to_string())?;
+        let snap_fd =
+            openat_dir_nofollow(id_fd.as_fd(), &hash_cstr).map_err(|e| e.to_string())?;
+        let mut walked = WalkedSnapshot::default();
+        walk_fd(snap_fd.as_fd(), "", 0, &mut walked)?;
+        Ok(walked)
+    }
+}
+
+#[cfg(windows)]
+mod win_verify {
+    use std::ffi::OsStr;
+    use std::io;
+    use std::os::windows::ffi::OsStrExt as _;
+    use std::os::windows::io::{
+        AsHandle as _, AsRawHandle as _, BorrowedHandle, FromRawHandle as _, OwnedHandle,
+    };
+    use std::path::Path;
+    use std::ptr;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    use windows_sys::Win32::Foundation::{ERROR_NO_MORE_FILES, HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_ATTRIBUTE_DIRECTORY,
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_ID_BOTH_DIR_INFO, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_READ_DATA,
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileIdBothDirectoryInfo,
+        FileIdBothDirectoryRestartInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
+        OPEN_EXISTING, SYNCHRONIZE,
+    };
+
+    use super::{
+        LOADED_DIR, MANIFEST_FILE, MAX_MANIFEST_BYTES, MAX_SNAPSHOT_DEPTH, MAX_SNAPSHOT_ENTRIES,
+        MAX_SNAPSHOT_FILES, WalkedSnapshot, hash_file_bounded, read_bounded,
+    };
+
+    const OBJ_DONT_REPARSE: u32 = 0x0000_1000;
+    const FILE_DIRECTORY_FILE: u32 = 0x0000_0001;
+    const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x0000_0020;
+    const FILE_NON_DIRECTORY_FILE: u32 = 0x0000_0040;
+    const FILE_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const STATUS_INVALID_PARAMETER: i32 = 0xC000_000Du32 as i32;
+
+    #[repr(C)]
+    struct UnicodeString {
+        length: u16,
+        maximum_length: u16,
+        buffer: *mut u16,
+    }
+
+    #[repr(C)]
+    struct ObjectAttributes {
+        length: u32,
+        root_directory: HANDLE,
+        object_name: *const UnicodeString,
+        attributes: u32,
+        security_descriptor: *mut core::ffi::c_void,
+        security_quality_of_service: *mut core::ffi::c_void,
+    }
+
+    #[repr(C)]
+    struct IoStatusBlock {
+        status: i32,
+        information: usize,
+    }
+
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn NtOpenFile(
+            file_handle: *mut HANDLE,
+            desired_access: u32,
+            object_attributes: *const ObjectAttributes,
+            io_status_block: *mut IoStatusBlock,
+            share_access: u32,
+            open_options: u32,
+        ) -> i32;
+        fn RtlNtStatusToDosError(status: i32) -> u32;
+    }
+
+    fn encode_name(name: &OsStr) -> Vec<u16> {
+        name.encode_wide().collect()
+    }
+
+    fn attrs_is_real_dir(attrs: u32) -> bool {
+        (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0 && (attrs & FILE_ATTRIBUTE_REPARSE_POINT) == 0
+    }
+
+    fn attrs_is_real_file(attrs: u32) -> bool {
+        (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0 && (attrs & FILE_ATTRIBUTE_REPARSE_POINT) == 0
+    }
+
+    fn handle_attrs(handle: BorrowedHandle<'_>) -> io::Result<u32> {
+        let mut info = std::mem::MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::zeroed();
+        // SAFETY: `handle` is valid and `info` is writable.
+        if unsafe { GetFileInformationByHandle(handle.as_raw_handle(), info.as_mut_ptr()) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: initialized by `GetFileInformationByHandle` on success.
+        Ok(unsafe { info.assume_init() }.dwFileAttributes)
+    }
+
+    fn open_dir_nofollow(path: &Path) -> io::Result<OwnedHandle> {
+        let wide: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+        let flags = FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT;
+        // SAFETY: `wide` is NUL-terminated UTF-16.
+        let raw = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                share,
+                ptr::null(),
+                OPEN_EXISTING,
+                flags,
+                ptr::null_mut(),
+            )
+        };
+        if raw == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `raw` is a newly created valid handle.
+        let handle = unsafe { OwnedHandle::from_raw_handle(raw) };
+        if !attrs_is_real_dir(handle_attrs(handle.as_handle())?) {
+            return Err(io::Error::other("not a real directory"));
+        }
+        Ok(handle)
+    }
+
+    fn open_child_nofollow(
+        parent: BorrowedHandle<'_>,
+        name: &[u16],
+        access: u32,
+        options: u32,
+    ) -> io::Result<OwnedHandle> {
+        static ATTRS: AtomicU32 = AtomicU32::new(OBJ_DONT_REPARSE);
+        if name.is_empty()
+            || name == [b'.' as u16]
+            || name == [b'.' as u16, b'.' as u16]
+            || name
+                .iter()
+                .any(|&c| c == 0 || c == b'\\' as u16 || c == b'/' as u16)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid child name",
+            ));
+        }
+        let byte_len = name
+            .len()
+            .checked_mul(2)
+            .and_then(|n| u16::try_from(n).ok())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "name too long"))?;
+        let uname = UnicodeString {
+            length: byte_len,
+            maximum_length: byte_len,
+            buffer: name.as_ptr() as *mut u16,
+        };
+        let share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+        let open_options = FILE_OPEN_REPARSE_POINT | options;
+        let try_open = |attrs: u32| -> Result<OwnedHandle, i32> {
+            let obj = ObjectAttributes {
+                length: std::mem::size_of::<ObjectAttributes>() as u32,
+                root_directory: parent.as_raw_handle(),
+                object_name: &uname,
+                attributes: attrs,
+                security_descriptor: ptr::null_mut(),
+                security_quality_of_service: ptr::null_mut(),
+            };
+            let mut raw: HANDLE = ptr::null_mut();
+            let mut iosb = IoStatusBlock {
+                status: 0,
+                information: 0,
+            };
+            // SAFETY: `obj` and `uname` live across the synchronous `NtOpenFile` call.
+            let status =
+                unsafe { NtOpenFile(&mut raw, access, &obj, &mut iosb, share, open_options) };
+            if status >= 0 {
+                // SAFETY: `raw` is a newly opened kernel handle on NT_SUCCESS.
+                Ok(unsafe { OwnedHandle::from_raw_handle(raw) })
+            } else {
+                Err(status)
+            }
+        };
+        let cur = ATTRS.load(Ordering::Relaxed);
+        let res = match try_open(cur) {
+            Err(STATUS_INVALID_PARAMETER) if cur == OBJ_DONT_REPARSE => {
+                ATTRS.store(0, Ordering::Relaxed);
+                try_open(0)
+            }
+            other => other,
+        };
+        res.map_err(|status| {
+            // SAFETY: pure NTSTATUS conversion.
+            let dos = unsafe { RtlNtStatusToDosError(status) };
+            io::Error::from_raw_os_error(dos as i32)
+        })
+    }
+
+    fn open_child_dir_nofollow(parent: BorrowedHandle<'_>, name: &[u16]) -> io::Result<OwnedHandle> {
+        let handle = open_child_nofollow(
+            parent,
+            name,
+            FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+            FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
+        )?;
+        if !attrs_is_real_dir(handle_attrs(handle.as_handle())?) {
+            return Err(io::Error::other("not a real directory"));
+        }
+        Ok(handle)
+    }
+
+    fn open_child_file_nofollow(
+        parent: BorrowedHandle<'_>,
+        name: &[u16],
+    ) -> io::Result<std::fs::File> {
+        let handle = open_child_nofollow(
+            parent,
+            name,
+            FILE_READ_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+            FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
+        )?;
+        if !attrs_is_real_file(handle_attrs(handle.as_handle())?) {
+            return Err(io::Error::other("not a regular file"));
+        }
+        Ok(std::fs::File::from(handle))
+    }
+
+    fn for_each_dir_entry_handle(
+        handle: BorrowedHandle<'_>,
+        mut visit: impl FnMut(&[u16], u32) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let mut buf = vec![0u64; 2048];
+        let mut restart = true;
+        loop {
+            let class = if restart {
+                FileIdBothDirectoryRestartInfo
+            } else {
+                FileIdBothDirectoryInfo
+            };
+            restart = false;
+            // SAFETY: `handle` is an open directory handle and `buf` is 8-byte aligned.
+            let ok = unsafe {
+                GetFileInformationByHandleEx(
+                    handle.as_raw_handle(),
+                    class,
+                    buf.as_mut_ptr().cast(),
+                    (buf.len() * std::mem::size_of::<u64>()) as u32,
+                )
+            };
+            if ok == 0 {
+                let err = io::Error::last_os_error();
+                if err.raw_os_error() == Some(ERROR_NO_MORE_FILES as i32) {
+                    break;
+                }
+                return Err(err.to_string());
+            }
+            let base = buf.as_ptr() as *const u8;
+            let total_bytes = buf.len() * std::mem::size_of::<u64>();
+            let mut offset = 0usize;
+            loop {
+                if offset + std::mem::size_of::<FILE_ID_BOTH_DIR_INFO>() > total_bytes {
+                    break;
+                }
+                // SAFETY: `offset` is aligned per NTFS `NextEntryOffset` contract and within `buf`.
+                let entry = unsafe { &*(base.add(offset) as *const FILE_ID_BOTH_DIR_INFO) };
+                let name_units = (entry.FileNameLength as usize) / 2;
+                let name_offset = offset + std::mem::offset_of!(FILE_ID_BOTH_DIR_INFO, FileName);
+                if name_offset.saturating_add(name_units.saturating_mul(2)) > total_bytes {
+                    return Err("invalid directory entry length".into());
+                }
+                let name_ptr = std::ptr::addr_of!(entry.FileName) as *const u16;
+                // SAFETY: `FileName` holds `name_units` UTF-16 code units within `buf`.
+                let slice = unsafe { std::slice::from_raw_parts(name_ptr, name_units) };
+                if slice != [b'.' as u16] && slice != [b'.' as u16, b'.' as u16] {
+                    visit(slice, entry.FileAttributes)?;
+                }
+                if entry.NextEntryOffset == 0 {
+                    break;
+                }
+                offset = offset.saturating_add(entry.NextEntryOffset as usize);
+            }
+        }
+        Ok(())
+    }
+
+    fn walk_handle(
+        dir: BorrowedHandle<'_>,
+        prefix: &str,
+        depth: usize,
+        out: &mut WalkedSnapshot,
+    ) -> Result<(), String> {
+        if depth > MAX_SNAPSHOT_DEPTH {
+            return Err("snapshot directory depth exceeds limit".into());
+        }
+        for_each_dir_entry_handle(dir, |name_u16, attrs| {
+            out.entries_seen = out.entries_seen.saturating_add(1);
+            if out.entries_seen > MAX_SNAPSHOT_ENTRIES {
+                return Err("snapshot has too many entries".into());
+            }
+            let name = String::from_utf16(name_u16)
+                .map_err(|_| "snapshot contains non-UTF-16 name".to_string())?;
+            let rel = if prefix.is_empty() {
+                name.clone()
+            } else {
+                format!("{prefix}/{name}")
+            };
+            if name.starts_with('.') || (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                return Err(format!("{rel} is not allowed in snapshot"));
+            }
+            if attrs_is_real_dir(attrs) {
+                if depth >= MAX_SNAPSHOT_DEPTH {
+                    return Err("snapshot directory depth exceeds limit".into());
+                }
+                let sub = open_child_dir_nofollow(dir, name_u16).map_err(|e| e.to_string())?;
+                walk_handle(sub.as_handle(), &rel, depth + 1, out)?;
+            } else if attrs_is_real_file(attrs) {
+                let mut file =
+                    open_child_file_nofollow(dir, name_u16).map_err(|e| e.to_string())?;
+                if rel == MANIFEST_FILE {
+                    out.manifest = Some(read_bounded(&mut file, MAX_MANIFEST_BYTES)?);
+                } else {
+                    if out.files.len() >= MAX_SNAPSHOT_FILES {
+                        return Err("snapshot has too many files".into());
+                    }
+                    let digest = hash_file_bounded(&mut file, &mut out.total_bytes)?;
+                    out.files.insert(rel, digest);
+                }
+            } else {
+                return Err(format!("{rel} is not a regular file"));
+            }
+            Ok(())
+        })
+    }
+
+    pub(super) fn walk_snapshot_under(
+        plugins_dir: &Path,
+        id: &str,
+        hash_dir: &str,
+    ) -> Result<WalkedSnapshot, String> {
+        let loaded_u16 = encode_name(OsStr::new(LOADED_DIR));
+        let id_u16 = encode_name(OsStr::new(id));
+        let hash_u16 = encode_name(OsStr::new(hash_dir));
+        let plugins_h = open_dir_nofollow(plugins_dir).map_err(|e| e.to_string())?;
+        let loaded_h =
+            open_child_dir_nofollow(plugins_h.as_handle(), &loaded_u16).map_err(|e| e.to_string())?;
+        let id_h =
+            open_child_dir_nofollow(loaded_h.as_handle(), &id_u16).map_err(|e| e.to_string())?;
+        let snap_h =
+            open_child_dir_nofollow(id_h.as_handle(), &hash_u16).map_err(|e| e.to_string())?;
+        let mut walked = WalkedSnapshot::default();
+        walk_handle(snap_h.as_handle(), "", 0, &mut walked)?;
+        Ok(walked)
+    }
+}
+
+/// Handle-anchored per-file SHA-256 verification of a restored plugin snapshot
+/// under `<plugins_dir>/.loaded/<id>/<hash16>` matching the engine's
+/// `snapshot::verify_hash_under` rules (no symlinks/reparse points, no dot
+/// entries, bounded depth/files/bytes, every file hashed from its open handle,
+/// and canonical `content_hash(unsigned_manifest, files) == expected_hash`).
+pub fn verify_snapshot_under(
+    plugins_dir: &Path,
+    id: &str,
+    snapshot_dir: &Path,
+    rel_entry: &str,
+    expected_hash: &str,
+) -> Result<(), String> {
+    validate_component(id, "plugin id")?;
+    validate_sha256_hex(expected_hash)?;
+    validate_rel_entry(rel_entry)?;
+    let hash_dir = &expected_hash[..16];
+    let expected_dir = plugins_dir.join(LOADED_DIR).join(id).join(hash_dir);
+    if normalized_entry_key(&snapshot_dir.to_string_lossy())
+        != normalized_entry_key(&expected_dir.to_string_lossy())
+    {
+        return Err("unexpected snapshot location".into());
+    }
+    #[cfg(unix)]
+    let walked = unix_verify::walk_snapshot_under(plugins_dir, id, hash_dir)?;
+    #[cfg(windows)]
+    let walked = win_verify::walk_snapshot_under(plugins_dir, id, hash_dir)?;
+    let manifest_bytes = walked
+        .manifest
+        .ok_or_else(|| "snapshot manifest is missing".to_string())?;
+    if !walked.files.contains_key(rel_entry) {
+        return Err("snapshot entry file is missing".into());
+    }
+    let actual = content_hash_from_manifest(&manifest_bytes, &walked.files)?;
+    if actual != expected_hash {
+        return Err("snapshot bytes do not match approved plugin hash".into());
+    }
+    Ok(())
 }
 
 /// Why a plugin failed, as its row in Settings → Plugins says it: zgx's rules
@@ -646,33 +1439,40 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("zeron-missing-snap-{}", std::process::id()));
         let entry = dir.join("git/c93beb96069425cf/init.luau");
         let want = vec![Plugin { name: "git".into(), entry: entry.clone(), grants: vec![] }];
-        let ready_git: HashSet<&str> = ["git"].into_iter().collect();
 
         let mut tracker = MissingSnapshots::default();
-        // First failure triggers one verified rescan request with a unique token.
+        // First failure triggers one verified rescan request with a unique token and withholds the plugin.
         let MissingDisposition::RequestRescan(tok1) = tracker.note_missing("git", entry.clone()) else {
             panic!("expected RequestRescan");
         };
+        assert!(tracker.is_withheld("git", &entry));
         // Duplicate report while rescan is pending coalesces (never exhausted / never withdraws).
         assert_eq!(tracker.note_missing("git", entry.clone()), MissingDisposition::PendingRescan);
         // An unrelated apply() before ListPlugins answers does NOT consume pending,
-        // even if the file has already reappeared on disk.
-        assert!(!tracker.take_verified_reload_with(&want, &ready_git, |p| p == entry));
+        // even if the verifier would return true.
+        assert!(!tracker.take_verified_reload_with(&want, |p| p.entry == entry));
+        assert!(tracker.is_withheld("git", &entry));
         assert_eq!(tracker.note_missing("git", entry.clone()), MissingDisposition::PendingRescan);
         let req = vec![RescanRequest { token: tok1, id: "git".to_string(), entry: entry.clone() }];
-        // Once ListPlugins succeeds, take_verified_reload signals a forced same-hash reload.
+        // Once ListPlugins succeeds, plugin stays withheld until byte verification passes.
         assert_eq!(
             tracker.rescan_succeeded(&req),
             RescanPromotion { promoted_any: true, all_current: true }
         );
-        assert!(tracker.take_verified_reload_with(&want, &ready_git, |p| p == entry));
+        assert!(tracker.is_withheld("git", &entry));
+        // If byte verification rejects tampered bytes, plugin stays withheld and unresolved!
+        assert!(!tracker.take_verified_reload_with(&want, |_| false));
+        assert!(tracker.is_withheld("git", &entry));
+        // Once byte verification passes, take_verified_reload_with releases withholding and reloads.
+        assert!(tracker.take_verified_reload_with(&want, |p| p.entry == entry));
+        assert!(!tracker.is_withheld("git", &entry));
         assert!(tracker.drain_unresolved_for(&req).is_empty());
         // Subsequent apply with no new failure does not trigger another reload.
-        assert!(!tracker.take_verified_reload_with(&want, &ready_git, |p| p == entry));
+        assert!(!tracker.take_verified_reload_with(&want, |p| p.entry == entry));
         // If the reloaded exact same entry STILL fails again, it is now Exhausted.
         assert_eq!(tracker.note_missing("git", entry.clone()), MissingDisposition::Exhausted);
 
-        // Unresolved drain (e.g. ListPlugins failed or file still missing) marks exhausted
+        // Unresolved drain (e.g. ListPlugins failed or byte verification rejected) marks exhausted
         // and can be iterated while re-borrowing the RefCell (as Bridge::plugin_failed -> apply() does).
         let cell = std::cell::RefCell::new(MissingSnapshots::default());
         let MissingDisposition::RequestRescan(tok2) = cell.borrow_mut().note_missing("git", entry.clone()) else {
@@ -682,7 +1482,7 @@ mod tests {
         let unresolved = cell.borrow_mut().drain_unresolved_for(&req2);
         assert_eq!(unresolved, vec!["git".to_string()]);
         for _id in unresolved {
-            assert!(!cell.borrow_mut().take_verified_reload_with(&want, &ready_git, |_| false));
+            assert!(!cell.borrow_mut().take_verified_reload_with(&want, |_| false));
         }
         assert_eq!(
             cell.borrow_mut().note_missing("git", entry),
@@ -697,7 +1497,6 @@ mod tests {
         let v2 = dir.join("git/2222222222222222/init.luau");
         let want_v1 = vec![Plugin { name: "git".into(), entry: v1.clone(), grants: vec![] }];
         let want_v2 = vec![Plugin { name: "git".into(), entry: v2.clone(), grants: vec![] }];
-        let ready_git: HashSet<&str> = ["git"].into_iter().collect();
 
         let mut tracker = MissingSnapshots::default();
         let MissingDisposition::RequestRescan(tok_v1) = tracker.note_missing("git", v1.clone()) else {
@@ -725,7 +1524,7 @@ mod tests {
             tracker.rescan_succeeded(&req_v2),
             RescanPromotion { promoted_any: true, all_current: true }
         );
-        assert!(tracker.take_verified_reload_with(&want_v2, &ready_git, |p| p == v2));
+        assert!(tracker.take_verified_reload_with(&want_v2, |p| p.entry == v2));
         assert!(tracker.drain_unresolved_for(&req_v2).is_empty());
 
         // Same-connection A -> B -> A race: snapshot A fails and starts request 1,
@@ -737,7 +1536,7 @@ mod tests {
             panic!("expected RequestRescan for first A");
         };
         let req_a1 = vec![RescanRequest { token: tok_a1, id: "git".to_string(), entry: v1.clone() }];
-        assert!(!aba.take_verified_reload_with(&want_v2, &ready_git, |_| false));
+        assert!(!aba.take_verified_reload_with(&want_v2, |_| false));
         let MissingDisposition::RequestRescan(tok_a2) = aba.note_missing("git", v1.clone()) else {
             panic!("expected RequestRescan for second A");
         };
@@ -755,15 +1554,13 @@ mod tests {
             aba.rescan_succeeded(&req_a2),
             RescanPromotion { promoted_any: true, all_current: true }
         );
-        assert!(aba.take_verified_reload_with(&want_v1, &ready_git, |p| p == v1));
+        assert!(aba.take_verified_reload_with(&want_v1, |p| p.entry == v1));
         assert!(aba.drain_unresolved_for(&req_a2).is_empty());
 
         // Partial supersession: A and B both request rescan; B advances to v2 while A stays pending.
         let a_v1 = dir.join("alpha/1111111111111111/init.luau");
         let b_v1 = dir.join("beta/1111111111111111/init.luau");
         let b_v2 = dir.join("beta/2222222222222222/init.luau");
-        let ready_ab: HashSet<&str> = ["alpha", "beta"].into_iter().collect();
-        let ready_none: HashSet<&str> = HashSet::new();
         let mut two = MissingSnapshots::default();
         let MissingDisposition::RequestRescan(tok_alpha) = two.note_missing("alpha", a_v1.clone()) else {
             panic!("expected RequestRescan");
@@ -780,56 +1577,45 @@ mod tests {
             Plugin { name: "alpha".into(), entry: a_v1.clone(), grants: vec![] },
             Plugin { name: "beta".into(), entry: b_v2.clone(), grants: vec![] },
         ];
-        assert!(!two.take_verified_reload_with(&want_b2, &ready_ab, |_| false));
+        assert!(!two.take_verified_reload_with(&want_b2, |_| false));
         // Old rescan for (A, B v1) promotes only A and signals all_current = false!
         assert_eq!(
             two.rescan_succeeded(&req_ab),
             RescanPromotion { promoted_any: true, all_current: false }
         );
-        assert!(two.take_verified_reload_with(&want_b2, &ready_ab, |p| p == a_v1));
+        assert!(two.take_verified_reload_with(&want_b2, |p| p.entry == a_v1));
         assert!(two.drain_unresolved_for(&req_ab).is_empty());
 
         // Reconnect while rescan is in flight must NEVER strand the plugin in PendingRescan,
-        // nor consume its single retry before the new engine's root reports ready.
+        // nor reload directly from reconnect_reissue without a fresh ListPlugins rescan.
         let mut recon = MissingSnapshots::default();
         assert!(matches!(recon.note_missing("alpha", a_v1.clone()), MissingDisposition::RequestRescan(_)));
         recon.on_reconnect();
         let want_a1 = vec![Plugin { name: "alpha".into(), entry: a_v1.clone(), grants: vec![] }];
-        let ready_alpha: HashSet<&str> = ["alpha"].into_iter().collect();
         // Duplicate missing-entry report while waiting for gen-2 root coalesces as PendingRescan
         // instead of launching a premature ListPlugins RPC before SetBuiltinPlugins finishes.
         assert_eq!(recon.note_missing("alpha", a_v1.clone()), MissingDisposition::PendingRescan);
-        // Case A: while the plugin's root is still unready (`ready_ids` empty), neither
-        // take_verified_reload nor take_reconnect_reissues consumes it; once its root reports
-        // ready and the file is still missing -> reissued on gen 2!
-        assert!(!recon.take_verified_reload_with(&want_a1, &ready_none, |_| false));
+        assert!(recon.is_withheld("alpha", &a_v1));
+        // Case A: take_verified_reload_with NEVER consumes reconnect_reissue directly (even if
+        // verify would return true); once its root reports ready, take_reconnect_reissues
+        // dispatches a fresh ListPlugins rescan on gen 2!
+        assert!(!recon.take_verified_reload_with(&want_a1, |_| true));
         assert!(recon.take_reconnect_reissues(&[]).is_empty());
         let reissued = recon.take_reconnect_reissues(&want_a1);
         assert_eq!(reissued.len(), 1);
         assert_eq!(reissued[0].id, "alpha");
         assert_eq!(reissued[0].entry, a_v1);
-        // Now gen-2 rescan succeeds and restores alpha.
+        // Now gen-2 rescan succeeds and restores alpha after byte verification passes.
         assert_eq!(
             recon.rescan_succeeded(&reissued),
             RescanPromotion { promoted_any: true, all_current: true }
         );
-        assert!(recon.take_verified_reload_with(&want_a1, &ready_alpha, |p| p == a_v1));
+        assert!(recon.take_verified_reload_with(&want_a1, |p| p.entry == a_v1));
+        assert!(!recon.is_withheld("alpha", &a_v1));
 
-        // Case B: file exists on disk while gen-2 root is STILL unready -> must NOT consume
-        // reconnect_reissue yet; once gen-2 root reports ready -> reloads directly!
-        let mut recon2 = MissingSnapshots::default();
-        assert!(matches!(recon2.note_missing("alpha", a_v1.clone()), MissingDisposition::RequestRescan(_)));
-        recon2.on_reconnect();
-        assert!(
-            !recon2.take_verified_reload_with(&want_a1, &ready_none, |p| p == a_v1),
-            "must not consume reconnect_reissue before new root is ready"
-        );
-        assert!(recon2.take_verified_reload_with(&want_a1, &ready_alpha, |p| p == a_v1));
-        assert!(recon2.take_reconnect_reissues(&want_a1).is_empty());
-
-        // Case C: a NEWER superseded entry failing during reconnect still requests a fresh rescan
+        // Case B: a NEWER superseded entry failing during reconnect still requests a fresh rescan
         // when its root is ready, while a FIRST failure observed while its root is unready is
-        // deferred into `reconnect_reissue` (never exhausting before registration).
+        // deferred into `reconnect_reissue` (staying withheld until a fresh ListPlugins runs).
         let a_v2 = dir.join("alpha/2222222222222222/init.luau");
         let mut recon3 = MissingSnapshots::default();
         assert!(matches!(recon3.note_missing("alpha", a_v1.clone()), MissingDisposition::RequestRescan(_)));
@@ -838,18 +1624,25 @@ mod tests {
         assert!(matches!(recon3.note_missing("alpha", a_v2), MissingDisposition::RequestRescan(_)));
         assert!(recon3.take_reconnect_reissues(&want_a1).is_empty());
 
-        // Case D: first missing-entry report observed right after reconnect while root is unready
-        // defers cleanly into reconnect_reissue until the root reports ready.
+        // Case C: first missing-entry report observed right after reconnect while root is unready
+        // defers cleanly into reconnect_reissue, stays withheld, and reissues once ready.
         let mut recon4 = MissingSnapshots::default();
         assert_eq!(
             recon4.note_missing_with_readiness("alpha", a_v1.clone(), false),
             MissingDisposition::PendingRescan
         );
-        assert!(!recon4.take_verified_reload_with(&want_a1, &ready_none, |p| p == a_v1));
-        assert!(recon4.take_verified_reload_with(&want_a1, &ready_alpha, |p| p == a_v1));
-        assert!(recon4.take_reconnect_reissues(&want_a1).is_empty());
+        assert!(recon4.is_withheld("alpha", &a_v1));
+        assert!(!recon4.take_verified_reload_with(&want_a1, |_| true));
+        let reissued4 = recon4.take_reconnect_reissues(&want_a1);
+        assert_eq!(reissued4.len(), 1);
+        assert_eq!(
+            recon4.rescan_succeeded(&reissued4),
+            RescanPromotion { promoted_any: true, all_current: true }
+        );
+        assert!(recon4.take_verified_reload_with(&want_a1, |p| p.entry == a_v1));
+        assert!(!recon4.is_withheld("alpha", &a_v1));
 
-        // Case E: lost-reply confirmation retry is granted at most once with a
+        // Case D: lost-reply confirmation retry is granted at most once with a
         // fresh token, never matches a stale token, and withdraws on a second failure.
         let mut retry_t = MissingSnapshots::default();
         let MissingDisposition::RequestRescan(t1) = retry_t.note_missing("alpha", a_v1.clone()) else {
@@ -864,5 +1657,60 @@ mod tests {
         assert!(retry_t.take_lost_reply_retry(&retry1).is_empty(), "bounded to at most one lost-reply retry");
         assert_eq!(retry_t.drain_unresolved_for(&retry1), vec!["alpha".to_string()]);
         assert_eq!(retry_t.note_missing("alpha", a_v1.clone()), MissingDisposition::Exhausted);
+    }
+
+    #[test]
+    fn verify_snapshot_under_binds_entry_and_imports_to_approved_hash_and_rejects_tampering() {
+        let tmp = tempfile::tempdir().unwrap();
+        let plugins_dir = tmp.path();
+        let manifest_json = serde_json::json!({
+            "id": "demo",
+            "name": "Demo",
+            "version": "1.0.0",
+            "entry": "init.luau",
+            "signature": { "key": "ed25519:fake", "sig": "fake", "files": {} }
+        });
+        let manifest_bytes = serde_json::to_vec_pretty(&manifest_json).unwrap();
+        let init_bytes = b"local helper = require('./lib/helper')\nreturn helper\n";
+        let helper_bytes = b"return { ok = true }\n";
+
+        let mut files = BTreeMap::new();
+        files.insert("init.luau".to_string(), sha256_hex(init_bytes));
+        files.insert("lib/helper.luau".to_string(), sha256_hex(helper_bytes));
+        let approved_hash = content_hash_from_manifest(&manifest_bytes, &files).unwrap();
+        let snap_dir = plugins_dir
+            .join(LOADED_DIR)
+            .join("demo")
+            .join(&approved_hash[..16]);
+        std::fs::create_dir_all(snap_dir.join("lib")).unwrap();
+        std::fs::write(snap_dir.join(MANIFEST_FILE), &manifest_bytes).unwrap();
+        std::fs::write(snap_dir.join("init.luau"), init_bytes).unwrap();
+        std::fs::write(snap_dir.join("lib/helper.luau"), helper_bytes).unwrap();
+
+        // Exact approved bytes pass verification.
+        assert!(verify_snapshot_under(plugins_dir, "demo", &snap_dir, "init.luau", &approved_hash).is_ok());
+
+        // Replacing an imported module with different bytes fails verification.
+        std::fs::write(snap_dir.join("lib/helper.luau"), b"return { evil = true }\n").unwrap();
+        assert!(verify_snapshot_under(plugins_dir, "demo", &snap_dir, "init.luau", &approved_hash).is_err());
+        std::fs::write(snap_dir.join("lib/helper.luau"), helper_bytes).unwrap();
+
+        // Replacing the entry file at the unchanged pathname fails verification.
+        std::fs::write(snap_dir.join("init.luau"), b"return { pwned = true }\n").unwrap();
+        assert!(verify_snapshot_under(plugins_dir, "demo", &snap_dir, "init.luau", &approved_hash).is_err());
+        std::fs::write(snap_dir.join("init.luau"), init_bytes).unwrap();
+
+        // Unexpected snapshot location outside `<plugins>/.loaded/<id>/<hash16>` fails.
+        assert!(verify_snapshot_under(plugins_dir, "demo", plugins_dir, "init.luau", &approved_hash).is_err());
+
+        // Symlink inside snapshot fails handle-anchored verification.
+        #[cfg(unix)]
+        {
+            let outside = tmp.path().join("outside.luau");
+            std::fs::write(&outside, init_bytes).unwrap();
+            std::fs::remove_file(snap_dir.join("init.luau")).unwrap();
+            std::os::unix::fs::symlink(&outside, snap_dir.join("init.luau")).unwrap();
+            assert!(verify_snapshot_under(plugins_dir, "demo", &snap_dir, "init.luau", &approved_hash).is_err());
+        }
     }
 }

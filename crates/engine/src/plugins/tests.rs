@@ -8329,3 +8329,192 @@ async fn plugins_stale_epoch_read_cannot_clear_newer_read_failure() {
     // Clean up directory so tempdir cleanup is straightforward.
     let _ = std::fs::remove_dir(&epoch_path);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn plugins_registration_revocation_advances_live_epoch_before_replacement_register_completes() {
+    struct BlockingReplacementDir {
+        calls: std::sync::atomic::AtomicUsize,
+        attempt2_entered: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+        attempt2_release: std::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl super::keys::KeyDirectory for BlockingReplacementDir {
+        async fn lookup(&self, _key: &str) -> Result<super::keys::Lookup, String> {
+            Ok(super::keys::Lookup::Unknown)
+        }
+
+        async fn register(
+            &self,
+            _key: &str,
+            _device_id: &str,
+            _proof: &str,
+            _step_up: Option<&str>,
+        ) -> Result<(), super::keys::RegisterError> {
+            let n = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if n == 0 {
+                Err(super::keys::RegisterError::Revoked)
+            } else {
+                if let Some(tx) = self.attempt2_entered.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                let rx = self.attempt2_release.lock().unwrap().take();
+                if let Some(rx) = rx {
+                    let _ = rx.await;
+                }
+                Ok(())
+            }
+        }
+
+        async fn revoke(&self, _key: &str) -> Result<(), String> {
+            Ok(())
+        }
+
+        async fn keys_since(&self, _since: i64) -> Result<(Vec<super::keys::KeyRow>, i64), String> {
+            Ok((Vec::new(), 0))
+        }
+    }
+
+    let f = fixture();
+    let plugins_dir = f.data.join("plugins");
+    write_plugin(
+        &plugins_dir,
+        "my-files",
+        serde_json::json!({ "name": "My Files", "permissions": ["messages.send"] }),
+        None,
+    );
+    let old_key = super::signing::load_or_create_key(&f.data).unwrap();
+    let _ = super::sign_folder(&plugins_dir.join("my-files"), &old_key).unwrap();
+    let _ = call(&f.plugins, methods::LIST_PLUGINS, serde_json::json!({}))
+        .await
+        .unwrap();
+    let (entry0, _root0, epoch0) = f.plugins.entry_with_context("my-files").unwrap();
+    assert_eq!(epoch0, 0);
+    assert_ne!(entry0.item.status, super::status::Status::On);
+
+    // Record epoch-0 consent right before starting an epoch-0 scan that will
+    // race with `register_key_through` observing `RegisterError::Revoked`.
+    let decision = entry0.facts().record(true);
+    {
+        let mut state = f.plugins.inner.state.lock().unwrap();
+        state.own.insert("my-files".into());
+        state.decisions.insert("my-files".into(), decision);
+        state.save(&plugins_dir).unwrap();
+    }
+
+    let mut rx = f.plugins.inner.list_tx.subscribe();
+    let _ = rx.borrow_and_update();
+    let saw_on = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let saw_on_watcher = saw_on.clone();
+    let watcher = tokio::spawn(async move {
+        while rx.changed().await.is_ok() {
+            let frame = rx.borrow_and_update().clone();
+            if frame["plugins"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|p| p["id"] == "my-files" && p["status"] == "on")
+            {
+                saw_on_watcher.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+    });
+
+    // Pause the epoch-0 scan right after `scan_blocking` authorizes `Status::On`
+    // and right before acquiring `self.inner.snapshot` to publish.
+    let (scan_paused_tx, scan_paused_rx) = tokio::sync::oneshot::channel();
+    let (scan_release_tx, scan_release_rx) = std::sync::mpsc::channel();
+    *f.plugins
+        .inner
+        .publish_before_snapshot_lock_hook
+        .lock()
+        .unwrap() = Some(Box::new(move || {
+        let _ = scan_paused_tx.send(());
+        let _ = scan_release_rx.recv();
+    }));
+
+    let scan_plugins = f.plugins.clone();
+    let scan_task = tokio::spawn(async move {
+        scan_plugins.rescan().await;
+    });
+    scan_paused_rx
+        .await
+        .expect("epoch-0 scan paused right before snapshot publication");
+
+    // Start registration whose first attempt receives `RegisterError::Revoked`
+    // and whose replacement-key attempt stays held open on the network.
+    let (attempt2_entered_tx, attempt2_entered_rx) = tokio::sync::oneshot::channel();
+    let (attempt2_release_tx, attempt2_release_rx) = tokio::sync::oneshot::channel();
+    let dir = std::sync::Arc::new(BlockingReplacementDir {
+        calls: std::sync::atomic::AtomicUsize::new(0),
+        attempt2_entered: std::sync::Mutex::new(Some(attempt2_entered_tx)),
+        attempt2_release: std::sync::Mutex::new(Some(attempt2_release_rx)),
+    });
+    let reg_plugins = f.plugins.clone();
+    let reg_dir = dir.clone();
+    let reg_task = tokio::spawn(async move {
+        reg_plugins
+            .register_key_through(reg_dir.as_ref(), "acct-1")
+            .await;
+    });
+
+    // Wait until replacement registration is actively pending (so attempt 1 has
+    // already observed `Revoked`, recorded the epoch, and rotated the key).
+    attempt2_entered_rx
+        .await
+        .expect("replacement key registration entered attempt 2");
+    assert_eq!(
+        f.plugins
+            .inner
+            .revocation_epoch
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "live revocation epoch must advance before awaiting replacement registration"
+    );
+
+    // Release the stale epoch-0 scan WHILE replacement registration is STILL pending:
+    // it must discard the stale epoch-0 `Status::On` grant and never publish it.
+    scan_release_tx.send(()).unwrap();
+    scan_task.await.unwrap();
+    tokio::task::yield_now().await;
+
+    assert!(
+        !saw_on.load(std::sync::atomic::Ordering::SeqCst),
+        "watchers must NEVER see stale epoch-0 grants while replacement registration is pending"
+    );
+    let published = item(&f.plugins, "my-files").await;
+    assert_ne!(
+        published["status"], "on",
+        "revoked outside-sandbox grant must be stripped before replacement registration finishes: {published}"
+    );
+    assert!(
+        published.get("snapshot").is_none() || published["snapshot"].is_null(),
+        "revoked plugin must not publish a snapshot while replacement registration is pending: {published}"
+    );
+
+    // Now allow replacement registration to complete and confirm the durable
+    // revocation reset + re-sign still ran even though the live epoch was
+    // already bumped during registration.
+    attempt2_release_tx.send(()).unwrap();
+    reg_task.await.unwrap();
+    watcher.abort();
+
+    let persisted = State::load(&plugins_dir);
+    assert_eq!(
+        persisted.revocation_epoch, 1,
+        "durable state revocation_epoch must advance after registration revocation"
+    );
+    assert!(
+        persisted
+            .decisions
+            .get("my-files")
+            .is_none_or(|d| !d.permissions.iter().any(|p| p == "messages.send")),
+        "outside-sandbox permission must be stripped in .state.json: {persisted:?}"
+    );
+    let new_key = super::signing::load_key(&f.data).unwrap();
+    assert_ne!(
+        new_key.public(),
+        old_key.public(),
+        "signing key must have rotated after RegisterError::Revoked"
+    );
+}
