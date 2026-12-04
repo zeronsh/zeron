@@ -2292,7 +2292,7 @@ export const triggerPrReviewService = async (
   nowMs = Date.now()
 ): Promise<
   | { readonly ok: true; readonly review: PrReviewRunView; readonly carried?: boolean }
-  | { readonly ok: false; readonly status: number; readonly error: string }
+  | { readonly ok: false; readonly status: number; readonly error: string; readonly reviewId?: string }
 > => {
   if (!env.ERRORS_DB) return { ok: false, status: 503, error: "ERRORS_DB is not configured." };
   if (!env.PR_REVIEWERS) return { ok: false, status: 503, error: "PR_REVIEWERS Durable Object is not configured." };
@@ -2405,39 +2405,53 @@ export const triggerPrReviewService = async (
     }
   }
 
-  // If caller provided an idempotencyKey and a row already exists, reconcile/reuse it instead of starting a duplicate.
+  // Treat any already-created idempotencyKey review ID as immutable (including failed/canceled)
+  // so reusing an idempotency key never resets an initialized DO or wipes its pending Boat cleanup.
   if (idempotencyKey) {
     const existingIdem = await env.ERRORS_DB.prepare(`SELECT * FROM admin_pr_reviews WHERE id = ?`)
       .bind(reviewId)
       .first<ReviewRow>();
     if (existingIdem) {
-      if (existingIdem.status === "queued" || existingIdem.status === "running") {
-        const reconciled = await getPrReviewService(env, reviewId, nowMs);
-        if (reconciled && (reconciled.status === "queued" || reconciled.status === "running" || reconciled.status === "completed")) {
-          return { ok: true, review: reconciled };
-        }
-      } else if (existingIdem.status === "completed") {
-        return { ok: true, review: rowToReviewView(existingIdem) };
-      }
+      const reconciled =
+        existingIdem.status === "queued" || existingIdem.status === "running"
+          ? await getPrReviewService(env, reviewId, nowMs)
+          : null;
+      return { ok: true, review: reconciled ?? rowToReviewView(existingIdem) };
     }
   }
 
-  // Deduplicate against an already-active run on the same PR & revision when not forced,
-  // preventing duplicate paid runs after an ambiguous startup failure.
+  const targetHeadSha = prRow?.head_sha ?? "";
+  const targetBaseSha = prRow?.base_sha ?? "";
+
+  const activeMatchesTargetRevision = (active: PrReviewRunView): boolean => {
+    if (!targetHeadSha) return true;
+    const isUnscoped = active.stage === "queued" || !active.headSha;
+    if (isUnscoped) {
+      // Unscoped queued run: only reuse if its provisional SHAs are empty or match BOTH target SHAs.
+      if (active.headSha && active.headSha !== targetHeadSha) return false;
+      if (targetBaseSha && active.baseSha && active.baseSha !== targetBaseSha) return false;
+      return true;
+    }
+    if (active.headSha !== targetHeadSha) return false;
+    if (targetBaseSha && active.baseSha !== targetBaseSha) return false;
+    return true;
+  };
+
+  // Deduplicate against an already-active run on the same PR & exact (head, base) revision when not forced.
   if (!options.force) {
-    const activeRun = await env.ERRORS_DB.prepare(
+    const activeRuns = await env.ERRORS_DB.prepare(
       `SELECT * FROM admin_pr_reviews
        WHERE repo = ? AND pr_number = ? AND status IN ('queued', 'running') AND id NOT LIKE 'rev_carry_%'
-       ORDER BY created_at DESC LIMIT 1`
+       ORDER BY created_at DESC LIMIT 5`
     )
       .bind(options.repo, options.prNumber)
-      .first<ReviewRow>();
-    if (activeRun) {
+      .all<ReviewRow>();
+    for (const activeRun of activeRuns.results) {
       const reconciledActive = await getPrReviewService(env, activeRun.id, nowMs);
       if (
         reconciledActive &&
         (reconciledActive.status === "queued" || reconciledActive.status === "running") &&
-        (!prRow?.head_sha || !reconciledActive.headSha || reconciledActive.headSha === prRow.head_sha)
+        activeMatchesTargetRevision(reconciledActive)
       ) {
         return { ok: true, review: reconciledActive };
       }
@@ -2445,28 +2459,97 @@ export const triggerPrReviewService = async (
   }
 
   const initialSteps = JSON.stringify([{ ts: nowMs, stage: "queued", message: `Queued by ${actor.email}` }]);
-  await env.ERRORS_DB.prepare(
-    `INSERT OR IGNORE INTO admin_pr_reviews
-       (id, repo, pr_number, head_sha, base_sha, status, stage, mode, focus, model, provider,
-        use_boat_vm, boat_vm_status, steps_json, triggered_by_user_id, triggered_by_email, created_at)
-     VALUES (?, ?, ?, ?, ?, 'queued', 'queued', ?, ?, ?, 'chatgpt', ?, 'unused', ?, ?, ?, ?)`
-  )
-    .bind(
-      reviewId,
-      options.repo,
-      options.prNumber,
-      prRow?.head_sha ?? "",
-      prRow?.base_sha ?? "",
-      mode,
-      options.focus?.trim() || null,
-      model,
-      useBoatVm ? 1 : 0,
-      initialSteps,
-      actor.userId,
-      actor.email,
-      nowMs
+
+  // For non-forced triggers without an explicit idempotency key, atomically claim the active
+  // (repo, prNumber, headSha, baseSha) slot and insert the review row in ONE D1 batch transaction
+  // so two concurrent admins can never launch duplicate paid reviews of the same revision.
+  if (!options.force && !idempotencyKey && targetHeadSha) {
+    const activeClaimKey = `review_start:${options.repo}:${options.prNumber}:${targetHeadSha}:${targetBaseSha}`;
+    const claimBatch = await env.ERRORS_DB.batch([
+      env.ERRORS_DB.prepare(
+        `INSERT INTO admin_refresh_locks (connection_id, owner_id, expires_at)
+         VALUES (?1, ?2, ?3)
+         ON CONFLICT(connection_id) DO UPDATE SET
+           owner_id = excluded.owner_id,
+           expires_at = excluded.expires_at
+         WHERE admin_refresh_locks.expires_at <= ?4
+            OR NOT EXISTS (
+              SELECT 1 FROM admin_pr_reviews r
+              WHERE r.id = admin_refresh_locks.owner_id
+                AND r.status IN ('queued', 'running')
+            )`
+      ).bind(activeClaimKey, reviewId, nowMs + 600_000, nowMs),
+      env.ERRORS_DB.prepare(
+        `INSERT OR IGNORE INTO admin_pr_reviews
+           (id, repo, pr_number, head_sha, base_sha, status, stage, mode, focus, model, provider,
+            use_boat_vm, boat_vm_status, steps_json, triggered_by_user_id, triggered_by_email, created_at)
+         SELECT ?1, ?2, ?3, ?4, ?5, 'queued', 'queued', ?6, ?7, ?8, 'chatgpt', ?9, 'unused', ?10, ?11, ?12, ?13
+         WHERE EXISTS (
+           SELECT 1 FROM admin_refresh_locks
+           WHERE connection_id = ?14 AND owner_id = ?1
+         )`
+      ).bind(
+        reviewId,
+        options.repo,
+        options.prNumber,
+        targetHeadSha,
+        targetBaseSha,
+        mode,
+        options.focus?.trim() || null,
+        model,
+        useBoatVm ? 1 : 0,
+        initialSteps,
+        actor.userId,
+        actor.email,
+        nowMs,
+        activeClaimKey
+      )
+    ]);
+    const insertedChanges = claimBatch[1]?.meta?.changes ?? 0;
+    if (insertedChanges === 0) {
+      const winnerLock = await env.ERRORS_DB.prepare(
+        `SELECT owner_id FROM admin_refresh_locks WHERE connection_id = ?`
+      )
+        .bind(activeClaimKey)
+        .first<{ owner_id: string }>();
+      if (winnerLock?.owner_id) {
+        const winnerRev = await getPrReviewService(env, winnerLock.owner_id, nowMs);
+        if (winnerRev) {
+          return { ok: true, review: winnerRev };
+        }
+      }
+      return { ok: false, status: 409, error: "A review for this PR revision is already starting." };
+    }
+  } else {
+    const insertRes = await env.ERRORS_DB.prepare(
+      `INSERT OR IGNORE INTO admin_pr_reviews
+         (id, repo, pr_number, head_sha, base_sha, status, stage, mode, focus, model, provider,
+          use_boat_vm, boat_vm_status, steps_json, triggered_by_user_id, triggered_by_email, created_at)
+       VALUES (?, ?, ?, ?, ?, 'queued', 'queued', ?, ?, ?, 'chatgpt', ?, 'unused', ?, ?, ?, ?)`
     )
-    .run();
+      .bind(
+        reviewId,
+        options.repo,
+        options.prNumber,
+        targetHeadSha,
+        targetBaseSha,
+        mode,
+        options.focus?.trim() || null,
+        model,
+        useBoatVm ? 1 : 0,
+        initialSteps,
+        actor.userId,
+        actor.email,
+        nowMs
+      )
+      .run();
+    if (idempotencyKey && (insertRes.meta?.changes ?? 0) === 0) {
+      const existingWinner = await getPrReviewService(env, reviewId, nowMs);
+      if (existingWinner) {
+        return { ok: true, review: existingWinner };
+      }
+    }
+  }
 
   const stub = env.PR_REVIEWERS.get(env.PR_REVIEWERS.idFromName(`rev/${reviewId}`));
   const startPayload: StartReviewPayload = {
@@ -2487,6 +2570,39 @@ export const triggerPrReviewService = async (
     triggeredByEmail: actor.email
   };
 
+  const probeAcceptedStart = async (): Promise<
+    | { readonly state: "accepted"; readonly review: PrReviewRunView }
+    | { readonly state: "not_initialized" }
+    | { readonly state: "unknown" }
+  > => {
+    try {
+      const probe = await stub.fetch("https://pr-reviewer.internal/status");
+      if (probe.ok) {
+        const live = (await probe.json().catch(() => null)) as { status?: string } | null;
+        if (
+          live?.status === "running" ||
+          live?.status === "completed" ||
+          live?.status === "canceled" ||
+          live?.status === "failed"
+        ) {
+          const saved = await env.ERRORS_DB!.prepare(`SELECT * FROM admin_pr_reviews WHERE id = ?`)
+            .bind(reviewId)
+            .first<ReviewRow>();
+          if (saved) {
+            return { state: "accepted", review: rowToReviewView(saved) };
+          }
+        }
+        return { state: "unknown" };
+      }
+      if (probe.status === 404) {
+        return { state: "not_initialized" };
+      }
+      return { state: "unknown" };
+    } catch {
+      return { state: "unknown" };
+    }
+  };
+
   let startRes: Response | null = null;
   let startErr: unknown = null;
   try {
@@ -2502,49 +2618,61 @@ export const triggerPrReviewService = async (
   // On ambiguous transport failure, DO NOT immediately mark the review failed: the DO may have
   // already accepted /start and armed its alarm. Reconcile against the SAME DO first!
   if (startErr !== null) {
-    try {
-      const probe = await stub.fetch("https://pr-reviewer.internal/status");
-      if (probe.ok) {
-        const live = (await probe.json().catch(() => null)) as { status?: string } | null;
-        if (live?.status === "running" || live?.status === "completed" || live?.status === "canceled") {
-          const saved = await env.ERRORS_DB.prepare(`SELECT * FROM admin_pr_reviews WHERE id = ?`)
-            .bind(reviewId)
-            .first<ReviewRow>();
-          if (saved) {
-            return { ok: true, review: rowToReviewView(saved) };
-          }
+    const firstProbe = await probeAcceptedStart();
+    if (firstProbe.state === "accepted") {
+      return { ok: true, review: firstProbe.review };
+    }
+    if (firstProbe.state === "not_initialized") {
+      // Confirmed the DO never initialized state: retry idempotent /start once, distinguishing a
+      // transport exception (re-probe!) from a confirmed HTTP error response.
+      let retryRes: Response | null = null;
+      let retryThrew: unknown = null;
+      try {
+        retryRes = await stub.fetch("https://pr-reviewer.internal/start", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(startPayload)
+        });
+      } catch (err) {
+        retryThrew = err;
+      }
+
+      if (retryRes?.ok) {
+        startRes = retryRes;
+        startErr = null;
+      } else if (retryThrew !== null) {
+        const secondProbe = await probeAcceptedStart();
+        if (secondProbe.state === "accepted") {
+          return { ok: true, review: secondProbe.review };
         }
-      } else if (probe.status === 404) {
-        // Confirmed the DO never initialized state: retry idempotent /start once before failing.
-        const retryRes = await stub
-          .fetch("https://pr-reviewer.internal/start", {
-            method: "POST",
-            headers: { "content-type": "application/json" },
-            body: JSON.stringify(startPayload)
-          })
-          .catch(() => null);
-        if (retryRes?.ok) {
-          startRes = retryRes;
-          startErr = null;
-        } else {
-          const errMsg = `Failed to start PrReviewer DO: ${startErr instanceof Error ? startErr.message : String(startErr)}`;
+        if (secondProbe.state === "not_initialized") {
+          const errMsg = `Failed to start PrReviewer DO: ${retryThrew instanceof Error ? retryThrew.message : String(retryThrew)}`;
           await markOrphanedReviewFailedInD1(
             env.ERRORS_DB,
             { id: reviewId, stage: "queued", steps_json: initialSteps, started_at: null, created_at: nowMs },
             errMsg,
             Date.now()
           );
-          return { ok: false, status: 500, error: errMsg };
+          return { ok: false, status: 500, error: errMsg, reviewId };
         }
+        // Still unknown after second transport error: preserve queued row and return reviewId.
+        const errMsg = `Ambiguous PrReviewer DO start retry (${retryThrew instanceof Error ? retryThrew.message : String(retryThrew)}); check review ${reviewId} before retrying.`;
+        return { ok: false, status: 503, error: errMsg, reviewId };
+      } else {
+        const errMsg = `Failed to start PrReviewer DO (HTTP ${retryRes?.status ?? "unknown"})`;
+        await markOrphanedReviewFailedInD1(
+          env.ERRORS_DB,
+          { id: reviewId, stage: "queued", steps_json: initialSteps, started_at: null, created_at: nowMs },
+          errMsg,
+          Date.now()
+        );
+        return { ok: false, status: 500, error: errMsg, reviewId };
       }
-    } catch {
-      // Probe also failed: outcome remains uncertain. Keep D1 row queued (not failed) so status
-      // reconciliation / active-run dedup prevents launching a second duplicate paid review.
     }
 
     if (startErr !== null) {
       const errMsg = `Ambiguous PrReviewer DO start (${startErr instanceof Error ? startErr.message : String(startErr)}); check review ${reviewId} before retrying.`;
-      return { ok: false, status: 503, error: errMsg };
+      return { ok: false, status: 503, error: errMsg, reviewId };
     }
   }
 
@@ -2556,7 +2684,7 @@ export const triggerPrReviewService = async (
       errMsg,
       Date.now()
     );
-    return { ok: false, status: 500, error: errMsg };
+    return { ok: false, status: 500, error: errMsg, reviewId };
   }
 
   const saved = await env.ERRORS_DB.prepare(`SELECT * FROM admin_pr_reviews WHERE id = ?`)
@@ -2630,6 +2758,8 @@ export const getPrReviewService = async (
           const live = (await res.json()) as Partial<PrReviewRunView>;
           return {
             ...view,
+            headSha: live.headSha || view.headSha,
+            baseSha: live.baseSha || view.baseSha,
             status: live.status ?? view.status,
             stage: live.stage ?? view.stage,
             mode: live.mode ?? view.mode,
@@ -3398,7 +3528,12 @@ export const handleAdminPrsApi = async (
       { repo, prNumber, ...body },
       nowMs
     );
-    if (!started.ok) return json({ error: "trigger_failed", message: started.error }, started.status);
+    if (!started.ok) {
+      return json(
+        { error: "trigger_failed", message: started.error, ...(started.reviewId ? { reviewId: started.reviewId } : {}) },
+        started.status
+      );
+    }
     return json(
       { ok: true, review: started.review, ...(started.carried ? { carried: true } : {}) },
       started.carried ? 200 : 202

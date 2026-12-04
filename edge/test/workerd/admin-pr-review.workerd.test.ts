@@ -5314,7 +5314,13 @@ describe("PR Review Dashboard, Settings, ChatGPT & GitHub Connections, PrReviewe
       expect(slowAlarm).not.toBeNull();
       expect(slowAlarm! - Date.now()).toBeGreaterThan(60_000);
     });
-    // Boat has now recovered — polling GET /status completes sandbox deletion & clears alarm!
+    // Boat has now recovered — polling GET /status during the active backoff MUST respect the backoff
+    // (no premature Boat DELETE), and running the scheduled slow-backoff alarm completes deletion & clears alarm!
+    const statusDuringBackoff = (await (await cleanupCapStub.fetch("https://do/status")).json()) as {
+      boatVmStatus: string;
+    };
+    expect(statusDuringBackoff.boatVmStatus).toBe("cleanup_pending");
+    await runDurableObjectAlarm(cleanupCapStub);
     const statusAfterBoatRecovery = (await (await cleanupCapStub.fetch("https://do/status")).json()) as {
       boatVmStatus: string;
     };
@@ -7872,6 +7878,350 @@ describe("PR Review Dashboard, Settings, ChatGPT & GitHub Connections, PrReviewe
       doObj.clearCheckpoint();
       expect(doObj.loadCheckpoint()).toBeNull();
     });
+  });
+
+  it("hardening v12: matches both SHAs on active reuse, preserves Unicode across chunk boundaries, uses DO pending generation for webhook alarms, claims non-forced starts atomically, keeps initialized review IDs immutable, repairs deduplicated alarms, reconciles retried start drops, keeps webhook work pending through outages, and honors cleanup backoff on status reads", async () => {
+    const now = Date.now();
+    const customEnv: Env = {
+      ...(env as unknown as Env),
+      AUTH_MODE: "dev",
+      ADMIN_TOKEN: "test-admin-token",
+      ADMIN_SESSION_SECRET: "test-admin-session-secret",
+      GITHUB_WEBHOOK_SECRET: "whsec_test_v12_secret",
+      GITHUB_BOT_TOKEN: "ghs_bot_write_token",
+      BOAT_API_KEY: "boat_key_test"
+    };
+    const origDb = env.ERRORS_DB;
+    const actor = { userId: "u1", email: "alice@zeron.sh", name: "Alice", via: "token" as const };
+    const { triggerPrReviewService } = await import("../../src/admin-prs");
+    const { saveAdminSettings } = await import("../../src/admin-settings");
+
+    // [f_4] Supplementary Unicode character (🚀 = U+1F680) straddling the exact 512 KiB SQLite chunk boundary
+    // MUST round-trip identically without becoming U+FFFD replacement characters!
+    const uniStub = customEnv.PR_REVIEWERS!.get(customEnv.PR_REVIEWERS!.idFromName("rev/rev_unicode_chunk_v12"));
+    await runInDurableObject(uniStub, async (instance) => {
+      const doObj = instance as unknown as {
+        saveCheckpoint(cp: Record<string, unknown>): void;
+        loadCheckpoint(): { files?: { filename: string; patch: string }[] } | null;
+        clearCheckpoint(): void;
+      };
+      const baseCp = {
+        nextStage: "analyzing",
+        stageAttempts: {},
+        activeSandboxId: null,
+        egressSandboxId: null,
+        boatCheckedOut: false,
+        boatUsedByAgent: false,
+        preferBoatEgress: false,
+        files: [{ filename: "src/unicode.ts", status: "modified", additions: 1, deletions: 0, changes: 1, patch: "" }]
+      };
+      const prefixLen = JSON.stringify(baseCp).indexOf('"patch":""') + '"patch":"'.length;
+      const boundary = 512 * 1024;
+      const padLen = boundary - prefixLen - 1; // Places high surrogate of 🚀 at boundary - 1, low surrogate at boundary!
+      const rocketPatch = `${"a".repeat(padLen)}🚀${"b".repeat(1000)}`;
+      baseCp.files[0]!.patch = rocketPatch;
+      const serialized = JSON.stringify(baseCp);
+      expect(serialized.charCodeAt(boundary - 1)).toBe(0xd83d);
+      expect(serialized.charCodeAt(boundary)).toBe(0xde80);
+
+      doObj.saveCheckpoint(baseCp);
+      const loaded = doObj.loadCheckpoint();
+      expect(loaded?.files?.[0]?.patch).toBe(rocketPatch);
+      expect(loaded?.files?.[0]?.patch.includes("\uFFFD")).toBe(false);
+      doObj.clearCheckpoint();
+    });
+
+    // [f_1] Active-run reuse MUST check BOTH headSha AND baseSha (a base-only retarget MUST launch a new review)!
+    await fetch("https://api.github.com/__reset", { method: "POST" });
+    await origDb.batch([
+      origDb.prepare("DELETE FROM admin_pr_reviews WHERE repo = 'zeronsh/zeron' AND pr_number = 42"),
+      origDb.prepare("DELETE FROM admin_refresh_locks WHERE connection_id LIKE 'review_start:%'"),
+      origDb
+        .prepare(
+          `INSERT INTO admin_pull_requests
+             (repo, pr_number, title, state, draft, author_login, head_ref, head_sha, base_ref, base_sha, additions, deletions, changed_files, html_url, created_at, updated_at, synced_at)
+           VALUES ('zeronsh/zeron', 42, 'PR 42', 'open', 0, 'alice', 'feat/auth', 'head222222222222222222222222222222222222', 'main', 'base_new_B2_0000000000000000000000000000', 10, 2, 2, 'https://github.com/zeronsh/zeron/pull/42', ?, ?, ?)
+           ON CONFLICT(repo, pr_number) DO UPDATE SET head_sha = excluded.head_sha, base_sha = excluded.base_sha`
+        )
+        .bind(now, now, now),
+      origDb
+        .prepare(
+          `INSERT INTO admin_pr_reviews
+             (id, repo, pr_number, head_sha, base_sha, status, stage, mode, model, provider,
+              use_boat_vm, triggered_by_user_id, triggered_by_email, created_at, started_at)
+           VALUES ('rev_active_old_base_B1', 'zeronsh/zeron', 42, 'head222222222222222222222222222222222222', 'base_old_B1_0000000000000000000000000000',
+                   'running', 'analyzing', 'full', 'gpt-6.2-sol', 'openai_api', 0, 'u1', 'alice@zeron.sh', ?, ?)`
+        )
+        .bind(now - 2000, now - 2000)
+    ]);
+    const newBaseTrigger = await triggerPrReviewService(
+      customEnv,
+      actor,
+      "https://admin.zeron.sh",
+      { repo: "zeronsh/zeron", prNumber: 42, useBoatVm: false, autoPostReviews: false },
+      now + 10
+    );
+    expect(newBaseTrigger.ok).toBe(true);
+    if (newBaseTrigger.ok) {
+      expect(newBaseTrigger.review.id).not.toBe("rev_active_old_base_B1");
+      await customEnv.PR_REVIEWERS!.get(customEnv.PR_REVIEWERS!.idFromName(`rev/${newBaseTrigger.review.id}`)).fetch(
+        "https://pr-reviewer.internal/cancel",
+        { method: "POST" }
+      );
+    }
+
+    // [f_6] Two concurrent non-forced triggers without idempotencyKey on the SAME (head, base) MUST atomically
+    // claim ONE active review and return the exact same review ID!
+    await origDb.batch([
+      origDb.prepare("DELETE FROM admin_pr_reviews WHERE repo = 'zeronsh/zeron' AND pr_number = 42"),
+      origDb.prepare("DELETE FROM admin_refresh_locks WHERE connection_id LIKE 'review_start:%'")
+    ]);
+    const [raceRevA, raceRevB] = await Promise.all([
+      triggerPrReviewService(
+        customEnv,
+        actor,
+        "https://admin.zeron.sh",
+        { repo: "zeronsh/zeron", prNumber: 42, useBoatVm: false, autoPostReviews: false },
+        now + 20
+      ),
+      triggerPrReviewService(
+        customEnv,
+        actor,
+        "https://admin.zeron.sh",
+        { repo: "zeronsh/zeron", prNumber: 42, useBoatVm: false, autoPostReviews: false },
+        now + 20
+      )
+    ]);
+    expect(raceRevA.ok).toBe(true);
+    expect(raceRevB.ok).toBe(true);
+    if (raceRevA.ok && raceRevB.ok) {
+      expect(raceRevA.review.id).toBe(raceRevB.review.id);
+      await customEnv.PR_REVIEWERS!.get(customEnv.PR_REVIEWERS!.idFromName(`rev/${raceRevA.review.id}`)).fetch(
+        "https://pr-reviewer.internal/cancel",
+        { method: "POST" }
+      );
+    }
+    const createdRaceRows = await origDb
+      .prepare("SELECT id FROM admin_pr_reviews WHERE repo = 'zeronsh/zeron' AND pr_number = 42")
+      .all<{ id: string }>();
+    expect(createdRaceRows.results).toHaveLength(1);
+
+    // [f_7] Reusing a review ID after failure MUST return the existing failed state and NEVER clear pending_cleanup!
+    const immutId = "rev_immutable_failed_v12";
+    const immutStub = customEnv.PR_REVIEWERS!.get(customEnv.PR_REVIEWERS!.idFromName(`rev/${immutId}`));
+    await runInDurableObject(immutStub, async (instance) => {
+      const doObj = instance as unknown as {
+        writeSqlJson(id: string, value: unknown, ts?: number): void;
+      };
+      doObj.writeSqlJson(
+        "current",
+        {
+          reviewId: immutId,
+          repo: "zeronsh/zeron",
+          prNumber: 42,
+          headSha: "head222222222222222222222222222222222222",
+          baseSha: "base111111111111111111111111111111111111",
+          status: "failed",
+          stage: "failed",
+          mode: "full",
+          focus: null,
+          model: "gpt-6.2-sol",
+          provider: "openai_api",
+          riskTier: "low",
+          specialists: [],
+          coverage: null,
+          diffPatchId: null,
+          commitPatchIds: [],
+          carriedFromReviewId: null,
+          carriedFromHeadSha: null,
+          useBoatVm: true,
+          boatSandboxId: "sbx_keep_pending_v12",
+          boatVmStatus: "cleanup_pending",
+          boatLogs: [],
+          summary: null,
+          prImpact: null,
+          score: null,
+          grade: null,
+          penalty: null,
+          findings: [],
+          droppedFindings: [],
+          resolved: [],
+          steps: [],
+          usage: { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0, reasoningTokens: 0, totalTokens: 0, llmCalls: 0, estimatedCostUsd: 0 },
+          errorMessage: "failed earlier",
+          postedToGithubAt: null,
+          postedReviewId: null,
+          postedBy: null,
+          startedAt: now - 5000,
+          completedAt: now - 1000,
+          lastHeartbeatAt: now - 1000,
+          canceled: true
+        },
+        now
+      );
+      doObj.writeSqlJson(
+        "pending_cleanup",
+        { entries: [{ sandboxId: "sbx_keep_pending_v12", role: "pr_exec", createdAt: now }], attempts: 1 },
+        now
+      );
+    });
+    const retryFailedStart = await immutStub.fetch("https://pr-reviewer.internal/start", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        reviewId: immutId,
+        repo: "zeronsh/zeron",
+        prNumber: 42,
+        mode: "full",
+        model: "gpt-6.2-sol",
+        reasoningEffort: "medium",
+        enableSpecialists: false,
+        useBoatVm: true,
+        boatMachine: "default",
+        autoPostReviews: false,
+        triggeredByUserId: "u1",
+        triggeredByEmail: "alice@zeron.sh",
+        adminOrigin: "https://admin.zeron.sh"
+      })
+    });
+    expect(retryFailedStart.status).toBe(200);
+    const retryFailedJson = (await retryFailedStart.json()) as { state: { status: string } };
+    expect(retryFailedJson.state.status).toBe("failed");
+    await runInDurableObject(immutStub, async (instance) => {
+      const doObj = instance as unknown as {
+        readSqlJson<T>(id: string): T | null;
+      };
+      const pending = doObj.readSqlJson<{ entries: { sandboxId: string }[] }>("pending_cleanup");
+      expect(pending?.entries).toHaveLength(1);
+      expect(pending?.entries[0]?.sandboxId).toBe("sbx_keep_pending_v12");
+    });
+
+    // [f_5, f_2, f_9] Webhook coordinator MUST:
+    //  - preserve replacement pending work with an older edge timestamp via strictly increasing DO generation,
+    //  - repair a missing alarm on deduplicated replay,
+    //  - keep pending work scheduled past 6 failed retries instead of dropping it!
+    await saveAdminSettings(customEnv, { syncedRepos: ["zeronsh/zeron"] }, actor);
+    const whGenStub = customEnv.PR_REVIEWERS!.get(customEnv.PR_REVIEWERS!.idFromName("wh-sync/zeronsh/zeron/42"));
+    await runInDurableObject(whGenStub, async (instance, state) => {
+      const doObj = instance as unknown as {
+        writeSqlJson(id: string, value: unknown, ts?: number): void;
+        readSqlJson<T>(id: string): T | null;
+      };
+      // Seed pending work with digest_A already recorded, alarm MISSING (simulating prior setAlarm 503)
+      doObj.writeSqlJson(
+        "webhook_sync",
+        {
+          repo: "zeronsh/zeron",
+          prNumber: 42,
+          adminOrigin: "https://admin.zeron.sh",
+          lastSyncedAt: now,
+          nextPendingGen: 5,
+          pending: { adminOrigin: "https://admin.zeron.sh", requestedAt: now, gen: 5, attempts: 6 },
+          recentDigests: { digest_repaired_v12: now + 60_000 }
+        },
+        now
+      );
+      await state.storage.deleteAlarm();
+      // [f_2] Replaying digest_repaired_v12 MUST repair the missing alarm before returning 200!
+      const dedupRes = await instance.fetch(
+        new Request("https://pr-reviewer.internal/webhook-sync", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            repo: "zeronsh/zeron",
+            prNumber: 42,
+            adminOrigin: "https://admin.zeron.sh",
+            bodyDigest: "digest_repaired_v12",
+            event: "pull_request",
+            nowMs: now + 500
+          })
+        })
+      );
+      expect(dedupRes.status).toBe(200);
+      expect(await state.storage.getAlarm()).not.toBeNull();
+
+      // [f_9] Failing attempt 7 (past 6 retries!) MUST keep pending alive & armed on slow backoff!
+      await fetch("https://api.github.com/__fail_next_pr42", { method: "POST" });
+      await instance.alarm();
+      const afterRetry7 = doObj.readSqlJson<{ pending: { attempts: number; gen: number } | null }>("webhook_sync");
+      expect(afterRetry7?.pending).not.toBeNull();
+      expect(afterRetry7?.pending?.attempts).toBe(7);
+      expect(await state.storage.getAlarm()).not.toBeNull();
+
+      // [f_5] Accepting a new delivery with an OLDER edge timestamp increments DO generation to 6!
+      const olderTsRes = await instance.fetch(
+        new Request("https://pr-reviewer.internal/webhook-sync", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            repo: "zeronsh/zeron",
+            prNumber: 42,
+            adminOrigin: "https://admin.zeron.sh",
+            bodyDigest: "digest_older_edge_ts_v12",
+            event: "pull_request",
+            nowMs: now - 5000 // Older edge timestamp than lastSyncedAt, still gets gen 6!
+          })
+        })
+      );
+      expect(olderTsRes.status).toBe(202);
+      const afterOlderTs = doObj.readSqlJson<{ pending: { gen: number } | null }>("webhook_sync");
+      expect(afterOlderTs?.pending?.gen).toBe(6);
+      await state.storage.deleteAlarm();
+    });
+
+    // [f_3] When first /start throws -> /status returns 404 -> retry /start ALSO throws -> second /status throws:
+    // MUST preserve the queued row (NOT mark failed) and return 503 with reviewId!
+    let startCallNum = 0;
+    let statusCallNum = 0;
+    const retryDropEnv: Env = {
+      ...customEnv,
+      PR_REVIEWERS: {
+        idFromName: customEnv.PR_REVIEWERS!.idFromName.bind(customEnv.PR_REVIEWERS!),
+        get: (id: DurableObjectId) => {
+          const realStub = customEnv.PR_REVIEWERS!.get(id);
+          return new Proxy(realStub, {
+            get(target, prop, receiver) {
+              if (prop === "fetch") {
+                return async (input: RequestInfo | URL, init?: RequestInit) => {
+                  const u = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+                  if (u.endsWith("/start")) {
+                    startCallNum++;
+                    if (startCallNum === 1) throw new Error("DROP_BEFORE_INIT");
+                    // Second /start actually initializes the DO, then drops the response!
+                    await target.fetch(input, init);
+                    throw new Error("DROP_AFTER_RETRY_INIT");
+                  }
+                  if (u.endsWith("/status")) {
+                    statusCallNum++;
+                    if (statusCallNum === 1) return new Response(JSON.stringify({ error: "not_found" }), { status: 404 });
+                    // Second probe returns the real live running status!
+                    return target.fetch(input, init);
+                  }
+                  return target.fetch(input, init);
+                };
+              }
+              return Reflect.get(target, prop, receiver);
+            }
+          });
+        }
+      } as unknown as DurableObjectNamespace
+    };
+    const reconciledRetryRes = await triggerPrReviewService(
+      retryDropEnv,
+      actor,
+      "https://admin.zeron.sh",
+      { repo: "zeronsh/zeron", prNumber: 42, force: true, useBoatVm: false, autoPostReviews: false },
+      now + 30
+    );
+    expect(startCallNum).toBe(2);
+    expect(statusCallNum).toBe(2);
+    expect(reconciledRetryRes.ok).toBe(true);
+    if (reconciledRetryRes.ok) {
+      expect(reconciledRetryRes.review.status).not.toBe("failed");
+      await customEnv.PR_REVIEWERS!.get(
+        customEnv.PR_REVIEWERS!.idFromName(`rev/${reconciledRetryRes.review.id}`)
+      ).fetch("https://pr-reviewer.internal/cancel", { method: "POST" });
+    }
   });
 });
 

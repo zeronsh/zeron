@@ -46,7 +46,7 @@ import {
   type GitHubPrSummary
 } from "./admin-github";
 import { syncPullRequestsService } from "./admin-prs";
-import type { ReasoningEffort } from "./admin-settings";
+import { loadAdminSettings, type ReasoningEffort } from "./admin-settings";
 import { BoatProvider } from "./cloud/providers/boat";
 import type { SandboxMachine } from "./cloud/sandbox-provider";
 import type { Env } from "./env";
@@ -234,6 +234,7 @@ interface PendingSandboxCleanupEntry {
 interface PendingSandboxCleanupState {
   entries: PendingSandboxCleanupEntry[];
   attempts: number;
+  nextAttemptAt?: number;
 }
 
 interface PendingD1PrSummaryUpdate {
@@ -281,7 +282,8 @@ interface WebhookSyncState {
   prNumber: number;
   adminOrigin: string;
   lastSyncedAt: number;
-  pending: { adminOrigin: string; requestedAt: number; attempts: number } | null;
+  nextPendingGen?: number;
+  pending: { adminOrigin: string; requestedAt: number; gen: number; attempts: number } | null;
   recentDigests: Record<string, number>;
 }
 
@@ -1165,18 +1167,30 @@ export class PrReviewer extends DurableObject<Env> {
         );
         return;
       }
-      const chunkCount = Math.ceil(serialized.length / CHECKPOINT_CHUNK_MAX_CHARS);
-      for (let i = 0; i < chunkCount; i++) {
-        const slice = serialized.slice(i * CHECKPOINT_CHUNK_MAX_CHARS, (i + 1) * CHECKPOINT_CHUNK_MAX_CHARS);
+      let offset = 0;
+      let chunkIdx = 0;
+      while (offset < serialized.length) {
+        let end = Math.min(offset + CHECKPOINT_CHUNK_MAX_CHARS, serialized.length);
+        if (end < serialized.length) {
+          // Never split a UTF-16 surrogate pair across SQLite TEXT rows; high surrogates
+          // (0xD800..0xDBFF) cannot round-trip alone through UTF-8 and become U+FFFD.
+          const lastCode = serialized.charCodeAt(end - 1);
+          if (lastCode >= 0xd800 && lastCode <= 0xdbff && end - 1 > offset) {
+            end -= 1;
+          }
+        }
+        const slice = serialized.slice(offset, end);
         this.ctx.storage.sql.exec(
           `INSERT INTO review_state (id, state_json, updated_at) VALUES (?, ?, ?)
            ON CONFLICT(id) DO UPDATE SET state_json = excluded.state_json, updated_at = excluded.updated_at`,
-          `checkpoint_chunk:${i}`,
+          `checkpoint_chunk:${chunkIdx}`,
           slice,
           now
         );
+        offset = end;
+        chunkIdx++;
       }
-      const manifest: ChunkedCheckpointManifest = { __chunked: true, count: chunkCount };
+      const manifest: ChunkedCheckpointManifest = { __chunked: true, count: chunkIdx };
       this.ctx.storage.sql.exec(
         `INSERT INTO review_state (id, state_json, updated_at) VALUES (?, ?, ?)
          ON CONFLICT(id) DO UPDATE SET state_json = excluded.state_json, updated_at = excluded.updated_at`,
@@ -1233,7 +1247,8 @@ export class PrReviewer extends DurableObject<Env> {
     }
     return {
       entries: stored.entries.filter((e) => Boolean(e && typeof e.sandboxId === "string" && e.sandboxId)),
-      attempts: typeof stored.attempts === "number" ? stored.attempts : 0
+      attempts: typeof stored.attempts === "number" ? stored.attempts : 0,
+      ...(typeof stored.nextAttemptAt === "number" ? { nextAttemptAt: stored.nextAttemptAt } : {})
     };
   }
 
@@ -1281,12 +1296,14 @@ export class PrReviewer extends DurableObject<Env> {
     return false;
   }
 
-  private terminalRetryDelayMs(): number {
+  private terminalRetryDelayMs(now = Date.now()): number {
     const cleanup = this.loadPendingCleanup();
     const d1Sync = this.loadPendingD1Sync();
     const delays: number[] = [];
     if (cleanup.entries.length > 0) {
-      if (cleanup.attempts < MAX_TERMINAL_RETRY_ATTEMPTS) {
+      if (typeof cleanup.nextAttemptAt === "number" && cleanup.nextAttemptAt > now) {
+        delays.push(Math.max(1_000, cleanup.nextAttemptAt - now));
+      } else if (cleanup.attempts < MAX_TERMINAL_RETRY_ATTEMPTS) {
         delays.push(TERMINAL_RETRY_DELAY_MS * Math.min(4, Math.max(1, cleanup.attempts)));
       } else {
         delays.push(TERMINAL_SLOW_RETRY_DELAY_MS);
@@ -1310,7 +1327,7 @@ export class PrReviewer extends DurableObject<Env> {
     try {
       if (state.status !== "running" && state.status !== "queued") {
         if (this.hasPendingTerminalWork()) {
-          await this.ctx.storage.setAlarm(now + this.terminalRetryDelayMs());
+          await this.ctx.storage.setAlarm(now + this.terminalRetryDelayMs(now));
         } else {
           await this.ctx.storage.deleteAlarm();
         }
@@ -1346,8 +1363,16 @@ export class PrReviewer extends DurableObject<Env> {
       addCandidate(state.boatSandboxId, "pr_exec");
     }
     const targets = Array.from(byId.values());
+    const prevIds = new Set(pending.entries.map((e) => e.sandboxId));
+    const hasNewTarget = targets.some((t) => !prevIds.has(t.sandboxId));
     if (targets.length > 0 || targets.length !== pending.entries.length) {
-      this.savePendingCleanup({ entries: targets, attempts: pending.attempts });
+      this.savePendingCleanup({
+        entries: targets,
+        attempts: pending.attempts,
+        ...(!hasNewTarget && typeof pending.nextAttemptAt === "number"
+          ? { nextAttemptAt: pending.nextAttemptAt }
+          : {})
+      });
     }
     return targets;
   }
@@ -1377,6 +1402,22 @@ export class PrReviewer extends DurableObject<Env> {
       }
 
       if (!this.env.BOAT_API_KEY) {
+        const latestPending = this.loadPendingCleanup();
+        if (latestPending.entries.length > 0) {
+          const nextAttempts = latestPending.attempts + 1;
+          const retryDelayMs =
+            nextAttempts < MAX_TERMINAL_RETRY_ATTEMPTS
+              ? TERMINAL_RETRY_DELAY_MS * Math.min(4, Math.max(1, nextAttempts))
+              : TERMINAL_SLOW_RETRY_DELAY_MS;
+          this.savePendingCleanup({
+            entries: latestPending.entries,
+            attempts: nextAttempts,
+            nextAttemptAt: Date.now() + retryDelayMs
+          });
+          if (state.status === "completed" || state.status === "failed" || state.status === "canceled") {
+            state.boatVmStatus = "cleanup_pending";
+          }
+        }
         return;
       }
 
@@ -1456,7 +1497,22 @@ export class PrReviewer extends DurableObject<Env> {
         }
       }
       const mergedEntries = Array.from(mergedById.values());
-      this.savePendingCleanup({ entries: mergedEntries, attempts: latestPending.attempts });
+      const nextAttempts = failedTargets.size > 0 ? latestPending.attempts + 1 : latestPending.attempts;
+      const retryDelayMs =
+        nextAttempts < MAX_TERMINAL_RETRY_ATTEMPTS
+          ? TERMINAL_RETRY_DELAY_MS * Math.min(4, Math.max(1, nextAttempts))
+          : TERMINAL_SLOW_RETRY_DELAY_MS;
+      const nextAttemptAt =
+        mergedEntries.length === 0
+          ? undefined
+          : failedTargets.size > 0
+            ? Date.now() + retryDelayMs
+            : latestPending.nextAttemptAt;
+      this.savePendingCleanup({
+        entries: mergedEntries,
+        attempts: nextAttempts,
+        ...(typeof nextAttemptAt === "number" ? { nextAttemptAt } : {})
+      });
       // Keep boatVmStatus in sync with pending terminal cleanup so D1 status reads know whether
       // to consult the Durable Object for status-driven cleanup recovery.
       if (mergedEntries.length > 0 && state.status !== "running" && state.status !== "queued") {
@@ -1641,8 +1697,6 @@ export class PrReviewer extends DurableObject<Env> {
   private async drainPendingTerminalWork(state: ReviewRuntimeState): Promise<void> {
     const pendingCleanup = this.loadPendingCleanup();
     if (pendingCleanup.entries.length > 0) {
-      pendingCleanup.attempts += 1;
-      this.savePendingCleanup(pendingCleanup);
       const prevVmStatus = state.boatVmStatus;
       const prevStepsLen = state.steps.length;
       await this.cleanupBoatSandbox(state, null, "orphaned");
@@ -1681,6 +1735,7 @@ export class PrReviewer extends DurableObject<Env> {
       return;
     }
     const targetPending = ws.pending;
+    const targetGen = targetPending.gen ?? 0;
     this.webhookSyncInFlight = true;
     let ok = false;
     try {
@@ -1701,7 +1756,9 @@ export class PrReviewer extends DurableObject<Env> {
     latest.recentDigests = this.pruneWebhookDigests(latest.recentDigests, doneNow);
     if (ok) {
       latest.lastSyncedAt = Math.max(latest.lastSyncedAt, doneNow);
-      if (latest.pending && latest.pending.requestedAt <= targetPending.requestedAt) {
+      // Clear ONLY the exact DO-local pending generation captured before starting the sync so
+      // any delivery accepted while this sync was in flight is preserved regardless of edge timestamps.
+      if (latest.pending && (latest.pending.gen ?? 0) === targetGen) {
         latest.pending = null;
       }
       this.writeSqlJson("webhook_sync", latest, doneNow);
@@ -1712,21 +1769,26 @@ export class PrReviewer extends DurableObject<Env> {
       }
       return;
     }
-    const nextAttempts = (latest.pending?.attempts ?? targetPending.attempts) + 1;
-    if (nextAttempts <= 6) {
-      latest.pending = {
-        adminOrigin: latest.pending?.adminOrigin ?? targetPending.adminOrigin,
-        requestedAt: latest.pending?.requestedAt ?? targetPending.requestedAt,
-        attempts: nextAttempts
-      };
-      this.writeSqlJson("webhook_sync", latest, doneNow);
-      const backoffMs = Math.min(15_000 * Math.pow(2, nextAttempts - 1), 5 * 60_000);
-      await this.ctx.storage.setAlarm(doneNow + backoffMs).catch(() => undefined);
-    } else {
+
+    // Never silently drop acknowledged pending webhook work during prolonged GitHub outages:
+    // clear ONLY if the repository was removed from syncedRepos; otherwise keep retrying on capped slow cadence.
+    const settings = await loadAdminSettings(this.env).catch(() => null);
+    if (settings && !settings.syncedRepos.some((r) => r.trim().toLowerCase() === ws.repo.toLowerCase())) {
       latest.pending = null;
       this.writeSqlJson("webhook_sync", latest, doneNow);
       await this.ctx.storage.deleteAlarm().catch(() => undefined);
+      return;
     }
+    const nextAttempts = (latest.pending?.attempts ?? targetPending.attempts) + 1;
+    latest.pending = {
+      adminOrigin: latest.pending?.adminOrigin ?? targetPending.adminOrigin,
+      requestedAt: latest.pending?.requestedAt ?? targetPending.requestedAt,
+      gen: latest.pending?.gen ?? targetGen,
+      attempts: nextAttempts
+    };
+    this.writeSqlJson("webhook_sync", latest, doneNow);
+    const backoffMs = Math.min(15_000 * Math.pow(2, Math.min(nextAttempts - 1, 4)), 5 * 60_000);
+    await this.ctx.storage.setAlarm(doneNow + backoffMs).catch(() => undefined);
   }
 
   override async alarm(): Promise<void> {
@@ -2112,15 +2174,31 @@ export class PrReviewer extends DurableObject<Env> {
       ws.recentDigests = this.pruneWebhookDigests(ws.recentDigests, nowMs);
 
       if ((ws.recentDigests[body.bodyDigest] ?? 0) > nowMs) {
+        // If a prior attempt recorded digest + pending work before setAlarm failed, repair the
+        // missing trailing alarm BEFORE acknowledging the retry as deduplicated!
+        if (ws.pending) {
+          const existingAlarm = await this.ctx.storage.getAlarm().catch(() => null);
+          if (existingAlarm === null) {
+            const dueAt = Math.max(Date.now(), (ws.lastSyncedAt || nowMs) + WEBHOOK_SYNC_COOLDOWN_MS);
+            try {
+              await this.ctx.storage.setAlarm(dueAt);
+            } catch {
+              return json({ error: "schedule_failed", event }, 503);
+            }
+          }
+        }
         return json({ ok: true, event, deduplicated: true });
       }
 
       const inCooldown = ws.lastSyncedAt > 0 && nowMs - ws.lastSyncedAt < WEBHOOK_SYNC_COOLDOWN_MS;
       if (this.webhookSyncInFlight || inCooldown) {
+        const nextGen = (ws.nextPendingGen ?? 0) + 1;
+        ws.nextPendingGen = nextGen;
         ws.recentDigests[body.bodyDigest] = nowMs + WEBHOOK_SYNC_DEDUP_TTL_MS;
         ws.pending = {
           adminOrigin,
           requestedAt: nowMs,
+          gen: nextGen,
           attempts: 0
         };
         const dueAt = Math.max(Date.now(), (ws.lastSyncedAt || nowMs) + WEBHOOK_SYNC_COOLDOWN_MS);
@@ -2183,19 +2261,27 @@ export class PrReviewer extends DurableObject<Env> {
       if (live.status !== "running" && live.status !== "queued") {
         let progressed = false;
         const pendingCleanup = this.loadPendingCleanup();
-        if (pendingCleanup.entries.length > 0) {
-          const prevVmStatus = live.boatVmStatus;
-          const prevStepsLen = live.steps.length;
-          await this.cleanupBoatSandbox(live, null, "orphaned");
-          if (live.boatVmStatus !== prevVmStatus || live.steps.length !== prevStepsLen) {
-            const now = Date.now();
-            live.lastHeartbeatAt = now;
-            this.runtime = live;
-            this.writeSqlJson("current", live, now);
-            this.markTerminalD1Dirty();
-            progressed = true;
-          } else if (this.loadPendingCleanup().entries.length < pendingCleanup.entries.length) {
-            progressed = true;
+        if (this.cleanupInFlight) {
+          // Join an already-running cleanup pass rather than queuing another Boat DELETE pass.
+          await this.cleanupInFlight;
+        } else if (pendingCleanup.entries.length > 0) {
+          const now = Date.now();
+          const backoffDue =
+            typeof pendingCleanup.nextAttemptAt !== "number" || now >= pendingCleanup.nextAttemptAt;
+          if (backoffDue) {
+            const prevVmStatus = live.boatVmStatus;
+            const prevStepsLen = live.steps.length;
+            await this.cleanupBoatSandbox(live, null, "orphaned");
+            if (live.boatVmStatus !== prevVmStatus || live.steps.length !== prevStepsLen) {
+              const afterNow = Date.now();
+              live.lastHeartbeatAt = afterNow;
+              this.runtime = live;
+              this.writeSqlJson("current", live, afterNow);
+              this.markTerminalD1Dirty();
+              progressed = true;
+            } else if (this.loadPendingCleanup().entries.length < pendingCleanup.entries.length) {
+              progressed = true;
+            }
           }
         }
         if (this.loadPendingD1Sync()) {
@@ -2255,19 +2341,12 @@ export class PrReviewer extends DurableObject<Env> {
       if (!payload?.reviewId || !payload.repo || !payload.prNumber) {
         return json({ error: "bad_request" }, 400);
       }
+      // Treat any initialized review ID as immutable (including failed/canceled) so same-ID
+      // retries can NEVER wipe pending Boat cleanup or race an in-flight terminal alarm.
       const existing = this.loadState();
       if (existing) {
-        if (existing.status === "canceled") {
-          return json({ ok: true, state: existing });
-        }
         const reconciled = await this.reconcileInterruptedIfNeeded(existing);
-        if (
-          reconciled.status === "running" ||
-          reconciled.status === "completed" ||
-          reconciled.status === "canceled"
-        ) {
-          return json({ ok: true, state: reconciled });
-        }
+        return json({ ok: true, state: reconciled });
       }
       const now = Date.now();
       const preStartCanceled = this.readSqlJson<{ canceledAt?: number }>("pre_start_canceled");

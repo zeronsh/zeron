@@ -1,6 +1,7 @@
 import type { JSX } from "@solidjs/web";
 import { createMemo, createSignal, Errored, For, Match, Show, Switch } from "solid-js";
 import { ChevronRightIcon, CopyIcon } from "../icons";
+import { parseInline, sanitizeHref, type InlineNode } from "./markdown-inline";
 
 interface MarkdownBodyProps {
   text: string;
@@ -8,15 +9,6 @@ interface MarkdownBodyProps {
   compact?: boolean;
   depth?: number;
 }
-
-type InlineNode =
-  | { type: "text"; value: string }
-  | { type: "code"; value: string }
-  | { type: "strong"; children: InlineNode[] }
-  | { type: "em"; children: InlineNode[] }
-  | { type: "del"; children: InlineNode[] }
-  | { type: "link"; children: InlineNode[]; href: string }
-  | { type: "mention"; value: string };
 
 type BlockNode =
   | { type: "heading"; level: number; text: string }
@@ -28,14 +20,6 @@ type BlockNode =
   | { type: "table"; headers: string[]; rows: string[][] }
   | { type: "details"; summary: string; body: string };
 
-function sanitizeHref(raw: string): string | null {
-  const trimmed = raw.trim();
-  if (/^https?:\/\//i.test(trimmed) || /^mailto:/i.test(trimmed)) {
-    return trimmed;
-  }
-  return null;
-}
-
 function decodeHtmlEntities(s: string): string {
   return s
     .replace(/&amp;/g, "&")
@@ -43,158 +27,6 @@ function decodeHtmlEntities(s: string): string {
     .replace(/&gt;/g, ">")
     .replace(/&quot;/g, '"')
     .replace(/&#39;/g, "'");
-}
-
-function findMatchingDelim(input: string, openIdx: number, openChar: string, closeChar: string): number {
-  let depth = 0;
-  for (let i = openIdx; i < input.length; i++) {
-    const ch = input[i];
-    if (ch === "\\" && i + 1 < input.length) {
-      i++;
-      continue;
-    }
-    if (ch === openChar) depth++;
-    else if (ch === closeChar) {
-      depth--;
-      if (depth === 0) return i;
-    }
-  }
-  return -1;
-}
-
-function parseInline(input: string, depth = 0, allowLinks = true): InlineNode[] {
-  if (!input) return [];
-  if (depth > 4) return [{ type: "text", value: input }];
-
-  const nodes: InlineNode[] = [];
-  let i = 0;
-
-  const pushText = (val: string) => {
-    if (!val) return;
-    const prev = nodes[nodes.length - 1];
-    if (prev && prev.type === "text") {
-      prev.value += val;
-    } else {
-      nodes.push({ type: "text", value: val });
-    }
-  };
-
-  while (i < input.length) {
-    // Inline code: `...`
-    if (input[i] === "`") {
-      const end = input.indexOf("`", i + 1);
-      if (end > i + 1) {
-        nodes.push({ type: "code", value: input.slice(i + 1, end) });
-        i = end + 1;
-        continue;
-      }
-    }
-
-    // Markdown link: [label](href) — supports nested brackets like [Open in [code]smith](url)
-    if (allowLinks && input[i] === "[") {
-      const closeBracket = findMatchingDelim(input, i, "[", "]");
-      if (closeBracket > i + 1 && input[closeBracket + 1] === "(") {
-        const closeParen = findMatchingDelim(input, closeBracket + 1, "(", ")");
-        if (closeParen > closeBracket + 2) {
-          const label = input.slice(i + 1, closeBracket);
-          const rawHref = input.slice(closeBracket + 2, closeParen);
-          const safe = sanitizeHref(rawHref);
-          if (safe) {
-            const parsedChildren = parseInline(label, depth + 1, false);
-            nodes.push({
-              type: "link",
-              children: parsedChildren.length > 0 ? parsedChildren : [{ type: "text", value: label }],
-              href: safe,
-            });
-            i = closeParen + 1;
-            continue;
-          }
-        }
-      }
-    }
-
-    // Bold: **...** or __...__
-    if (
-      (input[i] === "*" && input[i + 1] === "*") ||
-      (input[i] === "_" && input[i + 1] === "_")
-    ) {
-      const marker = input.slice(i, i + 2);
-      const end = input.indexOf(marker, i + 2);
-      if (end > i + 2) {
-        nodes.push({
-          type: "strong",
-          children: parseInline(input.slice(i + 2, end), depth + 1, allowLinks),
-        });
-        i = end + 2;
-        continue;
-      }
-    }
-
-    // Strikethrough: ~~...~~
-    if (input[i] === "~" && input[i + 1] === "~") {
-      const end = input.indexOf("~~", i + 2);
-      if (end > i + 2) {
-        nodes.push({
-          type: "del",
-          children: parseInline(input.slice(i + 2, end), depth + 1, allowLinks),
-        });
-        i = end + 2;
-        continue;
-      }
-    }
-
-    // Italic: *...* or _..._ (avoid snake_case inside words)
-    if (input[i] === "*" || (input[i] === "_" && (i === 0 || !/[A-Za-z0-9]/.test(input[i - 1]!)))) {
-      const marker = input[i]!;
-      const end = input.indexOf(marker, i + 1);
-      if (
-        end > i + 1 &&
-        input[i + 1] !== " " &&
-        input[end - 1] !== " " &&
-        (marker === "*" || end + 1 >= input.length || !/[A-Za-z0-9]/.test(input[end + 1]!))
-      ) {
-        nodes.push({
-          type: "em",
-          children: parseInline(input.slice(i + 1, end), depth + 1, allowLinks),
-        });
-        i = end + 1;
-        continue;
-      }
-    }
-
-    // Auto-link bare https:// URLs
-    if (allowLinks && (input.startsWith("https://", i) || input.startsWith("http://", i))) {
-      const rest = input.slice(i);
-      const match = /^https?:\/\/[^\s<>()]+[^\s<>().,;:!?'"]/.exec(rest);
-      if (match) {
-        const href = sanitizeHref(match[0]);
-        if (href) {
-          nodes.push({
-            type: "link",
-            children: [{ type: "text", value: match[0] }],
-            href,
-          });
-          i += match[0].length;
-          continue;
-        }
-      }
-    }
-
-    // @mention
-    if (input[i] === "@" && (i === 0 || /[\s([{-]/.test(input[i - 1]!))) {
-      const match = /^@([A-Za-z0-9][A-Za-z0-9-]{0,38}(?:\[bot\])?)/.exec(input.slice(i));
-      if (match) {
-        nodes.push({ type: "mention", value: match[0] });
-        i += match[0].length;
-        continue;
-      }
-    }
-
-    pushText(input[i]!);
-    i++;
-  }
-
-  return nodes;
 }
 
 function renderInlineNodes(nodes: InlineNode[]): JSX.Element {
