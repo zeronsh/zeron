@@ -253,6 +253,15 @@ impl BackgroundWork {
         let listed = self.tasks.borrow().iter().any(|t| t.id == id);
         if listed {
             lock(&self.ends).insert(id.to_owned(), end);
+            // It printed all it will: read a file now, before the runtime cleans it up.
+            let mut outputs = lock(&self.outputs);
+            let last = match outputs.get(id) {
+                Some(OutputSource::File(path)) => read_tail(path, OUTPUT_TAIL_BYTES).ok(),
+                _ => None,
+            };
+            if let Some((text, truncated)) = last {
+                outputs.insert(id.to_owned(), OutputSource::Buffer { text, truncated });
+            }
             return;
         }
         lock(&self.outputs).remove(id);
@@ -468,6 +477,22 @@ mod tests {
         assert_eq!(last.text, "built");
         let ended = last.ended.unwrap();
         assert_eq!((ended.status, ended.exit_code), (BackgroundTaskStatus::Failed, Some(2)));
+    }
+
+    #[test]
+    fn a_file_cleaned_up_after_its_end_keeps_the_final_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.output");
+        std::fs::write(&path, "listening\nready\n").unwrap();
+        let work = BackgroundWork::default();
+        work.set(vec![task("a")]);
+        work.set_output("a", OutputSource::File(path.clone()));
+        work.note_end("a", end(BackgroundTaskStatus::Stopped, None));
+        std::fs::remove_file(&path).unwrap();
+        work.set(Vec::new());
+        let last = work.output("a").unwrap();
+        assert_eq!(last.text, "listening\nready");
+        assert_eq!(last.ended.unwrap().status, BackgroundTaskStatus::Stopped);
     }
 
     #[test]

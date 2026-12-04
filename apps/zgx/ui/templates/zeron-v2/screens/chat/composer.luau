@@ -7,6 +7,7 @@ local T = require("@ds/transcript")
 local prefs = require("@app/screens/settings/prefs")
 local store = require("@app/screens/chat/store")
 local lanes = require("@app/screens/chat/lanes")
+local task_output = require("@app/screens/panel/task_output")
 local route = require("@app/screens/shell/route")
 local art = require("@app/screens/shell/art")
 local shared = require("@app/screens/chat/shared")
@@ -483,10 +484,29 @@ local function Composer(): Node
 			end
 		end
 		for _, t in asks.tasks:get() do
+			if t.kind == "process" and t.ended and id then
+				local r = task_output.read(id, t.id)
+				if r then
+					t = table.clone(t)
+					t.ended = task_output.ending(r)
+					t.failed = task_output.failed(r) or nil
+				end
+			end
 			table.insert(out, first_ended, t)
 			first_ended += 1
 		end
 		return out
+	end)
+	ui.effect(function()
+		local id = session_id:get()
+		if not id then
+			return
+		end
+		for _, t in asks.tasks:get() do
+			if t.kind == "process" and t.ended and task_output.peek(id, t.id) == nil then
+				task_output.refresh(id, t.id)
+			end
+		end
 	end)
 	local notice_for = ui.state("chat_notice_for", "?")
 	ui.effect(function()

@@ -74,6 +74,22 @@ do
 	end
 end
 
+type OutputModule = {
+	title: (tab: state.Tab) -> string?,
+	Output: (props: { key: string, tab: string }) -> Node,
+}
+local Output: OutputModule? = nil
+do
+	local ok, found = pcall(function(): OutputModule
+		return (require :: any)("@app/screens/panel/task_output")
+	end)
+	if ok then
+		Output = found
+	else
+		print(`zeron-zgx: the panel's command output didn't load: {found}`)
+	end
+end
+
 type HomeModule = { Page: (props: any) -> Node, key: (e: any) -> boolean }
 local Home: HomeModule? = nil
 do
@@ -434,6 +450,9 @@ local function title_of(tab: Tab): (string, boolean)
 	if tab.kind == "plugin" then
 		return tab.title or ui.t("panel.tab.plugin"):get(), false
 	end
+	if tab.kind == "output" then
+		return (if Output then Output.title(tab) else nil) or ui.t("panel.tab.output"):get(), false
+	end
 	if tab.kind == "browser" then
 		local t = if Browser then Browser.title(tab) else nil
 		return if t and t ~= "" then t else ui.t("panel.tab.browser"):get(), false
@@ -562,7 +581,7 @@ M.Panel = ui.component(function(props: Props): Node
 			return d
 		end
 		local function make_icon(): Node
-			return if tab.kind == "terminal"
+			return if tab.kind == "terminal" or tab.kind == "output"
 			then Icon { name = "terminal", size = 14 }
 			elseif tab.kind == "browser" then ui.presence(function(): string
 					return if Browser then Browser.icon(tab) or "" else ""
@@ -1014,6 +1033,18 @@ M.Panel = ui.component(function(props: Props): Node
 	local function body(k: string, tab: Tab): Node
 		if (tab.kind == "side_chat" or tab.kind == "subagent") and Lanes then
 			return Lanes.Tab { tab = tab }
+		end
+		if tab.kind == "output" then
+			if Output then
+				return Output.Output { key = k, tab = tab.id }
+			end
+			return ds.EmptyState {
+				icon = "terminal",
+				size = "sm",
+				fill = true,
+				title = ui.t("panel.broken.tab.title") :: any,
+				body = ui.t("panel.broken.tab.body") :: any,
+			}
 		end
 		if tab.kind == "plugin" then
 			local plugin = tab.plugin or ""
