@@ -71,11 +71,16 @@ json.dump({
 PY
     fi
     echo "== plugins-builtin/$id/tests"
-    out="$("$zgx" test "$stage" 2>&1)" || true
+    plugin_status=0
+    out="$("$zgx" test "$stage" 2>&1)" || plugin_status=$?
     printf '%s\n' "$out"
-    # None ran (a zgx.json it refused, a crash): a failure of its own.
+    # None ran (a zgx.json it refused, a crash), or the runner exited nonzero
+    # after printing only passing lines without a parseable failure: surface a
+    # suite-level failure matching judge()'s `FAIL <name> (<file>)` format.
     if ! grep -qE '^(ok|FAIL) ' <<<"$out"; then
       echo "FAIL $id's tests didn't run (plugins-builtin/$id/tests)"
+    elif [ "$plugin_status" -ne 0 ] && ! grep -qE '^FAIL .+ \([^()]+\)$' <<<"$out"; then
+      echo "FAIL $id's test runner exited $plugin_status early (plugins-builtin/$id/tests)"
     fi
     rm -rf "$stage"
   done

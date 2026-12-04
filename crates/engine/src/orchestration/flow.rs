@@ -25,7 +25,7 @@
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 use zeron_proto::orchestration::flow::{
-    self as model, Condition, FlowResult, FlowRun, FlowStep, NodeKind, RunState,
+    self as model, Condition, FlowNode, FlowResult, FlowRun, FlowStep, NodeKind, RunState,
 };
 use zeron_proto::orchestration::{
     AskKind, AskOption, CloseHow, Closed, CommKind, ItemAsk, Mover, OrchestratorKind, Report, ReportState, WorkItem,
@@ -49,6 +49,12 @@ pub(crate) const STOP: &str = "Stop the flow";
 
 fn failed(message: impl Into<String>) -> RpcError {
     RpcError::Failed(message.into())
+}
+
+enum ClaimedGo {
+    Finish(String),
+    Gate(FlowRun, FlowNode),
+    Role(FlowRun, FlowNode, String),
 }
 
 /// A connection's key in a run's `returns`.
@@ -127,43 +133,50 @@ impl EngineRpc {
     /// doc). Replies `{run}`.
     pub(crate) fn start_flow(&self, id: &str, task: &str) -> Result<Value, RpcError> {
         let orch = self.orchestration().clone();
-        let o = orch.orchestrator(id).ok_or_else(|| failed(format!("No orchestrator {id}")))?;
-        if o.kind != OrchestratorKind::Standard || o.archived {
-            return Err(failed("Only a standard orchestrator runs a flow"));
-        }
         let task = task.trim();
         if task.is_empty() {
             return Err(RpcError::BadParams("A flow runs for a task: say what it's for".into()));
         }
-        let flow = o.workflow.clone().ok_or_else(|| failed(format!("{} has no flow", o.name)))?;
-        let issues = model::check(&flow);
-        if let Some(first) = issues.first() {
-            return Err(failed(format!("The flow can't run: {first}")));
-        }
-        if let Some(run) = &o.flow_run
-            && matches!(run.state, RunState::Running | RunState::Blocked)
-        {
-            return Err(failed("Its flow is running already: stop it first"));
-        }
         let now = Utc::now();
-        let mut run = FlowRun {
-            id: uuid::Uuid::new_v4().simple().to_string(),
-            flow: flow.clone(),
-            task: task.to_owned(),
-            state: RunState::Running,
-            cards: Default::default(),
-            returns: Default::default(),
-            threads: Default::default(),
-            asks: Default::default(),
-            at: None,
-            reason: None,
-            started_at: now,
-            ended_at: None,
-        };
-        let steps = model::order(&flow);
-        let total = steps.len() as u32;
-        // A card per step, planned, in the run's order.
-        orch.workspace().write_orchestration(|doc| {
+        // Validate eligibility, reject an already-active run, create the step
+        // cards, and claim `row.flow_run` inside ONE registry write so
+        // concurrent starts can never orphan duplicate cards or replace an
+        // active run.
+        let (flow_name, run_id, first) = orch.workspace().write_orchestration(|doc| {
+            let mut row = doc.orchestrator(id).ok_or_else(|| failed(format!("No orchestrator {id}")))?;
+            if row.kind != OrchestratorKind::Standard || row.archived {
+                return Err(failed("Only a standard orchestrator runs a flow"));
+            }
+            let flow = row.workflow.clone().ok_or_else(|| failed(format!("{} has no flow", row.name)))?;
+            let issues = model::check(&flow);
+            if let Some(first_issue) = issues.first() {
+                return Err(failed(format!("The flow can't run: {first_issue}")));
+            }
+            let first = model::next(&flow, model::ENTRY, None)
+                .map(|e| e.to.clone())
+                .ok_or_else(|| failed("The entry leads nowhere"))?;
+            if let Some(existing) = &row.flow_run
+                && matches!(existing.state, RunState::Running | RunState::Blocked)
+            {
+                return Err(failed("Its flow is running already: stop it first"));
+            }
+            let mut run = FlowRun {
+                id: uuid::Uuid::new_v4().simple().to_string(),
+                flow: flow.clone(),
+                task: task.to_owned(),
+                state: RunState::Running,
+                cards: Default::default(),
+                returns: Default::default(),
+                threads: Default::default(),
+                asks: Default::default(),
+                at: None,
+                reason: None,
+                started_at: now,
+                ended_at: None,
+            };
+            let steps = model::order(&flow);
+            let total = steps.len() as u32;
+            // A card per step, planned, in the run's order.
             for (i, node) in steps.iter().enumerate() {
                 let card = super::apply_item_patch(
                     doc,
@@ -197,18 +210,14 @@ impl EngineRpc {
                     .collect();
                 doc.upsert_work_item(&item);
             }
-            let mut row = doc.orchestrator(id).ok_or_else(|| failed(format!("No orchestrator {id}")))?;
-            row.flow_run = Some(run.clone());
+            let run_id = run.id.clone();
+            row.flow_run = Some(run);
             row.updated_at = now;
             doc.upsert_orchestrator(&row);
-            Ok::<_, RpcError>(())
+            Ok::<_, RpcError>((flow.name, run_id, first))
         })?;
-        orch.comms().say(CommKind::Spawn, YOU, id, &format!("{} started: {}", flow.name, one_line(task, 80)));
-        let first = model::next(&flow, model::ENTRY, None)
-            .map(|e| e.to.clone())
-            .ok_or_else(|| failed("The entry leads nowhere"))?;
-        let run_id = run.id.clone();
-        self.flow_go(id, &first, None, now)?;
+        orch.comms().say(CommKind::Spawn, YOU, id, &format!("{flow_name} started: {}", one_line(task, 80)));
+        self.flow_go(id, &run_id, None, &first, None, None, now)?;
         Ok(json!({ "run": run_id }))
     }
 
@@ -217,7 +226,10 @@ impl EngineRpc {
         let now = Utc::now();
         let stopped = self.orchestration().workspace().write_orchestration(|doc| {
             let mut row = doc.orchestrator(id).ok_or_else(|| failed(format!("No orchestrator {id}")))?;
-            let Some(run) = row.flow_run.as_mut().filter(|r| matches!(r.state, RunState::Running | RunState::Blocked))
+            let Some(run) = row
+                .flow_run
+                .as_mut()
+                .filter(|r| matches!(r.state, RunState::Running | RunState::Blocked))
             else {
                 return Ok::<_, RpcError>(None);
             };
@@ -232,37 +244,116 @@ impl EngineRpc {
         Ok(json!({ "run": stopped }))
     }
 
-    /// The run of `orchestrator`, while it's under way.
-    fn live_run(&self, orchestrator: &str) -> Option<FlowRun> {
-        self.orchestration()
-            .orchestrator(orchestrator)?
-            .flow_run
-            .filter(|r| matches!(r.state, RunState::Running | RunState::Blocked))
+    /// Atomically inspect and update `orchestrator`'s active run ONLY if its
+    /// `id == run_id`, its state is still active (`Running | Blocked`), and
+    /// `predicate(run)` holds.
+    fn update_run_if<R>(
+        &self,
+        orchestrator: &str,
+        run_id: &str,
+        predicate: impl FnOnce(&FlowRun) -> bool,
+        mutate: impl FnOnce(&mut FlowRun) -> R,
+    ) -> Option<R> {
+        self.orchestration().workspace().write_orchestration(|doc| {
+            let mut row = doc.orchestrator(orchestrator)?;
+            let run = row
+                .flow_run
+                .as_mut()
+                .filter(|r| r.id == run_id && matches!(r.state, RunState::Running | RunState::Blocked))?;
+            if !predicate(run) {
+                return None;
+            }
+            let out = mutate(run);
+            row.updated_at = Utc::now();
+            doc.upsert_orchestrator(&row);
+            Some(out)
+        })
     }
 
-    /// The run goes to step `node` (from `came_from`, with what it said, on
-    /// a return).
+    /// Claim advancing `run` onto `node` inside an active registry write
+    /// transaction (mutating `run` in place).
+    fn claim_go(
+        run: &mut FlowRun,
+        node: &str,
+        counted: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> Result<ClaimedGo, RpcError> {
+        let step = run
+            .flow
+            .nodes
+            .iter()
+            .find(|n| n.id == node)
+            .cloned()
+            .ok_or_else(|| failed("The flow's next step went missing"))?;
+        if let Some(key) = counted {
+            *run.returns.entry(key.to_owned()).or_default() += 1;
+        }
+        match step.kind {
+            NodeKind::Finish => {
+                run.state = RunState::Finished;
+                run.at = None;
+                run.ended_at = Some(now);
+                Ok(ClaimedGo::Finish(run.flow.name.clone()))
+            }
+            NodeKind::Gate => {
+                run.state = RunState::Blocked;
+                run.at = Some(node.to_owned());
+                Ok(ClaimedGo::Gate(run.clone(), step))
+            }
+            _ => {
+                let Some(card_id) = run.cards.get(node).cloned() else {
+                    return Err(failed("A step's card went missing"));
+                };
+                run.state = RunState::Running;
+                run.at = Some(node.to_owned());
+                Ok(ClaimedGo::Role(run.clone(), step, card_id))
+            }
+        }
+    }
+
+    /// The run `run_id` goes from `expected_at` to step `node` (from
+    /// `came_from`, with what it said, on a return). Claims the transition
+    /// atomically under `run_id` + `expected_at` before creating asks,
+    /// reopening cards, or starting threads so a stopped or replaced run is
+    /// never mutated.
     fn flow_go(
         &self,
         orchestrator: &str,
+        run_id: &str,
+        expected_at: Option<&str>,
+        node: &str,
+        came_from: Option<(&str, &str)>,
+        counted: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> Result<(), RpcError> {
+        let claimed = self.update_run_if(
+            orchestrator,
+            run_id,
+            |r| r.at.as_deref() == expected_at && r.flow.nodes.iter().any(|n| n.id == node),
+            |r| Self::claim_go(r, node, counted, now),
+        );
+        let Some(claimed) = claimed else {
+            return Err(failed("Its flow isn't running"));
+        };
+        self.flow_apply_claimed(orchestrator, run_id, node, came_from, now, claimed?)
+    }
+
+    fn flow_apply_claimed(
+        &self,
+        orchestrator: &str,
+        run_id: &str,
         node: &str,
         came_from: Option<(&str, &str)>,
         now: DateTime<Utc>,
+        claimed: ClaimedGo,
     ) -> Result<(), RpcError> {
         let orch = self.orchestration().clone();
-        let run = self.live_run(orchestrator).ok_or_else(|| failed("Its flow isn't running"))?;
-        let step = run.flow.nodes.iter().find(|n| n.id == node).cloned().ok_or_else(|| failed("A step went missing"))?;
-        match step.kind {
-            NodeKind::Finish => {
-                self.set_run(orchestrator, |r| {
-                    r.state = RunState::Finished;
-                    r.at = None;
-                    r.ended_at = Some(now);
-                });
-                orch.comms().say(CommKind::Report, orchestrator, YOU, &format!("{} finished", run.flow.name));
+        match claimed {
+            ClaimedGo::Finish(flow_name) => {
+                orch.comms().say(CommKind::Report, orchestrator, YOU, &format!("{flow_name} finished"));
                 Ok(())
             }
-            NodeKind::Gate => {
+            ClaimedGo::Gate(run, step) => {
                 let card = run.cards.get(node).and_then(|c| orch.item(c)).ok_or_else(|| failed("A gate's card went missing"))?;
                 let mut options = vec![AskOption { detail: "Go on".into(), ..AskOption::new(APPROVE) }];
                 if run.flow.edges.iter().any(|e| e.from == node && e.condition == Condition::Fail) {
@@ -276,20 +367,18 @@ impl EngineRpc {
                     format!("{}: {}", step.name, one_line(&step.instructions, 200))
                 };
                 let ask = self.block_with_ask(orchestrator, &card, &question, options, context, AskKind::Approval, "Waiting on you: its gate", now);
-                self.set_run(orchestrator, |r| {
-                    r.state = RunState::Blocked;
-                    r.at = Some(node.to_owned());
-                    r.asks.insert(node.to_owned(), ask);
-                });
+                self.update_run_if(
+                    orchestrator,
+                    run_id,
+                    |r| r.at.as_deref() == Some(node),
+                    |r| {
+                        r.asks.insert(node.to_owned(), ask);
+                    },
+                );
                 Ok(())
             }
-            _ => {
-                let card_id = run.cards.get(node).cloned().ok_or_else(|| failed("A step's card went missing"))?;
+            ClaimedGo::Role(run, step, card_id) => {
                 let card = orch.item(&card_id).ok_or_else(|| failed("A step's card went missing"))?;
-                self.set_run(orchestrator, |r| {
-                    r.state = RunState::Running;
-                    r.at = Some(node.to_owned());
-                });
                 match (card.threads.first().cloned(), came_from) {
                     // Back to a step that ran: open again, its thread told why
                     // (`deliver` tells the card work is on its way).
@@ -332,10 +421,15 @@ impl EngineRpc {
                         // Its crew role: the step's name.
                         if let Some(thread) = started["threadId"].as_str() {
                             self.add_to_crew(orchestrator, thread, &step.name, Some(card_id.clone()))?;
-                            let (node, thread) = (node.to_owned(), thread.to_owned());
-                            self.set_run(orchestrator, |r| {
-                                r.threads.insert(node, thread);
-                            });
+                            let (node_key, thread) = (node.to_owned(), thread.to_owned());
+                            self.update_run_if(
+                                orchestrator,
+                                run_id,
+                                |r| r.at.as_deref() == Some(node),
+                                |r| {
+                                    r.threads.insert(node_key, thread);
+                                },
+                            );
                         }
                         self.derive_cards(std::slice::from_ref(&card_id), Mover::Engine, now);
                         Ok(())
@@ -356,19 +450,6 @@ impl EngineRpc {
                 Some((n.name.clone(), said))
             })
             .collect()
-    }
-
-    /// Change `orchestrator`'s run.
-    fn set_run(&self, orchestrator: &str, f: impl FnOnce(&mut FlowRun)) {
-        self.orchestration().workspace().write_orchestration(|doc| {
-            if let Some(mut row) = doc.orchestrator(orchestrator)
-                && let Some(run) = row.flow_run.as_mut()
-            {
-                f(run);
-                row.updated_at = Utc::now();
-                doc.upsert_orchestrator(&row);
-            }
-        });
     }
 
     /// An ask raised on `card` (it waits in Needs you for the answer).
@@ -412,106 +493,188 @@ impl EngineRpc {
     pub(crate) fn flow_on_report(&self, report: &Report) {
         let Some(card) = report.item_id.as_deref().and_then(|id| self.orchestration().item(id)) else { return };
         let Some(step) = card.flow.clone() else { return };
-        let Some(run) = self.live_run(&report.orchestrator_id).filter(|r| r.id == step.run) else { return };
         // Only a role step's own thread (the one the engine started for it)
         // ends it: not a gate (the person's), not another thread naming
         // the card.
-        if run.at.as_deref() != Some(step.node.as_str())
-            || !step.kind.is_role()
-            || run.threads.get(&step.node).map(String::as_str) != Some(report.from_chat.as_str())
-        {
+        if !step.kind.is_role() {
             return;
         }
         let now = report.at;
         let said = if report.detail.trim().is_empty() { report.summary.clone() } else { format!("{}\n{}", report.summary, report.detail.trim()) };
         match report.state {
             ReportState::Done => {
-                if let Err(error) = self.flow_step_ended(&report.orchestrator_id, &run, &card, report.result, &said, now) {
+                if let Err(error) = self.flow_step_ended(
+                    &report.orchestrator_id,
+                    &step.run,
+                    &card,
+                    report.result,
+                    &said,
+                    now,
+                    Some(&report.from_chat),
+                ) {
                     tracing::warn!(card = %card.id, %error, "flow: couldn't take the way on");
                 }
             }
             ReportState::Blocked | ReportState::Failed => {
+                // Claim the `Running -> Blocked` transition conditionally on
+                // `(step.run, step.node, report.from_chat)` BEFORE raising any
+                // ask so a concurrent `stopFlow` or replacement run is never
+                // overwritten.
+                let claimed = self.update_run_if(
+                    &report.orchestrator_id,
+                    &step.run,
+                    |r| {
+                        r.state == RunState::Running
+                            && r.at.as_deref() == Some(step.node.as_str())
+                            && r.threads.get(&step.node).map(String::as_str) == Some(report.from_chat.as_str())
+                    },
+                    |r| {
+                        r.state = RunState::Blocked;
+                    },
+                );
+                if claimed.is_none() {
+                    return;
+                }
                 if !self.card_has_open_ask(&card.id) {
                     let question = format!("{} can't go on: {}. What now?", step.step, one_line(&report.summary, 160));
                     let ask = self.block_with_ask(&report.orchestrator_id, &card, &question, Vec::new(), None, AskKind::Blocker, "Blocked: its step can't go on", now);
                     let node = step.node.clone();
-                    self.set_run(&report.orchestrator_id, |r| {
-                        r.asks.insert(node, ask);
-                    });
+                    self.update_run_if(
+                        &report.orchestrator_id,
+                        &step.run,
+                        |r| r.at.as_deref() == Some(step.node.as_str()),
+                        |r| {
+                            r.asks.insert(node, ask);
+                        },
+                    );
                 }
-                self.set_run(&report.orchestrator_id, |r| r.state = RunState::Blocked);
             }
             _ => {}
         }
     }
 
-    /// Step `card` ended with `result`: its card Done (its outcome what it
-    /// said), the run on its way.
+    /// Step `card` ended with `result`: atomically claims the transition on
+    /// `run_id` at `step.node` (verifying `from_chat` when crew-driven) AND
+    /// updates/closes `card` inside ONE registry write BEFORE raising asks or
+    /// launching the next step so a concurrent `stopFlow` never leaves a card
+    /// partially closed and the next step's prompt sees this step's outcome.
+    #[allow(clippy::too_many_arguments)]
     fn flow_step_ended(
         &self,
         orchestrator: &str,
-        run: &FlowRun,
+        run_id: &str,
         card: &WorkItem,
         result: Option<FlowResult>,
         said: &str,
         now: DateTime<Utc>,
+        from_chat: Option<&str>,
     ) -> Result<(), RpcError> {
         let Some(step) = card.flow.as_ref() else { return Ok(()) };
         let node = step.node.clone();
-        match next_of(run, &node, result) {
-            Next::NoWay => {
+        enum StepOutcome {
+            NoWay,
+            Exhausted { max: u32 },
+            Go { to: String, counted: Option<String>, claimed: ClaimedGo },
+        }
+        let known = self.known_change_requests();
+        let outcome = self.orchestration().workspace().write_orchestration(|doc| {
+            let Some(mut row) = doc.orchestrator(orchestrator) else {
+                return Ok::<_, RpcError>(None);
+            };
+            let Some(run) = row.flow_run.as_mut().filter(|r| {
+                r.id == run_id
+                    && matches!(r.state, RunState::Running | RunState::Blocked)
+                    && r.at.as_deref() == Some(node.as_str())
+                    && from_chat.is_none_or(|chat| {
+                        r.state == RunState::Running
+                            && r.threads.get(&node).map(String::as_str) == Some(chat)
+                    })
+            }) else {
+                return Ok(None);
+            };
+            let next = next_of(run, &node, result);
+            let out = match next {
+                Next::NoWay => {
+                    run.state = RunState::Blocked;
+                    if let Some(mut item) = doc.work_item(&card.id) {
+                        item.outcome = Some(one_line(said, 2000));
+                        item.updated_at = now;
+                        doc.upsert_work_item(&item);
+                    }
+                    StepOutcome::NoWay
+                }
+                Next::Exhausted { key, max } => {
+                    run.state = RunState::Blocked;
+                    run.reason = Some(format!("Return limit reached ({key})"));
+                    if let Some(mut item) = doc.work_item(&card.id) {
+                        item.outcome = Some(one_line(said, 2000));
+                        item.updated_at = now;
+                        doc.upsert_work_item(&item);
+                    }
+                    StepOutcome::Exhausted { max }
+                }
+                Next::Go { to, counted } => {
+                    let claimed = Self::claim_go(run, &to, counted.as_deref(), now)?;
+                    let note = if counted.is_some() { "It sent the work back" } else { "Its step is over" };
+                    Self::with_card_in_doc(doc, &known, &card.id, now, |card_row, item| {
+                        item.outcome = Some(one_line(said, 2000));
+                        card_row.closed = Some(Closed {
+                            at: now,
+                            by: Mover::Engine,
+                            how: CloseHow::Report,
+                            note: Some(note.to_owned()),
+                        });
+                    });
+                    StepOutcome::Go { to, counted, claimed }
+                }
+            };
+            row.updated_at = now;
+            doc.upsert_orchestrator(&row);
+            Ok(Some(out))
+        })?;
+        let Some(outcome) = outcome else {
+            return Ok(());
+        };
+        match outcome {
+            StepOutcome::NoWay => {
                 let question = format!("{} ended without a pass or fail. Which is it?", step.step);
                 let options = vec![
                     AskOption { detail: "Go on".into(), ..AskOption::new(PASS) },
                     AskOption { detail: "Send it back".into(), ..AskOption::new(FAIL) },
                 ];
-                self.set_outcome(&card.id, said, now);
                 let ask = self.block_with_ask(orchestrator, card, &question, options, Some(one_line(said, 300)), AskKind::Decision, "Waiting on you: pass or fail?", now);
-                self.set_run(orchestrator, |r| {
-                    r.state = RunState::Blocked;
-                    r.asks.insert(node.clone(), ask);
-                });
+                self.update_run_if(
+                    orchestrator,
+                    run_id,
+                    |r| r.at.as_deref() == Some(node.as_str()),
+                    |r| {
+                        r.asks.insert(node.clone(), ask);
+                    },
+                );
             }
-            Next::Exhausted { key, max } => {
+            StepOutcome::Exhausted { max } => {
                 let question = format!("{} sent it back {max} times, its limit. What now?", step.step);
                 let options = vec![
                     AskOption { detail: "One more return".into(), ..AskOption::new(ONCE_MORE) },
                     AskOption { detail: "End the run here".into(), ..AskOption::new(STOP) },
                 ];
-                self.set_outcome(&card.id, said, now);
                 let ask = self.block_with_ask(orchestrator, card, &question, options, Some(one_line(said, 300)), AskKind::Decision, "Waiting on you: its return limit is reached", now);
-                self.set_run(orchestrator, |r| {
-                    r.state = RunState::Blocked;
-                    r.reason = Some(format!("Return limit reached ({key})"));
-                    r.asks.insert(node.clone(), ask);
-                });
+                self.update_run_if(
+                    orchestrator,
+                    run_id,
+                    |r| r.at.as_deref() == Some(node.as_str()),
+                    |r| {
+                        r.asks.insert(node.clone(), ask);
+                    },
+                );
             }
-            Next::Go { to, counted } => {
-                if let Some(key) = &counted {
-                    self.set_run(orchestrator, |r| *r.returns.entry(key.clone()).or_default() += 1);
-                }
-                // Its step is over: closed, its outcome what it said.
-                let note = if counted.is_some() { "It sent the work back" } else { "Its step is over" };
-                self.with_card(&card.id, now, |row, item| {
-                    item.outcome = Some(one_line(said, 2000));
-                    row.closed = Some(Closed { at: now, by: Mover::Engine, how: CloseHow::Report, note: Some(note.to_owned()) });
-                });
+            StepOutcome::Go { to, counted, claimed } => {
                 self.derive_cards(std::slice::from_ref(&card.id), Mover::Engine, now);
                 let back = counted.is_some().then_some((step.step.as_str(), said));
-                self.flow_go(orchestrator, &to, back, now)?;
+                self.flow_apply_claimed(orchestrator, run_id, &to, back, now, claimed)?;
             }
         }
         Ok(())
-    }
-
-    fn set_outcome(&self, card: &str, said: &str, now: DateTime<Utc>) {
-        self.orchestration().workspace().write_orchestration(|doc| {
-            if let Some(mut item) = doc.work_item(card) {
-                item.outcome = Some(one_line(said, 2000));
-                item.updated_at = now;
-                doc.upsert_work_item(&item);
-            }
-        });
     }
 
     /// An ask answered (`answerAsk`): on a flow card the run waits on, the
@@ -520,50 +683,60 @@ impl EngineRpc {
         let Some(card) = ask.item_id.as_deref().and_then(|id| self.orchestration().item(id)) else { return false };
         let Some(step) = card.flow.clone() else { return false };
         let Some(orchestrator) = card.orchestrator_id.clone() else { return false };
-        let Some(run) = self.live_run(&orchestrator).filter(|r| r.id == step.run) else { return false };
-        // Only the ask the run raised and waits on, and only the person's
-        // answer (an orchestrator answering its crew's asks doesn't approve
-        // a gate or pass a step).
-        if run.at.as_deref() != Some(step.node.as_str())
-            || run.asks.get(&step.node) != Some(&ask.id)
-            || ask.answered_via == Some(zeron_proto::orchestration::AnswerVia::Orchestrator)
-        {
+        // Only the person's answer (an orchestrator answering its crew's asks
+        // doesn't approve a gate or pass a step).
+        if ask.answered_via == Some(zeron_proto::orchestration::AnswerVia::Orchestrator) {
             return false;
         }
-        let node = step.node.clone();
-        self.set_run(&orchestrator, |r| {
-            r.asks.remove(&node);
-        });
-        let now = Utc::now();
-        let said = card.outcome.clone().unwrap_or_else(|| format!("The person answered: {picked}"));
-        let result = match picked {
-            APPROVE | PASS => Some(FlowResult::Pass),
-            SEND_BACK | FAIL => Some(FlowResult::Fail),
-            ONCE_MORE => {
-                // One more return than its limit allows.
-                let key_max = model::next(&run.flow, &step.node, Some(FlowResult::Fail))
-                    .map(|e| (edge_key(&e.from, &e.to), e.max_retries.unwrap_or(0)));
-                if let Some((key, _)) = key_max {
-                    self.set_run(&orchestrator, |r| {
-                        let used = r.returns.entry(key).or_default();
-                        *used = used.saturating_sub(1);
-                    });
-                }
-                Some(FlowResult::Fail)
-            }
-            STOP => {
-                let _ = self.stop_flow(&orchestrator);
-                return true;
-            }
-            _ => return false,
+        let picked_result = match picked {
+            APPROVE | PASS => Some(Ok(Some(FlowResult::Pass))),
+            SEND_BACK | FAIL => Some(Ok(Some(FlowResult::Fail))),
+            ONCE_MORE => Some(Ok(None)),
+            STOP => Some(Err(())),
+            _ => None,
         };
-        let run = match self.live_run(&orchestrator) {
-            Some(r) => r,
-            None => return false,
+        let Some(picked_result) = picked_result else {
+            return false;
+        };
+        let now = Utc::now();
+        let node = step.node.clone();
+        let claimed = self.update_run_if(
+            &orchestrator,
+            &step.run,
+            |r| r.at.as_deref() == Some(node.as_str()) && r.asks.get(&node) == Some(&ask.id),
+            |r| {
+                r.asks.remove(&node);
+                if picked_result.is_err() {
+                    r.state = RunState::Stopped;
+                    r.reason = Some("Stopped by the person".into());
+                    r.ended_at = Some(now);
+                    return false;
+                }
+                if matches!(picked_result, Ok(None))
+                    && let Some(edge) = model::next(&r.flow, &node, Some(FlowResult::Fail))
+                {
+                    let key = edge_key(&edge.from, &edge.to);
+                    let used = r.returns.entry(key).or_default();
+                    *used = used.saturating_sub(1);
+                }
+                step.kind == NodeKind::Gate && !model::conditional(&r.flow, &node)
+            },
+        );
+        let Some(gate_unconditional) = claimed else {
+            return false;
+        };
+        if picked_result.is_err() {
+            return true;
+        }
+        let said = card.outcome.clone().unwrap_or_else(|| format!("The person answered: {picked}"));
+        let result = match picked_result {
+            Ok(Some(res)) => Some(res),
+            Ok(None) => Some(FlowResult::Fail),
+            Err(()) => unreachable!(),
         };
         // (A gate had no thread and no report: its result is the answer.)
-        let result = if step.kind == NodeKind::Gate && !model::conditional(&run.flow, &step.node) { None } else { result };
-        if let Err(error) = self.flow_step_ended(&orchestrator, &run, &card, result, &said, now) {
+        let result = if gate_unconditional { None } else { result };
+        if let Err(error) = self.flow_step_ended(&orchestrator, &step.run, &card, result, &said, now, None) {
             tracing::warn!(card = %card.id, %error, "flow: couldn't take the way on after an answer");
         }
         true
@@ -647,5 +820,157 @@ mod tests {
         assert!(p.contains("`result`"));
         let worker = &run.flow.nodes[1];
         assert!(!step_prompt(&run, worker, &[]).contains("`result`"));
+    }
+
+    #[tokio::test]
+    async fn concurrent_start_flow_only_claims_once_and_stopped_or_replaced_flow_ignores_stale_reports() {
+        use zeron_rpc::{Caller, RpcReply, RpcService, methods, with_caller};
+
+        let temp = tempfile::tempdir().unwrap();
+        let core = crate::EngineCore::assemble_with_profile(
+            crate::EngineProfile::local(temp.path()).unwrap(),
+            std::sync::Arc::new(crate::registry::HarnessRegistry::new()),
+            zeron_proto::HarnessId::Codex,
+            None,
+        )
+        .unwrap();
+        core.set_orchestrators(true).await;
+        let rpc = core.rpc_service();
+        let orch_id = match with_caller(
+            Caller::Local,
+            rpc.handle(
+                methods::ORCHESTRATE,
+                json!({"op":"createOrchestrator","name":"FlowOrch","goal":"g","deviceId":"dev-remote"}),
+            ),
+        )
+        .await
+        .unwrap()
+        {
+            RpcReply::Value(v) => v["id"].as_str().unwrap().to_owned(),
+            RpcReply::Stream(_) => panic!("expected value"),
+        };
+        core.workspace.write_orchestration(|doc| {
+            let mut row = doc.orchestrator(&orch_id).unwrap();
+            row.workflow = Some(review());
+            doc.upsert_orchestrator(&row);
+        });
+
+        // Concurrent `start_flow` calls must only admit ONE run and create ONE set of cards.
+        let rt = tokio::runtime::Handle::current();
+        let (r1, r2) = (rpc.clone(), rpc.clone());
+        let (id1, id2) = (orch_id.clone(), orch_id.clone());
+        let (rt1, rt2) = (rt.clone(), rt);
+        let t1 = std::thread::spawn(move || {
+            let _g = rt1.enter();
+            r1.start_flow(&id1, "Ship feature")
+        });
+        let t2 = std::thread::spawn(move || {
+            let _g = rt2.enter();
+            r2.start_flow(&id2, "Ship feature")
+        });
+        let results = [t1.join().unwrap(), t2.join().unwrap()];
+        let winners: Vec<String> = results
+            .into_iter()
+            .filter_map(|r| r.ok().and_then(|v| v["run"].as_str().map(str::to_owned)))
+            .collect();
+        assert_eq!(winners.len(), 1, "exactly one concurrent start_flow must succeed");
+        let run1_id = winners[0].clone();
+        let active = core.orchestration.orchestrator(&orch_id).unwrap().flow_run.unwrap();
+        assert_eq!(active.id, run1_id);
+        let cards_for_orch: Vec<_> = core
+            .orchestration
+            .state()
+            .items
+            .into_iter()
+            .filter(|i| i.orchestrator_id.as_deref() == Some(orch_id.as_str()))
+            .collect();
+        assert_eq!(cards_for_orch.len(), 2, "only one set of role cards (Worker + QA) created");
+        let worker_card = active.cards["2"].clone();
+        let worker_thread = active.threads["2"].clone();
+
+        // Stop the flow, then feed stale Blocked and Done reports for run 1:
+        // neither may override `RunState::Stopped`, raise asks, or advance steps.
+        rpc.stop_flow(&orch_id).unwrap();
+        assert_eq!(
+            core.orchestration.orchestrator(&orch_id).unwrap().flow_run.unwrap().state,
+            RunState::Stopped
+        );
+        let asks_before = core.orchestration.state().asks.len();
+        let stale_blocked = Report {
+            id: "rep-stale-blocked".into(),
+            orchestrator_id: orch_id.clone(),
+            from_chat: worker_thread.clone(),
+            item_id: Some(worker_card.clone()),
+            state: ReportState::Blocked,
+            summary: "blocked after stop".into(),
+            detail: String::new(),
+            links: Vec::new(),
+            progress: None,
+            at: Utc::now(),
+            result: None,
+        };
+        rpc.flow_on_report(&stale_blocked);
+        assert_eq!(
+            core.orchestration.orchestrator(&orch_id).unwrap().flow_run.unwrap().state,
+            RunState::Stopped,
+            "stale Blocked report must not overwrite Stopped"
+        );
+        assert_eq!(core.orchestration.state().asks.len(), asks_before, "no blocker ask after stop");
+
+        let stale_done = Report {
+            id: "rep-stale-done".into(),
+            state: ReportState::Done,
+            ..stale_blocked.clone()
+        };
+        rpc.flow_on_report(&stale_done);
+        assert_eq!(
+            core.orchestration.orchestrator(&orch_id).unwrap().flow_run.unwrap().state,
+            RunState::Stopped,
+            "stale Done report must not advance a Stopped run"
+        );
+
+        // Start replacement run 2; a stale report from run 1 must not affect run 2.
+        let run2_id = rpc.start_flow(&orch_id, "Replacement task").unwrap()["run"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_ne!(run2_id, run1_id);
+        rpc.flow_on_report(&stale_blocked);
+        let run2 = core.orchestration.orchestrator(&orch_id).unwrap().flow_run.unwrap();
+        assert_eq!(run2.id, run2_id);
+        assert_eq!(run2.state, RunState::Running, "stale report from run 1 must not mutate run 2");
+
+        // Now complete Worker on run 2 and verify QA's prompt carries Worker's outcome.
+        let run2_worker_card = run2.cards["2"].clone();
+        let run2_qa_card = run2.cards["3"].clone();
+        let run2_worker_thread = run2.threads["2"].clone();
+        let run2_done = Report {
+            id: "rep-run2-worker-done".into(),
+            orchestrator_id: orch_id.clone(),
+            from_chat: run2_worker_thread,
+            item_id: Some(run2_worker_card.clone()),
+            state: ReportState::Done,
+            summary: "Implemented auth middleware cleanly".into(),
+            detail: String::new(),
+            links: Vec::new(),
+            progress: None,
+            at: Utc::now(),
+            result: None,
+        };
+        rpc.flow_on_report(&run2_done);
+        let run2_after = core.orchestration.orchestrator(&orch_id).unwrap().flow_run.unwrap();
+        assert_eq!(run2_after.at.as_deref(), Some("3"), "run 2 must advance to QA");
+        let qa_card = core.orchestration.item(&run2_qa_card).unwrap();
+        assert!(
+            qa_card.detail.contains("Implemented auth middleware cleanly"),
+            "next step's detail must include the just-finished step's outcome, got: {}",
+            qa_card.detail
+        );
+        assert!(
+            rpc.board_card(&run2_worker_card).and_then(|c| c.closed).is_some(),
+            "finished step card must be closed atomically with the transition"
+        );
+
+        core.shutdown().await;
     }
 }

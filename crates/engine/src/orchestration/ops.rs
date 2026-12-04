@@ -295,6 +295,14 @@ impl EngineRpc {
                     let Some(mut member) = doc.crew_member(&chat_id).filter(|m| !m.released) else {
                         return Ok(false);
                     };
+                    if let Who::Agent { chat: caller, .. } = who {
+                        let caller_is_orch = doc
+                            .orchestrator(caller)
+                            .is_some_and(|o| o.kind == OrchestratorKind::Standard);
+                        if !caller_is_orch || member.orchestrator_id != *caller {
+                            return Err(failed("An orchestrator releases only its own crew"));
+                        }
+                    }
                     member.released = true;
                     doc.upsert_crew_member(&member);
                     doc.set_chat_parent(&chat_id, None)
@@ -307,6 +315,13 @@ impl EngineRpc {
                 Ok(json!({ "id": chat_id }))
             }
             OrchestrateOp::UpsertItem { mut item, ask } => {
+                // Validate any embedded ask BEFORE modifying or creating the card
+                // so a rejected create never leaves an orphaned card behind.
+                if let Some(ask) = ask.as_ref()
+                    && ask.question.trim().is_empty()
+                {
+                    return Err(RpcError::BadParams("The ask needs a question".into()));
+                }
                 // An orchestrator's new item is its own unless it says.
                 if item.id.is_none()
                     && item.orchestrator_id.is_none()
@@ -1434,6 +1449,87 @@ pub(crate) fn deliver(
     injected: Option<zeron_doc::Injected>,
 ) -> Result<Delivered, RpcError> {
     deliver_with(rpc, chat_id, text, from, when, &[], Vec::new(), injected)
+}
+
+/// Send `text` as a `Run` to an idle `chat_id` ONLY if `allow` succeeds under
+/// the chat's synchronous `enqueue_gate` (atomic against concurrent user prompt
+/// enqueue). Returns `Ok(Some(Delivered::Run))` when admitted, `Ok(None)` when
+/// skipped by `allow`.
+pub(crate) fn deliver_if_idle(
+    rpc: &EngineRpc,
+    chat_id: &str,
+    text: &str,
+    injected: Option<zeron_doc::Injected>,
+    allow: impl FnOnce(&std::sync::Arc<crate::doc_host::ChatDocHandle>) -> bool,
+) -> Result<Option<Delivered>, RpcError> {
+    let workspace = rpc.workspace_host();
+    let chat = workspace
+        .chat(chat_id)
+        .map_err(engine_failed)?
+        .ok_or_else(|| failed(format!("No chat {chat_id}")))?;
+    let doc_host = rpc.doc_host_ref();
+    let config = chat.config.clone();
+    let cwd = chat
+        .cwd
+        .clone()
+        .or_else(|| {
+            chat.space_id
+                .as_deref()
+                .and_then(|id| workspace.space(id).ok().flatten())
+                .map(|space| space.path)
+        })
+        .unwrap_or_else(|| "~".into());
+    let request = zeron_proto::RunRequest {
+        mcp: None,
+        prompt: text.to_owned(),
+        harness: Some(
+            config
+                .as_ref()
+                .map_or_else(|| doc_host.default_harness(), |c| c.harness),
+        ),
+        model: config.as_ref().and_then(|c| c.model.clone()),
+        reasoning: config.as_ref().and_then(|c| c.reasoning),
+        model_options: config
+            .as_ref()
+            .map(|c| c.model_options.clone())
+            .unwrap_or_default(),
+        cwd,
+        sandbox: config
+            .as_ref()
+            .map_or(SandboxLevel::WorkspaceWrite, |c| c.sandbox),
+        auto_approve: false,
+        access: config.as_ref().map(|c| c.access).unwrap_or_default(),
+        plan: config.as_ref().is_some_and(|c| c.plan),
+        code_mode: false,
+        zeron_mcp_only: false,
+        resume: None,
+        attachments: Vec::new(),
+        worktree: None,
+        env: Default::default(),
+        extra_mcp: Vec::new(),
+        system_instructions: None,
+        disable_native_subagents: false,
+    };
+    let kind = injected.as_ref().map(|i| i.kind.clone());
+    let about = injected.as_ref().and_then(|i| i.item_id.clone());
+    let admitted = doc_host
+        .queue_command_if(
+            chat_id,
+            zeron_doc::SessionCommandPayload::Run {
+                request,
+                message_id: uuid::Uuid::new_v4().to_string(),
+                injected,
+            },
+            allow,
+        )
+        .map_err(engine_failed)?;
+    if admitted.is_none() {
+        return Ok(None);
+    }
+    if kind.as_deref() != Some(zeron_doc::injected::RETRACTION) {
+        rpc.work_sent_on(chat_id, about.as_deref(), Utc::now());
+    }
+    Ok(Some(Delivered::Run))
 }
 
 /// [`deliver`] with files: `attachments` as a chat send carries them (paths

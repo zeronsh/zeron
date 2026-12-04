@@ -156,7 +156,7 @@ pub(crate) fn scoped(state: &OrchestrationState, chat: Option<&str>) -> Orchestr
 /// orchestrator, its crew) sent or was sent; the Brain dump also every route.
 #[cfg(test)]
 pub(crate) fn sees(event: &CommEvent, state: &OrchestrationState, chat: Option<&str>) -> bool {
-    let tracked = TrackedComm { seq: 0, event: event.clone() };
+    let tracked = TrackedComm { seq: 0, event: event.clone(), membership: None };
     sees_tracked(&tracked, &HashMap::new(), state, chat)
 }
 
@@ -179,6 +179,11 @@ fn sees_tracked(
             .filter(|m| m.orchestrator_id == id && !m.released)
             .any(|m| {
                 if !touches(&m.chat_id) {
+                    return false;
+                }
+                if let Some(bound) = &tracked.membership
+                    && (bound.orchestrator_id != m.orchestrator_id || bound.joined_at != m.joined_at)
+                {
                     return false;
                 }
                 match cutoffs.get(&(id.to_owned(), m.chat_id.clone())) {
@@ -1122,6 +1127,79 @@ mod tests {
         let card = core.orchestration.item(&loose).unwrap();
         assert_eq!(card.orchestrator_id.as_deref(), Some(orch_a.as_str()));
         assert_eq!(card.detail, "Alpha private detail");
+
+        // 4. A stale agent ReleaseFromCrew from Alpha after transfer to Beta must be
+        //    rejected inside the write transaction, leaving Beta's crew and parent intact.
+        let stale_release = rpc
+            .run_op(
+                &stale_agent_a,
+                OrchestrateOp::ReleaseFromCrew { chat_id: "crew-moved".into() },
+            )
+            .await;
+        assert!(stale_release.is_err(), "former orchestrator must not release a transferred crew thread");
+        assert_eq!(
+            core.orchestration.role_of("crew-moved"),
+            super::super::ChatRole::Crew { orchestrator_id: orch_b.clone(), item_id: None }
+        );
+        assert_eq!(
+            core.workspace.chat("crew-moved").unwrap().unwrap().parent_chat_id.as_deref(),
+            Some(orch_b.as_str())
+        );
+
+        // 5. A delayed report comm event published AFTER transfer to Beta, bound to Alpha's
+        //    authorizing membership, must NOT be visible to Beta via crew-inherited scope,
+        //    while remaining visible to direct participant Alpha.
+        core.orchestration.comms().say_for_membership(
+            CommKind::Report,
+            "crew-moved",
+            &orch_a,
+            "delayed private report for Alpha",
+            &old_membership.orchestrator_id,
+            old_membership.joined_at,
+        );
+        let mut comms_b = core.orchestration.scoped_comms(Some(orch_b.clone()));
+        let backlog_b: Vec<CommEvent> =
+            serde_json::from_value(comms_b.next().await.expect("Beta backlog")).unwrap();
+        assert!(
+            !backlog_b.iter().any(|e| e.summary == "delayed private report for Alpha"),
+            "receiving orchestrator must not see a delayed report bound to former membership"
+        );
+        let mut comms_a = core.orchestration.scoped_comms(Some(orch_a.clone()));
+        let backlog_a: Vec<CommEvent> =
+            serde_json::from_value(comms_a.next().await.expect("Alpha backlog")).unwrap();
+        assert!(
+            backlog_a.iter().any(|e| e.summary == "delayed private report for Alpha"),
+            "direct recipient orchestrator must still see its own report event"
+        );
+
+        // 6. Creating a card with a whitespace embedded ask must return BadParams
+        //    WITHOUT creating an orphaned card on the board.
+        let items_before = core.orchestration.state().items.len();
+        let bad_create = rpc
+            .run_op(
+                &stale_agent_a,
+                OrchestrateOp::UpsertItem {
+                    item: WorkItemPatch {
+                        title: Some("Should not be created".into()),
+                        orchestrator_id: Some(Some(orch_a.clone())),
+                        ..Default::default()
+                    },
+                    ask: Some(zeron_proto::orchestration::ItemAsk {
+                        question: "   ".into(),
+                        ..Default::default()
+                    }),
+                },
+            )
+            .await;
+        assert!(
+            matches!(bad_create, Err(zeron_rpc::RpcError::BadParams(_))),
+            "empty embedded ask must fail with BadParams"
+        );
+        assert_eq!(
+            core.orchestration.state().items.len(),
+            items_before,
+            "rejected embedded ask must leave the board completely unchanged"
+        );
 
         core.shutdown().await;
     }

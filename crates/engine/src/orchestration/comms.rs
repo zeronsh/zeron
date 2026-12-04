@@ -15,11 +15,21 @@ pub const RING: usize = 100;
 /// "you" in `CommEvent::from`/`to`: the person.
 pub const YOU: &str = "you";
 
+/// Crew membership scope that authorized a comm event (e.g., a crew report).
+/// When present, crew-inherited visibility only matches that exact membership
+/// `(orchestrator_id, joined_at)`, while direct participants still see it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CommMembership {
+    pub(crate) orchestrator_id: String,
+    pub(crate) joined_at: DateTime<Utc>,
+}
+
 /// A [`CommEvent`] stamped with its monotonic publication sequence on this bus.
 #[derive(Clone, Debug)]
 pub(crate) struct TrackedComm {
     pub(crate) seq: u64,
     pub(crate) event: CommEvent,
+    pub(crate) membership: Option<CommMembership>,
 }
 
 #[derive(Default)]
@@ -85,11 +95,20 @@ impl CommBus {
         }
     }
 
-    fn record_locked(&self, state: &mut RingState, event: CommEvent) {
+    fn record_locked(
+        &self,
+        state: &mut RingState,
+        event: CommEvent,
+        membership: Option<CommMembership>,
+    ) {
         let seq = state.next_seq;
         state.next_seq += 1;
         state.last_at = Some(state.last_at.map_or(event.at, |prev| prev.max(event.at)));
-        let tracked = TrackedComm { seq, event: event.clone() };
+        let tracked = TrackedComm {
+            seq,
+            event: event.clone(),
+            membership,
+        };
         if state.ring.len() == RING {
             state.ring.pop_front();
         }
@@ -118,7 +137,7 @@ impl CommBus {
     /// Record and broadcast one event.
     pub fn emit(&self, event: CommEvent) {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        self.record_locked(&mut state, event);
+        self.record_locked(&mut state, event, None);
     }
 
     /// A new event of `kind`, stamped now, emitted.
@@ -134,7 +153,40 @@ impl CommBus {
             summary: super::excerpt(summary, 140),
             at,
         };
-        self.record_locked(&mut state, event);
+        self.record_locked(&mut state, event, None);
+    }
+
+    /// Like [`Self::say`], bound to the crew membership `(orchestrator_id,
+    /// joined_at)` that authorized the event so a transfer committed before
+    /// publication can never disclose it to a different orchestrator.
+    pub(crate) fn say_for_membership(
+        &self,
+        kind: CommKind,
+        from: &str,
+        to: &str,
+        summary: &str,
+        orchestrator_id: &str,
+        joined_at: DateTime<Utc>,
+    ) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let now = Utc::now();
+        let at = state.last_at.map_or(now, |prev| now.max(prev));
+        let event = CommEvent {
+            id: uuid::Uuid::new_v4().simple().to_string(),
+            kind,
+            from: from.to_owned(),
+            to: to.to_owned(),
+            summary: super::excerpt(summary, 140),
+            at,
+        };
+        self.record_locked(
+            &mut state,
+            event,
+            Some(CommMembership {
+                orchestrator_id: orchestrator_id.to_owned(),
+                joined_at,
+            }),
+        );
     }
 
     /// The newest events, oldest first.

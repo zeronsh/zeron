@@ -201,6 +201,8 @@ struct Inner {
     run: Mutex<Option<tokio_util::sync::CancellationToken>>,
     /// Join handles of tasks spawned by the active run, joined on shutdown.
     run_handles: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    /// Join handles of switch-off held-queue cleanup tasks, joined on shutdown.
+    cleanup_handles: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     /// Monotonic generation serialized with `state_tx` writes so a retired
     /// coalescer can never overwrite the replacement run's snapshot, and
     /// detached disable cleanup can tell when a newer transition superseded it.
@@ -276,6 +278,7 @@ impl Orchestration {
                 follower: Mutex::new(None),
                 run: Mutex::new(None),
                 run_handles: Mutex::new(Vec::new()),
+                cleanup_handles: Mutex::new(Vec::new()),
                 publish_gen: Arc::new(Mutex::new(0)),
                 tasks: Arc::default(),
                 started_up: std::sync::atomic::AtomicBool::new(false),
@@ -337,10 +340,19 @@ impl Orchestration {
     }
 
     /// Stop the switch follower, cancel the active run without releasing paused
-    /// queues, and wait for every orchestration task to finish before the
-    /// engine tears down sessions and workspace storage.
+    /// queues, and wait for every orchestration task — including any in-flight
+    /// switch-off queue cleanup — to finish before the engine tears down
+    /// sessions and workspace storage.
     pub(crate) async fn shutdown(&self) {
-        self.inner.shutdown.store(true, std::sync::atomic::Ordering::Release);
+        // Close cleanup registration and unconditionally advance `publish_gen`
+        // so any already-spawned disable cleanup immediately sees shutdown +
+        // superseded generation and no new cleanup task can register.
+        let initial_cleanups = {
+            let mut cleanups = lock(&self.inner.cleanup_handles);
+            self.inner.shutdown.store(true, std::sync::atomic::Ordering::Release);
+            *lock(&self.inner.publish_gen) += 1;
+            std::mem::take(&mut *cleanups)
+        };
         self.inner.follower_cancel.cancel();
         let follower = lock(&self.inner.follower).take();
         if let Some(handle) = follower {
@@ -353,6 +365,18 @@ impl Orchestration {
                 break;
             }
             for handle in handles {
+                let _ = handle.await;
+            }
+        }
+        for handle in initial_cleanups {
+            let _ = handle.await;
+        }
+        loop {
+            let cleanups = std::mem::take(&mut *lock(&self.inner.cleanup_handles));
+            if cleanups.is_empty() {
+                break;
+            }
+            for handle in cleanups {
                 let _ = handle.await;
             }
         }
@@ -454,26 +478,34 @@ impl Orchestration {
                 state.items.iter().filter(|i| !i.removed && i.paused()).flat_map(|i| i.threads.iter().cloned()).collect()
             });
             if !threads.is_empty() {
-                let orch = self.clone();
-                tokio::spawn(async move {
-                    for t in threads {
-                        let allow = || {
-                            let (on, current_epoch) = orch.switch().state();
-                            if on {
-                                return false;
+                let mut cleanups = lock(&self.inner.cleanup_handles);
+                if !self.inner.shutdown.load(std::sync::atomic::Ordering::Acquire) {
+                    cleanups.retain(|h| !h.is_finished());
+                    let orch = self.clone();
+                    let handle = tokio::spawn(async move {
+                        for t in threads {
+                            let allow = || {
+                                if orch.inner.shutdown.load(std::sync::atomic::Ordering::Acquire) {
+                                    return false;
+                                }
+                                let (on, current_epoch) = orch.switch().state();
+                                if on {
+                                    return false;
+                                }
+                                if let Some(expected) = disabled_epoch
+                                    && current_epoch != expected
+                                {
+                                    return false;
+                                }
+                                orch.current_run_gen() == stopped_gen
+                            };
+                            if let Err(error) = rpc.doc_host_ref().release_queue_if(&t, allow).await {
+                                tracing::warn!(%error, thread = %t, "orchestration off: held messages weren't released");
                             }
-                            if let Some(expected) = disabled_epoch
-                                && current_epoch != expected
-                            {
-                                return false;
-                            }
-                            orch.current_run_gen() == stopped_gen
-                        };
-                        if let Err(error) = rpc.doc_host_ref().release_queue_if(&t, allow).await {
-                            tracing::warn!(%error, thread = %t, "orchestration off: held messages weren't released");
                         }
-                    }
-                });
+                    });
+                    cleanups.push(handle);
+                }
             }
         }
     }
@@ -1366,6 +1398,101 @@ mod frames_stream_tests {
         assert!(core.doc_host.queue_held(chat_id));
         assert_eq!(handle.doc().read_queue().unwrap().len(), 1);
 
+        core.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn shutdown_joins_disable_cleanup_and_prevents_releasing_paused_queue() {
+        let (bool_tx, bool_rx) = watch::channel(true);
+        let (state_tx, state_rx) = watch::channel((true, 0u64));
+        let sw = super::switch::OrchestrationSwitch::from_state_watch(bool_rx, state_rx);
+        let temp = tempfile::tempdir().unwrap();
+        let core = crate::EngineCore::assemble_with_profile(
+            crate::EngineProfile::local(temp.path()).unwrap(),
+            std::sync::Arc::new(crate::registry::HarnessRegistry::new()),
+            zeron_proto::HarnessId::Codex,
+            None,
+        )
+        .unwrap();
+        let orch = super::Orchestration::with_switch(core.workspace.clone(), sw);
+        let rpc = core.rpc_service();
+        orch.attach_rpc(&rpc);
+
+        let chat_id = "paused-shutdown-thread";
+        let config = zeron_proto::ChatConfig {
+            harness: zeron_proto::HarnessId::Codex,
+            model: None,
+            reasoning: None,
+            model_options: Default::default(),
+            sandbox: zeron_proto::SandboxLevel::WorkspaceWrite,
+            access: Default::default(),
+            plan: false,
+        };
+        core.workspace
+            .create_chat(chat_id, None, Some(&core.device_id), Some(config), None)
+            .unwrap();
+        let now = chrono::Utc::now();
+        core.workspace.write_orchestration(|doc| {
+            doc.upsert_work_item(&zeron_proto::orchestration::WorkItem {
+                id: "card-shutdown".into(),
+                orchestrator_id: None,
+                title: "Paused before quit".into(),
+                detail: String::new(),
+                state: zeron_proto::orchestration::WorkState::Active,
+                priority: zeron_proto::orchestration::Priority::Normal,
+                progress: None,
+                threads: vec![chat_id.into()],
+                links: vec![],
+                outcome: None,
+                source: None,
+                order: 0.0,
+                created_at: now,
+                updated_at: now,
+                done_at: None,
+                removed: false,
+                removed_at: None,
+                space_id: None,
+                device_id: None,
+                waiting: None,
+                moved_at: None,
+                moved_route_state: None,
+                approved_at: None,
+                paused_at: Some(now),
+                check: None,
+                threads_at: None,
+                flow: None,
+                depends_on: Vec::new(),
+            });
+        });
+        assert!(core.doc_host.hold_queue(chat_id));
+        let handle = core.doc_host.open(chat_id).unwrap();
+        handle
+            .doc()
+            .insert_queued(
+                0,
+                &zeron_doc::QueuedMessage {
+                    id: "q-shutdown".into(),
+                    text: "stay queued on quit".into(),
+                    attachments: Vec::new(),
+                    hold_for_turn_end: false,
+                    issued_by: core.device_id.clone(),
+                    issued_at: now.timestamp_millis(),
+                    edited_at: None,
+                    delivery_gate: None,
+                    injected: None,
+                    config: None,
+                },
+            )
+            .unwrap();
+
+        // Disable Orchestrators and immediately shut down orchestration:
+        // cleanup is registered, sees shutdown, and is joined cleanly.
+        bool_tx.send_replace(false);
+        state_tx.send_replace((false, 1));
+        orch.shutdown().await;
+        assert!(super::lock(&orch.inner.cleanup_handles).is_empty());
+        assert_eq!(orch.running_tasks(), 0);
+        drop(rpc);
         core.shutdown().await;
     }
 }

@@ -313,15 +313,21 @@ impl EngineRpc {
         if self.board_card(id).is_some_and(|c| c.closed.is_some()) {
             return Err(RpcError::Failed("That card is done: reopen it first".into()));
         }
-        self.with_card(id, now, |row, item| {
-            item.paused_at = Some(now);
-            item.waiting = None;
-            // (Paused, nothing is checked or on its way.)
-            row.stall = None;
-            row.checking = None;
-            row.work_at = row.work_at.filter(|sent| *sent < now);
+        // Hold the card's queues under `queue_gate` ACROSS committing
+        // `paused_at` so usage-limit continuation admission (`with_unheld_queue`)
+        // cannot observe the card unpaused and enqueue after `paused_at` lands.
+        self.doc_host_ref().hold_queues_during(&card.threads, || {
+            self.with_card(id, now, |row, item| {
+                item.paused_at = Some(now);
+                item.waiting = None;
+                // (Paused, nothing is checked or on its way.)
+                row.stall = None;
+                row.checking = None;
+                row.work_at = row.work_at.filter(|sent| *sent < now);
+            });
         });
-        for t in &card.threads {
+        let latest_threads = orch.item(id).map(|c| c.threads).unwrap_or(card.threads.clone());
+        for t in &latest_threads {
             self.doc_host_ref().hold_queue(t);
             // The stop button's command (a no-op on a thread at rest).
             if let Err(error) = self.doc_host_ref().queue_command(t, zeron_doc::SessionCommandPayload::Interrupt {}) {

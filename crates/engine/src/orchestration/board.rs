@@ -1334,28 +1334,40 @@ impl EngineRpc {
         }
     }
 
+    /// Mutate card `id`'s row inside an already-open registry write
+    /// transaction. `false`: no such card.
+    pub(crate) fn with_card_in_doc(
+        doc: &mut zeron_doc::RegistryDoc,
+        known: &[zeron_proto::ChangeRequestSummary],
+        id: &str,
+        now: DateTime<Utc>,
+        f: impl FnOnce(&mut BoardCard, &mut WorkItem),
+    ) -> bool {
+        let Some(mut item) = doc.work_item(id).filter(|i| !i.removed) else { return false };
+        let mut row = doc.board_card(id).unwrap_or_else(|| {
+            let threads = item.threads.clone();
+            let asks = doc.asks_where(|a| {
+                a.item_id.as_deref() == Some(id) || (a.item_id.is_none() && threads.contains(&a.from_chat))
+            });
+            seed_row(&item, &asks, &prs_of(&item, known), &own_reports(doc, &item, |t| on_another_open_card(doc, id, t)), now)
+        });
+        let item_before = item.clone();
+        f(&mut row, &mut item);
+        row.updated_at = now;
+        doc.upsert_board_card(&row);
+        if item != item_before {
+            item.updated_at = now;
+            doc.upsert_work_item(&item);
+        }
+        true
+    }
+
     /// Change card `id`'s row (made from its old column when it has none
     /// yet). `false`: no such card.
     pub(crate) fn with_card(&self, id: &str, now: DateTime<Utc>, f: impl FnOnce(&mut BoardCard, &mut WorkItem)) -> bool {
         let known = self.known_change_requests();
         self.orchestration().workspace().write_orchestration(|doc| {
-            let Some(mut item) = doc.work_item(id).filter(|i| !i.removed) else { return false };
-            let mut row = doc.board_card(id).unwrap_or_else(|| {
-                let threads = item.threads.clone();
-                let asks = doc.asks_where(|a| {
-                    a.item_id.as_deref() == Some(id) || (a.item_id.is_none() && threads.contains(&a.from_chat))
-                });
-                seed_row(&item, &asks, &prs_of(&item, &known), &own_reports(doc, &item, |t| on_another_open_card(doc, id, t)), now)
-            });
-            let item_before = item.clone();
-            f(&mut row, &mut item);
-            row.updated_at = now;
-            doc.upsert_board_card(&row);
-            if item != item_before {
-                item.updated_at = now;
-                doc.upsert_work_item(&item);
-            }
-            true
+            Self::with_card_in_doc(doc, &known, id, now, f)
         })
     }
 

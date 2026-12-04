@@ -580,9 +580,15 @@ pub struct ChatDocHandle {
     changes: watch::Receiver<u64>,
     drain_lock: tokio::sync::Mutex<()>,
     command_drain_lock: Arc<tokio::sync::Mutex<()>>,
-    /// Short synchronous gate serializing `hold_queue`, `release_queue_if`,
-    /// and unheld-queue admission checks (never held across `.await`).
+    /// Short synchronous gate serializing `hold_queue`, `hold_queues_during`,
+    /// `release_queue_if`, and unheld-queue admission checks (never held across `.await`).
     queue_gate: Mutex<()>,
+    /// Short synchronous gate serializing prompt enqueue (`Run`/`Steer`/queued row)
+    /// with conditional recovery admission (`queue_command_if`).
+    enqueue_gate: Mutex<()>,
+    /// Monotonic counter bumped on every `hold_queue` / `hold_queues_during` so
+    /// an in-flight `release_queue_if` detects any newer hold right at dispatch.
+    hold_gen: AtomicU64,
     steered_rows: Mutex<Vec<String>>,
     held_sends: Mutex<HashMap<String, zeron_proto::RunRequest>>,
     injected_pending: Mutex<HashMap<String, zeron_doc::Injected>>,
@@ -1421,10 +1427,34 @@ impl DocHost {
         }
         let Ok(handle) = self.open(chat_id) else { return false };
         let _gate = lock(&handle.queue_gate);
+        handle.hold_gen.fetch_add(1, Ordering::AcqRel);
         if !handle.queue_paused.swap(true, Ordering::AcqRel) {
             handle.publish_queue();
         }
         true
+    }
+
+    /// Hold every locally hosted thread in `threads` under their sorted
+    /// `queue_gate` mutexes and run `f` while those gates are held, keeping the
+    /// queues held afterward. Serializes board card-pause registry writes with
+    /// [`Self::with_unheld_queue`] admission checks.
+    pub(crate) fn hold_queues_during(&self, threads: &[String], f: impl FnOnce()) {
+        let mut sorted: Vec<&str> = threads.iter().map(String::as_str).collect();
+        sorted.sort_unstable();
+        sorted.dedup();
+        let handles: Vec<Arc<ChatDocHandle>> = sorted
+            .into_iter()
+            .filter(|t| self.is_host(t))
+            .filter_map(|t| self.open(t).ok())
+            .collect();
+        let _guards: Vec<_> = handles.iter().map(|h| lock(&h.queue_gate)).collect();
+        for handle in &handles {
+            handle.hold_gen.fetch_add(1, Ordering::AcqRel);
+            if !handle.queue_paused.swap(true, Ordering::AcqRel) {
+                handle.publish_queue();
+            }
+        }
+        f();
     }
 
     pub fn queue_held(&self, chat_id: &str) -> bool {
@@ -1435,7 +1465,7 @@ impl DocHost {
     /// Run `f` while holding `chat_id`'s synchronous `queue_gate`, returning
     /// `Ok(None)` if the queue is already held (`queue_paused`) or `allow()`
     /// returns `false`. Serializes continuation admission against concurrent
-    /// `hold_queue` calls without holding locks across `.await`.
+    /// `hold_queue` / `hold_queues_during` calls without holding locks across `.await`.
     pub(crate) fn with_unheld_queue<R>(
         &self,
         chat_id: &str,
@@ -1454,10 +1484,11 @@ impl DocHost {
         self.release_queue_if(chat_id, || true).await
     }
 
-    /// Like [`Self::release_queue`], but evaluates `allow`, dequeues the head,
-    /// and clears `queue_paused` atomically under `queue_gate` (the same
-    /// synchronous lock taken by [`Self::hold_queue`]) before releasing that
-    /// gate to await dispatch.
+    /// Like [`Self::release_queue`], carrying `allow` and `hold_gen` all the
+    /// way to dispatch admission: any `stop_turn` runs while the head is still
+    /// safely queued and held, and the final `allow` + `hold_gen` recheck,
+    /// dequeue, and unhold happen atomically under `queue_gate` immediately
+    /// before submitting the request (with zero `.await` in between).
     pub async fn release_queue_if(
         &self,
         chat_id: &str,
@@ -1468,9 +1499,45 @@ impl DocHost {
         }
         let handle = self.open(chat_id)?;
         let _drain = handle.drain_lock.lock().await;
-        let (item, count, was_paused) = {
+        // Phase 1: check predicate, capture hold_gen, and handle empty/gated queue.
+        let expected_hold_gen = {
             let _gate = lock(&handle.queue_gate);
             if !allow() {
+                return Ok(None);
+            }
+            let hold_gen = handle.hold_gen.load(Ordering::Acquire);
+            let queue = handle.doc.read_queue()?;
+            let Some(head) = queue.first() else {
+                handle.queue_paused.store(false, Ordering::Release);
+                handle.publish_queue();
+                return Ok(Some(0));
+            };
+            if head.delivery_gate.is_some() {
+                return Err(EngineError::Other(
+                    "queued message is blocked for editing or review".into(),
+                ));
+            }
+            hold_gen
+        };
+        let Some(sessions) = self.sessions() else {
+            return Err(EngineError::Other("sessions engine not wired".into()));
+        };
+        // Phase 2: stop any in-flight turn BEFORE dequeuing or clearing the hold.
+        if sessions.turn_in_flight(chat_id) {
+            {
+                let _gate = lock(&handle.queue_gate);
+                if handle.hold_gen.load(Ordering::Acquire) != expected_hold_gen || !allow() {
+                    return Ok(None);
+                }
+            }
+            sessions.stop_turn(chat_id).await?;
+        }
+        // Phase 3: atomically recheck `allow` + `hold_gen`, prepare the request
+        // synchronously, dequeue the head, and clear `queue_paused` right before
+        // submitting to `dispatch_with_source_context`.
+        let prepared = {
+            let _gate = lock(&handle.queue_gate);
+            if handle.hold_gen.load(Ordering::Acquire) != expected_hold_gen || !allow() {
                 return Ok(None);
             }
             let queue = handle.doc.read_queue()?;
@@ -1484,17 +1551,67 @@ impl DocHost {
                     "queued message is blocked for editing or review".into(),
                 ));
             }
+            if !self.missing_row_attachments(head).is_empty() {
+                return Err(EngineError::Other(
+                    "this message's images are still uploading".into(),
+                ));
+            }
             let head_id = head.id.clone();
             let count = queue.len();
+            if self.taken_by_orchestration(chat_id, &head.text) {
+                let _ = handle.doc.take_queued(&head_id)?;
+                handle.queue_paused.store(false, Ordering::Release);
+                handle.publish_queue();
+                return Ok(Some(count));
+            }
+            let previous = sessions.last_request(chat_id);
+            let mut attachments = head.attachments.clone();
+            let held = lock(&handle.held_sends).get(&head.id).cloned();
+            let mut prompt = if held.is_some() {
+                head.text.clone()
+            } else {
+                queued_message_prompt(&head.text, &attachments)
+            };
+            self.resolve_attachment_refs(&mut prompt, &mut attachments);
+            let request = held.or_else(|| {
+                self.request_from_chat_row(chat_id, &prompt)
+                    .map(|mut current| {
+                        if let Some(previous) = &previous {
+                            current.auto_approve = previous.auto_approve;
+                            current.worktree = previous.worktree.clone();
+                        }
+                        current
+                    })
+                    .or(previous)
+            });
+            let Some(mut request) = request else {
+                return Err(EngineError::Other(
+                    "no live run and no prior run config".into(),
+                ));
+            };
+            if let Some(cfg) = &head.config {
+                request.harness = Some(cfg.harness);
+                request.model = cfg.model.clone();
+                request.reasoning = cfg.reasoning;
+                request.model_options = cfg.model_options.clone();
+            }
+            request.prompt = prompt;
+            request.resume = None;
+            request.attachments = attachments;
+            let harness = self.harness_for_request(chat_id, &request);
             let Some(item) = handle.doc.take_queued(&head_id)? else {
                 return Ok(Some(0));
             };
+            lock(&handle.held_sends).remove(&item.id);
+            handle.expect_injected(&item.id, self.trusted_row_injected(&item));
             let was_paused = handle.queue_paused.swap(false, Ordering::AcqRel);
             handle.publish_queue();
-            (item, count, was_paused)
+            (item, count, was_paused, harness, request)
         };
+        let (item, count, was_paused, harness, request) = prepared;
+        let message_id = item.id.clone();
         if let Err(err) = self
-            .dispatch_queued(&handle, &item, QueueSend::Interrupt)
+            .dispatch_with_source_context(&sessions, chat_id, harness, request, Some(message_id))
             .await
         {
             let _gate = lock(&handle.queue_gate);
@@ -1504,6 +1621,18 @@ impl DocHost {
             let _ = handle.doc.insert_queued(0, &item);
             handle.publish_queue();
             return Err(err);
+        }
+        if let Some(cfg) = &item.config
+            && let Some(ws) = self.workspace()
+        {
+            let mut updated = ws.chat_config(chat_id).unwrap_or_else(|| cfg.clone());
+            updated.harness = cfg.harness;
+            updated.model = cfg.model.clone();
+            updated.reasoning = cfg.reasoning;
+            updated.model_options = cfg.model_options.clone();
+            if let Err(err) = ws.set_chat_config(chat_id, &updated) {
+                tracing::warn!(chat = %chat_id, error = %err, "queued row chat config update failed");
+            }
         }
         Ok(Some(count))
     }
@@ -2012,6 +2141,8 @@ impl DocHost {
             drain_lock: tokio::sync::Mutex::new(()),
             command_drain_lock: Arc::new(tokio::sync::Mutex::new(())),
             queue_gate: Mutex::new(()),
+            enqueue_gate: Mutex::new(()),
+            hold_gen: AtomicU64::new(0),
             steered_rows: Mutex::new(Vec::new()),
             held_sends: Mutex::new(HashMap::new()),
             injected_pending: Mutex::new(HashMap::new()),
@@ -3808,10 +3939,7 @@ impl DocHost {
         let _ = self.inner.store.mark_processed(id);
     }
 
-    pub(crate) fn has_pending_prompt(&self, chat_id: &str) -> bool {
-        let Ok(handle) = self.open(chat_id) else {
-            return false;
-        };
+    pub(crate) fn has_pending_prompt_in(&self, handle: &ChatDocHandle) -> bool {
         if handle
             .doc
             .read_queue()
@@ -3829,6 +3957,70 @@ impl DocHost {
         })
     }
 
+    pub(crate) fn has_pending_prompt(&self, chat_id: &str) -> bool {
+        let Ok(handle) = self.open(chat_id) else {
+            return false;
+        };
+        self.has_pending_prompt_in(&handle)
+    }
+
+    /// Atomically evaluate `allow(&handle)` and append `payload` under
+    /// `handle.enqueue_gate` (the same synchronous mutex taken by user prompt
+    /// enqueue paths) so no user prompt can land between eligibility check and
+    /// recovery continuation insertion.
+    pub(crate) fn queue_command_if(
+        &self,
+        chat_id: &str,
+        payload: SessionCommandPayload,
+        allow: impl FnOnce(&Arc<ChatDocHandle>) -> bool,
+    ) -> Result<Option<String>, EngineError> {
+        let handle = self.open(chat_id)?;
+        let is_message = matches!(
+            payload,
+            SessionCommandPayload::Run { .. } | SessionCommandPayload::Steer { .. }
+        );
+        let outcome = {
+            let _enqueue = lock(&handle.enqueue_gate);
+            if !allow(&handle) {
+                return Ok(None);
+            }
+            if is_message
+                && let Some(id) = self.hold_if_needed(chat_id, &payload, &[])?
+            {
+                (id, None)
+            } else {
+                let id = new_id();
+                let now = now_ms();
+                let based_on = handle.doc.read_entries_shared()?.last().map(|m| CommandBasedOn {
+                    turn_id: Some(m.id.clone()),
+                    frontier: None,
+                });
+                let entry = SessionCommandEntry {
+                    id: id.clone(),
+                    payload,
+                    issued_by: self.inner.config.device_id.clone(),
+                    issued_at: now,
+                    based_on,
+                    expires_at: Some(now + self.command_ttl(chat_id)),
+                    status: SessionCommandStatus::Pending,
+                    resolution: None,
+                };
+                handle.doc.queue_command(&entry)?;
+                (id, Some(entry))
+            }
+        };
+        if is_message {
+            self.unarchive_on_send(chat_id);
+        }
+        if let (id, Some(entry)) = outcome {
+            self.nudge_remote_host(chat_id);
+            self.spawn_command_delivery(chat_id, entry, Vec::new());
+            Ok(Some(id))
+        } else {
+            Ok(Some(outcome.0))
+        }
+    }
+
     pub fn queue_command_with_transfers(
         &self,
         chat_id: &str,
@@ -3837,41 +4029,47 @@ impl DocHost {
     ) -> Result<String, EngineError> {
         tracing::debug!(target: "first_word", chat = %chat_id, "queue command");
         let handle = self.open(chat_id)?;
-        if matches!(
-            payload,
-            SessionCommandPayload::Run { .. } | SessionCommandPayload::Steer { .. }
-        ) && let Some(id) = self.hold_if_needed(chat_id, &payload, &transfers)?
-        {
-            self.unarchive_on_send(chat_id);
-            return Ok(id);
-        }
-        let id = new_id();
-        let now = now_ms();
-        let based_on = handle.doc.read_entries_shared()?.last().map(|m| CommandBasedOn {
-            turn_id: Some(m.id.clone()),
-            frontier: None,
-        });
         let is_message = matches!(
             payload,
             SessionCommandPayload::Run { .. } | SessionCommandPayload::Steer { .. }
         );
-        let entry = SessionCommandEntry {
-            id: id.clone(),
-            payload,
-            issued_by: self.inner.config.device_id.clone(),
-            issued_at: now,
-            based_on,
-            expires_at: Some(now + self.command_ttl(chat_id)),
-            status: SessionCommandStatus::Pending,
-            resolution: None,
+        let outcome = {
+            let _enqueue = is_message.then(|| lock(&handle.enqueue_gate));
+            if is_message
+                && let Some(id) = self.hold_if_needed(chat_id, &payload, &transfers)?
+            {
+                (id, None)
+            } else {
+                let id = new_id();
+                let now = now_ms();
+                let based_on = handle.doc.read_entries_shared()?.last().map(|m| CommandBasedOn {
+                    turn_id: Some(m.id.clone()),
+                    frontier: None,
+                });
+                let entry = SessionCommandEntry {
+                    id: id.clone(),
+                    payload,
+                    issued_by: self.inner.config.device_id.clone(),
+                    issued_at: now,
+                    based_on,
+                    expires_at: Some(now + self.command_ttl(chat_id)),
+                    status: SessionCommandStatus::Pending,
+                    resolution: None,
+                };
+                handle.doc.queue_command(&entry)?;
+                (id, Some(entry))
+            }
         };
-        handle.doc.queue_command(&entry)?;
         if is_message {
             self.unarchive_on_send(chat_id);
         }
-        self.nudge_remote_host(chat_id);
-        self.spawn_command_delivery(chat_id, entry, transfers);
-        Ok(id)
+        if let (id, Some(entry)) = outcome {
+            self.nudge_remote_host(chat_id);
+            self.spawn_command_delivery(chat_id, entry, transfers);
+            Ok(id)
+        } else {
+            Ok(outcome.0)
+        }
     }
 
     fn unarchive_on_send(&self, chat_id: &str) {
@@ -4007,12 +4205,20 @@ impl DocHost {
             injected,
             config,
         };
-        if self.hold_row_if_needed(chat_id, &item, &transfers)? {
+        let held = {
+            let _enqueue = lock(&handle.enqueue_gate);
+            if self.hold_row_if_needed(chat_id, &item, &transfers)? {
+                true
+            } else {
+                handle.doc.push_queued(&item)?;
+                handle.publish_queue();
+                false
+            }
+        };
+        if held {
             self.unarchive_on_send(chat_id);
             return Ok(id);
         }
-        handle.doc.push_queued(&item)?;
-        handle.publish_queue();
         self.spawn_row_transfers(chat_id, transfers);
         self.unarchive_on_send(chat_id);
         self.nudge_remote_host(chat_id);
@@ -5800,6 +6006,37 @@ impl DocHost {
                 },
             );
             if matches!(disposition, CommandDisposition::Execute) {
+                // Discard an injected restart-resume continuation if a user
+                // prompt is already pending ahead of or beside it in the doc.
+                if matches!(
+                    &entry.payload,
+                    SessionCommandPayload::Run { injected: Some(inj), .. }
+                        if inj.kind == zeron_doc::injected::RESUMED
+                ) {
+                    let superseded = commands.iter().any(|other| {
+                        other.id != entry.id
+                            && other.status == SessionCommandStatus::Pending
+                            && !is_processed(&other.id)
+                            && matches!(
+                                &other.payload,
+                                SessionCommandPayload::Run { injected: None, .. }
+                                    | SessionCommandPayload::Steer { injected: None, .. }
+                            )
+                    }) || handle.doc.read_queue().is_ok_and(|q| {
+                        q.iter().any(|row| row.injected.is_none())
+                    });
+                    if superseded {
+                        let _ = self.inner.store.mark_processed(&entry.id);
+                        self.resolve_command(
+                            handle,
+                            &entry.id,
+                            SessionCommandStatus::Rejected,
+                            Some("superseded by a user prompt"),
+                        );
+                        skipped.insert(entry.id.clone());
+                        continue;
+                    }
+                }
                 let missing = self.missing_attachments(&entry);
                 if !missing.is_empty() {
                     self.fetch_from_store(&handle.chat_id, &missing);

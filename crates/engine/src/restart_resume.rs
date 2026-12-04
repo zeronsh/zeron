@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use chrono::{DateTime, Duration as TimeDelta, Utc};
 use zeron_proto::{Chat, Session, SessionStatus};
 
-use crate::orchestration::ops::{When, deliver};
+use crate::orchestration::ops::deliver_if_idle;
 use crate::resumes::Resumes;
 use crate::rpc::EngineRpc;
 
@@ -133,46 +133,53 @@ impl EngineRpc {
             self.sessions_ref().watch_sessions().borrow().iter().map(|s| (s.chat_id.clone(), s.clone())).collect();
         let mut resumed = Vec::new();
         for r in to_resume(&before, &waits, &subagents, &now, &self.orchestration_view(), &chats, Utc::now()) {
-            // Serialize eligibility recheck + admission against competing user
-            // prompts or turns on this chat so a manually restarted chat never
-            // receives a redundant engine continuation.
+            // Serialize eligibility recheck + insertion against both command
+            // draining (`command_drain_lock`) and user prompt enqueue
+            // (`enqueue_gate` inside `deliver_if_idle`) so a manually restarted
+            // chat never receives a redundant engine continuation.
             let _admission = self.doc_host_ref().lock_command_admission(&r.chat).await.ok();
-            if self.doc_host_ref().has_pending_prompt(&r.chat)
-                || self.sessions_ref().turn_in_flight(&r.chat)
-                || self.sessions_ref().holds_background_work(&r.chat)
-            {
-                continue;
-            }
-            if let Some(live) = self.sessions_ref().session_status(&r.chat) {
-                let in_flight = matches!(live.status, SessionStatus::Working | SessionStatus::AwaitingInput)
-                    && !zeron_proto::view::session_stale(&live, Utc::now());
-                let waiting_limit = live.limited.as_ref().is_some_and(|l| l.waiting());
-                let newer_turn = match before_turns.get(&r.chat) {
-                    Some(prev) => live.last_completed_turn != *prev,
-                    None => live.last_completed_turn.is_some(),
-                };
-                if in_flight || waiting_limit || newer_turn {
-                    continue;
-                }
-            }
-            if self.workspace_host().chat(&r.chat).ok().flatten().is_none_or(|c| c.archived) {
-                continue;
-            }
-            if self
-                .orchestration_view()
-                .items
-                .iter()
-                .any(|i| !i.removed && i.paused() && i.threads.contains(&r.chat))
-            {
-                continue;
-            }
             let text = match &r.subagents {
                 Some(subs) => zeron_proto::orchestration::prompt_text::resumed_after_restart_subagents(subs),
                 None => zeron_proto::orchestration::prompt_text::resumed_after_restart(&r.waited_on),
             };
             let injected = zeron_doc::Injected { chat_id: Some(r.chat.clone()), ..zeron_doc::Injected::of(zeron_doc::injected::RESUMED) };
-            match deliver(self, &r.chat, &text, None, When::Next, Some(injected)) {
-                Ok(_) => resumed.push(r.chat),
+            let chat_id = r.chat.clone();
+            let prev_turn = before_turns.get(&chat_id).cloned();
+            let admitted = deliver_if_idle(self, &chat_id, &text, Some(injected), |handle| {
+                if self.doc_host_ref().has_pending_prompt_in(handle)
+                    || self.sessions_ref().turn_in_flight(&chat_id)
+                    || self.sessions_ref().holds_background_work(&chat_id)
+                {
+                    return false;
+                }
+                if let Some(live) = self.sessions_ref().session_status(&chat_id) {
+                    let in_flight = matches!(live.status, SessionStatus::Working | SessionStatus::AwaitingInput)
+                        && !zeron_proto::view::session_stale(&live, Utc::now());
+                    let waiting_limit = live.limited.as_ref().is_some_and(|l| l.waiting());
+                    let newer_turn = match &prev_turn {
+                        Some(prev) => live.last_completed_turn != *prev,
+                        None => live.last_completed_turn.is_some(),
+                    };
+                    if in_flight || waiting_limit || newer_turn {
+                        return false;
+                    }
+                }
+                if self.workspace_host().chat(&chat_id).ok().flatten().is_none_or(|c| c.archived) {
+                    return false;
+                }
+                if self
+                    .orchestration_view()
+                    .items
+                    .iter()
+                    .any(|i| !i.removed && i.paused() && i.threads.contains(&chat_id))
+                {
+                    return false;
+                }
+                true
+            });
+            match admitted {
+                Ok(Some(_)) => resumed.push(r.chat),
+                Ok(None) => {}
                 Err(error) => tracing::warn!(%error, chat = %r.chat, "a chat wasn't resumed after the restart"),
             }
         }
@@ -224,37 +231,37 @@ impl EngineRpc {
         let mut resumed = Vec::new();
         for (chat, sent) in by_chat {
             let _admission = self.doc_host_ref().lock_command_admission(&chat).await.ok();
-            let already = self.resumes().resumed_since(Utc::now(), TimeDelta::seconds(RESUMED_GRACE_SECS));
-            let state = self.orchestration_view();
-            let paused = state.items.iter().any(|i| !i.removed && i.paused() && i.threads.contains(&chat));
-            let brain = state.orchestrators.iter().any(|o| {
-                o.id == chat && o.kind != zeron_proto::orchestration::OrchestratorKind::Standard
-            });
-            let gone = self.workspace_host().chat(&chat).ok().flatten().is_none_or(|c| c.archived);
-            // Waiting on its usage limit: its own resume goes at the reset.
-            let limit_waiting = self
-                .sessions_ref()
-                .session_status(&chat)
-                .and_then(|s| s.live.limited)
-                .or_else(|| {
-                    self.workspace_host().read_sessions().ok()?.into_iter().find(|s| s.chat_id == chat)?.live.limited
-                })
-                .is_some_and(|l| l.waiting());
-            if already.contains(&chat)
-                || paused
-                || brain
-                || gone
-                || limit_waiting
-                || self.doc_host_ref().has_pending_prompt(&chat)
-                || self.sessions_ref().turn_in_flight(&chat)
-                || self.sessions_ref().holds_background_work(&chat)
-            {
-                continue;
-            }
             let text = zeron_proto::orchestration::prompt_text::resumed_after_cut_off_send(&sent);
             let injected = zeron_doc::Injected { chat_id: Some(chat.clone()), ..zeron_doc::Injected::of(zeron_doc::injected::RESUMED) };
-            match deliver(self, &chat, &text, None, When::Next, Some(injected)) {
-                Ok(_) => resumed.push(chat),
+            let chat_id = chat.clone();
+            let admitted = deliver_if_idle(self, &chat_id, &text, Some(injected), |handle| {
+                let already = self.resumes().resumed_since(Utc::now(), TimeDelta::seconds(RESUMED_GRACE_SECS));
+                let state = self.orchestration_view();
+                let paused = state.items.iter().any(|i| !i.removed && i.paused() && i.threads.contains(&chat_id));
+                let brain = state.orchestrators.iter().any(|o| {
+                    o.id == chat_id && o.kind != zeron_proto::orchestration::OrchestratorKind::Standard
+                });
+                let gone = self.workspace_host().chat(&chat_id).ok().flatten().is_none_or(|c| c.archived);
+                let limit_waiting = self
+                    .sessions_ref()
+                    .session_status(&chat_id)
+                    .and_then(|s| s.live.limited)
+                    .or_else(|| {
+                        self.workspace_host().read_sessions().ok()?.into_iter().find(|s| s.chat_id == chat_id)?.live.limited
+                    })
+                    .is_some_and(|l| l.waiting());
+                !(already.contains(&chat_id)
+                    || paused
+                    || brain
+                    || gone
+                    || limit_waiting
+                    || self.doc_host_ref().has_pending_prompt_in(handle)
+                    || self.sessions_ref().turn_in_flight(&chat_id)
+                    || self.sessions_ref().holds_background_work(&chat_id))
+            });
+            match admitted {
+                Ok(Some(_)) => resumed.push(chat),
+                Ok(None) => {}
                 Err(error) => tracing::warn!(%error, %chat, "a chat whose send the stop cut off wasn't resumed"),
             }
         }

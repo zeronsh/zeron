@@ -170,11 +170,13 @@ pub(crate) async fn file_report_for(
     orchestration
         .progress()
         .on_report(orchestration, caller_chat, report.state, report.at);
-    orchestration.comms().say(
+    orchestration.comms().say_for_membership(
         CommKind::Report,
         caller_chat,
         &report.orchestrator_id,
         &report.summary,
+        &expected.orchestrator_id,
+        expected.joined_at,
     );
     // A flow step's report leads its run on: the engine's own doing, for the
     // person who started the run (not the reporting thread, which can't
