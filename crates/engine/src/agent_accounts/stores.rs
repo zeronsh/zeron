@@ -359,6 +359,7 @@ fn unresolved(store_key: &str, upstream: Upstream) -> Detected {
         claude_config: None,
         store_key: Some(store_key.to_string()),
         identity_known: false,
+        credentials_verified: false,
     }
 }
 
@@ -977,6 +978,7 @@ impl AgentAccounts {
                     saved_at: 0,
                     created_at: None,
                     store_key: Some(provider.clone()),
+                    credentials_verified: false,
                 });
             }
         }

@@ -241,6 +241,10 @@ struct SlotProfile {
     auth_kind: AgentAuthKind,
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Slot {
@@ -256,6 +260,8 @@ struct Slot {
     created_at: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     store_key: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    credentials_verified: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -266,6 +272,7 @@ struct Detected {
     claude_config: Option<serde_json::Value>,
     store_key: Option<String>,
     identity_known: bool,
+    credentials_verified: bool,
 }
 
 impl Detected {
@@ -277,6 +284,7 @@ impl Detected {
             claude_config: None,
             store_key: None,
             identity_known: true,
+            credentials_verified: false,
         }
     }
 
@@ -701,7 +709,11 @@ impl AgentAccounts {
     }
 
     fn restore_verified_claude_bindings(&self) {
-        let mut slots = self.read_slots(HarnessId::ClaudeCode);
+        let mut slots: Vec<Slot> = self
+            .read_slots(HarnessId::ClaudeCode)
+            .into_iter()
+            .filter(|slot| slot.credentials_verified)
+            .collect();
         slots.sort_by_key(|slot| slot.saved_at);
         let mut owners: HashMap<String, Option<String>> = HashMap::new();
         for slot in &slots {
@@ -1175,16 +1187,18 @@ impl AgentAccounts {
                 let refreshed = self
                     .read_slot(HarnessId::ClaudeCode, &slot.id)
                     .unwrap_or(slot);
-                zeron_harness::model_context::remember_verified_claude_binding(
-                    &refreshed.credentials,
-                    &refreshed.account_key,
-                    refreshed
-                        .claude_config
-                        .as_ref()
-                        .and_then(|cc| cc.get("oauthAccount"))
-                        .and_then(|oa| str_field(oa, "organizationUuid"))
-                        .as_deref(),
-                );
+                if refreshed.credentials_verified {
+                    zeron_harness::model_context::remember_verified_claude_binding(
+                        &refreshed.credentials,
+                        &refreshed.account_key,
+                        refreshed
+                            .claude_config
+                            .as_ref()
+                            .and_then(|cc| cc.get("oauthAccount"))
+                            .and_then(|oa| str_field(oa, "organizationUuid"))
+                            .as_deref(),
+                    );
+                }
                 Ok(refreshed)
             }
             Err(ProbeError::Unauthorized { .. }) => Err(EngineError::Other(format!(
@@ -1294,15 +1308,17 @@ impl AgentAccounts {
         }
         write_file_atomic(file, merged.to_string().as_bytes(), false)
             .map_err(ActivateClaudeError::Failed)?;
-        zeron_harness::model_context::remember_verified_claude_binding(
-            &credentials,
-            &slot.account_key,
-            slot.claude_config
-                .as_ref()
-                .and_then(|cc| cc.get("oauthAccount"))
-                .and_then(|oa| str_field(oa, "organizationUuid"))
-                .as_deref(),
-        );
+        if slot.credentials_verified {
+            zeron_harness::model_context::remember_verified_claude_binding(
+                &credentials,
+                &slot.account_key,
+                slot.claude_config
+                    .as_ref()
+                    .and_then(|cc| cc.get("oauthAccount"))
+                    .and_then(|oa| str_field(oa, "organizationUuid"))
+                    .as_deref(),
+            );
+        }
         Ok(())
     }
 
@@ -3045,6 +3061,7 @@ impl AgentAccounts {
             saved_at: now_ms(),
             created_at: None,
             store_key: None,
+            credentials_verified: true,
         };
         zeron_harness::model_context::remember_verified_claude_binding(
             &slot.credentials,
@@ -3489,7 +3506,8 @@ impl AgentAccounts {
             {
                 map.insert("userID".into(), uid);
             }
-            return (
+                    let credentials_verified = credentials.is_some();
+                    return (
                 Some(Detected {
                     account_key,
                     profile: SlotProfile {
@@ -3506,6 +3524,7 @@ impl AgentAccounts {
                     claude_config: Some(claude_config),
                     store_key: None,
                     identity_known: true,
+                    credentials_verified,
                 }),
                 warning,
             );
@@ -3666,6 +3685,7 @@ impl AgentAccounts {
             saved_at: now_ms(),
             created_at: None,
             store_key: d.store_key.clone(),
+            credentials_verified: d.credentials_verified,
         })
     }
 
@@ -3710,7 +3730,11 @@ impl AgentAccounts {
         };
         if slots
             .iter()
-            .any(|slot| slot.account_key != account_key && token_matches_slot(slot))
+            .any(|slot| {
+                slot.credentials_verified
+                    && slot.account_key != account_key
+                    && token_matches_slot(slot)
+            })
         {
             return (ClaudeCredentialOwnership::Mismatch, false);
         }
@@ -3735,7 +3759,11 @@ impl AgentAccounts {
         }
         if slots
             .iter()
-            .any(|slot| slot.account_key == account_key && token_matches_slot(slot))
+            .any(|slot| {
+                slot.credentials_verified
+                    && slot.account_key == account_key
+                    && token_matches_slot(slot)
+            })
         {
             return (ClaudeCredentialOwnership::Verified, false);
         }
@@ -4831,42 +4859,7 @@ mod keychain {
     }
 
     fn account() -> String {
-        resolve_keychain_account(|key| std::env::var(key).ok(), passwd_username)
-    }
-
-    fn passwd_username() -> Option<String> {
-        let mut buffer = vec![0_u8; 4096];
-        loop {
-            let mut entry = std::mem::MaybeUninit::<libc::passwd>::uninit();
-            let mut result = std::ptr::null_mut();
-            let status = unsafe {
-                libc::getpwuid_r(
-                    libc::getuid(),
-                    entry.as_mut_ptr(),
-                    buffer.as_mut_ptr().cast(),
-                    buffer.len(),
-                    &mut result,
-                )
-            };
-            if status == libc::ERANGE && buffer.len() < 1024 * 1024 {
-                buffer.resize(buffer.len() * 2, 0);
-                continue;
-            }
-            if status != 0 || result.is_null() {
-                return None;
-            }
-            return unsafe {
-                let entry = entry.assume_init();
-                if entry.pw_name.is_null() {
-                    return None;
-                }
-                std::ffi::CStr::from_ptr(entry.pw_name)
-                    .to_str()
-                    .ok()
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-            };
-        }
+        zeron_harness::model_context::current_claude_keychain_account()
     }
 
     pub(super) async fn has_account_item(service: &str, account: &str) -> bool {
@@ -5331,6 +5324,7 @@ fn antigravity_file_login(token: &serde_json::Value, email: Option<String>) -> O
         credentials: Some(token.clone()),
         claude_config: None,
         store_key: None,
+        credentials_verified: false,
     })
 }
 
@@ -5414,13 +5408,12 @@ async fn read_json_settled(file: &Path) -> Option<serde_json::Value> {
     None
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct KeychainItemTarget {
-    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
-    account: String,
-    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
-    keychain: String,
-}
+use zeron_harness::model_context::KeychainItemTarget;
+#[cfg_attr(not(any(target_os = "macos", test)), allow(unused_imports))]
+use zeron_harness::model_context::{
+    parse_keychain_item_target, parse_keychain_path,
+    resolve_claude_keychain_account as resolve_keychain_account,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum CredentialSource {
@@ -5454,72 +5447,11 @@ fn claude_oauth_fingerprint(
     ))
 }
 
-#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
-fn parse_quoted_security_value(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    let inner = trimmed.strip_prefix('"')?.strip_suffix('"')?;
-    if inner.is_empty() || inner.contains('"') || inner.contains('\\') {
-        return None;
-    }
-    Some(inner.to_string())
-}
-
-#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
-fn parse_keychain_path(stdout: &str) -> Option<String> {
-    let mut path = None;
-    for line in stdout.lines() {
-        let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix("keychain:") {
-            let parsed = parse_quoted_security_value(rest)?;
-            if path.replace(parsed).is_some() {
-                return None;
-            }
-        }
-    }
-    path
-}
-
-#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
-fn parse_keychain_item_target(stdout: &str) -> Option<KeychainItemTarget> {
-    let mut account = None;
-    let mut keychain = None;
-    for line in stdout.lines() {
-        let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix("keychain:") {
-            let parsed = parse_quoted_security_value(rest)?;
-            if keychain.replace(parsed).is_some() {
-                return None;
-            }
-        } else if let Some(rest) = trimmed.strip_prefix("\"acct\"<blob>=") {
-            let parsed = parse_quoted_security_value(rest)?;
-            if account.replace(parsed).is_some() {
-                return None;
-            }
-        }
-    }
-    Some(KeychainItemTarget {
-        account: account?,
-        keychain: keychain?,
-    })
-}
-
 fn claude_identity(cfg: &serde_json::Value) -> Option<(String, String, serde_json::Value)> {
     let oauth = cfg.get("oauthAccount")?.clone();
     let email = str_field(&oauth, "emailAddress")?;
     let account_key = str_field(&oauth, "accountUuid").unwrap_or_else(|| email.clone());
     Some((account_key, email, oauth))
-}
-
-#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
-fn resolve_keychain_account(
-    env: impl Fn(&str) -> Option<String>,
-    passwd: impl FnOnce() -> Option<String>,
-) -> String {
-    env("USER")
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| env("LOGNAME").filter(|s| !s.trim().is_empty()))
-        .or_else(passwd)
-        .unwrap_or_else(|| "unknown".into())
 }
 
 fn str_field(value: &serde_json::Value, key: &str) -> Option<String> {
@@ -5686,6 +5618,7 @@ fn parse_codex_auth(auth: serde_json::Value) -> Option<Detected> {
             claude_config: None,
             store_key: None,
             identity_known: true,
+            credentials_verified: false,
         });
     }
     let api_key = str_field(&auth, "OPENAI_API_KEY")?;
@@ -5711,6 +5644,7 @@ fn parse_codex_auth(auth: serde_json::Value) -> Option<Detected> {
         claude_config: None,
         store_key: None,
         identity_known: true,
+        credentials_verified: false,
     })
 }
 
@@ -5803,6 +5737,7 @@ fn parse_cursor_auth(auth: serde_json::Value) -> Option<Detected> {
         claude_config: None,
         store_key: None,
         identity_known: true,
+        credentials_verified: false,
     })
 }
 
@@ -7325,6 +7260,7 @@ mod tests {
             saved_at: 0,
             created_at: None,
             store_key: None,
+            credentials_verified: false,
         };
         assert!(codex_slot_auth(&slot).is_err());
         slot.credentials["tokens"]["account_id"] = serde_json::json!("account-alice");
@@ -8211,6 +8147,7 @@ mod login_tests {
             saved_at: now_ms(),
             created_at: None,
             store_key: None,
+            credentials_verified: true,
         }
     }
 
@@ -9286,6 +9223,7 @@ mod snapshot_watch_tests {
             saved_at: now_ms(),
             created_at: None,
             store_key: None,
+            credentials_verified: true,
         };
         accounts.write_slot(&slot_a).unwrap();
 
@@ -9410,6 +9348,7 @@ mod snapshot_watch_tests {
             saved_at: now_ms(),
             created_at: None,
             store_key: None,
+            credentials_verified: true,
         };
         accounts.activate_claude(&slot_b).await.unwrap();
         *lock(&BEFORE_CREATE_NEW_COMMIT) = None;
@@ -9460,6 +9399,7 @@ mod snapshot_watch_tests {
             saved_at: now_ms(),
             created_at: None,
             store_key: None,
+            credentials_verified: true,
         };
         adopt_accounts.adopt_if_live(&slot_a).await.unwrap();
         *lock(&BEFORE_CREATE_NEW_COMMIT) = None;
@@ -9690,6 +9630,7 @@ mod snapshot_watch_tests {
                 saved_at: now_ms(),
                 created_at: None,
                 store_key: None,
+                credentials_verified: true,
             })
             .unwrap();
 
@@ -9752,6 +9693,37 @@ mod snapshot_watch_tests {
             saved_at: 100,
             created_at: None,
             store_key: None,
+            credentials_verified: true,
+        };
+        let legacy_slot = Slot {
+            id: slot_id_for(HarnessId::ClaudeCode, "restore-legacy-acct"),
+            harness: HarnessId::ClaudeCode,
+            account_key: "restore-legacy-acct".into(),
+            profile: SlotProfile {
+                email: "legacy@example.com".into(),
+                display_name: None,
+                organization: None,
+                plan: None,
+                auth_kind: AgentAuthKind::Oauth,
+            },
+            credentials: serde_json::json!({
+                "claudeAiOauth": {
+                    "accessToken": "restore-legacy-unique-at",
+                    "refreshToken": "restore-legacy-unique-rt",
+                    "expiresAt": 1000
+                }
+            }),
+            claude_config: Some(serde_json::json!({
+                "oauthAccount": {
+                    "accountUuid": "restore-legacy-acct",
+                    "organizationUuid": "restore-legacy-org",
+                    "emailAddress": "legacy@example.com"
+                }
+            })),
+            saved_at: 150,
+            created_at: None,
+            store_key: None,
+            credentials_verified: false,
         };
         let slot_b = Slot {
             id: slot_id_for(HarnessId::ClaudeCode, "restore-acct-b"),
@@ -9775,6 +9747,7 @@ mod snapshot_watch_tests {
             saved_at: 200,
             created_at: None,
             store_key: None,
+            credentials_verified: true,
         };
         let slot_c = Slot {
             id: slot_id_for(HarnessId::ClaudeCode, "restore-acct-c"),
@@ -9798,8 +9771,10 @@ mod snapshot_watch_tests {
             saved_at: 300,
             created_at: None,
             store_key: None,
+            credentials_verified: true,
         };
         first.write_slot(&slot_a).unwrap();
+        first.write_slot(&legacy_slot).unwrap();
         first.write_slot(&slot_b).unwrap();
         first.write_slot(&slot_c).unwrap();
         drop(first);
@@ -9816,6 +9791,18 @@ mod snapshot_watch_tests {
             ),
             Some(("restore-acct-a".into(), Some("restore-org-a".into()))),
             "restarted engine must restore verified opaque binding before first catalog lookup"
+        );
+        assert_eq!(
+            zeron_harness::model_context::verified_claude_binding_for_test(
+                &serde_json::json!({
+                    "claudeAiOauth": {
+                        "accessToken": "restore-legacy-unique-at",
+                        "refreshToken": "restore-legacy-unique-rt"
+                    }
+                })
+            ),
+            None,
+            "legacy slots without verified ownership provenance must not be restored as verified bindings"
         );
         assert_eq!(
             zeron_harness::model_context::verified_claude_binding_for_test(

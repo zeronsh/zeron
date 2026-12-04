@@ -1514,6 +1514,10 @@ impl Chats {
             state.account_refresh = false;
         }
         self.preserved_inconclusive.borrow_mut().clear();
+        self.remote_turn.set(self.remote_turn.get().wrapping_add(1));
+        self.remote_harness_revisions.borrow_mut().clear();
+        self.remote_preserved_inconclusive.borrow_mut().clear();
+        self.remote_inconclusive_pending.set(false);
         conn
     }
 
@@ -8558,6 +8562,23 @@ mod tests {
             "fresh-claude"
         );
 
+        assert!(chats.on_remote_generation("laptop", 4, laptop_gen));
+        assert!(chats.remote_probe_current("laptop", 4, laptop_gen, "claude-code", new_claude_rev));
+        chats.advance_connect_turn();
+        assert!(
+            !chats.on_remote_generation("laptop", 4, laptop_gen),
+            "reconnect must immediately invalidate pre-reconnect remote discovery turns before reload_remote runs"
+        );
+        assert!(
+            !chats.remote_probe_current("laptop", 4, laptop_gen, "claude-code", new_claude_rev),
+            "reconnect must immediately invalidate pre-reconnect remote harness probes"
+        );
+        assert_eq!(
+            chats.remote.borrow().as_ref().unwrap().models["claude-code"][0]["id"],
+            "fresh-claude",
+            "reconnect must preserve displayed remote rows until the new turn delivers replacements"
+        );
+        chats.remote_turn.set(4);
         assert!(chats.on_remote_generation("laptop", 4, laptop_gen));
         chats.remote_turn.set(5);
         assert!(!chats.on_remote_generation("laptop", 4, laptop_gen));

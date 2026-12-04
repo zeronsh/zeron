@@ -513,6 +513,183 @@ fn run_security_bin(bin: &Path, args: &[&str], timeout: std::time::Duration) -> 
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeychainItemTarget {
+    pub account: String,
+    pub keychain: String,
+}
+
+fn parse_quoted_security_value(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let inner = trimmed.strip_prefix('"')?.strip_suffix('"')?;
+    if inner.is_empty() || inner.contains('"') || inner.contains('\\') {
+        return None;
+    }
+    Some(inner.to_string())
+}
+
+pub fn parse_keychain_path(stdout: &str) -> Option<String> {
+    let mut path = None;
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("keychain:") {
+            let parsed = parse_quoted_security_value(rest)?;
+            if path.replace(parsed).is_some() {
+                return None;
+            }
+        }
+    }
+    path
+}
+
+pub fn parse_keychain_item_target(stdout: &str) -> Option<KeychainItemTarget> {
+    let mut account = None;
+    let mut keychain = None;
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("keychain:") {
+            let parsed = parse_quoted_security_value(rest)?;
+            if keychain.replace(parsed).is_some() {
+                return None;
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("\"acct\"<blob>=") {
+            let parsed = parse_quoted_security_value(rest)?;
+            if account.replace(parsed).is_some() {
+                return None;
+            }
+        }
+    }
+    Some(KeychainItemTarget {
+        account: account?,
+        keychain: keychain?,
+    })
+}
+
+pub fn resolve_claude_keychain_account(
+    env: impl Fn(&str) -> Option<String>,
+    passwd: impl FnOnce() -> Option<String>,
+) -> String {
+    env("USER")
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| env("LOGNAME").filter(|s| !s.trim().is_empty()))
+        .or_else(passwd)
+        .unwrap_or_else(|| "unknown".into())
+}
+
+#[cfg(unix)]
+fn passwd_username() -> Option<String> {
+    let mut buffer = vec![0_u8; 4096];
+    loop {
+        let mut entry = std::mem::MaybeUninit::<libc::passwd>::uninit();
+        let mut result = std::ptr::null_mut();
+        let status = unsafe {
+            libc::getpwuid_r(
+                libc::getuid(),
+                entry.as_mut_ptr(),
+                buffer.as_mut_ptr().cast(),
+                buffer.len(),
+                &mut result,
+            )
+        };
+        if status == libc::ERANGE && buffer.len() < 1024 * 1024 {
+            buffer.resize(buffer.len() * 2, 0);
+            continue;
+        }
+        if status != 0 || result.is_null() {
+            return None;
+        }
+        return unsafe {
+            let entry = entry.assume_init();
+            if entry.pw_name.is_null() {
+                return None;
+            }
+            std::ffi::CStr::from_ptr(entry.pw_name)
+                .to_str()
+                .ok()
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        };
+    }
+}
+
+#[cfg(unix)]
+pub fn current_claude_keychain_account() -> String {
+    resolve_claude_keychain_account(|key| std::env::var(key).ok(), passwd_username)
+}
+
+#[cfg(any(target_os = "macos", all(unix, test)))]
+fn read_claude_keychain_with(
+    security: &Path,
+    service: &str,
+    who: &str,
+    budget: std::time::Duration,
+) -> KeychainRead {
+    let deadline = std::time::Instant::now() + budget;
+    for attempt in 0..2 {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return KeychainRead::Unverified;
+        }
+        let target = match run_security_bin(
+            security,
+            &["find-generic-password", "-a", who, "-s", service],
+            remaining,
+        ) {
+            KeychainExec::Ok(stdout) => {
+                let text = String::from_utf8_lossy(&stdout);
+                match parse_keychain_path(&text) {
+                    Some(keychain) => KeychainItemTarget {
+                        account: who.to_owned(),
+                        keychain,
+                    },
+                    None => return KeychainRead::Unverified,
+                }
+            }
+            KeychainExec::NotFound => {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    return KeychainRead::Unverified;
+                }
+                match run_security_bin(security, &["find-generic-password", "-s", service], remaining)
+                {
+                    KeychainExec::Ok(stdout) => {
+                        let text = String::from_utf8_lossy(&stdout);
+                        match parse_keychain_item_target(&text) {
+                            Some(target) => target,
+                            None => return KeychainRead::Unverified,
+                        }
+                    }
+                    KeychainExec::NotFound => return KeychainRead::Absent,
+                    KeychainExec::Failed => return KeychainRead::Unverified,
+                }
+            }
+            KeychainExec::Failed => return KeychainRead::Unverified,
+        };
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return KeychainRead::Unverified;
+        }
+        match run_security_bin(
+            security,
+            &[
+                "find-generic-password",
+                "-a",
+                target.account.as_str(),
+                "-s",
+                service,
+                "-w",
+                target.keychain.as_str(),
+            ],
+            remaining,
+        ) {
+            KeychainExec::Ok(bytes) => return KeychainRead::Present(bytes),
+            KeychainExec::NotFound if attempt == 0 => continue,
+            KeychainExec::NotFound | KeychainExec::Failed => return KeychainRead::Unverified,
+        }
+    }
+    KeychainRead::Unverified
+}
+
 #[cfg(target_os = "macos")]
 fn read_claude_keychain(
     config_dir: Option<&Path>,
@@ -521,45 +698,9 @@ fn read_claude_keychain(
     if std::env::var("ZERON_DEVICE_PLATFORM").as_deref() == Ok("cloud") {
         return KeychainRead::Absent;
     }
-    let deadline = std::time::Instant::now() + budget;
-    let security = Path::new("/usr/bin/security");
     let service = claude_keychain_service(config_dir);
-    let who = std::env::var("USER")
-        .or_else(|_| std::env::var("LOGNAME"))
-        .unwrap_or_default();
-    let first = if !who.is_empty() {
-        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-        if remaining.is_zero() {
-            KeychainExec::Failed
-        } else {
-            run_security_bin(
-                security,
-                &["find-generic-password", "-a", &who, "-s", &service, "-w"],
-                remaining,
-            )
-        }
-    } else {
-        KeychainExec::NotFound
-    };
-    match first {
-        KeychainExec::Ok(bytes) => KeychainRead::Present(bytes),
-        KeychainExec::NotFound => {
-            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-            if remaining.is_zero() {
-                return KeychainRead::Unverified;
-            }
-            match run_security_bin(
-                security,
-                &["find-generic-password", "-s", &service, "-w"],
-                remaining,
-            ) {
-                KeychainExec::Ok(bytes) => KeychainRead::Present(bytes),
-                KeychainExec::NotFound => KeychainRead::Absent,
-                KeychainExec::Failed => KeychainRead::Unverified,
-            }
-        }
-        KeychainExec::Failed => KeychainRead::Unverified,
-    }
+    let who = current_claude_keychain_account();
+    read_claude_keychain_with(Path::new("/usr/bin/security"), &service, &who, budget)
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -1170,5 +1311,81 @@ mod tests {
             KeychainExec::Failed
         );
         assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn keychain_selector_matches_account_manager_and_rejects_ambiguous_items() {
+        use std::os::unix::fs::PermissionsExt;
+
+        assert_eq!(
+            resolve_claude_keychain_account(|_| None, || Some("alice".into())),
+            "alice"
+        );
+        assert_eq!(
+            resolve_claude_keychain_account(
+                |k| (k == "LOGNAME").then(|| "bob".into()),
+                || Some("alice".into())
+            ),
+            "bob"
+        );
+        assert_eq!(resolve_claude_keychain_account(|_| None, || None), "unknown");
+
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("fake-security-selector");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"find-generic-password\" ] && [ \"$2\" = \"-a\" ] && [ \"$3\" = \"alice\" ] && [ \"$4\" = \"-s\" ] && [ \"$5\" = \"svc-both\" ] && [ -z \"$6\" ]; then\n\
+               printf 'keychain: \"/Users/alice/Library/Keychains/login.keychain-db\"\\n'\n\
+               exit 0\n\
+             fi\n\
+             if [ \"$1\" = \"find-generic-password\" ] && [ \"$2\" = \"-a\" ] && [ \"$3\" = \"alice\" ] && [ \"$4\" = \"-s\" ] && [ \"$5\" = \"svc-both\" ] && [ \"$6\" = \"-w\" ] && [ \"$7\" = \"/Users/alice/Library/Keychains/login.keychain-db\" ]; then\n\
+               printf '{\"user\":\"alice\"}'\n\
+               exit 0\n\
+             fi\n\
+             if [ \"$1\" = \"find-generic-password\" ] && [ \"$2\" = \"-s\" ] && [ \"$3\" = \"svc-both\" ]; then\n\
+               printf '{\"user\":\"legacy\"}'\n\
+               exit 0\n\
+             fi\n\
+             if [ \"$1\" = \"find-generic-password\" ] && [ \"$2\" = \"-a\" ] && [ \"$3\" = \"alice\" ] && [ \"$4\" = \"-s\" ] && [ \"$5\" = \"svc-legacy\" ] && [ -z \"$6\" ]; then\n\
+               exit 44\n\
+             fi\n\
+             if [ \"$1\" = \"find-generic-password\" ] && [ \"$2\" = \"-s\" ] && [ \"$3\" = \"svc-legacy\" ] && [ -z \"$4\" ]; then\n\
+               printf 'keychain: \"/Users/alice/Library/Keychains/login.keychain-db\"\\n    \"acct\"<blob>=\"legacy-user\"\\n'\n\
+               exit 0\n\
+             fi\n\
+             if [ \"$1\" = \"find-generic-password\" ] && [ \"$2\" = \"-a\" ] && [ \"$3\" = \"legacy-user\" ] && [ \"$4\" = \"-s\" ] && [ \"$5\" = \"svc-legacy\" ] && [ \"$6\" = \"-w\" ] && [ \"$7\" = \"/Users/alice/Library/Keychains/login.keychain-db\" ]; then\n\
+               printf '{\"user\":\"legacy-scoped\"}'\n\
+               exit 0\n\
+             fi\n\
+             if [ \"$1\" = \"find-generic-password\" ] && [ \"$2\" = \"-a\" ] && [ \"$3\" = \"alice\" ] && [ \"$4\" = \"-s\" ] && [ \"$5\" = \"svc-ambig\" ] && [ -z \"$6\" ]; then\n\
+               printf 'keychain: \"/k1\"\\nkeychain: \"/k2\"\\n'\n\
+               exit 0\n\
+             fi\n\
+             exit 44\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert_eq!(
+            read_claude_keychain_with(&script, "svc-both", "alice", std::time::Duration::from_secs(2)),
+            KeychainRead::Present(br#"{"user":"alice"}"#.to_vec()),
+            "must select the current-user item scoped to its keychain rather than a legacy service-only item"
+        );
+        assert_eq!(
+            read_claude_keychain_with(&script, "svc-legacy", "alice", std::time::Duration::from_secs(2)),
+            KeychainRead::Present(br#"{"user":"legacy-scoped"}"#.to_vec()),
+            "when current-user item is absent, must read the service-only item scoped to its exact account and keychain"
+        );
+        assert_eq!(
+            read_claude_keychain_with(&script, "svc-ambig", "alice", std::time::Duration::from_secs(2)),
+            KeychainRead::Unverified,
+            "ambiguous Keychain metadata must bypass account-scoped caching"
+        );
+        assert_eq!(
+            read_claude_keychain_with(&script, "svc-none", "alice", std::time::Duration::from_secs(2)),
+            KeychainRead::Absent
+        );
     }
 }

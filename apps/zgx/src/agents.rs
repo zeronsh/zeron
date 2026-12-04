@@ -991,7 +991,19 @@ impl Agents {
             device.seen = true;
             device.accounts = accounts.clone();
             device.rows_version = device.rows_version.wrapping_add(1);
-            device.pending_switches.clear();
+            let version = device.rows_version;
+            device.pending_switches.retain_mut(|pending| {
+                let exists = accounts.iter().any(|row| {
+                    row["harness"].as_str() == Some(pending.harness.as_str())
+                        && row["id"].as_str() == Some(pending.account.as_str())
+                });
+                if pending.queued && exists {
+                    pending.base_version = version;
+                    true
+                } else {
+                    false
+                }
+            });
             changed
         };
         self.publish_devices();
@@ -1110,6 +1122,7 @@ impl Agents {
             harness: id.to_owned(),
             account: account.to_owned(),
             base_version: device.rows_version,
+            queued: true,
         });
         Some(switch_id)
     }
@@ -1185,6 +1198,7 @@ impl Agents {
                 .find(|p| p.id == existing_id)
         {
             entry.base_version = version;
+            entry.queued = false;
             return Some(existing_id);
         }
         let next_id = switch_id.unwrap_or_else(|| {
@@ -1196,6 +1210,7 @@ impl Agents {
             harness: id.to_owned(),
             account: account.to_owned(),
             base_version: version,
+            queued: false,
         });
         Some(next_id)
     }
@@ -1837,6 +1852,7 @@ struct PendingSwitch {
     harness: String,
     account: String,
     base_version: u64,
+    queued: bool,
 }
 
 #[derive(Default)]
@@ -2596,21 +2612,26 @@ mod tests {
             b_started_rx.await.unwrap();
             assert_eq!(active_id(&agents).as_deref(), Some("acct-2"));
 
-            let c_task = tokio::task::spawn_local({
-                let agents = agents.clone();
-                let log = log.clone();
-                let snap = snapshot_for("acct-3");
-                async move {
-                    agents
-                        .switch_on_with("mac".into(), "claude-code".into(), "acct-3".into(), |_| async move {
-                            log.borrow_mut().push("start:acct-3".into());
-                            log.borrow_mut().push("end:acct-3".into());
-                            Ok(snap)
-                        })
-                        .await
-                }
-            });
-            tokio::task::yield_now().await;
+            let mut c_fut = Box::pin(agents.clone().switch_on_with(
+                "mac".into(),
+                "claude-code".into(),
+                "acct-3".into(),
+                {
+                    let log = log.clone();
+                    let snap = snapshot_for("acct-3");
+                    move |_| async move {
+                        log.borrow_mut().push("start:acct-3".into());
+                        log.borrow_mut().push("end:acct-3".into());
+                        Ok(snap)
+                    }
+                },
+            ));
+            let waker = std::task::Waker::noop();
+            let mut cx = std::task::Context::from_waker(waker);
+            assert!(
+                matches!(c_fut.as_mut().poll(&mut cx), std::task::Poll::Pending),
+                "second switch on the same device must wait until the first finishes"
+            );
             assert_eq!(
                 *log.borrow(),
                 vec!["start:acct-2".to_owned()],
@@ -2620,7 +2641,17 @@ mod tests {
 
             release_b_tx.send(()).unwrap();
             b_task.await.unwrap().unwrap();
-            c_task.await.unwrap().unwrap();
+            assert_eq!(
+                *log.borrow(),
+                vec!["start:acct-2".to_owned(), "end:acct-2".to_owned()],
+                "queued switch has not resumed yet right after the first reply commits"
+            );
+            assert_eq!(
+                active_id(&agents).as_deref(),
+                Some("acct-3"),
+                "committing the first reply must preserve and rebase the queued selection without flickering back"
+            );
+            c_fut.await.unwrap();
             assert_eq!(
                 *log.borrow(),
                 vec![
@@ -2643,6 +2674,24 @@ mod tests {
                 agents.switch_locks.borrow().is_empty(),
                 "device switch locks must be pruned when idle"
             );
+
+            let queued_removed = agents.begin_optimistic_switch("mac", "claude-code", "acct-1");
+            assert_eq!(active_id(&agents).as_deref(), Some("acct-1"));
+            let without_acct_1 = json!({
+                "accounts": [
+                    { "harness": "claude-code", "id": "acct-2", "active": true },
+                    { "harness": "claude-code", "id": "acct-3", "active": false }
+                ]
+            });
+            agents.keep_device("mac".into(), &without_acct_1);
+            assert_eq!(
+                active_id(&agents).as_deref(),
+                Some("acct-2"),
+                "queued selection for an account absent from the new snapshot must be dropped"
+            );
+            assert!(!agents.rollback_optimistic_switch("mac", queued_removed));
+            let restore_all = agents.start_device_load("mac");
+            assert!(agents.keep_device_if_current("mac".into(), restore_all, &snapshot_for("acct-3")));
 
             let (b2_started_tx, b2_started_rx) = tokio::sync::oneshot::channel();
             let (release_b2_tx, release_b2_rx) = tokio::sync::oneshot::channel();
