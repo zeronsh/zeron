@@ -2010,4 +2010,174 @@ mod tests {
         viewer_engine.shutdown_workers().await;
         server.abort();
     }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn release_checkpoint_barrier_stops_at_next_legacy_oversized_row_and_holds_dependent_row() {
+        let _budget_guard = super::super::SYNC_TEST_LOCK.lock().await;
+        let (url, seen) = room_without_the_layer().await;
+        let dir = tempfile::tempdir().unwrap();
+        let (host, store) = host_on(&url, dir.path());
+        let workspace = crate::workspace_host::WorkspaceHost::open(
+            store.clone(),
+            crate::workspace_host::WorkspaceHostConfig {
+                device_id: "host".into(),
+                device_name: "host".into(),
+                platform: "linux".into(),
+                org_id: "org".into(),
+                user_id: "user".into(),
+                edge: None,
+                local_only: false,
+            },
+        )
+        .unwrap();
+        workspace
+            .create_chat("legacy-chain", None, Some("host"), None, None)
+            .unwrap();
+        let mut row = workspace.chat("legacy-chain").unwrap().unwrap();
+        row.room_gen = Some(STORED_ROOM_GEN);
+        workspace.import_chat_row(&row).unwrap();
+        host.set_workspace(workspace);
+
+        let handle = host.open("legacy-chain").unwrap();
+        until("client connected", || {
+            lock(&handle.chat2)
+                .as_ref()
+                .is_some_and(|client| client.caught_up())
+        })
+        .await;
+        until("initial outbox flushed", || {
+            store.pending_chat_updates("legacy-chain").unwrap().is_empty()
+        })
+        .await;
+        lock(&seen).rows.clear();
+
+        let oversized = vec![0xCD; zeron_sync::chat_client::MAX_PUSH_BYTES + 256];
+        store
+            .enqueue_rejected_chat_update("legacy-chain", "row-a", &oversized)
+            .unwrap();
+        handle.note_checkpoint_barrier();
+        store
+            .enqueue_chat_update("legacy-chain", "row-b-legacy-big", &oversized)
+            .unwrap();
+        store
+            .enqueue_chat_update("legacy-chain", "row-c-dependent", b"depends-on-b")
+            .unwrap();
+
+        let mut events = lock(&handle.chat2)
+            .as_ref()
+            .expect("client connected")
+            .events();
+
+        store.acknowledge_chat_update("legacy-chain", "row-a").unwrap();
+        handle.release_checkpoint_barrier(&store);
+
+        let rejected: Vec<String> = store
+            .rejected_chat_updates("legacy-chain")
+            .unwrap()
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(rejected, vec!["row-b-legacy-big"]);
+        assert!(handle.has_checkpoint_barrier());
+        assert!(
+            store
+                .pending_uploadable_chat_updates("legacy-chain")
+                .unwrap()
+                .is_empty(),
+            "dependent row-c must remain held behind newly promoted row-b"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            lock(&seen).rows.is_empty(),
+            "release loop must stop at oversized row-b and never push row-c"
+        );
+
+        let mut saw_rejected_event = false;
+        while let Ok(ev) = events.try_recv() {
+            if ev == zeron_sync::chat_client::ChatEvent::PushRejected {
+                saw_rejected_event = true;
+                break;
+            }
+        }
+        assert!(
+            saw_rejected_event,
+            "discovering legacy oversized row-b during release must trigger checkpoint recovery"
+        );
+
+        store
+            .acknowledge_chat_update("legacy-chain", "row-b-legacy-big")
+            .unwrap();
+        handle.release_checkpoint_barrier(&store);
+        until("row-c pushed once row-b retires", || {
+            !handle.has_checkpoint_barrier()
+                && store.pending_chat_updates("legacy-chain").unwrap().is_empty()
+                && lock(&seen)
+                    .rows
+                    .iter()
+                    .any(|bytes| bytes == b"depends-on-b")
+        })
+        .await;
+
+        host.shutdown_workers().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn barrier_clear_serializes_with_concurrent_durable_rejection() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, store) = host_on("http://127.0.0.1:1", dir.path());
+        let handle = host.open_local("barrier-race").unwrap();
+        let oversized = vec![0xEF; zeron_sync::chat_client::MAX_PUSH_BYTES + 256];
+
+        for iter in 0..30usize {
+            let a = format!("a-{iter}");
+            let b = format!("b-{iter}");
+            let c = format!("c-{iter}");
+            store
+                .enqueue_rejected_chat_update("barrier-race", &a, &oversized)
+                .unwrap();
+            handle.note_checkpoint_barrier();
+            store
+                .enqueue_chat_update("barrier-race", &b, &oversized)
+                .unwrap();
+            store
+                .enqueue_chat_update("barrier-race", &c, b"dep")
+                .unwrap();
+            store.acknowledge_chat_update("barrier-race", &a).unwrap();
+
+            let h1 = handle.clone();
+            let s1 = store.clone();
+            let h2 = handle.clone();
+            let s2 = store.clone();
+            let barrier = Arc::new(std::sync::Barrier::new(2));
+            let b1 = barrier.clone();
+            let b2 = barrier.clone();
+
+            let t1 = tokio::task::spawn_blocking(move || {
+                b1.wait();
+                h1.release_checkpoint_barrier(&s1);
+            });
+            let t2 = tokio::task::spawn_blocking(move || {
+                b2.wait();
+                let _ = h2.select_uploadable_prefix(&s2);
+            });
+            t1.await.unwrap();
+            t2.await.unwrap();
+
+            assert!(
+                store.has_rejected_chat_updates("barrier-race").unwrap(),
+                "legacy oversized row must be marked rejected"
+            );
+            assert!(
+                handle.has_checkpoint_barrier(),
+                "checkpoint_barrier must never be overwritten with stale false while a rejection exists"
+            );
+
+            store.acknowledge_chat_update("barrier-race", &b).unwrap();
+            store.acknowledge_chat_update("barrier-race", &c).unwrap();
+            handle.release_checkpoint_barrier(&store);
+            assert!(!handle.has_checkpoint_barrier());
+        }
+
+        host.shutdown_workers().await;
+    }
 }

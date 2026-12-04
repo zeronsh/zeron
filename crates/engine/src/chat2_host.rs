@@ -114,36 +114,22 @@ impl ChatDocSink for EngineChatSink {
     }
 
     fn pending_updates(&self) -> Result<Vec<(String, Vec<u8>)>, String> {
-        let pending = self
-            .store
-            .pending_uploadable_chat_updates(&self.chat_id)
-            .map_err(|e| e.to_string())?;
-        let mut updates = Vec::new();
-        for (id, bytes) in pending {
-            if bytes.len() > zeron_sync::chat_client::MAX_PUSH_BYTES {
-                self.store
-                    .reject_chat_update(&self.chat_id, &id)
-                    .map_err(|e| e.to_string())?;
-                if let Some(handle) = self.handle.upgrade() {
-                    handle.note_checkpoint_barrier();
-                }
-                break;
+        match self.handle.upgrade() {
+            Some(handle) => {
+                let (updates, _) = handle.select_uploadable_prefix(&self.store)?;
+                Ok(handle.uploadable_updates(updates))
             }
-            updates.push((id, bytes));
+            None => Ok(select_uploadable_prefix_in_store(&self.store, &self.chat_id)?.0),
         }
-        if let Some(handle) = self.handle.upgrade() {
-            updates = handle.uploadable_updates(updates);
-        }
-        Ok(updates)
     }
     fn reject_update(&self, batch_id: &str) -> Result<(), String> {
-        self.store
-            .reject_chat_update(&self.chat_id, batch_id)
-            .map_err(|e| e.to_string())?;
-        if let Some(handle) = self.handle.upgrade() {
-            handle.note_checkpoint_barrier();
+        match self.handle.upgrade() {
+            Some(handle) => handle.record_durable_rejection(&self.store, batch_id),
+            None => self
+                .store
+                .reject_chat_update(&self.chat_id, batch_id)
+                .map_err(|e| e.to_string()),
         }
-        Ok(())
     }
     fn persist_update(&self, batch_id: &str, bytes: &[u8]) -> Result<(), String> {
         self.store
@@ -734,6 +720,28 @@ mod tests {
                 .is_none()
         );
     }
+}
+
+pub(crate) fn select_uploadable_prefix_in_store(
+    store: &DocsStore,
+    chat_id: &str,
+) -> Result<(Vec<(String, Vec<u8>)>, bool), String> {
+    let pending = store
+        .pending_uploadable_chat_updates(chat_id)
+        .map_err(|e| e.to_string())?;
+    let mut updates = Vec::new();
+    let mut promoted_oversized = false;
+    for (id, bytes) in pending {
+        if bytes.len() > zeron_sync::chat_client::MAX_PUSH_BYTES {
+            store
+                .reject_chat_update(chat_id, &id)
+                .map_err(|e| e.to_string())?;
+            promoted_oversized = true;
+            break;
+        }
+        updates.push((id, bytes));
+    }
+    Ok((updates, promoted_oversized))
 }
 
 #[derive(Debug, PartialEq, Eq)]
