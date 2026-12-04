@@ -491,3 +491,107 @@ async fn fetch_never_reaches_this_device_or_metadata_unless_named() {
     let auth = r.ask(&open, "get", json!({ "url": "https://example.invalid/", "headers": { "Authorization": "Bearer x" } })).await;
     assert!(auth.unwrap_err().message.contains("Authorization"));
 }
+
+#[tokio::test]
+async fn a_superseded_safe_call_never_restarts_the_old_version() {
+    let r = rig(Config::default());
+    let v1 = r.plan("1.0.0", V1, &["service"]);
+    r.services.sync(vec![v1.clone()]);
+    until("v1 ready", || r.starts() == 1 && !r.running()).await;
+    assert_eq!(r.ask(&v1, "version", json!({})).await.unwrap(), json!("v1"));
+    let v2 = r.plan("2.0.0", V2, &["service"]);
+    r.services.sync(vec![v2.clone()]);
+    until("v2 loaded", || r.services.status("svc")["version"] == "2.0.0").await;
+    let err = r.ask(&v1, "version", json!({})).await.unwrap_err();
+    assert_eq!(err.reason, reason::INTERRUPTED);
+    assert_eq!(r.ask(&v2, "version", json!({})).await.unwrap(), json!("v2"));
+    assert_eq!(r.services.status("svc")["version"], "2.0.0");
+}
+
+#[tokio::test]
+async fn aggregate_memory_budget_caps_live_service_heap() {
+    let r = rig(Config {
+        limits: Limits {
+            memory: 48 << 20,
+            ..Limits::default()
+        },
+        max_total_memory: 64 << 20,
+        ..Config::default()
+    });
+    let retainer = r#"
+local zeron = require("./zeron")("svc")
+local kept = {}
+zeron.serve("retain", function(args)
+	local chunk = string.rep("x", 1024 * 1024)
+	for i = 1, args.mb do
+		kept[#kept + 1] = chunk .. ":" .. tostring(#kept + 1)
+	end
+	return #kept
+end)
+zeron.serve("ping", function() return "alive" end)
+"#;
+    let allocator = r#"
+local zeron = require("./zeron")("other")
+zeron.serve("version", function() return "v2" end)
+zeron.serve("alloc", function(args)
+	local buf = {}
+	local chunk = string.rep("y", 1024 * 1024)
+	for i = 1, args.mb do
+		buf[i] = chunk .. ":" .. tostring(i)
+	end
+	return #buf
+end)
+"#;
+    let svc = r.plan("1.0.0", retainer, &["service"]);
+    let mut other = r.plan("other-1.0.0", allocator, &["service"]);
+    other.plugin = "other".into();
+    other.name = "Other".into();
+
+    assert_eq!(r.ask(&svc, "retain", json!({ "mb": 36 })).await.unwrap(), json!(36));
+    let held = r.services.inner.memory_pool.used();
+    assert!(held > (30 << 20) && held <= (64 << 20), "unexpected pool usage: {held}");
+
+    assert_eq!(r.ask(&other, "version", json!({})).await.unwrap(), json!("v2"));
+    let oom = r.ask(&other, "alloc", json!({ "mb": 40 })).await.unwrap_err();
+    assert_eq!(oom.reason, reason::INTERRUPTED, "{oom:?}");
+    assert_eq!(r.ask(&svc, "ping", json!({})).await.unwrap(), json!("alive"));
+    assert!(r.services.inner.memory_pool.used() <= (64 << 20));
+
+    r.services.shutdown();
+    until("pool freed after shutdown", || r.services.inner.memory_pool.used() == 0).await;
+}
+
+#[tokio::test]
+async fn many_timer_services_coexist_under_aggregate_memory_budget() {
+    let r = rig(Config {
+        idle: Duration::from_secs(300),
+        limits: Limits {
+            memory: 64 << 20,
+            ..Limits::default()
+        },
+        max_total_memory: 128 << 20,
+        ..Config::default()
+    });
+    let plans: Vec<Plan> = (1..=6)
+        .map(|i| {
+            let id = format!("t{i}");
+            let src = TICKS.replace("\"svc\"", &format!("\"{id}\""));
+            let mut p = r.plan(&format!("{id}-1.0.0"), &src, &["service"]);
+            p.plugin = id.clone();
+            p.name = id;
+            p
+        })
+        .collect();
+    r.services.sync(plans.clone());
+    until("all six timer services discovered", || {
+        plans
+            .iter()
+            .all(|p| lock(&r.services.slot(&p.plugin).state).timers.len() == 1)
+    })
+    .await;
+    let used = r.services.inner.memory_pool.used();
+    assert!(used > 0 && used < (32 << 20), "idle timer services held too much pool memory: {used}");
+    for p in &plans {
+        assert_eq!(r.ask(p, "ticks", json!({})).await.unwrap(), json!(0));
+    }
+}

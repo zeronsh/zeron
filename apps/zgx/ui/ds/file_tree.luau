@@ -59,6 +59,7 @@ local TYPEAHEAD = 750
 local SCROLL_BAND, SCROLL_MAX = 28, 14
 
 local RANK: { [string]: number } = { untracked = 1, added = 2, modified = 3, renamed = 4, deleted = 5, conflict = 6 }
+local BY_RANK: { [number]: Status } = { "untracked", "added", "modified", "renamed", "deleted", "conflict" }
 local LETTER: { [string]: string } = { modified = "M", added = "A", untracked = "U", renamed = "R", deleted = "D", conflict = "C" }
 local SAID: { [string]: string } = {
 	modified = "ds.file_tree.status.modified",
@@ -141,14 +142,8 @@ local function roll_up(m: Model)
 			end
 		end
 	end
-	local by_rank: { [number]: Status } = {}
-	for s, r in RANK do
-		if s ~= "untracked" or not by_rank[r] then
-			by_rank[r] = s :: Status
-		end
-	end
 	for i, n in nodes do
-		n.roll = if rank[i] > 0 then by_rank[rank[i]] else nil
+		n.roll = if rank[i] > 0 then BY_RANK[rank[i]] else nil
 	end
 end
 
@@ -326,15 +321,25 @@ function M.sync(m: Model, path: string, entries: { Listed }): boolean
 			changed = true
 		end
 	end
-	for _, k in table.clone(siblings(m, parent)) do
-		if not seen[m.nodes[k].name] then
-			detach(m, k)
+	local sibs = siblings(m, parent)
+	local write = 0
+	for i = 1, #sibs do
+		local k = sibs[i]
+		if seen[m.nodes[k].name] then
+			write += 1
+			if write ~= i then
+				sibs[write] = k
+			end
+		else
 			forget(m, k)
 			changed = true
 		end
 	end
+	for i = write + 1, #sibs do
+		sibs[i] = nil :: any
+	end
 	if added then
-		table.sort(siblings(m, parent), before(m))
+		table.sort(sibs, before(m))
 	end
 	return changed
 end
@@ -342,38 +347,48 @@ end
 function M.statuses(m: Model, map: { [string]: string }): boolean
 	local nodes = m.nodes
 	local rank: { [number]: number } = {}
-	for path, st in map do
-		local r = RANK[st] or 0
-		if r > 0 then
-			local id = m.by_path[path]
-			if id then
-				rank[id] = math.max(rank[id] or 0, r)
-			end
-			local dir = path
-			while true do
-				local cut = string.find(dir, "/[^/]*$")
-				if not cut then
-					break
-				end
-				dir = string.sub(dir, 1, cut - 1)
-				local up = m.by_path[dir]
+	if next(map) ~= nil then
+		for path, st in map do
+			local r = RANK[st] or 0
+			if r > 0 then
+				local up: number? = m.by_path[path]
 				if up then
-					rank[up] = math.max(rank[up] or 0, r)
+					if (rank[up] or 0) < r then
+						rank[up] = r
+						up = nodes[up].parent
+					else
+						up = nil
+					end
+				else
+					local dir = path
+					while true do
+						local cut = string.find(dir, "/[^/]*$")
+						if not cut then
+							break
+						end
+						dir = string.sub(dir, 1, cut - 1)
+						local found = m.by_path[dir]
+						if found then
+							up = found
+							break
+						end
+					end
+				end
+				while up and up > 0 do
+					if (rank[up] or 0) >= r then
+						break
+					end
+					rank[up] = r
+					up = nodes[up].parent
 				end
 			end
-		end
-	end
-	local by_rank: { [number]: Status } = {}
-	for st, r in RANK do
-		if st ~= "untracked" or not by_rank[r] then
-			by_rank[r] = st :: Status
 		end
 	end
 	local changed = false
 	for i, n in nodes do
 		if n.parent >= 0 then
 			local own: Status? = if n.dir or n.ignored then nil else (map[n.path] :: Status?)
-			local roll: Status? = if rank[i] then by_rank[rank[i]] else nil
+			local roll: Status? = if rank[i] then BY_RANK[rank[i]] else nil
 			if n.status ~= own or n.roll ~= roll then
 				n.status = own
 				n.roll = roll

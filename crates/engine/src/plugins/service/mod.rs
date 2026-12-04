@@ -11,7 +11,7 @@ use serde_json::{Value as Json, json};
 use zeron_plugin_guard::net;
 
 pub use vm::{Described, Failure, Kind, Limits};
-use vm::{Done, Ops, Spec, Vm};
+use vm::{Done, MemoryPool, Ops, Spec, Vm};
 
 pub mod reason {
     pub const NOT_INSTALLED: &str = "not_installed";
@@ -85,12 +85,18 @@ pub trait Hooks: Send + Sync + 'static {
     fn listeners(&self, _plugin: &str, _listeners: &[(String, String, Json)]) {}
 }
 
+#[cfg(target_pointer_width = "64")]
+const DEFAULT_MAX_TOTAL_MEMORY: usize = 1024 << 20;
+#[cfg(not(target_pointer_width = "64"))]
+const DEFAULT_MAX_TOTAL_MEMORY: usize = 512 << 20;
+
 #[derive(Debug, Clone)]
 pub struct Config {
     pub idle: Duration,
     pub tick: Duration,
     pub load_timeout: Duration,
     pub limits: Limits,
+    pub max_total_memory: usize,
 }
 
 impl Default for Config {
@@ -100,6 +106,7 @@ impl Default for Config {
             tick: Duration::from_secs(5),
             load_timeout: Duration::from_secs(10),
             limits: Limits::default(),
+            max_total_memory: DEFAULT_MAX_TOTAL_MEMORY,
         }
     }
 }
@@ -124,6 +131,7 @@ struct Shared {
     store_dir: PathBuf,
     hooks: OnceLock<Arc<dyn Hooks>>,
     slots: Mutex<HashMap<String, Arc<Slot>>>,
+    memory_pool: Arc<MemoryPool>,
     closed: AtomicBool,
 }
 
@@ -180,12 +188,14 @@ impl Slot {
 
 impl Services {
     pub fn new(store_dir: &Path, config: Config) -> Self {
+        let memory_pool = MemoryPool::new(config.max_total_memory);
         Self {
             inner: Arc::new(Shared {
                 config,
                 store_dir: store_dir.to_path_buf(),
                 hooks: OnceLock::new(),
                 slots: Mutex::new(HashMap::new()),
+                memory_pool,
                 closed: AtomicBool::new(false),
             }),
         }
@@ -304,8 +314,17 @@ impl Services {
         let not_loaded = |why: &str| {
             Refusal::new(reason::NOT_LOADED, format!("{}'s service didn't load: {why}", plan.name))
         };
+        let superseded = || {
+            Refusal::new(
+                reason::INTERRUPTED,
+                format!("{}'s service was updated before this call could run", plan.name),
+            )
+        };
         {
             let st = lock(&slot.state);
+            if st.plan.as_ref().is_some_and(|p| p != plan) {
+                return Err(superseded());
+            }
             if let Some(running) = usable(&st, serve_old) {
                 return Ok(running);
             }
@@ -316,6 +335,9 @@ impl Services {
         let _one = slot.start.lock().await;
         {
             let st = lock(&slot.state);
+            if st.plan.as_ref().is_some_and(|p| p != plan) {
+                return Err(superseded());
+            }
             if let Some(running) = usable(&st, false) {
                 return Ok(running);
             }
@@ -347,6 +369,7 @@ impl Services {
             device: hooks.device(),
             store: Some(Self::store_path(&self.inner.store_dir, &plan.plugin)),
             limits: self.inner.config.limits.clone(),
+            memory_pool: Some(self.inner.memory_pool.clone()),
         };
         let (vm, loaded) = Vm::start(spec, ops);
         let outcome = match tokio::time::timeout(self.inner.config.load_timeout, loaded).await {
@@ -360,6 +383,9 @@ impl Services {
             Err(why) => {
                 vm.stop();
                 let mut st = lock(&slot.state);
+                if st.plan.as_ref().is_some_and(|p| p != plan) {
+                    return Err(superseded());
+                }
                 if let Some(old) = st.running.take_if(|r| r.plan != *plan) {
                     old.vm.stop();
                 }
@@ -387,6 +413,10 @@ impl Services {
         };
         let old = {
             let mut st = lock(&slot.state);
+            if st.plan.as_ref().is_some_and(|p| p != plan) {
+                running.vm.stop();
+                return Err(superseded());
+            }
             st.starts += 1;
             st.failed = None;
             st.described = Some((plan.hash.clone(), described.clone()));
@@ -457,14 +487,33 @@ impl Services {
                 Ok(Ok(Ok(value))) => return Ok(value),
                 Ok(Ok(Err(Failure::Error(why)))) => return Err(Refusal::new(reason::FAILED, why)),
                 Ok(Ok(Err(Failure::Unknown))) => return Err(unknown()),
-                Ok(Err(_)) => {
-                    {
+                Ok(Ok(Err(Failure::Stopping))) => {
+                    let still_current = {
                         let mut st = lock(&slot.state);
                         if let Some(dead) = st.running.take_if(|r| r.vm.same(&running.vm)) {
                             dead.vm.stop();
                         }
+                        !self.inner.closed.load(Ordering::SeqCst)
+                            && st.plan.as_ref().is_none_or(|p| p == plan)
+                    } && self.current(&slot);
+                    if still_current && attempt == 0 {
+                        continue;
                     }
-                    if safe && attempt == 0 {
+                    return Err(Refusal::new(
+                        reason::INTERRUPTED,
+                        format!("{}'s service stopped before {name} could run", plan.name),
+                    ));
+                }
+                Ok(Err(_)) => {
+                    let still_current = {
+                        let mut st = lock(&slot.state);
+                        if let Some(dead) = st.running.take_if(|r| r.vm.same(&running.vm)) {
+                            dead.vm.stop();
+                        }
+                        !self.inner.closed.load(Ordering::SeqCst)
+                            && st.plan.as_ref().is_none_or(|p| p == plan)
+                    } && self.current(&slot);
+                    if safe && still_current && attempt == 0 {
                         slot.note(format!("stopped during {name}; running it again (it's safe)"));
                         continue;
                     }
