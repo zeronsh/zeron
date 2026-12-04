@@ -219,11 +219,13 @@ impl EngineRpc {
     }
 
     /// The chats a message was being sent to when the engine stopped (the
-    /// send consumed, never resolved: the drain's dead-command sweep rejects
-    /// it), each resumed once with that message quoted
-    /// ([`resumed_after_cut_off_send`]), crew, orchestrator or standalone
-    /// alike. Not sent again as it was: it may have started its turn and done
-    /// part of its work before the stop. Skipped: a chat resumed after this
+    /// send consumed by an earlier engine, never resolved, its message not
+    /// in the transcript: the drain's dead-command sweep rejects it; never
+    /// one this engine consumed), each resumed once per command with that
+    /// message quoted ([`resumed_after_cut_off_send`]), crew, orchestrator or
+    /// standalone alike. Not sent again as it was: it may have started its
+    /// turn and done part of its work before the stop. Skipped: a send whose
+    /// message reached the transcript since, a chat resumed after this
     /// restart already, one at work now, one gone, and (while Orchestrators
     /// is on) a thread of a paused card or the Brain dump. The ones resumed.
     ///
@@ -234,8 +236,14 @@ impl EngineRpc {
             return Vec::new();
         }
         let now = Utc::now();
-        // One per chat: the last message cut off.
-        let by_chat: std::collections::BTreeMap<String, String> = cut.into_iter().collect();
+        // One per command, and one per chat: the last message cut off.
+        let doc_host = self.doc_host_ref();
+        let by_chat: std::collections::BTreeMap<String, String> = cut
+            .into_iter()
+            .filter(|c| doc_host.note_cut_off_resumed(&c.command))
+            .filter(|c| !c.message.as_deref().is_some_and(|m| doc_host.message_delivered(&c.chat, m)))
+            .map(|c| (c.chat, c.prompt))
+            .collect();
         let mut resumed = Vec::new();
         let cancel = self.resumes().cancelled();
         for (chat, sent) in by_chat {

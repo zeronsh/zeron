@@ -488,4 +488,137 @@ mod engine {
         );
         core.shutdown().await;
     }
+
+    fn run_row(id: &str, message: &str, prompt: &str) -> zeron_doc::SessionCommandEntry {
+        zeron_doc::SessionCommandEntry {
+            id: id.into(),
+            payload: zeron_doc::SessionCommandPayload::Run {
+                injected: None,
+                request: serde_json::from_value(serde_json::json!({
+                    "prompt": prompt, "cwd": "~", "sandbox": "workspace-write",
+                }))
+                .unwrap(),
+                message_id: message.into(),
+            },
+            issued_by: "person".into(),
+            issued_at: chrono::Utc::now().timestamp_millis(),
+            based_on: None,
+            expires_at: None,
+            status: zeron_doc::SessionCommandStatus::Pending,
+            resolution: None,
+        }
+    }
+
+    fn status_of(core: &crate::EngineCore, chat: &str, id: &str) -> zeron_doc::SessionCommandStatus {
+        core.doc_host.open(chat).unwrap().doc().read_commands().unwrap().into_iter().find(|c| c.id == id).unwrap().status
+    }
+
+    fn resumes_in(core: &crate::EngineCore, chat: &str) -> usize {
+        let handle = core.doc_host.open(chat).unwrap();
+        let mut said: Vec<String> = handle
+            .doc()
+            .read_commands()
+            .unwrap()
+            .into_iter()
+            .filter_map(|c| match c.payload {
+                zeron_doc::SessionCommandPayload::Run { request, .. } => Some(request.prompt),
+                _ => None,
+            })
+            .collect();
+        said.extend(handle.doc().read_queue().unwrap().into_iter().map(|q| q.text));
+        said.iter().filter(|p| p.contains("[Resumed]")).count()
+    }
+
+    /// An engine whose store says `consumed` were consumed before it
+    /// started (by the engine the stop ended), with `chat` hosted here.
+    fn after_a_stop(dir: &std::path::Path, consumed: &[&str], chat: &str) -> crate::EngineCore {
+        let profile = crate::EngineProfile::local(dir).unwrap();
+        {
+            let store = zeron_sync::DocsStore::open(profile.store_root()).unwrap();
+            for id in consumed {
+                assert!(store.mark_processed(id).unwrap());
+            }
+        }
+        let core = crate::EngineCore::assemble_with_profile(
+            profile,
+            std::sync::Arc::new(crate::registry::HarnessRegistry::new()),
+            HarnessId::Codex,
+            None,
+        )
+        .unwrap();
+        core.workspace.create_chat(chat, None, Some(&core.device_id), None, None).unwrap();
+        core.workspace.rename_chat(chat, "Pre-titled").unwrap();
+        core
+    }
+
+    /// (a) A send this live engine consumed (the relay ran it before its
+    /// row synced, as for e1ca1bca) and a chat2 room rejoin's catch-up
+    /// drains the chat: no rejection when its turn had it, and never a
+    /// "[Resumed] The engine restarted" when it didn't, since the engine
+    /// didn't restart.
+    #[tokio::test]
+    async fn a_send_this_engine_consumed_is_never_resumed_after_a_rejoin() {
+        let dir = tempfile::tempdir().unwrap();
+        let chat = "chat-live-rejoin";
+        let core = after_a_stop(dir.path(), &[], chat);
+        let rpc = core.rpc_service();
+        let handle = core.doc_host.open(chat).unwrap();
+        core.doc_host.consume_for_test("cmd-answered");
+        core.doc_host.consume_for_test("cmd-lost");
+        handle.write_user_message("m-answered", "what's up?", chrono::Utc::now().timestamp_millis()).unwrap();
+        handle.doc().queue_command(&run_row("cmd-answered", "m-answered", "what's up?")).unwrap();
+        handle.doc().queue_command(&run_row("cmd-lost", "m-lost", "merge X")).unwrap();
+        // The rejoin's catch-up drains, twice at once.
+        tokio::join!(core.doc_host.drain_commands(&handle), core.doc_host.drain_commands(&handle));
+        assert_eq!(status_of(&core, chat, "cmd-answered"), zeron_doc::SessionCommandStatus::Applied);
+        assert_eq!(status_of(&core, chat, "cmd-lost"), zeron_doc::SessionCommandStatus::Rejected);
+        assert!(rpc.resume_cut_off_sends().await.is_empty(), "nothing this engine consumed is resumed");
+        assert_eq!(resumes_in(&core, chat), 0);
+        core.shutdown().await;
+    }
+
+    /// (c) The stop came after the send's turn started (its message is in
+    /// the transcript): no replay; the turn's own interrupted handling is
+    /// all.
+    #[tokio::test]
+    async fn a_send_whose_turn_started_before_the_stop_is_not_replayed() {
+        let dir = tempfile::tempdir().unwrap();
+        let chat = "chat-turn-started";
+        let core = after_a_stop(dir.path(), &["cmd-started"], chat);
+        let rpc = core.rpc_service();
+        let handle = core.doc_host.open(chat).unwrap();
+        handle.write_user_message("m-started", "run the deploy", chrono::Utc::now().timestamp_millis()).unwrap();
+        handle.doc().queue_command(&run_row("cmd-started", "m-started", "run the deploy")).unwrap();
+        core.doc_host.drain_commands(&handle).await;
+        assert_eq!(status_of(&core, chat, "cmd-started"), zeron_doc::SessionCommandStatus::Applied);
+        assert!(rpc.restart_resume_pass().await.is_empty());
+        assert_eq!(resumes_in(&core, chat), 0);
+        core.shutdown().await;
+    }
+
+    /// (b) The stop came between consuming the send and its turn starting:
+    /// exactly one resume after start-up, however often the chat is drained
+    /// and (d) however many catch-up passes go over the command at once.
+    #[tokio::test]
+    async fn a_send_the_stop_cut_off_before_its_turn_is_resumed_exactly_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let chat = "chat-cut-before-turn";
+        let core = after_a_stop(dir.path(), &["cmd-cut"], chat);
+        let rpc = core.rpc_service();
+        let handle = core.doc_host.open(chat).unwrap();
+        handle.doc().queue_command(&run_row("cmd-cut", "m-cut", "merge X")).unwrap();
+        tokio::join!(
+            core.doc_host.drain_commands(&handle),
+            core.doc_host.drain_commands(&handle),
+            core.doc_host.drain_commands(&handle),
+        );
+        assert_eq!(status_of(&core, chat, "cmd-cut"), zeron_doc::SessionCommandStatus::Rejected);
+        let cut = core.doc_host.cut_off_sends_for_test();
+        assert_eq!(cut.len(), 1, "one decision: {cut:?}");
+        assert_eq!(rpc.resume_cut_off_sends().await, [chat]);
+        core.doc_host.drain_commands(&handle).await;
+        assert!(rpc.resume_cut_off_sends().await.is_empty());
+        assert_eq!(resumes_in(&core, chat), 1);
+        core.shutdown().await;
+    }
 }

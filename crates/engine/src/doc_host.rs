@@ -311,7 +311,17 @@ struct DocHostInner {
     transfers: watch::Sender<Vec<zeron_proto::TransferProgress>>,
     connectivity_grace: Mutex<DegradeGrace>,
     executing: Mutex<HashSet<String>>,
-    cut_off_sends: Mutex<Vec<(String, String)>>,
+    /// Sends a stop of an earlier engine cut off (consumed by it, never
+    /// resolved, not in the transcript), for the restart resume.
+    cut_off_sends: Mutex<Vec<CutOffSend>>,
+    /// Commands this engine process consumed: never ones a stop cut off.
+    consumed_here: Mutex<HashSet<String>>,
+    /// Cut-off sends already resumed: one resume per command.
+    resumed_cut_off: Mutex<HashSet<String>>,
+    /// The outcome of a command run from a peer relay before its doc row
+    /// synced here, written to the row once it lands
+    /// ([`DocHost::resolve_relayed`]).
+    relayed_outcomes: Mutex<HashMap<String, (SessionCommandStatus, Option<String>)>>,
     links: OnceLock<Arc<zeron_rpc::LinkCache>>,
     http: reqwest::Client,
     held_active: Mutex<HashSet<String>>,
@@ -1168,6 +1178,9 @@ impl DocHost {
                 connectivity_grace: Mutex::new(DegradeGrace::default()),
                 executing: Mutex::new(HashSet::new()),
                 cut_off_sends: Mutex::new(Vec::new()),
+                consumed_here: Mutex::new(HashSet::new()),
+                resumed_cut_off: Mutex::new(HashSet::new()),
+                relayed_outcomes: Mutex::new(HashMap::new()),
                 links: OnceLock::new(),
                 http: reqwest::Client::builder()
                     .pool_max_idle_per_host(2)
@@ -1427,13 +1440,46 @@ impl DocHost {
         }
     }
 
-    pub fn take_cut_off_sends(&self) -> Vec<(String, String)> {
+    pub(crate) fn take_cut_off_sends(&self) -> Vec<CutOffSend> {
         std::mem::take(&mut *lock(&self.inner.cut_off_sends))
     }
 
     #[cfg(test)]
     pub(crate) fn record_cut_off_send_for_test(&self, chat_id: &str, prompt: &str) {
-        lock(&self.inner.cut_off_sends).push((chat_id.to_owned(), prompt.to_owned()));
+        lock(&self.inner.cut_off_sends).push(CutOffSend {
+            chat: chat_id.to_owned(),
+            command: format!("test-{chat_id}"),
+            message: None,
+            prompt: prompt.to_owned(),
+        });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cut_off_sends_for_test(&self) -> Vec<CutOffSend> {
+        lock(&self.inner.cut_off_sends).clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn consume_for_test(&self, command_id: &str) {
+        let _ = self.consume(command_id);
+    }
+
+    /// Notes a cut-off send's command resumed: false when it was already.
+    pub(crate) fn note_cut_off_resumed(&self, command_id: &str) -> bool {
+        lock(&self.inner.resumed_cut_off).insert(command_id.to_owned())
+    }
+
+    /// Consumes a command in the processed ledger, noted as this process's.
+    fn consume(&self, command_id: &str) -> Result<bool, zeron_sync::StoreError> {
+        let marked = self.inner.store.mark_processed(command_id)?;
+        lock(&self.inner.consumed_here).insert(command_id.to_owned());
+        Ok(marked)
+    }
+
+    /// Whether a send's message is in its chat's transcript: it reached the
+    /// agent, whatever its row says.
+    pub(crate) fn message_delivered(&self, chat_id: &str, message_id: &str) -> bool {
+        self.open(chat_id).is_ok_and(|handle| transcript_has_user_message(&handle, message_id))
     }
 
     pub fn hold_queue(&self, chat_id: &str) -> bool {
@@ -5588,28 +5634,64 @@ impl DocHost {
         if !lock(&self.inner.executing).insert(entry.id.clone()) {
             return Ok("duplicate");
         }
-        let marked = self.inner.store.mark_processed(&entry.id);
+        let marked = self.consume(&entry.id);
         let result = match marked {
             Err(err) => Err(err.into()),
             Ok(false) => Ok("duplicate"),
             Ok(true) => match disposition {
                 CommandDisposition::Skip => Ok("duplicate"),
-                CommandDisposition::Expired => Ok("expired"),
-                CommandDisposition::Superseded => Ok("superseded"),
+                CommandDisposition::Expired => {
+                    self.resolve_relayed(&handle, &entry.id, SessionCommandStatus::Expired, None);
+                    Ok("expired")
+                }
+                CommandDisposition::Superseded => {
+                    self.resolve_relayed(&handle, &entry.id, SessionCommandStatus::Superseded, None);
+                    Ok("superseded")
+                }
                 CommandDisposition::Execute => match {
                     if _prompt_guard.is_some() {
                         self.await_earlier_controls(&handle, &entry.id).await;
                     }
                     self.execute(&sessions, &handle, &entry).await
                 } {
-                    Ok((SessionCommandStatus::Superseded, _)) => Ok("superseded"),
-                    Ok(_) => Ok("executed"),
-                    Err(err) => Err(err),
+                    // Consumed here: its row says so as soon as the turn has
+                    // it, or the dead-command sweep would take it for one a
+                    // crash cut off.
+                    Ok((status, resolution)) => {
+                        self.resolve_relayed(&handle, &entry.id, status, resolution.as_deref());
+                        Ok(if status == SessionCommandStatus::Superseded { "superseded" } else { "executed" })
+                    }
+                    Err(err) => {
+                        let why = err.to_string();
+                        self.resolve_relayed(&handle, &entry.id, SessionCommandStatus::Rejected, Some(&why));
+                        Err(err)
+                    }
                 },
             },
         };
         lock(&self.inner.executing).remove(&entry.id);
         result
+    }
+
+    /// A relayed command's outcome written to its doc row, or kept until the
+    /// row syncs here (its sender relays it when its rows haven't flushed).
+    fn resolve_relayed(
+        &self,
+        handle: &ChatDocHandle,
+        command_id: &str,
+        status: SessionCommandStatus,
+        resolution: Option<&str>,
+    ) {
+        let row_here = handle
+            .doc
+            .read_commands()
+            .is_ok_and(|commands| commands.iter().any(|c| c.id == command_id));
+        if row_here {
+            self.resolve_command(handle, command_id, status, resolution);
+        } else {
+            lock(&self.inner.relayed_outcomes)
+                .insert(command_id.to_owned(), (status, resolution.map(str::to_owned)));
+        }
     }
 
     async fn push_attachments(
@@ -6135,33 +6217,22 @@ impl DocHost {
                 })
             };
             for c in &commands {
-                if c.status == SessionCommandStatus::Pending
-                    && !skipped.contains(&c.id)
-                    && is_processed(&c.id)
-                    && !lock(&self.inner.executing).contains(&c.id)
-                    && still_pending(&c.id)
+                if c.status != SessionCommandStatus::Pending
+                    || skipped.contains(&c.id)
+                    || !is_processed(&c.id)
                 {
-                    tracing::warn!(chat = %handle.chat_id, command = %c.id,
-                        "command consumed but never resolved (crash mid-execute?); rejecting");
-                    // A message cut off with it: its chat is resumed with it
-                    // quoted (orchestration::board_checks), never sent again
-                    // blind (it may have started its turn already).
-                    let prompt = match &c.payload {
-                        SessionCommandPayload::Run { request, .. } => Some(request.prompt.clone()),
-                        SessionCommandPayload::Steer { prompt, .. } => Some(prompt.clone()),
-                        _ => None,
-                    };
-                    if let Some(prompt) = prompt {
-                        lock(&self.inner.cut_off_sends).push((handle.chat_id.clone(), prompt));
-                    }
-                    self.resolve_command(
-                        handle,
-                        &c.id,
-                        SessionCommandStatus::Rejected,
-                        Some("interrupted before completion — retry to send again"),
-                    );
-                    skipped.insert(c.id.clone());
+                    continue;
                 }
+                // Claimed like an execution, so two drains of one chat
+                // decide it once.
+                if !lock(&self.inner.executing).insert(c.id.clone()) {
+                    continue;
+                }
+                skipped.insert(c.id.clone());
+                if still_pending(&c.id) {
+                    self.sweep_unresolved(handle, c);
+                }
+                lock(&self.inner.executing).remove(&c.id);
             }
             let Some(entry) = commands
                 .iter()
@@ -6218,7 +6289,7 @@ impl DocHost {
                         q.iter().any(|row| row.injected.is_none())
                     });
                     if superseded {
-                        let _ = self.inner.store.mark_processed(&entry.id);
+                        let _ = self.consume(&entry.id);
                         self.resolve_command(
                             handle,
                             &entry.id,
@@ -6244,7 +6315,7 @@ impl DocHost {
                         skipped.insert(entry.id.clone());
                         continue;
                     }
-                    if let Err(err) = self.inner.store.mark_processed(&entry.id) {
+                    if let Err(err) = self.consume(&entry.id) {
                         tracing::error!(chat = %handle.chat_id, error = %err,
                             "processed-ledger write failed; halting drain");
                         lock(&self.inner.executing).remove(&entry.id);
@@ -6267,7 +6338,7 @@ impl DocHost {
                 skipped.insert(entry.id.clone());
                 continue;
             }
-            if let Err(err) = self.inner.store.mark_processed(&entry.id) {
+            if let Err(err) = self.consume(&entry.id) {
                 tracing::error!(chat = %handle.chat_id, error = %err, "processed-ledger write failed; halting drain");
                 lock(&self.inner.executing).remove(&entry.id);
                 return;
@@ -6445,6 +6516,55 @@ impl DocHost {
                 "command outcome write failed"
             );
         }
+    }
+
+    /// A command consumed with no outcome on its row, decided once: the
+    /// outcome of its relayed run; applied when its message is in the
+    /// transcript (its turn had it); else rejected, and when an earlier
+    /// engine consumed it (a stop cut it off, not this live engine's
+    /// bookkeeping), kept for the restart resume to quote it.
+    fn sweep_unresolved(&self, handle: &ChatDocHandle, c: &SessionCommandEntry) {
+        if let Some((status, resolution)) = lock(&self.inner.relayed_outcomes).remove(&c.id) {
+            self.resolve_command(handle, &c.id, status, resolution.as_deref());
+            return;
+        }
+        let message = sent_message_id(c);
+        if message.as_deref().is_some_and(|m| transcript_has_user_message(handle, m)) {
+            tracing::info!(chat = %handle.chat_id, command = %c.id,
+                "command consumed and delivered, outcome unwritten; applied");
+            self.resolve_command(handle, &c.id, SessionCommandStatus::Applied, None);
+            return;
+        }
+        let ours = lock(&self.inner.consumed_here).contains(&c.id);
+        if ours {
+            tracing::warn!(chat = %handle.chat_id, command = %c.id,
+                "command consumed by this engine but never resolved; rejecting");
+        } else {
+            tracing::warn!(chat = %handle.chat_id, command = %c.id,
+                "command consumed before the engine stopped, never resolved; rejecting");
+            // A message cut off with it: its chat is resumed with it quoted
+            // (restart_resume), never sent again blind (it may have started
+            // its turn already).
+            let prompt = match &c.payload {
+                SessionCommandPayload::Run { request, .. } => Some(request.prompt.clone()),
+                SessionCommandPayload::Steer { prompt, .. } => Some(prompt.clone()),
+                _ => None,
+            };
+            if let Some(prompt) = prompt {
+                lock(&self.inner.cut_off_sends).push(CutOffSend {
+                    chat: handle.chat_id.clone(),
+                    command: c.id.clone(),
+                    message,
+                    prompt,
+                });
+            }
+        }
+        self.resolve_command(
+            handle,
+            &c.id,
+            SessionCommandStatus::Rejected,
+            Some("interrupted before completion — retry to send again"),
+        );
     }
 
     fn cancelled_by_stop(
@@ -7284,6 +7404,35 @@ fn threshold_checkpoint_due(row_bytes: u64, row_count: u64, snapshot_bytes: u64)
     let byte_bound = (snapshot_bytes / 16).clamp(BASE_ROW_BYTES, MAX_ROW_BYTES);
     let row_bound = (snapshot_bytes / (64 * 1024)).clamp(BASE_ROWS, MAX_ROWS);
     row_bytes > byte_bound || row_count > row_bound
+}
+
+/// A send an earlier engine's stop cut off ([`DocHost::take_cut_off_sends`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CutOffSend {
+    pub chat: String,
+    /// Its command: resumed once per command.
+    pub command: String,
+    /// The id its message has in the transcript once delivered.
+    pub message: Option<String>,
+    pub prompt: String,
+}
+
+/// The transcript id a send's message takes.
+fn sent_message_id(entry: &SessionCommandEntry) -> Option<String> {
+    match &entry.payload {
+        SessionCommandPayload::Run { message_id, .. } => Some(message_id.clone()),
+        SessionCommandPayload::Steer { message_id, .. } => {
+            Some(message_id.clone().unwrap_or_else(|| entry.id.clone()))
+        }
+        _ => None,
+    }
+}
+
+fn transcript_has_user_message(handle: &ChatDocHandle, message_id: &str) -> bool {
+    handle
+        .doc
+        .read_entries_shared()
+        .is_ok_and(|entries| entries.iter().any(|e| e.id == message_id && e.role == MessageRole::User))
 }
 
 #[cfg(test)]
