@@ -2,13 +2,13 @@
 -- on this device (ui.persist): how wide the panel is, which tab shows,
 -- whether the page shows the chat, both, or the panel alone, and which of
 -- its sections are folded. And, for the page alone (not kept): what the
--- panel has open in place of its tabs (a card's or a crew thread's detail).
+-- panel has open in place of its tabs (a card's detail).
 --
 --   state.get(id)                       { w?, tab?, mode?, folded? } (tracked)
 --   state.set(id, field, value)         one field kept
 --   state.folded(id, key, default)      whether section `key` is folded
 --   state.fold(id, key, folded)
---   state.detail                        { chat, item? } or nil: the detail
+--   state.detail                        { item } or nil: the card detail
 --                                       open in the panel
 
 local M = {}
@@ -18,9 +18,9 @@ export type Kept = { w: number?, tab: string?, mode: string?, folded: { [string]
 -- Every orchestrator's, by id.
 M.kept = ui.persist("orch_panel", {} :: { [string]: Kept })
 
--- What the panel shows in place of its tabs: a card's or a crew thread's
--- detail ({ chat = thread id, item = board card id? }).
-M.detail = ui.state("orch_panel_detail", nil :: { chat: string?, item: string? }?)
+-- What the panel shows in place of its tabs: a card's detail
+-- ({ item = board card id }).
+M.detail = ui.state("orch_panel_detail", nil :: { item: string? }?)
 
 function M.get(id: string?): Kept
 	if not id then

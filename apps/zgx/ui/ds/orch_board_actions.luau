@@ -268,12 +268,32 @@ local function closed(e: Ctx.Entry): boolean
 end
 M.closed = closed
 
--- The thread to open for a card: the one that asked, else its lead.
-local function lead(e: Ctx.Entry): (string?, string?)
+local UNDER_WAY: { [string]: boolean } = { working = true, connecting = true, waiting = true }
+
+-- The thread to open for a card: the one that asked (at that turn); else
+-- the one at work; else the one last heard from; else its first.
+-- `thread_of` gives a thread's row (its status, its updated time).
+local function lead(e: Ctx.Entry, thread_of: ((chat: string) -> any?)?): (string?, string?)
 	local threads = e.item.threads or {}
 	local a = e.ask
 	if a and a.from_chat and table.find(threads, a.from_chat) then
 		return a.from_chat, a.turn_id
+	end
+	if thread_of and #threads > 1 then
+		local latest: string?, latest_at = nil, -math.huge
+		for _, chat in threads do
+			local t = thread_of(chat)
+			if t and UNDER_WAY[t.status or ""] then
+				return chat, nil
+			end
+			local at = if t and type(t.updated) == "number" then t.updated else nil
+			if at and at > latest_at then
+				latest, latest_at = chat, at
+			end
+		end
+		if latest then
+			return latest, nil
+		end
 	end
 	return threads[1], nil
 end
@@ -332,7 +352,7 @@ function M.make(ctx: Ctx.Ctx): Actions
 			open(chat)
 			return
 		end
-		local to, message = lead(e)
+		local to, message = lead(e, ctx.thread)
 		if to then
 			open(to, message)
 		end

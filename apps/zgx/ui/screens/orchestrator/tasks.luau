@@ -25,7 +25,8 @@ export type Props = {
 	open_link: (link: any) -> (),
 	needs: () -> number,
 	fold: Fold,
-	on_open_card: (chat: string, item: string?) -> (),
+	on_open_card: (item: string) -> (),
+	on_open_thread: (chat: string, message: string?) -> (),
 }
 
 -- How many tasks it holds that aren't done: the Tasks tab's count.
@@ -42,16 +43,6 @@ end
 -- The board's props (ds/orch_board_ctx) for this orchestrator's cards: the
 -- Tasks tab's list and a card's detail in the panel take the same.
 function M.board_props(props: Props): { [string]: any }
-	-- A card opened: its detail in the panel (by its lead thread, as the
-	-- panel's detail is asked for).
-	local function open_card(id: string)
-		for _, it in (orchestration.now:peek() or {}).items or {} do
-			if it.id == id then
-				props.on_open_card((it.threads or {})[1] or "", it.id)
-				return
-			end
-		end
-	end
 	return {
 		id = "orch-page-board",
 		items = function(): { any }
@@ -75,10 +66,10 @@ function M.board_props(props: Props): { [string]: any }
 			return rows.chat(chat)
 		end,
 		progress_of = Progress.row,
-		on_open_card = open_card,
-		on_open_thread = function(chat: string)
-			props.on_open_card(chat, nil)
-		end,
+		-- A card opens its detail in the panel; a thread (Open thread, a
+		-- thread's row) opens its chat, in one click.
+		on_open_card = props.on_open_card,
+		on_open_thread = props.on_open_thread,
 		on_link = props.open_link,
 		on_source = function(src: any)
 			orchestration.reveal_dump:set(src.dump_id)

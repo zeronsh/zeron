@@ -1,7 +1,6 @@
 -- Progress where a thread is shown (screens/control/progress's strip): a
--- crew thread's detail in an orchestrator's side panel
--- (ui/orchestrator_fixture.luau),
--- pinned from its menu; never on a board card, which is its title and one
+-- crew thread opened from an orchestrator's side panel, in its chat's head
+-- (ui/orchestrator_fixture.luau), pinned from its menu; never on a board card, which is its title and one
 -- quiet line (ds/orch_card; ui/control_page_fixture.luau); and a crew
 -- thread's line in its session's head (ui/control_fixture.luau, the window).
 
@@ -9,23 +8,17 @@ test("progress embed: crew rows and board cards on an orchestrator's page", func
 	local app = mount("orchestrator_fixture.luau")
 	app:resize(1440, 1400)
 	app:frames(40)
-	local CREW = "#orch-thread-progress"
-	-- A crew thread opened in the panel: its clocks and menu, lean (the
-	-- detail already says its state and activity).
+	-- Its board's cards: their title and one quiet line, no strip.
+	expect(app:has(`#orch-page-board >> #progress-strip-th-engine-flow`)).to_be(false)
+	-- A crew thread opened from the panel: its chat, its clocks and menu in
+	-- its head.
 	app:click("#orch-panel-tabs >> role:tab [2]")
 	app:frames(20)
 	app:click('#orch-crew-list >> role:button "Open Engine: orchestration state"')
-	app:frames(20)
-	expect(app:has(`{CREW} >> #progress-strip-th-engine-state`)).to_be(true)
-	expect(app:count(`{CREW} >> .orch-progress-lean`)).to_be(1)
-	expect(app:has(`{CREW} >> #progress-strip-th-engine-state >> ~"last step 2m ago"`)).to_be(true)
-	app:click("#orch-thread-back")
-	app:frames(10)
-	app:click('#orch-crew-list >> role:button "Open Control room UI"')
-	app:frames(20)
-	expect(app:has(`{CREW} >> #progress-strip-th-ui-control >> .orch-progress-menu`)).to_be(true)
-	-- Its board's cards: their title and one quiet line, no strip.
-	expect(app:has(`#orch-page-board >> #progress-strip-th-engine-flow`)).to_be(false)
+	app:frames(30)
+	expect(app:state("orch_route")).to_be("session:th-engine-state")
+	expect(app:has("#chat-progress >> #progress-strip-th-engine-state")).to_be(true)
+	expect(app:has("#chat-progress >> #progress-strip-th-engine-state >> .orch-progress-menu")).to_be(true)
 	expect(app:error()).to_be(nil)
 	for _, size in { { 900, 1400 }, { 1440, 1400 } } do
 		app:resize(size[1], size[2])
@@ -52,8 +45,8 @@ test("progress embed: a crew row's line, pinned to Progress from its menu", func
 	app:click("#orch-panel-tabs >> role:tab [2]")
 	app:frames(20)
 	app:click('#orch-crew-list >> role:button "Open Engine: orchestration state"')
-	app:frames(20)
-	local ROW = "#orch-thread-progress >> #progress-strip-th-engine-state"
+	app:frames(30)
+	local ROW = "#chat-progress >> #progress-strip-th-engine-state"
 	expect(app:has(ROW)).to_be(true)
 	app:click(`{ROW} >> .orch-progress-menu`)
 	app:frames(10)

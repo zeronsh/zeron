@@ -1,7 +1,8 @@
 -- An orchestrator's side panel, beside its conversation: two tabs, Tasks
 -- (screens/orchestrator/tasks) and Crew (ds/orch_crew_list), each with its
--- count; a card or a crew thread opened shows its detail here in their
--- place (screens/orchestrator/detail), with a way back. Which tab shows
+-- count; a card opened shows its detail here in their place
+-- (screens/orchestrator/detail), with a way back; a thread opened (a Crew
+-- row, a card's Open thread or thread row) opens its chat. Which tab shows
 -- and which sections are folded are kept for each orchestrator
 -- (screens/orchestrator/panel_state).
 --
@@ -48,8 +49,14 @@ local Body = ui.component(function(p: { props: Props, orch: string }): Node
 			state.fold(id, key, not open)
 		end,
 	}
-	local function open_detail(chat: string, item: string?)
-		state.detail:set({ chat = chat, item = item })
+	local function open_detail(item: string)
+		state.detail:set({ item = item })
+	end
+	-- A thread (Open thread, a card's thread row, a Crew row): its chat, in
+	-- one click.
+	local function open_thread(chat: string, message: string?)
+		state.detail:set(nil)
+		NeedsYou.open_chat(chat, message)
 	end
 	local kept = KeptScroll.use(props.place)
 	-- The Crew tab's view and what's in it, measured: the room under its
@@ -125,6 +132,7 @@ local Body = ui.component(function(p: { props: Props, orch: string }): Node
 		needs = props.needs,
 		fold = fold,
 		on_open_card = open_detail,
+		on_open_thread = open_thread,
 	}
 	local tasks = scroller("orch-live", Tasks.Tasks(tasks_props), true)
 	local crew = scroller("orch-crew-scroll", CrewList.CrewList {
@@ -140,7 +148,7 @@ local Body = ui.component(function(p: { props: Props, orch: string }): Node
 			fold.set(`crew_{group}`, open)
 		end,
 		on_open = function(chat: string)
-			open_detail(chat, nil)
+			open_thread(chat)
 		end,
 		room = function(): number
 			local view = crew_view:get()
@@ -188,15 +196,8 @@ local Body = ui.component(function(p: { props: Props, orch: string }): Node
 			of = function(): any
 				return state.detail:get()
 			end,
-			orchestrator = props.of,
-			name_of = props.name_of,
-			device_name = props.device_name,
 			on_back = function()
 				state.detail:set(nil)
-			end,
-			on_open_thread = function(chat: string)
-				state.detail:set(nil)
-				NeedsYou.open_chat(chat)
 			end,
 		}),
 	}

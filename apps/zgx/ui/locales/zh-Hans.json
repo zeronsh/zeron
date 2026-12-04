@@ -4996,21 +4996,7 @@
       "tasks": "任务",
       "crew": "团队",
       "needs_you": "需要你",
-      "board": "看板",
-      "back": "返回",
-      "open_thread": "打开线程",
-      "detail": {
-        "waiting": "等你处理",
-        "report": "最近汇报",
-        "progress": "进度"
-      },
-      "state": {
-        "planned": "已计划",
-        "active": "进行中",
-        "review": "待审",
-        "blocked": "受阻",
-        "done": "完成"
-      }
+      "board": "看板"
     }
   },
   "control": {

@@ -2,8 +2,9 @@
 -- the sample world (ui/orchestrator_fixture.luau): its Tasks and Crew tabs
 -- and their counts; folding sections kept for each orchestrator; the crew
 -- grouped, capped and said in plain words; the panel sized by its seam
--- within bounds; Chat, Split and Live at every width; a card or a crew
--- thread opened in the panel, Open thread leaving for it; a new
+-- within bounds; Chat, Split and Live at every width; a card opened in the
+-- panel, and a thread (a Crew row, a card's Open thread or thread row)
+-- opening its chat in one click; a new
 -- orchestrator starting on its conversation alone; and no symbol typed as
 -- text anywhere in it.
 
@@ -301,28 +302,102 @@ test("side panel: Chat, Split and Live, narrow", function()
 	expect(shown(app, "#orch-side")).to_be(true)
 end)
 
-test("side panel: a crew thread opens in the panel; Open thread leaves for it", function()
+-- A card's threads set (`threads`), and a crew thread's status and when it
+-- was last heard from.
+local function card_threads(app: any, item: string, threads: { string })
+	local now = table.clone(app:state("orchestration") :: any)
+	local items = {}
+	for _, it in now.items do
+		if it.id == item then
+			it = table.clone(it)
+			it.threads = threads
+		end
+		table.insert(items, it)
+	end
+	now.items = items
+	app:set_state("orchestration", now)
+	settle(app)
+end
+local function thread_row(app: any, chat: string, fields: { [string]: any })
+	local s = table.clone(app:state("sessions") :: any)
+	local kids = table.clone(s.children or {})
+	local mine = {}
+	for _, c in kids["orc-orch"] or {} do
+		if c.id == chat then
+			c = table.clone(c)
+			for k, v in fields do
+				c[k] = v
+			end
+		end
+		table.insert(mine, c)
+	end
+	kids["orc-orch"] = mine
+	s.children = kids
+	app:set_state("sessions", s)
+	settle(app)
+end
+local function updated_of(app: any, chat: string): number
+	for _, c in (app:state("sessions") :: any).children["orc-orch"] do
+		if c.id == chat then
+			return c.updated
+		end
+	end
+	error(`no thread {chat}`)
+end
+
+test("side panel: a Crew row opens its thread's chat in one click", function()
 	local app = open()
 	crew_tab(app)
 	app:click('#orch-crew-list >> role:button "Open Engine: orchestration state"')
 	settle(app)
-	expect(app:state("orch_route")).to_be("orchestrator:orc-orch")
+	expect(app:state("orch_route")).to_be("session:th-engine-state")
+	expect(app:state("orch_panel_detail")).to_be_nil()
+end)
+
+test("side panel: a card's Open thread opens its chat in one click", function()
+	local app = open()
+	app:click("#orch-row-it-engine")
+	settle(app)
 	expect(shown(app, "#orch-detail")).to_be(true)
-	expect(shown(app, "#orch-panel-tabs")).to_be(false)
-	expect(app:text("#orch-thread-title")).to_be("Engine: orchestration state")
-	expect(app:has("#orch-thread-status")).to_be(true)
-	expect(app:has("#orch-thread-machine")).to_be(true)
-	expect(app:has("#orch-thread-model")).to_be(true)
-	-- Back: the tabs, as they were.
-	app:click("#orch-thread-back")
-	settle(app)
-	expect(shown(app, "#orch-detail")).to_be(false)
-	expect(shown(app, "#orch-panel-crew")).to_be(true)
-	app:click('#orch-crew-list >> role:button "Open Engine: orchestration state"')
-	settle(app)
-	app:click("#orch-thread-open")
+	app:click("#orch-detail-open")
 	settle(app)
 	expect(app:state("orch_route")).to_be("session:th-engine-state")
+	-- (Left for the chat: the panel back on its tabs.)
+	expect(app:state("orch_panel_detail")).to_be_nil()
+end)
+
+test("side panel: each of a card's thread rows opens its own thread in one click", function()
+	local app = open()
+	card_threads(app, "it-engine", { "th-engine-state", "th-engine-flow" })
+	app:click("#orch-row-it-engine")
+	settle(app)
+	expect(app:count("#orch-detail >> .orch-detail-thread")).to_be(2)
+	app:click('#orch-detail >> role:button "Open “Engine: reports + MCP tools”"')
+	settle(app)
+	expect(app:state("orch_route")).to_be("session:th-engine-flow")
+end)
+
+test("side panel: a card of several threads opens the one at work, else the latest", function()
+	-- One at work, listed second: that one.
+	local app = open()
+	card_threads(app, "it-engine", { "th-engine-flow", "th-engine-state" })
+	thread_row(app, "th-engine-flow", { status = "done" })
+	thread_row(app, "th-engine-state", { status = "working" })
+	app:click("#orch-row-it-engine")
+	settle(app)
+	app:click("#orch-detail-open")
+	settle(app)
+	expect(app:state("orch_route")).to_be("session:th-engine-state")
+	-- None at work: the one last heard from, listed second.
+	app = open()
+	card_threads(app, "it-engine", { "th-engine-state", "th-engine-flow" })
+	thread_row(app, "th-engine-state", { status = "done" })
+	thread_row(app, "th-engine-flow", { status = "done", updated = updated_of(app, "th-engine-state") + 500 })
+	app:click("#orch-row-it-engine")
+	settle(app)
+	app:click("#orch-detail-open")
+	settle(app)
+	expect(app:state("orch_route")).to_be("session:th-engine-flow")
 end)
 
 test("side panel: a card opens in the panel as the board's detail, its ask with its answers", function()
@@ -334,7 +409,6 @@ test("side panel: a card opens in the panel as the board's detail, its ask with 
 	expect(shown(app, "#orch-panel-tabs")).to_be(false)
 	-- The board's own detail (ds/orch_board_detail), not a second one.
 	expect(app:has("#orch-detail >> .orch-detail")).to_be(true)
-	expect(app:has("#orch-thread-status")).to_be(false)
 	expect(app:has('#orch-detail >> "Orchestrator screen"')).to_be(true)
 	expect(app:has('#orch-detail >> role:button "Side by side"')).to_be(true)
 	-- Back: the tabs again, nothing asked of the engine.
@@ -475,28 +549,17 @@ test("side panel: no symbol typed as text, in its head, tabs, crew or a detail",
 	app:click("#orch-crew-idle >> .orch-fold-head")
 	settle(app)
 	no_symbols(app, "#orch-crew-list")
-	app:click('#orch-crew-list >> role:button "Open Orchestrator screen"')
+	app:click("#orch-panel-tabs >> role:tab [1]")
+	settle(app)
+	app:click(NEEDS_ROW)
 	settle(app)
 	no_symbols(app, "#orch-detail")
 end)
 
 -- A thread done with an ask of its still open: waiting on you, since it
--- asked, in its Crew row and its detail; "Completed" only once nothing is.
+-- asked, in its Crew row; "Completed" only once nothing is.
 local function thread_status(app: any, chat: string, st: string)
-	local s = table.clone(app:state("sessions") :: any)
-	local kids = table.clone(s.children or {})
-	local mine = {}
-	for _, c in kids["orc-orch"] or {} do
-		if c.id == chat then
-			c = table.clone(c)
-			c.status = st
-		end
-		table.insert(mine, c)
-	end
-	kids["orc-orch"] = mine
-	s.children = kids
-	app:set_state("sessions", s)
-	settle(app)
+	thread_row(app, chat, { status = st })
 end
 
 test("side panel: a finished thread with an open ask reads Waiting on you, not Completed", function()
@@ -508,12 +571,6 @@ test("side panel: a finished thread with an open ask reads Waiting on you, not C
 	expect(app:has(`{ROW} >> .orch-status-done`)).to_be(false)
 	-- Its time is since it asked (the sample's ask: 200 s, "3m").
 	expect(app:has(`{ROW} >> "3m"`)).to_be(true)
-	app:click(ROW)
-	settle(app)
-	expect(app:has('#orch-thread-status >> "Waiting on you"')).to_be(true)
-	expect(app:has('#orch-thread-status >> "Completed"')).to_be(false)
-	expect(app:has("#orch-thread-status >> .orch-status-input")).to_be(true)
-	expect(app:has('#orch-thread-status >> "3m"')).to_be(true)
 	-- Answered: nothing open, the thread done.
 	local now = table.clone(app:state("orchestration") :: any)
 	local asks = {}
@@ -527,11 +584,7 @@ test("side panel: a finished thread with an open ask reads Waiting on you, not C
 	now.asks = asks
 	app:set_state("orchestration", now)
 	settle(app)
-	expect(app:has('#orch-thread-status >> "Completed"')).to_be(true)
-	expect(app:has('#orch-thread-status >> "Waiting on you"')).to_be(false)
-	expect(app:has("#orch-thread-status >> .orch-status-done")).to_be(true)
-	app:click("#orch-thread-back")
-	settle(app)
+	expect(app:has(ROW)).to_be(false)
 	expect(app:has('#orch-crew-idle >> .orch-crew-latest >> "Orchestrator screen"')).to_be(true)
 end)
 

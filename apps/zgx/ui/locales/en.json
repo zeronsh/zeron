@@ -4961,21 +4961,7 @@
       "tasks": "Tasks",
       "crew": "Crew",
       "needs_you": "Needs you",
-      "board": "Board",
-      "back": "Back",
-      "open_thread": "Open thread",
-      "detail": {
-        "waiting": "Waiting on you",
-        "report": "Last report",
-        "progress": "Progress"
-      },
-      "state": {
-        "planned": "Planned",
-        "active": "Running",
-        "review": "In review",
-        "blocked": "Blocked",
-        "done": "Done"
-      }
+      "board": "Board"
     }
   },
   "control": {
