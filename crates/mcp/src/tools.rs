@@ -2722,10 +2722,7 @@ fn caller_message_id(origin: Option<&str>, id: &str) -> anyhow::Result<String> {
     {
         anyhow::bail!("message_id may hold only letters, digits, and - _ . :");
     }
-    Ok(match origin {
-        Some(origin) => format!("send-{origin}-{id}"),
-        None => format!("send-{id}"),
-    })
+    Ok(format!("send-{}:{id}", origin.unwrap_or("anon")))
 }
 
 fn default_harness(harnesses: &[HarnessInfo]) -> anyhow::Result<HarnessId> {
@@ -3538,7 +3535,7 @@ mod tests {
         assert_eq!(sent["sent"]["duplicate"], true, "{sent}");
         assert_eq!(sent["sent"]["pickup"]["status"], "duplicate", "{sent}");
         let (_, params) = world.writes.lock().unwrap().last().cloned().unwrap();
-        assert_eq!(params["command"]["messageId"], "send-chat-beta-2-deploy-42");
+        assert_eq!(params["command"]["messageId"], "send-chat-beta-2:deploy-42");
 
         let refused = tools
             .call(
@@ -3566,7 +3563,7 @@ mod tests {
             .unwrap();
         let (method, params) = world.writes.lock().unwrap()[0].clone();
         assert_eq!(method, methods::QUEUE_MESSAGE);
-        assert_eq!(params["id"], "send-q7");
+        assert_eq!(params["id"], "send-anon:q7");
     }
 
     #[tokio::test]

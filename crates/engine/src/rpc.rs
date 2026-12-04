@@ -3844,6 +3844,14 @@ impl RpcService for EngineRpc {
                     }
                 }
                 if let Some(id) = p.id.as_deref() {
+                    if id.is_empty()
+                        || id.len() > 256
+                        || !id.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':'))
+                    {
+                        return Err(RpcError::BadParams(
+                            "a queued message id is 1 to 256 letters, digits, or - _ . :".into(),
+                        ));
+                    }
                     if p.config.is_some() || !p.attachments.is_empty() || !p.transfers.is_empty() {
                         return Err(RpcError::BadParams(
                             "a queued message with its own id carries text only".into(),
