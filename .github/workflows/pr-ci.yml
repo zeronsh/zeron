@@ -29,7 +29,7 @@ jobs:
       ios: ${{ steps.paths.outputs.ios }}
       android: ${{ steps.paths.outputs.android }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           fetch-depth: 2
           persist-credentials: false
@@ -81,7 +81,7 @@ jobs:
       NEXTEST_PROFILE: ci
       ZERON_STRESS_ROUNDS: '14'
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
       - uses: ./.github/actions/linux-ci
@@ -102,7 +102,7 @@ jobs:
             -p zeron -p zeron-engine -p zeron-sync -p zeron-update \
             --test background_engine --test cli --test e2e \
             --test transport_reliability --test update_transaction
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
         if: needs.scope.outputs.edge == 'true'
         with:
           node-version: '24'
@@ -140,7 +140,7 @@ jobs:
     env:
       LUAU_CXXFLAGS: -DNDEBUG
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
       - name: Rust toolchain and system packages
@@ -150,7 +150,7 @@ jobs:
             libx11-dev libxcb1-dev libx11-xcb-dev libfontconfig1-dev libfreetype-dev libasound2-dev \
             libvulkan-dev pkg-config cmake libwebkit2gtk-4.1-dev libjson-glib-dev \
             mesa-vulkan-drivers
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           key: zgx-tests-zgx-linux
           add-job-id-key: false
@@ -169,7 +169,7 @@ jobs:
           echo "rev=$rev" >> "$GITHUB_OUTPUT"
       - name: Restore the matching zgx CLI
         id: zgx-cache
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ~/zgx-cli
           key: zgx-cli-${{ runner.os }}-${{ runner.arch }}-${{ steps.zgx.outputs.rev }}
@@ -210,7 +210,7 @@ jobs:
     steps:
       - run: git config --global core.autocrlf false
         if: runner.os == 'Windows'
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
       - name: Rust toolchain
@@ -224,7 +224,7 @@ jobs:
         if: runner.os == 'macOS'
         with:
           version: 0.16.0
-      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         if: runner.os == 'macOS'
         with:
           path: ~/Library/Caches/zgx-ghostty
@@ -238,7 +238,7 @@ jobs:
             Sort-Object FullName -Descending | Select-Object -First 1
           if (-not $fxc) { throw 'Windows SDK fxc.exe is required' }
           "GPUI_FXC_PATH=$($fxc.FullName)" >> $env:GITHUB_ENV
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           key: ${{ runner.os == 'macOS' && 'zgx-tests-zgx-macos' || 'zgx-beta-windows' }}
           add-job-id-key: false
