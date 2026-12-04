@@ -1630,6 +1630,11 @@
         "terms": "glass translucent opaque transparency blur vibrancy material",
         "description": "The desktop shows through the window. Off, it's solid."
       },
+      "faces": {
+        "label": "Orchestrator faces",
+        "terms": "orchestrator face faces material solid glass pixel art sprite",
+        "description": "What every orchestrator's face is made of."
+      },
       "font_default": "Default ({name})",
       "font_search": "Search fonts",
       "font_none": "No fonts match.",
@@ -4720,6 +4725,9 @@
       "view": {
         "orchestrators": "Orchestrators",
         "new": "New orchestrator…",
+        "auto": "Automatic",
+        "as_list": "As a list",
+        "as_faces": "As faces",
         "section": "Show section",
         "archived": "Show archived",
         "control": "Control room",
@@ -4820,7 +4828,11 @@
       "more": "Rules, and starting from a saved flow",
       "optional": "optional",
       "create_open": "Create and open",
-      "on_device": "Runs on {device}."
+      "on_device": "Runs on {device}.",
+      "face": "Face",
+      "colour": "Colour",
+      "material": "Material",
+      "material_hint": "Every orchestrator wears it."
     },
     "flow": {
       "blank": "Blank",
@@ -4962,6 +4974,11 @@
       "crew": "Crew",
       "needs_you": "Needs you",
       "board": "Board"
+    },
+    "face_material": {
+      "solid": "Solid",
+      "glass": "Glass",
+      "pixel": "Pixel"
     }
   },
   "control": {

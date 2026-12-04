@@ -135,9 +135,205 @@ local function read(v: any): number?
 	return v
 end
 
+-- Zimmer's faces in place of the dot (ds/orch_face). On by default
+-- here; `orch_hue.faces:set(false)` brings the dots back.
+M.faces = ui.state("orch_hue.faces", true)
+-- How the sidebar shows the orchestrators: "auto" (a row each up to three,
+-- then their faces in a grid that widens with them), "list" (a row each) or
+-- "grid" (their faces, always); kept on this device.
+M.sidebar_view = ui.persist("orch_hue.sidebar_layout", "auto")
+
+-- The grid's columns for `n` orchestrators in `view`, 0 for a list: two by
+-- two at four, three wide to six, four wide past, never wider.
+function M.grid_cols(n: number, view: string): number
+	if view == "list" or (view ~= "grid" and n <= 3) then
+		return 0
+	end
+	return if n <= 4 then 2 elseif n <= 6 then 3 else 4
+end
+-- A face's size in a tile of a grid `cols` wide (the tile is a cols'th of the
+-- sidebar; the face about two thirds of it).
+M.GRID_FACE = { [2] = 76, [3] = 54, [4] = 42 } :: { [number]: number }
+
+-- Zimmer's agent colours around OKLCH's wheel: their ink's hue in degrees,
+-- their name, their ink (brand.agent.*). Choosing one sets the orchestrator's
+-- hue to its angle, so the map and the board's ink match its face.
+M.FACE_HUES = {
+	{ 20, "cherry", "#f44f5d" },
+	{ 42, "ember", "#ee5e14" },
+	{ 65, "amber", "#cc7d1b" },
+	{ 75, "sand", "#b38a50" },
+	{ 95, "citron", "#ac9008" },
+	{ 122, "lime", "#82a000" },
+	{ 145, "sage", "#19b036" },
+	{ 165, "mint", "#05ac7d" },
+	{ 185, "lagoon", "#02a99b" },
+	{ 219, "sky", "#0aa2c3" },
+	{ 255, "cobalt", "#3692fe" },
+	{ 285, "iris", "#8a7bfe" },
+	{ 320, "orchid", "#c661dc" },
+	{ 345, "rose", "#e253ae" },
+} :: { { any } }
+
+-- The Zimmer colour nearest a hue (none: graphite).
+function M.face_hue(hue: number?): string
+	if hue == nil or hue < 0 then
+		return "graphite"
+	end
+	local best, gap = "graphite", 1000
+	for _, h in M.FACE_HUES do
+		local d = math.abs(((hue % 360) - h[1] + 540) % 360 - 180)
+		if d < gap then
+			best, gap = h[2], d
+		end
+	end
+	return best
+end
+
+-- What a face shows of a thread's status (a chat's, as the Runtime says it): at work, what it
+-- is doing (the kind of its `activity`, else plain working); a question for you, waiting on you;
+-- failed, stuck; finished and not yet seen, done; else idle. (A paused or rate-limited thread is
+-- only idle: its row says why.)
+local STATUS_FACE: { [string]: string } = {
+	working = "working",
+	connecting = "thinking",
+	waiting = "thinking",
+	input = "waits",
+	approval = "waits",
+	plan = "waits",
+	failed = "stuck",
+	done = "done",
+}
+local ACT_FACE: { [string]: string } = {
+	thinking = "thinking",
+	reading = "reading",
+	editing = "writing",
+	running = "running",
+	testing = "running",
+	building = "running",
+	installing = "running",
+	merging = "running",
+	pushing = "running",
+	reviewing = "searching",
+	browsing = "browsing",
+	delegating = "delegating",
+}
+function M.status_face(st: string?, activity: any?): string
+	local f = st and STATUS_FACE[st] or "idle"
+	if f == "working" and type(activity) == "table" then
+		return ACT_FACE[activity.kind] or f
+	end
+	return f
+end
+function M.chat_face(chat: any): string
+	if type(chat) ~= "table" then
+		return "idle"
+	end
+	return M.status_face(chat.status, chat.activity)
+end
+-- An orchestrator's face: anything of it asking you, waiting on you; else what its own thread
+-- shows, its crew at work while it rests read as delegating.
+function M.orchestrator_face(own: any, needs: number, working: number): string
+	if needs > 0 then
+		return "waits"
+	end
+	local f = M.chat_face(own)
+	if (f == "idle" or f == "done") and working > 0 then
+		return "delegating"
+	end
+	return f
+end
+
+-- Who wears which face, by hue (the thread that names an orchestrator in
+-- every place a dot was): set by account/orchestration from the
+-- orchestrators' rows. Its face as chosen, else the one drawn from its id,
+-- and its seed. Read in a binding, a change of face paints again.
+M.identity = nil :: ((hue: number) -> (string?, number?))?
+
+-- A seed from a string (an orchestrator's id), in the faces' range.
+function M.seed_of(id: string): number
+	local n = 0
+	for i = 1, #id do
+		n = (n * 31 + string.byte(id, i)) % 1048576
+	end
+	return n
+end
+
+export type FaceProps = {
+	hue: any,
+	-- Its face by name (or a function of one); else whoever wears `hue`.
+	face: any?,
+	-- Its fluid's seed (a crew thread's own); else the wearer's.
+	seed: number?,
+	-- Its width (else sized for the dot's `size` row: 20, 24 or 28).
+	w: number?,
+	size: number?,
+	pulse: (() -> boolean)?,
+	-- A face's state (waits, working, reading…); else working while `pulse`.
+	state: (() -> string)?,
+	label: string?,
+	-- What it is made of, "solid", "glass" or "pixel" (or a function of one); else the person's
+	-- choice for every face (`face_material`).
+	material: any?,
+}
+
+-- What every orchestrator's face is made of, the person's choice (Settings → Appearance, and
+-- beside its face as it is chosen): solid, glass or pixel.
+-- Pixel by default, and first wherever the materials are offered. (A key of its own since pixel
+-- became the default: a choice saved while glass was, while trying them, isn't carried over.)
+M.face_material = ui.persist("orch_hue.face_material.pixel", "pixel")
+M.MATERIALS = { "pixel", "solid", "glass" }
+local MATERIALS: { [string]: boolean } = { solid = true, glass = true, pixel = true }
+
+-- An orchestrator's face, in its colour, doing what it does.
+function M.Face(props: FaceProps): Node
+	local face = require("@self/orch_face")
+	local size = props.size or 8
+	local w = props.w or (if size <= 7 then 20 elseif size <= 9 then 24 else 28)
+	return ui.presence(function(): string
+		local h = read(props.hue)
+		local at = if h == nil then -1 else math.floor(h)
+		local look, seed = read(props.face), nil
+		if M.identity and at >= 0 then
+			local worn, s = (M.identity :: any)(at)
+			-- (A seed of its own, a crew thread's, wears its own face.)
+			look = look or (if props.seed then nil else worn)
+			seed = s
+		end
+		seed = props.seed or seed or (if at < 0 then 7 else (at * 7919 + 101) % 1048576)
+		look = if look and look ~= "" and not face.retired[look] then look else face.face_for(seed)
+		local made = tostring(if props.material ~= nil then read(props.material) else M.face_material:get())
+		if not MATERIALS[made] then
+			made = "pixel"
+		end
+		return `{at}/{look}/{seed}/{made}`
+	end, function(key: string): Node
+		local at, look, seed, made = string.match(key, "^(-?%d+)/([%w_]+)/(%d+)/(%a+)$")
+		return face.Presence {
+			w = w,
+			seed = tonumber(seed),
+			hue = M.face_hue(tonumber(at)) :: any,
+			look = look :: any,
+			material = made :: any,
+			-- (Laid over its slot, as Zimmer's sidebar face is: nothing moves.)
+			live = true,
+			state = props.state or function(): string
+				return if props.pulse and (props.pulse :: () -> boolean)() then "working" else "idle"
+			end,
+			label = props.label,
+		}
+	end)
+end
+
 -- Its dot. Breathing (dimming to half and back) while `pulse` says so,
 -- only while it can be seen, and never with motion reduced.
-function M.Dot(props: { hue: any, size: number?, pulse: (() -> boolean)?, label: string? }): Node
+function M.Dot(props: FaceProps): Node
+	return ui.presence(M.faces, function(on: boolean): Node
+		return if on then M.Face(props) else M.PlainDot(props)
+	end)
+end
+
+function M.PlainDot(props: FaceProps): Node
 	local size = props.size or 8
 	local el_ref: Element? = nil
 	local playing = false
