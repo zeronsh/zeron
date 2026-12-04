@@ -258,6 +258,80 @@ test("a terminal tab opens one engine terminal and keeps it across switches and 
 	expect(term_calls(app)).to_be("open:term-1,start:tab1:bridge term-1")
 end)
 
+local function last_terminal(late_claim: boolean?): any
+	local app = open_panel()
+	app:set_state("settings_close_panel_with_last_tab", true)
+	app:set_state("shell_panel_open", { home = true })
+	app:set_state("test_term_claim_ready", not late_claim)
+	app:click("#panel-open-terminal")
+	expect(app:wait("#stub-terminal", { timeout_ms = 15000 })).to_be(true)
+	expect(eventually(app, function(): boolean
+		local tab = app:state("panel_sessions")["chat:chat-1"].tabs[1]
+		return tab ~= nil and tab.terminal == (if late_claim then nil else "term-1")
+	end)).to_be(true)
+	return app
+end
+
+test("the closing panel keeps its live terminal until the panel is torn down", function()
+	local app = last_terminal(true)
+	app:command("test.close_active_tab")
+	expect(eventually(app, function(): boolean
+		return app:state("test_panel_closed") == 1
+	end)).to_be(true)
+	app:frames(3)
+	expect(#app:state("panel_sessions")["chat:chat-1"].tabs).to_be(1)
+	app:set_state("test_term_claim_ready", true)
+	expect(eventually(app, function(): boolean
+		local tab = app:state("panel_sessions")["chat:chat-1"].tabs[1]
+		return tab ~= nil and tab.terminal == "term-1"
+	end)).to_be(true)
+	expect(app:has("#stub-terminal")).to_be(true)
+	expect(term_calls(app)).never.to_contain("close:")
+	app:set_state("test_panel_generation", 2)
+	expect(eventually(app, function(): boolean
+		return app:has("#panel-empty") and #app:state("panel_sessions")["chat:chat-1"].tabs == 0
+	end)).to_be(true)
+	expect(term_calls(app)).to_be("open:term-1,start:tab1:bridge term-1,end:tab1,close:term-1")
+end)
+
+test("reopening a plugin tab during the slide creates a fresh tab", function()
+	local app = open_panel()
+	app:set_state("settings_close_panel_with_last_tab", true)
+	app:command("test.open_git")
+	expect(eventually(app, function(): boolean
+		return tab_titles(app) == "Changes"
+	end)).to_be(true)
+	local old = app:state("panel_sessions")["chat:chat-1"].active
+	app:command("test.close_active_tab")
+	expect(app:state("test_panel_closed")).to_be(1)
+	app:set_state("test_git_session", "chat-2")
+	app:command("test.open_git")
+	app:frames(5)
+	expect(#app:state("panel_sessions")["chat:chat-2"].tabs).to_be(1)
+	expect(app:state("panel_sessions")["chat:chat-1"].active).to_be(old)
+	expect(app:state("shell_panel_open").home).to_be_nil()
+	app:set_state("test_git_session", "chat-1")
+	app:command("test.open_git")
+	app:frames(5)
+	local s = app:state("panel_sessions")["chat:chat-1"]
+	expect(#s.tabs).to_be(1)
+	expect(s.tabs[1].id).never.to_be(old)
+	expect(s.active).to_be(s.tabs[1].id)
+	expect(tab_titles(app)).to_be("Changes")
+end)
+
+test("an idle terminal's delayed close leaves the newly shown chat's panel open", function()
+	local app = last_terminal()
+	app:command("test.close_and_switch_chat")
+	expect(eventually(app, function(): boolean
+		return string.find(term_calls(app), "close:term-1", 1, true) ~= nil
+	end)).to_be(true)
+	expect(#app:state("panel_sessions")["chat:chat-1"].tabs).to_be(0)
+	expect(app:state("test_panel_closed")).to_be(0)
+	expect(app:state("shell_panel_open").home).to_be(true)
+	expect(app:has("#panel-empty")).to_be(true)
+end)
+
 test("closing a terminal with a program running asks first; an idle one closes at once", function()
 	local app = open_panel()
 	app:click("#panel-open-terminal")

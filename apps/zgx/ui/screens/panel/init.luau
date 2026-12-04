@@ -114,6 +114,7 @@ local strip_offsets = ui.state("panel_strip_offsets", {} :: { [string]: number }
 local focus_in: string? = nil
 local claimed = false
 local closer: ((id: string) -> ())? = nil
+local finish_hold: ((key: string) -> ())? = nil
 local shown_key: (() -> string?)? = nil
 local is_shown: (() -> boolean)? = nil
 
@@ -181,11 +182,24 @@ local function set_panel(on: boolean)
 	end
 end
 
+local function open_if_shown(k: string)
+	if k == (route_key() or (if shown_key then shown_key() else nil)) then
+		set_panel(true)
+	end
+end
+
+local function finish_before_open(k: string)
+	if finish_hold then
+		finish_hold(k)
+	end
+end
+
 local function toggle_kind(kind: state.Kind): boolean
 	local k = route_key() or (if shown_key then shown_key() else nil)
 	if not k then
 		return false
 	end
+	finish_before_open(k)
 	local s = state.of(k)
 	local active = if s.active then state.find(k, s.active) else nil
 	if panel_open() and active and active.kind == kind then
@@ -230,6 +244,7 @@ function M.show_terminal(): boolean
 	if not k then
 		return false
 	end
+	finish_before_open(k)
 	state.open(k, "terminal")
 	set_panel(true)
 	return true
@@ -248,6 +263,7 @@ function M.step_tab(by: number): boolean
 	if not k or (focus_in ~= k and not terminal_focused(k)) then
 		return false
 	end
+	finish_before_open(k)
 	local s = state.of(k)
 	local n = #s.tabs
 	if n == 0 then
@@ -360,6 +376,7 @@ function M.open_file(session: any, path: string, project: any?, at: any?)
 	if not k then
 		return
 	end
+	finish_before_open(k)
 	local other = M.tab_with_file(k, path)
 	local s = state.of(k)
 	local active = if s.active then state.find(k, s.active) else nil
@@ -375,10 +392,7 @@ function M.open_file(session: any, path: string, project: any?, at: any?)
 	if at ~= nil and Files.show_line then
 		Files.show_line(shown, path, at)
 	end
-	local set_files = (if shell_view then shell_view.set_files else nil) :: ((boolean) -> ())?
-	if set_files then
-		set_files(true)
-	end
+	open_if_shown(k)
 end
 
 function M.open_url(session: any, url: string?, project: any?, page: any?): boolean
@@ -386,6 +400,7 @@ function M.open_url(session: any, url: string?, project: any?, page: any?): bool
 	if not k then
 		return false
 	end
+	finish_before_open(k)
 	local found: string? = nil
 	if url then
 		for _, t in state.of(k).tabs do
@@ -399,10 +414,7 @@ function M.open_url(session: any, url: string?, project: any?, page: any?): bool
 	else
 		state.open(k, "browser", { url = url })
 	end
-	local set_files = (if shell_view then shell_view.set_files else nil) :: ((boolean) -> ())?
-	if set_files then
-		set_files(true)
-	end
+	open_if_shown(k)
 	return true
 end
 
@@ -415,6 +427,7 @@ function M.open_plugin_tab(session: any, tab: { [string]: any })
 	if not k then
 		return
 	end
+	finish_before_open(k)
 	local key = if type(tab.data) == "table" then tab.data.key else nil
 	local address = if type(tab.data) == "table" then tab.data.url else nil
 	local found: string? = nil
@@ -432,10 +445,7 @@ function M.open_plugin_tab(session: any, tab: { [string]: any })
 	else
 		state.open(k, "plugin", { plugin = tab.plugin, plugin_kind = tab.kind, title = tab.title, icon = tab.icon, data = tab.data })
 	end
-	local set_files = (if shell_view then shell_view.set_files else nil) :: ((boolean) -> ())?
-	if set_files then
-		set_files(true)
-	end
+	open_if_shown(k)
 end
 
 function M.open_lane_tab(session: string, lane: { kind: string, id: string, title: string, data: any? })
@@ -443,6 +453,7 @@ function M.open_lane_tab(session: string, lane: { kind: string, id: string, titl
 	if not k then
 		return
 	end
+	finish_before_open(k)
 	local found: string? = nil
 	for _, t in state.of(k).tabs do
 		if t.kind == lane.kind and t.chat == lane.id then
@@ -454,10 +465,7 @@ function M.open_lane_tab(session: string, lane: { kind: string, id: string, titl
 	else
 		state.open(k, lane.kind :: any, { chat = lane.id, title = lane.title, data = lane.data })
 	end
-	local set_files = (if shell_view then shell_view.set_files else nil) :: ((boolean) -> ())?
-	if set_files then
-		set_files(true)
-	end
+	open_if_shown(k)
 end
 if lanes_card then
 	lanes_card.opener = M.open_lane_tab
@@ -554,14 +562,47 @@ M.Panel = ui.component(function(props: Props): Node
 			Files.close_tab(tab.id)
 		end
 	end
+	local disposed = false
+	local function release(l: { key: string, tab: Tab }, disposing: boolean?)
+		if disposed or not leaving:peek() then
+			return
+		end
+		if disposing then
+			disposed = true
+		else
+			leaving:set(nil)
+		end
+		local cur = state.find(l.key, l.tab.id)
+		if cur then
+			state.close(l.key, l.tab.id)
+		end
+		let_go(cur or l.tab)
+	end
+	local function finish(k: string)
+		local l = leaving:peek()
+		if l and l.key == k then
+			release(l)
+		end
+	end
+	local function release_held(k: string, id: string): boolean
+		local l = leaving:peek()
+		if l and l.key == k and l.tab.id == id then
+			release(l)
+			return true
+		end
+		return false
+	end
 	local function close_now(k: string, id: string)
+		if release_held(k, id) then
+			return
+		end
 		local tab = state.find(k, id)
-		state.close(k, id)
-		local close_with_last = require("@app/screens/settings/prefs").close_panel_with_last_tab:peek() == true
 		if not tab then
 			return
 		end
-		if close_with_last and #state.of(k).tabs == 0 then
+		local close_with_last = require("@app/screens/settings/prefs").close_panel_with_last_tab:peek() == true
+		local list = state.of(k).tabs
+		if close_with_last and #list == 1 and list[1].id == id and key:peek() == k then
 			local shell_files = if shell_view then shell_view.files else nil
 			local was_open = shell_files ~= nil and shell_files:peek() == true
 			local on_last = props.on_last_closed
@@ -578,11 +619,12 @@ M.Panel = ui.component(function(props: Props): Node
 				return
 			end
 		end
+		state.close(k, id)
 		let_go(tab)
 	end
 	local function close(id: string)
 		local k = key:peek()
-		if not k then
+		if not k or release_held(k, id) then
 			return
 		end
 		local tab = state.find(k, id)
@@ -774,7 +816,7 @@ M.Panel = ui.component(function(props: Props): Node
 				end,
 				on_click = function()
 					local k = key:peek()
-					if k then
+					if k and not held(k) and state.find(k, id) then
 						state.activate(k, id)
 					end
 				end,
@@ -788,7 +830,7 @@ M.Panel = ui.component(function(props: Props): Node
 					return strip.order:peek()
 				end, function(other: string)
 					local k = key:peek()
-					if k then
+					if k and not held(k) and state.find(k, other) then
 						state.activate(k, other)
 					end
 				end, function(other: string): any
@@ -1001,6 +1043,7 @@ M.Panel = ui.component(function(props: Props): Node
 			on_click = function()
 				local k = key:peek()
 				if k then
+					finish(k)
 					state.activate(k, nil)
 				end
 			end,
@@ -1070,6 +1113,7 @@ M.Panel = ui.component(function(props: Props): Node
 	local function open_kind(kind: state.Kind)
 		local k = key:peek()
 		if k then
+			finish(k)
 			state.open(k, kind)
 		end
 	end
@@ -1096,6 +1140,7 @@ M.Panel = ui.component(function(props: Props): Node
 				M.open_plugin_tab(session_id, tab)
 			end,
 			open_action = function(title: string, run: { [string]: any })
+				finish(k)
 				state.open(k, "terminal", { title = title, run = run })
 			end,
 			new_side_chat = if lanes_card then lanes_card.new_side_chat else nil,
@@ -1166,6 +1211,10 @@ M.Panel = ui.component(function(props: Props): Node
 				initial = tab.path,
 				escape_hint = ui.t("panel.escape_hint"):get(),
 				open_elsewhere = function(path: string): boolean
+					local h = held(k)
+					if h and h.id == tab.id then
+						return true
+					end
 					local other = M.tab_with_file(k, path, tab.id)
 					if other then
 						state.activate(k, other)
@@ -1174,7 +1223,11 @@ M.Panel = ui.component(function(props: Props): Node
 					return false
 				end,
 				on_open_in_new_tab = function(path: string)
-					local other = M.tab_with_file(k, path)
+					local h = held(k)
+					if h and h.id == tab.id then
+						return
+					end
+					local other = M.tab_with_file(k, path, if h then h.id else nil)
 					if other then
 						state.activate(k, other)
 					else
@@ -1213,9 +1266,15 @@ M.Panel = ui.component(function(props: Props): Node
 		if not l then
 			return
 		end
-		if key:get() ~= l.key or #state.of(l.key).tabs > 0 or (files and files:get() == true) or closed() then
-			leaving:set(nil)
-			let_go(l.tab)
+		local others = false
+		for _, t in state.of(l.key).tabs do
+			if t.id ~= l.tab.id then
+				others = true
+				break
+			end
+		end
+		if key:get() ~= l.key or others or (files and files:get() == true) or closed() then
+			release(l)
 		end
 	end)
 
@@ -1328,6 +1387,7 @@ M.Panel = ui.component(function(props: Props): Node
 	end
 	box.min_h = 0
 	closer = close
+	finish_hold = finish
 	is_shown = props.visible
 	shown_key = function(): string?
 		return key:peek()
@@ -1340,8 +1400,12 @@ M.Panel = ui.component(function(props: Props): Node
 		pressed_in = true
 	end
 	ui.on_cleanup(function()
+		local l = leaving:peek()
+		if l then
+			release(l, true)
+		end
 		if closer == close then
-			closer, shown_key, focus_in, is_shown = nil, nil, nil, nil
+			closer, finish_hold, shown_key, focus_in, is_shown = nil, nil, nil, nil, nil
 		end
 	end)
 	box.on_key = function(e): boolean?
