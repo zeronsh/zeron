@@ -114,12 +114,16 @@ impl EngineRpc {
     /// The ones resumed.
     ///
     /// [`resumed_after_restart`]: zeron_proto::orchestration::prompt_text::resumed_after_restart
-    pub(crate) fn resume_after_restart(&self, before: Vec<Session>) -> Vec<String> {
+    pub(crate) async fn resume_after_restart(&self, before: Vec<Session>) -> Vec<String> {
         let waits = self.sessions_ref().take_shutdown_waits();
         let subagents = self.sessions_ref().take_shutdown_subagents();
         if before.is_empty() && waits.is_empty() && subagents.is_empty() {
             return Vec::new();
         }
+        let before_turns: HashMap<String, Option<String>> = before
+            .iter()
+            .map(|s| (s.chat_id.clone(), s.last_completed_turn.clone()))
+            .collect();
         let chats: HashMap<String, Chat> =
             self.workspace_host().read_chats().unwrap_or_default().into_iter().map(|c| (c.id.clone(), c)).collect();
         // What ran here since the start: this engine's own sessions (its
@@ -129,6 +133,39 @@ impl EngineRpc {
             self.sessions_ref().watch_sessions().borrow().iter().map(|s| (s.chat_id.clone(), s.clone())).collect();
         let mut resumed = Vec::new();
         for r in to_resume(&before, &waits, &subagents, &now, &self.orchestration_view(), &chats, Utc::now()) {
+            // Serialize eligibility recheck + admission against competing user
+            // prompts or turns on this chat so a manually restarted chat never
+            // receives a redundant engine continuation.
+            let _admission = self.doc_host_ref().lock_command_admission(&r.chat).await.ok();
+            if self.doc_host_ref().has_pending_prompt(&r.chat)
+                || self.sessions_ref().turn_in_flight(&r.chat)
+                || self.sessions_ref().holds_background_work(&r.chat)
+            {
+                continue;
+            }
+            if let Some(live) = self.sessions_ref().session_status(&r.chat) {
+                let in_flight = matches!(live.status, SessionStatus::Working | SessionStatus::AwaitingInput)
+                    && !zeron_proto::view::session_stale(&live, Utc::now());
+                let waiting_limit = live.limited.as_ref().is_some_and(|l| l.waiting());
+                let newer_turn = match before_turns.get(&r.chat) {
+                    Some(prev) => live.last_completed_turn != *prev,
+                    None => live.last_completed_turn.is_some(),
+                };
+                if in_flight || waiting_limit || newer_turn {
+                    continue;
+                }
+            }
+            if self.workspace_host().chat(&r.chat).ok().flatten().is_none_or(|c| c.archived) {
+                continue;
+            }
+            if self
+                .orchestration_view()
+                .items
+                .iter()
+                .any(|i| !i.removed && i.paused() && i.threads.contains(&r.chat))
+            {
+                continue;
+            }
             let text = match &r.subagents {
                 Some(subs) => zeron_proto::orchestration::prompt_text::resumed_after_restart_subagents(subs),
                 None => zeron_proto::orchestration::prompt_text::resumed_after_restart(&r.waited_on),
@@ -148,7 +185,7 @@ impl EngineRpc {
     /// the engine's own recovery of a turn cut off by a crash) is noted for
     /// [`RESUMED_GRACE_SECS`]: the stop or the crash marked its turn
     /// interrupted or errored, which isn't its work failing. The ones resumed.
-    pub(crate) fn restart_resume_pass(&self) -> Vec<String> {
+    pub(crate) async fn restart_resume_pass(&self) -> Vec<String> {
         let resumes = self.resumes();
         let before = resumes.take_before_stop();
         let mut at_work: Vec<String> = before
@@ -156,9 +193,9 @@ impl EngineRpc {
             .filter(|b| b.status == SessionStatus::Working || b.waiting.is_some() || b.running_subagents > 0)
             .map(|b| b.chat_id.clone())
             .collect();
-        let mut resumed = self.resume_after_restart(before);
+        let mut resumed = self.resume_after_restart(before).await;
         resumes.note_resumed(&resumed, Utc::now());
-        resumed.extend(self.resume_cut_off_sends());
+        resumed.extend(self.resume_cut_off_sends().await);
         at_work.extend(resumed.iter().cloned());
         at_work.sort();
         at_work.dedup();
@@ -176,23 +213,24 @@ impl EngineRpc {
     /// is on) a thread of a paused card or the Brain dump. The ones resumed.
     ///
     /// [`resumed_after_cut_off_send`]: zeron_proto::orchestration::prompt_text::resumed_after_cut_off_send
-    pub(crate) fn resume_cut_off_sends(&self) -> Vec<String> {
+    pub(crate) async fn resume_cut_off_sends(&self) -> Vec<String> {
         let cut = self.doc_host_ref().take_cut_off_sends();
         if cut.is_empty() {
             return Vec::new();
         }
-        let state = self.orchestration_view();
         let now = Utc::now();
-        let already = self.resumes().resumed_since(now, TimeDelta::seconds(RESUMED_GRACE_SECS));
         // One per chat: the last message cut off.
         let by_chat: std::collections::BTreeMap<String, String> = cut.into_iter().collect();
         let mut resumed = Vec::new();
         for (chat, sent) in by_chat {
+            let _admission = self.doc_host_ref().lock_command_admission(&chat).await.ok();
+            let already = self.resumes().resumed_since(Utc::now(), TimeDelta::seconds(RESUMED_GRACE_SECS));
+            let state = self.orchestration_view();
             let paused = state.items.iter().any(|i| !i.removed && i.paused() && i.threads.contains(&chat));
             let brain = state.orchestrators.iter().any(|o| {
                 o.id == chat && o.kind != zeron_proto::orchestration::OrchestratorKind::Standard
             });
-            let gone = self.workspace_host().chat(&chat).ok().flatten().is_none();
+            let gone = self.workspace_host().chat(&chat).ok().flatten().is_none_or(|c| c.archived);
             // Waiting on its usage limit: its own resume goes at the reset.
             let limit_waiting = self
                 .sessions_ref()
@@ -202,7 +240,15 @@ impl EngineRpc {
                     self.workspace_host().read_sessions().ok()?.into_iter().find(|s| s.chat_id == chat)?.live.limited
                 })
                 .is_some_and(|l| l.waiting());
-            if already.contains(&chat) || paused || brain || gone || limit_waiting || self.sessions_ref().turn_in_flight(&chat) {
+            if already.contains(&chat)
+                || paused
+                || brain
+                || gone
+                || limit_waiting
+                || self.doc_host_ref().has_pending_prompt(&chat)
+                || self.sessions_ref().turn_in_flight(&chat)
+                || self.sessions_ref().holds_background_work(&chat)
+            {
                 continue;
             }
             let text = zeron_proto::orchestration::prompt_text::resumed_after_cut_off_send(&sent);
@@ -233,7 +279,7 @@ pub(crate) fn start(resumes: Resumes) {
                     tracing::info!(?resumed, cards = moved.len(), "board: start-up pass");
                     resumed
                 }
-                _ => rpc.restart_resume_pass(),
+                _ => rpc.restart_resume_pass().await,
             };
             tracing::info!(?resumed, "start-up resume");
         }
@@ -244,7 +290,7 @@ pub(crate) fn start(resumes: Resumes) {
         loop {
             tick.tick().await;
             let Some(rpc) = resumes.rpc() else { break };
-            rpc.resume_cut_off_sends();
+            rpc.resume_cut_off_sends().await;
         }
     });
 }

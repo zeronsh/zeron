@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import { encodeHlc, type Op } from "../../src/registry-core";
 import {
   call,
+  enableCloud,
   enrollCodeFor,
   enroll,
   newUser,
@@ -47,6 +48,39 @@ describe("a machine and machine sizes", () => {
     const smaller = await start("small");
     expect(smaller.status, await smaller.clone().text()).toBe(200);
     expect(await smaller.json()).toMatchObject({ machine: "small" });
+  });
+
+  it("caps a delegate that omits its size at the parent's size when the account default is larger", async () => {
+    const u: TestUser = { ...newUser("dg-cap"), orgId: "org1" };
+    const { spaceId } = await enableCloud(u);
+    const setDefault = await call("PUT", `/cloud/${u.orgId}/machine`, userBearer(u), { machine: "large" });
+    expect(setDefault.status, await setDefault.clone().text()).toBe(200);
+
+    // Start the parent chat explicitly on a smaller machine than the account default.
+    const parentChatId = `parent-${rand()}`;
+    const createdParent = await call("POST", `/cloud/${u.orgId}/sessions`, userBearer(u), {
+      chatId: parentChatId,
+      spaceId,
+      repo: { fullName: "acme/app", cloneUrl: "https://github.com/acme/app.git", defaultBranch: "main" },
+      machine: "small"
+    });
+    expect(createdParent.status, await createdParent.clone().text()).toBe(200);
+    const { deviceId: parentDeviceId } = (await createdParent.json()) as { deviceId: string };
+    const parentKey = await runnerKey();
+    expect((await enroll(u, parentDeviceId, await enrollCodeFor(parentDeviceId), parentKey.publicKey)).status).toBe(200);
+    await waitForSession(u, parentChatId, "ready");
+    const parentBearer = `Bearer ${await runnerToken(u, parentDeviceId, parentKey)}`;
+
+    // Omit `machine` when starting a delegate: must be capped at the parent's "small", not account default "large".
+    const childChatId = `child-${rand()}`;
+    const started = await call("POST", `/cloud/${u.orgId}/sessions`, parentBearer, {
+      chatId: childChatId,
+      parentChatId,
+      config: { harness: "codex" }
+    });
+    expect(started.status, await started.clone().text()).toBe(200);
+    expect(await started.json()).toMatchObject({ machine: "small" });
+    expect(await session(u, childChatId)).toMatchObject({ machine: "small" });
   });
 
   it("can wake its delegate, but never chooses the size it wakes on", async () => {

@@ -1108,14 +1108,23 @@ export class CloudAccount extends DurableObject<Env> {
     }
     // A size is the user's call: a machine may start a delegate on one no
     // bigger than its own (a stolen runner key spends no faster than the
-    // machine it was on).
+    // machine it was on). When omitted, fall back to the account default only
+    // if it fits under the parent's cap; otherwise cap at the parent's size
+    // and persist it explicitly so provisioning never exceeds the parent.
+    const own = this.currentMachine(parent);
+    const ownMultiplier = machineSpec(own)?.creditMultiplier ?? 0;
+    let effectiveMachine: SandboxMachine;
     if (machine !== undefined) {
-      const own = this.currentMachine(parent);
-      if ((machineSpec(machine)?.creditMultiplier ?? Infinity) > (machineSpec(own)?.creditMultiplier ?? 0)) {
+      if ((machineSpec(machine)?.creditMultiplier ?? Infinity) > ownMultiplier) {
         return fail(403, "machine_too_big", `A Cloud machine starts delegates on its own size (${own}) or smaller.`, {
           machine: own
         });
       }
+      effectiveMachine = machine;
+    } else {
+      const accountDefault = this.defaultMachine();
+      effectiveMachine =
+        (machineSpec(accountDefault)?.creditMultiplier ?? Infinity) <= ownMultiplier ? accountDefault : own;
     }
     const existing = this.sessions.get(chatId);
     if (existing && existing.parentChatId !== parentChatId) {
@@ -1136,7 +1145,7 @@ export class CloudAccount extends DurableObject<Env> {
           edgeUrl,
           branch ?? parent.baseBranch,
           parentChatId,
-          machine,
+          effectiveMachine,
           parent.reach ?? "devices"
         );
     if (!started.ok) return started;

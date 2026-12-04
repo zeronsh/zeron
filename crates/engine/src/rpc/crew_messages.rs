@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use zeron_rpc::{Caller, RpcError, RpcReply, methods};
 
 use super::EngineRpc;
-use crate::orchestration::report::{file_report, message_report};
+use crate::orchestration::report::{file_report_for, message_report};
 
 /// The text an agent's send carries to `chatId`, when `method` sends one.
 fn sent_text(method: &str, params: &Value) -> Option<String> {
@@ -192,7 +192,7 @@ impl EngineRpc {
         if member.orchestrator_id != target || text.trim().is_empty() {
             return Ok(None);
         }
-        let filed = file_report(self, &caller, message_report(&text)).await?;
+        let filed = file_report_for(self, &caller, &member, message_report(&text)).await?;
         let id = filed["id"].as_str().unwrap_or_default().to_owned();
         let reply = match method {
             methods::QUEUE_MESSAGE => json!({ "id": id, "report": id }),

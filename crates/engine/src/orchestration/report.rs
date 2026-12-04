@@ -53,71 +53,118 @@ pub async fn file_report(
     caller_chat: &str,
     params: ReportParams,
 ) -> Result<Value, RpcError> {
-    let orchestration = ctx.orchestration();
-    let Some(member) = orchestration.crew_of(caller_chat) else {
+    let Some(member) = ctx.orchestration().crew_of(caller_chat) else {
         return Err(RpcError::Failed(
             "Only a crew thread reports: this chat isn't in an orchestrator's crew".into(),
         ));
     };
-    let summary = super::excerpt(&params.summary, MAX_SUMMARY_CHARS);
-    if summary.is_empty() {
-        return Err(RpcError::BadParams("A report needs a summary".into()));
-    }
-    // An item it names counts only when it's on its own orchestrator's
-    // board; otherwise its own item.
-    let named = params.item_id.clone().filter(|id| {
-        orchestration.item(id).is_some_and(|item| {
-            item.orchestrator_id.as_deref() == Some(member.orchestrator_id.as_str())
-        })
-    });
-    let report = Report {
-        id: uuid::Uuid::new_v4().simple().to_string(),
-        orchestrator_id: member.orchestrator_id.clone(),
-        from_chat: caller_chat.to_owned(),
-        item_id: named.or_else(|| member.item_id.clone()),
-        state: params.state,
-        summary,
-        detail: params.detail,
-        links: params.links,
-        progress: params.progress.filter(|p| p.is_finite()).map(|p| p.clamp(0.0, 1.0)),
-        at: Utc::now(),
-        result: params.result,
-    };
-    orchestration.set_last_report(
-        caller_chat,
-        ReportHead {
+    file_report_for(ctx, caller_chat, &member, params).await
+}
+
+/// Commit a report's crew head and board-item updates inside one registry
+/// transaction, verifying that `caller_chat` is still an active member of
+/// `expected_orchestrator` with the exact `expected_joined_at` timestamp.
+pub(crate) fn commit_report(
+    orchestration: &super::Orchestration,
+    caller_chat: &str,
+    expected_orchestrator: &str,
+    expected_joined_at: chrono::DateTime<Utc>,
+    summary: String,
+    params: ReportParams,
+) -> Result<Report, RpcError> {
+    orchestration.workspace().write_orchestration(|doc| {
+        let Some(mut current) = doc.crew_member(caller_chat).filter(|m| !m.released) else {
+            return Err(RpcError::Failed(
+                "Your crew membership changed while filing this report; please retry".into(),
+            ));
+        };
+        if current.orchestrator_id != expected_orchestrator || current.joined_at != expected_joined_at {
+            return Err(RpcError::Failed(
+                "Your crew membership changed while filing this report; please retry".into(),
+            ));
+        }
+        // An item it names counts only when it's on its own orchestrator's
+        // board; otherwise its own item (also checked against the current board).
+        let named = params.item_id.clone().filter(|id| {
+            doc.work_item(id).is_some_and(|item| {
+                !item.removed
+                    && item.orchestrator_id.as_deref() == Some(current.orchestrator_id.as_str())
+            })
+        });
+        let item_id = named.or_else(|| {
+            current.item_id.clone().filter(|id| {
+                doc.work_item(id).is_some_and(|item| {
+                    !item.removed
+                        && item.orchestrator_id.as_deref() == Some(current.orchestrator_id.as_str())
+                })
+            })
+        });
+        let now = Utc::now();
+        let report = Report {
+            id: uuid::Uuid::new_v4().simple().to_string(),
+            orchestrator_id: current.orchestrator_id.clone(),
+            from_chat: caller_chat.to_owned(),
+            item_id,
+            state: params.state,
+            summary,
+            detail: params.detail,
+            links: params.links,
+            progress: params.progress.filter(|p| p.is_finite()).map(|p| p.clamp(0.0, 1.0)),
+            at: now,
+            result: params.result,
+        };
+        current.last_report = Some(ReportHead {
             id: report.id.clone(),
             state: report.state,
             summary: report.summary.clone(),
             at: report.at,
-        },
-    );
-    if let Some(item_id) = report.item_id.as_deref() {
-        let links = report.links.clone();
-        let progress = report.progress;
-        let chat = caller_chat.to_owned();
-        orchestration.workspace().write_orchestration(|doc| {
-            let Some(mut item) = doc.work_item(item_id).filter(|i| !i.removed) else {
-                return;
-            };
-            if let Some(progress) = progress {
+        });
+        doc.upsert_crew_member(&current);
+        if let Some(item_id) = report.item_id.as_deref()
+            && let Some(mut item) = doc.work_item(item_id).filter(|i| !i.removed)
+        {
+            if let Some(progress) = report.progress {
                 item.progress = Some(progress);
             }
-            super::merge_links(&mut item.links, links);
-            let joins = !item.threads.contains(&chat);
+            super::merge_links(&mut item.links, report.links.clone());
+            let joins = !item.threads.iter().any(|t| t == caller_chat);
             if joins {
-                item.threads.push(chat.clone());
-                item.threads_at = Some(Utc::now());
+                item.threads.push(caller_chat.to_owned());
+                item.threads_at = Some(now);
             }
-            item.updated_at = Utc::now();
+            item.updated_at = now;
             doc.upsert_work_item(&item);
             // On it by its own report: the card's guest, whose word isn't
             // the card's.
             if joins {
-                super::board::joined_by_report(doc, item_id, &chat, Utc::now());
+                super::board::joined_by_report(doc, item_id, caller_chat, now);
             }
-        });
+        }
+        Ok(report)
+    })
+}
+
+/// File `params` as `caller_chat`'s report bound to `expected`'s membership
+/// (`orchestrator_id` and `joined_at`). Replies `{id}` (the report's).
+pub(crate) async fn file_report_for(
+    ctx: &EngineRpc,
+    caller_chat: &str,
+    expected: &zeron_proto::orchestration::CrewMember,
+    params: ReportParams,
+) -> Result<Value, RpcError> {
+    let orchestration = ctx.orchestration();
+    let summary = super::excerpt(&params.summary, MAX_SUMMARY_CHARS);
+    if summary.is_empty() {
+        return Err(RpcError::BadParams("A report needs a summary".into()));
     }
+    let report = commit_report(
+        orchestration,
+        caller_chat,
+        &expected.orchestrator_id,
+        expected.joined_at,
+        summary,
+        params,
+    )?;
     // A report is a step of the thread's own work (its host is this engine:
     // its agent's Zeron server dials it).
     orchestration

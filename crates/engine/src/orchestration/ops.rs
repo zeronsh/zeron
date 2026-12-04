@@ -239,7 +239,7 @@ impl EngineRpc {
                 role,
                 item_id,
             } => {
-                self.add_to_crew(&orchestrator_id, &chat_id, &role, item_id)?;
+                self.add_to_crew_as(who, &orchestrator_id, &chat_id, &role, item_id)?;
                 Ok(json!({ "id": chat_id }))
             }
             OrchestrateOp::UpdateSettings { crew_auto_archive, crew_idle_hours } => {
@@ -350,7 +350,12 @@ impl EngineRpc {
                     }
                 };
                 let threads_given = item.threads.is_some();
-                let id = orch.patch_item(item).map_err(RpcError::Failed)?;
+                let id = orch
+                    .workspace()
+                    .write_orchestration(|doc| -> Result<String, RpcError> {
+                        authorize_upsert_in_doc(doc, who, &item)?;
+                        super::apply_item_patch(doc, item).map_err(RpcError::Failed)
+                    })?;
                 // A thread taken off the card is its guest no longer: put
                 // back by its orchestrator or the person, it is the card's own.
                 if !created && threads_given && self.board_card(&id).is_some_and(|row| !row.guests.is_empty()) {
@@ -473,12 +478,25 @@ impl EngineRpc {
                 progress,
                 result,
             } => {
-                let Some(chat) = who.chat() else {
+                let Who::Agent {
+                    chat,
+                    role: ChatRole::Crew { orchestrator_id, .. },
+                } = who
+                else {
                     return Err(failed("Only a crew thread reports"));
                 };
-                super::report::file_report(
+                let Some(member) = orch
+                    .crew_of(chat)
+                    .filter(|m| m.orchestrator_id == *orchestrator_id)
+                else {
+                    return Err(failed(
+                        "Your crew membership changed while filing this report; please retry",
+                    ));
+                };
+                super::report::file_report_for(
                     self,
                     chat,
+                    &member,
                     super::report::ReportParams {
                         state,
                         summary,
@@ -782,9 +800,24 @@ impl EngineRpc {
 
     /// Put `chat_id` in `orchestrator_id`'s crew (moving it from another),
     /// its chat row under the orchestrator's as kind crew, onto `item_id`'s
-    /// threads when given.
+    /// threads when given. Engine/person path (may transfer across crews).
     pub(crate) fn add_to_crew(
         &self,
+        orchestrator_id: &str,
+        chat_id: &str,
+        role: &str,
+        item_id: Option<String>,
+    ) -> Result<(), RpcError> {
+        self.add_to_crew_as(&Who::Person, orchestrator_id, chat_id, role, item_id)
+    }
+
+    /// Like [`Self::add_to_crew`], enforcing `who`'s authority inside the same
+    /// registry write transaction that commits the crew row and chat parent so
+    /// a previously authorized agent request can never reverse a person's
+    /// transfer.
+    pub(crate) fn add_to_crew_as(
+        &self,
+        who: &Who,
         orchestrator_id: &str,
         chat_id: &str,
         role: &str,
@@ -799,9 +832,10 @@ impl EngineRpc {
         {
             return Err(failed("Zeron's own chats aren't in a crew"));
         }
-        // Validate role, parent, and board item AND commit both the crew row
-        // and the chat parent inside one registry transaction so concurrent
-        // transfers can never leave crew membership and chat parent out of sync,
+        // Validate caller authority, role, parent, and board item AND commit
+        // both the crew row and the chat parent inside one registry transaction
+        // so concurrent transfers can never leave crew membership and chat
+        // parent out of sync or let a former orchestrator reclaim a moved chat,
         // and so the comm visibility cutoff is stamped atomically at commit.
         let title = orch.workspace().write_orchestration(|doc| -> Result<Option<String>, RpcError> {
             let orchestrator = doc
@@ -817,18 +851,49 @@ impl EngineRpc {
                 .chat(chat_id)
                 .map_err(|e| failed(e.to_string()))?
                 .ok_or_else(|| failed(format!("No chat {chat_id}")))?;
-            if let Some(parent) = chat.parent_chat_id.as_deref()
-                && parent != orchestrator_id
-                && chat.child_kind != Some(ChildKind::Crew)
-            {
-                return Err(failed("A chat delegated by another chat can't join a crew"));
-            }
-            if let Some(item) = item_id.as_deref()
-                && doc.work_item(item).filter(|i| !i.removed).is_none()
-            {
-                return Err(failed(format!("No board item {item}")));
-            }
             let previous = doc.crew_member(chat_id);
+            match who {
+                Who::Agent { chat: caller, .. } => {
+                    let caller_ok = caller == orchestrator_id
+                        && doc
+                            .orchestrator(caller)
+                            .is_some_and(|o| o.kind == OrchestratorKind::Standard);
+                    if !caller_ok {
+                        return Err(failed("Only an orchestrator adds threads, to its own crew"));
+                    }
+                    if chat.parent_chat_id.as_deref() != Some(orchestrator_id) {
+                        return Err(failed(
+                            "An orchestrator's crew is threads it started: the person adds others",
+                        ));
+                    }
+                    if previous
+                        .as_ref()
+                        .is_some_and(|m| !m.released && m.orchestrator_id != orchestrator_id)
+                    {
+                        return Err(failed("That thread is in another orchestrator's crew"));
+                    }
+                    if let Some(item) = item_id.as_deref()
+                        && !doc.work_item(item).is_some_and(|i| {
+                            !i.removed && i.orchestrator_id.as_deref() == Some(orchestrator_id)
+                        })
+                    {
+                        return Err(failed("That board item isn't yours"));
+                    }
+                }
+                Who::Person => {
+                    if let Some(parent) = chat.parent_chat_id.as_deref()
+                        && parent != orchestrator_id
+                        && chat.child_kind != Some(ChildKind::Crew)
+                    {
+                        return Err(failed("A chat delegated by another chat can't join a crew"));
+                    }
+                    if let Some(item) = item_id.as_deref()
+                        && doc.work_item(item).filter(|i| !i.removed).is_none()
+                    {
+                        return Err(failed(format!("No board item {item}")));
+                    }
+                }
+            }
             let same_crew = previous
                 .as_ref()
                 .is_some_and(|m| !m.released && m.orchestrator_id == orchestrator_id);
@@ -1215,6 +1280,61 @@ fn item_is_of(rpc: &EngineRpc, item: Option<&str>, orchestrator: &str) -> bool {
             .item(item)
             .is_some_and(|i| i.orchestrator_id.as_deref() == Some(orchestrator))
     })
+}
+
+/// Authorize a board item create/update/claim inside the registry write lock
+/// so concurrent claims of a loose card or thread transfers can never bypass
+/// ownership checks.
+fn authorize_upsert_in_doc(
+    doc: &zeron_doc::RegistryDoc,
+    who: &Who,
+    item: &WorkItemPatch,
+) -> Result<(), RpcError> {
+    let Who::Agent { chat, .. } = who else {
+        return Ok(());
+    };
+    let refuse = || Err(failed("An orchestrator keeps only its own board"));
+    let Some(orch) = doc.orchestrator(chat) else {
+        return refuse();
+    };
+    match orch.kind {
+        OrchestratorKind::BrainDump => Ok(()),
+        OrchestratorKind::Standard => {
+            let id = orch.id.as_str();
+            let mine = Some(id);
+            let claims = item.orchestrator_id.as_ref().map(|o| o.as_deref() == mine);
+            let current = match item.id.as_deref().filter(|id| !id.trim().is_empty()) {
+                Some(item_id) => match doc.work_item(item_id).filter(|i| !i.removed) {
+                    Some(current) => Some(current),
+                    None => return Err(failed(format!("No board item {item_id}"))),
+                },
+                None => None,
+            };
+            let allowed = match &current {
+                Some(current) if current.orchestrator_id.as_deref() == mine => claims != Some(false),
+                Some(current) if current.orchestrator_id.is_none() => claims == Some(true),
+                Some(_) => false,
+                None => claims != Some(false),
+            };
+            if !allowed {
+                return refuse();
+            }
+            if let Some(threads) = &item.threads {
+                let known = current.as_ref().map(|c| c.threads.as_slice()).unwrap_or(&[]);
+                let all_crew = threads.iter().all(|t| {
+                    known.iter().any(|k| k == t)
+                        || doc
+                            .crew_member(t)
+                            .is_some_and(|m| !m.released && m.orchestrator_id == id)
+                });
+                if !all_crew {
+                    return Err(failed("An item's threads are its orchestrator's crew"));
+                }
+            }
+            Ok(())
+        }
+        OrchestratorKind::Other => refuse(),
+    }
 }
 
 /// An orchestrator keeps its own board: its items, and loose ones it

@@ -413,15 +413,6 @@ impl EngineRpc {
             .collect();
         firing.sort();
         let mut resumed = Vec::new();
-        // Re-read orchestration state after any `.await` above so pauses made
-        // during another chat's account switch are respected before dispatch.
-        let dispatch_state = orch.map(|o| o.state()).unwrap_or_default();
-        let is_paused_now = |chat: &str| {
-            dispatch_state
-                .items
-                .iter()
-                .any(|i| !i.removed && i.paused() && i.threads.iter().any(|t| t == chat))
-        };
         // A chat a restart resume just sent its "[Resumed]" (its cut-off turn,
         // its wait, its subagents, a cut-off send) is left a moment: that
         // turn clears its limit as it starts, and one message is enough.
@@ -463,16 +454,11 @@ impl EngineRpc {
                 );
                 continue;
             }
-            // Recheck guards that may have changed during the stagger window
-            // (a card paused, the chat archived, or a turn started since
-            // `fire_at` was scheduled).
-            if is_paused_now(&chat) {
-                if let Some(entry) = book.chats.get_mut(&chat) {
-                    entry.fire_at = None;
-                    entry.hold_until = Some(now + TimeDelta::seconds(PAUSED_RECHECK_SECS));
-                }
-                continue;
-            }
+            // Serialize check + delivery + mark with competing turn admission
+            // on this chat, and atomically verify the live row is still idle,
+            // waiting on the exact limit generation (`since`), not archived,
+            // and neither paused nor queue-held at admission time.
+            let _admission = self.doc_host_ref().lock_command_admission(&chat).await.ok();
             let role = orch.map_or(ChatRole::Plain, |o| o.role_of(&chat));
             let gone = self.workspace_host().chat(&chat).ok().flatten().is_none_or(|c| c.archived);
             if gone || matches!(role, ChatRole::BrainDump { .. }) {
@@ -482,10 +468,6 @@ impl EngineRpc {
                 self.drop_limit(&chat, limit.since);
                 continue;
             }
-            // Serialize check + delivery + mark with competing turn admission
-            // on this chat, and atomically verify the live row is still idle
-            // and waiting on the exact limit generation (`since`).
-            let _admission = self.doc_host_ref().lock_command_admission(&chat).await.ok();
             let since = limit.since;
             match self.sessions_ref().check_limit_waiting(&chat, since) {
                 crate::sessions::LimitDispatchCheck::StillWaiting => {}
@@ -504,8 +486,44 @@ impl EngineRpc {
                 chat_id: Some(chat.clone()),
                 ..zeron_doc::Injected::of(zeron_doc::injected::LIMIT_RESET)
             };
-            match crate::orchestration::ops::deliver(self, &chat, RESUMED_AFTER_LIMIT, None, crate::orchestration::ops::When::Next, Some(injected)) {
-                Ok(_) => {
+            let is_card_paused_live = || {
+                orch.is_some_and(|o| {
+                    o.state()
+                        .items
+                        .iter()
+                        .any(|i| !i.removed && i.paused() && i.threads.iter().any(|t| t == &chat))
+                })
+            };
+            // Check live card pause state and queue hold inside `queue_gate`
+            // (serialized against `hold_queue`) right when admitting delivery.
+            let admitted = self.doc_host_ref().with_unheld_queue(
+                &chat,
+                || {
+                    !is_card_paused_live()
+                        && self.sessions_ref().check_limit_waiting(&chat, since)
+                            == crate::sessions::LimitDispatchCheck::StillWaiting
+                },
+                || {
+                    crate::orchestration::ops::deliver(
+                        self,
+                        &chat,
+                        RESUMED_AFTER_LIMIT,
+                        None,
+                        crate::orchestration::ops::When::Next,
+                        Some(injected),
+                    )
+                },
+            );
+            match admitted {
+                Ok(None) => {
+                    // Card paused, queue held, or limit superseded at admission:
+                    // leave the limit pending without stamping `resumed_at`.
+                    if let Some(entry) = book.chats.get_mut(&chat) {
+                        entry.fire_at = None;
+                        entry.hold_until = Some(now + TimeDelta::seconds(PAUSED_RECHECK_SECS));
+                    }
+                }
+                Ok(Some(Ok(_))) => {
                     if let Some(entry) = book.chats.get_mut(&chat) {
                         entry.resumed_at = Some(now);
                     }
@@ -514,6 +532,13 @@ impl EngineRpc {
                     self.sessions_ref().mark_limit_resumed(&chat, since, now);
                     tracing::info!(chat = %chat, "usage limit reset: resumed");
                     resumed.push(chat);
+                }
+                Ok(Some(Err(error))) => {
+                    tracing::warn!(%error, chat = %chat, "usage limit reset: the resume wasn't sent");
+                    if let Some(entry) = book.chats.get_mut(&chat) {
+                        entry.fire_at = None;
+                        entry.hold_until = Some(now + TimeDelta::seconds(RECHECK_SECS));
+                    }
                 }
                 Err(error) => {
                     tracing::warn!(%error, chat = %chat, "usage limit reset: the resume wasn't sent");

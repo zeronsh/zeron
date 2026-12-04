@@ -1379,6 +1379,23 @@ impl WorkspaceHost {
         Ok(self.mutate(|doc| doc.set_chat_config(chat_id, config))?)
     }
 
+    /// Atomically replace `chat_id`'s config with `replacement` only if the
+    /// current stored config in the registry still equals `expected`.
+    pub fn set_chat_config_if(
+        &self,
+        chat_id: &str,
+        expected: &ChatConfig,
+        replacement: &ChatConfig,
+    ) -> Result<bool, EngineError> {
+        Ok(self.mutate(|doc| -> Result<bool, zeron_doc::DocError> {
+            let current = doc.chat(chat_id)?.and_then(|c| c.config);
+            if current.as_ref() != Some(expected) {
+                return Ok(false);
+            }
+            doc.set_chat_config(chat_id, replacement)
+        })?)
+    }
+
     pub fn delete_chat(&self, chat_id: &str) -> Result<bool, EngineError> {
         Ok(self.mutate(|doc| doc.delete_chat(chat_id))?)
     }

@@ -497,3 +497,52 @@ async fn a_stale_scheduled_resume_does_not_fire_or_mark_a_newer_limit_generation
     );
     core.shutdown().await;
 }
+
+#[tokio::test]
+async fn held_queue_at_admission_defers_limit_resume_without_stamping() {
+    let temp = tempfile::tempdir().unwrap();
+    let core = core_at(temp.path()).await;
+    let rpc = core.rpc_service();
+    call(
+        &core,
+        Caller::Local,
+        methods::MUTATE,
+        json!({"op":"createChat", "chatId":"held-chat", "deviceId":core.device_id, "config":{"harness":"codex","sandbox":"workspace-write"}}),
+    )
+    .await;
+    let t = Utc::now();
+    let since = t - TimeDelta::hours(1);
+    let until = t - TimeDelta::minutes(1);
+    limited(&core, "held-chat", limit(since, Some(until)));
+
+    // Hold the chat's queue (as a concurrent card pause does) right before
+    // limit resume admission runs.
+    assert!(core.doc_host.hold_queue("held-chat"));
+    let mut book = LimitBook::default();
+    book.chats.insert(
+        "held-chat".into(),
+        Entry {
+            since: Some(since),
+            completed: true,
+            fire_at: Some(until),
+            ..Entry::default()
+        },
+    );
+    assert!(
+        rpc.limits_pass(&mut book, t).await.is_empty(),
+        "held queue must defer limit resume instead of enqueueing into a held queue"
+    );
+    assert_eq!(resumes_sent(&core, "held-chat"), 0);
+    assert_eq!(book.chats["held-chat"].resumed_at, None);
+    assert!(
+        core.sessions
+            .limit_marks()
+            .into_iter()
+            .find(|m| m.chat_id == "held-chat")
+            .unwrap()
+            .resumed_at
+            .is_none(),
+        "journal mark must stay unstamped while deferred"
+    );
+    core.shutdown().await;
+}

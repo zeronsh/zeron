@@ -221,7 +221,7 @@ impl EngineRpc {
         if !unpaused.is_empty() {
             tracing::warn!(cards = ?unpaused, "board: cards the engine had paused (not the person) un-paused");
         }
-        let resumed = self.restart_resume_pass();
+        let resumed = self.restart_resume_pass().await;
         let moved = self.board_pass(true, Utc::now());
         (resumed, moved)
     }

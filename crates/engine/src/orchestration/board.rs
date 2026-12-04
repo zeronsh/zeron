@@ -1858,7 +1858,7 @@ pub(crate) fn start(orchestration: Orchestration) {
                 // (A send the stop cut off is found when its chat's commands
                 // are next drained: its chat is resumed then.)
                 if sweep {
-                    rpc.resume_cut_off_sends();
+                    rpc.resume_cut_off_sends().await;
                     rpc.hold_paused_queues();
                 }
                 let moved = rpc.board_pass(sweep, Utc::now());

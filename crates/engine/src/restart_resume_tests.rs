@@ -296,9 +296,9 @@ mod engine {
             before.iter().filter(|s| s.chat_id == "chat-wait-stop").all(|s| s.waiting.is_none()),
             "its row no longer says it waited: the journal's mark does"
         );
-        assert_eq!(rpc.resume_after_restart(before), ["chat-wait-stop"]);
+        assert_eq!(rpc.resume_after_restart(before).await, ["chat-wait-stop"]);
         // Once: the mark is taken.
-        assert!(rpc.resume_after_restart(core.resumes.take_before_stop()).is_empty());
+        assert!(rpc.resume_after_restart(core.resumes.take_before_stop()).await.is_empty());
         let handle = core.doc_host.open("chat-wait-stop").unwrap();
         let mut said: Vec<String> = handle
             .doc()
@@ -361,8 +361,8 @@ mod engine {
             before.iter().filter(|s| s.chat_id == "chat-sub-stop").all(|s| s.running_subagents == 0),
             "its row no longer counts the subagent: the journal's mark does"
         );
-        assert_eq!(rpc.resume_after_restart(before), ["chat-sub-stop"]);
-        assert!(rpc.resume_after_restart(core.resumes.take_before_stop()).is_empty(), "once");
+        assert_eq!(rpc.resume_after_restart(before).await, ["chat-sub-stop"]);
+        assert!(rpc.resume_after_restart(core.resumes.take_before_stop()).await.is_empty(), "once");
         let handle = core.doc_host.open("chat-sub-stop").unwrap();
         let mut said: Vec<String> = handle
             .doc()
@@ -378,6 +378,73 @@ mod engine {
         let resumed: Vec<&String> = said.iter().filter(|p| p.contains("[Resumed] The engine restarted; your subagents")).collect();
         assert_eq!(resumed.len(), 1, "{said:?}");
         assert!(resumed[0].contains("chat-sub-stop--sub--toolu_sub1"), "{}", resumed[0]);
+        core.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn resume_after_restart_skips_chat_with_pending_user_prompt() {
+        use zeron_rpc::{Caller, RpcService, methods, with_caller};
+        let rig = wake_rig("chat-user-restarted", false).await;
+        let device = rig.core.workspace.device_id().to_owned();
+        with_caller(
+            Caller::Local,
+            rig.core.rpc_service().handle(
+                methods::MUTATE,
+                serde_json::json!({"op":"createChat","chatId":rig.chat,"deviceId":device,
+                    "config":{"harness":"mock","sandbox":"workspace-write"}}),
+            ),
+        )
+        .await
+        .unwrap();
+        rig.feed
+            .send(AgentEvent::ToolCall {
+                id: "toolu_sub_restarted".into(),
+                call: zeron_proto::ToolCall::Unknown { name: "Agent".into(), input: None },
+            })
+            .unwrap();
+        rig.feed
+            .send(AgentEvent::Subagent {
+                parent_tool_use_id: "toolu_sub_restarted".into(),
+                event: Box::new(AgentEvent::TextDelta { text: "working".into() }),
+            })
+            .unwrap();
+        rig.feed.send(done(DoneStatus::Completed)).unwrap();
+        let _ = settled(&rig).await;
+        rig.core.shutdown().await;
+        let dir = rig._dir.path().to_path_buf();
+        drop(rig.core);
+
+        let core = crate::EngineCore::assemble(&dir, Arc::new(HarnessRegistry::new()), HarnessId::Mock, None).unwrap();
+        let rpc = core.rpc_service();
+        let before = core.resumes.take_before_stop();
+
+        // Simulate the user submitting a fresh prompt before restart resume delivers.
+        let handle = core.doc_host.open("chat-user-restarted").unwrap();
+        handle
+            .doc()
+            .insert_queued(
+                0,
+                &zeron_doc::QueuedMessage {
+                    id: "user-prompt-1".into(),
+                    text: "manual restart prompt".into(),
+                    attachments: Vec::new(),
+                    hold_for_turn_end: false,
+                    issued_by: core.device_id.clone(),
+                    issued_at: chrono::Utc::now().timestamp_millis(),
+                    edited_at: None,
+                    delivery_gate: None,
+                    injected: None,
+                    config: None,
+                },
+            )
+            .unwrap();
+
+        assert!(
+            rpc.resume_after_restart(before).await.is_empty(),
+            "a chat with a pending user prompt must not receive a duplicate restart continuation"
+        );
+        let queued: Vec<String> = handle.doc().read_queue().unwrap().into_iter().map(|q| q.text).collect();
+        assert_eq!(queued, vec!["manual restart prompt"]);
         core.shutdown().await;
     }
 

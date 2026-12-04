@@ -191,8 +191,16 @@ struct Inner {
     switch: OrchestrationSwitch,
     /// The switch is being followed (from the first RPC service on).
     following: std::sync::atomic::AtomicBool,
+    /// Set once [`Orchestration::shutdown`] begins; blocks new runs.
+    shutdown: std::sync::atomic::AtomicBool,
+    /// Cancels the switch follower task spawned by [`Orchestration::attach_rpc`].
+    follower_cancel: tokio_util::sync::CancellationToken,
+    /// Switch follower task handle, joined during [`Orchestration::shutdown`].
+    follower: Mutex<Option<tokio::task::JoinHandle<()>>>,
     /// The loops' run while on: cancelled as a whole when it goes off.
     run: Mutex<Option<tokio_util::sync::CancellationToken>>,
+    /// Join handles of tasks spawned by the active run, joined on shutdown.
+    run_handles: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     /// Monotonic generation serialized with `state_tx` writes so a retired
     /// coalescer can never overwrite the replacement run's snapshot, and
     /// detached disable cleanup can tell when a newer transition superseded it.
@@ -263,7 +271,11 @@ impl Orchestration {
                 rpc: Mutex::new(Weak::new()),
                 switch,
                 following: std::sync::atomic::AtomicBool::new(false),
+                shutdown: std::sync::atomic::AtomicBool::new(false),
+                follower_cancel: tokio_util::sync::CancellationToken::new(),
+                follower: Mutex::new(None),
                 run: Mutex::new(None),
+                run_handles: Mutex::new(Vec::new()),
                 publish_gen: Arc::new(Mutex::new(0)),
                 tasks: Arc::default(),
                 started_up: std::sync::atomic::AtomicBool::new(false),
@@ -295,7 +307,14 @@ impl Orchestration {
     where
         F: std::future::Future<Output = ()> + Send + 'static,
     {
-        let Some(token) = lock(&self.inner.run).clone() else { return false };
+        let token = {
+            let run = lock(&self.inner.run);
+            if self.inner.shutdown.load(std::sync::atomic::Ordering::Acquire) {
+                return false;
+            }
+            let Some(token) = run.clone() else { return false };
+            token
+        };
         struct Alive(Arc<std::sync::atomic::AtomicUsize>);
         impl Drop for Alive {
             fn drop(&mut self) {
@@ -304,14 +323,40 @@ impl Orchestration {
         }
         self.inner.tasks.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         let alive = Alive(self.inner.tasks.clone());
-        tokio::spawn(async move {
+        let handle = tokio::spawn(async move {
             let _alive = alive;
             tokio::select! {
                 _ = token.cancelled() => {}
                 _ = task => {}
             }
         });
+        let mut handles = lock(&self.inner.run_handles);
+        handles.retain(|h| !h.is_finished());
+        handles.push(handle);
         true
+    }
+
+    /// Stop the switch follower, cancel the active run without releasing paused
+    /// queues, and wait for every orchestration task to finish before the
+    /// engine tears down sessions and workspace storage.
+    pub(crate) async fn shutdown(&self) {
+        self.inner.shutdown.store(true, std::sync::atomic::Ordering::Release);
+        self.inner.follower_cancel.cancel();
+        let follower = lock(&self.inner.follower).take();
+        if let Some(handle) = follower {
+            let _ = handle.await;
+        }
+        self.stop_run(false, None);
+        loop {
+            let handles = std::mem::take(&mut *lock(&self.inner.run_handles));
+            if handles.is_empty() {
+                break;
+            }
+            for handle in handles {
+                let _ = handle.await;
+            }
+        }
+        *lock(&self.inner.rpc) = Weak::new();
     }
 
     /// `stream` until Orchestrators goes off (a window watching it then
@@ -349,7 +394,7 @@ impl Orchestration {
     fn start_run(&self) {
         {
             let mut run = lock(&self.inner.run);
-            if run.is_some() {
+            if self.inner.shutdown.load(std::sync::atomic::Ordering::Acquire) || run.is_some() {
                 return;
             }
             *run = Some(tokio_util::sync::CancellationToken::new());
@@ -366,11 +411,13 @@ impl Orchestration {
             self.inner.state_tx.send_replace(self.inner.workspace.orchestration_state());
             (rows, my_gen)
         };
+        let ws = self.inner.workspace.clone();
         self.spawn(coalesce(
             rows,
             self.inner.state_tx.clone(),
             self.inner.publish_gen.clone(),
             my_gen,
+            move || ws.orchestration_state(),
         ));
         wake::start(self.clone());
         watchers::start(self.clone());
@@ -600,11 +647,15 @@ impl Orchestration {
     /// auto-archive and route answers; progress; the queue; the board and
     /// its stall wakes; stats), off cancels them.
     pub(crate) fn attach_rpc(&self, rpc: &Arc<crate::rpc::EngineRpc>) {
+        if self.inner.shutdown.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
         *lock(&self.inner.rpc) = Arc::downgrade(rpc);
         if self.inner.following.swap(true, std::sync::atomic::Ordering::AcqRel) {
             return;
         }
         let orch = Arc::downgrade(&self.inner);
+        let cancel = self.inner.follower_cancel.clone();
         if let Some(mut state) = self.inner.switch.watch_state() {
             let (initial_on, mut last_epoch) = *state.borrow_and_update();
             // (Settled now, so an engine starting with it on is running when
@@ -614,10 +665,21 @@ impl Orchestration {
             } else {
                 self.set_capabilities(false);
             }
-            tokio::spawn(async move {
-                while state.changed().await.is_ok() {
+            let handle = tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = cancel.cancelled() => break,
+                        res = state.changed() => {
+                            if res.is_err() {
+                                break;
+                            }
+                        }
+                    }
                     let Some(inner) = orch.upgrade() else { break };
                     let orch = Orchestration { inner };
+                    if orch.inner.shutdown.load(std::sync::atomic::Ordering::Acquire) {
+                        break;
+                    }
                     let (on, epoch) = *state.borrow_and_update();
                     if on {
                         if epoch != last_epoch {
@@ -633,6 +695,7 @@ impl Orchestration {
                     }
                 }
             });
+            *lock(&self.inner.follower) = Some(handle);
             return;
         }
         let mut on = self.inner.switch.watch();
@@ -643,10 +706,21 @@ impl Orchestration {
         } else {
             self.set_capabilities(false);
         }
-        tokio::spawn(async move {
-            while on.changed().await.is_ok() {
+        let handle = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    res = on.changed() => {
+                        if res.is_err() {
+                            break;
+                        }
+                    }
+                }
                 let Some(inner) = orch.upgrade() else { break };
                 let orch = Orchestration { inner };
+                if orch.inner.shutdown.load(std::sync::atomic::Ordering::Acquire) {
+                    break;
+                }
                 if *on.borrow_and_update() {
                     orch.start_run();
                 } else {
@@ -654,6 +728,7 @@ impl Orchestration {
                 }
             }
         });
+        *lock(&self.inner.follower) = Some(handle);
     }
 
     pub(crate) fn rpc(&self) -> Option<Arc<crate::rpc::EngineRpc>> {
@@ -661,19 +736,21 @@ impl Orchestration {
     }
 }
 
-/// The coalescer: `rows` into `tx`, at most every [`PUBLISH_EVERY`].
-/// Reconciles the current `rows` value on first poll before awaiting changes so
-/// a write made after subscribing and before first poll is never discarded, and
-/// checks `publish_gen` under lock before writing so a retired coalescer can
-/// never overwrite a newer run's seeded snapshot.
+/// The coalescer: `rows` notifications into `tx`, at most every [`PUBLISH_EVERY`].
+/// Uses `rows` only as a change trigger and reads `read_authoritative()` before
+/// publishing so a lagged workspace watch value can never overwrite a fresher
+/// seed or prior publication; also checks `publish_gen` under lock so a retired
+/// coalescer can never overwrite a newer run's seeded snapshot.
 async fn coalesce(
     mut rows: watch::Receiver<OrchestrationState>,
     tx: watch::Sender<OrchestrationState>,
     publish_gen: Arc<Mutex<u64>>,
     my_gen: u64,
+    read_authoritative: impl Fn() -> OrchestrationState + Send + 'static,
 ) {
     loop {
-        let next = rows.borrow_and_update().clone();
+        let _ = rows.borrow_and_update();
+        let next = read_authoritative();
         let published = {
             let current_gen = lock(&publish_gen);
             if *current_gen != my_gen {
@@ -1014,7 +1091,10 @@ mod frames_stream_tests {
 
         // Commit a write AFTER subscribing to `rows_rx` and BEFORE `coalesce` is polled.
         rows_tx.send_replace(updated.clone());
-        let task = tokio::spawn(super::coalesce(rows_rx, state_tx, publish_gen, 1));
+        let rows_reader = rows_rx.clone();
+        let task = tokio::spawn(super::coalesce(rows_rx, state_tx, publish_gen, 1, move || {
+            rows_reader.borrow().clone()
+        }));
 
         tokio::time::timeout(Duration::from_secs(2), sub.changed())
             .await
@@ -1035,6 +1115,7 @@ mod frames_stream_tests {
         // Hold `publish_gen` while the old gen-1 coalescer clones `stale_a` on
         // another worker thread and waits to publish; then advance the generation
         // and seed `fresh_b` as `start_run` does.
+        let stale_reader = stale_a.clone();
         let old_task = {
             let mut guard = publish_gen.lock().unwrap();
             let task = tokio::spawn(super::coalesce(
@@ -1042,6 +1123,7 @@ mod frames_stream_tests {
                 state_tx.clone(),
                 publish_gen.clone(),
                 1,
+                move || stale_reader.clone(),
             ));
             std::thread::sleep(Duration::from_millis(20));
             *guard = 2;
@@ -1057,6 +1139,74 @@ mod frames_stream_tests {
             *sub.borrow(),
             fresh_b,
             "retired coalescer must never overwrite the replacement run's seeded snapshot"
+        );
+    }
+
+    #[tokio::test]
+    async fn coalesce_never_overwrites_fresh_seed_with_stale_cached_watch_value() {
+        let stale_cached = state(&[("o1", "stale-cached")]);
+        let fresh_seed = state(&[("o1", "fresh-seed"), ("o2", "just-written")]);
+        let (_rows_tx, rows_rx) = watch::channel(stale_cached);
+        let (state_tx, mut sub) = watch::channel(fresh_seed.clone());
+        sub.mark_unchanged();
+        let publish_gen = std::sync::Arc::new(std::sync::Mutex::new(1u64));
+        let auth_state = fresh_seed.clone();
+
+        // `rows_rx` still holds `stale_cached`, while `state_tx` was seeded with
+        // `fresh_seed` and the authoritative reader returns `fresh_seed`.
+        let task = tokio::spawn(super::coalesce(
+            rows_rx,
+            state_tx,
+            publish_gen,
+            1,
+            move || auth_state.clone(),
+        ));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            *sub.borrow(),
+            fresh_seed,
+            "coalescer must never overwrite a fresh seed with a stale cached watch value"
+        );
+        assert!(
+            !sub.has_changed().unwrap(),
+            "no spurious stale frame should be emitted when authoritative state matches seed"
+        );
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn orchestration_shutdown_cancels_and_joins_all_tasks_and_releases_workspace() {
+        let temp = tempfile::tempdir().unwrap();
+        let core = crate::EngineCore::assemble_with_profile(
+            crate::EngineProfile::local(temp.path()).unwrap(),
+            std::sync::Arc::new(crate::registry::HarnessRegistry::new()),
+            zeron_proto::HarnessId::Codex,
+            None,
+        )
+        .unwrap();
+        core.set_orchestrators(true).await;
+        let rpc = core.rpc_service();
+        drop(rpc);
+        assert!(
+            core.orchestration.running_tasks() > 0,
+            "enabled orchestration should have active background tasks"
+        );
+        let probe = core.doc_host.retirement_probe();
+        let weak_orch = std::sync::Arc::downgrade(&core.orchestration.inner);
+        core.shutdown().await;
+        assert_eq!(
+            core.orchestration.running_tasks(),
+            0,
+            "shutdown must cancel and join every orchestration task"
+        );
+        drop(core);
+        assert!(
+            weak_orch.upgrade().is_none(),
+            "no background task may retain Orchestration after shutdown"
+        );
+        assert!(
+            probe(),
+            "DocHost/workspace must be fully released after shutdown on a surviving runtime"
         );
     }
 

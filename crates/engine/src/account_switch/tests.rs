@@ -378,3 +378,48 @@ async fn same_harness_then_cross_harness_fallback_restores_original_harness_and_
     assert_eq!(e.accounts.pinned_account(HarnessId::Codex, worker), None);
     assert!(e.accounts.limit_switch(worker).is_none());
 }
+
+#[tokio::test]
+async fn set_chat_config_if_preserves_newer_config_edits() {
+    let temp = tempfile::tempdir().unwrap();
+    let core = crate::EngineCore::assemble_with_profile(
+        crate::EngineProfile::local(temp.path()).unwrap(),
+        std::sync::Arc::new(HarnessRegistry::new()),
+        HarnessId::Codex,
+        None,
+    )
+    .unwrap();
+    let orig = zeron_proto::ChatConfig {
+        harness: HarnessId::ClaudeCode,
+        model: Some("claude-sonnet".into()),
+        reasoning: None,
+        model_options: Default::default(),
+        sandbox: zeron_proto::SandboxLevel::WorkspaceWrite,
+        access: Default::default(),
+        plan: false,
+    };
+    let fallback = zeron_proto::ChatConfig {
+        harness: HarnessId::Codex,
+        model: Some("gpt-5".into()),
+        ..orig.clone()
+    };
+    let user_edit = zeron_proto::ChatConfig {
+        harness: HarnessId::Codex,
+        model: Some("gpt-5-pro".into()),
+        ..orig.clone()
+    };
+    core.workspace
+        .create_chat("cfg-chat", None, Some(&core.device_id), Some(fallback.clone()), None)
+        .unwrap();
+    // Simulate a concurrent user edit syncing in before conditional restore runs.
+    core.workspace.set_chat_config("cfg-chat", &user_edit).unwrap();
+    assert!(
+        !core.workspace.set_chat_config_if("cfg-chat", &fallback, &orig).unwrap(),
+        "conditional restore must not overwrite a newer user config edit"
+    );
+    assert_eq!(core.workspace.chat_config("cfg-chat").as_ref(), Some(&user_edit));
+    // Matching expected config succeeds atomically.
+    assert!(core.workspace.set_chat_config_if("cfg-chat", &user_edit, &orig).unwrap());
+    assert_eq!(core.workspace.chat_config("cfg-chat").as_ref(), Some(&orig));
+    core.shutdown().await;
+}

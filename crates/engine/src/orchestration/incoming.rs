@@ -246,13 +246,13 @@ pub(crate) fn consume(orchestration: &Orchestration, receiver: &str, prompt: &st
             true
         }
         ChatRole::Orchestrator { id } => {
-            if orchestration.crew_of(&sender.chat_id).is_none_or(|m| m.orchestrator_id != id) {
+            let Some(member) = orchestration.crew_of(&sender.chat_id).filter(|m| m.orchestrator_id == id) else {
                 return false;
-            }
+            };
             let params = super::report::message_report(body);
             let sender = sender.chat_id.clone();
             tokio::spawn(async move {
-                if let Err(error) = super::report::file_report(&rpc, &sender, params).await {
+                if let Err(error) = super::report::file_report_for(&rpc, &sender, &member, params).await {
                     tracing::warn!(%error, "a crew thread's message wasn't filed as a report");
                 }
             });

@@ -580,6 +580,9 @@ pub struct ChatDocHandle {
     changes: watch::Receiver<u64>,
     drain_lock: tokio::sync::Mutex<()>,
     command_drain_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Short synchronous gate serializing `hold_queue`, `release_queue_if`,
+    /// and unheld-queue admission checks (never held across `.await`).
+    queue_gate: Mutex<()>,
     steered_rows: Mutex<Vec<String>>,
     held_sends: Mutex<HashMap<String, zeron_proto::RunRequest>>,
     injected_pending: Mutex<HashMap<String, zeron_doc::Injected>>,
@@ -1417,6 +1420,7 @@ impl DocHost {
             return false;
         }
         let Ok(handle) = self.open(chat_id) else { return false };
+        let _gate = lock(&handle.queue_gate);
         if !handle.queue_paused.swap(true, Ordering::AcqRel) {
             handle.publish_queue();
         }
@@ -1428,13 +1432,32 @@ impl DocHost {
             && self.open(chat_id).is_ok_and(|h| h.queue_paused.load(Ordering::Acquire))
     }
 
+    /// Run `f` while holding `chat_id`'s synchronous `queue_gate`, returning
+    /// `Ok(None)` if the queue is already held (`queue_paused`) or `allow()`
+    /// returns `false`. Serializes continuation admission against concurrent
+    /// `hold_queue` calls without holding locks across `.await`.
+    pub(crate) fn with_unheld_queue<R>(
+        &self,
+        chat_id: &str,
+        allow: impl FnOnce() -> bool,
+        f: impl FnOnce() -> R,
+    ) -> Result<Option<R>, EngineError> {
+        let handle = self.open(chat_id)?;
+        let _gate = lock(&handle.queue_gate);
+        if handle.queue_paused.load(Ordering::Acquire) || !allow() {
+            return Ok(None);
+        }
+        Ok(Some(f()))
+    }
+
     pub async fn release_queue(&self, chat_id: &str) -> Result<Option<usize>, EngineError> {
         self.release_queue_if(chat_id, || true).await
     }
 
-    /// Like [`Self::release_queue`], but evaluates `allow` under the chat's
-    /// drain lock right before unholding or dispatching the queued head. If
-    /// `allow` returns `false`, both `queue_paused` and the queue stay intact.
+    /// Like [`Self::release_queue`], but evaluates `allow`, dequeues the head,
+    /// and clears `queue_paused` atomically under `queue_gate` (the same
+    /// synchronous lock taken by [`Self::hold_queue`]) before releasing that
+    /// gate to await dispatch.
     pub async fn release_queue_if(
         &self,
         chat_id: &str,
@@ -1445,31 +1468,36 @@ impl DocHost {
         }
         let handle = self.open(chat_id)?;
         let _drain = handle.drain_lock.lock().await;
-        if !allow() {
-            return Ok(None);
-        }
-        let queue = handle.doc.read_queue()?;
-        let Some(head) = queue.first() else {
-            handle.queue_paused.store(false, Ordering::Release);
+        let (item, count, was_paused) = {
+            let _gate = lock(&handle.queue_gate);
+            if !allow() {
+                return Ok(None);
+            }
+            let queue = handle.doc.read_queue()?;
+            let Some(head) = queue.first() else {
+                handle.queue_paused.store(false, Ordering::Release);
+                handle.publish_queue();
+                return Ok(Some(0));
+            };
+            if head.delivery_gate.is_some() {
+                return Err(EngineError::Other(
+                    "queued message is blocked for editing or review".into(),
+                ));
+            }
+            let head_id = head.id.clone();
+            let count = queue.len();
+            let Some(item) = handle.doc.take_queued(&head_id)? else {
+                return Ok(Some(0));
+            };
+            let was_paused = handle.queue_paused.swap(false, Ordering::AcqRel);
             handle.publish_queue();
-            return Ok(Some(0));
+            (item, count, was_paused)
         };
-        if head.delivery_gate.is_some() {
-            return Err(EngineError::Other(
-                "queued message is blocked for editing or review".into(),
-            ));
-        }
-        let head_id = head.id.clone();
-        let count = queue.len();
-        let Some(item) = handle.doc.take_queued(&head_id)? else {
-            return Ok(Some(0));
-        };
-        let was_paused = handle.queue_paused.swap(false, Ordering::AcqRel);
-        handle.publish_queue();
         if let Err(err) = self
             .dispatch_queued(&handle, &item, QueueSend::Interrupt)
             .await
         {
+            let _gate = lock(&handle.queue_gate);
             if was_paused {
                 handle.queue_paused.store(true, Ordering::Release);
             }
@@ -1983,6 +2011,7 @@ impl DocHost {
             changes: changed_rx.clone(),
             drain_lock: tokio::sync::Mutex::new(()),
             command_drain_lock: Arc::new(tokio::sync::Mutex::new(())),
+            queue_gate: Mutex::new(()),
             steered_rows: Mutex::new(Vec::new()),
             held_sends: Mutex::new(HashMap::new()),
             injected_pending: Mutex::new(HashMap::new()),

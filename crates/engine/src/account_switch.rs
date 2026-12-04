@@ -184,10 +184,8 @@ impl EngineRpc {
             .sessions_ref()
             .install_limit_switch(chat_id, limit.since, switched.clone(), discovered_until)
         {
-            if let Some((from, set)) = &configs
-                && workspace.chat_config(chat_id).as_ref() == Some(set)
-            {
-                let _ = workspace.set_chat_config(chat_id, from);
+            if let Some((from, set)) = &configs {
+                let _ = workspace.set_chat_config_if(chat_id, set, from);
             }
             accounts.end_limit_switch(chat_id);
             return None;
@@ -264,14 +262,12 @@ impl EngineRpc {
             return false;
         }
         let Some(record) = accounts.end_limit_switch(chat_id) else { return false };
-        // Its settings, unless someone changed them since the switch.
-        if let (Some(from), Some(set)) = (&record.from_config, &record.config) {
-            let workspace = self.workspace_host();
-            if workspace.chat_config(chat_id).as_ref() == Some(set)
-                && let Err(error) = workspace.set_chat_config(chat_id, from)
-            {
-                tracing::warn!(chat = %chat_id, %error, "a switched chat's settings couldn't be put back");
-            }
+        // Its settings, unless someone changed them since the switch (checked
+        // and restored atomically under the registry lock).
+        if let (Some(from), Some(set)) = (&record.from_config, &record.config)
+            && let Err(error) = self.workspace_host().set_chat_config_if(chat_id, set, from)
+        {
+            tracing::warn!(chat = %chat_id, %error, "a switched chat's settings couldn't be put back");
         }
         true
     }

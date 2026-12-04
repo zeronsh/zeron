@@ -3252,9 +3252,9 @@ async fn a_crew_thread_at_work_when_the_engine_stopped_is_resumed_once() {
     let resumed_text = zeron_proto::orchestration::prompt_text::RESUMED_AFTER_RESTART;
     let before = core.resumes.take_before_stop();
     assert!(before.iter().any(|s| s.chat_id == "geese-t1"), "found as it was when it stopped");
-    assert_eq!(rpc.resume_after_restart(before), ["geese-t1"]);
+    assert_eq!(rpc.resume_after_restart(before).await, ["geese-t1"]);
     // Taken once: a second pass resumes nothing.
-    assert!(rpc.resume_after_restart(core.resumes.take_before_stop()).is_empty());
+    assert!(rpc.resume_after_restart(core.resumes.take_before_stop()).await.is_empty());
     // Sent once: run (or queued behind what its host runs).
     let mut said = sent(&core, "geese-t1");
     said.extend(core.doc_host.open("geese-t1").unwrap().doc().read_queue().unwrap().into_iter().map(|q| q.text));
@@ -3459,7 +3459,7 @@ async fn a_send_the_stop_cut_off_mid_execute_resumes_its_chat_once() {
     let (resumed, _) = rpc.start_up_pass().await;
     assert_eq!(resumed, ["cut-chat"]);
     // Once: a later pass resumes nothing.
-    assert!(rpc.resume_cut_off_sends().is_empty());
+    assert!(rpc.resume_cut_off_sends().await.is_empty());
     let mut said = sent(&core, "cut-chat");
     said.extend(handle.doc().read_queue().unwrap().into_iter().map(|q| q.text));
     let resumes: Vec<&String> = said.iter().filter(|p| p.contains("[Resumed] The engine restarted")).collect();

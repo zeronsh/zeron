@@ -197,31 +197,38 @@ impl Orchestration {
         let orchestration = self.clone();
         let mut rx = self.subscribe();
         rx.mark_unchanged();
-        let first = serde_json::to_value(scoped(&self.state(), chat.as_deref())).ok();
-        // A frame only when what it may see changed: a change it may not see
-        // sends nothing, so its timing tells nothing either.
-        let last = first.clone();
-        futures::stream::iter(first)
-            .chain(futures::stream::unfold(
-                (orchestration, rx, chat, last),
-                |(orchestration, mut rx, chat, mut last)| async move {
-                    loop {
-                        rx.changed().await.ok()?;
-                        // Use the coalesced watch only as a change notification;
-                        // authorize and project every frame from a fresh authoritative
-                        // snapshot so a delayed pre-transfer coalescer clone can never
-                        // leak former orchestrator data (such as crew_rules).
-                        let _ = rx.borrow_and_update();
+        // Defer the initial authoritative snapshot and projection until the
+        // first poll so a crew transfer committed before the stream is polled
+        // cannot leak former orchestrator rules or items on the first frame.
+        // A frame is emitted only when what the agent may see changed: a change
+        // it may not see sends nothing, so its timing tells nothing either.
+        futures::stream::unfold(
+            (orchestration, rx, chat, None::<serde_json::Value>),
+            |(orchestration, mut rx, chat, mut last)| async move {
+                loop {
+                    if last.is_none() {
+                        rx.mark_unchanged();
                         let current = orchestration.state();
                         let value = serde_json::to_value(scoped(&current, chat.as_deref())).ok()?;
-                        if last.as_ref() != Some(&value) {
-                            last = Some(value.clone());
-                            return Some((value, (orchestration, rx, chat, last)));
-                        }
+                        last = Some(value.clone());
+                        return Some((value, (orchestration, rx, chat, last)));
                     }
-                },
-            ))
-            .boxed()
+                    rx.changed().await.ok()?;
+                    // Use the coalesced watch only as a change notification;
+                    // authorize and project every frame from a fresh authoritative
+                    // snapshot so a delayed pre-transfer coalescer clone can never
+                    // leak former orchestrator data (such as crew_rules).
+                    let _ = rx.borrow_and_update();
+                    let current = orchestration.state();
+                    let value = serde_json::to_value(scoped(&current, chat.as_deref())).ok()?;
+                    if last.as_ref() != Some(&value) {
+                        last = Some(value.clone());
+                        return Some((value, (orchestration, rx, chat, last)));
+                    }
+                }
+            },
+        )
+        .boxed()
     }
 
     /// The comms stream, as the agent of `chat` may see it (frames that
@@ -862,6 +869,259 @@ mod tests {
         call(serde_json::json!({"op": "releaseFromCrew", "chatId": "crew-atomic"})).await;
         assert_eq!(core.orchestration.role_of("crew-atomic"), super::super::ChatRole::Plain);
         assert_eq!(core.workspace.chat("crew-atomic").unwrap().unwrap().parent_chat_id, None);
+
+        core.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn scoped_stream_defers_initial_frame_authorization_until_first_poll() {
+        use zeron_rpc::{Caller, RpcReply, RpcService, methods, with_caller};
+
+        let temp = tempfile::tempdir().unwrap();
+        let core = crate::EngineCore::assemble_with_profile(
+            crate::EngineProfile::local(temp.path()).unwrap(),
+            std::sync::Arc::new(crate::registry::HarnessRegistry::new()),
+            zeron_proto::HarnessId::Codex,
+            None,
+        )
+        .unwrap();
+        core.set_orchestrators(true).await;
+
+        let call = |params: serde_json::Value| {
+            let rpc = core.rpc_service();
+            async move {
+                match with_caller(Caller::Local, rpc.handle(methods::ORCHESTRATE, params)).await.unwrap() {
+                    RpcReply::Value(v) => v,
+                    RpcReply::Stream(_) => panic!("expected value"),
+                }
+            }
+        };
+        with_caller(
+            Caller::Local,
+            core.rpc_service().handle(
+                methods::MUTATE,
+                serde_json::json!({
+                    "op": "createChat",
+                    "chatId": "crew-unpolled",
+                    "deviceId": "dev-remote",
+                    "config": {"harness": "codex", "sandbox": "workspace-write"}
+                }),
+            ),
+        )
+        .await
+        .unwrap();
+
+        let orch_a = call(serde_json::json!({
+            "op": "createOrchestrator",
+            "name": "Alpha",
+            "goal": "g",
+            "crewRules": "ALPHA PRIVATE UNPOLLED RULES",
+            "deviceId": "dev-remote"
+        }))
+        .await["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let orch_b = call(serde_json::json!({
+            "op": "createOrchestrator",
+            "name": "Beta",
+            "goal": "g",
+            "crewRules": "BETA CURRENT RULES",
+            "deviceId": "dev-remote"
+        }))
+        .await["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        call(serde_json::json!({"op": "addToCrew", "orchestratorId": orch_a, "chatId": "crew-unpolled"})).await;
+
+        // Open stream while assigned to Alpha, but DO NOT poll it yet.
+        let mut stream = core.orchestration.scoped_stream(Some("crew-unpolled".into()));
+
+        // Transfer crew-unpolled to Beta BEFORE the stream's first poll.
+        call(serde_json::json!({"op": "addToCrew", "orchestratorId": orch_b, "chatId": "crew-unpolled"})).await;
+
+        // First poll MUST authorize against current membership (Beta), never Alpha.
+        let first: OrchestrationState =
+            serde_json::from_value(stream.next().await.expect("first frame")).unwrap();
+        assert_eq!(first.orchestrators.len(), 1);
+        assert_eq!(first.orchestrators[0].id, orch_b);
+        assert_eq!(first.orchestrators[0].crew_rules, "BETA CURRENT RULES");
+
+        core.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn former_orchestrator_cannot_reclaim_transferred_crew_steal_card_or_land_stale_report() {
+        use zeron_proto::orchestration::{OrchestrateOp, ReportState, WorkItemPatch};
+        use zeron_rpc::{Caller, RpcReply, RpcService, methods, with_caller};
+
+        let temp = tempfile::tempdir().unwrap();
+        let core = crate::EngineCore::assemble_with_profile(
+            crate::EngineProfile::local(temp.path()).unwrap(),
+            std::sync::Arc::new(crate::registry::HarnessRegistry::new()),
+            zeron_proto::HarnessId::Codex,
+            None,
+        )
+        .unwrap();
+        core.set_orchestrators(true).await;
+
+        let call = |params: serde_json::Value| {
+            let rpc = core.rpc_service();
+            async move {
+                match with_caller(Caller::Local, rpc.handle(methods::ORCHESTRATE, params)).await.unwrap() {
+                    RpcReply::Value(v) => v,
+                    RpcReply::Stream(_) => panic!("expected value"),
+                }
+            }
+        };
+        with_caller(
+            Caller::Local,
+            core.rpc_service().handle(
+                methods::MUTATE,
+                serde_json::json!({
+                    "op": "createChat",
+                    "chatId": "crew-moved",
+                    "deviceId": "dev-remote",
+                    "config": {"harness": "codex", "sandbox": "workspace-write"}
+                }),
+            ),
+        )
+        .await
+        .unwrap();
+
+        let orch_a = call(serde_json::json!({
+            "op": "createOrchestrator",
+            "name": "Alpha",
+            "goal": "g",
+            "deviceId": "dev-remote"
+        }))
+        .await["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let orch_b = call(serde_json::json!({
+            "op": "createOrchestrator",
+            "name": "Beta",
+            "goal": "g",
+            "deviceId": "dev-remote"
+        }))
+        .await["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let item_a = call(serde_json::json!({
+            "op": "upsertItem",
+            "item": {"title": "Alpha card", "orchestratorId": orch_a}
+        }))
+        .await["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        call(serde_json::json!({
+            "op": "addToCrew",
+            "orchestratorId": orch_a,
+            "chatId": "crew-moved",
+            "itemId": item_a
+        }))
+        .await;
+        let old_membership = core.orchestration.crew_of("crew-moved").unwrap();
+
+        // Person transfers crew-moved from Alpha to Beta.
+        call(serde_json::json!({
+            "op": "addToCrew",
+            "orchestratorId": orch_b,
+            "chatId": "crew-moved"
+        }))
+        .await;
+
+        // 1. A previously authorized Agent AddToCrew from Alpha must be rejected inside the write.
+        let rpc = core.rpc_service();
+        let stale_agent_a = super::super::ops::Who::Agent {
+            chat: orch_a.clone(),
+            role: super::super::ChatRole::Orchestrator { id: orch_a.clone() },
+        };
+        assert!(
+            rpc.add_to_crew_as(&stale_agent_a, &orch_a, "crew-moved", "hijack", None).is_err(),
+            "former orchestrator must not reclaim a transferred crew thread"
+        );
+        assert_eq!(
+            core.orchestration.role_of("crew-moved"),
+            super::super::ChatRole::Crew { orchestrator_id: orch_b.clone(), item_id: None }
+        );
+        assert_eq!(
+            core.workspace.chat("crew-moved").unwrap().unwrap().parent_chat_id.as_deref(),
+            Some(orch_b.as_str())
+        );
+
+        // 2. A stale report bound to Alpha's membership must fail without writing to Beta's crew row
+        //    or mutating Alpha's board item.
+        let stale_report = super::super::report::commit_report(
+            &core.orchestration,
+            "crew-moved",
+            &old_membership.orchestrator_id,
+            old_membership.joined_at,
+            "secret report meant for Alpha".into(),
+            super::super::report::ReportParams {
+                state: ReportState::Progress,
+                summary: "secret report meant for Alpha".into(),
+                detail: "details".into(),
+                item_id: Some(item_a.clone()),
+                links: Vec::new(),
+                progress: Some(0.9),
+                result: None,
+            },
+        );
+        assert!(stale_report.is_err(), "stale report after transfer must fail");
+        assert!(
+            core.orchestration.crew_of("crew-moved").unwrap().last_report.is_none(),
+            "receiving orchestrator's crew row must not receive former orchestrator's report"
+        );
+        assert_eq!(
+            core.orchestration.item(&item_a).unwrap().progress,
+            None,
+            "stale report must not mutate previous orchestrator's item"
+        );
+
+        // 3. A competing loose-card claim from Beta after Alpha already claimed it must be rejected
+        //    inside the locked write.
+        let loose = call(serde_json::json!({
+            "op": "upsertItem",
+            "item": {"title": "Loose card"}
+        }))
+        .await["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        call(serde_json::json!({
+            "op": "upsertItem",
+            "item": {"id": loose, "orchestratorId": orch_a, "detail": "Alpha private detail"}
+        }))
+        .await;
+        let agent_b = super::super::ops::Who::Agent {
+            chat: orch_b.clone(),
+            role: super::super::ChatRole::Orchestrator { id: orch_b.clone() },
+        };
+        let steal = rpc
+            .run_op(
+                &agent_b,
+                OrchestrateOp::UpsertItem {
+                    item: WorkItemPatch {
+                        id: Some(loose.clone()),
+                        orchestrator_id: Some(Some(orch_b.clone())),
+                        detail: Some("Beta overwrite".into()),
+                        ..Default::default()
+                    },
+                    ask: None,
+                },
+            )
+            .await;
+        assert!(steal.is_err(), "competing claim must be rejected once another orchestrator claimed the card");
+        let card = core.orchestration.item(&loose).unwrap();
+        assert_eq!(card.orchestrator_id.as_deref(), Some(orch_a.as_str()));
+        assert_eq!(card.detail, "Alpha private detail");
 
         core.shutdown().await;
     }
