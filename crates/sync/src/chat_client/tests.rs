@@ -3604,3 +3604,167 @@ async fn permanent_rejection_parks_undurable_successor_and_never_sends_it() {
     assert_eq!(lock(&sink.persisted).as_slice(), &["batch-b".to_string()]);
     client.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn take_undurable_on_teardown_waits_for_in_flight_rejection_handoff() {
+    struct HandoffPauseSink {
+        parked: Mutex<Vec<(String, Vec<u8>)>>,
+        handoff_entered: (Mutex<bool>, Condvar),
+        allow_handoff: (Mutex<bool>, Condvar),
+    }
+
+    impl HandoffPauseSink {
+        fn new() -> Self {
+            Self {
+                parked: Mutex::new(vec![("oversized-c".into(), vec![0x03])]),
+                handoff_entered: (Mutex::new(false), Condvar::new()),
+                allow_handoff: (Mutex::new(false), Condvar::new()),
+            }
+        }
+    }
+
+    impl ChatDocSink for HandoffPauseSink {
+        fn park_undurable_updates(&self, updates: Vec<(String, Vec<u8>)>) {
+            {
+                let mut entered = lock(&self.handoff_entered.0);
+                *entered = true;
+                self.handoff_entered.1.notify_all();
+            }
+            {
+                let mut allow = lock(&self.allow_handoff.0);
+                while !*allow {
+                    allow = self
+                        .allow_handoff
+                        .1
+                        .wait(allow)
+                        .unwrap_or_else(PoisonError::into_inner);
+                }
+            }
+            let mut parked = lock(&self.parked);
+            let mut merged = updates;
+            merged.append(&mut *parked);
+            *parked = merged;
+        }
+        fn apply_row(&self, _bytes: &[u8], _cursor: u64) -> RowImportOutcome {
+            RowImportOutcome::Applied
+        }
+        fn apply_checkpoint(&self, _bytes: &[u8], _cursor: u64) -> Result<(), String> {
+            Ok(())
+        }
+        fn contains_frontier(&self, _frontier: &[u8]) -> bool {
+            true
+        }
+        fn advance_cursor(&self, _cursor: u64) {}
+    }
+
+    let (pipe, mut end) = pipe_pair();
+    let sink = Arc::new(HandoffPauseSink::new());
+    let (fetch, _) = fetcher(b"");
+    let empty_state = serde_json::json!({"headSeq": 0, "seqFloor": 0,
+        "checkpointSeq": 0, "checkpointSize": 0, "rowCount": 0, "rowBytes": 0});
+    let quota_sent = Arc::new(tokio::sync::Notify::new());
+    let quota_sent_srv = quota_sent.clone();
+    let batch_b_queued = Arc::new(tokio::sync::Notify::new());
+    let batch_b_queued_srv = batch_b_queued.clone();
+
+    let server = tokio::spawn(async move {
+        serve_join(&mut end, empty_state, &[], vec![], false).await;
+        let first = expect_kind(&mut end, frame_type::PUSH).await;
+        assert_eq!(first.header["batchId"].as_str().unwrap(), "batch-a");
+        send(
+            &end,
+            frame_type::ERROR,
+            serde_json::json!({"code": "quota", "message": "wait", "batchId": "batch-a"}),
+            &[],
+        )
+        .await;
+        quota_sent_srv.notify_one();
+        batch_b_queued_srv.notified().await;
+        send(
+            &end,
+            frame_type::ERROR,
+            serde_json::json!({"code": "too_large", "message": "too big", "batchId": "batch-a"}),
+            &[],
+        )
+        .await;
+        end
+    });
+
+    let client = Arc::new(
+        ChatClient::connect_with_tuned(
+            connector(vec![pipe]),
+            sink.clone(),
+            fetch,
+            "dev-a",
+            0,
+            ChatTuning::default(),
+        )
+        .await
+        .expect("join succeeds"),
+    );
+
+    client.enqueue_batch_with_durability("batch-a".into(), vec![0x01], true);
+    quota_sent.notified().await;
+    while client.stats().rejected == 0 {
+        tokio::task::yield_now().await;
+    }
+    let epoch = client.rejection_epoch();
+    assert_eq!(
+        client.enqueue_live_undurable(epoch, "batch-b".into(), vec![0x02]),
+        EnqueueReplayResult::Enqueued
+    );
+    batch_b_queued.notify_one();
+
+    let sink_wait = sink.clone();
+    tokio::task::spawn_blocking(move || {
+        let mut entered = lock(&sink_wait.handoff_entered.0);
+        while !*entered {
+            entered = sink_wait
+                .handoff_entered
+                .1
+                .wait(entered)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    })
+    .await
+    .unwrap();
+
+    let teardown_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let teardown_done_flag = teardown_done.clone();
+    let teardown_client = client.clone();
+    let teardown_task = tokio::task::spawn_blocking(move || {
+        let undurable = teardown_client.take_undurable_on_teardown();
+        teardown_done_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        undurable
+    });
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        !teardown_done.load(std::sync::atomic::Ordering::SeqCst),
+        "teardown must wait for in-flight rejection handoff before draining"
+    );
+
+    {
+        let mut allow = lock(&sink.allow_handoff.0);
+        *allow = true;
+        sink.allow_handoff.1.notify_all();
+    }
+
+    let remaining_undurable = tokio::time::timeout(Duration::from_secs(5), teardown_task)
+        .await
+        .expect("teardown should resume once rejection handoff finishes")
+        .unwrap();
+    assert!(remaining_undurable.is_empty());
+    assert_eq!(
+        *lock(&sink.parked),
+        vec![
+            ("batch-b".to_string(), vec![0x02]),
+            ("oversized-c".to_string(), vec![0x03]),
+        ]
+    );
+
+    let _keep = server.await.unwrap();
+    if let Ok(client) = Arc::try_unwrap(client) {
+        client.shutdown().await;
+    }
+}

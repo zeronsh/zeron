@@ -355,6 +355,9 @@ impl ViewerSink {
     }
 
     fn release_checkpoint_barrier_locked(&self, slot: &Slot) {
+        if slot.tearing_down {
+            return;
+        }
         loop {
             let epoch_before = slot.client.as_ref().map(ChatClient::rejection_epoch);
             let mut pending = lock(&self.barrier.pending);
@@ -408,6 +411,9 @@ impl ViewerSink {
 
     fn retire_covered_rejections(&self, vv: &VersionVector) {
         let slot = lock(&self.slot);
+        if slot.tearing_down {
+            return;
+        }
         let (retired, flushed_any) = {
             let mut pending = lock(&self.barrier.pending);
             let client_flushed = slot
@@ -473,10 +479,11 @@ impl ViewerSink {
             {
                 let mut pending = lock(&self.barrier.pending);
                 self.barrier.blocked.store(true, Ordering::Release);
-                let client_flushed = slot
-                    .client
-                    .as_ref()
-                    .is_none_or(ChatClient::flush_undurable);
+                let client_flushed = !slot.tearing_down
+                    && slot
+                        .client
+                        .as_ref()
+                        .is_none_or(ChatClient::flush_undurable);
                 let flush_result = if client_flushed {
                     flush_pending_to_store_locked(
                         &self.store,
@@ -537,10 +544,11 @@ impl ViewerSink {
         loop {
             let mut pending = lock(&self.barrier.pending);
             if !persisted {
-                let client_flushed = slot
-                    .client
-                    .as_ref()
-                    .is_none_or(ChatClient::flush_undurable);
+                let client_flushed = !slot.tearing_down
+                    && slot
+                        .client
+                        .as_ref()
+                        .is_none_or(ChatClient::flush_undurable);
                 let flush_result = if client_flushed {
                     flush_pending_to_store_locked(
                         &self.store,
@@ -580,7 +588,7 @@ impl ViewerSink {
                 break;
             }
             let blocked = self.barrier.blocked.load(Ordering::Acquire);
-            if !blocked && pending.is_empty() {
+            if !blocked && !slot.tearing_down && pending.is_empty() {
                 match &slot.client {
                     Some(client) if persisted => {
                         let epoch_before = client.rejection_epoch();
@@ -663,22 +671,30 @@ impl ViewerSink {
     }
 
     fn teardown_flush(&self) {
-        let client = lock(&self.slot).client.take();
+        let client = {
+            let mut slot = lock(&self.slot);
+            slot.tearing_down = true;
+            slot.client.take()
+        };
+        let undurable = client
+            .as_ref()
+            .map(ChatClient::take_undurable_on_teardown)
+            .unwrap_or_default();
+        let _slot = lock(&self.slot);
         let mut pending = lock(&self.barrier.pending);
+        if !undurable.is_empty() {
+            let mut combined: Vec<ViewerPending> = undurable
+                .into_iter()
+                .map(|(batch_id, bytes)| ViewerPending {
+                    batch_id,
+                    bytes,
+                    needs_checkpoint: false,
+                })
+                .collect();
+            combined.append(&mut *pending);
+            *pending = combined;
+        }
         if let Some(client) = client {
-            let undurable = client.take_undurable_updates();
-            if !undurable.is_empty() {
-                let mut combined: Vec<ViewerPending> = undurable
-                    .into_iter()
-                    .map(|(batch_id, bytes)| ViewerPending {
-                        batch_id,
-                        bytes,
-                        needs_checkpoint: false,
-                    })
-                    .collect();
-                combined.append(&mut *pending);
-                *pending = combined;
-            }
             crate::runtime::shared().spawn(client.shutdown());
         }
         let _ = flush_pending_to_store_locked(
@@ -1108,7 +1124,7 @@ pub(crate) struct Room {
     pub(crate) status: Arc<RoomStatus>,
     pub(crate) persister: Arc<Persister>,
     cancel: CancellationToken,
-    _local_updates: loro::Subscription,
+    local_updates: Option<loro::Subscription>,
     relay: Option<RoomRelay>,
 }
 
@@ -1125,6 +1141,7 @@ struct RoomRelay {
 struct Slot {
     client: Option<ChatClient>,
     has_unsent_durable: bool,
+    tearing_down: bool,
 }
 
 pub(crate) struct RoomDeps {
@@ -1211,7 +1228,7 @@ impl Room {
             status: Arc::new(RoomStatus::default()),
             persister,
             cancel,
-            _local_updates: local_updates,
+            local_updates: Some(local_updates),
             relay,
         });
         room.spawn_join(sink, host, deps);
@@ -1305,6 +1322,10 @@ impl Room {
             {
                 let Some(room) = weak.upgrade() else { return };
                 let mut slot = lock(&room.slot);
+                if slot.tearing_down {
+                    crate::runtime::shared().spawn(client.shutdown());
+                    return;
+                }
                 slot.client = Some(client);
                 slot.has_unsent_durable = false;
                 sink.release_checkpoint_barrier_locked(&slot);
@@ -1388,6 +1409,7 @@ impl Room {
 
 impl Drop for Room {
     fn drop(&mut self) {
+        self.local_updates.take();
         self.cancel.cancel();
         self.sink.teardown_flush();
         self.persister.flush();
@@ -2003,5 +2025,161 @@ mod tests {
         sink.teardown_flush();
         let pushed = server.await.unwrap();
         assert_eq!(pushed, vec!["small-b".to_string()]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn viewer_teardown_waits_for_rejection_handoff_before_flushing_outbox() {
+        use futures::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message as WsMessage;
+        use zeron_sync::chat_frames::{decode, encode, frame_type};
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(DocsStore::open(dir.path()).unwrap());
+        let doc = Arc::new(SessionDoc::from_doc(loro::LoroDoc::new()));
+        let sink = Arc::new(sink(store.clone(), &doc, "viewer-handoff-teardown"));
+
+        let quota_sent = Arc::new(Notify::new());
+        let quota_sent_srv = quota_sent.clone();
+        let reject_now = Arc::new(Notify::new());
+        let reject_now_srv = reject_now.clone();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            while let Some(Ok(msg)) = ws.next().await {
+                let WsMessage::Binary(raw) = msg else {
+                    continue;
+                };
+                let Some(frame) = decode(&raw) else {
+                    continue;
+                };
+                match frame.kind {
+                    frame_type::HELLO => {
+                        let state = encode(
+                            frame_type::STATE,
+                            &serde_json::json!({
+                                "headSeq": 0,
+                                "seqFloor": 0,
+                                "checkpointSeq": 0,
+                                "checkpointSize": 0,
+                                "rowCount": 0,
+                                "rowBytes": 0
+                            }),
+                            &[],
+                        );
+                        let _ = ws.send(WsMessage::Binary(state)).await;
+                    }
+                    frame_type::ROWS_REQ => {
+                        let done = encode(
+                            frame_type::ROWS_DONE,
+                            &serde_json::json!({"headSeq": 0}),
+                            &[],
+                        );
+                        let _ = ws.send(WsMessage::Binary(done)).await;
+                    }
+                    frame_type::PUSH => {
+                        if frame.header["batchId"].as_str() == Some("batch-a") {
+                            let quota = encode(
+                                frame_type::ERROR,
+                                &serde_json::json!({
+                                    "code": "quota",
+                                    "message": "wait",
+                                    "batchId": "batch-a"
+                                }),
+                                &[],
+                            );
+                            let _ = ws.send(WsMessage::Binary(quota)).await;
+                            quota_sent_srv.notify_one();
+                            reject_now_srv.notified().await;
+                            let err = encode(
+                                frame_type::ERROR,
+                                &serde_json::json!({
+                                    "code": "too_large",
+                                    "message": "too big",
+                                    "batchId": "batch-a"
+                                }),
+                                &[],
+                            );
+                            let _ = ws.send(WsMessage::Binary(err)).await;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let client = ChatClient::connect(
+            &format!("ws://{addr}"),
+            sink.clone(),
+            Arc::new(EmptyFetcher),
+            "viewer-dev",
+            0,
+        )
+        .await
+        .unwrap();
+        lock(&sink.slot).client = Some(client);
+
+        let (doc_a, bytes_a) = update("first-a");
+        let (_, bytes_b) = update("undurable-b");
+        let (_, oversized_c) = oversized_update();
+
+        sink.handle_local_update("batch-a".into(), &bytes_a, None);
+        quota_sent.notified().await;
+        while lock(&sink.slot)
+            .client
+            .as_ref()
+            .is_some_and(|c| c.stats().rejected == 0)
+        {
+            tokio::task::yield_now().await;
+        }
+
+        store
+            .exec_sql_for_test(
+                "CREATE TRIGGER fail_handoff_b BEFORE INSERT ON chat_outbox \
+                 BEGIN SELECT RAISE(FAIL, 'simulated outbox failure'); END;",
+            )
+            .unwrap();
+        sink.handle_local_update("batch-b".into(), &bytes_b, None);
+        sink.handle_local_update("oversized-c".into(), &oversized_c, None);
+        store
+            .exec_sql_for_test("DROP TRIGGER fail_handoff_b;")
+            .unwrap();
+
+        reject_now.notify_one();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !store
+                .rejected_chat_updates("viewer-handoff-teardown")
+                .unwrap()
+                .iter()
+                .any(|(id, _)| id == "batch-a")
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("batch-a rejection should persist");
+        sink.teardown_flush();
+
+        let all_rows = store
+            .pending_chat_updates("viewer-handoff-teardown")
+            .unwrap();
+        let ids: Vec<&str> = all_rows.iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec!["batch-a", "batch-b", "oversized-c"],
+            "teardown must persist undurable batch-b before oversized-c in exact causal order"
+        );
+        let frontier_a = doc_a.oplog_vv().encode();
+        let reopen_sink = super::tests::sink(store.clone(), &doc, "viewer-handoff-teardown");
+        reopen_sink.observe_checkpoint_frontier(&frontier_a);
+        assert_eq!(
+            store
+                .pending_uploadable_chat_updates("viewer-handoff-teardown")
+                .unwrap(),
+            vec![("batch-b".to_string(), bytes_b)]
+        );
+        server.abort();
     }
 }

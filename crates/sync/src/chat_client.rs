@@ -1,5 +1,5 @@
 use std::collections::{HashSet, VecDeque};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use futures::future::BoxFuture;
@@ -230,6 +230,7 @@ struct Shared {
     rejection_epoch: u64,
     rejecting: usize,
     replay_requested: bool,
+    closed: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -247,21 +248,30 @@ enum DurablePush {
 
 struct RejectionScope<'a> {
     shared: &'a Mutex<Shared>,
+    done: &'a Condvar,
     sink: &'a dyn ChatDocSink,
     active: bool,
 }
 
 impl<'a> RejectionScope<'a> {
-    fn enter(shared: &'a Mutex<Shared>, sink: &'a dyn ChatDocSink) -> Self {
+    fn enter(
+        shared: &'a Mutex<Shared>,
+        done: &'a Condvar,
+        sink: &'a dyn ChatDocSink,
+    ) -> Option<Self> {
         let mut sh = lock(shared);
+        if sh.closed {
+            return None;
+        }
         sh.rejecting += 1;
         sh.rejection_epoch = sh.rejection_epoch.wrapping_add(1);
         drop(sh);
-        Self {
+        Some(Self {
             shared,
+            done,
             sink,
             active: true,
-        }
+        })
     }
 
     fn finish(mut self, check_frontier: bool) {
@@ -270,10 +280,16 @@ impl<'a> RejectionScope<'a> {
             let mut sh = lock(self.shared);
             sh.rejecting = sh.rejecting.saturating_sub(1);
             if sh.rejecting == 0 {
-                let replay = std::mem::take(&mut sh.replay_requested);
-                let frontier = (check_frontier && !sh.room_frontier.is_empty())
-                    .then(|| sh.room_frontier.clone());
-                (replay, frontier)
+                self.done.notify_all();
+                if sh.closed {
+                    sh.replay_requested = false;
+                    (false, None)
+                } else {
+                    let replay = std::mem::take(&mut sh.replay_requested);
+                    let frontier = (check_frontier && !sh.room_frontier.is_empty())
+                        .then(|| sh.room_frontier.clone());
+                    (replay, frontier)
+                }
             } else {
                 (false, None)
             }
@@ -296,7 +312,10 @@ impl Drop for RejectionScope<'_> {
         let replay = {
             let mut sh = lock(self.shared);
             sh.rejecting = sh.rejecting.saturating_sub(1);
-            sh.rejecting == 0 && std::mem::take(&mut sh.replay_requested)
+            if sh.rejecting == 0 {
+                self.done.notify_all();
+            }
+            !sh.closed && sh.rejecting == 0 && std::mem::take(&mut sh.replay_requested)
         };
         if replay {
             self.sink.resume_after_rejection();
@@ -310,7 +329,7 @@ fn ensure_durable(
     push: &PendingPush,
 ) -> DurablePush {
     let mut shared = lock(shared);
-    if shared.rejecting > 0 {
+    if shared.rejecting > 0 || shared.closed {
         return DurablePush::Skip;
     }
     let Some(pending) = shared
@@ -445,6 +464,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 pub struct ChatClient {
     sink: Arc<dyn ChatDocSink>,
     shared: Arc<Mutex<Shared>>,
+    rejection_done: Arc<Condvar>,
     events: broadcast::Sender<ChatEvent>,
     shutdown: watch::Sender<bool>,
     nudge: mpsc::Sender<()>,
@@ -621,9 +641,11 @@ impl ChatClient {
         }));
         let flags = Arc::new(Flags::default());
         let offline_task = Arc::new(Mutex::new(None));
+        let rejection_done = Arc::new(Condvar::new());
 
         let actor = Actor {
             shared: shared.clone(),
+            rejection_done: rejection_done.clone(),
             sink: sink.clone(),
             fetcher,
             device_id: device_id.to_string(),
@@ -649,6 +671,7 @@ impl ChatClient {
         let client = Self {
             sink,
             shared,
+            rejection_done,
             events,
             shutdown: shutdown_tx,
             nudge: nudge_tx,
@@ -749,7 +772,13 @@ impl ChatClient {
                  updates are KB-scale — this is an upstream bug)"
             );
             self.flags.rejected.fetch_add(1, Relaxed);
-            let scope = RejectionScope::enter(&self.shared, self.sink.as_ref());
+            let Some(scope) = RejectionScope::enter(
+                &self.shared,
+                &self.rejection_done,
+                self.sink.as_ref(),
+            ) else {
+                return;
+            };
             let _ = self.sink.reject_update(&batch_id);
             {
                 let mut shared = lock(&self.shared);
@@ -778,6 +807,9 @@ impl ChatClient {
 
     pub fn flush_undurable(&self) -> bool {
         let mut shared = lock(&self.shared);
+        if shared.closed {
+            return false;
+        }
         if shared.rejecting > 0 {
             shared.replay_requested = true;
             return false;
@@ -797,8 +829,16 @@ impl ChatClient {
         true
     }
 
-    pub fn take_undurable_updates(&self) -> Vec<(String, Vec<u8>)> {
+    pub fn take_undurable_on_teardown(&self) -> Vec<(String, Vec<u8>)> {
+        let _ = self.shutdown.send(true);
         let mut shared = lock(&self.shared);
+        shared.closed = true;
+        while shared.rejecting > 0 {
+            shared = self
+                .rejection_done
+                .wait(shared)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
         let mut undurable = Vec::new();
         let mut idx = 0;
         while idx < shared.pending.len() {
@@ -837,6 +877,9 @@ impl ChatClient {
         undurable_updates: Vec<(String, Vec<u8>)>,
     ) -> EnqueueReplayResult {
         let mut shared = lock(&self.shared);
+        if shared.closed {
+            return EnqueueReplayResult::Deferred;
+        }
         if shared.rejecting > 0 {
             shared.replay_requested = true;
             return EnqueueReplayResult::Deferred;
@@ -1007,6 +1050,7 @@ impl Drop for ChatClient {
 
 struct Actor {
     shared: Arc<Mutex<Shared>>,
+    rejection_done: Arc<Condvar>,
     sink: Arc<dyn ChatDocSink>,
     fetcher: Arc<dyn CheckpointFetcher>,
     device_id: String,
@@ -1699,7 +1743,7 @@ impl Actor {
     async fn push_head(&self, pipe: &mut BinPipe) -> bool {
         let push = {
             let shared = lock(&self.shared);
-            if shared.rejecting > 0 {
+            if shared.rejecting > 0 || shared.closed {
                 return true;
             }
             shared.pending.front().cloned()
@@ -1772,7 +1816,7 @@ impl Actor {
                 Vec::new()
             } else {
                 let sh = lock(&shared);
-                if sh.rejecting > 0 {
+                if sh.rejecting > 0 || sh.closed {
                     Vec::new()
                 } else {
                     sh.pending.iter().cloned().collect()
@@ -2046,7 +2090,7 @@ impl Actor {
         let batches: Vec<PendingPush> = {
             let shared = lock(&self.shared);
             in_flight.retain(|id| shared.pending.iter().any(|p| &p.batch_id == id));
-            if shared.quota_blocked || shared.rejecting > 0 {
+            if shared.quota_blocked || shared.rejecting > 0 || shared.closed {
                 return true;
             }
             shared
@@ -2197,7 +2241,13 @@ impl Actor {
                 let batch_id = frame.header["batchId"].as_str().unwrap_or("");
                 match code.as_str() {
                     "too_large" | "empty" | "bad_push" if !batch_id.is_empty() => {
-                        let scope = RejectionScope::enter(&self.shared, self.sink.as_ref());
+                        let Some(scope) = RejectionScope::enter(
+                            &self.shared,
+                            &self.rejection_done,
+                            self.sink.as_ref(),
+                        ) else {
+                            return false;
+                        };
                         if let Err(err) = self.sink.reject_update(batch_id) {
                             tracing::error!(%err, "chat2: cannot persist checkpoint obligation");
                             return false;
