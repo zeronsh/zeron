@@ -521,13 +521,267 @@ async fn aggregate_memory_budget_rejects_overlap_until_draining_vm_exits() {
     let v1 = r.plan("1.0.0", V1, &["service"]);
     assert_eq!(r.ask(&v1, "version", json!({})).await.unwrap(), json!("v1"));
     let other_src = V2.replace("\"svc\"", "\"other\"");
-    let mut other = r.plan("1.0.0", &other_src, &["service"]);
+    let mut other = r.plan("other-1.0.0", &other_src, &["service"]);
     other.plugin = "other".into();
     other.name = "Other".into();
     let refused = r.ask(&other, "version", json!({})).await.unwrap_err();
     assert_eq!(refused.reason, reason::NOT_LOADED);
     assert!(refused.message.contains("memory budget"), "{refused:?}");
     r.services.sync(vec![]);
-    until("budget freed", || r.services.inner.reserved_memory.load(Ordering::Acquire) == 0).await;
+    until("budget freed", || r.services.inner.memory.used() == 0).await;
     assert_eq!(r.ask(&other, "version", json!({})).await.unwrap(), json!("v2"));
+}
+
+#[tokio::test]
+async fn retire_fences_in_flight_startup_and_frees_memory_budget() {
+    let r = rig(Config {
+        limits: Limits {
+            memory: 64 << 20,
+            ..Limits::default()
+        },
+        max_total_memory: 64 << 20,
+        ..Config::default()
+    });
+    let slow_load = r#"
+local zeron = require("./zeron")("svc")
+local t0 = os.clock()
+while os.clock() - t0 < 0.25 do end
+zeron.serve("ping", function() return "pong" end, { safe = true })
+"#;
+    let plan = r.plan("1.0.0", slow_load, &["service"]);
+    let services = r.services.clone();
+    let call_plan = plan.clone();
+    let inflight = tokio::spawn(async move {
+        services
+            .call(&call_plan, Kind::Method, "ping", json!({}), json!({}), Duration::from_secs(5))
+            .await
+    });
+    until("startup reserved permit", || r.services.inner.memory.used() == (64 << 20)).await;
+    r.services.sync(vec![]);
+    let refused = inflight.await.unwrap().unwrap_err();
+    assert_eq!(refused.reason, reason::OFF, "{refused:?}");
+    assert!(r.services.status("svc").is_null());
+    until("retired startup freed permit", || r.services.inner.memory.used() == 0).await;
+
+    let safe_spin = r#"
+local zeron = require("./zeron")("svc")
+zeron.serve("spin", function()
+	while true do end
+end, { safe = true })
+"#;
+    let plan2 = r.plan("2.0.0", safe_spin, &["service"]);
+    r.services.sync(vec![plan2.clone()]);
+    until("plan2 discovered", || {
+        lock(&r.services.slot("svc").state).described.is_some() && r.services.inner.memory.used() == 0
+    })
+    .await;
+    let services = r.services.clone();
+    let call_plan2 = plan2.clone();
+    let spinning = tokio::spawn(async move {
+        services
+            .call(&call_plan2, Kind::Method, "spin", json!({}), json!({}), Duration::from_secs(5))
+            .await
+    });
+    until("spin started", || r.services.inner.memory.used() == (64 << 20)).await;
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    r.services.sync(vec![]);
+    let err = spinning.await.unwrap().unwrap_err();
+    assert!(
+        matches!(err.reason, reason::FAILED | reason::INTERRUPTED | reason::OFF),
+        "{err:?}"
+    );
+    assert!(r.services.status("svc").is_null());
+    until("retired safe call did not restart", || r.services.inner.memory.used() == 0).await;
+}
+
+#[tokio::test]
+async fn cancelling_startup_stops_unpublished_vm_and_frees_memory() {
+    let r = rig(Config {
+        limits: Limits {
+            memory: 64 << 20,
+            ..Limits::default()
+        },
+        max_total_memory: 64 << 20,
+        ..Config::default()
+    });
+    let slow_load = r#"
+local zeron = require("./zeron")("svc")
+local t0 = os.clock()
+while os.clock() - t0 < 0.25 do end
+zeron.serve("ping", function() return "pong" end)
+"#;
+    let plan = r.plan("1.0.0", slow_load, &["service"]);
+    let services = r.services.clone();
+    let call_plan = plan.clone();
+    let task = tokio::spawn(async move {
+        services
+            .call(&call_plan, Kind::Method, "ping", json!({}), json!({}), Duration::from_secs(5))
+            .await
+    });
+    until("startup reserved permit", || r.services.inner.memory.used() == (64 << 20)).await;
+    task.abort();
+    let _ = task.await;
+    until("cancelled startup freed permit", || r.services.inner.memory.used() == 0).await;
+    assert!(!r.running());
+
+    let fast = r.plan("2.0.0", V1, &["service"]);
+    let permit = r
+        .services
+        .inner
+        .memory
+        .try_acquire(64 << 20, 64 << 20)
+        .expect("permit available");
+    let slot = r.services.slot("svc");
+    let ops = Arc::new(PluginOps {
+        plan: fast.clone(),
+        hooks: r.hooks.clone(),
+        http: guarded_client(&fast.hosts).unwrap(),
+        runtime: tokio::runtime::Handle::current(),
+        slot: Arc::downgrade(&slot),
+    });
+    let spec = Spec {
+        plugin: fast.plugin.clone(),
+        dir: fast.dir.clone(),
+        entry: fast.entry.clone(),
+        device: r.hooks.device(),
+        store: None,
+        limits: Limits {
+            memory: 64 << 20,
+            ..Limits::default()
+        },
+    };
+    let (vm, loaded) = Vm::start_with_permit(spec, ops, Some(permit));
+    let guard = StartingVm::new(slot, vm.clone());
+    loaded.await.unwrap().unwrap();
+    assert_eq!(r.services.inner.memory.used(), 64 << 20);
+    drop(guard);
+    until("unpublished loaded vm freed permit", || {
+        r.services.inner.memory.used() == 0 && vm.status().ended()
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn deferred_timer_discovery_retries_when_memory_capacity_returns() {
+    let r = rig(Config {
+        idle: Duration::from_secs(60),
+        limits: Limits {
+            memory: 64 << 20,
+            ..Limits::default()
+        },
+        max_total_memory: 64 << 20,
+        ..Config::default()
+    });
+    let other_src = V1.replace("\"svc\"", "\"other\"");
+    let mut other = r.plan("other-1.0.0", &other_src, &["service"]);
+    other.plugin = "other".into();
+    other.name = "Other".into();
+    assert_eq!(r.ask(&other, "version", json!({})).await.unwrap(), json!("v1"));
+    assert_eq!(r.services.inner.memory.used(), 64 << 20);
+
+    let timer_plan = r.plan("1.0.0", TICKS, &["service"]);
+    r.services.sync(vec![other.clone(), timer_plan.clone()]);
+    until("timer discovery deferred", || {
+        lock(&r.services.slot("svc").state).deferred_load.is_some()
+    })
+    .await;
+    assert_eq!(r.starts(), 0);
+
+    r.services.sync(vec![timer_plan]);
+    until("timer service discovered after capacity returned", || r.starts() == 1).await;
+    let timers = lock(&r.services.slot("svc").state).timers.len();
+    assert_eq!(timers, 1);
+}
+
+#[tokio::test]
+async fn safe_retry_waits_for_failed_vm_permit_at_full_budget() {
+    let r = rig(Config {
+        limits: Limits {
+            memory: 8 << 20,
+            slice: Duration::from_secs(20),
+            ..Limits::default()
+        },
+        max_total_memory: 8 << 20,
+        ..Config::default()
+    });
+    let plan = r.plan("1.0.0", FLAKY, &["service"]);
+    assert_eq!(r.ask(&plan, "safe", json!({})).await.unwrap(), json!("safe ran"));
+    assert_eq!(r.starts(), 2);
+}
+
+#[tokio::test]
+async fn permission_narrowing_at_full_budget_stops_old_vm_and_revokes_watch() {
+    let r = rig(Config {
+        idle: Duration::from_secs(60),
+        limits: Limits {
+            memory: 64 << 20,
+            ..Limits::default()
+        },
+        max_total_memory: 128 << 20,
+        ..Config::default()
+    });
+    let watcher_and_slow = format!(
+        "{WATCHER}\nzeron.serve(\"slow\", function() zeron.sleep(0.6):await() return \"slow\" end)\n"
+    );
+    let folder = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(folder.path().join("src")).unwrap();
+    std::fs::write(folder.path().join("src/a.rs"), "a").unwrap();
+    let path = folder.path().display().to_string();
+
+    let v1 = r.plan("1.0.0", &watcher_and_slow, &["service", "files.read"]);
+    let other_src = V2.replace("\"svc\"", "\"other\"");
+    let mut other = r.plan("other-1.0.0", &other_src, &["service"]);
+    other.plugin = "other".into();
+    other.name = "Other".into();
+    r.services.sync(vec![v1.clone(), other.clone()]);
+    assert_eq!(
+        r.ask(&v1, "watch", json!({ "folder": path, "quiet": 50 })).await.unwrap(),
+        json!(true)
+    );
+    until("initial watch event", || told(&r).len() == 1).await;
+    assert_eq!(r.ask(&other, "version", json!({})).await.unwrap(), json!("v2"));
+    assert_eq!(r.services.inner.memory.used(), 128 << 20);
+
+    let slow = {
+        let (services, v1) = (r.services.clone(), v1.clone());
+        tokio::spawn(async move {
+            services
+                .call(&v1, Kind::Method, "slow", json!({}), json!({}), Duration::from_secs(10))
+                .await
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let v2 = r.plan("2.0.0", &watcher_and_slow, &["service"]);
+    r.services.sync(vec![v2.clone(), other]);
+    assert!(!r.running(), "narrowed old VM must be removed immediately");
+
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    std::fs::write(folder.path().join("src/a.rs"), "after-revoke").unwrap();
+    let refused = r
+        .ask(&v2, "watch", json!({ "folder": path, "quiet": 50 }))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.reason, reason::NOT_LOADED, "{refused:?}");
+
+    assert_eq!(slow.await.unwrap().unwrap(), json!("slow"));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(told(&r).len(), 1, "revoked watch still fired: {:?}", told(&r));
+
+    until("v2 discovered and permit available", || {
+        lock(&r.services.slot("svc").state)
+            .described
+            .as_ref()
+            .is_some_and(|(h, _)| h == &v2.hash)
+            && r.services.inner.memory.used() == (64 << 20)
+    })
+    .await;
+    let denied = r
+        .ask(&v2, "watch", json!({ "folder": path, "quiet": 50 }))
+        .await
+        .unwrap_err();
+    assert!(
+        denied.message.contains("wasn't allowed to read files"),
+        "{denied:?}"
+    );
 }

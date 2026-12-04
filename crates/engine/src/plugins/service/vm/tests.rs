@@ -400,18 +400,29 @@ end)
     loaded.await.unwrap().unwrap();
     let call = vm.call(Kind::Method, "burst_and_wait", json!({}), json!({}));
     tokio::time::timeout(Duration::from_secs(5), started_rx).await.unwrap().unwrap();
-    let mut reclaimed = false;
+    let mut collected = false;
     for _ in 0..200 {
-        if vm.status().used_memory() < (16 << 20) {
-            reclaimed = true;
+        if vm.status().idle_gc_runs() > 0 {
+            collected = true;
             break;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     assert!(
-        reclaimed,
-        "expected idle GC while awaiting native op, still using {} bytes",
-        vm.status().used_memory()
+        collected,
+        "expected idle GC run while awaiting native op (used={}, peak={})",
+        vm.status().used_memory(),
+        vm.status().peak_used_memory()
+    );
+    let peak = vm.status().peak_used_memory();
+    let after = vm.status().used_memory();
+    assert!(
+        peak > IDLE_GC_THRESHOLD,
+        "expected heap to exceed idle GC threshold before collection, peak={peak}"
+    );
+    assert!(
+        after < (16 << 20) && after < peak,
+        "expected idle GC to drop temporary heap while awaiting native op (peak={peak}, after={after})"
     );
     let _ = release_tx.send(());
     assert_eq!(tokio::time::timeout(Duration::from_secs(5), call).await.unwrap().unwrap().unwrap(), json!(true));

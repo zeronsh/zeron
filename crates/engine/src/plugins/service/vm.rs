@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BinaryHeap, HashMap};
 use std::panic::AssertUnwindSafe;
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
@@ -122,9 +122,14 @@ pub struct Status {
     in_flight: AtomicUsize,
     pending: AtomicUsize,
     used_memory: AtomicUsize,
+    #[cfg(test)]
+    peak_used_memory: AtomicUsize,
+    #[cfg(test)]
+    idle_gc_runs: AtomicUsize,
     last: Mutex<Instant>,
     stopped: AtomicBool,
     ended: AtomicBool,
+    ended_notify: tokio::sync::Notify,
 }
 
 impl Status {
@@ -133,9 +138,14 @@ impl Status {
             in_flight: AtomicUsize::new(0),
             pending: AtomicUsize::new(0),
             used_memory: AtomicUsize::new(0),
+            #[cfg(test)]
+            peak_used_memory: AtomicUsize::new(0),
+            #[cfg(test)]
+            idle_gc_runs: AtomicUsize::new(0),
             last: Mutex::new(Instant::now()),
             stopped: AtomicBool::new(false),
             ended: AtomicBool::new(false),
+            ended_notify: tokio::sync::Notify::new(),
         }
     }
 
@@ -148,7 +158,17 @@ impl Status {
     }
 
     pub fn used_memory(&self) -> usize {
-        self.used_memory.load(Ordering::Relaxed)
+        self.used_memory.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn peak_used_memory(&self) -> usize {
+        self.peak_used_memory.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn idle_gc_runs(&self) -> usize {
+        self.idle_gc_runs.load(Ordering::Acquire)
     }
 
     pub fn idle_for(&self) -> Duration {
@@ -158,31 +178,65 @@ impl Status {
     pub fn ended(&self) -> bool {
         self.ended.load(Ordering::SeqCst)
     }
+
+    pub async fn wait_ended(&self) {
+        loop {
+            let notified = self.ended_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.ended.load(Ordering::SeqCst) {
+                return;
+            }
+            notified.await;
+        }
+    }
 }
 
-pub(crate) struct MemoryPermit {
-    used: Arc<AtomicUsize>,
-    bytes: usize,
+pub(crate) struct MemoryPool {
+    used: AtomicUsize,
+    generation: AtomicU64,
+    freed: tokio::sync::Notify,
 }
 
-impl MemoryPermit {
-    pub(crate) fn try_acquire(used: &Arc<AtomicUsize>, bytes: usize, max_total: usize) -> Option<Self> {
+impl MemoryPool {
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self {
+            used: AtomicUsize::new(0),
+            generation: AtomicU64::new(0),
+            freed: tokio::sync::Notify::new(),
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn used(&self) -> usize {
+        self.used.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn freed(&self) -> tokio::sync::futures::Notified<'_> {
+        self.freed.notified()
+    }
+
+    pub(crate) fn try_acquire(self: &Arc<Self>, bytes: usize, max_total: usize) -> Option<MemoryPermit> {
         if max_total == 0 || bytes == 0 {
-            return Some(Self {
-                used: used.clone(),
+            return Some(MemoryPermit {
+                pool: self.clone(),
                 bytes: 0,
             });
         }
-        let mut cur = used.load(Ordering::Acquire);
+        let mut cur = self.used.load(Ordering::SeqCst);
         loop {
             let next = cur.checked_add(bytes)?;
             if next > max_total {
                 return None;
             }
-            match used.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
+            match self.used.compare_exchange_weak(cur, next, Ordering::SeqCst, Ordering::SeqCst) {
                 Ok(_) => {
-                    return Some(Self {
-                        used: used.clone(),
+                    return Some(MemoryPermit {
+                        pool: self.clone(),
                         bytes,
                     });
                 }
@@ -192,10 +246,17 @@ impl MemoryPermit {
     }
 }
 
+pub(crate) struct MemoryPermit {
+    pool: Arc<MemoryPool>,
+    bytes: usize,
+}
+
 impl Drop for MemoryPermit {
     fn drop(&mut self) {
         if self.bytes > 0 {
-            self.used.fetch_sub(self.bytes, Ordering::AcqRel);
+            self.pool.used.fetch_sub(self.bytes, Ordering::SeqCst);
+            self.pool.generation.fetch_add(1, Ordering::SeqCst);
+            self.pool.freed.notify_waiters();
         }
     }
 }
@@ -217,12 +278,12 @@ impl Drop for InFlightGuard {
 
 enum ToVm {
     Call {
+        guard: InFlightGuard,
         kind: Kind,
         name: String,
         args: Json,
         call: Json,
         reply: oneshot::Sender<Reply>,
-        guard: InFlightGuard,
     },
     Done {
         op: u64,
@@ -269,11 +330,13 @@ impl Vm {
                 tracing::warn!(%plugin, "plugins: a service's VM crashed");
             }
             drop(permit);
-            status.used_memory.store(0, Ordering::Relaxed);
+            status.used_memory.store(0, Ordering::Release);
             status.ended.store(true, Ordering::SeqCst);
+            status.ended_notify.notify_waiters();
         });
         if spawned.is_err() {
             vm.status.ended.store(true, Ordering::SeqCst);
+            vm.status.ended_notify.notify_waiters();
         }
         (vm, loaded_rx)
     }
@@ -310,8 +373,13 @@ impl Vm {
     }
 }
 
+struct PendingReply {
+    guard: InFlightGuard,
+    tx: oneshot::Sender<Reply>,
+}
+
 struct State {
-    replies: RefCell<HashMap<u64, (oneshot::Sender<Reply>, InFlightGuard)>>,
+    replies: RefCell<HashMap<u64, PendingReply>>,
     next_reply: Cell<u64>,
     next_op: Cell<u64>,
     sleepers: RefCell<BinaryHeap<Reverse<(Instant, u64)>>>,
@@ -359,7 +427,8 @@ impl State {
     }
 
     fn answer(&self, id: u64, reply: Reply) {
-        if let Some((tx, _guard)) = self.replies.borrow_mut().remove(&id) {
+        if let Some(PendingReply { guard, tx }) = self.replies.borrow_mut().remove(&id) {
+            drop(guard);
             let _ = tx.send(reply);
         }
     }
@@ -421,7 +490,10 @@ fn run(
         let result = f();
         deadline.set(None);
         status.touch();
-        status.used_memory.store(lua.used_memory(), Ordering::Relaxed);
+        let used = lua.used_memory();
+        status.used_memory.store(used, Ordering::Release);
+        #[cfg(test)]
+        status.peak_used_memory.fetch_max(used, Ordering::AcqRel);
         needs_gc.set(true);
         if let Err(mlua::Error::MemoryError(_)) = &result {
             state.dead.set(true);
@@ -498,10 +570,15 @@ fn run(
                 let due_now = wake.is_some_and(|at| at <= Instant::now());
                 if !due_now && stopping.is_none() && needs_gc.get() {
                     needs_gc.set(false);
-                    if lua.used_memory() > idle_gc_at {
+                    let before = lua.used_memory();
+                    if before > idle_gc_at {
+                        #[cfg(test)]
+                        status.peak_used_memory.fetch_max(before, Ordering::AcqRel);
                         let _ = lua.gc_collect();
                         let live = lua.used_memory();
-                        status.used_memory.store(live, Ordering::Relaxed);
+                        status.used_memory.store(live, Ordering::Release);
+                        #[cfg(test)]
+                        status.idle_gc_runs.fetch_add(1, Ordering::Release);
                         idle_gc_at = IDLE_GC_THRESHOLD.max(live.saturating_add((live / 2).max(IDLE_GC_GROWTH)));
                     }
                 }
@@ -537,11 +614,12 @@ fn run(
                 guard,
             }) => {
                 if stopping.is_some() {
-                    drop((reply, guard));
+                    drop(guard);
+                    drop(reply);
                 } else {
                     let id = state.next_reply.get();
                     state.next_reply.set(id + 1);
-                    state.replies.borrow_mut().insert(id, (reply, guard));
+                    state.replies.borrow_mut().insert(id, PendingReply { guard, tx: reply });
                     let result = enter(stopping, &|| {
                         let args = to_lua(&lua, &args, 0)?;
                         let call = to_lua(&lua, &call, 0)?;
@@ -618,9 +696,9 @@ fn run(
             }
         }
     }
+    status.pending.store(0, Ordering::SeqCst);
     state.replies.borrow_mut().clear();
     drop(rx);
-    status.pending.store(0, Ordering::SeqCst);
 }
 
 struct Entry {
@@ -828,6 +906,10 @@ fn natives(
             let handle = watch_ops
                 .watch(folders.into_iter().map(PathBuf::from).collect(), heard)
                 .map_err(mlua::Error::runtime)?;
+            if watch_state.status.stopped.load(Ordering::Acquire) {
+                drop(handle);
+                return Err(mlua::Error::runtime("the service is stopping"));
+            }
             let quiet = Duration::from_secs_f64(quiet.unwrap_or(250.0).clamp(0.0, 60_000.0) / 1000.0);
             watch_state.watches.borrow_mut().insert(
                 id,
