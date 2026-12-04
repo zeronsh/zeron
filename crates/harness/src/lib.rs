@@ -941,7 +941,7 @@ pub(crate) fn with_system_instructions(
 pub fn supports_titles(id: HarnessId) -> bool {
     matches!(
         id,
-        HarnessId::Codex | HarnessId::ClaudeCode | HarnessId::Mock
+        HarnessId::Codex | HarnessId::ClaudeCode | HarnessId::Droid | HarnessId::Mock
     )
 }
 
