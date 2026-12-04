@@ -1327,7 +1327,7 @@ async fn antigravity_models_group_effort_variants_into_one_row() {
 
 #[test]
 fn only_antigravity_offers_access_modes_beyond_full_access() {
-    assert_eq!(AcpHarness::antigravity().access_modes(), AccessMode::ALL);
+    assert_eq!(AcpHarness::antigravity().access_modes(), AccessMode::WITH_AUTO);
     assert_eq!(
         AcpHarness::grok().access_modes(),
         [AccessMode::Auto, AccessMode::FullAccess]
@@ -3023,7 +3023,8 @@ async fn auto_without_a_safe_fallback_refuses_before_launch() {
         access: AccessMode::AutoAcceptEdits,
         ..req.clone()
     };
-    assert!(AcpHarness::antigravity().reconfigures_in_place(&req, &edits));
+    assert!(AcpHarness::antigravity().reconfigures_in_place(&req, &req));
+    assert!(!AcpHarness::antigravity().reconfigures_in_place(&req, &edits));
     let explicit = RunRequest {
         auto_approve: true,
         ..req
@@ -3523,5 +3524,131 @@ for raw in sys.stdin:
         "synthetic cancel chunk must be suppressed on stop_turn: {texts:?}"
     );
     assert_eq!(dones(&events), vec![(DoneStatus::Interrupted, None)]);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn antigravity_1_5_24_uses_native_system_prompt_append_auto_mode_and_keychain_ssh_gating() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().join("antigravity");
+    std::fs::write(
+        &bin,
+        r#"#!/usr/bin/env python3
+import json, os, sys
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+seen_append = ""
+seen_mode = ""
+ssh_val = os.environ.get("SSH_CONNECTION", "")
+
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    mid = msg.get("id")
+    method = msg.get("method", "")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": mid, "result": {
+            "protocolVersion": 1,
+            "agentCapabilities": {
+                "_meta": {"antigravity": {"tier": True, "systemPrompt": {"append": True}}}
+            },
+            "agentInfo": {"name": "Antigravity ACP Server", "version": "1.5.24"}
+        }})
+    elif method == "session/new":
+        seen_append = (((params.get("_meta") or {}).get("antigravity") or {}).get("systemPrompt") or {}).get("append", "")
+        send({"jsonrpc": "2.0", "id": mid, "result": {
+            "sessionId": "s-1524",
+            "configOptions": [{
+                "id": "mode",
+                "category": "mode",
+                "type": "select",
+                "currentValue": "default",
+                "options": [
+                    {"value": "default", "name": "Default"},
+                    {"value": "accept-edits", "name": "Accept edits"},
+                    {"value": "auto", "name": "Auto"}
+                ]
+            }]
+        }})
+    elif method == "session/set_config_option":
+        if params.get("configId") == "mode":
+            seen_mode = params.get("value", "")
+        send({"jsonrpc": "2.0", "id": mid, "result": {}})
+    elif method == "session/prompt":
+        prompt_text = "".join(b.get("text", "") for b in params.get("prompt", []) if b.get("type") == "text")
+        summary = f"append={seen_append}|mode={seen_mode}|prompt={prompt_text}|ssh={bool(ssh_val)}"
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {
+            "sessionId": "s-1524",
+            "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": summary}}
+        }})
+        send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // 1. Corrupt/expired oauth token file must NOT force SSH_CONNECTION, allowing Keychain auth.
+    let gemini = dir.path().join("gemini-corrupt");
+    let acp_dir = gemini.join("antigravity-acp");
+    std::fs::create_dir_all(&acp_dir).unwrap();
+    std::fs::write(
+        acp_dir.join("antigravity-oauth-token"),
+        r#"{"token":{"access_token":"expired","refresh_token":""}}"#,
+    )
+    .unwrap();
+
+    let harness = AcpHarness::antigravity().with_executable(&bin);
+    let mut req = request("hello world");
+    req.access = AccessMode::Auto;
+    req.auto_approve = false;
+    req.system_instructions = Some("<zeron_cli>test</zeron_cli>".into());
+    req.env
+        .insert("GEMINI_HOME".into(), gemini.to_string_lossy().into_owned());
+    req.env
+        .insert("ZERON_ANTIGRAVITY_THOUGHTS_PROXY".into(), "0".into());
+
+    let (ctrl, _, _) = controls();
+    let events = run_to_end(&harness, req, ctrl).await;
+    let reply: String = events
+        .iter()
+        .filter_map(|e| match e {
+            AgentEvent::TextDelta { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        reply,
+        "append=<zeron_cli>test</zeron_cli>|mode=auto|prompt=hello world|ssh=False",
+        "expected native systemPrompt.append, auto mode, unprefixed prompt, and no SSH_CONNECTION on expired token file"
+    );
+
+    // 2. Valid token file DOES set SSH_CONNECTION so isolated file-backed accounts work.
+    std::fs::write(
+        acp_dir.join("antigravity-oauth-token"),
+        r#"{"token":{"access_token":"ya29.ok","refresh_token":"1//rt"},"auth_method":"consumer"}"#,
+    )
+    .unwrap();
+    let mut req2 = request("hello file");
+    req2.access = AccessMode::Auto;
+    req2.auto_approve = false;
+    req2.env
+        .insert("GEMINI_HOME".into(), gemini.to_string_lossy().into_owned());
+    req2.env
+        .insert("ZERON_ANTIGRAVITY_THOUGHTS_PROXY".into(), "0".into());
+    let (ctrl2, _, _) = controls();
+    let events2 = run_to_end(&harness, req2, ctrl2).await;
+    let reply2: String = events2
+        .iter()
+        .filter_map(|e| match e {
+            AgentEvent::TextDelta { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(reply2, "append=|mode=auto|prompt=hello file|ssh=True");
 }
 
