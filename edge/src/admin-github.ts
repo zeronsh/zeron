@@ -1528,98 +1528,141 @@ export const listCommitChecks = async (
     });
 };
 
+export interface GitHubPrCommentsSnapshot {
+  readonly comments: readonly GitHubPrCommentItem[];
+  readonly completeKinds: {
+    readonly issue: boolean;
+    readonly inline: boolean;
+    readonly review: boolean;
+  };
+}
+
+const fetchPaginatedGitHubArray = async (
+  token: string,
+  baseUrl: string,
+  maxPages = 5
+): Promise<{ readonly items: readonly Record<string, unknown>[]; readonly complete: boolean }> => {
+  const collected: Record<string, unknown>[] = [];
+  for (let page = 1; page <= maxPages; page++) {
+    const sep = baseUrl.includes("?") ? "&" : "?";
+    const resp = await fetch(`${baseUrl}${sep}per_page=100&page=${page}`, {
+      headers: ghHeaders(token),
+      signal: AbortSignal.timeout(GITHUB_READ_TIMEOUT_MS)
+    }).catch(() => null);
+    if (!resp?.ok) {
+      return { items: collected, complete: false };
+    }
+    const raw = (await resp.json().catch(() => null)) as unknown;
+    if (!Array.isArray(raw)) {
+      return { items: collected, complete: false };
+    }
+    for (const entry of raw) {
+      if (typeof entry === "object" && entry !== null) {
+        collected.push(entry as Record<string, unknown>);
+      }
+    }
+    const linkHeader = resp.headers.get("link") ?? "";
+    const hasNext = /<[^>]+>\s*;\s*rel="next"/i.test(linkHeader);
+    if (!hasNext && raw.length < 100) {
+      return { items: collected, complete: true };
+    }
+  }
+  return { items: collected, complete: false };
+};
+
+export const listPullRequestCommentsChecked = async (
+  token: string,
+  repo: string,
+  prNumber: number
+): Promise<GitHubPrCommentsSnapshot> => {
+  const [issueSnap, inlineSnap, reviewSnap] = await Promise.all([
+    fetchPaginatedGitHubArray(token, `${GITHUB_API}/repos/${repo}/issues/${prNumber}/comments`),
+    fetchPaginatedGitHubArray(token, `${GITHUB_API}/repos/${repo}/pulls/${prNumber}/comments`),
+    fetchPaginatedGitHubArray(token, `${GITHUB_API}/repos/${repo}/pulls/${prNumber}/reviews`)
+  ]);
+
+  const out: GitHubPrCommentItem[] = [];
+
+  for (const c of issueSnap.items) {
+    const user = (c.user && typeof c.user === "object" ? c.user : {}) as Record<string, unknown>;
+    if (typeof c.id !== "number" || typeof c.body !== "string") continue;
+    const createdAt = typeof c.created_at === "string" ? Date.parse(c.created_at) : Date.now();
+    const updatedAt = typeof c.updated_at === "string" ? Date.parse(c.updated_at) : createdAt;
+    out.push({
+      githubCommentId: c.id,
+      kind: "issue",
+      authorLogin: typeof user.login === "string" ? user.login : "unknown",
+      authorAvatar: typeof user.avatar_url === "string" ? user.avatar_url : null,
+      body: c.body,
+      path: null,
+      line: null,
+      reviewState: null,
+      htmlUrl: typeof c.html_url === "string" ? c.html_url : null,
+      createdAt: Number.isFinite(createdAt) ? createdAt : Date.now(),
+      updatedAt: Number.isFinite(updatedAt) ? updatedAt : Date.now()
+    });
+  }
+
+  for (const c of inlineSnap.items) {
+    const user = (c.user && typeof c.user === "object" ? c.user : {}) as Record<string, unknown>;
+    if (typeof c.id !== "number" || typeof c.body !== "string") continue;
+    const createdAt = typeof c.created_at === "string" ? Date.parse(c.created_at) : Date.now();
+    const updatedAt = typeof c.updated_at === "string" ? Date.parse(c.updated_at) : createdAt;
+    out.push({
+      githubCommentId: c.id,
+      kind: "inline",
+      authorLogin: typeof user.login === "string" ? user.login : "unknown",
+      authorAvatar: typeof user.avatar_url === "string" ? user.avatar_url : null,
+      body: c.body,
+      path: typeof c.path === "string" ? c.path : null,
+      line: typeof c.line === "number" ? c.line : typeof c.original_line === "number" ? c.original_line : null,
+      reviewState: null,
+      htmlUrl: typeof c.html_url === "string" ? c.html_url : null,
+      createdAt: Number.isFinite(createdAt) ? createdAt : Date.now(),
+      updatedAt: Number.isFinite(updatedAt) ? updatedAt : Date.now()
+    });
+  }
+
+  for (const r of reviewSnap.items) {
+    const user = (r.user && typeof r.user === "object" ? r.user : {}) as Record<string, unknown>;
+    if (typeof r.id !== "number") continue;
+    const body = typeof r.body === "string" ? r.body.trim() : "";
+    const state = typeof r.state === "string" ? r.state : null;
+    if (!body && state === "COMMENTED") continue;
+    const submittedAt = typeof r.submitted_at === "string" ? Date.parse(r.submitted_at) : Date.now();
+    out.push({
+      githubCommentId: r.id,
+      kind: "review",
+      authorLogin: typeof user.login === "string" ? user.login : "unknown",
+      authorAvatar: typeof user.avatar_url === "string" ? user.avatar_url : null,
+      body: body || `Submitted review: ${state ?? "REVIEWED"}`,
+      path: null,
+      line: null,
+      reviewState: state,
+      htmlUrl: typeof r.html_url === "string" ? r.html_url : null,
+      createdAt: Number.isFinite(submittedAt) ? submittedAt : Date.now(),
+      updatedAt: Number.isFinite(submittedAt) ? submittedAt : Date.now()
+    });
+  }
+
+  out.sort((a, b) => a.createdAt - b.createdAt);
+  return {
+    comments: out,
+    completeKinds: {
+      issue: issueSnap.complete,
+      inline: inlineSnap.complete,
+      review: reviewSnap.complete
+    }
+  };
+};
+
 export const listPullRequestComments = async (
   token: string,
   repo: string,
   prNumber: number
 ): Promise<readonly GitHubPrCommentItem[]> => {
-  const [issueRes, reviewCommentsRes, reviewsRes] = await Promise.all([
-    fetch(`${GITHUB_API}/repos/${repo}/issues/${prNumber}/comments?per_page=100`, { headers: ghHeaders(token) }).catch(() => null),
-    fetch(`${GITHUB_API}/repos/${repo}/pulls/${prNumber}/comments?per_page=100`, { headers: ghHeaders(token) }).catch(() => null),
-    fetch(`${GITHUB_API}/repos/${repo}/pulls/${prNumber}/reviews?per_page=100`, { headers: ghHeaders(token) }).catch(() => null)
-  ]);
-
-  const out: GitHubPrCommentItem[] = [];
-
-  if (issueRes?.ok) {
-    const items = (await issueRes.json().catch(() => [])) as unknown[];
-    for (const raw of Array.isArray(items) ? items : []) {
-      if (typeof raw !== "object" || raw === null) continue;
-      const c = raw as Record<string, unknown>;
-      const user = (c.user && typeof c.user === "object" ? c.user : {}) as Record<string, unknown>;
-      if (typeof c.id !== "number" || typeof c.body !== "string") continue;
-      const createdAt = typeof c.created_at === "string" ? Date.parse(c.created_at) : Date.now();
-      const updatedAt = typeof c.updated_at === "string" ? Date.parse(c.updated_at) : createdAt;
-      out.push({
-        githubCommentId: c.id,
-        kind: "issue",
-        authorLogin: typeof user.login === "string" ? user.login : "unknown",
-        authorAvatar: typeof user.avatar_url === "string" ? user.avatar_url : null,
-        body: c.body,
-        path: null,
-        line: null,
-        reviewState: null,
-        htmlUrl: typeof c.html_url === "string" ? c.html_url : null,
-        createdAt: Number.isFinite(createdAt) ? createdAt : Date.now(),
-        updatedAt: Number.isFinite(updatedAt) ? updatedAt : Date.now()
-      });
-    }
-  }
-
-  if (reviewCommentsRes?.ok) {
-    const items = (await reviewCommentsRes.json().catch(() => [])) as unknown[];
-    for (const raw of Array.isArray(items) ? items : []) {
-      if (typeof raw !== "object" || raw === null) continue;
-      const c = raw as Record<string, unknown>;
-      const user = (c.user && typeof c.user === "object" ? c.user : {}) as Record<string, unknown>;
-      if (typeof c.id !== "number" || typeof c.body !== "string") continue;
-      const createdAt = typeof c.created_at === "string" ? Date.parse(c.created_at) : Date.now();
-      const updatedAt = typeof c.updated_at === "string" ? Date.parse(c.updated_at) : createdAt;
-      out.push({
-        githubCommentId: c.id,
-        kind: "inline",
-        authorLogin: typeof user.login === "string" ? user.login : "unknown",
-        authorAvatar: typeof user.avatar_url === "string" ? user.avatar_url : null,
-        body: c.body,
-        path: typeof c.path === "string" ? c.path : null,
-        line: typeof c.line === "number" ? c.line : typeof c.original_line === "number" ? c.original_line : null,
-        reviewState: null,
-        htmlUrl: typeof c.html_url === "string" ? c.html_url : null,
-        createdAt: Number.isFinite(createdAt) ? createdAt : Date.now(),
-        updatedAt: Number.isFinite(updatedAt) ? updatedAt : Date.now()
-      });
-    }
-  }
-
-  if (reviewsRes?.ok) {
-    const items = (await reviewsRes.json().catch(() => [])) as unknown[];
-    for (const raw of Array.isArray(items) ? items : []) {
-      if (typeof raw !== "object" || raw === null) continue;
-      const r = raw as Record<string, unknown>;
-      const user = (r.user && typeof r.user === "object" ? r.user : {}) as Record<string, unknown>;
-      if (typeof r.id !== "number") continue;
-      const body = typeof r.body === "string" ? r.body.trim() : "";
-      const state = typeof r.state === "string" ? r.state : null;
-      if (!body && state === "COMMENTED") continue;
-      const submittedAt = typeof r.submitted_at === "string" ? Date.parse(r.submitted_at) : Date.now();
-      out.push({
-        githubCommentId: r.id,
-        kind: "review",
-        authorLogin: typeof user.login === "string" ? user.login : "unknown",
-        authorAvatar: typeof user.avatar_url === "string" ? user.avatar_url : null,
-        body: body || `Submitted review: ${state ?? "REVIEWED"}`,
-        path: null,
-        line: null,
-        reviewState: state,
-        htmlUrl: typeof r.html_url === "string" ? r.html_url : null,
-        createdAt: Number.isFinite(submittedAt) ? submittedAt : Date.now(),
-        updatedAt: Number.isFinite(submittedAt) ? submittedAt : Date.now()
-      });
-    }
-  }
-
-  out.sort((a, b) => a.createdAt - b.createdAt);
-  return out;
+  const snap = await listPullRequestCommentsChecked(token, repo, prNumber);
+  return snap.comments;
 };
 
 const formatGitHubApiError = (

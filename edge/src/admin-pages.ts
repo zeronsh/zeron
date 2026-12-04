@@ -1086,6 +1086,7 @@ export const updatePageSettings = async (
     readonly title?: unknown;
     readonly description?: unknown;
     readonly slug?: unknown;
+    readonly expectedVersion?: unknown;
   },
   nowMs = Date.now()
 ): Promise<
@@ -1097,12 +1098,39 @@ export const updatePageSettings = async (
     return { ok: false, error: "not_found", message: `Page '${idOrSlug}' was not found.`, status: 404 };
   }
 
+  let expectedVersion: number | undefined;
+  if (patch.expectedVersion !== undefined) {
+    if (
+      typeof patch.expectedVersion !== "number" ||
+      !Number.isInteger(patch.expectedVersion) ||
+      patch.expectedVersion < 1
+    ) {
+      return {
+        ok: false,
+        error: "invalid_expected_version",
+        message: "expectedVersion must be a positive integer.",
+        status: 400
+      };
+    }
+    expectedVersion = patch.expectedVersion;
+  }
+
   let requestedVisibility: PageVisibility | undefined;
   if (patch.visibility !== undefined) {
     if (patch.visibility !== "private" && patch.visibility !== "public") {
       return { ok: false, error: "invalid_visibility", message: "visibility must be 'private' or 'public'.", status: 400 };
     }
     requestedVisibility = patch.visibility;
+  }
+
+  // Bind public visibility promotion strictly to the version the caller reviewed.
+  if (expectedVersion !== undefined && existing.current_version !== expectedVersion) {
+    return {
+      ok: false,
+      error: "version_conflict",
+      message: `Page version changed (expected v${expectedVersion}, live is v${existing.current_version}). Review the latest version before making it public.`,
+      status: 409
+    };
   }
 
   let requestedTitle: string | undefined;
@@ -1168,14 +1196,41 @@ export const updatePageSettings = async (
     bindValues.push(existing.id);
     const idParamIdx = bindValues.length;
 
-    await db
+    // Require current_version to match whenever promoting to public or when expectedVersion is supplied
+    // so a concurrently published private replacement version can never become public inadvertently.
+    const guardVersion =
+      expectedVersion !== undefined
+        ? expectedVersion
+        : requestedVisibility === "public"
+          ? existing.current_version
+          : undefined;
+    let versionGuardSql = "";
+    if (guardVersion !== undefined) {
+      bindValues.push(guardVersion);
+      versionGuardSql = ` AND current_version = ?${bindValues.length}`;
+    }
+
+    const updateRes = await db
       .prepare(
         `UPDATE admin_pages
          SET ${setClauses.join(", ")}
-         WHERE id = ?${idParamIdx} AND deleted_at IS NULL`
+         WHERE id = ?${idParamIdx} AND deleted_at IS NULL${versionGuardSql}`
       )
       .bind(...bindValues)
       .run();
+
+    if ((updateRes.meta?.changes ?? 0) === 0) {
+      const live = await findActivePageRow(db, existing.id);
+      if (!live) {
+        return { ok: false, error: "not_found", message: `Page '${idOrSlug}' was deleted.`, status: 404 };
+      }
+      return {
+        ok: false,
+        error: "version_conflict",
+        message: `Page version changed concurrently (expected v${guardVersion ?? existing.current_version}, live is v${live.current_version}). Review the latest version before making it public.`,
+        status: 409
+      };
+    }
 
     if (visibilityChanged && requestedVisibility) {
       await recordAudit(
@@ -1730,7 +1785,8 @@ export const handleAdminPagesApi = async (
         visibility: body.visibility,
         title: body.title,
         description: body.description,
-        slug: body.slug
+        slug: body.slug,
+        expectedVersion: body.expectedVersion
       },
       nowMs
     );

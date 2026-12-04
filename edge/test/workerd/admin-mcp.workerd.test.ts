@@ -1198,4 +1198,56 @@ describe("admin.zeron.sh MCP server + WorkOS OAuth 2.1", () => {
     await fetch("https://api.workos.com/user_management/users/user_domain_admin", { method: "DELETE" });
     expect((await mcpRpc(domainEnv, access_token, { jsonrpc: "2.0", id: 5, method: "ping" })).status).toBe(403);
   });
+
+  it("rejects oversized /oauth/token request bodies with HTTP 413 before buffering or parsing", async () => {
+    const prodEnv: Env = {
+      ...(env as unknown as Env),
+      AUTH_MODE: "workos",
+      WORKOS_CLIENT_ID: "client_test",
+      WORKOS_API_KEY: "sk_workos_test",
+      ADMIN_SESSION_SECRET: "mcp-oauth-secret-test",
+      ADMIN_ACCESS: "org_zeron_staff"
+    };
+    const oversizedPayload = `grant_type=authorization_code&code=${"a".repeat(24 * 1024)}`;
+
+    // 1. Oversized form body (with Content-Length) -> 413
+    const form413 = await callAdmin(
+      "https://admin.zeron.sh/oauth/token",
+      {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: oversizedPayload
+      },
+      prodEnv
+    );
+    expect(form413.status).toBe(413);
+
+    // 2. Oversized streamed JSON body without Content-Length -> 413 via bounded stream reader
+    const chunks = [
+      new TextEncoder().encode('{"grant_type":"authorization_code","code":"'),
+      new TextEncoder().encode("x".repeat(12 * 1024)),
+      new TextEncoder().encode("y".repeat(12 * 1024)),
+      new TextEncoder().encode('"}')
+    ];
+    let idx = 0;
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (idx < chunks.length) {
+          controller.enqueue(chunks[idx++]!);
+        } else {
+          controller.close();
+        }
+      }
+    });
+    const stream413 = await callAdmin(
+      "https://admin.zeron.sh/oauth/token",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: stream
+      },
+      prodEnv
+    );
+    expect(stream413.status).toBe(413);
+  });
 });

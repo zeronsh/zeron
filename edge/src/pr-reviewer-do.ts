@@ -248,6 +248,7 @@ interface PendingD1PrSummaryUpdate {
 
 interface PendingD1SyncState {
   attempts: number;
+  generation?: number;
   prSummaryUpdate?: PendingD1PrSummaryUpdate;
 }
 
@@ -1048,6 +1049,7 @@ export class PrReviewer extends DurableObject<Env> {
   private executingInMemory = false;
   private cachedBotToken: { token: string; expiresAt: number; permissions: "read" | "write" } | null = null;
   private verifiedSandboxIdInMemory: string | null = null;
+  private terminalD1FlushPromise: Promise<boolean> | null = null;
   private verifiedEgressSandboxIdInMemory: string | null = null;
 
   constructor(ctx: DurableObjectState, env: Env) {
@@ -1268,13 +1270,13 @@ export class PrReviewer extends DurableObject<Env> {
     const targets = Array.from(byId.values());
     if (targets.length === 0) return;
 
+    // Persist discovered targets BEFORE checking BOAT_API_KEY or invoking Boat delete so a
+    // temporarily missing credential or API failure never discards sandbox IDs after checkpoint clear.
+    this.savePendingCleanup({ entries: targets, attempts: pending.attempts });
+
     if (!this.env.BOAT_API_KEY) {
-      this.savePendingCleanup({ entries: [], attempts: 0 });
       return;
     }
-
-    // Persist discovered targets BEFORE invoking Boat delete so a failure never loses IDs after checkpoint clear.
-    this.savePendingCleanup({ entries: targets, attempts: pending.attempts });
 
     const provider = new BoatProvider({
       apiKey: this.env.BOAT_API_KEY,
@@ -1414,6 +1416,79 @@ export class PrReviewer extends DurableObject<Env> {
     return state;
   }
 
+  private markTerminalD1Dirty(prSummaryUpdate?: PendingD1PrSummaryUpdate): number {
+    const existing = this.loadPendingD1Sync();
+    const nextGeneration = (existing?.generation ?? 0) + 1;
+    const mergedSummary = prSummaryUpdate ?? existing?.prSummaryUpdate;
+    this.savePendingD1Sync({
+      attempts: existing?.attempts ?? 0,
+      generation: nextGeneration,
+      ...(mergedSummary ? { prSummaryUpdate: mergedSummary } : {})
+    });
+    return nextGeneration;
+  }
+
+  /**
+   * Single-flight, generation-checked terminal D1 flush. Ensures an older in-flight D1 batch
+   * (e.g. pre-cleanup state) can NEVER clear `pending_d1_sync` after a newer terminal snapshot
+   * (e.g. post-cleanup `boatVmStatus = "cleaned"`) has been persisted to DO SQLite.
+   */
+  private async flushPendingTerminalD1(options?: { readonly incrementAttempts?: boolean }): Promise<boolean> {
+    if (!this.env.ERRORS_DB) {
+      this.savePendingD1Sync(null);
+      return true;
+    }
+    const runLoop = async (): Promise<boolean> => {
+      let attemptBumped = false;
+      for (let pass = 0; pass < 4; pass++) {
+        const pending = this.loadPendingD1Sync();
+        if (!pending) return true;
+        const snapshotState = this.loadState();
+        if (!snapshotState) return true;
+
+        const targetGeneration = pending.generation ?? 0;
+        const summaryUpdate = pending.prSummaryUpdate;
+        if (options?.incrementAttempts && !attemptBumped) {
+          attemptBumped = true;
+          this.savePendingD1Sync({
+            ...pending,
+            attempts: pending.attempts + 1,
+            generation: targetGeneration
+          });
+        }
+
+        const ok = await this.flushTerminalD1(snapshotState, summaryUpdate);
+        if (!ok) {
+          return false;
+        }
+
+        const latest = this.loadPendingD1Sync();
+        if (!latest) return true;
+        if ((latest.generation ?? 0) === targetGeneration) {
+          this.savePendingD1Sync(null);
+          return true;
+        }
+        // A newer terminal snapshot was persisted while this flush was in flight; loop and flush it too!
+      }
+      return !this.loadPendingD1Sync();
+    };
+
+    while (this.terminalD1FlushPromise) {
+      await this.terminalD1FlushPromise.catch(() => false);
+      if (!this.loadPendingD1Sync()) return true;
+    }
+
+    const promise = runLoop();
+    this.terminalD1FlushPromise = promise;
+    try {
+      return await promise;
+    } finally {
+      if (this.terminalD1FlushPromise === promise) {
+        this.terminalD1FlushPromise = null;
+      }
+    }
+  }
+
   private async drainPendingTerminalWork(state: ReviewRuntimeState): Promise<void> {
     const pendingCleanup = this.loadPendingCleanup();
     if (pendingCleanup.entries.length > 0) {
@@ -1427,20 +1502,12 @@ export class PrReviewer extends DurableObject<Env> {
         state.lastHeartbeatAt = now;
         this.runtime = state;
         this.writeSqlJson("current", state, now);
-        if (!this.loadPendingD1Sync()) {
-          this.savePendingD1Sync({ attempts: 0 });
-        }
+        this.markTerminalD1Dirty();
       }
     }
 
-    const pendingD1 = this.loadPendingD1Sync();
-    if (pendingD1) {
-      pendingD1.attempts += 1;
-      this.savePendingD1Sync(pendingD1);
-      const ok = await this.flushTerminalD1(state, pendingD1.prSummaryUpdate);
-      if (ok) {
-        this.savePendingD1Sync(null);
-      }
+    if (this.loadPendingD1Sync()) {
+      await this.flushPendingTerminalD1({ incrementAttempts: true });
     }
 
     await this.syncAlarm(state, Date.now());
@@ -1733,17 +1800,9 @@ export class PrReviewer extends DurableObject<Env> {
     state.lastHeartbeatAt = now;
     this.writeSqlJson("current", state, now);
 
-    const existingPending = this.loadPendingD1Sync();
-    const mergedSummary = prSummaryUpdate ?? existingPending?.prSummaryUpdate;
     if (this.env.ERRORS_DB) {
-      this.savePendingD1Sync({
-        attempts: existingPending?.attempts ?? 0,
-        ...(mergedSummary ? { prSummaryUpdate: mergedSummary } : {})
-      });
-      const ok = await this.flushTerminalD1(state, mergedSummary);
-      if (ok) {
-        this.savePendingD1Sync(null);
-      }
+      this.markTerminalD1Dirty(prSummaryUpdate);
+      await this.flushPendingTerminalD1();
     } else {
       this.savePendingD1Sync(null);
     }
@@ -1798,19 +1857,15 @@ export class PrReviewer extends DurableObject<Env> {
             live.lastHeartbeatAt = now;
             this.runtime = live;
             this.writeSqlJson("current", live, now);
-            if (!this.loadPendingD1Sync()) {
-              this.savePendingD1Sync({ attempts: 0 });
-            }
+            this.markTerminalD1Dirty();
             progressed = true;
           } else if (this.loadPendingCleanup().entries.length < pendingCleanup.entries.length) {
             progressed = true;
           }
         }
-        const pendingD1 = this.loadPendingD1Sync();
-        if (pendingD1) {
-          const ok = await this.flushTerminalD1(live, pendingD1.prSummaryUpdate);
+        if (this.loadPendingD1Sync()) {
+          const ok = await this.flushPendingTerminalD1();
           if (ok) {
-            this.savePendingD1Sync(null);
             progressed = true;
           }
         }

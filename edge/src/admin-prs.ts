@@ -22,8 +22,7 @@ import {
   getAdminGithubConnectionStatus,
   getBotTokenForRepo,
   isValidRepoName,
-  listPullRequestComments,
-  listPullRequestFiles,
+  listPullRequestCommentsChecked,
   listPullRequestFilesChecked,
   listRepoPullRequests,
   postGitHubInlineComment,
@@ -296,6 +295,9 @@ const parseCoverageJson = (raw: string | null | undefined): ReviewCoverage | nul
   return parsed as unknown as ReviewCoverage;
 };
 
+const normalizePublicReviewStage = (stage: string): string =>
+  stage.startsWith("carry_claim:") || stage.startsWith("carry_posting:") ? "posting" : stage;
+
 const rowToReviewView = (row: ReviewRow): PrReviewRunView => ({
   id: row.id,
   repo: row.repo,
@@ -303,7 +305,7 @@ const rowToReviewView = (row: ReviewRow): PrReviewRunView => ({
   headSha: row.head_sha,
   baseSha: row.base_sha,
   status: row.status as PrReviewRunView["status"],
-  stage: row.stage,
+  stage: normalizePublicReviewStage(row.stage),
   mode: (row.mode === "quick" || row.mode === "deep" ? row.mode : "full") as ReviewDepth,
   focus: row.focus,
   model: row.model,
@@ -389,6 +391,15 @@ class CarryRevisionAbortError extends Error {
   }
 }
 
+class ApprovalRevisionError extends Error {
+  readonly status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.name = "ApprovalRevisionError";
+    this.status = status;
+  }
+}
+
 const reconcileActiveReviews = async (
   env: Env,
   rows: readonly Pick<ReviewRow, "id" | "status" | "stage" | "steps_json" | "started_at" | "created_at">[],
@@ -459,9 +470,38 @@ const buildUpsertSyncedPrStmt = (
   db: D1Database,
   repo: string,
   pr: GitHubPrSummary,
-  nowMs: number
-): D1PreparedStatement =>
-  db
+  nowMs: number,
+  expectedSyncedAt?: number
+): D1PreparedStatement => {
+  const fenceClause =
+    typeof expectedSyncedAt === "number" ? `\n       WHERE admin_pull_requests.synced_at <= ?` : "";
+  const binds: unknown[] = [
+    repo,
+    pr.number,
+    pr.id,
+    pr.title,
+    pr.body.slice(0, 30_000),
+    pr.state,
+    pr.draft ? 1 : 0,
+    pr.authorLogin,
+    pr.authorAvatar,
+    pr.headRef,
+    pr.headSha,
+    pr.baseRef,
+    pr.baseSha,
+    pr.additions,
+    pr.deletions,
+    pr.changedFiles,
+    JSON.stringify(pr.labels),
+    pr.htmlUrl,
+    pr.createdAt,
+    pr.updatedAt,
+    nowMs
+  ];
+  if (typeof expectedSyncedAt === "number") {
+    binds.push(expectedSyncedAt);
+  }
+  return db
     .prepare(
       `INSERT INTO admin_pull_requests
          (repo, pr_number, github_id, title, body, state, draft, author_login, author_avatar,
@@ -522,31 +562,10 @@ const buildUpsertSyncedPrStmt = (
          labels_json = excluded.labels_json,
          html_url = excluded.html_url,
          updated_at = excluded.updated_at,
-         synced_at = excluded.synced_at`
+         synced_at = MAX(excluded.synced_at, admin_pull_requests.synced_at + 1)${fenceClause}`
     )
-    .bind(
-      repo,
-      pr.number,
-      pr.id,
-      pr.title,
-      pr.body.slice(0, 30_000),
-      pr.state,
-      pr.draft ? 1 : 0,
-      pr.authorLogin,
-      pr.authorAvatar,
-      pr.headRef,
-      pr.headSha,
-      pr.baseRef,
-      pr.baseSha,
-      pr.additions,
-      pr.deletions,
-      pr.changedFiles,
-      JSON.stringify(pr.labels),
-      pr.htmlUrl,
-      pr.createdAt,
-      pr.updatedAt,
-      nowMs
-    );
+    .bind(...binds);
+};
 
 const buildInsertIgnorePrStmt = (
   db: D1Database,
@@ -590,9 +609,16 @@ export const upsertSyncedPr = async (
   db: D1Database,
   repo: string,
   pr: GitHubPrSummary,
-  nowMs: number
-): Promise<void> => {
-  await buildUpsertSyncedPrStmt(db, repo, pr, nowMs).run();
+  nowMs: number,
+  options?: { readonly expectedSyncedAt?: number | null }
+): Promise<{ readonly applied: boolean }> => {
+  if (options && "expectedSyncedAt" in options && options.expectedSyncedAt === null) {
+    // Row did not exist prior to this fetch: insert-only so a newer concurrent sync is never regressed.
+    const res = await buildInsertIgnorePrStmt(db, repo, pr, nowMs).run();
+    return { applied: (res.meta?.changes ?? 0) > 0 };
+  }
+  const res = await buildUpsertSyncedPrStmt(db, repo, pr, nowMs, options?.expectedSyncedAt ?? undefined).run();
+  return { applied: (res.meta?.changes ?? 0) > 0 };
 };
 
 const runBatchedD1 = async (db: D1Database, stmts: readonly D1PreparedStatement[]): Promise<void> => {
@@ -608,38 +634,72 @@ const syncPrCommentsToD1 = async (
   repo: string,
   prNumber: number
 ): Promise<void> => {
-  const comments = await listPullRequestComments(token, repo, prNumber);
-  if (comments.length === 0) return;
-  const stmts = comments.map((c) => {
+  const snapshot = await listPullRequestCommentsChecked(token, repo, prNumber);
+  const stmts: D1PreparedStatement[] = [];
+  const liveIdsByKind: Record<"issue" | "inline" | "review", Set<string>> = {
+    issue: new Set<string>(),
+    inline: new Set<string>(),
+    review: new Set<string>()
+  };
+
+  for (const c of snapshot.comments) {
     const id = `gh_${c.kind}_${c.githubCommentId}`;
-    return db
-      .prepare(
-        `INSERT INTO admin_pr_comments
-           (id, repo, pr_number, github_comment_id, kind, author_login, author_avatar, body, path, line, review_state, html_url, posted_via_admin, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
-         ON CONFLICT(id) DO UPDATE SET
-           body = excluded.body,
-           review_state = excluded.review_state,
-           updated_at = excluded.updated_at`
-      )
-      .bind(
-        id,
-        repo,
-        prNumber,
-        c.githubCommentId,
-        c.kind,
-        c.authorLogin,
-        c.authorAvatar,
-        c.body.slice(0, 20_000),
-        c.path,
-        c.line,
-        c.reviewState,
-        c.htmlUrl,
-        c.createdAt,
-        c.updatedAt
-      );
-  });
-  await runBatchedD1(db, stmts).catch(() => undefined);
+    liveIdsByKind[c.kind].add(id);
+    stmts.push(
+      db
+        .prepare(
+          `INSERT INTO admin_pr_comments
+             (id, repo, pr_number, github_comment_id, kind, author_login, author_avatar, body, path, line, review_state, html_url, posted_via_admin, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+           ON CONFLICT(id) DO UPDATE SET
+             body = excluded.body,
+             review_state = excluded.review_state,
+             updated_at = excluded.updated_at`
+        )
+        .bind(
+          id,
+          repo,
+          prNumber,
+          c.githubCommentId,
+          c.kind,
+          c.authorLogin,
+          c.authorAvatar,
+          c.body.slice(0, 20_000),
+          c.path,
+          c.line,
+          c.reviewState,
+          c.htmlUrl,
+          c.createdAt,
+          c.updatedAt
+        )
+    );
+  }
+
+  // Only prune deleted GitHub comments for streams whose pagination completed cleanly with no errors.
+  const completeKinds = (["issue", "inline", "review"] as const).filter((k) => snapshot.completeKinds[k]);
+  if (completeKinds.length > 0) {
+    const cached = await db
+      .prepare(`SELECT id, kind FROM admin_pr_comments WHERE repo = ? AND pr_number = ?`)
+      .bind(repo, prNumber)
+      .all<{ id: string; kind: string }>()
+      .catch(() => ({ results: [] as { id: string; kind: string }[] }));
+    const completeSet = new Set<string>(completeKinds);
+    for (const row of cached.results) {
+      if (!completeSet.has(row.kind)) continue;
+      const kind = row.kind as "issue" | "inline" | "review";
+      if (!liveIdsByKind[kind].has(row.id)) {
+        stmts.push(
+          db
+            .prepare(`DELETE FROM admin_pr_comments WHERE id = ? AND repo = ? AND pr_number = ?`)
+            .bind(row.id, repo, prNumber)
+        );
+      }
+    }
+  }
+
+  if (stmts.length > 0) {
+    await runBatchedD1(db, stmts).catch(() => undefined);
+  }
 };
 
 // ── Shared Service Functions (HTTP + MCP) ────────────────────────────────────
@@ -680,15 +740,35 @@ export const syncPullRequestsService = async (
     }
 
     if (options.prNumber) {
+      const priorPrSnap = await env.ERRORS_DB.prepare(
+        `SELECT synced_at FROM admin_pull_requests WHERE repo = ? AND pr_number = ?`
+      )
+        .bind(repo, options.prNumber)
+        .first<{ synced_at: number }>();
+      const expectedSyncedAt = priorPrSnap ? priorPrSnap.synced_at : null;
+
       const single = await fetchSinglePullRequest(bot.token, repo, options.prNumber);
       if (!single.ok) {
         errors.push({ repo, error: single.error });
         continue;
       }
-      await Promise.all([
-        upsertSyncedPr(env.ERRORS_DB, repo, single.pr, nowMs),
+      const [upsertRes] = await Promise.all([
+        upsertSyncedPr(env.ERRORS_DB, repo, single.pr, nowMs, { expectedSyncedAt }),
         syncPrCommentsToD1(env.ERRORS_DB, bot.token, repo, options.prNumber)
       ]);
+      let carryHeadSha = single.pr.headSha;
+      let carryBaseSha = single.pr.baseSha;
+      if (!upsertRes.applied) {
+        const winner = await env.ERRORS_DB.prepare(
+          `SELECT head_sha, base_sha FROM admin_pull_requests WHERE repo = ? AND pr_number = ?`
+        )
+          .bind(repo, options.prNumber)
+          .first<{ head_sha: string; base_sha: string }>();
+        if (winner) {
+          carryHeadSha = winner.head_sha;
+          carryBaseSha = winner.base_sha;
+        }
+      }
       const carried = await tryCarryReviewAcrossRebaseService(
         env,
         { via: "token", userId: "system:rebase-carry", email: "rebase-carry@zeron.sh", name: "Rebase Carry" },
@@ -696,8 +776,8 @@ export const syncPullRequestsService = async (
         {
           repo,
           prNumber: options.prNumber,
-          headSha: single.pr.headSha,
-          baseSha: single.pr.baseSha
+          headSha: carryHeadSha,
+          baseSha: carryBaseSha
         },
         nowMs
       ).catch(() => ({ carried: false as const, reason: "rebase_check_error" }));
@@ -708,6 +788,15 @@ export const syncPullRequestsService = async (
       syncedRepos.push(repo);
       continue;
     }
+
+    const priorSyncRows = await env.ERRORS_DB.prepare(
+      `SELECT pr_number, synced_at FROM admin_pull_requests WHERE repo = ?`
+    )
+      .bind(repo)
+      .all<{ pr_number: number; synced_at: number }>();
+    const priorSyncedAtByPr = new Map<number, number>(
+      priorSyncRows.results.map((r) => [r.pr_number, r.synced_at])
+    );
 
     const listed = await listRepoPullRequests(
       bot.token,
@@ -730,9 +819,13 @@ export const syncPullRequestsService = async (
       })
     );
 
-    const stmts = listed.prs.map((pr) =>
-      buildUpsertSyncedPrStmt(env.ERRORS_DB!, repo, enriched.get(pr.number) ?? pr, nowMs)
-    );
+    const stmts = listed.prs.map((pr) => {
+      const target = enriched.get(pr.number) ?? pr;
+      const expected = priorSyncedAtByPr.get(pr.number);
+      return expected === undefined
+        ? buildInsertIgnorePrStmt(env.ERRORS_DB!, repo, target, nowMs)
+        : buildUpsertSyncedPrStmt(env.ERRORS_DB!, repo, target, nowMs, expected);
+    });
     if (stmts.length > 0) {
       await runBatchedD1(env.ERRORS_DB, stmts);
       syncedCount += stmts.length;
@@ -919,21 +1012,83 @@ export const listPullRequestsService = async (
   };
 };
 
+const fetchVerifiedPullRequestFiles = async (
+  token: string,
+  repo: string,
+  prNumber: number
+): Promise<
+  | { readonly ok: true; readonly pr: GitHubPrSummary; readonly files: readonly PrFileSummary[] }
+  | { readonly ok: false; readonly pr: GitHubPrSummary | null; readonly error: string }
+> => {
+  let fallbackPr: GitHubPrSummary | null = null;
+  let lastError = "PR revision changed while loading changed files.";
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const beforePr = await fetchSinglePullRequest(token, repo, prNumber);
+    if (!beforePr.ok) {
+      return { ok: false, pr: fallbackPr, error: beforePr.error };
+    }
+    fallbackPr = beforePr.pr;
+    const filesRes = await listPullRequestFilesChecked(
+      token,
+      repo,
+      prNumber,
+      10,
+      beforePr.pr.changedFiles
+    );
+    if (!filesRes.ok) {
+      lastError = filesRes.error;
+      continue;
+    }
+    const afterPr = await fetchSinglePullRequest(token, repo, prNumber);
+    if (!afterPr.ok) {
+      return { ok: false, pr: fallbackPr, error: afterPr.error };
+    }
+    fallbackPr = afterPr.pr;
+    if (
+      afterPr.pr.headSha === beforePr.pr.headSha &&
+      afterPr.pr.baseSha === beforePr.pr.baseSha &&
+      afterPr.pr.changedFiles === filesRes.files.length
+    ) {
+      return { ok: true, pr: afterPr.pr, files: filesRes.files };
+    }
+    lastError = `PR revision moved while loading diff files (${beforePr.pr.headSha.slice(0, 8)} → ${afterPr.pr.headSha.slice(0, 8)}).`;
+  }
+  return { ok: false, pr: fallbackPr, error: lastError };
+};
+
 export const getPullRequestFilesService = async (
   env: Env,
   repo: string,
   prNumber: number,
   userId?: string,
-  nowMs = Date.now()
+  nowMs = Date.now(),
+  expectedRevision?: { readonly headSha?: string; readonly baseSha?: string }
 ): Promise<
-  | { readonly ok: true; readonly files: readonly PrFileSummary[] }
+  | { readonly ok: true; readonly files: readonly PrFileSummary[]; readonly headSha: string; readonly baseSha: string }
   | { readonly ok: false; readonly status: number; readonly error: string }
 > => {
+  const verifyAndReturn = (
+    fetched: Awaited<ReturnType<typeof fetchVerifiedPullRequestFiles>>
+  ):
+    | { readonly ok: true; readonly files: readonly PrFileSummary[]; readonly headSha: string; readonly baseSha: string }
+    | { readonly ok: false; readonly status: number; readonly error: string } => {
+    if (!fetched.ok) return { ok: false, status: 502, error: fetched.error };
+    if (
+      (expectedRevision?.headSha && fetched.pr.headSha !== expectedRevision.headSha) ||
+      (expectedRevision?.baseSha && fetched.pr.baseSha !== expectedRevision.baseSha)
+    ) {
+      return {
+        ok: false,
+        status: 409,
+        error: `PR revision changed (current ${fetched.pr.baseSha.slice(0, 8)}..${fetched.pr.headSha.slice(0, 8)}). Refresh PR details.`
+      };
+    }
+    return { ok: true, files: fetched.files, headSha: fetched.pr.headSha, baseSha: fetched.pr.baseSha };
+  };
+
   const bot = await getBotTokenForRepo(env, { repo, permissions: "read" });
   if (bot.ok) {
-    const fetched = await listPullRequestFilesChecked(bot.token, repo, prNumber);
-    if (fetched.ok) return { ok: true, files: fetched.files };
-    return { ok: false, status: 502, error: fetched.error };
+    return verifyAndReturn(await fetchVerifiedPullRequestFiles(bot.token, repo, prNumber));
   }
 
   let lastError = bot.error;
@@ -945,9 +1100,9 @@ export const getPullRequestFilesService = async (
       ...accounts.filter((a) => a.login.toLowerCase() !== ownerLower)
     ];
     for (const acc of ordered) {
-      const fetched = await listPullRequestFilesChecked(acc.token, repo, prNumber);
-      if (fetched.ok) return { ok: true, files: fetched.files };
-      lastError = fetched.error;
+      const res = verifyAndReturn(await fetchVerifiedPullRequestFiles(acc.token, repo, prNumber));
+      if (res.ok || res.status === 409) return res;
+      lastError = res.error;
     }
   }
 
@@ -1028,30 +1183,58 @@ export const getPullRequestDetailService = async (
   if (!prRow || wantRefresh || wantFiles) {
     const bot = await getBotTokenForRepo(env, { repo, permissions: "read" });
     if (bot.ok) {
-      const needPrRefresh = !prRow || wantRefresh;
-      const [fetchedPr, fetchedFiles] = await Promise.all([
-        needPrRefresh ? fetchSinglePullRequest(bot.token, repo, prNumber) : Promise.resolve(null),
-        wantFiles ? listPullRequestFiles(bot.token, repo, prNumber) : Promise.resolve<readonly PrFileSummary[]>([])
-      ]);
-      files = fetchedFiles;
+      const expectedSyncedAt = prRow ? prRow.synced_at : null;
+      let verifiedPr: GitHubPrSummary | null = null;
+      let verifiedFiles: readonly PrFileSummary[] = [];
+      let filesVerifiedForRevision = false;
 
-      if (fetchedPr && fetchedPr.ok) {
-        await Promise.all([
-          upsertSyncedPr(db, repo, fetchedPr.pr, nowMs),
-          syncPrCommentsToD1(db, bot.token, repo, prNumber)
-        ]);
-        const [refreshedPr, refreshedComments] = await Promise.all([
-          db
-            .prepare(`SELECT * FROM admin_pull_requests WHERE repo = ? AND pr_number = ?`)
-            .bind(repo, prNumber)
-            .first<PrRow>(),
-          db
-            .prepare(`SELECT * FROM admin_pr_comments WHERE repo = ? AND pr_number = ? ORDER BY created_at ASC LIMIT 200`)
-            .bind(repo, prNumber)
-            .all<CommentRow>()
-        ]);
-        prRow = refreshedPr;
-        commentRows = refreshedComments;
+      if (wantFiles) {
+        // Bind changed files strictly to an immutable (headSha, baseSha) pair verified before and after
+        // fetching the PR-number files endpoint so metadata and diff files can never be mismatched.
+        const verified = await fetchVerifiedPullRequestFiles(bot.token, repo, prNumber);
+        if (verified.ok) {
+          verifiedPr = verified.pr;
+          verifiedFiles = verified.files;
+          filesVerifiedForRevision = true;
+        } else if (verified.pr && (!prRow || wantRefresh)) {
+          verifiedPr = verified.pr;
+        }
+      } else {
+        const fetchedPr = await fetchSinglePullRequest(bot.token, repo, prNumber);
+        if (fetchedPr.ok) verifiedPr = fetchedPr.pr;
+      }
+
+      if (verifiedPr) {
+        const shouldRefreshPr = !prRow || wantRefresh || (wantFiles && (prRow.head_sha !== verifiedPr.headSha || prRow.base_sha !== verifiedPr.baseSha));
+        if (shouldRefreshPr) {
+          await Promise.all([
+            upsertSyncedPr(db, repo, verifiedPr, nowMs, { expectedSyncedAt }),
+            !prRow || wantRefresh ? syncPrCommentsToD1(db, bot.token, repo, prNumber) : Promise.resolve()
+          ]);
+          const [refreshedPr, refreshedComments] = await Promise.all([
+            db
+              .prepare(`SELECT * FROM admin_pull_requests WHERE repo = ? AND pr_number = ?`)
+              .bind(repo, prNumber)
+              .first<PrRow>(),
+            !prRow || wantRefresh
+              ? db
+                  .prepare(`SELECT * FROM admin_pr_comments WHERE repo = ? AND pr_number = ? ORDER BY created_at ASC LIMIT 200`)
+                  .bind(repo, prNumber)
+                  .all<CommentRow>()
+              : Promise.resolve(commentRows)
+          ]);
+          prRow = refreshedPr;
+          commentRows = refreshedComments;
+        }
+        // Only attach files when the final returned PR row matches the exact verified (headSha, baseSha) pair!
+        if (
+          filesVerifiedForRevision &&
+          prRow &&
+          prRow.head_sha === verifiedPr.headSha &&
+          prRow.base_sha === verifiedPr.baseSha
+        ) {
+          files = verifiedFiles;
+        }
       }
     }
   }
@@ -1286,6 +1469,13 @@ export const tryCarryReviewAcrossRebaseService = async (
     }
   ];
 
+  // Start the claim lease at the moment the claim is written (AFTER slow GitHub/fingerprint calls)
+  // and bind it to an owner token so entering posting and finalizing are strictly owner-fenced.
+  const ownerToken = randomToken(10).replace(/[^A-Za-z0-9]/g, "").slice(0, 12);
+  const claimStage = `carry_claim:${ownerToken}`;
+  const postingStage = `carry_posting:${ownerToken}`;
+  const claimNow = Math.max(nowMs, Date.now());
+
   // Atomically claim the carry row in D1 before dispatching to GitHub.
   const claimRes = await env.ERRORS_DB.prepare(
     `INSERT OR IGNORE INTO admin_pr_reviews
@@ -1298,7 +1488,7 @@ export const tryCarryReviewAcrossRebaseService = async (
         input_tokens, cached_input_tokens, output_tokens, reasoning_tokens, total_tokens, llm_calls, estimated_cost_usd,
         error_message, triggered_by_user_id, triggered_by_email,
         posted_to_github_at, posted_review_id, posted_by, created_at, started_at, completed_at)
-     VALUES (?, ?, ?, ?, ?, 'running', 'posting', ?, ?, ?, ?,
+     VALUES (?, ?, ?, ?, ?, 'running', ?, ?, ?, ?, ?,
              ?, ?, ?, ?, ?,
              ?, ?,
              0, NULL, 'unused', '[]',
@@ -1314,6 +1504,7 @@ export const tryCarryReviewAcrossRebaseService = async (
       options.prNumber,
       currentHeadSha,
       currentBaseSha,
+      claimStage,
       priorMode,
       prior.focus,
       prior.model,
@@ -1337,11 +1528,11 @@ export const tryCarryReviewAcrossRebaseService = async (
       actor.userId,
       actor.email,
       nowMs,
-      nowMs
+      claimNow
     )
     .run();
 
-  let reclaimed = false;
+  let reconcileOnly = false;
   if ((claimRes.meta?.changes ?? 0) === 0) {
     const existingClaim = await env.ERRORS_DB.prepare(`SELECT * FROM admin_pr_reviews WHERE id = ?`)
       .bind(reviewId)
@@ -1353,7 +1544,7 @@ export const tryCarryReviewAcrossRebaseService = async (
       return { carried: true, review: rowToReviewView(existingClaim) };
     }
     const startedAt = existingClaim.started_at ?? existingClaim.created_at;
-    const isStaleRunning = existingClaim.status === "running" && nowMs - startedAt >= CARRY_CLAIM_STALE_MS;
+    const isStaleRunning = existingClaim.status === "running" && claimNow - startedAt >= CARRY_CLAIM_STALE_MS;
     if (existingClaim.status === "running" && !isStaleRunning) {
       return {
         carried: false,
@@ -1362,13 +1553,19 @@ export const tryCarryReviewAcrossRebaseService = async (
         reason: "Rebase carry is already in progress for this revision."
       };
     }
-    // Reclaim a failed or stale interrupted carry claim atomically.
+    // If a prior claim had already entered posting (or failed after entering posting),
+    // recovery MUST reconcile that dispatch rather than grant concurrent permission to post twice.
+    const priorEnteredPosting =
+      existingClaim.stage.startsWith("carry_posting:") ||
+      existingClaim.stage === "posting" ||
+      existingClaim.status === "failed";
+    const reclaimedStage = priorEnteredPosting ? postingStage : claimStage;
     const reclaimRes = await env.ERRORS_DB.prepare(
       `UPDATE admin_pr_reviews
-       SET status = 'running', stage = 'posting', error_message = NULL, started_at = ?, completed_at = NULL
-       WHERE id = ? AND ((status = 'running' AND COALESCE(started_at, created_at) = ?) OR status = 'failed')`
+       SET status = 'running', stage = ?, error_message = NULL, started_at = ?, completed_at = NULL
+       WHERE id = ? AND status = ? AND stage = ? AND COALESCE(started_at, created_at) = ?`
     )
-      .bind(nowMs, reviewId, startedAt)
+      .bind(reclaimedStage, claimNow, reviewId, existingClaim.status, existingClaim.stage, startedAt)
       .run();
     if ((reclaimRes.meta?.changes ?? 0) !== 1) {
       const latestClaim = await env.ERRORS_DB.prepare(`SELECT * FROM admin_pr_reviews WHERE id = ?`)
@@ -1384,7 +1581,7 @@ export const tryCarryReviewAcrossRebaseService = async (
         reason: "Rebase carry is already in progress for this revision."
       };
     }
-    reclaimed = true;
+    reconcileOnly = priorEnteredPosting;
   }
 
   let postedToGithubAt: number | null = null;
@@ -1401,153 +1598,156 @@ export const tryCarryReviewAcrossRebaseService = async (
           message: "Auto-post to GitHub unavailable",
           detail: writeTok.error
         });
-      } else {
-        let reconciledExisting:
-          | {
-              readonly id: number;
-              readonly htmlUrl: string | null;
-              readonly login: string;
-              readonly avatarUrl: string | null;
-              readonly state: string;
-              readonly submittedAt: number;
-            }
-          | null = null;
-        let lookupIncomplete = false;
-        let lookupError: string | null = null;
-
-        if (reclaimed) {
-          const existingRes = await findGitHubPullReviewByMarker(
-            writeTok.token,
-            options.repo,
-            options.prNumber,
-            reviewMarker
-          );
-          if (!existingRes.ok) {
-            lookupError = existingRes.error;
-          } else {
-            reconciledExisting = existingRes.found;
-            lookupIncomplete = existingRes.incomplete;
-          }
-        }
-
-        if (reconciledExisting) {
-          postedToGithubAt = reconciledExisting.submittedAt;
-          postedReviewId = String(reconciledExisting.id);
-          postedBy = reconciledExisting.login || "zeronsh[bot]";
+      } else if (reconcileOnly) {
+        const existingRes = await findGitHubPullReviewByMarker(
+          writeTok.token,
+          options.repo,
+          options.prNumber,
+          reviewMarker
+        );
+        if (existingRes.ok && existingRes.found) {
+          postedToGithubAt = existingRes.found.submittedAt;
+          postedReviewId = String(existingRes.found.id);
+          postedBy = existingRes.found.login || "zeronsh[bot]";
           steps.push({
             ts: nowMs,
             stage: "posting",
-            message: `Reconciled existing carried GitHub review #${reconciledExisting.id} posted by ${postedBy}`
-          });
-        } else if (lookupIncomplete || lookupError) {
-          steps.push({
-            ts: nowMs,
-            stage: "posting",
-            message: "Skipped GitHub auto-post retry to avoid duplicate review",
-            detail:
-              lookupError ??
-              "Prior carried submission could not be confirmed within the review history scan limit."
+            message: `Reconciled existing carried GitHub review #${existingRes.found.id} posted by ${postedBy}`
           });
         } else {
-          const verifyCarryRevision = async (): Promise<void> => {
-            const livePr = await fetchSinglePullRequest(writeTok.token, options.repo, options.prNumber);
-            if (!livePr.ok) {
-              throw new CarryRevisionAbortError(
-                "Skipped GitHub auto-post: unable to verify current PR revision",
-                livePr.error
-              );
-            }
-            if (
-              livePr.pr.headSha !== currentHeadSha ||
-              (currentBaseSha && livePr.pr.baseSha !== currentBaseSha)
-            ) {
-              throw new CarryRevisionAbortError(
-                `Skipped GitHub auto-post: PR revision moved during rebase carry (${currentHeadSha.slice(0, 8)} → ${livePr.pr.headSha.slice(0, 8)})`,
-                `Verified ${currentBaseSha.slice(0, 8)}..${currentHeadSha.slice(0, 8)}; current PR is ${livePr.pr.baseSha.slice(0, 8)}..${livePr.pr.headSha.slice(0, 8)}.`
-              );
-            }
-          };
+          steps.push({
+            ts: nowMs,
+            stage: "posting",
+            message: "Skipped duplicate GitHub auto-post during carry recovery",
+            detail: !existingRes.ok
+              ? existingRes.error
+              : "A previous carry attempt already entered posting; keeping carried review in dashboard without dispatching a concurrent duplicate."
+          });
+        }
+      } else {
+        const verifyCarryRevision = async (): Promise<void> => {
+          const livePr = await fetchSinglePullRequest(writeTok.token, options.repo, options.prNumber);
+          if (!livePr.ok) {
+            throw new CarryRevisionAbortError(
+              "Skipped GitHub auto-post: unable to verify current PR revision",
+              livePr.error
+            );
+          }
+          if (
+            livePr.pr.headSha !== currentHeadSha ||
+            (currentBaseSha && livePr.pr.baseSha !== currentBaseSha)
+          ) {
+            throw new CarryRevisionAbortError(
+              `Skipped GitHub auto-post: PR revision moved during rebase carry (${currentHeadSha.slice(0, 8)} → ${livePr.pr.headSha.slice(0, 8)})`,
+              `Verified ${currentBaseSha.slice(0, 8)}..${currentHeadSha.slice(0, 8)}; current PR is ${livePr.pr.baseSha.slice(0, 8)}..${livePr.pr.headSha.slice(0, 8)}.`
+            );
+          }
+        };
 
-          const md = `${formatGitHubReviewMarkdown({
-            grade: prior.grade ?? "—",
-            score: prior.score ?? 0,
-            penalty: prior.penalty ?? 0,
-            riskTier: prior.risk_tier,
-            headSha: currentHeadSha,
-            mode: priorMode,
-            coverage: carriedCoverage,
-            summary: prior.summary ?? "Carried forward from previous review after verifying identical commit patches.",
-            findings: priorFindings,
-            droppedCount: priorDropped.length,
-            boatVmUsed: false,
-            usage: null,
-            model: prior.model,
-            adminUrl: `${adminOrigin}/prs/${options.repo}/${options.prNumber}`
-          })}\n${reviewMarker}`;
-          const hasVerifiedP0 = priorFindings.some((f) => f.severity === "P0" && f.verified);
+        const md = `${formatGitHubReviewMarkdown({
+          grade: prior.grade ?? "—",
+          score: prior.score ?? 0,
+          penalty: prior.penalty ?? 0,
+          riskTier: prior.risk_tier,
+          headSha: currentHeadSha,
+          mode: priorMode,
+          coverage: carriedCoverage,
+          summary: prior.summary ?? "Carried forward from previous review after verifying identical commit patches.",
+          findings: priorFindings,
+          droppedCount: priorDropped.length,
+          boatVmUsed: false,
+          usage: null,
+          model: prior.model,
+          adminUrl: `${adminOrigin}/prs/${options.repo}/${options.prNumber}`
+        })}\n${reviewMarker}`;
+        const hasVerifiedP0 = priorFindings.some((f) => f.severity === "P0" && f.verified);
 
-          try {
-            await verifyCarryRevision();
-            const posted = await submitGitHubPullReview(writeTok.token, options.repo, options.prNumber, {
-              commitId: currentHeadSha,
-              body: md,
-              event: hasVerifiedP0 ? "REQUEST_CHANGES" : "COMMENT",
-              requireCommitPin: true,
-              beforeDispatch: async (attempt) => {
-                if (attempt !== "initial") {
-                  await verifyCarryRevision();
-                }
+        try {
+          await verifyCarryRevision();
+          // Atomically transition from claim -> posting fenced by our ownerToken so a superseded
+          // caller that lost its lease can NEVER dispatch a GitHub review POST.
+          const postNow = Math.max(nowMs, Date.now());
+          const enterPostRes = await env.ERRORS_DB.prepare(
+            `UPDATE admin_pr_reviews
+             SET stage = ?, started_at = ?
+             WHERE id = ? AND status = 'running' AND stage = ?`
+          )
+            .bind(postingStage, postNow, reviewId, claimStage)
+            .run();
+          if ((enterPostRes.meta?.changes ?? 0) !== 1) {
+            const latestRow = await env.ERRORS_DB.prepare(`SELECT * FROM admin_pr_reviews WHERE id = ?`)
+              .bind(reviewId)
+              .first<ReviewRow>();
+            if (latestRow?.status === "completed") {
+              return { carried: true, review: rowToReviewView(latestRow) };
+            }
+            return {
+              carried: false,
+              inProgress: true,
+              ...(latestRow ? { review: rowToReviewView(latestRow) } : {}),
+              reason: "Rebase carry claim was superseded before GitHub posting."
+            };
+          }
+
+          const posted = await submitGitHubPullReview(writeTok.token, options.repo, options.prNumber, {
+            commitId: currentHeadSha,
+            body: md,
+            event: hasVerifiedP0 ? "REQUEST_CHANGES" : "COMMENT",
+            requireCommitPin: true,
+            beforeDispatch: async (attempt) => {
+              if (attempt !== "initial") {
+                await verifyCarryRevision();
               }
+            }
+          });
+          if (posted.ok) {
+            postedToGithubAt = nowMs;
+            postedReviewId = String(posted.id);
+            postedBy = posted.login || "zeronsh[bot]";
+            steps.push({
+              ts: nowMs,
+              stage: "posting",
+              message: `Posted carried review to GitHub on ${currentHeadSha.slice(0, 8)} as ${postedBy}`
             });
-            if (posted.ok) {
-              postedToGithubAt = nowMs;
-              postedReviewId = String(posted.id);
-              postedBy = posted.login || "zeronsh[bot]";
-              steps.push({
-                ts: nowMs,
-                stage: "posting",
-                message: `Posted carried review to GitHub on ${currentHeadSha.slice(0, 8)} as ${postedBy}`
-              });
-              await env.ERRORS_DB.prepare(
-                `INSERT INTO admin_pr_comments
-                   (id, repo, pr_number, github_comment_id, kind, author_login, author_avatar, body, review_state, html_url, posted_via_admin, created_at, updated_at)
-                 VALUES (?, ?, ?, ?, 'review', ?, ?, ?, ?, ?, 1, ?, ?)
-                 ON CONFLICT(id) DO UPDATE SET body = excluded.body, updated_at = excluded.updated_at`
+            await env.ERRORS_DB.prepare(
+              `INSERT INTO admin_pr_comments
+                 (id, repo, pr_number, github_comment_id, kind, author_login, author_avatar, body, review_state, html_url, posted_via_admin, created_at, updated_at)
+               VALUES (?, ?, ?, ?, 'review', ?, ?, ?, ?, ?, 1, ?, ?)
+               ON CONFLICT(id) DO UPDATE SET body = excluded.body, updated_at = excluded.updated_at`
+            )
+              .bind(
+                `gh_review_${posted.id}`,
+                options.repo,
+                options.prNumber,
+                posted.id,
+                postedBy,
+                posted.avatarUrl,
+                md,
+                posted.effectiveEvent ?? (hasVerifiedP0 ? "REQUEST_CHANGES" : "COMMENT"),
+                posted.htmlUrl,
+                nowMs,
+                nowMs
               )
-                .bind(
-                  `gh_review_${posted.id}`,
-                  options.repo,
-                  options.prNumber,
-                  posted.id,
-                  postedBy,
-                  posted.avatarUrl,
-                  md,
-                  posted.effectiveEvent ?? (hasVerifiedP0 ? "REQUEST_CHANGES" : "COMMENT"),
-                  posted.htmlUrl,
-                  nowMs,
-                  nowMs
-                )
-                .run()
-                .catch(() => undefined);
-            } else {
-              steps.push({
-                ts: nowMs,
-                stage: "posting",
-                message: "Auto-post to GitHub failed",
-                detail: posted.error
-              });
-            }
-          } catch (err) {
-            if (err instanceof CarryRevisionAbortError) {
-              steps.push({
-                ts: nowMs,
-                stage: "posting",
-                message: err.stepMessage,
-                ...(err.stepDetail ? { detail: err.stepDetail } : {})
-              });
-            } else {
-              throw err;
-            }
+              .run()
+              .catch(() => undefined);
+          } else {
+            steps.push({
+              ts: nowMs,
+              stage: "posting",
+              message: "Auto-post to GitHub failed",
+              detail: posted.error
+            });
+          }
+        } catch (err) {
+          if (err instanceof CarryRevisionAbortError) {
+            steps.push({
+              ts: nowMs,
+              stage: "posting",
+              message: err.stepMessage,
+              ...(err.stepDetail ? { detail: err.stepDetail } : {})
+            });
+          } else {
+            throw err;
           }
         }
       }
@@ -1560,10 +1760,10 @@ export const tryCarryReviewAcrossRebaseService = async (
     });
 
     const counts = gradeFindings(priorFindings).counts;
-    // Finalize the claimed carry review, insert the PR row ONLY if absent (never regressing an
-    // existing PR row), conditionally promote the PR summary ONLY if the PR row matches the
-    // verified target revision (or advances directly from the verified source revision) and no
-    // newer completed review won, and update review_count in ONE atomic D1 batch.
+    // Finalize the claimed carry review (strictly fenced by our ownerToken), insert the PR row
+    // ONLY if absent, conditionally promote the PR summary ONLY if our review finalized to completed
+    // and the PR row still matches the verified target (or advances from verified source), and update
+    // review_count in ONE atomic D1 batch.
     await env.ERRORS_DB.batch([
       env.ERRORS_DB.prepare(
         `UPDATE admin_pr_reviews
@@ -1575,8 +1775,17 @@ export const tryCarryReviewAcrossRebaseService = async (
              posted_review_id = COALESCE(?, posted_review_id),
              posted_by = COALESCE(?, posted_by),
              completed_at = ?
-         WHERE id = ?`
-      ).bind(JSON.stringify(steps), postedToGithubAt, postedReviewId, postedBy, nowMs, reviewId),
+         WHERE id = ? AND status = 'running' AND stage IN (?, ?)`
+      ).bind(
+        JSON.stringify(steps),
+        postedToGithubAt,
+        postedReviewId,
+        postedBy,
+        nowMs,
+        reviewId,
+        claimStage,
+        postingStage
+      ),
       buildInsertIgnorePrStmt(env.ERRORS_DB, options.repo, fetched.pr, nowMs),
       env.ERRORS_DB.prepare(
         `UPDATE admin_pull_requests SET
@@ -1589,6 +1798,10 @@ export const tryCarryReviewAcrossRebaseService = async (
            open_p1_count = ?5,
            open_p2_count = ?6
          WHERE repo = ?7 AND pr_number = ?8
+           AND EXISTS (
+             SELECT 1 FROM admin_pr_reviews own
+             WHERE own.id = ?1 AND own.status = 'completed'
+           )
            AND (
              ((head_sha = '' OR head_sha = ?9) AND (base_sha = '' OR base_sha = ?10))
              OR (head_sha = ?12 AND (base_sha = '' OR ?13 = '' OR base_sha = ?13))
@@ -1631,9 +1844,9 @@ export const tryCarryReviewAcrossRebaseService = async (
     await env.ERRORS_DB.prepare(
       `UPDATE admin_pr_reviews
        SET status = 'failed', stage = 'failed', error_message = ?, completed_at = ?
-       WHERE id = ? AND status = 'running'`
+       WHERE id = ? AND status = 'running' AND stage IN (?, ?)`
     )
-      .bind(`Rebase carry failed: ${errMsg}`, Date.now(), reviewId)
+      .bind(`Rebase carry failed: ${errMsg}`, Date.now(), reviewId, claimStage, postingStage)
       .run()
       .catch(() => undefined);
     throw err;
@@ -1642,7 +1855,18 @@ export const tryCarryReviewAcrossRebaseService = async (
   const saved = await env.ERRORS_DB.prepare(`SELECT * FROM admin_pr_reviews WHERE id = ?`)
     .bind(reviewId)
     .first<ReviewRow>();
-  return { carried: true, review: rowToReviewView(saved!) };
+  if (!saved) {
+    return { carried: false, reason: "Carried review row could not be loaded after finalization." };
+  }
+  if (saved.status !== "completed") {
+    return {
+      carried: false,
+      ...(saved.status === "running" || saved.status === "queued" ? { inProgress: true } : {}),
+      review: rowToReviewView(saved),
+      reason: "Rebase carry claim was superseded before finalization."
+    };
+  }
+  return { carried: true, review: rowToReviewView(saved) };
 };
 
 export const triggerPrReviewService = async (
@@ -1695,10 +1919,10 @@ export const triggerPrReviewService = async (
   // Ensure PR exists in DB and check if head SHA changed after a rebase
   const [existingPrRow, latestCompleted] = await Promise.all([
     env.ERRORS_DB.prepare(
-      `SELECT head_sha, base_sha FROM admin_pull_requests WHERE repo = ? AND pr_number = ?`
+      `SELECT head_sha, base_sha, synced_at FROM admin_pull_requests WHERE repo = ? AND pr_number = ?`
     )
       .bind(options.repo, options.prNumber)
-      .first<{ head_sha: string; base_sha: string }>(),
+      .first<{ head_sha: string; base_sha: string; synced_at: number }>(),
     !options.force
       ? env.ERRORS_DB.prepare(
           `SELECT id, head_sha FROM admin_pr_reviews
@@ -1711,14 +1935,27 @@ export const triggerPrReviewService = async (
       : Promise.resolve(null)
   ]);
 
-  let prRow = existingPrRow;
+  let prRow: { head_sha: string; base_sha: string } | null = existingPrRow;
   if (!prRow || (latestCompleted && !options.force)) {
+    const expectedSyncedAt = existingPrRow ? existingPrRow.synced_at : null;
     const bot = await getBotTokenForRepo(env, { repo: options.repo, permissions: "read" });
     if (bot.ok) {
       const fetched = await fetchSinglePullRequest(bot.token, options.repo, options.prNumber);
       if (fetched.ok) {
-        await upsertSyncedPr(env.ERRORS_DB, options.repo, fetched.pr, nowMs);
-        prRow = { head_sha: fetched.pr.headSha, base_sha: fetched.pr.baseSha };
+        const upsertRes = await upsertSyncedPr(env.ERRORS_DB, options.repo, fetched.pr, nowMs, {
+          expectedSyncedAt
+        });
+        if (upsertRes.applied) {
+          prRow = { head_sha: fetched.pr.headSha, base_sha: fetched.pr.baseSha };
+        } else {
+          // A newer concurrent sync/webhook won the CAS fence: reload the winning snapshot instead of regressing!
+          const winner = await env.ERRORS_DB.prepare(
+            `SELECT head_sha, base_sha FROM admin_pull_requests WHERE repo = ? AND pr_number = ?`
+          )
+            .bind(options.repo, options.prNumber)
+            .first<{ head_sha: string; base_sha: string }>();
+          if (winner) prRow = winner;
+        }
       }
     }
   }
@@ -1740,7 +1977,7 @@ export const triggerPrReviewService = async (
         prNumber: options.prNumber,
         headSha: prRow.head_sha,
         baseSha: prRow.base_sha,
-        requestedMode: options.mode,
+        requestedMode: mode,
         focus: options.focus,
         enableSpecialists,
         autoPostReviews
@@ -2092,6 +2329,7 @@ export const submitPrReviewService = async (
   let bodyText = options.body?.trim() ?? "";
   let inlineComments: { path: string; line: number; body: string }[] = [];
   let headSha: string | undefined;
+  let baseSha: string | undefined;
 
   if (options.reviewId) {
     const rev = await getPrReviewService(env, options.reviewId);
@@ -2107,6 +2345,14 @@ export const submitPrReviewService = async (
       };
     }
     headSha = rev.headSha || undefined;
+    baseSha = rev.baseSha || undefined;
+    if (options.event === "APPROVE" && (!headSha || !baseSha)) {
+      return {
+        ok: false,
+        status: 409,
+        error: `Saved review ${options.reviewId} is missing recorded head/base commit SHAs and cannot be submitted as an approval.`
+      };
+    }
     const chosen =
       options.includeFindingIds && options.includeFindingIds.length > 0
         ? rev.findings.filter((f) => options.includeFindingIds!.includes(f.id))
@@ -2141,13 +2387,53 @@ export const submitPrReviewService = async (
     return { ok: false, status: 400, error: "Review body is required for COMMENT or REQUEST_CHANGES." };
   }
 
-  const submitted = await submitGitHubPullReview(tok.token, options.repo, options.prNumber, {
-    ...(headSha ? { commitId: headSha } : {}),
-    body: bodyText,
-    event: options.event,
-    comments: inlineComments,
-    ...(options.reviewId && headSha ? { requireCommitPin: true } : {})
-  });
+  // For approvals backed by a saved review, verify BOTH recorded head and base SHAs match the
+  // live PR immediately before initial submission AND before any 422 fallback submission.
+  const verifySavedApprovalRevision = async (): Promise<void> => {
+    if (!options.reviewId || options.event !== "APPROVE") return;
+    if (!headSha || !baseSha) {
+      throw new ApprovalRevisionError(
+        409,
+        `Saved review ${options.reviewId} is missing recorded head/base commit SHAs.`
+      );
+    }
+    const livePr = await fetchSinglePullRequest(tok.token, options.repo, options.prNumber);
+    if (!livePr.ok) {
+      throw new ApprovalRevisionError(502, `Unable to verify current PR revision before approval: ${livePr.error}`);
+    }
+    if (livePr.pr.headSha !== headSha || livePr.pr.baseSha !== baseSha) {
+      throw new ApprovalRevisionError(
+        409,
+        `PR revision changed since review ${options.reviewId} (reviewed ${baseSha.slice(0, 8)}..${headSha.slice(0, 8)}, current ${livePr.pr.baseSha.slice(0, 8)}..${livePr.pr.headSha.slice(0, 8)}). Re-review before approving.`
+      );
+    }
+  };
+
+  let submitted: Awaited<ReturnType<typeof submitGitHubPullReview>>;
+  try {
+    await verifySavedApprovalRevision();
+    submitted = await submitGitHubPullReview(tok.token, options.repo, options.prNumber, {
+      ...(headSha ? { commitId: headSha } : {}),
+      body: bodyText,
+      event: options.event,
+      comments: inlineComments,
+      ...(options.reviewId && headSha ? { requireCommitPin: true } : {}),
+      ...(options.reviewId && options.event === "APPROVE"
+        ? {
+            beforeDispatch: async (attempt) => {
+              if (attempt !== "initial") {
+                await verifySavedApprovalRevision();
+              }
+            }
+          }
+        : {})
+    });
+  } catch (err) {
+    if (err instanceof ApprovalRevisionError) {
+      return { ok: false, status: err.status, error: err.message };
+    }
+    throw err;
+  }
   if (!submitted.ok) return { ok: false, status: 502, error: submitted.error };
 
   const effectiveEvent = submitted.effectiveEvent ?? options.event;
@@ -2329,11 +2615,23 @@ export const handleAdminPrsApi = async (
   // GET /api/prs/:owner/:repo/:number
   if (parts.length === 3 && request.method === "GET") {
     if (url.searchParams.get("onlyFiles") === "1") {
-      const filesRes = await getPullRequestFilesService(env, repo, prNumber, auth.actor.userId, nowMs);
+      const expectedHeadSha = url.searchParams.get("headSha")?.trim() || undefined;
+      const expectedBaseSha = url.searchParams.get("baseSha")?.trim() || undefined;
+      const filesRes = await getPullRequestFilesService(
+        env,
+        repo,
+        prNumber,
+        auth.actor.userId,
+        nowMs,
+        expectedHeadSha || expectedBaseSha ? { headSha: expectedHeadSha, baseSha: expectedBaseSha } : undefined
+      );
       if (!filesRes.ok) {
-        return json({ error: "files_fetch_failed", message: filesRes.error }, filesRes.status);
+        return json(
+          { error: filesRes.status === 409 ? "revision_mismatch" : "files_fetch_failed", message: filesRes.error },
+          filesRes.status
+        );
       }
-      return json({ files: filesRes.files });
+      return json({ files: filesRes.files, headSha: filesRes.headSha, baseSha: filesRes.baseSha });
     }
     const refresh = url.searchParams.get("refresh") === "1";
     const includeFiles = url.searchParams.get("files") !== "0";

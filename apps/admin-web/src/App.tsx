@@ -221,9 +221,18 @@ export function App() {
   const [dirError, setDirError] = createSignal<string | null>(null);
 
   const [pageDetail, setPageDetail] = createSignal<PageDetailResponse | null>(null);
+  const [pageDetailRouteSlug, setPageDetailRouteSlug] = createSignal<string | null>(null);
   const [pageDetailLoading, setPageDetailLoading] = createSignal(false);
   const [pageDetailError, setPageDetailError] = createSignal<string | null>(null);
   const [pagesRefreshTick, setPagesRefreshTick] = createSignal(0);
+
+  const activePageDetail = createMemo<PageDetailResponse | null>(() => {
+    const slug = activePageSlug();
+    const detail = pageDetail();
+    if (!slug || !detail) return null;
+    if (pageDetailRouteSlug() !== slug && detail.page.slug !== slug) return null;
+    return detail;
+  });
 
   const [refreshTick, setRefreshTick] = createSignal(0);
   const [cmdOpen, setCmdOpen] = createSignal(false);
@@ -815,18 +824,28 @@ export function App() {
     ({ authed, hasDb, slug }) => {
       if (!authed || !hasDb || !slug) {
         setPageDetail(null);
+        setPageDetailRouteSlug(null);
         setPageDetailError(null);
         return;
+      }
+      // Clear stale detail immediately when navigating to a different page slug so mutation
+      // controls for the previous page cannot remain mounted while the next page loads.
+      if (pageDetailRouteSlug() !== slug) {
+        setPageDetail(null);
+        setPageDetailRouteSlug(slug);
       }
       const controller = new AbortController();
       setPageDetailLoading(true);
       setPageDetailError(null);
       fetchPageDetail(slug, controller.signal)
         .then((res) => {
+          if (controller.signal.aborted || activePageSlug() !== slug) return;
           setPageDetail(res);
+          setPageDetailRouteSlug(slug);
         })
         .catch((err) => {
           if (err instanceof DOMException && err.name === "AbortError") return;
+          if (activePageSlug() !== slug) return;
           setPageDetailError(
             err instanceof ApiError && err.status === 404
               ? "This page was not found or has been deleted."
@@ -911,7 +930,7 @@ export function App() {
       slug: activePageSlug(),
       pr: activePrTarget(),
       contributor: activeContributorLogin(),
-      title: pageDetail()?.page.title ?? null,
+      title: activePageDetail()?.page.title ?? null,
     }),
     ({ page, slug, pr, contributor, title }) => {
       if (page === "pages") {
@@ -934,10 +953,17 @@ export function App() {
     },
   );
 
-  const handleUpdatePageVisibility = async (slug: string, visibility: PageVisibility) => {
+  const handleUpdatePageVisibility = async (
+    pageId: string,
+    visibility: PageVisibility,
+    expectedVersion: number,
+  ) => {
     try {
-      const updated = await patchPage(slug, { visibility });
-      setPageDetail((prev) => (prev ? { ...prev, page: updated } : prev));
+      const updated = await patchPage(pageId, {
+        visibility,
+        ...(visibility === "public" ? { expectedVersion } : {}),
+      });
+      setPageDetail((prev) => (prev && prev.page.id === pageId ? { ...prev, page: updated } : prev));
       notify(
         "success",
         visibility === "public" ? "Page is now public" : "Page is now private",
@@ -952,13 +978,16 @@ export function App() {
         "Could not update visibility",
         err instanceof Error ? err.message : String(err),
       );
+      if (err instanceof ApiError && err.status === 409) {
+        triggerPagesRefresh();
+      }
     }
   };
 
-  const handleRollbackPage = async (slug: string, version: number) => {
+  const handleRollbackPage = async (pageId: string, version: number) => {
     try {
-      const updated = await rollbackPageApi(slug, version);
-      setPageDetail((prev) => (prev ? { ...prev, page: updated } : prev));
+      const updated = await rollbackPageApi(pageId, version);
+      setPageDetail((prev) => (prev && prev.page.id === pageId ? { ...prev, page: updated } : prev));
       notify("success", `Restored v${version}`, `Live version is now v${version}.`);
       triggerPagesRefresh();
     } catch (err) {
@@ -970,11 +999,15 @@ export function App() {
     }
   };
 
-  const handleDeletePage = async (slug: string) => {
+  const handleDeletePage = async (pageId: string) => {
     try {
-      await deletePageApi(slug);
+      await deletePageApi(pageId);
       notify("success", "Page deleted");
-      navigateTo("pages");
+      if (pageDetail()?.page.id === pageId) {
+        setPageDetail(null);
+        setPageDetailRouteSlug(null);
+        navigateTo("pages");
+      }
       triggerPagesRefresh();
     } catch (err) {
       notify(
@@ -1408,7 +1441,7 @@ export function App() {
                           {(slug) => (
                             <PageDetailView
                               slug={slug()}
-                              detail={pageDetail()}
+                              detail={activePageDetail()}
                               loading={pageDetailLoading()}
                               error={pageDetailError()}
                               onBackToDirectory={() => navigateTo("pages")}

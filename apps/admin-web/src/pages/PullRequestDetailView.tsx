@@ -7,6 +7,7 @@ import {
   Show,
 } from "solid-js";
 import {
+  ApiError,
   cancelPrReviewRun,
   carryPrReviewRebaseApi,
   fetchPrReviewRun,
@@ -1065,10 +1066,14 @@ export function PullRequestDetailView(props: PullRequestDetailViewProps) {
   const loadDiffFiles = async (force = false) => {
     if (!force && (filesLoaded() || filesLoading())) return;
     const seq = ++filesReqSeq;
+    const currentPr = detail()?.pr;
     setFilesLoading(true);
     setFilesError(null);
     try {
-      const files = await fetchPullRequestFiles(props.owner, props.repo, props.prNumber);
+      const files = await fetchPullRequestFiles(props.owner, props.repo, props.prNumber, {
+        headSha: currentPr?.headSha || undefined,
+        baseSha: currentPr?.baseSha || undefined,
+      });
       if (seq !== filesReqSeq) return;
       setDiffFiles(files);
       setFilesLoaded(true);
@@ -1077,6 +1082,11 @@ export function PullRequestDetailView(props: PullRequestDetailViewProps) {
       }
     } catch (err) {
       if (seq !== filesReqSeq) return;
+      if (err instanceof ApiError && err.status === 409) {
+        // PR head/base moved since metadata loaded: refresh metadata + diff together atomically.
+        await loadDetail(true, true);
+        return;
+      }
       setFilesError(err instanceof Error ? err.message : String(err));
     } finally {
       if (seq === filesReqSeq) {
@@ -1130,6 +1140,7 @@ export function PullRequestDetailView(props: PullRequestDetailViewProps) {
     () => prKey(),
     () => {
       filesReqSeq++;
+      setDetail(null);
       setTab("activity");
       setDescExpanded(false);
       setActiveFile(null);

@@ -170,25 +170,77 @@ const sha256B64Url = async (input: string): Promise<string> => {
   return b64urlEncode(new Uint8Array(digest));
 };
 
-const parseTokenParams = async (request: Request): Promise<Record<string, string> | undefined> => {
-  const ct = (request.headers.get("content-type") ?? "").toLowerCase();
+const MAX_OAUTH_TOKEN_BODY_BYTES = 16 * 1024;
+
+const readBoundedRequestBytes = async (
+  request: Request,
+  maxBytes: number
+): Promise<{ readonly ok: true; readonly bytes: Uint8Array } | { readonly ok: false; readonly tooLarge: boolean }> => {
+  const clHeader = request.headers.get("content-length");
+  if (clHeader !== null) {
+    const declared = Number(clHeader.trim());
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      return { ok: false, tooLarge: true };
+    }
+  }
+  if (!request.body) {
+    return { ok: true, bytes: new Uint8Array(0) };
+  }
+  const reader = request.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
   try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => undefined);
+        return { ok: false, tooLarge: true };
+      }
+      chunks.push(value);
+    }
+  } catch {
+    return { ok: false, tooLarge: false };
+  }
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return { ok: true, bytes: merged };
+};
+
+const parseTokenParams = async (
+  request: Request
+): Promise<
+  | { readonly ok: true; readonly params: Record<string, string> }
+  | { readonly ok: false; readonly tooLarge: boolean }
+> => {
+  const ct = (request.headers.get("content-type") ?? "").toLowerCase();
+  const bounded = await readBoundedRequestBytes(request, MAX_OAUTH_TOKEN_BODY_BYTES);
+  if (!bounded.ok) return bounded;
+  try {
+    const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(bounded.bytes);
     if (ct.includes("application/json")) {
-      const body = (await request.json()) as Record<string, unknown>;
-      if (!body || typeof body !== "object" || Array.isArray(body)) return undefined;
+      const body = JSON.parse(text) as Record<string, unknown>;
+      if (!body || typeof body !== "object" || Array.isArray(body)) {
+        return { ok: false, tooLarge: false };
+      }
       const out: Record<string, string> = {};
       for (const [k, v] of Object.entries(body)) {
         if (typeof v === "string") out[k] = v;
       }
-      return out;
+      return { ok: true, params: out };
     }
-    const text = new TextDecoder().decode(await request.arrayBuffer());
     const params = new URLSearchParams(text);
     const out: Record<string, string> = {};
     for (const [k, v] of params.entries()) out[k] = v;
-    return out;
+    return { ok: true, params: out };
   } catch {
-    return undefined;
+    return { ok: false, tooLarge: false };
   }
 };
 
@@ -690,7 +742,18 @@ export const handleAdminOAuthRoute = async (
       );
     }
 
-    const params = await parseTokenParams(request);
+    const parsed = await parseTokenParams(request);
+    if (!parsed.ok && parsed.tooLarge) {
+      return errorPage(
+        "Request too large",
+        "Consent submission exceeded maximum allowed size.",
+        413,
+        "",
+        { "set-cookie": clearConsentHeader },
+        { href: "/", label: "Return to Zeron Admin" }
+      );
+    }
+    const params = parsed.ok ? parsed.params : undefined;
     const cookies = parseCookies(request.headers.get("cookie"));
     const cookieNonce = cookies[consentCookieName(url)];
     const consentToken = params?.consent_token;
@@ -813,10 +876,14 @@ export const handleAdminOAuthRoute = async (
       const msg = err instanceof AdminSchemaNotReadyError ? err.message : "Database schema is not ready.";
       return oauthError("temporarily_unavailable", msg, 503);
     }
-    const params = await parseTokenParams(request);
-    if (!params) {
+    const parsed = await parseTokenParams(request);
+    if (!parsed.ok) {
+      if (parsed.tooLarge) {
+        return oauthError("invalid_request", "Token request body exceeds maximum size.", 413);
+      }
       return oauthError("invalid_request", "Could not parse token request body.");
     }
+    const params = parsed.params;
 
     const grantType = params.grant_type ?? "";
     if (grantType === "authorization_code") {

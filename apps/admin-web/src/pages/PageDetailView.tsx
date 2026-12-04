@@ -49,9 +49,9 @@ interface PageDetailViewProps {
   loading: boolean;
   error: string | null;
   onBackToDirectory: () => void;
-  onUpdateVisibility: (slug: string, visibility: PageVisibility) => Promise<void>;
-  onRollback: (slug: string, version: number) => Promise<void>;
-  onDelete: (slug: string) => Promise<void>;
+  onUpdateVisibility: (pageId: string, visibility: PageVisibility, expectedVersion: number) => Promise<void>;
+  onRollback: (pageId: string, version: number) => Promise<void>;
+  onDelete: (pageId: string) => Promise<void>;
   onRefresh: () => void;
   onOpenMobileNav: () => void;
   onNotify: (kind: "default" | "success" | "error", title: string, description?: string) => void;
@@ -148,9 +148,14 @@ export function PageDetailView(props: PageDetailViewProps) {
     },
   );
 
-  const page = () => props.detail?.page ?? null;
-  const versions = () => props.detail?.versions ?? [];
-  const audit = () => props.detail?.audit ?? [];
+  // Strictly bind rendered page details and mutation controls to the active route slug.
+  const page = createMemo(() => {
+    const d = props.detail;
+    if (!d || d.page.slug !== props.slug) return null;
+    return d.page;
+  });
+  const versions = createMemo(() => (page() ? (props.detail?.versions ?? []) : []));
+  const audit = createMemo(() => (page() ? (props.detail?.audit ?? []) : []));
 
   const activePreviewMeta = createMemo<AdminPageVersion | null>(() => {
     const pv = previewVersion();
@@ -176,10 +181,12 @@ export function PageDetailView(props: PageDetailViewProps) {
 
   const handleSetVisibility = async (next: PageVisibility) => {
     const p = page();
-    if (!p || p.visibility === next || busyAction()) return;
+    if (!p || p.slug !== props.slug || p.visibility === next || busyAction()) return;
     setBusyAction(true);
     try {
-      await props.onUpdateVisibility(p.slug, next);
+      // Bind public visibility promotion to the exact version the admin is currently viewing.
+      const viewedVersion = previewVersion() ?? p.currentVersion;
+      await props.onUpdateVisibility(p.id, next, viewedVersion);
     } finally {
       setBusyAction(false);
     }
@@ -187,10 +194,10 @@ export function PageDetailView(props: PageDetailViewProps) {
 
   const handleRollback = async (version: number) => {
     const p = page();
-    if (!p || busyAction()) return;
+    if (!p || p.slug !== props.slug || busyAction()) return;
     setBusyAction(true);
     try {
-      await props.onRollback(p.slug, version);
+      await props.onRollback(p.id, version);
       setPreviewVersion(null);
       setOpenPanel(null);
     } finally {
@@ -200,10 +207,10 @@ export function PageDetailView(props: PageDetailViewProps) {
 
   const handleDelete = async () => {
     const p = page();
-    if (!p || busyAction()) return;
+    if (!p || p.slug !== props.slug || busyAction()) return;
     setBusyAction(true);
     try {
-      await props.onDelete(p.slug);
+      await props.onDelete(p.id);
     } finally {
       setBusyAction(false);
     }

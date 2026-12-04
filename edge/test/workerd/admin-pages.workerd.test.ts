@@ -839,5 +839,34 @@ describe("Zeron Pages (MCP + Admin API + isolated pages.zeron.sh)", () => {
     expect(retryBody.version).toBe(4);
     expect(retryBody.page.currentVersion).toBe(4);
     expect(retryBody.page.title).toBe("Retried v4 Publish");
+
+    // [f_7] Promoting a page to public via PATCH /api/pages/:id MUST honor expectedVersion and return
+    // 409 version_conflict when a newer version is live so private replacement HTML is never exposed!
+    const stalePublicPatch = await callAdmin(
+      `https://admin.zeron.sh/api/pages/${pageId}`,
+      {
+        method: "PATCH",
+        headers: { authorization: "Bearer test-admin-token-secret", "content-type": "application/json" },
+        body: JSON.stringify({ visibility: "public", expectedVersion: 1 })
+      },
+      customEnv
+    );
+    expect(stalePublicPatch.status).toBe(409);
+    const stalePublicBody = (await stalePublicPatch.json()) as { error: string };
+    expect(stalePublicBody.error).toBe("version_conflict");
+    expect((await callPublic("https://pages.zeron.sh/vis-race-page", { method: "GET" }, customEnv)).status).toBe(404);
+
+    // Matching expectedVersion === 4 succeeds and makes v4 public
+    const validPublicPatch = await callAdmin(
+      `https://admin.zeron.sh/api/pages/${pageId}`,
+      {
+        method: "PATCH",
+        headers: { authorization: "Bearer test-admin-token-secret", "content-type": "application/json" },
+        body: JSON.stringify({ visibility: "public", expectedVersion: 4 })
+      },
+      customEnv
+    );
+    expect(validPublicPatch.status).toBe(200);
+    expect((await callPublic("https://pages.zeron.sh/vis-race-page", { method: "GET" }, customEnv)).status).toBe(200);
   });
 });

@@ -201,6 +201,7 @@ export async function patchPage(
     title?: string;
     description?: string | null;
     slug?: string;
+    expectedVersion?: number;
   },
 ): Promise<import("./types").AdminPageSummary> {
   const res = await requestJson<{ page?: import("./types").AdminPageSummary; error?: string; message?: string }>(
@@ -793,13 +794,16 @@ export async function fetchPullRequestFiles(
   owner: string,
   repo: string,
   prNumber: number,
-  signal?: AbortSignal,
+  options?: { headSha?: string; baseSha?: string; signal?: AbortSignal },
 ): Promise<import("./types").PrFileSummary[]> {
+  const qs = new URLSearchParams({ onlyFiles: "1" });
+  if (options?.headSha) qs.set("headSha", options.headSha);
+  if (options?.baseSha) qs.set("baseSha", options.baseSha);
   const res = await requestJson<
     { files?: import("./types").PrFileSummary[]; error?: string; message?: string }
   >(
-    `/api/prs/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/${prNumber}?onlyFiles=1`,
-    { signal },
+    `/api/prs/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/${prNumber}?${qs.toString()}`,
+    { signal: options?.signal },
   );
   if (res.status >= 400) {
     throw new ApiError(res.status, res.data?.error ?? `http_${res.status}`, res.data?.message);

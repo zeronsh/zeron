@@ -491,6 +491,11 @@ const TOOLS: readonly McpToolDefinition[] = [
         slug: {
           type: "string",
           description: "Updated URL-safe slug."
+        },
+        expectedVersion: {
+          type: "integer",
+          minimum: 1,
+          description: "Optional optimistic version guard (recommended when setting visibility='public' so a concurrently published version is not exposed inadvertently)."
         }
       },
       required: ["pageId"],
@@ -1109,7 +1114,8 @@ const executeTool = async (
           visibility: args.visibility,
           title: args.title,
           description: args.description,
-          slug: args.slug
+          slug: args.slug,
+          expectedVersion: args.expectedVersion
         },
         nowMs
       );
