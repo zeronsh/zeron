@@ -289,13 +289,6 @@ impl AgentAccounts {
         if let Err(err) = self.write_slot(&updated) {
             tracing::warn!(slot = %slot.id, error = %err, "refreshed Antigravity slot write failed");
         }
-        if self.inner.config.antigravity_keychain
-            && let Some(kc) = read_antigravity_keychain_token().await
-            && antigravity_refresh_token(&kc) == antigravity_refresh_token(&refreshed_doc)
-            && let Err(err) = write_antigravity_keychain_token(&refreshed_doc).await
-        {
-            tracing::warn!(slot = %slot.id, error = %err, "refreshed Antigravity Keychain sync failed");
-        }
         self.antigravity_usage_with_token(&refreshed_doc, &access_token)
             .await
     }
