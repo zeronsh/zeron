@@ -9573,3 +9573,167 @@ async fn plugins_reinstall_rollback_preserves_externally_replaced_folder_and_kee
         "retained .incoming backup must hold the original v1 plugin"
     );
 }
+
+#[tokio::test]
+async fn plugins_reinstall_verifies_moved_aside_dir_and_preserves_in_place_edits_on_rollback() {
+    // Case 1 (f_3): External folder replacement between pre-move check and forward move
+    // must abort reinstall without moving aside or deleting the replacement folder.
+    let f1 = fixture();
+    let fake1 = Arc::new(FakeDirectory::default());
+    let ada1 = someone(&f1, &fake1, "ada");
+    let pkg1 = package_file(
+        &f1,
+        "forward-swap.zeron-plugin",
+        &signed_package(&ada1, "forward-swap", "1.0.0", &["ui.add"], "return 'v1'"),
+    );
+    call(&f1.plugins, methods::INSTALL_PLUGIN, serde_json::json!({ "path": pkg1 }))
+        .await
+        .unwrap();
+    std::fs::write(
+        &pkg1,
+        signed_package(&ada1, "forward-swap", "1.0.1", &["ui.add"], "return 'v2'"),
+    )
+    .unwrap();
+
+    let plugins_dir1 = f1.plugins.plugins_dir().to_path_buf();
+    *f1.plugins.inner.reinstall_before_move_aside_hook.lock().unwrap() = Some(Box::new(move || {
+        let live = plugins_dir1.join("forward-swap");
+        let replacement = plugins_dir1.join(".external-replacement");
+        std::fs::create_dir_all(&replacement).unwrap();
+        std::fs::write(replacement.join("init.luau"), "return 'external-newer'").unwrap();
+        std::fs::remove_dir_all(&live).unwrap();
+        std::fs::rename(&replacement, &live).unwrap();
+    }));
+    let err1 = call(
+        &f1.plugins,
+        methods::INSTALL_PLUGIN,
+        serde_json::json!({ "reinstall": "forward-swap" }),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err1.contains("changed while it was being fetched"),
+        "expected conflict error when folder swapped before move aside, got: {err1}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(f1.plugins.plugins_dir().join("forward-swap").join("init.luau"))
+            .unwrap(),
+        "return 'external-newer'",
+        "forward move bound to original identity must leave external replacement intact"
+    );
+
+    // Case 2 (f_3 in-place edit right before move): an in-place file edit between pre-move
+    // check and forward move is detected after moving to `.incoming` and restored without
+    // publishing the fetched package or deleting the edit.
+    let f2 = fixture();
+    let fake2 = Arc::new(FakeDirectory::default());
+    let ada2 = someone(&f2, &fake2, "ada");
+    let pkg2 = package_file(
+        &f2,
+        "forward-edit.zeron-plugin",
+        &signed_package(&ada2, "forward-edit", "1.0.0", &["ui.add"], "return 'v1'"),
+    );
+    call(&f2.plugins, methods::INSTALL_PLUGIN, serde_json::json!({ "path": pkg2 }))
+        .await
+        .unwrap();
+    std::fs::write(
+        &pkg2,
+        signed_package(&ada2, "forward-edit", "1.0.1", &["ui.add"], "return 'v2'"),
+    )
+    .unwrap();
+
+    let plugins_dir2 = f2.plugins.plugins_dir().to_path_buf();
+    *f2.plugins.inner.reinstall_before_move_aside_hook.lock().unwrap() = Some(Box::new(move || {
+        std::fs::write(
+            plugins_dir2.join("forward-edit").join("init.luau"),
+            "return 'local-edit-before-move'",
+        )
+        .unwrap();
+    }));
+    let err2 = call(
+        &f2.plugins,
+        methods::INSTALL_PLUGIN,
+        serde_json::json!({ "reinstall": "forward-edit" }),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err2.contains("changed while it was being fetched"),
+        "in-place edit before move aside must abort reinstall, got: {err2}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(f2.plugins.plugins_dir().join("forward-edit").join("init.luau"))
+            .unwrap(),
+        "return 'local-edit-before-move'",
+        "in-place edit must be restored untouched when forward move detects content mismatch"
+    );
+
+    // Case 3 (f_1): After reinstall commits v2, an editor modifies a file in-place inside
+    // the SAME directory identity, then state persistence fails. Rollback must detect the
+    // modified contents, preserve the edited directory in place, keep the v1 backup in
+    // `.incoming/`, and report where both copies were kept.
+    let f3 = fixture();
+    let fake3 = Arc::new(FakeDirectory::default());
+    let ada3 = someone(&f3, &fake3, "ada");
+    let pkg3 = package_file(
+        &f3,
+        "rollback-edit.zeron-plugin",
+        &signed_package(&ada3, "rollback-edit", "1.0.0", &["ui.add"], "return 'v1'"),
+    );
+    call(&f3.plugins, methods::INSTALL_PLUGIN, serde_json::json!({ "path": pkg3 }))
+        .await
+        .unwrap();
+    std::fs::write(
+        &pkg3,
+        signed_package(&ada3, "rollback-edit", "1.0.1", &["ui.add"], "return 'v2'"),
+    )
+    .unwrap();
+
+    let plugins_dir3 = f3.plugins.plugins_dir().to_path_buf();
+    let plugins_for_hook3 = f3.plugins.clone();
+    *f3.plugins.inner.install_after_commit_hook.lock().unwrap() = Some(Box::new(move || {
+        std::fs::write(
+            plugins_dir3.join("rollback-edit").join("init.luau"),
+            "return 'in-place-user-edit'",
+        )
+        .unwrap();
+        std::fs::write(plugins_dir3.join(status::STATE_FILE), b"{not valid json").unwrap();
+        plugins_for_hook3
+            .inner
+            .state_unreadable
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }));
+    let err3 = call(
+        &f3.plugins,
+        methods::INSTALL_PLUGIN,
+        serde_json::json!({ "reinstall": "rollback-edit" }),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err3.contains("preserved modified rollback-edit folder")
+            && err3.contains(".incoming/rollback-edit-reinstall-"),
+        "rollback must report where both the edited folder and original backup were kept, got: {err3}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(f3.plugins.plugins_dir().join("rollback-edit").join("init.luau"))
+            .unwrap(),
+        "return 'in-place-user-edit'",
+        "rollback must never delete in-place edits made after commit"
+    );
+    let backups3: Vec<PathBuf> = std::fs::read_dir(f3.plugins.plugins_dir().join(install::INCOMING_DIR))
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("rollback-edit-reinstall-"))
+        })
+        .collect();
+    assert_eq!(backups3.len(), 1);
+    assert_eq!(
+        std::fs::read_to_string(backups3[0].join("init.luau")).unwrap(),
+        "return 'v1'"
+    );
+}

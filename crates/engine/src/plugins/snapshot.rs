@@ -2338,53 +2338,130 @@ impl PinnedRoot {
         }
     }
 
-    pub fn move_child_dir_to_subdir(
+    pub fn has_unexpected_dotfiles_or_empty_dirs(
         &self,
-        child: &str,
-        subdir: &str,
-        dest_name: &str,
-    ) -> Result<(), String> {
-        validate_component(child, "plugin folder name")?;
-        validate_component(subdir, "directory name")?;
-        validate_component(dest_name, "destination folder name")?;
+        allowed_root_dotfile: &str,
+    ) -> Result<bool, String> {
         #[cfg(unix)]
         {
             use std::os::fd::AsFd as _;
-            let child_cstr = unix_nofollow::cstr_name(std::ffi::OsStr::new(child))
-                .map_err(|e| e.to_string())?;
-            let subdir_cstr = unix_nofollow::cstr_name(std::ffi::OsStr::new(subdir))
-                .map_err(|e| e.to_string())?;
-            let dest_cstr = unix_nofollow::cstr_name(std::ffi::OsStr::new(dest_name))
-                .map_err(|e| e.to_string())?;
-            let sub_fd = unix_nofollow::ensure_child_dir_nofollow(self.root.as_fd(), &subdir_cstr)
-                .map_err(|e| e.to_string())?;
-            unix_nofollow::rename_between_dirs(
-                self.root.as_fd(),
-                &child_cstr,
-                sub_fd.as_fd(),
-                &dest_cstr,
-            )
-            .map_err(|e| e.to_string())?;
-            let _ = unix_nofollow::sync_dir_fd(sub_fd.as_fd());
-            let _ = unix_nofollow::sync_dir_fd(self.root.as_fd());
-            Ok(())
+            fn walk_fd(
+                dir_fd: std::os::fd::BorrowedFd<'_>,
+                depth: usize,
+                allowed_root_dotfile: &str,
+                seen_entries: &mut usize,
+            ) -> Result<bool, String> {
+                if depth > MAX_SNAPSHOT_DEPTH {
+                    return Ok(true);
+                }
+                let mut entries: Vec<std::ffi::CString> = Vec::new();
+                unix_nofollow::for_each_dir_entry_fd(dir_fd, |cname| {
+                    *seen_entries = seen_entries.saturating_add(1);
+                    if *seen_entries > MAX_SNAPSHOT_ENTRIES {
+                        return Err(CacheVerifyError::Invalid("too many entries".into()));
+                    }
+                    entries.push(cname.to_owned());
+                    Ok(())
+                })
+                .map_err(|_| "folder couldn't be read".to_string())?;
+                if depth > 0 && entries.is_empty() {
+                    return Ok(true);
+                }
+                for cname in entries {
+                    let Some(name) = cname.to_str().ok() else {
+                        return Ok(true);
+                    };
+                    if name.starts_with('.') {
+                        if depth == 0 && name == allowed_root_dotfile {
+                            continue;
+                        }
+                        return Ok(true);
+                    }
+                    let st = unix_nofollow::lstat_at(dir_fd, &cname).map_err(|e| e.to_string())?;
+                    if unix_nofollow::stat_is_dir(&st) {
+                        let sub = unix_nofollow::openat_dir_nofollow(dir_fd, &cname)
+                            .map_err(|e| e.to_string())?;
+                        if walk_fd(sub.as_fd(), depth + 1, allowed_root_dotfile, seen_entries)? {
+                            return Ok(true);
+                        }
+                    }
+                }
+                Ok(false)
+            }
+            let mut seen_entries = 0usize;
+            walk_fd(self.root.as_fd(), 0, allowed_root_dotfile, &mut seen_entries)
         }
         #[cfg(windows)]
         {
             use std::os::windows::io::AsHandle as _;
-            let child_u16 = win_nofollow::encode_name(std::ffi::OsStr::new(child));
-            let subdir_u16 = win_nofollow::encode_name(std::ffi::OsStr::new(subdir));
-            let dest_u16 = win_nofollow::encode_name(std::ffi::OsStr::new(dest_name));
-            let sub_h =
-                win_nofollow::ensure_child_dir_nofollow(self.root.as_handle(), &subdir_u16)
-                    .map_err(|e| e.to_string())?;
-            win_nofollow::rename_child_dir_between(
+            fn walk_handle(
+                dir: std::os::windows::io::BorrowedHandle<'_>,
+                depth: usize,
+                allowed_root_dotfile: &str,
+                seen_entries: &mut usize,
+            ) -> Result<bool, String> {
+                if depth > MAX_SNAPSHOT_DEPTH {
+                    return Ok(true);
+                }
+                let mut entries: Vec<(Vec<u16>, u32)> = Vec::new();
+                win_nofollow::for_each_dir_entry_handle(dir, |name_u16, attrs| {
+                    *seen_entries = seen_entries.saturating_add(1);
+                    if *seen_entries > MAX_SNAPSHOT_ENTRIES {
+                        return Err(CacheVerifyError::Invalid("too many entries".into()));
+                    }
+                    entries.push((name_u16.to_vec(), attrs));
+                    Ok(())
+                })
+                .map_err(|_| "folder couldn't be read".to_string())?;
+                if depth > 0 && entries.is_empty() {
+                    return Ok(true);
+                }
+                for (name_u16, attrs) in entries {
+                    let Ok(name) = String::from_utf16(&name_u16) else {
+                        return Ok(true);
+                    };
+                    if name.starts_with('.') {
+                        if depth == 0 && name == allowed_root_dotfile {
+                            continue;
+                        }
+                        return Ok(true);
+                    }
+                    if (attrs
+                        & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT)
+                        != 0
+                    {
+                        return Ok(true);
+                    }
+                    if (attrs & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY)
+                        != 0
+                    {
+                        match win_nofollow::open_child_dir_nofollow_classified(dir, &name_u16)
+                            .map_err(|e| e.to_string())?
+                        {
+                            win_nofollow::OpenChildDir::RealDir(sub) => {
+                                if walk_handle(
+                                    sub.as_handle(),
+                                    depth + 1,
+                                    allowed_root_dotfile,
+                                    seen_entries,
+                                )? {
+                                    return Ok(true);
+                                }
+                            }
+                            win_nofollow::OpenChildDir::NotDirOrReparse
+                            | win_nofollow::OpenChildDir::NotFound => return Ok(true),
+                        }
+                    }
+                }
+                Ok(false)
+            }
+            let mut seen_entries = 0usize;
+            walk_handle(
                 self.root.as_handle(),
-                &child_u16,
-                sub_h.as_handle(),
-                &dest_u16,
+                0,
+                allowed_root_dotfile,
+                &mut seen_entries,
             )
-            .map_err(|e| e.to_string())
         }
     }
 

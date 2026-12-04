@@ -925,6 +925,8 @@ struct Inner {
     install_after_commit_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     #[cfg(test)]
     reinstall_after_fetch_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(test)]
+    reinstall_before_move_aside_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     account: Mutex<Option<AccountFn>>,
     links: Mutex<Option<Arc<zeron_rpc::LinkCache>>>,
     /// Serializes signing-key rotation/deletion against `auto_resign` manifest
@@ -1683,6 +1685,8 @@ impl Plugins {
                 install_after_commit_hook: Mutex::new(None),
                 #[cfg(test)]
                 reinstall_after_fetch_hook: Mutex::new(None),
+                #[cfg(test)]
+                reinstall_before_move_aside_hook: Mutex::new(None),
                 account: Mutex::new(None),
                 links: Mutex::new(None),
                 resign_io: Mutex::new(()),

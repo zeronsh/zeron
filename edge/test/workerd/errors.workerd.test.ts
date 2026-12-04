@@ -2,6 +2,7 @@ import { env, SELF } from "cloudflare:test";
 import { beforeAll, beforeEach, describe, expect, it } from "vitest";
 import migrationSql from "../../migrations/0001_errors.sql?raw";
 import { handleAdminDashboard } from "../../src/admin-ui";
+import { lockOrgs } from "../../src/auth-routes";
 import { captureWorkerError, runErrorRetentionCron, TransientDurableObjectError } from "../../src/errors";
 import type { Env } from "../../src/env";
 import { handleUserDirectoryRoute } from "../../src/user-directory";
@@ -1398,5 +1399,92 @@ describe("error telemetry D1 + FTS5 + admin.zeron.sh", () => {
     await flushForeign();
     expect(foreignDelRes.status).toBe(404);
     expect(await env.BLOBS.head(`avatars/${user2Key}`)).not.toBeNull();
+  });
+
+  it("releases image quota on lost reserveImage reply and releases org locks when acquisition throws", async () => {
+    const makeCtx = () => {
+      const pending: Promise<unknown>[] = [];
+      const ctx = {
+        waitUntil: (p: Promise<unknown>) => {
+          pending.push(p);
+        },
+        passThroughOnException: () => {}
+      } as unknown as ExecutionContext;
+      return { ctx, flush: () => Promise.all(pending) };
+    };
+    const png = Uint8Array.from(
+      atob("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="),
+      (c) => c.charCodeAt(0)
+    );
+    const devEnv = { ...env, AUTH_MODE: "dev" } as unknown as Env;
+    const realStub = () => env.USER_DIRECTORY.get(env.USER_DIRECTORY.idFromName("global"));
+
+    // 1. reserveImage commits in the real UserDirectory DO, then loses its reply:
+    //    putImage must call dropImage for that exact key before returning 503.
+    let leakedKey: string | undefined;
+    let dropCalledForKey = false;
+    const reserveLostEnv = {
+      ...devEnv,
+      USER_DIRECTORY: {
+        idFromName: (n: string) => env.USER_DIRECTORY.idFromName(n),
+        get: () => ({
+          reserveImage: async (uid: string, key: string, bytes: number) => {
+            leakedKey = key;
+            const res = await realStub().reserveImage(uid, key, bytes);
+            expect(res).toBe("ok");
+            throw new Error("Network connection lost.");
+          },
+          dropImage: async (uid: string, key: string) => {
+            if (key === leakedKey) dropCalledForKey = true;
+            return realStub().dropImage(uid, key);
+          }
+        })
+      }
+    } as unknown as Env;
+    const { ctx: putCtx, flush: flushPut } = makeCtx();
+    const putRes = await worker.fetch(
+      new Request("https://edge.zeron.sh/auth/me/images", {
+        method: "PUT",
+        headers: {
+          authorization: "Bearer dev-token",
+          "x-dev-user-id": "user_reserve_lost",
+          "content-type": "image/png"
+        },
+        body: png
+      }),
+      reserveLostEnv,
+      putCtx
+    );
+    await flushPut();
+    expect(putRes.status).toBe(503);
+    expect(leakedKey).toBeTruthy();
+    expect(dropCalledForKey).toBe(true);
+    // Confirm the reservation is already dropped in the real DO (second dropImage returns false).
+    expect(await realStub().dropImage("user_reserve_lost", leakedKey!)).toBe(false);
+
+    // 2. lockOrgs acquires org_a, then org_b commits in the real UserDirectory DO and loses its reply:
+    //    lockOrgs must unlock BOTH org_a and org_b before rethrowing TransientDurableObjectError.
+    const lockLostEnv = {
+      ...devEnv,
+      USER_DIRECTORY: {
+        idFromName: (n: string) => env.USER_DIRECTORY.idFromName(n),
+        get: () => ({
+          lockOrg: async (orgId: string, holder: string) => {
+            const ok = await realStub().lockOrg(orgId, holder);
+            expect(ok).toBe(true);
+            if (orgId === "org_b") {
+              throw new Error("Network connection lost.");
+            }
+            return ok;
+          },
+          unlockOrg: async (orgId: string, holder: string) => realStub().unlockOrg(orgId, holder)
+        })
+      }
+    } as unknown as Env;
+    await expect(lockOrgs(lockLostEnv, ["org_b", "org_a"])).rejects.toBeInstanceOf(TransientDurableObjectError);
+    // Both org_a and org_b must be immediately acquirable by another holder.
+    const nextHolder = await lockOrgs(devEnv, ["org_a", "org_b"]);
+    expect(nextHolder).toBeDefined();
+    await nextHolder!.release();
   });
 });

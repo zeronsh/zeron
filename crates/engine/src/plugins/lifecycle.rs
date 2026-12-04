@@ -656,6 +656,9 @@ impl Plugins {
             let id_for_block = id_owned.clone();
             let aside_for_block = aside_name.clone();
             let staged = package_for_task.clone();
+            let fresh_for_rollback = fresh.clone();
+            #[cfg(test)]
+            let before_move_aside = super::lock(&this.inner.reinstall_before_move_aside_hook).take();
             #[cfg(test)]
             let before_commit = super::lock(&this.inner.install_before_commit_hook).take();
             #[cfg(test)]
@@ -667,45 +670,80 @@ impl Plugins {
                         pinned_root,
                     );
                 }
-                let still_same_target = (|| -> bool {
-                    let Ok(live_child) = pinned_root.open_child_dir(&id_for_block) else {
-                        return false;
-                    };
-                    if live_child.identity() != orig_dir_identity {
-                        return false;
-                    }
-                    let Ok(Some(src_bytes)) = live_child.read_file_in_root(install::SOURCE_FILE)
-                    else {
-                        return false;
-                    };
-                    let Ok(live_source) = serde_json::from_slice::<Source>(&src_bytes) else {
-                        return false;
-                    };
-                    if live_source != orig_source {
-                        return false;
-                    }
-                    let live_inspected = super::scan::inspect_pinned(
-                        &live_child,
-                        &plugins_dir.join(&id_for_block),
-                        &id_for_block,
-                        false,
-                    );
-                    live_inspected.hash == orig_hash && live_inspected.sig == orig_sig
-                })();
+                let still_same_target = pinned_root.open_child_dir(&id_for_block).ok().is_some_and(
+                    |live_child| {
+                        pinned_dir_matches_expected(
+                            &live_child,
+                            &plugins_dir.join(&id_for_block),
+                            &id_for_block,
+                            orig_dir_identity,
+                            &orig_source,
+                            &orig_hash,
+                            &orig_sig,
+                        )
+                    },
+                );
                 if !still_same_target {
                     return (
                         Err("That plugin changed while it was being fetched; try again".to_string()),
                         pinned_root,
                     );
                 }
-                if pinned_root
-                    .move_child_dir_to_subdir(&id_for_block, install::INCOMING_DIR, &aside_for_block)
-                    .is_err()
-                {
-                    return (
-                        Err("Couldn't replace the installed one".to_string()),
-                        pinned_root,
-                    );
+                #[cfg(test)]
+                if let Some(hook) = before_move_aside {
+                    hook();
+                }
+                match pinned_root.move_child_dir_to_subdir_if_identity(
+                    &id_for_block,
+                    orig_dir_identity,
+                    install::INCOMING_DIR,
+                    &aside_for_block,
+                ) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        return (
+                            Err("That plugin changed while it was being fetched; try again".to_string()),
+                            pinned_root,
+                        );
+                    }
+                    Err(_) => {
+                        return (
+                            Err("Couldn't replace the installed one".to_string()),
+                            pinned_root,
+                        );
+                    }
+                }
+                let moved_matches = pinned_root
+                    .open_child_dir(install::INCOMING_DIR)
+                    .ok()
+                    .and_then(|inc| inc.open_child_dir(&aside_for_block).ok())
+                    .is_some_and(|aside_child| {
+                        pinned_dir_matches_expected(
+                            &aside_child,
+                            &plugins_dir.join(install::INCOMING_DIR).join(&aside_for_block),
+                            &id_for_block,
+                            orig_dir_identity,
+                            &orig_source,
+                            &orig_hash,
+                            &orig_sig,
+                        )
+                    });
+                if !moved_matches {
+                    let restored = pinned_root
+                        .move_subdir_entry_to_child(
+                            install::INCOMING_DIR,
+                            &aside_for_block,
+                            &id_for_block,
+                        )
+                        .is_ok();
+                    let msg = if restored {
+                        "That plugin changed while it was being fetched; try again".to_string()
+                    } else {
+                        format!(
+                            "That plugin changed while it was being fetched; preserved previous copy in .incoming/{aside_for_block}"
+                        )
+                    };
+                    return (Err(msg), pinned_root);
                 }
                 #[cfg(test)]
                 if let Some(hook) = before_commit {
@@ -782,6 +820,56 @@ impl Plugins {
                             &discard_name,
                         ) {
                             Ok(true) => {
+                                let expected_sig =
+                                    super::signing::SigCheck::Valid(package_for_task.key.clone());
+                                let still_unmodified = pinned_root
+                                    .open_child_dir(install::INCOMING_DIR)
+                                    .ok()
+                                    .and_then(|inc| inc.open_child_dir(&discard_name).ok())
+                                    .is_some_and(|discard_dir| {
+                                        pinned_dir_matches_expected(
+                                            &discard_dir,
+                                            &this
+                                                .inner
+                                                .plugins_dir
+                                                .join(install::INCOMING_DIR)
+                                                .join(&discard_name),
+                                            &id_owned,
+                                            committed_identity,
+                                            &fresh_for_rollback,
+                                            &package_for_task.hash,
+                                            &expected_sig,
+                                        ) && discard_dir
+                                            .has_unexpected_dotfiles_or_empty_dirs(
+                                                install::SOURCE_FILE,
+                                            )
+                                            == Ok(false)
+                                    });
+                                if !still_unmodified {
+                                    let restored_edited = pinned_root
+                                        .move_subdir_entry_to_child(
+                                            install::INCOMING_DIR,
+                                            &discard_name,
+                                            &id_owned,
+                                        )
+                                        .is_ok();
+                                    tracing::warn!(
+                                        plugin = %id_owned,
+                                        backup = %aside_name,
+                                        discard = %discard_name,
+                                        restored_edited,
+                                        "plugins: reinstall rollback preserved in-place edits and retained original backup"
+                                    );
+                                    return Err(failed(if restored_edited {
+                                        format!(
+                                            "{error}; preserved modified {id_owned} folder in place and kept previous backup in .incoming/{aside_name}"
+                                        )
+                                    } else {
+                                        format!(
+                                            "{error}; preserved modified {id_owned} folder in .incoming/{discard_name} and previous backup in .incoming/{aside_name}"
+                                        )
+                                    }));
+                                }
                                 pinned_root
                                     .remove_subdir_entry(install::INCOMING_DIR, &discard_name);
                                 if pinned_root
@@ -873,6 +961,33 @@ impl Plugins {
         });
         lock(&self.inner.tasks).push(task);
     }
+}
+
+fn pinned_dir_matches_expected(
+    dir_handle: &super::snapshot::PinnedRoot,
+    display_dir: &Path,
+    folder: &str,
+    expected_identity: super::snapshot::DirIdentity,
+    expected_source: &Source,
+    expected_hash: &str,
+    expected_sig: &super::signing::SigCheck,
+) -> bool {
+    if dir_handle.identity() != expected_identity {
+        return false;
+    }
+    let Ok(Some(src_bytes)) = dir_handle.read_file_in_root(install::SOURCE_FILE) else {
+        return false;
+    };
+    let Ok(live_source) = serde_json::from_slice::<Source>(&src_bytes) else {
+        return false;
+    };
+    if &live_source != expected_source {
+        return false;
+    }
+    let inspected = super::scan::inspect_pinned(dir_handle, display_dir, folder, false);
+    inspected.error.is_none()
+        && inspected.hash == expected_hash
+        && &inspected.sig == expected_sig
 }
 
 /// What a scan adds to an item from someone else: where it came from, and

@@ -5,7 +5,7 @@ import { captureWorkerError, TransientDurableObjectError } from "./errors";
 import { cleanImage } from "./image-check";
 import { nameProblem, orgNameProblem } from "./names";
 import { MAX_LIVE_STEP_UPS, STEP_UP_TTL_MS, newStepUpToken, stepUpHash, stepUpRequired } from "./step-up";
-import { callUserDirectory, userDirectoryStub, type MemberProfile } from "./user-directory";
+import { callUserDirectory, userDirectoryStub, type MemberProfile, type UserDirectory } from "./user-directory";
 import { deleteUserBlobs } from "./user-images";
 import {
   WorkOsAuthFailed,
@@ -381,7 +381,30 @@ const putImage = async (
   // Counted against the owner's quota first (user-directory.ts `reserveImage`),
   // so it's theirs to account for, and goes with their account.
   if (!env.USER_DIRECTORY) return unavailable();
-  switch (await callUserDirectory(env, (d) => d.reserveImage(userId, key, bytes.length), { safeToRetry: false })) {
+  const rollbackImage = async (reason: string): Promise<void> => {
+    await callUserDirectory(env, (d) => d.dropImage(userId, key), { safeToRetry: false }).catch((rollbackErr: unknown) => {
+      console.error(reason, key, String(rollbackErr));
+      if (ctx) {
+        ctx.waitUntil(
+          captureWorkerError(env, rollbackErr, {
+            handler: "fetch",
+            method: request.method,
+            path: url.pathname,
+            host: url.hostname,
+            severity: rollbackErr instanceof TransientDurableObjectError ? "warning" : "error"
+          })
+        );
+      }
+    });
+  };
+  let reserved: Awaited<ReturnType<DurableObjectStub<UserDirectory>["reserveImage"]>>;
+  try {
+    reserved = await callUserDirectory(env, (d) => d.reserveImage(userId, key, bytes.length), { safeToRetry: false });
+  } catch (e) {
+    await rollbackImage("me/images: releasing image quota after reserveImage failed");
+    throw e;
+  }
+  switch (reserved) {
     case "ok":
       break;
     case "too_many":
@@ -399,20 +422,7 @@ const putImage = async (
       customMetadata: { owner: userId, kind: "image" }
     });
   } catch (e) {
-    await callUserDirectory(env, (d) => d.dropImage(userId, key), { safeToRetry: false }).catch((rollbackErr: unknown) => {
-      console.error("me/images: releasing image quota after R2 put failed", key, String(rollbackErr));
-      if (ctx) {
-        ctx.waitUntil(
-          captureWorkerError(env, rollbackErr, {
-            handler: "fetch",
-            method: request.method,
-            path: url.pathname,
-            host: url.hostname,
-            severity: rollbackErr instanceof TransientDurableObjectError ? "warning" : "error"
-          })
-        );
-      }
-    });
+    await rollbackImage("me/images: releasing image quota after R2 put failed");
     throw e;
   }
   return json({ key, url: photoUrl(url, key) });
@@ -528,7 +538,10 @@ const deleteMe = async (request: Request, env: Env, apiKey: string, userId: stri
   }
 };
 
-const lockOrgs = async (env: Env, orgIds: readonly string[]): Promise<{ release: () => Promise<void> } | undefined> => {
+export const lockOrgs = async (
+  env: Env,
+  orgIds: readonly string[]
+): Promise<{ release: () => Promise<void> } | undefined> => {
   const noop = { release: async () => {} };
   if (!env.USER_DIRECTORY || orgIds.length === 0) return noop;
   const holder = crypto.randomUUID();
@@ -539,7 +552,15 @@ const lockOrgs = async (env: Env, orgIds: readonly string[]): Promise<{ release:
     }
   };
   for (const orgId of [...new Set(orgIds)].sort()) {
-    if (!(await callUserDirectory(env, (d) => d.lockOrg(orgId, holder), { safeToRetry: false }))) {
+    let acquired: boolean;
+    try {
+      acquired = await callUserDirectory(env, (d) => d.lockOrg(orgId, holder), { safeToRetry: false });
+    } catch (err) {
+      taken.push(orgId);
+      await release();
+      throw err;
+    }
+    if (!acquired) {
       await release();
       return undefined;
     }
