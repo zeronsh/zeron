@@ -1173,6 +1173,21 @@ mod tests {
     }
 
     #[test]
+    fn a_template_whose_theme_luau_has_only_values_adds_no_theme() {
+        let d = data();
+        let dir = d.path();
+        let t = dir.join("templates/shape");
+        std::fs::create_dir_all(&t).unwrap();
+        std::fs::write(t.join("zeron-template.json"), r#"{"name":"Shape"}"#).unwrap();
+        std::fs::write(t.join("theme.luau"), "return { tokens = { zeron = { menu = { blur = 24 } } } }").unwrap();
+        std::fs::write(dir.join("templates/.active"), "shape").unwrap();
+        let listed = list(dir);
+        assert!(listed["themes"].as_array().unwrap().iter().all(|e| e["id"] != "template-shape"), "{listed}");
+        assert_eq!(listed["wearing"]["dark"]["theme"], "zeron");
+        assert_eq!(listed["wearing"]["light"]["theme"], "zeron");
+    }
+
+    #[test]
     fn use_says_which_schemes_a_theme_has() {
         let d = data();
         let dir = d.path();
