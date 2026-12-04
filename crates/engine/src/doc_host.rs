@@ -735,7 +735,16 @@ impl ChatDocHandle {
     }
 
     pub(crate) fn park_checkpoint_too_large(&self, vv: loro::VersionVector) {
-        *lock(&self.checkpoint_too_large_vv) = Some(vv);
+        let mut parked = lock(&self.checkpoint_too_large_vv);
+        if self.doc.doc().oplog_vv() == vv {
+            *parked = Some(vv);
+        } else {
+            *parked = None;
+            drop(parked);
+            if self.has_checkpoint_barrier() {
+                self.barrier_wake.notify_one();
+            }
+        }
     }
 
     pub(crate) fn clear_checkpoint_too_large(&self) {
@@ -3885,6 +3894,13 @@ impl DocHost {
                         && let Ok(version) = loro::VersionVector::decode(&frontier_sent)
                     {
                         handle.park_checkpoint_too_large(version);
+                    }
+                    if status == 409
+                        && relay_state.is_none()
+                        && let Some(handle) = weak_note.upgrade()
+                        && let Some(client) = &*lock(&handle.chat2)
+                    {
+                        client.refresh_checkpoint();
                     }
                     if let Some(state) = &relay_state {
                         state.checkpoint_failed();

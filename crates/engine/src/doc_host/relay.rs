@@ -1773,7 +1773,7 @@ mod tests {
                                 &frontier,
                             );
                             let mut payload = Vec::with_capacity(4 + state_frame.len());
-                            payload.extend_from_slice(&(state_frame.len() as u32).to_be_bytes());
+                            payload.extend_from_slice(&(state_frame.len() as u32).to_le_bytes());
                             payload.extend_from_slice(&state_frame);
                             let reply = format!(
                                 "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",

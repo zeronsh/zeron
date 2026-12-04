@@ -514,6 +514,20 @@ impl ViewerSink {
         }
     }
 
+    fn park_checkpoint_too_large(&self, vv: VersionVector) -> bool {
+        let Some(doc) = self.doc.upgrade() else {
+            return true;
+        };
+        let mut parked = lock(&self.barrier.checkpoint_too_large_vv);
+        if doc.doc().oplog_vv() == vv {
+            *parked = Some(vv);
+            true
+        } else {
+            *parked = None;
+            false
+        }
+    }
+
     fn can_viewer_checkpoint_locked(&self, client: &ChatClient) -> bool {
         if !self.barrier.blocked.load(Ordering::Acquire) {
             return false;
@@ -557,13 +571,15 @@ impl ViewerSink {
         let seq_covered = stats.cursor.min(stats.head_seq).max(floor);
         drop(slot);
         let doc = self.doc.upgrade()?;
-        let vv = doc.doc().oplog_vv();
-        let frontier = vv.encode();
-        if frontier.is_empty() {
-            return None;
-        }
         let snapshot = doc.export_snapshot().ok()?;
         if snapshot.is_empty() {
+            return None;
+        }
+        let vv = loro::LoroDoc::decode_import_blob_meta(&snapshot, true)
+            .ok()?
+            .partial_end_vv;
+        let frontier = vv.encode();
+        if frontier.is_empty() {
             return None;
         }
         Some((seq_covered, vv, frontier, snapshot))
@@ -1310,6 +1326,7 @@ impl CheckpointPoster for ChatHttp {
                     _ => Err(ViewerCheckpointError::Transient),
                 };
             }
+            let upload = crate::new_id();
             for offset in (0..len).step_by(VIEWER_CHECKPOINT_PART_BYTES) {
                 let _permit = zeron_sync::budget::shared()
                     .http(zeron_sync::budget::Priority::Interactive)
@@ -1321,7 +1338,7 @@ impl CheckpointPoster for ChatHttp {
                     .map_err(|_| ViewerCheckpointError::Transient)?;
                 let end = (offset + VIEWER_CHECKPOINT_PART_BYTES).min(len);
                 let response = crate::auth::http()
-                    .post(format!("{part_url}?offset={offset}"))
+                    .post(format!("{part_url}?offset={offset}&upload={upload}"))
                     .bearer_auth(&token)
                     .timeout(Duration::from_secs(300))
                     .body(snapshot[offset..end].to_vec())
@@ -1343,7 +1360,7 @@ impl CheckpointPoster for ChatHttp {
                 .get()
                 .await
                 .map_err(|_| ViewerCheckpointError::Transient)?;
-            let url = format!("{checkpoint_url}?seqCovered={seq_covered}&staged={len}");
+            let url = format!("{checkpoint_url}?seqCovered={seq_covered}&staged={len}&upload={upload}");
             let response = crate::auth::http()
                 .post(url)
                 .bearer_auth(&token)
@@ -1779,12 +1796,20 @@ async fn run_room_event_loop(
                         );
                     }
                     Ok((_, vv, _, Err(ViewerCheckpointError::TooLarge))) => {
-                        *lock(&sink.barrier.checkpoint_too_large_vv) = Some(vv);
                         checkpoint_retry_at = None;
+                        if !sink.park_checkpoint_too_large(vv) {
+                            start_checkpoint(
+                                &sink,
+                                &poster,
+                                &mut checkpoint_task,
+                                &mut checkpoint_retry_at,
+                                &mut checkpoint_backoff,
+                            );
+                        }
                     }
                     Ok((_, _, _, Err(ViewerCheckpointError::Conflict))) => {
                         if let Some(client) = lock(&sink.slot).client.as_ref() {
-                            client.redial();
+                            client.refresh_checkpoint();
                         }
                         if sink.barrier.blocked.load(Ordering::Acquire) {
                             checkpoint_retry_at = Some(tokio::time::Instant::now() + checkpoint_backoff);
@@ -3012,5 +3037,343 @@ mod tests {
         cancel.cancel();
         let _ = loop_task.await;
         sink.teardown_flush();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn viewer_rechecks_doc_version_after_checkpoint_413() {
+        use futures::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message as WsMessage;
+        use zeron_sync::chat_frames::{decode, encode, frame_type};
+
+        struct Gated413Poster {
+            started_first: Arc<Notify>,
+            release_first: Arc<Notify>,
+            attempts: Arc<Mutex<Vec<Vec<u8>>>>,
+        }
+
+        impl CheckpointPoster for Gated413Poster {
+            fn post_checkpoint(
+                &self,
+                _seq_covered: u64,
+                frontier: Vec<u8>,
+                _snapshot: Vec<u8>,
+            ) -> BoxFuture<'static, Result<(), ViewerCheckpointError>> {
+                let started_first = self.started_first.clone();
+                let release_first = self.release_first.clone();
+                let attempts = self.attempts.clone();
+                Box::pin(async move {
+                    let idx = {
+                        let mut guard = attempts.lock().unwrap();
+                        guard.push(frontier);
+                        guard.len()
+                    };
+                    match idx {
+                        1 => {
+                            started_first.notify_one();
+                            release_first.notified().await;
+                            Err(ViewerCheckpointError::TooLarge)
+                        }
+                        2 => Err(ViewerCheckpointError::TooLarge),
+                        _ => Ok(()),
+                    }
+                })
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(DocsStore::open(dir.path()).unwrap());
+        let doc = Arc::new(SessionDoc::from_doc(loro::LoroDoc::new()));
+        let mut s = sink(store.clone(), &doc, "viewer-413-recheck");
+        s.relay = false;
+        let sink = Arc::new(s);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            while let Some(Ok(msg)) = ws.next().await {
+                let WsMessage::Binary(raw) = msg else { continue };
+                let Some(frame) = decode(&raw) else { continue };
+                match frame.kind {
+                    frame_type::HELLO => {
+                        let state = encode(
+                            frame_type::STATE,
+                            &serde_json::json!({
+                                "headSeq": 0, "seqFloor": 0, "checkpointSeq": 0,
+                                "checkpointSize": 0, "rowCount": 0, "rowBytes": 0
+                            }),
+                            &[],
+                        );
+                        let _ = ws.send(WsMessage::Binary(state)).await;
+                    }
+                    frame_type::ROWS_REQ => {
+                        let done = encode(
+                            frame_type::ROWS_DONE,
+                            &serde_json::json!({"headSeq": 0}),
+                            &[],
+                        );
+                        let _ = ws.send(WsMessage::Binary(done)).await;
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let client = ChatClient::connect(
+            &format!("ws://{addr}"),
+            sink.clone(),
+            Arc::new(EmptyFetcher),
+            "viewer-dev",
+            0,
+        )
+        .await
+        .unwrap();
+        let events = client.events();
+        lock(&sink.slot).client = Some(client);
+
+        let started_first = Arc::new(Notify::new());
+        let release_first = Arc::new(Notify::new());
+        let attempts = Arc::new(Mutex::new(Vec::new()));
+        let poster = Arc::new(Gated413Poster {
+            started_first: started_first.clone(),
+            release_first: release_first.clone(),
+            attempts: attempts.clone(),
+        });
+        let cancel = CancellationToken::new();
+        let loop_task = tokio::spawn(run_room_event_loop(
+            sink.clone(),
+            Arc::new(RoomStatus::default()),
+            cancel.clone(),
+            events,
+            poster,
+            Arc::new(|| {}),
+            Arc::new(|| {}),
+        ));
+
+        doc.doc().get_text("t").insert(0, "version-a").unwrap();
+        doc.doc().commit();
+        let bytes_a = doc.doc().export(loro::ExportMode::all_updates()).unwrap();
+        let vv_a = doc.doc().oplog_vv().encode();
+        sink.handle_oversized_update("oversized-a".into(), &bytes_a, None);
+
+        tokio::time::timeout(Duration::from_secs(5), started_first.notified())
+            .await
+            .expect("first checkpoint upload must start");
+
+        doc.doc().get_text("t").insert(9, "-version-b").unwrap();
+        doc.doc().commit();
+        let vv_b = doc.doc().oplog_vv().encode();
+        sink.wake_checkpoint_if_parked_for_size();
+
+        release_first.notify_one();
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while attempts.lock().unwrap().len() < 2 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("version B must be tried immediately after version A returns 413");
+        assert_eq!(attempts.lock().unwrap().as_slice(), &[vv_a, vv_b.clone()]);
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(attempts.lock().unwrap().len(), 2, "unchanged version B stays parked");
+        assert_eq!(
+            lock(&sink.barrier.checkpoint_too_large_vv)
+                .as_ref()
+                .map(VersionVector::encode),
+            Some(vv_b)
+        );
+
+        doc.doc().get_text("t").insert(19, "-version-c").unwrap();
+        doc.doc().commit();
+        let vv_c = doc.doc().oplog_vv().encode();
+        sink.wake_checkpoint_if_parked_for_size();
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while sink.barrier.blocked.load(Ordering::Acquire) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("version C should succeed and release barrier");
+        assert_eq!(attempts.lock().unwrap().len(), 3);
+        assert_eq!(attempts.lock().unwrap()[2], vv_c);
+
+        cancel.cancel();
+        let _ = loop_task.await;
+        sink.teardown_flush();
+        server.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn viewer_conflict_refreshes_checkpoint_merges_peer_edit_and_retries() {
+        use futures::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message as WsMessage;
+        use zeron_sync::chat_frames::{decode, encode, frame_type};
+
+        struct SnapshotFetcher(Arc<Mutex<Option<Vec<u8>>>>);
+        impl zeron_sync::chat_client::CheckpointFetcher for SnapshotFetcher {
+            fn fetch(&self) -> BoxFuture<'static, Result<Vec<u8>, SyncError>> {
+                let bytes = self.0.lock().unwrap().clone().unwrap_or_default();
+                Box::pin(async move { Ok(bytes) })
+            }
+        }
+
+        struct FrontierGuardPoster {
+            server_frontier: Arc<Mutex<Vec<u8>>>,
+            server_snapshot: Arc<Mutex<Option<Vec<u8>>>>,
+            attempts: Arc<Mutex<Vec<Vec<u8>>>>,
+        }
+
+        impl CheckpointPoster for FrontierGuardPoster {
+            fn post_checkpoint(
+                &self,
+                _seq_covered: u64,
+                frontier: Vec<u8>,
+                snapshot: Vec<u8>,
+            ) -> BoxFuture<'static, Result<(), ViewerCheckpointError>> {
+                let server_frontier = self.server_frontier.clone();
+                let server_snapshot = self.server_snapshot.clone();
+                let attempts = self.attempts.clone();
+                Box::pin(async move {
+                    attempts.lock().unwrap().push(frontier.clone());
+                    let held = server_frontier.lock().unwrap().clone();
+                    let next = VersionVector::decode(&frontier).unwrap();
+                    let prev = VersionVector::decode(&held).unwrap();
+                    if !next.includes_vv(&prev) {
+                        return Err(ViewerCheckpointError::Conflict);
+                    }
+                    *server_frontier.lock().unwrap() = frontier;
+                    *server_snapshot.lock().unwrap() = Some(snapshot);
+                    Ok(())
+                })
+            }
+        }
+
+        let peer_a = loro::LoroDoc::new();
+        peer_a.set_peer_id(101).unwrap();
+        peer_a.get_text("peer_a").insert(0, "peer-a-oversized").unwrap();
+        peer_a.commit();
+        let peer_a_snapshot = peer_a.export(loro::ExportMode::Snapshot).unwrap();
+        let peer_a_frontier = peer_a.oplog_vv().encode();
+
+        let server_frontier = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let server_snapshot = Arc::new(Mutex::new(None::<Vec<u8>>));
+        let server_frontier_srv = server_frontier.clone();
+        let server_snapshot_srv = server_snapshot.clone();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else { return };
+                let sf = server_frontier_srv.clone();
+                let ss = server_snapshot_srv.clone();
+                tokio::spawn(async move {
+                    let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else { return };
+                    while let Some(Ok(msg)) = ws.next().await {
+                        let WsMessage::Binary(raw) = msg else { continue };
+                        let Some(frame) = decode(&raw) else { continue };
+                        match frame.kind {
+                            frame_type::HELLO => {
+                                let frontier = sf.lock().unwrap().clone();
+                                let cp_size = ss.lock().unwrap().as_ref().map_or(0, Vec::len);
+                                let state = encode(
+                                    frame_type::STATE,
+                                    &serde_json::json!({
+                                        "headSeq": 0, "seqFloor": 0, "checkpointSeq": 0,
+                                        "checkpointSize": cp_size, "rowCount": 0, "rowBytes": 0
+                                    }),
+                                    &frontier,
+                                );
+                                let _ = ws.send(WsMessage::Binary(state)).await;
+                            }
+                            frame_type::ROWS_REQ => {
+                                let done = encode(
+                                    frame_type::ROWS_DONE,
+                                    &serde_json::json!({"headSeq": 0}),
+                                    &[],
+                                );
+                                let _ = ws.send(WsMessage::Binary(done)).await;
+                            }
+                            _ => {}
+                        }
+                    }
+                });
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(DocsStore::open(dir.path()).unwrap());
+        let doc = Arc::new(SessionDoc::from_doc(loro::LoroDoc::new()));
+        doc.doc().set_peer_id(202).unwrap();
+        let mut s = sink(store.clone(), &doc, "viewer-conflict-merge");
+        s.relay = false;
+        let sink = Arc::new(s);
+
+        let client = ChatClient::connect(
+            &format!("ws://{addr}"),
+            sink.clone(),
+            Arc::new(SnapshotFetcher(server_snapshot.clone())),
+            "viewer-b",
+            0,
+        )
+        .await
+        .unwrap();
+        let events = client.events();
+        lock(&sink.slot).client = Some(client);
+
+        *server_frontier.lock().unwrap() = peer_a_frontier.clone();
+        *server_snapshot.lock().unwrap() = Some(peer_a_snapshot);
+
+        let attempts = Arc::new(Mutex::new(Vec::new()));
+        let poster = Arc::new(FrontierGuardPoster {
+            server_frontier: server_frontier.clone(),
+            server_snapshot: server_snapshot.clone(),
+            attempts: attempts.clone(),
+        });
+        let cancel = CancellationToken::new();
+        let loop_task = tokio::spawn(run_room_event_loop(
+            sink.clone(),
+            Arc::new(RoomStatus::default()),
+            cancel.clone(),
+            events,
+            poster,
+            Arc::new(|| {}),
+            Arc::new(|| {}),
+        ));
+
+        doc.doc().get_text("peer_b").insert(0, "viewer-b-oversized").unwrap();
+        doc.doc().commit();
+        let bytes_b = doc.doc().export(loro::ExportMode::all_updates()).unwrap();
+        sink.handle_oversized_update("oversized-b".into(), &bytes_b, None);
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while sink.barrier.blocked.load(Ordering::Acquire) {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("viewer B must merge peer A checkpoint on 409 conflict and retry with merged frontier");
+
+        assert!(attempts.lock().unwrap().len() >= 2);
+        let merged = server_snapshot.lock().unwrap().clone().unwrap();
+        let restored = loro::LoroDoc::new();
+        restored.import(&merged).unwrap();
+        assert_eq!(restored.get_text("peer_a").to_string(), "peer-a-oversized");
+        assert_eq!(restored.get_text("peer_b").to_string(), "viewer-b-oversized");
+        assert!(
+            store
+                .rejected_chat_updates("viewer-conflict-merge")
+                .unwrap()
+                .is_empty()
+        );
+
+        cancel.cancel();
+        let _ = loop_task.await;
+        sink.teardown_flush();
+        server.abort();
     }
 }

@@ -15,7 +15,7 @@ import {
   rowsAfter,
   seqFloor,
   setMeta,
-  STAGED_CHECKPOINT_BLOB
+  stagedCheckpointBlob
 } from "./chat-log";
 import { decodeFrame, encodeFrame, FRAME, RELAY_FRAME_TYPES } from "./chat-frames";
 import {
@@ -48,6 +48,9 @@ const LEGACY_READ_TTL_MS = 2 * 60_000;
 const MAX_DELIVERED_IDS = 100;
 const HOST_WAKE_MIN_MS = 60_000;
 const RELAY_DIRTY = "relayDirty";
+const STAGED_UPLOADS_META = "stagedUploads";
+const STAGED_UPLOAD_TTL_MS = 15 * 60_000;
+const MAX_STAGED_UPLOADS = 8;
 
 interface SocketState {
   userId: string;
@@ -150,24 +153,38 @@ export class ChatRoom implements DurableObject {
         return json({ error: "bad_frontier", message: "empty frontier on a content checkpoint" }, 400);
       }
       const relayEra = url.searchParams.get("atFloor") === "1";
-      const atFloor = this.relayEnabled() && relayEra;
-      if ((relayEra || this.relayEnabled()) && !this.checkpointMovesForward(frontier)) {
-        return json({ error: "stale" }, 409);
-      }
-      const covered = atFloor ? seqFloor(sql) : seqCovered;
       const staged = url.searchParams.get("staged");
       let outcome: ReturnType<typeof commitCheckpoint>;
       if (staged !== null) {
         const size = Number(staged);
         if (!Number.isSafeInteger(size) || size <= 0) return json({ error: "bad_staged" }, 400);
-        outcome = commitStagedCheckpoint(sql, this.blobs, covered, frontier, size, Date.now());
+        const stagedBlob = stagedCheckpointBlob(url.searchParams.get("upload"));
+        if (!stagedBlob) return json({ error: "bad_upload" }, 400);
+        if (!this.checkpointMovesForward(frontier)) {
+          this.dropStagedUpload(stagedBlob);
+          return json({ error: "stale" }, 409);
+        }
+        const atFloor = this.relayEnabled() && relayEra;
+        const covered = atFloor ? seqFloor(sql) : seqCovered;
+        outcome = commitStagedCheckpoint(sql, this.blobs, covered, frontier, size, Date.now(), stagedBlob);
+        if (outcome.ok) {
+          this.finishStagedUpload(stagedBlob);
+        } else if (outcome.error === "floor_regression" || outcome.error === "ahead_of_head") {
+          this.dropStagedUpload(stagedBlob);
+        }
       } else {
         const body = await readCapped(request, MAX_CHECKPOINT_BYTES);
         if (!body) return json({ error: "too_large" }, 413);
+        if (!this.checkpointMovesForward(frontier)) {
+          return json({ error: "stale" }, 409);
+        }
+        const atFloor = this.relayEnabled() && relayEra;
+        const covered = atFloor ? seqFloor(sql) : seqCovered;
         outcome = commitCheckpoint(sql, this.blobs, covered, frontier, body, Date.now());
       }
       if (!outcome.ok) return json({ error: outcome.error }, 409);
       await this.markBackupDirty();
+      const atFloor = this.relayEnabled() && relayEra;
       if (relayEra && url.searchParams.get("heal") === "1") this.healed();
       else if (atFloor) this.resyncLegacySockets();
       return json({ ok: true, seqFloor: outcome.seqFloor, pruned: outcome.pruned });
@@ -179,14 +196,34 @@ export class ChatRoom implements DurableObject {
     if (url.pathname === "/checkpoint-part" && request.method === "POST") {
       const offset = Number(url.searchParams.get("offset") ?? "");
       if (!Number.isSafeInteger(offset) || offset < 0) return json({ error: "bad_offset" }, 400);
+      const stagedBlob = stagedCheckpointBlob(url.searchParams.get("upload"));
+      if (!stagedBlob) return json({ error: "bad_upload" }, 400);
       const body = await readCapped(request, MAX_CHECKPOINT_PART_BYTES);
       if (!body) return json({ error: "too_large" }, 413);
       if (body.byteLength === 0) return json({ error: "empty" }, 400);
-      if (offset === 0) this.blobs.delete(STAGED_CHECKPOINT_BLOB);
-      const staged = this.blobs.size(STAGED_CHECKPOINT_BLOB) ?? 0;
-      if (offset !== staged) return json({ error: "offset", staged }, 409);
-      if (staged + body.byteLength > MAX_STAGED_CHECKPOINT_BYTES) return json({ error: "too_large" }, 413);
-      this.blobs.append(STAGED_CHECKPOINT_BLOB, body);
+      const now = Date.now();
+      const uploads = this.loadStagedUploads();
+      const pruned = this.pruneExpiredStagedUploads(uploads, now);
+      if (offset === 0) {
+        if (!(stagedBlob in uploads)) {
+          this.evictExcessStagedUploads(uploads);
+        }
+        this.blobs.delete(stagedBlob);
+      }
+      const staged = this.blobs.size(stagedBlob) ?? 0;
+      if (offset !== staged) {
+        if (pruned) this.saveStagedUploads(uploads);
+        return json({ error: "offset", staged }, 409);
+      }
+      if (staged + body.byteLength > MAX_STAGED_CHECKPOINT_BYTES) {
+        this.blobs.delete(stagedBlob);
+        delete uploads[stagedBlob];
+        this.saveStagedUploads(uploads);
+        return json({ error: "too_large" }, 413);
+      }
+      this.blobs.append(stagedBlob, body);
+      uploads[stagedBlob] = now;
+      this.saveStagedUploads(uploads);
       return json({ ok: true, staged: staged + body.byteLength });
     }
 
@@ -575,7 +612,70 @@ export class ChatRoom implements DurableObject {
     const next = decodeVersion(frontier);
     if (frontier.byteLength === 0 || next?.size === 0) return false;
     const previous = decodeVersion(held);
-    return !next || !previous || versionIncludes(next, previous);
+    if (!previous) return true;
+    return next !== null && versionIncludes(next, previous);
+  }
+
+  private loadStagedUploads(): Record<string, number> {
+    const raw = getMeta(this.ctx.storage.sql, STAGED_UPLOADS_META);
+    if (!raw) return {};
+    try {
+      const parsed = JSON.parse(raw) as unknown;
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+      const out: Record<string, number> = {};
+      for (const [blob, touchedAt] of Object.entries(parsed as Record<string, unknown>)) {
+        if (typeof touchedAt === "number" && Number.isFinite(touchedAt)) out[blob] = touchedAt;
+      }
+      return out;
+    } catch {
+      return {};
+    }
+  }
+
+  private saveStagedUploads(uploads: Record<string, number>): void {
+    if (Object.keys(uploads).length === 0) {
+      this.ctx.storage.sql.exec("DELETE FROM meta WHERE key = ?", STAGED_UPLOADS_META);
+    } else {
+      setMeta(this.ctx.storage.sql, STAGED_UPLOADS_META, JSON.stringify(uploads));
+    }
+  }
+
+  private pruneExpiredStagedUploads(uploads: Record<string, number>, now: number): boolean {
+    let changed = false;
+    for (const [blob, touchedAt] of Object.entries(uploads)) {
+      if (now - touchedAt > STAGED_UPLOAD_TTL_MS) {
+        this.blobs.delete(blob);
+        delete uploads[blob];
+        changed = true;
+      }
+    }
+    return changed;
+  }
+
+  private evictExcessStagedUploads(uploads: Record<string, number>): void {
+    const entries = Object.entries(uploads).sort((a, b) => a[1] - b[1]);
+    while (entries.length >= MAX_STAGED_UPLOADS) {
+      const [oldest] = entries.shift()!;
+      this.blobs.delete(oldest);
+      delete uploads[oldest];
+    }
+  }
+
+  private dropStagedUpload(blob: string): void {
+    this.blobs.delete(blob);
+    const uploads = this.loadStagedUploads();
+    const had = blob in uploads;
+    delete uploads[blob];
+    const pruned = this.pruneExpiredStagedUploads(uploads, Date.now());
+    if (had || pruned) this.saveStagedUploads(uploads);
+  }
+
+  private finishStagedUpload(blob: string): void {
+    const uploads = this.loadStagedUploads();
+    const had = blob in uploads;
+    delete uploads[blob];
+    const pruned = this.pruneExpiredStagedUploads(uploads, Date.now());
+    if (had || pruned) this.saveStagedUploads(uploads);
   }
 
   private drainQueueForLegacy(): void {

@@ -43,12 +43,19 @@ pub(crate) async fn post_chat2_checkpoint(
         let url = format!("{base}/checkpoint?seqCovered={seq_covered}{commit_flags}");
         return send(http.post(url).header("x-chat2-frontier", frontier).body(snapshot)).await;
     }
+    let upload = uuid::Uuid::new_v4().to_string();
     let snapshot = bytes::Bytes::from(snapshot);
     for offset in (0..len).step_by(CHAT2_CHECKPOINT_PART_BYTES) {
         let part = snapshot.slice(offset..(offset + CHAT2_CHECKPOINT_PART_BYTES).min(len));
-        send(http.post(format!("{base}/checkpoint-part?offset={offset}")).body(part)).await?;
+        send(
+            http.post(format!("{base}/checkpoint-part?offset={offset}&upload={upload}"))
+                .body(part),
+        )
+        .await?;
     }
-    let url = format!("{base}/checkpoint?seqCovered={seq_covered}&staged={len}{commit_flags}");
+    let url = format!(
+        "{base}/checkpoint?seqCovered={seq_covered}&staged={len}&upload={upload}{commit_flags}"
+    );
     send(http.post(url).header("x-chat2-frontier", frontier)).await
 }
 
@@ -108,7 +115,7 @@ pub(crate) async fn fetch_chat2_checkpoint_frontier(
     if body.len() < 4 {
         return None;
     }
-    let len = u32::from_be_bytes([body[0], body[1], body[2], body[3]]) as usize;
+    let len = u32::from_le_bytes([body[0], body[1], body[2], body[3]]) as usize;
     if 4 + len > body.len() {
         return None;
     }
@@ -213,12 +220,31 @@ mod tests {
         let parts = chat2_checkpoint_parts(snapshot.len());
         assert_eq!(heard.len(), parts + 1, "its parts, then the commit");
         let mut whole = Vec::new();
+        let upload = heard[0]
+            .0
+            .split("&upload=")
+            .nth(1)
+            .expect("upload query parameter")
+            .to_owned();
+        assert!(!upload.is_empty());
         for (i, (target, body)) in heard[..parts].iter().enumerate() {
-            assert_eq!(target, &format!("/chat2/chat-1/checkpoint-part?offset={}", i * CHAT2_CHECKPOINT_PART_BYTES));
+            assert_eq!(
+                target,
+                &format!(
+                    "/chat2/chat-1/checkpoint-part?offset={}&upload={upload}",
+                    i * CHAT2_CHECKPOINT_PART_BYTES
+                )
+            );
             assert!(body.len() <= CHAT2_CHECKPOINT_PART_BYTES);
             whole.extend_from_slice(body);
         }
-        assert_eq!(heard[parts].0, format!("/chat2/chat-1/checkpoint?seqCovered=42&staged={}&atFloor=1", snapshot.len()));
+        assert_eq!(
+            heard[parts].0,
+            format!(
+                "/chat2/chat-1/checkpoint?seqCovered=42&staged={}&upload={upload}&atFloor=1",
+                snapshot.len()
+            )
+        );
         assert!(heard[parts].1.is_empty());
         assert!(whole == snapshot, "the parts make the snapshot");
         let reader = loro::LoroDoc::new();
@@ -241,6 +267,58 @@ mod tests {
         );
         let heard = lock(&heard).clone();
         assert_eq!(heard.len(), 1, "stops at the first part refused");
-        assert_eq!(heard[0].0, "/chat2/c/checkpoint-part?offset=0");
+        assert!(heard[0].0.starts_with("/chat2/c/checkpoint-part?offset=0&upload="));
+    }
+
+    #[tokio::test]
+    async fn fetch_checkpoint_frontier_decodes_little_endian_rows_framing() {
+        let frontier = vec![1u8, 1, 20, 2, 6];
+        let state_frame = zeron_sync::chat_frames::encode(
+            zeron_sync::chat_frames::frame_type::STATE,
+            &serde_json::json!({
+                "headSeq": 0, "seqFloor": 0, "checkpointSeq": 0,
+                "checkpointSize": 64, "rowCount": 0, "rowBytes": 0
+            }),
+            &frontier,
+        );
+        let serve = |big_endian: bool| {
+            let frame = state_frame.clone();
+            async move {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let url = format!("http://{}", listener.local_addr().unwrap());
+                tokio::spawn(async move {
+                    let Ok((mut socket, _)) = listener.accept().await else { return };
+                    let mut req = [0u8; 4096];
+                    let _ = socket.read(&mut req).await;
+                    let mut payload = Vec::with_capacity(4 + frame.len());
+                    let prefix = if big_endian {
+                        (frame.len() as u32).to_be_bytes()
+                    } else {
+                        (frame.len() as u32).to_le_bytes()
+                    };
+                    payload.extend_from_slice(&prefix);
+                    payload.extend_from_slice(&frame);
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                        payload.len()
+                    );
+                    let _ = socket.write_all(head.as_bytes()).await;
+                    let _ = socket.write_all(&payload).await;
+                });
+                url
+            }
+        };
+
+        let http = reqwest::Client::new();
+        let le_url = serve(false).await;
+        assert_eq!(
+            fetch_chat2_checkpoint_frontier(&http, &le_url, "chat-le", "bearer", 0).await,
+            Some(frontier)
+        );
+        let be_url = serve(true).await;
+        assert_eq!(
+            fetch_chat2_checkpoint_frontier(&http, &be_url, "chat-be", "bearer", 0).await,
+            None
+        );
     }
 }

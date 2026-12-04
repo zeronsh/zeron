@@ -110,3 +110,46 @@ it("backs a large checkpoint up as an object of its own, streamed", async () => 
   const object = await env.BLOBS.get(`backup/chat2/${id}/checkpoint.bin`);
   expect(await check(new Response(object!.body), 0)).toEqual({ length: size, wrongAt: -1 });
 });
+
+it("isolates interleaved multipart uploads by upload id and drops stale staged blobs", async () => {
+  const stub = env.CHAT_ROOMS.get(env.CHAT_ROOMS.idFromName("parts-isolated"));
+  await runInDurableObject(stub, (_instance, state) => {
+    appendRow(state.storage.sql, "host", "row-1", new Uint8Array([1]), 0);
+  });
+  const postPart = async (offset: number, upload: string, bytes: Uint8Array) => {
+    const res = await stub.fetch(
+      `https://chat/checkpoint-part?offset=${offset}&upload=${encodeURIComponent(upload)}`,
+      { method: "POST", headers: user, body: bytes }
+    );
+    return { status: res.status, body: (await res.json()) as Record<string, unknown> };
+  };
+  const commit = async (upload: string, staged: number, frontier: string) => {
+    const res = await stub.fetch(
+      `https://chat/checkpoint?seqCovered=1&staged=${staged}&upload=${encodeURIComponent(upload)}`,
+      { method: "POST", headers: { ...user, "x-chat2-frontier": frontier } }
+    );
+    return { status: res.status, body: (await res.json()) as Record<string, unknown> };
+  };
+
+  expect((await postPart(0, "bad/id", new Uint8Array(4))).status).toBe(400);
+  expect((await postPart(0, "upload-a", new Uint8Array(8).fill(0xaa))).status).toBe(200);
+  expect((await postPart(0, "upload-b", new Uint8Array(8).fill(0xbb))).status).toBe(200);
+  expect((await postPart(8, "upload-a", new Uint8Array(8).fill(0xac))).status).toBe(200);
+  expect((await postPart(8, "upload-b", new Uint8Array(8).fill(0xbd))).status).toBe(200);
+
+  expect((await commit("upload-a", 16, "AQEU")).status).toBe(200);
+  const expectedA = new Uint8Array(16);
+  expectedA.fill(0xaa, 0, 8);
+  expectedA.fill(0xac, 8, 16);
+  const readAfterA = await stub.fetch("https://chat/checkpoint", { headers: user });
+  expect(new Uint8Array(await readAfterA.arrayBuffer())).toEqual(expectedA);
+
+  expect(await commit("upload-b", 16, "AQIG")).toEqual({ status: 409, body: { error: "stale" } });
+  const readAfterB = await stub.fetch("https://chat/checkpoint", { headers: user });
+  expect(new Uint8Array(await readAfterB.arrayBuffer())).toEqual(expectedA);
+
+  const leftover = await runInDurableObject(stub, (_instance, state) => [
+    ...state.storage.sql.exec("SELECT name FROM blobs WHERE name LIKE 'checkpoint-upload:%'")
+  ]);
+  expect(leftover).toEqual([]);
+});

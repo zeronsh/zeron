@@ -124,6 +124,14 @@ export const commitCheckpoint = (
 };
 
 export const STAGED_CHECKPOINT_BLOB = "checkpoint-upload";
+export const STAGED_CHECKPOINT_PREFIX = "checkpoint-upload:";
+const UPLOAD_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
+
+export const stagedCheckpointBlob = (upload: string | null): string | null => {
+  if (upload === null) return STAGED_CHECKPOINT_BLOB;
+  if (!UPLOAD_ID_RE.test(upload)) return null;
+  return `${STAGED_CHECKPOINT_PREFIX}${upload}`;
+};
 
 export const commitStagedCheckpoint = (
   sql: SqlStorage,
@@ -131,14 +139,15 @@ export const commitStagedCheckpoint = (
   seqCovered: number,
   frontier: Uint8Array,
   size: number,
-  committedAt: number
+  committedAt: number,
+  stagedBlob = STAGED_CHECKPOINT_BLOB
 ): CheckpointOutcome => {
-  const staged = blobs.size(STAGED_CHECKPOINT_BLOB) ?? 0;
+  const staged = blobs.size(stagedBlob) ?? 0;
   if (size <= 0 || staged === 0) return { ok: false, error: "empty" };
   if (staged !== size) return { ok: false, error: "incomplete" };
   if (seqCovered < seqFloor(sql)) return { ok: false, error: "floor_regression" };
   if (seqCovered > headSeq(sql)) return { ok: false, error: "ahead_of_head" };
-  blobs.rename(STAGED_CHECKPOINT_BLOB, CHECKPOINT_BLOB);
+  blobs.rename(stagedBlob, CHECKPOINT_BLOB);
   return landCheckpoint(sql, blobs, seqCovered, frontier, size, committedAt);
 };
 

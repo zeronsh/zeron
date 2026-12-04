@@ -965,6 +965,14 @@ impl ChatClient {
         let _ = self.redial.try_send(());
     }
 
+    pub fn refresh_checkpoint(&self) {
+        let mut shared = lock(&self.shared);
+        shared.needs_checkpoint = true;
+        shared.causal_gap_generation = shared.causal_gap_generation.wrapping_add(1);
+        drop(shared);
+        self.redial();
+    }
+
     pub fn note_checkpoint(&self, seq_covered: u64, size: u64) {
         let mut shared = lock(&self.shared);
         if let Some(server) = &mut shared.server {
@@ -2021,6 +2029,7 @@ impl Actor {
                         if let Ok(done) =
                             serde_json::from_value::<wire::RowsDoneHeader>(frame.header)
                         {
+                            let mut caught_up_head = None;
                             let mut sh = lock(&shared);
                             if sh.http_replay_epoch == replay_epoch
                                 && (sh.cursor >= done.head_seq || sh.relay_parked)
@@ -2033,7 +2042,12 @@ impl Actor {
                                 }
                                 if !sh.gap_repair {
                                     sh.refresh_completed = sh.refresh_completed.max(refresh_ticket);
+                                    caught_up_head = Some(done.head_seq);
                                 }
+                            }
+                            drop(sh);
+                            if let Some(head_seq) = caught_up_head {
+                                let _ = events.send(ChatEvent::CaughtUp { head_seq });
                             }
                         }
                     }

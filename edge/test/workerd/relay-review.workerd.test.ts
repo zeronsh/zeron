@@ -13,6 +13,8 @@ const enableRelay = (name: string) =>
 
 const VV_PEER1_AT_10 = "AQEU";
 const VV_PEER1_AT_3 = "AQEG";
+const VV_PEER2_AT_3 = "AQIG";
+const VV_MERGED = "AgEUAgY=";
 
 const post = (name: string, query: string, frontier: string, fill: number) =>
   room(name).fetch(`https://chat/checkpoint?${query}`, {
@@ -35,12 +37,23 @@ describe("relay checkpoints", () => {
     expect(body[0]).toBe(9);
   });
 
-  it("a stored chat's checkpoints aren't held back with the layer off", async () => {
+  it("stored-room checkpoints reject stale or non-covering frontiers and accept a merged frontier", async () => {
     const name = crypto.randomUUID();
     const first = await post(name, "seqCovered=0", VV_PEER1_AT_10, 9);
     await first.arrayBuffer();
-    const second = await post(name, "seqCovered=0", VV_PEER1_AT_3, 3);
-    await second.arrayBuffer();
-    expect(second.status).toBe(200);
+    expect(first.status).toBe(200);
+    const regressed = await post(name, "seqCovered=0", VV_PEER1_AT_3, 3);
+    expect(regressed.status).toBe(409);
+    expect(await regressed.json()).toEqual({ error: "stale" });
+    const divergent = await post(name, "seqCovered=0", VV_PEER2_AT_3, 4);
+    expect(divergent.status).toBe(409);
+    expect(await divergent.json()).toEqual({ error: "stale" });
+    const held = await room(name).fetch("https://chat/checkpoint", { headers: { [AUTH_USER_HEADER]: user } });
+    expect(new Uint8Array(await held.arrayBuffer())[0]).toBe(9);
+    const merged = await post(name, "seqCovered=0", VV_MERGED, 7);
+    await merged.arrayBuffer();
+    expect(merged.status).toBe(200);
+    const updated = await room(name).fetch("https://chat/checkpoint", { headers: { [AUTH_USER_HEADER]: user } });
+    expect(new Uint8Array(await updated.arrayBuffer())[0]).toBe(7);
   });
 });
