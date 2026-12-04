@@ -278,6 +278,9 @@ pub trait Harness: Send + Sync {
     ) -> Result<ModelCatalog, HarnessError> {
         self.model_catalog(force).await
     }
+    async fn model_catalog_uncached(&self) -> Result<ModelCatalog, HarnessError> {
+        self.model_catalog(true).await
+    }
     async fn commands(&self) -> Result<Vec<SlashCommand>, HarnessError> {
         Ok(Vec::new())
     }
@@ -360,6 +363,9 @@ pub mod codex;
 pub mod agent_ports;
 pub mod cursor;
 pub(crate) mod executable;
+pub fn binary_version(path: &std::path::Path) -> Option<String> {
+    executable::binary_version(path).map(|v| v.to_string())
+}
 pub mod install;
 pub(crate) mod jsonl_tail;
 pub(crate) mod jsonrpc;

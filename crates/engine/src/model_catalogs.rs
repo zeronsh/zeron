@@ -163,9 +163,56 @@ async fn list_inner(
     }
     let Some(context) = initial else {
         if harness.id() == zeron_proto::HarnessId::ClaudeCode {
-            return Err(HarnessError::Protocol(
-                "model discovery context unavailable; retry".into(),
-            ));
+            let result = tokio::spawn({
+                let harness = harness.clone();
+                async move {
+                    let _lease = lease;
+                    harness.model_catalog_uncached().await
+                }
+            })
+            .await
+            .map_err(|error| {
+                HarnessError::Protocol(format!("model discovery task failed: {error}"))
+            })?;
+            let catalog = match result {
+                Ok(catalog) if !catalog.models.is_empty() => catalog,
+                Err(error) if !CatalogFailure::classify(&error).allows_stale() => {
+                    if CatalogFailure::classify(&error) == CatalogFailureCode::AuthRequired {
+                        ModelCatalog {
+                            models: harness.fallback_models(),
+                            source: "static",
+                        }
+                    } else {
+                        return Err(CatalogFailure::from(error).into());
+                    }
+                }
+                result => {
+                    tracing::warn!(
+                        ok = result.is_ok(),
+                        "Model discovery unavailable without verifiable context"
+                    );
+                    static_fallback(harness.as_ref())?
+                }
+            };
+            let cli = tokio::task::spawn_blocking({
+                let harness = harness.clone();
+                move || {
+                    harness
+                        .executable_path()
+                        .and_then(|path| zeron_harness::binary_version(&path))
+                }
+            })
+            .await
+            .ok()
+            .flatten();
+            tracing::info!(
+                harness = ?harness.id(),
+                source = catalog.source,
+                binary_version = ?cli,
+                model_count = catalog.models.len(),
+                "Model discovery"
+            );
+            return Ok(overlay(catalog, cli.as_deref()));
         }
         return tokio::spawn({
             let harness = harness.clone();
@@ -567,7 +614,9 @@ mod tests {
             delay: std::sync::atomic::AtomicBool,
             started: std::sync::atomic::AtomicBool,
             context_calls: std::sync::atomic::AtomicUsize,
+            uncached_calls: std::sync::atomic::AtomicUsize,
             saw_initial_context: std::sync::atomic::AtomicBool,
+            auth_fail: std::sync::atomic::AtomicBool,
         }
         #[async_trait::async_trait]
         impl Harness for UnverifiedProbe {
@@ -621,6 +670,9 @@ mod tests {
                 if self.delay.load(SeqCst) {
                     tokio::time::sleep(Duration::from_millis(200)).await;
                 }
+                if self.auth_fail.load(SeqCst) {
+                    return Err(HarnessError::Protocol("authentication required".into()));
+                }
                 if self.fail.load(SeqCst) {
                     return Err(HarnessError::Protocol("offline".into()));
                 }
@@ -628,6 +680,10 @@ mod tests {
                     models: models(),
                     source: "live",
                 })
+            }
+            async fn model_catalog_uncached(&self) -> Result<ModelCatalog, HarnessError> {
+                self.uncached_calls.fetch_add(1, SeqCst);
+                self.model_catalog(true).await
             }
             async fn model_catalog_with_context(
                 &self,
@@ -660,7 +716,9 @@ mod tests {
             delay: false.into(),
             started: false.into(),
             context_calls: 0.into(),
+            uncached_calls: 0.into(),
             saw_initial_context: false.into(),
+            auth_fail: false.into(),
         });
         assert_eq!(list(dir.path(), probe.clone(), false).await.unwrap(), models());
         assert!(probe.saw_initial_context.load(SeqCst));
@@ -702,14 +760,58 @@ mod tests {
         );
 
         probe.delay.store(false, SeqCst);
-        assert!(
-            list(dir.path(), probe.clone(), false)
-                .await
-                .unwrap_err()
-                .to_string()
-                .contains("context unavailable; retry"),
-            "uncheckable active store at request start returns retryable error so picker schedules recovery"
+        let stale_ctx = context("stale-claude");
+        let stale_path = location(dir.path(), probe.as_ref(), &stale_ctx);
+        let mut stale_rows = models();
+        stale_rows[0].id = "stale-disk".into();
+        save(&stale_path, &stale_ctx, &stale_rows).unwrap();
+        assert_eq!(
+            list(dir.path(), probe.clone(), false).await.unwrap(),
+            models(),
+            "persistently uncheckable Keychain context must still run bounded uncached live discovery and ignore account-scoped disk cache"
         );
+        assert_eq!(probe.uncached_calls.load(SeqCst), 1);
+        assert_eq!(read(&stale_path, &stale_ctx), Some(stale_rows.clone()));
+        assert_eq!(
+            std::fs::read_dir(stale_path.parent().unwrap())
+                .unwrap()
+                .count(),
+            1,
+            "uncached discovery must not create any new disk cache file"
+        );
+
+        probe.auth_fail.store(true, SeqCst);
+        assert_eq!(
+            list(dir.path(), probe.clone(), false).await.unwrap()[0].id,
+            "static",
+            "AuthRequired during uncached Claude discovery returns curated static rows"
+        );
+        probe.auth_fail.store(false, SeqCst);
+
+        probe.delay.store(true, SeqCst);
+        probe.started.store(false, SeqCst);
+        let uncached_gate = Arc::new(tokio::sync::RwLock::new(()));
+        let uncached_lease = Arc::new(uncached_gate.clone().read_owned().await);
+        let uncached_root = dir.path().to_path_buf();
+        let uncached_task = tokio::spawn({
+            let probe = probe.clone();
+            async move { list_with_lease(&uncached_root, probe, false, Some(uncached_lease)).await }
+        });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !probe.started.load(SeqCst) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        uncached_task.abort();
+        let _ = uncached_task.await;
+        assert!(uncached_gate.try_write().is_err());
+        let _writer = tokio::time::timeout(Duration::from_secs(2), uncached_gate.write())
+            .await
+            .unwrap();
+        probe.delay.store(false, SeqCst);
+        let _ = std::fs::remove_dir_all(dir.path().join("model-catalogs"));
 
         probe.uncheckable.store(false, SeqCst);
         probe.fail.store(true, SeqCst);

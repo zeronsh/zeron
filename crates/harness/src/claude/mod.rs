@@ -604,6 +604,45 @@ impl ClaudeHarness {
             })
     }
 
+    async fn uncached_model_catalog(
+        &self,
+        cli: Option<String>,
+    ) -> Result<crate::ModelCatalog, HarnessError> {
+        let cli = match cli {
+            Some(cli) => Some(cli),
+            None => {
+                let executable = self.executable.clone();
+                tokio::task::spawn_blocking(move || {
+                    let exe = Self::resolve_executable_for(executable.as_deref())?;
+                    Ok::<Option<String>, HarnessError>(
+                        crate::executable::binary_version(&exe).map(|v| v.to_string()),
+                    )
+                })
+                .await
+                .map_err(|err| {
+                    HarnessError::Protocol(format!("model discovery task failed: {err}"))
+                })??
+            }
+        };
+        let response = tokio::time::timeout(Duration::from_secs(35), self.probe_initialize(None))
+            .await
+            .map_err(|_| {
+                HarnessError::from(crate::CatalogFailure {
+                    code: crate::CatalogFailureCode::Timeout,
+                    message: "Harness model discovery timed out".into(),
+                })
+            })??;
+        let models = catalog::with_discovered_models_for(
+            catalog::configured_models(),
+            &response,
+            cli.as_deref(),
+        )?;
+        Ok(crate::ModelCatalog {
+            models,
+            source: "live",
+        })
+    }
+
     async fn initialize_for(&self, ctx: &crate::ModelContext) -> Result<Value, HarnessError> {
         if !ctx.cacheable {
             return self.probe_initialize(None).await;
@@ -897,6 +936,9 @@ impl Harness for ClaudeHarness {
     async fn model_catalog(&self, force: bool) -> Result<crate::ModelCatalog, HarnessError> {
         self.model_catalog_with_context(force, None).await
     }
+    async fn model_catalog_uncached(&self) -> Result<crate::ModelCatalog, HarnessError> {
+        self.uncached_model_catalog(None).await
+    }
     async fn model_catalog_with_context(
         &self,
         force: bool,
@@ -909,33 +951,11 @@ impl Harness for ClaudeHarness {
                 .await?
             {
                 Some(ctx) => ctx,
-                None => {
-                    return Err(HarnessError::Protocol(
-                        "model discovery context unavailable".into(),
-                    ));
-                }
+                None => return self.uncached_model_catalog(None).await,
             },
         };
         if !ctx.cacheable {
-            let cli = ctx.binary_version.clone();
-            let response =
-                tokio::time::timeout(Duration::from_secs(35), self.probe_initialize(None))
-                    .await
-                    .map_err(|_| {
-                        HarnessError::from(crate::CatalogFailure {
-                            code: crate::CatalogFailureCode::Timeout,
-                            message: "Harness model discovery timed out".into(),
-                        })
-                    })??;
-            let models = catalog::with_discovered_models_for(
-                catalog::configured_models(),
-                &response,
-                cli.as_deref(),
-            )?;
-            return Ok(crate::ModelCatalog {
-                models,
-                source: "live",
-            });
+            return self.uncached_model_catalog(ctx.binary_version.clone()).await;
         }
         ctx.log();
         let cli = ctx.binary_version.clone();
@@ -2920,5 +2940,38 @@ mod mcp_injection_tests {
             serde_json::from_str(&mcp_servers_config_arg(None, &[extra]).unwrap()).unwrap();
         assert!(only["mcpServers"].get("zeron").is_none());
         assert!(only["mcpServers"].get("plugin-focus").is_some());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn uncached_catalog_probes_cli_without_populating_caches() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let count_file = dir.path().join("calls.txt");
+        let script = dir.path().join("fake-claude");
+        let body = format!(
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then\n  echo \"2.1.0\"\n  exit 0\nfi\necho 1 >> '{}'\nread -r _line\nprintf '%s\\n' '{{\"type\":\"control_response\",\"response\":{{\"request_id\":\"zeron-command-probe\",\"subtype\":\"success\",\"response\":{{\"models\":[{{\"value\":\"claude-opus-5-5\",\"displayName\":\"Opus 5.5\"}}]}}}}}}'\n",
+            count_file.display()
+        );
+        std::fs::write(&script, body).unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+
+        let harness = ClaudeHarness::new().with_executable(&script);
+        let first = harness.model_catalog_uncached().await.unwrap();
+        assert_eq!(first.source, "live");
+        assert!(first.models.iter().any(|m| m.id == "claude-opus-5-5"));
+        let second = harness.model_catalog_uncached().await.unwrap();
+        assert_eq!(second.source, "live");
+        let calls = std::fs::read_to_string(&count_file)
+            .unwrap()
+            .lines()
+            .count();
+        assert_eq!(
+            calls, 2,
+            "uncached discovery must run live probe every time without populating in-memory caches"
+        );
     }
 }
