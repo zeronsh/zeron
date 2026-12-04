@@ -1666,6 +1666,11 @@
         "terms": "玻璃 半透明 不透明 透明 模糊 材质 glass translucent opaque transparency blur vibrancy material",
         "description": "透过窗口显示桌面。关闭时窗口不透明。"
       },
+      "faces": {
+        "label": "编排者形象",
+        "terms": "编排者 形象 材质 实心 玻璃 像素 orchestrator face material solid glass pixel",
+        "description": "所有编排者形象的材质。"
+      },
       "font_default": "默认（{name}）",
       "font_search": "搜索字体",
       "font_none": "没有匹配的字体。",
@@ -4765,6 +4770,9 @@
       "view": {
         "orchestrators": "Orchestrators",
         "new": "New orchestrator…",
+        "auto": "自动",
+        "as_list": "列表",
+        "as_faces": "形象",
         "section": "Show section",
         "archived": "Show archived",
         "control": "Control room",
@@ -4865,7 +4873,11 @@
       "more": "规则，以及从保存的流程开始",
       "optional": "可选",
       "create_open": "创建并打开",
-      "on_device": "运行于 {device}。"
+      "on_device": "运行于 {device}。",
+      "face": "形象",
+      "colour": "颜色",
+      "material": "材质",
+      "material_hint": "每个编排者都使用它。"
     },
     "flow": {
       "blank": "Blank",
@@ -5007,6 +5019,11 @@
       "crew": "团队",
       "needs_you": "需要你",
       "board": "看板"
+    },
+    "face_material": {
+      "solid": "实心",
+      "glass": "玻璃",
+      "pixel": "像素"
     }
   },
   "control": {

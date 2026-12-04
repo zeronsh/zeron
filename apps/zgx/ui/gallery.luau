@@ -972,6 +972,11 @@ local GROUPS: { Group } = {
 			},
 		},
 	},
+	-- (Trial: Zimmer's faces on the Orchestrators, to iterate on them here.)
+	{
+		title = "Faces",
+		pages = { require("@demos/orch_faces") :: Page },
+	},
 	{
 		title = "Commands",
 		pages = { context_menu_page :: Page, command_palette_page :: Page },
