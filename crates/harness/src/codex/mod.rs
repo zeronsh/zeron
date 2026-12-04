@@ -46,6 +46,20 @@ pub fn resolve_codex_executable() -> Option<PathBuf> {
     crate::executable::find_on_paths("codex", extra)
 }
 
+fn pinned_executable(exe: &Path) -> Result<PathBuf, HarnessError> {
+    let canonical = plain_executable(exe.canonicalize().map_err(HarnessError::Io)?);
+    let named_codex = |p: &Path| {
+        p.file_stem()
+            .and_then(|s| s.to_str())
+            .is_some_and(|s| s.to_ascii_lowercase().starts_with("codex"))
+    };
+    if named_codex(&canonical) || !named_codex(exe) {
+        Ok(canonical)
+    } else {
+        Ok(exe.to_path_buf())
+    }
+}
+
 fn plain_executable(path: PathBuf) -> PathBuf {
     #[cfg(windows)]
     {
@@ -209,11 +223,7 @@ impl CodexHarness {
     }
 
     async fn launch_executable(&self) -> Result<PathBuf, HarnessError> {
-        let exe = plain_executable(
-            self.resolve_executable()?
-                .canonicalize()
-                .map_err(HarnessError::Io)?,
-        );
+        let exe = pinned_executable(&self.resolve_executable()?)?;
         if self.executable.is_none() {
             let probe = exe.clone();
             let version =
@@ -2882,6 +2892,31 @@ mod tests {
     #[test]
     fn a_steer_stays_in_the_turn() {
         assert!(!CodexHarness::new().steer_stops_tool());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_a_multi_call_binary_launches_under_its_own_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let mise = root.join("mise");
+        std::fs::write(&mise, "").unwrap();
+        let shim = root.join("codex");
+        std::os::unix::fs::symlink(&mise, &shim).unwrap();
+        assert_eq!(pinned_executable(&shim).unwrap(), shim);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_a_codex_release_pins_the_release() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join("1.2.3")).unwrap();
+        let release = root.join("1.2.3").join("codex-x86_64-unknown-linux-musl");
+        std::fs::write(&release, "").unwrap();
+        let link = root.join("codex");
+        std::os::unix::fs::symlink(&release, &link).unwrap();
+        assert_eq!(pinned_executable(&link).unwrap(), release);
     }
 
     #[test]
