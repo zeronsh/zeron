@@ -292,6 +292,97 @@ end)
 }
 
 #[tokio::test]
+async fn calls_submitted_during_drain_are_rejected_without_invoking_lua() {
+    let dir = folder(&[("service.luau", SERVICE), ("lib/util.luau", UTIL)]);
+    let (vm, described, _) = start(dir.path(), Limits::default()).await;
+    described.unwrap();
+    let slow = vm.call(Kind::Method, "nap", json!({}), json!({}));
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    vm.stop();
+    let rejected = ask(&vm, "spin", json!({})).await;
+    assert_eq!(rejected, Err("ended"));
+    assert_eq!(slow.await.unwrap().unwrap(), json!("napnap"));
+    for _ in 0..200 {
+        if vm.status().ended() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(vm.status().ended());
+}
+
+#[tokio::test]
+async fn awaiting_sleeper_drains_cleanly_when_stop_interrupts_another_call() {
+    let script = r#"
+local zeron = require("./zeron")("svc")
+
+zeron.serve("nap_loop", function()
+	zeron.sleep(0.03):await()
+	local sum = 0
+	for i = 1, 2000 do
+		sum += i
+	end
+	return sum
+end)
+
+zeron.serve("spin", function()
+	while true do end
+end)
+"#;
+    let dir = folder(&[("service.luau", script)]);
+    let (vm, described, _) = start(dir.path(), Limits::default()).await;
+    described.unwrap();
+    let sleeper = vm.call(Kind::Method, "nap_loop", json!({}), json!({}));
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let spinner = vm.call(Kind::Method, "spin", json!({}), json!({}));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    vm.stop();
+    match tokio::time::timeout(Duration::from_secs(2), spinner).await.unwrap().unwrap() {
+        Err(Failure::Error(why)) => assert!(why.contains("stopping"), "{why}"),
+        other => panic!("{other:?}"),
+    }
+    let resumed = tokio::time::timeout(Duration::from_secs(2), sleeper).await.unwrap().unwrap().unwrap();
+    assert_eq!(resumed, json!(2001000));
+    for _ in 0..200 {
+        if vm.status().ended() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(vm.status().ended());
+}
+
+#[tokio::test]
+async fn idle_gc_reclaims_temporary_heap_while_awaiting_sleep() {
+    let script = r#"
+local zeron = require("./zeron")("svc")
+
+zeron.serve("burst_and_sleep", function()
+	do
+		local temp = {}
+		local chunk = string.rep("x", 1024)
+		for i = 1, 40000 do
+			temp[i] = chunk .. tostring(i)
+		end
+	end
+	zeron.sleep(0.03):await()
+	return true
+end)
+"#;
+    let dir = folder(&[("service.luau", script)]);
+    let limits = Limits {
+        memory: 96 << 20,
+        ..Limits::default()
+    };
+    let (vm, described, _) = start(dir.path(), limits).await;
+    described.unwrap();
+    for _ in 0..3 {
+        assert_eq!(ask(&vm, "burst_and_sleep", json!({})).await.unwrap().unwrap(), json!(true));
+    }
+    assert!(!vm.status().ended());
+}
+
+#[tokio::test]
 async fn the_sandbox_reads_only_the_plugins_own_files() {
     let outside = tempfile::tempdir().unwrap();
     std::fs::write(outside.path().join("secret.luau"), "return 'secret'").unwrap();

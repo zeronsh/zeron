@@ -208,6 +208,9 @@ impl Vm {
 
     pub fn call(&self, kind: Kind, name: &str, args: Json, call: Json) -> oneshot::Receiver<Reply> {
         let (reply, rx) = oneshot::channel();
+        if self.status.stopped.load(Ordering::Acquire) {
+            return rx;
+        }
         self.status.in_flight.fetch_add(1, Ordering::SeqCst);
         self.status.touch();
         let sent = self.tx.send(ToVm::Call {
@@ -408,14 +411,6 @@ fn run(
             let _ = enter_with(limits.slice.min(STOPPING_BUDGET), &|| entry.stopping.call::<()>(()));
             break;
         }
-        if needs_gc.get() && !status.busy() {
-            needs_gc.set(false);
-            if lua.used_memory() > idle_gc_at {
-                let _ = lua.gc_collect();
-                let live = lua.used_memory();
-                idle_gc_at = IDLE_GC_THRESHOLD.max(live.saturating_add((live / 2).max(IDLE_GC_GROWTH)));
-            }
-        }
         let mut wake = state.sleepers.borrow().peek().map(|Reverse((at, _))| *at);
         if let Some(at) = state.watch_due() {
             wake = Some(wake.map_or(at, |w| w.min(at)));
@@ -423,16 +418,31 @@ fn run(
         if let Some(until) = stopping {
             wake = Some(wake.map_or(until, |at| at.min(until)));
         }
-        let message = match wake {
-            Some(at) => match rx.recv_timeout(at.saturating_duration_since(Instant::now())) {
-                Ok(message) => Some(message),
-                Err(mpsc::RecvTimeoutError::Timeout) => None,
-                Err(mpsc::RecvTimeoutError::Disconnected) => break,
-            },
-            None => match rx.recv() {
-                Ok(message) => Some(message),
-                Err(_) => break,
-            },
+        let message = match rx.try_recv() {
+            Ok(message) => Some(message),
+            Err(mpsc::TryRecvError::Disconnected) => break,
+            Err(mpsc::TryRecvError::Empty) => {
+                let due_now = wake.is_some_and(|at| at <= Instant::now());
+                if !due_now && stopping.is_none() && needs_gc.get() {
+                    needs_gc.set(false);
+                    if lua.used_memory() > idle_gc_at {
+                        let _ = lua.gc_collect();
+                        let live = lua.used_memory();
+                        idle_gc_at = IDLE_GC_THRESHOLD.max(live.saturating_add((live / 2).max(IDLE_GC_GROWTH)));
+                    }
+                }
+                match wake {
+                    Some(at) => match rx.recv_timeout(at.saturating_duration_since(Instant::now())) {
+                        Ok(message) => Some(message),
+                        Err(mpsc::RecvTimeoutError::Timeout) => None,
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    },
+                    None => match rx.recv() {
+                        Ok(message) => Some(message),
+                        Err(_) => break,
+                    },
+                }
+            }
         };
         if stopping.is_none() && status.stopped.load(Ordering::Acquire) {
             begin_stop(&mut stopping);
@@ -445,18 +455,23 @@ fn run(
                 call,
                 reply,
             }) => {
-                let id = state.next_reply.get();
-                state.next_reply.set(id + 1);
-                state.replies.borrow_mut().insert(id, reply);
-                let result = enter(stopping, &|| {
-                    let args = to_lua(&lua, &args, 0)?;
-                    let call = to_lua(&lua, &call, 0)?;
-                    entry.dispatch.call::<()>((kind.as_str(), name.as_str(), args, call, id))
-                });
-                if let Err(error) = result
-                    && !state.dead.get()
-                {
-                    state.answer(id, Err(Failure::Error(lua_message(&error))));
+                if stopping.is_some() {
+                    drop(reply);
+                    status.in_flight.fetch_sub(1, Ordering::SeqCst);
+                } else {
+                    let id = state.next_reply.get();
+                    state.next_reply.set(id + 1);
+                    state.replies.borrow_mut().insert(id, reply);
+                    let result = enter(stopping, &|| {
+                        let args = to_lua(&lua, &args, 0)?;
+                        let call = to_lua(&lua, &call, 0)?;
+                        entry.dispatch.call::<()>((kind.as_str(), name.as_str(), args, call, id))
+                    });
+                    if let Err(error) = result
+                        && !state.dead.get()
+                    {
+                        state.answer(id, Err(Failure::Error(lua_message(&error))));
+                    }
                 }
             }
             Some(ToVm::Done { op, result }) => {
@@ -476,23 +491,40 @@ fn run(
             Some(ToVm::Stop) => begin_stop(&mut stopping),
             None => {}
         }
-        for (watch, pending) in state.watches_due() {
-            let outcome = enter(stopping, &|| {
-                let changed = lua.create_table()?;
-                for (place, paths) in &pending {
-                    let value = match paths {
-                        Some(paths) => Value::Table(lua.create_sequence_from(paths.iter().map(String::as_str))?),
-                        None => Value::Boolean(true),
-                    };
-                    changed.raw_set(place + 1, value)?;
+        if stopping.is_none() && status.stopped.load(Ordering::Acquire) {
+            begin_stop(&mut stopping);
+        }
+        if stopping.is_none() {
+            for (watch, pending) in state.watches_due() {
+                if stopping.is_none() && status.stopped.load(Ordering::Acquire) {
+                    begin_stop(&mut stopping);
+                    break;
                 }
-                entry.heard.call::<()>((watch, changed))
-            });
-            if let Err(error) = outcome {
-                ops.log(&format!("a watch failed: {}", lua_message(&error)));
+                let outcome = enter(stopping, &|| {
+                    let changed = lua.create_table()?;
+                    for (place, paths) in &pending {
+                        let value = match paths {
+                            Some(paths) => Value::Table(lua.create_sequence_from(paths.iter().map(String::as_str))?),
+                            None => Value::Boolean(true),
+                        };
+                        changed.raw_set(place + 1, value)?;
+                    }
+                    entry.heard.call::<()>((watch, changed))
+                });
+                if let Err(error) = outcome {
+                    ops.log(&format!("a watch failed: {}", lua_message(&error)));
+                }
             }
         }
         loop {
+            if stopping.is_none() && status.stopped.load(Ordering::Acquire) {
+                begin_stop(&mut stopping);
+            }
+            if let Some(until) = stopping
+                && (state.replies.borrow().is_empty() || Instant::now() >= until)
+            {
+                break;
+            }
             let due = {
                 let mut sleepers = state.sleepers.borrow_mut();
                 match sleepers.peek() {
@@ -507,8 +539,8 @@ fn run(
             }
         }
     }
-    let left = state.replies.borrow_mut().drain().count();
-    status.in_flight.fetch_sub(left.min(status.in_flight.load(Ordering::SeqCst)), Ordering::SeqCst);
+    state.replies.borrow_mut().clear();
+    status.in_flight.store(0, Ordering::SeqCst);
     status.pending.store(0, Ordering::SeqCst);
 }
 

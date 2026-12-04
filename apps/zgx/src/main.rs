@@ -1236,13 +1236,13 @@ return ui.text { "file_tree_ok" }
     fn luau_perf_regression_tests_pass() {
         let ui = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("ui");
         for filter in [
-            "project default: group_copies",
-            "acronym, scattered, and long non-matching",
-            "a file is named by the shortest end",
-            "a folder joining the stack leaves the one there",
+            "project default: group_copies matches copies for shared repos, local repos, and folders",
+            "acronym, scattered, and long non-matching queries resolve accurately",
+            "a file is named by the shortest end of its path that is its own",
+            "a folder joining the stack leaves the one there the same node",
             "a file made or deleted on disk reaches the tree in place",
-            "a picture on the line under some words",
-            "typing and narrowing over a fresh item list",
+            "a picture on the line under some words is drawn, not its alt text",
+            "typing and narrowing over a fresh item list does not error",
             "groups stand the most recently active first, by project and by device",
         ] {
             let report = zgx_script::test_runner::run(&ui, Some(filter), |outcome| {
