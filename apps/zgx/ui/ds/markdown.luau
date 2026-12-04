@@ -8,7 +8,6 @@ local ToggleButton = require("@self/toggle_button")
 local Syntax = require("@self/syntax")
 local Motion = require("@self/motion")
 local Links = require("@ds/links")
--- (Where the pointer was over a link: a menu a click opens goes there.)
 local MenuAt = require("@ds/menu_at")
 local Rail = require("@self/rail")
 local FileIcon = require("@self/file_icons")
@@ -22,14 +21,12 @@ local look = require("@self/look")
 
 export type LinkEntry = Links.Entry
 export type LinkMenu = Links.Menu
--- What a text's inline code is drawn as links by (Props' `code`).
 export type Code = {
 	links: (texts: { string }) -> any,
 	epoch: (() -> string)?,
 	open: ((target: string, mods: Links.Mods?) -> ())?,
 	menu: ((target: string) -> Links.Menu?)?,
 }
--- What a link is drawn as instead of a link (Props' `link_chip`).
 export type LinkChip = { file: boolean?, skill: string?, chat: { title: string?, unresolved: boolean? }? }
 export type Props = {
 	veil: boolean?,
@@ -40,53 +37,13 @@ export type Props = {
 	track: ((block: Ref) -> () -> ())?,
 	image: ((src: string) -> string?)?,
 	image_size: ((src: string) -> (number?, number?))?,
-	-- what opens it, or nil to leave it styled only. `mods` are the keys
-	-- the click held, when any that mean something (ds/links `Mods`: ⌘, or a
-	-- middle click; ⌥), else nil. `source`: what the target was written as,
-	-- when it isn't a link's own: "code" for inline code a page that has no
-	-- `code` (a document's preview) takes for a path, else nil.
 	open: ((target: string, mods: Links.Mods?, source: string?) -> ())?,
-	-- The chat whose panel a web link belongs to (a lane's, a split pane's:
-	-- screens/chat/links `panel_of`), a string or a function giving it as the
-	-- page may change it: handed to the app's opener (ds/links `opener`), which
-	-- opens the browser tab there instead of beside the chat on show. Nil:
-	-- the app's own pick (the chat on show).
 	owner: (string | () -> string?)?,
 	link_menu: ((target: string) -> Links.Menu?)?,
-	-- skills (`skill`, its name: the chip a picked skill is), or another
-	-- chat (`chat`: the chip says its `title` as it is now in place of the
-	-- words the link was written with, and is dim, its icon struck, when
-	-- the chat is `unresolved`: not there any more). Nil: a link.
-	-- (`label`: what the link says, in whole: words that aren't the file's
-	-- path leave it a link, not a file's chip.)
 	link_chip: ((target: string, label: string?) -> LinkChip?)?,
-	-- Inline code that may be a path, drawn as a link only once the page
-	-- has found what it names (screens/chat/links `code`): `links(texts)` a
-	-- promise (`:after(on_answers, on_error)`) of `{ [text] = Resolution }`
-	-- (its `kind` says: a file, a folder, a chat… is a link; `missing` and
-	-- `not_link` are code), asked once for the code of what is built, a
-	-- frame after it is, and only once `settled` says the text is done being
-	-- written; `epoch()` a word that changes when what it said may be out of
-	-- date (the folder changed: asked again, the old answer drawn meanwhile);
-	-- `open(target)` and `menu(target)` a click's and a context menu's for
-	-- it, as `open` and `link_menu` are for a link's. Until it answers, code
-	-- is code. Without `code`, code that reads as a file's path is a link
-	-- (as a plugin's text has always been).
 	code: Code?,
-	-- Whether the text is done being written (a reply's turn is over): what
-	-- `code` waits for. Without it, a text is.
 	settled: (() -> boolean)?,
-	-- The target a click is waiting for the host to resolve ("" when none):
-	-- the paragraph holding that link shows a busy cursor meanwhile.
 	busy: (() -> string)?,
-	-- A link's tooltip text: a promise (`:after(on_text, on_error)`) of one
-	-- or more lines, the first what the link names (a web link's host, for
-	-- bold), the next a quieter word (screens/chat/links `link_tip`; `label`:
-	-- the words the link is written with). NOT DRAWN YET: the pinned zgx's
-	-- `ui.span` has no tooltip or hover event to hang it on, so nothing here
-	-- reads it; it is declared for the zgx that has them. Where a web link
-	-- shows its destination meanwhile: the heading of its context menu
-	-- (ds/links `web_items`, given the words it is written with).
 	link_tip: ((target: string, label: string?) -> any)?,
 	attached: { [string]: { kind: string, icon: string? } }?,
 	task: ((k: number, done: boolean) -> ())?,
@@ -354,10 +311,6 @@ local function veil_pieces(fading: { VeilChunk }, from: number, to: number, piec
 	end
 end
 
--- A text's inline code the host is asked about (Props' `code`): which words
--- it said are links (`found`: a state, so a paragraph builds again as it
--- answers), which were asked (`asked`, per `epoch`), and those waiting for
--- the frame's one call (`queue`).
 type Codes = {
 	links: (texts: { string }) -> any,
 	epoch: (() -> string)?,
@@ -475,12 +428,10 @@ local function size_of(ctx: Ctx?): (string, string)
 	return SIZE, LINE
 end
 
--- styled as one. (An address that isn't sound is no link: ds/links `inert`.)
 local function opens(a: string): boolean
 	return Links.web(a)
 end
 
--- The chat whose panel a web link belongs to, as the page says now.
 local function owner_of(ctx: Ctx?): string?
 	local owner = if ctx then ctx.owner else nil
 	if type(owner) == "function" then
@@ -489,12 +440,6 @@ local function owner_of(ctx: Ctx?): string?
 	return owner :: string?
 end
 
--- Whether inline code reads as a file's path (`src/app.rs`, `./a/b.ts:12`,
--- `/Users/me/x.md#L3-L9`, `Cargo.toml`): no spaces, a file name with an
--- extension, and either a folder before it or an extension files have
--- (so `self.state` or `os.path` stay code). An optional line (`:12`,
--- `:12:5`, `:12-20`, `#L12`) may follow, as ds/screens/chat/file_links
--- resolves.
 local CODE_PATH_EXT = {}
 for ext in string.gmatch(
 	"rs luau lua ts tsx js jsx mjs cjs mts cts json jsonc toml yaml yml md mdx txt py rb go java kt kts swift m mm c cc cpp cxx h hh hpp cs fs php sh bash zsh fish ps1 sql html htm css scss sass less vue svelte astro xml plist gradle proto graphql gql lock env ini cfg conf csv tsv ipynb dart ex exs erl hs ml scala clj zig nim sol tf hcl nix dockerfile makefile cmake bzl wgsl glsl hlsl metal svg png jpg jpeg gif webp pdf",
@@ -506,7 +451,6 @@ local function code_path(text: string): boolean
 	if #text < 3 or #text > 400 or string.find(text, "%s") or string.find(text, "://", 1, true) then
 		return false
 	end
-	-- (Its line, if any, set aside.)
 	local path = string.gsub(text, "#L%d+.*$", "")
 	path = string.gsub(path, ":%d+[%-:]?%d*$", "")
 	if not string.match(path, "^[%w%._%-/~@+]+$") or string.find(path, "//", 1, true) then
@@ -523,8 +467,6 @@ local function code_path(text: string): boolean
 	ext = string.lower(ext)
 	local folder = string.find(path, "/", 1, true) ~= nil
 	if folder then
-		-- (A module path written with dots, `a.b/c`, is still a path; a
-		-- version or a number, `1.2/3.4`, isn't.)
 		return not string.match(ext, "^%d+$")
 	end
 	return CODE_PATH_EXT[ext] == true
@@ -547,7 +489,6 @@ end
 
 local function mention_chip(span: { [any]: any }, target: string, name: string, shown: LinkChip?)
 	local chat = string.match(target, "^zeron%-chat:") ~= nil or string.match(target, "^zeron://open/chat/") ~= nil
-	-- (A chat's chip says its title as it is now, if the page knows it.)
 	local about = if chat and shown then shown.chat else nil
 	if about and about.title then
 		name = about.title
@@ -565,7 +506,6 @@ local function mention_chip(span: { [any]: any }, target: string, name: string, 
 	span.padding = chip_padding(span)
 	span.radius = CHIP_RADIUS
 	if chat then
-		-- (Dim, its glyph struck through, for a chat that isn't there any more.)
 		local look = ChatChipLook(about)
 		span.color = look.color
 		span.icon = chip_icon { src = look.icon, tint = look.tint }
@@ -668,10 +608,7 @@ local function trimmed(url: string): string
 		end
 	end
 end
--- A chat's own link (its Copy link, `zeron://open/chat/<id>?workspace=…`),
--- written bare: a link too, which the page opens as that chat.
 local CHAT_URL = "zeron://open/chat/[%w_%-]+[%w%-%._~:/%?#@!%$&'%*%+,;=%%]*"
--- The first address at or after `at`: a web one or a chat's.
 local function next_url(text: string, at: number): (number?, number?)
 	local s, e = string.find(text, URL, at)
 	local cs, ce = string.find(text, CHAT_URL, at)
@@ -680,13 +617,6 @@ local function next_url(text: string, at: number): (number?, number?)
 	end
 	return s, e
 end
--- Whether the address at `at` in `text` is the target of a Markdown link
--- that didn't take (`[label](https://exa mple.com)`, its space ending it for
--- CommonMark, which leaves the whole as words): that address is never a
--- link, whatever of it a bare address would make. It is told by the `](`
--- right before it: in the run's own words, or split across the run before
--- (`**[label]**(https://exa mple.com)`, whose `]` ends the bold run) when
--- that one is plain words. A link that did take is no words here at all.
 local function link_target(prev: MarkdownRun?, text: string, at: number): boolean
 	local tail = if prev and not prev.a and not prev.c and not prev.img and type(prev.x) == "string"
 		then string.sub(prev.x, -2)
@@ -750,8 +680,6 @@ end
 
 local PENDING_LINK = "zgx:pending-link"
 
--- What the host may say an inline code is that makes it a link: a file, a
--- folder, a chat; `missing`, `not_link` (and what isn't known) leave it code.
 local CODE_LINKS: { [string]: boolean } = {
 	workspace_file = true,
 	workspace_dir = true,
@@ -761,14 +689,11 @@ local CODE_LINKS: { [string]: boolean } = {
 	ambiguous = true,
 }
 
--- Whether the text is done being written, so its code can be asked about.
 local function codes_ready(codes: Codes): boolean
 	local settled = codes.settled
 	return settled == nil or settled()
 end
 
--- The one call a frame's code makes (its words queued by `codes_want`): what
--- the host says is a link is kept in `found`.
 local function codes_flush(codes: Codes)
 	codes.queued = false
 	local texts = codes.queue
@@ -786,7 +711,6 @@ local function codes_flush(codes: Codes)
 		for _, text in texts do
 			local r = if type(answers) == "table" then answers[text] else nil
 			if r == nil then
-				-- (Not answered: asked again when it is built next.)
 				codes.asked[text] = nil
 			else
 				local yes = CODE_LINKS[r.kind] == true
@@ -797,22 +721,17 @@ local function codes_flush(codes: Codes)
 			end
 		end
 		if changed then
-			-- (The text may be gone by the time it answers.)
 			pcall(function()
 				codes.found:set(found)
 			end)
 		end
 	end, function()
-		-- (The host couldn't say: the words stay code, and are asked again when
-		-- the paragraph is next built, a folder change or a scroll back.)
 		for _, text in texts do
 			codes.asked[text] = nil
 		end
 	end)
 end
 
--- A paragraph's inline code asked about, once the text is written: each
--- word once per `epoch`, the frame's words in one call.
 local function codes_want(codes: Codes, texts: { string })
 	if not codes_ready(codes) then
 		return
@@ -836,8 +755,6 @@ local function codes_want(codes: Codes, texts: { string })
 	end
 end
 
--- What each link in `list` says in whole (its runs, the words of one link
--- being several runs when it is styled in part), by run.
 local function link_labels(list: { MarkdownRun }): { [number]: string }
 	local says: { [number]: string } = {}
 	local i = 1
@@ -884,8 +801,6 @@ local function runs_now(list: { MarkdownRun }, style: { [string]: any }?, ctx: C
 		f.n += #marks
 	end
 	local pos = 0
-	-- The words of the links drawn as links here (a busy cursor goes to the
-	-- paragraph holding the one a click waits for).
 	local drawn: { [string]: boolean } = {}
 	local says = if ctx and ctx.link_chip then link_labels(list) else {}
 	local codes = if ctx then ctx.codes else nil
@@ -976,8 +891,6 @@ local function runs_now(list: { MarkdownRun }, style: { [string]: any }?, ctx: C
 	end
 	for index, run in list do
 		local r = run
-		-- A chat's link written bare (its address its words): its chip says
-		-- "Chat", not the address.
 		if run.a and run.x == run.a and string.match(run.a, "^zeron://open/chat/") then
 			r = table.clone(run)
 			r.x = locale.s("ds.markdown.chat_link")
@@ -1004,12 +917,6 @@ local function runs_now(list: { MarkdownRun }, style: { [string]: any }?, ctx: C
 			span.padding = { 4, 1 }
 			span.radius = ui.raw(4.5, "Zeron's inline code corner")
 			span.text_size = inline
-			-- A file's path written as code (`src/app.rs:42`, as agents most
-			-- often name one): it opens as a link to it would, its menu a
-			-- file's. The page says whether it is one of the chat's (its
-			-- `open` resolves it against the chat's folder). With `code`, it is
-			-- a link once the host has found what it names, and only then;
-			-- without, when its words read as a path.
 			local open = if ctx then ctx.open else nil
 			local act = if codes then (codes.open or open) else open
 			local is_path = if codes then codes.found:peek()[r.x] == true else (open ~= nil and not r.a and code_path(r.x))
@@ -1017,10 +924,6 @@ local function runs_now(list: { MarkdownRun }, style: { [string]: any }?, ctx: C
 				local target = r.x
 				local asked = if codes and codes.menu then codes.menu elseif ctx then ctx.link_menu else nil
 				if codes then
-					-- (Found: a thin dotted underline in the second ink says it
-					-- can be clicked without a sound. Under the pointer it is
-					-- the accent, as a link's: a span's `hover` here has only
-					-- `underline` and `color`, no solid style to switch to.)
 					span.underline = true
 					span.underline_style = "dotted"
 					span.underline_color = "$text.secondary"
@@ -1033,8 +936,6 @@ local function runs_now(list: { MarkdownRun }, style: { [string]: any }?, ctx: C
 				drawn[target] = true
 				span.underline_offset = 4
 				span.href = target
-				-- (Told it is code where the page doesn't know it by `code`: a
-				-- preview's `open` says so to the host.)
 				local source = if codes then nil else "code"
 				span.on_click = function(e: ClickEvent): boolean
 					(act :: any)(target, Links.mods(e), source)
@@ -1068,9 +969,6 @@ local function runs_now(list: { MarkdownRun }, style: { [string]: any }?, ctx: C
 		elseif chip and chip.skill then
 			invocation_chip(span, "$" .. chip.skill)
 		elseif r.a and not pending and Links.inert(r.a) then
-			-- Not a link (a scheme Zeron doesn't open, a web address that isn't
-			-- sound): words, their underline dotted, which opens nothing; only
-			-- Copy link in its menu.
 			span.underline = true
 			span.underline_style = "dotted"
 			span.underline_offset = 4
@@ -1134,7 +1032,6 @@ local function runs_now(list: { MarkdownRun }, style: { [string]: any }?, ctx: C
 			emit(span, r.x)
 		end
 	end
-	-- A click is waiting on a link here: the paragraph's cursor says so.
 	local busy = if ctx then ctx.busy else nil
 	if busy and next(drawn) ~= nil then
 		local waiting = busy()
@@ -1142,8 +1039,6 @@ local function runs_now(list: { MarkdownRun }, style: { [string]: any }?, ctx: C
 			props.cursor = "progress"
 		end
 	end
-	-- (Where the pointer is over its links, for the menu a click on one that
-	-- is several things opens.)
 	if next(drawn) ~= nil then
 		props.on_pointer_move = MenuAt.track
 	end
@@ -1163,13 +1058,10 @@ local function runs(list: { MarkdownRun }, style: { [string]: any }?, ctx: Ctx?,
 	end
 	local labels = if asked then link_labels(list) else {}
 	local targets: { { string } } = {}
-	-- Inline code the host may say is a link, and the words a busy cursor
-	-- could mark in this paragraph.
 	local texts: { string } = {}
 	local seen: { [string]: boolean } = {}
 	local watch: { [string]: boolean } = {}
 	for i, r in list do
-		-- (A chat's chip follows its chat: its title, whether it's listed.)
 		if asked and r.a and r.a ~= PENDING_LINK and not opens(r.a) and (not string.match(r.a, "^zeron%-") or string.match(r.a, "^zeron%-chat:")) then
 			table.insert(targets, { r.a, labels[i] })
 		end
@@ -1198,8 +1090,6 @@ local function runs(list: { MarkdownRun }, style: { [string]: any }?, ctx: Ctx?,
 			table.insert(says, if chip == nil then "-" elseif chip.skill then `s:{chip.skill}` elseif chip.chat then `c:{chip.chat.title or ""}:{chip.chat.unresolved == true}` else "f")
 		end
 		if codes and #texts > 0 then
-			-- (Whether the words may be asked about yet, which folder they
-			-- were, and what the host said of each.)
 			local found = codes.found:get()
 			local ready = codes_ready(codes)
 			local out = { if ready then "r" else "w", if codes.epoch then codes.epoch() else "" }
@@ -1217,8 +1107,6 @@ local function runs(list: { MarkdownRun }, style: { [string]: any }?, ctx: Ctx?,
 		end
 		return table.concat(says, "|")
 	end, function(): Node
-		-- (The code in it is asked about as it is built, once its text is
-		-- written.)
 		if codes and #texts > 0 then
 			codes_want(codes, texts)
 		end
@@ -2058,9 +1946,6 @@ local function own_list(): State<{ any }>
 	return list
 end
 
--- What was found of a text's inline code: a component's state, or, built at
--- a script's top level (where there is none), the script's under a name of
--- its own, emptied as it's made (as `own_list`).
 local top_found = 0
 local function own_found(): State<{ [string]: boolean }>
 	local ok, made = pcall(function(): State<{ [string]: boolean }>
@@ -2078,7 +1963,6 @@ end
 return function(props: Props): Node
 	local text = props.text
 	local opts: MarkdownOptions = { key = props.key, breaks = props.breaks }
-	-- Its inline code, asked of the host once it is written (`code`).
 	local codes: Codes? = nil
 	local code = props.code
 	if code and code.links then

@@ -221,12 +221,6 @@ stub.open_external = function(_target: api.Target, path: string, absolute: boole
 	return settle(nil)
 end
 
--- `links.resolve`, as the host answers it for a document's links
--- (screens/chat/links/api): a link in a preview is written against the
--- document's folder (`base_dir`), inline code with a folder against the
--- chat's (`root`); what's in the folder is the disk above. Noted per
--- candidate (`links:<source>:<text>`), the context as `test_links_ctx`
--- (`owner|device|root|base_dir|doc`).
 do
 	local links_api = (require :: any)("@app/screens/chat/links/api")
 	local links_ctx = ui.state("test_links_ctx", "")
@@ -289,10 +283,6 @@ do
 	end
 end
 
--- Files outside any folder, by whole path (`files.read_host`): what the host
--- reads of them, on this Mac or (a `target.device`) on another. A path under
--- /tmp is reported by its canonical name, /private/tmp, as macOS's is; one
--- that isn't here is `not_found`; the rest are the host's other answers.
 local outside: { [string]: string } = {
 	["/tmp/outside/notes.md"] = "# Outside\n\nA note kept elsewhere.\n",
 	["/tmp/outside/build.log"] = lines("build", 300),
@@ -301,9 +291,6 @@ local outside: { [string]: string } = {
 local function canonical(path: string): string
 	return (string.gsub(path, "^/tmp/", "/private/tmp/"))
 end
--- Binary files on another device and what their bytes call brings
--- (`files.read_bytes`): "image" (a picture, shown), "binary" (is not one: as
--- a binary file, though named .png or not), or the error it fails with.
 local BYTES_OF: { [string]: string } = {
 	["/tmp/outside/fake.png"] = "binary",
 	["/tmp/outside/old.png"] = "unsupported",
@@ -315,8 +302,6 @@ local BYTES_OF: { [string]: string } = {
 	["/tmp/outside/changing.png"] = "changed",
 	["/tmp/outside/gone-cache.png"] = "picture",
 }
--- Over the 8 MiB the host reads as a file (`read_host` says too_large), what
--- their bytes (to 10 MiB) bring: a picture, not one, or "too_large" again.
 local BIG: { [string]: string } = {
 	["/tmp/outside/nine.png"] = "picture",
 	["/tmp/outside/nine.bin"] = "binary",
@@ -328,12 +313,9 @@ local PICTURES: { [string]: boolean } = {
 	["/tmp/outside/nine.png"] = true,
 	["/tmp/outside/gone-cache.png"] = true,
 }
--- (A picture kept here, as `read_bytes` gives it: flint.png stands for one that's
--- gone from the cache by the time it's wanted again.)
 local function kept_of(path: string): string
 	return if path == "/tmp/outside/gone-cache.png" then "assets/favicons/flint.png" else "assets/favicons/zgx.png"
 end
--- A binary file's bytes, as `data = true` brings them in base64.
 local BINARY_BASE64 = "AFBLAwQNChoKw6kAAQ=="
 stub.read_bytes = function(target: api.Target, path: string, data: boolean?): any
 	note(`read_bytes:{target.device or "here"}:{path}:{if data then "data" else "image"}`)
@@ -354,12 +336,10 @@ stub.read_bytes = function(target: api.Target, path: string, data: boolean?): an
 	if data then
 		file.base64 = BINARY_BASE64
 	elseif image then
-		-- (A picture of the app's own, as a file kept here would be.)
 		file.src = kept_of(path)
 	end
 	return settle(file)
 end
--- A picture kept here, read back for Download (`files.read_cached`).
 stub.read_cached = function(src: string): any
 	note(`read_cached:{src}`)
 	if src == "assets/favicons/flint.png" then
@@ -390,17 +370,13 @@ stub.read_host = function(target: api.Target, path: string): any
 	if path == "/tmp/outside/dir" then
 		return file({ readonly = "notRegularFile" })
 	elseif path == "/tmp/outside/mid.log" then
-		-- (Between the editable 1 MiB and the 8 MiB read: whole, but read-only
-		-- and "too big to show".)
 		local mid = lines("mid", 5)
 		return file({ text = mid, hash = hash(mid), size = 2 * 1024 * 1024, encoding = "utf8", line_ending = "lf", readonly = "tooLarge" })
 	elseif path == "/tmp/outside/blob.bin" then
 		return file({ encoding = "binary", size = 4096 })
 	elseif path == "/tmp/outside/shot.png" then
-		-- (Where it is, a picture of the app's own, as `image`'s.)
 		return file({ encoding = "binary", size = 1, absolute = if here then "assets/favicons/zgx.png" else nil })
 	elseif BYTES_OF[path] ~= nil then
-		-- (Binary files whose bytes say more: see `read_bytes`.)
 		return file({ encoding = "binary", size = 14 })
 	end
 	local text = outside[path]
@@ -491,9 +467,6 @@ ui.command {
 		tell({ { kind = "created", path = "docs/guide.md" }, { kind = "created", path = "shot.png" } })
 	end,
 }
--- A document in docs/ linking a source file at a line, a folder, a note
--- with an anchor and its own heading, and naming a path in code; the files
--- it points at.
 ui.command {
 	id = "disk_md_preview",
 	title = "A document linking source files",
@@ -504,8 +477,6 @@ ui.command {
 		tell({ { kind = "created", path = "docs/x.md" }, { kind = "created", path = "src/a.rs" } })
 	end,
 }
--- Another chat's pane built on the same folder after this one (a workspace is
--- the folder's, shared: its target is the last pane's).
 ui.command {
 	id = "another_chat_pane",
 	title = "Another chat's pane on the folder",

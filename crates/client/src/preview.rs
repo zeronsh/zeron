@@ -1,9 +1,3 @@
-//! A `localhost:<port>` link in a reply means the loopback of the device
-//! hosting the chat — never this device's own (docs/preview-networking.md).
-//! [`Client::preview_target`] rewrites such a URL to the owning
-//! device's preview service: the same `<device>.<project>.localhost` name the
-//! desktop uses, loaded through the HTTP CONNECT proxy this device runs on
-//! 127.0.0.1 ([`crate::preview_proxy`], announced via `preview_proxy_port`).
 
 use std::sync::atomic::Ordering;
 
@@ -11,55 +5,28 @@ use zeron_preview::viewer::ViewerPeers;
 
 use crate::client::Client;
 
-/// Why a loopback URL cannot be rewritten for in-app viewing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum PreviewError {
-    /// No service of the chat's device listens on the URL's port (also: the
-    /// URL is not a loopback URL, or the chat is unknown).
     #[error("no service of the device listens on that port")]
     NoService,
-    /// The device hosting the chat is not in the preview signaling room, so
-    /// no direct connection can reach it. Right after signaling reconnects
-    /// this can be wrong for a few seconds (the room's catalogs arrive after
-    /// the socket): viewers retry once [`ViewerPeers::changed`] fires rather
-    /// than failing finally.
     #[error("the device hosting the chat is offline")]
     DeviceOffline,
-    /// Direct connections did not start on this device, or it runs no preview
-    /// proxy. While no listener is bound this is the answer for any otherwise
-    /// resolvable target.
     #[error("the direct path or the local preview proxy is unavailable")]
     DirectUnavailable,
 }
 
-/// Where the in-app webview loads a rewritten loopback URL.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreviewTarget {
-    /// 127.0.0.1 port of this device's HTTP CONNECT proxy (never 0 in a
-    /// returned target: no proxy yet means [`PreviewError::DirectUnavailable`]).
     pub proxy_port: u16,
-    /// `http://<hostname>:<proxy_port>` plus the original path, query and
-    /// fragment.
     pub url: String,
-    /// The service's preview hostname; the webview scopes its proxy
-    /// configuration (`matchDomains`) to it.
     pub hostname: String,
 }
 
 impl Client {
-    /// Direct-path preview failures counted on this device: a P2P connection
-    /// that could not be made, or a link that died under open streams or
-    /// tunnels (once per dead link, not per stream; not a service that is
-    /// gone or a dev server that hangs up). A local-only
-    /// diagnostic for the relay/TURN decision — never sent
-    /// anywhere.
     pub fn preview_network_failures(&self) -> u64 {
         self.inner.preview_network_failures.load(Ordering::Relaxed)
     }
 
-    /// Rewrite `url` (`http://localhost:<port>/…`, or an already-rewritten
-    /// `<device>.<project>.localhost` link) to the preview service of the
-    /// device hosting `chat_id`, for the in-app preview webview.
     pub fn preview_target(&self, chat_id: &str, url: &str) -> Result<PreviewTarget, PreviewError> {
         let direct = self
             .inner
@@ -74,10 +41,6 @@ impl Client {
         decide(device, online, service, proxy_port, url)
     }
 
-    /// The owning device and service for `url`: a known preview hostname
-    /// resolves itself first; otherwise `localhost:<port>` means the device
-    /// hosting `chat_id`. `(None, None)` when the URL is not loopback or the
-    /// chat is unknown.
     fn select(
         &self,
         direct: &ViewerPeers,
@@ -100,10 +63,6 @@ impl Client {
     }
 }
 
-/// The error, or the target, of a rewrite — every input already resolved, so
-/// the decision order is testable: unknown device/URL ⇒ [`PreviewError::NoService`];
-/// device not in the room ⇒ [`PreviewError::DeviceOffline`]; no service at the
-/// port ⇒ `NoService`; no proxy bound ⇒ [`PreviewError::DirectUnavailable`].
 fn decide(
     device: Option<String>,
     online: bool,
@@ -128,9 +87,6 @@ fn decide(
     })
 }
 
-/// The URL's authority host when it is a preview name
-/// (`<device>.<project>.localhost`) — userinfo, port and a trailing dot
-/// dropped; `None` for anything else.
 fn preview_host(url: &str) -> Option<&str> {
     let rest = url.split_once("://").map(|(_, rest)| rest).unwrap_or(url);
     let authority = rest.split(['/', '?', '#']).next()?;
@@ -148,8 +104,6 @@ fn preview_host(url: &str) -> Option<&str> {
     zeron_preview::catalog::valid_hostname(&lowercase).then_some(host)
 }
 
-/// `http://<hostname>:<proxy_port>` + the path, query and fragment of `url`
-/// (its loopback authority — host, port, any userinfo — is dropped).
 fn rewrite(url: &str, hostname: &str, proxy_port: u16) -> String {
     let rest = url.split_once("://").map(|(_, rest)| rest).unwrap_or(url);
     let path = match rest.find(|c| c == '/' || c == '?' || c == '#') {
@@ -198,7 +152,6 @@ mod tests {
         }
     }
 
-    // ── decide: every branch, in decision order ─────────────────────────────
 
     #[test]
     fn an_unknown_device_or_url_is_no_service() {
@@ -206,7 +159,6 @@ mod tests {
             decide(None, false, None, 4199, "http://localhost:3000/"),
             Err(PreviewError::NoService)
         );
-        // … and it outranks every other outcome.
         assert_eq!(
             decide(None, true, Some(service()), 4199, "http://localhost:3000/"),
             Err(PreviewError::NoService)
@@ -219,7 +171,6 @@ mod tests {
             decide(Some("laptop".into()), false, Some(service()), 4199, "http://localhost:3000/"),
             Err(PreviewError::DeviceOffline)
         );
-        // Offline outranks a missing service and a missing proxy.
         assert_eq!(
             decide(Some("laptop".into()), false, None, 0, "http://localhost:3000/"),
             Err(PreviewError::DeviceOffline)
@@ -232,7 +183,6 @@ mod tests {
             decide(Some("laptop".into()), true, None, 4199, "http://localhost:3000/"),
             Err(PreviewError::NoService)
         );
-        // … even with the proxy up.
         assert_eq!(
             decide(Some("laptop".into()), true, None, 4199, "x"),
             Err(PreviewError::NoService)
@@ -265,7 +215,6 @@ mod tests {
         );
     }
 
-    // ── preview_host ────────────────────────────────────────────────────────
 
     #[test]
     fn preview_host_accepts_only_three_label_localhost_names() {
@@ -292,7 +241,6 @@ mod tests {
         }
     }
 
-    // ── rewrite ─────────────────────────────────────────────────────────────
 
     #[test]
     fn the_target_keeps_the_original_path_query_and_fragment() {
@@ -310,11 +258,9 @@ mod tests {
         );
     }
 
-    // ── Client::preview_target without direct peers (demo) ──────────────────
 
     #[test]
     fn without_direct_connections_the_target_is_unavailable() {
-        // Demo mode never joins preview signaling: no direct peers at all.
         let (client, _dir) = demo_client();
         assert_eq!(
             client.preview_target("any-chat", "http://localhost:3000/"),

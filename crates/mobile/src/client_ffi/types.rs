@@ -50,17 +50,10 @@ impl From<zc::ClientError> for CoreError {
 
 pub type CoreResult<T> = Result<T, CoreError>;
 
-// ── localhost preview ─────────────────────────────────────────────────────
-/// Where the in-app webview loads a rewritten loopback URL.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct PreviewTarget {
-    /// 127.0.0.1 port of this phone's HTTP CONNECT proxy.
     pub proxy_port: u16,
-    /// `http://<hostname>:<proxy_port>` plus the original path, query and
-    /// fragment.
     pub url: String,
-    /// The service's preview hostname (`<device>.<project>.localhost`); the
-    /// webview scopes its proxy configuration to it.
     pub hostname: String,
 }
 
@@ -74,16 +67,12 @@ impl From<zc::PreviewTarget> for PreviewTarget {
     }
 }
 
-/// Why a loopback URL cannot be rewritten for in-app viewing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error, uniffi::Error)]
 pub enum PreviewError {
-    /// No service of the chat's device listens on the URL's port.
     #[error("no service of the device listens on that port")]
     NoService,
-    /// The device hosting the chat is not in the preview signaling room.
     #[error("the device hosting the chat is offline")]
     DeviceOffline,
-    /// Direct connections or the phone's preview proxy are unavailable.
     #[error("the direct path or the local preview proxy is unavailable")]
     DirectUnavailable,
 }

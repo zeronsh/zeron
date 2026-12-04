@@ -843,15 +843,11 @@ pub struct WarmWorkspaceSearchResult {
     pub state: WorkspaceSearchIndexState,
 }
 
-/// A `GetPathsMetadata` batch never carries more paths than this.
 pub const MAX_GET_PATHS_METADATA: usize = 64;
 
-/// Metadata of absolute host paths (`~/` allowed), independent of any
-/// workspace: transcript file links, `sandbox:` paths.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GetPathsMetadataRequest {
-    /// 1..=64 absolute paths.
     pub paths: Vec<String>,
 }
 
@@ -867,7 +863,6 @@ pub enum HostPathKind {
 #[serde(rename_all = "camelCase")]
 pub struct HostPathMetadata {
     pub kind: HostPathKind,
-    /// Regular-file length only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -877,33 +872,19 @@ pub struct HostPathMetadata {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GetPathsMetadataResult {
-    /// Same order as the request; `None` = missing, blocked, or a network path.
     pub entries: Vec<Option<HostPathMetadata>>,
 }
 
-/// Read one absolute host path (`~/` allowed), independent of any workspace.
-/// The reply is a `WorkspaceFileText` that is always read-only;
-/// failures carry the capability codes `not_found` | `too_large` |
-/// `blocked` | `network_path`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReadHostFileRequest {
     pub path: String,
 }
 
-/// Largest file `ReadHostFileChunk` serves: the picture ceiling
-/// ([`crate::IMAGE_MAX_BYTES`]). A larger file fails `too_large`.
 pub const HOST_FILE_BYTES_MAX: usize = crate::IMAGE_MAX_BYTES;
-/// Bytes in one `ReadHostFileChunk` reply (before base64): the workspace
-/// image chunk, a multiple of 3 so chunks join as plain bytes.
 pub const HOST_FILE_CHUNK_BYTES: usize = WORKSPACE_IMAGE_CHUNK_BYTES;
 const _: () = assert!(HOST_FILE_CHUNK_BYTES % 3 == 0);
 
-/// Read the bytes of one absolute host path (`~/` allowed), independent of
-/// any workspace, a chunk at a time: `offset` is where the chunk starts
-/// (`0` first, then the previous reply's `nextOffset`). Failures carry the
-/// capability codes `not_found` | `too_large` | `blocked` | `network_path` |
-/// `not_a_file` (a folder, FIFO, device or dangling link).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReadHostFileChunkRequest {
@@ -912,25 +893,14 @@ pub struct ReadHostFileChunkRequest {
     pub offset: u64,
 }
 
-/// One chunk of a host file's bytes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HostFileChunk {
-    /// The file's own name (last component of its resolved path).
     pub name: String,
-    /// `type/subtype`: from the bytes when they are a PNG, JPEG, GIF or
-    /// WebP (a file named `.png` that is not one is
-    /// `application/octet-stream`), else from the extension, else
-    /// `application/octet-stream`.
     pub mime_type: String,
-    /// Base64 of this chunk's bytes.
     pub data: String,
-    /// The whole file's length in bytes.
     pub size: u64,
-    /// Opaque; the same on every chunk of one unchanged file. A reader that
-    /// sees it change between chunks has a mixed read and starts over.
     pub revision: String,
-    /// Where the next chunk starts (`== size` on the last one).
     pub next_offset: u64,
     pub done: bool,
 }

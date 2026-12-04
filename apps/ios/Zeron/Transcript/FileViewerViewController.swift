@@ -1,14 +1,9 @@
 import ImageIO
 import UIKit
 
-/// A file a transcript names (the core's `LinkKind.file`): the
-/// path as written, the lines to land on, and whether the core thinks it is
-/// outside the chat's folder (a hint — the core anchors the path itself).
 struct FileLink: Equatable {
     let path: String
-    /// 1-based first line to show and highlight.
     let line: Int?
-    /// 1-based last line of the highlighted range (inclusive).
     let endLine: Int?
     let outside: Bool
 
@@ -19,7 +14,6 @@ struct FileLink: Equatable {
         self.outside = outside
     }
 
-    /// The lines to highlight, 1-based and inclusive (`nil`: none).
     var highlight: ClosedRange<Int>? {
         guard let line, line >= 1 else { return nil }
         return line...max(line, endLine ?? line)
@@ -32,25 +26,16 @@ struct FileLink: Equatable {
 }
 
 extension UIViewController {
-    /// Open a transcript's file link in the read-only viewer, over whatever
-    /// is showing. `chatId` is the chat whose computer holds the file: a
-    /// subagent's transcript passes its root chat's.
     func presentFile(_ file: FileLink, chatId: String, app: AppModel) {
         guard let client = app.client else {
             return Toast.show("Couldn't open the file. Try again.", in: view.window)
         }
         let viewer = FileViewerViewController(client: client, chatId: chatId, file: file, deviceName: app.row(chatId)?.deviceName)
         let nav = UINavigationController(rootViewController: viewer)
-        // A sheet over a sheet (a subagent's transcript) is still the file.
         (presentedViewController ?? self).present(nav, animated: true)
     }
 }
 
-/// Read-only text of a file on the chat's computer: coloured by the core
-/// (`highlightCode`, the transcript's code palette), opened on the link's
-/// line with its range highlighted. A picture (PNG, JPEG, GIF, WebP) is drawn
-/// instead, fitted to the screen and zoomable. A file that can't be shown says
-/// why.
 final class FileViewerViewController: UIViewController, UITableViewDataSource, UITableViewDelegate {
     private enum State {
         case loading
@@ -60,20 +45,17 @@ final class FileViewerViewController: UIViewController, UITableViewDataSource, U
         case failed(FileError)
     }
 
-    /// The text, split into lines once.
     private struct Loaded {
         let text: String
         let lines: [String]
         let truncated: Bool
     }
 
-    /// A decoded picture and the line under it.
     private struct Picture {
         let image: UIImage
         let caption: String
     }
 
-    /// The picture, decoded off the main thread.
     private struct Decoded: @unchecked Sendable {
         let image: UIImage
         let pixels: CGSize
@@ -86,11 +68,8 @@ final class FileViewerViewController: UIViewController, UITableViewDataSource, U
     private var state = State.loading
     private var loadTask: Task<Void, Never>?
     private var highlightTask: Task<Void, Never>?
-    /// Colour spans per line, once the core has parsed the file.
     private var spans: [[CodeSpan]] = []
     private var didLand = false
-    /// Whether the failure on screen came from the bytes call (its cap is not
-    /// the text read's).
     private var readBytes = false
     private var zoom: ZoomableImageView?
 
@@ -101,8 +80,6 @@ final class FileViewerViewController: UIViewController, UITableViewDataSource, U
 
     private var font: UIFont { Fonts.ui(.mono, UIFontMetrics(forTextStyle: .body).scaledValue(for: 13)) }
 
-    /// Past this a line is cut for display (a minified bundle would stall
-    /// the label); Copy still has all of it.
     private static let maxLineLength = 3000
 
     init(client: CoreClient, chatId: String, file: FileLink, deviceName: String?) {
@@ -179,7 +156,6 @@ final class FileViewerViewController: UIViewController, UITableViewDataSource, U
             notice.leadingAnchor.constraint(greaterThanOrEqualTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 32),
             notice.trailingAnchor.constraint(lessThanOrEqualTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -32),
         ])
-        // Dynamic Type: rows are measured at the font's size.
         registerForTraitChanges([UITraitPreferredContentSizeCategory.self]) { (self: FileViewerViewController, _) in
             self.table.estimatedRowHeight = self.font.lineHeight + 2
             self.table.reloadData()
@@ -187,7 +163,6 @@ final class FileViewerViewController: UIViewController, UITableViewDataSource, U
         load()
     }
 
-    // MARK: Loading
 
     private func load() {
         loadTask?.cancel()
@@ -197,15 +172,11 @@ final class FileViewerViewController: UIViewController, UITableViewDataSource, U
         readBytes = false
         show(.loading)
         let (client, chatId, file) = (client, chatId, file)
-        // Nothing in here holds `self` across an await: a dismissed viewer is
-        // freed (its `deinit` cancels this task) and the bytes call and the
-        // decode stop with it.
         loadTask = Task { [weak self] in
             do {
                 let content = try await client.readFile(chatId: chatId, path: file.path, outside: file.outside)
                 guard !Task.isCancelled else { return }
                 if content.binary {
-                    // Not text: a picture is drawn, anything else says so.
                     let outcome = await Self.readPicture(client: client, chatId: chatId, file: file)
                     guard !Task.isCancelled else { return }
                     self?.show(outcome, tooLarge: nil)
@@ -215,8 +186,6 @@ final class FileViewerViewController: UIViewController, UITableViewDataSource, U
             } catch let error as FileError {
                 guard !Task.isCancelled else { return }
                 if case .TooLarge = error, Self.hasPictureExtension(file.name) {
-                    // The text read stops at 8 MB, the bytes call at 10 MiB: a
-                    // picture in between can still be drawn.
                     let outcome = await Self.readPicture(client: client, chatId: chatId, file: file)
                     guard !Task.isCancelled else { return }
                     self?.show(outcome, tooLarge: error)
@@ -234,17 +203,13 @@ final class FileViewerViewController: UIViewController, UITableViewDataSource, U
         show(.notText("Binary file", symbol: "doc.zipper", detail: "There's no text to show for \(file.name)."))
     }
 
-    /// What reading a binary file's bytes came to.
     private enum PictureOutcome: Sendable {
         case picture(Decoded, mime: String, size: UInt64)
         case notPicture
-        /// The computer can't say (`Unsupported`, `Other`).
         case unknown
         case failed(FileError)
     }
 
-    /// Show the outcome. `tooLarge` is the text read's refusal this was a second
-    /// try after: an answer that isn't a picture or a failure keeps it.
     private func show(_ outcome: PictureOutcome, tooLarge: FileError?) {
         readBytes = true
         switch outcome {
@@ -265,10 +230,6 @@ final class FileViewerViewController: UIViewController, UITableViewDataSource, U
         }
     }
 
-    /// Ask the computer for a binary file's bytes once and decode them if they
-    /// are a picture. An older computer (`Unsupported`) or a folder the core
-    /// can't anchor (`Other`) can't tell. Off the main thread, and free of the
-    /// viewer: it only returns what to show.
     nonisolated private static func readPicture(client: CoreClient, chatId: String, file: FileLink) async -> PictureOutcome {
         do {
             let bytes = try await client.readFileBytes(chatId: chatId, path: file.path, outside: file.outside)
@@ -287,19 +248,15 @@ final class FileViewerViewController: UIViewController, UITableViewDataSource, U
         }
     }
 
-    /// A name the bytes call may draw (its own list: PNG, JPEG, GIF, WebP).
     nonisolated private static func hasPictureExtension(_ name: String) -> Bool {
         ["png", "jpg", "jpeg", "gif", "webp"].contains((name as NSString).pathExtension.lowercased())
     }
 
-    /// A screen-sized bitmap of the picture, and its real size in pixels (a
-    /// huge photo is cut down to what a phone can show, not decoded whole).
     nonisolated private static func decode(_ data: Data) -> Decoded? {
         guard let source = CGImageSourceCreateWithData(data as CFData, nil), CGImageSourceGetCount(source) > 0 else { return nil }
         let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
         var width = (properties?[kCGImagePropertyPixelWidth] as? Int) ?? 0
         var height = (properties?[kCGImagePropertyPixelHeight] as? Int) ?? 0
-        // EXIF orientations 5-8 lay the picture on its side.
         if let orientation = properties?[kCGImagePropertyOrientation] as? Int, (5...8).contains(orientation) {
             swap(&width, &height)
         }
@@ -314,7 +271,6 @@ final class FileViewerViewController: UIViewController, UITableViewDataSource, U
         return Decoded(image: UIImage(cgImage: cg, scale: 1, orientation: .up), pixels: pixels)
     }
 
-    /// `96 × 64 · PNG · 1.2 KB`.
     private static func caption(pixels: CGSize, mime: String, size: UInt64) -> String {
         let kind = mime.split(separator: "/").last.map { $0.uppercased() }
         let bytes = ByteCountFormatter.string(fromByteCount: Int64(clamping: size), countStyle: .file)
@@ -328,7 +284,6 @@ final class FileViewerViewController: UIViewController, UITableViewDataSource, U
         let language = content.language
         highlightTask?.cancel()
         highlightTask = Task { [weak self] in
-            // Off the main thread: a big file is a lot of lines.
             let lines = await Task.detached(priority: .userInitiated) { Self.lines(of: text) }.value
             guard !Task.isCancelled, let self else { return }
             self.show(.text(Loaded(text: text, lines: lines, truncated: truncated)))
@@ -337,11 +292,6 @@ final class FileViewerViewController: UIViewController, UITableViewDataSource, U
         }
     }
 
-    /// The text's lines, split on `\n` exactly where the core does (it
-    /// numbers lines and offsets its colour spans by them): by byte, since
-    /// `"\r\n"` is one `Character` and would fold two lines into one. A
-    /// trailing newline ends the last line; it doesn't start another. A line
-    /// keeps its `\r`; it is dropped when the line is shown.
     nonisolated private static func lines(of text: String) -> [String] {
         var lines = text.utf8.split(separator: UInt8(ascii: "\n"), omittingEmptySubsequences: false)
             .map { String(decoding: $0, as: UTF8.self) }
@@ -350,7 +300,6 @@ final class FileViewerViewController: UIViewController, UITableViewDataSource, U
     }
 
     private func colour(_ text: String, as language: String) async {
-        // The core parses the whole text: off the main thread, once.
         let found = await Task.detached(priority: .userInitiated) {
             highlightCode(text: text, language: language)
         }.value
@@ -388,15 +337,12 @@ final class FileViewerViewController: UIViewController, UITableViewDataSource, U
         syncMenu()
     }
 
-    /// Why a file isn't shown: icon, headline, detail, whether trying again
-    /// can help.
     private func describe(_ error: FileError) -> (String, String, String, Bool) {
         let device = deviceName ?? "the chat's computer"
         switch error {
         case .NotFound:
             return ("doc.questionmark", "File not found", "\(file.path) isn't on \(device).", false)
         case .TooLarge:
-            // The bytes call caps at 10 MiB, the text read at 8 MB.
             return ("doc.badge.ellipsis", "Too large to preview", "Files over \(readBytes ? "10" : "8") MB aren't sent to your phone.", false)
         case .Blocked:
             return ("lock", "Can't open this file", "\(device) won't share it.", false)
@@ -493,11 +439,7 @@ final class FileViewerViewController: UIViewController, UITableViewDataSource, U
         navigationItem.leftBarButtonItem = more
     }
 
-    // MARK: Landing on the line
 
-    /// Scroll the link's first line into view, a little below the top so the
-    /// lines before it show. Rows size themselves, so the estimate drifts
-    /// when earlier lines wrap: land again once they have been measured.
     private func land() {
         guard !didLand, case .text(let loaded) = state, let range = file.highlight, !loaded.lines.isEmpty else { return }
         didLand = true
@@ -511,7 +453,6 @@ final class FileViewerViewController: UIViewController, UITableViewDataSource, U
         DispatchQueue.main.async(execute: go)
     }
 
-    // MARK: Table
 
     func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int {
         if case .text(let loaded) = state { return loaded.lines.count }
@@ -540,8 +481,6 @@ final class FileViewerViewController: UIViewController, UITableViewDataSource, U
     private func attributed(_ line: String, row: Int) -> NSAttributedString {
         var shown = line
         if shown.hasSuffix("\r") { shown.removeLast() }
-        // Cut in the unit the length is counted in (UTF-16, as the core's
-        // spans are), not through a character.
         var cut = false
         let units = shown as NSString
         if units.length > Self.maxLineLength {
@@ -568,7 +507,6 @@ final class FileViewerViewController: UIViewController, UITableViewDataSource, U
     }
 }
 
-/// One line of the file: its number in a gutter, then the text, wrapped.
 private final class CodeLineCell: UITableViewCell {
     static let reuse = "code-line"
 
@@ -615,7 +553,6 @@ private final class CodeLineCell: UITableViewCell {
         gutter.font = font
         gutter.text = String(number)
         gutter.textColor = highlighted ? Palette.accent : Palette.tertiary
-        // Wide enough for the file's last line number.
         let digit = ("0" as NSString).size(withAttributes: [.font: font]).width
         gutterWidth.constant = ceil(digit * CGFloat(max(digits, 2)))
         contentView.backgroundColor = highlighted ? Palette.accentSoft : .clear

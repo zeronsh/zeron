@@ -136,52 +136,23 @@ pub struct BoxPrim {
     pub start: Option<u32>,
 }
 
-/// What a link target is: apps dispatch on this, never on the
-/// URL string, and never hand a target to the OS.
 #[derive(Debug, Clone, PartialEq, uniffi::Enum)]
 pub enum LinkKind {
-    /// A validated web URL. Only `http(s)` opens in the in-app browser;
-    /// `mailto:` goes to the system's mail composer (a target the OS can
-    /// handle — never a dead link).
     Web { url: String },
-    /// Another chat (`zeron-chat:<id>`, `zeron://open/chat/<id>`, a sender
-    /// caption); `workspace` when the link names one.
     Chat { id: String, workspace: Option<String> },
-    /// A file or folder (`zeron-file:`, `file://`, `sandbox:`, plain paths),
-    /// `path` as written. It stays text until it is found: ask
-    /// `CoreClient.paths_metadata(chatId, [path])` and, for a `File` entry,
-    /// open the viewer on `CoreClient.read_file(chatId, path, outside)`;
-    /// long-press copies `path`. `outside`: an absolute path, `~/x` or `../x`
-    /// — the layout knows no root; `read_file` anchors the path to the chat's
-    /// folder and reads it there or on the host.
     File { path: String, line: Option<u32>, end_line: Option<u32>, outside: bool },
-    /// A loopback web URL — localhost of the machine running the agent,
-    /// never of the phone.
     Localhost { port: u16, url: String },
-    /// An image chip's upload, opened full size (`zeron-preview://image?ref=`).
     ImagePreview { reference: String },
-    /// Not a usable link (`zeron://settings/…`, unknown schemes, invalid).
     Unknown,
 }
 
-/// Classify a link target with `zeron_proto::links`. Mobile does
-/// not know the chat's root, so the parse context is empty: a bare relative
-/// path is still a `File` (`outside = false`), an absolute one is `outside`
-/// (no root to contain it). `./x` (also `././x`) is relative to root in a
-/// chat (base_dir == root), so the prefix is stripped and the rest parses as
-/// a bare relative path — anything it then parses to that is not a path is
-/// `Unknown`. `~/x` and `../x` can't be anchored without a root; they stay
-/// `File` with the path as written and `outside = true`.
 pub(crate) fn link_kind(target: &str) -> LinkKind {
-    // Mobile-specific targets, before the shared parse (which reads both as
-    // unknown schemes): an image chip's upload and a sender caption's chat.
     if let Some(rest) = target.strip_prefix("zeron-preview://image?ref=")
         && let Some(reference) = percent_decode(rest)
     {
         return LinkKind::ImagePreview { reference };
     }
     if let Some(v) = target.strip_prefix("zeron-chat://open?").and_then(query_id)
-        // Decode and validate exactly like any other chat link.
         && let Some((id, workspace)) = zeron_proto::links::chat::chat_id_of(&format!("zeron-chat:{v}"))
     {
         return LinkKind::Chat { id, workspace };
@@ -200,8 +171,6 @@ pub(crate) fn link_kind(target: &str) -> LinkKind {
     let Some(link) = zeron_proto::links::parse(stripped, &ctx) else {
         return outside_file(stripped);
     };
-    // A stripped `./` target is only ever a path: `./zeron-chat:abc` or
-    // `./https://x.com` is not a link, whatever the remainder parses to.
     if stripped.len() != target.len() && link.kind != zeron_proto::links::LinkKind::Path {
         return LinkKind::Unknown;
     }
@@ -225,20 +194,11 @@ pub(crate) fn link_kind(target: &str) -> LinkKind {
     }
 }
 
-/// Classify one link target that is not a transcript row's link — a visual
-/// control's, or a navigation inside the preview webview — so the app
-/// dispatches it exactly like a tapped Markdown link: by this
-/// kind, never by the URL string.
 #[uniffi::export]
 pub fn classify_link(target: String) -> LinkKind {
     link_kind(&target)
 }
 
-/// `~/x` and `../x` can't be anchored without the chat's root, so the shared
-/// parse rejects them; keep them as outside files (Copy path still works, and
-/// `GetPathsMetadata` accepts `~/`). The position is split off the path,
-/// which is percent-decoded; control characters, `\`, `?` and `…`/`...`
-/// segments are rejected like `parse` does.
 fn outside_file(target: &str) -> LinkKind {
     if !target.starts_with("~/") && !target.starts_with("../") {
         return LinkKind::Unknown;
@@ -271,7 +231,6 @@ fn outside_file(target: &str) -> LinkKind {
     }
 }
 
-/// The `id` of a sender caption's `zeron-chat://open?id=<id>`.
 fn query_id(query: &str) -> Option<String> {
     for pair in query.split('&') {
         if let Some(v) = pair.strip_prefix("id=")
@@ -283,7 +242,6 @@ fn query_id(query: &str) -> Option<String> {
     None
 }
 
-/// Strict percent-decoding (the encoding `rows.rs`'s `image_preview_link` writes).
 fn percent_decode(raw: &str) -> Option<String> {
     let mut out = Vec::with_capacity(raw.len());
     let b = raw.as_bytes();
@@ -309,7 +267,6 @@ pub struct LinkHit {
     pub y: f32,
     pub w: f32,
     pub h: f32,
-    /// The target as written — kept for compatibility; apps dispatch on `kind`.
     pub url: String,
     pub kind: LinkKind,
     pub scroller: Option<u32>,
@@ -524,20 +481,15 @@ mod tests {
             link_kind("https://example.com/a?x=1"),
             LinkKind::Web { url: "https://example.com/a?x=1".into() }
         );
-        // `mailto:` stays `Web`; the app must hand it to the system's mail
-        // composer, never to the in-app browser (which would crash).
         assert_eq!(link_kind("mailto:a@b.c"), LinkKind::Web { url: "mailto:a@b.c".into() });
     }
 
     #[test]
     fn classify_link_is_link_kind() {
-        // A visual control's `http://localhost:3000` is the agent machine's
-        // loopback, never the phone's: the app opens the preview for it.
         assert_eq!(
             classify_link("http://localhost:3000".into()),
             LinkKind::Localhost { port: 3000, url: "http://localhost:3000".into() }
         );
-        // So is a preview host at the phone's proxy port (a page's own link).
         assert_eq!(
             classify_link("http://mac.proj.localhost:49152/a?b=1".into()),
             LinkKind::Localhost { port: 49152, url: "http://mac.proj.localhost:49152/a?b=1".into() }
@@ -575,7 +527,6 @@ mod tests {
             link_kind("zeron://open/chat/abc?workspace=ws%201"),
             LinkKind::Chat { id: "abc".into(), workspace: Some("ws 1".into()) }
         );
-        // A sender caption (`rows.rs` `OPEN_CHAT_SCHEME`).
         assert_eq!(
             link_kind("zeron-chat://open?id=abc-123"),
             LinkKind::Chat { id: "abc-123".into(), workspace: None }
@@ -584,17 +535,14 @@ mod tests {
 
     #[test]
     fn link_kind_file() {
-        // Mention: relative, inside the (unknown) root.
         assert_eq!(
             link_kind("zeron-file:src/a.rs"),
             LinkKind::File { path: "src/a.rs".into(), line: None, end_line: None, outside: false }
         );
-        // Bare relative path is still a file.
         assert_eq!(
             link_kind("src/a.rs:12"),
             LinkKind::File { path: "src/a.rs".into(), line: Some(12), end_line: None, outside: false }
         );
-        // Absolute paths are outside (no root is known to contain them).
         assert_eq!(
             link_kind("/tmp/x.log"),
             LinkKind::File { path: "/tmp/x.log".into(), line: None, end_line: None, outside: true }
@@ -607,8 +555,6 @@ mod tests {
             link_kind("file:///tmp/x.rs:12-20"),
             LinkKind::File { path: "/tmp/x.rs".into(), line: Some(12), end_line: Some(20), outside: true }
         );
-        // `./x` is relative to root in a chat: the prefix is stripped and the
-        // rest parses as a bare relative path.
         assert_eq!(
             link_kind("./src/a.rs:12"),
             LinkKind::File { path: "src/a.rs".into(), line: Some(12), end_line: None, outside: false }
@@ -617,9 +563,6 @@ mod tests {
             link_kind("././b.rs"),
             LinkKind::File { path: "b.rs".into(), line: None, end_line: None, outside: false }
         );
-        // `~/x` and `../x` can't be anchored without a root: outside files,
-        // the path kept as written so Copy path works (`GetPathsMetadata`
-        // accepts `~/`).
         assert_eq!(
             link_kind("~/notes.md#L4"),
             LinkKind::File { path: "~/notes.md".into(), line: Some(4), end_line: None, outside: true }
@@ -628,7 +571,6 @@ mod tests {
             link_kind("../b/c.rs:12-20"),
             LinkKind::File { path: "../b/c.rs".into(), line: Some(12), end_line: Some(20), outside: true }
         );
-        // `../`/`~/` paths are percent-decoded like any other file target.
         assert_eq!(
             link_kind("../a%20b.rs"),
             LinkKind::File { path: "../a b.rs".into(), line: None, end_line: None, outside: true }
@@ -653,15 +595,12 @@ mod tests {
             "zeron://settings/general",
             "slack://x",
             "vscode://file",
-            // A web URL failing validation is not a link at all.
             "https://user:pass@example.com",
             "zeron-preview://image?ref=%zz",
         ] {
             assert_eq!(link_kind(t), LinkKind::Unknown, "{t}");
         }
-        // An editor-file URL is the file pipeline, not Unknown.
         assert!(matches!(link_kind("vscode://file/tmp/a.rs:3"), LinkKind::File { .. }));
-        // A `./`-prefixed target that strips to a non-path is not a link.
         assert_eq!(link_kind("./zeron-chat:abc"), LinkKind::Unknown);
         assert_eq!(link_kind("./https://x.com"), LinkKind::Unknown);
     }

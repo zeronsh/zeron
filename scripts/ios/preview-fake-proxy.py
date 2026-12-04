@@ -41,11 +41,8 @@ PAGES = {
     "/": ("Preview home", '<a id="two" href="/two">second page</a> '
           '<a id="other" href="http://localhost:3999/elsewhere">other localhost</a> '
           '<a id="web" href="https://example.com/">web</a>'
-          # Subresources aimed at this phone's own loopback: they must reach the
-          # proxy (which refuses them), never the `loopback hit` trap below.
           '<img src="http://127.0.0.1:3998/a.png"><img src="http://[::1]:3998/b.png">'
           '<img src="http://localhost:3998/c.png">'
-          # ...and WebSockets to it.
           '<script>for (const u of ["ws://127.0.0.1:3998/", "ws://[::1]:3998/", "ws://0.0.0.0:3998/", "ws://localhost:3998/"]) '
           'try { new WebSocket(u) } catch (e) {}</script>'),
     "/two": ("Second page", '<a id="home" href="/">home</a>'),
@@ -113,7 +110,7 @@ def listen(port, origin_port):
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     srv.bind(("127.0.0.1", port))
     srv.listen(64)
-    srv.settimeout(0.5)  # so the accept loop notices a rebind
+    srv.settimeout(0.5)
     print(f"port {srv.getsockname()[1]}", flush=True)
     publish(srv.getsockname()[1])
     return srv
@@ -148,7 +145,7 @@ def main():
         current["port"] = 0
         publish(0)
         old.close()
-        time.sleep(1.5)  # the phone's listener stays down for a moment
+        time.sleep(1.5)
         current["srv"] = listen(0, origin_port)
         current["port"] = current["srv"].getsockname()[1]
 

@@ -382,13 +382,6 @@ function M.open_file(session: any, path: string, project: any?, at: any?)
 	end
 end
 
--- A file outside `owner`'s folder (`absolute`: its whole path, a real one:
--- never `~/…` or a relative one, which the caller has made whole; `device`:
--- the one it's on, nil for this Mac, as is this Mac's own id) in the owner
--- chat's panel, read-only: the `file` tab already showing it (the same path
--- on the same device), else a new one, and the panel open. `at` (`{ line,
--- column?, end_line? }`, or a number): its editor goes there once it shows,
--- the line washed.
 function M.open_host_file(owner: string, absolute: string, device: string?, at: any?)
 	local k = if type(owner) == "string" and type(absolute) == "string" and HostFile.whole(absolute) then state.key(owner, nil) else nil
 	if not k then
@@ -416,8 +409,6 @@ function M.open_host_file(owner: string, absolute: string, device: string?, at: 
 	end
 end
 
--- The Files tab of panel `k` to show something in: the one in front, else the
--- first (brought to the front), else a new one.
 local function files_tab(k: string): string
 	local s = state.of(k)
 	local active = if s.active then state.find(k, s.active) else nil
@@ -433,18 +424,11 @@ local function files_tab(k: string): string
 	return state.open(k, "files")
 end
 
--- Folder `path` (from the top of `owner`'s folder, as the tree's paths are)
--- shown in `owner`'s Files pane: the files tab in front, else the first,
--- else a new one, and the panel open. The tree places it (its folders read
--- as they open), selects it and scrolls to it, out over a file if the pane
--- is narrow; no file is opened, none replaced. The folder's own top (`""`,
--- `.`: a link to `../`) is the pane at its tree's top: shown, nothing placed.
 function M.reveal_dir(owner: any, path: string, project: any?)
 	local k = if type(path) == "string" then state.key(owner, project) else nil
 	if not k then
 		return
 	end
-	-- (A trailing `/`, as a folder is written, is not part of its path.)
 	local dir = string.gsub(path, "/+$", "")
 	if dir == "." then
 		dir = ""
@@ -459,9 +443,6 @@ function M.reveal_dir(owner: any, path: string, project: any?)
 	end
 end
 
--- `query` (a name) in the filter of `owner`'s Files pane: its tab in front,
--- the tree out to show what has the name, the panel open. The tree finds it
--- in folders not read yet, as a typed filter does.
 function M.find_in_files(owner: any, query: string, project: any?)
 	local k = if type(query) == "string" and query ~= "" then state.key(owner, project) else nil
 	if not k then
@@ -584,7 +565,6 @@ local function title_of(tab: Tab): (string, boolean)
 		return if path then base_name(path) else ui.t("panel.tab.files"):get(), dirty
 	end
 	if tab.kind == "file" then
-		-- (Read-only: never unsaved.)
 		return base_name(tab.path or ""), false
 	end
 	if tab.title and tab.title ~= "" then
@@ -1267,7 +1247,6 @@ M.Panel = ui.component(function(props: Props): Node
 				device = tab.device,
 				project = project,
 				session = session,
-				-- (A string, read as the tab is made.)
 				escape_hint = ui.t("panel.escape_hint"):get(),
 			}
 		end

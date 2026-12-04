@@ -53,10 +53,6 @@ export type Props = {
 	code_size: (() -> number?)?,
 	reveal_line: State<any>?,
 	escape_hint: string?,
-	-- link that isn't the web's, followed (`target` as written, `#anchor`
-	-- and `:line` too; `source`, when the Markdown says what the target was
-	-- written as: "code" for inline code, else nil). Without them, pictures
-	-- are their alt text and such links only styled.
 	picture: ((path: string, src: string) -> string?)?,
 	on_link: ((path: string, target: string, source: string?) -> ())?,
 	readonly: boolean?,
@@ -1442,7 +1438,6 @@ local function component(props: Props): Node
 					return locale.s("ds.file_viewer.large.title", { name = name })
 				end,
 				function(): string
-					-- (A file too big to be read says nothing of its size.)
 					if not doc_.size then
 						return locale.s("ds.file_viewer.large.body_unknown", { limit = bytes(props.limit or 8 * 1024 * 1024) })
 					end

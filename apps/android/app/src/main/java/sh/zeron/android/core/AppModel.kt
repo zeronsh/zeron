@@ -112,7 +112,6 @@ class AppModel(private val app: Application) {
         toasts.tryEmit(Toast(message, action, run))
     }
 
-    /** The default network came, went or moved: a preview's direct link may have changed with it. */
     val networkChanges = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
 
     private val settings = app.getSharedPreferences("settings", 0)

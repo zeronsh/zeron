@@ -207,7 +207,6 @@ pub(crate) struct PText {
     pub lh: f32,
     pub base: f32,
     pub paints: Vec<SpanPaint>,
-    /// Each link's target as written, with its kind classified once here.
     pub links: Vec<(String, super::display::LinkKind)>,
     pub chip: (f32, f32),
     pub badges: Vec<(usize, String)>,
@@ -305,8 +304,6 @@ pub(crate) fn prepare_runs(ctx: &mut Ctx, runs: &[InlineRun], kind: TextKind, mu
             });
             ix as u16
         });
-        // An unknown target is not a link at all; a file draws
-        // as plain text but keeps its hit so long-press can copy the path.
         let plain_file = link.is_some_and(|ix| matches!(links[ix as usize].1, super::display::LinkKind::File { .. }));
         if link.is_some_and(|ix| matches!(links[ix as usize].1, super::display::LinkKind::Unknown)) {
             link = None;

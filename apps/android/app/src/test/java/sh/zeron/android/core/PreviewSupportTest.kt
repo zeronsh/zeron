@@ -13,7 +13,6 @@ class PreviewSupportTest {
     private fun target(port: Int = 49152, host: String = "mac.proj.localhost") =
         PreviewTarget(port.toUShort(), "http://$host:$port", host)
 
-    /** A clock that only moves when [resolvePreview] pauses. */
     private class Clock {
         var now = 0L
         val pauses = mutableListOf<Long>()
@@ -70,7 +69,6 @@ class PreviewSupportTest {
             throw PreviewException.DeviceOffline()
         }
         assertTrue((result as PreviewResolution.Failed).error is PreviewException.DeviceOffline)
-        // 0.5 + 1 + 1.5 + 2 + 3 s, the last pause cut to what is left.
         assertEquals(PREVIEW_GRACE_MS, clock.pauses.sum())
         assertEquals(clock.pauses.size + 1, calls)
     }
@@ -101,9 +99,7 @@ class PreviewSupportTest {
 
     @Test
     fun connection_errors_are_the_webviews_connect_family() {
-        // ERROR_CONNECT, ERROR_TIMEOUT, ERROR_IO, ERROR_HOST_LOOKUP, ERROR_UNKNOWN.
         for (code in listOf(-6, -8, -7, -2, -1)) assertTrue("$code", isConnectionError(code))
-        // ERROR_REDIRECT_LOOP, ERROR_BAD_URL, ERROR_UNSUPPORTED_SCHEME.
         for (code in listOf(-9, -12, -10)) assertFalse("$code", isConnectionError(code))
         assertTrue(isProxyRefusal(502))
         assertTrue(isProxyRefusal(504))
@@ -134,7 +130,6 @@ class PreviewSupportTest {
         val authorities = mapOf("mac.proj.localhost" to "localhost:3000")
         assertEquals("localhost:3000", previewDisplayUrl("http://mac.proj.localhost:49152/", authorities))
         assertEquals("localhost:3000/a/b?x=1", previewDisplayUrl("http://mac.proj.localhost:49152/a/b?x=1", authorities))
-        // A host the link never named shows as it is, without the phone's port.
         assertEquals("api.proj.localhost/x", previewDisplayUrl("http://api.proj.localhost:49152/x", authorities))
         assertEquals("", previewDisplayUrl(null, authorities))
     }

@@ -10,7 +10,6 @@ navigationCompose = "2.9.8"
 coroutines = "1.11.0"
 jna = "5.19.1"
 browser = "1.10.0"
-# ProxyController (PROXY_OVERRIDE, PROXY_OVERRIDE_REVERSE_BYPASS): the preview screen's proxy.
 webkit = "1.18.0"
 coreSplashscreen = "1.2.0"
 # Google WebRTC M150 (same milestone as the iOS stasel/WebRTC 150 pin), audio only.

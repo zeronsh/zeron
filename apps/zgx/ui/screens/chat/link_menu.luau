@@ -10,8 +10,6 @@ return function(open: (target: string) -> (), session: () -> any?, ctx_of: (() -
 	return function(target: string): Links.Menu?
 		local chat = ChatLinks.chip_id(target)
 		if chat then
-			-- (A chat that isn't there any more has nothing to open or to link:
-			-- the message's own menu shows.)
 			if ChatLinks.listed(chat) == nil then
 				return {}
 			end

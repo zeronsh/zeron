@@ -1,14 +1,6 @@
-//! Chat link targets: `zeron-chat:<id>` and
-//! `zeron://open/chat/<id>[?workspace=…][#…]` — the id percent-decoded before
-//! validation (as `chat_links.luau` `valid`, but after decoding). Bare URLs in
-//! inline code reach here too; detection of those is `detect.rs`'s business.
 
 use super::parse::decode;
 
-/// `(id, workspace)` of a chat link target, both percent-decoded; `None` when
-/// the target is not a chat link or the decoded id is not a plain chat id. A
-/// `workspace=` that is empty or fails to decode makes the whole target not a
-/// chat link — treating it as same-workspace would route wrong.
 pub fn chat_id_of(target: &str) -> Option<(String, Option<String>)> {
     if let Some(rest) = target.strip_prefix("zeron-chat:") {
         let id = decode(rest)?;
@@ -38,7 +30,6 @@ pub fn chat_id_of(target: &str) -> Option<(String, Option<String>)> {
     None
 }
 
-/// `chat_links.luau` `valid`: 1–128 bytes of ASCII word characters or `-`.
 fn valid(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 128
@@ -73,9 +64,7 @@ mod tests {
 
     #[test]
     fn id_decoded_before_validation() {
-        // `%2d` is `-`, valid after decoding.
         assert_eq!(chat_id_of("zeron-chat:a%2db"), Some(("a-b".into(), None)));
-        // `%20` decodes to a space: not a plain id.
         assert_eq!(chat_id_of("zeron-chat:a%20b"), None);
         assert_eq!(chat_id_of("zeron-chat:a%zz"), None);
     }
@@ -94,7 +83,6 @@ mod tests {
         ] {
             assert_eq!(chat_id_of(t), None, "{t}");
         }
-        // A bad or empty `workspace=` is not a chat link at all.
         assert_eq!(chat_id_of("zeron://open/chat/abc?workspace=%zz"), None);
         assert_eq!(chat_id_of("zeron://open/chat/abc?workspace="), None);
         assert_eq!(chat_id_of("zeron://open/chat/abc?workspace=a%20"), Some(("abc".into(), Some("a ".into()))));

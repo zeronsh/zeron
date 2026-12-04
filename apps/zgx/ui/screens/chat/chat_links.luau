@@ -11,10 +11,6 @@ function M.title(title: string?): string
 	return if t ~= "" then t else ui.t("chat.chat_links.untitled"):get()
 end
 
--- The chat a link opens, by its id: a mention (`zeron-chat:<id>`) or the
--- link a chat's Copy link puts on the clipboard
--- (`zeron://open/chat/<id>?workspace=…`, crates/notify links.rs), pasted
--- into a message or written by an agent. nil for anything else.
 function M.id_of(target: string): string?
 	local id = string.match(target, "^zeron%-chat:([%w_%-]+)$")
 		or string.match(target, "^zeron://open/chat/([%w_%-]+)$")
@@ -26,7 +22,6 @@ function M.id_of(target: string): string?
 end
 
 function M.listed(id: string): { title: string }? | false
-	-- (Read as the page needs it: a test of the words alone has no `ui`.)
 	local sessions = require("@account/sessions")
 	local now = sessions.now:get()
 	if now.state ~= "ready" then
@@ -42,7 +37,6 @@ function M.listed(id: string): { title: string }? | false
 			return { title = c.title }
 		end
 	end
-	-- (A subagent's or a side chat, under the chat it belongs to.)
 	for _, children in now.children or {} do
 		for _, c in children do
 			if c.id == id then
@@ -53,9 +47,6 @@ function M.listed(id: string): { title: string }? | false
 	return nil
 end
 
--- The chat a link names as its chip knows it: `id_of`'s, or an id the
--- link wrote percent-encoded (`zeron-chat:%73%31`, which the host decodes
--- to open it).
 function M.chip_id(target: string): string?
 	local id = M.id_of(target)
 	if id then

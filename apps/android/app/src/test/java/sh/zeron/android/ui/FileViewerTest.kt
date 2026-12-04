@@ -27,9 +27,7 @@ class FileViewerTest {
     fun a_link_marks_its_lines_inside_the_file() {
         assertEquals(11..11, markedLines(12u, null, 100))
         assertEquals(11..19, markedLines(12u, 20u, 100))
-        // A range past the end is cut at the last line.
         assertEquals(97..99, markedLines(98u, 500u, 100))
-        // A backwards range marks the one line.
         assertEquals(11..11, markedLines(12u, 5u, 100))
     }
 
@@ -103,7 +101,6 @@ class FileViewerTest {
     @Test
     fun short_lines_are_one_row_each_empty_ones_too() {
         assertEquals(listOf(FileRow(0, 0, 3), FileRow(1, 0, 0), FileRow(2, 0, 1)), fileRows(listOf("abc", "", "d"), chunk = 4))
-        // Exactly one chunk long is still one row.
         assertEquals(listOf(FileRow(0, 0, 4)), fileRows(listOf("abcd"), chunk = 4))
     }
 
@@ -118,7 +115,6 @@ class FileViewerTest {
 
     @Test
     fun a_cut_never_splits_a_surrogate_pair() {
-        // "ab" + 😀 (two chars) + "cd": a cut after 3 chars would fall inside the pair.
         val line = "ab\uD83D\uDE00cd"
         val rows = fileRows(listOf(line), chunk = 3)
         assertEquals(listOf(FileRow(0, 0, 2), FileRow(0, 2, 5), FileRow(0, 5, 6)), rows)
@@ -148,7 +144,6 @@ class FileViewerTest {
         val spans = listOf(CodeSpan(0u, 3u, ColorRole.SYNTAX_KEYWORD), CodeSpan(4u, 9u, ColorRole.SYNTAX_VARIABLE), CodeSpan(12u, 13u, ColorRole.SYNTAX_NUMBER))
         val row = styledSlice(line, 2, 10, spans, paint)
         assertEquals("t value ", row.text)
-        // "let" keeps its last char, "value" sits at 2..7, the number is past the row.
         assertEquals(listOf(0 to 1, 2 to 7), row.spanStyles.map { it.start to it.end })
         assertEquals("let value = 1", styledSlice(line, 0, line.length, spans, paint).text)
     }
@@ -172,7 +167,6 @@ class FileViewerTest {
         assertEquals(2, imageSampleSize(3073, 100, maxSide = 3072))
         assertEquals(2, imageSampleSize(100, 6144, maxSide = 3072))
         assertEquals(4, imageSampleSize(6145, 100, maxSide = 3072))
-        // Either side counts, and a degenerate size never loops.
         assertEquals(8, imageSampleSize(1000, 8000, maxSide = 1000))
         assertEquals(1, imageSampleSize(0, 0))
     }
@@ -195,7 +189,6 @@ class FileViewerTest {
         assertEquals(ExifTransform(-90f, false), exifTransform(ExifInterface.ORIENTATION_ROTATE_270))
         assertEquals(ExifTransform(0f, true), exifTransform(ExifInterface.ORIENTATION_FLIP_HORIZONTAL))
         assertEquals(ExifTransform(180f, true), exifTransform(ExifInterface.ORIENTATION_FLIP_VERTICAL))
-        // The two that turn and mirror: rotate 90 either way, then mirror (as Glide does).
         assertEquals(ExifTransform(90f, true), exifTransform(ExifInterface.ORIENTATION_TRANSPOSE))
         assertEquals(ExifTransform(-90f, true), exifTransform(ExifInterface.ORIENTATION_TRANSVERSE))
     }
@@ -216,13 +209,11 @@ class FileViewerTest {
         assertTrue(shouldTryBytes(FileException.TooLarge(), "a.b.jpeg"))
         assertTrue(shouldTryBytes(FileException.TooLarge(), "a.gif"))
         assertTrue(shouldTryBytes(FileException.TooLarge(), "a.WebP"))
-        // Not a picture by its name: a large log or binary stays "too large".
         assertFalse(shouldTryBytes(FileException.TooLarge(), "target/debug/zeron"))
         assertFalse(shouldTryBytes(FileException.TooLarge(), "big.log"))
         assertFalse(shouldTryBytes(FileException.TooLarge(), "png"))
         assertFalse(shouldTryBytes(FileException.TooLarge(), "photo.png.bak"))
         assertFalse(shouldTryBytes(FileException.TooLarge(), "photo.svg"))
-        // Only "too large" turns to the bytes call; every other refusal is final.
         assertFalse(shouldTryBytes(FileException.NotFound(), "a.png"))
         assertFalse(shouldTryBytes(FileException.Blocked(), "a.png"))
         assertFalse(shouldTryBytes(FileException.Offline(), "a.png"))
@@ -253,7 +244,6 @@ class FileViewerTest {
         assertEquals(0f, panLimit(500f, 1000f, 2f), 0f)
         assertEquals(500f, panLimit(1000f, 1000f, 2f), 0f)
         val fit = Size(1000f, 500f)
-        // Zoomed 4x: 4000 x 2000 on a 1000 x 2000 screen: it moves sideways, not up or down.
         val zoomed = ZoomState(4f, Offset(9999f, 9999f)).clamped(fit, screen)
         assertEquals(4f, zoomed.scale, 0f)
         assertEquals(Offset(1500f, 0f), zoomed.offset)
@@ -264,7 +254,6 @@ class FileViewerTest {
         val fit = Size(1000f, 500f)
         assertEquals(MAX_ZOOM, ZoomState().zoomedAbout(Offset(500f, 1000f), Offset.Zero, 100f, fit, screen).scale, 0f)
         assertEquals(MIN_ZOOM, ZoomState(2f).zoomedAbout(Offset(500f, 1000f), Offset.Zero, 0.01f, fit, screen).scale, 0f)
-        // Back at the fitted size the picture is centred again.
         assertEquals(Offset.Zero, ZoomState(2f, Offset(300f, 0f)).zoomedAbout(Offset(500f, 1000f), Offset.Zero, 0.01f, fit, screen).offset)
     }
 
@@ -273,7 +262,6 @@ class FileViewerTest {
         val fit = Size(1000f, 1000f)
         val container = Size(1000f, 1000f)
         val focus = Offset(800f, 300f)
-        // The picture point under `focus` before: container-centre + offset + scale * (q - centre).
         val before = ZoomState()
         val after = before.zoomedAbout(focus, Offset.Zero, 2f, fit, container)
         assertEquals(2f, after.scale, 0f)

@@ -186,7 +186,6 @@ private fun MainNav(model: AppModel) {
             onOpenSideChat = { side -> if (beside) shell.push(id, InspectorPage.SideChat(side)) else nav.navigate(Routes.chat(side)) },
             onOpenChat = { chat -> if (beside) shell.select(chat) else nav.navigate(Routes.chat(chat)) },
             onOpenTerminal = { chat, terminal -> if (beside) shell.push(chat, InspectorPage.Terminal(terminal)) else nav.navigate(Routes.terminal(chat, terminal)) },
-            // A localhost link: the chat's computer's page, in the preview screen (phone) or the inspector (large screens).
             onOpenPreview = { chat, url -> if (beside) shell.push(id, InspectorPage.Preview(chat, url)) else nav.navigate(Routes.preview(chat, url)) },
             onOpenSubagent = { parent, doc, title, running ->
                 if (beside) shell.push(id, InspectorPage.Subagent(parent, doc, title, running)) else nav.navigate(Routes.subagent(parent, doc, title, running))

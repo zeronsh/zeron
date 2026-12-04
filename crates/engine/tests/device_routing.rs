@@ -1576,10 +1576,6 @@ async fn workspace_file_surface_proxies_over_the_relay() {
         .expect("remote search warm-up");
     assert!(matches!(warm["state"].as_str(), Some("building" | "ready")));
 
-    // Workspace-independent metadata forwards the same way: `src/remote.rs`
-    // lives on device B. The answer must be B's, not A's: a host's own
-    // `device-id` state file is blocked on that host but an ordinary file on
-    // the other, so only B answers "file" / null respectively.
     let remote_file = repo_b.join("src/remote.rs").to_string_lossy().into_owned();
     let a_state = dirs.path().join("a-files/device-id").to_string_lossy().into_owned();
     let b_state = dirs.path().join("b-files/device-id").to_string_lossy().into_owned();
@@ -1598,9 +1594,6 @@ async fn workspace_file_surface_proxies_over_the_relay() {
     assert_eq!(metadata["entries"][2]["kind"], "file");
     assert!(metadata["entries"][3].is_null());
 
-    // ReadHostFile forwards the same way. A's own `device-id` state file
-    // proves the routing: it is blocked on A but an ordinary file for B, so
-    // the answers differ by which host served them.
     let host_read = client
         .call(
             methods::READ_HOST_FILE,
@@ -1633,8 +1626,6 @@ async fn workspace_file_surface_proxies_over_the_relay() {
         matches!(&local_error, zeron_rpc::RpcError::Capability(code) if code == zeron_rpc::capability_errors::HOST_FILE_BLOCKED),
         "{local_error}"
     );
-    // ReadHostFileChunk forwards too, with the same split: A's state file
-    // is B's ordinary one, and its bytes come back whole from B.
     let chunk = client
         .call(
             methods::READ_HOST_FILE_CHUNK,
@@ -1671,7 +1662,6 @@ async fn workspace_file_surface_proxies_over_the_relay() {
         matches!(&local_chunk_error, zeron_rpc::RpcError::Capability(code) if code == zeron_rpc::capability_errors::HOST_FILE_BLOCKED),
         "{local_chunk_error}"
     );
-    // Capability codes survive the relay unchanged.
     let missing_error = client
         .call(
             methods::READ_HOST_FILE,

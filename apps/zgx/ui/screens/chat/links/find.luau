@@ -1,18 +1,3 @@
--- "Find in files" for a link nothing was found for: the
--- name it was written with, put in the filter of the owner's Files pane,
--- whose tree finds it in folders not read yet.
---
---   Find.query(raw) -> string       what to look for: the file's (or folder's)
---                                   name as written, its line and folders
---                                   left off
---   Find.available(ctx, host)       whether it can be done: the panel has the
---                                   call (`host`: its module) and its Files
---                                   read the owner's folder (a side chat of
---                                   another folder isn't searched there)
---   Find.run(ctx, raw, host)        does it
---   Find.missing(ctx, raw, host, title?)  the toast "Couldn't find <raw>" (or
---                                   `title`), with a Find in files action
---                                   where it can
 
 local ds = require("@ds")
 local route = require("@app/screens/shell/route")
@@ -37,8 +22,6 @@ function M.run(ctx: any, raw: string, host: any)
 	host.find_in_files(ctx.panel or ctx.owner, query, route.project:peek())
 end
 
--- The names a toast's action was made for, by its token (an action is told
--- one word): the newest few.
 local finds: { [string]: { ctx: any, raw: string, host: any } } = {}
 local seq = 0
 local KEPT = 8

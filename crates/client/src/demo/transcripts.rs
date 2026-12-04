@@ -889,10 +889,6 @@ fn short(host: &str, now: i64, prompt: &str, reply: &str) -> Vec<SessionMessageE
     ]
 }
 
-/// A reply that names files, for the phone's read-only viewer: every kind
-/// the demo disk (`files.rs`) answers — a file at a line and at a range, a
-/// symlink, a file outside the chat's folder, and the ones that can't be
-/// shown (binary, too large, a dangling link, missing).
 fn oklch(host: &str, now: i64) -> Vec<SessionMessageEntry> {
     vec![
         user("m1", now - 120_000, "OKLCH conversion drifts from the desktop."),

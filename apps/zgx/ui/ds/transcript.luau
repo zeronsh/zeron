@@ -70,34 +70,16 @@ export type Props = {
 	pictures: ReplyPicture.Pictures?,
 	sent_pictures: ReplyPicture.Pictures?,
 	open_link: ((target: string) -> ())?,
-	-- A file a tool row read, wrote or edited (ds/activity's `open_path`,
-	-- `path_menu`, `path_tip`): what opens it, its menu and its tooltip.
-	-- Without `open_path`, the row uses `open_link`; without the others, it
-	-- has no menu of its own and says its path.
 	open_path: ((target: string) -> ())?,
 	path_menu: ((target: string) -> Markdown.LinkMenu?)?,
 	path_tip: ((target: string) -> any?)?,
-	-- The chat whose panel a web link here belongs to (a lane's, a split
-	-- pane's), a string or a function: ds/markdown's `owner`.
 	link_owner: (string | () -> string?)?,
 	chat_of: ((id: string) -> { title: string, mark: Mark.Name?, status: string?, detail: string? }?)?,
 	open_sender: ((chat: string, title: string) -> ())?,
 	link_menu: ((target: string) -> Markdown.LinkMenu?)?,
 	link_chip: ((target: string, label: string?) -> Markdown.LinkChip?)?,
-	-- A reply's inline code that is a path, a link once the host has found
-	-- what it names (ds/markdown `code`: `links`, `epoch`, `open`, `menu`),
-	-- and the target a click is waiting for ("" when none), whose paragraph
-	-- shows a busy cursor (ds/markdown `busy`). Only a reply's code, once
-	-- its turn is over.
 	link_code: Markdown.Code?,
 	link_busy: (() -> string)?,
-	-- A reply's own links, by its id: what `open_link`, `link_menu`,
-	-- `link_chip`, `link_code`, `link_busy`, `open_path`, `path_menu`,
-	-- `path_tip` and `link_owner` are for that reply, as screens/chat/links'
-	-- `of_reply` gives them (`open`, `link_menu`, `link_chip`, `code`,
-	-- `busy`, `open_path`, `path_menu`, `path_tip`, `web_owner`): a view
-	-- that knows the commands the agent ran above it. A reply it gives
-	-- nothing for (nil) has the props above, as without it.
 	link_reply: ((reply: string) -> any?)?,
 	find: TranscriptFind?,
 	on_open_subagent: ((sub: { ref: string, title: string?, status: string? }) -> ())?,
@@ -597,7 +579,6 @@ type View = {
 	link_chip: ((target: string, label: string?) -> Markdown.LinkChip?)?,
 	code: Markdown.Code?,
 	busy: (() -> string)?,
-	-- (A tool row's file: Props' `open_path`, `path_menu`, `path_tip`.)
 	open_path: ((target: string) -> ())?,
 	path_menu: ((target: string) -> Markdown.LinkMenu?)?,
 	path_tip: ((target: string) -> any?)?,
@@ -607,9 +588,6 @@ type View = {
 	find: ((key: string) -> any)?,
 }
 
--- The links a reply is built with: its own (Props' `link_reply`: a view that
--- knows the commands the agent ran above it), else the props' (`open_link`,
--- …), under the names a link view has them.
 local function reply_links(props: Props, id: string): any
 	local own = if props.link_reply then props.link_reply(id) else nil
 	if own then
@@ -735,8 +713,6 @@ local function blocks_of(list: () -> { Block }, m: Message, now: () -> Message, 
 			return Activity {
 				key = `{m.id}:{b.id}`,
 				open_subagent = if view then view.open_subagent else nil,
-				-- (A file a tool read or edited: its line opens it where a
-				-- reply's link to it opens.)
 				open_path = if view then (view.open_path or view.open) else nil,
 				path_menu = if view then view.path_menu else nil,
 				path_tip = if view then view.path_tip else nil,
@@ -840,7 +816,6 @@ local function blocks_of(list: () -> { Block }, m: Message, now: () -> Message, 
 			owner = if view then view.owner else nil,
 			link_menu = if view then view.link_menu else nil,
 			link_chip = if view then view.link_chip else nil,
-			-- (Its code asked about once the whole turn is over.)
 			code = if view then view.code else nil,
 			settled = function(): boolean
 				return now().streaming ~= true
@@ -1191,8 +1166,6 @@ local function reply(
 			Activity {
 				key = m.id,
 				open_subagent = if view then view.open_subagent else nil,
-				-- (A file a tool read or edited: its line opens it where a
-				-- reply's link to it opens.)
 				open_path = if view then (view.open_path or view.open) else nil,
 				path_menu = if view then view.path_menu else nil,
 				path_tip = if view then view.path_tip else nil,
@@ -2231,7 +2204,6 @@ local function Transcript(props: Props): Node
 		ui.on_cleanup(function()
 			runways[m.id] = nil
 		end)
-		-- (A reply's links are its own: the commands the agent ran above it.)
 		local own = if m.role == "user" or m.role == "switch" or m.role == "wake" then nil else reply_links(props, m.id)
 		return ui.row {
 			ref = outer,

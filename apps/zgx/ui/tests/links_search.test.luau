@@ -1,10 +1,3 @@
--- A path written short is looked for, not guessed at: the commands the
--- agent ran above a reply go with its links (so `src/chat.rs` after
--- `cd apps/zgx` is `apps/zgx/src/chat.rs`), a name two places have asks
--- which is meant, a name nowhere offers to look in the Files pane, and one
--- the host's index couldn't judge yet is asked again once. On
--- ui/chat_fixture.luau's `agent_turn`, in a chat whose folder is
--- /work/atlas: an early reply, then one whose tools `cd apps/zgx`.
 
 local function setup(): any
 	local app = mount("chat_fixture.luau")
@@ -29,7 +22,6 @@ local function link(name: string): string
 	return `#transcript >> role:link "{name}"`
 end
 
--- Frames until `ok()`, at most `n`: time moves with them.
 local function until_(app: any, n: number, ok: () -> boolean): boolean
 	for _ = 1, n do
 		if ok() then
@@ -40,12 +32,10 @@ local function until_(app: any, n: number, ok: () -> boolean): boolean
 	return ok()
 end
 
--- ── The agent's commands ──────────────────────────────────────────────
 test("a path written short opens where the agent moved to, by the commands above its reply", function()
 	local app = setup()
 	app:click(link("now"))
 	app:frames(5)
-	-- (The host was told the commands of the rows above, and above it in its own reply.)
 	expect(app:state("resolve_cmds")).to_be("cd apps/zgx && cargo test")
 	expect(calls(app)).to_contain("open_file:s2:apps/zgx/src/chat.rs@9")
 	expect(app:error()).to_be(nil)
@@ -58,12 +48,10 @@ test("the same words in an earlier reply, before the agent moved, are not the la
 	expect(app:state("resolve_cmds")).to_be("")
 	expect(calls(app)).never.to_contain("open_file:")
 	expect(app:has('"Couldn\'t find src/chat.rs:9"')).to_be(true)
-	-- The later reply's, asked after, is still its own answer (the cache keys by the commands).
 	app:click(link("now"))
 	app:frames(5)
 	expect(calls(app)).to_contain("open_file:s2:apps/zgx/src/chat.rs@9")
 	expect(count(calls(app), "source:href:src/chat%.rs:9")).to_be(2)
-	-- And each from the cache then.
 	app:click(link("now"))
 	app:frames(5)
 	app:click(link("early"))
@@ -74,7 +62,6 @@ end)
 
 test("inline code is a link in the reply the agent had moved before, code in the one before it", function()
 	local app = setup()
-	-- (The turn is over: the code is asked about.)
 	app:frames(30)
 	expect(app:count(link("src/chat.rs:9"))).to_be(1)
 	app:click(link("src/chat.rs:9"))
@@ -101,8 +88,6 @@ test("a long reply the host set aside still tells where the agent moved, to its 
 	app:frames(40)
 	app:wait("#never-shown", { timeout_ms = 60 })
 	app:frames(10)
-	-- (The reply's own tools, and those it left the agent after, are the host's
-	-- blocks: asked for, once, however many replies are asked about.)
 	app:command("ask_agent_cmds_aside")
 	expect(app:state("agent_cmds_aside")).to_be("cd apps/zgx && cargo build;cd apps/zgx && cargo build")
 	app:click(link("after"))
@@ -113,12 +98,10 @@ test("a long reply the host set aside still tells where the agent moved, to its 
 	expect(app:error()).to_be(nil)
 end)
 
--- ── Which of several ──────────────────────────────────────────────────
 local function item(name: string): string
 	return `menuitem "{name}"`
 end
 
--- The menu rows drawn now (a closed menu's are listed `hidden`).
 local function rows(app: any): { string }
 	local out = {}
 	local text = app:tree()
@@ -176,7 +159,6 @@ end)
 
 test("a link followed from the keys, the pointer never over one, asks which in the window's middle", function()
 	local app = setup()
-	-- (The view's `open`, as Enter on a focused link calls it.)
 	app:set_state("test_link_target", "lane_tab.luau")
 	app:set_state("test_link_mod", "none")
 	app:command("open_link_held")
@@ -230,7 +212,6 @@ test("the context menu of a name two files share: each of them, then Copy as wri
 	expect(app:error()).to_be(nil)
 end)
 
--- ── Nowhere ───────────────────────────────────────────────────────────
 test("a name nowhere says so, and offers to look in the Files pane", function()
 	local app = setup()
 	app:command("panel_finds_files")
@@ -240,7 +221,6 @@ test("a name nowhere says so, and offers to look in the Files pane", function()
 	expect(app:has('"Find in files"')).to_be(true)
 	app:click('"Find in files"')
 	app:frames(5)
-	-- (Its name, without the folder it was written with.)
 	expect(calls(app)).to_contain("find_in_files:s2:nope.rs")
 	expect(app:error()).to_be(nil)
 end)
@@ -266,17 +246,14 @@ test("the menu of a name nowhere: Find in files, Copy as written", function()
 	expect(app:error()).to_be(nil)
 end)
 
--- ── Not judged yet ────────────────────────────────────────────────────
 test("a name the index can't judge yet is asked again once, and opens when it can", function()
 	local app = setup()
 	app:set_state("index_building", true)
 	app:click(link("idx"))
 	app:frames(5)
-	-- (Not said missing, nothing opened, while it waits.)
 	expect(app:has('~"Couldn\'t find"')).to_be(false)
 	expect(calls(app)).never.to_contain("open_file:")
 	expect(count(calls(app), "source:href:src/idx%.rs")).to_be(1)
-	-- The index is built a moment on: the second ask finds it.
 	app:set_state("index_building", false)
 	expect(until_(app, 120, function(): boolean
 		return string.find(calls(app), "open_file:s2:src/idx.rs", 1, true) ~= nil
@@ -292,12 +269,10 @@ test("a name still not judged after the second ask says the index is being built
 	app:click(link("idx"))
 	app:command("panel_finds_files")
 	expect(app:wait('~"Still looking through atlas"', { timeout_ms = 3000 })).to_be(true)
-	-- (Find in files too: the Files pane's own search may be ready.)
 	expect(app:has('"Find in files"')).to_be(true)
 	expect(app:has('~"Couldn\'t find"')).to_be(false)
 	expect(count(calls(app), "source:href:src/idx%.rs")).to_be(2)
 	expect(calls(app)).never.to_contain("open_file:")
-	-- Not kept: the next click asks anew, and finds it.
 	app:set_state("index_building", false)
 	app:click(link("idx"))
 	app:frames(5)
@@ -316,7 +291,6 @@ test("inline code the index can't judge yet is asked again once, and is a link w
 	app:frames(10)
 	expect(app:count(link("src/idx.rs"))).to_be(0)
 	expect(count(calls(app), "source:code:src/idx%.rs")).to_be(1)
-	-- (The index is built before the second ask.)
 	app:set_state("index_building", false)
 	expect(until_(app, 120, function(): boolean
 		return app:count(link("src/idx.rs")) == 1
@@ -341,13 +315,11 @@ test("inline code still not judged after the second ask stays code", function()
 	expect(app:error()).to_be(nil)
 end)
 
--- ── Tooltips ──────────────────────────────────────────────────────────
 local function tip(app: any, target: string): string
 	app:set_state("tip_text", "")
 	app:set_state("test_tip_target", target)
 	app:set_state("test_tip_source", "link")
 	app:command("ask_tip")
-	-- (Asked again once, a moment on, when the host couldn't judge yet.)
 	until_(app, 120, function(): boolean
 		return app:state("tip_text") ~= ""
 	end)

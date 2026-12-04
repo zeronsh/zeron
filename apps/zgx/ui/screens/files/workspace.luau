@@ -426,13 +426,6 @@ function M.show_in_view(id: string, path: string): boolean
 	return true
 end
 
--- A picture in the document at `document` (or a link, for a pane with no
--- chat to resolve it: screens/files' `on_link`), as a file of its folder:
--- its path from the top and its `#anchor`, or nil for one that isn't (the
--- web's, an absolute path, past the top). The shipping app's
--- `relative_target` (files/markdown_preview.rs). A link in a preview of a
--- chat's folder goes by the chat's links instead (screens/chat/links:
--- `./`, `../`, `:12`, `~`, folders), which this one can't read.
 function M.relative(document: string, target: string): (string?, string?)
 	if string.sub(target, 1, 11) == "zeron-file:" then
 		return M.relative("", string.sub(target, 12))
@@ -479,8 +472,6 @@ function M.relative(document: string, target: string): (string?, string?)
 	return table.concat(parts, "/"), anchor
 end
 
--- Whether a link is to a place in its own document (`#heading`): nothing
--- to open.
 function M.in_document(target: string): boolean
 	return string.sub(target, 1, 1) == "#"
 end
@@ -530,18 +521,12 @@ function M.show_line(id: string, path: string, at: any)
 	M.lines:set_key(id, { path = path, at = at })
 end
 
--- Folders to show in the tree, by view: the pane of view `id` places `path`
--- (a folder of the root, not read yet perhaps) in its tree and shows it,
--- selected and scrolled to, the tree out over a file if it is narrow.
 M.dirs = ui.state("files_dirs", {} :: { [string]: string })
 
 function M.show_dir(id: string, path: string)
 	M.dirs:set_key(id, path)
 end
 
--- Names to find, by view: the pane of view `id` has its tree's filter set to
--- `query` (a link to a file nothing found: Find in files), the tree out
--- (and over a file, if it is narrow) so the filter shows what it finds.
 M.filters = ui.state("files_filters", {} :: { [string]: string })
 
 function M.show_filter(id: string, query: string)
@@ -573,8 +558,6 @@ local function bump(w: Workspace)
 	w.revision:set(w.revision:peek() + 1)
 end
 
--- A folder of the root in the tree, with the folders on its way (unread
--- ones are read as they open): where `show_dir` takes the view to.
 function M.place_dir(w: Workspace, path: string)
 	if not w.model.by_path[path] then
 		FileTree.place(w.model, path, true)

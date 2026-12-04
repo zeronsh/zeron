@@ -65,15 +65,9 @@ import uniffi.zeron_core.FileException
 import uniffi.zeron_core.LinkKind
 import uniffi.zeron_core.highlightCode
 
-/** Where a read-only file view stands: reading, showing text or a picture, or saying why not. */
 private sealed interface FileLoad {
     data object Loading : FileLoad
 
-    /**
-     * `spans` run parallel to `lines` (empty when there is nothing to colour);
-     * `rows` are what the list shows: each line cut into pieces of at most
-     * [ROW_CHARS] characters.
-     */
     data class Text(
         val lines: List<String>,
         val rows: List<FileRow>,
@@ -81,23 +75,15 @@ private sealed interface FileLoad {
         val truncated: Boolean,
     ) : FileLoad
 
-    /** A picture (PNG, JPEG, GIF or WebP), decoded to fit in memory. */
     data class Image(val bitmap: ImageBitmap, val name: String) : FileLoad
 
-    /** Binary, or not UTF-8, and not a picture the phone can draw: nothing to show. */
     data object Binary : FileLoad
 
     data class Failed(val notice: FileNotice) : FileLoad
 }
 
-/** What a failed read tells the user; `retry` when asking again can help. */
 internal data class FileNotice(val title: String, val detail: String, val retry: Boolean)
 
-/**
- * The words for a host's refusal (one per `FileError`; the host's own message for `Other`).
- * `fromBytes` says the refusal came from the bytes call, which allows 10 MiB where
- * the text call stops at 8 MiB.
- */
 internal fun fileNotice(error: FileException, fromBytes: Boolean = false): FileNotice = when (error) {
     is FileException.NotFound ->
         FileNotice("File not found", "It may have been moved or deleted on the chat's computer.", retry = false)
@@ -121,17 +107,11 @@ internal fun fileNotice(error: FileException, fromBytes: Boolean = false): FileN
         FileNotice("Couldn't read the file", error.reason.ifBlank { "Something went wrong." }, retry = true)
 }
 
-/** The lines of `text` as shown: split on LF, the empty piece after a final LF dropped. */
 internal fun fileLines(text: String): List<String> {
     val lines = text.split('\n')
     return if (lines.size > 1 && lines.last().isEmpty()) lines.dropLast(1) else lines
 }
 
-/**
- * The 0-based lines a link marks: `line..endLine` (1-based, as `LinkKind.File`
- * carries them), kept inside a file of `count` lines. `null` when the link
- * names no line or one the file doesn't have (the file then opens at its top).
- */
 internal fun markedLines(line: UInt?, endLine: UInt?, count: Int): IntRange? {
     val first = line?.toLong() ?: return null
     if (first < 1 || first > count) return null
@@ -139,27 +119,15 @@ internal fun markedLines(line: UInt?, endLine: UInt?, count: Int): IntRange? {
     return (first - 1).toInt()..(last - 1).toInt()
 }
 
-/** "line 12" / "lines 12–20" for a header, `null` when the link names none. */
 internal fun lineLabel(line: UInt?, endLine: UInt?): String? {
     if (line == null || line == 0u) return null
     return if (endLine != null && endLine > line) "lines $line–$endLine" else "line $line"
 }
 
-/**
- * The longest piece of a line one list row lays out. A minified file is a few
- * lines of millions of characters; one text of that size laid out on the main
- * thread would freeze the screen, so such a line is shown in rows of this size.
- */
 internal const val ROW_CHARS = 4096
 
-/** `line[from, to)` of file line `line` (0-based): one row of the list. */
 internal data class FileRow(val line: Int, val from: Int, val to: Int)
 
-/**
- * The rows for `lines`: a line of up to `chunk` characters is one row (an empty
- * line too); a longer one is cut into rows of at most `chunk`, never between
- * the halves of a surrogate pair.
- */
 internal fun fileRows(lines: List<String>, chunk: Int = ROW_CHARS): List<FileRow> {
     require(chunk >= 2) { "a row must hold a surrogate pair" }
     val rows = ArrayList<FileRow>(lines.size)
@@ -175,14 +143,11 @@ internal fun fileRows(lines: List<String>, chunk: Int = ROW_CHARS): List<FileRow
     return rows
 }
 
-/** The index of the first row of file line `line` (0-based); 0 when there is none. */
 internal fun rowIndexOfLine(rows: List<FileRow>, line: Int): Int = maxOf(0, rows.indexOfFirst { it.line >= line })
 
-/** One line of code with the core's spans (UTF-16 offsets into `line`) painted. */
 internal fun styledLine(line: String, spans: List<CodeSpan>?, paint: (ColorRole) -> Color): AnnotatedString =
     styledSlice(line, 0, line.length, spans, paint)
 
-/** `line[from, to)` with the part of the core's spans (offsets into the whole `line`) that falls in it. */
 internal fun styledSlice(line: String, from: Int, to: Int, spans: List<CodeSpan>?, paint: (ColorRole) -> Color): AnnotatedString {
     val text = if (from == 0 && to == line.length) line else line.substring(from, to)
     if (spans.isNullOrEmpty()) return AnnotatedString(text)
@@ -197,38 +162,17 @@ internal fun styledSlice(line: String, from: Int, to: Int, spans: List<CodeSpan>
     }
 }
 
-/**
- * Whether a refusal of the bytes call means "no picture to show" rather than a
- * failure: a computer too old to have the call (`Unsupported`), and a path or
- * file the core could not read as bytes though `readFile` could tell it was
- * binary (`Other`). Both read as a binary file, as before the call existed.
- */
 internal fun isBinaryNotice(error: FileException): Boolean =
     error is FileException.Unsupported || error is FileException.Other
 
-/** Extensions of the pictures the phone can draw; they decide whether a file over 8 MiB is worth the bytes call. */
 private val PICTURE_EXTENSIONS = setOf("png", "jpg", "jpeg", "gif", "webp")
 
-/** Whether `name` ends in the extension of a picture the phone can draw (case aside). */
 internal fun hasPictureExtension(name: String): Boolean =
     name.substringAfterLast('.', "").lowercase() in PICTURE_EXTENSIONS
 
-/**
- * Whether `readFile` failing with `error` on `name` should be answered by the
- * bytes call instead: the text call refuses a file over 8 MiB, the bytes call
- * takes up to 10 MiB, so a picture of 8 to 10 MiB is only reachable there. The
- * name decides, since the bytes are not known yet; the bytes call then says
- * whether it is a picture at all.
- */
 internal fun shouldTryBytes(error: FileException, name: String): Boolean =
     error is FileException.TooLarge && hasPictureExtension(name)
 
-/**
- * `link` is binary (or too large as text, but named like a picture): a picture is
- * drawn, anything else stays a binary file. One request, and the decode, off the
- * main thread. A refusal that is no "binary file" becomes a notice here, not an
- * exception, so that a too-large picture is worded for the bytes call's 10 MiB.
- */
 private suspend fun readBinaryForViewer(core: CoreClient, chatId: String, link: LinkKind.File): FileLoad =
     try {
         val file = core.readFileBytes(chatId, link.path, link.outside)
@@ -236,8 +180,6 @@ private suspend fun readBinaryForViewer(core: CoreClient, chatId: String, link: 
             FileLoad.Binary
         } else {
             withContext(Dispatchers.Default) {
-                // Leaving the screen cancels this; the decode itself can't be interrupted, so look
-                // between its steps (and withContext drops the result of a cancelled block).
                 ensureActive()
                 decodeImage(file.bytes, file.mime, checkpoint = { ensureActive() })?.let { FileLoad.Image(it, file.name) } ?: FileLoad.Binary
             }
@@ -246,13 +188,11 @@ private suspend fun readBinaryForViewer(core: CoreClient, chatId: String, link: 
         if (isBinaryNotice(e)) FileLoad.Binary else FileLoad.Failed(fileNotice(e, fromBytes = true))
     }
 
-/** Read `link` on the chat's computer and colour it; refusals become a notice. */
 private suspend fun readForViewer(core: CoreClient, chatId: String, link: LinkKind.File): FileLoad =
     try {
         val read = try {
             core.readFile(chatId, link.path, link.outside)
         } catch (e: FileException) {
-            // A picture of 8 to 10 MiB: the text call refuses it, the bytes call allows it.
             if (!shouldTryBytes(e, link.path)) throw e
             null
         }
@@ -260,7 +200,6 @@ private suspend fun readForViewer(core: CoreClient, chatId: String, link: LinkKi
         if (read == null || read.binary || text == null) {
             readBinaryForViewer(core, chatId, link)
         } else {
-            // Parsing the whole file is the core's work, off the main thread.
             withContext(Dispatchers.Default) {
                 val lines = fileLines(text)
                 FileLoad.Text(lines, fileRows(lines), highlightCode(text, read.language), read.truncated)
@@ -274,15 +213,8 @@ private suspend fun readForViewer(core: CoreClient, chatId: String, link: LinkKi
         FileLoad.Failed(fileNotice(FileException.Other(e.message ?: "")))
     }
 
-/** Lines kept above a marked line when the file opens on it. */
 private const val LEAD_LINES = 3
 
-/**
- * Full-screen, read-only view of a file a reply named: read on
- * the chat's computer, coloured by the core, opened on the line the link
- * names with `line..endLine` marked; a picture is drawn, to pinch and drag.
- * Anything the host refuses is a notice, never a blank screen.
- */
 @Composable
 fun FileViewer(core: CoreClient, chatId: String, link: LinkKind.File, onDismiss: () -> Unit) {
     var attempt by remember { mutableIntStateOf(0) }
@@ -295,7 +227,6 @@ fun FileViewer(core: CoreClient, chatId: String, link: LinkKind.File, onDismiss:
         DialogSystemBars()
         Surface(Modifier.fillMaxSize().testTag("file-viewer"), color = MaterialTheme.colorScheme.background) {
             Column(Modifier.fillMaxSize().safeDrawingPadding()) {
-                // Which lines, once the file says it has them.
                 val label = (load as? FileLoad.Text)?.let { doc ->
                     markedLines(link.line, link.endLine, doc.lines.size)?.let { lineLabel((it.first + 1).toUInt(), (it.last + 1).toUInt()) }
                 }
@@ -352,13 +283,11 @@ private fun CodeBody(doc: FileLoad.Text, link: LinkKind.File) {
     val scheme = MaterialTheme.colorScheme
     val palette = remember(scheme, dark) { TranscriptPalette(dark, scheme) }
     val marked = remember(doc, link.line, link.endLine) { markedLines(link.line, link.endLine, doc.lines.size) }
-    // Opens on the marked line (a little below the top), not scrolled to it afterwards.
     val listState = rememberLazyListState(
         initialFirstVisibleItemIndex = marked?.let { maxOf(0, rowIndexOfLine(doc.rows, it.first) - LEAD_LINES) } ?: 0,
     )
     val digits = doc.lines.size.toString().length
     val numberWidth = with(LocalDensity.current) { (digits * 7.5f).sp.toDp() }
-    // Built here, not at class load: the font family needs the app's assets.
     val style = remember { TextStyle(fontFamily = GeistMono, fontSize = 12.sp, lineHeight = 18.sp) }
     val numberColor = Color(palette[ColorRole.TEXT_TERTIARY])
     val codeColor = Color(palette[ColorRole.CODE_TEXT])
@@ -378,7 +307,6 @@ private fun CodeBody(doc: FileLoad.Text, link: LinkKind.File) {
                     val text = remember(row, doc.spans, palette) {
                         styledSlice(doc.lines[row.line], row.from, row.to, doc.spans.getOrNull(row.line)) { role -> Color(palette[role]) }
                     }
-                    // The number sits on a line's first row only.
                     CodeLine(if (row.from == 0) "${row.line + 1}" else "", text, marked != null && row.line in marked, style, numberWidth, numberColor, codeColor, markColor)
                 }
             }
@@ -386,11 +314,9 @@ private fun CodeBody(doc: FileLoad.Text, link: LinkKind.File) {
     }
 }
 
-/** One row of a numbered line; text that is too wide wraps under the code column. */
 @Composable
 private fun CodeLine(number: String, text: AnnotatedString, marked: Boolean, style: TextStyle, numberWidth: Dp, numberColor: Color, codeColor: Color, markColor: Color) {
     Row(Modifier.fillMaxWidth().then(if (marked) Modifier.background(markColor) else Modifier)) {
-        // The gutter is not part of what a selection copies.
         DisableSelection {
             Text(
                 number,
@@ -404,7 +330,6 @@ private fun CodeLine(number: String, text: AnnotatedString, marked: Boolean, sty
     }
 }
 
-/** Why there is nothing to read: a title, what it means, and Try again when that can help. */
 @Composable
 private fun ViewerNotice(notice: FileNotice, onRetry: () -> Unit) {
     Column(

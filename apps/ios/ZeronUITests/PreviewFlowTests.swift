@@ -1,9 +1,5 @@
 import XCTest
 
-/// A localhost link in a reply opens the preview screen, never the phone's own
-/// localhost and never Safari. The demo
-/// workspace has no direct connections, so its own answer is "can't connect
-/// directly"; a debug build can stand in other answers (`-preview-fake`).
 final class PreviewFlowTests: XCTestCase {
     override func setUp() {
         continueAfterFailure = false
@@ -31,9 +27,6 @@ final class PreviewFlowTests: XCTestCase {
         link.tap()
     }
 
-    /// No direct connection on this device: the screen opens (it is not the
-    /// old toast, and not Safari), says it can't connect directly after the
-    /// grace period, and closes.
     func testLocalhostLinkOpensPreviewAndSaysWhyItCannotConnect() {
         let app = launch()
         tapLocalhostLink(app)
@@ -50,8 +43,6 @@ final class PreviewFlowTests: XCTestCase {
         XCTAssertTrue(app.scrollViews["transcript"].waitForExistence(timeout: 5), "back in the transcript")
     }
 
-    /// The dev server's port is gone from the device's catalog: the cause is
-    /// named, with the port, and the retry button is there.
     func testNoServiceNamesThePort() {
         let app = launch(["-preview-fake", "noservice"])
         tapLocalhostLink(app)
@@ -59,14 +50,11 @@ final class PreviewFlowTests: XCTestCase {
         XCTAssertTrue(title.waitForExistence(timeout: 10))
         XCTAssertEqual(title.label, "Nothing is running on port 3000")
         XCTAssertTrue(app.buttons["preview-retry"].exists)
-        // The back/forward/reload chrome is there, back and forward off.
         XCTAssertFalse(app.buttons["preview-back"].isEnabled)
         XCTAssertFalse(app.buttons["preview-forward"].isEnabled)
         snapshot(app, "preview-no-service")
     }
 
-    /// Only localhost pages open here: another site typed in the address bar
-    /// is refused instead of loaded.
     func testAddressBarRefusesOtherSites() {
         let app = launch(["-preview-fake", "noservice"])
         tapLocalhostLink(app)
@@ -78,12 +66,6 @@ final class PreviewFlowTests: XCTestCase {
         XCTAssertTrue(toast.waitForExistence(timeout: 5), "refused with a reason")
     }
 
-    /// Against a stand-in proxy and dev server on this Mac
-    /// (scripts/ios/preview-fake-proxy.py <port> <hostname>): the page loads
-    /// through the proxy, links inside it work, back and reload work, another
-    /// localhost address is re-routed through the proxy, and a web link opens
-    /// in the in-app browser. Skipped unless
-    /// `TEST_RUNNER_ZERON_PREVIEW_PROXY=<port>:<hostname>` is set.
     func testPageLoadsThroughTheProxy() throws {
         let spec = try XCTUnwrap(ProcessInfo.processInfo.environment["ZERON_PREVIEW_PROXY"], "set TEST_RUNNER_ZERON_PREVIEW_PROXY")
         let app = launch(["-preview-fake", spec])
@@ -101,7 +83,6 @@ final class PreviewFlowTests: XCTestCase {
         XCTAssertTrue(web.staticTexts["Preview home"].waitForExistence(timeout: 10))
         XCTAssertTrue(app.buttons["preview-forward"].isEnabled)
 
-        // A link to another localhost port goes back through the core.
         web.links["other localhost"].tap()
         XCTAssertTrue(web.staticTexts["Rerouted localhost"].waitForExistence(timeout: 10))
 
@@ -115,19 +96,13 @@ final class PreviewFlowTests: XCTestCase {
         snapshot(app, "preview-web-link")
     }
 
-    /// The proxy moves to another port (the phone's listener was taken while
-    /// suspended): the screen notices, asks again and opens the same page on
-    /// the new port. Needs the stand-in proxy started as
-    /// `REBIND_AFTER=6 scripts/ios/preview-fake-proxy.py <port> <hostname> <port file>`
-    /// (it rebinds once, 6 s after the first connection) and
-    /// `TEST_RUNNER_ZERON_PREVIEW_PROXY_MOVES=@<port file>:<hostname>`.
     func testFollowsAProxyThatMoved() throws {
         let spec = try XCTUnwrap(ProcessInfo.processInfo.environment["ZERON_PREVIEW_PROXY_MOVES"], "set TEST_RUNNER_ZERON_PREVIEW_PROXY_MOVES")
         let app = launch(["-preview-fake", spec])
         tapLocalhostLink(app)
         let web = app.webViews.firstMatch
         XCTAssertTrue(web.staticTexts["Preview home"].waitForExistence(timeout: 15))
-        sleep(12)  // the rebind happens; the screen reloads on the new port
+        sleep(12)
         XCTAssertTrue(web.staticTexts["Preview home"].waitForExistence(timeout: 10))
         web.links["second page"].tap()
         XCTAssertTrue(web.staticTexts["Second page"].waitForExistence(timeout: 15), "a link works on the new proxy port")

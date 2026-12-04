@@ -31,9 +31,6 @@ end
 local M = {}
 M.keys = KEYS
 
--- Whether a pane `room` points wide has no room for a file beside the tree
--- (`width`: the tree's, the theme's by default): narrow, the two never share
--- the row.
 function M.narrow(room: number, width: number?): boolean
 	return room > 0 and room < (width or num("zeron.files.tree", 288)) + FILE_LEAST
 end

@@ -629,10 +629,6 @@ fn script_host_at(cx: &mut WindowContext, path: PathBuf, entry: &str) -> ScriptH
         windows.open(onboarding_window(), move |cx| open(cx, "app.luau", false));
         window.close();
     });
-    // `mailto:` in the mail app: what a link's `href` opens, if it is a
-    // sound URL (links.rs `url_route`: no credentials, whitespace, `\` or
-    // broken `%`); a `zeron://` route goes to the app. Anything else is
-    // refused, never handed to the system.
     host.action("open_url", |url| {
         if plugins::preview::current().is_some() {
             plugins::host_bar::links_need_keeping();

@@ -1,11 +1,3 @@
--- A web link says where it goes, and a link to localhost goes where its
--- chat's machine has it: the dev server of the chat's project through the
--- preview proxy, the address as written on this Mac, a
--- toast and no browser for a port of another machine. By every road: a
--- click, ⌘, ⌥, a middle click, the menu's entries. On ui/chat_fixture.luau
--- (`localhost_turn`: a chat whose folder is /work/atlas, on this Mac, the
--- box with `chat_on_box`) and ui/markdown_links_fixture.luau (a VM with no
--- gate).
 
 local DEV = "http://localhost:3000/app?x=1#top"
 local PREVIEW = "http://web.proj.localhost:7400/app?x=1#top"
@@ -27,7 +19,6 @@ local function calls(app: any): string
 	return app:state("calls") :: string
 end
 
--- (What the host says of the chat's previews, once it has.)
 local function serving(app: any, chat_id: string, services: { any })
 	app:set_state("previews", { chat = chat_id, ready = true, services = services })
 	app:frames(2)
@@ -42,7 +33,6 @@ local function until_(app: any, done: () -> boolean)
 	end
 end
 
--- (The test driver's click holds no key: a view's `open` is told them.)
 local function held(app: any, mod: string, target: string, owner: string?)
 	app:set_state("test_link_target", target)
 	app:set_state("test_link_mod", mod)
@@ -60,7 +50,6 @@ local function dev(app: any)
 	app:frames(5)
 end
 
--- -- what is localhost ------------------------------------------------------------
 
 test("localhost is localhost, 127.x, ::1, ::, 0.0.0.0, *.localhost: and never a host that only looks like it", function()
 	local app = mount("chat_fixture.luau")
@@ -91,7 +80,6 @@ test("localhost is localhost, 127.x, ::1, ::, 0.0.0.0, *.localhost: and never a 
 		"https://example.com:3000=-",
 		"http://localhost:99999=-",
 		"http://localhost:/x=-",
-		-- (A port is a port whatever the scheme: only http(s) goes to the gate.)
 		"ftp://localhost:21=21",
 		"mailto:a@localhost=-",
 		"src/a.rs=-",
@@ -100,7 +88,6 @@ test("localhost is localhost, 127.x, ::1, ::, 0.0.0.0, *.localhost: and never a 
 	expect(app:error()).to_be(nil)
 end)
 
--- -- the tooltip -------------------------------------------------------------------
 
 local function tip(app: any, target: string, label: string?): string
 	app:set_state("test_tip_target", target)
@@ -118,34 +105,27 @@ test("a web link's tooltip names where it goes, host first, always when its word
 	expect(lines[1]).to_be("evil.example")
 	expect(lines[2]).to_be("https://evil.example/a")
 	expect(lines[3]).to_be(nil)
-	-- (Its port is part of where it goes.)
 	expect(string.split(tip(app, "https://evil.example:8443/a", "see this"), "\n")[1]).to_be("evil.example:8443")
-	-- Written as its address, there is nothing to tell a reader.
 	expect(tip(app, "https://example.com/a", "https://example.com/a")).to_be("-")
 	expect(tip(app, "https://example.com/a", "example.com")).to_be("-")
-	-- (No label known: it is told.)
 	expect(string.split(tip(app, "https://example.com/a", nil), "\n")[1]).to_be("example.com")
-	-- A mail address has none.
 	expect(tip(app, "mailto:a@b.co", "mail")).to_be("-")
 	expect(app:error()).to_be(nil)
 end)
 
 test("a localhost link's tooltip says where it goes for its chat: its preview, or another machine", function()
 	local app = chat()
-	-- (Nothing known of the chat's previews: just where it is written to.)
 	expect(tip(app, DEV, "the dev server")).to_be(`localhost:3000\n{DEV}`)
 	serving(app, "s2", { WEB })
 	local lines = string.split(tip(app, DEV, "the dev server"), "\n")
 	expect(lines[1]).to_be("localhost:3000")
 	expect(lines[3]).to_be("→ preview web")
-	-- On the box, with none there: it is not this computer's.
 	app:command("chat_on_box")
 	serving(app, "s2", {})
 	expect(string.split(tip(app, DEV, "the dev server"), "\n")[3]).to_be("On Build box, not this computer")
 	expect(app:error()).to_be(nil)
 end)
 
--- -- a click -----------------------------------------------------------------------
 
 test("a link to a port the chat serves opens its preview, with the link's path, query and fragment", function()
 	local app = chat()
@@ -154,7 +134,6 @@ test("a link to a port the chat serves opens its preview, with the link's path, 
 	expect(calls(app)).to_contain(`panel_for:s2:{PREVIEW}`)
 	expect(calls(app)).never.to_contain("panel_for:s2:http://localhost")
 	expect(#app:opened()).to_be(0)
-	-- Written bare, with another loopback name: the same port, the same service.
 	app:click('#transcript >> role:link "http://127.0.0.1:3000/b"')
 	app:frames(5)
 	expect(calls(app)).to_contain("panel_for:s2:http://web.proj.localhost:7400/b")
@@ -175,8 +154,6 @@ end)
 test("a chat on another machine serves its own: the preview opens from here, whatever its device is called", function()
 	local app = chat()
 	app:command("chat_on_box")
-	-- (The account calls the box "Build box"; the catalog's name for it is
-	-- another, as after a rename: the host's list is the box's alone.)
 	local renamed = table.clone(BOX_WEB)
 	renamed.device = "box-before-the-rename"
 	serving(app, "s2", { renamed })
@@ -193,10 +170,8 @@ test("a service whose address is a bare localhost is no preview: another machine
 	expect(app:has('"localhost:3000 is on Build box"')).to_be(true)
 	expect(calls(app)).never.to_contain("panel_for")
 	expect(app:state("links_last")).to_be("")
-	-- (The same link, written as that bare address, is not "already a preview".)
 	held(app, "cmd", "http://localhost:3000/x")
 	expect(app:state("links_last")).to_be("")
-	-- On this Mac the link as it is written is the same address.
 	local mine = chat()
 	serving(mine, "s2", { { id = "bare", name = "web", port = 3000, url = "http://localhost:3000", device = "MacBook Pro" } })
 	dev(mine)
@@ -248,18 +223,15 @@ end)
 
 test("⌘ and a middle click never take localhost to the system's browser as written", function()
 	local app = chat()
-	-- On another machine with no service: a toast, no `open_url`.
 	app:command("chat_on_box")
 	serving(app, "s2", {})
 	held(app, "cmd", DEV)
 	expect(app:has('"localhost:3000 is on Build box"')).to_be(true)
 	expect(app:state("links_last")).to_be("")
 	expect(calls(app)).never.to_contain("panel")
-	-- With a service: the system's browser, at the preview.
 	serving(app, "s2", { BOX_WEB })
 	held(app, "cmd", DEV)
 	expect(app:state("links_last")).to_be("system:http://api.proj.localhost:7400/app?x=1#top")
-	-- On this Mac with none: the address as written (it is this Mac's own).
 	local mine = chat()
 	serving(mine, "s2", {})
 	held(mine, "cmd", DEV)
@@ -275,11 +247,9 @@ test("⌥ opens the preview in the owner's tab, in a lane the lane's chat's", fu
 	held(app, "alt", DEV)
 	expect(calls(app)).to_contain(`panel_for:s2:{PREVIEW}`)
 	expect(app:state("links_last")).to_be(`app:{PREVIEW}`)
-	-- A lane's owner is another chat: the service is the one of that chat.
 	serving(app, "lane9", { { id = "l", name = "lane-web", port = 3000, url = "http://lane.proj.localhost:7400", device = "MacBook Pro" } })
 	held(app, "alt", DEV, "lane9")
 	expect(calls(app)).to_contain("panel_for:lane9:http://lane.proj.localhost:7400/app?x=1#top")
-	-- On the box with none: nothing opens.
 	app:command("chat_on_box")
 	serving(app, "s2", {})
 	app:set_state("links_last", "")
@@ -293,7 +263,6 @@ test("an address of the preview proxy itself is left as it is, whichever chat's 
 	local app = chat()
 	app:command("chat_on_box")
 	serving(app, "s2", { BOX_WEB })
-	-- (The box's preview address: one of its services' own.)
 	app:click('#transcript >> role:link "here"')
 	app:frames(5)
 	expect(calls(app)).never.to_contain("panel_for:s2:http://web.proj.localhost:7400/x")
@@ -304,15 +273,12 @@ test("an address of the preview proxy itself is left as it is, whichever chat's 
 	expect(app:error()).to_be(nil)
 end)
 
--- -- the host's previews are asked for the owner at the click -------------------------
 
 test("the chat's previews not watched: watched from the click, the answer waited for", function()
 	local app = chat()
-	-- (Another chat is the one the host watches.)
 	serving(app, "chat-9", { WEB })
 	dev(app)
 	expect(calls(app)).never.to_contain("panel_for")
-	-- The host answers a moment later.
 	app:wait("#no-such-node", { timeout_ms = 100 })
 	serving(app, "s2", { WEB })
 	until_(app, function(): boolean
@@ -329,9 +295,7 @@ test("no answer in half a second: as if it served nothing", function()
 	until_(app, function(): boolean
 		return string.find(calls(app), "panel_for", 1, true) ~= nil
 	end)
-	-- (On this Mac: the address as written.)
 	expect(calls(app)).to_contain(`panel_for:s2:{DEV}`)
-	-- On the box, the same silence is a toast.
 	local far = chat()
 	far:command("chat_on_box")
 	dev(far)
@@ -344,7 +308,6 @@ test("no answer in half a second: as if it served nothing", function()
 	expect(far:error()).to_be(nil)
 end)
 
--- -- the menu ---------------------------------------------------------------------
 
 local function rows(app: any): { string }
 	local out = {}
@@ -392,7 +355,6 @@ test("a localhost link's menu adds Open preview when the chat serves the port, a
 	expect(shows(app, "Open preview")).to_be(true)
 	expect(shows(app, "Open in default browser")).to_be(true)
 	expect(shows(app, "Copy link")).to_be(true)
-	-- (A heading says where it goes.)
 	expect(app:tree()).to_contain("localhost:3000 → preview web")
 	pick(app, "Open preview")
 	expect(calls(app)).to_contain(`panel_for:s2:{PREVIEW}`)
@@ -413,7 +375,6 @@ test("the menu of a localhost link with no service has no Open preview; on anoth
 	expect(shows(app, "Open preview")).to_be(false)
 	pick(app, "Open in default browser")
 	expect(app:state("links_last")).to_be(`system:{DEV}`)
-	-- The box's: Open, Open in default browser and the panel are all the toast.
 	app:command("chat_on_box")
 	serving(app, "s2", {})
 	app:set_state("links_last", "")
@@ -438,7 +399,6 @@ test("a web link whose words aren't its address says where it goes in its menu",
 	expect(app:error()).to_be(nil)
 end)
 
--- -- a VM that has no gate (a plugin's) --------------------------------------------
 
 test("a plugin's VM, with no gate, takes a link to localhost as any web link", function()
 	local app = mount("markdown_links_fixture.luau")

@@ -73,24 +73,12 @@ pub(crate) struct ClientInner {
     pub(crate) remote_terminals: zeron_term_link::remote::RemoteTerminals,
     pub(crate) terminals_wake: Arc<tokio::sync::Notify>,
     backgrounded_at: Mutex<Option<std::time::Instant>>,
-    /// 127.0.0.1 port of this device's preview HTTP CONNECT proxy; 0 until
-    /// the listener is bound. [`crate::preview_proxy`] owns the listener and
-    /// sets this once it binds (and back to 0 when it stops);
-    /// [`crate::preview`] reads it. Not to be confused with the desktop
-    /// daemon's preview proxy port (`Catalog::proxy_port` /
-    /// `PreviewSnapshot.proxy_port`) — a different proxy on another machine.
     pub(crate) preview_proxy_port: AtomicU16,
-    /// Direct-path preview failures (P2P pairing/open failures, tunnels cut
-    /// mid-stream), counted by the proxy. On-device diagnostics only — input
-    /// to the relay/TURN decision; never sent anywhere.
     pub(crate) preview_network_failures: Arc<AtomicU64>,
-    /// Wakes the preview proxy's supervisor to check its listener (app back
-    /// in the foreground: the OS may have taken the socket).
     pub(crate) preview_proxy_recheck: Arc<tokio::sync::Notify>,
 }
 
 impl ClientInner {
-    /// The proxy listener announces where it bound (0 = stopped).
     pub(crate) fn set_preview_proxy_port(&self, port: u16) {
         self.preview_proxy_port.store(port, Ordering::Release);
     }

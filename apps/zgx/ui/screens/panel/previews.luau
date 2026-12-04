@@ -1,6 +1,4 @@
 --!strict
---   previews.known(chat)     the host has answered for it: it is the chat
---                            watched and its first frame came (tracked)
 
 local M = {}
 

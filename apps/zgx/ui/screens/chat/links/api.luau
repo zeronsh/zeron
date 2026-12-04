@@ -1,15 +1,3 @@
--- The host's link calls (src/links.rs), each a promise (`:after(on_value,
--- on_error)`); tests stub these two functions (ui/chat_fixture.luau).
---
---   api.resolve(ctx, candidates)   `{ [id] = Resolution }` for up to 64
---                                  `{ id, text, source }`;
---                                  rejected "offline" when the owner's
---                                  device can't be reached
---   api.open_chat(url)             "opened" | "other_workspace" | "unknown" |
---                                  "not_ready": a chat's link opened, here
---                                  in this workspace only
---
--- `ctx` is screens/chat/links/context's; only what the host reads goes.
 
 local M = {}
 

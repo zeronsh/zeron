@@ -1797,21 +1797,15 @@ ui.command {
 	end,
 }
 local panel_stub: any = (require :: any)("@app/screens/panel")
--- (`@12`: the line it goes to, when it says one.)
 local function at_word(at: any): string
 	return if type(at) == "table" and at.line then `@{at.line}` else ""
 end
 panel_stub.open_file = function(session: any, path: string, _project: any, at: any)
 	note(`open_file:{if type(session) == "table" then session.id else session}:{path}{at_word(at)}`)
 end
--- A file outside the chat's folder, read-only in a tab of the owner's panel:
--- `open_host_file:<owner>:<whole path>:<device>@<line>`. The
--- `no_host_panel` command is a panel without it.
 panel_stub.open_host_file = function(owner: string, absolute: string, device: string?, at: any)
 	note(`open_host_file:{owner}:{absolute}:{device or ""}{at_word(at)}`)
 end
--- A panel that can't show a folder to begin with (the real one can); the
--- `panel_reveals_dirs` command is one that can, noting `reveal_dir:<owner>:<path>`.
 panel_stub.reveal_dir = nil
 ui.command {
 	id = "panel_reveals_dirs",
@@ -1822,8 +1816,6 @@ ui.command {
 		end
 	end,
 }
--- A panel that can put a name in its Files pane's filter (the real one can),
--- noting `find_in_files:<owner>:<query>`.
 panel_stub.find_in_files = nil
 ui.command {
 	id = "panel_finds_files",
@@ -1880,12 +1872,6 @@ files_stub.reveal = function(target: any, path: string): any
 	note(`reveal:{target.chat}:{target.root}:{path}`)
 	return settled(nil)
 end
--- What `links.resolve` and `links.open_chat` answer (screens/chat/links/api),
--- by the words asked: `resolve:<text>` is noted per candidate, `resolve_ctx`
--- (`owner|device|root|base_dir|doc`) is the context it came with, and
--- `resolve_cmds` its `agent_cmds` (joined by `|`). A text not here is not a
--- link. `links_hold` keeps the answer back until `links_release`;
--- `links_offline` is a device that can't be reached.
 local links_api = (require :: any)("@app/screens/chat/links/api")
 local RESOLVED: { [string]: any } = {
 	["./a.rs"] = { kind = "workspace_file", path = "src/a.rs", how = "literal" },
@@ -1895,8 +1881,6 @@ local RESOLVED: { [string]: any } = {
 	["/work/atlas/src/main.rs:40:5-9"] = { kind = "workspace_file", path = "src/main.rs", line = 40, column = 5, end_line = 9 },
 	["src/nope.rs"] = { kind = "missing" },
 	["src/"] = { kind = "workspace_dir", path = "src" },
-	-- Found where it wasn't written (the tooltip says how), and a name that
-	-- two files share.
 	["b.rs"] = { kind = "workspace_file", path = "crates/b/src/b.rs", how = "search" },
 	["src/chat.rs:3"] = { kind = "workspace_file", path = "apps/zgx/src/chat.rs", line = 3, how = "agent_dir" },
 	["apps/zgx/src/x.rs"] = { kind = "workspace_file", path = "src/x.rs", how = "stripped" },
@@ -1904,8 +1888,6 @@ local RESOLVED: { [string]: any } = {
 		kind = "ambiguous",
 		candidates = { { path = "ui/screens/chat/lane_tab.luau", outside = false }, { path = "ui/templates/lane_tab.luau", outside = false } },
 	},
-	-- A name two folders and a file share: the candidates a folder (inside
-	-- the chat's, outside it) and a file.
 	["util"] = {
 		kind = "ambiguous",
 		candidates = {
@@ -1916,27 +1898,18 @@ local RESOLVED: { [string]: any } = {
 	},
 	["zeron-chat:%73%31"] = { kind = "chat", chat = { id = "s1" } },
 	["zeron://settings/providers"] = { kind = "web", url = "zeron://settings/providers" },
-	-- An editor's link is the file pipeline (the host maps it as a path).
 	["vscode://file/work/atlas/src/parse.rs:12"] = { kind = "workspace_file", path = "src/parse.rs", line = 12, how = "literal" },
 	["cursor://file/Users/me/x/a.rs:3"] = { kind = "outside_file", path = "/Users/me/x/a.rs", line = 3 },
 	["src/parse.rs:12"] = { kind = "workspace_file", path = "src/parse.rs", line = 12, how = "literal" },
-	-- A tool row's paths (ds/activity: a whole one as `file://`).
 	["file:///work/atlas/src/lexer.rs"] = { kind = "workspace_file", path = "src/lexer.rs", how = "literal" },
 	["docs/notes.md"] = { kind = "workspace_file", path = "docs/notes.md", how = "literal" },
 }
--- What the host says of inline code (source "code": it detects first, so a
--- word that is no path is `not_link`; one that is a path is a file or not
--- there): a real file with its line, a name nothing in the folder has, and
--- the chat a bare chat link names. The rest of the code is no path.
 local CODE_RESOLVED: { [string]: any } = {
 	["src/parse.rs:12"] = { kind = "workspace_file", path = "src/parse.rs", line = 12, how = "literal" },
 	["Cargo.toml"] = { kind = "missing" },
 	["zeron://open/chat/s1?workspace=abc"] = { kind = "chat", chat = { id = "s1", workspace = "abc" } },
 }
--- What the host makes of the rest, by the rules the page had before it did
--- (screens/chat/file_links): a path in the folder or outside it, else no link.
 local function by_the_old_rules(text: string, root: string?): any
-	-- (A web address: the host answers it as itself, validated.)
 	if string.match(text, "^https?://") then
 		return { kind = "web", url = text }
 	end
@@ -1955,11 +1928,7 @@ local function by_the_old_rules(text: string, root: string?): any
 end
 local resolve_ctx = ui.state("resolve_ctx", "")
 local resolve_cmds = ui.state("resolve_cmds", "")
--- Whether the host's index of the folder is still being built (`pending`).
 local index_building = ui.state("index_building", false)
--- What the host says by what the agent ran above the reply (`agent_cmds`) or
--- by its index: `src/chat.rs:9` is in apps/zgx once the agent moved there,
--- else nowhere; `src/idx.rs` is found, or not judged while the index builds.
 local function by_the_state(text: string, ctx: any): any
 	if text == "src/chat.rs:9" then
 		for _, cmd in ctx.agent_cmds or {} do
@@ -1983,17 +1952,14 @@ links_api.resolve = function(ctx: any, candidates: { any }): any
 	resolve_ctx:set(`{ctx.owner}|{ctx.device or "-"}|{ctx.root or "-"}|{ctx.base_dir or "-"}|{ctx.doc}`)
 	resolve_cmds:set(table.concat(ctx.agent_cmds or {}, "|"))
 	local answers: { [string]: any } = {}
-	-- (One per call, with how many candidates it carried.)
 	note(`resolve_call:{#candidates}`)
 	for _, c in candidates do
 		note(`resolve:{c.text}`)
-		-- (How it was asked: a tool row's path is "tool", a reply's link "href".)
 		note(`source:{c.source}:{c.text}`)
 		local found = by_the_state(c.text, ctx)
 			or (if c.source == "code"
 				then CODE_RESOLVED[c.text] or RESOLVED[c.text] or { kind = "not_link" }
 				else RESOLVED[c.text] or by_the_old_rules(c.text, ctx.root))
-		-- (Outside the folder of a chat on another device: that device's.)
 		if ctx.device ~= nil and found.kind == "outside_file" then
 			found = table.clone(found)
 			found.kind = "remote_outside"
@@ -2018,8 +1984,6 @@ links_api.resolve = function(ctx: any, candidates: { any }): any
 	end
 	return settled(answers)
 end
--- What a tool row's tooltip says once asked (`Open.tip`, nothing
--- until it is filled in): `tip_for_tools` has it say where the file is.
 ui.command {
 	id = "tip_for_tools",
 	title = "Tool rows' tooltips are the owner's",
@@ -2031,7 +1995,6 @@ ui.command {
 		end
 	end,
 }
--- (Or as a promise, the host's way: `Open.tip` after a lookup.)
 ui.command {
 	id = "tip_promised",
 	title = "Tool rows' tooltips come after a lookup",
@@ -2043,8 +2006,6 @@ ui.command {
 		end
 	end,
 }
--- (Or a promise held until `tip_release`, answers coming newest first: the
--- oldest, a row the pointer left, last.)
 local tips_held: { () -> () } = {}
 ui.command {
 	id = "tip_held",
@@ -2086,12 +2047,6 @@ ui.command {
 		end
 	end,
 }
--- What `files.read` (a file of the chat's folder) and `files.read_host` (one
--- by its whole path) bring, for Download (screens/files/download): the host
--- noted as `read:<device>:<path>` / `read_host:<device>:<path>`. Each file as
--- the engine reads it: text with CRLF as LF and a BOM off (and which they
--- were), a binary file with no text, a text too big with none, a folder.
--- `read_offline` is a device that can't be reached.
 local READ: { [string]: any } = {
 	["src/parse.rs"] = { text = "fn parse() {}\n", encoding = "utf8", line_ending = "lf" },
 	["docs/crlf.txt"] = { text = "one\ntwo\n", encoding = "utf8", line_ending = "crlf" },
@@ -2101,15 +2056,8 @@ local READ: { [string]: any } = {
 	["docs/big.txt"] = { truncated = true, readonly = "tooLarge", encoding = "unsupported", size = 9000000 },
 	["/var/log/build.log"] = { text = "build ok\n", encoding = "utf8", line_ending = "lf" },
 	["/var/log/blob.bin"] = { encoding = "binary", size = 64 },
-	-- (Over what the host reads as text, and over what it sends as bytes.)
 	["docs/huge.dat"] = { truncated = true, readonly = "tooLarge", encoding = "unsupported", size = 20000000 },
 }
--- What `files.read_bytes` brings (src/files.rs), by the path it's asked
--- (the folder's, relative, or a whole one): base64 of each file's bytes, which
--- are not text: NULs, a CR LF, a SUB and a multi-byte character (a test reads
--- a file back as UTF-8).
--- Noted `read_bytes:<device>:<root>:<path>`. `bytes_old` is a device from
--- before the call.
 local BYTES: { [string]: string } = {
 	["assets/logo.png"] = "AFBLAwQNChoKw6kAAQ==",
 	["/var/log/blob.bin"] = "AAECA38ADQrigqwA",
@@ -2168,9 +2116,6 @@ ui.command {
 		read_offline:set(true)
 	end,
 }
--- A turn linking what Download is for, in a chat whose folder is /work/atlas:
--- a text file, one with CRLF, one with a BOM, a picture, a file too big, a
--- folder, and (outside the folder) a text file and a binary one.
 ui.command {
 	id = "download_turn",
 	title = "A turn linking files to download",
@@ -2191,8 +2136,6 @@ ui.command {
 		}
 	end,
 }
--- A chat's link opened by the host: `other` is another workspace, `ghost` a
--- link that is no chat's; any other opens (the route follows).
 links_api.open_chat = function(url: string): any
 	note(`open_chat:{url}`)
 	local id = string.match(url, "^zeron%-chat:([%w_%-]+)$") or string.match(url, "^zeron://open/chat/([%w_%-]+)") or "s1"
@@ -2204,8 +2147,6 @@ links_api.open_chat = function(url: string): any
 	route.open_session(id)
 	return settled("opened")
 end
--- The chats as the sessions list titles them: `rename_s1` renames one,
--- `drop_s1` takes it out of the list (a chat gone).
 ui.command {
 	id = "rename_s1",
 	title = "Rename the long chat",
@@ -2236,8 +2177,6 @@ ui.command {
 		sessions.now:set(now)
 	end,
 }
--- A link's tooltip as the view asks for it (`link_tip` of the open session's
--- view): `test_tip_target` asked, its text in `tip_text` ("-" for none).
 local tip_target = ui.state("test_tip_target", "")
 local tip_label = ui.state("test_tip_label", "")
 local tip_source = ui.state("test_tip_source", "link")
@@ -2264,9 +2203,6 @@ ui.command {
 		end)
 	end,
 }
--- A tool row's path menu as the view makes it (`path_menu` of the open
--- session's view: source "tool"): `test_tip_target` asked, its entries'
--- names in `path_menu_text`, joined by "|".
 local path_menu_text = ui.state("path_menu_text", "")
 ui.command {
 	id = "ask_path_menu",
@@ -2291,14 +2227,10 @@ ui.command {
 		end
 	end,
 }
--- This Mac's apps, as a file's ⌘-click and ⌥-click go to them.
 files_stub.open_external = function(target: any, path: string, absolute: boolean?): any
 	note(`open_external:{target.chat}:{path}{if absolute then ":whole" else ""}`)
 	return settled(nil)
 end
--- A link clicked with a key held (the test driver's click holds none):
--- `test_link_target` opened by the open session's view with `test_link_mod`
--- ("cmd" or "alt") down.
 local link_target = ui.state("test_link_target", "")
 local link_mod = ui.state("test_link_mod", "")
 ui.command {
@@ -2312,9 +2244,6 @@ ui.command {
 		view.open(link_target:peek(), { [link_mod:peek()] = true })
 	end,
 }
--- A link opened by the view of a chat other than the one on show (a lane's,
--- a split pane's): `test_link_owner` is its owner, `test_link_target` the
--- link, `test_link_mod` the key held ("" for none).
 local link_owner = ui.state("test_link_owner", "lane9")
 ui.command {
 	id = "open_link_in_lane",
@@ -2328,8 +2257,6 @@ ui.command {
 		view.open(link_target:peek(), if mod ~= "" then { [mod] = true } else nil)
 	end,
 }
--- What ds/links reads of a click's keys (the span's `on_click` event) and of a
--- target: `mods_said` is each of them as a word.
 local mods_said = ui.state("mods_said", "")
 ui.command {
 	id = "probe_links",
@@ -2370,7 +2297,6 @@ ui.command {
 		mods_said:set(table.concat(says, ",") .. ";" .. table.concat(inert, " "))
 	end,
 }
--- The user going to another tab of the owner's panel while a link waits.
 ui.command {
 	id = "panel_moves",
 	title = "The owner's panel gets a tab",
@@ -2378,8 +2304,6 @@ ui.command {
 		(require :: any)("@app/screens/panel/state").open("chat:s2", "files", { path = "other.rs" })
 	end,
 }
--- A turn linking files and chats as agents write them: each is one of
--- RESOLVED's, or a chat's own link.
 ui.command {
 	id = "links_turn",
 	title = "A turn with links to resolve",
@@ -2402,10 +2326,6 @@ ui.command {
 		}
 	end,
 }
--- A turn after the agent moved to another folder: an early reply (its commands
--- moved it nowhere) and a later one, whose tools `cd apps/zgx`, link the same
--- `src/chat.rs:9`, and a name two folders and a file share, a name the index
--- can't judge yet, and one nothing has.
 ui.command {
 	id = "agent_turn",
 	title = "A turn after the agent moved to another folder",
@@ -2447,11 +2367,6 @@ ui.command {
 		}
 	end,
 }
--- A long thread whose one reply the host has set aside (more than 48 blocks:
--- its row keeps `runs`, not `blocks` or `tools`, and asks the host for them):
--- its first tools `cd apps/zgx`; a short reply follows, linking a path
--- written short. (A chat, s7, opened with `go_s7`; this fixture's host has no
--- replies set aside, so `Agent.reply_blocks` is answered here, and noted.)
 local ASIDE_BLOCKS: { any } = {
 	{ id = "g:cd", kind = "tools", summary = "Ran 1 command", tools = {
 		{ id = "cd1", kind = "exec", verb = "Ran", target = "cd apps/zgx && cargo build" },
@@ -2497,8 +2412,6 @@ ui.command {
 		end
 	end,
 }
--- What the commands above `lg1` itself (a set-aside reply, whose own tools
--- are the host's) and above `lg3` are, as words.
 ui.command {
 	id = "ask_agent_cmds_aside",
 	title = "Ask for the commands above the long reply and the short one",
@@ -2509,9 +2422,6 @@ ui.command {
 		agent_cmds_aside:set(`{table.concat(own, "|")};{table.concat(below, "|")}`)
 	end,
 }
--- A turn linking the web as agents write it, and the links that aren't:
--- an address, a scheme Zeron doesn't open, one with credentials, an editor's
--- link to a file, Settings'.
 ui.command {
 	id = "web_turn",
 	title = "A turn with web links, and what isn't one",
@@ -2533,9 +2443,6 @@ ui.command {
 		}
 	end,
 }
--- A turn linking a dev server as agents write it: a link, an address
--- written bare, a link to the preview proxy's own address, and one to the
--- web whose words aren't its address.
 ui.command {
 	id = "localhost_turn",
 	title = "A turn with links to localhost",
@@ -2556,8 +2463,6 @@ ui.command {
 		}
 	end,
 }
--- The open session's chat on the box in the sessions' list (where a link's
--- localhost is looked for: `session_on_box` says it of the session record).
 ui.command {
 	id = "chat_on_box",
 	title = "The chat is listed on the box",
@@ -2578,8 +2483,6 @@ ui.command {
 		end
 	end,
 }
--- What ds/links says of a link to localhost: `loopback_ports` is each of the
--- addresses as its port, or `-`.
 local loopback_ports = ui.state("loopback_ports", "")
 ui.command {
 	id = "probe_loopback",
@@ -2649,11 +2552,6 @@ ui.command {
 		}
 	end,
 }
--- A turn naming files and chats as agents write them, in a chat whose
--- folder is /work/atlas: a path in code (with a line), code that isn't a
--- path, another chat's own link written bare and as a link, and a file
--- read and one edited (their rows' lines open them). The chat the route
--- is on: `route_session`.
 ui.command {
 	id = "nav_turn",
 	title = "A turn with paths in code and chat links",
@@ -2681,8 +2579,6 @@ ui.command {
 		}
 	end,
 }
--- The turn over (what a reply's inline code waits for): the last message
--- no longer streams.
 ui.command {
 	id = "nav_end",
 	title = "The reply's turn is over",
@@ -2693,9 +2589,6 @@ ui.command {
 		end
 	end,
 }
--- A file appearing in the folder, as the engine's frames say it: what the
--- host finds for `Cargo.toml` changes, and the folder has a new frame
--- (`files.events`, as the Files pane's watch brings it).
 ui.command {
 	id = "cargo_appears",
 	title = "Cargo.toml is made in the folder",
@@ -2707,8 +2600,6 @@ ui.command {
 		events:set(now)
 	end,
 }
--- The resolution cache filled past its cap (screens/chat/links/cache): what
--- it holds after, and whether the first and the last put are still there.
 local cache_held = ui.state("cache_held", "")
 ui.command {
 	id = "cache_fill",
@@ -2726,7 +2617,6 @@ ui.command {
 		cache_held:set(`{size}|{first}|{last}|{Cache.size()}`)
 	end,
 }
--- (And the file gone again.)
 ui.command {
 	id = "cargo_goes",
 	title = "Cargo.toml is removed from the folder",
@@ -2738,8 +2628,6 @@ ui.command {
 		events:set(now)
 	end,
 }
--- A finished reply of text, a tool and text again, each text with code: one
--- reply, two Markdown texts asking about theirs.
 ui.command {
 	id = "code_blocks_turn",
 	title = "A finished turn of two texts and a tool, each with inline code",
@@ -2766,8 +2654,6 @@ ui.command {
 		}
 	end,
 }
--- A reply (its turn over) with code, and links whose labels say a path or
--- say words.
 ui.command {
 	id = "code_turn",
 	title = "A finished turn with inline code and labelled file links",

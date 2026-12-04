@@ -757,8 +757,6 @@ M.Tab = ui.component(function(props: { tab: any }): Node
 		if s then
 			return { id = s.id, device = s.device, cwd = s.cwd, here = sessions.here:get() }
 		end
-		-- host, read as the parent's are. (Spawned in a side chat's tab: that
-		-- side chat, which the page is never on: the record its tab kept.)
 		local ps = data.parent_session
 		if type(ps) == "table" and type(ps.id) == "string" then
 			return { id = ps.id, device = ps.device, cwd = ps.cwd, here = sessions.here:get() }
@@ -774,9 +772,6 @@ M.Tab = ui.component(function(props: { tab: any }): Node
 		local s = route.session:peek()
 		return if s then s.id else nil
 	end
-	-- What the lane's replies link and its tool rows read or edited, opened
-	-- as its owner's (screens/chat/links/lane: the lane's own chat, or the one
-	-- it is a tab of): a file in the owner's panel, never just the page's.
 	local lane: LaneLinks.Lane = {
 		kind = tab.kind,
 		chat = chat,
@@ -839,7 +834,6 @@ M.Tab = ui.component(function(props: { tab: any }): Node
 		on_open_subagent = function(sub: any)
 			local home = home_session()
 			if home then
-				-- (Its links are this lane's chat's, a side chat's among them.)
 				lanes.open_subagent(home, sub, (LaneLinks.owner(lane)))
 			end
 		end,
@@ -847,7 +841,6 @@ M.Tab = ui.component(function(props: { tab: any }): Node
 		open_path = links.open_path,
 		path_menu = links.path_menu,
 		path_tip = links.path_tip,
-		-- (A web link opens the browser tab of the panel this lane is in.)
 		link_owner = links.web_owner,
 		chat_of = Shared.chat_of,
 		open_sender = function(chat: string, title: string)
@@ -860,7 +853,6 @@ M.Tab = ui.component(function(props: { tab: any }): Node
 		end,
 		link_menu = links.link_menu,
 		link_chip = links.link_chip,
-		-- (Its inline code that is a path, a link once found; the busy cursor.)
 		link_code = links.code,
 		link_busy = links.busy,
 		link_reply = links.of_reply,

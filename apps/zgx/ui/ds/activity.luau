@@ -10,7 +10,6 @@ local ReplyPicture = require("@self/reply_picture")
 local FoldButton = require("@self/fold_button")
 local Tooltip = require("@self/tooltip")
 local motion = require("@self/motion")
--- (By the alias the shell mounts its host by, as ds/markdown's.)
 local Links = require("@ds/links")
 
 export type Kind = "exec" | "read" | "edit" | "write" | "search" | "glob" | "web" | "todo" | "agent" | "thought" | "cloud" | "git"
@@ -20,8 +19,6 @@ export type Tool = {
 	verb: string,
 	subagent: { ref: string, title: string?, status: string? }?,
 	target: string?,
-	-- A file it read, wrote or edited, by its whole path: its line opens it
-	-- (with the group's `open_path`).
 	path: string?,
 	call: string?,
 	call_raw: string?,
@@ -52,13 +49,6 @@ export type Props = {
 	key: string?,
 	body: (() -> Node)?,
 	open_subagent: ((sub: any) -> ())?,
-	-- Where a file a tool read, wrote or edited opens (its `path`, as a
-	-- link: ds/transcript's `open_link`, the chat's panel), and its line's
-	-- menu (`link_menu`: Open, Reveal, Copy path). Without it, the line is
-	-- only words. `path_tip`: what its tooltip says once the pointer is on it
-	-- (the owner knows where the file is: its folder-relative path, that it
-	-- is outside the chat's folder), as a string or a promise of one
-	-- (`:after`); nothing, or without it, the line says its whole path.
 	open_path: ((target: string, mods: Links.Mods?) -> ())?,
 	path_menu: ((target: string) -> Links.Menu?)?,
 	path_tip: ((target: string) -> any?)?,
@@ -210,17 +200,10 @@ local function copy_command_text(t: Tool): string
 	return ""
 end
 
--- A file's path as a link the row's opener resolves (ds/transcript's
--- `open_link`: an absolute path as a `file://` one, as a reply's link).
 local function path_link(path: string): string
 	return if string.sub(path, 1, 1) == "/" then "file://" .. path else path
 end
 
--- The tooltip `path_tip` gave for the line the pointer is on (by its tool's
--- id): one at a time, asked once the pointer has rested (as a link's tip is,
--- 250 ms) and cleared as the next comes, so a line never shows another's.
--- `tip_turn` counts the pointer's comings and goings: an answer that arrives
--- for an earlier one (a promise that took long) is let go.
 local PATH_TIP = ui.state("activity_path_tip", { id = "", text = nil :: string? })
 local TIP_DELAY = 250
 local tip_turn = 0
@@ -250,7 +233,6 @@ local function ask_tip(id: string, target: string, path_tip: (target: string) ->
 	end)
 end
 
--- The pointer left a line: what was asked for it is let go.
 local function drop_tip()
 	tip_turn += 1
 end
@@ -262,8 +244,6 @@ local function target_line(
 	path_tip: ((target: string) -> any?)?
 ): Node
 	local clip, text = ui.ref(), ui.ref()
-	-- A file's line opens the file (the innermost click: the row's own,
-	-- which opens its detail, is left to the rest of the row).
 	local opens_file = open_path ~= nil and now().path ~= nil
 	return ui.row {
 		ref = clip,
@@ -288,8 +268,6 @@ local function target_line(
 			cursor = if opens_file then "pointer" else nil,
 			hover = if opens_file then { underline = true, color = "$accent" } else nil,
 			underline_offset = if opens_file then 3 else nil,
-			-- (Its whole path: the line says only its name; or what its owner
-			-- says of it, once it has looked.)
 			tooltip = if not opens_file
 				then nil
 				elseif path_tip then Tooltip {
@@ -314,7 +292,6 @@ local function target_line(
 				then function(e: ClickEvent)
 					local path = now().path
 					if path and open_path then
-						-- (⌘ opens it in its default app, ⌥ shows it in Finder.)
 						open_path(path_link(path), Links.mods(e))
 					end
 				end
