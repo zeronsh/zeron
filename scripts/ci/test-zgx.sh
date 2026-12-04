@@ -22,6 +22,7 @@ listed() { sed -n "s/^$1: //p" "$known"; }
 # tests/.luaurc says the same to `zgx check`).
 plugin_tests() {
   zgx="$1"
+  local failed_stage=0
   for tests in "$root"/apps/zgx/plugins-builtin/*/tests; do
     ls "$tests"/*.test.luau >/dev/null 2>&1 || continue
     plugin="$(dirname "$tests")"
@@ -29,34 +30,58 @@ plugin_tests() {
     if [ -n "${ZGX_PLUGINS:-}" ] && ! grep -qw -- "$id" <<<"$ZGX_PLUGINS"; then
       continue
     fi
-    stage="$(mktemp -d)"
-    cp -R "$root/apps/zgx/ui/." "$stage/"
-    rm -rf "$stage/tests"
-    mkdir "$stage/tests"
-    copy_tests "$tests" "$stage/tests"
-    if ! ls "$stage/tests"/*.test.luau >/dev/null 2>&1; then
-      rm -rf "$stage"
-      continue
+    # Distinguish an intentionally empty `ZGX_TESTS` selection from a staging
+    # failure (e.g. full tmpfs / cp error) so selected plugin tests can never
+    # be silently skipped.
+    local selected=0
+    for file in "$tests"/*.test.luau; do
+      [ -e "$file" ] || continue
+      name="$(basename "$file" .test.luau)"
+      if [ -n "${ZGX_TESTS:-}" ] && ! grep -qw -- "$name" <<<"$ZGX_TESTS"; then
+        continue
+      fi
+      selected=$((selected + 1))
+    done
+    [ "$selected" -gt 0 ] || continue
+
+    stage=""
+    local staged_ok=1
+    if ! stage="$(mktemp -d)" \
+      || ! cp -R "$root/apps/zgx/ui/." "$stage/" \
+      || ! rm -rf "$stage/tests" \
+      || ! mkdir "$stage/tests" \
+      || ! copy_tests "$tests" "$stage/tests" \
+      || [ "${copied_tests:-0}" -ne "$selected" ]; then
+      staged_ok=0
     fi
-    if [ -d "$plugin/app" ]; then
-      python3 - "$stage/.luaurc" "$id" "$plugin/app" <<'PY'
+    if [ "$staged_ok" -eq 1 ] && [ -d "$plugin/app" ]; then
+      if ! python3 - "$stage/.luaurc" "$id" "$plugin/app" <<'PY'
 import json, sys
 path, alias, app = sys.argv[1], sys.argv[2], sys.argv[3]
 config = json.load(open(path))
 config.setdefault("aliases", {})[alias] = app
 json.dump(config, open(path, "w"), indent="\t")
 PY
-    fi
-    for file in "$tests"/*.luau; do
-      case "$file" in *.test.luau) continue ;; esac
-      if [ -e "$stage/$(basename "$file")" ]; then
-        echo "FAIL $(basename "$file") is the app's too: name $id's fixture its own ($file)"
-        continue
+      then
+        staged_ok=0
       fi
-      cp "$file" "$stage/"
-    done
-    if [ -f "$plugin/overrides.luau" ]; then
-      python3 - "$plugin" "$stage/zgx.json" <<'PY'
+    fi
+    if [ "$staged_ok" -eq 1 ]; then
+      for file in "$tests"/*.luau; do
+        [ -e "$file" ] || continue
+        case "$file" in *.test.luau) continue ;; esac
+        if [ -e "$stage/$(basename "$file")" ]; then
+          echo "FAIL $(basename "$file") is the app's too: name $id's fixture its own ($file)"
+          continue
+        fi
+        if ! cp "$file" "$stage/"; then
+          staged_ok=0
+          break
+        fi
+      done
+    fi
+    if [ "$staged_ok" -eq 1 ] && [ -f "$plugin/overrides.luau" ]; then
+      if ! python3 - "$plugin" "$stage/zgx.json" <<'PY'
 import json, sys
 plugin, out = sys.argv[1], sys.argv[2]
 manifest = json.load(open(f"{plugin}/zeron-plugin.json"))
@@ -69,6 +94,16 @@ json.dump({
     }},
 }, open(out, "w"), indent=2)
 PY
+      then
+        staged_ok=0
+      fi
+    fi
+    if [ "$staged_ok" -ne 1 ]; then
+      echo "== plugins-builtin/$id/tests"
+      echo "FAIL $id's tests failed to stage (plugins-builtin/$id/tests)"
+      [ -n "$stage" ] && rm -rf "$stage"
+      failed_stage=1
+      continue
     fi
     echo "== plugins-builtin/$id/tests"
     plugin_status=0
@@ -87,18 +122,22 @@ PY
     fi
     rm -rf "$stage"
   done
+  return "$failed_stage"
 }
 
 # The *.test.luau of folder $1 into $2: those ZGX_TESTS names, or all.
 copy_tests() {
+  copied_tests=0
   for file in "$1"/*.test.luau; do
     [ -e "$file" ] || continue
     name="$(basename "$file" .test.luau)"
     if [ -n "${ZGX_TESTS:-}" ] && ! grep -qw -- "$name" <<<"$ZGX_TESTS"; then
       continue
     fi
-    cp "$file" "$2/"
+    cp "$file" "$2/" || return 1
+    copied_tests=$((copied_tests + 1))
   done
+  return 0
 }
 
 # ui/'s own tests: all of them in place, or ZGX_TESTS's in a copy of ui/.
@@ -114,17 +153,18 @@ app_tests() {
   mkdir "$stage/tests"
   copy_tests "$root/apps/zgx/ui/tests" "$stage/tests"
   status=0
-  if ls "$stage/tests"/*.test.luau >/dev/null 2>&1; then
+  if [ "${copied_tests:-0}" -gt 0 ]; then
     "$zgx" test "$stage" || status=$?
   fi
   rm -rf "$stage"
   return "$status"
 }
 
-# Judges the log $1 of a run that exited $2 against the known failures.
+# Judges the log $1 of a run that exited $2 (and plugin staging $3) against the known failures.
 judge() {
   log="$1"
   status="$2"
+  plugin_status="${3:-0}"
   # `FAIL <name> (<file>)`
   failed="$(sed -n 's/^FAIL \(.*\) ([^()]*)$/\1/p' "$log" | sort -u)"
   expected="$(listed luau | sort -u)"
@@ -137,8 +177,12 @@ judge() {
     echo "::notice::known zgx UI failures that passed (delete them from scripts/ci/zgx-known-failures.txt):"
     printf '  %s\n' "$fixed"
   fi
-  # Failed abnormally (no tests ran, runner error/signal/crash): never let the
-  # known-failure allowlist mask an incomplete run.
+  # Failed abnormally (staging failure, no tests ran, runner error/signal/crash):
+  # never let the known-failure allowlist mask an incomplete run.
+  if [ "$plugin_status" -ne 0 ]; then
+    echo "::error::zgx bundled plugin test staging failed (exit $plugin_status)"
+    exit 1
+  fi
   if [ "$status" -gt 1 ]; then
     echo "::error::zgx test ui exited $status abnormally"
     exit 1
@@ -173,16 +217,18 @@ case "${1:-}" in
     cd "$root/apps/zgx"
     status=0
     app_tests "$zgx" 2>&1 | tee "$log" | { grep -vE '^warning: Luau was built with its asserts' || true; } || status=$?
-    plugin_tests "$zgx" | tee -a "$log" | grep -vE '^warning: Luau was built with its asserts' || true
-    judge "$log" "$status"
+    plugin_status=0
+    plugin_tests "$zgx" 2>&1 | tee -a "$log" | { grep -vE '^warning: Luau was built with its asserts' || true; } || plugin_status=$?
+    judge "$log" "$status" "$plugin_status"
     rm -f "$log"
     ;;
   plugins)
     zgx="${2:-zgx}"
     log="$(mktemp)"
     cd "$root/apps/zgx"
-    plugin_tests "$zgx" | tee "$log" | grep -vE '^warning: Luau was built with its asserts' || true
-    judge "$log" 0
+    plugin_status=0
+    plugin_tests "$zgx" 2>&1 | tee "$log" | { grep -vE '^warning: Luau was built with its asserts' || true; } || plugin_status=$?
+    judge "$log" 0 "$plugin_status"
     rm -f "$log"
     ;;
   *)

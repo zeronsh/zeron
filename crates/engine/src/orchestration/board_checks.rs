@@ -296,6 +296,8 @@ impl EngineRpc {
             .filter(|c| !c.removed)
             .ok_or_else(|| RpcError::Failed(format!("No board item {id}")))?;
         let mut locked_threads = initial.threads.clone();
+        locked_threads.sort_unstable();
+        locked_threads.dedup();
         enum PauseAttempt {
             AlreadyPaused,
             Paused(WorkItem),
@@ -306,9 +308,11 @@ impl EngineRpc {
         }
         let known = self.known_change_requests();
         // Acquire sorted `queue_gate`s for the card's threads, verify inside the
-        // registry write that no new thread joined the card (retrying with the
-        // updated set if one did), commit `paused_at`, and hold every locked
-        // queue before releasing the gates.
+        // registry write that the normalized thread set matches in BOTH
+        // directions (retrying on any addition OR removal), commit `paused_at`,
+        // and atomically hold + queue pause-bound interrupts on every locally
+        // hosted thread before releasing the gates. An already-paused card is a
+        // complete no-op for queue holds.
         let card = loop {
             let result = self.doc_host_ref().hold_queues_during_checked(&locked_threads, || {
                 orch.workspace().write_orchestration(|doc| {
@@ -316,15 +320,18 @@ impl EngineRpc {
                         return Err(PauseRetry::Err(RpcError::Failed(format!("No board item {id}"))));
                     };
                     if item.paused() {
-                        return Ok(PauseAttempt::AlreadyPaused);
+                        return Ok((PauseAttempt::AlreadyPaused, false));
                     }
                     if doc.board_card(id).is_some_and(|c| c.closed.is_some()) {
                         return Err(PauseRetry::Err(RpcError::Failed(
                             "That card is done: reopen it first".into(),
                         )));
                     }
-                    if item.threads.iter().any(|t| !locked_threads.contains(t)) {
-                        return Err(PauseRetry::ThreadsChanged(item.threads.clone()));
+                    let mut current_threads = item.threads.clone();
+                    current_threads.sort_unstable();
+                    current_threads.dedup();
+                    if current_threads != locked_threads {
+                        return Err(PauseRetry::ThreadsChanged(current_threads));
                     }
                     let mut paused_item = item.clone();
                     Self::with_card_in_doc(doc, &known, id, now, |row, item| {
@@ -336,7 +343,7 @@ impl EngineRpc {
                         row.work_at = row.work_at.filter(|sent| *sent < now);
                         paused_item = item.clone();
                     });
-                    Ok(PauseAttempt::Paused(paused_item))
+                    Ok((PauseAttempt::Paused(paused_item), true))
                 })
             });
             match result {
@@ -347,8 +354,11 @@ impl EngineRpc {
             }
         };
         for t in &card.threads {
-            // The stop button's command (a no-op on a thread at rest).
-            if let Err(error) = self.doc_host_ref().queue_command(t, zeron_doc::SessionCommandPayload::Interrupt {}) {
+            // Locally hosted threads already had pause-bound interrupts queued
+            // atomically under `queue_gate`; forward Stop to remote threads.
+            if !self.doc_host_ref().is_host(t)
+                && let Err(error) = self.doc_host_ref().queue_command(t, zeron_doc::SessionCommandPayload::Interrupt {})
+            {
                 tracing::warn!(%error, thread = %t, "board: a paused card's thread wasn't stopped");
             }
         }
@@ -390,6 +400,8 @@ impl EngineRpc {
             .filter(|c| !c.removed)
             .ok_or_else(|| RpcError::Failed(format!("No board item {id}")))?;
         let mut locked_threads = initial.threads.clone();
+        locked_threads.sort_unstable();
+        locked_threads.dedup();
         enum ResumeRetry {
             ThreadsChanged(Vec<String>),
             Err(RpcError),
@@ -404,8 +416,11 @@ impl EngineRpc {
                     let Some(item) = doc.work_item(id).filter(|c| !c.removed) else {
                         return Err(ResumeRetry::Err(RpcError::Failed(format!("No board item {id}"))));
                     };
-                    if item.threads.iter().any(|t| !locked_threads.contains(t)) {
-                        return Err(ResumeRetry::ThreadsChanged(item.threads.clone()));
+                    let mut current_threads = item.threads.clone();
+                    current_threads.sort_unstable();
+                    current_threads.dedup();
+                    if current_threads != locked_threads {
+                        return Err(ResumeRetry::ThreadsChanged(current_threads));
                     }
                     let mut resumed_item = item.clone();
                     Self::with_card_in_doc(doc, &known, id, now, |row, item| {

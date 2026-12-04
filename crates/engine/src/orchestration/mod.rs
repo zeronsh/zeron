@@ -309,6 +309,27 @@ impl Orchestration {
         self.inner.tasks.load(std::sync::atomic::Ordering::Acquire)
     }
 
+    /// Whether [`Self::shutdown`] has begun.
+    pub(crate) fn is_shutting_down(&self) -> bool {
+        self.inner.shutdown.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Spawn a tracked cleanup / queue-release task joined by [`Self::shutdown`]
+    /// before session teardown. Returns `false` without spawning once shutdown
+    /// has begun.
+    pub(crate) fn spawn_cleanup<F>(&self, task: F) -> bool
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let mut cleanups = lock(&self.inner.cleanup_handles);
+        if self.inner.shutdown.load(std::sync::atomic::Ordering::Acquire) {
+            return false;
+        }
+        cleanups.retain(|h| !h.is_finished());
+        cleanups.push(tokio::spawn(task));
+        true
+    }
+
     /// Run `task` as one of orchestration's, ended when it goes off. Not
     /// started at all while it's off (`false`).
     pub(crate) fn spawn<F>(&self, task: F) -> bool
@@ -493,37 +514,32 @@ impl Orchestration {
                 state.items.iter().filter(|i| !i.removed && i.paused()).flat_map(|i| i.threads.iter().cloned()).collect()
             });
             if !threads.is_empty() {
-                let mut cleanups = lock(&self.inner.cleanup_handles);
-                if !self.inner.shutdown.load(std::sync::atomic::Ordering::Acquire) {
-                    cleanups.retain(|h| !h.is_finished());
-                    let orch = self.clone();
-                    let handle = tokio::spawn(async move {
-                        for t in threads {
-                            let allow = {
-                                let orch = orch.clone();
-                                move || {
-                                    if orch.inner.shutdown.load(std::sync::atomic::Ordering::Acquire) {
-                                        return false;
-                                    }
-                                    let (on, current_epoch) = orch.switch().state();
-                                    if on {
-                                        return false;
-                                    }
-                                    if let Some(expected) = disabled_epoch
-                                        && current_epoch != expected
-                                    {
-                                        return false;
-                                    }
-                                    orch.current_run_gen() == stopped_gen
+                let orch = self.clone();
+                self.spawn_cleanup(async move {
+                    for t in threads {
+                        let allow = {
+                            let orch = orch.clone();
+                            move || {
+                                if orch.inner.shutdown.load(std::sync::atomic::Ordering::Acquire) {
+                                    return false;
                                 }
-                            };
-                            if let Err(error) = rpc.doc_host_ref().release_queue_if(&t, allow).await {
-                                tracing::warn!(%error, thread = %t, "orchestration off: held messages weren't released");
+                                let (on, current_epoch) = orch.switch().state();
+                                if on {
+                                    return false;
+                                }
+                                if let Some(expected) = disabled_epoch
+                                    && current_epoch != expected
+                                {
+                                    return false;
+                                }
+                                orch.current_run_gen() == stopped_gen
                             }
+                        };
+                        if let Err(error) = rpc.doc_host_ref().release_queue_if(&t, allow).await {
+                            tracing::warn!(%error, thread = %t, "orchestration off: held messages weren't released");
                         }
-                    });
-                    cleanups.push(handle);
-                }
+                    }
+                });
             }
         }
     }
@@ -624,22 +640,28 @@ impl Orchestration {
     /// What `chat_id` is: an orchestrator or Brain dump (its row has the
     /// chat's id), a thread in a crew (not released), or plain. From the
     /// rows alone, never from an id's shape: a role is a privilege.
+    /// Resolve `chat_id`'s live orchestration role inside an already-open
+    /// registry transaction.
+    pub(crate) fn role_in_doc(doc: &zeron_doc::RegistryDoc, chat_id: &str) -> ChatRole {
+        if let Some(o) = doc.orchestrator(chat_id) {
+            return match o.kind {
+                OrchestratorKind::BrainDump => ChatRole::BrainDump { id: o.id },
+                _ => ChatRole::Orchestrator { id: o.id },
+            };
+        }
+        match doc.crew_member(chat_id) {
+            Some(member) if !member.released => ChatRole::Crew {
+                orchestrator_id: member.orchestrator_id,
+                item_id: member.item_id,
+            },
+            _ => ChatRole::Plain,
+        }
+    }
+
     pub fn role_of(&self, chat_id: &str) -> ChatRole {
-        self.inner.workspace.read_orchestration_with(|doc| {
-            if let Some(o) = doc.orchestrator(chat_id) {
-                return match o.kind {
-                    OrchestratorKind::BrainDump => ChatRole::BrainDump { id: o.id },
-                    _ => ChatRole::Orchestrator { id: o.id },
-                };
-            }
-            match doc.crew_member(chat_id) {
-                Some(member) if !member.released => ChatRole::Crew {
-                    orchestrator_id: member.orchestrator_id,
-                    item_id: member.item_id,
-                },
-                _ => ChatRole::Plain,
-            }
-        })
+        self.inner
+            .workspace
+            .read_orchestration_with(|doc| Self::role_in_doc(doc, chat_id))
     }
 
     /// A thread's crew row, unless it was released.
@@ -1645,6 +1667,31 @@ mod frames_stream_tests {
         assert!(
             !core.doc_host.queue_held(chat_id),
             "second disable epoch must still release held queue even when run token was already taken"
+        );
+
+        // 3. `hold_queues_during_checked` with `should_hold = false` (AlreadyPaused)
+        //    must be a complete no-op on queue holds.
+        let noop: Result<(), ()> = core
+            .doc_host
+            .hold_queues_during_checked(&[chat_id.to_owned()], || Ok(((), false)));
+        assert!(noop.is_ok());
+        assert!(!core.doc_host.queue_held(chat_id), "AlreadyPaused must not hold an unheld queue");
+
+        // 4. `pause_item` holds a card's thread and queues a pause-bound Interrupt;
+        //    clearing the pause before that Interrupt drains must leave the queue
+        //    unheld (an earlier Pause must not re-pause or stop a resumed thread).
+        core.workspace.write_orchestration(|doc| {
+            let mut item = doc.work_item("card-coalesced").unwrap();
+            item.paused_at = None;
+            doc.upsert_work_item(&item);
+        });
+        rpc.pause_item("card-coalesced", chrono::Utc::now()).unwrap();
+        assert!(core.doc_host.queue_held(chat_id));
+        rpc.resume_item("card-coalesced", false, chrono::Utc::now()).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            !core.doc_host.queue_held(chat_id),
+            "delayed Pause interrupt must not re-pause a resumed thread"
         );
 
         orch.shutdown().await;

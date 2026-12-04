@@ -832,6 +832,9 @@ impl EngineRpc {
                 pr_groups.insert(item.orchestrator_id.clone());
             }
             let applied = self.apply_derived(rows, row, seeded, &derived, actor, now);
+            if applied.recheck_stale {
+                orch.board().touch(&item.id);
+            }
             orch.board().set_due(&item.id, derived.recheck.filter(|_| keeps));
             if let Some(m) = applied.moved {
                 moved.push(m);
@@ -849,9 +852,28 @@ impl EngineRpc {
                 && let Some(rpc) = orch.rpc()
             {
                 let threads = applied.release;
-                tokio::spawn(async move {
-                    for t in threads {
-                        if let Err(error) = rpc.doc_host_ref().release_queue(&t).await {
+                let card_id = item.id.clone();
+                let orch_task = orch.clone();
+                orch.spawn_cleanup(async move {
+                    for (t, expected_gen) in threads {
+                        if orch_task.is_shutting_down() {
+                            break;
+                        }
+                        let orch_check = orch_task.clone();
+                        let card_check = card_id.clone();
+                        let thread_check = t.clone();
+                        if let Err(error) = rpc
+                            .doc_host_ref()
+                            .release_queue_for_hold_gen(&t, expected_gen, move || {
+                                !orch_check.is_shutting_down()
+                                    && orch_check.is_on()
+                                    && orch_check
+                                        .item(&card_check)
+                                        .is_some_and(|c| !c.removed && !c.paused())
+                                    && !super::board_checks::paused_thread(&orch_check, &thread_check)
+                            })
+                            .await
+                        {
                             tracing::warn!(%error, thread = %t, "board: held messages weren't released");
                         }
                     }
@@ -879,11 +901,39 @@ impl EngineRpc {
     fn apply_derived(&self, rows: &Rows, seed: BoardCard, seeded: bool, derived: &Derived, actor: Mover, now: DateTime<Utc>) -> Applied {
         let id = rows.item.id.clone();
         let from_chat = rows.item.orchestrator_id.clone().or_else(|| rows.item.threads.first().cloned());
-        self.orchestration().workspace().write_orchestration(|doc| {
-            let mut applied = Applied::default();
-            let Some(mut item) = doc.work_item(&id).filter(|i| !i.removed) else { return applied };
-            // (The row as it is now: an op may have written a fact since.)
-            let mut row = doc.board_card(&id).unwrap_or(seed);
+        let derived_finish = seed.finish.clone();
+        let derived_closed = seed.closed.is_some();
+        let derived_closes_or_reopens = derived
+            .acts
+            .iter()
+            .any(|a| matches!(a, Act::Close { .. } | Act::Reopen));
+        let wants_unpause = derived.acts.contains(&Act::Unpause);
+        let run_write = |locked_threads: Option<&[String]>| -> Result<(Applied, Vec<String>), Vec<String>> {
+            self.orchestration().workspace().write_orchestration(|doc| {
+                let mut applied = Applied::default();
+                let mut unpaused_threads: Vec<String> = Vec::new();
+                let Some(mut item) = doc.work_item(&id).filter(|i| !i.removed) else {
+                    return Ok((applied, unpaused_threads));
+                };
+                if let Some(expected_threads) = locked_threads {
+                    let mut current_threads = item.threads.clone();
+                    current_threads.sort_unstable();
+                    current_threads.dedup();
+                    if current_threads != expected_threads {
+                        return Err(current_threads);
+                    }
+                }
+                // (The row as it is now: an op may have written a fact since.)
+                let mut row = doc.board_card(&id).unwrap_or_else(|| seed.clone());
+                // Revalidate finish rule and open/closed state before applying a
+                // derived Close or Reopen; if either changed concurrently, discard
+                // the stale transition and schedule a fresh board check.
+                if derived_closes_or_reopens
+                    && (row.finish != derived_finish || row.closed.is_some() != derived_closed)
+                {
+                    applied.recheck_stale = true;
+                    return Ok((applied, unpaused_threads));
+                }
             let before = (!seeded).then(|| row.clone());
             let item_before = item.clone();
             let mut new_asks: Vec<String> = Vec::new();
@@ -912,7 +962,7 @@ impl EngineRpc {
                     Act::ClearStall => row.stall = None,
                     Act::Unpause => {
                         item.paused_at = None;
-                        applied.release.extend(item.threads.iter().cloned());
+                        unpaused_threads.extend(item.threads.iter().cloned());
                     }
                     Act::Hold => row.held = true,
                     Act::DropThreads(gone) => {
@@ -1124,8 +1174,39 @@ impl EngineRpc {
                 item.updated_at = now;
                 doc.upsert_work_item(&item);
             }
-            applied
+            Ok((applied, unpaused_threads))
         })
+        };
+        if !wants_unpause {
+            return match run_write(None) {
+                Ok((applied, _)) => applied,
+                Err(_) => Applied::default(),
+            };
+        }
+        // When `Act::Unpause` runs, capture each thread's `hold_gen` under its
+        // sorted `queue_gate` across clearing `paused_at` so a later Pause
+        // supersedes the automatic release.
+        let mut locked_threads = rows.item.threads.clone();
+        locked_threads.sort_unstable();
+        locked_threads.dedup();
+        loop {
+            match self
+                .doc_host_ref()
+                .capture_hold_gens_during(&locked_threads, || run_write(Some(&locked_threads)))
+            {
+                Ok(((mut applied, unpaused_threads), hold_gens)) => {
+                    applied.release = unpaused_threads
+                        .into_iter()
+                        .map(|t| {
+                            let expected = hold_gens.get(&t).copied();
+                            (t, expected)
+                        })
+                        .collect();
+                    return applied;
+                }
+                Err(next_threads) => locked_threads = next_threads,
+            }
+        }
     }
 
     /// The ask the engine keeps for `orchestrator`'s cards whose PR is open
@@ -1572,8 +1653,12 @@ struct Applied {
     wake: bool,
     /// Asks raised: (id, from, question).
     raised: Vec<(String, String, String)>,
-    /// Threads whose held messages go now.
-    release: Vec<String>,
+    /// Threads whose held messages go now, bound to the `hold_gen` captured when
+    /// `Act::Unpause` cleared `paused_at`.
+    release: Vec<(String, Option<u64>)>,
+    /// A derived Close/Reopen saw a stale finish rule or closed state and must
+    /// be re-evaluated.
+    recheck_stale: bool,
 }
 
 /// What a stalled card's orchestrator is told, once.

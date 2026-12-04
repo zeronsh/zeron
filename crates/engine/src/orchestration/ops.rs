@@ -314,13 +314,32 @@ impl EngineRpc {
                 }
                 Ok(json!({ "id": chat_id }))
             }
-            OrchestrateOp::UpsertItem { mut item, ask } => {
+            OrchestrateOp::UpsertItem { mut item, mut ask } => {
                 // Validate any embedded ask BEFORE modifying or creating the card
                 // so a rejected create never leaves an orphaned card behind.
-                if let Some(ask) = ask.as_ref()
-                    && ask.question.trim().is_empty()
+                if let Some(ask_ref) = ask.as_ref()
+                    && ask_ref.question.trim().is_empty()
                 {
                     return Err(RpcError::BadParams("The ask needs a question".into()));
+                }
+                // Validate and store any option images on embedded card asks
+                // through the exact same upload-only ask_images path before
+                // entering the authorized registry write.
+                if let Some(mut embedded) = ask.take() {
+                    if super::ask_images::item_ask_has_images(&embedded) {
+                        let cwd = match who {
+                            Who::Agent { chat, .. } => super::ask_images::cwd_of(self, chat),
+                            Who::Person => None,
+                        };
+                        let uploads = self.uploads_ref().clone();
+                        embedded = tokio::task::spawn_blocking(move || {
+                            super::ask_images::store_item_ask(&uploads, cwd.as_deref(), &mut embedded);
+                            embedded
+                        })
+                        .await
+                        .map_err(|e| failed(e.to_string()))?;
+                    }
+                    ask = Some(embedded);
                 }
                 // An orchestrator's new item is its own unless it says.
                 if item.id.is_none()
@@ -562,6 +581,7 @@ impl EngineRpc {
                 if question.trim().is_empty() {
                     return Err(RpcError::BadParams("An ask needs a question".into()));
                 }
+                let explicit_item_id = item_id.clone();
                 let item_id = item_id.or_else(|| match role {
                     ChatRole::Crew { item_id, .. } => item_id.clone(),
                     _ => None,
@@ -610,8 +630,35 @@ impl EngineRpc {
                     .await
                     .map_err(|e| failed(e.to_string()))?;
                 }
-                orch.workspace()
-                    .write_orchestration(|doc| doc.upsert_ask(&ask));
+                // Reauthorize caller's live role and target card scope inside
+                // the registry write so a crew release/transfer or card
+                // reassignment during image storage can never land an ask on a
+                // former board.
+                let ask = orch.workspace().write_orchestration(|doc| -> Result<Ask, RpcError> {
+                    let live_role = super::Orchestration::role_in_doc(doc, chat);
+                    if live_role.orchestrator_id() != role.orchestrator_id() {
+                        return Err(failed("Your role changed while filing the ask; retry"));
+                    }
+                    let live_owner = live_role.orchestrator_id();
+                    let target_item = match (&explicit_item_id, &live_role) {
+                        (Some(id), _) => Some(id.clone()),
+                        (None, ChatRole::Crew { item_id, .. }) => item_id.clone(),
+                        (None, _) => None,
+                    };
+                    if let Some(ref item_id) = target_item {
+                        let in_scope = live_owner.is_some()
+                            && doc
+                                .work_item(item_id)
+                                .is_some_and(|i| !i.removed && i.orchestrator_id.as_deref() == live_owner);
+                        if !in_scope {
+                            return Err(failed("An ask names only a board item of your own orchestrator"));
+                        }
+                    }
+                    ask.orchestrator_id = live_owner.map(str::to_owned);
+                    ask.item_id = target_item;
+                    doc.upsert_ask(&ask);
+                    Ok(ask)
+                })?;
                 // Its card needs the person.
                 self.derive_asked(&ask, Mover::Agent, now);
                 // Its banner shows on every device as the row arrives

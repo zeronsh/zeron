@@ -2201,9 +2201,62 @@ impl SessionsEngine {
             .extend(message_ids);
     }
 
+    pub(crate) fn active_run_id(&self, chat_id: &str) -> Option<String> {
+        lock(&self.inner.runs).get(chat_id).map(|h| h.run_id.clone())
+    }
+
     pub async fn interrupt(&self, chat_id: &str) -> Result<bool, EngineError> {
         self.note_user_stop(chat_id);
         self.terminate(chat_id).await
+    }
+
+    /// Interrupt `chat_id` ONLY if its live run is still `expected_run_id`,
+    /// preventing a delayed pause interrupt from stopping a newer resumed turn.
+    pub(crate) async fn interrupt_run_id(
+        &self,
+        chat_id: &str,
+        expected_run_id: &str,
+    ) -> Result<bool, EngineError> {
+        let target = {
+            let runs = lock(&self.inner.runs);
+            let Some(h) = runs.get(chat_id).filter(|h| h.run_id == expected_run_id) else {
+                return Ok(false);
+            };
+            h.shutdown_cut
+                .store(false, std::sync::atomic::Ordering::Release);
+            (
+                h.run_id.clone(),
+                h.interrupt_token.clone(),
+                h.cancel.clone(),
+                h.pending_inputs.clone(),
+                h.routed_steers.clone(),
+                h.retiring.clone(),
+            )
+        };
+        *lock(&self.inner.user_stops)
+            .entry(chat_id.to_string())
+            .or_default() += 1;
+        if self.turn_in_flight(chat_id) {
+            self.inner.journal.note_user_stop(chat_id);
+        }
+        let (run_id, token, cancel, pending, ledger, retiring) = target;
+        {
+            let _order = lock(&ledger);
+            retiring.store(true, std::sync::atomic::Ordering::Release);
+        }
+        let _ = cancel.send(true);
+        let parked: Vec<_> = lock(&pending).drain().map(|(_, tx)| tx).collect();
+        for tx in parked {
+            let _ = tx.send(Vec::new());
+        }
+        token.cancel();
+        for _ in 0..500 {
+            if !self.is_live(chat_id, &run_id) {
+                return Ok(true);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        Ok(true)
     }
 
     fn note_user_stop(&self, chat_id: &str) {

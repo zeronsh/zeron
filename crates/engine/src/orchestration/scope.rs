@@ -1238,6 +1238,78 @@ mod tests {
             "reassigned card must remain held"
         );
 
+        // 8. A stale crew Ask with the pre-transfer role (e.g. after image upload
+        //    awaited while the person transferred the thread to Beta) must be
+        //    rejected inside the registry write, leaving zero asks on Alpha.
+        let asks_before_stale = core.orchestration.state().asks.len();
+        let stale_crew = super::super::ops::Who::Agent {
+            chat: "crew-moved".into(),
+            role: super::super::ChatRole::Crew {
+                orchestrator_id: orch_a.clone(),
+                item_id: Some(item_a.clone()),
+            },
+        };
+        let stale_ask = rpc
+            .run_op(
+                &stale_crew,
+                OrchestrateOp::Ask {
+                    kind: zeron_proto::orchestration::AskKind::Question,
+                    question: "Should Alpha merge this?".into(),
+                    options: Vec::new(),
+                    urgent: false,
+                    item_id: Some(item_a.clone()),
+                    images: Vec::new(),
+                    recommendation: None,
+                    links: Vec::new(),
+                    context: None,
+                },
+            )
+            .await;
+        assert!(stale_ask.is_err(), "transferred crew thread must not file an ask on former orchestrator");
+        assert_eq!(core.orchestration.state().asks.len(), asks_before_stale);
+
+        // 9. Embedded card asks in UpsertItem must sanitize option images through
+        //    the upload-only ask_images path, stripping remote URLs.
+        let embedded_reply = rpc
+            .run_op(
+                &stale_agent_a,
+                OrchestrateOp::UpsertItem {
+                    item: WorkItemPatch {
+                        title: Some("Card with embedded ask images".into()),
+                        orchestrator_id: Some(Some(orch_a.clone())),
+                        ..Default::default()
+                    },
+                    ask: Some(zeron_proto::orchestration::ItemAsk {
+                        question: "Pick option?".into(),
+                        options: vec![zeron_proto::orchestration::AskOption {
+                            label: "A".into(),
+                            detail: String::new(),
+                            images: vec![
+                                "https://x.dev/remote.png".into(),
+                                "https://127.0.0.1/private.png".into(),
+                            ],
+                            scores: Default::default(),
+                        }],
+                        ..Default::default()
+                    }),
+                },
+            )
+            .await
+            .unwrap();
+        let embedded_ask_id = embedded_reply["askId"].as_str().unwrap();
+        let embedded_ask = core
+            .orchestration
+            .state()
+            .asks
+            .into_iter()
+            .find(|a| a.id == embedded_ask_id)
+            .expect("embedded ask stored");
+        assert!(
+            embedded_ask.options[0].images.is_empty(),
+            "embedded card ask must strip remote URLs from option images: {:?}",
+            embedded_ask.options[0].images
+        );
+
         core.shutdown().await;
     }
 }

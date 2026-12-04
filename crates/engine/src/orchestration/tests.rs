@@ -2465,15 +2465,14 @@ async fn a_decision_keeps_its_pictures_and_pick_and_an_option_answers_it() {
     .await
     .unwrap();
     let ask = ask_of(&core, &id);
-    // Its own folder's pictures are kept in the uploads store; the one
-    // outside it and the non-picture are left out; a URL stays.
+    // Its own folder's pictures are kept in the uploads store; files outside
+    // it, non-pictures, and remote URLs are left out.
     let store = std::fs::canonicalize(core.uploads.dir()).unwrap();
     let tag = &ask.options[0].images;
     assert_eq!(tag.len(), 1, "{tag:?}");
     assert!(std::path::Path::new(&tag[0]).starts_with(&store) && tag[0].ends_with("-tag.png"), "{tag:?}");
     assert_eq!(std::fs::read(&tag[0]).unwrap(), PNG);
-    // (Only https to a public name: plain http and loopback are left out.)
-    assert_eq!(ask.options[1].images, ["https://x.dev/edge.png"]);
+    assert!(ask.options[1].images.is_empty(), "remote URLs and out-of-jail files must be left out: {:?}", ask.options[1].images);
     assert_eq!(ask.images.len(), 1);
     assert!(ask.images[0].ends_with("-now.png"));
     assert_eq!(ask.options[0].scores.0[1], ("GPT".to_owned(), Score::Number(8.5)));

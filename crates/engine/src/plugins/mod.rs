@@ -182,6 +182,10 @@ struct Inner {
     /// `disable_gen` increments on every `true -> false` transition so quick
     /// disable/re-enable flips are never coalesced away by a Tokio watch.
     on_state_watches: Mutex<HashMap<String, watch::Sender<(bool, u64)>>>,
+    /// Shared synchronous gate serializing plugin switch publication with
+    /// orchestration send-admission checks (`queue_gate -> switch_gate -> runs/update_lock`;
+    /// `plugins.entries -> switch_gate -> watch::Sender`).
+    switch_gate: Arc<Mutex<()>>,
     directory: Mutex<Option<Arc<dyn KeyDirectory>>>,
     can_look_up: Arc<tokio::sync::Notify>,
     #[cfg(test)]
@@ -451,6 +455,7 @@ impl Plugins {
                 switches: Mutex::new(None),
                 on_watches: Mutex::new(HashMap::new()),
                 on_state_watches: Mutex::new(HashMap::new()),
+                switch_gate: Arc::new(Mutex::new(())),
                 directory: Mutex::new(None),
                 can_look_up: Arc::new(tokio::sync::Notify::new()),
                 #[cfg(test)]
@@ -601,6 +606,11 @@ impl Plugins {
         rx
     }
 
+    /// Shared gate held during [`Self::refresh_on_watches`] watch publication.
+    pub(crate) fn switch_gate(&self) -> Arc<Mutex<()>> {
+        self.inner.switch_gate.clone()
+    }
+
     /// The account's plugin switches as the registry holds them now.
     fn account_switches(&self) -> std::collections::BTreeMap<String, bool> {
         lock(&self.inner.switches)
@@ -627,6 +637,7 @@ impl Plugins {
         }
         let switches = self.account_switches();
         let entries = lock(&self.inner.entries);
+        let _switch_gate = lock(&self.inner.switch_gate);
         for (id, tx) in watches {
             let on = on_now(&entries, &switches, &id);
             tx.send_if_modified(|was| std::mem::replace(was, on) != on);

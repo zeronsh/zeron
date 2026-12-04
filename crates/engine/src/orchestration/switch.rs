@@ -7,6 +7,8 @@
 //! Its rows are kept as they are. On again, it all comes back without a
 //! restart.
 
+use std::sync::{Arc, Mutex, PoisonError};
+
 use tokio::sync::watch;
 use zeron_rpc::{RpcError, methods};
 
@@ -51,30 +53,56 @@ pub(crate) fn capabilities(mut capabilities: Vec<String>, on: bool) -> Vec<Strin
 ///
 /// Tracks `(on, disable_gen)` when backed by [`Self::from_state_watch`] so a
 /// quick `on -> off -> on` flip before readers poll still closes open streams
-/// and retires the previous run.
+/// and retires the previous run. Carries a shared synchronous `gate` held during
+/// plugin switch publication (`Plugins::refresh_on_watches`) and send admission
+/// (`DocHost::release_queue_for_hold_gen` -> `SessionsEngine::dispatch_if`) so
+/// switch publication cannot interleave between disable-epoch validation and
+/// session send acceptance.
+///
+/// Lock order:
+/// - `queue_gate -> switch.gate -> sessions.runs / registry.update_lock`
+/// - `plugins.entries -> switch.gate -> watch::Sender`
 #[derive(Clone, Debug)]
 pub struct OrchestrationSwitch {
     rx: watch::Receiver<bool>,
     state_rx: Option<watch::Receiver<(bool, u64)>>,
+    gate: Arc<Mutex<()>>,
 }
 
 impl OrchestrationSwitch {
     /// Following `rx` (the plugin's `Plugins::watch`).
     pub fn from_watch(rx: watch::Receiver<bool>) -> Self {
-        Self { rx, state_rx: None }
+        Self { rx, state_rx: None, gate: Arc::new(Mutex::new(())) }
     }
 
     /// Following both `rx` (`Plugins::watch`) and `state_rx`
     /// (`Plugins::watch_state`, carrying a monotonic `disable_gen`).
     pub fn from_state_watch(rx: watch::Receiver<bool>, state_rx: watch::Receiver<(bool, u64)>) -> Self {
-        Self { rx, state_rx: Some(state_rx) }
+        Self::from_state_watch_gated(rx, state_rx, Arc::new(Mutex::new(())))
+    }
+
+    /// Like [`Self::from_state_watch`], sharing `gate` with the switch
+    /// publisher (`Plugins::switch_gate`) so publication and send-admission
+    /// checks serialize cleanly.
+    pub(crate) fn from_state_watch_gated(
+        rx: watch::Receiver<bool>,
+        state_rx: watch::Receiver<(bool, u64)>,
+        gate: Arc<Mutex<()>>,
+    ) -> Self {
+        Self { rx, state_rx: Some(state_rx), gate }
     }
 
     /// One that never changes (a bare assembly: off).
     pub fn fixed(on: bool) -> Self {
         let (_tx, rx) = watch::channel(on);
         let (_stx, state_rx) = watch::channel((on, 0));
-        Self { rx, state_rx: Some(state_rx) }
+        Self { rx, state_rx: Some(state_rx), gate: Arc::new(Mutex::new(())) }
+    }
+
+    /// Run `f` while holding the switch publication gate (never held across `.await`).
+    pub(crate) fn with_gate<R>(&self, f: impl FnOnce() -> R) -> R {
+        let _guard = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
+        f()
     }
 
     pub fn is_on(&self) -> bool {

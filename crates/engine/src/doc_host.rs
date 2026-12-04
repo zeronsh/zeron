@@ -565,6 +565,12 @@ pub struct TranscriptSnapshot {
     pub replay_baseline: Arc<zeron_doc::TranscriptBaseline>,
 }
 
+#[derive(Clone, Debug)]
+struct PauseInterrupt {
+    hold_gen: u64,
+    run_id: Option<String>,
+}
+
 pub struct ChatDocHandle {
     chat_id: String,
     device_id: String,
@@ -586,9 +592,13 @@ pub struct ChatDocHandle {
     /// Short synchronous gate serializing prompt enqueue (`Run`/`Steer`/queued row)
     /// with conditional recovery admission (`queue_command_if`).
     enqueue_gate: Mutex<()>,
-    /// Monotonic counter bumped on every `hold_queue` / `hold_queues_during` so
+    /// Monotonic counter bumped on every `hold_queue` / `hold_queues_during_checked` so
     /// an in-flight `release_queue_if` detects any newer hold right at dispatch.
     hold_gen: AtomicU64,
+    /// Interrupt commands queued atomically with a board-card Pause, bound to
+    /// the Pause's `hold_gen` and active `run_id` so a delayed Pause interrupt
+    /// can never stop a turn started by a newer Resume.
+    hold_interrupts: Mutex<HashMap<String, PauseInterrupt>>,
     steered_rows: Mutex<Vec<String>>,
     held_sends: Mutex<HashMap<String, zeron_proto::RunRequest>>,
     injected_pending: Mutex<HashMap<String, zeron_doc::Injected>>,
@@ -1440,14 +1450,16 @@ impl DocHost {
     }
 
     /// Acquire sorted `queue_gate` mutexes for every locally hosted thread in
-    /// `threads`, run `f`, and ONLY if `f` returns `Ok` hold every locked queue
-    /// (bumping `hold_gen` and setting `queue_paused`) before releasing the
-    /// gates. If `f` returns `Err` (e.g. a card's thread set changed before
-    /// committing `paused_at`), none of the queues are modified.
+    /// `threads`, run `f`, and ONLY if `f` returns `Ok((out, true))` hold every
+    /// locked queue (bumping `hold_gen`, setting `queue_paused`, and queueing a
+    /// pause-bound `Interrupt` tied to `(hold_gen, active_run_id)`) before
+    /// releasing the gates. If `f` returns `Ok((out, false))` (e.g. already
+    /// paused) or `Err(e)` (e.g. thread membership changed), none of the queues
+    /// are modified.
     pub(crate) fn hold_queues_during_checked<R, E>(
         &self,
         threads: &[String],
-        f: impl FnOnce() -> Result<R, E>,
+        f: impl FnOnce() -> Result<(R, bool), E>,
     ) -> Result<R, E> {
         let mut sorted: Vec<&str> = threads.iter().map(String::as_str).collect();
         sorted.sort_unstable();
@@ -1457,13 +1469,56 @@ impl DocHost {
             .filter(|t| self.is_host(t))
             .filter_map(|t| self.open(t).ok())
             .collect();
-        let _guards: Vec<_> = handles.iter().map(|h| lock(&h.queue_gate)).collect();
-        let out = f()?;
-        for handle in &handles {
-            handle.hold_gen.fetch_add(1, Ordering::AcqRel);
-            if !handle.queue_paused.swap(true, Ordering::AcqRel) {
-                handle.publish_queue();
+        let mut interrupts_to_spawn: Vec<(String, SessionCommandEntry)> = Vec::new();
+        let out = {
+            let _guards: Vec<_> = handles.iter().map(|h| lock(&h.queue_gate)).collect();
+            let (out, should_hold) = f()?;
+            if should_hold {
+                let sessions = self.sessions();
+                for handle in &handles {
+                    let new_gen = handle.hold_gen.fetch_add(1, Ordering::AcqRel) + 1;
+                    if !handle.queue_paused.swap(true, Ordering::AcqRel) {
+                        handle.publish_queue();
+                    }
+                    let run_id = sessions
+                        .as_ref()
+                        .and_then(|s| s.active_run_id(&handle.chat_id));
+                    let cmd_id = new_id();
+                    let now = now_ms();
+                    let based_on = handle.doc.read_entries_shared().ok().and_then(|entries| {
+                        entries.last().map(|m| CommandBasedOn {
+                            turn_id: Some(m.id.clone()),
+                            frontier: None,
+                        })
+                    });
+                    let entry = SessionCommandEntry {
+                        id: cmd_id.clone(),
+                        payload: SessionCommandPayload::Interrupt {},
+                        issued_by: self.inner.config.device_id.clone(),
+                        issued_at: now,
+                        based_on,
+                        expires_at: Some(now + self.command_ttl(&handle.chat_id)),
+                        status: SessionCommandStatus::Pending,
+                        resolution: None,
+                    };
+                    if let Err(error) = handle.doc.queue_command(&entry) {
+                        tracing::warn!(%error, thread = %handle.chat_id, "board: a paused card's thread wasn't stopped");
+                    } else {
+                        lock(&handle.hold_interrupts).insert(
+                            cmd_id,
+                            PauseInterrupt {
+                                hold_gen: new_gen,
+                                run_id,
+                            },
+                        );
+                        interrupts_to_spawn.push((handle.chat_id.clone(), entry));
+                    }
+                }
             }
+            out
+        };
+        for (chat_id, entry) in interrupts_to_spawn {
+            self.spawn_command_delivery(&chat_id, entry, Vec::new());
         }
         Ok(out)
     }
@@ -1679,11 +1734,16 @@ impl DocHost {
             Arc::new(Mutex::new(None));
         let admit = crate::sessions::DispatchAdmit {
             check: {
+                let host = self.clone();
                 let handle = handle.clone();
                 let allow = allow.clone();
                 Box::new(move || {
                     let _gate = lock(&handle.queue_gate);
-                    handle.hold_gen.load(Ordering::Acquire) == expected_hold_gen && allow()
+                    let run = || handle.hold_gen.load(Ordering::Acquire) == expected_hold_gen && allow();
+                    match host.inner.orchestration.get() {
+                        Some(sw) => sw.with_gate(run),
+                        None => run(),
+                    }
                 })
             },
             accept: {
@@ -1693,30 +1753,39 @@ impl DocHost {
                 let head_id = head_id.clone();
                 let admitted_item = admitted_item.clone();
                 Box::new(move |commit| {
+                    // Hold `queue_gate -> switch.gate -> session commit` so neither
+                    // a newer Pause nor a concurrent Orchestrators switch publication
+                    // can interleave between predicate validation and send acceptance.
                     let _gate = lock(&handle.queue_gate);
-                    if handle.hold_gen.load(Ordering::Acquire) != expected_hold_gen || !allow() {
-                        return false;
-                    }
-                    let Ok(queue) = handle.doc.read_queue() else {
-                        return false;
+                    let mut run = || {
+                        if handle.hold_gen.load(Ordering::Acquire) != expected_hold_gen || !allow() {
+                            return false;
+                        }
+                        let Ok(queue) = handle.doc.read_queue() else {
+                            return false;
+                        };
+                        let Some(head) = queue.first() else {
+                            return false;
+                        };
+                        if head.id != head_id || head.delivery_gate.is_some() {
+                            return false;
+                        }
+                        if !commit() {
+                            return false;
+                        }
+                        if let Ok(Some(item)) = handle.doc.take_queued(&head_id) {
+                            lock(&handle.held_sends).remove(&item.id);
+                            handle.expect_injected(&item.id, host.trusted_row_injected(&item));
+                            let was_paused = handle.queue_paused.swap(false, Ordering::AcqRel);
+                            handle.publish_queue();
+                            *lock(&admitted_item) = Some((item, was_paused));
+                        }
+                        true
                     };
-                    let Some(head) = queue.first() else {
-                        return false;
-                    };
-                    if head.id != head_id || head.delivery_gate.is_some() {
-                        return false;
+                    match host.inner.orchestration.get() {
+                        Some(sw) => sw.with_gate(&mut run),
+                        None => run(),
                     }
-                    if !commit() {
-                        return false;
-                    }
-                    if let Ok(Some(item)) = handle.doc.take_queued(&head_id) {
-                        lock(&handle.held_sends).remove(&item.id);
-                        handle.expect_injected(&item.id, host.trusted_row_injected(&item));
-                        let was_paused = handle.queue_paused.swap(false, Ordering::AcqRel);
-                        handle.publish_queue();
-                        *lock(&admitted_item) = Some((item, was_paused));
-                    }
-                    true
                 })
             },
         };
@@ -2261,6 +2330,7 @@ impl DocHost {
             queue_gate: Mutex::new(()),
             enqueue_gate: Mutex::new(()),
             hold_gen: AtomicU64::new(0),
+            hold_interrupts: Mutex::new(HashMap::new()),
             steered_rows: Mutex::new(Vec::new()),
             held_sends: Mutex::new(HashMap::new()),
             injected_pending: Mutex::new(HashMap::new()),
@@ -6574,6 +6644,49 @@ impl DocHost {
                 .await
             }
             SessionCommandPayload::Interrupt {} => {
+                let pause_bound = lock(&handle.hold_interrupts).remove(&entry.id);
+                if let Some(bound) = pause_bound {
+                    // Pause-bound interrupt: serialize with queue release via
+                    // `drain_lock`, verify the Pause's exact `hold_gen` is still
+                    // active, and only stop the specific run active at Pause time
+                    // so a delayed Pause interrupt can never stop a resumed turn.
+                    let _drain = handle.drain_lock.lock().await;
+                    let still_same_pause = {
+                        let _gate = lock(&handle.queue_gate);
+                        handle.queue_paused.load(Ordering::Acquire)
+                            && handle.hold_gen.load(Ordering::Acquire) == bound.hold_gen
+                    };
+                    if !still_same_pause {
+                        return Ok((SessionCommandStatus::Applied, None));
+                    }
+                    *lock(&handle.stopped_by) = Some(entry.id.clone());
+                    if let Ok(commands) = handle.doc.read_commands()
+                        && let Some(at) = commands.iter().position(|c| c.id == entry.id)
+                    {
+                        let earlier = commands[..at]
+                            .iter()
+                            .filter(|c| c.status == SessionCommandStatus::Pending)
+                            .filter_map(|c| match &c.payload {
+                                SessionCommandPayload::Run { message_id, .. } => {
+                                    Some(message_id.clone())
+                                }
+                                SessionCommandPayload::Steer { message_id, .. } => {
+                                    Some(message_id.clone().unwrap_or_else(|| c.id.clone()))
+                                }
+                                _ => None,
+                            })
+                            .collect();
+                        sessions.cancel_sent_messages(&handle.chat_id, earlier);
+                    }
+                    let delegated = sessions.stop_delegated(&handle.chat_id);
+                    for child in &delegated {
+                        crate::delegation::interrupt(self, child);
+                    }
+                    if let Some(target_run_id) = bound.run_id {
+                        let _ = sessions.interrupt_run_id(&handle.chat_id, &target_run_id).await?;
+                    }
+                    return Ok((SessionCommandStatus::Applied, None));
+                }
                 self.await_earlier_prompts(sessions, handle, &entry.id)
                     .await;
                 *lock(&handle.stopped_by) = Some(entry.id.clone());
