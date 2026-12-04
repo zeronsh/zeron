@@ -381,6 +381,7 @@ impl CheckpointFetcher for EdgeCheckpointFetcher {
         );
         Box::pin(async move {
             let mut got: Vec<u8> = Vec::new();
+            let mut seen_etag: Option<String> = None;
             let mut seen_seq: Option<String> = None;
             let mut last_failure = None;
             for _attempt in 0..4 {
@@ -392,6 +393,9 @@ impl CheckpointFetcher for EdgeCheckpointFetcher {
                     .timeout(std::time::Duration::from_secs(300));
                 if !got.is_empty() {
                     req = req.header("range", format!("bytes={}-", got.len()));
+                    if let Some(etag) = &seen_etag {
+                        req = req.header("if-range", etag);
+                    }
                 }
                 let res = match req.send().await {
                     Ok(res) => res,
@@ -402,26 +406,53 @@ impl CheckpointFetcher for EdgeCheckpointFetcher {
                         continue;
                     }
                 };
+                let etag = res
+                    .headers()
+                    .get("etag")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_string);
                 let seq = res
                     .headers()
                     .get("x-chat2-checkpoint-seq")
                     .and_then(|v| v.to_str().ok())
                     .map(str::to_string);
-                if seq.is_some() && seen_seq.is_some() && seq != seen_seq {
-                    tracing::info!(
-                        resumed_at = got.len(),
-                        "chat2 checkpoint replaced mid-download; restarting from 0"
-                    );
-                    got.clear();
-                    seen_seq = seq;
-                    continue;
-                }
-                if seq.is_some() {
-                    seen_seq = seq;
-                }
                 match res.status().as_u16() {
-                    200 => got.clear(),
-                    206 => {}
+                    200 => {
+                        got.clear();
+                        seen_etag = etag;
+                        seen_seq = seq;
+                    }
+                    206 => {
+                        let etag_mismatch = (etag.is_some() && seen_etag.is_some() && etag != seen_etag)
+                            || (seen_etag.is_some() && etag.is_none());
+                        let seq_mismatch = etag.is_none()
+                            && seen_etag.is_none()
+                            && seq.is_some()
+                            && seen_seq.is_some()
+                            && seq != seen_seq;
+                        if etag_mismatch || seq_mismatch {
+                            tracing::info!(
+                                resumed_at = got.len(),
+                                "chat2 checkpoint replaced mid-download; restarting from 0"
+                            );
+                            got.clear();
+                            seen_etag = None;
+                            seen_seq = None;
+                            continue;
+                        }
+                        if etag.is_some() {
+                            seen_etag = etag;
+                        }
+                        if seq.is_some() {
+                            seen_seq = seq;
+                        }
+                    }
+                    416 if !got.is_empty() => {
+                        got.clear();
+                        seen_etag = None;
+                        seen_seq = None;
+                        continue;
+                    }
                     416 => return Err(SyncError::Protocol("checkpoint range beyond end".into())),
                     404 => return Err(SyncError::Protocol("no checkpoint".into())),
                     code => return Err(SyncError::Protocol(format!("checkpoint HTTP {code}"))),

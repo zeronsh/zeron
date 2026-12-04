@@ -162,6 +162,7 @@ export class ChatRoom implements DurableObject {
         if (!stagedBlob) return json({ error: "bad_upload" }, 400);
         if (!this.checkpointMovesForward(frontier)) {
           this.dropStagedUpload(stagedBlob);
+          await this.syncStagedUploadAlarm();
           return json({ error: "stale" }, 409);
         }
         const atFloor = this.relayEnabled() && relayEra;
@@ -171,6 +172,7 @@ export class ChatRoom implements DurableObject {
           this.finishStagedUpload(stagedBlob);
         } else if (outcome.error === "floor_regression" || outcome.error === "ahead_of_head") {
           this.dropStagedUpload(stagedBlob);
+          await this.syncStagedUploadAlarm();
         }
       } else {
         const body = await readCapped(request, MAX_CHECKPOINT_BYTES);
@@ -184,9 +186,12 @@ export class ChatRoom implements DurableObject {
       }
       if (!outcome.ok) return json({ error: outcome.error }, 409);
       await this.markBackupDirty();
+      if (staged !== null) await this.syncStagedUploadAlarm();
       const atFloor = this.relayEnabled() && relayEra;
       if (relayEra && url.searchParams.get("heal") === "1") this.healed();
-      else if (atFloor) this.resyncLegacySockets();
+      else if (url.searchParams.get("notify") === "1") {
+        this.resyncSockets(url.searchParams.get("device") ?? undefined);
+      } else if (atFloor) this.resyncLegacySockets();
       return json({ ok: true, seqFloor: outcome.seqFloor, pruned: outcome.pruned });
     }
 
@@ -212,35 +217,46 @@ export class ChatRoom implements DurableObject {
       }
       const staged = this.blobs.size(stagedBlob) ?? 0;
       if (offset !== staged) {
-        if (pruned) this.saveStagedUploads(uploads);
+        if (pruned) {
+          this.saveStagedUploads(uploads);
+          await this.syncStagedUploadAlarm();
+        }
         return json({ error: "offset", staged }, 409);
       }
       if (staged + body.byteLength > MAX_STAGED_CHECKPOINT_BYTES) {
         this.blobs.delete(stagedBlob);
         delete uploads[stagedBlob];
         this.saveStagedUploads(uploads);
+        await this.syncStagedUploadAlarm();
         return json({ error: "too_large" }, 413);
       }
       this.blobs.append(stagedBlob, body);
       uploads[stagedBlob] = now;
       this.saveStagedUploads(uploads);
+      await this.syncStagedUploadAlarm();
       return json({ ok: true, staged: staged + body.byteLength });
     }
 
     if (url.pathname === "/checkpoint" && request.method === "GET") {
       const size = this.blobs.size(CHECKPOINT_BLOB);
       if (size === undefined) return json({ error: "not_found" }, 404);
-      const range = parseRangeStart(request.headers.get("range"));
+      const rev = getMeta(sql, "checkpointRev")
+        ?? `${getMeta(sql, "checkpointSeq") ?? "0"}-${getMeta(sql, "checkpointAt") ?? "0"}-${size}`;
+      const etag = `"${rev}"`;
+      const ifRange = request.headers.get("if-range")?.trim();
+      const rangeAllowed = ifRange === undefined || ifRange === etag;
+      const range = rangeAllowed ? parseRangeStart(request.headers.get("range")) : null;
       if (range !== null && range >= size) {
         return new Response(null, {
           status: 416,
-          headers: { "content-range": `bytes */${size}` }
+          headers: { "content-range": `bytes */${size}`, etag }
         });
       }
       const headers = new Headers({
         "content-type": "application/octet-stream",
         "content-length": String(size - (range ?? 0)),
         "accept-ranges": "bytes",
+        etag,
         "x-chat2-checkpoint-seq": getMeta(sql, "checkpointSeq") ?? "0"
       });
       if (range !== null) {
@@ -643,13 +659,30 @@ export class ChatRoom implements DurableObject {
   private pruneExpiredStagedUploads(uploads: Record<string, number>, now: number): boolean {
     let changed = false;
     for (const [blob, touchedAt] of Object.entries(uploads)) {
-      if (now - touchedAt > STAGED_UPLOAD_TTL_MS) {
+      if (now - touchedAt >= STAGED_UPLOAD_TTL_MS) {
         this.blobs.delete(blob);
         delete uploads[blob];
         changed = true;
       }
     }
     return changed;
+  }
+
+  private sweepExpiredStagedUploads(): void {
+    const uploads = this.loadStagedUploads();
+    if (this.pruneExpiredStagedUploads(uploads, Date.now())) {
+      this.saveStagedUploads(uploads);
+    }
+  }
+
+  private nextStagedUploadExpiry(): number {
+    const uploads = this.loadStagedUploads();
+    let earliest = Infinity;
+    for (const touchedAt of Object.values(uploads)) {
+      const expiresAt = touchedAt + STAGED_UPLOAD_TTL_MS;
+      if (expiresAt < earliest) earliest = expiresAt;
+    }
+    return earliest;
   }
 
   private evictExcessStagedUploads(uploads: Record<string, number>): void {
@@ -732,6 +765,18 @@ export class ChatRoom implements DurableObject {
           socket.close(1012, "checkpoint updated");
         } catch {
         }
+      }
+    }
+  }
+
+  private resyncSockets(excludeDevice?: string): void {
+    for (const socket of this.ctx.getWebSockets()) {
+      const peer = socket.deserializeAttachment() as SocketState | null;
+      if (!peer?.ready) continue;
+      if (excludeDevice && peer.device === excludeDevice) continue;
+      try {
+        socket.close(1012, "checkpoint updated");
+      } catch {
       }
     }
   }
@@ -1076,15 +1121,29 @@ export class ChatRoom implements DurableObject {
     });
   }
 
-  private async scheduleAlarm(): Promise<void> {
+  private nextAlarmAt(): number {
     const sql = this.ctx.storage.sql;
     const wake = pendingChatWake(sql);
     const backup = getMeta(sql, "backupDirty") === "1"
       ? Number(getMeta(sql, "backupDue") ?? Date.now() + DAY_MS) : Infinity;
-    const next = Math.min(wake?.next_at ?? Infinity, backup, this.flushAt ?? Infinity);
+    return Math.min(wake?.next_at ?? Infinity, backup, this.flushAt ?? Infinity, this.nextStagedUploadExpiry());
+  }
+
+  private async scheduleAlarm(): Promise<void> {
+    const next = this.nextAlarmAt();
     if (!Number.isFinite(next)) return;
     const existing = await this.ctx.storage.getAlarm();
     if (existing === null || next < existing) await this.ctx.storage.setAlarm(next);
+  }
+
+  private async syncStagedUploadAlarm(): Promise<void> {
+    const next = this.nextAlarmAt();
+    if (!Number.isFinite(next)) {
+      await this.ctx.storage.deleteAlarm();
+      return;
+    }
+    const existing = await this.ctx.storage.getAlarm();
+    if (existing !== next) await this.ctx.storage.setAlarm(next);
   }
 
   private flushWake(): Promise<void> {
@@ -1126,6 +1185,7 @@ export class ChatRoom implements DurableObject {
   async alarm(): Promise<void> {
     try {
       this.flushBookkeeping();
+      this.sweepExpiredStagedUploads();
       const wake = pendingChatWake(this.ctx.storage.sql);
       if (wake && wake.next_at <= Date.now()) await this.flushWake();
       const due = Number(getMeta(this.ctx.storage.sql, "backupDue") ?? "0");

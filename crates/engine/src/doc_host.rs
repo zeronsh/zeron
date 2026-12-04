@@ -3840,11 +3840,25 @@ impl DocHost {
             let Ok(bearer) = edge.bearer().await else {
                 return;
             };
-            let commit_flags = format!(
-                "{}{}",
-                if at_floor { "&atFloor=1" } else { "" },
-                if reason == relay::HEAL_REASON { "&heal=1" } else { "" }
-            );
+            let mut commit_flags = String::new();
+            if at_floor {
+                commit_flags.push_str("&atFloor=1");
+            }
+            if reason == relay::HEAL_REASON {
+                commit_flags.push_str("&heal=1");
+            }
+            if !at_floor && (reason == "durable-rejection" || !covered_rejections.is_empty()) {
+                commit_flags.push_str("&notify=1");
+                if !edge.device_id.is_empty()
+                    && let Ok(mut parsed) = reqwest::Url::parse("http://placeholder/")
+                {
+                    parsed.query_pairs_mut().append_pair("device", &edge.device_id);
+                    if let Some(q) = parsed.query() {
+                        commit_flags.push('&');
+                        commit_flags.push_str(q);
+                    }
+                }
+            }
             let Ok(_permit) = zeron_sync::budget::shared().http(zeron_sync::budget::Priority::Background).await else {
                 return;
             };

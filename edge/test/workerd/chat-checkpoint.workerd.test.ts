@@ -37,3 +37,51 @@ it("retains a finite checkpoint upload cap", async () => {
   expect(response.status).toBe(413);
   await response.arrayBuffer();
 });
+
+it("rotates checkpoint ETag at the same sequence and enforces If-Range on resume", async () => {
+  const stub = env.CHAT_ROOMS.get(env.CHAT_ROOMS.idFromName("same-seq-if-range"));
+  await runInDurableObject(stub, (_instance, state) => {
+    appendRow(state.storage.sql, "host", "row-1", new Uint8Array([1]), 0);
+  });
+  const firstBody = new Uint8Array(64).fill(0x11);
+  const firstPost = await stub.fetch("https://chat/checkpoint?seqCovered=1", {
+    method: "POST",
+    headers: { [AUTH_USER_HEADER]: "user", "x-chat2-frontier": "AQEU" },
+    body: firstBody
+  });
+  expect(firstPost.status).toBe(200);
+  await firstPost.arrayBuffer();
+
+  const firstGet = await stub.fetch("https://chat/checkpoint", {
+    headers: { [AUTH_USER_HEADER]: "user" }
+  });
+  expect(firstGet.status).toBe(200);
+  const etag1 = firstGet.headers.get("etag");
+  expect(etag1).toBeTruthy();
+  await firstGet.arrayBuffer();
+
+  const secondBody = new Uint8Array(96).fill(0x22);
+  const secondPost = await stub.fetch("https://chat/checkpoint?seqCovered=1", {
+    method: "POST",
+    headers: { [AUTH_USER_HEADER]: "user", "x-chat2-frontier": "AgEUAgY=" },
+    body: secondBody
+  });
+  expect(secondPost.status).toBe(200);
+  await secondPost.arrayBuffer();
+
+  const staleResume = await stub.fetch("https://chat/checkpoint", {
+    headers: { [AUTH_USER_HEADER]: "user", range: "bytes=32-", "if-range": etag1! }
+  });
+  expect(staleResume.status).toBe(200);
+  const etag2 = staleResume.headers.get("etag");
+  expect(etag2).toBeTruthy();
+  expect(etag2).not.toBe(etag1);
+  expect(new Uint8Array(await staleResume.arrayBuffer())).toEqual(secondBody);
+
+  const matchingResume = await stub.fetch("https://chat/checkpoint", {
+    headers: { [AUTH_USER_HEADER]: "user", range: "bytes=32-", "if-range": etag2! }
+  });
+  expect(matchingResume.status).toBe(206);
+  expect(matchingResume.headers.get("etag")).toBe(etag2);
+  expect(new Uint8Array(await matchingResume.arrayBuffer())).toEqual(secondBody.subarray(32));
+});

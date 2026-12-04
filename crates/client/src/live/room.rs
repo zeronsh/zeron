@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
@@ -271,9 +272,16 @@ struct ViewerPending {
     needs_checkpoint: bool,
 }
 
+#[derive(Default)]
+struct RetiringState {
+    counts: HashMap<String, usize>,
+    retired_seq: u64,
+}
+
 struct BarrierState {
     blocked: AtomicBool,
     pending: Mutex<Vec<ViewerPending>>,
+    retiring: Mutex<RetiringState>,
     wake: Arc<Notify>,
     checkpoint_too_large_vv: Mutex<Option<VersionVector>>,
 }
@@ -283,9 +291,28 @@ impl BarrierState {
         Self {
             blocked: AtomicBool::new(blocked),
             pending: Mutex::new(Vec::new()),
+            retiring: Mutex::new(RetiringState::default()),
             wake: Arc::new(Notify::new()),
             checkpoint_too_large_vv: Mutex::new(None),
         }
+    }
+}
+
+struct RetiringGuard {
+    barrier: Arc<BarrierState>,
+    batch_id: String,
+}
+
+impl Drop for RetiringGuard {
+    fn drop(&mut self) {
+        let mut retiring = lock(&self.barrier.retiring);
+        if let Some(count) = retiring.counts.get_mut(&self.batch_id) {
+            *count -= 1;
+            if *count == 0 {
+                retiring.counts.remove(&self.batch_id);
+            }
+        }
+        retiring.retired_seq = retiring.retired_seq.wrapping_add(1);
     }
 }
 
@@ -325,6 +352,7 @@ pub(crate) struct ViewerSink {
     pub(crate) persister: Arc<Persister>,
     pub(crate) on_applied: Arc<dyn Fn() + Send + Sync>,
     pub(crate) relay: bool,
+    pub(crate) relayed: Arc<AtomicBool>,
     pub(crate) defer_checkpoint: Arc<AtomicBool>,
     slot: Arc<Mutex<Slot>>,
     barrier: Arc<BarrierState>,
@@ -344,10 +372,27 @@ impl ViewerSink {
                 pending_guard,
             );
         }
-        let pending = self
-            .store
-            .pending_uploadable_chat_updates(&self.chat_id)
-            .map_err(|e| e.to_string())?;
+        let pending = loop {
+            let (before_seq, before_empty) = {
+                let r = lock(&self.barrier.retiring);
+                (r.retired_seq, r.counts.is_empty())
+            };
+            let raw = self
+                .store
+                .pending_uploadable_chat_updates(&self.chat_id)
+                .map_err(|e| e.to_string())?;
+            let r = lock(&self.barrier.retiring);
+            if r.retired_seq != before_seq {
+                continue;
+            }
+            if before_empty && r.counts.is_empty() {
+                break raw;
+            }
+            break raw
+                .into_iter()
+                .filter(|(id, _)| !r.counts.contains_key(id))
+                .collect();
+        };
         let mut updates = Vec::new();
         let mut promoted = false;
         for (id, bytes) in pending {
@@ -532,7 +577,10 @@ impl ViewerSink {
         if !self.barrier.blocked.load(Ordering::Acquire) {
             return false;
         }
-        if self.relay && client.relay_answer() != Some(false) {
+        let effective_relay = self.relay
+            && self.relayed.load(Ordering::Acquire)
+            && client.relay_answer() != Some(false);
+        if effective_relay {
             return false;
         }
         if !client.caught_up() || !client.stats().server_known {
@@ -940,7 +988,16 @@ impl ChatDocSink for ViewerSink {
         let store = self.store.clone();
         let chat_id = self.chat_id.clone();
         let batch_id = batch_id.to_owned();
+        let barrier = self.barrier.clone();
+        {
+            let mut retiring = lock(&barrier.retiring);
+            *retiring.counts.entry(batch_id.clone()).or_insert(0) += 1;
+        }
         crate::runtime::shared().spawn_blocking(move || {
+            let _guard = RetiringGuard {
+                barrier,
+                batch_id: batch_id.clone(),
+            };
             persister.flush();
             if let Err(err) = store.acknowledge_chat_update(&chat_id, &batch_id) {
                 tracing::warn!(chat = %chat_id, error = %err, "outbox retirement failed");
@@ -1149,68 +1206,116 @@ fn http_err(err: reqwest::Error) -> SyncError {
     SyncError::WebSocket(err.to_string())
 }
 
+async fn fetch_checkpoint_with_resume<F, Fut>(
+    url: &str,
+    mut get_token: F,
+) -> Result<Vec<u8>, SyncError>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<String, SyncError>>,
+{
+    let mut got: Vec<u8> = Vec::new();
+    let mut seen_etag: Option<String> = None;
+    let mut seen_seq: Option<String> = None;
+    let mut last_failure = None;
+    for _attempt in 0..4 {
+        let _permit = zeron_sync::budget::shared()
+            .http(zeron_sync::budget::Priority::Interactive)
+            .await?;
+        let token = get_token().await?;
+        let mut request = crate::auth::http()
+            .get(url)
+            .bearer_auth(&token)
+            .timeout(Duration::from_secs(300));
+        if !got.is_empty() {
+            request = request.header("range", format!("bytes={}-", got.len()));
+            if let Some(etag) = &seen_etag {
+                request = request.header("if-range", etag);
+            }
+        }
+        let response = match request.send().await {
+            Ok(response) => response,
+            Err(err) => {
+                last_failure = Some(err.to_string());
+                continue;
+            }
+        };
+        let etag = response
+            .headers()
+            .get("etag")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        let seq = response
+            .headers()
+            .get("x-chat2-checkpoint-seq")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        match response.status().as_u16() {
+            200 => {
+                got.clear();
+                seen_etag = etag;
+                seen_seq = seq;
+            }
+            206 => {
+                let etag_mismatch = (etag.is_some()
+                    && seen_etag.is_some()
+                    && etag != seen_etag)
+                    || (seen_etag.is_some() && etag.is_none());
+                let seq_mismatch = etag.is_none()
+                    && seen_etag.is_none()
+                    && seq.is_some()
+                    && seen_seq.is_some()
+                    && seq != seen_seq;
+                if etag_mismatch || seq_mismatch {
+                    got.clear();
+                    seen_etag = None;
+                    seen_seq = None;
+                    continue;
+                }
+                if etag.is_some() {
+                    seen_etag = etag;
+                }
+                if seq.is_some() {
+                    seen_seq = seq;
+                }
+            }
+            416 if !got.is_empty() => {
+                got.clear();
+                seen_etag = None;
+                seen_seq = None;
+                continue;
+            }
+            404 => return Err(SyncError::Protocol("no checkpoint".into())),
+            code => return Err(SyncError::Protocol(format!("checkpoint HTTP {code}"))),
+        }
+        let mut response = response;
+        loop {
+            match response.chunk().await {
+                Ok(Some(chunk)) => got.extend_from_slice(&chunk),
+                Ok(None) => return Ok(got),
+                Err(err) => {
+                    last_failure = Some(err.to_string());
+                    break;
+                }
+            }
+        }
+    }
+    Err(SyncError::Protocol(format!(
+        "checkpoint fetch exhausted resume attempts: {}",
+        last_failure.unwrap_or_default()
+    )))
+}
+
 impl CheckpointFetcher for ChatHttp {
     fn fetch(&self) -> BoxFuture<'static, Result<Vec<u8>, SyncError>> {
         let bearer = self.bearer.clone();
         let url = urls::chat_checkpoint(&self.edge, &self.chat_id);
         Box::pin(async move {
-            let mut got: Vec<u8> = Vec::new();
-            let mut seen_seq: Option<String> = None;
-            let mut last_failure = None;
-            for _attempt in 0..4 {
-                let _permit = zeron_sync::budget::shared()
-                    .http(zeron_sync::budget::Priority::Interactive)
-                    .await?;
-                let token = bearer.get().await?;
-                let mut request = crate::auth::http()
-                    .get(&url)
-                    .bearer_auth(&token)
-                    .timeout(Duration::from_secs(300));
-                if !got.is_empty() {
-                    request = request.header("range", format!("bytes={}-", got.len()));
-                }
-                let response = match request.send().await {
-                    Ok(response) => response,
-                    Err(err) => {
-                        last_failure = Some(err.to_string());
-                        continue;
-                    }
-                };
-                let seq = response
-                    .headers()
-                    .get("x-chat2-checkpoint-seq")
-                    .and_then(|v| v.to_str().ok())
-                    .map(str::to_owned);
-                if seq.is_some() && seen_seq.is_some() && seq != seen_seq {
-                    got.clear();
-                    seen_seq = seq;
-                    continue;
-                }
-                if seq.is_some() {
-                    seen_seq = seq;
-                }
-                match response.status().as_u16() {
-                    200 => got.clear(),
-                    206 => {}
-                    404 => return Err(SyncError::Protocol("no checkpoint".into())),
-                    code => return Err(SyncError::Protocol(format!("checkpoint HTTP {code}"))),
-                }
-                let mut response = response;
-                loop {
-                    match response.chunk().await {
-                        Ok(Some(chunk)) => got.extend_from_slice(&chunk),
-                        Ok(None) => return Ok(got),
-                        Err(err) => {
-                            last_failure = Some(err.to_string());
-                            break;
-                        }
-                    }
-                }
-            }
-            Err(SyncError::Protocol(format!(
-                "checkpoint fetch exhausted resume attempts: {}",
-                last_failure.unwrap_or_default()
-            )))
+            fetch_checkpoint_with_resume(&url, move || {
+                let bearer = bearer.clone();
+                async move { bearer.get().await }
+            })
+            .await
         })
     }
 }
@@ -1297,6 +1402,7 @@ impl CheckpointPoster for ChatHttp {
         let bearer = self.bearer.clone();
         let checkpoint_url = urls::chat_checkpoint(&self.edge, &self.chat_id);
         let part_url = urls::chat_checkpoint_part(&self.edge, &self.chat_id);
+        let device = urls::encode(&self.device_id);
         Box::pin(async move {
             let frontier_b64 = base64::engine::general_purpose::STANDARD.encode(&frontier);
             let len = snapshot.len();
@@ -1309,7 +1415,7 @@ impl CheckpointPoster for ChatHttp {
                     .get()
                     .await
                     .map_err(|_| ViewerCheckpointError::Transient)?;
-                let url = format!("{checkpoint_url}?seqCovered={seq_covered}");
+                let url = format!("{checkpoint_url}?seqCovered={seq_covered}&notify=1&device={device}");
                 let response = crate::auth::http()
                     .post(url)
                     .bearer_auth(&token)
@@ -1360,7 +1466,9 @@ impl CheckpointPoster for ChatHttp {
                 .get()
                 .await
                 .map_err(|_| ViewerCheckpointError::Transient)?;
-            let url = format!("{checkpoint_url}?seqCovered={seq_covered}&staged={len}&upload={upload}");
+            let url = format!(
+                "{checkpoint_url}?seqCovered={seq_covered}&staged={len}&upload={upload}&notify=1&device={device}"
+            );
             let response = crate::auth::http()
                 .post(url)
                 .bearer_auth(&token)
@@ -1388,9 +1496,9 @@ pub(crate) struct RoomStatus {
 }
 
 impl RoomRelay {
-    fn apply_route(&self, route: &RelayRoute) {
+    fn apply_route(&self, route: &RelayRoute) -> bool {
         if lock(&self.applied).as_ref() == Some(route) {
-            return;
+            return false;
         }
         *lock(&self.applied) = Some(route.clone());
         let relayed = route.generation >= RELAY_ROOM_GEN;
@@ -1401,6 +1509,7 @@ impl RoomRelay {
         self.handle.set_queue_pushes(relayed && route.host_reads_queue);
         self.defer_checkpoint
             .store(relayed && (!route.on_screen || route.host_online), Ordering::Release);
+        true
     }
 }
 
@@ -1465,6 +1574,9 @@ impl Room {
                 .has_rejected_chat_updates(chat_id)
                 .unwrap_or(false),
         ));
+        let relayed = Arc::new(AtomicBool::new(
+            deps.relay_layer && deps.route.generation >= RELAY_ROOM_GEN,
+        ));
         let sink = Arc::new(ViewerSink {
             doc: Arc::downgrade(doc),
             store: deps.store.clone(),
@@ -1472,6 +1584,7 @@ impl Room {
             persister: persister.clone(),
             on_applied: deps.on_applied.clone(),
             relay: deps.relay_layer,
+            relayed: relayed.clone(),
             defer_checkpoint: Arc::new(AtomicBool::new(false)),
             slot: slot.clone(),
             barrier: barrier.clone(),
@@ -1484,7 +1597,7 @@ impl Room {
             RoomRelay {
                 handle,
                 host,
-                relayed: Arc::new(AtomicBool::new(false)),
+                relayed,
                 defer_checkpoint: sink.defer_checkpoint.clone(),
                 deferred_since: Mutex::new(None),
                 applied: Mutex::new(None),
@@ -1535,7 +1648,9 @@ impl Room {
 
     pub(crate) fn set_route(&self, route: &RelayRoute) {
         let Some(relay) = &self.relay else { return };
-        relay.apply_route(route);
+        if relay.apply_route(route) && self.sink.barrier.blocked.load(Ordering::Acquire) {
+            self.sink.barrier.wake.notify_one();
+        }
         let guard = lock(&self.slot);
         let Some(client) = guard.client.as_ref() else { return };
         let mut since = lock(&relay.deferred_since);
@@ -1935,6 +2050,7 @@ mod tests {
             persister: Persister::new(doc, store.clone(), chat, 0),
             on_applied: Arc::new(|| {}),
             relay: true,
+            relayed: Arc::new(AtomicBool::new(true)),
             defer_checkpoint: Arc::new(AtomicBool::new(false)),
             slot: Arc::new(Mutex::new(Slot::default())),
             barrier: Arc::new(BarrierState::new(
@@ -3375,5 +3491,214 @@ mod tests {
         let _ = loop_task.await;
         sink.teardown_flush();
         server.abort();
+    }
+
+    #[test]
+    fn viewer_excludes_retiring_acknowledged_batch_from_prefix_replay() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(DocsStore::open(dir.path()).unwrap());
+        let doc = Arc::new(SessionDoc::from_doc(loro::LoroDoc::new()));
+        let s = sink(store.clone(), &doc, "viewer-retiring-filter");
+        let (_, lead_bytes) = update("lead");
+        let (_, next_bytes) = update("next");
+        store
+            .enqueue_chat_update("viewer-retiring-filter", "lead-0", &lead_bytes)
+            .unwrap();
+        store
+            .enqueue_chat_update("viewer-retiring-filter", "next-1", &next_bytes)
+            .unwrap();
+
+        {
+            let mut retiring = lock(&s.barrier.retiring);
+            retiring.counts.insert("lead-0".into(), 1);
+        }
+
+        let ids: Vec<String> = s
+            .pending_updates()
+            .unwrap()
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(ids, vec!["next-1".to_string()]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn viewer_checkpoint_resume_discards_stale_prefix_when_replaced_at_same_seq() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let first = vec![0x11u8; 64];
+        let replacement = vec![0x22u8; 96];
+        let first_srv = first.clone();
+        let replacement_srv = replacement.clone();
+        let seen_if_ranges = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+        let seen_if_ranges_srv = seen_if_ranges.clone();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for attempt in 0..2 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let if_range = req.lines().find_map(|line| {
+                    let lower = line.to_ascii_lowercase();
+                    lower
+                        .strip_prefix("if-range:")
+                        .map(|_| line.split_once(':').map(|(_, v)| v.trim().to_owned()).unwrap())
+                });
+                seen_if_ranges_srv.lock().unwrap().push(if_range.clone());
+                if attempt == 0 {
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-length: {}\r\netag: \"1\"\r\nx-chat2-checkpoint-seq: 5\r\nconnection: close\r\n\r\n",
+                        first_srv.len()
+                    );
+                    let _ = stream.write_all(head.as_bytes()).await;
+                    let _ = stream.write_all(&first_srv[..24]).await;
+                    let _ = stream.shutdown().await;
+                } else {
+                    assert_eq!(if_range.as_deref(), Some("\"1\""));
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-length: {}\r\netag: \"2\"\r\nx-chat2-checkpoint-seq: 5\r\nconnection: close\r\n\r\n",
+                        replacement_srv.len()
+                    );
+                    let _ = stream.write_all(head.as_bytes()).await;
+                    let _ = stream.write_all(&replacement_srv).await;
+                    let _ = stream.shutdown().await;
+                }
+            }
+        });
+
+        let url = format!("http://{addr}/chat2/same-seq-resume/checkpoint");
+        let fetched = fetch_checkpoint_with_resume(&url, || async { Ok("token".to_owned()) })
+            .await
+            .unwrap();
+        server.await.unwrap();
+        assert_eq!(fetched, replacement);
+        assert_eq!(
+            seen_if_ranges.lock().unwrap().as_slice(),
+            &[None, Some("\"1\"".to_string())]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn viewer_posts_checkpoint_in_gen2_stored_room_on_relay_capable_edge_with_host_offline() {
+        use futures::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message as WsMessage;
+        use zeron_sync::chat_frames::{decode, encode, frame_type};
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(DocsStore::open(dir.path()).unwrap());
+        let doc = Arc::new(SessionDoc::from_doc(loro::LoroDoc::new()));
+        let mut s = sink(store.clone(), &doc, "viewer-gen2-relay-edge");
+        s.relay = true;
+        s.relayed = Arc::new(AtomicBool::new(false));
+        let sink = Arc::new(s);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut pushed = Vec::new();
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let mut seq = 0u64;
+            while let Some(Ok(msg)) = ws.next().await {
+                let WsMessage::Binary(raw) = msg else { continue };
+                let Some(frame) = decode(&raw) else { continue };
+                match frame.kind {
+                    frame_type::HELLO => {
+                        let state = encode(
+                            frame_type::STATE,
+                            &serde_json::json!({
+                                "headSeq": 0, "seqFloor": 0, "checkpointSeq": 0,
+                                "checkpointSize": 0, "rowCount": 0, "rowBytes": 0,
+                                "relay": 1
+                            }),
+                            &[],
+                        );
+                        let _ = ws.send(WsMessage::Binary(state)).await;
+                    }
+                    frame_type::ROWS_REQ => {
+                        let done = encode(
+                            frame_type::ROWS_DONE,
+                            &serde_json::json!({"headSeq": 0}),
+                            &[],
+                        );
+                        let _ = ws.send(WsMessage::Binary(done)).await;
+                    }
+                    frame_type::PUSH => {
+                        let id = frame.header["batchId"].as_str().unwrap_or("").to_owned();
+                        pushed.push(id.clone());
+                        seq += 1;
+                        let ack = encode(
+                            frame_type::ACK,
+                            &serde_json::json!({"batchId": id, "seq": seq}),
+                            &[],
+                        );
+                        let _ = ws.send(WsMessage::Binary(ack)).await;
+                    }
+                    _ => {}
+                }
+            }
+            pushed
+        });
+
+        let client = ChatClient::connect(
+            &format!("ws://{addr}"),
+            sink.clone(),
+            Arc::new(EmptyFetcher),
+            "viewer-dev",
+            0,
+        )
+        .await
+        .unwrap();
+        let events = client.events();
+        lock(&sink.slot).client = Some(client);
+
+        let posts = Arc::new(Mutex::new(Vec::new()));
+        let poster = Arc::new(MockCheckpointPoster {
+            posts: posts.clone(),
+            reject_413: Arc::new(AtomicBool::new(false)),
+        });
+        let cancel = CancellationToken::new();
+        let loop_task = tokio::spawn(run_room_event_loop(
+            sink.clone(),
+            Arc::new(RoomStatus::default()),
+            cancel.clone(),
+            events,
+            poster,
+            Arc::new(|| {}),
+            Arc::new(|| {}),
+        ));
+
+        let mut big = String::with_capacity(zeron_sync::chat_client::MAX_PUSH_BYTES + 200_000);
+        for i in 0..70_000u32 {
+            use std::fmt::Write;
+            let _ = write!(&mut big, "{i:08x}-{}", i.wrapping_mul(2654435761));
+        }
+        doc.doc().get_text("t").insert(0, &big).unwrap();
+        doc.doc().commit();
+        let oversized_bytes = doc.doc().export(loro::ExportMode::all_updates()).unwrap();
+        assert!(oversized_bytes.len() > zeron_sync::chat_client::MAX_PUSH_BYTES);
+
+        let (_, small_bytes) = update("followup-in-gen2");
+        sink.handle_local_update("oversized-gen2".into(), &oversized_bytes, None);
+        sink.handle_local_update("small-gen2".into(), &small_bytes, None);
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while sink.has_pending_pushes() || posts.lock().unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("gen-2 stored room on relay-capable edge must recover via viewer checkpoint");
+
+        assert!(!sink.barrier.blocked.load(Ordering::Acquire));
+        assert_eq!(posts.lock().unwrap().len(), 1);
+        cancel.cancel();
+        let _ = loop_task.await;
+        sink.teardown_flush();
+        let pushed = server.await.unwrap();
+        assert_eq!(pushed, vec!["small-gen2".to_string()]);
     }
 }

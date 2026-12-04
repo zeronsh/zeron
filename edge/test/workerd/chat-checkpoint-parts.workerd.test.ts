@@ -1,6 +1,6 @@
-import { env, runInDurableObject } from "cloudflare:test";
+import { env, runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { expect, it } from "vitest";
-import { appendRow, logStats } from "../../src/chat-log";
+import { appendRow, getMeta, logStats, setMeta } from "../../src/chat-log";
 import { AUTH_USER_HEADER } from "../../src/env";
 import { MAX_CHECKPOINT_BYTES, MAX_CHECKPOINT_PART_BYTES } from "../../src/chat-room";
 
@@ -152,4 +152,48 @@ it("isolates interleaved multipart uploads by upload id and drops stale staged b
     ...state.storage.sql.exec("SELECT name FROM blobs WHERE name LIKE 'checkpoint-upload:%'")
   ]);
   expect(leftover).toEqual([]);
+});
+
+it("expires abandoned multipart uploads via alarm without further upload traffic", async () => {
+  const stub = env.CHAT_ROOMS.get(env.CHAT_ROOMS.idFromName("parts-alarm-expiry"));
+  const r1 = await stub.fetch("https://chat/checkpoint-part?offset=0&upload=abandoned-1", {
+    method: "POST",
+    headers: user,
+    body: new Uint8Array(16).fill(1)
+  });
+  expect(r1.status).toBe(200);
+  await r1.arrayBuffer();
+  const r2 = await stub.fetch("https://chat/checkpoint-part?offset=0&upload=abandoned-2", {
+    method: "POST",
+    headers: user,
+    body: new Uint8Array(16).fill(2)
+  });
+  expect(r2.status).toBe(200);
+  await r2.arrayBuffer();
+
+  const alarmBefore = await runInDurableObject(stub, (_instance, state) => state.storage.getAlarm());
+  expect(alarmBefore).not.toBeNull();
+
+  await runInDurableObject(stub, (_instance, state) => {
+    const expired = Date.now() - 20 * 60_000;
+    setMeta(
+      state.storage.sql,
+      "stagedUploads",
+      JSON.stringify({
+        "checkpoint-upload:abandoned-1": expired,
+        "checkpoint-upload:abandoned-2": expired
+      })
+    );
+  });
+
+  await runDurableObjectAlarm(stub);
+
+  const after = await runInDurableObject(stub, async (_instance, state) => ({
+    blobs: [...state.storage.sql.exec("SELECT name FROM blobs WHERE name LIKE 'checkpoint-upload:%'")],
+    meta: getMeta(state.storage.sql, "stagedUploads"),
+    alarm: await state.storage.getAlarm()
+  }));
+  expect(after.blobs).toEqual([]);
+  expect(after.meta).toBeUndefined();
+  expect(after.alarm).toBeNull();
 });
