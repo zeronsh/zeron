@@ -48,6 +48,45 @@ fn tool_output(update: &Value) -> Option<String> {
     Some(cap_text(&parts.join("\n"), OUTPUT_CAP))
 }
 
+const DIFF_CONTEXT_LINES: usize = 3;
+
+fn trim_unchanged_diff_edges<'a>(old: &'a str, new: &'a str) -> (&'a str, &'a str) {
+    if old.len() <= DIFF_TEXT_CAP && new.len() <= DIFF_TEXT_CAP {
+        return (old, new);
+    }
+    let old_lines: Vec<&str> = old.split_inclusive('\n').collect();
+    let new_lines: Vec<&str> = new.split_inclusive('\n').collect();
+    if old_lines.len() <= 1 && new_lines.len() <= 1 {
+        return (old, new);
+    }
+    let min_len = old_lines.len().min(new_lines.len());
+    let mut prefix = 0;
+    while prefix < min_len && old_lines[prefix] == new_lines[prefix] {
+        prefix += 1;
+    }
+    let mut suffix = 0;
+    while suffix < min_len - prefix
+        && old_lines[old_lines.len() - 1 - suffix] == new_lines[new_lines.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+
+    let start_line = prefix.saturating_sub(DIFF_CONTEXT_LINES);
+    let old_end_line = (old_lines.len() - suffix + DIFF_CONTEXT_LINES).min(old_lines.len());
+    let new_end_line = (new_lines.len() - suffix + DIFF_CONTEXT_LINES).min(new_lines.len());
+
+    let slice_lines = |src: &'a str, lines: &[&str], start: usize, end: usize| -> &'a str {
+        let start_byte: usize = lines[..start].iter().map(|l| l.len()).sum();
+        let end_byte: usize = start_byte + lines[start..end].iter().map(|l| l.len()).sum::<usize>();
+        &src[start_byte..end_byte]
+    };
+
+    (
+        slice_lines(old, &old_lines, start_line, old_end_line),
+        slice_lines(new, &new_lines, start_line, new_end_line),
+    )
+}
+
 fn tool_diff(update: &Value) -> Option<ToolDiff> {
     let diff = update
         .get("content")?
@@ -58,16 +97,22 @@ fn tool_diff(update: &Value) -> Option<ToolDiff> {
     if path.is_empty() {
         return None;
     }
+    let raw_old = diff.get("oldText").and_then(Value::as_str);
+    let raw_new = diff.get("newText").and_then(Value::as_str).unwrap_or("");
+    let (old_text, new_text) = match raw_old {
+        Some(old) => {
+            let (old_win, new_win) = trim_unchanged_diff_edges(old, raw_new);
+            (
+                Some(cap_text(old_win, DIFF_TEXT_CAP)),
+                cap_text(new_win, DIFF_TEXT_CAP),
+            )
+        }
+        None => (None, cap_text(raw_new, DIFF_TEXT_CAP)),
+    };
     Some(ToolDiff {
         path,
-        old_text: diff
-            .get("oldText")
-            .and_then(Value::as_str)
-            .map(|t| cap_text(t, DIFF_TEXT_CAP)),
-        new_text: cap_text(
-            diff.get("newText").and_then(Value::as_str).unwrap_or(""),
-            DIFF_TEXT_CAP,
-        ),
+        old_text,
+        new_text,
     })
 }
 
@@ -954,6 +999,74 @@ mod tests {
             }]
         );
         assert!(kinds.is_empty(), "completed tool should be evicted from kind cache");
+    }
+
+    #[test]
+    fn large_file_diff_past_cap_preserves_changed_window_instead_of_truncating_to_zero() {
+        let mut prefix = String::new();
+        for i in 0..2500 {
+            prefix.push_str(&format!("// line {i:04} padding padding padding padding\n"));
+        }
+        assert!(prefix.len() > DIFF_TEXT_CAP);
+        let suffix = "// tail 1\n// tail 2\n// tail 3\n// tail 4\n// tail 5\n";
+        let old = format!("{prefix}let before = 1;\n{suffix}");
+        let new = format!("{prefix}let after = 2;\nlet extra = 3;\n{suffix}");
+
+        let update = json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "edit-large-1",
+            "kind": "edit",
+            "status": "completed",
+            "content": [{
+                "type": "diff",
+                "path": "/repo/crates/engine/src/agent_accounts.rs",
+                "oldText": old,
+                "newText": new,
+            }],
+        });
+        let events = map_update(&update);
+        let Some(AgentEvent::ToolResult {
+            diff: Some(diff),
+            ..
+        }) = events.last()
+        else {
+            panic!("expected resolved diff, got {events:?}");
+        };
+        let old_win = diff.old_text.as_deref().expect("old_text present");
+        assert!(old_win.len() < DIFF_TEXT_CAP);
+        assert!(diff.new_text.len() < DIFF_TEXT_CAP);
+        assert_ne!(old_win, diff.new_text);
+        assert!(old_win.contains("let before = 1;"));
+        assert!(!old_win.contains("let after = 2;"));
+        assert!(diff.new_text.contains("let after = 2;\nlet extra = 3;\n"));
+        assert!(old_win.contains("// line 2497"));
+        assert!(old_win.contains("// tail 3\n"));
+        assert!(!old_win.contains("// line 0000"));
+        assert!(!old_win.contains("// tail 5\n"));
+
+        // Pure insertion past DIFF_TEXT_CAP preserves the inserted lines and context.
+        let base = format!("{prefix}{suffix}");
+        let inserted = format!("{prefix}let brand_new = true;\n{suffix}");
+        let (ins_old, ins_new) = trim_unchanged_diff_edges(&base, &inserted);
+        assert_ne!(ins_old, ins_new);
+        assert!(ins_new.contains("let brand_new = true;\n"));
+        assert!(!ins_old.contains("let brand_new = true;\n"));
+
+        // Pure deletion past DIFF_TEXT_CAP preserves the deleted lines and context.
+        let (del_old, del_new) = trim_unchanged_diff_edges(&inserted, &base);
+        assert_ne!(del_old, del_new);
+        assert!(del_old.contains("let brand_new = true;\n"));
+        assert!(!del_new.contains("let brand_new = true;\n"));
+
+        // Identical large files still trim to a small identical window.
+        let (same_old, same_new) = trim_unchanged_diff_edges(&old, &old);
+        assert_eq!(same_old, same_new);
+        assert!(same_old.len() < 256);
+
+        // Small files (<= DIFF_TEXT_CAP) remain verbatim so 1-based line numbers stay exact.
+        let small_old = "a\nb\nc\nd\ne\nf\ng\n";
+        let small_new = "a\nb\nc\nd\ne\nf\nh\n";
+        assert_eq!(trim_unchanged_diff_edges(small_old, small_new), (small_old, small_new));
     }
 }
 
