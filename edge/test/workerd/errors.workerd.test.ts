@@ -898,8 +898,9 @@ describe("error telemetry D1 + FTS5 + admin.zeron.sh", () => {
       expect(await res.json()).toEqual({ error: "unavailable" });
     }
 
-    // 13. Prolonged DO storage-reset error on GET /chat2/:id/rows retries once per request,
-    //     returns 503 retryable, and groups distinct chat UUIDs + Cloudflare reference ids into ONE warning.
+    // 13. DO storage-reset error on GET /chat2/:id/rows must NOT retry automatically
+    //     or advertise replay (because /rows runs legacy-read/wake/stale-queue mutations),
+    //     while still grouping distinct chat UUIDs + Cloudflare reference ids into ONE warning.
     for (const [chatId, ref] of [
       ["4d5f03a9-e6db-411e-93d0-0e631c6f2810", "9aejfa3bhph00pk3qjlgp587"],
       ["6820c08d-6362-4f45-8c0b-cd8624801a8f", "fil2jka9dgiie71t7n45sgib"]
@@ -927,10 +928,46 @@ describe("error telemetry D1 + FTS5 + admin.zeron.sh", () => {
         ctx
       );
       await flush();
-      expect(fetchCalls).toBe(2);
+      expect(fetchCalls).toBe(1);
       expect(res.status).toBe(503);
-      expect(res.headers.get("retry-after")).toBe("1");
-      expect(await res.json()).toEqual({ error: "unavailable", retryable: true });
+      expect(res.headers.get("retry-after")).toBeNull();
+      expect(await res.json()).toEqual({ error: "unavailable" });
+    }
+
+    // 13b. Read-only chat endpoints (e.g. GET /chat2/:id/stats) still retry once on a
+    //      transient DO disconnect and recover cleanly.
+    {
+      const { ctx, flush } = makeCtx();
+      let fetchCalls = 0;
+      const testEnv = {
+        ...env,
+        AUTH_MODE: "dev",
+        CHAT_ROOMS: {
+          idFromName: (n: string) => n,
+          get: () => ({
+            fetch: async () => {
+              fetchCalls += 1;
+              if (fetchCalls === 1) {
+                throw new Error("Network connection lost.");
+              }
+              return new Response(JSON.stringify({ rowCount: 0 }), {
+                headers: { "content-type": "application/json" }
+              });
+            }
+          })
+        }
+      } as unknown as Env;
+      const res = await worker.fetch(
+        new Request("https://edge.zeron.sh/chat2/4d5f03a9-e6db-411e-93d0-0e631c6f2810/stats", {
+          headers: devAuthHeader
+        }),
+        testEnv,
+        ctx
+      );
+      await flush();
+      expect(fetchCalls).toBe(2);
+      expect(res.status).toBe(200);
+      expect(await res.json()).toEqual({ rowCount: 0 });
     }
 
     // 14. Plain Cloudflare "internal error; reference = <id>" is NOT retried as transient, returns 500,

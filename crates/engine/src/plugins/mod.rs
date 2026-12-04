@@ -897,6 +897,8 @@ struct Inner {
     /// `FsWatchHub` and right before checking `watch_lifecycle` to store it.
     #[cfg(test)]
     install_watch_before_store_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(test)]
+    install_before_commit_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     account: Mutex<Option<AccountFn>>,
     links: Mutex<Option<Arc<zeron_rpc::LinkCache>>>,
     /// Serializes signing-key rotation/deletion against `auto_resign` manifest
@@ -1649,6 +1651,8 @@ impl Plugins {
                 sync_epoch_before_snapshot_hook: Mutex::new(None),
                 #[cfg(test)]
                 install_watch_before_store_hook: Mutex::new(None),
+                #[cfg(test)]
+                install_before_commit_hook: Mutex::new(None),
                 account: Mutex::new(None),
                 links: Mutex::new(None),
                 resign_io: Mutex::new(()),

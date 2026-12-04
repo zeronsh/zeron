@@ -189,6 +189,7 @@ pub struct Bridge {
     failed_plugins: RefCell<recovery::Failures>,
     list_version: RefCell<Option<(String, u64)>>,
     connection_gen: Cell<u64>,
+    plugins_watch_gen: Cell<u64>,
     builtin_registered: Cell<bool>,
     saw_explicit_builtin_readiness: Cell<bool>,
     user_root_confirmed: Cell<bool>,
@@ -209,6 +210,7 @@ pub struct Bridge {
     costs: RefCell<HashMap<String, Json>>,
     rewatch: RefCell<Option<zgx::task::LatestSender<()>>>,
     tasks: TaskSpawner,
+    plugins_watch: RefCell<Option<crate::engine::rpc::SetUpWatch>>,
     watches: RefCell<Vec<crate::engine::rpc::SetUpWatch>>,
     pub(crate) consent: RefCell<Option<consent::Consent>>,
     reviewed: Cell<bool>,
@@ -261,6 +263,51 @@ fn preload(b: &Rc<Bridge>) {
     }
 }
 
+fn accept_plugins_watch_generation(
+    active_gen: u64,
+    callback_gen: u64,
+    mark_builtin_registered: bool,
+    builtin_registered: &Cell<bool>,
+) -> bool {
+    if active_gen != callback_gen {
+        return false;
+    }
+    if mark_builtin_registered {
+        builtin_registered.set(true);
+    }
+    true
+}
+
+fn start_plugins_watch(b: &Rc<Bridge>, rpc: &Rpc, mark_builtin_registered: bool) {
+    let watch_gen = b.plugins_watch_gen.get().wrapping_add(1);
+    b.plugins_watch_gen.set(watch_gen);
+    let me = Rc::downgrade(b);
+    let wait_me = Rc::downgrade(b);
+    let watch = rpc.watch_set_up(
+        "WatchPlugins",
+        json!({}),
+        move |item| {
+            if let Some(b) = me.upgrade() {
+                if !accept_plugins_watch_generation(
+                    b.plugins_watch_gen.get(),
+                    watch_gen,
+                    mark_builtin_registered,
+                    &b.builtin_registered,
+                ) {
+                    return;
+                }
+                b.heard(&item);
+            }
+        },
+        move |again| {
+            if let Some(b) = wait_me.upgrade() {
+                b.wait_for_setup(again);
+            }
+        },
+    );
+    *b.plugins_watch.borrow_mut() = Some(watch);
+}
+
 fn connect(b: &Rc<Bridge>, rpc: &Rpc) {
     let next_gen = b.connection_gen.get().wrapping_add(1);
     b.connection_gen.set(next_gen);
@@ -274,6 +321,7 @@ fn connect(b: &Rc<Bridge>, rpc: &Rpc) {
         b.builtin_registered.set(false);
         let dev = crate::is_dev_builtin_root();
         let me = Rc::downgrade(b);
+        let rpc_for_builtin = rpc.clone();
         b.tasks.spawn(async move {
             let asked = crate::auth::after_setup(|| {
                 let builtin = builtin.clone();
@@ -286,31 +334,21 @@ fn connect(b: &Rc<Bridge>, rpc: &Rpc) {
             });
             match asked.await {
                 Ok(reply) => {
-                    let fetch_legacy_list = if let Some(b) = me.upgrade()
+                    if let Some(b) = me.upgrade()
                         && b.connection_gen.get() == next_gen
                     {
-                        if reply["roots"]["builtin"].as_bool().is_some() {
+                        if reply["roots"]["builtin"].as_bool().is_some()
+                            || b.saw_explicit_builtin_readiness.get()
+                        {
                             b.saw_explicit_builtin_readiness.set(true);
                             b.builtin_registered.set(true);
-                            false
-                        } else if b.saw_explicit_builtin_readiness.get() {
-                            b.builtin_registered.set(true);
-                            false
                         } else {
-                            true
+                            // Legacy engines omit `roots.builtin` and frame revisions:
+                            // replace the pre-registration watch and retire its
+                            // generation so a delayed pre-registration frame can never
+                            // erase built-ins after registration succeeds.
+                            start_plugins_watch(&b, &rpc_for_builtin, true);
                         }
-                    } else {
-                        false
-                    };
-                    if fetch_legacy_list
-                        && let Ok(list) =
-                            crate::auth::after_setup(|| async { call("ListPlugins", json!({})).await })
-                                .await
-                        && let Some(b) = me.upgrade()
-                        && b.connection_gen.get() == next_gen
-                    {
-                        b.builtin_registered.set(true);
-                        b.heard(&list);
                     }
                 }
                 Err(error) => {
@@ -321,6 +359,7 @@ fn connect(b: &Rc<Bridge>, rpc: &Rpc) {
     } else {
         b.builtin_registered.set(true);
     }
+    start_plugins_watch(b, rpc, false);
     let wait = |b: &Rc<Bridge>| {
         let me = Rc::downgrade(b);
         move |again: crate::engine::rpc::Again| {
@@ -330,17 +369,6 @@ fn connect(b: &Rc<Bridge>, rpc: &Rpc) {
         }
     };
     let mut watches = Vec::new();
-    let me = Rc::downgrade(b);
-    watches.push(rpc.watch_set_up(
-        "WatchPlugins",
-        json!({}),
-        move |item| {
-            if let Some(b) = me.upgrade() {
-                b.heard(&item);
-            }
-        },
-        wait(b),
-    ));
     let me = Rc::downgrade(b);
     watches.push(rpc.watch_set_up(
         "ServePluginTools",
@@ -367,6 +395,15 @@ fn connect(b: &Rc<Bridge>, rpc: &Rpc) {
     remote::load(b);
 }
 
+fn item_origin(i: &Item) -> (bool, Json, Json, Json) {
+    (
+        i.builtin(),
+        i.json["source"]["kind"].clone(),
+        i.json["source"]["url"].clone(),
+        i.json["source"]["path"].clone(),
+    )
+}
+
 /// The authoritative plugins in `before` gone from `now`: removed, or there
 /// again from somewhere else (another origin, including built-in vs user) under
 /// the same id. Shadowed user rows squatting a built-in's id are ignored so
@@ -374,14 +411,6 @@ fn connect(b: &Rc<Bridge>, rpc: &Rpc) {
 fn gone(before: &[Item], now: &[Item]) -> Vec<(String, Item)> {
     let before_auth = authoritative_items(before);
     let now_auth = authoritative_items(now);
-    let origin = |i: &Item| {
-        (
-            i.builtin(),
-            i.json["source"]["kind"].clone(),
-            i.json["source"]["url"].clone(),
-            i.json["source"]["path"].clone(),
-        )
-    };
     before_auth
         .into_iter()
         .filter(|old| {
@@ -393,7 +422,7 @@ fn gone(before: &[Item], now: &[Item]) -> Vec<(String, Item)> {
                     && old.json["source"].is_null();
                 let new_source_unknown = new.json["source_indeterminate"].as_bool().unwrap_or(false)
                     && new.json["source"].is_null();
-                old_source_unknown || new_source_unknown || origin(new) == origin(old)
+                old_source_unknown || new_source_unknown || item_origin(new) == item_origin(old)
             })
         })
         .map(|old| (old.id().to_string(), old))
@@ -548,14 +577,15 @@ fn reconcile_list(
                 }
                 existing.json["source_indeterminate"] = json!(false);
             }
-            // Similarly, if `.updates/<id>.json` hit a transient read failure
-            // (e.g. after an engine restart with no cached prior update), keep
-            // desktop's last known update notice when the installed hash still
-            // matches.
+            let existing_source_unknown =
+                existing.json["source_indeterminate"].as_bool().unwrap_or(false)
+                    && existing.json["source"].is_null();
+            let same_origin = !existing_source_unknown && item_origin(existing) == item_origin(old);
             if existing.json["update_indeterminate"].as_bool().unwrap_or(false)
                 && existing.json["update"].is_null()
                 && !old.json["update"].is_null()
                 && existing.json["hash"] == old.json["hash"]
+                && same_origin
             {
                 existing.json["update"] = old.json["update"].clone();
             }
@@ -757,6 +787,7 @@ pub fn install(cx: &mut WindowContext, host: &ScriptHost) {
         failed_plugins: RefCell::default(),
         list_version: RefCell::default(),
         connection_gen: Cell::new(0),
+        plugins_watch_gen: Cell::new(0),
         builtin_registered: Cell::new(false),
         saw_explicit_builtin_readiness: Cell::new(false),
         user_root_confirmed: Cell::new(false),
@@ -777,6 +808,7 @@ pub fn install(cx: &mut WindowContext, host: &ScriptHost) {
         costs: RefCell::default(),
         rewatch: RefCell::default(),
         tasks: cx.tasks.clone(),
+        plugins_watch: RefCell::default(),
         watches: RefCell::default(),
         consent: RefCell::default(),
         reviewed: Cell::new(false),
@@ -3767,6 +3799,83 @@ mod tests {
         assert_eq!(gone_after.len(), 1);
         assert_eq!(gone_after[0].0, "git");
         assert!(!after_reg.iter().any(|i| i.id() == "git"));
+
+        // Retired legacy watch generation callbacks must be ignored once the
+        // post-registration replacement watch starts, and only the replacement
+        // watch's initial frame flips `builtin_registered` to true.
+        let builtin_reg = Cell::new(false);
+        assert!(accept_plugins_watch_generation(1, 1, false, &builtin_reg));
+        assert!(!builtin_reg.get());
+        // Replacement watch bumps active_gen to 2; a delayed gen-1 callback is rejected.
+        assert!(!accept_plugins_watch_generation(2, 1, false, &builtin_reg));
+        assert!(!builtin_reg.get());
+        // Replacement watch's first frame (gen 2) marks built-ins registered.
+        assert!(accept_plugins_watch_generation(2, 2, true, &builtin_reg));
+        assert!(builtin_reg.get());
+
+        // Indeterminate update notice must be discarded when the plugin's
+        // source origin changes even if the installed hash stays identical.
+        let before_src = vec![item(json!({
+            "id": "focus",
+            "name": "Focus",
+            "builtin": false,
+            "status": "on",
+            "hash": "samehash",
+            "source": { "kind": "git", "url": "https://repo-a/focus" },
+            "update": { "version": "2.0.0" }
+        }))];
+        let replaced_same_hash = vec![item(json!({
+            "id": "focus",
+            "name": "Focus",
+            "builtin": false,
+            "status": "on",
+            "hash": "samehash",
+            "source": { "kind": "git", "url": "https://repo-b/focus" },
+            "source_indeterminate": false,
+            "update": null,
+            "update_indeterminate": true
+        }))];
+        let (reconciled_diff, gone_diff) = reconcile_list(
+            &before_src,
+            replaced_same_hash,
+            true,
+            true,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(gone_diff.len(), 1);
+        assert!(
+            reconciled_diff[0].json["update"].is_null(),
+            "cached update notice from old source must be discarded when source changes with same hash"
+        );
+
+        let same_src_indeterminate_update = vec![item(json!({
+            "id": "focus",
+            "name": "Focus",
+            "builtin": false,
+            "status": "on",
+            "hash": "samehash",
+            "source": { "kind": "git", "url": "https://repo-a/focus" },
+            "source_indeterminate": false,
+            "update": null,
+            "update_indeterminate": true
+        }))];
+        let (reconciled_same, gone_same) = reconcile_list(
+            &before_src,
+            same_src_indeterminate_update,
+            true,
+            true,
+            false,
+            false,
+            false,
+        );
+        assert!(gone_same.is_empty());
+        assert_eq!(
+            reconciled_same[0].json["update"]["version"],
+            json!("2.0.0"),
+            "cached update notice is still preserved when both hash and source match"
+        );
     }
 
     #[test]

@@ -58,9 +58,14 @@ export function chatRoute(
   const isRead =
     (request.method === "GET" || request.method === "HEAD") &&
     request.headers.get("upgrade")?.toLowerCase() !== "websocket";
-  return fetchDurableObject(env.CHAT_ROOMS, `chat2/${chat}`, request, () =>
-    isRead
-      ? new Request(target, { method: request.method, headers })
-      : new Request(target, { method: request.method, body: request.body, headers })
+  return fetchDurableObject(
+    env.CHAT_ROOMS,
+    `chat2/${chat}`,
+    request,
+    () =>
+      isRead
+        ? new Request(target, { method: request.method, headers })
+        : new Request(target, { method: request.method, body: request.body, headers }),
+    route === "rows" ? { safeToRetry: false } : undefined
   );
 }

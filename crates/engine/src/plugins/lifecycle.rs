@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -281,63 +282,89 @@ impl Plugins {
         source.installed_at = now_secs();
         let local = zeron_rpc::caller().is_local();
         let author = self.resolve_now(&package.key).await;
-        let plugins_dir = self.inner.plugins_dir.clone();
-        let staged = package.clone();
-        let scan_guard = self.inner.scan_lock.lock().await;
-        self.ensure_plugins_root_for_write(true)?;
-        let replaced = blocking(move || install::install(&plugins_dir, &staged, &source, rotated_from.as_deref())).await?;
-        let record = capability::record(&package.manifest);
-        if replaced.is_none() && !keep_storage {
-            super::forget_storage(&self.inner.plugins_dir, &id);
+        if self.inner.shut_down.load(Ordering::SeqCst) {
+            return Err(failed("Zeron is shutting down"));
         }
-        self.update_state(|state| match &replaced {
-            None => {
-                state.decisions.remove(&id);
-                if author == Author::You && local {
-                    let granted = capability::inside_sandbox(&record);
-                    let permissions = granted["permissions"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(|p| p.as_str().map(str::to_owned))
-                        .collect();
-                    state.decisions.insert(
-                        id.clone(),
-                        Decision {
-                            allowed: true,
-                            author_key: Some(package.key.clone()),
-                            permissions,
-                            content_hash: None,
-                            off: false,
-                            grants: Some(granted),
-                            reask: false,
-                        },
-                    );
-                }
+        let scan_guard = std::sync::Arc::clone(&self.inner.scan_lock).lock_owned().await;
+        if self.inner.shut_down.load(Ordering::SeqCst) {
+            return Err(failed("Zeron is shutting down"));
+        }
+        let this = self.clone();
+        let id_for_task = id.clone();
+        let package_for_task = package.clone();
+        let replaced = tokio::spawn(async move {
+            let _scan_guard = scan_guard;
+            if this.inner.shut_down.load(Ordering::SeqCst) {
+                return Err(failed("Zeron is shutting down"));
             }
-            Some(old) if old.key != package.key => {
-                if let Some(d) = state.decisions.get_mut(&id)
-                    && d.allowed
-                {
-                    d.author_key = Some(package.key.clone());
-                    d.content_hash = None;
-                    d.reask = true;
+            this.ensure_plugins_root_for_write(true)?;
+            let plugins_dir = this.inner.plugins_dir.clone();
+            let staged = package_for_task.clone();
+            #[cfg(test)]
+            let before_commit = super::lock(&this.inner.install_before_commit_hook).take();
+            let replaced = blocking(move || {
+                #[cfg(test)]
+                if let Some(hook) = before_commit {
+                    hook();
                 }
+                install::install(&plugins_dir, &staged, &source, rotated_from.as_deref())
+            })
+            .await?;
+            let record = capability::record(&package_for_task.manifest);
+            if replaced.is_none() && !keep_storage {
+                super::forget_storage(&this.inner.plugins_dir, &id_for_task);
             }
-            Some(old) => {
-                if let Some(d) = state.decisions.get_mut(&id)
-                    && d.allowed
-                    && d.author_key.is_none()
-                    && d.content_hash.as_deref() == Some(old.hash.as_str())
-                    && old.hash != package.hash
-                {
-                    d.content_hash = Some(package.hash.clone());
-                    d.reask = true;
+            this.update_state(|state| match &replaced {
+                None => {
+                    state.decisions.remove(&id_for_task);
+                    if author == Author::You && local {
+                        let granted = capability::inside_sandbox(&record);
+                        let permissions = granted["permissions"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|p| p.as_str().map(str::to_owned))
+                            .collect();
+                        state.decisions.insert(
+                            id_for_task.clone(),
+                            Decision {
+                                allowed: true,
+                                author_key: Some(package_for_task.key.clone()),
+                                permissions,
+                                content_hash: None,
+                                off: false,
+                                grants: Some(granted),
+                                reask: false,
+                            },
+                        );
+                    }
                 }
-            }
-        })?;
-        drop(scan_guard);
-        install::forget_found(&self.inner.plugins_dir, &id);
+                Some(old) if old.key != package_for_task.key => {
+                    if let Some(d) = state.decisions.get_mut(&id_for_task)
+                        && d.allowed
+                    {
+                        d.author_key = Some(package_for_task.key.clone());
+                        d.content_hash = None;
+                        d.reask = true;
+                    }
+                }
+                Some(old) => {
+                    if let Some(d) = state.decisions.get_mut(&id_for_task)
+                        && d.allowed
+                        && d.author_key.is_none()
+                        && d.content_hash.as_deref() == Some(old.hash.as_str())
+                        && old.hash != package_for_task.hash
+                    {
+                        d.content_hash = Some(package_for_task.hash.clone());
+                        d.reask = true;
+                    }
+                }
+            })?;
+            install::forget_found(&this.inner.plugins_dir, &id_for_task);
+            Ok::<Option<install::Replaced>, RpcError>(replaced)
+        })
+        .await
+        .map_err(|_| failed("Couldn't finish installing the plugin"))??;
         self.rescan().await;
         let entry = self.entry(&id).ok_or_else(|| failed(format!("There's no plugin {id}")))?;
         let change = install::grant_change(
@@ -543,6 +570,9 @@ impl Plugins {
         }
         let aside = {
             let _scan = self.inner.scan_lock.lock().await;
+            if self.inner.shut_down.load(Ordering::SeqCst) {
+                return Err(failed("Zeron is shutting down"));
+            }
             let incoming = self.ensure_incoming_dir(false)?;
             let aside = incoming.join(format!("{id}-reinstall-{}", crate::new_id()));
             std::fs::rename(&dir, &aside).map_err(|_| failed("Couldn't replace the installed one"))?;
@@ -635,7 +665,9 @@ pub(super) fn annotate(
             item.update_indeterminate = false;
         }
         None => {
-            item.update = (prior_hash == Some(item.hash.as_str()))
+            let same_source = !(item.source_indeterminate && item.source.is_none())
+                && item.source.as_ref() == prior_source;
+            item.update = (prior_hash == Some(item.hash.as_str()) && same_source)
                 .then(|| prior_update.cloned())
                 .flatten();
             item.update_indeterminate = true;

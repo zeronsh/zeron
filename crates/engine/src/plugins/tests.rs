@@ -8800,3 +8800,166 @@ async fn plugins_shutdown_quiesces_detached_scan_and_prevents_post_shutdown_publ
         "shutdown teardown must leave user_root_pin cleared"
     );
 }
+
+#[tokio::test]
+async fn plugins_cancelled_install_stays_inside_shutdown_barrier_and_finalizes_state() {
+    let f = fixture();
+    let own_key = signing::load_or_create_key(&f.data).unwrap();
+    let pkg_path = package_file(
+        &f,
+        "barrier-pkg.zeron-plugin",
+        &signed_package(&own_key, "barrier-pkg", "1.0.0", &["ui.add"], "return 1"),
+    );
+
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    *f.plugins.inner.install_before_commit_hook.lock().unwrap() = Some(Box::new(move || {
+        let _ = entered_tx.send(());
+        let _ = release_rx.recv();
+    }));
+
+    // Start InstallPlugin RPC and cancel it as soon as the blocking install begins.
+    let plugins_install = f.plugins.clone();
+    let pkg_path_for_rpc = pkg_path.clone();
+    let rpc_task = tokio::spawn(async move {
+        let _ = call(
+            &plugins_install,
+            methods::INSTALL_PLUGIN,
+            serde_json::json!({ "path": pkg_path_for_rpc }),
+        )
+        .await;
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(5), entered_rx)
+        .await
+        .expect("blocking install entered before-commit hook")
+        .unwrap();
+    rpc_task.abort();
+    let _ = rpc_task.await;
+
+    // Even after the RPC future is cancelled, shutdown MUST wait for the
+    // spawned install task holding `scan_lock` to complete both the filesystem
+    // install and matching trust-state finalization.
+    let plugins_shutdown = f.plugins.clone();
+    let shutdown_task = tokio::spawn(async move {
+        plugins_shutdown.shutdown().await;
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+    assert!(
+        !shutdown_task.is_finished(),
+        "shutdown must block while cancelled install holds scan_lock"
+    );
+
+    release_tx.send(()).unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), shutdown_task)
+        .await
+        .expect("shutdown completes once cancelled install finalizes")
+        .unwrap();
+
+    assert!(
+        f.plugins.plugins_dir().join("barrier-pkg").is_dir(),
+        "cancelled install that started committing must complete its directory install"
+    );
+    let persisted = status::State::load(f.plugins.plugins_dir());
+    let decision = persisted
+        .decisions
+        .get("barrier-pkg")
+        .expect("matching trust-state update must persist before shutdown returns");
+    assert!(decision.allowed);
+    assert!(decision.permissions.iter().any(|p| p == "ui.add"));
+}
+
+#[test]
+fn plugins_annotate_discards_cached_update_when_source_changes_with_same_hash() {
+    let dir = tempfile::tempdir().unwrap();
+    let plugins_dir = dir.path().join("plugins");
+    let plugin_dir = plugins_dir.join("focus");
+    std::fs::create_dir_all(&plugin_dir).unwrap();
+    let source_b = install::Source {
+        kind: "git".into(),
+        url: Some("https://repo-b/focus".into()),
+        git_ref: Some("main".into()),
+        commit: None,
+        path: None,
+        version: "1.0.0".into(),
+        installed_at: 100,
+    };
+    std::fs::write(
+        plugin_dir.join(install::SOURCE_FILE),
+        serde_json::to_vec(&source_b).unwrap(),
+    )
+    .unwrap();
+    // Make `.updates/focus.json` a directory so `found_checked` returns None (indeterminate).
+    std::fs::create_dir_all(plugins_dir.join(".updates").join("focus.json")).unwrap();
+
+    let source_a_shown = install::Source {
+        kind: "git".into(),
+        url: Some("https://repo-a/focus".into()),
+        git_ref: Some("main".into()),
+        commit: None,
+        path: None,
+        version: "1.0.0".into(),
+        installed_at: 50,
+    }
+    .shown();
+    let source_b_shown = source_b.shown();
+    let prior_update = serde_json::json!({ "version": "2.0.0" });
+
+    let make_item = || scan::PluginItem {
+        id: "focus".into(),
+        name: "Focus".into(),
+        version: "1.0.0".into(),
+        description: String::new(),
+        dir: plugin_dir.display().to_string(),
+        entry: "init.luau".into(),
+        snapshot: None,
+        hash: "samehash".into(),
+        author: Author::You,
+        own: false,
+        status: Status::On,
+        permissions: Vec::new(),
+        allowed: Vec::new(),
+        ask: Vec::new(),
+        ui: Default::default(),
+        tools: Vec::new(),
+        commands: Vec::new(),
+        network_hosts: Vec::new(),
+        service: None,
+        mcp: false,
+        error: None,
+        builtin: false,
+        source: None,
+        source_indeterminate: false,
+        update: None,
+        update_indeterminate: false,
+        icon_svg: None,
+        digest: String::new(),
+        digest_diff: None,
+    };
+
+    // Different source, identical hash, indeterminate update -> must discard cached update.
+    let mut replaced = make_item();
+    assert!(lifecycle::annotate(
+        &plugins_dir,
+        &mut replaced,
+        Some("samehash"),
+        Some(&source_a_shown),
+        Some(&prior_update),
+    ));
+    assert_eq!(replaced.source, Some(source_b_shown.clone()));
+    assert!(replaced.update_indeterminate);
+    assert!(
+        replaced.update.is_none(),
+        "annotate must discard cached update notice when source changed"
+    );
+
+    // Matching source, identical hash, indeterminate update -> preserves cached update.
+    let mut unchanged = make_item();
+    assert!(lifecycle::annotate(
+        &plugins_dir,
+        &mut unchanged,
+        Some("samehash"),
+        Some(&source_b_shown),
+        Some(&prior_update),
+    ));
+    assert_eq!(unchanged.update, Some(prior_update));
+}
