@@ -1,5 +1,4 @@
 use std::cell::{Cell, RefCell};
-use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap, HashMap};
 use std::panic::AssertUnwindSafe;
 use std::path::{Component, Path, PathBuf};
@@ -128,6 +127,7 @@ pub struct Status {
     idle_gc_runs: AtomicUsize,
     last: Mutex<Instant>,
     stopped: AtomicBool,
+    force_stop: AtomicBool,
     ended: AtomicBool,
     ended_notify: tokio::sync::Notify,
 }
@@ -144,6 +144,7 @@ impl Status {
             idle_gc_runs: AtomicUsize::new(0),
             last: Mutex::new(Instant::now()),
             stopped: AtomicBool::new(false),
+            force_stop: AtomicBool::new(false),
             ended: AtomicBool::new(false),
             ended_notify: tokio::sync::Notify::new(),
         }
@@ -154,7 +155,8 @@ impl Status {
     }
 
     pub fn busy(&self) -> bool {
-        self.in_flight.load(Ordering::SeqCst) > 0 || self.pending.load(Ordering::SeqCst) > 0
+        !self.ended.load(Ordering::SeqCst)
+            && (self.in_flight.load(Ordering::SeqCst) > 0 || self.pending.load(Ordering::SeqCst) > 0)
     }
 
     pub fn used_memory(&self) -> usize {
@@ -276,11 +278,44 @@ impl Drop for InFlightGuard {
     }
 }
 
-struct PendingGuard<'a>(&'a Status);
+struct PendingOpGuard(Arc<Status>);
 
-impl Drop for PendingGuard<'_> {
+impl PendingOpGuard {
+    fn new(status: Arc<Status>) -> Self {
+        status.pending.fetch_add(1, Ordering::SeqCst);
+        Self(status)
+    }
+}
+
+impl Drop for PendingOpGuard {
     fn drop(&mut self) {
         self.0.pending.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+struct Sleeper {
+    at: Instant,
+    op: u64,
+    guard: PendingOpGuard,
+}
+
+impl PartialEq for Sleeper {
+    fn eq(&self, other: &Self) -> bool {
+        self.at == other.at && self.op == other.op
+    }
+}
+
+impl Eq for Sleeper {}
+
+impl PartialOrd for Sleeper {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Sleeper {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        other.at.cmp(&self.at).then_with(|| other.op.cmp(&self.op))
     }
 }
 
@@ -296,6 +331,7 @@ enum ToVm {
     Done {
         op: u64,
         result: Result<Json, String>,
+        guard: PendingOpGuard,
     },
     Heard {
         watch: u64,
@@ -384,6 +420,12 @@ impl Vm {
     }
 
     pub fn stop(&self) {
+        self.status.force_stop.store(true, Ordering::Release);
+        self.status.stopped.store(true, Ordering::Release);
+        let _ = self.tx.send(ToVm::Stop);
+    }
+
+    pub(crate) fn drain(&self) {
         self.status.stopped.store(true, Ordering::Release);
         let _ = self.tx.send(ToVm::Stop);
     }
@@ -411,7 +453,7 @@ struct State {
     ready_replies: RefCell<Vec<(PendingReply, Reply)>>,
     next_reply: Cell<u64>,
     next_op: Cell<u64>,
-    sleepers: RefCell<BinaryHeap<Reverse<(Instant, u64)>>>,
+    sleepers: RefCell<BinaryHeap<Sleeper>>,
     store_path: Option<PathBuf>,
     store: RefCell<Option<serde_json::Map<String, Json>>>,
     dead: Cell<bool>,
@@ -595,7 +637,7 @@ fn run(
             let _ = enter_with(limits.slice.min(STOPPING_BUDGET), &|| entry.stopping.call::<()>(()));
             break;
         }
-        let mut wake = state.sleepers.borrow().peek().map(|Reverse((at, _))| *at);
+        let mut wake = state.sleepers.borrow().peek().map(|s| s.at);
         if stopping.is_none()
             && let Some(at) = state.watch_due()
         {
@@ -674,9 +716,9 @@ fn run(
                     state.flush_replies();
                 }
             }
-            Some(ToVm::Done { op, result }) => {
+            Some(ToVm::Done { op, result, guard }) => {
                 {
-                    let _pending = PendingGuard(&status);
+                    let _pending = guard;
                     let outcome = enter(stopping, &|| {
                         let (ok, value) = match &result {
                             Ok(value) => (true, to_lua(&lua, value, 0)?),
@@ -705,8 +747,7 @@ fn run(
                     break;
                 }
                 {
-                    status.pending.fetch_add(1, Ordering::SeqCst);
-                    let _active = PendingGuard(&status);
+                    let _active = PendingOpGuard::new(status.clone());
                     let outcome = enter(stopping, &|| {
                         let changed = lua.create_table()?;
                         for (place, paths) in &pending {
@@ -735,13 +776,13 @@ fn run(
             let due = {
                 let mut sleepers = state.sleepers.borrow_mut();
                 match sleepers.peek() {
-                    Some(Reverse((at, _))) if *at <= Instant::now() => sleepers.pop().map(|Reverse((_, op))| op),
+                    Some(sleeper) if sleeper.at <= Instant::now() => sleepers.pop(),
                     _ => None,
                 }
             };
-            let Some(op) = due else { break };
+            let Some(Sleeper { op, guard, .. }) = due else { break };
             {
-                let _pending = PendingGuard(&status);
+                let _pending = guard;
                 if let Err(error) = enter(stopping, &|| entry.done.call::<()>((op, true, Value::Nil))) {
                     ops.log(&format!("a task failed: {}", lua_message(&error)));
                 }
@@ -749,7 +790,7 @@ fn run(
             state.flush_replies();
         }
     }
-    status.pending.store(0, Ordering::SeqCst);
+    state.sleepers.borrow_mut().clear();
     state.flush_replies();
     state.replies.borrow_mut().clear();
     drop(rx);
@@ -786,7 +827,7 @@ fn setup(
         let tick = ticks.get().wrapping_add(1);
         ticks.set(tick);
         if tick.is_multiple_of(256) {
-            if !in_drain.get() && cancel.stopped.load(Ordering::Acquire) {
+            if !in_drain.get() && cancel.force_stop.load(Ordering::Acquire) {
                 return Err(mlua::Error::RuntimeError("the service is stopping".into()));
             }
             if let Some(deadline) = watched.get()
@@ -879,25 +920,28 @@ fn natives(
     host.set(
         "op",
         lua.create_function(move |_, (kind, args): (String, Value)| {
-            let id = op_state.next_op.get();
-            op_state.next_op.set(id + 1);
-            op_state.status.pending.fetch_add(1, Ordering::SeqCst);
             if kind == "sleep" {
                 let seconds = match &args {
                     Value::Table(t) => t.get::<Option<f64>>("seconds")?.unwrap_or(0.0),
                     _ => 0.0,
                 };
+                let id = op_state.next_op.get();
+                op_state.next_op.set(id + 1);
                 let at = Instant::now() + Duration::from_secs_f64(seconds.clamp(0.0, 24.0 * 3600.0));
-                op_state.sleepers.borrow_mut().push(Reverse((at, id)));
+                let guard = PendingOpGuard::new(op_state.status.clone());
+                op_state.sleepers.borrow_mut().push(Sleeper { at, op: id, guard });
                 return Ok(id);
             }
             let args = to_json(&args, 0).map_err(mlua::Error::runtime)?;
+            let id = op_state.next_op.get();
+            op_state.next_op.set(id + 1);
+            let guard = PendingOpGuard::new(op_state.status.clone());
             let tx = op_tx.clone();
             op_ops.start(
                 &kind,
                 args,
                 Box::new(move |result| {
-                    let _ = tx.send(ToVm::Done { op: id, result });
+                    let _ = tx.send(ToVm::Done { op: id, result, guard });
                 }),
             );
             Ok(id)

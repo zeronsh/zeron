@@ -207,6 +207,7 @@ async fn turned_off_it_stops() {
     assert_eq!(r.ask(&plan, "version", json!({})).await.unwrap(), json!("v1"));
     r.services.sync(vec![]);
     assert!(r.services.status("svc").is_null());
+    until("retired vm freed permit", || r.services.inner.memory.used() == 0).await;
 }
 
 const FLAKY: &str = r#"
@@ -527,8 +528,12 @@ async fn aggregate_memory_budget_rejects_overlap_until_draining_vm_exits() {
     let refused = r.ask(&other, "version", json!({})).await.unwrap_err();
     assert_eq!(refused.reason, reason::NOT_LOADED);
     assert!(refused.message.contains("memory budget"), "{refused:?}");
-    r.services.sync(vec![]);
-    until("budget freed", || r.services.inner.memory.used() == 0).await;
+    r.services.sync(vec![other.clone()]);
+    until("other discovered after v1 freed budget", || {
+        lock(&r.services.slot("other").state).described.is_some()
+            && r.services.inner.memory.used() == 0
+    })
+    .await;
     assert_eq!(r.ask(&other, "version", json!({})).await.unwrap(), json!("v2"));
 }
 
@@ -996,4 +1001,257 @@ end)
     })
     .await;
     until("idle stop after continuation", || !r.running()).await;
+}
+
+#[tokio::test]
+async fn stale_call_and_queued_timer_cannot_recreate_retired_service() {
+    let r = rig(Config::default());
+    let plan = r.plan("1.0.0", TICKS, &["service"]);
+    r.services.sync(vec![plan.clone()]);
+    until("timer service discovered", || r.starts() == 1).await;
+    let old_slot = r.services.slot("svc");
+    let old_epoch = lock(&old_slot.state).epoch;
+
+    r.services.sync(vec![]);
+    assert!(r.services.status("svc").is_null());
+    until("retired vm freed permit", || r.services.inner.memory.used() == 0).await;
+
+    let stale_call = r.ask(&plan, "ticks", json!({})).await.unwrap_err();
+    assert_eq!(stale_call.reason, reason::OFF, "{stale_call:?}");
+    assert!(r.services.status("svc").is_null());
+
+    let stale_timer = r
+        .services
+        .call_slot(
+            old_slot,
+            &plan,
+            Some(old_epoch),
+            Kind::Timer,
+            "every-1",
+            Json::Null,
+            json!({ "kind": "timer" }),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(stale_timer.reason, reason::OFF, "{stale_timer:?}");
+    assert!(r.services.status("svc").is_null());
+    assert_eq!(r.services.inner.memory.used(), 0);
+}
+
+#[tokio::test]
+async fn revocation_after_compatible_swap_revokes_still_draining_first_generation() {
+    let r = rig(Config::default());
+    let script = r#"
+local zeron = require("./zeron")("svc")
+zeron.serve("delayed_notify", function()
+	zeron.sleep(0.3):await()
+	local ok, err = pcall(function()
+		return zeron.notify({ title = "FromGen1" }):await()
+	end)
+	return { ok = ok, err = tostring(err) }
+end)
+zeron.on_stop(function()
+	pcall(function()
+		zeron.notify({ title = "FromGen1Stop" })
+	end)
+end)
+"#;
+    let v1 = r.plan("1.0.0", script, &["service", "notifications"]);
+    r.services.sync(vec![v1.clone()]);
+    until("v1 discovered", || {
+        lock(&r.services.slot("svc").state).described.is_some()
+    })
+    .await;
+    let services = r.services.clone();
+    let call_v1 = v1.clone();
+    let inflight = tokio::spawn(async move {
+        services
+            .call(
+                &call_v1,
+                Kind::Method,
+                "delayed_notify",
+                json!({}),
+                json!({}),
+                Duration::from_secs(5),
+            )
+            .await
+    });
+    until("v1 running", || r.running()).await;
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    lock(&r.hooks.notified).clear();
+
+    let v2 = r.plan("2.0.0", V2, &["service", "notifications"]);
+    r.services.sync(vec![v2]);
+    until("v2 published while v1 drains", || {
+        r.services.status("svc")["version"] == "2.0.0"
+    })
+    .await;
+
+    let v3 = r.plan("3.0.0", V2, &["service"]);
+    r.services.sync(vec![v3]);
+
+    let reply = inflight.await.unwrap().unwrap();
+    assert_eq!(
+        reply["ok"],
+        json!(false),
+        "first generation must lose notifications grant after later revocation: {reply}"
+    );
+    until("all generations exited", || r.services.inner.memory.used() == 0).await;
+    assert!(
+        lock(&r.hooks.notified).is_empty(),
+        "revoked first generation still sent notifications: {:?}",
+        lock(&r.hooks.notified)
+    );
+}
+
+#[tokio::test]
+async fn short_timeout_call_waiting_on_startup_lock_times_out_without_dispatching() {
+    let r = rig(Config::default());
+    let slow_load = r#"
+local zeron = require("./zeron")("svc")
+local t0 = os.clock()
+while os.clock() - t0 < 0.25 do end
+zeron.serve("record", function()
+	zeron.emit("recorded", { ran = true })
+	return "ok"
+end)
+"#;
+    let plan = r.plan("1.0.0", slow_load, &["service"]);
+    let services = r.services.clone();
+    let plan1 = plan.clone();
+    let first = tokio::spawn(async move {
+        services
+            .call(&plan1, Kind::Method, "record", json!({}), json!({}), Duration::from_secs(5))
+            .await
+    });
+    until("first call holds startup lock", || r.services.inner.memory.used() > 0).await;
+
+    let second = r
+        .services
+        .call(
+            &plan,
+            Kind::Method,
+            "record",
+            json!({}),
+            json!({}),
+            Duration::from_millis(40),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(second.reason, reason::TIMEOUT, "{second:?}");
+    assert_eq!(first.await.unwrap().unwrap(), json!("ok"));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let recorded = lock(&r.hooks.emitted)
+        .iter()
+        .filter(|(_, event, _)| event == "recorded")
+        .count();
+    assert_eq!(recorded, 1, "timed-out waiter must not dispatch after lock release");
+}
+
+#[tokio::test]
+async fn compatible_update_lets_executing_cpu_callback_finish() {
+    let r = rig(Config::default());
+    let cpu_v1 = r#"
+local zeron = require("./zeron")("svc")
+zeron.serve("work", function()
+	local t0 = os.clock()
+	local sum = 0
+	while os.clock() - t0 < 0.18 do
+		sum += 1
+	end
+	return sum > 0
+end)
+"#;
+    let v1 = r.plan("1.0.0", cpu_v1, &["service"]);
+    r.services.sync(vec![v1.clone()]);
+    until("v1 discovered", || r.starts() == 1 && !r.running()).await;
+    let services = r.services.clone();
+    let call_v1 = v1.clone();
+    let work = tokio::spawn(async move {
+        services
+            .call(&call_v1, Kind::Method, "work", json!({}), json!({}), Duration::from_secs(5))
+            .await
+    });
+    until("v1 running cpu work", || r.running()).await;
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    let v2 = r.plan("2.0.0", V2, &["service"]);
+    r.services.sync(vec![v2]);
+    until("v2 published", || r.services.status("svc")["version"] == "2.0.0").await;
+
+    assert_eq!(work.await.unwrap().unwrap(), json!(true));
+}
+
+#[test]
+fn queued_native_worker_aborts_if_revoked_before_starting() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let r = rig(Config::default());
+    let plan = r.plan("1.0.0", V1, &["service", "network"]);
+    let slot = r.services.slot("svc");
+    let auth = Arc::new(AtomicBool::new(true));
+    let ops = PluginOps {
+        plan: plan.clone(),
+        auth: auth.clone(),
+        hooks: r.hooks.clone(),
+        http: guarded_client(&plan.hosts).unwrap(),
+        runtime: rt.handle().clone(),
+        slot: Arc::downgrade(&slot),
+    };
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    ops.start(
+        "fetch",
+        json!({ "url": "http://127.0.0.1:1/" }),
+        Box::new(move |res| {
+            let _ = tx.send(res);
+        }),
+    );
+    auth.store(false, Ordering::SeqCst);
+    let res = rt.block_on(rx).unwrap();
+    let err = res.expect_err("revoked queued worker must fail before dispatching");
+    assert!(err.contains("permissions changed"), "{err}");
+}
+
+#[tokio::test]
+async fn rejected_native_op_does_not_pin_idle_eviction_or_memory_budget() {
+    let r = rig(Config {
+        idle: Duration::from_millis(120),
+        tick: Duration::from_millis(25),
+        limits: Limits {
+            memory: 64 << 20,
+            ..Limits::default()
+        },
+        max_total_memory: 64 << 20,
+        ..Config::default()
+    });
+    let bad_op = r#"
+local zeron = require("./zeron")("svc")
+zeron.serve("bad", function()
+	local ok = pcall(function()
+		zeron.run("echo", { fn = function() end })
+	end)
+	return ok
+end)
+"#;
+    let plan = r.plan("1.0.0", bad_op, &["service", "commands"]);
+    let other_src = V2.replace("\"svc\"", "\"other\"");
+    let mut other = r.plan("other-1.0.0", &other_src, &["service"]);
+    other.plugin = "other".into();
+    other.name = "Other".into();
+    r.services.sync(vec![plan.clone(), other.clone()]);
+    until("initial discovery settled", || {
+        lock(&r.services.slot("svc").state).described.is_some()
+            && r.services.inner.memory.used() == 0
+    })
+    .await;
+
+    assert_eq!(r.ask(&plan, "bad", json!({})).await.unwrap(), json!(false));
+    until("vm idle evicted and released permit", || {
+        !r.running() && r.services.inner.memory.used() == 0
+    })
+    .await;
+    assert_eq!(r.ask(&other, "version", json!({})).await.unwrap(), json!("v2"));
 }

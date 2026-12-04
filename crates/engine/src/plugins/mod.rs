@@ -1115,10 +1115,10 @@ impl Plugins {
             return;
         };
         *lock(&self.inner.entries) = entries;
+        self.sync_services();
         self.inner.scanned.store(true, Ordering::SeqCst);
         self.publish_list();
         self.publish_tools();
-        self.sync_services();
         self.spawn_lookups(owed);
         if keeps && !self.inner.sweep_scheduled.swap(true, Ordering::SeqCst) {
             let weak = Arc::downgrade(&self.inner);
