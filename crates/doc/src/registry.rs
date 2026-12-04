@@ -18,10 +18,20 @@ pub const KIND_PREFERENCES: &str = "preferences";
 pub const SIDEBAR_PINS_STATE_ID: &str = "sidebarPins";
 pub const KIND_SIDEBAR_PINS: &str = "sidebarPins";
 pub const KIND_REPOSITORY_LOOKS: &str = "repositoryLooks";
+mod orchestration;
+pub use orchestration::{
+    KIND_ASKS, KIND_BOARD_CARDS, KIND_CREW, KIND_DUMPS, KIND_ORCHESTRATORS, KIND_PROGRESS, KIND_WORK_ITEMS,
+    MAX_DUMPS_IN_STATE,
+    MAX_TEXT_FIELD_BYTES, ORCHESTRATION_KINDS,
+};
+mod plugin_switches;
+pub use plugin_switches::KIND_PLUGIN_SWITCHES;
 mod cloud_agents;
 pub use cloud_agents::{CloudAgentChoice, CloudAgentChoices, KIND_CLOUD_AGENTS};
 mod op_budget;
 mod repository_looks;
+mod scratchpad;
+pub use scratchpad::{KIND_SCRATCHPAD, KIND_SCRATCHPAD_HISTORY, SCRATCHPAD_ROW, ScratchpadEdit};
 mod row_cache;
 mod sidebar_pins;
 mod sidebar_sections;
@@ -384,6 +394,29 @@ struct PersistedDelta {
     pending: Vec<PendingBatch>,
 }
 
+pub struct PendingSave {
+    body: SaveBody,
+    unsaved: Option<HashSet<(String, String)>>,
+}
+
+enum SaveBody {
+    Whole(PersistedState),
+    Delta(PersistedDelta),
+}
+
+impl PendingSave {
+    pub fn is_delta(&self) -> bool {
+        matches!(self.body, SaveBody::Delta(_))
+    }
+
+    pub fn encode(&self) -> Result<Vec<u8>, DocError> {
+        Ok(match &self.body {
+            SaveBody::Whole(state) => serde_json::to_vec(state)?,
+            SaveBody::Delta(delta) => serde_json::to_vec(delta)?,
+        })
+    }
+}
+
 pub struct RegistryDoc {
     device_id: String,
     authoritative: HashMap<String, HashMap<String, RegistryRow>>,
@@ -450,6 +483,13 @@ impl RegistryDoc {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .version(kind)
+    }
+
+    pub fn row_counts(&self) -> Vec<(String, usize)> {
+        let mut counts: Vec<(String, usize)> =
+            self.authoritative.iter().map(|(kind, rows)| (kind.clone(), rows.len())).collect();
+        counts.sort();
+        counts
     }
 
     pub fn rows_parsed(&self) -> u64 {
@@ -559,6 +599,49 @@ impl RegistryDoc {
 
     pub fn mark_saved(&mut self) {
         self.unsaved = Some(HashSet::new());
+    }
+
+    pub fn begin_save(&mut self, delta: bool) -> PendingSave {
+        let unsaved = self.unsaved.replace(HashSet::new());
+        let body = match (&unsaved, delta) {
+            (Some(keys), true) => SaveBody::Delta(PersistedDelta {
+                v: 1,
+                resync_epoch: CURRENT_RESYNC_EPOCH,
+                server_seq: self.server_seq,
+                gc_floor: self.gc_floor,
+                clock: self.clock.clone(),
+                local_writes: self.local_writes,
+                rows: keys
+                    .iter()
+                    .filter_map(|(kind, id)| self.authoritative.get(kind)?.get(id).cloned())
+                    .collect(),
+                pending: self.pending.clone(),
+            }),
+            _ => SaveBody::Whole(PersistedState {
+                v: 1,
+                resync_epoch: CURRENT_RESYNC_EPOCH,
+                device_id: self.device_id.clone(),
+                server_seq: self.server_seq,
+                gc_floor: self.gc_floor,
+                clock: self.clock.clone(),
+                local_writes: self.local_writes,
+                rows: self
+                    .authoritative
+                    .values()
+                    .flat_map(|m| m.values().cloned())
+                    .collect(),
+                pending: self.pending.clone(),
+            }),
+        };
+        PendingSave { body, unsaved }
+    }
+
+    pub fn abort_save(&mut self, save: PendingSave) {
+        match (save.unsaved, &mut self.unsaved) {
+            (None, now) => *now = None,
+            (Some(before), Some(now)) => now.extend(before),
+            (Some(_), None) => {}
+        }
     }
 
     pub fn from_saved(
@@ -1201,6 +1284,30 @@ impl RegistryDoc {
         }
     }
 
+    pub(crate) fn read_cached_with<R, T, O>(
+        &self,
+        kind: &str,
+        convert: fn(R) -> T,
+        pick: impl FnOnce(&HashMap<String, T>) -> O,
+    ) -> O
+    where
+        R: serde::de::DeserializeOwned + 'static,
+        T: Clone + Send + std::fmt::Debug + 'static,
+    {
+        self.cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).read_with(
+            kind,
+            std::any::TypeId::of::<(R, T)>(),
+            || {
+                self.overlay_rows(kind)
+                    .iter()
+                    .filter_map(|row| self.parse_row(kind, row, convert).map(|v| (row.id.clone(), v)))
+                    .collect()
+            },
+            |id| self.overlay_row(kind, id).and_then(|row| self.parse_row(kind, &row, convert)),
+            pick,
+        )
+    }
+
     fn read_cached<R, T>(&self, kind: &str, convert: fn(R) -> T) -> Vec<T>
     where
         R: serde::de::DeserializeOwned + 'static,
@@ -1633,6 +1740,47 @@ impl RegistryDoc {
         Ok(true)
     }
 
+    /// A chat's parent and what it is to it (`None`: no parent, top-level).
+    /// `false` when no such row.
+    pub fn set_chat_parent(
+        &mut self,
+        chat_id: &str,
+        parent: Option<(&str, zeron_proto::ChildKind)>,
+    ) -> Result<bool, DocError> {
+        if !self.row_exists(KIND_CHATS, chat_id) {
+            return Ok(false);
+        }
+        self.update_changed(
+            KIND_CHATS,
+            chat_id,
+            fields([
+                ("parentChatId", opt_str(parent.map(|(p, _)| p))),
+                ("childKind", opt_str(parent.map(|(_, k)| k.as_str()))),
+            ]),
+            same_value,
+        );
+        Ok(true)
+    }
+
+    /// Who started a chat for the person ([`zeron_proto::Chat::started_by`]).
+    /// `false` when no such row.
+    pub fn set_chat_started_by(
+        &mut self,
+        chat_id: &str,
+        started_by: &zeron_proto::StartedBy,
+    ) -> Result<bool, DocError> {
+        if !self.row_exists(KIND_CHATS, chat_id) {
+            return Ok(false);
+        }
+        self.update_changed(
+            KIND_CHATS,
+            chat_id,
+            fields([("startedBy", serde_json::to_value(started_by)?)]),
+            same_value,
+        );
+        Ok(true)
+    }
+
     pub fn set_chat_branch(&mut self, chat_id: &str, branch: &str) -> Result<bool, DocError> {
         if !self.row_exists(KIND_CHATS, chat_id) {
             return Ok(false);
@@ -1794,6 +1942,9 @@ impl RegistryDoc {
                 "waiting",
                 serde_json::to_value(session.waiting.as_ref().map(synced_waiting))?,
             ),
+            ("activity", serde_json::to_value(&session.activity)?),
+            ("todo", serde_json::to_value(&session.todo)?),
+            ("limited", serde_json::to_value(&session.limited)?),
             ("blockedOnWait", json!(session.blocked_on_wait)),
         ]);
         self.write(KIND_SESSIONS, &session.chat_id.clone(), OpKind::Upsert, set);

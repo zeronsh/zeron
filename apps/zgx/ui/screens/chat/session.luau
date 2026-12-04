@@ -14,6 +14,8 @@ local LinkChips = require("@app/screens/chat/link_chips")
 local LinkMenu = require("@app/screens/chat/link_menu")
 local Find = require("@app/screens/chat/find")
 local boundary = require("@app/screens/shell/boundary")
+-- Which of Zeron's built-in plugins run (Orchestrators' blocks here).
+local plugins = require("@account/plugins")
 
 local pictures = ReplyImages.for_session(function(): any
 	local s = store.session:get()
@@ -155,6 +157,14 @@ local function Session(id: Id?): Node
 	local session = ui.computed(function(): string?
 		return which()
 	end)
+	local focus = ui.computed(function(): T.Focus?
+		local f = route.focus:get()
+		local s = shared.shown:get()
+		if not f or not s or f.session ~= s then
+			return nil
+		end
+		return { id = f.message, seq = f.seq }
+	end)
 	local zone = shared.drop_zone("session")
 	return ui.column {
 		id = "chat-session",
@@ -276,6 +286,13 @@ local function Session(id: Id?): Node
 							return store.session:peek()
 						end),
 						find = Find.marks(),
+						-- A message asked for (an ask's turn), gone to and lit.
+						focus = focus,
+						-- Orchestrators' blocks, while it's on: what the engine
+						-- said into the chat, crew updates.
+						orchestrators = function(): any
+							return plugins.module("orchestrators")
+						end,
 					},
 					Find.Bar(),
 				},

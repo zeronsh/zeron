@@ -67,7 +67,7 @@ fn main() {
 
     doc.queue_command(&SessionCommandEntry {
         id: "cmd-1".into(),
-        payload: SessionCommandPayload::Steer {
+        payload: SessionCommandPayload::Steer { injected: None,
             prompt: "also run clippy".into(),
             message_id: None,
         },

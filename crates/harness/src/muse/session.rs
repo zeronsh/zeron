@@ -607,6 +607,11 @@ impl Runner {
                 if self.active.as_deref() == Some(&turn) {
                     let (status, error) = terminal(&params, self.interrupting);
                     self.error = error;
+                    if status == DoneStatus::Errored
+                        && let Some(stop) = super::normalize::quota_stop(&params)
+                    {
+                        self.emit(stop).await?;
+                    }
                     while !self.deliveries.is_empty() && status == DoneStatus::Completed {
                         self.confirm_delivery().await?;
                     }

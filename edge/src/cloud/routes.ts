@@ -462,6 +462,9 @@ export const handleCloudRoute = async (
       if (!isEdgeOrigin(edgeUrl)) return jsonError(500, "misconfigured", "Bad CLOUD_EDGE_URL.");
       const body = await readJsonBody(request, MAX_RUNNER_BODY);
       if (!isObject(body)) return jsonError(400, "bad_request", "Body must be a JSON object.");
+      // The size it starts on; the account's default without one.
+      const picked = machineOfBody(body);
+      if (picked === "bad") return jsonError(400, "bad_request", BAD_MACHINE);
       if (auth.kind === "runner") {
         const { chatId, parentChatId, branch, config, childKind } = body;
         if (parentChatId === undefined) {
@@ -476,7 +479,7 @@ export const handleCloudRoute = async (
         if (childKind !== undefined && !isChildKind(childKind)) {
           return jsonError(400, "bad_request", "Expected childKind 'side' or 'subagent'.");
         }
-        return sessionRpc(() => stub.createChildSession(caller, chatId, parentChatId, edgeUrl, branch, config, childKind));
+        return sessionRpc(() => stub.createChildSession(caller, chatId, parentChatId, edgeUrl, branch, config, picked.machine, childKind));
       }
       const { chatId, spaceId, repo, branch, reach } = body;
       if (typeof chatId !== "string" || !ID_RE.test(chatId)) return jsonError(400, "bad_request", "Bad chatId.");
@@ -486,7 +489,9 @@ export const handleCloudRoute = async (
         return jsonError(400, "bad_request", "Bad branch.");
       }
       if (reach !== undefined && !isRunnerReach(reach)) return jsonError(400, "bad_request", BAD_REACH);
-      return sessionRpc(() => stub.createSession(caller, chatId, spaceId, repo as unknown as RepoInput, edgeUrl, branch, undefined, reach));
+      return sessionRpc(() =>
+        stub.createSession(caller, chatId, spaceId, repo as unknown as RepoInput, edgeUrl, branch, undefined, picked.machine, reach)
+      );
     }
     const chatId = rest[1];
     if (!chatId || !ID_RE.test(chatId)) return jsonError(404, "not_found", "Not found.");

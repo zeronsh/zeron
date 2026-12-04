@@ -652,6 +652,13 @@ impl McpServer {
             .is_some_and(|value| value == "1")
     }
 
+    pub const ROUTER_ONLY_ENV: &'static str = "ZERON_ROUTER_ONLY";
+
+    pub fn router_only(&self) -> bool {
+        self.env.get(Self::ROUTER_ONLY_ENV).is_some_and(|value| value == "1")
+    }
+
+    pub const ORCHESTRATION_ENV: &'static str = "ZERON_ORCHESTRATION";
     pub const ASYNC_DELEGATION_ENV: &'static str = "ZERON_ASYNC_DELEGATION";
 
     pub const CHAT_ID_ENV: &'static str = "ZERON_CHAT_ID";
@@ -1016,6 +1023,13 @@ pub enum AgentEvent {
         windows: Vec<crate::AgentUsageWindow>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         plan_label: Option<String>,
+    },
+    #[serde(rename_all = "camelCase")]
+    LimitReached {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        window: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resets_at: Option<chrono::DateTime<chrono::Utc>>,
     },
     #[serde(rename_all = "camelCase")]
     Usage {

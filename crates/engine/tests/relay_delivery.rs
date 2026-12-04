@@ -222,7 +222,7 @@ async fn rows_dark_command_delivers_over_the_peer_relay_exactly_once() {
         .rename_chat(CHAT, "Pre-titled")
         .expect("pre-title on B (no auto-title harness run)");
 
-    let command = serde_json::to_value(SessionCommandPayload::Run {
+    let command = serde_json::to_value(SessionCommandPayload::Run { injected: None,
         request: RunRequest {
             mcp: None,
             prompt: "over the relay".into(),

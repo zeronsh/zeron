@@ -22,6 +22,8 @@ local locale = require("@self/locale")
 local SessionRow = require("@self/session_row")
 local People = require("@self/people")
 local EditorMenu = require("@self/editor_menu")
+local badge = require("@self/badge")
+local trace = require("@self/perf_trace")
 
 local split_grouped = ui.shared("split.grouped", {} :: { string })
 local split_dragging = ui.shared("split.dragging", false)
@@ -42,8 +44,10 @@ export type Session = {
 	created: (number | string)?,
 	shelf: string?,
 	rank: number?,
+	crew: Crew?,
 	project: string?,
 }
+export type Crew = { name: string, hue: number? }
 export type PullRequest = { number: number, state: ("open" | "merged" | "closed" | "draft")?, title: string? }
 export type Project = { id: string, name: string, hue: string?, src: string?, emoji: string?, icon: string?, empty: boolean?, unused: boolean?, sessions: { Session } }
 export type User = { id: string?, name: string, avatar: string? }
@@ -58,11 +62,44 @@ export type Details = {
 	project_filter: State<boolean>?,
 	empty_projects: State<boolean>?,
 	keep_active: State<boolean>?,
+	-- The chats an orchestrator started (crew threads), listed among the
+	-- rest, where the caller has them. On unless the caller says.
+	orchestrator_chats: State<boolean>?,
 }
 export type Sort = "updated" | "created"
 export type Section = { id: string, name: string, sessions: { string } }
 export type Places = { pinned: { string }, sections: { Section } }
 export type Live<T> = T | State<T> | () -> T
+-- An orchestrator as its sidebar row says it: its hue, its crew working
+-- of all of it, and how many of its things need you.
+-- (`archived`: listed only when archived ones are asked for; quieter.)
+export type OrchRow = { id: string, name: string, hue: number?, working: number, total: number, needs: number, paused: boolean?, archived: boolean? }
+-- The Control room's row (its count: what needs you) and the Orchestrators
+-- section under the top, each orchestrator a row.
+export type Orchestration = {
+	-- Whether it shows at all (Orchestrators on, as the caller hears it);
+	-- built only once it does. Always, without it.
+	on: (() -> boolean)?,
+	-- An orchestrator's dot (its hue, `size`, `pulse` while its crew
+	-- works): the caller's, as the Orchestrators section and a crew
+	-- thread's mark wear it.
+	Dot: ((props: { hue: any, size: number, pulse: (() -> boolean)? }) -> Node)?,
+	control: { count: () -> number, selected: (() -> boolean)?, on_click: (() -> ())? }?,
+	list: Live<{ OrchRow }>?,
+	selected: ((id: string) -> boolean)?,
+	on_open: ((id: string) -> ())?,
+	on_new: (() -> ())?,
+	-- A row's context menu (ds/context_menu's entries), nil for none.
+	menu: ((id: string) -> { ContextMenu.Entry }?)?,
+	-- Whether the Orchestrators section shows (the view menu's toggle); on
+	-- without it. Shown, it shows with none in it too: its "+", and a row
+	-- to make the first.
+	shown: (() -> boolean)?,
+}
+-- What the view menu's groups past Show are given: `close()` closes it;
+-- `menu(entries)` closes it and opens those entries (ds/context_menu's)
+-- under its "…".
+export type ViewMore = { close: () -> (), menu: (entries: { ContextMenu.Entry }) -> () }
 export type Props = {
 	compact: State<boolean>,
 	organize: State<any>?,
@@ -91,6 +128,11 @@ export type Props = {
 	on_search: (() -> ())?,
 	pages: State<{ any }>?,
 	on_page: ((page: any) -> ())?,
+	-- Orchestration's place in it, under Search (and the pages): the
+	-- Control room and the Orchestrators section.
+	orchestration: Orchestration?,
+	-- The view menu's groups past Show (each a ds/menu Group), in order.
+	view_more: ((more: ViewMore) -> { Node })?,
 	on_archive: ((id: string) -> ())?,
 	activity: State<boolean>?,
 	on_activity_settings: (() -> ())?,
@@ -167,6 +209,34 @@ local function words_inset(): number
 end
 
 local corner = SessionRow.corner_button
+
+-- (Two sessions' tables saying the same, a few levels down: one handed
+-- back as a new table, the whole list written again, keeps the one held.)
+local function same_row(a: any, b: any, depth: number): boolean
+	if rawequal(a, b) then
+		return true
+	end
+	if type(a) ~= "table" or type(b) ~= "table" or depth <= 0 then
+		return false
+	end
+	for k, v in a do
+		if not same_row(v, b[k], depth - 1) then
+			return false
+		end
+	end
+	for k in b do
+		if a[k] == nil then
+			return false
+		end
+	end
+	return true
+end
+
+-- (The longest any of its motions runs, delay and all, in ms.)
+local MOTION_MAX = 5000
+-- How much of the window the view menu leaves clear (its top past the title
+-- bar's line, its foot off the window's), and its least before it scrolls.
+local VIEW_MENU_CLEAR, VIEW_MENU_MIN = 56, 240
 
 return ui.component(function(props: Props): Node
 	local compact = props.compact
@@ -791,7 +861,12 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 		local last = s
 		local row = ui.computed(function(): Session
 			local all = index:get()
-			last = all.by_id[s.id] or all.archived[s.id] or last
+			local cur = all.by_id[s.id] or all.archived[s.id]
+			if cur and not same_row(cur, last, 4) then
+				last = cur
+				-- (Counted: tests/whole_list's "one status, one row".)
+				trace.hit("sidebar.row")
+			end
 			return last
 		end)
 		return function(): Session
@@ -1047,12 +1122,26 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 			end),
 			title,
 		}
+		local crew = s.crew
+		local crew_dot = props.orchestration and props.orchestration.Dot
 		title = ui.row {
 			class = "session-title",
 			grow = 1,
 			min_w = 0,
 			items = "center",
+			gap = if crew then "$zeron.space.tight" else nil,
 			title,
+			if crew and crew_dot
+				then ui.div {
+					class = "session-crew",
+					shrink = 0,
+					p = 3,
+					role = "img",
+					label = locale.s("ds.sidebar.crew_of", { name = crew.name }),
+					tooltip = locale.s("ds.sidebar.crew_of", { name = crew.name }),
+					crew_dot { hue = crew.hue, size = 6 },
+				}
+				else nil,
 		}
 		local body = row {
 			class = "session-row",
@@ -1692,6 +1781,233 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 		}, tall
 	end
 
+	local function orchestration_rows(o: Orchestration): Node
+		local Dot: (props: any) -> Node = o.Dot or function(_: any): Node
+			return ui.div {}
+		end
+		local list: any = o.list
+		if type(list) == "function" then
+			list = ui.computed(list)
+		elseif type(list) ~= "table" or (list :: any).get == nil then
+			local plain = list or {}
+			list = ui.computed(function(): { OrchRow }
+				return plain
+			end)
+		end
+		local orch_open = opened["::orchestrators"]
+		local function any_listed(): boolean
+			return #((list :: any):get() :: { OrchRow }) > 0
+		end
+		local function count_pill(n: () -> number, class: string): Node
+			return ui.show(function(): boolean
+				return n() > 0
+			end, ui.div { class = class, shrink = 0, badge.Count { n = n, tone = "accent" } })
+		end
+		local control_row: Node? = nil
+		local c = o.control
+		if c then
+			local cn = c.count
+			local lead: Node = if railed()
+				then ui.div {
+					relative = true,
+					Icon { name = "monitor", size = 16 },
+					ui.show(function(): boolean
+						return cn() > 0
+					end, ui.div { absolute = true, right = -3, top = -3, badge.Dot { tone = "accent", size = 7 } }),
+				}
+				else Icon { name = "monitor", size = 16 }
+			control_row = row {
+				name = function(): string
+					return locale.s("ds.sidebar.control_room")
+				end,
+				class = "control-room-row",
+				lead = lead,
+				words = line(label(function(): string
+					return locale.s("ds.sidebar.control_room")
+				end), count_pill(cn, "control-room-count")),
+				selected = c.selected,
+				on_click = c.on_click,
+			}
+		end
+		local function orch_row(now: State<OrchRow>): Node
+			local function cur(): OrchRow
+				return now:get()
+			end
+			local function paused(): boolean
+				return cur().paused == true
+			end
+			local function archived(): boolean
+				return cur().archived == true
+			end
+			local function quiet(): boolean
+				return paused() or archived()
+			end
+			local function counts(): string
+				local r = cur()
+				return if r.total > 0 then `{r.working}/{r.total}` else ""
+			end
+			local pause_mark = ui.row {
+				class = "orchestrator-paused",
+				shrink = 0,
+				gap = "$zeron.space.hair",
+				items = "center",
+				label = locale.t("ds.sidebar.paused"),
+				role = "img",
+				ui.div { w = 2, h = 8, rounded = "$radius.full", bg = "$text.tertiary" },
+				ui.div { w = 2, h = 8, rounded = "$radius.full", bg = "$text.tertiary" },
+			}
+			local body = row {
+				name = function(): string
+					return cur().name
+				end,
+				class = "orchestrator-row",
+				provide = { orchestrator = now:peek().id },
+				lead = Dot {
+					hue = function(): number?
+						return cur().hue
+					end,
+					size = 8,
+					pulse = function(): boolean
+						return cur().working > 0 and not quiet()
+					end,
+				},
+				words = line(
+					label(function(): string
+						return cur().name
+					end, function(): boolean
+						return not quiet()
+					end, nil, "orchestrator-name", "$text.tertiary"),
+					ui.show(function(): boolean
+						return paused() and not archived()
+					end, pause_mark),
+					ui.show(archived, ui.div {
+						class = "orchestrator-archived",
+						shrink = 0,
+						color = "$text.tertiary",
+						label = locale.t("ds.sidebar.archived_orchestrator"),
+						role = "img",
+						Icon { name = "archive-minimalistic", size = 12 },
+					}),
+					ui.show(function(): boolean
+						return not quiet() and counts() ~= ""
+					end, ui.div { class = "orchestrator-crew", shrink = 0, hint(counts) }),
+					count_pill(function(): number
+						return cur().needs
+					end, "orchestrator-needs")
+				),
+				selected = function(): boolean
+					return o.selected ~= nil and o.selected(cur().id)
+				end,
+				on_click = function()
+					if o.on_open then
+						o.on_open(now:peek().id)
+					end
+				end,
+			}
+			local menu = o.menu
+			if menu then
+				body = ContextMenu {
+					label = locale.t("ds.sidebar.orchestrator_actions"),
+					ring = "$radius.md",
+					w_full = true,
+					shrink = 0,
+					items = function()
+						return menu(now:peek().id)
+					end,
+					body,
+				}
+			end
+			return body
+		end
+		local rows = ui.each(list, function(_: any, _i: number, now: State<OrchRow>): Node
+			return orch_row(now)
+		end, {
+			key = function(r: OrchRow): string
+				return r.id
+			end,
+		})
+		local hovered = ui.use_state(false)
+		local title = if railed()
+			then nil
+			else ui.row {
+				class = "orchestrators-header",
+				w = function(): number
+					return room() - PAD * 2
+				end,
+				h = TITLE,
+				shrink = 0,
+				mt = "$space.2",
+				pl = "$space.2",
+				pr = "$space.1",
+				gap = "$space.1",
+				items = "center",
+				color = "$text.tertiary",
+				cursor = "pointer",
+				hover = { color = "$text.secondary" },
+				label = locale.t("ds.sidebar.orchestrators"),
+				on_hover = function(inside: boolean)
+					hovered:set(inside)
+				end,
+				on_click = function()
+					orch_open:set(not orch_open:peek())
+				end,
+				ui.text {
+					locale.t("ds.sidebar.orchestrators"),
+					grow = 1,
+					text_size = "$font.size.xs",
+					weight = "$font.weight.medium",
+				},
+				if o.on_new then ui.div { class = "orchestrators-new", corner("ds.sidebar.new_orchestrator", "plus", o.on_new) } else nil,
+			}
+		local first = if railed() or not o.on_new
+			then nil
+			else ui.show(
+				function(): boolean
+					return not any_listed()
+				end,
+				row {
+					name = function(): string
+						return locale.s("ds.sidebar.new_orchestrator")
+					end,
+					class = "orchestrators-first",
+					lead = ui.div { color = "$text.tertiary", Icon { name = "plus", size = 16 } },
+					words = line(label(function(): string
+						return locale.s("ds.sidebar.new_orchestrator")
+					end, function(): boolean
+						return false
+					end, nil, nil, "$text.tertiary")),
+					on_click = o.on_new,
+				}
+			)
+		return ui.column {
+			id = if is_island then nil else "sidebar-orchestration",
+			w_full = true,
+			gap = "$zeron.list.gap",
+			shrink = 0,
+			control_row,
+			ui.show(
+				function(): boolean
+					if o.shown and not o.shown() then
+						return false
+					end
+					return not railed() or any_listed()
+				end,
+				ui.column {
+					class = "orchestrators-section",
+					w_full = true,
+					gap = "$zeron.list.gap",
+					shrink = 0,
+					title,
+					if railed()
+						then rows
+						else ui.show(function(): boolean
+							return orch_open:get()
+						end, ui.column { w_full = true, gap = "$zeron.list.gap", shrink = 0, rows, first }),
+				}
+			),
+		}
+	end
+
 	local top = ui.column {
 		hook = if is_island then "rail.actions" else "sidebar.actions",
 		id = if is_island then nil else "sidebar-actions",
@@ -1749,6 +2065,14 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 				w_full = true,
 				gap = "$zeron.list.gap",
 			})
+			else nil,
+		-- (Built once it shows: off, nothing of it made.)
+		if props.orchestration
+			then (if props.orchestration.on
+				then ui.show(props.orchestration.on, function(): Node
+					return orchestration_rows(props.orchestration :: Orchestration)
+				end)
+				else orchestration_rows(props.orchestration))
 			else nil,
 	}
 
@@ -1843,7 +2167,11 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 		local left: { Anim } = {}
 		local arrived: { Anim } = {}
 		for _, a in moving do
-			if t >= a.at + a.delay + a.dur then
+			-- (Its end not a number (a place measured as NaN or inf), or long
+			-- past any motion's: done, so the clock can stop: left in, it
+			-- ran every frame for good, every row's height and ink again.)
+			local ends = a.at + a.delay + a.dur
+			if t >= ends or ends ~= ends or ends - a.at > MOTION_MAX or t - a.at > MOTION_MAX then
 				table.insert(arrived, a)
 			else
 				table.insert(left, a)
@@ -3954,6 +4282,15 @@ fn layer(input:LayerInput)->vec4<f32> {
 	if (details :: any).empty_projects then
 		table.insert(SHOW, { key = "empty_projects", label = "ds.sidebar.view.empty_projects", icon = "inbox" })
 	end
+	if (details :: any).orchestrator_chats then
+		table.insert(SHOW, { key = "orchestrator_chats", label = "ds.sidebar.view.orchestrator_chats", icon = "users-group-rounded" })
+	end
+	local SHOWN: { [string]: () -> boolean } = {
+		orchestrator_chats = function(): boolean
+			local o = props.orchestration
+			return o == nil or o.on == nil or o.on()
+		end,
+	}
 	local view_trigger = IconButton {
 		icon = "more-horizontal",
 		label = locale.t("ds.sidebar.view.options"),
@@ -3964,6 +4301,25 @@ fn layer(input:LayerInput)->vec4<f32> {
 			view_open:set(true)
 		end,
 	}
+	-- A menu a row of its opens in its place, under the "…" (`view_more`'s
+	-- `menu`): the entries it's given, read once as it opens.
+	-- (Its entries, its opener and where the trigger is: one table, so the
+	-- component stays under Luau's 200 locals.)
+	local more: { entries: { ContextMenu.Entry }?, open: ((x: number, y: number) -> boolean)?, at: Element? } = {}
+	local function open_more(entries: { ContextMenu.Entry })
+		view_open:set(false)
+		more.entries = entries
+		ui.after(0, function()
+			local el = more.at
+			if more.open and el and el.x and el.y then
+				(more.open :: any)(el.x, el.y + (el.height or 0) + 4)
+			end
+		end)
+	end
+	local view_more: { Node } = {}
+	-- Its rows' height, as last laid out (kept between openings, so it
+	-- opens at its size).
+	local rows_h = ui.use_state(0)
 	local view_menu = ui.popover(Glass.style({
 		open = view_open,
 		anchor = view_trigger,
@@ -4172,6 +4528,9 @@ fn layer(input:LayerInput)->vec4<f32> {
 			local show_rows: { Node } = { heading = locale.s("ds.sidebar.view.show") } :: any
 			local ACTIVITY_OWNS: { [string]: boolean } = { keep_active = true, empty_projects = true, archived = true }
 			for _, d in SHOW do
+				if SHOWN[d.key] and not SHOWN[d.key]() then
+					continue
+				end
 				local st = (details :: any)[d.key] :: State<boolean>
 				local owned = act and ACTIVITY_OWNS[d.key] == true
 				table.insert(
@@ -4211,36 +4570,84 @@ fn layer(input:LayerInput)->vec4<f32> {
 						else nil,
 				}
 			end
-			return ui.column {
-				w_full = true,
-				gap = 0,
-				activity_rows,
-				if activity_rows then Menu.Rule() else nil,
+			-- The caller's groups past Show, a rule after each.
+			view_more = {}
+			if props.view_more then
+				for _, g in props.view_more({
+					close = function()
+						view_open:set(false)
+					end,
+					menu = open_more,
+				}) do
+					table.insert(view_more, g)
+					table.insert(view_more, Menu.Rule())
+				end
+			end
+			local parts: { [any]: any } = { w_full = true, gap = 0 }
+			if activity_rows then
+				table.insert(parts, activity_rows)
+				table.insert(parts, Menu.Rule())
+			end
+			for _, g in {
 				Menu.Group(organize_rows :: any),
 				Menu.Rule(),
 				Menu.Group(sort_rows :: any),
 				Menu.Rule(),
 				Menu.Group(show_rows :: any),
 				Menu.Rule(),
-				Menu.Group {
-					Menu.Row {
-						label = locale.s("ds.sidebar.view.compact"),
-						cursor = "default",
-						hover = {},
-						active = {},
-						trail = { Switch { value = compact, label = locale.s("ds.sidebar.view.compact") } },
-					},
-					Menu.Row {
-						icon = "plus",
-						label = locale.s("ds.sidebar.view.create_section"),
-						role = "menuitem",
-						disabled = act,
-						on_click = function()
-							view_open:set(false)
-							new_section()
-						end,
-					},
+			} do
+				table.insert(parts, g)
+			end
+			for _, g in view_more do
+				table.insert(parts, g)
+			end
+			table.insert(parts, Menu.Group {
+				Menu.Row {
+					label = locale.s("ds.sidebar.view.compact"),
+					cursor = "default",
+					hover = {},
+					active = {},
+					trail = { Switch { value = compact, label = locale.s("ds.sidebar.view.compact") } },
 				},
+				Menu.Row {
+					icon = "plus",
+					label = locale.s("ds.sidebar.view.create_section"),
+					role = "menuitem",
+					disabled = act,
+					on_click = function()
+						view_open:set(false)
+						new_section()
+					end,
+				},
+			})
+			-- (Taller than the window has room for, it scrolls: as tall as
+			-- its rows, at most the window's room.)
+			parts.on_resize = function(size: { w: number, h: number })
+				if math.abs(size.h - rows_h:peek()) >= 0.5 then
+					rows_h:set(size.h)
+				end
+			end
+			local function room_h(): number
+				local window = (ui :: any).window
+				local state = if type(window) == "table" or type(window) == "userdata" then window.size else nil
+				local ok, v = pcall(function(): any
+					return if state ~= nil then state:get() else nil
+				end)
+				local h = if ok and type(v) == "table" and type(v.height) == "number" then v.height else 0
+				-- (A window too short to say, a headless host's: no bound.)
+				return if h > VIEW_MENU_MIN + VIEW_MENU_CLEAR then h - VIEW_MENU_CLEAR else math.huge
+			end
+			return ui.scroll {
+				id = "sidebar-view-menu-scroll",
+				w_full = true,
+				-- (Not laid out yet, the first time: as tall as it needs.)
+				h = function(): any
+					local h = rows_h:get()
+					return if h <= 0 then "auto" else math.min(h, room_h())
+				end,
+				fade = { 8, 8 },
+				fade_overflow = true,
+				ui.column(parts :: any),
 			}
 		end,
 	}, "menu"))
@@ -4455,7 +4862,25 @@ fn layer(input:LayerInput)->vec4<f32> {
 			pointer_events = function()
 				return if collapsed:get() then "none" else "auto"
 			end,
-			view_menu,
+			-- (Round it, what its rows open in its place: `view_more`'s menus.)
+			ContextMenu {
+				label = locale.t("ds.sidebar.view.options"),
+				hook = function(open_at)
+					more.open = open_at
+				end,
+				items = function(): { ContextMenu.Entry }?
+					local e = more.entries
+					more.entries = nil
+					return e
+				end,
+				ui.div {
+					id = "sidebar-view-more",
+					on_visible = function(_v: boolean, el: Element)
+						more.at = el
+					end,
+					view_menu,
+				},
+			},
 		},
 		if props.card
 			then nil

@@ -4526,6 +4526,10 @@ fn stop_outcome(
                 DoneStatus::Errored,
                 Some("The agent refused to continue.".to_owned()),
             ),
+            Some("rate_limit") => (
+                DoneStatus::Errored,
+                Some("The agent's usage limit was reached — the turn stopped. Try again after it resets.".to_owned()),
+            ),
             _ => (DoneStatus::Completed, None),
         },
         Err(e) => (DoneStatus::Errored, Some(e.to_string())),

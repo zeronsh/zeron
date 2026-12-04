@@ -18,6 +18,18 @@ pub enum JournalError {
     InvalidChatId(String),
 }
 
+/// A chat its usage limit stopped, as kept beside its journal
+/// (`{chat_id}.limited`, JSON).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LimitMark {
+    pub chat_id: String,
+    pub limit: zeron_proto::usage_limit::SessionLimit,
+    /// When its resume was sent for this limit (once per reset).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resumed_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct JournalLine {
     seq: u64,
@@ -214,8 +226,55 @@ impl RunJournal {
         validated_journal_path(&self.dir, chat_id, "shutdown")
     }
 
+    fn subagents_path(&self, chat_id: &str) -> Result<PathBuf, JournalError> {
+        validated_journal_path(&self.dir, chat_id, "subagents")
+    }
+
+    fn wait_path(&self, chat_id: &str) -> Result<PathBuf, JournalError> {
+        validated_journal_path(&self.dir, chat_id, "waiting")
+    }
+
     fn stop_path(&self, chat_id: &str) -> Result<PathBuf, JournalError> {
         validated_journal_path(&self.dir, chat_id, "stopped")
+    }
+
+    fn limited_path(&self, chat_id: &str) -> Result<PathBuf, JournalError> {
+        validated_journal_path(&self.dir, chat_id, "limited")
+    }
+
+    pub fn note_limited(&self, chat_id: &str, mark: &LimitMark) {
+        let Ok(path) = self.limited_path(chat_id) else {
+            tracing::warn!(chat = %chat_id, "refusing usage limit marker write for invalid chat id");
+            return;
+        };
+        let body = serde_json::to_vec(mark).unwrap_or_default();
+        if let Err(err) = std::fs::write(path, body) {
+            tracing::warn!(chat = %chat_id, error = %err, "usage limit marker write failed");
+        }
+    }
+
+    pub fn clear_limited(&self, chat_id: &str) {
+        if let Ok(path) = self.limited_path(chat_id) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    pub fn limited_marks(&self) -> Result<Vec<LimitMark>, JournalError> {
+        let mut marked = Vec::new();
+        for entry in std::fs::read_dir(&self.dir)? {
+            let path = entry?.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("limited") {
+                continue;
+            }
+            match std::fs::read(&path).ok().and_then(|b| serde_json::from_slice::<LimitMark>(&b).ok()) {
+                Some(mark) => marked.push(mark),
+                None => {
+                    let _ = std::fs::remove_file(&path);
+                }
+            }
+        }
+        marked.sort_by(|a, b| a.chat_id.cmp(&b.chat_id));
+        Ok(marked)
     }
 
     pub fn resume_attempts(&self, chat_id: &str, since_ms: i64) -> u32 {
@@ -279,6 +338,70 @@ impl RunJournal {
         if let Ok(path) = self.shutdown_path(chat_id) {
             let _ = std::fs::remove_file(path);
         }
+    }
+
+    pub fn note_shutdown_wait(&self, chat_id: &str, labels: &[String]) {
+        let Ok(path) = self.wait_path(chat_id) else {
+            tracing::warn!(chat = %chat_id, "refusing shutdown wait marker write for invalid chat id");
+            return;
+        };
+        let body = serde_json::to_vec(labels).unwrap_or_default();
+        if let Err(err) = std::fs::write(path, body) {
+            tracing::warn!(chat = %chat_id, error = %err, "shutdown wait marker write failed");
+        }
+    }
+
+    pub fn note_shutdown_subagents(&self, chat_id: &str, docs: &[String]) {
+        let Ok(path) = self.subagents_path(chat_id) else {
+            tracing::warn!(chat = %chat_id, "refusing shutdown subagent marker write for invalid chat id");
+            return;
+        };
+        let body = serde_json::to_vec(docs).unwrap_or_default();
+        if let Err(err) = std::fs::write(path, body) {
+            tracing::warn!(chat = %chat_id, error = %err, "shutdown subagent marker write failed");
+        }
+    }
+
+    pub fn take_shutdown_subagents(&self) -> Result<Vec<(String, Vec<String>)>, JournalError> {
+        self.take_marks("subagents")
+    }
+
+    fn take_marks(&self, ext: &str) -> Result<Vec<(String, Vec<String>)>, JournalError> {
+        let mut marked = Vec::new();
+        for entry in std::fs::read_dir(&self.dir)? {
+            let path = entry?.path();
+            if path.extension().and_then(|e| e.to_str()) != Some(ext) {
+                continue;
+            }
+            let Some(chat_id) = path.file_stem().and_then(|s| s.to_str()).map(str::to_owned) else {
+                continue;
+            };
+            let list: Vec<String> =
+                std::fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+            let _ = std::fs::remove_file(&path);
+            marked.push((chat_id, list));
+        }
+        marked.sort();
+        Ok(marked)
+    }
+
+    pub fn take_shutdown_waits(&self) -> Result<Vec<(String, Vec<String>)>, JournalError> {
+        let mut marked = Vec::new();
+        for entry in std::fs::read_dir(&self.dir)? {
+            let path = entry?.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("waiting") {
+                continue;
+            }
+            let Some(chat_id) = path.file_stem().and_then(|s| s.to_str()).map(str::to_owned) else {
+                continue;
+            };
+            let labels: Vec<String> =
+                std::fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+            let _ = std::fs::remove_file(&path);
+            marked.push((chat_id, labels));
+        }
+        marked.sort();
+        Ok(marked)
     }
 
     pub fn note_user_stop(&self, chat_id: &str) {

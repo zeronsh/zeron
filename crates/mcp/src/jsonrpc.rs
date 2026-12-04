@@ -369,6 +369,12 @@ pub(crate) async fn handle_request_with_context(
     full_tool_list: bool,
     peer_pid: Option<u32>,
 ) -> Value {
+    // What the chat is to orchestration picks its instructions and tools
+    // (every transport lands here: stdio, the engine's HTTP endpoint, and
+    // the CLI's `zeron tool …`).
+    if matches!(method, "initialize" | "tools/list" | "tools/call") {
+        tools.ensure_role().await;
+    }
     match method {
         "initialize" => {
             let requested = params
@@ -380,6 +386,18 @@ pub(crate) async fn handle_request_with_context(
             } else {
                 LATEST_PROTOCOL
             };
+            let base = instructions_for_mode(
+                tools.waits_on_background(),
+                tools.side_chats_only(),
+                tools.delegation(),
+                &tools.external_server_names(),
+                tools.is_compact_bridge(),
+                tools.allows_external_pool_calls(),
+            );
+            let instructions = match tools.role_instructions() {
+                Some(role) => format!("{base}\n\n{role}"),
+                None => base.into_owned(),
+            };
             ok_response(
                 id,
                 json!({
@@ -389,14 +407,7 @@ pub(crate) async fn handle_request_with_context(
                         "name": "zeron",
                         "version": env!("CARGO_PKG_VERSION"),
                     },
-                    "instructions": instructions_for_mode(
-                        tools.waits_on_background(),
-                        tools.side_chats_only(),
-                        tools.delegation(),
-                        &tools.external_server_names(),
-                        tools.is_compact_bridge(),
-                        tools.allows_external_pool_calls(),
-                    ),
+                    "instructions": instructions,
                 }),
             )
         }

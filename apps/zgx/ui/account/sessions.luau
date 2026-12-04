@@ -68,13 +68,44 @@ M.now = ui.shared("sessions", {
 	places_ready = false,
 } :: Now)
 
-M.projects = ui.computed(function(): { Project }
+local function same(a: any, b: any, depth: number): boolean
+	if rawequal(a, b) then
+		return true
+	end
+	if type(a) ~= "table" or type(b) ~= "table" or depth <= 0 then
+		return false
+	end
+	for k, v in a do
+		if not same(v, b[k], depth - 1) then
+			return false
+		end
+	end
+	for k in b do
+		if a[k] == nil then
+			return false
+		end
+	end
+	return true
+end
+local function part<T>(read: () -> T): any
+	local last: any = nil
+	local has = false
+	return ui.computed(function(): T
+		local v = read()
+		if has and same(last, v, 6) then
+			return last
+		end
+		last, has = v, true
+		return v
+	end)
+end
+M.projects = part(function(): { Project }
 	return M.now:get().projects
 end)
-M.devices = ui.computed(function(): { Device }
+M.devices = part(function(): { Device }
 	return M.now:get().devices
 end)
-M.places = ui.computed(function(): Places
+M.places = part(function(): Places
 	return M.now:get().places
 end)
 M.here = ui.computed(function(): string?
@@ -83,7 +114,7 @@ end)
 M.state = ui.computed(function(): string
 	return M.now:get().state
 end)
-M.archived = ui.computed(function(): { Chat }
+M.archived = part(function(): { Chat }
 	return M.now:get().archived or {}
 end)
 M.connection = ui.computed(function(): string?
@@ -133,7 +164,7 @@ function M.ran_on(c: { [string]: any }): string?
 			break
 		end
 	end
-	return if #said > 0 then table.concat(said, " · ") else nil
+	return if #said > 0 then table.concat(said, " on ") else nil
 end
 
 function M.archive(id: string)
@@ -184,8 +215,21 @@ function M.collapse(id: string, folded: boolean)
 	ui.invoke("sessions.collapse", { id = id, collapsed = folded })
 end
 
+-- When this device last read each chat (Unix seconds), for the Map: a chat
+-- read stays its window from then (ds/orch_map_visibility). Only lately
+-- read ones kept.
+M.read_at = ui.persist("sessions_read_at", {} :: { [string]: number })
 function M.seen(id: string)
 	ui.invoke("sessions.seen", id)
+	local now = os.time()
+	local kept = {}
+	for k, t in M.read_at:peek() or {} do
+		if now - t < 24 * 60 * 60 then
+			kept[k] = t
+		end
+	end
+	kept[id] = now
+	M.read_at:set(kept :: any)
 end
 
 function M.sleep(id: string, until_at: number?): any

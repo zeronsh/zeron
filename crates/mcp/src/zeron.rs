@@ -26,6 +26,7 @@ pub struct Origin {
     pub device_id: Option<String>,
     pub side_chats_only: bool,
     pub waits_on_background: bool,
+    pub orchestration: bool,
     pub delegation: Delegation,
     pub compact_bridge: bool,
     pub access: zeron_proto::AccessMode,
@@ -40,6 +41,7 @@ impl Default for Origin {
             device_id: None,
             side_chats_only: false,
             waits_on_background: false,
+            orchestration: false,
             delegation: Delegation::Off,
             compact_bridge: false,
             access: zeron_proto::AccessMode::FullAccess,
@@ -98,6 +100,7 @@ impl Origin {
             waits_on_background: read(zeron_proto::McpServer::WAITS_ON_BACKGROUND_ENV)
                 .as_deref()
                 == Some("1"),
+            orchestration: read(zeron_proto::McpServer::ORCHESTRATION_ENV).as_deref() == Some("1"),
             delegation: Delegation::from_env_value(
                 read(zeron_proto::McpServer::ASYNC_DELEGATION_ENV).as_deref(),
             ),
@@ -378,7 +381,22 @@ impl Zeron {
         harness: HarnessId,
         device: Option<&str>,
     ) -> anyhow::Result<Vec<Model>> {
+        self.models_listed(harness, device, false).await
+    }
+
+    /// The catalog as the agent lists it now: `force` asks it again instead
+    /// of answering from what the engine kept (a failure or an empty list
+    /// is kept for a while too, and a sign-in since may have changed it).
+    pub async fn models_listed(
+        &self,
+        harness: HarnessId,
+        device: Option<&str>,
+        force: bool,
+    ) -> anyhow::Result<Vec<Model>> {
         let mut params = json!({ "harness": harness });
+        if force {
+            params["force"] = json!(true);
+        }
         if let Some(device) = device {
             params["targetDeviceId"] = json!(device);
         }
@@ -498,6 +516,25 @@ impl Zeron {
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_owned())
+    }
+
+    pub async fn queue_command_or_held(
+        &self,
+        chat_id: &str,
+        payload: &SessionCommandPayload,
+    ) -> anyhow::Result<(String, Option<String>)> {
+        let command = serde_json::to_value(payload).context("serialize command")?;
+        let reply = self.call(methods::QUEUE_COMMAND, json!({ "chatId": chat_id, "command": command })).await?;
+        let id = reply.get("commandId").and_then(Value::as_str).unwrap_or_default().to_owned();
+        Ok((id, held_reason(&reply)))
+    }
+
+    pub async fn queue_message_or_held(&self, chat_id: &str, text: &str) -> anyhow::Result<(String, Option<String>)> {
+        let reply = self
+            .call(methods::QUEUE_MESSAGE, json!({ "chatId": chat_id, "text": text, "holdForTurnEnd": true }))
+            .await?;
+        let id = reply.get("id").and_then(Value::as_str).unwrap_or_default().to_owned();
+        Ok((id, held_reason(&reply)))
     }
 
     pub async fn queue_message(&self, chat_id: &str, text: &str) -> anyhow::Result<String> {
@@ -1047,6 +1084,7 @@ mod tests {
             last_seen_at: None,
             room_gen: None,
             sleep: None,
+            started_by: None,
         }
     }
 
@@ -1124,4 +1162,12 @@ mod tests {
         assert_eq!(resolve_space_in(&spaces, "comet").unwrap().id, "s1");
         assert!(resolve_space_in(&spaces, "GitHub").is_err());
     }
+}
+
+
+/// Why a send's reply says the host held it (`delivery: "held"`), if it does.
+fn held_reason(reply: &Value) -> Option<String> {
+    (reply.get("delivery").and_then(Value::as_str) == Some("held")).then(|| {
+        reply["held"]["reason"].as_str().unwrap_or("its thread's card is paused by the person").to_owned()
+    })
 }

@@ -11,6 +11,7 @@ export type Props = {
 	step: number?,
 	decimals: number?,
 	unit: (string | Message)?,
+	zero_label: (string | () -> string)?,
 	label: (string | Message)?,
 	hint: (string | Message)?,
 	name: (string | Message)?,
@@ -30,6 +31,10 @@ return ui.component(function(props: Props): Node
 	local hovered = ui.use_state(false)
 
 	local function fmt(v: number): string
+		local zero = props.zero_label
+		if zero ~= nil and v <= lo then
+			return if type(zero) == "function" then zero() else zero
+		end
 		return string.format(`%.{decimals}f`, v)
 	end
 	local function set(v: number)
