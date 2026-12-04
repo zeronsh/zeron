@@ -16,7 +16,6 @@ use tokio::sync::oneshot;
 const PRELUDE: &str = include_str!("prelude.luau");
 const MAX_SCRIPT_BYTES: usize = 1 << 20;
 pub const MAX_STORE_BYTES: usize = 1 << 20;
-pub(crate) const MAX_TIMERS: usize = 64;
 const MAX_DEPTH: usize = 64;
 const OUT_OF_MEMORY: &str = "not enough memory";
 const IDLE_GC_THRESHOLD: usize = 32 << 20;
@@ -28,9 +27,9 @@ const MIN_LEASE: usize = 1 << 20;
 const STOPPING_BUDGET: Duration = Duration::from_secs(2);
 
 #[cfg(target_pointer_width = "64")]
-const DEFAULT_MEMORY: usize = 256 << 20;
+const DEFAULT_MEMORY: usize = 512 << 20;
 #[cfg(not(target_pointer_width = "64"))]
-const DEFAULT_MEMORY: usize = 128 << 20;
+const DEFAULT_MEMORY: usize = 256 << 20;
 
 #[derive(Debug, Clone)]
 pub struct Limits {
@@ -56,6 +55,7 @@ pub struct Spec {
     pub device: Json,
     pub store: Option<PathBuf>,
     pub limits: Limits,
+    pub memory_pool: Option<Arc<MemoryPool>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -123,45 +123,23 @@ pub struct Described {
     pub listeners: Vec<(String, String, Json)>,
 }
 
-pub(crate) struct MemoryPool {
+pub struct MemoryPool {
     limit: usize,
     used: AtomicUsize,
-    vms: AtomicUsize,
-    released: tokio::sync::Notify,
+    active: AtomicUsize,
 }
 
 impl MemoryPool {
-    pub(crate) fn new(limit: usize) -> Arc<Self> {
+    pub fn new(limit: usize) -> Arc<Self> {
         Arc::new(Self {
             limit,
             used: AtomicUsize::new(0),
-            vms: AtomicUsize::new(0),
-            released: tokio::sync::Notify::new(),
+            active: AtomicUsize::new(0),
         })
     }
 
-    pub(crate) fn limit(&self) -> usize {
+    pub fn limit(&self) -> usize {
         self.limit
-    }
-
-    pub(crate) fn released(&self) -> tokio::sync::futures::Notified<'_> {
-        self.released.notified()
-    }
-
-    pub(crate) fn available(&self) -> usize {
-        if self.limit == 0 {
-            return usize::MAX;
-        }
-        self.limit.saturating_sub(self.used.load(Ordering::Acquire))
-    }
-
-    pub(crate) fn has_startup_headroom(&self, per_vm: usize) -> bool {
-        if self.limit == 0 {
-            return true;
-        }
-        let effective = if per_vm == 0 { self.limit } else { per_vm.min(self.limit) };
-        let min_needed = MIN_LEASE.min(effective);
-        self.available() >= min_needed
     }
 
     fn acquire_up_to(&self, want: usize, share_pool: bool) -> usize {
@@ -171,7 +149,7 @@ impl MemoryPool {
         let mut current = self.used.load(Ordering::Acquire);
         loop {
             let avail = self.limit.saturating_sub(current);
-            let cap = if share_pool && self.vms.load(Ordering::Acquire) > 1 {
+            let cap = if share_pool && self.active.load(Ordering::Acquire) > 1 {
                 (avail / 2).max(MIN_LEASE.min(avail))
             } else {
                 avail
@@ -199,7 +177,6 @@ impl MemoryPool {
     fn release(&self, bytes: usize) {
         if self.limit > 0 && bytes > 0 {
             self.used.fetch_sub(bytes, Ordering::AcqRel);
-            self.released.notify_waiters();
         }
     }
 
@@ -209,11 +186,20 @@ impl MemoryPool {
     }
 }
 
+struct ActiveLeaseGuard(Option<Arc<MemoryPool>>);
+
+impl Drop for ActiveLeaseGuard {
+    fn drop(&mut self) {
+        if let Some(pool) = self.0.take() {
+            pool.active.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
 struct MemoryLease {
     pool: Option<Arc<MemoryPool>>,
     per_vm: usize,
     leased: Cell<usize>,
-    last_oom_headroom: Cell<Option<usize>>,
 }
 
 impl MemoryLease {
@@ -223,30 +209,14 @@ impl MemoryLease {
             Some(p) if p.limit() > 0 => per_vm.min(p.limit()),
             _ => per_vm,
         };
-        if let Some(p) = &pool {
-            p.vms.fetch_add(1, Ordering::AcqRel);
-        }
         Self {
             pool,
             per_vm: effective_per_vm,
             leased: Cell::new(0),
-            last_oom_headroom: Cell::new(None),
         }
     }
 
-    fn is_below_per_vm(&self) -> bool {
-        self.pool.as_ref().is_some_and(|p| p.limit() > 0) && self.leased.get() < self.per_vm
-    }
-
-    fn headroom_without_self(&self) -> usize {
-        let Some(pool) = self.pool.as_ref().filter(|p| p.limit() > 0) else {
-            return usize::MAX;
-        };
-        let peer_used = pool.used.load(Ordering::Acquire).saturating_sub(self.leased.get());
-        pool.limit().saturating_sub(peer_used)
-    }
-
-    fn ensure_startup(&self) -> Result<usize, (String, usize)> {
+    fn ensure_startup(&self) -> Result<usize, String> {
         let Some(pool) = self.pool.as_ref().filter(|p| p.limit() > 0) else {
             return Ok(self.per_vm);
         };
@@ -254,23 +224,22 @@ impl MemoryLease {
         let got = pool.acquire_up_to(want, true);
         let min_needed = MIN_LEASE.min(self.per_vm);
         if got < min_needed {
-            if got > 0 {
-                pool.used.fetch_sub(got, Ordering::AcqRel);
-            }
-            return Err((
-                format!("engine plugin memory budget ({} MiB) is full", pool.limit() >> 20),
-                self.headroom_without_self(),
+            pool.release(got);
+            return Err(format!(
+                "engine plugin memory budget ({} MiB) is full",
+                pool.limit() >> 20
             ));
         }
         self.leased.set(got);
         Ok(got)
     }
 
-    fn prepare_enter(&self, lua: &Lua) {
+    fn prepare_enter(&self, lua: &Lua) -> ActiveLeaseGuard {
         let Some(pool) = self.pool.as_ref().filter(|p| p.limit() > 0) else {
-            return;
+            return ActiveLeaseGuard(None);
         };
-        self.last_oom_headroom.set(None);
+        pool.active.fetch_add(1, Ordering::AcqRel);
+        let guard = ActiveLeaseGuard(Some(pool.clone()));
         let live = lua.used_memory().max(1);
         let mut leased = self.leased.get();
         if live > leased {
@@ -278,15 +247,15 @@ impl MemoryLease {
             leased = live;
             self.leased.set(leased);
         }
-        let target = self.per_vm;
-        if target > leased {
-            let got = pool.acquire_up_to(target - leased, true);
+        if self.per_vm > leased {
+            let got = pool.acquire_up_to(self.per_vm - leased, true);
             if got > 0 {
                 leased += got;
                 self.leased.set(leased);
             }
         }
         let _ = lua.set_memory_limit(leased.max(1));
+        guard
     }
 
     fn maybe_grow(&self, lua: &Lua) {
@@ -335,35 +304,23 @@ impl Drop for MemoryLease {
         let leased = self.leased.replace(0);
         if let Some(pool) = &self.pool {
             pool.release(leased);
-            pool.vms.fetch_sub(1, Ordering::AcqRel);
         }
     }
 }
 
+#[derive(Debug)]
 pub struct Status {
     in_flight: AtomicUsize,
     pending: AtomicUsize,
     last: Mutex<Instant>,
     stopped: AtomicBool,
     ended: AtomicBool,
-    ended_notify: tokio::sync::Notify,
     #[cfg(test)]
     used_memory: AtomicUsize,
     #[cfg(test)]
     peak_used_memory: AtomicUsize,
     #[cfg(test)]
     idle_gc_runs: AtomicUsize,
-}
-
-impl std::fmt::Debug for Status {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Status")
-            .field("in_flight", &self.in_flight)
-            .field("pending", &self.pending)
-            .field("stopped", &self.stopped)
-            .field("ended", &self.ended)
-            .finish()
-    }
 }
 
 impl Status {
@@ -374,7 +331,6 @@ impl Status {
             last: Mutex::new(Instant::now()),
             stopped: AtomicBool::new(false),
             ended: AtomicBool::new(false),
-            ended_notify: tokio::sync::Notify::new(),
             #[cfg(test)]
             used_memory: AtomicUsize::new(0),
             #[cfg(test)]
@@ -398,19 +354,6 @@ impl Status {
 
     pub fn ended(&self) -> bool {
         self.ended.load(Ordering::SeqCst)
-    }
-
-    pub(crate) async fn wait_ended(&self) {
-        if self.ended() {
-            return;
-        }
-        let notified = self.ended_notify.notified();
-        tokio::pin!(notified);
-        notified.as_mut().enable();
-        if self.ended() {
-            return;
-        }
-        notified.await;
     }
 
     #[cfg(test)]
@@ -511,103 +454,41 @@ enum ToVm {
     Stop,
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) enum LoadError {
-    Failed(String),
-    BudgetFull { message: String, headroom: usize },
-}
-
-impl LoadError {
-    fn into_message(self) -> String {
-        match self {
-            LoadError::Failed(msg) | LoadError::BudgetFull { message: msg, .. } => msg,
-        }
-    }
-}
-
-enum LoadedTx {
-    Plain(oneshot::Sender<Result<Described, String>>),
-    Gated(oneshot::Sender<Result<Described, LoadError>>),
-}
-
-impl LoadedTx {
-    fn send(self, result: Result<Described, LoadError>) -> bool {
-        match self {
-            LoadedTx::Plain(tx) => tx.send(result.map_err(LoadError::into_message)).is_ok(),
-            LoadedTx::Gated(tx) => tx.send(result).is_ok(),
-        }
-    }
-}
-
 #[derive(Clone)]
 pub struct Vm {
-    mailbox: Arc<Mutex<Option<mpsc::Sender<ToVm>>>>,
+    tx: mpsc::Sender<ToVm>,
     status: Arc<Status>,
 }
 
 impl Vm {
     pub fn start(spec: Spec, ops: Arc<dyn Ops>) -> (Vm, oneshot::Receiver<Result<Described, String>>) {
-        let (loaded_tx, loaded_rx) = oneshot::channel();
-        let vm = Self::spawn(spec, ops, None, None, LoadedTx::Plain(loaded_tx));
-        (vm, loaded_rx)
-    }
-
-    pub(crate) fn start_gated(
-        spec: Spec,
-        ops: Arc<dyn Ops>,
-        pool: Option<Arc<MemoryPool>>,
-        start_gate: Option<mpsc::Receiver<bool>>,
-    ) -> (Vm, oneshot::Receiver<Result<Described, LoadError>>) {
-        let (loaded_tx, loaded_rx) = oneshot::channel();
-        let vm = Self::spawn(spec, ops, pool, start_gate, LoadedTx::Gated(loaded_tx));
-        (vm, loaded_rx)
-    }
-
-    fn spawn(
-        spec: Spec,
-        ops: Arc<dyn Ops>,
-        pool: Option<Arc<MemoryPool>>,
-        start_gate: Option<mpsc::Receiver<bool>>,
-        loaded_tx: LoadedTx,
-    ) -> Vm {
         let (tx, rx) = mpsc::channel();
+        let (loaded_tx, loaded_rx) = oneshot::channel();
         let status = Arc::new(Status::new());
-        let mailbox = Arc::new(Mutex::new(Some(tx.clone())));
         let vm = Vm {
-            mailbox: mailbox.clone(),
+            tx: tx.clone(),
             status: status.clone(),
         };
         let name = format!("plugin-service:{}", spec.plugin);
         let spawned = std::thread::Builder::new().name(name).spawn(move || {
             let plugin = spec.plugin.clone();
             let thread_status = status.clone();
-            let thread_mailbox = mailbox.clone();
-            let allowed = start_gate.is_none_or(|gate| gate.recv() == Ok(true))
-                && !status.stopped.load(Ordering::Acquire);
-            if allowed {
-                let outcome = std::panic::catch_unwind(AssertUnwindSafe(move || {
-                    run(spec, ops, rx, tx, thread_mailbox, thread_status, pool, loaded_tx)
-                }));
-                if outcome.is_err() {
-                    tracing::warn!(%plugin, "plugins: a service's VM crashed");
-                }
-            } else {
-                loaded_tx.send(Err(LoadError::Failed("the service is stopping".into())));
+            let outcome = std::panic::catch_unwind(AssertUnwindSafe(move || {
+                run(spec, ops, rx, tx, thread_status, loaded_tx)
+            }));
+            if outcome.is_err() {
+                tracing::warn!(%plugin, "plugins: a service's VM crashed");
             }
             status.stopped.store(true, Ordering::SeqCst);
-            mailbox.lock().unwrap_or_else(|e| e.into_inner()).take();
             #[cfg(test)]
             status.used_memory.store(0, Ordering::Release);
             status.ended.store(true, Ordering::SeqCst);
-            status.ended_notify.notify_waiters();
         });
         if spawned.is_err() {
             vm.status.stopped.store(true, Ordering::SeqCst);
-            vm.mailbox.lock().unwrap_or_else(|e| e.into_inner()).take();
             vm.status.ended.store(true, Ordering::SeqCst);
-            vm.status.ended_notify.notify_waiters();
         }
-        vm
+        (vm, loaded_rx)
     }
 
     pub fn call(&self, kind: Kind, name: &str, args: Json, call: Json) -> oneshot::Receiver<Reply> {
@@ -616,18 +497,9 @@ impl Vm {
             let _ = reply.send(Err(Failure::Stopping));
             return rx;
         }
-        let mailbox = self.mailbox.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(tx) = mailbox.as_ref() else {
-            let _ = reply.send(Err(Failure::Stopping));
-            return rx;
-        };
-        if self.status.stopped.load(Ordering::Acquire) {
-            let _ = reply.send(Err(Failure::Stopping));
-            return rx;
-        }
         let guard = InFlightGuard::new(self.status.clone());
         self.status.touch();
-        if let Err(mpsc::SendError(ToVm::Call { reply, .. })) = tx.send(ToVm::Call {
+        if let Err(mpsc::SendError(ToVm::Call { reply, guard, .. })) = self.tx.send(ToVm::Call {
             kind,
             name: name.to_owned(),
             args,
@@ -635,6 +507,7 @@ impl Vm {
             reply,
             guard,
         }) {
+            drop(guard);
             let _ = reply.send(Err(Failure::Stopping));
         }
         rx
@@ -642,10 +515,7 @@ impl Vm {
 
     pub fn stop(&self) {
         self.status.stopped.store(true, Ordering::Release);
-        let mailbox = self.mailbox.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(tx) = mailbox.as_ref() {
-            let _ = tx.send(ToVm::Stop);
-        }
+        let _ = self.tx.send(ToVm::Stop);
     }
 
     pub fn status(&self) -> &Status {
@@ -742,10 +612,8 @@ fn run(
     ops: Arc<dyn Ops>,
     rx: mpsc::Receiver<ToVm>,
     tx: mpsc::Sender<ToVm>,
-    mailbox: Arc<Mutex<Option<mpsc::Sender<ToVm>>>>,
     status: Arc<Status>,
-    pool: Option<Arc<MemoryPool>>,
-    loaded: LoadedTx,
+    loaded: oneshot::Sender<Result<Described, String>>,
 ) {
     let limits = spec.limits.clone();
     let state = Rc::new(State {
@@ -761,11 +629,11 @@ fn run(
         watches: RefCell::default(),
         next_watch: Cell::new(1),
     });
-    let lease = Rc::new(MemoryLease::new(pool, limits.memory));
+    let lease = Rc::new(MemoryLease::new(spec.memory_pool.clone(), limits.memory));
     let initial_limit = match lease.ensure_startup() {
         Ok(limit) => limit,
-        Err((message, headroom)) => {
-            loaded.send(Err(LoadError::BudgetFull { message, headroom }));
+        Err(error) => {
+            let _ = loaded.send(Err(error));
             return;
         }
     };
@@ -774,23 +642,14 @@ fn run(
     let (lua, entry) = match setup(&spec, initial_limit, &ops, &tx, &state, &deadline, &draining, Rc::downgrade(&lease)) {
         Ok(vm) => vm,
         Err(error) => {
-            let msg = lua_message(&error);
-            let err = if is_memory_error(&error) && lease.is_below_per_vm() {
-                LoadError::BudgetFull {
-                    message: msg,
-                    headroom: lease.headroom_without_self(),
-                }
-            } else {
-                LoadError::Failed(msg)
-            };
-            loaded.send(Err(err));
+            let _ = loaded.send(Err(error));
             return;
         }
     };
     let needs_gc = Cell::new(false);
     let mut idle_gc_at = IDLE_GC_THRESHOLD;
     let enter_with = |budget: Duration, f: &dyn Fn() -> mlua::Result<()>| -> mlua::Result<()> {
-        lease.prepare_enter(&lua);
+        let _active = lease.prepare_enter(&lua);
         let next_deadline = (budget != Duration::MAX)
             .then(|| Instant::now().checked_add(budget))
             .flatten();
@@ -800,9 +659,6 @@ fn run(
         if let Err(error) = &result
             && is_memory_error(error)
         {
-            if lease.is_below_per_vm() {
-                lease.last_oom_headroom.set(Some(lease.headroom_without_self()));
-            }
             state.dead.set(true);
         }
         lease.shrink(&lua);
@@ -827,42 +683,29 @@ fn run(
     let source = match read_source(&spec.dir, &spec.entry) {
         Ok(source) => source,
         Err(error) => {
-            loaded.send(Err(LoadError::Failed(error)));
+            let _ = loaded.send(Err(error));
             return;
         }
     };
-    if status.stopped.load(Ordering::Acquire) {
-        loaded.send(Err(LoadError::Failed("the service is stopping".into())));
-        return;
-    }
     let chunk_name = format!("@{}", spec.entry);
     if let Err(error) = enter(None, &|| lua.load(source.as_str()).set_name(chunk_name.as_str()).set_mode(ChunkMode::Text).exec()) {
-        let msg = lua_message(&error);
-        let err = match lease.last_oom_headroom.get() {
-            Some(headroom) => LoadError::BudgetFull { message: msg, headroom },
-            None => LoadError::Failed(msg),
-        };
-        loaded.send(Err(err));
+        let _ = loaded.send(Err(lua_message(&error)));
         return;
     }
-    lease.prepare_enter(&lua);
-    let described = entry.describe.call::<Table>(()).and_then(|t| describe(&t));
-    let oom_headroom = (described.as_ref().is_err_and(is_memory_error) && lease.is_below_per_vm())
-        .then(|| lease.headroom_without_self());
-    lease.shrink(&lua);
+    let described = {
+        let _active = lease.prepare_enter(&lua);
+        let res = entry.describe.call::<Table>(()).map_err(|e| lua_message(&e)).and_then(|t| describe(&t));
+        lease.shrink(&lua);
+        res
+    };
     let described = match described {
         Ok(described) => described,
         Err(error) => {
-            let msg = lua_message(&error);
-            let err = match oom_headroom {
-                Some(headroom) => LoadError::BudgetFull { message: msg, headroom },
-                None => LoadError::Failed(msg),
-            };
-            loaded.send(Err(err));
+            let _ = loaded.send(Err(error));
             return;
         }
     };
-    if !loaded.send(Ok(described)) {
+    if loaded.send(Ok(described)).is_err() {
         return;
     }
 
@@ -1050,7 +893,6 @@ fn run(
     }
     state.flush_replies();
     status.stopped.store(true, Ordering::SeqCst);
-    mailbox.lock().unwrap_or_else(|e| e.into_inner()).take();
     state.watches.borrow_mut().clear();
     state.sleepers.borrow_mut().clear();
     drop(entry);
@@ -1085,12 +927,14 @@ fn setup(
     deadline: &Rc<Cell<Option<Instant>>>,
     draining: &Rc<Cell<bool>>,
     lease: RcWeak<MemoryLease>,
-) -> mlua::Result<(Lua, Entry)> {
+) -> Result<(Lua, Entry), String> {
+    let fail = |e: mlua::Error| lua_message(&e);
     let lua = Lua::new_with(
         StdLib::TABLE | StdLib::STRING | StdLib::MATH | StdLib::UTF8 | StdLib::BIT | StdLib::COROUTINE | StdLib::OS,
         LuaOptions::default(),
-    )?;
-    lua.set_memory_limit(initial_limit)?;
+    )
+    .map_err(fail)?;
+    lua.set_memory_limit(initial_limit).map_err(fail)?;
     let ticks = Cell::new(0u32);
     let watched = deadline.clone();
     let in_drain = draining.clone();
@@ -1121,24 +965,27 @@ fn setup(
 
     let globals = lua.globals();
     for name in ["loadstring", "require"] {
-        globals.raw_set(name, Value::Nil)?;
+        globals.raw_set(name, Value::Nil).map_err(fail)?;
     }
     let log_ops = ops.clone();
-    globals.raw_set(
-        "print",
-        lua.create_function(move |_, args: mlua::Variadic<Value>| {
-            let line: Vec<String> = args.iter().map(display).collect();
-            log_ops.log(&line.join("\t"));
-            Ok(())
-        })?,
-    )?;
-    install_require(&lua, &spec.dir)?;
+    globals
+        .raw_set(
+            "print",
+            lua.create_function(move |_, args: mlua::Variadic<Value>| {
+                let line: Vec<String> = args.iter().map(display).collect();
+                log_ops.log(&line.join("\t"));
+                Ok(())
+            })
+            .map_err(fail)?,
+        )
+        .map_err(fail)?;
+    install_require(&lua, &spec.dir).map_err(fail)?;
 
-    let host = natives(&lua, spec, ops, tx, state)?;
+    let host = natives(&lua, spec, ops, tx, state).map_err(fail)?;
     let (service, dispatch, describe, done, stopping, heard): (Function, Function, Function, Function, Function, Function) =
-        lua.load(PRELUDE).set_name("=zeron").set_mode(ChunkMode::Text).call(host)?;
-    globals.raw_set("zeron_service", service)?;
-    lua.sandbox(true)?;
+        lua.load(PRELUDE).set_name("=zeron").set_mode(ChunkMode::Text).call(host).map_err(fail)?;
+    globals.raw_set("zeron_service", service).map_err(fail)?;
+    lua.sandbox(true).map_err(fail)?;
     Ok((
         lua,
         Entry {
@@ -1415,41 +1262,33 @@ fn read_source(root: &Path, rel: &str) -> Result<String, String> {
     String::from_utf8(bytes).map_err(|_| format!("{rel} isn't UTF-8 text"))
 }
 
-fn describe(table: &Table) -> mlua::Result<Described> {
+fn describe(table: &Table) -> Result<Described, String> {
+    let fail = |e: mlua::Error| lua_message(&e);
     let mut described = Described::default();
-    let methods: Table = table.get("methods")?;
+    let methods: Table = table.get("methods").map_err(fail)?;
     for pair in methods.pairs::<String, bool>() {
-        let (name, safe) = pair?;
+        let (name, safe) = pair.map_err(fail)?;
         described.methods.insert(name, safe);
     }
-    let tools: Table = table.get("tools")?;
+    let tools: Table = table.get("tools").map_err(fail)?;
     for name in tools.sequence_values::<String>() {
-        described.tools.push(name?);
+        described.tools.push(name.map_err(fail)?);
     }
     described.tools.sort();
-    let timers: Table = table.get("timers")?;
+    let timers: Table = table.get("timers").map_err(fail)?;
     for timer in timers.sequence_values::<Table>() {
-        if described.timers.len() >= MAX_TIMERS {
-            return Err(mlua::Error::runtime(format!(
-                "zeron.every: a service can register at most {MAX_TIMERS} timers"
-            )));
-        }
-        let timer = timer?;
-        let seconds: f64 = timer.get("seconds")?;
-        if !seconds.is_finite() || seconds < 0.0 {
-            return Err(mlua::Error::runtime(
-                "zeron.every: timer interval must be a finite non-negative number",
-            ));
-        }
-        described.timers.push((timer.get("key")?, seconds));
+        let timer = timer.map_err(fail)?;
+        described
+            .timers
+            .push((timer.get("key").map_err(fail)?, timer.get("seconds").map_err(fail)?));
     }
     if let Ok(listeners) = table.get::<Table>("listeners") {
         for listener in listeners.sequence_values::<Table>() {
-            let listener = listener?;
-            let opts: Value = listener.get("opts")?;
+            let listener = listener.map_err(fail)?;
+            let opts: Value = listener.get("opts").map_err(fail)?;
             described.listeners.push((
-                listener.get("key")?,
-                listener.get("event")?,
+                listener.get("key").map_err(fail)?,
+                listener.get("event").map_err(fail)?,
                 to_json(&opts, 0).unwrap_or(Json::Null),
             ));
         }
