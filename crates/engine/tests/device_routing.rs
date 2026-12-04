@@ -2085,6 +2085,111 @@ async fn a_run_from_another_device_names_the_hosts_copy_of_its_upload() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn editing_a_message_queued_here_waits_for_it_to_reach_the_host() {
+    const CHAT: &str = "chat-edit-fresh-row";
+    let (relay_url, _relay) = fake_device_room().await;
+    let dirs = tempfile::tempdir().expect("tempdir");
+    let core_b = assemble(&dirs.path().join("b"), "device-b");
+    let core_a = assemble(&dirs.path().join("a"), "device-a");
+    for core in [&core_a, &core_b] {
+        core.workspace
+            .create_chat(CHAT, None, Some("device-b"), None, None)
+            .expect("create chat");
+        core.workspace
+            .rename_chat(CHAT, "Pre-titled")
+            .expect("avoid auto-title run");
+    }
+    let _host = core_b.start_host_relay(&relay_url);
+    let mut link_config =
+        LinkCacheConfig::new(relay_url, Arc::new(StaticToken("test-user".into())));
+    link_config.probe_timeout = Duration::from_secs(5);
+    core_a.set_links(LinkCache::new(link_config));
+    let client = zeron_rpc::memory_client(core_a.rpc_service());
+    let begin = |id: &str| {
+        serde_json::json!({
+            "chatId": CHAT,
+            "id": id,
+            "editorDeviceId": "device-a",
+            "editorInstanceId": "window-1",
+            "targetDeviceId": "device-b",
+        })
+    };
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        match client
+            .call(methods::BEGIN_QUEUED_MESSAGE_EDIT, begin("no-such-row"))
+            .await
+        {
+            Ok(answer) => {
+                assert_eq!(
+                    answer["outcome"], "missing",
+                    "a row nobody queued: {answer}"
+                );
+                break;
+            }
+            Err(error) => {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "relay never came up: {error}"
+                );
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        }
+    }
+
+    let queued = client
+        .call(
+            methods::QUEUE_MESSAGE,
+            serde_json::json!({ "chatId": CHAT, "text": "fix the typo", "holdForTurnEnd": true }),
+        )
+        .await
+        .expect("queued in this device's copy");
+    let id = queued["id"].as_str().expect("row id").to_owned();
+    let row = core_a
+        .doc_host
+        .open(CHAT)
+        .expect("A chat")
+        .doc()
+        .read_queue()
+        .expect("A queue")
+        .into_iter()
+        .find(|q| q.id == id)
+        .expect("the row is on screen here");
+    let on_b = core_b.doc_host.open(CHAT).expect("B chat");
+    assert!(
+        on_b.doc().read_queue().expect("B queue").is_empty(),
+        "the host hasn't heard of the row yet"
+    );
+    // The host is busy (a turn is running), so it keeps queued rows instead of sending them.
+    core_b.doc_host.hold_work();
+
+    let arriving = on_b.clone();
+    let arrives = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        arriving
+            .doc()
+            .push_queued(&row)
+            .expect("sync carries the row to B");
+    });
+    let answer = client
+        .call(methods::BEGIN_QUEUED_MESSAGE_EDIT, begin(&id))
+        .await
+        .expect("edit reaches B");
+    arrives.await.expect("row arrival");
+    assert_eq!(
+        answer["outcome"],
+        "acquired",
+        "editing a just-queued row must wait for it to reach the host: {answer}; B's queue: {:?}",
+        on_b.doc().read_queue().expect("B queue")
+    );
+    assert_eq!(answer["text"], "fix the typo");
+
+    core_a.shutdown().await;
+    core_b.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn queue_watch_and_single_consumption_route_to_the_remote_chat_host() {
     let (relay_url, _relay) = fake_device_room().await;
     let dirs = tempfile::tempdir().expect("tempdir");
