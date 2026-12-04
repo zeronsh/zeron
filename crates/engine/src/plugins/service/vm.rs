@@ -276,6 +276,14 @@ impl Drop for InFlightGuard {
     }
 }
 
+struct PendingGuard<'a>(&'a Status);
+
+impl Drop for PendingGuard<'_> {
+    fn drop(&mut self) {
+        self.0.pending.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 enum ToVm {
     Call {
         guard: InFlightGuard,
@@ -304,13 +312,23 @@ pub struct Vm {
 
 impl Vm {
     pub fn start(spec: Spec, ops: Arc<dyn Ops>) -> (Vm, oneshot::Receiver<Result<Described, String>>) {
-        Self::start_with_permit(spec, ops, None)
+        Self::start_gated(spec, ops, None, None)
     }
 
+    #[cfg(test)]
     pub(crate) fn start_with_permit(
         spec: Spec,
         ops: Arc<dyn Ops>,
         permit: Option<MemoryPermit>,
+    ) -> (Vm, oneshot::Receiver<Result<Described, String>>) {
+        Self::start_gated(spec, ops, permit, None)
+    }
+
+    pub(crate) fn start_gated(
+        spec: Spec,
+        ops: Arc<dyn Ops>,
+        permit: Option<MemoryPermit>,
+        start_gate: Option<mpsc::Receiver<bool>>,
     ) -> (Vm, oneshot::Receiver<Result<Described, String>>) {
         let (tx, rx) = mpsc::channel();
         let (loaded_tx, loaded_rx) = oneshot::channel();
@@ -323,11 +341,17 @@ impl Vm {
         let spawned = std::thread::Builder::new().name(name).spawn(move || {
             let plugin = spec.plugin.clone();
             let thread_status = status.clone();
-            let outcome = std::panic::catch_unwind(AssertUnwindSafe(move || {
-                run(spec, ops, rx, tx, thread_status, loaded_tx)
-            }));
-            if outcome.is_err() {
-                tracing::warn!(%plugin, "plugins: a service's VM crashed");
+            let allowed = start_gate.is_none_or(|gate| gate.recv() == Ok(true))
+                && !status.stopped.load(Ordering::Acquire);
+            if allowed {
+                let outcome = std::panic::catch_unwind(AssertUnwindSafe(move || {
+                    run(spec, ops, rx, tx, thread_status, loaded_tx)
+                }));
+                if outcome.is_err() {
+                    tracing::warn!(%plugin, "plugins: a service's VM crashed");
+                }
+            } else {
+                let _ = loaded_tx.send(Err("the service is stopping".into()));
             }
             drop(permit);
             status.used_memory.store(0, Ordering::Release);
@@ -368,6 +392,10 @@ impl Vm {
         &self.status
     }
 
+    pub(crate) fn status_handle(&self) -> Arc<Status> {
+        self.status.clone()
+    }
+
     pub fn same(&self, other: &Vm) -> bool {
         Arc::ptr_eq(&self.status, &other.status)
     }
@@ -380,6 +408,7 @@ struct PendingReply {
 
 struct State {
     replies: RefCell<HashMap<u64, PendingReply>>,
+    ready_replies: RefCell<Vec<(PendingReply, Reply)>>,
     next_reply: Cell<u64>,
     next_op: Cell<u64>,
     sleepers: RefCell<BinaryHeap<Reverse<(Instant, u64)>>>,
@@ -427,7 +456,14 @@ impl State {
     }
 
     fn answer(&self, id: u64, reply: Reply) {
-        if let Some(PendingReply { guard, tx }) = self.replies.borrow_mut().remove(&id) {
+        if let Some(pending) = self.replies.borrow_mut().remove(&id) {
+            self.ready_replies.borrow_mut().push((pending, reply));
+        }
+    }
+
+    fn flush_replies(&self) {
+        let ready: Vec<(PendingReply, Reply)> = self.ready_replies.borrow_mut().drain(..).collect();
+        for (PendingReply { guard, tx }, reply) in ready {
             drop(guard);
             let _ = tx.send(reply);
         }
@@ -461,6 +497,7 @@ fn run(
     let limits = spec.limits.clone();
     let state = Rc::new(State {
         replies: RefCell::default(),
+        ready_replies: RefCell::default(),
         next_reply: Cell::new(1),
         next_op: Cell::new(1),
         sleepers: RefCell::default(),
@@ -515,6 +552,10 @@ fn run(
             return;
         }
     };
+    if status.stopped.load(Ordering::Acquire) {
+        let _ = loaded.send(Err("the service is stopping".into()));
+        return;
+    }
     let chunk_name = format!("@{}", spec.entry);
     if let Err(error) = enter(None, &|| lua.load(source.as_str()).set_name(chunk_name.as_str()).set_mode(ChunkMode::Text).exec()) {
         let _ = loaded.send(Err(lua_message(&error)));
@@ -630,20 +671,24 @@ fn run(
                     {
                         state.answer(id, Err(Failure::Error(lua_message(&error))));
                     }
+                    state.flush_replies();
                 }
             }
             Some(ToVm::Done { op, result }) => {
-                status.pending.fetch_sub(1, Ordering::SeqCst);
-                let outcome = enter(stopping, &|| {
-                    let (ok, value) = match &result {
-                        Ok(value) => (true, to_lua(&lua, value, 0)?),
-                        Err(why) => (false, Value::String(lua.create_string(why)?)),
-                    };
-                    entry.done.call::<()>((op, ok, value))
-                });
-                if let Err(error) = outcome {
-                    ops.log(&format!("a task failed: {}", lua_message(&error)));
+                {
+                    let _pending = PendingGuard(&status);
+                    let outcome = enter(stopping, &|| {
+                        let (ok, value) = match &result {
+                            Ok(value) => (true, to_lua(&lua, value, 0)?),
+                            Err(why) => (false, Value::String(lua.create_string(why)?)),
+                        };
+                        entry.done.call::<()>((op, ok, value))
+                    });
+                    if let Err(error) = outcome {
+                        ops.log(&format!("a task failed: {}", lua_message(&error)));
+                    }
                 }
+                state.flush_replies();
             }
             Some(ToVm::Heard { watch, seen }) if stopping.is_none() => state.heard(watch, seen),
             Some(ToVm::Heard { .. }) => {}
@@ -659,20 +704,25 @@ fn run(
                     begin_stop(&mut stopping);
                     break;
                 }
-                let outcome = enter(stopping, &|| {
-                    let changed = lua.create_table()?;
-                    for (place, paths) in &pending {
-                        let value = match paths {
-                            Some(paths) => Value::Table(lua.create_sequence_from(paths.iter().map(String::as_str))?),
-                            None => Value::Boolean(true),
-                        };
-                        changed.raw_set(place + 1, value)?;
+                {
+                    status.pending.fetch_add(1, Ordering::SeqCst);
+                    let _active = PendingGuard(&status);
+                    let outcome = enter(stopping, &|| {
+                        let changed = lua.create_table()?;
+                        for (place, paths) in &pending {
+                            let value = match paths {
+                                Some(paths) => Value::Table(lua.create_sequence_from(paths.iter().map(String::as_str))?),
+                                None => Value::Boolean(true),
+                            };
+                            changed.raw_set(place + 1, value)?;
+                        }
+                        entry.heard.call::<()>((watch, changed))
+                    });
+                    if let Err(error) = outcome {
+                        ops.log(&format!("a watch failed: {}", lua_message(&error)));
                     }
-                    entry.heard.call::<()>((watch, changed))
-                });
-                if let Err(error) = outcome {
-                    ops.log(&format!("a watch failed: {}", lua_message(&error)));
                 }
+                state.flush_replies();
             }
         }
         loop {
@@ -690,13 +740,17 @@ fn run(
                 }
             };
             let Some(op) = due else { break };
-            status.pending.fetch_sub(1, Ordering::SeqCst);
-            if let Err(error) = enter(stopping, &|| entry.done.call::<()>((op, true, Value::Nil))) {
-                ops.log(&format!("a task failed: {}", lua_message(&error)));
+            {
+                let _pending = PendingGuard(&status);
+                if let Err(error) = enter(stopping, &|| entry.done.call::<()>((op, true, Value::Nil))) {
+                    ops.log(&format!("a task failed: {}", lua_message(&error)));
+                }
             }
+            state.flush_replies();
         }
     }
     status.pending.store(0, Ordering::SeqCst);
+    state.flush_replies();
     state.replies.borrow_mut().clear();
     drop(rx);
 }

@@ -632,8 +632,10 @@ zeron.serve("ping", function() return "pong" end)
         .try_acquire(64 << 20, 64 << 20)
         .expect("permit available");
     let slot = r.services.slot("svc");
+    let auth = Arc::new(AtomicBool::new(true));
     let ops = Arc::new(PluginOps {
         plan: fast.clone(),
+        auth: auth.clone(),
         hooks: r.hooks.clone(),
         http: guarded_client(&fast.hosts).unwrap(),
         runtime: tokio::runtime::Handle::current(),
@@ -651,7 +653,7 @@ zeron.serve("ping", function() return "pong" end)
         },
     };
     let (vm, loaded) = Vm::start_with_permit(spec, ops, Some(permit));
-    let guard = StartingVm::new(slot, vm.clone());
+    let guard = StartingVm::new(slot, vm.clone(), auth);
     loaded.await.unwrap().unwrap();
     assert_eq!(r.services.inner.memory.used(), 64 << 20);
     drop(guard);
@@ -784,4 +786,214 @@ async fn permission_narrowing_at_full_budget_stops_old_vm_and_revokes_watch() {
         denied.message.contains("wasn't allowed to read files"),
         "{denied:?}"
     );
+}
+
+#[tokio::test]
+async fn gated_startup_does_not_execute_entry_code_when_cancelled() {
+    let r = rig(Config {
+        limits: Limits {
+            memory: 64 << 20,
+            ..Limits::default()
+        },
+        max_total_memory: 64 << 20,
+        ..Config::default()
+    });
+    let noisy_entry = r#"
+local zeron = require("./zeron")("svc")
+zeron.emit("ran_entry", { ran = true })
+zeron.serve("ping", function() return "pong" end)
+"#;
+    let plan = r.plan("1.0.0", noisy_entry, &["service"]);
+    let slot = r.services.slot("svc");
+    let permit = r
+        .services
+        .inner
+        .memory
+        .try_acquire(64 << 20, 64 << 20)
+        .expect("permit available");
+    let auth = Arc::new(AtomicBool::new(true));
+    let ops = Arc::new(PluginOps {
+        plan: plan.clone(),
+        auth,
+        hooks: r.hooks.clone(),
+        http: guarded_client(&plan.hosts).unwrap(),
+        runtime: tokio::runtime::Handle::current(),
+        slot: Arc::downgrade(&slot),
+    });
+    let spec = Spec {
+        plugin: plan.plugin.clone(),
+        dir: plan.dir.clone(),
+        entry: plan.entry.clone(),
+        device: r.hooks.device(),
+        store: None,
+        limits: Limits {
+            memory: 64 << 20,
+            ..Limits::default()
+        },
+    };
+    let (gate_tx, gate_rx) = std::sync::mpsc::channel();
+    let (vm, loaded) = Vm::start_gated(spec, ops, Some(permit), Some(gate_rx));
+    let _ = gate_tx.send(false);
+    assert!(loaded.await.unwrap().is_err());
+    until("gated vm exited", || {
+        vm.status().ended() && r.services.inner.memory.used() == 0
+    })
+    .await;
+    assert!(
+        lock(&r.hooks.emitted).is_empty(),
+        "entry code must not run when startup gate rejects: {:?}",
+        lock(&r.hooks.emitted)
+    );
+}
+
+#[tokio::test]
+async fn permission_narrowing_revokes_ops_for_draining_callbacks_and_stopping_hook() {
+    let r = rig(Config::default());
+    let script = r#"
+local zeron = require("./zeron")("svc")
+zeron.serve("delayed_notify", function()
+	zeron.sleep(0.2):await()
+	local ok, err = pcall(function()
+		return zeron.notify({ title = "DuringDrain" }):await()
+	end)
+	return { ok = ok, err = tostring(err) }
+end)
+zeron.on_stop(function()
+	local ran = zeron.store("on_stop_ran", 0)
+	ran:set(ran:get() + 1)
+	pcall(function()
+		zeron.notify({ title = "DuringStopping" })
+	end)
+end)
+"#;
+    let v1 = r.plan("1.0.0", script, &["service", "notifications"]);
+    let services = r.services.clone();
+    let call_v1 = v1.clone();
+    let inflight = tokio::spawn(async move {
+        services
+            .call(
+                &call_v1,
+                Kind::Method,
+                "delayed_notify",
+                json!({}),
+                json!({}),
+                Duration::from_secs(5),
+            )
+            .await
+    });
+    until("v1 running", || r.running()).await;
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    lock(&r.hooks.notified).clear();
+
+    let v2 = r.plan("2.0.0", V2, &["service"]);
+    r.services.sync(vec![v2]);
+    let reply = inflight.await.unwrap().unwrap();
+    assert_eq!(reply["ok"], json!(false), "draining callback succeeded after revocation: {reply}");
+    until("old vm exited", || r.services.inner.memory.used() == 0).await;
+    let store = std::fs::read_to_string(Services::store_path(&r.dir.path().join(".storage"), "svc"))
+        .expect("store written by on_stop");
+    assert!(store.contains("\"on_stop_ran\":1"), "{store}");
+    assert!(
+        lock(&r.hooks.notified).is_empty(),
+        "revoked notifications must not fire during drain or stopping: {:?}",
+        lock(&r.hooks.notified)
+    );
+}
+
+#[tokio::test]
+async fn full_budget_compatible_update_drains_old_vm_and_loads_replacement() {
+    let r = rig(Config {
+        idle: Duration::from_secs(60),
+        limits: Limits {
+            memory: 64 << 20,
+            ..Limits::default()
+        },
+        max_total_memory: 64 << 20,
+        ..Config::default()
+    });
+    let folder = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(folder.path().join("src")).unwrap();
+    let path = folder.path().display().to_string();
+    let v1_src = format!("{WATCHER}\nzeron.serve(\"version\", function() return \"v1\" end)\n");
+    let v1 = r.plan("1.0.0", &v1_src, &["service", "files.read"]);
+    r.services.sync(vec![v1.clone()]);
+    assert_eq!(
+        r.ask(&v1, "watch", json!({ "folder": path, "quiet": 50 })).await.unwrap(),
+        json!(true)
+    );
+    until("initial watch event", || told(&r).len() == 1).await;
+    assert_eq!(r.services.inner.memory.used(), 64 << 20);
+
+    let v2 = r.plan("2.0.0", V2, &["service", "files.read"]);
+    r.services.sync(vec![v2.clone()]);
+    until("v2 discovered after draining v1", || {
+        lock(&r.services.slot("svc").state)
+            .described
+            .as_ref()
+            .is_some_and(|(h, _)| h == &v2.hash)
+    })
+    .await;
+    assert_eq!(r.ask(&v2, "version", json!({})).await.unwrap(), json!("v2"));
+}
+
+#[tokio::test]
+async fn rollback_clears_swap_state_and_rejects_superseded_plan() {
+    let r = rig(Config::default());
+    let v1 = r.plan("1.0.0", V1, &["service"]);
+    r.services.sync(vec![v1.clone()]);
+    until("v1 discovered", || r.starts() == 1 && !r.running()).await;
+    assert_eq!(r.ask(&v1, "version", json!({})).await.unwrap(), json!("v1"));
+
+    let slow_v2 = r#"
+local zeron = require("./zeron")("svc")
+local t0 = os.clock()
+while os.clock() - t0 < 0.25 do end
+zeron.serve("version", function() return "v2" end, { safe = true })
+"#;
+    let v2 = r.plan("2.0.0", slow_v2, &["service"]);
+    r.services.sync(vec![v2.clone()]);
+    until("swap started", || {
+        lock(&r.services.slot("svc").state).swapping_epoch.is_some()
+    })
+    .await;
+
+    r.services.sync(vec![v1.clone()]);
+    assert!(lock(&r.services.slot("svc").state).swapping_epoch.is_none());
+    until("superseded v2 loader cleared", || {
+        lock(&r.services.slot("svc").state).starting.is_none()
+    })
+    .await;
+
+    let err = r.ask(&v2, "version", json!({})).await.unwrap_err();
+    assert_eq!(err.reason, reason::INTERRUPTED, "{err:?}");
+    assert_eq!(r.ask(&v1, "version", json!({})).await.unwrap(), json!("v1"));
+}
+
+#[tokio::test]
+async fn detached_continuation_stays_busy_past_idle_timeout() {
+    let r = rig(Config {
+        idle: Duration::from_millis(80),
+        tick: Duration::from_millis(20),
+        ..Config::default()
+    });
+    let script = r#"
+local zeron = require("./zeron")("svc")
+zeron.serve("schedule", function()
+	zeron.sleep(0.15):after(function()
+		local t0 = os.clock()
+		while os.clock() - t0 < 0.14 do end
+		zeron.emit("continuation_done", { ok = true })
+	end)
+	return "scheduled"
+end)
+"#;
+    let plan = r.plan("1.0.0", script, &["service"]);
+    assert_eq!(r.ask(&plan, "schedule", json!({})).await.unwrap(), json!("scheduled"));
+    until("detached continuation finished", || {
+        lock(&r.hooks.emitted)
+            .iter()
+            .any(|(_, event, _)| event == "continuation_done")
+    })
+    .await;
+    until("idle stop after continuation", || !r.running()).await;
 }
