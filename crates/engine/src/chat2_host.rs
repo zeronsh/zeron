@@ -134,6 +134,16 @@ impl ChatDocSink for EngineChatSink {
                 .map_err(|e| e.to_string()),
         }
     }
+    fn park_undurable_updates(&self, updates: Vec<(String, Vec<u8>)>) {
+        if let Some(handle) = self.handle.upgrade() {
+            handle.park_undurable_updates(updates);
+        }
+    }
+    fn resume_after_rejection(&self) {
+        if let Some(handle) = self.handle.upgrade() {
+            handle.release_checkpoint_barrier(&self.store);
+        }
+    }
     fn persist_update(&self, batch_id: &str, bytes: &[u8]) -> Result<(), String> {
         self.store
             .enqueue_chat_update(&self.chat_id, batch_id, bytes)

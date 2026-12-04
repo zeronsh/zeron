@@ -70,6 +70,8 @@ pub trait ChatDocSink: Send + Sync + 'static {
     fn reject_update(&self, _batch_id: &str) -> Result<(), String> {
         Ok(())
     }
+    fn park_undurable_updates(&self, _updates: Vec<(String, Vec<u8>)>) {}
+    fn resume_after_rejection(&self) {}
 
     fn apply_row(&self, bytes: &[u8], cursor: u64) -> RowImportOutcome;
     fn apply_replay_row(&self, bytes: &[u8], cursor: u64) -> RowImportOutcome {
@@ -226,31 +228,109 @@ struct Shared {
     park_wait: Option<Duration>,
     checkpoint_deferred: bool,
     rejection_epoch: u64,
+    rejecting: usize,
+    replay_requested: bool,
 }
 
-fn ensure_durable(shared: &Mutex<Shared>, sink: &dyn ChatDocSink, push: &PendingPush) -> bool {
-    if push.durable {
-        return true;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EnqueueReplayResult {
+    Enqueued,
+    Deferred,
+    StaleEpoch,
+}
+
+enum DurablePush {
+    Ready,
+    Skip,
+    Failed,
+}
+
+struct RejectionScope<'a> {
+    shared: &'a Mutex<Shared>,
+    sink: &'a dyn ChatDocSink,
+    active: bool,
+}
+
+impl<'a> RejectionScope<'a> {
+    fn enter(shared: &'a Mutex<Shared>, sink: &'a dyn ChatDocSink) -> Self {
+        let mut sh = lock(shared);
+        sh.rejecting += 1;
+        sh.rejection_epoch = sh.rejection_epoch.wrapping_add(1);
+        drop(sh);
+        Self {
+            shared,
+            sink,
+            active: true,
+        }
     }
+
+    fn finish(mut self, check_frontier: bool) {
+        self.active = false;
+        let (replay, frontier) = {
+            let mut sh = lock(self.shared);
+            sh.rejecting = sh.rejecting.saturating_sub(1);
+            if sh.rejecting == 0 {
+                let replay = std::mem::take(&mut sh.replay_requested);
+                let frontier = (check_frontier && !sh.room_frontier.is_empty())
+                    .then(|| sh.room_frontier.clone());
+                (replay, frontier)
+            } else {
+                (false, None)
+            }
+        };
+        if let Some(frontier) = frontier {
+            self.sink.observe_checkpoint_frontier(&frontier);
+        }
+        if replay {
+            self.sink.resume_after_rejection();
+        }
+    }
+}
+
+impl Drop for RejectionScope<'_> {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        self.active = false;
+        let replay = {
+            let mut sh = lock(self.shared);
+            sh.rejecting = sh.rejecting.saturating_sub(1);
+            sh.rejecting == 0 && std::mem::take(&mut sh.replay_requested)
+        };
+        if replay {
+            self.sink.resume_after_rejection();
+        }
+    }
+}
+
+fn ensure_durable(
+    shared: &Mutex<Shared>,
+    sink: &dyn ChatDocSink,
+    push: &PendingPush,
+) -> DurablePush {
     let mut shared = lock(shared);
+    if shared.rejecting > 0 {
+        return DurablePush::Skip;
+    }
     let Some(pending) = shared
         .pending
         .iter_mut()
         .find(|p| p.batch_id == push.batch_id)
     else {
-        return true;
+        return DurablePush::Skip;
     };
     if pending.durable {
-        return true;
+        return DurablePush::Ready;
     }
     match sink.persist_update(&pending.batch_id, &pending.bytes) {
         Ok(()) => {
             pending.durable = true;
-            true
+            DurablePush::Ready
         }
         Err(err) => {
             tracing::error!(%err, "chat2: outbox retry failed");
-            false
+            DurablePush::Failed
         }
     }
 }
@@ -669,11 +749,13 @@ impl ChatClient {
                  updates are KB-scale — this is an upstream bug)"
             );
             self.flags.rejected.fetch_add(1, Relaxed);
+            let scope = RejectionScope::enter(&self.shared, self.sink.as_ref());
             let _ = self.sink.reject_update(&batch_id);
             {
                 let mut shared = lock(&self.shared);
                 shared.rejection_epoch = shared.rejection_epoch.wrapping_add(1);
             }
+            scope.finish(true);
             let _ = self.events.send(ChatEvent::PushRejected);
             return;
         }
@@ -694,20 +776,67 @@ impl ChatClient {
         lock(&self.shared).rejection_epoch
     }
 
+    pub fn flush_undurable(&self) -> bool {
+        let mut shared = lock(&self.shared);
+        if shared.rejecting > 0 {
+            shared.replay_requested = true;
+            return false;
+        }
+        for pending in &mut shared.pending {
+            if pending.durable {
+                continue;
+            }
+            match self.sink.persist_update(&pending.batch_id, &pending.bytes) {
+                Ok(()) => pending.durable = true,
+                Err(err) => {
+                    tracing::error!(%err, "chat2: outbox retry failed");
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
     pub fn enqueue_replay_prefix(
         &self,
         expected_epoch: u64,
         updates: Vec<(String, Vec<u8>)>,
-    ) -> bool {
+    ) -> EnqueueReplayResult {
+        self.enqueue_replay_with_undurable(expected_epoch, updates, Vec::new())
+    }
+
+    pub fn enqueue_live_undurable(
+        &self,
+        expected_epoch: u64,
+        batch_id: String,
+        bytes: Vec<u8>,
+    ) -> EnqueueReplayResult {
+        self.enqueue_replay_with_undurable(expected_epoch, Vec::new(), vec![(batch_id, bytes)])
+    }
+
+    pub fn enqueue_replay_with_undurable(
+        &self,
+        expected_epoch: u64,
+        durable_updates: Vec<(String, Vec<u8>)>,
+        undurable_updates: Vec<(String, Vec<u8>)>,
+    ) -> EnqueueReplayResult {
         let mut shared = lock(&self.shared);
+        if shared.rejecting > 0 {
+            shared.replay_requested = true;
+            return EnqueueReplayResult::Deferred;
+        }
         if shared.rejection_epoch != expected_epoch {
-            return false;
+            return EnqueueReplayResult::StaleEpoch;
+        }
+        if durable_updates.iter().any(|(_, b)| b.len() > MAX_PUSH_BYTES)
+            || undurable_updates
+                .iter()
+                .any(|(_, b)| b.len() > MAX_PUSH_BYTES)
+        {
+            return EnqueueReplayResult::StaleEpoch;
         }
         let mut added = false;
-        for (batch_id, bytes) in updates {
-            if bytes.len() > MAX_PUSH_BYTES {
-                return false;
-            }
+        for (batch_id, bytes) in durable_updates {
             if !shared.pending.iter().any(|p| p.batch_id == batch_id) {
                 shared.pending.push_back(PendingPush {
                     batch_id,
@@ -717,11 +846,21 @@ impl ChatClient {
                 added = true;
             }
         }
+        for (batch_id, bytes) in undurable_updates {
+            if !shared.pending.iter().any(|p| p.batch_id == batch_id) {
+                shared.pending.push_back(PendingPush {
+                    batch_id,
+                    bytes,
+                    durable: false,
+                });
+                added = true;
+            }
+        }
         drop(shared);
         if added {
             let _ = self.nudge.try_send(());
         }
-        true
+        EnqueueReplayResult::Enqueued
     }
 
     pub fn notify_checkpoint_needed(&self) {
@@ -1542,10 +1681,18 @@ impl Actor {
     }
 
     async fn push_head(&self, pipe: &mut BinPipe) -> bool {
-        let push = lock(&self.shared).pending.front().cloned();
+        let push = {
+            let shared = lock(&self.shared);
+            if shared.rejecting > 0 {
+                return true;
+            }
+            shared.pending.front().cloned()
+        };
         let Some(push) = push else { return true };
-        if !ensure_durable(&self.shared, self.sink.as_ref(), &push) {
-            return false;
+        match ensure_durable(&self.shared, self.sink.as_ref(), &push) {
+            DurablePush::Ready => {}
+            DurablePush::Skip => return true,
+            DurablePush::Failed => return false,
         }
         let frame = wire::encode(
             self.push_kind(),
@@ -1608,11 +1755,17 @@ impl Actor {
             let batches: Vec<PendingPush> = if hold_for_queue {
                 Vec::new()
             } else {
-                lock(&shared).pending.iter().cloned().collect()
+                let sh = lock(&shared);
+                if sh.rejecting > 0 {
+                    Vec::new()
+                } else {
+                    sh.pending.iter().cloned().collect()
+                }
             };
             for push in batches {
-                if !ensure_durable(&shared, sink.as_ref(), &push) {
-                    break;
+                match ensure_durable(&shared, sink.as_ref(), &push) {
+                    DurablePush::Ready => {}
+                    DurablePush::Skip | DurablePush::Failed => break,
                 }
                 match transport.push(push.batch_id, push.bytes).await {
                     Ok(ack) => {
@@ -1694,7 +1847,16 @@ impl Actor {
                 if let Ok(state) =
                     serde_json::from_value::<wire::StateHeader>(state_frame.header.clone())
                 {
-                    lock(&shared).server = Some(state);
+                    {
+                        let mut sh = lock(&shared);
+                        sh.server = Some(state);
+                        if !state_frame.payload.is_empty()
+                            && sh.room_frontier != state_frame.payload
+                        {
+                            sh.room_frontier = state_frame.payload.to_vec();
+                            sh.parked_checkpoint_tried = false;
+                        }
+                    }
                     if !state_frame.payload.is_empty() {
                         sink.observe_checkpoint_frontier(&state_frame.payload);
                     }
@@ -1716,6 +1878,9 @@ impl Actor {
                         sh.checkpoint_deferred = deferred;
                         if deferred {
                             sh.room_frontier = state_frame.payload.to_vec();
+                        }
+                        if relay_client && contained && state.checkpoint_size > 0 {
+                            sh.parked_checkpoint_tried = true;
                         }
                     }
                     let plan = plan_catch_up(cursor, &state, contained || deferred);
@@ -1865,7 +2030,7 @@ impl Actor {
         let batches: Vec<PendingPush> = {
             let shared = lock(&self.shared);
             in_flight.retain(|id| shared.pending.iter().any(|p| &p.batch_id == id));
-            if shared.quota_blocked {
+            if shared.quota_blocked || shared.rejecting > 0 {
                 return true;
             }
             shared
@@ -1876,8 +2041,10 @@ impl Actor {
                 .collect()
         };
         for push in batches {
-            if !ensure_durable(&self.shared, self.sink.as_ref(), &push) {
-                return false;
+            match ensure_durable(&self.shared, self.sink.as_ref(), &push) {
+                DurablePush::Ready => {}
+                DurablePush::Skip => break,
+                DurablePush::Failed => return false,
             }
             let frame = wire::encode(
                 self.push_kind(),
@@ -2014,31 +2181,45 @@ impl Actor {
                 let batch_id = frame.header["batchId"].as_str().unwrap_or("");
                 match code.as_str() {
                     "too_large" | "empty" | "bad_push" if !batch_id.is_empty() => {
+                        let scope = RejectionScope::enter(&self.shared, self.sink.as_ref());
                         if let Err(err) = self.sink.reject_update(batch_id) {
                             tracing::error!(%err, "chat2: cannot persist checkpoint obligation");
                             return false;
                         }
-                        let mut shared = lock(&self.shared);
-                        shared.rejection_epoch = shared.rejection_epoch.wrapping_add(1);
-                        let dropped = if let Some(pos) = shared
-                            .pending
-                            .iter()
-                            .position(|p| p.batch_id == batch_id)
-                        {
-                            shared.pending.remove(pos);
-                            let mut idx = pos;
-                            while idx < shared.pending.len() {
-                                if shared.pending[idx].durable {
-                                    shared.pending.remove(idx);
+                        let (dropped, parked_undurable) = {
+                            let mut shared = lock(&self.shared);
+                            shared.rejection_epoch = shared.rejection_epoch.wrapping_add(1);
+                            let result = if let Some(pos) = shared
+                                .pending
+                                .iter()
+                                .position(|p| p.batch_id == batch_id)
+                            {
+                                shared.pending.remove(pos);
+                                let mut parked = Vec::new();
+                                while pos < shared.pending.len() {
+                                    if let Some(item) = shared.pending.remove(pos)
+                                        && !item.durable
+                                    {
+                                        parked.push((item.batch_id, item.bytes));
+                                    }
+                                }
+                                (true, parked)
+                            } else {
+                                (false, Vec::new())
+                            };
+                            if shared.quota_blocked {
+                                if shared.pending.is_empty() {
+                                    shared.quota_blocked = false;
                                 } else {
-                                    idx += 1;
+                                    shared.retry_at = Some(tokio::time::Instant::now());
                                 }
                             }
-                            true
-                        } else {
-                            false
+                            result
                         };
-                        drop(shared);
+                        if !parked_undurable.is_empty() {
+                            self.sink.park_undurable_updates(parked_undurable);
+                        }
+                        scope.finish(true);
                         if dropped {
                             tracing::error!(
                                 code,

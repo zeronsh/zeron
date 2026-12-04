@@ -513,6 +513,14 @@ impl DocsStore {
         store_blocking(|| self.enqueue_chat_outbox_entries_blocking(doc_id, entries))
     }
 
+    #[cfg(feature = "mock-server")]
+    pub fn exec_sql_for_test(&self, sql: &str) -> Result<(), StoreError> {
+        store_blocking(|| {
+            self.conn().execute_batch(sql)?;
+            Ok(())
+        })
+    }
+
     pub(crate) fn retry_conn<T>(
         &self,
         mut op: impl FnMut(&mut Connection) -> rusqlite::Result<T>,
