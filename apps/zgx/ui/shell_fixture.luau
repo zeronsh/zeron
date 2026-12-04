@@ -98,21 +98,12 @@ end
 tapi.view = function(props: any): Node
 	return ui.column { grow = 1, label = "Terminal", ui.text { `terminal {props.label}`, literal = true } }
 end
-local panel_closed = ui.state("fixture_panel_closed", nil :: boolean?)
+local files_handled = ui.state("fixture_show_files_handled", nil :: boolean?)
 ui.command {
-	id = "fixture.close_active_tab",
-	title = "Close Active Tab",
+	id = "fixture.show_files",
+	title = "Show Files",
 	run = function()
-		panel_closed:set(require("@app/screens/panel").close_active_tab())
-	end,
-}
-local v2_commands = ui.state("fixture_v2_panel_commands", {} :: { [string]: boolean })
-ui.command {
-	id = "fixture.v2_panel_commands",
-	title = "Show Files and Toggle Terminal in Zeron v2",
-	run = function()
-		local panel = require("@app/templates/zeron-v2/screens/panel")
-		v2_commands:set({ files = panel.show_files(), terminal = panel.toggle_terminal() })
+		files_handled:set(require("@app/screens/panel").show_files())
 	end,
 }
 require("./settings_stub")

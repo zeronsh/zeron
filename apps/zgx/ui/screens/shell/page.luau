@@ -862,7 +862,7 @@ return function(props: Props): Node
 				then boundary.screen(boundary.named("shell.boundary.screen.panel"), "@app/screens/panel", function(panel): Node
 					return panel.Panel {
 						visible = function(): boolean
-							return shown:get() and not away()
+							return shown:get()
 						end,
 						project = route.project,
 						session = route.session,
