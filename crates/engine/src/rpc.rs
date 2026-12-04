@@ -52,6 +52,32 @@ struct ListModelsParams {
     force: bool,
 }
 
+fn is_context_changed_error(error: &zeron_harness::HarnessError) -> bool {
+    let text = error.to_string();
+    text.contains("context changed") || text.contains("credentials changed")
+}
+
+async fn list_models_retrying_context_change(
+    data_dir: &std::path::Path,
+    harness: std::sync::Arc<dyn zeron_harness::Harness>,
+    force: bool,
+    lease: Option<std::sync::Arc<tokio::sync::OwnedRwLockReadGuard<()>>>,
+) -> Result<Vec<zeron_proto::Model>, zeron_harness::HarnessError> {
+    let first = crate::model_catalogs::list_with_lease(
+        data_dir,
+        harness.clone(),
+        force,
+        lease.clone(),
+    )
+    .await;
+    match first {
+        Err(error) if is_context_changed_error(&error) => {
+            crate::model_catalogs::list_with_lease(data_dir, harness, force, lease).await
+        }
+        other => other,
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SetHarnessEnabledParams {
@@ -2353,12 +2379,21 @@ where
     install()
         .await
         .map_err(|error| RpcError::Failed(error.to_string()))?;
+    zeron_harness::shell_env::allow_explicit_retry();
     Ok(registry.descriptors())
 }
 
 fn include_registry(params: &serde_json::Value) -> bool {
     params
         .get("includeRegistry")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+}
+
+fn refresh_harnesses(params: &serde_json::Value) -> bool {
+    params
+        .get("refresh")
+        .or_else(|| params.get("force"))
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false)
 }
@@ -3327,7 +3362,16 @@ impl RpcService for EngineRpc {
             methods::LIST_CLOUD_BRANCHES => Box::pin(self.cloud_branches(params)).await,
             methods::ENGINE_READY => RpcReply::value(&serde_json::json!({ "ready": true })),
             methods::LIST_HARNESSES => {
-                RpcReply::value(&self.registry.descriptors_for(include_registry(&params)))
+                let include = include_registry(&params);
+                if refresh_harnesses(&params) {
+                    zeron_harness::shell_env::allow_explicit_retry();
+                }
+                let registry = self.registry.clone();
+                let descriptors =
+                    tokio::task::spawn_blocking(move || registry.descriptors_for(include))
+                        .await
+                        .map_err(|e| RpcError::Failed(e.to_string()))?;
+                RpcReply::value(&descriptors)
             }
             methods::INSTALL_HARNESS => {
                 let p: ListModelsParams = parse_params(params)?;
@@ -3400,20 +3444,31 @@ impl RpcService for EngineRpc {
             methods::SET_HARNESS_ENABLED => {
                 let include = include_registry(&params);
                 let p: SetHarnessEnabledParams = parse_params(params)?;
+                if p.enabled {
+                    zeron_harness::shell_env::allow_explicit_retry();
+                }
                 update_harness_enabled(&self.registry, p.harness, p.enabled).await?;
                 if let Some(coordinator) = &self.harness_updates {
                     coordinator.refresh_enabled();
                 }
-                RpcReply::value(&self.registry.descriptors_for(include))
+                let registry = self.registry.clone();
+                let descriptors =
+                    tokio::task::spawn_blocking(move || registry.descriptors_for(include))
+                        .await
+                        .map_err(|e| RpcError::Failed(e.to_string()))?;
+                RpcReply::value(&descriptors)
             }
             methods::LIST_MODELS => {
                 let p: ListModelsParams = parse_params(params)?;
+                if p.force {
+                    zeron_harness::shell_env::allow_explicit_retry();
+                }
                 let lease = std::sync::Arc::new(self.registry.execution_lease(p.harness).await);
                 let harness = self
                     .registry
                     .resolve(p.harness)
                     .map_err(|e| RpcError::Failed(e.to_string()))?;
-                let models = crate::model_catalogs::list_with_lease(
+                let models = list_models_retrying_context_change(
                     self.repos.data_dir(),
                     harness,
                     p.force,
@@ -6571,6 +6626,92 @@ mod tests {
         let forced: ListModelsParams =
             serde_json::from_value(serde_json::json!({"harness":"codex","force":true})).unwrap();
         assert!(forced.force);
+    }
+
+    #[tokio::test]
+    async fn list_models_retries_once_when_context_changes_mid_probe() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        struct FlippingHarness {
+            context_id: AtomicUsize,
+            calls: AtomicUsize,
+        }
+        #[async_trait::async_trait]
+        impl zeron_harness::Harness for FlippingHarness {
+            fn id(&self) -> HarnessId {
+                HarnessId::ClaudeCode
+            }
+            fn display_name(&self) -> &str {
+                "Claude Code"
+            }
+            fn supports_steering(&self) -> bool {
+                false
+            }
+            fn steering_mode(&self) -> zeron_proto::SteeringMode {
+                zeron_proto::SteeringMode::TurnBoundary
+            }
+            fn reasoning_levels(&self) -> &[zeron_proto::ReasoningLevel] {
+                &[]
+            }
+            fn model_context(
+                &self,
+            ) -> Result<Option<zeron_harness::ModelContext>, zeron_harness::HarnessError> {
+                Ok(Some(zeron_harness::ModelContext {
+                    hash: format!("ctx-{}", self.context_id.load(SeqCst)),
+                    sample_fingerprint: None,
+                    binary_path: "claude".into(),
+                    binary_version: Some("2.1.322".into()),
+                    cacheable: true,
+                }))
+            }
+            async fn models(&self) -> Result<Vec<zeron_proto::Model>, zeron_harness::HarnessError> {
+                Ok(vec![])
+            }
+            async fn model_catalog(
+                &self,
+                _force: bool,
+            ) -> Result<zeron_harness::ModelCatalog, zeron_harness::HarnessError> {
+                let attempt = self.calls.fetch_add(1, SeqCst);
+                if attempt == 0 {
+                    self.context_id.store(2, SeqCst);
+                }
+                Ok(zeron_harness::ModelCatalog {
+                    models: vec![zeron_proto::Model {
+                        default: true,
+                        id: format!("claude-attempt-{attempt}"),
+                        label: "Claude".into(),
+                        provider: None,
+                        description: None,
+                        reasoning_levels: vec![],
+                        options: vec![],
+                    }],
+                    source: "live",
+                })
+            }
+            async fn run(
+                &self,
+                _: zeron_proto::RunRequest,
+                _: zeron_harness::RunControls,
+            ) -> Result<
+                futures::stream::BoxStream<
+                    'static,
+                    Result<zeron_proto::AgentEvent, zeron_harness::HarnessError>,
+                >,
+                zeron_harness::HarnessError,
+            > {
+                unreachable!()
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let harness = std::sync::Arc::new(FlippingHarness {
+            context_id: AtomicUsize::new(1),
+            calls: AtomicUsize::new(0),
+        });
+        let models = list_models_retrying_context_change(dir.path(), harness.clone(), true, None)
+            .await
+            .unwrap();
+        assert_eq!(harness.calls.load(SeqCst), 2);
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].id, "claude-attempt-1");
     }
 
     #[test]
