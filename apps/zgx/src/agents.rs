@@ -59,6 +59,7 @@ struct Agents {
     update_status: RefCell<HashMap<String, Update>>,
     target: RefCell<Option<String>>,
     device_accounts: RefCell<BTreeMap<String, DeviceAccounts>>,
+    switch_locks: RefCell<HashMap<String, std::sync::Arc<tokio::sync::Semaphore>>>,
     device_shared: RefCell<Vec<Shared>>,
     installing: RefCell<Vec<String>>,
     logins: RefCell<HashMap<String, Login>>,
@@ -531,6 +532,7 @@ impl Agents {
             update_status: RefCell::default(),
             target: RefCell::default(),
             device_accounts: RefCell::default(),
+            switch_locks: RefCell::default(),
             device_shared: RefCell::default(),
             installing: RefCell::default(),
             logins: RefCell::default(),
@@ -1133,7 +1135,95 @@ impl Agents {
         removed
     }
 
+    fn prune_switch_lock(&self, key: &str) {
+        let mut locks = self.switch_locks.borrow_mut();
+        if locks
+            .get(key)
+            .is_some_and(|lock| std::sync::Arc::strong_count(lock) == 1)
+        {
+            locks.remove(key);
+        }
+    }
+
+    async fn lock_device_switch(self: &Rc<Self>, key: &str) -> SwitchLockGuard {
+        let lock = self
+            .switch_locks
+            .borrow_mut()
+            .entry(key.to_owned())
+            .or_insert_with(|| std::sync::Arc::new(tokio::sync::Semaphore::new(1)))
+            .clone();
+        let mut guard = SwitchLockGuard {
+            agents: self.clone(),
+            key: key.to_owned(),
+            permit: None,
+            lock: Some(lock.clone()),
+        };
+        let permit = lock
+            .acquire_owned()
+            .await
+            .expect("device switch semaphore is never closed");
+        guard.permit = Some(permit);
+        guard
+    }
+
+    fn reapply_pending_switch(
+        &self,
+        key: &str,
+        switch_id: Option<u64>,
+        id: &str,
+        account: &str,
+    ) -> Option<u64> {
+        let mut devices = self.device_accounts.borrow_mut();
+        let device = devices.get_mut(key)?;
+        device.next_load = device.next_load.wrapping_add(1);
+        device.applied_load = device.next_load;
+        let version = device.rows_version;
+        if let Some(existing_id) = switch_id
+            && let Some(entry) = device
+                .pending_switches
+                .iter_mut()
+                .find(|p| p.id == existing_id)
+        {
+            entry.base_version = version;
+            return Some(existing_id);
+        }
+        let next_id = switch_id.unwrap_or_else(|| {
+            device.switch_seq = device.switch_seq.wrapping_add(1);
+            device.switch_seq
+        });
+        device.pending_switches.push(PendingSwitch {
+            id: next_id,
+            harness: id.to_owned(),
+            account: account.to_owned(),
+            base_version: version,
+        });
+        Some(next_id)
+    }
+
     async fn switch_on(self: Rc<Self>, key: String, id: String, account: String) -> Result<Value, &'static str> {
+        self.switch_on_with(key, id, account, |params| async move {
+            engine::get()
+                .call("ActivateAgentAccount", params)
+                .await
+                .map_err(|error| {
+                    eprintln!("zeron-zgx: agents: ActivateAgentAccount failed: {error}");
+                    fail(&error)
+                })
+        })
+        .await
+    }
+
+    async fn switch_on_with<F, Fut>(
+        self: Rc<Self>,
+        key: String,
+        id: String,
+        account: String,
+        call: F,
+    ) -> Result<Value, &'static str>
+    where
+        F: FnOnce(Json) -> Fut,
+        Fut: std::future::Future<Output = Result<Json, &'static str>>,
+    {
         let switch_id = self.begin_optimistic_switch(&key, &id, &account);
         let mut guard = PendingSwitchGuard {
             agents: self.clone(),
@@ -1141,9 +1231,12 @@ impl Agents {
             switch_id,
         };
         self.publish_devices();
+        let _lock = self.lock_device_switch(&key).await;
+        guard.switch_id = self.reapply_pending_switch(&key, guard.switch_id, &id, &account);
+        self.publish_devices();
         let target = (!key.is_empty()).then_some(key.as_str());
         let params = addressed_to(target, json!({ "harness": id, "accountId": account }));
-        match engine::get().call("ActivateAgentAccount", params).await {
+        match call(params).await {
             Ok(snapshot) => {
                 if snapshot["accounts"].as_array().is_some() {
                     guard.clear();
@@ -1159,9 +1252,8 @@ impl Agents {
                 Ok(Value::Nil)
             }
             Err(error) => {
-                eprintln!("zeron-zgx: agents: ActivateAgentAccount failed: {error}");
                 drop(guard);
-                Err(fail(&error))
+                Err(error)
             }
         }
     }
@@ -1479,13 +1571,19 @@ impl Agents {
         }
     }
 
-    async fn account_call(&self, method: &'static str, id: String, account: String) -> Result<Value, String> {
-        match engine::get()
-            .call(method, self.addressed(json!({ "harness": id, "accountId": account })))
-            .await
-        {
+    async fn account_call(self: Rc<Self>, method: &'static str, id: String, account: String) -> Result<Value, String> {
+        let key = self.target.borrow().clone().unwrap_or_default();
+        let _lock = self.lock_device_switch(&key).await;
+        let target = (!key.is_empty()).then_some(key.as_str());
+        let params = addressed_to(target, json!({ "harness": id, "accountId": account }));
+        match engine::get().call(method, params).await {
             Ok(snapshot) => {
-                self.take_accounts(&snapshot);
+                self.invalidate_device_loads(&key);
+                if self.target.borrow().as_deref().unwrap_or_default() == key {
+                    self.take_accounts(&snapshot);
+                } else {
+                    self.keep_device(key, &snapshot);
+                }
                 Ok(Value::Nil)
             }
             Err(error) => {
@@ -1774,6 +1872,21 @@ impl Drop for PendingSwitchGuard {
         if let Some(id) = self.switch_id.take() {
             self.agents.rollback_optimistic_switch(&self.key, Some(id));
         }
+    }
+}
+
+struct SwitchLockGuard {
+    agents: Rc<Agents>,
+    key: String,
+    permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    lock: Option<std::sync::Arc<tokio::sync::Semaphore>>,
+}
+
+impl Drop for SwitchLockGuard {
+    fn drop(&mut self) {
+        self.permit.take();
+        self.lock.take();
+        self.agents.prune_switch_lock(&self.key);
     }
 }
 
@@ -2431,6 +2544,144 @@ mod tests {
             vec![json!({ "id": "claude-code" })],
         ));
         assert_eq!(agents.harnesses.borrow()[0]["id"], "claude-code");
+    }
+
+    #[test]
+    fn same_device_switches_serialize_replies_and_prune_lock() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&rt, async {
+            let agents = Rc::new(Agents::new());
+            let snapshot_for = |active: &str| {
+                json!({
+                    "accounts": [
+                        { "harness": "claude-code", "id": "acct-1", "active": active == "acct-1" },
+                        { "harness": "claude-code", "id": "acct-2", "active": active == "acct-2" },
+                        { "harness": "claude-code", "id": "acct-3", "active": active == "acct-3" }
+                    ]
+                })
+            };
+            let active_id = |agents: &Agents| {
+                let devices = agents.device_accounts.borrow();
+                Agents::displayed_device_accounts(&devices["mac"])
+                    .into_iter()
+                    .find(|a| a["active"].as_bool() == Some(true))
+                    .and_then(|a| a["id"].as_str().map(str::to_owned))
+            };
+            let seed = agents.start_device_load("mac");
+            assert!(agents.keep_device_if_current("mac".into(), seed, &snapshot_for("acct-1")));
+
+            let log = Rc::new(RefCell::new(Vec::<String>::new()));
+            let (b_started_tx, b_started_rx) = tokio::sync::oneshot::channel();
+            let (release_b_tx, release_b_rx) = tokio::sync::oneshot::channel();
+            let b_task = tokio::task::spawn_local({
+                let agents = agents.clone();
+                let log = log.clone();
+                let snap = snapshot_for("acct-2");
+                async move {
+                    agents
+                        .switch_on_with("mac".into(), "claude-code".into(), "acct-2".into(), |_| async move {
+                            log.borrow_mut().push("start:acct-2".into());
+                            let _ = b_started_tx.send(());
+                            let _ = release_b_rx.await;
+                            log.borrow_mut().push("end:acct-2".into());
+                            Ok(snap)
+                        })
+                        .await
+                }
+            });
+            b_started_rx.await.unwrap();
+            assert_eq!(active_id(&agents).as_deref(), Some("acct-2"));
+
+            let c_task = tokio::task::spawn_local({
+                let agents = agents.clone();
+                let log = log.clone();
+                let snap = snapshot_for("acct-3");
+                async move {
+                    agents
+                        .switch_on_with("mac".into(), "claude-code".into(), "acct-3".into(), |_| async move {
+                            log.borrow_mut().push("start:acct-3".into());
+                            log.borrow_mut().push("end:acct-3".into());
+                            Ok(snap)
+                        })
+                        .await
+                }
+            });
+            tokio::task::yield_now().await;
+            assert_eq!(
+                *log.borrow(),
+                vec!["start:acct-2".to_owned()],
+                "second switch on the same device must wait until the first finishes"
+            );
+            assert_eq!(active_id(&agents).as_deref(), Some("acct-3"));
+
+            release_b_tx.send(()).unwrap();
+            b_task.await.unwrap().unwrap();
+            c_task.await.unwrap().unwrap();
+            assert_eq!(
+                *log.borrow(),
+                vec![
+                    "start:acct-2".to_owned(),
+                    "end:acct-2".to_owned(),
+                    "start:acct-3".to_owned(),
+                    "end:acct-3".to_owned(),
+                ]
+            );
+            assert_eq!(
+                active_id(&agents).as_deref(),
+                Some("acct-3"),
+                "serialized same-device switches must end on the newer account"
+            );
+            assert_eq!(
+                agents.device_accounts.borrow()["mac"].accounts[2]["active"],
+                true
+            );
+            assert!(
+                agents.switch_locks.borrow().is_empty(),
+                "device switch locks must be pruned when idle"
+            );
+
+            let (b2_started_tx, b2_started_rx) = tokio::sync::oneshot::channel();
+            let (release_b2_tx, release_b2_rx) = tokio::sync::oneshot::channel();
+            let ok_first = tokio::task::spawn_local({
+                let agents = agents.clone();
+                let snap = snapshot_for("acct-2");
+                async move {
+                    agents
+                        .switch_on_with("mac".into(), "claude-code".into(), "acct-2".into(), |_| async move {
+                            let _ = b2_started_tx.send(());
+                            let _ = release_b2_rx.await;
+                            Ok(snap)
+                        })
+                        .await
+                }
+            });
+            b2_started_rx.await.unwrap();
+            let err_second = tokio::task::spawn_local({
+                let agents = agents.clone();
+                async move {
+                    agents
+                        .switch_on_with("mac".into(), "claude-code".into(), "acct-1".into(), |_| async move {
+                            Err("failed")
+                        })
+                        .await
+                }
+            });
+            tokio::task::yield_now().await;
+            assert_eq!(active_id(&agents).as_deref(), Some("acct-1"));
+            release_b2_tx.send(()).unwrap();
+            ok_first.await.unwrap().unwrap();
+            assert!(err_second.await.unwrap().is_err());
+            assert_eq!(
+                active_id(&agents).as_deref(),
+                Some("acct-2"),
+                "when the first serialized switch succeeds and the second fails, the first switch remains active"
+            );
+            assert!(agents.switch_locks.borrow().is_empty());
+        });
     }
 }
 

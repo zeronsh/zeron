@@ -622,7 +622,7 @@ fn jwt_identity(token: &str) -> Option<(Option<String>, Option<String>, Option<S
     )
     .map(str::to_owned);
     let email = non_empty_str(obj, &["emailAddress", "email"]).map(str::to_owned);
-    if account.is_none() && org.is_none() && email.is_none() {
+    if account.is_none() && email.is_none() {
         return None;
     }
     Some((account, org, email))
@@ -730,17 +730,15 @@ fn hash_claude_auth(
             .map(str::to_owned);
             let embedded_email =
                 non_empty_str(oauth, &["emailAddress", "email"]).map(str::to_owned);
-            let identity = if embedded_account.is_some()
-                || embedded_org.is_some()
-                || embedded_email.is_some()
-            {
+            let identity = if embedded_account.is_some() || embedded_email.is_some() {
                 Some((embedded_account, embedded_org, embedded_email))
-            } else if let Some(jwt) = non_empty_str(oauth, &["accessToken"]).and_then(jwt_identity)
+            } else if let Some((jwt_account, jwt_org, jwt_email)) =
+                non_empty_str(oauth, &["accessToken"]).and_then(jwt_identity)
             {
-                Some(jwt)
+                Some((jwt_account, jwt_org.or(embedded_org), jwt_email))
             } else {
                 lookup_verified_claude_binding(oauth)
-                    .map(|b| (Some(b.account), b.org, None))
+                    .map(|b| (Some(b.account), b.org.or(embedded_org), None))
             };
             let Some((account, org, email)) = identity else {
                 hash.update([3]);
@@ -936,6 +934,57 @@ mod tests {
             hash_for(KeychainRead::Absent).expect("verified opaque binding hashes");
         assert!(opaque_cacheable);
         assert_ne!(opaque_h1, logged_out);
+
+        use base64::Engine;
+        let org_only_jwt = format!(
+            "{}.{}.sig",
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(r#"{"alg":"none"}"#),
+            base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .encode(r#"{"organizationUuid":"shared-org-1"}"#),
+        );
+        let org_only_a = serde_json::json!({
+            "claudeAiOauth": {
+                "accessToken": org_only_jwt,
+                "refreshToken": "mc-org-only-rt-a",
+                "expiresAt": 1000,
+                "scopes": ["user:inference"],
+                "subscriptionType": "max",
+                "organizationUuid": "shared-org-1"
+            }
+        });
+        let org_only_b = serde_json::json!({
+            "claudeAiOauth": {
+                "accessToken": org_only_jwt,
+                "refreshToken": "mc-org-only-rt-b",
+                "expiresAt": 1000,
+                "scopes": ["user:inference"],
+                "subscriptionType": "max",
+                "organizationUuid": "shared-org-1"
+            }
+        });
+        std::fs::write(&creds_path, org_only_a.to_string()).unwrap();
+        let (org_a_hash, org_a_cacheable) =
+            hash_for(KeychainRead::Absent).expect("org-only A hashes uncacheably");
+        assert!(
+            !org_a_cacheable,
+            "organizationUuid alone without an account-specific identifier must not be cacheable"
+        );
+        std::fs::write(&creds_path, org_only_b.to_string()).unwrap();
+        let (org_b_hash, org_b_cacheable) =
+            hash_for(KeychainRead::Absent).expect("org-only B hashes uncacheably");
+        assert!(!org_b_cacheable);
+        assert_ne!(
+            org_a_hash, org_b_hash,
+            "two accounts in the same organization without account-specific identifiers must not share a cache key"
+        );
+        remember_verified_claude_binding(&org_only_b, "acct-in-shared-org-b", None);
+        let (org_b_bound_hash, org_b_bound_cacheable) =
+            hash_for(KeychainRead::Absent).expect("org-only with verified binding hashes");
+        assert!(
+            org_b_bound_cacheable,
+            "org-only credential must fall through to verified token binding to become cacheable"
+        );
+        assert_ne!(org_b_bound_hash, org_b_hash);
 
         let rotated_access_only = serde_json::json!({
             "claudeAiOauth": {

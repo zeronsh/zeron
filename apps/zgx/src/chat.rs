@@ -65,6 +65,8 @@ struct Chats {
     remote_generations: RefCell<HashMap<String, u64>>,
     remote_preserved_inconclusive: RefCell<std::collections::HashSet<String>>,
     remote_inconclusive_pending: Cell<bool>,
+    remote_harness_revisions: RefCell<HashMap<String, u64>>,
+    remote_probe_seq: Cell<u64>,
     remote_turn: Cell<u64>,
     remote_settled: Cell<u64>,
     let_go: RefCell<Vec<LetGo>>,
@@ -2117,6 +2119,7 @@ impl Chats {
                 self.remote_turn.set(self.remote_turn.get() + 1);
                 self.remote_preserved_inconclusive.borrow_mut().clear();
                 self.remote_inconclusive_pending.set(false);
+                self.remote_harness_revisions.borrow_mut().clear();
                 self.publish_catalog();
             }
             return;
@@ -2126,6 +2129,7 @@ impl Chats {
         }
         self.remote_preserved_inconclusive.borrow_mut().clear();
         self.remote_inconclusive_pending.set(false);
+        self.remote_harness_revisions.borrow_mut().clear();
         let known = self.known_remotes.borrow().get(known_key(device)).cloned().map(|mut known| {
             known.device = device.to_owned();
             known
@@ -2181,6 +2185,58 @@ impl Chats {
 
     fn on_remote_generation(&self, device: &str, turn: u64, generation: u64) -> bool {
         self.on_remote(device, turn) && self.remote_generation(device) == generation
+    }
+
+    fn retain_remote_harnesses(&self, keep: &std::collections::HashSet<&str>) {
+        self.remote_harness_revisions
+            .borrow_mut()
+            .retain(|id, _| keep.contains(id.as_str()));
+    }
+
+    fn advance_remote_harness_revision(&self, id: &str) -> u64 {
+        let rev = self.remote_probe_seq.get().wrapping_add(1).max(1);
+        self.remote_probe_seq.set(rev);
+        self.remote_harness_revisions
+            .borrow_mut()
+            .insert(id.to_owned(), rev);
+        rev
+    }
+
+    fn remote_probe_current(
+        &self,
+        device: &str,
+        turn: u64,
+        generation: u64,
+        id: &str,
+        rev: u64,
+    ) -> bool {
+        self.on_remote_generation(device, turn, generation)
+            && self.remote_harness_revisions.borrow().get(id) == Some(&rev)
+            && self
+                .remote
+                .borrow()
+                .as_ref()
+                .is_some_and(|r| r.harnesses.iter().any(|h| h["id"].as_str() == Some(id)))
+    }
+
+    fn apply_remote_probe_models(
+        &self,
+        device: &str,
+        turn: u64,
+        generation: u64,
+        id: &str,
+        rev: u64,
+        models: Vec<Json>,
+    ) -> bool {
+        if !self.remote_probe_current(device, turn, generation, id, rev) {
+            return false;
+        }
+        let mut remote = self.remote.borrow_mut();
+        let Some(r) = remote.as_mut() else {
+            return false;
+        };
+        r.models.insert(id.to_owned(), models);
+        true
     }
 
     fn record_known_remote(&self, device: &str, generation: u64, whole: bool) {
@@ -2250,6 +2306,7 @@ impl Chats {
             .iter()
             .filter_map(|h| h["id"].as_str())
             .collect();
+        self.retain_remote_harnesses(&keep_ids);
         if let Some(r) = self.remote.borrow_mut().as_mut() {
             crate::agents::remember_icons(&harnesses);
             r.models.retain(|id, _| keep_ids.contains(id.as_str()));
@@ -2273,18 +2330,31 @@ impl Chats {
             self.record_known_remote(&device, generation, true);
             return;
         }
-        let left = Rc::new(Cell::new(ids.len()));
+        let probes: Vec<(String, u64)> = ids
+            .into_iter()
+            .map(|id| {
+                let rev = self.advance_remote_harness_revision(&id);
+                (id, rev)
+            })
+            .collect();
+        let left = Rc::new(Cell::new(probes.len()));
         let whole = Rc::new(Cell::new(true));
-        for id in ids {
+        for (id, rev) in probes {
             let (me, left, whole, device) = (self.clone(), left.clone(), whole.clone(), device.clone());
             engine::get().spawn(async move {
                 let mut tries = 0;
+                let mut superseded = false;
                 let list = loop {
+                    if !me.remote_probe_current(&device, turn, generation, &id, rev) {
+                        superseded = true;
+                        break None;
+                    }
                     let list = engine::get()
                         .call("ListModels", json!({ "harness": id, "targetDeviceId": device }))
                         .await;
-                    if !me.on_remote_generation(&device, turn, generation) {
-                        return;
+                    if !me.remote_probe_current(&device, turn, generation, &id, rev) {
+                        superseded = true;
+                        break None;
                     }
                     match list {
                         Ok(list) => break Some(list),
@@ -2295,9 +2365,6 @@ impl Chats {
                             }
                             zgx::timer::sleep(RETRY_AFTER[tries]).await;
                             tries += 1;
-                            if !me.on_remote_generation(&device, turn, generation) {
-                                return;
-                            }
                         }
                     }
                 };
@@ -2306,21 +2373,27 @@ impl Chats {
                 }
                 left.set(left.get() - 1);
                 let all = left.get() == 0;
-                {
-                    let mut remote = me.remote.borrow_mut();
-                    let Some(r) = remote.as_mut() else { return };
+                let mut updated = false;
+                if !superseded {
                     match list {
                         Some(list) => {
-                            r.models.insert(id, list.as_array().cloned().unwrap_or_default());
+                            let rows = list.as_array().cloned().unwrap_or_default();
+                            updated = me.apply_remote_probe_models(&device, turn, generation, &id, rev, rows);
                         }
                         None => whole.set(false),
                     }
-                    r.ready = all || me.settled(turn);
+                }
+                {
+                    let mut remote = me.remote.borrow_mut();
+                    let Some(r) = remote.as_mut() else { return };
+                    r.ready = r.ready || all || me.settled(turn);
                 }
                 if all {
                     me.record_known_remote(&device, generation, whole.get());
                 }
-                me.publish_catalog();
+                if updated || all {
+                    me.publish_catalog();
+                }
             });
         }
     }
@@ -2411,6 +2484,7 @@ impl Chats {
             .iter()
             .filter_map(|h| h["id"].as_str())
             .collect();
+        self.retain_remote_harnesses(&keep_ids);
         if let Some(r) = self.remote.borrow_mut().as_mut() {
             crate::agents::remember_icons(&harnesses);
             r.models.retain(|id, _| keep_ids.contains(id.as_str()));
@@ -2435,19 +2509,32 @@ impl Chats {
             self.publish_catalog();
             return;
         }
-        let left = Rc::new(Cell::new(added_ids.len()));
+        let probes: Vec<(String, u64)> = added_ids
+            .into_iter()
+            .map(|id| {
+                let rev = self.advance_remote_harness_revision(&id);
+                (id, rev)
+            })
+            .collect();
+        let left = Rc::new(Cell::new(probes.len()));
         let whole = Rc::new(Cell::new(true));
-        for id in added_ids {
+        for (id, rev) in probes {
             let (me, left, whole, device) =
                 (self.clone(), left.clone(), whole.clone(), device.clone());
             engine::get().spawn(async move {
                 let mut tries = 0;
+                let mut superseded = false;
                 let list = loop {
+                    if !me.remote_probe_current(&device, turn, generation, &id, rev) {
+                        superseded = true;
+                        break None;
+                    }
                     let list = engine::get()
                         .call("ListModels", json!({ "harness": id, "targetDeviceId": device }))
                         .await;
-                    if !me.on_remote_generation(&device, turn, generation) {
-                        return;
+                    if !me.remote_probe_current(&device, turn, generation, &id, rev) {
+                        superseded = true;
+                        break None;
                     }
                     match list {
                         Ok(list) => break Some(list),
@@ -2460,9 +2547,6 @@ impl Chats {
                             }
                             zgx::timer::sleep(RETRY_AFTER[tries]).await;
                             tries += 1;
-                            if !me.on_remote_generation(&device, turn, generation) {
-                                return;
-                            }
                         }
                     }
                 };
@@ -2471,27 +2555,31 @@ impl Chats {
                 }
                 left.set(left.get() - 1);
                 let all = left.get() == 0;
-                {
-                    let mut remote = me.remote.borrow_mut();
-                    let Some(r) = remote.as_mut() else { return };
+                let mut updated = false;
+                if !superseded {
                     match list {
                         Some(list) => {
-                            r.models.insert(id, list.as_array().cloned().unwrap_or_default());
+                            let rows = list.as_array().cloned().unwrap_or_default();
+                            updated = me.apply_remote_probe_models(&device, turn, generation, &id, rev, rows);
                         }
                         None => whole.set(false),
                     }
-                    if all {
-                        let all_present = r
-                            .harnesses
-                            .iter()
-                            .all(|h| h["id"].as_str().is_some_and(|id| r.models.contains_key(id)));
-                        r.ready = r.ready || all_present || me.settled(turn);
-                    }
+                }
+                if all {
+                    let mut remote = me.remote.borrow_mut();
+                    let Some(r) = remote.as_mut() else { return };
+                    let all_present = r
+                        .harnesses
+                        .iter()
+                        .all(|h| h["id"].as_str().is_some_and(|id| r.models.contains_key(id)));
+                    r.ready = r.ready || all_present || me.settled(turn);
                 }
                 if all {
                     me.record_known_remote(&device, generation, whole.get());
                 }
-                me.publish_catalog();
+                if updated || all {
+                    me.publish_catalog();
+                }
             });
         }
     }
@@ -8410,6 +8498,66 @@ mod tests {
             chats.known_remotes.borrow()["laptop"].ready,
             "resolved remote catalog is promoted to ready in known_remotes"
         );
+
+        chats.remote.borrow_mut().as_mut().unwrap().harnesses = vec![
+            json!({ "id": "codex", "name": "Codex", "installed": true, "enabled": true }),
+            json!({ "id": "claude-code", "name": "Claude Code", "installed": true, "enabled": true }),
+        ];
+        let old_claude_rev = chats.advance_remote_harness_revision("claude-code");
+        let keep_codex: std::collections::HashSet<&str> = ["codex"].into_iter().collect();
+        {
+            let mut remote = chats.remote.borrow_mut();
+            let r = remote.as_mut().unwrap();
+            r.harnesses.retain(|h| h["id"].as_str() == Some("codex"));
+            r.models.retain(|id, _| keep_codex.contains(id.as_str()));
+        }
+        chats.retain_remote_harnesses(&keep_codex);
+        assert!(
+            !chats.apply_remote_probe_models(
+                "laptop",
+                4,
+                laptop_gen,
+                "claude-code",
+                old_claude_rev,
+                vec![json!({ "id": "stale-claude" })],
+            ),
+            "late model reply must not restore a harness removed by a retry scan"
+        );
+        assert!(!chats.remote.borrow().as_ref().unwrap().models.contains_key("claude-code"));
+
+        chats
+            .remote
+            .borrow_mut()
+            .as_mut()
+            .unwrap()
+            .harnesses
+            .push(json!({ "id": "claude-code", "name": "Claude Code", "installed": true, "enabled": true }));
+        let new_claude_rev = chats.advance_remote_harness_revision("claude-code");
+        assert_ne!(old_claude_rev, new_claude_rev);
+        assert!(chats.apply_remote_probe_models(
+            "laptop",
+            4,
+            laptop_gen,
+            "claude-code",
+            new_claude_rev,
+            vec![json!({ "id": "fresh-claude" })],
+        ));
+        assert!(
+            !chats.apply_remote_probe_models(
+                "laptop",
+                4,
+                laptop_gen,
+                "claude-code",
+                old_claude_rev,
+                vec![json!({ "id": "stale-claude" })],
+            ),
+            "late reply from an earlier probe must not overwrite a rediscovered harness's newer models"
+        );
+        assert_eq!(
+            chats.remote.borrow().as_ref().unwrap().models["claude-code"][0]["id"],
+            "fresh-claude"
+        );
+
         assert!(chats.on_remote_generation("laptop", 4, laptop_gen));
         chats.remote_turn.set(5);
         assert!(!chats.on_remote_generation("laptop", 4, laptop_gen));
