@@ -7,6 +7,7 @@ import {
   RUNNER_EPOCH_HEADER,
   type Env
 } from "./env";
+import { fetchDurableObject } from "./forward";
 import type { RunnerDrop } from "./runner-revocation";
 
 export function chatRoute(
@@ -53,6 +54,18 @@ export function chatRoute(
   headers.set(AUTH_USER_HEADER, userId);
   headers.delete(AUTH_ORG_HEADER);
   if (orgId) headers.set(AUTH_ORG_HEADER, orgId);
-  const room = env.CHAT_ROOMS.get(env.CHAT_ROOMS.idFromName(`chat2/${chat}`));
-  return room.fetch(new Request(url, { method: request.method, body: request.body, headers }));
+  const target = url.toString();
+  const isRead =
+    (request.method === "GET" || request.method === "HEAD") &&
+    request.headers.get("upgrade")?.toLowerCase() !== "websocket";
+  return fetchDurableObject(
+    env.CHAT_ROOMS,
+    `chat2/${chat}`,
+    request,
+    () =>
+      isRead
+        ? new Request(target, { method: request.method, headers })
+        : new Request(target, { method: request.method, body: request.body, headers }),
+    route === "rows" ? { safeToRetry: false } : undefined
+  );
 }
