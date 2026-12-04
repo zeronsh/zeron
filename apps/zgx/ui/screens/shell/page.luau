@@ -508,7 +508,9 @@ return function(props: Props): Node
 				absolute = true,
 				left = 0,
 				right = 0,
-				top = TITLE_H - INSET,
+				-- (The pane already starts under the title bar: its heads keep
+				-- their own top padding, no band above them.)
+				top = 0,
 				bottom = 0,
 				ui.presence(function(): string
 					local name = route.current:get().name
