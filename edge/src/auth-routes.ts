@@ -421,12 +421,22 @@ const putImage = async (
 const deleteImage = async (env: Env, userId: string, key: string): Promise<Response> => {
   if (!PHOTO_KEY.test(key)) return notFound();
   const object = await env.BLOBS.head(photoObject(key));
-  if (!object || object.customMetadata?.owner !== userId || object.customMetadata?.kind !== "image") return notFound();
-  await env.BLOBS.delete(photoObject(key));
-  if (env.USER_DIRECTORY) {
-    await callUserDirectory(env, (d) => d.dropImage(userId, key), { safeToRetry: false });
+  if (object) {
+    if (object.customMetadata?.owner !== userId || object.customMetadata?.kind !== "image") return notFound();
+    await env.BLOBS.delete(photoObject(key));
+    if (env.USER_DIRECTORY) {
+      await callUserDirectory(env, (d) => d.dropImage(userId, key), { safeToRetry: false });
+    }
+    return json({ ok: true });
   }
-  return json({ ok: true });
+  if (env.USER_DIRECTORY) {
+    // If a prior delete removed the R2 blob and disconnected before `dropImage`
+    // applied, let the authenticated owner reconcile their active reservation
+    // for the same key so repeated deletes finish quota cleanup cleanly.
+    const dropped = await callUserDirectory(env, (d) => d.dropImage(userId, key), { safeToRetry: false });
+    if (dropped) return json({ ok: true });
+  }
+  return notFound();
 };
 
 const setPhoto = async (env: Env, url: URL, apiKey: string, userId: string, key: string | null): Promise<Response> => {

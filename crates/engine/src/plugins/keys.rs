@@ -451,12 +451,14 @@ pub async fn ensure_registered(
         step_up,
         None,
         || super::record_key_revocation_epoch(data_dir).map(|_| ()),
+        || {},
     )
     .await
     .map_err(RegisterAttemptError::into_string)
 }
 
-pub(super) async fn ensure_registered_checked<F>(
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn ensure_registered_checked<F, S>(
     data_dir: &Path,
     directory: &dyn KeyDirectory,
     device_id: &str,
@@ -464,9 +466,11 @@ pub(super) async fn ensure_registered_checked<F>(
     step_up: Option<&str>,
     rotate_lock: Option<&std::sync::Mutex<()>>,
     mut record_revocation: F,
+    mut after_revocation_unlocked: S,
 ) -> Result<bool, RegisterAttemptError>
 where
     F: FnMut() -> Result<(), String> + Send,
+    S: FnMut() + Send,
 {
     let mut key =
         super::signing::load_or_create_key(data_dir).map_err(RegisterAttemptError::Other)?;
@@ -499,14 +503,22 @@ where
                 }
                 // Serialize epoch advance + key rotation against any in-flight
                 // `auto_resign` signer (never holding the mutex across `.await`).
-                let _rotate_guard =
-                    rotate_lock.map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
-                if error == RegisterError::Revoked {
-                    record_revocation()
-                        .map_err(RegisterAttemptError::RevocationRecordFailed)?;
+                let mut revoked_now = false;
+                {
+                    let _rotate_guard =
+                        rotate_lock.map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
+                    if error == RegisterError::Revoked {
+                        record_revocation()
+                            .map_err(RegisterAttemptError::RevocationRecordFailed)?;
+                        revoked_now = true;
+                    }
+                    key =
+                        super::signing::rotate_key(data_dir).map_err(RegisterAttemptError::Other)?;
+                    rotated = true;
                 }
-                key = super::signing::rotate_key(data_dir).map_err(RegisterAttemptError::Other)?;
-                rotated = true;
+                if revoked_now {
+                    after_revocation_unlocked();
+                }
             }
             Err(err) => return Err(RegisterAttemptError::Other(format!("{err:?}"))),
         }

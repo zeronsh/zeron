@@ -8518,3 +8518,206 @@ async fn plugins_registration_revocation_advances_live_epoch_before_replacement_
         "signing key must have rotated after RegisterError::Revoked"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn plugins_registration_revocation_immediately_withdraws_already_published_grants_before_retry_completes() {
+    struct BlockingReplacementDir {
+        calls: std::sync::atomic::AtomicUsize,
+        attempt2_entered: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+        attempt2_release: std::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl super::keys::KeyDirectory for BlockingReplacementDir {
+        async fn lookup(&self, _key: &str) -> Result<super::keys::Lookup, String> {
+            Ok(super::keys::Lookup::Unknown)
+        }
+
+        async fn register(
+            &self,
+            _key: &str,
+            _device_id: &str,
+            _proof: &str,
+            _step_up: Option<&str>,
+        ) -> Result<(), super::keys::RegisterError> {
+            let n = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if n == 0 {
+                Err(super::keys::RegisterError::Revoked)
+            } else {
+                if let Some(tx) = self.attempt2_entered.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                let rx = self.attempt2_release.lock().unwrap().take();
+                if let Some(rx) = rx {
+                    let _ = rx.await;
+                }
+                Ok(())
+            }
+        }
+
+        async fn revoke(&self, _key: &str) -> Result<(), String> {
+            Ok(())
+        }
+
+        async fn keys_since(&self, _since: i64) -> Result<(Vec<super::keys::KeyRow>, i64), String> {
+            Ok((Vec::new(), 0))
+        }
+    }
+
+    let f = fixture();
+    let plugins_dir = f.data.join("plugins");
+    write_plugin(
+        &plugins_dir,
+        "my-power",
+        serde_json::json!({
+            "name": "My Power",
+            "permissions": ["messages.send", "devices", "tools"],
+            "tools": [{ "name": "ping", "description": "Ping" }]
+        }),
+        None,
+    );
+    let old_key = super::signing::load_or_create_key(&f.data).unwrap();
+    let _ = super::sign_folder(&plugins_dir.join("my-power"), &old_key).unwrap();
+    let _ = call(&f.plugins, methods::LIST_PLUGINS, serde_json::json!({}))
+        .await
+        .unwrap();
+    let (entry0, _, _) = f.plugins.entry_with_context("my-power").unwrap();
+    let decision = entry0.facts().record(true);
+    {
+        let mut state = f.plugins.inner.state.lock().unwrap();
+        state.own.insert("my-power".into());
+        state.decisions.insert("my-power".into(), decision);
+        state.save(&plugins_dir).unwrap();
+    }
+    // Publish the live epoch-0 `Status::On` grant BEFORE registration runs.
+    f.plugins.rescan().await;
+    let live_before = f.plugins.entry("my-power").unwrap();
+    assert_eq!(live_before.item.status, super::status::Status::On);
+    assert!(live_before.allows("messages.send"));
+    assert!(live_before.allows("devices"));
+    assert!(live_before.item.snapshot.is_some());
+
+    // Subscribe to WatchPlugins (`list_tx`) starting from the already-published `On` frame.
+    let mut rx = f.plugins.inner.list_tx.subscribe();
+    let _ = rx.borrow_and_update();
+
+    let (attempt2_entered_tx, attempt2_entered_rx) = tokio::sync::oneshot::channel();
+    let (attempt2_release_tx, attempt2_release_rx) = tokio::sync::oneshot::channel();
+    let dir = std::sync::Arc::new(BlockingReplacementDir {
+        calls: std::sync::atomic::AtomicUsize::new(0),
+        attempt2_entered: std::sync::Mutex::new(Some(attempt2_entered_tx)),
+        attempt2_release: std::sync::Mutex::new(Some(attempt2_release_rx)),
+    });
+    let reg_plugins = f.plugins.clone();
+    let reg_dir = dir.clone();
+    let reg_task = tokio::spawn(async move {
+        reg_plugins
+            .register_key_through(reg_dir.as_ref(), "acct-1")
+            .await;
+    });
+
+    // Wait until replacement registration is pending — with NO concurrent rescan running!
+    attempt2_entered_rx
+        .await
+        .expect("replacement registration entered attempt 2");
+
+    // Watchers MUST have already received an immediate withdrawal frame!
+    tokio::time::timeout(std::time::Duration::from_secs(2), rx.changed())
+        .await
+        .expect("watch stream must publish immediate withdrawal before replacement register returns")
+        .unwrap();
+    let frame = rx.borrow_and_update().clone();
+    let row = frame["plugins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == "my-power")
+        .unwrap();
+    assert_eq!(
+        row["status"], "pending",
+        "already-published outside-sandbox plugin must be immediately withdrawn: {row}"
+    );
+    assert!(
+        row.get("snapshot").is_none() || row["snapshot"].is_null(),
+        "withdrawn plugin must drop its snapshot immediately: {row}"
+    );
+
+    // Permission readers and tools MUST also immediately deny the revoked grants
+    // while replacement registration is still pending.
+    let live_during = f.plugins.entry("my-power").unwrap();
+    assert_eq!(live_during.item.status, super::status::Status::Pending);
+    assert!(!live_during.allows("messages.send"));
+    assert!(!live_during.allows("devices"));
+    assert!(live_during.item.snapshot.is_none());
+    assert!(
+        f.plugins.tools_value()["tools"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "tools from revoked outside-sandbox plugin must be withdrawn before retry completes"
+    );
+
+    // Defense-in-depth: even if an old-epoch snapshot entry were still present
+    // in `snapshot` with `Status::On`, permission readers must reject it when
+    // `snap.revocation_epoch < live_epoch`.
+    {
+        let mut snap = f.plugins.inner.snapshot.lock().unwrap();
+        snap.revocation_epoch = 0;
+        if let Some(e) = snap.entries.iter_mut().find(|e| e.item.id == "my-power") {
+            e.item.status = super::status::Status::On;
+            e.item.allowed = vec!["messages.send".into(), "devices".into(), "tools".into()];
+            e.item.snapshot = Some("/stale".into());
+        }
+    }
+    let read_stale = f.plugins.entry("my-power").unwrap();
+    assert_eq!(read_stale.item.status, super::status::Status::Pending);
+    assert!(!read_stale.allows("messages.send"));
+    assert!(!read_stale.allows("devices"));
+    assert!(read_stale.item.snapshot.is_none());
+    assert!(f.plugins.tools_value()["tools"].as_array().unwrap().is_empty());
+
+    attempt2_release_tx.send(()).unwrap();
+    reg_task.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn plugins_shutdown_prevents_in_flight_install_watch_from_leaking_subscription() {
+    let f = fixture();
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+    let done_tx = std::sync::Mutex::new(Some(done_tx));
+
+    *f.plugins
+        .inner
+        .install_watch_before_store_hook
+        .lock()
+        .unwrap() = Some(Box::new(move || {
+        let _ = entered_tx.send(());
+        let _ = release_rx.recv();
+        if let Some(tx) = done_tx.lock().unwrap().take() {
+            let _ = tx.send(());
+        }
+    }));
+
+    f.plugins.start();
+    tokio::time::timeout(std::time::Duration::from_secs(5), entered_rx)
+        .await
+        .expect("blocking install_watch reached pre-store hook")
+        .unwrap();
+
+    // Shutdown runs while the blocking `install_watch` job is still in flight.
+    f.plugins.shutdown();
+    release_tx.send(()).unwrap();
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), done_rx).await;
+    // Allow `install_watch` to finish its post-hook lifecycle check & drop.
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+    let lc = f.plugins.inner.watch_lifecycle.lock().unwrap();
+    assert!(!lc.active, "watch_lifecycle must stay inactive after shutdown");
+    assert!(
+        lc.user.is_none(),
+        "in-flight install_watch finishing after shutdown must NOT store a leaked subscription"
+    );
+    assert!(lc.builtin.is_none());
+}

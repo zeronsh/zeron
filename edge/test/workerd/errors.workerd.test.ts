@@ -1232,4 +1232,134 @@ describe("error telemetry D1 + FTS5 + admin.zeron.sh", () => {
     expect(registryBeatWarn?.eventCount).toBe(1);
     expect(list.total).toBe(18);
   });
+
+  it("reconciles stranded image quota on repeated DELETE after R2 deletion disconnects before dropImage", async () => {
+    const makeCtx = () => {
+      const pending: Promise<unknown>[] = [];
+      const ctx = {
+        waitUntil: (p: Promise<unknown>) => {
+          pending.push(p);
+        },
+        passThroughOnException: () => {}
+      } as unknown as ExecutionContext;
+      return { ctx, flush: () => Promise.all(pending) };
+    };
+    const png = Uint8Array.from(
+      atob("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="),
+      (c) => c.charCodeAt(0)
+    );
+    const devEnv = { ...env, AUTH_MODE: "dev" } as unknown as Env;
+    const user1Auth = { authorization: "Bearer user_1@org_1" };
+    const user2Auth = { authorization: "Bearer user_2@org_1" };
+
+    // Upload image as user_1 -> reserves quota in real UserDirectory and stores blob in R2.
+    const { ctx: putCtx, flush: flushPut } = makeCtx();
+    const putRes = await worker.fetch(
+      new Request("https://edge.zeron.sh/auth/me/images", {
+        method: "PUT",
+        headers: { ...user1Auth, "content-type": "image/png" },
+        body: png
+      }),
+      devEnv,
+      putCtx
+    );
+    await flushPut();
+    expect(putRes.status).toBe(200);
+    const { key } = (await putRes.json()) as { key: string };
+
+    // Upload a second image owned by user_2 to verify cross-user deletes stay rejected.
+    const { ctx: put2Ctx, flush: flushPut2 } = makeCtx();
+    const put2Res = await worker.fetch(
+      new Request("https://edge.zeron.sh/auth/me/images", {
+        method: "PUT",
+        headers: { ...user2Auth, "content-type": "image/png" },
+        body: png
+      }),
+      devEnv,
+      put2Ctx
+    );
+    await flushPut2();
+    expect(put2Res.status).toBe(200);
+    const { key: user2Key } = (await put2Res.json()) as { key: string };
+
+    // First DELETE by user_1 removes the R2 blob, then UserDirectory disconnects before dropImage runs.
+    const { ctx: failDelCtx, flush: flushFailDel } = makeCtx();
+    const disconnectedEnv = {
+      ...devEnv,
+      USER_DIRECTORY: {
+        idFromName: (n: string) => n,
+        get: () => ({
+          dropImage: async () => {
+            throw new Error("Network connection lost.");
+          }
+        })
+      }
+    } as unknown as Env;
+    const failDelRes = await worker.fetch(
+      new Request(`https://edge.zeron.sh/auth/me/images/${key}`, {
+        method: "DELETE",
+        headers: user1Auth
+      }),
+      disconnectedEnv,
+      failDelCtx
+    );
+    await flushFailDel();
+    expect(failDelRes.status).toBe(503);
+    // Confirm the R2 blob is now gone while the quota reservation is still held in UserDirectory.
+    expect(await env.BLOBS.head(`avatars/${key}`)).toBeNull();
+
+    // Another user cannot reconcile user_1's stranded reservation (returns 404).
+    const { ctx: otherCtx, flush: flushOther } = makeCtx();
+    const otherDelRes = await worker.fetch(
+      new Request(`https://edge.zeron.sh/auth/me/images/${key}`, {
+        method: "DELETE",
+        headers: user2Auth
+      }),
+      devEnv,
+      otherCtx
+    );
+    await flushOther();
+    expect(otherDelRes.status).toBe(404);
+
+    // Repeating DELETE as the authenticated owner reconciles the stranded quota reservation -> 200.
+    const { ctx: retryDelCtx, flush: flushRetryDel } = makeCtx();
+    const retryDelRes = await worker.fetch(
+      new Request(`https://edge.zeron.sh/auth/me/images/${key}`, {
+        method: "DELETE",
+        headers: user1Auth
+      }),
+      devEnv,
+      retryDelCtx
+    );
+    await flushRetryDel();
+    expect(retryDelRes.status).toBe(200);
+    expect(await retryDelRes.json()).toEqual({ ok: true });
+
+    // A third DELETE after quota cleanup completed returns 404.
+    const { ctx: thirdDelCtx, flush: flushThirdDel } = makeCtx();
+    const thirdDelRes = await worker.fetch(
+      new Request(`https://edge.zeron.sh/auth/me/images/${key}`, {
+        method: "DELETE",
+        headers: user1Auth
+      }),
+      devEnv,
+      thirdDelCtx
+    );
+    await flushThirdDel();
+    expect(thirdDelRes.status).toBe(404);
+
+    // Deleting an existing blob owned by another user still returns 404 and leaves the blob intact.
+    const { ctx: foreignCtx, flush: flushForeign } = makeCtx();
+    const foreignDelRes = await worker.fetch(
+      new Request(`https://edge.zeron.sh/auth/me/images/${user2Key}`, {
+        method: "DELETE",
+        headers: user1Auth
+      }),
+      devEnv,
+      foreignCtx
+    );
+    await flushForeign();
+    expect(foreignDelRes.status).toBe(404);
+    expect(await env.BLOBS.head(`avatars/${user2Key}`)).not.toBeNull();
+  });
 });

@@ -834,6 +834,14 @@ struct RetryState {
     epoch: u64,
 }
 
+#[derive(Default)]
+struct WatchLifecycle {
+    generation: u64,
+    active: bool,
+    user: Option<crate::fs_watch::FsWatch>,
+    builtin: Option<crate::fs_watch::FsWatch>,
+}
+
 fn transient_retry_delay(attempt: u32) -> Duration {
     #[cfg(test)]
     {
@@ -885,6 +893,10 @@ struct Inner {
     /// after reading the epoch file and before taking `self.inner.snapshot`.
     #[cfg(test)]
     sync_epoch_before_snapshot_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Test-only one-shot hook invoked in `install_watch` after subscribing to
+    /// `FsWatchHub` and right before checking `watch_lifecycle` to store it.
+    #[cfg(test)]
+    install_watch_before_store_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     account: Mutex<Option<AccountFn>>,
     links: Mutex<Option<Arc<zeron_rpc::LinkCache>>>,
     /// Serializes signing-key rotation/deletion against `auto_resign` manifest
@@ -983,7 +995,10 @@ struct Inner {
     themes: Arc<Slot>,
     kick: Mutex<Option<mpsc::UnboundedSender<Kick>>>,
     tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
-    watch: Mutex<Option<crate::fs_watch::FsWatch>>,
+    /// Guards both user and built-in filesystem watch subscriptions against
+    /// racing with `shutdown()`: a blocking `install_watch`/`watch_builtin`
+    /// job finishing after `shutdown()` drops its subscription immediately.
+    watch_lifecycle: Mutex<WatchLifecycle>,
     root: Mutex<Option<PathBuf>>,
     /// Recognized packaged desktop installation location for this engine binary,
     /// retained even if the package was already damaged at startup.
@@ -995,9 +1010,6 @@ struct Inner {
     /// under one lock and updated under `scan_lock` so root and policy never
     /// tear across concurrent registrations and scans.
     builtin_root: Mutex<Option<BuiltinRoot>>,
-    /// Zeron's own plugins' folder, watched as yours are: an edit to one
-    /// (developing Zeron) loads as it's saved, not at the next rescan.
-    builtin_watch: Mutex<Option<crate::fs_watch::FsWatch>>,
     services: Services,
     agents: agents::Agents,
     watchers: Mutex<HashMap<String, HashMap<String, Instant>>>,
@@ -1223,6 +1235,52 @@ pub(super) fn record_key_revocation_epoch(data_dir: &Path) -> Result<u64, String
         .ok_or_else(|| "revocation epoch overflow".to_string())?;
     root.write_private_in_root(REVOCATION_EPOCH_FILE, format!("{next}\n").as_bytes())?;
     Ok(next)
+}
+
+/// Strip outside-sandbox grants from a published owned plugin entry so desktop
+/// watchers and engine permission readers withdraw host-escaping capabilities
+/// immediately at a signing-key revocation boundary.
+fn strip_own_outside_sandbox_from_entry(entry: &mut Entry) -> bool {
+    if entry.item.builtin || !(entry.item.own || entry.item.author == Author::You) {
+        return false;
+    }
+    let asks_outside = entry
+        .item
+        .permissions
+        .iter()
+        .any(|p| capability::OUTSIDE_SANDBOX.contains(&p.as_str()));
+    let allows_outside = entry
+        .item
+        .allowed
+        .iter()
+        .any(|p| capability::OUTSIDE_SANDBOX.contains(&p.as_str()));
+    if !asks_outside && !allows_outside {
+        return false;
+    }
+    let mut changed = false;
+    if allows_outside {
+        entry
+            .item
+            .allowed
+            .retain(|p| !capability::OUTSIDE_SANDBOX.contains(&p.as_str()));
+        changed = true;
+    }
+    for perm in &entry.item.permissions {
+        if capability::OUTSIDE_SANDBOX.contains(&perm.as_str())
+            && !entry.item.ask.iter().any(|a| a == perm)
+        {
+            entry.item.ask.push(perm.clone());
+            changed = true;
+        }
+    }
+    if entry.item.status == Status::On {
+        entry.item.status = Status::Pending;
+        changed = true;
+    }
+    if entry.item.snapshot.take().is_some() {
+        changed = true;
+    }
+    changed
 }
 
 /// Strip outside-sandbox permissions from every owned plugin's saved decision
@@ -1588,6 +1646,8 @@ impl Plugins {
                 publish_before_snapshot_lock_hook: Mutex::new(None),
                 #[cfg(test)]
                 sync_epoch_before_snapshot_hook: Mutex::new(None),
+                #[cfg(test)]
+                install_watch_before_store_hook: Mutex::new(None),
                 account: Mutex::new(None),
                 links: Mutex::new(None),
                 resign_io: Mutex::new(()),
@@ -1634,12 +1694,11 @@ impl Plugins {
                 themes: Arc::new(Slot::default()),
                 kick: Mutex::new(None),
                 tasks: Mutex::new(Vec::new()),
-                watch: Mutex::new(None),
+                watch_lifecycle: Mutex::new(WatchLifecycle::default()),
                 root: Mutex::new(None),
                 bundled_install,
                 bundled_package: bundled_package.clone(),
                 builtin_root: Mutex::new(bundled_package),
-                builtin_watch: Mutex::new(None),
                 services: Services::new(&storage, config),
                 agents: agents::Agents::default(),
                 watchers: Mutex::new(HashMap::new()),
@@ -1792,6 +1851,12 @@ impl Plugins {
                 }
             }
         }
+        let start_gen = {
+            let mut lc = lock(&self.inner.watch_lifecycle);
+            lc.generation = lc.generation.wrapping_add(1);
+            lc.active = true;
+            lc.generation
+        };
         let (tx, rx) = mpsc::unbounded_channel();
         *lock(&self.inner.kick) = Some(tx.clone());
         let worker = runtime.spawn(Self::worker(Arc::downgrade(&self.inner), rx));
@@ -1802,7 +1867,7 @@ impl Plugins {
                 let _ = tokio::task::spawn_blocking(move || sweep_removed(&plugins_dir)).await;
             }
             let watcher = this.clone();
-            let _ = tokio::task::spawn_blocking(move || watcher.install_watch(tx)).await;
+            let _ = tokio::task::spawn_blocking(move || watcher.install_watch(tx, start_gen)).await;
             this.register_key().await;
             this.rescan().await;
             if !lock(&this.inner.deferred_resign).is_empty() {
@@ -1855,7 +1920,13 @@ impl Plugins {
         self.spawn_update_checks();
     }
 
-    fn install_watch(&self, tx: mpsc::UnboundedSender<Kick>) {
+    fn install_watch(&self, tx: mpsc::UnboundedSender<Kick>, start_gen: u64) {
+        {
+            let lc = lock(&self.inner.watch_lifecycle);
+            if !lc.active || lc.generation != start_gen {
+                return;
+            }
+        }
         let root = std::fs::canonicalize(&self.inner.plugins_dir)
             .unwrap_or_else(|_| self.inner.plugins_dir.clone());
         *lock(&self.inner.root) = Some(root);
@@ -1874,23 +1945,55 @@ impl Plugins {
                 let _ = tx.send(kick);
             },
         );
-        *lock(&self.inner.watch) = Some(watch);
+        #[cfg(test)]
+        if let Some(hook) = lock(&self.inner.install_watch_before_store_hook).take() {
+            hook();
+        }
+        let discarded = {
+            let mut lc = lock(&self.inner.watch_lifecycle);
+            if lc.active && lc.generation == start_gen {
+                lc.user.replace(watch)
+            } else {
+                Some(watch)
+            }
+        };
+        drop(discarded);
     }
 
     fn watch_builtin(&self, dir: &Path) {
         let Some(tx) = lock(&self.inner.kick).clone() else { return };
+        let start_gen = {
+            let lc = lock(&self.inner.watch_lifecycle);
+            if !lc.active {
+                return;
+            }
+            lc.generation
+        };
         let watch = crate::fs_watch::FsWatchHub::global().watch(dir, notify::RecursiveMode::Recursive, move |event: &notify::Event| {
             if is_change(event) {
                 let _ = tx.send(Kick::Rescan);
             }
         });
-        *lock(&self.inner.builtin_watch) = Some(watch);
+        let discarded = {
+            let mut lc = lock(&self.inner.watch_lifecycle);
+            if lc.active && lc.generation == start_gen {
+                lc.builtin.replace(watch)
+            } else {
+                Some(watch)
+            }
+        };
+        drop(discarded);
     }
 
     pub fn shutdown(&self) {
         lock(&self.inner.transient_retry).pending = false;
-        lock(&self.inner.watch).take();
-        lock(&self.inner.builtin_watch).take();
+        let (prev_user, prev_builtin) = {
+            let mut lc = lock(&self.inner.watch_lifecycle);
+            lc.active = false;
+            lc.generation = lc.generation.wrapping_add(1);
+            (lc.user.take(), lc.builtin.take())
+        };
+        drop((prev_user, prev_builtin));
         lock(&self.inner.kick).take();
         for task in lock(&self.inner.tasks).drain(..) {
             task.abort();
@@ -2264,6 +2367,10 @@ impl Plugins {
                 revoked_during_reg = true;
                 Ok(())
             },
+            || {
+                self.publish_tools();
+                self.sync_services();
+            },
         )
         .await;
         // Always refresh the device revocation generation from disk (including
@@ -2309,6 +2416,8 @@ impl Plugins {
                     %error,
                     "plugins: couldn't durably record key revocation during registration; holding old key until retry"
                 );
+                self.publish_tools();
+                self.sync_services();
                 let this = self.clone();
                 let _ = tokio::task::spawn_blocking(move || {
                     this.strip_in_memory_outside_sandbox();
@@ -2393,19 +2502,50 @@ impl Plugins {
         true
     }
 
-    /// Durably advance `<data_dir>/plugin-revocation-epoch` and publish the new
+    fn snapshot_grants_stale(&self, snap: &ScanSnapshot) -> bool {
+        snap.revocation_epoch < self.inner.revocation_epoch.load(Ordering::SeqCst)
+            || self.inner.revocation_epoch_unreadable.load(Ordering::SeqCst)
+            || self.inner.revocation_write_pending.load(Ordering::SeqCst)
+    }
+
+    fn effective_entry_for_snapshot(&self, snap: &ScanSnapshot, entry: &Entry) -> Entry {
+        let mut out = entry.clone();
+        if self.snapshot_grants_stale(snap) {
+            strip_own_outside_sandbox_from_entry(&mut out);
+        }
+        out
+    }
+
+    fn invalidate_published_own_outside_sandbox_locked(&self, snap: &mut ScanSnapshot) -> bool {
+        let mut changed = false;
+        for entry in &mut snap.entries {
+            if strip_own_outside_sandbox_from_entry(entry) {
+                changed = true;
+            }
+        }
+        if changed {
+            snap.revision += 1;
+            self.publish_list_locked(snap);
+        }
+        changed
+    }
+
+    /// Durably advance `<data_dir>/plugin-revocation-epoch`, publish the new
     /// live revocation generation (or set the fail-closed pending flag on write
-    /// failure) under `snapshot` while serialized by `revocation_epoch_io`.
-    /// Callers serializing against `auto_resign` and key rotation/deletion must
-    /// already hold `self.inner.resign_io` (`resign_io -> revocation_epoch_io -> snapshot`).
+    /// failure), and immediately strip + publish withdrawal of any already-live
+    /// owned outside-sandbox grants under `snapshot` while serialized by
+    /// `revocation_epoch_io`. Callers serializing against `auto_resign` and key
+    /// rotation/deletion must already hold `self.inner.resign_io`
+    /// (`resign_io -> revocation_epoch_io -> snapshot`).
     fn record_key_revocation_epoch_live(&self) -> Result<u64, String> {
         let _epoch_io = lock(&self.inner.revocation_epoch_io);
         match record_key_revocation_epoch(&self.inner.data_dir) {
             Ok(epoch) => {
-                // Synchronize the in-memory epoch advance with `snapshot`
-                // publication so an in-flight scan built under an earlier
-                // epoch can never publish stale grants after revocation.
-                let _snap = lock(&self.inner.snapshot);
+                // Synchronize the in-memory epoch advance and immediate
+                // withdrawal of already-published grants with `snapshot`
+                // publication so neither in-flight scans nor existing desktop
+                // watchers retain revoked outside-sandbox grants.
+                let mut snap = lock(&self.inner.snapshot);
                 self.inner
                     .revocation_epoch
                     .fetch_max(epoch, Ordering::SeqCst);
@@ -2415,13 +2555,15 @@ impl Plugins {
                 self.inner
                     .revocation_write_pending
                     .store(false, Ordering::SeqCst);
+                self.invalidate_published_own_outside_sandbox_locked(&mut snap);
                 Ok(epoch)
             }
             Err(error) => {
-                let _snap = lock(&self.inner.snapshot);
+                let mut snap = lock(&self.inner.snapshot);
                 self.inner
                     .revocation_write_pending
                     .store(true, Ordering::SeqCst);
+                self.invalidate_published_own_outside_sandbox_locked(&mut snap);
                 Err(error)
             }
         }
@@ -2449,6 +2591,8 @@ impl Plugins {
             }
             record_res
         };
+        self.publish_tools();
+        self.sync_services();
         if let Err(error) = epoch_record_result {
             tracing::warn!(
                 %error,
@@ -3286,7 +3430,7 @@ impl Plugins {
         }
         match read_result {
             Ok(disk_epoch) => {
-                let _snap = lock(&self.inner.snapshot);
+                let mut snap = lock(&self.inner.snapshot);
                 self.inner
                     .revocation_epoch_unreadable
                     .store(false, Ordering::SeqCst);
@@ -3298,6 +3442,7 @@ impl Plugins {
                     self.inner
                         .revocation_write_pending
                         .store(false, Ordering::SeqCst);
+                    self.invalidate_published_own_outside_sandbox_locked(&mut snap);
                     true
                 } else {
                     false
@@ -3308,10 +3453,11 @@ impl Plugins {
                     error = %err,
                     "plugins: couldn't read signing-key revocation generation; failing closed"
                 );
-                let _snap = lock(&self.inner.snapshot);
+                let mut snap = lock(&self.inner.snapshot);
                 self.inner
                     .revocation_epoch_unreadable
                     .store(true, Ordering::SeqCst);
+                self.invalidate_published_own_outside_sandbox_locked(&mut snap);
                 false
             }
         }
@@ -4254,7 +4400,18 @@ impl Plugins {
     }
 
     fn list_value_from(&self, snap: &ScanSnapshot) -> serde_json::Value {
-        let items: Vec<&scan::PluginItem> = snap.entries.iter().map(|e| &e.item).collect();
+        let stale = self.snapshot_grants_stale(snap);
+        let items: Vec<scan::PluginItem> = snap
+            .entries
+            .iter()
+            .map(|e| {
+                if stale {
+                    self.effective_entry_for_snapshot(snap, e).item
+                } else {
+                    e.item.clone()
+                }
+            })
+            .collect();
         let (user_ready, builtin_ready) = snap.roots_ready;
         serde_json::json!({
             "instance": self.inner.instance_id,
@@ -4298,15 +4455,18 @@ impl Plugins {
         let tools: Vec<serde_json::Value> = snap
             .entries
             .iter()
+            .map(|e| self.effective_entry_for_snapshot(&snap, e))
             .filter(|e| e.allows("tools"))
             .flat_map(|e| {
-                let open = window || service_plan(e).is_some();
-                e.item.tools.iter().map(move |tool| {
+                let open = window || service_plan(&e).is_some();
+                let id = e.item.id.clone();
+                let name = e.item.name.clone();
+                e.item.tools.into_iter().map(move |tool| {
                     serde_json::json!({
-                        "plugin": e.item.id,
-                        "plugin_name": e.item.name,
+                        "plugin": id,
+                        "plugin_name": name,
                         "tool": tool.name,
-                        "mcp_name": mcp_name(&e.item.id, &tool.name),
+                        "mcp_name": mcp_name(&id, &tool.name),
                         "description": tool.description,
                         "input": tool.input,
                         "open": open,
@@ -4486,12 +4646,12 @@ impl Plugins {
 
     fn entry_with_context(&self, id: &str) -> Option<(Entry, Option<snapshot::RootPin>, u64)> {
         let snap = lock(&self.inner.snapshot);
-        let entry = snap
+        let raw = snap
             .entries
             .iter()
             .find(|e| e.item.id == id && e.item.builtin)
-            .or_else(|| snap.entries.iter().find(|e| e.item.id == id))
-            .cloned()?;
+            .or_else(|| snap.entries.iter().find(|e| e.item.id == id))?;
+        let entry = self.effective_entry_for_snapshot(&snap, raw);
         Some((entry, snap.user_root_pin.clone(), snap.revocation_epoch))
     }
 
@@ -4934,9 +5094,10 @@ impl Plugins {
     }
 
     pub fn native_mcp_servers(&self) -> Vec<zeron_proto::McpServer> {
-        lock(&self.inner.snapshot)
-            .entries
+        let snap = lock(&self.inner.snapshot);
+        snap.entries
             .iter()
+            .map(|e| self.effective_entry_for_snapshot(&snap, e))
             .filter(|e| e.allows("native"))
             .filter_map(|e| {
                 let mcp = e.mcp()?;
@@ -5928,17 +6089,20 @@ impl Plugins {
             (None, Some(plugin), Some(tool)) => mcp_name(plugin, tool),
             _ => return Err(failed("Say which tool to call")),
         };
-        let found = lock(&self.inner.snapshot)
-            .entries
-            .iter()
-            .filter(|e| e.allows("tools"))
-            .find_map(|e| {
-                e.item
-                    .tools
-                    .iter()
-                    .find(|t| mcp_name(&e.item.id, &t.name) == wanted)
-                    .map(|t| (e.item.id.clone(), e.item.name.clone(), t.name.clone()))
-            });
+        let found = {
+            let snap = lock(&self.inner.snapshot);
+            snap.entries
+                .iter()
+                .map(|e| self.effective_entry_for_snapshot(&snap, e))
+                .filter(|e| e.allows("tools"))
+                .find_map(|e| {
+                    e.item
+                        .tools
+                        .iter()
+                        .find(|t| mcp_name(&e.item.id, &t.name) == wanted)
+                        .map(|t| (e.item.id.clone(), e.item.name.clone(), t.name.clone()))
+                })
+        };
         let Some((plugin, plugin_name, tool)) = found else {
             return Err(failed(format!("There's no tool {wanted}")));
         };
@@ -6438,13 +6602,17 @@ impl Plugins {
     fn sync_services(&self) {
         let (plans, on): (Vec<Plan>, HashSet<String>) = {
             let snap = lock(&self.inner.snapshot);
-            let on = snap
+            let effective: Vec<Entry> = snap
                 .entries
+                .iter()
+                .map(|e| self.effective_entry_for_snapshot(&snap, e))
+                .collect();
+            let on = effective
                 .iter()
                 .filter(|e| e.item.status == Status::On)
                 .map(|e| e.item.id.clone())
                 .collect();
-            (snap.entries.iter().filter_map(service_plan).collect(), on)
+            (effective.iter().filter_map(service_plan).collect(), on)
         };
         self.inner.agents.retain(&on);
         for id in &on {

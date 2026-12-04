@@ -1485,8 +1485,7 @@ impl Bridge {
         // If an engine reconnect or unready root deferred a missing-entry rescan
         // and the active connection's authoritative root now reports ready,
         // reissue a fresh `ListPlugins` rescan on the active connection so the
-        // engine re-verifies/rebuilds the snapshot and desktop verifies its
-        // bytes before releasing withholding.
+        // engine re-verifies/rebuilds the snapshot before releasing withholding.
         let ready_want: Vec<Plugin> = {
             let items = self.items.borrow();
             authoritative_items(&items)
@@ -1554,20 +1553,11 @@ impl Bridge {
             .filter(|i| !self.failed_plugins.borrow_mut().holds(i.id(), i.hash()))
             .filter_map(Item::plugin)
             .collect();
-        let plugins_dir = self.dirs.borrow().as_ref().map(|(p, _)| p.clone());
         let restored = self
             .missing_snapshots
             .borrow_mut()
-            .take_verified_reload_with(&authoritative_want, |plugin| {
-                let Some(plugins_dir) = plugins_dir.as_deref() else {
-                    return false;
-                };
-                items
-                    .iter()
-                    .find(|i| i.id() == plugin.name)
-                    .is_some_and(|i| verify_restored_item_snapshot(plugins_dir, i, &plugin.entry))
-            });
-        // Keep any plugin awaiting authoritative rescan or byte verification
+            .take_verified_reload(&authoritative_want);
+        // Keep any plugin awaiting an authoritative engine `ListPlugins` rescan
         // withheld from grants, network hosts, and `ScriptHost` loading.
         let want: Vec<Plugin> = authoritative_want
             .into_iter()
@@ -3673,25 +3663,6 @@ fn classify_missing_entry_failures(
     Some(requested)
 }
 
-/// Verify that `item`'s restored snapshot directory under `plugins_dir` binds
-/// the entry script and every imported file to `item.hash()` via handle-anchored
-/// no-symlink SHA-256 verification before allowing recovery reload.
-fn verify_restored_item_snapshot(plugins_dir: &Path, item: &Item, plugin_entry: &Path) -> bool {
-    let Some(snapshot_str) = item.json["snapshot"].as_str() else {
-        return false;
-    };
-    let rel_entry = item.json["entry"]
-        .as_str()
-        .filter(|e| !e.is_empty())
-        .unwrap_or("init.luau");
-    let snapshot_dir = Path::new(snapshot_str);
-    if snapshot_dir.join(rel_entry) != plugin_entry {
-        return false;
-    }
-    recovery::verify_snapshot_under(plugins_dir, item.id(), snapshot_dir, rel_entry, item.hash())
-        .is_ok()
-}
-
 /// Complete a `ListPlugins` rescan requested for `requested`: checks frame
 /// freshness BEFORE mutating recovery state so a stale unready RPC reply can
 /// never overwrite readiness from a newer watch frame and strand recovery in
@@ -3699,11 +3670,10 @@ fn verify_restored_item_snapshot(plugins_dir: &Path, item: &Item, plugin_entry: 
 /// is unready (on both `Ok` and `Err` outcomes), never treats bare file
 /// existence or a watch frame as proof of restoration on `Err`, grants
 /// still-current ready entries at most ONE bounded confirmation `ListPlugins`
-/// retry via `on_retry` on `Err`, promotes still-current ready entries to
-/// byte-verified reload on `Ok`, applies `list` via `on_heard` ONLY if the
-/// frame is not stale (otherwise `on_apply`), then withdraws any exact ready
-/// requested entries still unresolved (including those rejected by desktop byte
-/// verification) without holding a `RefCell` borrow.
+/// retry via `on_retry` on `Err`, promotes still-current ready entries once
+/// `ListPlugins` succeeds, applies `list` via `on_heard` ONLY if the frame is
+/// not stale (otherwise `on_apply`), then withdraws any exact ready requested
+/// entries still unresolved without holding a `RefCell` borrow.
 #[allow(clippy::too_many_arguments)]
 fn finish_missing_entry_rescan(
     missing_snapshots: &RefCell<recovery::MissingSnapshots>,
@@ -3974,9 +3944,7 @@ mod tests {
         let withdrawn: RefCell<Vec<String>> = RefCell::default();
         let reloads: Cell<usize> = Cell::new(0);
         let apply = |want: &[Plugin]| {
-            let force = missing
-                .borrow_mut()
-                .take_verified_reload_with(want, |p| p.entry.is_file());
+            let force = missing.borrow_mut().take_verified_reload(want);
             if force {
                 reloads.set(reloads.get() + 1);
             }
@@ -4059,10 +4027,7 @@ mod tests {
             |_, _| true,
             |_| true,
             |_| {
-                if missing2
-                    .borrow_mut()
-                    .take_verified_reload_with(&loaded, |p| p.entry.is_file())
-                {
+                if missing2.borrow_mut().take_verified_reload(&loaded) {
                     reloads2.set(reloads2.get() + 1);
                 }
             },
@@ -4129,9 +4094,7 @@ mod tests {
             |retries| *retry3_second.borrow_mut() = retries,
             |id| {
                 withdrawn3.borrow_mut().push(id.to_string());
-                let _ = missing3
-                    .borrow_mut()
-                    .take_verified_reload_with(&loaded, |p| p.entry.is_file());
+                let _ = missing3.borrow_mut().take_verified_reload(&loaded);
             },
         );
         assert!(retry3_second.borrow().is_empty(), "lost-reply confirmation retry must be strictly bounded to 1");
@@ -4212,10 +4175,7 @@ mod tests {
             |_| true,
             |_| {
                 heard5.set(heard5.get() + 1);
-                if missing5
-                    .borrow_mut()
-                    .take_verified_reload_with(&loaded_v2, |p| p.entry.is_file())
-                {
+                if missing5.borrow_mut().take_verified_reload(&loaded_v2) {
                     reloads5.set(reloads5.get() + 1);
                 }
             },
@@ -4252,9 +4212,7 @@ mod tests {
             let req_both = classify_missing_entry_failures(&missing6, &both_err, &loaded, |_| true, |_| {}).unwrap();
             assert_eq!(req_both.len(), 2);
             // `github` advances to v2 via a newer WatchPlugins revision 2; `git` stays on v1.
-            assert!(!missing6
-                .borrow_mut()
-                .take_verified_reload_with(&loaded_v2_both, |p| p.entry.is_file()));
+            assert!(!missing6.borrow_mut().take_verified_reload(&loaded_v2_both));
             finish_missing_entry_rescan(
                 &missing6,
                 &ver6,
@@ -4264,10 +4222,7 @@ mod tests {
                 |_| true,
                 |_| heard6.set(heard6.get() + 1),
                 || {
-                    if missing6
-                        .borrow_mut()
-                        .take_verified_reload_with(&loaded_v2_both, |p| p.entry.is_file())
-                    {
+                    if missing6.borrow_mut().take_verified_reload(&loaded_v2_both) {
                         applied6.set(applied6.get() + 1);
                     }
                 },
@@ -4295,15 +4250,11 @@ mod tests {
         assert_eq!(req_unready, Some(vec![]), "unready root must defer without dispatching early ListPlugins");
         assert!(withdrawn7.borrow().is_empty());
         assert!(missing7.borrow().is_withheld("git", &git_entry));
-        assert!(!missing7
-            .borrow_mut()
-            .take_verified_reload_with(&loaded, |_| true));
+        assert!(!missing7.borrow_mut().take_verified_reload(&loaded));
         let reissued7 = missing7.borrow_mut().take_reconnect_reissues(&loaded);
         assert_eq!(reissued7.len(), 1);
         assert!(missing7.borrow_mut().rescan_succeeded(&reissued7).promoted_any);
-        assert!(missing7
-            .borrow_mut()
-            .take_verified_reload_with(&loaded, |p| p.entry.is_file()));
+        assert!(missing7.borrow_mut().take_verified_reload(&loaded));
 
         let missing8 = RefCell::new(recovery::MissingSnapshots::default());
         let withdrawn8: RefCell<Vec<String>> = RefCell::default();
@@ -4334,15 +4285,13 @@ mod tests {
             "ListPlugins returning an unready built-in root must NOT exhaust or withdraw git"
         );
         assert!(
-            !missing8.borrow_mut().take_verified_reload_with(&loaded, |_| true),
+            !missing8.borrow_mut().take_verified_reload(&loaded),
             "deferred git must NOT reload without a fresh ListPlugins rescan once built-in root becomes ready"
         );
         let reissued8 = missing8.borrow_mut().take_reconnect_reissues(&loaded);
         assert_eq!(reissued8.len(), 1);
         assert!(missing8.borrow_mut().rescan_succeeded(&reissued8).promoted_any);
-        assert!(missing8
-            .borrow_mut()
-            .take_verified_reload_with(&loaded, |p| p.entry.is_file()));
+        assert!(missing8.borrow_mut().take_verified_reload(&loaded));
 
         // Ordering 7b: If a watch frame marks the plugin's root unready while a ListPlugins
         // rescan is in flight and the RPC then returns Err, defer the unready entry into
@@ -4393,16 +4342,14 @@ mod tests {
             "Err reply must withdraw only ready entries and defer unready entries"
         );
         assert!(
-            !missing8b.borrow_mut().take_verified_reload_with(&loaded, |_| true),
+            !missing8b.borrow_mut().take_verified_reload(&loaded),
             "deferred `git` must stay withheld until reissued ListPlugins confirms it"
         );
         let reissued8b = missing8b.borrow_mut().take_reconnect_reissues(&loaded);
         assert_eq!(reissued8b.len(), 1);
         assert_eq!(reissued8b[0].id, "git");
         assert!(missing8b.borrow_mut().rescan_succeeded(&reissued8b).promoted_any);
-        assert!(missing8b
-            .borrow_mut()
-            .take_verified_reload_with(&loaded, |p| p.entry.is_file()));
+        assert!(missing8b.borrow_mut().take_verified_reload(&loaded));
 
         // Ordering 8: A stale unready ListPlugins reply (rev 1, builtin: false) arriving AFTER a
         // newer watch frame (rev 2, builtin: true) already marked the root ready MUST use the
@@ -4431,10 +4378,7 @@ mod tests {
             |_id| true,
             |_| heard9.set(heard9.get() + 1),
             || {
-                if missing9
-                    .borrow_mut()
-                    .take_verified_reload_with(&loaded, |p| p.entry.is_file())
-                {
+                if missing9.borrow_mut().take_verified_reload(&loaded) {
                     applied9.set(applied9.get() + 1);
                 }
             },
@@ -4472,9 +4416,7 @@ mod tests {
         )
         .unwrap();
         // Switch to B (`loaded_v2`), pruning pending A, then switch back to A and fail again.
-        assert!(!missing10
-            .borrow_mut()
-            .take_verified_reload_with(&loaded_v2, |p| p.entry.is_file()));
+        assert!(!missing10.borrow_mut().take_verified_reload(&loaded_v2));
         let req_a2 = classify_missing_entry_failures(
             &missing10,
             &err,
@@ -4523,10 +4465,7 @@ mod tests {
             |_, _| true,
             |_| true,
             |_| {
-                if missing10
-                    .borrow_mut()
-                    .take_verified_reload_with(&loaded, |p| p.entry.is_file())
-                {
+                if missing10.borrow_mut().take_verified_reload(&loaded) {
                     applied10.set(applied10.get() + 1);
                 }
             },
@@ -4538,75 +4477,24 @@ mod tests {
         assert!(withdrawn10.borrow().is_empty());
 
         // Ordering 10: Lost ListPlugins reply (`Err("closed")`) when a file exists at the
-        // unchanged pathname MUST NOT promote or reload on `Err` (even if a watch frame arrived);
-        // desktop keeps the plugin withheld, grants ONE bounded confirmation `ListPlugins` retry,
-        // and rejects tampered bytes via `verify_restored_item_snapshot` before reloading.
-        let plugins_root = dir.join("verified-plugins");
-        let manifest_val = json!({
-            "id": "git",
-            "name": "Git",
-            "version": "1.0.0",
-            "entry": "init.luau"
-        });
-        let manifest_bytes = serde_json::to_vec(&manifest_val).unwrap();
-        let approved_init = b"return { safe = true }\n";
-        let init_sha = {
-            use sha2::Digest as _;
-            let digest = sha2::Sha256::digest(approved_init);
-            digest.iter().map(|b| format!("{b:02x}")).collect::<String>()
-        };
-        let approved_hash = {
-            use sha2::Digest as _;
-            let mut canonical_manifest = serde_json::to_vec(&json!({
-                "entry": "init.luau",
-                "id": "git",
-                "name": "Git",
-                "version": "1.0.0"
-            }))
-            .unwrap();
-            canonical_manifest.push(b'\n');
-            canonical_manifest.extend(
-                serde_json::to_vec(&json!({ "init.luau": init_sha })).unwrap(),
-            );
-            let digest = sha2::Sha256::digest(&canonical_manifest);
-            digest.iter().map(|b| format!("{b:02x}")).collect::<String>()
-        };
-        let verified_snap = plugins_root
-            .join(".loaded")
-            .join("git")
-            .join(&approved_hash[..16]);
-        std::fs::create_dir_all(&verified_snap).unwrap();
-        let verified_entry = verified_snap.join("init.luau");
-        std::fs::write(verified_snap.join("zeron-plugin.json"), &manifest_bytes).unwrap();
-        // Put TAMPERED bytes at the unchanged entry pathname!
-        std::fs::write(&verified_entry, b"return { evil = true }\n").unwrap();
-        let verified_item = item(json!({
-            "id": "git",
-            "name": "Git",
-            "status": "on",
-            "entry": "init.luau",
-            "snapshot": verified_snap.to_string_lossy(),
-            "hash": approved_hash,
-            "permissions": ["ui.add"]
-        }));
-        let verified_loaded = vec![verified_item.plugin().unwrap()];
-        let verified_err = format!("{}: os error 3", verified_entry.display());
-
+        // unchanged pathname MUST NOT promote or reload on `Err`; desktop keeps the plugin
+        // withheld and grants ONE bounded confirmation `ListPlugins` retry. If the engine's
+        // confirmation `ListPlugins` omits the snapshot (e.g. tampering detected), desktop
+        // does not reload; if the engine confirms it `on`, desktop completes the reload.
         let missing11 = RefCell::new(recovery::MissingSnapshots::default());
         let withdrawn11: RefCell<Vec<String>> = RefCell::default();
         let applied11 = Cell::new(0usize);
         let retry11: RefCell<Vec<recovery::RescanRequest>> = RefCell::default();
         let req11 = classify_missing_entry_failures(
             &missing11,
-            &verified_err,
-            &verified_loaded,
+            &err,
+            &loaded,
             |_| true,
             |id| withdrawn11.borrow_mut().push(id.to_string()),
         )
         .unwrap();
         assert_eq!(req11.len(), 1);
-        assert!(verified_entry.is_file());
-        // Lost reply: NEVER reloads on `Err` even though the file exists at the same pathname.
+        assert!(git_entry.is_file());
         finish_missing_entry_rescan(
             &missing11,
             &list_version,
@@ -4620,13 +4508,12 @@ mod tests {
             |id| withdrawn11.borrow_mut().push(id.to_string()),
         );
         assert_eq!(applied11.get(), 0, "lost reply must NEVER reload on Err");
-        assert!(missing11.borrow().is_withheld("git", &verified_entry), "plugin must remain withheld");
+        assert!(missing11.borrow().is_withheld("git", &git_entry), "plugin must remain withheld");
         assert!(withdrawn11.borrow().is_empty(), "bounded retry must run before withdrawal");
         let confirm11 = retry11.borrow().clone();
         assert_eq!(confirm11.len(), 1);
         assert_ne!(confirm11[0].token, req11[0].token);
-        // Confirmation `ListPlugins` returns Ok, but tampered bytes at the unchanged pathname
-        // MUST fail `verify_restored_item_snapshot`, stay withheld, and withdraw cleanly!
+        // Engine confirmation reply with no verified snapshot (`want` empty) must NOT reload.
         finish_missing_entry_rescan(
             &missing11,
             &list_version,
@@ -4635,10 +4522,7 @@ mod tests {
             |_, _| true,
             |_| true,
             |_| {
-                if missing11.borrow_mut().take_verified_reload_with(
-                    &verified_loaded,
-                    |p| verify_restored_item_snapshot(&plugins_root, &verified_item, &p.entry),
-                ) {
+                if missing11.borrow_mut().take_verified_reload(&[]) {
                     applied11.set(applied11.get() + 1);
                 }
             },
@@ -4646,25 +4530,18 @@ mod tests {
             |_| {},
             |id| withdrawn11.borrow_mut().push(id.to_string()),
         );
-        assert_eq!(applied11.get(), 0, "tampered snapshot bytes must NEVER trigger reload");
-        assert_eq!(
-            *withdrawn11.borrow(),
-            vec!["git".to_string()],
-            "tampered snapshot must be withdrawn instead of reloading with existing grants"
-        );
+        assert_eq!(applied11.get(), 0, "plugin dropped by engine rescan must not trigger reload");
 
         // Ordering 11: Lost ListPlugins reply followed by bounded confirmation retry `Ok` with
-        // genuine approved bytes matching `item.hash()` passes `verify_restored_item_snapshot`
-        // and completes the reload cleanly without withdrawing.
-        std::fs::write(&verified_entry, approved_init).unwrap();
+        // engine-verified plugin still `on` completes reload cleanly without withdrawing.
         let missing12 = RefCell::new(recovery::MissingSnapshots::default());
         let withdrawn12: RefCell<Vec<String>> = RefCell::default();
         let applied12 = Cell::new(0usize);
         let retry12: RefCell<Vec<recovery::RescanRequest>> = RefCell::default();
         let req12 = classify_missing_entry_failures(
             &missing12,
-            &verified_err,
-            &verified_loaded,
+            &err,
+            &loaded,
             |_| true,
             |id| withdrawn12.borrow_mut().push(id.to_string()),
         )
@@ -4693,10 +4570,7 @@ mod tests {
             |_, _| true,
             |_| true,
             |_| {
-                if missing12.borrow_mut().take_verified_reload_with(
-                    &verified_loaded,
-                    |p| verify_restored_item_snapshot(&plugins_root, &verified_item, &p.entry),
-                ) {
+                if missing12.borrow_mut().take_verified_reload(&loaded) {
                     applied12.set(applied12.get() + 1);
                 }
             },
@@ -4704,8 +4578,8 @@ mod tests {
             |_| {},
             |id| withdrawn12.borrow_mut().push(id.to_string()),
         );
-        assert_eq!(applied12.get(), 1, "genuine approved snapshot bytes must complete verified reload");
-        assert!(!missing12.borrow().is_withheld("git", &verified_entry));
+        assert_eq!(applied12.get(), 1, "engine-confirmed retry Ok must complete reload");
+        assert!(!missing12.borrow().is_withheld("git", &git_entry));
         assert!(withdrawn12.borrow().is_empty());
 
         // Monotonic frame version check: rejects older rev from same engine instance,

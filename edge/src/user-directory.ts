@@ -770,13 +770,16 @@ export class UserDirectory extends DurableObject<Env> {
     });
   }
 
-  dropImage(userId: string, imageKey: string): void {
-    this.ctx.storage.sql.exec(
-      "UPDATE user_images SET deleted_at = ? WHERE image_key = ? AND user_id = ? AND deleted_at IS NULL",
-      Date.now(),
-      imageKey,
-      userId
-    );
+  dropImage(userId: string, imageKey: string): boolean {
+    const rows = this.ctx.storage.sql
+      .exec(
+        "UPDATE user_images SET deleted_at = ? WHERE image_key = ? AND user_id = ? AND deleted_at IS NULL RETURNING image_key",
+        Date.now(),
+        imageKey,
+        userId
+      )
+      .toArray();
+    return rows.length > 0;
   }
 
   takeImages(userId: string): string[] {
