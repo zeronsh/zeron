@@ -12,6 +12,7 @@ pub(crate) enum Frame {
     ControlRequest(ControlRequestFrame),
     ControlResponse(ControlResponseFrame),
     CommandLifecycle(CommandLifecycleFrame),
+    ConversationReset,
     Other,
 }
 
@@ -355,6 +356,7 @@ fn typed_frame(value: Value) -> Result<Frame, serde_json::Error> {
         "control_request" => Frame::ControlRequest(serde_json::from_value(value)?),
         "control_response" => Frame::ControlResponse(serde_json::from_value(value)?),
         "command_lifecycle" => Frame::CommandLifecycle(serde_json::from_value(value)?),
+        "conversation_reset" => Frame::ConversationReset,
         _ => Frame::Other,
     };
     Ok(frame)

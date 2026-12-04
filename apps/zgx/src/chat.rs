@@ -1197,7 +1197,8 @@ impl Chats {
                     let Some(open) = slot.as_mut() else { continue };
                     let now = me.sessions.borrow().get(&open.id).cloned().unwrap_or(Json::Null);
                     let changed = now["status"] != open.session_seen["status"]
-                        || now["startedAt"] != open.session_seen["startedAt"];
+                        || now["startedAt"] != open.session_seen["startedAt"]
+                        || now["lastTurnOutcome"] != open.session_seen["lastTurnOutcome"];
                     open.session_seen = now;
                     changed
                 };
@@ -2513,9 +2514,14 @@ impl View {
                     w["messageId"].as_str().is_some_and(|m| Some(m) == last["id"].as_str()) && w["failure"].is_null()
                 });
                 let cloud = chats.chat(&open.id).is_some_and(|c| on_cloud(&c));
+                let ended = !running
+                    && seconds(&session["lastTurnOutcome"]["finishedAt"])
+                        .is_some_and(|at| at as f64 + 1. >= sent);
                 let waiting = match turn {
                     Some(turn) if running && turn + 1. >= sent => Some(("working", if cloud { sent.min(turn) } else { turn })),
-                    _ if running || fresh || awaited => Some(("sending", sent)),
+                    _ if awaited => Some(("sending", sent)),
+                    _ if ended => None,
+                    _ if running || fresh => Some(("sending", sent)),
                     _ => None,
                 };
                 let wake = list.last().and_then(|row| row.field("role")) == Some(&Value::from("wake"));
