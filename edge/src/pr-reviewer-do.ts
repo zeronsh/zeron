@@ -45,6 +45,7 @@ import {
   submitGitHubPullReview,
   type GitHubPrSummary
 } from "./admin-github";
+import { syncPullRequestsService } from "./admin-prs";
 import type { ReasoningEffort } from "./admin-settings";
 import { BoatProvider } from "./cloud/providers/boat";
 import type { SandboxMachine } from "./cloud/sandbox-provider";
@@ -270,6 +271,24 @@ class ReviewPostRevisionAbortError extends Error {
   }
 }
 const MAX_SCOPING_REVISION_RETRIES = 3;
+const CHECKPOINT_CHUNK_MAX_CHARS = 512 * 1024;
+const WEBHOOK_SYNC_DEDUP_TTL_MS = 24 * 60 * 60 * 1000;
+const WEBHOOK_SYNC_COOLDOWN_MS = 10_000;
+const WEBHOOK_SYNC_MAX_DIGESTS = 200;
+
+interface WebhookSyncState {
+  repo: string;
+  prNumber: number;
+  adminOrigin: string;
+  lastSyncedAt: number;
+  pending: { adminOrigin: string; requestedAt: number; attempts: number } | null;
+  recentDigests: Record<string, number>;
+}
+
+interface ChunkedCheckpointManifest {
+  readonly __chunked: true;
+  readonly count: number;
+}
 const STAGE_WATCHDOG_MS = 120_000;
 const STALE_HEARTBEAT_MS = 6 * 60_000;
 const MAX_REVIEW_RUNTIME_MS = 25 * 60_000;
@@ -1054,6 +1073,7 @@ export class PrReviewer extends DurableObject<Env> {
   private verifiedEgressSandboxIdInMemory: string | null = null;
   private cleanupInFlight: Promise<void> | null = null;
   private readonly confirmedDeletedSandboxes = new Set<string>();
+  private webhookSyncInFlight = false;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -1110,15 +1130,67 @@ export class PrReviewer extends DurableObject<Env> {
   }
 
   private loadCheckpoint(): ReviewCheckpoint | null {
-    return this.readSqlJson<ReviewCheckpoint>("checkpoint");
+    const raw = this.readSqlJson<ReviewCheckpoint | ChunkedCheckpointManifest>("checkpoint");
+    if (!raw) return null;
+    if ("__chunked" in raw && raw.__chunked === true && typeof raw.count === "number") {
+      const parts: string[] = [];
+      for (let i = 0; i < raw.count; i++) {
+        const rows = this.ctx.storage.sql
+          .exec<{ state_json: string }>(`SELECT state_json FROM review_state WHERE id = ?`, `checkpoint_chunk:${i}`)
+          .toArray();
+        if (!rows[0]?.state_json) return null;
+        parts.push(rows[0].state_json);
+      }
+      try {
+        return JSON.parse(parts.join("")) as ReviewCheckpoint;
+      } catch {
+        return null;
+      }
+    }
+    return raw as ReviewCheckpoint;
   }
 
   private saveCheckpoint(checkpoint: ReviewCheckpoint): void {
-    this.writeSqlJson("checkpoint", checkpoint);
+    const now = Date.now();
+    const serialized = JSON.stringify(checkpoint);
+    this.ctx.storage.transactionSync(() => {
+      this.ctx.storage.sql.exec(`DELETE FROM review_state WHERE id LIKE 'checkpoint_chunk:%'`);
+      if (serialized.length <= CHECKPOINT_CHUNK_MAX_CHARS) {
+        this.ctx.storage.sql.exec(
+          `INSERT INTO review_state (id, state_json, updated_at) VALUES (?, ?, ?)
+           ON CONFLICT(id) DO UPDATE SET state_json = excluded.state_json, updated_at = excluded.updated_at`,
+          "checkpoint",
+          serialized,
+          now
+        );
+        return;
+      }
+      const chunkCount = Math.ceil(serialized.length / CHECKPOINT_CHUNK_MAX_CHARS);
+      for (let i = 0; i < chunkCount; i++) {
+        const slice = serialized.slice(i * CHECKPOINT_CHUNK_MAX_CHARS, (i + 1) * CHECKPOINT_CHUNK_MAX_CHARS);
+        this.ctx.storage.sql.exec(
+          `INSERT INTO review_state (id, state_json, updated_at) VALUES (?, ?, ?)
+           ON CONFLICT(id) DO UPDATE SET state_json = excluded.state_json, updated_at = excluded.updated_at`,
+          `checkpoint_chunk:${i}`,
+          slice,
+          now
+        );
+      }
+      const manifest: ChunkedCheckpointManifest = { __chunked: true, count: chunkCount };
+      this.ctx.storage.sql.exec(
+        `INSERT INTO review_state (id, state_json, updated_at) VALUES (?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET state_json = excluded.state_json, updated_at = excluded.updated_at`,
+        "checkpoint",
+        JSON.stringify(manifest),
+        now
+      );
+    });
   }
 
   private clearCheckpoint(): void {
-    this.deleteSqlRow("checkpoint");
+    this.ctx.storage.transactionSync(() => {
+      this.ctx.storage.sql.exec(`DELETE FROM review_state WHERE id = 'checkpoint' OR id LIKE 'checkpoint_chunk:%'`);
+    });
   }
 
   private currentStageKey(checkpoint: ReviewCheckpoint): string {
@@ -1590,7 +1662,79 @@ export class PrReviewer extends DurableObject<Env> {
     await this.syncAlarm(state, Date.now());
   }
 
+  private pruneWebhookDigests(digests: Record<string, number>, nowMs: number): Record<string, number> {
+    const entries = Object.entries(digests)
+      .filter(([, exp]) => exp > nowMs)
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, WEBHOOK_SYNC_MAX_DIGESTS);
+    return Object.fromEntries(entries);
+  }
+
+  private async runPendingWebhookSyncAlarm(ws: WebhookSyncState): Promise<void> {
+    if (!ws.pending) {
+      await this.ctx.storage.deleteAlarm().catch(() => undefined);
+      return;
+    }
+    const now = Date.now();
+    if (this.webhookSyncInFlight) {
+      await this.ctx.storage.setAlarm(now + 2_000).catch(() => undefined);
+      return;
+    }
+    const targetPending = ws.pending;
+    this.webhookSyncInFlight = true;
+    let ok = false;
+    try {
+      const res = await syncPullRequestsService(
+        this.env,
+        { repos: [ws.repo], prNumber: ws.prNumber, adminOrigin: targetPending.adminOrigin },
+        now
+      );
+      ok = res.errors.length === 0 && res.syncedCount > 0;
+    } catch {
+      ok = false;
+    } finally {
+      this.webhookSyncInFlight = false;
+    }
+
+    const doneNow = Date.now();
+    const latest = this.readSqlJson<WebhookSyncState>("webhook_sync") ?? ws;
+    latest.recentDigests = this.pruneWebhookDigests(latest.recentDigests, doneNow);
+    if (ok) {
+      latest.lastSyncedAt = Math.max(latest.lastSyncedAt, doneNow);
+      if (latest.pending && latest.pending.requestedAt <= targetPending.requestedAt) {
+        latest.pending = null;
+      }
+      this.writeSqlJson("webhook_sync", latest, doneNow);
+      if (latest.pending) {
+        await this.ctx.storage.setAlarm(latest.lastSyncedAt + WEBHOOK_SYNC_COOLDOWN_MS).catch(() => undefined);
+      } else {
+        await this.ctx.storage.deleteAlarm().catch(() => undefined);
+      }
+      return;
+    }
+    const nextAttempts = (latest.pending?.attempts ?? targetPending.attempts) + 1;
+    if (nextAttempts <= 6) {
+      latest.pending = {
+        adminOrigin: latest.pending?.adminOrigin ?? targetPending.adminOrigin,
+        requestedAt: latest.pending?.requestedAt ?? targetPending.requestedAt,
+        attempts: nextAttempts
+      };
+      this.writeSqlJson("webhook_sync", latest, doneNow);
+      const backoffMs = Math.min(15_000 * Math.pow(2, nextAttempts - 1), 5 * 60_000);
+      await this.ctx.storage.setAlarm(doneNow + backoffMs).catch(() => undefined);
+    } else {
+      latest.pending = null;
+      this.writeSqlJson("webhook_sync", latest, doneNow);
+      await this.ctx.storage.deleteAlarm().catch(() => undefined);
+    }
+  }
+
   override async alarm(): Promise<void> {
+    const webhookSync = this.readSqlJson<WebhookSyncState>("webhook_sync");
+    if (webhookSync) {
+      await this.runPendingWebhookSyncAlarm(webhookSync);
+      return;
+    }
     const state = this.loadState();
     if (!state) {
       await this.ctx.storage.deleteAlarm().catch(() => undefined);
@@ -1709,44 +1853,50 @@ export class PrReviewer extends DurableObject<Env> {
     return db
       .prepare(
         `UPDATE admin_pr_reviews SET
-           head_sha = ?,
-           base_sha = ?,
-           status = ?,
-           stage = ?,
-           mode = ?,
-           provider = ?,
-           risk_tier = ?,
-           specialists_json = ?,
-           coverage_json = ?,
-           diff_patch_id = ?,
-           commit_patch_ids_json = ?,
-           use_boat_vm = ?,
-           boat_sandbox_id = ?,
-           boat_vm_status = ?,
-           boat_logs_json = ?,
-           summary = ?,
-           pr_impact = ?,
-           score = ?,
-           grade = ?,
-           penalty = ?,
-           findings_json = ?,
-           dropped_findings_json = ?,
-           resolved_json = ?,
-           steps_json = ?,
-           input_tokens = ?,
-           cached_input_tokens = ?,
-           output_tokens = ?,
-           reasoning_tokens = ?,
-           total_tokens = ?,
-           llm_calls = ?,
-           estimated_cost_usd = ?,
-           error_message = ?,
-           posted_to_github_at = COALESCE(?, posted_to_github_at),
-           posted_review_id = COALESCE(?, posted_review_id),
-           posted_by = COALESCE(?, posted_by),
-           started_at = ?,
-           completed_at = ?
-         WHERE id = ?${nonTerminalGuard}`
+           head_sha = ?1,
+           base_sha = ?2,
+           status = ?3,
+           stage = ?4,
+           mode = ?5,
+           provider = ?6,
+           risk_tier = ?7,
+           specialists_json = ?8,
+           coverage_json = ?9,
+           diff_patch_id = ?10,
+           commit_patch_ids_json = ?11,
+           use_boat_vm = ?12,
+           boat_sandbox_id = ?13,
+           boat_vm_status = ?14,
+           boat_logs_json = ?15,
+           summary = ?16,
+           pr_impact = ?17,
+           score = ?18,
+           grade = ?19,
+           penalty = ?20,
+           findings_json = ?21,
+           dropped_findings_json = ?22,
+           resolved_json = ?23,
+           steps_json = ?24,
+           input_tokens = ?25,
+           cached_input_tokens = ?26,
+           output_tokens = ?27,
+           reasoning_tokens = ?28,
+           total_tokens = ?29,
+           llm_calls = ?30,
+           estimated_cost_usd = ?31,
+           error_message = ?32,
+           posted_to_github_at = CASE
+             WHEN ?33 IS NOT NULL AND (posted_to_github_at IS NULL OR ?33 > posted_to_github_at)
+             THEN ?33 ELSE posted_to_github_at END,
+           posted_review_id = CASE
+             WHEN ?33 IS NOT NULL AND (posted_to_github_at IS NULL OR ?33 > posted_to_github_at)
+             THEN ?34 ELSE posted_review_id END,
+           posted_by = CASE
+             WHEN ?33 IS NOT NULL AND (posted_to_github_at IS NULL OR ?33 > posted_to_github_at)
+             THEN ?35 ELSE posted_by END,
+           started_at = ?36,
+           completed_at = ?37
+         WHERE id = ?38${nonTerminalGuard}`
       )
       .bind(
         state.headSha,
@@ -1933,6 +2083,99 @@ export class PrReviewer extends DurableObject<Env> {
 
   override async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
+    if (url.pathname === "/webhook-sync" && request.method === "POST") {
+      const body = (await request.json().catch(() => null)) as {
+        readonly repo?: string;
+        readonly prNumber?: number;
+        readonly adminOrigin?: string;
+        readonly bodyDigest?: string;
+        readonly event?: string;
+        readonly nowMs?: number;
+      } | null;
+      if (!body?.repo || !body.prNumber || !body.bodyDigest) {
+        return json({ error: "bad_request" }, 400);
+      }
+      const nowMs = typeof body.nowMs === "number" ? body.nowMs : Date.now();
+      const event = body.event ?? "pull_request";
+      const adminOrigin = body.adminOrigin ?? "https://admin.zeron.sh";
+      const ws: WebhookSyncState = this.readSqlJson<WebhookSyncState>("webhook_sync") ?? {
+        repo: body.repo,
+        prNumber: body.prNumber,
+        adminOrigin,
+        lastSyncedAt: 0,
+        pending: null,
+        recentDigests: {}
+      };
+      ws.repo = body.repo;
+      ws.prNumber = body.prNumber;
+      ws.adminOrigin = adminOrigin;
+      ws.recentDigests = this.pruneWebhookDigests(ws.recentDigests, nowMs);
+
+      if ((ws.recentDigests[body.bodyDigest] ?? 0) > nowMs) {
+        return json({ ok: true, event, deduplicated: true });
+      }
+
+      const inCooldown = ws.lastSyncedAt > 0 && nowMs - ws.lastSyncedAt < WEBHOOK_SYNC_COOLDOWN_MS;
+      if (this.webhookSyncInFlight || inCooldown) {
+        ws.recentDigests[body.bodyDigest] = nowMs + WEBHOOK_SYNC_DEDUP_TTL_MS;
+        ws.pending = {
+          adminOrigin,
+          requestedAt: nowMs,
+          attempts: 0
+        };
+        const dueAt = Math.max(Date.now(), (ws.lastSyncedAt || nowMs) + WEBHOOK_SYNC_COOLDOWN_MS);
+        this.writeSqlJson("webhook_sync", ws, nowMs);
+        try {
+          await this.ctx.storage.setAlarm(dueAt);
+        } catch {
+          return json({ error: "schedule_failed", event }, 503);
+        }
+        return json({ ok: true, event, coalesced: true, scheduledAt: dueAt }, 202);
+      }
+
+      this.webhookSyncInFlight = true;
+      let syncResult: Awaited<ReturnType<typeof syncPullRequestsService>> | null = null;
+      let syncErr: string | null = null;
+      try {
+        syncResult = await syncPullRequestsService(
+          this.env,
+          { repos: [body.repo], prNumber: body.prNumber, adminOrigin },
+          nowMs
+        );
+      } catch (err) {
+        syncErr = err instanceof Error ? err.message : String(err);
+      } finally {
+        this.webhookSyncInFlight = false;
+      }
+
+      if (syncErr || !syncResult || syncResult.errors.length > 0 || syncResult.syncedCount === 0) {
+        return json(
+          {
+            error: "sync_failed",
+            event,
+            ...(syncResult?.errors ? { errors: syncResult.errors } : {}),
+            ...(syncErr ? { message: syncErr } : {})
+          },
+          502
+        );
+      }
+
+      const afterNow = Math.max(nowMs, Date.now());
+      const latest = this.readSqlJson<WebhookSyncState>("webhook_sync") ?? ws;
+      latest.repo = body.repo;
+      latest.prNumber = body.prNumber;
+      latest.adminOrigin = adminOrigin;
+      latest.recentDigests = this.pruneWebhookDigests(latest.recentDigests, nowMs);
+      latest.recentDigests[body.bodyDigest] = nowMs + WEBHOOK_SYNC_DEDUP_TTL_MS;
+      latest.lastSyncedAt = Math.max(latest.lastSyncedAt, nowMs);
+      this.writeSqlJson("webhook_sync", latest, afterNow);
+      if (latest.pending) {
+        const dueAt = Math.max(Date.now(), latest.lastSyncedAt + WEBHOOK_SYNC_COOLDOWN_MS);
+        await this.ctx.storage.setAlarm(dueAt).catch(() => undefined);
+      }
+      return json({ ok: true, event });
+    }
+
     if (url.pathname === "/status" && request.method === "GET") {
       const state = this.loadState();
       if (!state) return json({ error: "not_found" }, 404);
@@ -2075,12 +2318,7 @@ export class PrReviewer extends DurableObject<Env> {
           lastHeartbeatAt: now,
           canceled: true
         };
-        this.runtime = canceledState;
-        this.writeSqlJson("current", canceledState, now);
-        if (this.env.ERRORS_DB) {
-          this.markTerminalD1Dirty();
-          await this.flushPendingTerminalD1();
-        }
+        await this.persistTerminalState(canceledState);
         return json({ ok: true, state: canceledState });
       }
       const initial: ReviewRuntimeState = {

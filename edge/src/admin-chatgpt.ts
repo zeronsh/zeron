@@ -812,8 +812,16 @@ export const refreshStoredChatGptToken = async (
       }
       const tickNow = currentNowMs();
       if (latest.updated_at !== initialRow.updated_at) {
+        if (latest.encrypted_payload === initialRow.encrypted_payload) {
+          // Owner recorded a transient error without replacing credentials; propagate failure
+          // instead of returning the unchanged stale token as a successful refresh.
+          return {
+            ok: false,
+            error: latest.last_error || "ChatGPT token refresh failed temporarily"
+          };
+        }
         const latestPayload = await openAdminSecret<ChatGptSealedPayload>(env, aad, latest.encrypted_payload);
-        if (latestPayload && (isFreshEnough(latestPayload, tickNow) || latest.updated_at > initialRow.updated_at)) {
+        if (latestPayload && isFreshEnough(latestPayload, tickNow)) {
           return { ok: true, connectionId: latest.id, payload: latestPayload };
         }
       }
@@ -825,8 +833,14 @@ export const refreshStoredChatGptToken = async (
   if (!leaseAcquired) {
     const latest = await readConnectionRow();
     if (latest && latest.status === "connected" && latest.updated_at !== initialRow.updated_at) {
+      if (latest.encrypted_payload === initialRow.encrypted_payload) {
+        return {
+          ok: false,
+          error: latest.last_error || "ChatGPT token refresh failed temporarily"
+        };
+      }
       const latestPayload = await openAdminSecret<ChatGptSealedPayload>(env, aad, latest.encrypted_payload);
-      if (latestPayload) {
+      if (latestPayload && isFreshEnough(latestPayload, currentNowMs())) {
         return { ok: true, connectionId: latest.id, payload: latestPayload };
       }
     }
@@ -913,9 +927,14 @@ export const refreshStoredChatGptToken = async (
     if (!stillOwnsLease) {
       // Lease lapsed while in flight; never clobber a newer owner's state.
       const latest = await readConnectionRow();
-      if (latest && latest.status === "connected" && latest.updated_at !== row.updated_at) {
+      if (
+        latest &&
+        latest.status === "connected" &&
+        latest.updated_at !== row.updated_at &&
+        latest.encrypted_payload !== row.encrypted_payload
+      ) {
         const latestPayload = await openAdminSecret<ChatGptSealedPayload>(env, aad, latest.encrypted_payload);
-        if (latestPayload) {
+        if (latestPayload && isFreshEnough(latestPayload, commitNow)) {
           return { ok: true, connectionId: row.id, payload: latestPayload };
         }
       }
@@ -1107,14 +1126,23 @@ export const resolveAdminLlmPool = async (
   for (const row of eligibleRows) {
     let payload = await openAdminSecret<ChatGptSealedPayload>(env, aadForChatGptRow(row.id), row.encrypted_payload);
     if (!payload) continue;
+    const isCooling = (row.stats_rate_limited_until ?? 0) > nowMs;
     const expiringSoon = payload.expiresAt !== undefined && payload.expiresAt - nowMs < REFRESH_SKEW_MS;
-    if (expiringSoon && payload.refreshToken) {
-      const refreshed = await refreshStoredChatGptToken(env, nowMs, row.id);
-      if (refreshed.ok) {
-        payload = refreshed.payload;
-      } else {
-        // Skip broken account so another healthy admin's account handles the review
-        continue;
+    if (expiringSoon) {
+      if (isCooling) {
+        // Honor recorded provider cooldown: skip redundant token-endpoint calls during cooldown,
+        // and omit the cooling row entirely if its access token is already expired.
+        if (payload.expiresAt !== undefined && payload.expiresAt <= nowMs) {
+          continue;
+        }
+      } else if (payload.refreshToken) {
+        const refreshed = await refreshStoredChatGptToken(env, nowMs, row.id);
+        if (refreshed.ok) {
+          payload = refreshed.payload;
+        } else {
+          // Skip broken account so another healthy admin's account handles the review
+          continue;
+        }
       }
     }
     const authMethod = normalizeAuthMethod(payload.authMethod ?? row.stats_auth_method);
@@ -1128,7 +1156,7 @@ export const resolveAdminLlmPool = async (
       ...(payload.email ? { email: payload.email } : {}),
       ...(row.stats_owner_email ? { ownerEmail: row.stats_owner_email } : {})
     };
-    if ((row.stats_rate_limited_until ?? 0) > nowMs) {
+    if (isCooling) {
       coolingPool.push(cred);
     } else {
       healthyPool.push(cred);

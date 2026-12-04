@@ -674,13 +674,72 @@ interface CheckedCommentsSnapshot {
  * PR row's monotonic `synced_at` generation so an older in-flight snapshot can never
  * recreate deleted comments or prune comments written by a newer sync/post.
  */
+const canonicalRepoKey = (raw: string): string => raw.trim().toLowerCase();
+
+const prCommentGenKey = (repo: string, prNumber: number): string =>
+  `pr_comment_gen:${canonicalRepoKey(repo)}:${prNumber}`;
+
+const readPrCommentGen = async (db: D1Database, repo: string, prNumber: number): Promise<number | null> => {
+  const row = await db
+    .prepare(`SELECT expires_at AS gen FROM admin_refresh_locks WHERE connection_id = ?1`)
+    .bind(prCommentGenKey(repo, prNumber))
+    .first<{ gen: number }>()
+    .catch(() => null);
+  return typeof row?.gen === "number" ? row.gen : null;
+};
+
+const buildBumpPrCommentGenStmt = (
+  db: D1Database,
+  repo: string,
+  prNumber: number,
+  nowMs: number,
+  ownerTag = "post"
+): D1PreparedStatement =>
+  db
+    .prepare(
+      `INSERT INTO admin_refresh_locks (connection_id, owner_id, expires_at)
+       VALUES (?1, ?2, ?3)
+       ON CONFLICT(connection_id) DO UPDATE SET
+         owner_id = excluded.owner_id,
+         expires_at = MAX(admin_refresh_locks.expires_at + 1, excluded.expires_at)`
+    )
+    .bind(prCommentGenKey(repo, prNumber), ownerTag, nowMs);
+
 const applyPrCommentsSnapshotToD1 = async (
   db: D1Database,
   repo: string,
   prNumber: number,
   snapshot: CheckedCommentsSnapshot,
-  fencedSyncedAt: number
-): Promise<void> => {
+  expectedCommentGen: number | null,
+  nowMs: number
+): Promise<{ readonly applied: boolean; readonly commentGen: number | null }> => {
+  const genKey = prCommentGenKey(repo, prNumber);
+  const nextGen = Math.max((expectedCommentGen ?? 0) + 1, nowMs);
+
+  // Atomically CAS-advance the dedicated per-PR comment generation so metadata-only PR syncs
+  // never discard comment refreshes, while concurrent comment syncs or local GitHub comment/review
+  // posts still fence older in-flight comment snapshots cleanly.
+  const claimRes =
+    expectedCommentGen === null
+      ? await db
+          .prepare(
+            `INSERT OR IGNORE INTO admin_refresh_locks (connection_id, owner_id, expires_at)
+             VALUES (?1, 'comment_sync', ?2)`
+          )
+          .bind(genKey, nextGen)
+          .run()
+      : await db
+          .prepare(
+            `UPDATE admin_refresh_locks
+             SET owner_id = 'comment_sync', expires_at = ?2
+             WHERE connection_id = ?1 AND expires_at = ?3`
+          )
+          .bind(genKey, nextGen, expectedCommentGen)
+          .run();
+  if ((claimRes.meta?.changes ?? 0) !== 1) {
+    return { applied: false, commentGen: null };
+  }
+
   const stmts: D1PreparedStatement[] = [];
   const liveIdsByKind: Record<"issue" | "inline" | "review", Set<string>> = {
     issue: new Set<string>(),
@@ -698,16 +757,16 @@ const applyPrCommentsSnapshotToD1 = async (
              (id, repo, pr_number, github_comment_id, kind, author_login, author_avatar, body, path, line, review_state, html_url, posted_via_admin, created_at, updated_at)
            SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 0, ?13, ?14
            WHERE EXISTS (
-             SELECT 1 FROM admin_pull_requests
-             WHERE repo = ?2 AND pr_number = ?3 AND synced_at = ?15
+             SELECT 1 FROM admin_refresh_locks
+             WHERE connection_id = ?15 AND expires_at = ?16
            )
            ON CONFLICT(id) DO UPDATE SET
              body = excluded.body,
              review_state = excluded.review_state,
              updated_at = excluded.updated_at
            WHERE EXISTS (
-             SELECT 1 FROM admin_pull_requests
-             WHERE repo = ?2 AND pr_number = ?3 AND synced_at = ?15
+             SELECT 1 FROM admin_refresh_locks
+             WHERE connection_id = ?15 AND expires_at = ?16
            )`
         )
         .bind(
@@ -725,13 +784,14 @@ const applyPrCommentsSnapshotToD1 = async (
           c.htmlUrl,
           c.createdAt,
           c.updatedAt,
-          fencedSyncedAt
+          genKey,
+          nextGen
         )
     );
   }
 
   // Only prune deleted GitHub comments for streams whose pagination completed cleanly with no errors,
-  // and guard every DELETE by the same monotonic PR `synced_at` fence.
+  // and guard every DELETE by the same dedicated comment generation fence.
   const completeKinds = (["issue", "inline", "review"] as const).filter((k) => snapshot.completeKinds[k]);
   if (completeKinds.length > 0) {
     const cached = await db
@@ -750,19 +810,21 @@ const applyPrCommentsSnapshotToD1 = async (
               `DELETE FROM admin_pr_comments
                WHERE id = ?1 AND repo = ?2 AND pr_number = ?3
                  AND EXISTS (
-                   SELECT 1 FROM admin_pull_requests
-                   WHERE repo = ?2 AND pr_number = ?3 AND synced_at = ?4
+                   SELECT 1 FROM admin_refresh_locks
+                   WHERE connection_id = ?4 AND expires_at = ?5
                  )`
             )
-            .bind(row.id, repo, prNumber, fencedSyncedAt)
+            .bind(row.id, repo, prNumber, genKey, nextGen)
         );
       }
     }
   }
 
   if (stmts.length > 0) {
-    await runBatchedD1(db, stmts).catch(() => undefined);
+    await runBatchedD1(db, stmts);
   }
+  const finalGen = await readPrCommentGen(db, repo, prNumber);
+  return { applied: finalGen === nextGen, commentGen: finalGen };
 };
 
 // ── Shared Service Functions (HTTP + MCP) ────────────────────────────────────
@@ -786,9 +848,14 @@ export const syncPullRequestsService = async (
 }> => {
   if (!env.ERRORS_DB) throw new Error("ERRORS_DB is not configured.");
   const settings = await loadAdminSettings(env);
-  const targetRepos = (options.repos && options.repos.length > 0 ? options.repos : settings.syncedRepos)
-    .map((r) => r.trim())
-    .filter((r) => isValidRepoName(r));
+  const rawRepos = options.repos && options.repos.length > 0 ? options.repos : settings.syncedRepos;
+  const targetRepos = Array.from(
+    new Set(
+      rawRepos
+        .map((r) => canonicalRepoKey(r))
+        .filter((r) => isValidRepoName(r))
+    )
+  );
 
   const syncedRepos: string[] = [];
   const carriedReviewIds: string[] = [];
@@ -815,19 +882,13 @@ export const syncPullRequestsService = async (
           .first<{ synced_at: number }>();
         const expectedSyncedAt = priorPrSnap ? priorPrSnap.synced_at : null;
 
-        const [single, commentSnapshot] = await Promise.all([
-          fetchSinglePullRequest(bot.token, repo, options.prNumber),
-          listPullRequestCommentsChecked(bot.token, repo, options.prNumber)
-        ]);
+        const single = await fetchSinglePullRequest(bot.token, repo, options.prNumber);
         if (!single.ok) {
           fetchFailedError = single.error;
           break;
         }
         const upsertRes = await upsertSyncedPr(env.ERRORS_DB, repo, single.pr, nowMs, { expectedSyncedAt });
         if (upsertRes.applied) {
-          if (upsertRes.syncedAt !== null) {
-            await applyPrCommentsSnapshotToD1(env.ERRORS_DB, repo, options.prNumber, commentSnapshot, upsertRes.syncedAt);
-          }
           savedPr = single.pr;
           break;
         }
@@ -839,6 +900,34 @@ export const syncPullRequestsService = async (
           error:
             fetchFailedError ??
             `PR ${repo}#${options.prNumber} snapshot write conflicted with concurrent updates after ${MAX_SINGLE_PR_SYNC_CAS_RETRIES} attempts.`
+        });
+        continue;
+      }
+
+      // Apply the comment snapshot under its own monotonic comment generation so concurrent
+      // metadata-only repo syncs never discard comment refreshes, and retry if another comment
+      // writer advanced the comment generation mid-fetch.
+      let commentsApplied = false;
+      for (let attempt = 0; attempt < MAX_SINGLE_PR_SYNC_CAS_RETRIES; attempt++) {
+        const expectedCommentGen = await readPrCommentGen(env.ERRORS_DB, repo, options.prNumber);
+        const commentSnapshot = await listPullRequestCommentsChecked(bot.token, repo, options.prNumber);
+        const applied = await applyPrCommentsSnapshotToD1(
+          env.ERRORS_DB,
+          repo,
+          options.prNumber,
+          commentSnapshot,
+          expectedCommentGen,
+          nowMs + attempt
+        );
+        if (applied.applied) {
+          commentsApplied = true;
+          break;
+        }
+      }
+      if (!commentsApplied) {
+        errors.push({
+          repo,
+          error: `PR ${repo}#${options.prNumber} comment snapshot conflicted with concurrent comment updates after ${MAX_SINGLE_PR_SYNC_CAS_RETRIES} attempts.`
         });
         continue;
       }
@@ -968,8 +1057,8 @@ export const listPullRequestsService = async (
   const binds: unknown[] = [];
 
   if (params.repo && params.repo !== "all") {
-    where.push("repo = ?");
-    binds.push(params.repo);
+    where.push("LOWER(repo) = ?");
+    binds.push(canonicalRepoKey(params.repo));
   }
   if (params.state && params.state !== "all") {
     where.push("state = ?");
@@ -1163,6 +1252,7 @@ export const getPullRequestFilesService = async (
   | { readonly ok: true; readonly files: readonly PrFileSummary[]; readonly headSha: string; readonly baseSha: string }
   | { readonly ok: false; readonly status: number; readonly error: string }
 > => {
+  repo = canonicalRepoKey(repo);
   // Always resolve credentials through the fail-closed repository authorization policy
   // (never bypass external-repo ownership/write verification or Vault error fail-closed guards).
   const bot = await getBotTokenForRepo(env, { repo, permissions: "read" });
@@ -1227,6 +1317,7 @@ export const getPullRequestDetailService = async (
 } | null> => {
   if (!env.ERRORS_DB) throw new Error("ERRORS_DB is not configured.");
   const db = env.ERRORS_DB;
+  repo = canonicalRepoKey(repo);
   const wantFiles = options.includeFiles !== false;
   const wantRefresh = Boolean(options.refreshFromGitHub);
 
@@ -1289,12 +1380,15 @@ export const getPullRequestDetailService = async (
         const shouldRefreshPr = !prRow || wantRefresh || (wantFiles && (prRow.head_sha !== verifiedPr.headSha || prRow.base_sha !== verifiedPr.baseSha));
         if (shouldRefreshPr) {
           const wantCommentsRefresh = !prRow || wantRefresh;
+          const expectedCommentGen = wantCommentsRefresh ? await readPrCommentGen(db, repo, prNumber) : null;
           const commentSnapshot = wantCommentsRefresh
             ? await listPullRequestCommentsChecked(bot.token, repo, prNumber)
             : null;
-          const upsertRes = await upsertSyncedPr(db, repo, verifiedPr, nowMs, { expectedSyncedAt });
-          if (commentSnapshot && upsertRes.applied && upsertRes.syncedAt !== null) {
-            await applyPrCommentsSnapshotToD1(db, repo, prNumber, commentSnapshot, upsertRes.syncedAt);
+          await upsertSyncedPr(db, repo, verifiedPr, nowMs, { expectedSyncedAt });
+          if (commentSnapshot) {
+            await applyPrCommentsSnapshotToD1(db, repo, prNumber, commentSnapshot, expectedCommentGen, nowMs).catch(
+              () => undefined
+            );
           }
           const [refreshedPr, refreshedComments] = await Promise.all([
             db
@@ -1382,7 +1476,9 @@ export const tryCarryReviewAcrossRebaseService = async (
   | { readonly carried: false; readonly reason: string; readonly inProgress?: boolean; readonly review?: PrReviewRunView }
 > => {
   if (!env.ERRORS_DB) return { carried: false, reason: "ERRORS_DB is not configured." };
-  if (!isValidRepoName(options.repo)) return { carried: false, reason: "Invalid repository name." };
+  const canonicalRepo = canonicalRepoKey(options.repo);
+  if (!isValidRepoName(canonicalRepo)) return { carried: false, reason: "Invalid repository name." };
+  options = { ...options, repo: canonicalRepo };
 
   const prior = await env.ERRORS_DB.prepare(
     `SELECT * FROM admin_pr_reviews
@@ -1986,6 +2082,7 @@ export const tryCarryReviewAcrossRebaseService = async (
                  WHERE repo = ? AND pr_number = ?
                  RETURNING synced_at`
               ).bind(nowMs, options.repo, options.prNumber),
+              buildBumpPrCommentGenStmt(env.ERRORS_DB, options.repo, options.prNumber, nowMs, "carry_post"),
               env.ERRORS_DB.prepare(
                 `UPDATE admin_pr_reviews
                  SET posted_to_github_at = COALESCE(posted_to_github_at, ?1),
@@ -2190,6 +2287,7 @@ export const triggerPrReviewService = async (
     readonly boatMachine?: BoatMachineClass;
     readonly autoPostReviews?: boolean;
     readonly force?: boolean;
+    readonly idempotencyKey?: string;
   },
   nowMs = Date.now()
 ): Promise<
@@ -2198,10 +2296,15 @@ export const triggerPrReviewService = async (
 > => {
   if (!env.ERRORS_DB) return { ok: false, status: 503, error: "ERRORS_DB is not configured." };
   if (!env.PR_REVIEWERS) return { ok: false, status: 503, error: "PR_REVIEWERS Durable Object is not configured." };
-  if (!isValidRepoName(options.repo)) return { ok: false, status: 400, error: "Invalid repo name (expected owner/name)." };
+  const canonicalRepo = canonicalRepoKey(options.repo);
+  if (!isValidRepoName(canonicalRepo)) return { ok: false, status: 400, error: "Invalid repo name (expected owner/name)." };
+  options = { ...options, repo: canonicalRepo };
 
   const settings = await loadAdminSettings(env);
-  const reviewId = `rev_${randomToken(12).replace(/[^A-Za-z0-9]/g, "").slice(0, 16)}`;
+  const idempotencyKey = (options as { readonly idempotencyKey?: string }).idempotencyKey?.trim();
+  const reviewId = idempotencyKey
+    ? `rev_idem_${(await sha256Base64Url(`review-idem:v1:${canonicalRepo}:${options.prNumber}:${idempotencyKey}`)).replace(/[^A-Za-z0-9]/g, "").slice(0, 20)}`
+    : `rev_${randomToken(12).replace(/[^A-Za-z0-9]/g, "").slice(0, 16)}`;
   const mode: ReviewDepth =
     options.mode === "quick" || options.mode === "full" || options.mode === "deep"
       ? options.mode
@@ -2302,9 +2405,48 @@ export const triggerPrReviewService = async (
     }
   }
 
+  // If caller provided an idempotencyKey and a row already exists, reconcile/reuse it instead of starting a duplicate.
+  if (idempotencyKey) {
+    const existingIdem = await env.ERRORS_DB.prepare(`SELECT * FROM admin_pr_reviews WHERE id = ?`)
+      .bind(reviewId)
+      .first<ReviewRow>();
+    if (existingIdem) {
+      if (existingIdem.status === "queued" || existingIdem.status === "running") {
+        const reconciled = await getPrReviewService(env, reviewId, nowMs);
+        if (reconciled && (reconciled.status === "queued" || reconciled.status === "running" || reconciled.status === "completed")) {
+          return { ok: true, review: reconciled };
+        }
+      } else if (existingIdem.status === "completed") {
+        return { ok: true, review: rowToReviewView(existingIdem) };
+      }
+    }
+  }
+
+  // Deduplicate against an already-active run on the same PR & revision when not forced,
+  // preventing duplicate paid runs after an ambiguous startup failure.
+  if (!options.force) {
+    const activeRun = await env.ERRORS_DB.prepare(
+      `SELECT * FROM admin_pr_reviews
+       WHERE repo = ? AND pr_number = ? AND status IN ('queued', 'running') AND id NOT LIKE 'rev_carry_%'
+       ORDER BY created_at DESC LIMIT 1`
+    )
+      .bind(options.repo, options.prNumber)
+      .first<ReviewRow>();
+    if (activeRun) {
+      const reconciledActive = await getPrReviewService(env, activeRun.id, nowMs);
+      if (
+        reconciledActive &&
+        (reconciledActive.status === "queued" || reconciledActive.status === "running") &&
+        (!prRow?.head_sha || !reconciledActive.headSha || reconciledActive.headSha === prRow.head_sha)
+      ) {
+        return { ok: true, review: reconciledActive };
+      }
+    }
+  }
+
   const initialSteps = JSON.stringify([{ ts: nowMs, stage: "queued", message: `Queued by ${actor.email}` }]);
   await env.ERRORS_DB.prepare(
-    `INSERT INTO admin_pr_reviews
+    `INSERT OR IGNORE INTO admin_pr_reviews
        (id, repo, pr_number, head_sha, base_sha, status, stage, mode, focus, model, provider,
         use_boat_vm, boat_vm_status, steps_json, triggered_by_user_id, triggered_by_email, created_at)
      VALUES (?, ?, ?, ?, ?, 'queued', 'queued', ?, ?, ?, 'chatgpt', ?, 'unused', ?, ?, ?, ?)`
@@ -2345,7 +2487,8 @@ export const triggerPrReviewService = async (
     triggeredByEmail: actor.email
   };
 
-  let startRes: Response;
+  let startRes: Response | null = null;
+  let startErr: unknown = null;
   try {
     startRes = await stub.fetch("https://pr-reviewer.internal/start", {
       method: "POST",
@@ -2353,17 +2496,60 @@ export const triggerPrReviewService = async (
       body: JSON.stringify(startPayload)
     });
   } catch (err) {
-    const errMsg = `Failed to start PrReviewer DO: ${err instanceof Error ? err.message : String(err)}`;
-    await markOrphanedReviewFailedInD1(
-      env.ERRORS_DB,
-      { id: reviewId, stage: "queued", steps_json: initialSteps, started_at: null, created_at: nowMs },
-      errMsg,
-      Date.now()
-    );
-    return { ok: false, status: 500, error: errMsg };
+    startErr = err;
   }
-  if (!startRes.ok) {
-    const errMsg = `Failed to start PrReviewer DO (HTTP ${startRes.status})`;
+
+  // On ambiguous transport failure, DO NOT immediately mark the review failed: the DO may have
+  // already accepted /start and armed its alarm. Reconcile against the SAME DO first!
+  if (startErr !== null) {
+    try {
+      const probe = await stub.fetch("https://pr-reviewer.internal/status");
+      if (probe.ok) {
+        const live = (await probe.json().catch(() => null)) as { status?: string } | null;
+        if (live?.status === "running" || live?.status === "completed" || live?.status === "canceled") {
+          const saved = await env.ERRORS_DB.prepare(`SELECT * FROM admin_pr_reviews WHERE id = ?`)
+            .bind(reviewId)
+            .first<ReviewRow>();
+          if (saved) {
+            return { ok: true, review: rowToReviewView(saved) };
+          }
+        }
+      } else if (probe.status === 404) {
+        // Confirmed the DO never initialized state: retry idempotent /start once before failing.
+        const retryRes = await stub
+          .fetch("https://pr-reviewer.internal/start", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify(startPayload)
+          })
+          .catch(() => null);
+        if (retryRes?.ok) {
+          startRes = retryRes;
+          startErr = null;
+        } else {
+          const errMsg = `Failed to start PrReviewer DO: ${startErr instanceof Error ? startErr.message : String(startErr)}`;
+          await markOrphanedReviewFailedInD1(
+            env.ERRORS_DB,
+            { id: reviewId, stage: "queued", steps_json: initialSteps, started_at: null, created_at: nowMs },
+            errMsg,
+            Date.now()
+          );
+          return { ok: false, status: 500, error: errMsg };
+        }
+      }
+    } catch {
+      // Probe also failed: outcome remains uncertain. Keep D1 row queued (not failed) so status
+      // reconciliation / active-run dedup prevents launching a second duplicate paid review.
+    }
+
+    if (startErr !== null) {
+      const errMsg = `Ambiguous PrReviewer DO start (${startErr instanceof Error ? startErr.message : String(startErr)}); check review ${reviewId} before retrying.`;
+      return { ok: false, status: 503, error: errMsg };
+    }
+  }
+
+  if (!startRes || !startRes.ok) {
+    const errMsg = `Failed to start PrReviewer DO (HTTP ${startRes?.status ?? "unknown"})`;
     await markOrphanedReviewFailedInD1(
       env.ERRORS_DB,
       { id: reviewId, stage: "queued", steps_json: initialSteps, started_at: null, created_at: nowMs },
@@ -2528,6 +2714,9 @@ export const postPrCommentService = async (
   | { readonly ok: false; readonly status: number; readonly error: string }
 > => {
   if (!env.ERRORS_DB) return { ok: false, status: 503, error: "ERRORS_DB is not configured." };
+  const canonicalRepo = canonicalRepoKey(options.repo);
+  if (!isValidRepoName(canonicalRepo)) return { ok: false, status: 400, error: "Invalid repo name (expected owner/name)." };
+  options = { ...options, repo: canonicalRepo };
   const text = options.body.trim();
   if (!text) return { ok: false, status: 400, error: "Comment body cannot be empty." };
 
@@ -2633,7 +2822,8 @@ export const postPrCommentService = async (
       ),
       env.ERRORS_DB.prepare(
         `UPDATE admin_pull_requests SET synced_at = MAX(synced_at + 1, ?) WHERE repo = ? AND pr_number = ?`
-      ).bind(nowMs, options.repo, options.prNumber)
+      ).bind(nowMs, options.repo, options.prNumber),
+      buildBumpPrCommentGenStmt(env.ERRORS_DB, options.repo, options.prNumber, nowMs, "comment_post")
     ]);
   } catch (err) {
     console.error(
@@ -2692,6 +2882,9 @@ export const submitPrReviewService = async (
   | { readonly ok: false; readonly status: number; readonly error: string }
 > => {
   if (!env.ERRORS_DB) return { ok: false, status: 503, error: "ERRORS_DB is not configured." };
+  const canonicalRepo = canonicalRepoKey(options.repo);
+  if (!isValidRepoName(canonicalRepo)) return { ok: false, status: 400, error: "Invalid repo name (expected owner/name)." };
+  options = { ...options, repo: canonicalRepo };
   const tok = await resolveCommentPostingToken(
     env,
     actor,
@@ -2722,11 +2915,12 @@ export const submitPrReviewService = async (
     }
     headSha = rev.headSha || undefined;
     baseSha = rev.baseSha || undefined;
-    if (options.event === "APPROVE" && (!headSha || !baseSha)) {
+    const isDecisionEvent = options.event === "APPROVE" || options.event === "REQUEST_CHANGES";
+    if (isDecisionEvent && (!headSha || !baseSha)) {
       return {
         ok: false,
         status: 409,
-        error: `Saved review ${options.reviewId} is missing recorded head/base commit SHAs and cannot be submitted as an approval.`
+        error: `Saved review ${options.reviewId} is missing recorded head/base commit SHAs and cannot be submitted as ${options.event}.`
       };
     }
     const chosen =
@@ -2763,10 +2957,12 @@ export const submitPrReviewService = async (
     return { ok: false, status: 400, error: "Review body is required for COMMENT or REQUEST_CHANGES." };
   }
 
-  // For approvals backed by a saved review, verify BOTH recorded head and base SHAs match the
-  // live PR immediately before initial submission AND before any 422 fallback submission.
-  const verifySavedApprovalRevision = async (): Promise<void> => {
-    if (!options.reviewId || options.event !== "APPROVE") return;
+  // For decision reviews (APPROVE or REQUEST_CHANGES) backed by a saved review, verify BOTH recorded
+  // head and base SHAs match the live PR immediately before initial submission AND before any 422 fallback.
+  const requiresSavedDecisionCheck =
+    Boolean(options.reviewId) && (options.event === "APPROVE" || options.event === "REQUEST_CHANGES");
+  const verifySavedDecisionRevision = async (): Promise<void> => {
+    if (!requiresSavedDecisionCheck) return;
     if (!headSha || !baseSha) {
       throw new ApprovalRevisionError(
         409,
@@ -2775,30 +2971,30 @@ export const submitPrReviewService = async (
     }
     const livePr = await fetchSinglePullRequest(tok.token, options.repo, options.prNumber);
     if (!livePr.ok) {
-      throw new ApprovalRevisionError(502, `Unable to verify current PR revision before approval: ${livePr.error}`);
+      throw new ApprovalRevisionError(502, `Unable to verify current PR revision before ${options.event}: ${livePr.error}`);
     }
     if (livePr.pr.headSha !== headSha || livePr.pr.baseSha !== baseSha) {
       throw new ApprovalRevisionError(
         409,
-        `PR revision changed since review ${options.reviewId} (reviewed ${baseSha.slice(0, 8)}..${headSha.slice(0, 8)}, current ${livePr.pr.baseSha.slice(0, 8)}..${livePr.pr.headSha.slice(0, 8)}). Re-review before approving.`
+        `PR revision changed since review ${options.reviewId} (reviewed ${baseSha.slice(0, 8)}..${headSha.slice(0, 8)}, current ${livePr.pr.baseSha.slice(0, 8)}..${livePr.pr.headSha.slice(0, 8)}). Re-review before submitting ${options.event}.`
       );
     }
   };
 
   let submitted: Awaited<ReturnType<typeof submitGitHubPullReview>>;
   try {
-    await verifySavedApprovalRevision();
+    await verifySavedDecisionRevision();
     submitted = await submitGitHubPullReview(tok.token, options.repo, options.prNumber, {
       ...(headSha ? { commitId: headSha } : {}),
       body: bodyText,
       event: options.event,
       comments: inlineComments,
       ...(options.reviewId && headSha ? { requireCommitPin: true } : {}),
-      ...(options.reviewId && options.event === "APPROVE"
+      ...(requiresSavedDecisionCheck
         ? {
             beforeDispatch: async (attempt) => {
               if (attempt !== "initial") {
-                await verifySavedApprovalRevision();
+                await verifySavedDecisionRevision();
               }
             }
           }
@@ -2835,14 +3031,17 @@ export const submitPrReviewService = async (
     ),
     env.ERRORS_DB.prepare(
       `UPDATE admin_pull_requests SET synced_at = MAX(synced_at + 1, ?) WHERE repo = ? AND pr_number = ?`
-    ).bind(nowMs, options.repo, options.prNumber)
+    ).bind(nowMs, options.repo, options.prNumber),
+    buildBumpPrCommentGenStmt(env.ERRORS_DB, options.repo, options.prNumber, nowMs, "review_post")
   ];
   if (options.reviewId) {
     reviewCacheStmts.push(
       env.ERRORS_DB.prepare(
         `UPDATE admin_pr_reviews
-         SET posted_to_github_at = ?, posted_review_id = ?, posted_by = ?
-         WHERE id = ? AND LOWER(repo) = LOWER(?) AND pr_number = ?`
+         SET posted_to_github_at = MAX(COALESCE(posted_to_github_at, 0) + 1, ?1),
+             posted_review_id = ?2,
+             posted_by = ?3
+         WHERE id = ?4 AND LOWER(repo) = LOWER(?5) AND pr_number = ?6`
       ).bind(nowMs, String(submitted.id), tok.label, options.reviewId, options.repo, options.prNumber)
     );
   }
@@ -2965,26 +3164,52 @@ export const handleGitHubWebhook = async (
   }
 
   const repoObj = payload.repository as Record<string, unknown> | undefined;
-  const fullName = typeof repoObj?.full_name === "string" ? repoObj.full_name : "";
+  const fullName = typeof repoObj?.full_name === "string" ? canonicalRepoKey(repoObj.full_name) : "";
   if (event === "pull_request" && fullName && isValidRepoName(fullName)) {
     const settings = await loadAdminSettings(env);
-    const isSynced = settings.syncedRepos.some((r) => r.toLowerCase() === fullName.toLowerCase());
+    const isSynced = settings.syncedRepos.some((r) => canonicalRepoKey(r) === fullName);
     const pr = payload.pull_request as Record<string, unknown> | undefined;
     if (isSynced && pr && typeof pr.number === "number" && Number.isInteger(pr.number) && pr.number > 0) {
-      const ownerId = randomToken(16);
       const bodyDigest = await sha256HexBytes(rawBytes);
-      const digestKey = `gh_wh_digest:${bodyDigest}`;
-      const rateKey = `gh_wh_pr:${fullName.toLowerCase()}:${pr.number}`;
 
-      // Opportunistically clean expired webhook dedup/cooldown entries.
+      // Route through the per-PR webhook coordinator Durable Object so repeated deliveries are
+      // atomically deduplicated by body digest AND deliveries arriving during the 10-second cooldown
+      // durably schedule a coalesced trailing sync alarm instead of being dropped!
+      if (env.PR_REVIEWERS) {
+        try {
+          const whStub = env.PR_REVIEWERS.get(env.PR_REVIEWERS.idFromName(`wh-sync/${fullName}/${pr.number}`));
+          const whRes = await whStub.fetch("https://pr-reviewer.internal/webhook-sync", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+              repo: fullName,
+              prNumber: pr.number,
+              adminOrigin: url.origin,
+              bodyDigest,
+              event,
+              nowMs
+            })
+          });
+          const whBody = await whRes.json().catch(() => ({ ok: whRes.ok, event }));
+          return json(whBody, whRes.status);
+        } catch (err) {
+          return json(
+            { error: "webhook_coordinator_unavailable", event, message: err instanceof Error ? err.message : String(err) },
+            503
+          );
+        }
+      }
+
+      // Fallback when PR_REVIEWERS DO binding is absent
+      const ownerId = randomToken(16);
+      const digestKey = `gh_wh_digest:${bodyDigest}`;
+      const rateKey = `gh_wh_pr:${fullName}:${pr.number}`;
       await env.ERRORS_DB.prepare(
         `DELETE FROM admin_refresh_locks WHERE connection_id LIKE 'gh_wh_%' AND expires_at <= ?1`
       )
         .bind(nowMs)
         .run()
         .catch(() => undefined);
-
-      // 1. Atomically deduplicate deliveries by authenticated body digest (never unsigned delivery ID alone).
       let acquiredDigest = false;
       try {
         acquiredDigest = await tryAcquireWebhookWindow(
@@ -3000,9 +3225,6 @@ export const handleGitHubWebhook = async (
       if (!acquiredDigest) {
         return json({ ok: true, event, deduplicated: true });
       }
-
-      // 2. Enforce a per-PR sync cooldown so replayed old deliveries cannot continuously enqueue work
-      //    after dedup entries expire.
       let acquiredRate = false;
       try {
         acquiredRate = await tryAcquireWebhookWindow(
@@ -3027,7 +3249,6 @@ export const handleGitHubWebhook = async (
           }
         });
       }
-
       try {
         const syncResult = await syncPullRequestsService(
           env,
@@ -3116,7 +3337,7 @@ export const handleAdminPrsApi = async (
   if (parts.length < 3) return undefined;
   const owner = decodeURIComponent(parts[0]!);
   const repoName = decodeURIComponent(parts[1]!);
-  const repo = `${owner}/${repoName}`;
+  const repo = canonicalRepoKey(`${owner}/${repoName}`);
   const prNumber = Number(parts[2]);
   if (!isValidRepoName(repo) || !Number.isInteger(prNumber) || prNumber <= 0) {
     return json({ error: "bad_request", message: "Invalid repository or PR number." }, 400);
@@ -3168,6 +3389,7 @@ export const handleAdminPrsApi = async (
       readonly boatMachine?: BoatMachineClass;
       readonly autoPostReviews?: boolean;
       readonly force?: boolean;
+      readonly idempotencyKey?: string;
     };
     const started = await triggerPrReviewService(
       env,

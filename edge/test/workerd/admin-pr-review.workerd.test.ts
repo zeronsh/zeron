@@ -3636,7 +3636,7 @@ describe("PR Review Dashboard, Settings, ChatGPT & GitHub Connections, PrReviewe
         },
         now
       );
-      await state.storage.setAlarm(now + 100);
+      await state.storage.setAlarm(Date.now() + 60_000);
     });
 
     await runDurableObjectAlarm(staleStub);
@@ -5927,10 +5927,16 @@ describe("PR Review Dashboard, Settings, ChatGPT & GitHub Connections, PrReviewe
       const u = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
       if (u.includes("/repos/zeronsh/zeron/issues/42/comments")) {
         injectedNewerCommentSync = true;
-        // Simulate a newer sync advancing synced_at on PR #42 while this older sync is still fetching GitHub!
+        // Simulate a newer comment-aware sync advancing PR #42's dedicated comment generation while this older sync is fetching!
         await env.ERRORS_DB.prepare(
-          "UPDATE admin_pull_requests SET synced_at = synced_at + 100 WHERE repo = 'zeronsh/zeron' AND pr_number = 42"
-        ).run();
+          `INSERT INTO admin_refresh_locks (connection_id, owner_id, expires_at)
+           VALUES ('pr_comment_gen:zeronsh/zeron:42', 'newer_sync', ?)
+           ON CONFLICT(connection_id) DO UPDATE SET
+             owner_id = excluded.owner_id,
+             expires_at = MAX(admin_refresh_locks.expires_at + 100, excluded.expires_at)`
+        )
+          .bind(now + 10_000)
+          .run();
       }
       return origCommentsFetch(input, init);
     }) as typeof fetch;
@@ -7403,7 +7409,9 @@ describe("PR Review Dashboard, Settings, ChatGPT & GitHub Connections, PrReviewe
     });
     const whSig1 = await signWebhook(whBody1);
 
-    // 1. Failed sync returns 502 and releases dedup/cooldown locks so redelivery can succeed!
+    // 1. Failed sync returns 502 and does NOT record the digest or cooldown so redelivery succeeds!
+    await fetch("https://api.github.com/__reset", { method: "POST" });
+    await fetch("https://api.github.com/__fail_next_pr42", { method: "POST" });
     const failedWhRes = await callAdmin(
       "https://admin.zeron.sh/webhooks/github",
       {
@@ -7415,7 +7423,7 @@ describe("PR Review Dashboard, Settings, ChatGPT & GitHub Connections, PrReviewe
         },
         body: whBody1
       },
-      { ...customEnv, GITHUB_BOT_TOKEN: undefined, VAULT: undefined },
+      customEnv,
       now + 50
     );
     expect(failedWhRes.status).toBe(502);
@@ -7460,14 +7468,15 @@ describe("PR Review Dashboard, Settings, ChatGPT & GitHub Connections, PrReviewe
     const ghCallsAfterReplay = ((await (await fetch("https://api.github.com/__state")).json()) as { calls: unknown[] }).calls.length;
     expect(ghCallsAfterReplay).toBe(ghCallsAfterWh1);
 
-    // 4. A different signed delivery for the same PR within the 10s per-PR cooldown returns 429!
+    // 4. A different signed delivery for the same PR within the 10s per-PR cooldown returns 202 (coalesced)
+    //    and durably schedules a trailing sync alarm instead of dropping the update!
     const whBody2 = JSON.stringify({
       action: "edited",
       repository: { full_name: "zeronsh/zeron" },
       pull_request: { number: 42 }
     });
     const whSig2 = await signWebhook(whBody2);
-    const rateLimitedWhRes = await callAdmin(
+    const coalescedWhRes = await callAdmin(
       "https://admin.zeron.sh/webhooks/github",
       {
         method: "POST",
@@ -7481,8 +7490,388 @@ describe("PR Review Dashboard, Settings, ChatGPT & GitHub Connections, PrReviewe
       customEnv,
       now + 70
     );
-    expect(rateLimitedWhRes.status).toBe(429);
-    expect(rateLimitedWhRes.headers.get("retry-after")).toBeTruthy();
+    expect(coalescedWhRes.status).toBe(202);
+    const coalescedJson = (await coalescedWhRes.json()) as { ok: boolean; coalesced?: boolean; scheduledAt?: number };
+    expect(coalescedJson.ok).toBe(true);
+    expect(coalescedJson.coalesced).toBe(true);
+    expect(coalescedJson.scheduledAt).toBeGreaterThan(0);
+
+    // Firing the trailing webhook DO alarm executes the coalesced sync cleanly!
+    const whStub = customEnv.PR_REVIEWERS!.get(customEnv.PR_REVIEWERS!.idFromName("wh-sync/zeronsh/zeron/42"));
+    await runDurableObjectAlarm(whStub);
+    const ghCallsAfterTrailing = ((await (await fetch("https://api.github.com/__state")).json()) as { calls: unknown[] }).calls.length;
+    expect(ghCallsAfterTrailing).toBeGreaterThan(ghCallsAfterReplay);
+  });
+
+  it("hardening v11: preserves canonical repo keys, protects comment refresh from metadata-only syncs, honors ChatGPT cooldown & error-only waiters, checks base SHA on REQUEST_CHANGES, preserves newer posting tuples on DO replay, reconciles ambiguous DO /start, arms pre-start cancel alarm, and chunks >2MB SQLite checkpoints", async () => {
+    const now = Date.now();
+    const customEnv: Env = {
+      ...(env as unknown as Env),
+      AUTH_MODE: "dev",
+      ADMIN_TOKEN: "test-admin-token",
+      ADMIN_SESSION_SECRET: "test-admin-session-secret",
+      GITHUB_WEBHOOK_SECRET: "whsec_test_v11_secret",
+      GITHUB_BOT_TOKEN: "ghs_bot_write_token",
+      BOAT_API_KEY: "boat_key_test"
+    };
+    const origDb = env.ERRORS_DB;
+    const actor = { userId: "u1", email: "alice@zeron.sh", name: "Alice", via: "token" as const };
+    const {
+      syncPullRequestsService,
+      triggerPrReviewService,
+      submitPrReviewService
+    } = await import("../../src/admin-prs");
+
+    // [f_10] Canonical repository key: syncing mixed-case "ZeronSH/Zeron" MUST write to canonical "zeronsh/zeron"
+    // rather than splitting one GitHub PR into two D1 rows!
+    await fetch("https://api.github.com/__reset", { method: "POST" });
+    await origDb.prepare("DELETE FROM admin_pull_requests WHERE LOWER(repo) = 'zeronsh/zeron' AND pr_number = 42").run();
+    const mixedCaseSync = await syncPullRequestsService(
+      customEnv,
+      { repos: ["ZeronSH/Zeron"], prNumber: 42 },
+      now
+    );
+    expect(mixedCaseSync.errors).toHaveLength(0);
+    expect(mixedCaseSync.syncedRepos).toEqual(["zeronsh/zeron"]);
+    const rowsByPr42 = await origDb
+      .prepare("SELECT repo FROM admin_pull_requests WHERE LOWER(repo) = 'zeronsh/zeron' AND pr_number = 42")
+      .all<{ repo: string }>();
+    expect(rowsByPr42.results).toHaveLength(1);
+    expect(rowsByPr42.results[0]?.repo).toBe("zeronsh/zeron");
+
+    // [f_5] Metadata-only repo sync advancing admin_pull_requests.synced_at MUST NOT discard an in-flight
+    // single-PR comment refresh!
+    await origDb.prepare("DELETE FROM admin_pr_comments WHERE repo = 'zeronsh/zeron' AND pr_number = 42").run();
+    await origDb
+      .prepare(
+        `INSERT INTO admin_pr_comments
+           (id, repo, pr_number, github_comment_id, kind, author_login, author_avatar, body, html_url, posted_via_admin, created_at, updated_at)
+         VALUES ('gh_issue_deleted_stale', 'zeronsh/zeron', 42, 888001, 'issue', 'alice', NULL, 'Deleted upstream', 'https://github.com/zeronsh/zeron/pull/42#issuecomment-888001', 0, ?, ?)`
+      )
+      .bind(now - 5000, now - 5000)
+      .run();
+    let injectedMetaOnlyBump = false;
+    const origMetaFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const u = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (!injectedMetaOnlyBump && u.includes("/repos/zeronsh/zeron/issues/42/comments")) {
+        injectedMetaOnlyBump = true;
+        // Metadata-only repo sync bumps admin_pull_requests.synced_at ONLY (NOT pr_comment_gen)
+        await origDb
+          .prepare("UPDATE admin_pull_requests SET synced_at = synced_at + 500 WHERE repo = 'zeronsh/zeron' AND pr_number = 42")
+          .run();
+      }
+      return origMetaFetch(input, init);
+    }) as typeof fetch;
+    try {
+      const res = await syncPullRequestsService(customEnv, { repos: ["zeronsh/zeron"], prNumber: 42 }, now + 10);
+      expect(res.errors).toHaveLength(0);
+    } finally {
+      globalThis.fetch = origMetaFetch;
+    }
+    expect(injectedMetaOnlyBump).toBe(true);
+    const prunedAfterMetaBump = await origDb
+      .prepare("SELECT id FROM admin_pr_comments WHERE id = 'gh_issue_deleted_stale'")
+      .first<{ id: string }>();
+    expect(prunedAfterMetaBump).toBeNull();
+
+    // [f_3 & f_4] Pool resolver MUST honor cooldown before refreshing expiring accounts, AND a waiting
+    // refreshStoredChatGptToken caller MUST NOT treat an error-only updated_at bump as a successful refresh!
+    const coolConnId = "chatgpt_user_u1_cool_v11";
+    const sealedExpiredCool = await sealAdminSecret(customEnv, `chatgpt||${coolConnId}`, {
+      accessToken: "expired_cool_tok",
+      refreshToken: "rt_cool_v11",
+      email: "cool-v11@zeron.sh",
+      accountId: "acc_cool_v11",
+      expiresAt: now - 5_000,
+      lastRefresh: now - 3_600_000,
+      authMethod: "codex_oauth"
+    });
+    await origDb.batch([
+      origDb.prepare("DELETE FROM admin_connections WHERE provider = 'chatgpt'"),
+      origDb.prepare("DELETE FROM admin_chatgpt_pool_stats"),
+      origDb.prepare("DELETE FROM admin_refresh_locks WHERE connection_id = ?").bind(coolConnId),
+      origDb
+        .prepare(
+          `INSERT INTO admin_connections
+             (id, scope, owner_user_id, provider, status, account_label, account_email, account_id, plan, encrypted_payload, expires_at, last_refresh_at, created_at, updated_at)
+           VALUES (?, 'user', 'u1', 'chatgpt', 'connected', 'cool-v11@zeron.sh', 'cool-v11@zeron.sh', 'acc_cool_v11', 'pro', ?, ?, ?, ?, ?)`
+        )
+        .bind(coolConnId, sealedExpiredCool, now - 5_000, now - 3_600_000, now - 3_600_000, now - 5_000),
+      origDb
+        .prepare(
+          `INSERT INTO admin_chatgpt_pool_stats
+             (connection_id, owner_user_id, owner_email, auth_method, enabled, last_used_at, use_count, error_count, rate_limited_until, last_status_code, updated_at)
+           VALUES (?, 'u1', 'alice@zeron.sh', 'codex_oauth', 1, ?, 0, 1, ?, 429, ?)`
+        )
+        .bind(coolConnId, now, now + 60_000, now)
+    ]);
+    let refreshTokenCallsDuringCooldown = 0;
+    const origCoolFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const u = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (u.includes("auth.openai.com/oauth/token")) {
+        refreshTokenCallsDuringCooldown++;
+        return new Response(JSON.stringify({ error: "temporarily_unavailable", error_description: "503 transient" }), {
+          status: 503,
+          headers: { "content-type": "application/json" }
+        });
+      }
+      return origCoolFetch(input, init);
+    }) as typeof fetch;
+    try {
+      const poolDuringCooldown = await resolveAdminLlmPool(customEnv, now);
+      expect(refreshTokenCallsDuringCooldown).toBe(0);
+      expect(poolDuringCooldown.pool).toHaveLength(0);
+
+      // [f_4] Two concurrent refreshes hitting 503: waiter MUST receive ok:false (NOT ok:true with expired token)!
+      const [refA, refB] = await Promise.all([
+        refreshStoredChatGptToken(customEnv, now + 70_000, coolConnId, { waitPollMs: 15, waitMaxAttempts: 20 }),
+        refreshStoredChatGptToken(customEnv, now + 70_000, coolConnId, { waitPollMs: 15, waitMaxAttempts: 20 })
+      ]);
+      expect(refA.ok).toBe(false);
+      expect(refB.ok).toBe(false);
+    } finally {
+      globalThis.fetch = origCoolFetch;
+    }
+
+    // [f_7] Saved REQUEST_CHANGES review MUST verify BOTH head AND base SHA (rejecting base-only retarget with 409)!
+    await fetch("https://api.github.com/__reset", { method: "POST" });
+    const reqChangesRevId = "rev_pr42_base_retarget_v11";
+    await origDb
+      .prepare(
+        `INSERT INTO admin_pr_reviews
+           (id, repo, pr_number, head_sha, base_sha, status, stage, mode, model, provider,
+            score, grade, penalty, summary, findings_json, dropped_findings_json, resolved_json, steps_json,
+            coverage_json, use_boat_vm, triggered_by_user_id, triggered_by_email, created_at, started_at, completed_at)
+         VALUES (?, 'zeronsh/zeron', 42, 'head222222222222222222222222222222222222', 'old_base_different_00000000000000000000',
+                 'completed', 'completed', 'full', 'gpt-6.2-sol', 'openai_api',
+                 2, 'D', 3.0, 'Found P0.', '[]', '[]', '[]', '[]',
+                 '{"requestedMode":"full","effectiveMode":"full","autoEscalated":false,"escalationReasons":[],"triggeredSpecialists":[],"specialistsRun":[],"skippedSpecialists":[],"verifierRan":true}',
+                 0, 'u1', 'alice@zeron.sh', ?, ?, ?)`
+      )
+      .bind(reqChangesRevId, now - 5000, now - 5000, now - 4000)
+      .run();
+    const staleBaseReqChanges = await submitPrReviewService(
+      customEnv,
+      actor,
+      "https://admin.zeron.sh",
+      { repo: "zeronsh/zeron", prNumber: 42, event: "REQUEST_CHANGES", reviewId: reqChangesRevId, body: "Blocking changes", postAs: "bot" },
+      now
+    );
+    expect(staleBaseReqChanges.ok).toBe(false);
+    if (!staleBaseReqChanges.ok) {
+      expect(staleBaseReqChanges.status).toBe(409);
+    }
+
+    // [f_6] Cleanup-driven DO terminal D1 replay MUST NOT overwrite a newer manual posting tuple in D1!
+    const tupleRevId = "rev_posting_tuple_v11";
+    await origDb
+      .prepare(
+        `INSERT INTO admin_pr_reviews
+           (id, repo, pr_number, head_sha, base_sha, status, stage, mode, model, provider,
+            use_boat_vm, boat_vm_status, posted_to_github_at, posted_review_id, posted_by,
+            triggered_by_user_id, triggered_by_email, created_at, started_at, completed_at)
+         VALUES (?, 'zeronsh/zeron', 42, 'head222222222222222222222222222222222222', 'base111111111111111111111111111111111111',
+                 'completed', 'completed', 'full', 'gpt-6.2-sol', 'openai_api',
+                 1, 'cleanup_pending', ?, '999002', '@alice',
+                 'u1', 'alice@zeron.sh', ?, ?, ?)`
+      )
+      .bind(tupleRevId, now + 500, now - 10_000, now - 10_000, now - 1000)
+      .run();
+    const tupleStub = customEnv.PR_REVIEWERS!.get(customEnv.PR_REVIEWERS!.idFromName(`rev/${tupleRevId}`));
+    await runInDurableObject(tupleStub, async (instance) => {
+      const doObj = instance as unknown as {
+        writeSqlJson(id: string, value: unknown, ts?: number): void;
+        flushPendingTerminalD1(): Promise<boolean>;
+      };
+      doObj.writeSqlJson(
+        "current",
+        {
+          reviewId: tupleRevId,
+          repo: "zeronsh/zeron",
+          prNumber: 42,
+          headSha: "head222222222222222222222222222222222222",
+          baseSha: "base111111111111111111111111111111111111",
+          status: "completed",
+          stage: "completed",
+          mode: "full",
+          focus: null,
+          model: "gpt-6.2-sol",
+          provider: "openai_api",
+          riskTier: "low",
+          specialists: [],
+          coverage: null,
+          diffPatchId: null,
+          commitPatchIds: [],
+          carriedFromReviewId: null,
+          carriedFromHeadSha: null,
+          useBoatVm: true,
+          boatSandboxId: null,
+          boatVmStatus: "cleaned",
+          boatLogs: [],
+          summary: "Cleaned.",
+          prImpact: "low",
+          score: 5,
+          grade: "A+",
+          penalty: 0,
+          findings: [],
+          droppedFindings: [],
+          resolved: [],
+          steps: [],
+          usage: { inputTokens: 10, cachedInputTokens: 0, outputTokens: 10, reasoningTokens: 0, totalTokens: 20, llmCalls: 1, estimatedCostUsd: 0 },
+          errorMessage: null,
+          postedToGithubAt: now - 1000, // OLDER auto-post tuple!
+          postedReviewId: "777001",
+          postedBy: "zeronsh[bot]",
+          startedAt: now - 10_000,
+          completedAt: now - 1000,
+          lastHeartbeatAt: now,
+          canceled: false
+        },
+        now
+      );
+      doObj.writeSqlJson("pending_d1_sync", { attempts: 0, generation: 1 }, now);
+      await doObj.flushPendingTerminalD1();
+    });
+    const tupleAfterReplay = await origDb
+      .prepare("SELECT boat_vm_status, posted_review_id, posted_by, posted_to_github_at FROM admin_pr_reviews WHERE id = ?")
+      .bind(tupleRevId)
+      .first<{ boat_vm_status: string; posted_review_id: string | null; posted_by: string | null; posted_to_github_at: number | null }>();
+    expect(tupleAfterReplay?.boat_vm_status).toBe("cleaned");
+    expect(tupleAfterReplay?.posted_review_id).toBe("999002");
+    expect(tupleAfterReplay?.posted_by).toBe("@alice");
+    expect(tupleAfterReplay?.posted_to_github_at).toBe(now + 500);
+
+    // [f_9] Ambiguous /start transport failure AFTER DO accepted /start MUST reconcile against the same DO
+    // and return { ok: true, review } instead of marking failed and launching a duplicate review!
+    const ambigKey = "idem-ambig-start-v11";
+    let droppedFirstStartResp = false;
+    const ambigEnv: Env = {
+      ...customEnv,
+      PR_REVIEWERS: {
+        idFromName: customEnv.PR_REVIEWERS!.idFromName.bind(customEnv.PR_REVIEWERS!),
+        get: (id: DurableObjectId) => {
+          const realStub = customEnv.PR_REVIEWERS!.get(id);
+          return new Proxy(realStub, {
+            get(target, prop, receiver) {
+              if (prop === "fetch") {
+                return async (input: RequestInfo | URL, init?: RequestInit) => {
+                  const u = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+                  const resp = await target.fetch(input, init);
+                  if (!droppedFirstStartResp && u.endsWith("/start")) {
+                    droppedFirstStartResp = true;
+                    throw new Error("SIMULATED_DROPPED_START_RESPONSE");
+                  }
+                  return resp;
+                };
+              }
+              return Reflect.get(target, prop, receiver);
+            }
+          });
+        }
+      } as unknown as DurableObjectNamespace
+    };
+    const ambigTriggerRes = await triggerPrReviewService(
+      ambigEnv,
+      actor,
+      "https://admin.zeron.sh",
+      { repo: "zeronsh/zeron", prNumber: 42, force: true, idempotencyKey: ambigKey, useBoatVm: false, autoPostReviews: false },
+      now + 100
+    );
+    expect(droppedFirstStartResp).toBe(true);
+    expect(ambigTriggerRes.ok).toBe(true);
+    if (ambigTriggerRes.ok) {
+      expect(ambigTriggerRes.review.status).not.toBe("failed");
+      // Cancel cleanly so no lingering alarm interferes
+      await customEnv.PR_REVIEWERS!.get(customEnv.PR_REVIEWERS!.idFromName(`rev/${ambigTriggerRes.review.id}`)).fetch(
+        "https://pr-reviewer.internal/cancel",
+        { method: "POST" }
+      );
+    }
+
+    // [f_2] Pre-start canceled review /start MUST arm the terminal retry alarm when D1 flush fails!
+    const preCancelAlarmId = "rev_pre_cancel_alarm_v11";
+    const preCancelAlarmStub = customEnv.PR_REVIEWERS!.get(
+      customEnv.PR_REVIEWERS!.idFromName(`rev/${preCancelAlarmId}`)
+    );
+    await preCancelAlarmStub.fetch("https://pr-reviewer.internal/cancel", { method: "POST" });
+    await runInDurableObject(preCancelAlarmStub, async (instance, state) => {
+      const doObj = instance as unknown as { env: Env };
+      const origDoDb = doObj.env.ERRORS_DB;
+      doObj.env.ERRORS_DB = {
+        prepare: () => ({ bind: () => ({ run: async () => { throw new Error("D1_OUTAGE"); } }) }),
+        batch: async () => {
+          throw new Error("D1_OUTAGE");
+        }
+      } as unknown as D1Database;
+      try {
+        const res = await instance.fetch(
+          new Request("https://pr-reviewer.internal/start", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+              reviewId: preCancelAlarmId,
+              repo: "zeronsh/zeron",
+              prNumber: 42,
+              mode: "full",
+              model: "gpt-6.2-sol",
+              reasoningEffort: "medium",
+              enableSpecialists: false,
+              useBoatVm: false,
+              boatMachine: "default",
+              autoPostReviews: false,
+              triggeredByUserId: "u1",
+              triggeredByEmail: "alice@zeron.sh",
+              adminOrigin: "https://admin.zeron.sh"
+            })
+          })
+        );
+        expect(res.status).toBe(200);
+        const alarm = await state.storage.getAlarm();
+        expect(alarm).not.toBeNull();
+      } finally {
+        doObj.env.ERRORS_DB = origDoDb;
+        await state.storage.deleteAlarm();
+      }
+    });
+
+    // [f_8] Large ReviewCheckpoint (> 2.5 MB of aggregate patch text) MUST save & reload cleanly across
+    // bounded SQLite chunk rows without hitting workerd's ~2 MB single-row limit!
+    const bigCpStub = customEnv.PR_REVIEWERS!.get(customEnv.PR_REVIEWERS!.idFromName("rev/rev_big_checkpoint_v11"));
+    await runInDurableObject(bigCpStub, async (instance) => {
+      const doObj = instance as unknown as {
+        saveCheckpoint(cp: Record<string, unknown>): void;
+        loadCheckpoint(): { files?: { filename: string; patch: string }[] } | null;
+        clearCheckpoint(): void;
+      };
+      const hugeFiles = Array.from({ length: 30 }, (_, i) => ({
+        filename: `src/large_module_${i}.ts`,
+        status: "modified",
+        additions: 2000,
+        deletions: 0,
+        changes: 2000,
+        patch: `@@ -1,1 +1,2000 @@\n+${"x".repeat(90_000)}_${i}`
+      }));
+      const totalChars = JSON.stringify(hugeFiles).length;
+      expect(totalChars).toBeGreaterThan(2_500_000);
+      doObj.saveCheckpoint({
+        nextStage: "analyzing",
+        stageAttempts: {},
+        activeSandboxId: null,
+        egressSandboxId: null,
+        boatCheckedOut: false,
+        boatUsedByAgent: false,
+        preferBoatEgress: false,
+        files: hugeFiles
+      });
+      const reloaded = doObj.loadCheckpoint();
+      expect(reloaded?.files).toHaveLength(30);
+      expect(reloaded?.files?.[29]?.filename).toBe("src/large_module_29.ts");
+      expect(reloaded?.files?.[29]?.patch.endsWith("_29")).toBe(true);
+      doObj.clearCheckpoint();
+      expect(doObj.loadCheckpoint()).toBeNull();
+    });
   });
 });
 

@@ -35,6 +35,7 @@ export const createAdminReviewFake = () => {
   let noBotAppReadOnly = false;
   let pr42ShiftBaseOn422 = false;
   let pr42BaseOverride: string | null = null;
+  let pr42FailNextGet = false;
   const usedSingleUseRefreshTokens = new Set<string>();
 
   const samplePr42 = {
@@ -303,6 +304,7 @@ export const createAdminReviewFake = () => {
       noBotAppReadOnly = false;
       pr42ShiftBaseOn422 = false;
       pr42BaseOverride = null;
+      pr42FailNextGet = false;
       usedSingleUseRefreshTokens.clear();
       return json({ ok: true });
     }
@@ -323,6 +325,10 @@ export const createAdminReviewFake = () => {
     }
     if (p === "/__shift_pr42_once" && request.method === "POST") {
       pr42ShiftPending = true;
+      return json({ ok: true });
+    }
+    if (p === "/__fail_next_pr42" && request.method === "POST") {
+      pr42FailNextGet = true;
       return json({ ok: true });
     }
     if (p === "/__fail_pr42_page2" && request.method === "POST") {
@@ -487,6 +493,10 @@ export const createAdminReviewFake = () => {
     }
 
     if (request.method === "GET" && p === "/repos/zeronsh/zeron/pulls/42") {
+      if (pr42FailNextGet) {
+        pr42FailNextGet = false;
+        return json({ message: "Simulated transient GitHub 502" }, 502);
+      }
       if (pr42ShiftPending) {
         return json({
           ...samplePr42,
