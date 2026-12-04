@@ -166,7 +166,7 @@ local function outside_app(ctx: any, path: string, whole: boolean, reveal: boole
 	local call = if reveal then files.reveal else files.open_external
 	call(target_of(ctx), path, if whole then true else nil):after(function() end, function()
 		ds.toast.show {
-			title = ui.t(if reveal then "files.workspace.not_revealed" else "files.workspace.not_opened", { name = base_name(path) }),
+			title = ui.t(if reveal then "files.workspace.not_revealed" else "files.workspace.not_opened", { name = base_name(path), platform = ds.Locale.platform() }),
 			tone = "danger",
 		}
 	end)

@@ -22,7 +22,7 @@
 -- A web link's is made from the link alone, with no host to ask:
 -- its destination on the first line (its host and port: a view sets it in
 -- bold), the whole address on the second, and a third where localhost goes
--- somewhere else for its chat ("→ preview web", "On Build box, not this Mac").
+-- somewhere else for its chat ("→ preview web", "On Build box, not this computer").
 -- It is always there when the words of the link aren't its address (a
 -- `[docs](https://evil.example)`).
 --
