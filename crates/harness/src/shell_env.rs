@@ -36,6 +36,7 @@ enum CaptureOutcome {
 struct CaptureState {
     failures: usize,
     retry_at: Option<std::time::Instant>,
+    in_flight: bool,
 }
 
 #[cfg(unix)]
@@ -48,7 +49,14 @@ static FALLBACK_CACHE: OnceLock<Snapshot> = OnceLock::new();
 static CAPTURE_RETRY: std::sync::Mutex<CaptureState> = std::sync::Mutex::new(CaptureState {
     failures: 0,
     retry_at: None,
+    in_flight: false,
 });
+
+#[cfg(unix)]
+static CAPTURE_DONE: std::sync::Condvar = std::sync::Condvar::new();
+
+#[cfg(unix)]
+const INITIAL_IN_FLIGHT_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
 #[cfg(unix)]
 const FAILED_CAPTURE_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(15);
@@ -89,10 +97,32 @@ fn allow_explicit_retry_with(
 }
 
 #[cfg(unix)]
+struct InFlightGuard<'a> {
+    retry: &'a std::sync::Mutex<CaptureState>,
+    done: &'a std::sync::Condvar,
+    active: bool,
+}
+
+#[cfg(unix)]
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            let mut state = self
+                .retry
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.in_flight = false;
+            self.done.notify_all();
+        }
+    }
+}
+
+#[cfg(unix)]
 fn snapshot_with(
     cache: &'static OnceLock<Snapshot>,
     fallback: &'static OnceLock<Snapshot>,
     retry: &std::sync::Mutex<CaptureState>,
+    done: &std::sync::Condvar,
     cooldown: std::time::Duration,
     max_failures: usize,
     capture: impl FnOnce() -> CaptureOutcome,
@@ -100,19 +130,53 @@ fn snapshot_with(
     if let Some(snapshot) = cache.get() {
         return Some(snapshot);
     }
+    {
+        let mut state = retry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(snapshot) = cache.get() {
+            return Some(snapshot);
+        }
+        if state.in_flight {
+            if fallback.get().is_some() || state.failures > 0 {
+                return fallback.get();
+            }
+            let deadline = std::time::Instant::now() + INITIAL_IN_FLIGHT_WAIT;
+            while state.in_flight && cache.get().is_none() {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                let (next, _) = done
+                    .wait_timeout(state, remaining)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                state = next;
+            }
+            return cache.get().or_else(|| fallback.get());
+        }
+        if state.failures >= max_failures {
+            return fallback.get();
+        }
+        if state
+            .retry_at
+            .is_some_and(|until| std::time::Instant::now() < until)
+        {
+            return fallback.get();
+        }
+        state.in_flight = true;
+    }
+    let mut guard = InFlightGuard {
+        retry,
+        done,
+        active: true,
+    };
+    let outcome = capture();
     let mut state = retry
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(snapshot) = cache.get() {
-        return Some(snapshot);
-    }
-    if state.failures >= max_failures {
-        return fallback.get();
-    }
-    if state.retry_at.is_some_and(|until| std::time::Instant::now() < until) {
-        return fallback.get();
-    }
-    match capture() {
+    state.in_flight = false;
+    guard.active = false;
+    let out = match outcome {
         CaptureOutcome::Full(snapshot) => {
             let _ = cache.set(snapshot);
             state.failures = 0;
@@ -128,7 +192,9 @@ fn snapshot_with(
             record_failed_capture(&mut state, cooldown);
             fallback.get()
         }
-    }
+    };
+    done.notify_all();
+    out
 }
 
 #[cfg(unix)]
@@ -143,7 +209,7 @@ fn probe_inconclusive_with(
     let state = retry
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    state.failures > 0 && state.failures < max_failures
+    state.in_flight || (state.failures > 0 && state.failures < max_failures)
 }
 
 #[cfg(unix)]
@@ -155,6 +221,7 @@ fn snapshot() -> Option<&'static Snapshot> {
         &CACHE,
         &FALLBACK_CACHE,
         &CAPTURE_RETRY,
+        &CAPTURE_DONE,
         FAILED_CAPTURE_COOLDOWN,
         MAX_FAILED_CAPTURES,
         unix::capture,
@@ -251,7 +318,7 @@ pub fn prewarm() {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(target_os = "macos", all(unix, test)))]
 pub(crate) fn set_fd_nonblocking(fd: std::os::fd::RawFd) -> bool {
     unix::set_nonblocking(fd)
 }
@@ -809,10 +876,12 @@ mod tests {
         let retry = std::sync::Mutex::new(CaptureState {
             failures: 0,
             retry_at: None,
+            in_flight: false,
         });
+        let done = std::sync::Condvar::new();
         let calls = std::sync::atomic::AtomicUsize::new(0);
         let run = |outcome: CaptureOutcome, cooldown: std::time::Duration| {
-            snapshot_with(&TEST_CACHE, &TEST_FALLBACK, &retry, cooldown, 3, || {
+            snapshot_with(&TEST_CACHE, &TEST_FALLBACK, &retry, &done, cooldown, 3, || {
                 calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 outcome
             })
@@ -866,13 +935,16 @@ mod tests {
         let retry = std::sync::Mutex::new(CaptureState {
             failures: 0,
             retry_at: None,
+            in_flight: false,
         });
+        let done = std::sync::Condvar::new();
         let calls = std::sync::atomic::AtomicUsize::new(0);
         for expected in 1..=2 {
             assert!(snapshot_with(
                 &EXHAUSTED_CACHE,
                 &EXHAUSTED_FALLBACK,
                 &retry,
+                &done,
                 std::time::Duration::ZERO,
                 2,
                 || {
@@ -888,6 +960,7 @@ mod tests {
             &EXHAUSTED_CACHE,
             &EXHAUSTED_FALLBACK,
             &retry,
+            &done,
             std::time::Duration::ZERO,
             2,
             || {
@@ -905,6 +978,7 @@ mod tests {
             &EXHAUSTED_CACHE,
             &EXHAUSTED_FALLBACK,
             &retry,
+            &done,
             std::time::Duration::from_secs(60),
             2,
             || {
@@ -924,6 +998,7 @@ mod tests {
             &EXHAUSTED_CACHE,
             &EXHAUSTED_FALLBACK,
             &retry,
+            &done,
             std::time::Duration::from_secs(60),
             2,
             || {
@@ -946,6 +1021,7 @@ mod tests {
             &EXHAUSTED_CACHE,
             &EXHAUSTED_FALLBACK,
             &retry,
+            &done,
             std::time::Duration::ZERO,
             2,
             || {
@@ -956,6 +1032,84 @@ mod tests {
         .expect("successful capture stays cached for process lifetime");
         assert_eq!(kept.path.as_deref(), Some(OsStr::new("/recovered/bin")));
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 3);
+
+        static CONCURRENT_CACHE: OnceLock<Snapshot> = OnceLock::new();
+        static CONCURRENT_FALLBACK: OnceLock<Snapshot> = OnceLock::new();
+        let shared = std::sync::Arc::new((
+            std::sync::Mutex::new(CaptureState {
+                failures: 0,
+                retry_at: None,
+                in_flight: false,
+            }),
+            std::sync::Condvar::new(),
+        ));
+        let first_fb = snapshot_with(
+            &CONCURRENT_CACHE,
+            &CONCURRENT_FALLBACK,
+            &shared.0,
+            &shared.1,
+            std::time::Duration::ZERO,
+            3,
+            || {
+                CaptureOutcome::Fallback(Snapshot {
+                    path: Some(OsString::from("/fallback/bin")),
+                    vars: Vec::new(),
+                })
+            },
+        )
+        .expect("initial fallback cached");
+        assert_eq!(first_fb.path.as_deref(), Some(OsStr::new("/fallback/bin")));
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let shared_bg = shared.clone();
+        let handle = std::thread::spawn(move || {
+            snapshot_with(
+                &CONCURRENT_CACHE,
+                &CONCURRENT_FALLBACK,
+                &shared_bg.0,
+                &shared_bg.1,
+                std::time::Duration::from_secs(60),
+                3,
+                || {
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.recv();
+                    CaptureOutcome::Full(Snapshot {
+                        path: Some(OsString::from("/full/bin")),
+                        vars: Vec::new(),
+                    })
+                },
+            )
+            .and_then(|s| s.path.clone())
+        });
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("retry entered capture outside mutex");
+        let check_started = std::time::Instant::now();
+        let concurrent_fb = snapshot_with(
+            &CONCURRENT_CACHE,
+            &CONCURRENT_FALLBACK,
+            &shared.0,
+            &shared.1,
+            std::time::Duration::ZERO,
+            3,
+            || panic!("concurrent caller must not launch duplicate capture"),
+        )
+        .expect("concurrent caller gets fallback immediately");
+        assert_eq!(
+            concurrent_fb.path.as_deref(),
+            Some(OsStr::new("/fallback/bin"))
+        );
+        assert!(probe_inconclusive_with(&CONCURRENT_CACHE, &shared.0, 3));
+        assert!(
+            check_started.elapsed() < std::time::Duration::from_millis(200),
+            "concurrent lookup must not block on in-flight retry capture"
+        );
+        let _ = release_tx.send(());
+        assert_eq!(
+            handle.join().unwrap().as_deref(),
+            Some(OsStr::new("/full/bin"))
+        );
+        assert!(!probe_inconclusive_with(&CONCURRENT_CACHE, &shared.0, 3));
 
         let dir = tempfile::tempdir().unwrap();
         let script = dir.path().join("leaky-shell");

@@ -25,6 +25,15 @@ pub(crate) fn context_opt(
     binary: &Path,
     extra: &[PathBuf],
 ) -> Result<Option<ModelContext>, HarnessError> {
+    context_opt_with_budget(id, binary, extra, std::time::Duration::from_secs(3))
+}
+
+pub(crate) fn context_opt_with_budget(
+    id: HarnessId,
+    binary: &Path,
+    extra: &[PathBuf],
+    keychain_budget: std::time::Duration,
+) -> Result<Option<ModelContext>, HarnessError> {
     let home = crate::executable::home_or_current_dir();
     let claude_env_dir = std::env::var_os("CLAUDE_CONFIG_DIR")
         .filter(|v| !v.is_empty())
@@ -124,14 +133,19 @@ pub(crate) fn context_opt(
         );
     }
     hash_files(&mut hash, files.iter().chain(extra))?;
-    if id == HarnessId::ClaudeCode
-        && !hash_claude_auth(
+    let mut cacheable = true;
+    if id == HarnessId::ClaudeCode {
+        match hash_claude_auth(
             &mut hash,
             &claude_root,
-            read_claude_keychain(claude_env_dir.as_deref()),
-        )?
-    {
-        return Ok(None);
+            read_claude_keychain(claude_env_dir.as_deref(), keychain_budget),
+        )? {
+            ClaudeAuthHash::Cacheable => {}
+            ClaudeAuthHash::UncacheableSample => {
+                cacheable = false;
+            }
+            ClaudeAuthHash::Uncheckable => return Ok(None),
+        }
     }
     if id == HarnessId::Antigravity
         && let Ok(root) = crate::acp::antigravity_home()
@@ -168,6 +182,7 @@ pub(crate) fn context_opt(
         hash: format!("{:x}", hash.finalize()),
         binary_path: binary,
         binary_version: version,
+        cacheable,
     }))
 }
 
@@ -344,6 +359,7 @@ fn lookup_verified_claude_binding(
     }
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum KeychainRead {
     Present(Vec<u8>),
@@ -489,42 +505,59 @@ fn run_security_bin(bin: &Path, args: &[&str], timeout: std::time::Duration) -> 
 }
 
 #[cfg(target_os = "macos")]
-fn read_claude_keychain(config_dir: Option<&Path>) -> KeychainRead {
+fn read_claude_keychain(
+    config_dir: Option<&Path>,
+    budget: std::time::Duration,
+) -> KeychainRead {
     if std::env::var("ZERON_DEVICE_PLATFORM").as_deref() == Ok("cloud") {
         return KeychainRead::Absent;
     }
+    let deadline = std::time::Instant::now() + budget;
     let security = Path::new("/usr/bin/security");
-    let timeout = std::time::Duration::from_secs(3);
     let service = claude_keychain_service(config_dir);
     let who = std::env::var("USER")
         .or_else(|_| std::env::var("LOGNAME"))
         .unwrap_or_default();
     let first = if !who.is_empty() {
-        run_security_bin(
-            security,
-            &["find-generic-password", "-a", &who, "-s", &service, "-w"],
-            timeout,
-        )
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            KeychainExec::Failed
+        } else {
+            run_security_bin(
+                security,
+                &["find-generic-password", "-a", &who, "-s", &service, "-w"],
+                remaining,
+            )
+        }
     } else {
         KeychainExec::NotFound
     };
     match first {
         KeychainExec::Ok(bytes) => KeychainRead::Present(bytes),
-        KeychainExec::NotFound => match run_security_bin(
-            security,
-            &["find-generic-password", "-s", &service, "-w"],
-            timeout,
-        ) {
-            KeychainExec::Ok(bytes) => KeychainRead::Present(bytes),
-            KeychainExec::NotFound => KeychainRead::Absent,
-            KeychainExec::Failed => KeychainRead::Unverified,
-        },
+        KeychainExec::NotFound => {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return KeychainRead::Unverified;
+            }
+            match run_security_bin(
+                security,
+                &["find-generic-password", "-s", &service, "-w"],
+                remaining,
+            ) {
+                KeychainExec::Ok(bytes) => KeychainRead::Present(bytes),
+                KeychainExec::NotFound => KeychainRead::Absent,
+                KeychainExec::Failed => KeychainRead::Unverified,
+            }
+        }
         KeychainExec::Failed => KeychainRead::Unverified,
     }
 }
 
 #[cfg(not(target_os = "macos"))]
-fn read_claude_keychain(_config_dir: Option<&Path>) -> KeychainRead {
+fn read_claude_keychain(
+    _config_dir: Option<&Path>,
+    _budget: std::time::Duration,
+) -> KeychainRead {
     KeychainRead::Absent
 }
 
@@ -636,48 +669,47 @@ fn hash_claude_sibling_keys(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClaudeAuthHash {
+    Cacheable,
+    UncacheableSample,
+    Uncheckable,
+}
+
 fn hash_claude_auth(
     hash: &mut Sha256,
     claude_root: &Path,
     keychain: KeychainRead,
-) -> Result<bool, HarnessError> {
+) -> Result<ClaudeAuthHash, HarnessError> {
     field(hash, b"claude-active-auth");
     let (store_tag, raw_bytes) = match keychain {
         KeychainRead::Present(bytes) => (b"keychain".as_slice(), Some(bytes)),
-        KeychainRead::Unverified => return Ok(false),
+        KeychainRead::Unverified => return Ok(ClaudeAuthHash::Uncheckable),
         KeychainRead::Absent => {
             let creds_path = claude_root.join(".credentials.json");
             match crate::bounded_file::read(&creds_path, MAX_HASHED_FILE) {
                 Ok(bytes) => (b"file".as_slice(), Some(bytes)),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => (b"absent".as_slice(), None),
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        std::io::ErrorKind::InvalidInput | std::io::ErrorKind::FileTooLarge
-                    ) =>
-                {
-                    return Ok(false);
-                }
-                Err(_) => return Ok(false),
+                Err(_) => return Ok(ClaudeAuthHash::Uncheckable),
             }
         }
     };
     let Some(bytes) = raw_bytes else {
         hash.update([0]);
-        return Ok(true);
+        return Ok(ClaudeAuthHash::Cacheable);
     };
     let Some(doc) = parse_claude_credentials_json(&bytes) else {
-        return Ok(false);
+        return Ok(ClaudeAuthHash::Uncheckable);
     };
     let Some(map) = doc.as_object() else {
-        return Ok(false);
+        return Ok(ClaudeAuthHash::Uncheckable);
     };
     match map.get("claudeAiOauth") {
         None | Some(serde_json::Value::Null) => {
             hash.update([1]);
             field(hash, store_tag);
             hash_claude_sibling_keys(hash, map);
-            Ok(true)
+            Ok(ClaudeAuthHash::Cacheable)
         }
         Some(serde_json::Value::Object(oauth)) => {
             let embedded_account =
@@ -702,7 +734,10 @@ fn hash_claude_auth(
                     .map(|b| (Some(b.account), b.org, None))
             };
             let Some((account, org, email)) = identity else {
-                return Ok(false);
+                hash.update([3]);
+                field(hash, store_tag);
+                field(hash, &bytes);
+                return Ok(ClaudeAuthHash::UncacheableSample);
             };
             hash.update([2]);
             field(hash, store_tag);
@@ -736,9 +771,9 @@ fn hash_claude_auth(
                 field(hash, scope.as_bytes());
             }
             hash_claude_sibling_keys(hash, map);
-            Ok(true)
+            Ok(ClaudeAuthHash::Cacheable)
         }
-        Some(_) => Ok(false),
+        Some(_) => Ok(ClaudeAuthHash::Uncheckable),
     }
 }
 
@@ -841,23 +876,39 @@ mod tests {
     #[test]
     fn claude_auth_handles_token_rotation_unverified_bypass_and_keychain_switches() {
         let dir = tempfile::tempdir().unwrap();
-        let hash_for = |keychain: KeychainRead| -> Option<String> {
+        let hash_for = |keychain: KeychainRead| -> Option<(String, bool)> {
             let mut hash = Sha256::new();
-            let ok = hash_claude_auth(&mut hash, dir.path(), keychain).unwrap();
-            ok.then(|| format!("{:x}", hash.finalize()))
+            match hash_claude_auth(&mut hash, dir.path(), keychain).unwrap() {
+                ClaudeAuthHash::Cacheable => Some((format!("{:x}", hash.finalize()), true)),
+                ClaudeAuthHash::UncacheableSample => Some((format!("{:x}", hash.finalize()), false)),
+                ClaudeAuthHash::Uncheckable => None,
+            }
         };
 
-        let logged_out = hash_for(KeychainRead::Absent).expect("logged out is cacheable");
+        let (logged_out, logged_out_cacheable) =
+            hash_for(KeychainRead::Absent).expect("logged out is cacheable");
+        assert!(logged_out_cacheable);
 
         let creds_path = dir.path().join(".credentials.json");
         std::fs::write(
             &creds_path,
-            r#"{"claudeAiOauth":{"accessToken":"mc-opaque-unverified-at","refreshToken":"mc-opaque-unverified-rt","expiresAt":1000,"scopes":["user:inference"],"subscriptionType":"max"}}"#,
+            r#"{"claudeAiOauth":{"accessToken":"mc-opaque-unverified-at-a","refreshToken":"mc-opaque-unverified-rt-a","expiresAt":1000,"scopes":["user:inference"],"subscriptionType":"max"}}"#,
         )
         .unwrap();
-        assert!(
-            hash_for(KeychainRead::Absent).is_none(),
-            "opaque credentials without verified identity must bypass cache"
+        let (unverified_a, cacheable_a) =
+            hash_for(KeychainRead::Absent).expect("unverified opaque login produces sample fingerprint");
+        assert!(!cacheable_a, "opaque credentials without verified identity must not be cacheable");
+        std::fs::write(
+            &creds_path,
+            r#"{"claudeAiOauth":{"accessToken":"mc-opaque-unverified-at-b","refreshToken":"mc-opaque-unverified-rt-b","expiresAt":1000,"scopes":["user:inference"],"subscriptionType":"max"}}"#,
+        )
+        .unwrap();
+        let (unverified_b, cacheable_b) =
+            hash_for(KeychainRead::Absent).expect("second unverified opaque login produces sample fingerprint");
+        assert!(!cacheable_b);
+        assert_ne!(
+            unverified_a, unverified_b,
+            "switching between two unverified opaque logins must change the request-local fingerprint"
         );
 
         let verified_opaque = serde_json::json!({
@@ -870,9 +921,11 @@ mod tests {
             }
         });
         std::fs::write(&creds_path, verified_opaque.to_string()).unwrap();
-        assert!(hash_for(KeychainRead::Absent).is_none());
+        assert!(!hash_for(KeychainRead::Absent).unwrap().1);
         remember_verified_claude_binding(&verified_opaque, "acct-opaque-1", Some("org-1"));
-        let opaque_h1 = hash_for(KeychainRead::Absent).expect("verified opaque binding hashes");
+        let (opaque_h1, opaque_cacheable) =
+            hash_for(KeychainRead::Absent).expect("verified opaque binding hashes");
+        assert!(opaque_cacheable);
         assert_ne!(opaque_h1, logged_out);
 
         let rotated_access_only = serde_json::json!({
@@ -887,7 +940,7 @@ mod tests {
         std::fs::write(&creds_path, rotated_access_only.to_string()).unwrap();
         assert_eq!(
             hash_for(KeychainRead::Absent),
-            Some(opaque_h1.clone()),
+            Some((opaque_h1.clone(), true)),
             "access token rotation with verified refresh token must preserve hash"
         );
 
@@ -903,7 +956,9 @@ mod tests {
             }
         });
         std::fs::write(&creds_path, zeron_authored_1.to_string()).unwrap();
-        let zeron_h1 = hash_for(KeychainRead::Absent).expect("embedded identity hashes");
+        let (zeron_h1, zeron_cacheable) =
+            hash_for(KeychainRead::Absent).expect("embedded identity hashes");
+        assert!(zeron_cacheable);
         assert_eq!(
             zeron_h1, opaque_h1,
             "embedded identity and verified binding must agree on the same account hash"
@@ -922,7 +977,7 @@ mod tests {
         std::fs::write(&creds_path, zeron_authored_rotated.to_string()).unwrap();
         assert_eq!(
             hash_for(KeychainRead::Absent),
-            Some(zeron_h1.clone()),
+            Some((zeron_h1.clone(), true)),
             "rotating both tokens with embedded identity must keep the same hash"
         );
 
@@ -940,7 +995,7 @@ mod tests {
         std::fs::write(&creds_path, zeron_pro_plan.to_string()).unwrap();
         assert_ne!(
             hash_for(KeychainRead::Absent),
-            Some(zeron_h1.clone()),
+            Some((zeron_h1.clone(), true)),
             "plan change must invalidate catalog hash"
         );
 
@@ -992,24 +1047,30 @@ mod tests {
         .to_string()
         .into_bytes();
 
-        let kc_h_a = hash_for(KeychainRead::Present(kc_acct_a)).expect("Keychain A hashes");
+        let (kc_h_a, kc_a_cacheable) =
+            hash_for(KeychainRead::Present(kc_acct_a)).expect("Keychain A hashes");
+        assert!(kc_a_cacheable);
         assert_eq!(
             hash_for(KeychainRead::Present(kc_acct_a_rotated)),
-            Some(kc_h_a.clone()),
+            Some((kc_h_a.clone(), true)),
             "Keychain token rotation preserves hash even with shadowed credentials file"
         );
-        let kc_h_b = hash_for(KeychainRead::Present(kc_acct_b)).expect("Keychain B hashes");
+        let (kc_h_b, kc_b_cacheable) =
+            hash_for(KeychainRead::Present(kc_acct_b)).expect("Keychain B hashes");
+        assert!(kc_b_cacheable);
         assert_ne!(
             kc_h_a, kc_h_b,
             "Keychain-only account switch must change hash even when files are untouched"
         );
+        let (_, kc_unverified_cacheable) =
+            hash_for(KeychainRead::Present(kc_acct_b_unverified)).expect("unverified Keychain yields sample");
         assert!(
-            hash_for(KeychainRead::Present(kc_acct_b_unverified)).is_none(),
-            "unverified Keychain login must bypass cache"
+            !kc_unverified_cacheable,
+            "unverified Keychain login must disable persistent caching"
         );
         assert!(
             hash_for(KeychainRead::Unverified).is_none(),
-            "unreadable or locked Keychain must bypass cache instead of falling back to shadowed file"
+            "unreadable or locked Keychain must return Uncheckable instead of falling back to shadowed file"
         );
         assert_eq!(claude_keychain_service(None), "Claude Code-credentials");
         assert!(

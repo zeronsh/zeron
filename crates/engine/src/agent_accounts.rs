@@ -3929,6 +3929,25 @@ impl AgentAccounts {
                             keychain::WriteNewResult::AlreadyExists => {
                                 return Err(StoreWriteError::StoreChanged);
                             }
+                            keychain::WriteNewResult::TimedOut => {
+                                match keychain::read_credentials(service).await {
+                                    (Some(live), None, _)
+                                        if claude_oauth_fingerprint(&live).is_some()
+                                            && claude_oauth_fingerprint(&live)
+                                                == claude_oauth_fingerprint(credentials) =>
+                                    {
+                                        return Ok(());
+                                    }
+                                    (Some(_), _, _) => return Err(StoreWriteError::StoreChanged),
+                                    (None, _, _) => {
+                                        return Err(StoreWriteError::Failed(EngineError::Other(
+                                            "macOS Keychain timed out while saving the Claude Code \
+                                             login — unlock your keychain and try again."
+                                                .into(),
+                                        )));
+                                    }
+                                }
+                            }
                             keychain::WriteNewResult::Failed(err) => {
                                 match keychain::lookup_target(service).await {
                                     keychain::TargetLookup::Absent => {
@@ -4544,16 +4563,26 @@ mod keychain {
         (code == Some(0), stdout, stderr)
     }
 
-    async fn exec_code(args: &[&str]) -> (Option<i32>, String, String) {
-        exec_code_with_timeout(args, Some(EXEC_TIMEOUT)).await
+    struct ExecOutput {
+        code: Option<i32>,
+        stdout: String,
+        stderr: String,
+        timed_out: bool,
     }
 
-    async fn exec_code_with_timeout(
-        args: &[&str],
-        timeout: Option<Duration>,
-    ) -> (Option<i32>, String, String) {
+    async fn exec_code(args: &[&str]) -> (Option<i32>, String, String) {
+        let out = exec_code_with_timeout(args, EXEC_TIMEOUT).await;
+        (out.code, out.stdout, out.stderr)
+    }
+
+    async fn exec_code_with_timeout(args: &[&str], timeout: Duration) -> ExecOutput {
         if crate::runner::is_cloud_platform() {
-            return (None, String::new(), "a Cloud device has no keychain".into());
+            return ExecOutput {
+                code: None,
+                stdout: String::new(),
+                stderr: "a Cloud device has no keychain".into(),
+                timed_out: false,
+            };
         }
         let mut child = match tokio::process::Command::new(security_bin())
             .args(args)
@@ -4564,7 +4593,14 @@ mod keychain {
             .spawn()
         {
             Ok(child) => child,
-            Err(err) => return (None, String::new(), err.to_string()),
+            Err(err) => {
+                return ExecOutput {
+                    code: None,
+                    stdout: String::new(),
+                    stderr: err.to_string(),
+                    timed_out: false,
+                };
+            }
         };
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
@@ -4584,24 +4620,32 @@ mod keychain {
         };
         let outcome = {
             let run = async { tokio::join!(child.wait(), read_out, read_err) };
-            match timeout {
-                Some(limit) => tokio::time::timeout(limit, run).await.ok(),
-                None => Some(run.await),
-            }
+            tokio::time::timeout(timeout, run).await.ok()
         };
         match outcome {
-            Some((Ok(status), out, err)) => (
-                status.code(),
-                String::from_utf8_lossy(&out).to_string(),
-                String::from_utf8_lossy(&err).to_string(),
-            ),
+            Some((Ok(status), out, err)) => ExecOutput {
+                code: status.code(),
+                stdout: String::from_utf8_lossy(&out).to_string(),
+                stderr: String::from_utf8_lossy(&err).to_string(),
+                timed_out: false,
+            },
             Some((Err(err), _, _)) => {
                 let _ = child.kill().await;
-                (None, String::new(), err.to_string())
+                ExecOutput {
+                    code: None,
+                    stdout: String::new(),
+                    stderr: err.to_string(),
+                    timed_out: false,
+                }
             }
             None => {
                 let _ = child.kill().await;
-                (None, String::new(), "security timed out".into())
+                ExecOutput {
+                    code: None,
+                    stdout: String::new(),
+                    stderr: "security timed out".into(),
+                    timed_out: true,
+                }
             }
         }
     }
@@ -4612,6 +4656,7 @@ mod keychain {
     pub(super) enum WriteNewResult {
         Created,
         AlreadyExists,
+        TimedOut,
         Failed(String),
     }
 
@@ -4903,7 +4948,7 @@ mod keychain {
 
     pub(super) async fn write_new_credentials(service: &str, json: &str) -> WriteNewResult {
         let who = account();
-        let (code, _, stderr) = exec_code_with_timeout(
+        let out = exec_code_with_timeout(
             &[
                 "add-generic-password",
                 "-a",
@@ -4913,18 +4958,21 @@ mod keychain {
                 "-w",
                 json,
             ],
-            None,
+            EXEC_TIMEOUT,
         )
         .await;
-        match code {
+        if out.timed_out {
+            return WriteNewResult::TimedOut;
+        }
+        match out.code {
             Some(0) => WriteNewResult::Created,
             Some(DUPLICATE_ITEM) => WriteNewResult::AlreadyExists,
             _ => WriteNewResult::Failed(format!(
                 "Keychain write failed: {}",
-                if stderr.trim().is_empty() {
+                if out.stderr.trim().is_empty() {
                     "unknown error"
                 } else {
-                    stderr.trim()
+                    out.stderr.trim()
                 }
             )),
         }

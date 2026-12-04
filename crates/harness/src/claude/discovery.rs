@@ -14,6 +14,7 @@ struct State {
     response: Option<Result<Value, String>>,
 }
 impl InitializeCache {
+    #[cfg(test)]
     pub(super) async fn get<F, Fut>(
         &self,
         context: impl Fn() -> Result<[u8; 32], HarnessError>,
@@ -23,9 +24,25 @@ impl InitializeCache {
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<Value, HarnessError>>,
     {
+        let key = context()?;
+        self.get_async(key, || std::future::ready(context()), probe)
+            .await
+    }
+
+    pub(super) async fn get_async<F, Fut, K, KFut>(
+        &self,
+        key: [u8; 32],
+        recheck: K,
+        probe: F,
+    ) -> Result<Value, HarnessError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<Value, HarnessError>>,
+        K: FnOnce() -> KFut,
+        KFut: Future<Output = Result<[u8; 32], HarnessError>>,
+    {
         let requested_at = Instant::now();
         let mut state = self.state.lock().await;
-        let key = context()?;
         if state.context != Some(key) {
             *state = State {
                 context: Some(key),
@@ -38,7 +55,7 @@ impl InitializeCache {
             return response.clone().map_err(HarnessError::Protocol);
         }
         let response = probe().await.map_err(|error| error.to_string());
-        if context()? != key {
+        if !matches!(recheck().await, Ok(next) if next == key) {
             *state = State::default();
             return Err(HarnessError::Protocol(
                 "Claude credentials changed during initialize; retry".into(),

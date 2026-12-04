@@ -66,12 +66,37 @@ fn save(path: &Path, context: &ModelContext, models: &[Model]) -> std::io::Resul
     }
     result
 }
-fn unchanged(harness: &dyn Harness, context: &ModelContext) -> bool {
-    harness
-        .model_context()
-        .ok()
-        .flatten()
-        .is_some_and(|now| now.hash == context.hash)
+enum ContextCheck {
+    Unchanged,
+    Changed,
+    Uncheckable,
+}
+
+async fn check_context(
+    harness: &dyn Harness,
+    expected: &ModelContext,
+    budget: Duration,
+) -> ContextCheck {
+    match harness.resolve_model_context(budget).await {
+        Ok(Some(now)) if now.hash == expected.hash && now.cacheable == expected.cacheable => {
+            ContextCheck::Unchanged
+        }
+        Ok(Some(_)) => ContextCheck::Changed,
+        Ok(None) | Err(_) => ContextCheck::Uncheckable,
+    }
+}
+
+fn static_fallback(harness: &dyn Harness) -> Result<ModelCatalog, HarnessError> {
+    let models = harness.fallback_models();
+    if models.is_empty() {
+        return Err(HarnessError::Protocol(
+            "model catalog unavailable; retry".into(),
+        ));
+    }
+    Ok(ModelCatalog {
+        models,
+        source: "static",
+    })
 }
 
 pub(crate) async fn list_with_lease(
@@ -113,90 +138,76 @@ async fn list_inner(
         };
         hosted.apply(harness.id(), catalog.models, cli, source)
     };
-    let Some(context) = harness.model_context().map_err(|error| {
-        let failure = CatalogFailure::from(error);
-        tracing::warn!(code = %failure.code, error = %failure, "Model discovery context unavailable");
-        HarnessError::from(failure)
-    })? else {
-        let result = tokio::spawn({
+    let initial_budget = if force {
+        Duration::from_millis(1500)
+    } else {
+        Duration::from_millis(100)
+    };
+    let Some(context) = harness
+        .resolve_model_context(initial_budget)
+        .await
+        .map_err(|error| {
+            let failure = CatalogFailure::from(error);
+            tracing::warn!(code = %failure.code, error = %failure, "Model discovery context unavailable");
+            HarnessError::from(failure)
+        })?
+    else {
+        if harness.id() == zeron_proto::HarnessId::ClaudeCode {
+            return static_fallback(harness.as_ref()).map(|catalog| overlay(catalog, None));
+        }
+        return tokio::spawn({
             let harness = harness.clone();
             async move {
                 let _lease = lease;
                 harness.model_catalog(force).await
             }
         })
-        .await;
-        if !matches!(harness.model_context(), Ok(None)) {
-            return Err(HarnessError::Protocol(
-                "model discovery context changed; retry".into(),
-            ));
-        }
-        let catalog = match result {
-            Ok(Ok(catalog)) if !catalog.models.is_empty() => catalog,
-            Ok(Err(error)) if !CatalogFailure::classify(&error).allows_stale() => {
-                if harness.id() == zeron_proto::HarnessId::ClaudeCode
-                    && CatalogFailure::classify(&error) == CatalogFailureCode::AuthRequired
-                {
-                    ModelCatalog {
-                        models: harness.fallback_models(),
-                        source: "static",
-                    }
-                } else {
-                    return Err(CatalogFailure::from(error).into());
-                }
-            }
-            other => {
-                tracing::warn!(error = ?other, harness = ?harness.id(), "Model discovery unavailable without cache context");
-                let models = harness.fallback_models();
-                if models.is_empty() {
-                    return match other {
-                        Ok(Err(error)) => Err(error),
-                        _ => Err(HarnessError::Protocol(
-                            "model catalog unavailable; retry".into(),
-                        )),
-                    };
-                }
-                ModelCatalog {
-                    models,
-                    source: "static",
-                }
-            }
-        };
-        return Ok(overlay(catalog, None));
+        .await
+        .map_err(|error| HarnessError::Protocol(format!("model discovery task failed: {error}")))?
+        .map(|catalog| overlay(catalog, None));
     };
+    enum RefreshOutcome {
+        Done(Result<ModelCatalog, HarnessError>),
+        ContextChanged,
+        Uncheckable,
+    }
     let path = location(root, harness.as_ref(), &context);
-    let disk = read(&path, &context);
+    let disk = context.cacheable.then(|| read(&path, &context)).flatten();
     let mut refresh = tokio::spawn({
         let harness = harness.clone();
         let context = context.clone();
         let path = path.clone();
         async move {
             let _lease = lease;
-            let result = harness.model_catalog(force).await;
-            if !unchanged(harness.as_ref(), &context) {
-                return Err(HarnessError::Protocol(
-                    "model discovery context changed; retry".into(),
-                ));
+            let result = harness
+                .model_catalog_with_context(force, Some(&context))
+                .await;
+            match check_context(harness.as_ref(), &context, Duration::from_millis(1500)).await {
+                ContextCheck::Unchanged => {}
+                ContextCheck::Changed => return RefreshOutcome::ContextChanged,
+                ContextCheck::Uncheckable => return RefreshOutcome::Uncheckable,
             }
-            if let Err(error) = &result {
-                let code = CatalogFailure::classify(error);
-                tracing::warn!(%code, %error, "Model discovery failed");
-                if !code.allows_stale() {
-                    if let Err(error) = std::fs::remove_file(&path)
-                        && error.kind() != std::io::ErrorKind::NotFound
-                    {
-                        tracing::warn!(%error, "Could not retire model catalog");
+            if context.cacheable {
+                if let Err(error) = &result {
+                    let code = CatalogFailure::classify(error);
+                    tracing::warn!(%code, %error, "Model discovery failed");
+                    if !code.allows_stale() {
+                        if let Err(error) = std::fs::remove_file(&path)
+                            && error.kind() != std::io::ErrorKind::NotFound
+                        {
+                            tracing::warn!(%error, "Could not retire model catalog");
+                        }
                     }
                 }
+                if let Ok(catalog) = &result
+                    && (catalog.source == "live"
+                        || (catalog.source == "cache" && read(&path, &context).is_none()))
+                    && let Err(error) = save(&path, &context, &catalog.models)
+                {
+                    tracing::warn!(%error, "Could not persist model catalog");
+                }
             }
-            if let Ok(catalog) = &result
-                && (catalog.source == "live"
-                    || (catalog.source == "cache" && read(&path, &context).is_none()))
-                && let Err(error) = save(&path, &context, &catalog.models)
-            {
-                tracing::warn!(%error, "Could not persist model catalog");
-            }
-            result
+            RefreshOutcome::Done(result)
         }
     });
     let result = if disk.is_some() && !force {
@@ -206,14 +217,36 @@ async fn list_inner(
     } else {
         Some(refresh.await)
     };
-    if !unchanged(harness.as_ref(), &context) {
-        return Err(HarnessError::Protocol(
-            "model discovery context changed; retry".into(),
-        ));
-    }
+    let fast_disk = if result.is_none() {
+        match check_context(harness.as_ref(), &context, Duration::from_millis(100)).await {
+            ContextCheck::Unchanged => disk,
+            ContextCheck::Changed => {
+                return Err(HarnessError::Protocol(
+                    "model discovery context changed; retry".into(),
+                ));
+            }
+            ContextCheck::Uncheckable => None,
+        }
+    } else {
+        disk
+    };
     let catalog = match result {
-        Some(Ok(Ok(catalog))) if !catalog.models.is_empty() => catalog,
-        Some(Ok(Err(error))) if !CatalogFailure::classify(&error).allows_stale() => {
+        Some(Ok(RefreshOutcome::ContextChanged)) => {
+            return Err(HarnessError::Protocol(
+                "model discovery context changed; retry".into(),
+            ));
+        }
+        Some(Ok(RefreshOutcome::Uncheckable)) => {
+            if harness.id() == zeron_proto::HarnessId::ClaudeCode {
+                static_fallback(harness.as_ref())?
+            } else {
+                return Err(HarnessError::Protocol(
+                    "model discovery context changed; retry".into(),
+                ));
+            }
+        }
+        Some(Ok(RefreshOutcome::Done(Ok(catalog)))) if !catalog.models.is_empty() => catalog,
+        Some(Ok(RefreshOutcome::Done(Err(error)))) if !CatalogFailure::classify(&error).allows_stale() => {
             if harness.id() == zeron_proto::HarnessId::ClaudeCode
                 && CatalogFailure::classify(&error) == CatalogFailureCode::AuthRequired
             {
@@ -226,24 +259,13 @@ async fn list_inner(
             }
         }
         result => {
-            tracing::warn!(error = ?result, binary_path = %context.binary_path.display(), binary_version = ?context.binary_version, "Model discovery unavailable");
-            match disk {
+            tracing::warn!(ok = result.is_some(), binary_path = %context.binary_path.display(), binary_version = ?context.binary_version, "Model discovery unavailable");
+            match fast_disk {
                 Some(models) => ModelCatalog {
                     models,
                     source: "cache",
                 },
-                None => {
-                    let models = harness.fallback_models();
-                    if models.is_empty() {
-                        return Err(HarnessError::Protocol(
-                            "model catalog unavailable; retry".into(),
-                        ));
-                    }
-                    ModelCatalog {
-                        models,
-                        source: "static",
-                    }
-                }
+                None => static_fallback(harness.as_ref())?,
             }
         }
     };
@@ -259,6 +281,7 @@ mod tests {
             hash: hash.into(),
             binary_path: "fixture".into(),
             binary_version: Some("1.0.0".into()),
+            cacheable: true,
         }
     }
     fn models() -> Vec<Model> {
@@ -523,9 +546,13 @@ mod tests {
     #[tokio::test]
     async fn none_context_bypasses_disk_cache_holds_lease_and_uses_fallback_on_error() {
         struct UnverifiedProbe {
+            sample: std::sync::atomic::AtomicUsize,
+            uncheckable: std::sync::atomic::AtomicBool,
             fail: std::sync::atomic::AtomicBool,
             delay: std::sync::atomic::AtomicBool,
             started: std::sync::atomic::AtomicBool,
+            context_calls: std::sync::atomic::AtomicUsize,
+            saw_initial_context: std::sync::atomic::AtomicBool,
         }
         #[async_trait::async_trait]
         impl Harness for UnverifiedProbe {
@@ -545,7 +572,16 @@ mod tests {
                 &[]
             }
             fn model_context(&self) -> Result<Option<ModelContext>, HarnessError> {
-                Ok(None)
+                self.context_calls.fetch_add(1, SeqCst);
+                if self.uncheckable.load(SeqCst) {
+                    return Ok(None);
+                }
+                Ok(Some(ModelContext {
+                    hash: format!("opaque-{}", self.sample.load(SeqCst)),
+                    binary_path: "fixture".into(),
+                    binary_version: Some("1.0.0".into()),
+                    cacheable: false,
+                }))
             }
             fn fallback_models(&self) -> Vec<Model> {
                 let mut rows = models();
@@ -568,6 +604,16 @@ mod tests {
                     source: "live",
                 })
             }
+            async fn model_catalog_with_context(
+                &self,
+                force: bool,
+                context: Option<&ModelContext>,
+            ) -> Result<ModelCatalog, HarnessError> {
+                if context.is_some() {
+                    self.saw_initial_context.store(true, SeqCst);
+                }
+                self.model_catalog(force).await
+            }
             async fn run(
                 &self,
                 _: zeron_proto::RunRequest,
@@ -582,13 +628,51 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let probe = Arc::new(UnverifiedProbe {
+            sample: 1.into(),
+            uncheckable: false.into(),
             fail: false.into(),
             delay: false.into(),
             started: false.into(),
+            context_calls: 0.into(),
+            saw_initial_context: false.into(),
         });
         assert_eq!(list(dir.path(), probe.clone(), false).await.unwrap(), models());
+        assert!(probe.saw_initial_context.load(SeqCst));
+        assert_eq!(probe.context_calls.load(SeqCst), 2);
         assert!(!dir.path().join("model-catalogs").exists());
 
+        probe.delay.store(true, SeqCst);
+        let swap = async {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            probe.sample.store(2, SeqCst);
+        };
+        let (swapped, _) = tokio::join!(list(dir.path(), probe.clone(), false), swap);
+        assert!(
+            swapped.is_err(),
+            "switching between two unverified opaque accounts mid-probe must trigger context-change retry"
+        );
+        assert!(!dir.path().join("model-catalogs").exists());
+
+        let become_uncheckable = async {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            probe.uncheckable.store(true, SeqCst);
+        };
+        let (fallback_after_uncheckable, _) =
+            tokio::join!(list(dir.path(), probe.clone(), false), become_uncheckable);
+        assert_eq!(
+            fallback_after_uncheckable.unwrap()[0].id,
+            "static",
+            "when credentials cannot be verified after probe, return static fallback instead of unverified live models"
+        );
+
+        probe.delay.store(false, SeqCst);
+        assert_eq!(
+            list(dir.path(), probe.clone(), false).await.unwrap()[0].id,
+            "static",
+            "uncheckable active store at request start returns static fallback immediately"
+        );
+
+        probe.uncheckable.store(false, SeqCst);
         probe.fail.store(true, SeqCst);
         assert_eq!(
             list(dir.path(), probe.clone(), false).await.unwrap()[0].id,

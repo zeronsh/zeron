@@ -396,7 +396,11 @@ impl ClaudeHarness {
     }
 
     fn resolve_executable(&self) -> Result<PathBuf, HarnessError> {
-        if let Some(p) = &self.executable {
+        Self::resolve_executable_for(self.executable.as_deref())
+    }
+
+    fn resolve_executable_for(override_path: Option<&std::path::Path>) -> Result<PathBuf, HarnessError> {
+        if let Some(p) = override_path {
             return crate::executable::validate_native_override(p);
         }
         if let Some(p) = std::env::var_os("CLAUDE_CODE_EXECUTABLE")
@@ -588,22 +592,39 @@ impl ClaudeHarness {
         })
     }
 
-    async fn initialize(&self) -> Result<Value, HarnessError> {
-        if self.model_context()?.is_none() {
+    async fn resolve_cacheable_key(&self) -> Result<[u8; 32], HarnessError> {
+        self.resolve_model_context(Duration::from_millis(1500))
+            .await?
+            .filter(|c| c.cacheable)
+            .map(|c| c.key())
+            .ok_or_else(|| {
+                HarnessError::Protocol(
+                    "Harness credentials changed during model discovery; retry".into(),
+                )
+            })
+    }
+
+    async fn initialize_for(&self, ctx: &crate::ModelContext) -> Result<Value, HarnessError> {
+        if !ctx.cacheable {
             return self.probe_initialize(None).await;
         }
         self.initialize
-            .get(
-                || {
-                    self.model_context()?.map(|c| c.key()).ok_or_else(|| {
-                        HarnessError::Protocol(
-                            "Harness credentials changed during model discovery; retry".into(),
-                        )
-                    })
-                },
+            .get_async(
+                ctx.key(),
+                || self.resolve_cacheable_key(),
                 || self.probe_initialize(None),
             )
             .await
+    }
+
+    async fn initialize(&self) -> Result<Value, HarnessError> {
+        let Some(ctx) = self
+            .resolve_model_context(Duration::from_millis(1500))
+            .await?
+        else {
+            return self.probe_initialize(None).await;
+        };
+        self.initialize_for(&ctx).await
     }
 
     async fn discover_commands(
@@ -853,6 +874,19 @@ impl Harness for ClaudeHarness {
     fn model_context(&self) -> Result<Option<crate::ModelContext>, HarnessError> {
         crate::model_context::context_opt(self.id(), &self.resolve_executable()?, &[])
     }
+    async fn resolve_model_context(
+        &self,
+        budget: Duration,
+    ) -> Result<Option<crate::ModelContext>, HarnessError> {
+        let id = self.id();
+        let executable = self.executable.clone();
+        tokio::task::spawn_blocking(move || {
+            let exe = Self::resolve_executable_for(executable.as_deref())?;
+            crate::model_context::context_opt_with_budget(id, &exe, &[], budget)
+        })
+        .await
+        .map_err(|err| HarnessError::Protocol(format!("model context task failed: {err}")))?
+    }
     fn fallback_models(&self) -> Vec<Model> {
         let cli = self
             .resolve_executable()
@@ -861,19 +895,38 @@ impl Harness for ClaudeHarness {
         catalog::fallback_models(cli.as_deref())
     }
     async fn model_catalog(&self, force: bool) -> Result<crate::ModelCatalog, HarnessError> {
-        let Some(ctx) = self.model_context()? else {
-            let cli = self
-                .resolve_executable()
-                .ok()
-                .and_then(|p| crate::executable::binary_version(&p).map(|v| v.to_string()));
-            let response = tokio::time::timeout(Duration::from_secs(35), self.probe_initialize(None))
-                .await
-                .map_err(|_| {
-                    HarnessError::from(crate::CatalogFailure {
-                        code: crate::CatalogFailureCode::Timeout,
-                        message: "Harness model discovery timed out".into(),
-                    })
-                })??;
+        self.model_catalog_with_context(force, None).await
+    }
+    async fn model_catalog_with_context(
+        &self,
+        force: bool,
+        initial_context: Option<&crate::ModelContext>,
+    ) -> Result<crate::ModelCatalog, HarnessError> {
+        let ctx = match initial_context {
+            Some(ctx) => ctx.clone(),
+            None => match self
+                .resolve_model_context(Duration::from_millis(1500))
+                .await?
+            {
+                Some(ctx) => ctx,
+                None => {
+                    return Err(HarnessError::Protocol(
+                        "model discovery context unavailable".into(),
+                    ));
+                }
+            },
+        };
+        if !ctx.cacheable {
+            let cli = ctx.binary_version.clone();
+            let response =
+                tokio::time::timeout(Duration::from_secs(35), self.probe_initialize(None))
+                    .await
+                    .map_err(|_| {
+                        HarnessError::from(crate::CatalogFailure {
+                            code: crate::CatalogFailureCode::Timeout,
+                            message: "Harness model discovery timed out".into(),
+                        })
+                    })??;
             let models = catalog::with_discovered_models_for(
                 catalog::configured_models(),
                 &response,
@@ -883,25 +936,17 @@ impl Harness for ClaudeHarness {
                 models,
                 source: "live",
             });
-        };
+        }
         ctx.log();
+        let cli = ctx.binary_version.clone();
         self.models_cache
-            .get_with_timeout(
+            .get_with_timeout_async(
                 force,
                 Duration::from_secs(35),
-                || {
-                    self.model_context()?.map(|c| c.key()).ok_or_else(|| {
-                        HarnessError::Protocol(
-                            "Harness credentials changed during model discovery; retry".into(),
-                        )
-                    })
-                },
+                ctx.key(),
+                || self.resolve_cacheable_key(),
                 || async {
-                    let response = self.initialize().await?;
-                    let cli = self
-                        .resolve_executable()
-                        .ok()
-                        .and_then(|p| crate::executable::binary_version(&p).map(|v| v.to_string()));
+                    let response = self.initialize_for(&ctx).await?;
                     catalog::with_discovered_models_for(
                         catalog::configured_models(),
                         &response,

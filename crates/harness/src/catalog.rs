@@ -64,16 +64,40 @@ impl Catalog {
         force: bool,
         timeout: Duration,
         context: K,
-        mut discover: F,
+        discover: F,
     ) -> Result<ModelCatalog, HarnessError>
     where
         F: FnMut() -> Fut,
         Fut: Future<Output = Result<Vec<Model>, HarnessError>>,
         K: Fn() -> Result<[u8; 32], HarnessError>,
     {
+        let key = context()?;
+        self.get_with_timeout_async(
+            force,
+            timeout,
+            key,
+            || std::future::ready(context()),
+            discover,
+        )
+        .await
+    }
+
+    pub(crate) async fn get_with_timeout_async<F, Fut, K, KFut>(
+        &self,
+        force: bool,
+        timeout: Duration,
+        key: [u8; 32],
+        recheck: K,
+        mut discover: F,
+    ) -> Result<ModelCatalog, HarnessError>
+    where
+        F: FnMut() -> Fut,
+        Fut: Future<Output = Result<Vec<Model>, HarnessError>>,
+        K: FnOnce() -> KFut,
+        KFut: Future<Output = Result<[u8; 32], HarnessError>>,
+    {
         let requested_at = Instant::now();
         let mut state = self.state.lock().await;
-        let key = context()?;
         if state.context != Some(key) {
             *state = State {
                 context: Some(key),
@@ -121,7 +145,7 @@ impl Catalog {
                     message: "Harness model discovery timed out".into(),
                 })
             });
-        if context()? != key {
+        if !matches!(recheck().await, Ok(next) if next == key) {
             *state = State::default();
             return Err(HarnessError::Protocol(
                 "Harness credentials changed during model discovery; retry".into(),

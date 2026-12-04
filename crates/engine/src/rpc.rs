@@ -3362,10 +3362,16 @@ impl RpcService for EngineRpc {
             methods::LIST_CLOUD_BRANCHES => Box::pin(self.cloud_branches(params)).await,
             methods::ENGINE_READY => RpcReply::value(&serde_json::json!({ "ready": true })),
             methods::LIST_HARNESSES => {
+                let include = include_registry(&params);
                 if refresh_harnesses(&params) {
                     zeron_harness::shell_env::allow_explicit_retry();
                 }
-                RpcReply::value(&self.registry.descriptors_for(include_registry(&params)))
+                let registry = self.registry.clone();
+                let descriptors =
+                    tokio::task::spawn_blocking(move || registry.descriptors_for(include))
+                        .await
+                        .map_err(|e| RpcError::Failed(e.to_string()))?;
+                RpcReply::value(&descriptors)
             }
             methods::INSTALL_HARNESS => {
                 let p: ListModelsParams = parse_params(params)?;
@@ -3445,7 +3451,12 @@ impl RpcService for EngineRpc {
                 if let Some(coordinator) = &self.harness_updates {
                     coordinator.refresh_enabled();
                 }
-                RpcReply::value(&self.registry.descriptors_for(include))
+                let registry = self.registry.clone();
+                let descriptors =
+                    tokio::task::spawn_blocking(move || registry.descriptors_for(include))
+                        .await
+                        .map_err(|e| RpcError::Failed(e.to_string()))?;
+                RpcReply::value(&descriptors)
             }
             methods::LIST_MODELS => {
                 let p: ListModelsParams = parse_params(params)?;
@@ -6648,6 +6659,7 @@ mod tests {
                     hash: format!("ctx-{}", self.context_id.load(SeqCst)),
                     binary_path: "claude".into(),
                     binary_version: Some("2.1.322".into()),
+                    cacheable: true,
                 }))
             }
             async fn models(&self) -> Result<Vec<zeron_proto::Model>, zeron_harness::HarnessError> {

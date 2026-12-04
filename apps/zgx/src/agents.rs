@@ -889,24 +889,14 @@ impl Agents {
 
     async fn load_accounts(&self, fresh_usage: bool) {
         let params = self.addressed(json!({ "forceUsage": fresh_usage }));
-        let asked_of = self.target.borrow().clone();
-        let key = asked_of.clone().unwrap_or_default();
+        let key = self.target.borrow().clone().unwrap_or_default();
         let generation = self.advance_device_load(&key);
         match engine::get().call("ListAgentAccounts", params).await {
-            Ok(_) if *self.target.borrow() != asked_of => {}
             Ok(snapshot) => {
-                self.take_accounts_if_current(&key, generation, &snapshot);
+                self.keep_device_if_current(key, generation, &snapshot);
             }
             Err(error) => eprintln!("zeron-zgx: agents: accounts unavailable: {error}"),
         }
-    }
-
-    fn take_accounts_if_current(&self, key: &str, generation: u64, snapshot: &Json) -> bool {
-        if !self.is_current_device_load(key, generation) {
-            return false;
-        }
-        self.apply_accounts_snapshot(key.to_owned(), snapshot);
-        true
     }
 
     fn take_accounts(&self, snapshot: &Json) {
@@ -2218,7 +2208,7 @@ mod tests {
         let settings_stale_gen = agents.advance_device_load("");
         let (_, watched_token, watched_gen) = agents.reserve_device_load("", true).unwrap();
         let watched_token = watched_token.unwrap();
-        assert!(!agents.take_accounts_if_current("", settings_stale_gen, &stale_snapshot));
+        assert!(!agents.keep_device_if_current("".into(), settings_stale_gen, &stale_snapshot));
         let mut watched_reservation = ForceReservation {
             agents: agents.clone(),
             key: String::new(),
@@ -2259,8 +2249,10 @@ mod tests {
         assert!(agents.is_current_device_load("", newer_settings_gen));
 
         *agents.target.borrow_mut() = Some("device-b".into());
-        let other_gen = agents.advance_device_load("");
-        assert!(agents.keep_device_if_current("".into(), other_gen, &stale_snapshot));
+        assert!(
+            agents.keep_device_if_current("".into(), newer_settings_gen, &stale_snapshot),
+            "Settings reply for device A arriving after navigating to B must still update device A's cache"
+        );
         assert_eq!(
             agents.device_accounts.borrow()[""].accounts[0]["id"],
             "old-acct"
@@ -2268,7 +2260,7 @@ mod tests {
         assert_eq!(
             agents.accounts.borrow()["claude-code"][0]["id"],
             "new-acct",
-            "watched load for a different device must not overwrite Settings target accounts"
+            "reply for a non-selected device must not overwrite Settings target accounts"
         );
 
         *agents.harnesses.borrow_mut() = vec![json!({ "id": "codex" })];
