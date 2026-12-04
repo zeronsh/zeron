@@ -40,7 +40,25 @@ end
 tapi.command = function(id: string, _device: string?): any
 	return settle(`bridge {id}`)
 end
+local defer_status = ui.state("test_defer_term_status", false)
+local reply_status: ((any) -> ())? = nil
+ui.command {
+	id = "test.reply_term_status",
+	title = "Reply to Terminal Status",
+	run = function()
+		local reply = reply_status
+		reply_status = nil
+		if reply then
+			reply({ busy = busy:peek(), exited = false })
+		end
+	end,
+}
 tapi.status = function(_id: string, _device: string?): any
+	if defer_status:peek() then
+		return { after = function(_, done: (any) -> ())
+			reply_status = done
+		end }
+	end
 	return settle({ busy = busy:peek(), exited = false })
 end
 tapi.close = function(id: string, _device: string?): any
@@ -377,12 +395,15 @@ ui.command {
 	end,
 }
 local found = ui.state("test_find_in_browser", "")
+local function find_in_browser(): boolean
+	local handled = Panel.find_in_browser()
+	found:set(tostring(handled))
+	return handled
+end
 ui.command {
 	id = "test.find",
 	title = "Find",
-	run = function()
-		found:set(tostring(Panel.find_in_browser()))
-	end,
+	run = find_in_browser,
 }
 local open_url = ui.state("test_open_url", "")
 ui.command {
@@ -437,6 +458,13 @@ return ui.column {
 		Panel.focus_moved()
 	end,
 	on_key = function(e): boolean
+		if e.cmd and string.lower(e.key) == "f" then
+			return find_in_browser()
+		end
+		if e.ctrl and string.lower(e.key) == "tab" then
+			stepped:set(tostring(Panel.step_tab(if e.shift then -1 else 1)))
+			return stepped:peek() == "true"
+		end
 		return Panel.home_key(e)
 	end,
 	ui.presence(function(): string
