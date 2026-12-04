@@ -174,6 +174,9 @@ for name, f in chat_store do
 end
 chat_store.open = open_store
 local sent = ui.state("fixture_sent", {} :: { any })
+chat_store.refresh_models = function(): any
+	return { after = function() end }
+end
 chat_store.send = function(req: any): any
 	local now = table.clone(sent:peek())
 	table.insert(now, req)

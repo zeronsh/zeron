@@ -17,6 +17,7 @@ local templates = require("@app/screens/templates/state")
 local themes = require("@app/screens/themes/state")
 local keys = require("@app/screens/shell/keys")
 local host = require("@app/screens/settings/host")
+local refresh_models = require("@app/screens/shell/refresh_models")
 
 local recent = ui.persist("shell_palette_recent", {} :: { string })
 
@@ -463,6 +464,15 @@ local function root(): { Item }
 		run = function()
 			host.invoke("app.reload_interface")
 		end,
+	})
+	table.insert(out, {
+		id = "a-refresh-models",
+		label = locale.s("shell.palette.refresh_models"),
+		section = locale.s("shell.palette.app"),
+		icon = "refresh",
+		shortcut = key_of("shell.refresh_models"),
+		keywords = "reload refresh models agents catalog list provider endpoint",
+		run = refresh_models,
 	})
 	for _, id in settings.pages:get() do
 		local page = settings.page(id)

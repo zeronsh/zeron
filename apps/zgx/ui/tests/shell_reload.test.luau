@@ -61,3 +61,30 @@ test("each is a command of its own (zgx inspect command, a key Settings gives it
 	app:frames(5)
 	expect(asked(app, "app.reload_interface")).to_be(true)
 end)
+
+test("the palette finds Refresh models by refresh, reload and models", function()
+	local app = open()
+	for _, word in { "refresh", "reload", "models" } do
+		search(app, word)
+		expect(app:has('#palette-list >> role:option "Refresh models"')).to_be(true)
+	end
+end)
+
+test("picking Refresh models asks the host for every agent's models again, past their caches", function()
+	local app = open()
+	search(app, "Refresh models")
+	expect(asked(app, "chat.refresh_models")).to_be(false)
+	app:click('#palette-list >> role:option "Refresh models"')
+	app:frames(20)
+	expect(asked(app, "chat.refresh_models")).to_be(true)
+	expect(asked(app, "app.relaunch")).to_be(false)
+	expect(asked(app, "app.reload_interface")).to_be(false)
+	expect(app:has('"Models refreshed"')).to_be(true)
+end)
+
+test("Refresh models is a command of its own too", function()
+	local app = open()
+	app:command("shell.refresh_models")
+	app:frames(5)
+	expect(asked(app, "chat.refresh_models")).to_be(true)
+end)

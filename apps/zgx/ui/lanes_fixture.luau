@@ -160,6 +160,9 @@ ui.command { id = "fork_ok", title = "Forks work", run = function()
 end }
 local stub_store = store :: any
 local send_fails = ui.state("test_send_fails", false)
+stub_store.refresh_models = function(): any
+	return { after = function() end }
+end
 stub_store.send = function(req: any): any
 	note(`send:{req.session}:{req.text}{if req.fresh then ":fresh" else ""}`)
 	note(`pick:{req.session}:{req.model or ""}:{req.harness or ""}:{req.effort or ""}:{req.access or ""}{if req.worktree then ":worktree" else ""}`)
