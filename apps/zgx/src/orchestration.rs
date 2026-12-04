@@ -975,6 +975,7 @@ fn orchestrator_value(o: &Orchestrator) -> Value {
         ("crew_rules", Value::from(o.crew_rules.as_str())),
         ("notes", Value::from(o.notes.as_str())),
         ("hue", Value::from(f64::from(o.hue))),
+        ("face", o.face.as_deref().map_or(Value::Nil, Value::from)),
         ("crew", crew),
         ("wake", wake),
         ("paused", Value::Bool(o.paused)),

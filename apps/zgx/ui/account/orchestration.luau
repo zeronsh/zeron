@@ -603,4 +603,48 @@ function M.check(chat_id: string): any
 	return ui.call("orchestration.progress_check", chat_id)
 end
 
+-- Who wears which face, for ds/orch_hue's faces (by hue, the thread
+-- that names an orchestrator wherever it shows): its face as chosen, else
+-- the one drawn from its id, and its seed from its id.
+do
+	local hue = require("@ds/orch_hue")
+	local faces = ui.computed(function(): { [string]: { any } }
+		local out: { [string]: { any } } = {}
+		for _, o in M.orchestrators:get() do
+			local key = if type(o.hue) == "number" then tostring(math.floor(o.hue)) else nil
+			if key and out[key] == nil then
+				out[key] = { o.face, hue.seed_of(o.id or "") }
+			end
+		end
+		return out
+	end)
+	hue.identity = function(at: number): (string?, number?)
+		local worn = (faces:get() or {})[tostring(at)]
+		if not worn then
+			return nil, nil
+		end
+		return worn[1], worn[2]
+	end
+end
+
+-- A hue for a colour picked for `id`: the colour's own angle, or the nearest
+-- free one beside it, so no two orchestrators share one.
+function M.free_hue(id: string?, angle: number): number
+	local taken: { [number]: boolean } = {}
+	for _, o in M.orchestrators:peek() do
+		if o.id ~= id and type(o.hue) == "number" then
+			taken[o.hue] = true
+		end
+	end
+	for step = 0, 8 do
+		for _, sign in { 1, -1 } do
+			local h = (angle + sign * step + 360) % 360
+			if not taken[h] then
+				return h
+			end
+		end
+	end
+	return angle
+end
+
 return M

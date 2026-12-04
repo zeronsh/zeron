@@ -73,6 +73,11 @@ pub struct Orchestrator {
     /// Hue 0–359 that marks this orchestrator everywhere (map, board, dump
     /// receipts, sidebar). Seeded from the id at creation.
     pub hue: u16,
+    /// The face it wears (one of the faces' names: "kawaii", "sly"…), as
+    /// the person chose it; `None` before they do, and the app draws one
+    /// from its hue.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub face: Option<String>,
     #[serde(default)]
     pub crew: CrewPolicy,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2285,6 +2290,12 @@ pub enum OrchestrateOp {
         notes: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         crew: Option<CrewPolicy>,
+        /// Its hue, 0–359. (person)
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hue: Option<u16>,
+        /// Its face, by name; empty clears it. (person)
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        face: Option<String>,
         /// `Some(None)` clears it.
         #[serde(default, skip_serializing_if = "Option::is_none", with = "double_option")]
         wake: Option<Option<WakeSchedule>>,

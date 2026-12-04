@@ -216,6 +216,24 @@ async fn an_orchestrator_is_a_chat_with_a_row_and_its_first_prompt_runs() {
 }
 
 #[tokio::test]
+async fn the_person_chooses_an_orchestrators_face_and_hue_and_its_agent_cannot() {
+    let (_temp, core) = core().await;
+    let id = orchestrator(&core, "Design").await;
+    assert_eq!(core.orchestration.orchestrator(&id).unwrap().face, None);
+    op(&core, Caller::Local, json!({"op":"updateOrchestrator","id":id,"face":"kawaii","hue":385}))
+        .await
+        .unwrap();
+    let row = core.orchestration.orchestrator(&id).unwrap();
+    assert_eq!((row.face.as_deref(), row.hue), (Some("kawaii"), 25));
+    // Its own agent keeps to its notes.
+    assert!(op(&core, agent(&id), json!({"op":"updateOrchestrator","id":id,"face":"sly"})).await.is_err());
+    assert!(op(&core, agent(&id), json!({"op":"updateOrchestrator","id":id,"hue":200})).await.is_err());
+    // Empty takes it back to the one drawn from its hue.
+    op(&core, Caller::Local, json!({"op":"updateOrchestrator","id":id,"face":""})).await.unwrap();
+    assert_eq!(core.orchestration.orchestrator(&id).unwrap().face, None);
+}
+
+#[tokio::test]
 async fn a_dump_is_routed_and_each_fragment_delivered_where_it_goes() {
     let (_temp, core) = core().await;
     let auth = orchestrator(&core, "Auth").await;

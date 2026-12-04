@@ -57,6 +57,7 @@ fn named(o: &Orchestrator) -> Orchestrator {
         crew_rules: String::new(),
         notes: String::new(),
         hue: o.hue,
+        face: o.face.clone(),
         crew: CrewPolicy::default(),
         wake: None,
         paused: o.paused,
@@ -74,6 +75,7 @@ fn named(o: &Orchestrator) -> Orchestrator {
 fn bare(o: &Orchestrator) -> Orchestrator {
     Orchestrator {
         hue: 0,
+        face: None,
         paused: false,
         archived: false,
         updated_at: o.created_at,
@@ -275,6 +277,7 @@ mod tests {
             crew_rules: format!("{id} crew rules"),
             notes: format!("{id} notes"),
             hue: 1,
+            face: None,
             crew: CrewPolicy::default(),
             wake: None,
             paused: false,
@@ -1373,6 +1376,7 @@ mod tests {
                 crew_rules: String::new(),
                 notes: String::new(),
                 hue: 0,
+                face: None,
                 crew: Default::default(),
                 wake: None,
                 paused: false,

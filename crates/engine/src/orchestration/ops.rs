@@ -166,6 +166,7 @@ impl EngineRpc {
                     crew_rules: String::new(),
                     notes: String::new(),
                     hue: seed_hue(&chat_id),
+                    face: None,
                     crew: CrewPolicy::default(),
                     wake: None,
                     paused: false,
@@ -187,6 +188,8 @@ impl EngineRpc {
                 crew_rules,
                 notes,
                 crew,
+                hue,
+                face,
                 wake,
                 paused,
                 archived,
@@ -204,6 +207,8 @@ impl EngineRpc {
                             && rules.is_none()
                             && crew_rules.is_none()
                             && crew.is_none()
+                            && hue.is_none()
+                            && face.is_none()
                             && wake.is_none()
                             && paused.is_none()
                             && archived.is_none()
@@ -235,6 +240,13 @@ impl EngineRpc {
                     }
                     if let Some(crew) = crew {
                         row.crew = crew;
+                    }
+                    if let Some(hue) = hue {
+                        row.hue = hue % 360;
+                    }
+                    if let Some(face) = face {
+                        let face = face.trim();
+                        row.face = (!face.is_empty()).then(|| face.to_owned());
                     }
                     if let Some(wake) = wake {
                         row.wake = wake.map(super::wake::normalized);
@@ -1095,6 +1107,7 @@ impl EngineRpc {
             crew_rules: new.crew_rules,
             notes: String::new(),
             hue: seed_hue(&id),
+            face: None,
             crew: new.crew,
             wake: None,
             paused: false,
@@ -1219,6 +1232,8 @@ pub(crate) fn permitted(who: &Who, op: &OrchestrateOp, rpc: &EngineRpc) -> Resul
             rules,
             crew_rules,
             crew,
+            hue,
+            face,
             wake,
             paused,
             archived,
@@ -1231,6 +1246,8 @@ pub(crate) fn permitted(who: &Who, op: &OrchestrateOp, rpc: &EngineRpc) -> Resul
                 && rules.is_none()
                 && crew_rules.is_none()
                 && crew.is_none()
+                && hue.is_none()
+                && face.is_none()
                 && wake.is_none()
                 && paused.is_none()
                 && archived.is_none()

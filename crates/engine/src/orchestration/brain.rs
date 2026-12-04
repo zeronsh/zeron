@@ -171,6 +171,7 @@ impl EngineRpc {
             crew_rules: String::new(),
             notes: String::new(),
             hue: seed_hue(&id),
+            face: None,
             crew: CrewPolicy::default(),
             wake: None,
             paused: false,
