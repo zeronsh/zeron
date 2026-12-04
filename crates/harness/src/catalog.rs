@@ -93,24 +93,32 @@ impl Catalog {
     where
         F: FnMut() -> Fut,
         Fut: Future<Output = Result<Vec<Model>, HarnessError>>,
-        K: FnOnce() -> KFut,
+        K: Fn() -> KFut,
         KFut: Future<Output = Result<[u8; 32], HarnessError>>,
     {
         let requested_at = Instant::now();
+        let waited = self.state.try_lock().is_err();
         let mut state = self.state.lock().await;
-        if state.context != Some(key) {
-            *state = State {
-                context: Some(key),
-                ..State::default()
-            };
+        let prechecked = waited || state.context.is_some();
+        if prechecked && !matches!(recheck().await, Ok(next) if next == key) {
+            return Err(HarnessError::Protocol(
+                "Harness credentials changed during model discovery; retry".into(),
+            ));
         }
-        if state.completed_at.is_some_and(|at| at >= requested_at)
-            || (!force && state.retry_at.is_some_and(|at| Instant::now() < at))
+        if state.context == Some(key)
+            && (state.completed_at.is_some_and(|at| at >= requested_at)
+                || (!force && state.retry_at.is_some_and(|at| Instant::now() < at)))
         {
             return cached(&state).map(|models| ModelCatalog {
                 models,
                 source: "cache",
             });
+        }
+        if state.context != Some(key) {
+            *state = State {
+                context: Some(key),
+                ..State::default()
+            };
         }
         let refresh = async {
             let mut error = CatalogFailure {

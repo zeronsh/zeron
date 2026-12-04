@@ -359,6 +359,15 @@ fn lookup_verified_claude_binding(
     }
 }
 
+#[doc(hidden)]
+pub fn verified_claude_binding_for_test(
+    credentials: &serde_json::Value,
+) -> Option<(String, Option<String>)> {
+    let oauth = credentials.get("claudeAiOauth")?.as_object()?;
+    let id = lookup_verified_claude_binding(oauth)?;
+    Some((id.account, id.org))
+}
+
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum KeychainRead {

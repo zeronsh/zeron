@@ -143,17 +143,29 @@ async fn list_inner(
     } else {
         Duration::from_millis(100)
     };
-    let Some(context) = harness
+    let mut initial = harness
         .resolve_model_context(initial_budget)
         .await
         .map_err(|error| {
             let failure = CatalogFailure::from(error);
             tracing::warn!(code = %failure.code, error = %failure, "Model discovery context unavailable");
             HarnessError::from(failure)
-        })?
-    else {
+        })?;
+    if initial.is_none() && !force && harness.id() == zeron_proto::HarnessId::ClaudeCode {
+        initial = harness
+            .resolve_model_context(Duration::from_millis(1500))
+            .await
+            .map_err(|error| {
+                let failure = CatalogFailure::from(error);
+                tracing::warn!(code = %failure.code, error = %failure, "Model discovery context unavailable");
+                HarnessError::from(failure)
+            })?;
+    }
+    let Some(context) = initial else {
         if harness.id() == zeron_proto::HarnessId::ClaudeCode {
-            return static_fallback(harness.as_ref()).map(|catalog| overlay(catalog, None));
+            return Err(HarnessError::Protocol(
+                "model discovery context unavailable; retry".into(),
+            ));
         }
         return tokio::spawn({
             let harness = harness.clone();
@@ -210,25 +222,21 @@ async fn list_inner(
             RefreshOutcome::Done(result)
         }
     });
-    let result = if disk.is_some() && !force {
-        tokio::time::timeout(Duration::from_millis(100), &mut refresh)
-            .await
-            .ok()
-    } else {
-        Some(refresh.await)
-    };
-    let fast_disk = if result.is_none() {
-        match check_context(harness.as_ref(), &context, Duration::from_millis(100)).await {
-            ContextCheck::Unchanged => disk,
-            ContextCheck::Changed => {
-                return Err(HarnessError::Protocol(
-                    "model discovery context changed; retry".into(),
-                ));
-            }
-            ContextCheck::Uncheckable => None,
+    let (result, fast_disk) = if disk.is_some() && !force {
+        match tokio::time::timeout(Duration::from_millis(100), &mut refresh).await {
+            Ok(outcome) => (Some(outcome), disk),
+            Err(_) => match check_context(harness.as_ref(), &context, Duration::from_millis(100)).await {
+                ContextCheck::Unchanged => (None, disk),
+                ContextCheck::Changed => {
+                    return Err(HarnessError::Protocol(
+                        "model discovery context changed; retry".into(),
+                    ));
+                }
+                ContextCheck::Uncheckable => (Some(refresh.await), None),
+            },
         }
     } else {
-        disk
+        (Some(refresh.await), disk)
     };
     let catalog = match result {
         Some(Ok(RefreshOutcome::ContextChanged)) => {
@@ -237,13 +245,9 @@ async fn list_inner(
             ));
         }
         Some(Ok(RefreshOutcome::Uncheckable)) => {
-            if harness.id() == zeron_proto::HarnessId::ClaudeCode {
-                static_fallback(harness.as_ref())?
-            } else {
-                return Err(HarnessError::Protocol(
-                    "model discovery context changed; retry".into(),
-                ));
-            }
+            return Err(HarnessError::Protocol(
+                "model discovery context unavailable; retry".into(),
+            ));
         }
         Some(Ok(RefreshOutcome::Done(Ok(catalog)))) if !catalog.models.is_empty() => catalog,
         Some(Ok(RefreshOutcome::Done(Err(error)))) if !CatalogFailure::classify(&error).allows_stale() => {
@@ -548,6 +552,7 @@ mod tests {
         struct UnverifiedProbe {
             sample: std::sync::atomic::AtomicUsize,
             uncheckable: std::sync::atomic::AtomicBool,
+            slow_first_budget: std::sync::atomic::AtomicBool,
             fail: std::sync::atomic::AtomicBool,
             delay: std::sync::atomic::AtomicBool,
             started: std::sync::atomic::AtomicBool,
@@ -582,6 +587,16 @@ mod tests {
                     binary_version: Some("1.0.0".into()),
                     cacheable: false,
                 }))
+            }
+            async fn resolve_model_context(
+                &self,
+                budget: Duration,
+            ) -> Result<Option<ModelContext>, HarnessError> {
+                if self.slow_first_budget.load(SeqCst) && budget <= Duration::from_millis(100) {
+                    self.context_calls.fetch_add(1, SeqCst);
+                    return Ok(None);
+                }
+                self.model_context()
             }
             fn fallback_models(&self) -> Vec<Model> {
                 let mut rows = models();
@@ -630,6 +645,7 @@ mod tests {
         let probe = Arc::new(UnverifiedProbe {
             sample: 1.into(),
             uncheckable: false.into(),
+            slow_first_budget: false.into(),
             fail: false.into(),
             delay: false.into(),
             started: false.into(),
@@ -640,6 +656,14 @@ mod tests {
         assert!(probe.saw_initial_context.load(SeqCst));
         assert_eq!(probe.context_calls.load(SeqCst), 2);
         assert!(!dir.path().join("model-catalogs").exists());
+
+        probe.slow_first_budget.store(true, SeqCst);
+        assert_eq!(
+            list(dir.path(), probe.clone(), false).await.unwrap(),
+            models(),
+            "startup context read exceeding 100ms must retry with bounded budget and discover live models"
+        );
+        probe.slow_first_budget.store(false, SeqCst);
 
         probe.delay.store(true, SeqCst);
         let swap = async {
@@ -657,19 +681,24 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
             probe.uncheckable.store(true, SeqCst);
         };
-        let (fallback_after_uncheckable, _) =
+        let (err_after_uncheckable, _) =
             tokio::join!(list(dir.path(), probe.clone(), false), become_uncheckable);
-        assert_eq!(
-            fallback_after_uncheckable.unwrap()[0].id,
-            "static",
-            "when credentials cannot be verified after probe, return static fallback instead of unverified live models"
+        assert!(
+            err_after_uncheckable
+                .unwrap_err()
+                .to_string()
+                .contains("context unavailable; retry"),
+            "when credentials cannot be verified after probe, return retryable error instead of unverified live models or silent static"
         );
 
         probe.delay.store(false, SeqCst);
-        assert_eq!(
-            list(dir.path(), probe.clone(), false).await.unwrap()[0].id,
-            "static",
-            "uncheckable active store at request start returns static fallback immediately"
+        assert!(
+            list(dir.path(), probe.clone(), false)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("context unavailable; retry"),
+            "uncheckable active store at request start returns retryable error so picker schedules recovery"
         );
 
         probe.uncheckable.store(false, SeqCst);

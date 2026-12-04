@@ -676,7 +676,7 @@ impl AgentAccounts {
             .and_then(|raw| serde_json::from_str::<UsageCacheFile>(&raw).ok())
             .map(|file| retry_format_errors(file.entries))
             .unwrap_or_default();
-        Self {
+        let accounts = Self {
             inner: Arc::new(Inner {
                 config,
                 http,
@@ -695,6 +695,73 @@ impl AgentAccounts {
                 pins: Mutex::new(pins),
                 pin_hook: Mutex::new(None),
             }),
+        };
+        accounts.restore_verified_claude_bindings();
+        accounts
+    }
+
+    fn restore_verified_claude_bindings(&self) {
+        let mut slots = self.read_slots(HarnessId::ClaudeCode);
+        slots.sort_by_key(|slot| slot.saved_at);
+        let mut owners: HashMap<String, Option<String>> = HashMap::new();
+        for slot in &slots {
+            let Some(oauth) = slot
+                .credentials
+                .get("claudeAiOauth")
+                .and_then(|v| v.as_object())
+            else {
+                continue;
+            };
+            for field in ["accessToken", "refreshToken"] {
+                if let Some(token) = oauth
+                    .get(field)
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                {
+                    owners
+                        .entry(token.to_owned())
+                        .and_modify(|owner| {
+                            if owner.as_deref() != Some(slot.account_key.as_str()) {
+                                *owner = None;
+                            }
+                        })
+                        .or_insert_with(|| Some(slot.account_key.clone()));
+                }
+            }
+        }
+        for slot in &slots {
+            let Some(oauth) = slot
+                .credentials
+                .get("claudeAiOauth")
+                .and_then(|v| v.as_object())
+            else {
+                continue;
+            };
+            let mut filtered = serde_json::Map::new();
+            for field in ["accessToken", "refreshToken"] {
+                if let Some(token) = oauth
+                    .get(field)
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    && owners.get(token).and_then(|o| o.as_deref())
+                        == Some(slot.account_key.as_str())
+                {
+                    filtered.insert(field.into(), serde_json::json!(token));
+                }
+            }
+            if filtered.is_empty() {
+                continue;
+            }
+            let org_uuid = slot
+                .claude_config
+                .as_ref()
+                .and_then(|cc| cc.get("oauthAccount"))
+                .and_then(|oa| str_field(oa, "organizationUuid"));
+            zeron_harness::model_context::remember_verified_claude_binding(
+                &serde_json::json!({ "claudeAiOauth": filtered }),
+                &slot.account_key,
+                org_uuid.as_deref(),
+            );
         }
     }
 
@@ -4837,7 +4904,11 @@ mod keychain {
         static kSecAttrService: core_foundation::string::CFStringRef;
         static kSecAttrAccount: core_foundation::string::CFStringRef;
         static kSecMatchSearchList: core_foundation::string::CFStringRef;
+        static kSecUseAuthenticationUI: core_foundation::string::CFStringRef;
+        static kSecUseAuthenticationUIFail: core_foundation::string::CFStringRef;
         static kSecValueData: core_foundation::string::CFStringRef;
+        fn SecKeychainGetUserInteractionAllowed(state: *mut u8) -> i32;
+        fn SecKeychainSetUserInteractionAllowed(state: u8) -> i32;
         fn SecKeychainOpen(
             path_name: *const std::ffi::c_char,
             keychain: *mut core_foundation::base::CFTypeRef,
@@ -4851,6 +4922,23 @@ mod keychain {
     const ERR_SEC_SUCCESS: i32 = 0;
     const ERR_SEC_ITEM_NOT_FOUND: i32 = -25300;
     const ERR_SEC_NO_SUCH_KEYCHAIN: i32 = -25294;
+    const ERR_SEC_INTERACTION_NOT_ALLOWED: i32 = -25308;
+
+    static INTERACTION_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    struct NonInteractiveKeychainGuard {
+        prev_allowed: Option<u8>,
+    }
+
+    impl Drop for NonInteractiveKeychainGuard {
+        fn drop(&mut self) {
+            if let Some(prev) = self.prev_allowed {
+                unsafe {
+                    let _ = SecKeychainSetUserInteractionAllowed(prev);
+                }
+            }
+        }
+    }
 
     fn update_existing_item_sync(
         service: &str,
@@ -4866,7 +4954,21 @@ mod keychain {
         let Ok(c_path) = std::ffi::CString::new(target.keychain.as_str()) else {
             return WriteExistingResult::Missing;
         };
+        let _interaction_lock = INTERACTION_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         unsafe {
+            let mut prev_allowed: u8 = 1;
+            let got_prev = SecKeychainGetUserInteractionAllowed(&mut prev_allowed) == ERR_SEC_SUCCESS;
+            let set_status = SecKeychainSetUserInteractionAllowed(0);
+            if set_status != ERR_SEC_SUCCESS {
+                return WriteExistingResult::Failed(format!(
+                    "Keychain noninteractive mode failed (OSStatus {set_status})"
+                ));
+            }
+            let _restore = NonInteractiveKeychainGuard {
+                prev_allowed: got_prev.then_some(prev_allowed),
+            };
             let mut kc_ref: CFTypeRef = std::ptr::null();
             let open_status = SecKeychainOpen(c_path.as_ptr(), &mut kc_ref);
             if open_status != ERR_SEC_SUCCESS || kc_ref.is_null() {
@@ -4898,6 +5000,10 @@ mod keychain {
                     CFString::wrap_under_get_rule(kSecMatchSearchList).as_CFType(),
                     search_list.as_CFType(),
                 ),
+                (
+                    CFString::wrap_under_get_rule(kSecUseAuthenticationUI).as_CFType(),
+                    CFString::wrap_under_get_rule(kSecUseAuthenticationUIFail).as_CFType(),
+                ),
             ]);
             let update = CFDictionary::from_CFType_pairs(&[(
                 CFString::wrap_under_get_rule(kSecValueData).as_CFType(),
@@ -4906,6 +5012,9 @@ mod keychain {
             match SecItemUpdate(query.as_concrete_TypeRef(), update.as_concrete_TypeRef()) {
                 ERR_SEC_SUCCESS => WriteExistingResult::Updated,
                 ERR_SEC_ITEM_NOT_FOUND | ERR_SEC_NO_SUCH_KEYCHAIN => WriteExistingResult::Missing,
+                ERR_SEC_INTERACTION_NOT_ALLOWED => WriteExistingResult::Failed(
+                    "macOS Keychain requires unlocking or authorization before updating".into(),
+                ),
                 status => WriteExistingResult::Failed(format!(
                     "Keychain update failed (OSStatus {status})"
                 )),
@@ -9497,5 +9606,126 @@ mod snapshot_watch_tests {
         let cfg = read_json(&config.claude_config_file).unwrap();
         assert_eq!(cfg["oauthAccount"]["accountUuid"].as_str(), Some("u-b"));
         server.abort();
+    }
+
+    #[test]
+    fn startup_restores_verified_claude_bindings_from_saved_slots_only_for_unambiguous_tokens() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = AgentAccountsConfig::isolated(dir.path());
+        let first = AgentAccounts::new(config.clone());
+        let slot_a = Slot {
+            id: slot_id_for(HarnessId::ClaudeCode, "restore-acct-a"),
+            harness: HarnessId::ClaudeCode,
+            account_key: "restore-acct-a".into(),
+            profile: SlotProfile {
+                email: "a@example.com".into(),
+                display_name: None,
+                organization: None,
+                plan: None,
+                auth_kind: AgentAuthKind::Oauth,
+            },
+            credentials: serde_json::json!({
+                "claudeAiOauth": {
+                    "accessToken": "restore-unique-at-a",
+                    "refreshToken": "restore-unique-rt-a",
+                    "expiresAt": 1000
+                }
+            }),
+            claude_config: Some(serde_json::json!({
+                "oauthAccount": {
+                    "accountUuid": "restore-acct-a",
+                    "organizationUuid": "restore-org-a",
+                    "emailAddress": "a@example.com"
+                }
+            })),
+            saved_at: 100,
+            created_at: None,
+            store_key: None,
+        };
+        let slot_b = Slot {
+            id: slot_id_for(HarnessId::ClaudeCode, "restore-acct-b"),
+            harness: HarnessId::ClaudeCode,
+            account_key: "restore-acct-b".into(),
+            profile: SlotProfile {
+                email: "b@example.com".into(),
+                display_name: None,
+                organization: None,
+                plan: None,
+                auth_kind: AgentAuthKind::Oauth,
+            },
+            credentials: serde_json::json!({
+                "claudeAiOauth": {
+                    "accessToken": "restore-shared-token",
+                    "refreshToken": "restore-unique-rt-b",
+                    "expiresAt": 1000
+                }
+            }),
+            claude_config: None,
+            saved_at: 200,
+            created_at: None,
+            store_key: None,
+        };
+        let slot_c = Slot {
+            id: slot_id_for(HarnessId::ClaudeCode, "restore-acct-c"),
+            harness: HarnessId::ClaudeCode,
+            account_key: "restore-acct-c".into(),
+            profile: SlotProfile {
+                email: "c@example.com".into(),
+                display_name: None,
+                organization: None,
+                plan: None,
+                auth_kind: AgentAuthKind::Oauth,
+            },
+            credentials: serde_json::json!({
+                "claudeAiOauth": {
+                    "accessToken": "restore-shared-token",
+                    "refreshToken": "restore-unique-rt-c",
+                    "expiresAt": 1000
+                }
+            }),
+            claude_config: None,
+            saved_at: 300,
+            created_at: None,
+            store_key: None,
+        };
+        first.write_slot(&slot_a).unwrap();
+        first.write_slot(&slot_b).unwrap();
+        first.write_slot(&slot_c).unwrap();
+        drop(first);
+
+        let _restarted = AgentAccounts::new(config);
+        assert_eq!(
+            zeron_harness::model_context::verified_claude_binding_for_test(
+                &serde_json::json!({
+                    "claudeAiOauth": {
+                        "accessToken": "restore-rotated-at-a",
+                        "refreshToken": "restore-unique-rt-a"
+                    }
+                })
+            ),
+            Some(("restore-acct-a".into(), Some("restore-org-a".into()))),
+            "restarted engine must restore verified opaque binding before first catalog lookup"
+        );
+        assert_eq!(
+            zeron_harness::model_context::verified_claude_binding_for_test(
+                &serde_json::json!({
+                    "claudeAiOauth": {
+                        "accessToken": "restore-shared-token"
+                    }
+                })
+            ),
+            None,
+            "tokens shared across multiple accounts must not be restored as verified bindings"
+        );
+        assert_eq!(
+            zeron_harness::model_context::verified_claude_binding_for_test(
+                &serde_json::json!({
+                    "claudeAiOauth": {
+                        "accessToken": "restore-never-seen-token"
+                    }
+                })
+            ),
+            None
+        );
     }
 }
