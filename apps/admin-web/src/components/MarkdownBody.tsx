@@ -1,32 +1,14 @@
 import type { JSX } from "@solidjs/web";
 import { createMemo, createSignal, Errored, For, Match, Show, Switch } from "solid-js";
 import { ChevronRightIcon, CopyIcon } from "../icons";
-import { parseInline, sanitizeHref, type InlineNode } from "./markdown-inline";
+import { parseInline, type InlineNode } from "./markdown-inline";
+import { parseMarkdownDocument, type BlockNode } from "./markdown-blocks";
 
 interface MarkdownBodyProps {
   text: string;
   class?: string;
   compact?: boolean;
   depth?: number;
-}
-
-type BlockNode =
-  | { type: "heading"; level: number; text: string }
-  | { type: "paragraph"; text: string }
-  | { type: "code"; lang: string; code: string }
-  | { type: "hr" }
-  | { type: "blockquote"; lines: string[]; alert?: string }
-  | { type: "list"; ordered: boolean; items: { text: string; checked?: boolean }[] }
-  | { type: "table"; headers: string[]; rows: string[][] }
-  | { type: "details"; summary: string; body: string };
-
-function decodeHtmlEntities(s: string): string {
-  return s
-    .replace(/&amp;/g, "&")
-    .replace(/&lt;/g, "<")
-    .replace(/&gt;/g, ">")
-    .replace(/&quot;/g, '"')
-    .replace(/&#39;/g, "'");
 }
 
 function renderInlineNodes(nodes: InlineNode[]): JSX.Element {
@@ -81,237 +63,6 @@ function renderInlineNodes(nodes: InlineNode[]): JSX.Element {
       )}
     </For>
   );
-}
-
-function splitTableRow(line: string): string[] {
-  const trimmed = line.trim().replace(/^\|/, "").replace(/\|$/, "");
-  return trimmed.split("|").map((c) => c.trim());
-}
-
-function isTableSeparator(line: string): boolean {
-  const trimmed = line.trim();
-  if (!trimmed.includes("|") && !trimmed.includes("-")) return false;
-  const cells = splitTableRow(trimmed);
-  return cells.length > 0 && cells.every((c) => /^:?-{3,}:?$/.test(c));
-}
-
-function normalizeNonCodeHtml(raw: string): string {
-  // Process line-by-line while preserving fenced code blocks untouched
-  const lines = raw.replace(/\r\n/g, "\n").split("\n");
-  const out: string[] = [];
-  let inFence = false;
-  let fenceChar = "";
-  let fenceLen = 0;
-
-  for (const line of lines) {
-    const t = line.trim();
-    const fenceMatch = /^(`{3,}|~{3,})/.exec(t);
-    if (fenceMatch) {
-      const f = fenceMatch[1]!;
-      if (!inFence) {
-        inFence = true;
-        fenceChar = f[0]!;
-        fenceLen = f.length;
-      } else if (f[0] === fenceChar && f.length >= fenceLen && /^(`+|~+)$/.test(t)) {
-        inFence = false;
-      }
-      out.push(line);
-      continue;
-    }
-    if (inFence) {
-      out.push(line);
-      continue;
-    }
-
-    // Split <details><summary>...</summary> onto separate lines so block parser matches cleanly
-    let s = line
-      .replace(/<details\b[^>]*>\s*<summary\b[^>]*>/gi, "<details>\n<summary>")
-      .replace(/<\/summary>\s*(?=[^\s])/gi, "</summary>\n")
-      .replace(/<br\s*\/?>/gi, "  \n")
-      // Convert <a href="..."><picture>...</picture></a> badge links to clean [alt](href) or drop empty ones
-      .replace(
-        /<a\b[^>]*href=["']([^"']+)["'][^>]*>\s*<picture\b[\s\S]*?alt=["']([^"']+)["'][\s\S]*?<\/picture>\s*<\/a>/gi,
-        "[$2]($1)",
-      )
-      .replace(/<picture\b[\s\S]*?<\/picture>/gi, "")
-      .replace(/<img\b[^>]*alt=["']([^"']+)["'][^>]*>/gi, "$1")
-      .replace(/<img\b[^>]*>/gi, "")
-      // Convert common inline HTML tags to markdown equivalents
-      .replace(/<a\b[^>]*href=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi, "[$2]($1)")
-      .replace(/<code\b[^>]*>([\s\S]*?)<\/code>/gi, "`$1`")
-      .replace(/<(?:strong|b)\b[^>]*>([\s\S]*?)<\/(?:strong|b)>/gi, "**$1**")
-      .replace(/<(?:em|i)\b[^>]*>([\s\S]*?)<\/(?:em|i)>/gi, "*$1*")
-      .replace(/<\/?(?:sup|sub|span|div|p)\b[^>]*>/gi, "");
-
-    out.push(s);
-  }
-  return out.join("\n");
-}
-
-function parseBlocks(rawText: string): BlockNode[] {
-  // Strip HTML comments (e.g. <!-- zeron-intent ... -->) and normalize GitHub HTML snippets
-  const cleaned = normalizeNonCodeHtml(rawText.replace(/<!--[\s\S]*?-->/g, "")).trim();
-  if (!cleaned) return [];
-
-  const lines = cleaned.split("\n");
-  const blocks: BlockNode[] = [];
-  let i = 0;
-
-  while (i < lines.length) {
-    const line = lines[i]!;
-    const trimmed = line.trim();
-
-    if (!trimmed) {
-      i++;
-      continue;
-    }
-
-    // Collapsible <details> block
-    if (/^<details\b[^>]*>$/i.test(trimmed)) {
-      let summary = "Details";
-      const bodyLines: string[] = [];
-      i++;
-      while (i < lines.length && !/^<\/details>$/i.test(lines[i]!.trim())) {
-        const cur = lines[i]!.trim();
-        const sumMatch = /^<summary\b[^>]*>([\s\S]*?)<\/summary>$/i.exec(cur);
-        if (sumMatch) {
-          summary = decodeHtmlEntities(sumMatch[1]!.replace(/<[^>]+>/g, "").trim()) || "Details";
-        } else {
-          bodyLines.push(lines[i]!);
-        }
-        i++;
-      }
-      if (i < lines.length) i++; // consume </details>
-      blocks.push({ type: "details", summary, body: bodyLines.join("\n").trim() });
-      continue;
-    }
-
-    // Fenced code block ```lang
-    const fenceMatch = /^(`{3,}|~{3,})\s*([A-Za-z0-9_+-]*)\s*$/.exec(trimmed);
-    if (fenceMatch) {
-      const fence = fenceMatch[1]!;
-      const lang = fenceMatch[2] ?? "";
-      const codeLines: string[] = [];
-      i++;
-      while (i < lines.length && !lines[i]!.trim().startsWith(fence)) {
-        codeLines.push(lines[i]!);
-        i++;
-      }
-      if (i < lines.length) i++;
-      blocks.push({ type: "code", lang, code: codeLines.join("\n") });
-      continue;
-    }
-
-    // Horizontal rule
-    if (/^(?:[-*_]\s*){3,}$/.test(trimmed)) {
-      blocks.push({ type: "hr" });
-      i++;
-      continue;
-    }
-
-    // Heading (# .. ######)
-    const headingMatch = /^(#{1,6})\s+(.+?)\s*#*$/.exec(trimmed);
-    if (headingMatch) {
-      blocks.push({
-        type: "heading",
-        level: headingMatch[1]!.length,
-        text: headingMatch[2]!,
-      });
-      i++;
-      continue;
-    }
-
-    // GFM Table
-    if (
-      line.includes("|") &&
-      i + 1 < lines.length &&
-      isTableSeparator(lines[i + 1]!)
-    ) {
-      const headers = splitTableRow(line);
-      i += 2;
-      const rows: string[][] = [];
-      while (i < lines.length && lines[i]!.trim() && lines[i]!.includes("|")) {
-        rows.push(splitTableRow(lines[i]!));
-        i++;
-      }
-      blocks.push({ type: "table", headers, rows });
-      continue;
-    }
-
-    // Blockquote / GitHub Callout
-    if (trimmed.startsWith(">")) {
-      const qLines: string[] = [];
-      while (i < lines.length && lines[i]!.trim().startsWith(">")) {
-        qLines.push(lines[i]!.trim().replace(/^>\s?/, ""));
-        i++;
-      }
-      let alert: string | undefined;
-      const alertMatch = /^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]$/i.exec(qLines[0]?.trim() ?? "");
-      if (alertMatch) {
-        alert = alertMatch[1]!.toUpperCase();
-        qLines.shift();
-      }
-      blocks.push({ type: "blockquote", lines: qLines, alert });
-      continue;
-    }
-
-    // Unordered or ordered list
-    const ulMatch = /^\s*[-*+]\s+(.*)$/.exec(line);
-    const olMatch = /^\s*\d+[.)]\s+(.*)$/.exec(line);
-    if (ulMatch || olMatch) {
-      const ordered = Boolean(olMatch);
-      const items: { text: string; checked?: boolean }[] = [];
-      const itemRe = ordered ? /^\s*\d+[.)]\s+(.*)$/ : /^\s*[-*+]\s+(.*)$/;
-      while (i < lines.length) {
-        const cur = lines[i]!;
-        const m = itemRe.exec(cur);
-        if (m) {
-          let text = m[1]!;
-          let checked: boolean | undefined;
-          const task = /^\[( |x|X)\]\s+(.*)$/.exec(text);
-          if (task && !ordered) {
-            checked = task[1]!.toLowerCase() === "x";
-            text = task[2]!;
-          }
-          items.push({ text, ...(checked !== undefined ? { checked } : {}) });
-          i++;
-        } else if (cur.trim() && /^\s{2,}/.test(cur) && items.length > 0) {
-          items[items.length - 1]!.text += ` ${cur.trim()}`;
-          i++;
-        } else {
-          break;
-        }
-      }
-      blocks.push({ type: "list", ordered, items });
-      continue;
-    }
-
-    // Paragraph (accumulate consecutive plain lines until blank line or another block start)
-    const pLines: string[] = [trimmed];
-    i++;
-    while (i < lines.length) {
-      const next = lines[i]!;
-      const nextTrim = next.trim();
-      if (
-        !nextTrim ||
-        /^(`{3,}|~{3,})/.test(nextTrim) ||
-        /^#{1,6}\s+/.test(nextTrim) ||
-        /^>/.test(nextTrim) ||
-        /^(?:[-*_]\s*){3,}$/.test(nextTrim) ||
-        /^\s*[-*+]\s+/.test(next) ||
-        /^\s*\d+[.)]\s+/.test(next) ||
-        /^<details\b/i.test(nextTrim) ||
-        (next.includes("|") && i + 1 < lines.length && isTableSeparator(lines[i + 1]!))
-      ) {
-        break;
-      }
-      pLines.push(nextTrim);
-      i++;
-    }
-    blocks.push({ type: "paragraph", text: pLines.join(" ") });
-  }
-
-  return blocks;
 }
 
 function CodeBlockView(props: { lang: string; code: string }) {
@@ -373,7 +124,8 @@ function DetailsBlockView(props: { summary: string; body: string; depth: number 
 }
 
 function MarkdownBodyContent(props: MarkdownBodyProps) {
-  const blocks = createMemo(() => parseBlocks(typeof props.text === "string" ? props.text : ""));
+  const doc = createMemo(() => parseMarkdownDocument(typeof props.text === "string" ? props.text : ""));
+  const [showPlainTail, setShowPlainTail] = createSignal(false);
   const depth = () => props.depth ?? 0;
 
   return (
@@ -384,7 +136,7 @@ function MarkdownBodyContent(props: MarkdownBodyProps) {
         [props.class ?? ""]: Boolean(props.class),
       }}
     >
-      <For each={blocks()}>
+      <For each={doc().blocks}>
         {(block) => (
           <Switch>
             <Match when={block.type === "heading"}>
@@ -514,9 +266,33 @@ function MarkdownBodyContent(props: MarkdownBodyProps) {
                 return <DetailsBlockView summary={d.summary} body={d.body} depth={depth()} />;
               })()}
             </Match>
+
+            <Match when={block.type === "plain"}>
+              <pre class="md-fallback-pre">{(block as Extract<BlockNode, { type: "plain" }>).text}</pre>
+            </Match>
           </Switch>
         )}
       </For>
+      <Show when={doc().truncated}>
+        <div class="md-details" style={{ "margin-top": "8px" }}>
+          <button
+            type="button"
+            class="md-details-trigger"
+            aria-expanded={showPlainTail() ? "true" : "false"}
+            onClick={() => setShowPlainTail((v) => !v)}
+          >
+            <ChevronRightIcon size={12} class={showPlainTail() ? "rot-90" : undefined} />
+            <span>
+              {showPlainTail()
+                ? "Hide remaining plain text"
+                : `Content truncated for responsiveness (${doc().remainingText.length.toLocaleString()} more chars) — show plain text`}
+            </span>
+          </button>
+          <Show when={showPlainTail()}>
+            <pre class="md-fallback-pre">{doc().remainingText}</pre>
+          </Show>
+        </div>
+      </Show>
     </div>
   );
 }

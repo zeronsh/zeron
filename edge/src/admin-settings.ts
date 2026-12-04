@@ -11,6 +11,7 @@ import {
   isValidRepoName,
   listAdminOwnedGithubRepos,
   listVerifiedExternalRepos,
+  listVerifiedExternalReposStrict,
   recordVerifiedExternalRepo,
   resolveAllAdminGithubTokens,
   verifyAdminOwnsGithubRepo,
@@ -118,20 +119,10 @@ const parseReposJson = (raw: string, verifiedExternal: ReadonlyMap<string, Verif
   }
 };
 
-export const loadAdminSettings = async (env: Env): Promise<AdminSettings> => {
-  if (!env.ERRORS_DB) return DEFAULT_ADMIN_SETTINGS;
-  const [row, verifiedExternal] = await Promise.all([
-    env.ERRORS_DB.prepare(
-      `SELECT synced_repos_json, auto_sync_enabled, default_model, default_reasoning_effort,
-              review_depth, enable_specialists, enable_boat_vm, boat_machine,
-              auto_post_reviews, custom_instructions, updated_by, updated_at
-       FROM admin_settings WHERE id = 'default'`
-    )
-      .first<SettingsRow>()
-      .catch(() => null),
-    listVerifiedExternalRepos(env)
-  ]);
-
+const hydrateAdminSettings = (
+  row: SettingsRow | null,
+  verifiedExternal: ReadonlyMap<string, VerifiedExternalRepo>
+): AdminSettings => {
   if (!row) return DEFAULT_ADMIN_SETTINGS;
   const effort: ReasoningEffort = isValidReasoningEffort(row.default_reasoning_effort)
     ? row.default_reasoning_effort
@@ -159,6 +150,43 @@ export const loadAdminSettings = async (env: Env): Promise<AdminSettings> => {
     updatedBy: row.updated_by,
     updatedAt: row.updated_at
   };
+};
+
+/**
+ * Authoritative settings lookup that throws on D1 errors in either `admin_settings`
+ * or `admin_verified_repos` so callers making destructive decisions (like dropping
+ * pending webhook work for a removed repo) can distinguish outages from absence.
+ */
+export const loadAdminSettingsStrict = async (env: Env): Promise<AdminSettings> => {
+  if (!env.ERRORS_DB) {
+    throw new Error("ERRORS_DB binding is unavailable.");
+  }
+  const [row, verifiedExternal] = await Promise.all([
+    env.ERRORS_DB.prepare(
+      `SELECT synced_repos_json, auto_sync_enabled, default_model, default_reasoning_effort,
+              review_depth, enable_specialists, enable_boat_vm, boat_machine,
+              auto_post_reviews, custom_instructions, updated_by, updated_at
+       FROM admin_settings WHERE id = 'default'`
+    ).first<SettingsRow>(),
+    listVerifiedExternalReposStrict(env)
+  ]);
+  return hydrateAdminSettings(row, verifiedExternal);
+};
+
+export const loadAdminSettings = async (env: Env): Promise<AdminSettings> => {
+  if (!env.ERRORS_DB) return DEFAULT_ADMIN_SETTINGS;
+  const [row, verifiedExternal] = await Promise.all([
+    env.ERRORS_DB.prepare(
+      `SELECT synced_repos_json, auto_sync_enabled, default_model, default_reasoning_effort,
+              review_depth, enable_specialists, enable_boat_vm, boat_machine,
+              auto_post_reviews, custom_instructions, updated_by, updated_at
+       FROM admin_settings WHERE id = 'default'`
+    )
+      .first<SettingsRow>()
+      .catch(() => null),
+    listVerifiedExternalRepos(env)
+  ]);
+  return hydrateAdminSettings(row, verifiedExternal);
 };
 
 export interface AdminSettingsPatch {

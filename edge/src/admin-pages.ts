@@ -356,32 +356,68 @@ const allocateDerivedSlug = async (db: D1Database, title: string): Promise<strin
   return `page-${randomHex(5)}`;
 };
 
-const recordAudit = async (
-  db: D1Database,
-  pageId: string,
-  version: number | null,
-  action: string,
-  actor: AdminActor,
-  detail: Record<string, unknown> | null,
-  nowMs: number
-): Promise<void> => {
-  await db
+interface AuditEntryInput {
+  readonly pageId: string;
+  readonly version: number | null;
+  readonly action: string;
+  readonly actor: AdminActor;
+  readonly detail: Record<string, unknown> | null;
+  readonly nowMs: number;
+}
+
+const buildAuditStmt = (db: D1Database, entry: AuditEntryInput): D1PreparedStatement =>
+  db
     .prepare(
       `INSERT INTO admin_page_audit (id, page_id, version, action, actor_id, actor_email, actor_name, detail_json, created_at)
        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)`
     )
     .bind(
       `aud_${randomHex(8)}`,
-      pageId,
-      version,
-      action,
-      actor.userId,
-      actor.email,
-      actor.name,
-      detail ? JSON.stringify(detail) : null,
-      nowMs
+      entry.pageId,
+      entry.version,
+      entry.action,
+      entry.actor.userId,
+      entry.actor.email,
+      entry.actor.name,
+      entry.detail ? JSON.stringify(entry.detail) : null,
+      entry.nowMs
+    );
+
+/**
+ * Inserts one or more audit rows in ONE SQL statement gated on `changes() > 0` from the
+ * immediately preceding guarded UPDATE statement in the same `db.batch(...)` transaction,
+ * so a page mutation and its audit record commit atomically and a version/CAS conflict
+ * never leaves a phantom audit entry.
+ */
+const buildConditionalAuditsStmt = (
+  db: D1Database,
+  entries: readonly AuditEntryInput[]
+): D1PreparedStatement => {
+  const selects: string[] = [];
+  const binds: unknown[] = [];
+  for (const entry of entries) {
+    const base = binds.length;
+    binds.push(
+      `aud_${randomHex(8)}`,
+      entry.pageId,
+      entry.version,
+      entry.action,
+      entry.actor.userId,
+      entry.actor.email,
+      entry.actor.name,
+      entry.detail ? JSON.stringify(entry.detail) : null,
+      entry.nowMs
+    );
+    selects.push(
+      `SELECT ?${base + 1}, ?${base + 2}, ?${base + 3}, ?${base + 4}, ?${base + 5}, ?${base + 6}, ?${base + 7}, ?${base + 8}, ?${base + 9} WHERE changes() > 0`
+    );
+  }
+  return db
+    .prepare(
+      `INSERT INTO admin_page_audit (id, page_id, version, action, actor_id, actor_email, actor_name, detail_json, created_at)
+       ${selects.join(" UNION ALL ")}`
     )
-    .run();
+    .bind(...binds);
 };
 
 const truncateUtf8 = (input: string, maxBytes: number): { text: string; truncated: boolean; totalBytes: number } => {
@@ -764,23 +800,58 @@ export const publishPage = async (
         const idIdx = bindValues.length - 2;
         const verIdx = bindValues.length - 1;
         const hashIdx = bindValues.length;
+        let visGuardSql = "";
+        if (requestedVisibility !== undefined) {
+          bindValues.push(existing.visibility);
+          visGuardSql = `\n               AND visibility = ?${bindValues.length}`;
+        }
 
-        // Bind unchanged-content metadata/visibility updates strictly to the observed version
-        // and content hash so a stale publish can never apply its visibility to replacement HTML
-        // published concurrently by another admin.
-        const updateRes = await db
+        const auditEntries: AuditEntryInput[] = [];
+        if (visibilityChanged && requestedVisibility) {
+          auditEntries.push({
+            pageId: existing.id,
+            version: existing.current_version,
+            action: "set_visibility",
+            actor,
+            detail: { from: existing.visibility, to: requestedVisibility },
+            nowMs
+          });
+        }
+        if (titleChanged || descriptionChanged || slugChanged) {
+          auditEntries.push({
+            pageId: existing.id,
+            version: existing.current_version,
+            action: "update_meta",
+            actor,
+            detail: {
+              ...(titleChanged ? { title } : {}),
+              ...(descriptionChanged ? { description: requestedDescription } : {}),
+              ...(slugChanged ? { slug: requestedSlug } : {})
+            },
+            nowMs
+          });
+        }
+
+        // Bind unchanged-content metadata/visibility updates strictly to the observed version,
+        // content hash, and visibility, and commit the audit entries in the SAME D1 transaction
+        // so a page can never become public without its audit record.
+        const updateStmt = db
           .prepare(
             `UPDATE admin_pages
              SET ${setClauses.join(", ")}
              WHERE id = ?${idIdx}
                AND deleted_at IS NULL
                AND current_version = ?${verIdx}
-               AND current_hash = ?${hashIdx}`
+               AND current_hash = ?${hashIdx}${visGuardSql}`
           )
-          .bind(...bindValues)
-          .run();
+          .bind(...bindValues);
+        const batchResults = await db.batch([
+          updateStmt,
+          ...(auditEntries.length > 0 ? [buildConditionalAuditsStmt(db, auditEntries)] : [])
+        ]);
+        const updateRes = batchResults[0];
 
-        if ((updateRes.meta?.changes ?? 0) === 0) {
+        if ((updateRes?.meta?.changes ?? 0) === 0) {
           const live = await findActivePageRow(db, existing.id);
           if (!live) {
             return { ok: false, error: "not_found", message: `Page '${existingRef}' was deleted.`, status: 404 };
@@ -789,36 +860,9 @@ export const publishPage = async (
             ok: false,
             error: "version_conflict",
             message:
-              "Page content changed concurrently during publish; metadata/visibility update was not applied to the newer version. Please retry.",
+              "Page content or visibility changed concurrently during publish; metadata/visibility update was not applied to the newer state. Please retry.",
             status: 409
           };
-        }
-
-        if (visibilityChanged && requestedVisibility) {
-          await recordAudit(
-            db,
-            existing.id,
-            existing.current_version,
-            "set_visibility",
-            actor,
-            { from: existing.visibility, to: requestedVisibility },
-            nowMs
-          );
-        }
-        if (titleChanged || descriptionChanged || slugChanged) {
-          await recordAudit(
-            db,
-            existing.id,
-            existing.current_version,
-            "update_meta",
-            actor,
-            {
-              ...(titleChanged ? { title } : {}),
-              ...(descriptionChanged ? { description: requestedDescription } : {}),
-              ...(slugChanged ? { slug: requestedSlug } : {})
-            },
-            nowMs
-          );
         }
       }
 
@@ -919,12 +963,34 @@ export const publishPage = async (
               nowMs
             );
 
+      const publishAuditStmt = buildConditionalAuditsStmt(db, [
+        {
+          pageId: existing.id,
+          version: nextVersion,
+          action: "publish",
+          actor,
+          detail: {
+            note,
+            sizeBytes: htmlBytes.byteLength,
+            ...(requestedVisibility !== undefined && requestedVisibility !== existing.visibility
+              ? { visibility: requestedVisibility }
+              : {})
+          },
+          nowMs
+        }
+      ]);
+
       try {
-        await db.batch([
+        const publishBatch = await db.batch([
           insertVersionStmt,
           ...buildVersionAssetLinkStmts(db, existing.id, nextVersion, input.html, nowMs),
-          updatePageStmt
+          updatePageStmt,
+          publishAuditStmt
         ]);
+        const pageUpdateRes = publishBatch[publishBatch.length - 2];
+        if ((pageUpdateRes?.meta?.changes ?? 0) === 0) {
+          return { ok: false, error: "not_found", message: `Page '${existingRef}' was deleted.`, status: 404 };
+        }
         committedVersion = nextVersion;
         break;
       } catch (err) {
@@ -965,22 +1031,6 @@ export const publishPage = async (
       };
     }
     const nextVersion = committedVersion;
-
-    await recordAudit(
-      db,
-      existing.id,
-      nextVersion,
-      "publish",
-      actor,
-      {
-        note,
-        sizeBytes: htmlBytes.byteLength,
-        ...(requestedVisibility !== undefined && requestedVisibility !== existing.visibility
-          ? { visibility: requestedVisibility }
-          : {})
-      },
-      nowMs
-    );
 
     const refreshed = await findActivePageRow(db, existing.id);
     if (!refreshed) {
@@ -1058,18 +1108,16 @@ export const publishPage = async (
         actor.name,
         nowMs
       ),
-    ...buildVersionAssetLinkStmts(db, pageId, 1, input.html, nowMs)
+    ...buildVersionAssetLinkStmts(db, pageId, 1, input.html, nowMs),
+    buildAuditStmt(db, {
+      pageId,
+      version: 1,
+      action: "publish",
+      actor,
+      detail: { note, visibility, sizeBytes: htmlBytes.byteLength },
+      nowMs
+    })
   ]);
-
-  await recordAudit(
-    db,
-    pageId,
-    1,
-    "publish",
-    actor,
-    { note, visibility, sizeBytes: htmlBytes.byteLength },
-    nowMs
-  );
 
   const created = (await findActivePageRow(db, pageId))!;
   return { ok: true, page: toSummary(created, url), version: 1, unchanged: false, created: true };
@@ -1243,16 +1291,46 @@ export const updatePageSettings = async (
       extraGuardsSql += ` AND visibility = ?${bindValues.length}`;
     }
 
-    const updateRes = await db
+    const auditEntries: AuditEntryInput[] = [];
+    if (visibilityChanged && requestedVisibility) {
+      auditEntries.push({
+        pageId: current.id,
+        version: current.current_version,
+        action: "set_visibility",
+        actor,
+        detail: { from: current.visibility, to: requestedVisibility },
+        nowMs
+      });
+    }
+    if (titleChanged || descriptionChanged || slugChanged) {
+      auditEntries.push({
+        pageId: current.id,
+        version: current.current_version,
+        action: "update_meta",
+        actor,
+        detail: {
+          ...(titleChanged ? { title: requestedTitle } : {}),
+          ...(descriptionChanged ? { description: requestedDescription } : {}),
+          ...(slugChanged ? { slug: requestedSlug } : {})
+        },
+        nowMs
+      });
+    }
+
+    const updateStmt = db
       .prepare(
         `UPDATE admin_pages
          SET ${setClauses.join(", ")}
          WHERE id = ?${idParamIdx} AND deleted_at IS NULL${extraGuardsSql}`
       )
-      .bind(...bindValues)
-      .run();
+      .bind(...bindValues);
+    const settingsBatch = await db.batch([
+      updateStmt,
+      ...(auditEntries.length > 0 ? [buildConditionalAuditsStmt(db, auditEntries)] : [])
+    ]);
+    const updateRes = settingsBatch[0];
 
-    if ((updateRes.meta?.changes ?? 0) === 0) {
+    if ((updateRes?.meta?.changes ?? 0) === 0) {
       const live = await findActivePageRow(db, current.id);
       if (!live) {
         return { ok: false, error: "not_found", message: `Page '${idOrSlug}' was deleted.`, status: 404 };
@@ -1275,33 +1353,6 @@ export const updatePageSettings = async (
         message: `Page changed concurrently while updating settings. Retry with fresh page metadata.`,
         status: 409
       };
-    }
-
-    if (visibilityChanged && requestedVisibility) {
-      await recordAudit(
-        db,
-        current.id,
-        current.current_version,
-        "set_visibility",
-        actor,
-        { from: current.visibility, to: requestedVisibility },
-        nowMs
-      );
-    }
-    if (titleChanged || descriptionChanged || slugChanged) {
-      await recordAudit(
-        db,
-        current.id,
-        current.current_version,
-        "update_meta",
-        actor,
-        {
-          ...(titleChanged ? { title: requestedTitle } : {}),
-          ...(descriptionChanged ? { description: requestedDescription } : {}),
-          ...(slugChanged ? { slug: requestedSlug } : {})
-        },
-        nowMs
-      );
     }
     break;
   }
@@ -1465,21 +1516,22 @@ export const rollbackPage = async (
           current.id,
           current.visibility,
           current.current_version
-        )
+        ),
+      buildConditionalAuditsStmt(db, [
+        {
+          pageId: current.id,
+          version: target.version,
+          action: "rollback",
+          actor,
+          detail: { fromVersion: current.current_version, toVersion: target.version },
+          nowMs
+        }
+      ])
     ];
     const results = await db.batch(rollbackStmts);
-    const updateRes = results[results.length - 1];
+    const updateRes = results[rollbackStmts.length - 2];
 
     if ((updateRes?.meta?.changes ?? 0) === 1) {
-      await recordAudit(
-        db,
-        current.id,
-        target.version,
-        "rollback",
-        actor,
-        { fromVersion: current.current_version, toVersion: target.version },
-        nowMs
-      );
       const refreshed = await findActivePageRow(db, current.id);
       if (!refreshed) {
         return { ok: false, error: "not_found", message: `Page '${idOrSlug}' was deleted.`, status: 404 };
@@ -1542,17 +1594,29 @@ export const deletePage = async (
     return { ok: false, error: "not_found", message: `Page '${idOrSlug}' was not found.`, status: 404 };
   }
 
-  await db
-    .prepare(
-      `UPDATE admin_pages
-       SET deleted_at = ?1, visibility = 'private',
-           updated_by_id = ?2, updated_by_email = ?3, updated_by_name = ?4, updated_at = ?1
-       WHERE id = ?5`
-    )
-    .bind(nowMs, actor.userId, actor.email, actor.name, existing.id)
-    .run();
-
-  await recordAudit(db, existing.id, existing.current_version, "delete", actor, { slug: existing.slug }, nowMs);
+  const deleteBatch = await db.batch([
+    db
+      .prepare(
+        `UPDATE admin_pages
+         SET deleted_at = ?1, visibility = 'private',
+             updated_by_id = ?2, updated_by_email = ?3, updated_by_name = ?4, updated_at = ?1
+         WHERE id = ?5 AND deleted_at IS NULL`
+      )
+      .bind(nowMs, actor.userId, actor.email, actor.name, existing.id),
+    buildConditionalAuditsStmt(db, [
+      {
+        pageId: existing.id,
+        version: existing.current_version,
+        action: "delete",
+        actor,
+        detail: { slug: existing.slug },
+        nowMs
+      }
+    ])
+  ]);
+  if ((deleteBatch[0]?.meta?.changes ?? 0) === 0) {
+    return { ok: false, error: "not_found", message: `Page '${idOrSlug}' was already deleted.`, status: 404 };
+  }
   return { ok: true, deletedId: existing.id, slug: existing.slug };
 };
 

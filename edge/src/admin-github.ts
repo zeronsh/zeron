@@ -177,20 +177,22 @@ export const lookupVerifiedExternalRepo = async (
   };
 };
 
-export const listVerifiedExternalRepos = async (env: Env): Promise<Map<string, VerifiedExternalRepo>> => {
+export const listVerifiedExternalReposStrict = async (
+  env: Env
+): Promise<Map<string, VerifiedExternalRepo>> => {
+  if (!env.ERRORS_DB) {
+    throw new Error("ERRORS_DB binding is unavailable.");
+  }
   const map = new Map<string, VerifiedExternalRepo>();
-  if (!env.ERRORS_DB) return map;
   const rows = await env.ERRORS_DB.prepare(
     `SELECT repo, full_name, owner_user_id, owner_github_login, verified_at FROM admin_verified_repos`
-  )
-    .all<{
-      repo: string;
-      full_name: string;
-      owner_user_id: string;
-      owner_github_login: string;
-      verified_at: number;
-    }>()
-    .catch(() => ({ results: [] }));
+  ).all<{
+    repo: string;
+    full_name: string;
+    owner_user_id: string;
+    owner_github_login: string;
+    verified_at: number;
+  }>();
   for (const row of rows.results ?? []) {
     map.set(row.repo.toLowerCase(), {
       repo: row.repo.toLowerCase(),
@@ -201,6 +203,11 @@ export const listVerifiedExternalRepos = async (env: Env): Promise<Map<string, V
     });
   }
   return map;
+};
+
+export const listVerifiedExternalRepos = async (env: Env): Promise<Map<string, VerifiedExternalRepo>> => {
+  if (!env.ERRORS_DB) return new Map();
+  return listVerifiedExternalReposStrict(env).catch(() => new Map());
 };
 
 export const recordVerifiedExternalRepo = async (

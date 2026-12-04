@@ -46,7 +46,7 @@ import {
   type GitHubPrSummary
 } from "./admin-github";
 import { syncPullRequestsService } from "./admin-prs";
-import { loadAdminSettings, type ReasoningEffort } from "./admin-settings";
+import { loadAdminSettingsStrict, type ReasoningEffort } from "./admin-settings";
 import { BoatProvider } from "./cloud/providers/boat";
 import type { SandboxMachine } from "./cloud/sandbox-provider";
 import type { Env } from "./env";
@@ -112,6 +112,8 @@ export interface StartReviewPayload {
   readonly reviewId: string;
   readonly repo: string;
   readonly prNumber: number;
+  readonly claimedHeadSha?: string;
+  readonly claimedBaseSha?: string;
   readonly mode: ReviewDepth;
   readonly focus?: string;
   readonly model: string;
@@ -252,7 +254,15 @@ interface PendingD1PrSummaryUpdate {
 interface PendingD1SyncState {
   attempts: number;
   generation?: number;
+  nextAttemptAt?: number;
   prSummaryUpdate?: PendingD1PrSummaryUpdate;
+}
+
+class AlarmScheduleError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "AlarmScheduleError";
+  }
 }
 
 const STAGE_ALARM_DELAY_MS = 25;
@@ -1310,7 +1320,9 @@ export class PrReviewer extends DurableObject<Env> {
       }
     }
     if (d1Sync) {
-      if (d1Sync.attempts < MAX_TERMINAL_RETRY_ATTEMPTS) {
+      if (typeof d1Sync.nextAttemptAt === "number" && d1Sync.nextAttemptAt > now) {
+        delays.push(Math.max(1_000, d1Sync.nextAttemptAt - now));
+      } else if (d1Sync.attempts < MAX_TERMINAL_RETRY_ATTEMPTS) {
         delays.push(TERMINAL_RETRY_DELAY_MS * Math.min(4, Math.max(1, d1Sync.attempts)));
       } else {
         delays.push(TERMINAL_SLOW_RETRY_DELAY_MS);
@@ -1322,7 +1334,8 @@ export class PrReviewer extends DurableObject<Env> {
   private async syncAlarm(
     state: ReviewRuntimeState,
     now: number,
-    nextAlarmMs?: number | null
+    nextAlarmMs?: number | null,
+    options?: { readonly throwOnError?: boolean }
   ): Promise<void> {
     try {
       if (state.status !== "running" && state.status !== "queued") {
@@ -1337,7 +1350,16 @@ export class PrReviewer extends DurableObject<Env> {
         await this.ctx.storage.setAlarm(now + STAGE_WATCHDOG_MS);
       }
     } catch (err) {
-      console.error("PrReviewer alarm sync error:", err instanceof Error ? err.message : String(err));
+      if (err instanceof AlarmScheduleError) {
+        // Propagate alarm rescheduling failures directly to Cloudflare's platform alarm retry
+        // mechanism instead of marking the review failed.
+        throw err;
+      }
+      const msg = err instanceof Error ? err.message : String(err);
+      console.error("PrReviewer alarm sync error:", msg);
+      if (options?.throwOnError) {
+        throw new AlarmScheduleError(msg);
+      }
     }
   }
 
@@ -1561,7 +1583,8 @@ export class PrReviewer extends DurableObject<Env> {
 
   private async reconcileInterruptedIfNeeded(
     state: ReviewRuntimeState,
-    now = Date.now()
+    now = Date.now(),
+    options?: { readonly requireAlarm?: boolean }
   ): Promise<ReviewRuntimeState> {
     if (state.status !== "running" && state.status !== "queued") return state;
     const lastStepTs = state.steps.length > 0 ? state.steps[state.steps.length - 1]!.ts : 0;
@@ -1614,9 +1637,20 @@ export class PrReviewer extends DurableObject<Env> {
     }
 
     // Pull forward a lost or distant watchdog alarm so a cold restarted DO resumes promptly.
-    const scheduled = await this.ctx.storage.getAlarm().catch(() => null);
+    const scheduled = options?.requireAlarm
+      ? await this.ctx.storage.getAlarm()
+      : await this.ctx.storage.getAlarm().catch(() => null);
     if (scheduled === null || scheduled > now + 5_000) {
-      await this.ctx.storage.setAlarm(now + STAGE_ALARM_DELAY_MS).catch(() => undefined);
+      if (options?.requireAlarm) {
+        try {
+          await this.ctx.storage.setAlarm(now + STAGE_ALARM_DELAY_MS);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          throw new AlarmScheduleError(msg);
+        }
+      } else {
+        await this.ctx.storage.setAlarm(now + STAGE_ALARM_DELAY_MS).catch(() => undefined);
+      }
     }
     return state;
   }
@@ -1664,6 +1698,18 @@ export class PrReviewer extends DurableObject<Env> {
 
         const ok = await this.flushTerminalD1(snapshotState, summaryUpdate);
         if (!ok) {
+          const latestAfterFail = this.loadPendingD1Sync();
+          if (latestAfterFail) {
+            const failAttempts = Math.max(1, latestAfterFail.attempts);
+            const retryDelayMs =
+              failAttempts < MAX_TERMINAL_RETRY_ATTEMPTS
+                ? TERMINAL_RETRY_DELAY_MS * Math.min(4, failAttempts)
+                : TERMINAL_SLOW_RETRY_DELAY_MS;
+            this.savePendingD1Sync({
+              ...latestAfterFail,
+              nextAttemptAt: Date.now() + retryDelayMs
+            });
+          }
           return false;
         }
 
@@ -1695,25 +1741,49 @@ export class PrReviewer extends DurableObject<Env> {
   }
 
   private async drainPendingTerminalWork(state: ReviewRuntimeState): Promise<void> {
+    const now = Date.now();
     const pendingCleanup = this.loadPendingCleanup();
-    if (pendingCleanup.entries.length > 0) {
+    const pendingD1 = this.loadPendingD1Sync();
+    const hasCleanup = pendingCleanup.entries.length > 0;
+    const hasD1 = Boolean(pendingD1);
+
+    let cleanupDue =
+      hasCleanup &&
+      (typeof pendingCleanup.nextAttemptAt !== "number" || now >= pendingCleanup.nextAttemptAt);
+    let d1Due =
+      hasD1 &&
+      (typeof pendingD1?.nextAttemptAt !== "number" || now >= pendingD1.nextAttemptAt);
+
+    // If the alarm fired slightly early (clock skew or test harness fast-forward) before wall-clock
+    // Date.now() reached either recorded deadline, run ONLY the earliest scheduled category so a
+    // nearer D1 retry never prematurely dispatches a backed-off Boat DELETE.
+    if (!cleanupDue && !d1Due && (hasCleanup || hasD1)) {
+      const cleanupAt = hasCleanup ? (pendingCleanup.nextAttemptAt ?? now) : Number.POSITIVE_INFINITY;
+      const d1At = hasD1 ? (pendingD1?.nextAttemptAt ?? now) : Number.POSITIVE_INFINITY;
+      const earliest = Math.min(cleanupAt, d1At);
+      if (hasCleanup && cleanupAt <= earliest + 1_000) cleanupDue = true;
+      if (hasD1 && d1At <= earliest + 1_000) d1Due = true;
+    }
+
+    if (cleanupDue) {
       const prevVmStatus = state.boatVmStatus;
       const prevStepsLen = state.steps.length;
       await this.cleanupBoatSandbox(state, null, "orphaned");
       if (state.boatVmStatus !== prevVmStatus || state.steps.length !== prevStepsLen) {
-        const now = Date.now();
-        state.lastHeartbeatAt = now;
+        const afterNow = Date.now();
+        state.lastHeartbeatAt = afterNow;
         this.runtime = state;
-        this.writeSqlJson("current", state, now);
+        this.writeSqlJson("current", state, afterNow);
         this.markTerminalD1Dirty();
       }
     }
 
-    if (this.loadPendingD1Sync()) {
+    const d1AfterCleanup = this.loadPendingD1Sync();
+    if (d1AfterCleanup && (d1Due || typeof d1AfterCleanup.nextAttemptAt !== "number")) {
       await this.flushPendingTerminalD1({ incrementAttempts: true });
     }
 
-    await this.syncAlarm(state, Date.now());
+    await this.syncAlarm(state, Date.now(), undefined, { throwOnError: true });
   }
 
   private pruneWebhookDigests(digests: Record<string, number>, nowMs: number): Record<string, number> {
@@ -1731,7 +1801,7 @@ export class PrReviewer extends DurableObject<Env> {
     }
     const now = Date.now();
     if (this.webhookSyncInFlight) {
-      await this.ctx.storage.setAlarm(now + 2_000).catch(() => undefined);
+      await this.ctx.storage.setAlarm(now + 2_000);
       return;
     }
     const targetPending = ws.pending;
@@ -1752,9 +1822,9 @@ export class PrReviewer extends DurableObject<Env> {
     }
 
     const doneNow = Date.now();
-    const latest = this.readSqlJson<WebhookSyncState>("webhook_sync") ?? ws;
-    latest.recentDigests = this.pruneWebhookDigests(latest.recentDigests, doneNow);
     if (ok) {
+      const latest = this.readSqlJson<WebhookSyncState>("webhook_sync") ?? ws;
+      latest.recentDigests = this.pruneWebhookDigests(latest.recentDigests, doneNow);
       latest.lastSyncedAt = Math.max(latest.lastSyncedAt, doneNow);
       // Clear ONLY the exact DO-local pending generation captured before starting the sync so
       // any delivery accepted while this sync was in flight is preserved regardless of edge timestamps.
@@ -1763,32 +1833,67 @@ export class PrReviewer extends DurableObject<Env> {
       }
       this.writeSqlJson("webhook_sync", latest, doneNow);
       if (latest.pending) {
-        await this.ctx.storage.setAlarm(latest.lastSyncedAt + WEBHOOK_SYNC_COOLDOWN_MS).catch(() => undefined);
+        await this.ctx.storage.setAlarm(Math.max(doneNow + 1_000, latest.lastSyncedAt + WEBHOOK_SYNC_COOLDOWN_MS));
       } else {
         await this.ctx.storage.deleteAlarm().catch(() => undefined);
       }
       return;
     }
 
-    // Never silently drop acknowledged pending webhook work during prolonged GitHub outages:
-    // clear ONLY if the repository was removed from syncedRepos; otherwise keep retrying on capped slow cadence.
-    const settings = await loadAdminSettings(this.env).catch(() => null);
-    if (settings && !settings.syncedRepos.some((r) => r.trim().toLowerCase() === ws.repo.toLowerCase())) {
+    // Never silently drop acknowledged pending webhook work during a D1 or GitHub outage:
+    // use a strict settings + verified-repos read so transient lookup failures keep retrying.
+    let confirmedRemoved = false;
+    try {
+      const settings = await loadAdminSettingsStrict(this.env);
+      confirmedRemoved = !settings.syncedRepos.some(
+        (r) => r.trim().toLowerCase() === ws.repo.toLowerCase()
+      );
+    } catch {
+      confirmedRemoved = false;
+    }
+
+    // Reload durable webhook_sync AFTER awaiting loadAdminSettingsStrict, immediately before writing,
+    // so any webhook accepted (or immediate sync completed) during the await keeps its digests,
+    // newer DO-local generation, and schedule intact.
+    const afterNow = Date.now();
+    const latest = this.readSqlJson<WebhookSyncState>("webhook_sync") ?? ws;
+    latest.recentDigests = this.pruneWebhookDigests(latest.recentDigests, afterNow);
+
+    if (!latest.pending) {
+      this.writeSqlJson("webhook_sync", latest, afterNow);
+      if (!this.webhookSyncInFlight) {
+        await this.ctx.storage.deleteAlarm().catch(() => undefined);
+      }
+      return;
+    }
+
+    if ((latest.pending.gen ?? 0) !== targetGen) {
+      this.writeSqlJson("webhook_sync", latest, afterNow);
+      const existingAlarm = await this.ctx.storage.getAlarm();
+      if (existingAlarm === null) {
+        const dueAt = Math.max(afterNow + 1_000, latest.lastSyncedAt + WEBHOOK_SYNC_COOLDOWN_MS);
+        await this.ctx.storage.setAlarm(dueAt);
+      }
+      return;
+    }
+
+    if (confirmedRemoved) {
       latest.pending = null;
-      this.writeSqlJson("webhook_sync", latest, doneNow);
+      this.writeSqlJson("webhook_sync", latest, afterNow);
       await this.ctx.storage.deleteAlarm().catch(() => undefined);
       return;
     }
-    const nextAttempts = (latest.pending?.attempts ?? targetPending.attempts) + 1;
+
+    const nextAttempts = latest.pending.attempts + 1;
     latest.pending = {
-      adminOrigin: latest.pending?.adminOrigin ?? targetPending.adminOrigin,
-      requestedAt: latest.pending?.requestedAt ?? targetPending.requestedAt,
-      gen: latest.pending?.gen ?? targetGen,
+      adminOrigin: latest.pending.adminOrigin,
+      requestedAt: latest.pending.requestedAt,
+      gen: targetGen,
       attempts: nextAttempts
     };
-    this.writeSqlJson("webhook_sync", latest, doneNow);
+    this.writeSqlJson("webhook_sync", latest, afterNow);
     const backoffMs = Math.min(15_000 * Math.pow(2, Math.min(nextAttempts - 1, 4)), 5 * 60_000);
-    await this.ctx.storage.setAlarm(doneNow + backoffMs).catch(() => undefined);
+    await this.ctx.storage.setAlarm(afterNow + backoffMs);
   }
 
   override async alarm(): Promise<void> {
@@ -1811,7 +1916,7 @@ export class PrReviewer extends DurableObject<Env> {
     if (this.executingInMemory) {
       const reconciled = await this.reconcileInterruptedIfNeeded(state, now);
       if (reconciled.status === "running" || reconciled.status === "queued") {
-        await this.syncAlarm(reconciled, now, STAGE_WATCHDOG_MS);
+        await this.syncAlarm(reconciled, now, STAGE_WATCHDOG_MS, { throwOnError: true });
       }
       return;
     }
@@ -1862,6 +1967,11 @@ export class PrReviewer extends DurableObject<Env> {
       }
       await this.executeStage(payload, state, checkpoint);
     } catch (err) {
+      if (err instanceof AlarmScheduleError) {
+        // Propagate alarm rescheduling failures directly to Cloudflare's platform alarm retry
+        // mechanism instead of marking the review failed.
+        throw err;
+      }
       const msg = err instanceof Error ? err.message : String(err);
       const live = this.readSqlJson<ReviewRuntimeState>("current") ?? this.loadState();
       if (
@@ -1893,7 +2003,8 @@ export class PrReviewer extends DurableObject<Env> {
         });
         if (state.steps.length > 80) state.steps = state.steps.slice(-80);
         await this.persistState(state, {
-          nextAlarmMs: TRANSIENT_RETRY_DELAY_MS * Math.pow(2, Math.max(0, attempts - 1))
+          nextAlarmMs: TRANSIENT_RETRY_DELAY_MS * Math.pow(2, Math.max(0, attempts - 1)),
+          requireAlarm: true
         });
       } else {
         await this.markFailed(state, checkpoint, msg, Date.now());
@@ -2116,7 +2227,7 @@ export class PrReviewer extends DurableObject<Env> {
 
   private async persistState(
     state: ReviewRuntimeState,
-    options?: { readonly nextAlarmMs?: number | null }
+    options?: { readonly nextAlarmMs?: number | null; readonly requireAlarm?: boolean }
   ): Promise<void> {
     if (state.status !== "running" && state.status !== "queued") {
       await this.persistTerminalState(state);
@@ -2127,7 +2238,7 @@ export class PrReviewer extends DurableObject<Env> {
     state.lastHeartbeatAt = now;
     this.writeSqlJson("current", state, now);
 
-    await this.syncAlarm(state, now, options?.nextAlarmMs);
+    await this.syncAlarm(state, now, options?.nextAlarmMs, { throwOnError: options?.requireAlarm });
     await this.writeStateRowToD1(state);
   }
 
@@ -2343,10 +2454,23 @@ export class PrReviewer extends DurableObject<Env> {
       }
       // Treat any initialized review ID as immutable (including failed/canceled) so same-ID
       // retries can NEVER wipe pending Boat cleanup or race an in-flight terminal alarm.
+      // Require successful alarm repair before acknowledging an idempotent start retry.
       const existing = this.loadState();
       if (existing) {
-        const reconciled = await this.reconcileInterruptedIfNeeded(existing);
-        return json({ ok: true, state: reconciled });
+        try {
+          const reconciled = await this.reconcileInterruptedIfNeeded(existing, Date.now(), {
+            requireAlarm: true
+          });
+          return json({ ok: true, state: reconciled });
+        } catch (err) {
+          return json(
+            {
+              error: "alarm_schedule_failed",
+              message: err instanceof Error ? err.message : "Failed to schedule review alarm."
+            },
+            503
+          );
+        }
       }
       const now = Date.now();
       const preStartCanceled = this.readSqlJson<{ canceledAt?: number }>("pre_start_canceled");
@@ -2404,8 +2528,8 @@ export class PrReviewer extends DurableObject<Env> {
         reviewId: payload.reviewId,
         repo: payload.repo,
         prNumber: payload.prNumber,
-        headSha: "",
-        baseSha: "",
+        headSha: payload.claimedHeadSha ?? "",
+        baseSha: payload.claimedBaseSha ?? "",
         status: "running",
         stage: "scoping",
         mode: payload.mode,
@@ -2455,7 +2579,28 @@ export class PrReviewer extends DurableObject<Env> {
       this.saveCheckpoint(initialCheckpoint);
       this.savePendingCleanup({ entries: [], attempts: 0 });
       this.savePendingD1Sync(null);
-      await this.persistState(initial, { nextAlarmMs: STAGE_ALARM_DELAY_MS });
+      this.runtime = initial;
+      this.writeSqlJson("current", initial, now);
+      try {
+        await this.syncAlarm(initial, now, STAGE_ALARM_DELAY_MS, { throwOnError: true });
+      } catch (err) {
+        // Never acknowledge a start without a scheduled execution alarm; roll back the
+        // unscheduled DO rows cleanly so the caller can mark the attempt failed or retry.
+        this.deleteSqlRow("current");
+        this.deleteSqlRow("payload");
+        this.clearCheckpoint();
+        this.deleteSqlRow("pending_cleanup");
+        this.deleteSqlRow("pending_d1_sync");
+        this.runtime = null;
+        return json(
+          {
+            error: "alarm_schedule_failed",
+            message: err instanceof Error ? err.message : "Failed to schedule initial review alarm."
+          },
+          503
+        );
+      }
+      await this.writeStateRowToD1(initial);
       return json({ ok: true, state: initial }, 202);
     }
 
@@ -2501,7 +2646,7 @@ export class PrReviewer extends DurableObject<Env> {
       // Checkpoint incomplete — re-run scoping safely
       checkpoint.nextStage = "scoping";
       this.saveCheckpoint(checkpoint);
-      await this.persistState(state, { nextAlarmMs: STAGE_ALARM_DELAY_MS });
+      await this.persistState(state, { nextAlarmMs: STAGE_ALARM_DELAY_MS, requireAlarm: true });
       return;
     }
 
@@ -2587,10 +2732,37 @@ export class PrReviewer extends DurableObject<Env> {
       commitPatchIds: []
     };
 
+    const stopIfClaimedRevisionMoved = async (liveHead: string, liveBase: string): Promise<boolean> => {
+      if (!payload.claimedHeadSha) return false;
+      const headMismatch = liveHead !== payload.claimedHeadSha;
+      const baseMismatch = Boolean(payload.claimedBaseSha) && liveBase !== payload.claimedBaseSha;
+      if (!headMismatch && !baseMismatch) return false;
+      const cancelNow = Date.now();
+      state.headSha = payload.claimedHeadSha;
+      state.baseSha = payload.claimedBaseSha ?? state.baseSha;
+      state.canceled = true;
+      state.status = "canceled";
+      state.stage = "canceled";
+      state.completedAt = cancelNow;
+      state.lastHeartbeatAt = cancelNow;
+      state.steps.push({
+        ts: cancelNow,
+        stage: "canceled",
+        message: `PR revision moved from ${payload.claimedHeadSha.slice(0, 8)} to ${liveHead.slice(0, 8)} before scoping; canceled stale claimed run.`
+      });
+      if (state.steps.length > 80) state.steps = state.steps.slice(-80);
+      this.clearCheckpoint();
+      await this.persistTerminalState(state);
+      return true;
+    };
+
     for (let revAttempt = 0; revAttempt < MAX_SCOPING_REVISION_RETRIES; revAttempt++) {
       const prRes = await fetchSinglePullRequest(botTok.token, payload.repo, payload.prNumber);
       if (!prRes.ok) throw new Error(prRes.error);
       const candidatePr = prRes.pr;
+      if (await stopIfClaimedRevisionMoved(candidatePr.headSha, candidatePr.baseSha)) {
+        return;
+      }
       state.headSha = candidatePr.headSha;
       state.baseSha = candidatePr.baseSha;
       this.checkCanceled(state);
@@ -2625,15 +2797,19 @@ export class PrReviewer extends DurableObject<Env> {
         const probePr = await fetchSinglePullRequest(botTok.token, payload.repo, payload.prNumber);
         if (
           probePr.ok &&
-          (probePr.pr.headSha !== candidatePr.headSha || probePr.pr.baseSha !== candidatePr.baseSha) &&
-          revAttempt + 1 < MAX_SCOPING_REVISION_RETRIES
+          (probePr.pr.headSha !== candidatePr.headSha || probePr.pr.baseSha !== candidatePr.baseSha)
         ) {
-          await this.addStep(
-            state,
-            "scoping",
-            `PR revision moved during scoping (${candidatePr.headSha.slice(0, 8)} → ${probePr.pr.headSha.slice(0, 8)}); re-scoping against updated revision`
-          );
-          continue;
+          if (await stopIfClaimedRevisionMoved(probePr.pr.headSha, probePr.pr.baseSha)) {
+            return;
+          }
+          if (revAttempt + 1 < MAX_SCOPING_REVISION_RETRIES) {
+            await this.addStep(
+              state,
+              "scoping",
+              `PR revision moved during scoping (${candidatePr.headSha.slice(0, 8)} → ${probePr.pr.headSha.slice(0, 8)}); re-scoping against updated revision`
+            );
+            continue;
+          }
         }
         throw new Error(filesRes.error);
       }
@@ -2649,6 +2825,9 @@ export class PrReviewer extends DurableObject<Env> {
 
       const afterPrRes = await fetchSinglePullRequest(botTok.token, payload.repo, payload.prNumber);
       if (!afterPrRes.ok) throw new Error(afterPrRes.error);
+      if (await stopIfClaimedRevisionMoved(afterPrRes.pr.headSha, afterPrRes.pr.baseSha)) {
+        return;
+      }
       const commitsTipMatches =
         candidateRebaseSig.commitPatchIds.length === 0 ||
         candidateRebaseSig.commitPatchIds[candidateRebaseSig.commitPatchIds.length - 1]?.sha === candidatePr.headSha;
@@ -2795,7 +2974,7 @@ export class PrReviewer extends DurableObject<Env> {
       });
     }
     if (state.steps.length > 80) state.steps = state.steps.slice(-80);
-    await this.persistState(state, { nextAlarmMs: STAGE_ALARM_DELAY_MS });
+    await this.persistState(state, { nextAlarmMs: STAGE_ALARM_DELAY_MS, requireAlarm: true });
   }
 
   private createStageAgentRunner(
@@ -3995,7 +4174,7 @@ export class PrReviewer extends DurableObject<Env> {
       checkpoint.nextStage = "posting";
     }
     this.saveCheckpoint(checkpoint);
-    await this.persistState(state, { nextAlarmMs: STAGE_ALARM_DELAY_MS });
+    await this.persistState(state, { nextAlarmMs: STAGE_ALARM_DELAY_MS, requireAlarm: true });
   }
 
   private async runSpecialistStage(
@@ -4025,7 +4204,7 @@ export class PrReviewer extends DurableObject<Env> {
       }
       checkpoint.nextStage = candidateFindings.length > 0 && effectiveMode !== "quick" ? "verifying" : "posting";
       this.saveCheckpoint(checkpoint);
-      await this.persistState(state, { nextAlarmMs: STAGE_ALARM_DELAY_MS });
+      await this.persistState(state, { nextAlarmMs: STAGE_ALARM_DELAY_MS, requireAlarm: true });
       return;
     }
 
@@ -4132,7 +4311,7 @@ export class PrReviewer extends DurableObject<Env> {
       checkpoint.nextStage = "posting";
     }
     this.saveCheckpoint(checkpoint);
-    await this.persistState(state, { nextAlarmMs: STAGE_ALARM_DELAY_MS });
+    await this.persistState(state, { nextAlarmMs: STAGE_ALARM_DELAY_MS, requireAlarm: true });
   }
 
   private async runVerifyingStage(
@@ -4286,7 +4465,7 @@ export class PrReviewer extends DurableObject<Env> {
     checkpoint.droppedFindings = droppedFindings;
     checkpoint.nextStage = "posting";
     this.saveCheckpoint(checkpoint);
-    await this.persistState(state, { nextAlarmMs: STAGE_ALARM_DELAY_MS });
+    await this.persistState(state, { nextAlarmMs: STAGE_ALARM_DELAY_MS, requireAlarm: true });
   }
 
   private async runGradingAndPostingStage(

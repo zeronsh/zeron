@@ -756,43 +756,30 @@ describe("Zeron Pages (MCP + Admin API + isolated pages.zeron.sh)", () => {
     const pageId = (created.result?.structuredContent as { page: { id: string } }).page.id;
 
     // Simulate Admin X publishing unchanged HTML A with visibility: "public" while Admin Y
-    // concurrently commits HTML B with visibility: "private" right before X's UPDATE runs!
+    // concurrently commits HTML B with visibility: "private" right before X's UPDATE+audit batch runs!
     let injectedY = false;
-    const realPrepare = customEnv.ERRORS_DB!.prepare.bind(customEnv.ERRORS_DB!);
-    const racingVisDb = {
-      prepare: (sql: string) => {
-        const stmt = realPrepare(sql);
-        if (sql.includes("UPDATE admin_pages") && sql.includes("current_version =") && sql.includes("current_hash =")) {
-          const origBind = stmt.bind.bind(stmt);
-          return {
-            ...stmt,
-            bind: (...vals: unknown[]) => {
-              const bound = origBind(...vals);
-              const origRun = bound.run.bind(bound);
-              return {
-                ...bound,
-                run: async () => {
-                  if (!injectedY) {
-                    injectedY = true;
-                    // Admin Y publishes replacement HTML B as explicitly private!
-                    const resY = await mcpCall(customEnv, "publish_page", {
-                      pageId,
-                      title: "Doc B (Private)",
-                      visibility: "private",
-                      html: htmlB
-                    });
-                    expect(resY.result?.isError).toBeFalsy();
-                  }
-                  return origRun();
-                }
-              };
+    const realBatchVis = customEnv.ERRORS_DB!.batch.bind(customEnv.ERRORS_DB!);
+    const racingVisDb = new Proxy(customEnv.ERRORS_DB!, {
+      get(target, prop, receiver) {
+        if (prop === "batch") {
+          return async (stmts: D1PreparedStatement[]) => {
+            if (!injectedY) {
+              injectedY = true;
+              // Admin Y publishes replacement HTML B as explicitly private!
+              const resY = await mcpCall(customEnv, "publish_page", {
+                pageId,
+                title: "Doc B (Private)",
+                visibility: "private",
+                html: htmlB
+              });
+              expect(resY.result?.isError).toBeFalsy();
             }
+            return realBatchVis(stmts);
           };
         }
-        return stmt;
-      },
-      batch: customEnv.ERRORS_DB!.batch.bind(customEnv.ERRORS_DB!)
-    } as unknown as D1Database;
+        return Reflect.get(target, prop, receiver);
+      }
+    });
 
     const visRaceRes = await callAdmin(
       "https://admin.zeron.sh/api/pages",
@@ -937,40 +924,17 @@ describe("Zeron Pages (MCP + Admin API + isolated pages.zeron.sh)", () => {
     let injectedVisFlip = false;
     const racingAuditVisDb = new Proxy(origAuditVisDb, {
       get(target, prop, receiver) {
-        if (prop === "prepare") {
-          return (query: string) => {
-            const stmt = target.prepare(query);
-            if (query.includes("UPDATE admin_pages") && query.includes("AND visibility = ?") && !injectedVisFlip) {
-              return new Proxy(stmt, {
-                get(sTarget, sProp, sReceiver) {
-                  if (sProp === "bind") {
-                    return (...args: unknown[]) => {
-                      const bound = sTarget.bind(...args);
-                      return new Proxy(bound, {
-                        get(bTarget, bProp, bReceiver) {
-                          if (bProp === "run") {
-                            return async () => {
-                              if (!injectedVisFlip) {
-                                injectedVisFlip = true;
-                                // Interleave a concurrent private -> public flip before this UPDATE commits!
-                                await origAuditVisDb
-                                  .prepare("UPDATE admin_pages SET visibility = 'public' WHERE id = ?")
-                                  .bind(pageId)
-                                  .run();
-                              }
-                              return bTarget.run();
-                            };
-                          }
-                          return Reflect.get(bTarget, bProp, bReceiver);
-                        }
-                      });
-                    };
-                  }
-                  return Reflect.get(sTarget, sProp, sReceiver);
-                }
-              });
+        if (prop === "batch") {
+          return async (stmts: D1PreparedStatement[]) => {
+            if (!injectedVisFlip) {
+              injectedVisFlip = true;
+              // Interleave a concurrent private -> public flip before this UPDATE+audit batch commits!
+              await origAuditVisDb
+                .prepare("UPDATE admin_pages SET visibility = 'public' WHERE id = ?")
+                .bind(pageId)
+                .run();
             }
-            return stmt;
+            return target.batch(stmts);
           };
         }
         return Reflect.get(target, prop, receiver);
@@ -1128,5 +1092,127 @@ describe("Zeron Pages (MCP + Admin API + isolated pages.zeron.sh)", () => {
       .bind(pageId)
       .first<{ current_version: number }>();
     expect(pageStillAtV1?.current_version).toBe(1);
+
+    // [f_9] Identical-content publish with visibility change MUST commit the guarded UPDATE and
+    // conditional set_visibility audit in ONE atomic D1 batch (0 false audits on conflict; atomic commit on success).
+    const atomicHtml = "<!doctype html><html><body><h1>Atomic Visibility</h1></body></html>";
+    const createAtomic = await callAdmin(
+      "https://admin.zeron.sh/api/pages",
+      {
+        method: "POST",
+        headers: { authorization: "Bearer test-admin-token-secret", "content-type": "application/json" },
+        body: JSON.stringify({ title: "Atomic Page", slug: "atomic-vis-page", html: atomicHtml, visibility: "private" })
+      },
+      customEnv
+    );
+    expect(createAtomic.status).toBe(201);
+    const { page: atomicPage } = (await createAtomic.json()) as { page: { id: string } };
+    const visAuditsBefore = await origAuditVisDb
+      .prepare("SELECT COUNT(*) AS cnt FROM admin_page_audit WHERE page_id = ? AND action = 'set_visibility'")
+      .bind(atomicPage.id)
+      .first<{ cnt: number }>();
+    expect(visAuditsBefore?.cnt).toBe(0);
+
+    // 1) Conflict on identical-content publish (concurrent version bump) -> 409 AND 0 false audit rows!
+    let conflictInjected = false;
+    const conflictBatchDb = new Proxy(origAuditVisDb, {
+      get(target, prop, receiver) {
+        if (prop === "batch") {
+          return async (stmts: D1PreparedStatement[]) => {
+            if (!conflictInjected) {
+              conflictInjected = true;
+              await origAuditVisDb
+                .prepare("UPDATE admin_pages SET current_version = 9 WHERE id = ?")
+                .bind(atomicPage.id)
+                .run();
+            }
+            return target.batch(stmts);
+          };
+        }
+        return Reflect.get(target, prop, receiver);
+      }
+    });
+    const conflictPublish = await callAdmin(
+      "https://admin.zeron.sh/api/pages",
+      {
+        method: "POST",
+        headers: { authorization: "Bearer test-admin-token-secret", "content-type": "application/json" },
+        body: JSON.stringify({ pageId: atomicPage.id, title: "Atomic Page", html: atomicHtml, visibility: "public" })
+      },
+      { ...customEnv, ERRORS_DB: conflictBatchDb }
+    );
+    expect(conflictInjected).toBe(true);
+    expect(conflictPublish.status).toBe(409);
+    const visAuditsAfterConflict = await origAuditVisDb
+      .prepare("SELECT COUNT(*) AS cnt FROM admin_page_audit WHERE page_id = ? AND action = 'set_visibility'")
+      .bind(atomicPage.id)
+      .first<{ cnt: number }>();
+    expect(visAuditsAfterConflict?.cnt).toBe(0);
+
+    // 2) Matching version succeeds in ONE batch committing BOTH visibility='public' AND the audit entry!
+    await origAuditVisDb
+      .prepare("UPDATE admin_pages SET current_version = 1 WHERE id = ?")
+      .bind(atomicPage.id)
+      .run();
+    let batchCount = 0;
+    let separateAuditRunCount = 0;
+    const countedDb = new Proxy(origAuditVisDb, {
+      get(target, prop, receiver) {
+        if (prop === "batch") {
+          return async (stmts: D1PreparedStatement[]) => {
+            batchCount += 1;
+            return target.batch(stmts);
+          };
+        }
+        if (prop === "prepare") {
+          return (query: string) => {
+            const stmt = target.prepare(query);
+            if (query.includes("INSERT INTO admin_page_audit")) {
+              return new Proxy(stmt, {
+                get(sTarget, sProp, sReceiver) {
+                  if (sProp === "bind") {
+                    return (...args: unknown[]) => {
+                      const bound = sTarget.bind(...args);
+                      return new Proxy(bound, {
+                        get(bTarget, bProp, bReceiver) {
+                          if (bProp === "run") {
+                            return () => {
+                              separateAuditRunCount += 1;
+                              return bTarget.run();
+                            };
+                          }
+                          return Reflect.get(bTarget, bProp, bReceiver);
+                        }
+                      });
+                    };
+                  }
+                  return Reflect.get(sTarget, sProp, sReceiver);
+                }
+              });
+            }
+            return stmt;
+          };
+        }
+        return Reflect.get(target, prop, receiver);
+      }
+    });
+    const atomicPublish = await callAdmin(
+      "https://admin.zeron.sh/api/pages",
+      {
+        method: "POST",
+        headers: { authorization: "Bearer test-admin-token-secret", "content-type": "application/json" },
+        body: JSON.stringify({ pageId: atomicPage.id, title: "Atomic Page", html: atomicHtml, visibility: "public" })
+      },
+      { ...customEnv, ERRORS_DB: countedDb }
+    );
+    expect(atomicPublish.status).toBe(200);
+    expect(batchCount).toBe(1);
+    expect(separateAuditRunCount).toBe(0);
+    const visAuditsAfterCommit = await origAuditVisDb
+      .prepare("SELECT detail_json FROM admin_page_audit WHERE page_id = ? AND action = 'set_visibility'")
+      .bind(atomicPage.id)
+      .all<{ detail_json: string }>();
+    expect(visAuditsAfterCommit.results).toHaveLength(1);
+    expect(JSON.parse(visAuditsAfterCommit.results[0]!.detail_json)).toEqual({ from: "private", to: "public" });
   });
 });

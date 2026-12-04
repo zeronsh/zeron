@@ -653,11 +653,17 @@ export const upsertSyncedPr = async (
   return row ? { applied: true, syncedAt: row.synced_at } : { applied: false, syncedAt: null };
 };
 
-const runBatchedD1 = async (db: D1Database, stmts: readonly D1PreparedStatement[]): Promise<void> => {
+const runBatchedD1 = async (
+  db: D1Database,
+  stmts: readonly D1PreparedStatement[]
+): Promise<D1Result[]> => {
+  const results: D1Result[] = [];
   const chunkSize = 40;
   for (let i = 0; i < stmts.length; i += chunkSize) {
-    await db.batch([...stmts.slice(i, i + chunkSize)]);
+    const chunkRes = await db.batch([...stmts.slice(i, i + chunkSize)]);
+    results.push(...chunkRes);
   }
+  return results;
 };
 
 interface CheckedCommentsSnapshot {
@@ -983,18 +989,74 @@ export const syncPullRequestsService = async (
       })
     );
 
-    const stmts = listed.prs.map((pr) => {
-      const target = enriched.get(pr.number) ?? pr;
-      const expected = priorSyncedAtByPr.get(pr.number);
+    const targetPrs = listed.prs.map((pr) => enriched.get(pr.number) ?? pr);
+    const stmts = targetPrs.map((target) => {
+      const expected = priorSyncedAtByPr.get(target.number);
       return expected === undefined
-        ? buildInsertIgnorePrStmt(env.ERRORS_DB!, repo, target, nowMs)
-        : buildUpsertSyncedPrStmt(env.ERRORS_DB!, repo, target, nowMs, expected);
+        ? buildInsertIgnorePrStmt(env.ERRORS_DB!, repo, target, nowMs, true)
+        : buildUpsertSyncedPrStmt(env.ERRORS_DB!, repo, target, nowMs, expected, true);
     });
+    let repoSynced = 0;
+    const conflictedPrNumbers: number[] = [];
     if (stmts.length > 0) {
-      await runBatchedD1(env.ERRORS_DB, stmts);
-      syncedCount += stmts.length;
+      const batchResults = await runBatchedD1(env.ERRORS_DB, stmts);
+      for (let idx = 0; idx < targetPrs.length; idx++) {
+        const res = batchResults[idx];
+        const applied = (res?.results?.length ?? 0) > 0 || (res?.meta?.changes ?? 0) > 0;
+        if (applied) {
+          syncedCount++;
+          repoSynced++;
+        } else {
+          conflictedPrNumbers.push(targetPrs[idx]!.number);
+        }
+      }
     }
-    syncedRepos.push(repo);
+
+    // Refetch any PRs whose fenced bulk upsert lost to a concurrent sync/carry with a bounded retry,
+    // and report remaining conflicts in `errors` instead of inflating `syncedCount`.
+    const MAX_BULK_CONFLICT_RETRIES = 2;
+    for (const prNumber of conflictedPrNumbers) {
+      let resolved = false;
+      let retryFetchErr: string | null = null;
+      for (let attempt = 0; attempt < MAX_BULK_CONFLICT_RETRIES; attempt++) {
+        const freshSnap = await env.ERRORS_DB.prepare(
+          `SELECT synced_at FROM admin_pull_requests WHERE repo = ? AND pr_number = ?`
+        )
+          .bind(repo, prNumber)
+          .first<{ synced_at: number }>();
+        const expectedSyncedAt = freshSnap ? freshSnap.synced_at : null;
+        const single = await fetchSinglePullRequest(bot.token, repo, prNumber);
+        if (!single.ok) {
+          retryFetchErr = single.error;
+          break;
+        }
+        const retryUpsert = await upsertSyncedPr(
+          env.ERRORS_DB,
+          repo,
+          single.pr,
+          Math.max(nowMs + attempt + 1, Date.now()),
+          { expectedSyncedAt }
+        );
+        if (retryUpsert.applied) {
+          syncedCount++;
+          repoSynced++;
+          resolved = true;
+          break;
+        }
+      }
+      if (!resolved) {
+        errors.push({
+          repo,
+          error:
+            retryFetchErr ??
+            `PR ${repo}#${prNumber} snapshot write conflicted with concurrent updates after ${MAX_BULK_CONFLICT_RETRIES} retries.`
+        });
+      }
+    }
+
+    if (repoSynced > 0 || targetPrs.length === 0) {
+      syncedRepos.push(repo);
+    }
   }
 
   return {
@@ -2344,7 +2406,7 @@ export const triggerPrReviewService = async (
   ]);
 
   let prRow: { head_sha: string; base_sha: string } | null = existingPrRow;
-  if (!prRow || (latestCompleted && !options.force)) {
+  if (!prRow || !prRow.head_sha || !prRow.base_sha || (latestCompleted && !options.force)) {
     const expectedSyncedAt = existingPrRow ? existingPrRow.synced_at : null;
     const bot = await getBotTokenForRepo(env, { repo: options.repo, permissions: "read" });
     if (bot.ok) {
@@ -2423,6 +2485,17 @@ export const triggerPrReviewService = async (
   const targetHeadSha = prRow?.head_sha ?? "";
   const targetBaseSha = prRow?.base_sha ?? "";
 
+  // Never dispatch an unclaimed non-forced review when the target PR revision cannot be resolved
+  // (e.g. unsynced PR during a transient GitHub outage), otherwise concurrent triggers can launch
+  // duplicate paid reviews for the same revision once GitHub recovers.
+  if (!options.force && (!targetHeadSha || !targetBaseSha)) {
+    return {
+      ok: false,
+      status: 503,
+      error: "Unable to resolve PR revision (head/base SHA) from GitHub; retry shortly."
+    };
+  }
+
   const activeMatchesTargetRevision = (active: PrReviewRunView): boolean => {
     if (!targetHeadSha) return true;
     const isUnscoped = active.stage === "queued" || !active.headSha;
@@ -2460,10 +2533,10 @@ export const triggerPrReviewService = async (
 
   const initialSteps = JSON.stringify([{ ts: nowMs, stage: "queued", message: `Queued by ${actor.email}` }]);
 
-  // For non-forced triggers without an explicit idempotency key, atomically claim the active
-  // (repo, prNumber, headSha, baseSha) slot and insert the review row in ONE D1 batch transaction
-  // so two concurrent admins can never launch duplicate paid reviews of the same revision.
-  if (!options.force && !idempotencyKey && targetHeadSha) {
+  // Route ALL non-forced triggers (regardless of idempotencyKey) through ONE atomic D1 claim +
+  // insert transaction keyed by exact (repo, prNumber, headSha, baseSha), so concurrent admins or
+  // callers using distinct idempotency keys can never launch duplicate paid reviews of the same revision.
+  if (!options.force) {
     const activeClaimKey = `review_start:${options.repo}:${options.prNumber}:${targetHeadSha}:${targetBaseSha}`;
     const claimBatch = await env.ERRORS_DB.batch([
       env.ERRORS_DB.prepare(
@@ -2507,6 +2580,12 @@ export const triggerPrReviewService = async (
     ]);
     const insertedChanges = claimBatch[1]?.meta?.changes ?? 0;
     if (insertedChanges === 0) {
+      if (idempotencyKey) {
+        const sameKeyExisting = await getPrReviewService(env, reviewId, nowMs);
+        if (sameKeyExisting) {
+          return { ok: true, review: sameKeyExisting };
+        }
+      }
       const winnerLock = await env.ERRORS_DB.prepare(
         `SELECT owner_id FROM admin_refresh_locks WHERE connection_id = ?`
       )
@@ -2556,6 +2635,9 @@ export const triggerPrReviewService = async (
     reviewId,
     repo: options.repo,
     prNumber: options.prNumber,
+    ...(!options.force && targetHeadSha && targetBaseSha
+      ? { claimedHeadSha: targetHeadSha, claimedBaseSha: targetBaseSha }
+      : {}),
     mode,
     ...(options.focus?.trim() ? { focus: options.focus.trim() } : {}),
     model,
@@ -2659,7 +2741,20 @@ export const triggerPrReviewService = async (
         const errMsg = `Ambiguous PrReviewer DO start retry (${retryThrew instanceof Error ? retryThrew.message : String(retryThrew)}); check review ${reviewId} before retrying.`;
         return { ok: false, status: 503, error: errMsg, reviewId };
       } else {
-        const errMsg = `Failed to start PrReviewer DO (HTTP ${retryRes?.status ?? "unknown"})`;
+        const retryStatus = retryRes?.status;
+        const errMsg = `Failed to start PrReviewer DO (HTTP ${retryStatus ?? "unknown"})`;
+        if (retryStatus === 503) {
+          const after503Probe = await probeAcceptedStart();
+          if (after503Probe.state === "not_initialized") {
+            await markOrphanedReviewFailedInD1(
+              env.ERRORS_DB,
+              { id: reviewId, stage: "queued", steps_json: initialSteps, started_at: null, created_at: nowMs },
+              errMsg,
+              Date.now()
+            );
+          }
+          return { ok: false, status: 503, error: errMsg, reviewId };
+        }
         await markOrphanedReviewFailedInD1(
           env.ERRORS_DB,
           { id: reviewId, stage: "queued", steps_json: initialSteps, started_at: null, created_at: nowMs },
@@ -2677,7 +2772,20 @@ export const triggerPrReviewService = async (
   }
 
   if (!startRes || !startRes.ok) {
-    const errMsg = `Failed to start PrReviewer DO (HTTP ${startRes?.status ?? "unknown"})`;
+    const httpStatus = startRes?.status;
+    const errMsg = `Failed to start PrReviewer DO (HTTP ${httpStatus ?? "unknown"})`;
+    if (httpStatus === 503) {
+      const after503Probe = await probeAcceptedStart();
+      if (after503Probe.state === "not_initialized") {
+        await markOrphanedReviewFailedInD1(
+          env.ERRORS_DB,
+          { id: reviewId, stage: "queued", steps_json: initialSteps, started_at: null, created_at: nowMs },
+          errMsg,
+          Date.now()
+        );
+      }
+      return { ok: false, status: 503, error: errMsg, reviewId };
+    }
     await markOrphanedReviewFailedInD1(
       env.ERRORS_DB,
       { id: reviewId, stage: "queued", steps_json: initialSteps, started_at: null, created_at: nowMs },
