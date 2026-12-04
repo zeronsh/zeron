@@ -114,13 +114,9 @@ impl ChatDocSink for EngineChatSink {
     }
 
     fn pending_updates(&self) -> Result<Vec<(String, Vec<u8>)>, String> {
-        let rejected = self
-            .store
-            .rejected_chat_updates(&self.chat_id)
-            .map_err(|e| e.to_string())?;
         let pending = self
             .store
-            .pending_chat_updates(&self.chat_id)
+            .pending_non_rejected_chat_updates(&self.chat_id)
             .map_err(|e| e.to_string())?;
         let mut updates = Vec::new();
         for (id, bytes) in pending {
@@ -128,7 +124,7 @@ impl ChatDocSink for EngineChatSink {
                 self.store
                     .reject_chat_update(&self.chat_id, &id)
                     .map_err(|e| e.to_string())?;
-            } else if !rejected.iter().any(|(r, _)| r == &id) {
+            } else {
                 updates.push((id, bytes));
             }
         }
@@ -279,9 +275,7 @@ impl ChatDocSink for EngineChatSink {
             {
                 match exported {
                     CappedExport::Chunks(chunks) => {
-                        for chunk in chunks {
-                            handle.republish(chunk);
-                        }
+                        handle.republish_chunks(&self.store, chunks);
                     }
                     CappedExport::NeedsCheckpoint { blob } => {
                         tracing::warn!(
@@ -1136,5 +1130,46 @@ mod open_with_deltas_tests {
         drop(persistence);
         drop(handle);
         host.shutdown_workers().await;
+    }
+
+    #[test]
+    fn pending_updates_skips_already_rejected_oversized_rows_without_rewriting() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(DocsStore::open(dir.path()).unwrap());
+        let doc = Arc::new(SessionDoc::init("chat").unwrap());
+        let sink = EngineChatSink::new(&doc, store.clone(), "chat");
+        let oversized = vec![0xAB; zeron_sync::chat_client::MAX_PUSH_BYTES + 128];
+
+        store
+            .enqueue_rejected_chat_update("chat", "already-rejected", &oversized)
+            .unwrap();
+        store
+            .enqueue_chat_update("chat", "ordinary-1", b"small")
+            .unwrap();
+
+        let db = rusqlite::Connection::open(dir.path().join("docs.sqlite3")).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER forbid_outbox_update BEFORE UPDATE ON chat_outbox \
+             BEGIN SELECT RAISE(FAIL,'must not rewrite already rejected row'); END;",
+        )
+        .unwrap();
+
+        let updates = sink.pending_updates().unwrap();
+        assert_eq!(updates, vec![("ordinary-1".to_string(), b"small".to_vec())]);
+
+        db.execute_batch("DROP TRIGGER forbid_outbox_update;").unwrap();
+        store
+            .enqueue_chat_update("chat", "legacy-oversized", &oversized)
+            .unwrap();
+
+        let updates = sink.pending_updates().unwrap();
+        assert_eq!(updates, vec![("ordinary-1".to_string(), b"small".to_vec())]);
+        let rejected: Vec<String> = store
+            .rejected_chat_updates("chat")
+            .unwrap()
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(rejected, vec!["already-rejected", "legacy-oversized"]);
     }
 }

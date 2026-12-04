@@ -605,11 +605,18 @@ pub struct ChatDocHandle {
     _sub: loro::Subscription,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PendingLocalKind {
+    Local,
+    Republish,
+    Checkpoint,
+}
+
 #[derive(Clone)]
 struct PendingLocalUpdate {
     batch_id: String,
     bytes: Vec<u8>,
-    needs_checkpoint: bool,
+    kind: PendingLocalKind,
 }
 
 #[derive(Default)]
@@ -708,9 +715,115 @@ impl ChatDocHandle {
         lock(&self.relay).as_ref().is_some_and(|state| state.republishes_queue_rows())
     }
 
-    pub(crate) fn republish(&self, bytes: Vec<u8>) {
-        if let Some(client) = &*lock(&self.chat2) {
-            client.enqueue_batch(uuid::Uuid::new_v4().to_string(), bytes);
+    pub(crate) fn republish_chunks(&self, store: &DocsStore, chunks: Vec<Vec<u8>>) {
+        if chunks.is_empty() {
+            return;
+        }
+        let client_guard = lock(&self.chat2);
+        let Some(client) = &*client_guard else {
+            return;
+        };
+        let relay_state = lock(&self.relay).clone();
+        if self.publication_failed.load(Ordering::Acquire) {
+            self.flush_pending_local_with_client(store, Some(client), relay_state.as_ref());
+        }
+        let batches: Vec<(String, Vec<u8>)> = chunks
+            .into_iter()
+            .map(|bytes| (uuid::Uuid::new_v4().to_string(), bytes))
+            .collect();
+        if self.publication_failed.load(Ordering::Acquire) {
+            let mut pending = lock(&self.chat2_pending_local);
+            for (batch_id, bytes) in batches {
+                pending.push(PendingLocalUpdate {
+                    batch_id,
+                    bytes,
+                    kind: PendingLocalKind::Republish,
+                });
+            }
+            drop(pending);
+            self.sync_kick.notify_one();
+            return;
+        }
+        match store.enqueue_chat_updates(&self.chat_id, &batches) {
+            Ok(()) => {
+                for (batch_id, bytes) in batches {
+                    client.enqueue_batch_with_durability(batch_id, bytes, true);
+                }
+            }
+            Err(err) => {
+                self.publication_failed.store(true, Ordering::Release);
+                let mut pending = lock(&self.chat2_pending_local);
+                for (batch_id, bytes) in batches {
+                    pending.push(PendingLocalUpdate {
+                        batch_id,
+                        bytes,
+                        kind: PendingLocalKind::Republish,
+                    });
+                }
+                drop(pending);
+                self.sync_kick.notify_one();
+                tracing::error!(chat = %self.chat_id, %err, "chat2: durable outbox write failed");
+            }
+        }
+    }
+
+    pub(crate) fn flush_pending_local_with_client(
+        &self,
+        store: &DocsStore,
+        client: Option<&zeron_sync::ChatClient>,
+        relay_state: Option<&Arc<relay::ChatRelayState>>,
+    ) {
+        let mut failed = lock(&self.chat2_pending_local);
+        if failed.is_empty() {
+            self.publication_failed.store(false, Ordering::Release);
+            return;
+        }
+        let entries: Vec<(&str, &[u8], bool)> = failed
+            .iter()
+            .map(|entry| {
+                (
+                    entry.batch_id.as_str(),
+                    entry.bytes.as_slice(),
+                    entry.kind == PendingLocalKind::Checkpoint,
+                )
+            })
+            .collect();
+        if store
+            .enqueue_chat_outbox_entries(&self.chat_id, &entries)
+            .is_err()
+        {
+            return;
+        }
+        self.publication_failed.store(false, Ordering::Release);
+        let persisted = std::mem::take(&mut *failed);
+        drop(failed);
+        let mut notify_checkpoint = false;
+        for entry in persisted {
+            match entry.kind {
+                PendingLocalKind::Checkpoint => {
+                    notify_checkpoint = true;
+                }
+                PendingLocalKind::Local => {
+                    if relay_state
+                        .is_some_and(|state| state.publish_local(&entry.batch_id, &entry.bytes))
+                    {
+                        continue;
+                    }
+                    if let Some(client) = client {
+                        client.enqueue_batch_with_durability(entry.batch_id, entry.bytes, true);
+                    }
+                }
+                PendingLocalKind::Republish => {
+                    if let Some(client) = client {
+                        client.enqueue_batch_with_durability(entry.batch_id, entry.bytes, true);
+                    }
+                }
+            }
+        }
+        if notify_checkpoint
+            && let Some(client) = client
+        {
+            client.notify_checkpoint_needed();
         }
     }
 
@@ -731,7 +844,7 @@ impl ChatDocHandle {
             lock(&self.chat2_pending_local).push(PendingLocalUpdate {
                 batch_id,
                 bytes: blob,
-                needs_checkpoint: true,
+                kind: PendingLocalKind::Checkpoint,
             });
             self.sync_kick.notify_one();
             tracing::error!(
@@ -1961,27 +2074,62 @@ impl DocHost {
                             let relay_state = lock(&handle.relay).clone();
                             match lock(&own_order).order(handle.doc.doc(), bytes) {
                                 crate::chat2_host::CappedExport::Chunks(chunks) => {
-                                    for bytes in chunks {
-                                        let batch_id = uuid::Uuid::new_v4().to_string();
-                                        let durable = match publication_store.enqueue_chat_update(&publication_chat, &batch_id, &bytes) {
-                                            Ok(()) => true,
+                                    if handle.publication_failed.load(Ordering::Acquire) {
+                                        handle.flush_pending_local_with_client(
+                                            &publication_store,
+                                            client_guard.as_ref(),
+                                            relay_state.as_ref(),
+                                        );
+                                    }
+                                    let batches: Vec<(String, Vec<u8>)> = chunks
+                                        .into_iter()
+                                        .map(|bytes| (uuid::Uuid::new_v4().to_string(), bytes))
+                                        .collect();
+                                    if handle.publication_failed.load(Ordering::Acquire) {
+                                        let mut pending = lock(&handle.chat2_pending_local);
+                                        for (batch_id, bytes) in batches {
+                                            pending.push(PendingLocalUpdate {
+                                                batch_id,
+                                                bytes,
+                                                kind: PendingLocalKind::Local,
+                                            });
+                                        }
+                                        drop(pending);
+                                        publication_kick.notify_one();
+                                    } else {
+                                        match publication_store
+                                            .enqueue_chat_updates(&publication_chat, &batches)
+                                        {
+                                            Ok(()) => {
+                                                for (batch_id, bytes) in batches {
+                                                    if relay_state.as_ref().is_some_and(|state| {
+                                                        state.publish_local(&batch_id, &bytes)
+                                                    }) {
+                                                        continue;
+                                                    }
+                                                    if let Some(client) = &*client_guard {
+                                                        client.enqueue_batch_with_durability(
+                                                            batch_id, bytes, true,
+                                                        );
+                                                    }
+                                                }
+                                            }
                                             Err(err) => {
-                                                handle.publication_failed.store(true, Ordering::Release);
-                                                lock(&handle.chat2_pending_local).push(PendingLocalUpdate {
-                                                    batch_id: batch_id.clone(),
-                                                    bytes: bytes.clone(),
-                                                    needs_checkpoint: false,
-                                                });
+                                                handle
+                                                    .publication_failed
+                                                    .store(true, Ordering::Release);
+                                                let mut pending = lock(&handle.chat2_pending_local);
+                                                for (batch_id, bytes) in batches {
+                                                    pending.push(PendingLocalUpdate {
+                                                        batch_id,
+                                                        bytes,
+                                                        kind: PendingLocalKind::Local,
+                                                    });
+                                                }
+                                                drop(pending);
                                                 publication_kick.notify_one();
                                                 tracing::error!(chat = %publication_chat, %err, "chat2: durable outbox write failed");
-                                                false
                                             }
-                                        };
-                                        if relay_state.as_ref().is_some_and(|state| state.publish_local(&batch_id, &bytes)) {
-                                            continue;
-                                        }
-                                        if let Some(client) = &*client_guard {
-                                            client.enqueue_batch_with_durability(batch_id, bytes, durable);
                                         }
                                     }
                                 }
@@ -2213,38 +2361,12 @@ impl DocHost {
                         continue;
                     }
                     let client_guard = lock(&handle.chat2);
-                    let mut notify_checkpoint = false;
-                    let mut failed = lock(&handle.chat2_pending_local);
-                    failed.retain(|entry| {
-                        let persisted = if entry.needs_checkpoint {
-                            host.inner
-                                .store
-                                .enqueue_rejected_chat_update(
-                                    &handle.chat_id,
-                                    &entry.batch_id,
-                                    &entry.bytes,
-                                )
-                                .is_ok()
-                        } else {
-                            host.inner
-                                .store
-                                .enqueue_chat_update(&handle.chat_id, &entry.batch_id, &entry.bytes)
-                                .is_ok()
-                        };
-                        if persisted && entry.needs_checkpoint {
-                            notify_checkpoint = true;
-                        }
-                        !persisted
-                    });
-                    if failed.is_empty() {
-                        handle.publication_failed.store(false, Ordering::Release);
-                    }
-                    drop(failed);
-                    if notify_checkpoint
-                        && let Some(client) = &*client_guard
-                    {
-                        client.notify_checkpoint_needed();
-                    }
+                    let relay_state = lock(&handle.relay).clone();
+                    handle.flush_pending_local_with_client(
+                        &host.inner.store,
+                        client_guard.as_ref(),
+                        relay_state.as_ref(),
+                    );
                 }
 
                 let durable = match host.inner.store.pending_sync_docs(&disk_cursor, 4) {
@@ -2681,18 +2803,11 @@ impl DocHost {
                             for (id, bytes) in pending {
                                 client.enqueue_batch_with_durability(id, bytes, true);
                             }
-                            let pending_local = lock(&handle.chat2_pending_local).clone();
-                            let mut pending_checkpoint = false;
-                            for entry in pending_local {
-                                if entry.needs_checkpoint {
-                                    pending_checkpoint = true;
-                                } else {
-                                    client.enqueue_batch(entry.batch_id, entry.bytes);
-                                }
-                            }
-                            if pending_checkpoint {
-                                client.notify_checkpoint_needed();
-                            }
+                            handle.flush_pending_local_with_client(
+                                &host.inner.store,
+                                Some(&client),
+                                relay_state.as_ref(),
+                            );
                             *client_slot = Some(client);
                         }
                         tracing::info!(chat = %chat, "chat2 client admitted (catch-up pending)");
@@ -7345,7 +7460,7 @@ mod publication_eviction_tests {
         assert!(
             lock(&handle.chat2_pending_local)
                 .iter()
-                .any(|entry| entry.needs_checkpoint),
+                .any(|entry| entry.kind == PendingLocalKind::Checkpoint),
             "failed checkpoint obligation must be retained for scheduler retry"
         );
         assert!(store.rejected_chat_updates("failed-big").unwrap().is_empty());
@@ -7404,7 +7519,7 @@ mod publication_eviction_tests {
         assert!(
             lock(&handle.chat2_pending_local)
                 .iter()
-                .any(|entry| entry.needs_checkpoint)
+                .any(|entry| entry.kind == PendingLocalKind::Checkpoint)
         );
         assert!(store.rejected_chat_updates("failed-relay").unwrap().is_empty());
 
@@ -7429,6 +7544,125 @@ mod publication_eviction_tests {
         assert_eq!(
             store.rejected_chat_updates("failed-relay").unwrap().len(),
             1
+        );
+        host.shutdown_workers().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn multi_chunk_local_commit_persists_all_chunks_atomically_and_retries_complete_batch() {
+        let _budget_guard = SYNC_TEST_LOCK.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(DocsStore::open(dir.path()).unwrap());
+        let host = DocHost::new(
+            store.clone(),
+            DocHostConfig {
+                device_id: "host".into(),
+                default_harness: HarnessId::Mock,
+                edge: Some(EdgeConfig::with_static_token("http://127.0.0.1:1", "test")),
+            },
+        );
+        let handle = host.open_local("atomic-split").unwrap();
+        let baseline = store
+            .pending_non_rejected_chat_updates("atomic-split")
+            .unwrap()
+            .len();
+
+        let db = rusqlite::Connection::open(dir.path().join("docs.sqlite3")).unwrap();
+        db.execute_batch(&format!(
+            "CREATE TRIGGER fail_second_chunk BEFORE INSERT ON chat_outbox \
+             WHEN NEW.doc_id='atomic-split' \
+             AND (SELECT COUNT(*) FROM chat_outbox WHERE doc_id='atomic-split') >= {} \
+             BEGIN SELECT RAISE(FAIL,'fail second chunk'); END;",
+            baseline + 1
+        ))
+        .unwrap();
+
+        let make_blob = |mut seed: u64| -> String {
+            (0..450_000)
+                .map(|_| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    (33 + (seed % 90) as u8) as char
+                })
+                .collect()
+        };
+        let first_val = make_blob(0x1111_2222_3333_4444);
+        let second_val = make_blob(0x5555_6666_7777_8888);
+        let third_val = make_blob(0x9999_aaaa_bbbb_cccc);
+        let map = handle.doc.doc().get_map("parts");
+        map.insert("a", first_val.as_str()).unwrap();
+        map.insert("b", second_val.as_str()).unwrap();
+        map.insert("c", third_val.as_str()).unwrap();
+        handle.doc.doc().commit();
+
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        assert!(handle.publication_failed.load(Ordering::Acquire));
+        assert_eq!(
+            store
+                .pending_non_rejected_chat_updates("atomic-split")
+                .unwrap()
+                .len(),
+            baseline,
+            "failed multi-chunk commit must not leave a partial subset in chat_outbox"
+        );
+        assert!(
+            lock(&handle.chat2_pending_local).len() >= 2,
+            "all chunks of the failed commit must be retained for retry"
+        );
+
+        db.execute_batch("DROP TRIGGER fail_second_chunk;").unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while handle.publication_failed.load(Ordering::Acquire) {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        assert!(lock(&handle.chat2_pending_local).is_empty());
+        let rows = store
+            .pending_non_rejected_chat_updates("atomic-split")
+            .unwrap();
+        assert!(rows.len() >= baseline + 2);
+        let restored = loro::LoroDoc::new();
+        for (_, bytes) in rows {
+            assert!(bytes.len() <= zeron_sync::chat_client::MAX_PUSH_BYTES);
+            restored.import(&bytes).unwrap();
+        }
+        let restored_map = restored.get_map("parts");
+        assert_eq!(
+            restored_map
+                .get("a")
+                .unwrap()
+                .into_value()
+                .unwrap()
+                .into_string()
+                .unwrap()
+                .as_ref(),
+            first_val.as_str()
+        );
+        assert_eq!(
+            restored_map
+                .get("b")
+                .unwrap()
+                .into_value()
+                .unwrap()
+                .into_string()
+                .unwrap()
+                .as_ref(),
+            second_val.as_str()
+        );
+        assert_eq!(
+            restored_map
+                .get("c")
+                .unwrap()
+                .into_value()
+                .unwrap()
+                .into_string()
+                .unwrap()
+                .as_ref(),
+            third_val.as_str()
         );
         host.shutdown_workers().await;
     }

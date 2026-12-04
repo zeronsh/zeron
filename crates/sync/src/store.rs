@@ -403,6 +403,28 @@ impl DocsStore {
         store_blocking(|| self.enqueue_chat_update_blocking(doc_id, batch_id, bytes))
     }
 
+    pub fn enqueue_chat_updates(
+        &self,
+        doc_id: &str,
+        updates: &[(String, Vec<u8>)],
+    ) -> Result<(), StoreError> {
+        store_blocking(|| {
+            let entries: Vec<(&str, &[u8], bool)> = updates
+                .iter()
+                .map(|(batch_id, bytes)| (batch_id.as_str(), bytes.as_slice(), false))
+                .collect();
+            self.enqueue_chat_outbox_entries_blocking(doc_id, &entries)
+        })
+    }
+
+    pub fn enqueue_chat_outbox_entries(
+        &self,
+        doc_id: &str,
+        entries: &[(&str, &[u8], bool)],
+    ) -> Result<(), StoreError> {
+        store_blocking(|| self.enqueue_chat_outbox_entries_blocking(doc_id, entries))
+    }
+
     pub(crate) fn retry_conn<T>(
         &self,
         mut op: impl FnMut(&mut Connection) -> rusqlite::Result<T>,
@@ -492,32 +514,80 @@ impl DocsStore {
             .collect::<Result<_, _>>()?)
     }
 
+    fn enqueue_chat_outbox_entries_blocking(
+        &self,
+        doc_id: &str,
+        entries: &[(&str, &[u8], bool)],
+    ) -> Result<(), StoreError> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        if let [(batch_id, bytes, needs_checkpoint)] = entries {
+            return if *needs_checkpoint {
+                self.enqueue_rejected_chat_update_blocking(doc_id, batch_id, bytes)
+            } else {
+                self.enqueue_chat_update_blocking(doc_id, batch_id, bytes)
+            };
+        }
+        let _waiter = OutboxWaiterGuard::enter(&self.outbox_gate);
+        let result = self.retry_conn(|conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let mut inserted = 0usize;
+            for &(batch_id, bytes, needs_checkpoint) in entries {
+                inserted += tx.execute(
+                    "INSERT OR IGNORE INTO chat_outbox(doc_id,batch_id,bytes,needs_checkpoint) VALUES (?1,?2,?3,?4)",
+                    params![doc_id, batch_id, bytes, i64::from(needs_checkpoint)],
+                )?;
+            }
+            tx.commit()?;
+            Ok(inserted)
+        });
+        if matches!(result, Ok(n) if n > 0) {
+            self.note_outbox_changed(doc_id);
+        }
+        if result.is_err() {
+            self.failed_publications
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(doc_id.to_string());
+        }
+        result?;
+        Ok(())
+    }
+
     pub fn enqueue_rejected_chat_update(
         &self,
         doc_id: &str,
         batch_id: &str,
         bytes: &[u8],
     ) -> Result<(), StoreError> {
-        store_blocking(|| {
-            let _waiter = OutboxWaiterGuard::enter(&self.outbox_gate);
-            let result = self.retry_conn(|conn| {
-                conn.execute(
-                    "INSERT OR IGNORE INTO chat_outbox(doc_id,batch_id,bytes,needs_checkpoint) VALUES (?1,?2,?3,1)",
-                    params![doc_id, batch_id, bytes],
-                )
-            });
-            if matches!(result, Ok(n) if n > 0) {
-                self.note_outbox_changed(doc_id);
-            }
-            if result.is_err() {
-                self.failed_publications
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .insert(doc_id.to_string());
-            }
-            result?;
-            Ok(())
-        })
+        store_blocking(|| self.enqueue_rejected_chat_update_blocking(doc_id, batch_id, bytes))
+    }
+
+    fn enqueue_rejected_chat_update_blocking(
+        &self,
+        doc_id: &str,
+        batch_id: &str,
+        bytes: &[u8],
+    ) -> Result<(), StoreError> {
+        let _waiter = OutboxWaiterGuard::enter(&self.outbox_gate);
+        let result = self.retry_conn(|conn| {
+            conn.execute(
+                "INSERT OR IGNORE INTO chat_outbox(doc_id,batch_id,bytes,needs_checkpoint) VALUES (?1,?2,?3,1)",
+                params![doc_id, batch_id, bytes],
+            )
+        });
+        if matches!(result, Ok(n) if n > 0) {
+            self.note_outbox_changed(doc_id);
+        }
+        if result.is_err() {
+            self.failed_publications
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(doc_id.to_string());
+        }
+        result?;
+        Ok(())
     }
 
     pub fn initialize_chat_outbox_rejected(
@@ -2868,5 +2938,31 @@ mod maintenance_tests {
             1,
             "retry must not execute SQL after mutex wait exceeds deadline"
         );
+    }
+
+    #[test]
+    fn enqueue_chat_updates_is_atomic_across_multi_chunk_batches() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = DocsStore::open(dir.path()).unwrap();
+        let db = Connection::open(dir.path().join("docs.sqlite3")).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER fail_second_chunk BEFORE INSERT ON chat_outbox \
+             WHEN NEW.batch_id='chunk-2' BEGIN SELECT RAISE(FAIL,'fail second chunk'); END;",
+        )
+        .unwrap();
+
+        let batch = vec![
+            ("chunk-1".to_string(), b"first".to_vec()),
+            ("chunk-2".to_string(), b"second".to_vec()),
+        ];
+        assert!(store.enqueue_chat_updates("atomic-chat", &batch).is_err());
+        assert!(
+            store.pending_chat_updates("atomic-chat").unwrap().is_empty(),
+            "failed multi-chunk write must roll back earlier chunks"
+        );
+
+        db.execute_batch("DROP TRIGGER fail_second_chunk;").unwrap();
+        store.enqueue_chat_updates("atomic-chat", &batch).unwrap();
+        assert_eq!(store.pending_chat_updates("atomic-chat").unwrap(), batch);
     }
 }
