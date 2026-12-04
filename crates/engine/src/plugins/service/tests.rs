@@ -522,8 +522,9 @@ async fn aggregate_memory_budget_caps_live_service_heap() {
 local zeron = require("./zeron")("svc")
 local kept = {}
 zeron.serve("retain", function(args)
+	local chunk = string.rep("x", 1024 * 1024)
 	for i = 1, args.mb do
-		kept[#kept + 1] = string.rep("x", 1024 * 1024)
+		kept[#kept + 1] = chunk .. ":" .. tostring(#kept + 1)
 	end
 	return #kept
 end)
@@ -534,8 +535,9 @@ local zeron = require("./zeron")("other")
 zeron.serve("version", function() return "v2" end)
 zeron.serve("alloc", function(args)
 	local buf = {}
+	local chunk = string.rep("y", 1024 * 1024)
 	for i = 1, args.mb do
-		buf[i] = string.rep("y", 1024 * 1024)
+		buf[i] = chunk .. ":" .. tostring(i)
 	end
 	return #buf
 end)
@@ -585,6 +587,7 @@ async fn stale_call_and_queued_timer_cannot_recreate_retired_service() {
             Json::Null,
             json!({ "kind": "timer" }),
             Duration::from_secs(5),
+            None,
         )
         .await
         .unwrap_err();
@@ -769,8 +772,9 @@ async fn idle_stop_race_recovers_cleanly() {
         let slot = r.services.slot("svc");
         let mut st = lock(&slot.state);
         let old = st.running.take().expect("running");
-        old.vm.stop();
-        old.vm
+        old.live.stop();
+        st.record_teardown(old.live.clone(), true);
+        old.live.vm
     };
     assert_eq!(r.ask(&plan, "version", json!({})).await.unwrap(), json!("v1"));
     until("old vm exited", || old_vm.status().ended()).await;
@@ -843,4 +847,280 @@ async fn finite_aggregate_budget_derives_per_vm_memory_limit() {
     assert!(used > 0 && used < (16 << 20), "idle vm did not shrink lease: {used}");
     r.services.shutdown();
     until("pool freed after shutdown", || r.services.inner.memory.used() == 0).await;
+}
+
+#[tokio::test]
+async fn discovery_retries_when_heap_capacity_returns() {
+    let r = rig(Config {
+        limits: Limits {
+            memory: 6 << 20,
+            ..Limits::default()
+        },
+        max_total_memory: 6 << 20,
+        ..Config::default()
+    });
+    let retainer = r#"
+local zeron = require("./zeron")("other")
+local kept = {}
+zeron.serve("retain", function()
+	for i = 1, 10 do
+		kept[i] = string.rep(string.char(64 + i), 512 * 1024)
+	end
+	return #kept
+end)
+"#;
+    let mut other = r.plan("other-1.0.0", retainer, &["service"]);
+    other.plugin = "other".into();
+    other.name = "Other".into();
+    let timer_plan = r.plan("1.0.0", TICKS, &["service"]);
+
+    r.services.sync(vec![other.clone()]);
+    assert_eq!(r.ask(&other, "retain", json!({})).await.unwrap(), json!(10));
+    assert!(r.services.inner.memory.used() > (5 << 20));
+
+    r.services.sync(vec![other.clone(), timer_plan.clone()]);
+    until("timer discovery pending under budget pressure", || {
+        lock(&r.services.slot("svc").state).discovering.is_some()
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(r.starts(), 0);
+
+    r.services.sync(vec![timer_plan.clone()]);
+    until("timer service discovered once capacity returned", || {
+        lock(&r.services.slot("svc").state).timers.len() == 1
+    })
+    .await;
+    assert_eq!(r.ask(&timer_plan, "ticks", json!({})).await.unwrap(), json!(0));
+}
+
+#[tokio::test]
+async fn canceled_startup_waits_for_teardown_before_replacement() {
+    let r = rig(Config {
+        load_timeout: Duration::from_secs(10),
+        ..Config::default()
+    });
+    let slow_init = r#"
+local zeron = require("./zeron")("svc")
+local t0 = os.clock()
+while os.clock() - t0 < 0.35 do end
+zeron.serve("ping", function() return "pong" end)
+"#;
+    let plan = r.plan("1.0.0", slow_init, &["service"]);
+    let err = r
+        .services
+        .call(&plan, Kind::Method, "ping", json!({}), json!({}), Duration::from_millis(80))
+        .await
+        .unwrap_err();
+    assert_eq!(err.reason, reason::TIMEOUT, "{err:?}");
+    let canceled = lock(&r.services.slot("svc").state)
+        .teardown
+        .first()
+        .map(|e| e.live.vm.clone());
+    assert_eq!(
+        r.services
+            .call(&plan, Kind::Method, "ping", json!({}), json!({}), Duration::from_secs(5))
+            .await
+            .unwrap(),
+        json!("pong")
+    );
+    if let Some(old_vm) = canceled {
+        assert!(old_vm.status().ended());
+    }
+    assert!(lock(&r.services.slot("svc").state).teardown.is_empty());
+}
+
+#[tokio::test]
+async fn stale_timer_fire_is_dropped_after_schedule_replacement() {
+    let r = rig(Config {
+        idle: Duration::from_millis(80),
+        tick: Duration::from_millis(20),
+        ..Config::default()
+    });
+    let v1_src = r#"
+local zeron = require("./zeron")("svc")
+zeron.every(60, function() zeron.emit("v1_timer", {}) end)
+zeron.serve("version", function() return "v1" end)
+"#;
+    let v2_src = r#"
+local zeron = require("./zeron")("svc")
+zeron.every(60, function() zeron.emit("v2_timer", {}) end)
+zeron.serve("version", function() return "v2" end)
+"#;
+    let v1 = r.plan("1.0.0", v1_src, &["service"]);
+    r.services.sync(vec![v1.clone()]);
+    until("v1 discovered", || r.starts() == 1).await;
+    let gen1 = lock(&r.services.slot("svc").state).timer_gen;
+
+    let v2 = r.plan("2.0.0", v2_src, &["service"]);
+    r.services.sync(vec![v2.clone()]);
+    until("v2 published", || r.services.status("svc")["version"] == "2.0.0").await;
+    let gen2 = lock(&r.services.slot("svc").state).timer_gen;
+    assert_ne!(gen1, gen2);
+
+    let slot = r.services.slot("svc");
+    let timer_key = lock(&slot.state).timers[0].key.clone();
+    let stale = r
+        .services
+        .call_slot(
+            slot.clone(),
+            &v2,
+            Kind::Timer,
+            &timer_key,
+            Json::Null,
+            json!({ "kind": "timer" }),
+            Duration::from_secs(5),
+            Some(gen1),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(stale.reason, reason::INTERRUPTED, "{stale:?}");
+    assert!(
+        !lock(&r.hooks.emitted).iter().any(|(_, e, _)| e == "v2_timer"),
+        "stale v1 timer fired v2 callback"
+    );
+
+    until("v2 stopped idle", || !r.running()).await;
+    r.services
+        .call_slot(
+            slot,
+            &v2,
+            Kind::Timer,
+            &timer_key,
+            Json::Null,
+            json!({ "kind": "timer" }),
+            Duration::from_secs(5),
+            Some(gen2),
+        )
+        .await
+        .unwrap();
+    assert!(lock(&r.hooks.emitted).iter().any(|(_, e, _)| e == "v2_timer"));
+}
+
+#[tokio::test]
+async fn wrapped_startup_oom_via_require_is_transient_and_retries_after_peer_exits() {
+    let r = rig(Config {
+        limits: Limits {
+            memory: 8 << 20,
+            ..Limits::default()
+        },
+        max_total_memory: 8 << 20,
+        ..Config::default()
+    });
+    let retainer = r#"
+local zeron = require("./zeron")("other")
+local kept = {}
+zeron.serve("retain", function()
+	local chunk = string.rep("p", 512 * 1024)
+	for i = 1, 10 do
+		kept[i] = chunk .. ":" .. tostring(i)
+	end
+	return #kept
+end)
+"#;
+    let main_src = r#"
+local zeron = require("./zeron")("svc")
+local data = require("./big")
+zeron.serve("count", function() return #data end)
+"#;
+    let big_src = r#"
+local buf = {}
+local chunk = string.rep("b", 512 * 1024)
+for i = 1, 8 do
+	buf[i] = chunk .. ":" .. tostring(i)
+end
+return buf
+"#;
+    let mut other = r.plan("other-1.0.0", retainer, &["service"]);
+    other.plugin = "other".into();
+    other.name = "Other".into();
+    let svc = r.plan("1.0.0", main_src, &["service"]);
+    std::fs::write(svc.dir.join("big.luau"), big_src).unwrap();
+
+    r.services.sync(vec![other.clone()]);
+    assert_eq!(r.ask(&other, "retain", json!({})).await.unwrap(), json!(10));
+
+    r.services.sync(vec![other.clone(), svc.clone()]);
+    let err = r.ask(&svc, "count", json!({})).await.unwrap_err();
+    assert_eq!(err.reason, reason::NOT_LOADED, "{err:?}");
+    assert!(
+        lock(&r.services.slot("svc").state).failed.is_none(),
+        "transient wrapped OOM poisoned failure cache"
+    );
+
+    r.services.sync(vec![svc.clone()]);
+    until("peer exited and freed heap", || {
+        r.services.inner.memory.used() < (2 << 20)
+    })
+    .await;
+    assert_eq!(r.ask(&svc, "count", json!({})).await.unwrap(), json!(8));
+}
+
+#[tokio::test]
+async fn disabling_service_revokes_native_ops_during_drain_and_on_stop() {
+    let r = rig(Config::default());
+    let src = r#"
+local zeron = require("./zeron")("svc")
+local armed = false
+zeron.on_stop(function()
+	if armed then
+		pcall(function() zeron.notify({ title = "from stop" }) end)
+		zeron.emit("late_stop", { ok = true })
+	end
+end)
+zeron.serve("deferred", function()
+	armed = true
+	zeron.sleep(0.15):await()
+	zeron.emit("late_resume", { ok = true })
+	return zeron.notify({ title = "after disable" }):await()
+end)
+"#;
+    let plan = r.plan("1.0.0", src, &["service", "notifications"]);
+    r.services.sync(vec![plan.clone()]);
+    until("discovered", || lock(&r.services.slot("svc").state).described.is_some()).await;
+    let services = r.services.clone();
+    let call_plan = plan.clone();
+    let handle = tokio::spawn(async move {
+        services
+            .call(&call_plan, Kind::Method, "deferred", json!({}), json!({}), Duration::from_secs(5))
+            .await
+    });
+    until("call in flight", || {
+        lock(&r.services.slot("svc").state)
+            .running
+            .as_ref()
+            .is_some_and(|run| run.live.vm.status().busy())
+    })
+    .await;
+
+    r.services.sync(vec![]);
+    let err = handle.await.unwrap().unwrap_err();
+    assert!(err.message.contains("revoked"), "unexpected refusal: {err:?}");
+    until("draining vm exited", || r.services.inner.memory.used() == 0).await;
+    assert!(
+        lock(&r.hooks.notified).is_empty(),
+        "disabled service sent notification: {:?}",
+        lock(&r.hooks.notified)
+    );
+    assert!(
+        lock(&r.hooks.emitted).is_empty(),
+        "disabled service emitted event: {:?}",
+        lock(&r.hooks.emitted)
+    );
+}
+
+#[tokio::test]
+async fn excessive_timer_registrations_are_rejected() {
+    let r = rig(Config::default());
+    let src = r#"
+local zeron = require("./zeron")("svc")
+for i = 1, 65 do
+	zeron.every(60, function() end)
+end
+zeron.serve("ping", function() return "pong" end)
+"#;
+    let plan = r.plan("1.0.0", src, &["service"]);
+    let err = r.ask(&plan, "ping", json!({})).await.unwrap_err();
+    assert_eq!(err.reason, reason::NOT_LOADED, "{err:?}");
+    until("rejected vm freed lease", || r.services.inner.memory.used() == 0).await;
 }

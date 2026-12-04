@@ -16,6 +16,7 @@ use tokio::sync::oneshot;
 const PRELUDE: &str = include_str!("prelude.luau");
 const MAX_SCRIPT_BYTES: usize = 1 << 20;
 pub const MAX_STORE_BYTES: usize = 1 << 20;
+pub(crate) const MAX_TIMERS: usize = 64;
 const MAX_DEPTH: usize = 64;
 const OUT_OF_MEMORY: &str = "not enough memory";
 const IDLE_GC_THRESHOLD: usize = 32 << 20;
@@ -126,6 +127,7 @@ pub(crate) struct MemoryPool {
     limit: usize,
     used: AtomicUsize,
     vms: AtomicUsize,
+    released: tokio::sync::Notify,
 }
 
 impl MemoryPool {
@@ -134,11 +136,32 @@ impl MemoryPool {
             limit,
             used: AtomicUsize::new(0),
             vms: AtomicUsize::new(0),
+            released: tokio::sync::Notify::new(),
         })
     }
 
     pub(crate) fn limit(&self) -> usize {
         self.limit
+    }
+
+    pub(crate) fn released(&self) -> tokio::sync::futures::Notified<'_> {
+        self.released.notified()
+    }
+
+    pub(crate) fn available(&self) -> usize {
+        if self.limit == 0 {
+            return usize::MAX;
+        }
+        self.limit.saturating_sub(self.used.load(Ordering::Acquire))
+    }
+
+    pub(crate) fn has_startup_headroom(&self, per_vm: usize) -> bool {
+        if self.limit == 0 {
+            return true;
+        }
+        let effective = if per_vm == 0 { self.limit } else { per_vm.min(self.limit) };
+        let min_needed = MIN_LEASE.min(effective);
+        self.available() >= min_needed
     }
 
     fn acquire_up_to(&self, want: usize, share_pool: bool) -> usize {
@@ -176,6 +199,7 @@ impl MemoryPool {
     fn release(&self, bytes: usize) {
         if self.limit > 0 && bytes > 0 {
             self.used.fetch_sub(bytes, Ordering::AcqRel);
+            self.released.notify_waiters();
         }
     }
 
@@ -189,7 +213,7 @@ struct MemoryLease {
     pool: Option<Arc<MemoryPool>>,
     per_vm: usize,
     leased: Cell<usize>,
-    last_oom_pool_limited: Cell<bool>,
+    last_oom_headroom: Cell<Option<usize>>,
 }
 
 impl MemoryLease {
@@ -206,7 +230,7 @@ impl MemoryLease {
             pool,
             per_vm: effective_per_vm,
             leased: Cell::new(0),
-            last_oom_pool_limited: Cell::new(false),
+            last_oom_headroom: Cell::new(None),
         }
     }
 
@@ -214,7 +238,15 @@ impl MemoryLease {
         self.pool.as_ref().is_some_and(|p| p.limit() > 0) && self.leased.get() < self.per_vm
     }
 
-    fn ensure_startup(&self) -> Result<usize, String> {
+    fn headroom_without_self(&self) -> usize {
+        let Some(pool) = self.pool.as_ref().filter(|p| p.limit() > 0) else {
+            return usize::MAX;
+        };
+        let peer_used = pool.used.load(Ordering::Acquire).saturating_sub(self.leased.get());
+        pool.limit().saturating_sub(peer_used)
+    }
+
+    fn ensure_startup(&self) -> Result<usize, (String, usize)> {
         let Some(pool) = self.pool.as_ref().filter(|p| p.limit() > 0) else {
             return Ok(self.per_vm);
         };
@@ -222,10 +254,12 @@ impl MemoryLease {
         let got = pool.acquire_up_to(want, true);
         let min_needed = MIN_LEASE.min(self.per_vm);
         if got < min_needed {
-            pool.release(got);
-            return Err(format!(
-                "engine plugin memory budget ({} MiB) is full",
-                pool.limit() >> 20
+            if got > 0 {
+                pool.used.fetch_sub(got, Ordering::AcqRel);
+            }
+            return Err((
+                format!("engine plugin memory budget ({} MiB) is full", pool.limit() >> 20),
+                self.headroom_without_self(),
             ));
         }
         self.leased.set(got);
@@ -236,7 +270,7 @@ impl MemoryLease {
         let Some(pool) = self.pool.as_ref().filter(|p| p.limit() > 0) else {
             return;
         };
-        self.last_oom_pool_limited.set(false);
+        self.last_oom_headroom.set(None);
         let live = lua.used_memory().max(1);
         let mut leased = self.leased.get();
         if live > leased {
@@ -480,13 +514,13 @@ enum ToVm {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum LoadError {
     Failed(String),
-    BudgetFull(String),
+    BudgetFull { message: String, headroom: usize },
 }
 
 impl LoadError {
     fn into_message(self) -> String {
         match self {
-            LoadError::Failed(msg) | LoadError::BudgetFull(msg) => msg,
+            LoadError::Failed(msg) | LoadError::BudgetFull { message: msg, .. } => msg,
         }
     }
 }
@@ -730,8 +764,8 @@ fn run(
     let lease = Rc::new(MemoryLease::new(pool, limits.memory));
     let initial_limit = match lease.ensure_startup() {
         Ok(limit) => limit,
-        Err(error) => {
-            loaded.send(Err(LoadError::BudgetFull(error)));
+        Err((message, headroom)) => {
+            loaded.send(Err(LoadError::BudgetFull { message, headroom }));
             return;
         }
     };
@@ -740,10 +774,14 @@ fn run(
     let (lua, entry) = match setup(&spec, initial_limit, &ops, &tx, &state, &deadline, &draining, Rc::downgrade(&lease)) {
         Ok(vm) => vm,
         Err(error) => {
-            let err = if error.contains(OUT_OF_MEMORY) && lease.is_below_per_vm() {
-                LoadError::BudgetFull(error)
+            let msg = lua_message(&error);
+            let err = if is_memory_error(&error) && lease.is_below_per_vm() {
+                LoadError::BudgetFull {
+                    message: msg,
+                    headroom: lease.headroom_without_self(),
+                }
             } else {
-                LoadError::Failed(error)
+                LoadError::Failed(msg)
             };
             loaded.send(Err(err));
             return;
@@ -759,8 +797,12 @@ fn run(
         deadline.set(next_deadline);
         let result = f();
         deadline.set(None);
-        if let Err(mlua::Error::MemoryError(_)) = &result {
-            lease.last_oom_pool_limited.set(lease.is_below_per_vm());
+        if let Err(error) = &result
+            && is_memory_error(error)
+        {
+            if lease.is_below_per_vm() {
+                lease.last_oom_headroom.set(Some(lease.headroom_without_self()));
+            }
             state.dead.set(true);
         }
         lease.shrink(&lua);
@@ -796,26 +838,25 @@ fn run(
     let chunk_name = format!("@{}", spec.entry);
     if let Err(error) = enter(None, &|| lua.load(source.as_str()).set_name(chunk_name.as_str()).set_mode(ChunkMode::Text).exec()) {
         let msg = lua_message(&error);
-        let err = if lease.last_oom_pool_limited.get() {
-            LoadError::BudgetFull(msg)
-        } else {
-            LoadError::Failed(msg)
+        let err = match lease.last_oom_headroom.get() {
+            Some(headroom) => LoadError::BudgetFull { message: msg, headroom },
+            None => LoadError::Failed(msg),
         };
         loaded.send(Err(err));
         return;
     }
     lease.prepare_enter(&lua);
-    let described = entry.describe.call::<Table>(());
-    let pool_limited = matches!(&described, Err(mlua::Error::MemoryError(_))) && lease.is_below_per_vm();
-    let described = described.map_err(|e| lua_message(&e)).and_then(|t| describe(&t));
+    let described = entry.describe.call::<Table>(()).and_then(|t| describe(&t));
+    let oom_headroom = (described.as_ref().is_err_and(is_memory_error) && lease.is_below_per_vm())
+        .then(|| lease.headroom_without_self());
     lease.shrink(&lua);
     let described = match described {
         Ok(described) => described,
         Err(error) => {
-            let err = if pool_limited {
-                LoadError::BudgetFull(error)
-            } else {
-                LoadError::Failed(error)
+            let msg = lua_message(&error);
+            let err = match oom_headroom {
+                Some(headroom) => LoadError::BudgetFull { message: msg, headroom },
+                None => LoadError::Failed(msg),
             };
             loaded.send(Err(err));
             return;
@@ -1044,14 +1085,12 @@ fn setup(
     deadline: &Rc<Cell<Option<Instant>>>,
     draining: &Rc<Cell<bool>>,
     lease: RcWeak<MemoryLease>,
-) -> Result<(Lua, Entry), String> {
-    let fail = |e: mlua::Error| lua_message(&e);
+) -> mlua::Result<(Lua, Entry)> {
     let lua = Lua::new_with(
         StdLib::TABLE | StdLib::STRING | StdLib::MATH | StdLib::UTF8 | StdLib::BIT | StdLib::COROUTINE | StdLib::OS,
         LuaOptions::default(),
-    )
-    .map_err(fail)?;
-    lua.set_memory_limit(initial_limit).map_err(fail)?;
+    )?;
+    lua.set_memory_limit(initial_limit)?;
     let ticks = Cell::new(0u32);
     let watched = deadline.clone();
     let in_drain = draining.clone();
@@ -1059,6 +1098,11 @@ fn setup(
     lua.set_interrupt(move |lua| {
         let tick = ticks.get().wrapping_add(1);
         ticks.set(tick);
+        if tick.is_multiple_of(16)
+            && let Some(lease) = lease.upgrade()
+        {
+            lease.maybe_grow(lua);
+        }
         if tick.is_multiple_of(256) {
             if !in_drain.get() && cancel.stopped.load(Ordering::Acquire) {
                 return Err(mlua::Error::RuntimeError("the service is stopping".into()));
@@ -1071,36 +1115,30 @@ fn setup(
                         .into(),
                 ));
             }
-            if let Some(lease) = lease.upgrade() {
-                lease.maybe_grow(lua);
-            }
         }
         Ok(VmState::Continue)
     });
 
     let globals = lua.globals();
     for name in ["loadstring", "require"] {
-        globals.raw_set(name, Value::Nil).map_err(fail)?;
+        globals.raw_set(name, Value::Nil)?;
     }
     let log_ops = ops.clone();
-    globals
-        .raw_set(
-            "print",
-            lua.create_function(move |_, args: mlua::Variadic<Value>| {
-                let line: Vec<String> = args.iter().map(display).collect();
-                log_ops.log(&line.join("\t"));
-                Ok(())
-            })
-            .map_err(fail)?,
-        )
-        .map_err(fail)?;
-    install_require(&lua, &spec.dir).map_err(fail)?;
+    globals.raw_set(
+        "print",
+        lua.create_function(move |_, args: mlua::Variadic<Value>| {
+            let line: Vec<String> = args.iter().map(display).collect();
+            log_ops.log(&line.join("\t"));
+            Ok(())
+        })?,
+    )?;
+    install_require(&lua, &spec.dir)?;
 
-    let host = natives(&lua, spec, ops, tx, state).map_err(fail)?;
+    let host = natives(&lua, spec, ops, tx, state)?;
     let (service, dispatch, describe, done, stopping, heard): (Function, Function, Function, Function, Function, Function) =
-        lua.load(PRELUDE).set_name("=zeron").set_mode(ChunkMode::Text).call(host).map_err(fail)?;
-    globals.raw_set("zeron_service", service).map_err(fail)?;
-    lua.sandbox(true).map_err(fail)?;
+        lua.load(PRELUDE).set_name("=zeron").set_mode(ChunkMode::Text).call(host)?;
+    globals.raw_set("zeron_service", service)?;
+    lua.sandbox(true)?;
     Ok((
         lua,
         Entry {
@@ -1377,42 +1415,56 @@ fn read_source(root: &Path, rel: &str) -> Result<String, String> {
     String::from_utf8(bytes).map_err(|_| format!("{rel} isn't UTF-8 text"))
 }
 
-fn describe(table: &Table) -> Result<Described, String> {
-    let fail = |e: mlua::Error| lua_message(&e);
+fn describe(table: &Table) -> mlua::Result<Described> {
     let mut described = Described::default();
-    let methods: Table = table.get("methods").map_err(fail)?;
+    let methods: Table = table.get("methods")?;
     for pair in methods.pairs::<String, bool>() {
-        let (name, safe) = pair.map_err(fail)?;
+        let (name, safe) = pair?;
         described.methods.insert(name, safe);
     }
-    let tools: Table = table.get("tools").map_err(fail)?;
+    let tools: Table = table.get("tools")?;
     for name in tools.sequence_values::<String>() {
-        described.tools.push(name.map_err(fail)?);
+        described.tools.push(name?);
     }
     described.tools.sort();
-    let timers: Table = table.get("timers").map_err(fail)?;
+    let timers: Table = table.get("timers")?;
     for timer in timers.sequence_values::<Table>() {
-        let timer = timer.map_err(fail)?;
-        let seconds: f64 = timer.get("seconds").map_err(fail)?;
-        if !seconds.is_finite() || seconds < 0.0 {
-            return Err("zeron.every: timer interval must be a finite non-negative number".into());
+        if described.timers.len() >= MAX_TIMERS {
+            return Err(mlua::Error::runtime(format!(
+                "zeron.every: a service can register at most {MAX_TIMERS} timers"
+            )));
         }
-        described
-            .timers
-            .push((timer.get("key").map_err(fail)?, seconds));
+        let timer = timer?;
+        let seconds: f64 = timer.get("seconds")?;
+        if !seconds.is_finite() || seconds < 0.0 {
+            return Err(mlua::Error::runtime(
+                "zeron.every: timer interval must be a finite non-negative number",
+            ));
+        }
+        described.timers.push((timer.get("key")?, seconds));
     }
     if let Ok(listeners) = table.get::<Table>("listeners") {
         for listener in listeners.sequence_values::<Table>() {
-            let listener = listener.map_err(fail)?;
-            let opts: Value = listener.get("opts").map_err(fail)?;
+            let listener = listener?;
+            let opts: Value = listener.get("opts")?;
             described.listeners.push((
-                listener.get("key").map_err(fail)?,
-                listener.get("event").map_err(fail)?,
+                listener.get("key")?,
+                listener.get("event")?,
                 to_json(&opts, 0).unwrap_or(Json::Null),
             ));
         }
     }
     Ok(described)
+}
+
+fn is_memory_error(error: &mlua::Error) -> bool {
+    match error {
+        mlua::Error::MemoryError(_) => true,
+        mlua::Error::CallbackError { cause, .. }
+        | mlua::Error::WithContext { cause, .. }
+        | mlua::Error::BadArgument { cause, .. } => is_memory_error(cause),
+        _ => false,
+    }
 }
 
 pub fn lua_message(error: &mlua::Error) -> String {

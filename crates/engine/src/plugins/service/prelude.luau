@@ -208,6 +208,7 @@ local function service(id: string): any
 				and type(fn) == "function",
 			"zeron.every(seconds, fn)"
 		)
+		assert(#timers < 64, "zeron.every: a service can register at most 64 timers")
 		table.insert(timers, { seconds = math.max(30, seconds), fn = fn })
 	end
 

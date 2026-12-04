@@ -674,7 +674,7 @@ zeron.serve("ping", function() return "ok" end)
 
     let (vm2, loaded2) = Vm::start_gated(make_spec(), Arc::new(Echo::default()), Some(pool.clone()), None);
     let err = loaded2.await.unwrap().unwrap_err();
-    assert!(matches!(err, LoadError::BudgetFull(_)), "{err:?}");
+    assert!(matches!(err, LoadError::BudgetFull { .. }), "{err:?}");
     vm2.status().wait_ended().await;
 
     assert_eq!(
