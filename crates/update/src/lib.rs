@@ -2223,22 +2223,39 @@ pub fn prune_installed_versions(
     older_kept: usize,
     abandoned: Option<&str>,
 ) -> Vec<String> {
-    let Some(current) = std::fs::read_link(app_root.join("current"))
-        .ok()
-        .and_then(|target| Some(target.file_name()?.to_str()?.to_owned()))
-        .filter(|name| app_root.join(name).join("zeron").is_file())
+    let Some(current_target) = std::fs::read_link(app_root.join("current")).ok() else {
+        return Vec::new();
+    };
+    let current_dir = if current_target.is_absolute() {
+        current_target.clone()
+    } else {
+        app_root.join(&current_target)
+    };
+    if !current_dir.join("zeron").is_file() {
+        return Vec::new();
+    }
+    let Some(current) = current_target
+        .file_name()
+        .and_then(|name| name.to_str())
+        .map(str::to_owned)
     else {
         return Vec::new();
     };
     let Some(current_version) = parse_version(&current) else {
         return Vec::new();
     };
-    let running = std::env::current_exe()
+    let current_canonical =
+        std::fs::canonicalize(&current_dir).unwrap_or_else(|_| current_dir.clone());
+    let running_dir = std::env::current_exe()
         .ok()
         .map(|exe| std::fs::canonicalize(&exe).unwrap_or(exe))
-        .and_then(|exe| Some(exe.parent()?.file_name()?.to_str()?.to_owned()));
+        .and_then(|exe| exe.parent().map(Path::to_path_buf));
     let Ok(entries) = std::fs::read_dir(app_root) else {
         return Vec::new();
+    };
+    let is_protected = |dir: &Path| {
+        let canonical = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+        canonical == current_canonical || running_dir.as_deref() == Some(canonical.as_path())
     };
     let mut older = Vec::new();
     let mut doomed = Vec::new();
@@ -2255,29 +2272,66 @@ pub fn prune_installed_versions(
             }
             continue;
         }
-        if name == current || running.as_deref() == Some(name.as_str()) {
+        if name == ".releases" {
+            if let Ok(generations) = std::fs::read_dir(entry.path()) {
+                for gen_entry in generations.flatten() {
+                    if !gen_entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                        continue;
+                    }
+                    let gen_path = gen_entry.path();
+                    let Some(gen_name) = gen_entry.file_name().to_str().map(str::to_owned) else {
+                        continue;
+                    };
+                    let Some((ver_name, _)) = gen_name.split_once(".gen-") else {
+                        continue;
+                    };
+                    let inner = gen_path.join(ver_name);
+                    if is_protected(&inner) {
+                        continue;
+                    }
+                    let Some(version) = parse_version(ver_name) else {
+                        continue;
+                    };
+                    if abandoned == Some(ver_name) || ver_name == current {
+                        doomed.push((ver_name.to_owned(), gen_path));
+                    } else if version < current_version {
+                        older.push((version, ver_name.to_owned(), gen_path));
+                    }
+                }
+            }
+            continue;
+        }
+        let entry_path = entry.path();
+        if is_protected(&entry_path) {
             continue;
         }
         let Some(version) = parse_version(&name) else {
             continue;
         };
-        if abandoned == Some(name.as_str()) {
-            doomed.push(name);
+        if abandoned == Some(name.as_str()) || name == current {
+            doomed.push((name, entry_path));
         } else if version < current_version {
-            older.push((version, name));
+            older.push((version, name, entry_path));
         }
     }
     older.sort_by(|a, b| b.0.cmp(&a.0));
-    doomed.extend(older.into_iter().skip(older_kept).map(|(_, name)| name));
-    doomed.retain(|name| {
-        let dir = app_root.join(name);
-        !process_runs_from(&dir) && std::fs::remove_dir_all(dir).is_ok()
-    });
-    if !doomed.is_empty() {
-        let _ = std::fs::File::open(app_root).and_then(|dir| dir.sync_all());
-        tracing::info!(removed = ?doomed, %current, "removed engine versions no longer needed");
+    doomed.extend(
+        older
+            .into_iter()
+            .skip(older_kept)
+            .map(|(_, name, path)| (name, path)),
+    );
+    let mut removed = Vec::new();
+    for (name, dir) in doomed {
+        if !process_runs_from(&dir) && std::fs::remove_dir_all(&dir).is_ok() {
+            removed.push(name);
+        }
     }
-    doomed
+    if !removed.is_empty() {
+        let _ = std::fs::File::open(app_root).and_then(|dir| dir.sync_all());
+        tracing::info!(removed = ?removed, %current, "removed engine versions no longer needed");
+    }
+    removed
 }
 
 fn stage_is_abandoned(rest: &str) -> bool {
@@ -4426,6 +4480,37 @@ mod tests {
         prune_installed_versions(&app_root, 0, None);
         assert!(!gone.exists());
         assert!(live.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prune_installed_versions_handles_generation_directories() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app_root = tmp.path().join("app");
+        let gen_old = app_root.join(".releases/0.2.10.gen-aaaaaa/0.2.10");
+        let gen_prev_same = app_root.join(".releases/0.2.12.gen-bbbbbb/0.2.12");
+        let gen_cur = app_root.join(".releases/0.2.12.gen-cccccc/0.2.12");
+        let legacy_mid = app_root.join("0.2.11");
+        for dir in [&gen_old, &gen_prev_same, &gen_cur, &legacy_mid] {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join("zeron"), "").unwrap();
+        }
+        std::os::unix::fs::symlink(&gen_cur, app_root.join("current")).unwrap();
+        assert_eq!(
+            installed_version(&InstallKind::Managed {
+                app_root: app_root.clone(),
+            })
+            .as_deref(),
+            Some("0.2.12")
+        );
+
+        let removed = prune_installed_versions(&app_root, 1, None);
+        assert!(removed.contains(&"0.2.10".to_owned()), "{removed:?}");
+        assert!(removed.contains(&"0.2.12".to_owned()), "{removed:?}");
+        assert!(!gen_old.parent().unwrap().exists());
+        assert!(!gen_prev_same.parent().unwrap().exists());
+        assert!(legacy_mid.exists(), "newest older version must be kept");
+        assert!(gen_cur.join("zeron").is_file(), "active generation must stay");
     }
     #[test]
     fn schedule_is_wall_clock_with_failure_backoff() {

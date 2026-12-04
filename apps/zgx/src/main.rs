@@ -178,6 +178,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     zeron_update::set_app_version(about::APP_VERSION);
     #[cfg(feature = "beta")]
     zeron_update::set_app_follows_channels();
+    if is_verify_package_command(&argv) {
+        return verify_packaged_resources();
+    }
     // On Windows this app's engine is a whole Zeron `zeron.exe`, in this
     // version's folder (scripts/package-windows.ps1), which an older updater
     // may not have brought: bring it in first (src/windows_install.rs), then
@@ -1275,7 +1278,18 @@ fn windows_installed_at_env() -> Option<std::ffi::OsString> {
     None
 }
 
-#[cfg(all(feature = "beta", not(test)))]
+fn is_verify_package_command(argv: &[String]) -> bool {
+    argv.len() == 2 && argv[1] == "--verify-package"
+}
+
+fn verify_packaged_resources() -> Result<(), Box<dyn std::error::Error>> {
+    if bundled_ui().is_some() {
+        Ok(())
+    } else {
+        Err(missing_bundled_ui_message().into())
+    }
+}
+
 fn missing_bundled_ui_message() -> String {
     let version = about::APP_VERSION;
     if cfg!(windows) {
@@ -1675,6 +1689,7 @@ mod bundled_ui_tests {
             &["status"][..],
             &["engine"][..],
             &["--safe-mode"][..],
+            &["--verify-package"][..],
             &["zeron://open"][..],
         ] {
             let mut cmd = vec!["zeron.exe".to_owned()];
@@ -1684,6 +1699,20 @@ mod bundled_ui_tests {
                 "{cmd:?} should NOT bypass packaged verification"
             );
         }
+
+        assert!(is_verify_package_command(&[
+            "zeron".into(),
+            "--verify-package".into()
+        ]));
+        assert!(!is_verify_package_command(&[
+            "zeron".into(),
+            "--version".into()
+        ]));
+        assert!(!is_verify_package_command(&[
+            "zeron".into(),
+            "--verify-package".into(),
+            "extra".into()
+        ]));
 
         let _ = std::fs::remove_dir_all(&root);
     }

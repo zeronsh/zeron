@@ -27,47 +27,140 @@ case "$arch" in
 esac
 
 ver="$(curl -fsSL "$BASE/releases/latest.txt" | tr -d '[:space:]')"
-[ -n "$ver" ] || { echo "zeron install: could not resolve latest version" >&2; exit 1; }
+case "$ver" in
+  "" | -* | .* | *[!A-Za-z0-9._+-]*)
+    echo "zeron install: could not resolve valid latest version '$ver'" >&2
+    exit 1
+    ;;
+esac
+case "$ver" in
+  *-beta.*) dir_name="beta-$ver" ;;
+  *) dir_name="$ver" ;;
+esac
 file="zeron-$ver-$plat-$arch.tar.gz"
 data_root="$HOME/.zeron"
 app_root="$data_root/app"
-dest="$app_root/$ver"
+releases_root="$app_root/.releases"
 
-mkdir -p "$app_root"
+tmp=""
+gen_root=""
+cur_tmp=""
+bin_tmp=""
+lock_dir=""
+published=0
+cleanup() {
+  [ -n "$tmp" ] && rm -rf "$tmp" || true
+  [ -n "$cur_tmp" ] && rm -f "$cur_tmp" || true
+  [ -n "$bin_tmp" ] && rm -f "$bin_tmp" || true
+  if [ "$published" -eq 0 ] && [ -n "$gen_root" ]; then
+    rm -rf "$gen_root" || true
+  fi
+  if [ -n "$lock_dir" ]; then
+    rmdir "$lock_dir" 2>/dev/null || true
+  fi
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
+
+verify_staged_release() {
+  v_target="$1"
+  if ! "$v_target/zeron" --version >/dev/null; then
+    echo "zeron install: the downloaded executable could not start; see the loader error above." >&2
+    echo "Install the missing runtime libraries (including ALSA, libasound.so.2), then rerun this installer." >&2
+    return 1
+  fi
+  if [ -f "$v_target/package-manifest.json" ] || [ -f "$v_target/zgx-package" ] \
+    || [ -d "$v_target/ui" ] || [ -d "$v_target/plugins-builtin" ] \
+    || LC_ALL=C grep -aq -- "--verify-package" "$v_target/zeron" 2>/dev/null; then
+    if ! "$v_target/zeron" --verify-package >/dev/null; then
+      echo "zeron install: the staged desktop package is incomplete or damaged; existing installation was not modified." >&2
+      return 1
+    fi
+  fi
+  return 0
+}
+
 tmp="$(mktemp -d)"
-stage="$(mktemp -d "$app_root/.install-$ver-XXXXXX")"
-trap 'rm -rf "$tmp" "$stage"' EXIT
 echo "downloading zeron $ver ($plat-$arch)…"
 curl -fSL --progress-bar "$BASE/releases/$file" -o "$tmp/$file"
-tar -xzf "$tmp/$file" -C "$stage" --strip-components=1
 
-if ! "$stage/zeron" --version >/dev/null; then
-  echo "zeron install: the downloaded executable could not start; see the loader error above." >&2
-  echo "Install the missing runtime libraries (including ALSA, libasound.so.2), then rerun this installer." >&2
+mkdir -p "$app_root" "$releases_root"
+lock_file="$data_root/.install.lock"
+if command -v flock >/dev/null 2>&1; then
+  exec 9>"$lock_file"
+  flock 9
+else
+  lock_cand="$data_root/.install.lock.d"
+  lock_wait=0
+  while ! mkdir "$lock_cand" 2>/dev/null; do
+    lock_wait=$((lock_wait + 1))
+    if [ "$lock_wait" -ge 300 ]; then
+      echo "zeron install: timed out waiting for another installer ($lock_cand)" >&2
+      exit 1
+    fi
+    sleep 1
+  done
+  lock_dir="$lock_cand"
+fi
+
+if [ -e "$app_root/current" ] && [ ! -L "$app_root/current" ]; then
+  echo "zeron install: $app_root/current exists and is not a symlink; refusing to overwrite it." >&2
   exit 1
 fi
 
-backup=""
-if [ -e "$dest" ] || [ -L "$dest" ]; then
-  backup="$(mktemp -d "$app_root/.old-$ver-XXXXXX")"
-  mv "$dest" "$backup/prev"
-fi
-if ! mv "$stage" "$dest"; then
-  if [ -n "$backup" ] && [ -e "$backup/prev" ] && [ ! -e "$dest" ]; then
-    mv "$backup/prev" "$dest" || true
-  fi
-  if [ -n "$backup" ]; then
-    rm -rf "$backup"
-  fi
+gen_root="$(mktemp -d "$releases_root/$dir_name.gen-XXXXXX")"
+gen_dest="$gen_root/$dir_name"
+mkdir -p "$gen_dest"
+tar -xzf "$tmp/$file" -C "$gen_dest" --strip-components=1
+
+verify_staged_release "$gen_dest" || exit 1
+
+cur_tmp="$app_root/.current.$$"
+rm -f "$cur_tmp"
+ln -s "$gen_dest" "$cur_tmp"
+if ! mv -Tf "$cur_tmp" "$app_root/current"; then
+  echo "zeron install: could not update $app_root/current; existing installation was not modified." >&2
   exit 1
 fi
-if [ -n "$backup" ]; then
-  rm -rf "$backup"
-fi
+cur_tmp=""
+published=1
 
-ln -sfn "$dest" "$app_root/current"
 mkdir -p "$HOME/.local/bin"
-ln -sf "$app_root/current/zeron" "$HOME/.local/bin/zeron"
+bin_tmp="$HOME/.local/bin/.zeron.$$"
+rm -f "$bin_tmp"
+ln -s "$app_root/current/zeron" "$bin_tmp"
+if ! mv -Tf "$bin_tmp" "$HOME/.local/bin/zeron"; then
+  echo "zeron install: could not update $HOME/.local/bin/zeron; previous releases were left intact." >&2
+  exit 1
+fi
+bin_tmp=""
+
+active_real="$(cd "$app_root/current" && pwd -P 2>/dev/null || true)"
+gen_real="$(cd "$gen_dest" && pwd -P)"
+if [ "$active_real" = "$gen_real" ]; then
+  for old_gen in "$releases_root/$dir_name.gen-"*; do
+    [ -e "$old_gen" ] || [ -L "$old_gen" ] || continue
+    [ "$old_gen" = "$gen_root" ] && continue
+    old_real=""
+    if [ -d "$old_gen/$dir_name" ]; then
+      old_real="$(cd "$old_gen/$dir_name" && pwd -P 2>/dev/null || true)"
+    fi
+    [ -n "$active_real" ] && [ "$old_real" = "$active_real" ] && continue
+    rm -rf "$old_gen" || echo "warn: could not remove superseded release at $old_gen" >&2
+  done
+  legacy_dest="$app_root/$dir_name"
+  if [ -e "$legacy_dest" ] || [ -L "$legacy_dest" ]; then
+    legacy_real=""
+    if [ -d "$legacy_dest" ]; then
+      legacy_real="$(cd "$legacy_dest" && pwd -P 2>/dev/null || true)"
+    fi
+    if [ -z "$legacy_real" ] || [ "$legacy_real" != "$active_real" ]; then
+      rm -rf "$legacy_dest" || echo "warn: could not remove superseded release at $legacy_dest" >&2
+    fi
+  fi
+fi
 
 install_desktop_entry() {
   src="$1"
@@ -111,7 +204,7 @@ install_desktop_entry() {
     && gtk-update-icon-cache -q -t -f "$data_home/icons/hicolor" >/dev/null 2>&1 || true
   return 0
 }
-install_desktop_entry "$dest" "$app_root" \
+install_desktop_entry "$gen_dest" "$app_root" \
   || echo "warn: could not install the desktop entry — Zeron won't appear in application launchers"
 
 service=manual

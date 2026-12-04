@@ -13,7 +13,7 @@ import {
 } from "../../src/cloud/routes";
 import type { Env } from "../../src/env";
 import { dialDeviceRoom } from "../../src/device-link";
-import { deviceParam, forward } from "../../src/forward";
+import { deviceParam, forward, isRegistryRowsSafeToRetry } from "../../src/forward";
 import { runnerChatGate, runnerDeviceGate } from "../../src/runner-access";
 import type { RunnerDrop } from "../../src/runner-revocation";
 import { previewRoute } from "../../src/preview-route";
@@ -267,7 +267,6 @@ const routeFixture = async (request: Request, env: Env, ctx: ExecutionContext, u
       const room = `reg1/${parts[1]}/${auth.userId}`;
       if (parts[2] === "ws") return forward(env.REGISTRY_ROOMS, room, request, auth, "/ws", `?${deviceParam(url).replace(/^&/, "")}`);
       if (parts[2] === "rows" || parts[2] === "push" || parts[2] === "stats") {
-        const isHeartbeat = parts[2] === "rows" && url.searchParams.get("beat") === "1";
         return forward(
           env.REGISTRY_ROOMS,
           room,
@@ -278,7 +277,9 @@ const routeFixture = async (request: Request, env: Env, ctx: ExecutionContext, u
           undefined,
           undefined,
           undefined,
-          isHeartbeat ? { safeToRetry: false } : undefined
+          parts[2] === "rows" && request.method === "GET"
+            ? { safeToRetry: isRegistryRowsSafeToRetry(url, auth) }
+            : undefined
         );
       }
     }

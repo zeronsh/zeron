@@ -1,7 +1,7 @@
 import { authenticate } from "./auth";
 import { chatRoute } from "./chat-route";
 import { dialDeviceRoom } from "./device-link";
-import { deviceParam, forward } from "./forward";
+import { deviceParam, forward, isRegistryRowsSafeToRetry } from "./forward";
 import { handleAuthRoute } from "./auth-routes";
 import { handlePublicCardRoute, handleUsernameRoute } from "./card-routes";
 import { publicCardGate } from "./card-gate";
@@ -220,12 +220,11 @@ const routeFetch = async (request: Request, env: Env, ctx: ExecutionContext, url
         return forward(env.REGISTRY_ROOMS, room, request, auth, "/stats", "");
       }
       if (parts[2] === "rows" && request.method === "GET") {
-        // `beat=1` mutates device presence and broadcasts a presence event
-        // inside RegistryRoom, so it must neither retry automatically nor
-        // advertise client-side replay on a lost response.
-        const isHeartbeat = url.searchParams.get("beat") === "1";
+        // `beat=1` mutates device presence and runner polls increment persisted
+        // full-view recovery attempts inside RegistryRoom, so neither may retry
+        // automatically or advertise client-side replay on a lost response.
         return forward(env.REGISTRY_ROOMS, room, request, auth, "/rows", url.search, undefined, undefined, undefined, {
-          safeToRetry: !isHeartbeat
+          safeToRetry: isRegistryRowsSafeToRetry(url, auth)
         });
       }
       if (parts[2] === "push" && request.method === "POST") {

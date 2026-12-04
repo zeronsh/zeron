@@ -1487,4 +1487,78 @@ describe("error telemetry D1 + FTS5 + admin.zeron.sh", () => {
     expect(nextHolder).toBeDefined();
     await nextHolder!.release();
   });
+
+  it("does not replay runner registry row polls while still retrying ordinary user reads", async () => {
+    const makeCtx = () => {
+      const pending: Promise<unknown>[] = [];
+      const ctx = {
+        waitUntil: (p: Promise<unknown>) => {
+          pending.push(p);
+        },
+        passThroughOnException: () => {}
+      } as unknown as ExecutionContext;
+      return { ctx, flush: () => Promise.all(pending) };
+    };
+
+    {
+      const { ctx, flush } = makeCtx();
+      let runnerCalls = 0;
+      const testEnv = {
+        ...env,
+        AUTH_MODE: "dev",
+        REGISTRY_ROOMS: {
+          idFromName: (n: string) => n,
+          get: () => ({
+            fetch: async () => {
+              runnerCalls += 1;
+              if (runnerCalls === 1) throw new Error("Network connection lost.");
+              return new Response(JSON.stringify({ rows: [] }), { status: 200 });
+            }
+          })
+        }
+      } as unknown as Env;
+      const res = await worker.fetch(
+        new Request("https://edge.zeron.sh/registry/org_1/rows?after=0", {
+          headers: { authorization: "Bearer runner:user_1@org_1:dev_1" }
+        }),
+        testEnv,
+        ctx
+      );
+      await flush();
+      expect(runnerCalls).toBe(1);
+      expect(res.status).toBe(503);
+      expect(res.headers.get("retry-after")).toBeNull();
+      expect(await res.json()).toEqual({ error: "unavailable" });
+    }
+
+    {
+      const { ctx, flush } = makeCtx();
+      let userCalls = 0;
+      const testEnv = {
+        ...env,
+        AUTH_MODE: "dev",
+        REGISTRY_ROOMS: {
+          idFromName: (n: string) => n,
+          get: () => ({
+            fetch: async () => {
+              userCalls += 1;
+              if (userCalls === 1) throw new Error("Network connection lost.");
+              return new Response(JSON.stringify({ rows: [] }), { status: 200 });
+            }
+          })
+        }
+      } as unknown as Env;
+      const res = await worker.fetch(
+        new Request("https://edge.zeron.sh/registry/org_1/rows?after=0", {
+          headers: { authorization: "Bearer user_1@org_1" }
+        }),
+        testEnv,
+        ctx
+      );
+      await flush();
+      expect(userCalls).toBe(2);
+      expect(res.status).toBe(200);
+      expect(await res.json()).toEqual({ rows: [] });
+    }
+  });
 });

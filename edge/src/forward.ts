@@ -130,6 +130,9 @@ export const forward = async (
   return fetchDurableObject(ns, name, request, makeRequest, options);
 };
 
+export const isRegistryRowsSafeToRetry = (url: URL, auth: Verified): boolean =>
+  url.searchParams.get("beat") !== "1" && auth.kind !== "runner";
+
 export const deviceParam = (url: URL): string => {
   const device = url.searchParams.get("device") ?? "";
   return ID_RE.test(device) ? `&device=${device}` : "";
