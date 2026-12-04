@@ -56,9 +56,12 @@ it("takes a checkpoint past one request's cap in parts, and serves it whole and 
   const read = await stub.fetch("https://chat/checkpoint", { headers: user });
   expect(read.status).toBe(200);
   expect(read.headers.get("content-length")).toBe(String(size));
+  const etag = read.headers.get("etag")!;
   expect(await check(read, 0)).toEqual({ length: size, wrongAt: -1 });
   const at = 5_000_001;
-  const resumed = await stub.fetch("https://chat/checkpoint", { headers: { ...user, range: `bytes=${at}-` } });
+  const resumed = await stub.fetch("https://chat/checkpoint", {
+    headers: { ...user, range: `bytes=${at}-`, "if-range": etag }
+  });
   expect(resumed.status).toBe(206);
   expect(resumed.headers.get("content-range")).toBe(`bytes ${at}-${size - 1}/${size}`);
   expect(await check(resumed, at)).toEqual({ length: size - at, wrongAt: -1 });
@@ -105,10 +108,30 @@ it("backs a large checkpoint up as an object of its own, streamed", async () => 
   const latest = await env.BLOBS.get(`backup/chat2/${id}/latest.json`);
   const json = (await latest!.json()) as Record<string, unknown>;
   expect(json.checkpoint).toBeNull();
-  expect(json.checkpointObject).toBe(`backup/chat2/${id}/checkpoint.bin`);
+  expect(json.checkpointObject).toBe(`backup/chat2/${id}/checkpoint-1.bin`);
   expect(json.checkpointSize).toBe(size);
-  const object = await env.BLOBS.get(`backup/chat2/${id}/checkpoint.bin`);
+  const object = await env.BLOBS.get(`backup/chat2/${id}/checkpoint-1.bin`);
   expect(await check(new Response(object!.body), 0)).toEqual({ length: size, wrongAt: -1 });
+
+  const size2 = MAX_CHECKPOINT_PART_BYTES + 512;
+  const rev2Bytes = new Uint8Array(size2).fill(0x7a);
+  const rev2Commit = await stub.fetch(`https://chat/checkpoint?seqCovered=1`, {
+    method: "POST",
+    headers: { ...user, "x-chat2-frontier": "AgEUAgY=" },
+    body: rev2Bytes
+  });
+  expect(rev2Commit.status).toBe(200);
+  await rev2Commit.arrayBuffer();
+  await runInDurableObject(stub, async (instance) => {
+    await (instance as unknown as { backup(): Promise<void> }).backup();
+  });
+  const latest2 = await env.BLOBS.get(`backup/chat2/${id}/latest.json`);
+  const json2 = (await latest2!.json()) as Record<string, unknown>;
+  expect(json2.checkpointObject).toBe(`backup/chat2/${id}/checkpoint-2.bin`);
+  expect(json2.checkpointSize).toBe(size2);
+  expect(await env.BLOBS.get(`backup/chat2/${id}/checkpoint-1.bin`)).toBeNull();
+  const object2 = await env.BLOBS.get(`backup/chat2/${id}/checkpoint-2.bin`);
+  expect(new Uint8Array(await object2!.arrayBuffer())).toEqual(rev2Bytes);
 });
 
 it("isolates interleaved multipart uploads by upload id and drops stale staged blobs", async () => {
@@ -130,6 +153,11 @@ it("isolates interleaved multipart uploads by upload id and drops stale staged b
     );
     return { status: res.status, body: (await res.json()) as Record<string, unknown> };
   };
+
+  const probe = await stub.fetch("https://chat/checkpoint-part?upload=upload-a", { headers: user });
+  expect(probe.status).toBe(200);
+  expect(await probe.json()).toEqual({ ok: true, upload: "upload-a", staged: 0 });
+  expect((await stub.fetch("https://chat/checkpoint-part", { headers: user })).status).toBe(400);
 
   expect((await postPart(0, "bad/id", new Uint8Array(4))).status).toBe(400);
   expect(await postPart(0, "upload-a", new Uint8Array(8).fill(0xaa))).toEqual({

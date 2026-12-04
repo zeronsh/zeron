@@ -22,8 +22,14 @@ it("accepts a 21 MiB checkpoint through the production route and advances the fl
   expect(stats.checkpointSeq).toBe(1);
   expect(stats.checkpointSize).toBe(bytes.length);
   expect(stats.rowCount).toBe(0);
+  const initial = await stub.fetch("https://chat/checkpoint", {
+    headers: { [AUTH_USER_HEADER]: "user" }
+  });
+  expect(initial.status).toBe(200);
+  const etag = initial.headers.get("etag")!;
+  await initial.arrayBuffer();
   const resumed = await stub.fetch("https://chat/checkpoint", {
-    headers: { [AUTH_USER_HEADER]: "user", range: `bytes=${bytes.length - 1024}-` }
+    headers: { [AUTH_USER_HEADER]: "user", range: `bytes=${bytes.length - 1024}-`, "if-range": etag }
   });
   expect(resumed.status).toBe(206);
   expect(new Uint8Array(await resumed.arrayBuffer())).toEqual(new Uint8Array(1024).fill(37));
@@ -78,6 +84,13 @@ it("rotates checkpoint ETag at the same sequence and enforces If-Range on resume
   expect(etag2).toBeTruthy();
   expect(etag2).not.toBe(etag1);
   expect(new Uint8Array(await staleResume.arrayBuffer())).toEqual(secondBody);
+
+  const bareResume = await stub.fetch("https://chat/checkpoint", {
+    headers: { [AUTH_USER_HEADER]: "user", range: "bytes=32-" }
+  });
+  expect(bareResume.status).toBe(200);
+  expect(bareResume.headers.get("etag")).toBe(etag2);
+  expect(new Uint8Array(await bareResume.arrayBuffer())).toEqual(secondBody);
 
   const matchingResume = await stub.fetch("https://chat/checkpoint", {
     headers: { [AUTH_USER_HEADER]: "user", range: "bytes=32-", "if-range": etag2! }

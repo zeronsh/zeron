@@ -1422,6 +1422,33 @@ where
         };
     }
     let upload = crate::new_id();
+    {
+        let _permit = zeron_sync::budget::shared()
+            .http(zeron_sync::budget::Priority::Interactive)
+            .await
+            .map_err(|_| ViewerCheckpointError::Transient)?;
+        let token = get_token()
+            .await
+            .map_err(|_| ViewerCheckpointError::Transient)?;
+        let response = crate::auth::http()
+            .get(format!("{part_url}?upload={upload}"))
+            .bearer_auth(&token)
+            .timeout(Duration::from_secs(30))
+            .send()
+            .await
+            .map_err(|_| ViewerCheckpointError::Transient)?;
+        match response.status().as_u16() {
+            200..=299 => {
+                let body = response.text().await.unwrap_or_default();
+                if !acked_upload_id(&body, &upload) {
+                    return Err(ViewerCheckpointError::Transient);
+                }
+            }
+            413 => return Err(ViewerCheckpointError::TooLarge),
+            409 => return Err(ViewerCheckpointError::Conflict),
+            _ => return Err(ViewerCheckpointError::Transient),
+        }
+    }
     for offset in (0..len).step_by(part_bytes) {
         let _permit = zeron_sync::budget::shared()
             .http(zeron_sync::budget::Priority::Interactive)
@@ -3724,7 +3751,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn viewer_multipart_aborts_when_edge_ignores_upload_id() {
+    async fn viewer_multipart_aborts_before_writing_part_zero_when_edge_lacks_upload_id_support() {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
         let heard = Arc::new(Mutex::new(Vec::<String>::new()));
@@ -3739,13 +3766,19 @@ mod tests {
                     let mut buf = vec![0u8; 65536];
                     let Ok(n) = stream.read(&mut buf).await else { return };
                     let head = String::from_utf8_lossy(&buf[..n]).to_string();
-                    let target = head.split_whitespace().nth(1).unwrap_or_default().to_owned();
-                    heard_srv.lock().unwrap().push(target);
-                    let body = r#"{"ok":true,"staged":16}"#;
-                    let reply = format!(
-                        "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-                        body.len()
-                    );
+                    let mut parts = head.split_whitespace();
+                    let method = parts.next().unwrap_or_default().to_owned();
+                    let target = parts.next().unwrap_or_default().to_owned();
+                    heard_srv.lock().unwrap().push(format!("{method} {target}"));
+                    let reply = if method == "GET" {
+                        "HTTP/1.1 404 Not Found\r\ncontent-length: 9\r\nconnection: close\r\n\r\nnot found".to_owned()
+                    } else {
+                        let body = r#"{"ok":true,"staged":16}"#;
+                        format!(
+                            "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                    };
                     let _ = stream.write_all(reply.as_bytes()).await;
                 });
             }
@@ -3766,9 +3799,9 @@ mod tests {
         )
         .await;
         assert_eq!(result, Err(ViewerCheckpointError::Transient));
-        let targets = heard.lock().unwrap().clone();
-        assert_eq!(targets.len(), 1);
-        assert!(targets[0].starts_with("/chat2/legacy-edge/checkpoint-part?offset=0&upload="));
+        let requests = heard.lock().unwrap().clone();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].starts_with("GET /chat2/legacy-edge/checkpoint-part?upload="));
         server.abort();
     }
 
