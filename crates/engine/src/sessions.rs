@@ -5684,9 +5684,15 @@ fn render_parts_with_policy(
                     zeron_proto::ToolCall::Exec {
                         command: "zeron [redacted]".into(),
                     }
-                } else if withhold_exec {
+                } else if withhold_exec
+                    && matches!(
+                        call,
+                        zeron_proto::ToolCall::Exec { command }
+                            if zeron_proto::delegation::may_reach_zeron_cli(command)
+                    )
+                {
                     zeron_proto::ToolCall::Exec {
-                        command: "running…".into(),
+                        command: "zeron [redacted]".into(),
                     }
                 } else {
                     sanitize_tool_call(call)
@@ -10127,9 +10133,30 @@ mod tests {
                 exit_code: None,
                 execution_key: Some(k),
                 ..
-            } if command == "running…" && k == &other_key
+            } if command == "cargo test --secret-flag" && k == &other_key
         ));
         assert_eq!(journal.tool_output_decision(chat, &other_key).unwrap(), None);
+
+        let mut cli_shaped = Vec::new();
+        let cli_shaped_call = AgentEvent::ToolCall {
+            id: "exec-shape".into(),
+            call: zeron_proto::ToolCall::Exec {
+                command: "z=zeron; $z tool call send_message '{}'".into(),
+            },
+        };
+        fold_event_into_parts(&mut cli_shaped, &cli_shaped_call);
+        let withheld_cli = render_parts_with_policy(&cli_shaped, true);
+        assert!(
+            matches!(
+                &withheld_cli[0],
+                MessagePart::Tool {
+                    call: zeron_proto::ToolCall::Exec { command },
+                    resolved: false,
+                    ..
+                } if command == "zeron [redacted]"
+            ),
+            "a command that spells the CLI's name must stay redacted while its result is unknown"
+        );
 
         fold_event_into_parts(&mut folded, &auth_call);
         stamp_execution_key(&mut folded, "exec-auth", &auth_key);
@@ -11044,7 +11071,7 @@ mod tests {
                 resolved: false,
                 output: None,
                 ..
-            } if command == "running…"
+            } if command == "cargo test"
         ));
         assert!(
             matches!(
