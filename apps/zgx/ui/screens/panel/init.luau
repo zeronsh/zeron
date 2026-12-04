@@ -152,21 +152,26 @@ end
 
 local no_project_panel = false
 
-local function route_key(): string?
+local function route_key(chats_only: boolean?): string?
 	local ok, route = pcall(function(): any
 		return (require :: any)("@app/screens/shell/route")
 	end)
-	if not ok or not route then
-		return nil
+	if ok and route then
+		if chats_only and route.current and route.current:peek().name == "settings" then
+			return nil
+		end
+		local session = if route.session then route.session:peek() else nil
+		local project = if route.project then route.project:peek() else nil
+		local page = if route.page then route.page:peek() else nil
+		local k = state.key(session, project, page)
+		if k then
+			return k
+		end
+		if no_project_panel and route.chat and route.chat:peek().name == "home" then
+			return state.NO_PROJECT
+		end
 	end
-	local session = if route.session then route.session:peek() else nil
-	local project = if route.project then route.project:peek() else nil
-	local page = if route.page then route.page:peek() else nil
-	local k = state.key(session, project, page)
-	if k or not no_project_panel then
-		return k
-	end
-	return if route.chat and route.chat:peek().name == "home" then state.NO_PROJECT else nil
+	return if shown_key then shown_key() else nil
 end
 
 local function panel_open(): boolean
@@ -182,14 +187,18 @@ local function set_panel(on: boolean)
 end
 
 local function toggle_kind(kind: state.Kind): boolean
-	local k = route_key() or (if shown_key then shown_key() else nil)
+	local k = route_key(true)
 	if not k then
 		return false
 	end
 	local s = state.of(k)
 	local active = if s.active then state.find(k, s.active) else nil
 	if panel_open() and active and active.kind == kind then
-		set_panel(false)
+		if is_shown == nil or is_shown() then
+			set_panel(false)
+		else
+			set_panel(true)
+		end
 		return true
 	end
 	local first: string? = nil
@@ -209,13 +218,16 @@ local function toggle_kind(kind: state.Kind): boolean
 end
 
 local function show_kind(kind: state.Kind): boolean
-	local k = route_key() or (if shown_key then shown_key() else nil)
+	local k = route_key(true)
 	if not k then
 		return false
 	end
 	local s = state.of(k)
 	local active = if s.active then state.find(k, s.active) else nil
 	if panel_open() and active and active.kind == kind then
+		if is_shown and not is_shown() then
+			set_panel(true)
+		end
 		return true
 	end
 	return toggle_kind(kind)
@@ -226,7 +238,7 @@ function M.show_files(): boolean
 end
 
 function M.show_terminal(): boolean
-	local k = route_key() or (if shown_key then shown_key() else nil)
+	local k = route_key()
 	if not k then
 		return false
 	end
@@ -1088,6 +1100,9 @@ M.Panel = ui.component(function(props: Props): Node
 			key = k,
 			session = sid,
 			showing = visible,
+			keys_on = function(): boolean
+				return visible() and (props.visible == nil or props.visible())
+			end,
 			above = BAND_H + CARD_EDGE,
 			open_kind = function(kind: string)
 				open_kind(kind :: state.Kind)

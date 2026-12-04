@@ -98,6 +98,14 @@ end
 tapi.view = function(props: any): Node
 	return ui.column { grow = 1, label = "Terminal", ui.text { `terminal {props.label}`, literal = true } }
 end
+local panel_closed = ui.state("fixture_panel_closed", nil :: boolean?)
+ui.command {
+	id = "fixture.close_active_tab",
+	title = "Close Active Tab",
+	run = function()
+		panel_closed:set(require("@app/screens/panel").close_active_tab())
+	end,
+}
 require("./settings_stub")
 
 local stub_actions = actions :: any

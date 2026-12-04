@@ -986,6 +986,9 @@ M.Panel = ui.component(function(props: Props): Node
 			key = k,
 			session = sid,
 			showing = visible,
+			keys_on = function(): boolean
+				return visible() and (props.visible == nil or props.visible())
+			end,
 			open_kind = function(kind: string)
 				open_kind(kind :: state.Kind)
 			end,
