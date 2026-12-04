@@ -257,6 +257,7 @@ mod tests {
             crew_rules: String::new(),
             notes: String::new(),
             hue: 1,
+            face: None,
             crew: Default::default(),
             wake: Some(wake),
             paused: true,
