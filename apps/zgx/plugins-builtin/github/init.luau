@@ -13,10 +13,11 @@ zeron.place {
 	at = ".session-title",
 	after = function(): Node
 		local id = zeron.need("session").id
+		local show_pr = zeron.live("sidebar_show_pr")
 		local pr = watch.pr(id)
 		local panel = zeron.context("panel")
 		return ui.show(function(): boolean
-			return pr() ~= nil
+			return show_pr() ~= false and pr() ~= nil
 		end, Badge {
 			words = zeron,
 			pr = pr,
