@@ -140,7 +140,13 @@ impl EngineRpc {
     /// which a full crew doesn't hold back. Replies `{id, threadId}`, or
     /// `{id, queued: true, waiting}` when it stays in Next.
     pub(crate) fn start_item(&self, id: &str, force: bool) -> Result<Value, RpcError> {
-        self.start_item_as(id, force, None)
+        self.start_item_with_who(None, id, force, None)
+    }
+
+    /// Start card `id` on behalf of `who`, reauthorizing an agent's live role
+    /// and card ownership inside the registry lock.
+    pub(crate) fn start_item_for(&self, who: &super::ops::Who, id: &str) -> Result<Value, RpcError> {
+        self.start_item_with_who(Some(who), id, matches!(who, super::ops::Who::Person), None)
     }
 
     /// [`Self::start_item`], its thread on `agent` (harness, model) rather
@@ -151,47 +157,111 @@ impl EngineRpc {
         force: bool,
         agent: Option<(Option<String>, Option<String>)>,
     ) -> Result<Value, RpcError> {
+        self.start_item_with_who(None, id, force, agent)
+    }
+
+    fn authorize_start_in_doc(
+        doc: &zeron_doc::RegistryDoc,
+        who: Option<&super::ops::Who>,
+        card: &WorkItem,
+    ) -> Result<(), RpcError> {
+        let Some(super::ops::Who::Agent { chat, .. }) = who else {
+            return Ok(());
+        };
+        let live_role = super::Orchestration::role_in_doc(doc, chat);
+        match live_role {
+            super::ChatRole::Orchestrator { .. } if card.flow.is_some() => Err(failed(
+                "That card is a step of its flow's run: the engine starts it when its turn comes",
+            )),
+            super::ChatRole::Orchestrator { id: mine }
+                if card.orchestrator_id.as_deref() == Some(mine.as_str()) =>
+            {
+                Ok(())
+            }
+            _ => Err(failed(
+                "An orchestrator starts only its own cards: the person starts the rest",
+            )),
+        }
+    }
+
+    fn start_item_with_who(
+        &self,
+        who: Option<&super::ops::Who>,
+        id: &str,
+        force: bool,
+        agent: Option<(Option<String>, Option<String>)>,
+    ) -> Result<Value, RpcError> {
         let orch = self.orchestration().clone();
         let Some(_starting) = Starting::claim(id) else {
             return Err(failed("That card is starting already"));
         };
-        let card = orch
-            .item(id)
-            .filter(|i| !i.removed)
-            .ok_or_else(|| failed(format!("No board item {id}")))?;
-        let closed = match self.board_card(id) {
-            Some(row) => row.closed.is_some(),
-            None => matches!(card.state, zeron_proto::orchestration::WorkState::Done | zeron_proto::orchestration::WorkState::Dropped),
-        };
+        let (card, closed, owner) = orch.workspace().read_orchestration_with(|doc| -> Result<_, RpcError> {
+            let card = doc
+                .work_item(id)
+                .filter(|i| !i.removed)
+                .ok_or_else(|| failed(format!("No board item {id}")))?;
+            Self::authorize_start_in_doc(doc, who, &card)?;
+            let closed = match doc.board_card(id) {
+                Some(row) => row.closed.is_some(),
+                None => matches!(
+                    card.state,
+                    zeron_proto::orchestration::WorkState::Done
+                        | zeron_proto::orchestration::WorkState::Dropped
+                ),
+            };
+            let owner = card
+                .orchestrator_id
+                .as_deref()
+                .and_then(|o| doc.orchestrator(o))
+                .filter(|o| o.kind == OrchestratorKind::Standard && !o.archived);
+            Ok((card, closed, owner))
+        })?;
         if closed {
             return Err(failed("That card is done"));
         }
         // Started already: the thread it has.
         if let Some(thread) = card.threads.first().cloned() {
             if card.waiting.is_some() {
-                orch.patch_item(WorkItemPatch { id: Some(card.id.clone()), waiting: Some(None), ..Default::default() })
-                    .map_err(RpcError::Failed)?;
+                orch.workspace().write_orchestration(|doc| -> Result<(), RpcError> {
+                    if let Some(live_card) = doc.work_item(&card.id).filter(|i| !i.removed) {
+                        Self::authorize_start_in_doc(doc, who, &live_card)?;
+                        super::apply_item_patch(
+                            doc,
+                            WorkItemPatch { id: Some(card.id.clone()), waiting: Some(None), ..Default::default() },
+                        )
+                        .map_err(RpcError::Failed)?;
+                    }
+                    Ok(())
+                })?;
             }
             return Ok(json!({ "id": card.id, "threadId": thread }));
         }
-        let owner = card
-            .orchestrator_id
-            .as_deref()
-            .and_then(|o| orch.orchestrator(o))
-            .filter(|o| o.kind == OrchestratorKind::Standard && !o.archived);
         if let Some(o) = &owner
             && !force
             && let Some(waiting) = self.crew_full(o)
         {
             // (Waiting for a slot isn't held for later.)
-            orch.patch_item(WorkItemPatch {
-                id: Some(card.id.clone()),
-                waiting: Some(Some(waiting.clone())),
-                held: Some(false),
-                ..Default::default()
-            })
-            .map_err(RpcError::Failed)?;
-            self.with_card(&card.id, Utc::now(), |row, _| row.held = false);
+            let known = self.known_change_requests();
+            let now = Utc::now();
+            orch.workspace().write_orchestration(|doc| -> Result<(), RpcError> {
+                let live_card = doc
+                    .work_item(&card.id)
+                    .filter(|i| !i.removed)
+                    .ok_or_else(|| failed(format!("No board item {}", card.id)))?;
+                Self::authorize_start_in_doc(doc, who, &live_card)?;
+                super::apply_item_patch(
+                    doc,
+                    WorkItemPatch {
+                        id: Some(card.id.clone()),
+                        waiting: Some(Some(waiting.clone())),
+                        held: Some(false),
+                        ..Default::default()
+                    },
+                )
+                .map_err(RpcError::Failed)?;
+                Self::with_card_in_doc(doc, &known, &card.id, now, |row, _| row.held = false);
+                Ok(())
+            })?;
             return Ok(json!({ "id": card.id, "queued": true, "waiting": waiting }));
         }
         let prompt = first_prompt(&card);
@@ -239,18 +309,28 @@ impl EngineRpc {
         // Its thread on it, in one write with what that means: started (no
         // longer held or waiting), work on its way, and the column an older
         // reader shows for that (its place follows, worked out by the
-        // caller).
+        // caller). Revalidate agent authorization right before mutating the
+        // card so a concurrent reassignment never binds a stale start.
         let now = Utc::now();
-        self.with_card(&card.id, now, |row, item| {
-            if !item.threads.contains(&chat) {
-                item.threads.push(chat.clone());
-                item.threads_at = Some(now);
-            }
-            item.waiting = None;
-            item.state = zeron_proto::orchestration::WorkState::Active;
-            row.held = false;
-            row.work_at = Some(now);
-        });
+        let known = self.known_change_requests();
+        orch.workspace().write_orchestration(|doc| -> Result<(), RpcError> {
+            let live_card = doc
+                .work_item(&card.id)
+                .filter(|i| !i.removed)
+                .ok_or_else(|| failed(format!("No board item {}", card.id)))?;
+            Self::authorize_start_in_doc(doc, who, &live_card)?;
+            Self::with_card_in_doc(doc, &known, &card.id, now, |row, item| {
+                if !item.threads.contains(&chat) {
+                    item.threads.push(chat.clone());
+                    item.threads_at = Some(now);
+                }
+                item.waiting = None;
+                item.state = zeron_proto::orchestration::WorkState::Active;
+                row.held = false;
+                row.work_at = Some(now);
+            });
+            Ok(())
+        })?;
         // Its first prompt.
         deliver(self, &chat, &prompt, owner.as_ref().map(|o| o.id.as_str()), When::Now, None)?;
         orch.comms().say(

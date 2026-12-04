@@ -642,6 +642,13 @@ impl EngineCore {
         if let Err(error) = self.workspace.set_plugin_switch(orchestration::switch::PLUGIN_ID, on) {
             tracing::warn!(%error, "orchestrators: the switch wasn't written");
         }
+        if let Some(mut state_rx) = self.orchestration.switch().watch_state() {
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                state_rx.wait_for(|(now, _)| *now == on),
+            )
+            .await;
+        }
         let mut rx = self.orchestration.switch().watch();
         let _ = tokio::time::timeout(std::time::Duration::from_secs(10), rx.wait_for(|now| *now == on)).await;
     }

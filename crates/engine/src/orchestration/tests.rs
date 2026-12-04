@@ -2882,9 +2882,13 @@ async fn pausing_stops_the_thread_and_holds_it_for_the_person() {
         .read_commands()
         .unwrap()
         .into_iter()
-        .filter(|c| matches!(c.payload, SessionCommandPayload::Interrupt {}))
+        .filter(|c| matches!(
+            &c.payload,
+            SessionCommandPayload::PauseInterrupt { item_id, paused_at }
+                if item_id == &card && Some(*paused_at) == paused.paused_at
+        ))
         .count();
-    assert_eq!(stops, 1, "the stop button's command");
+    assert_eq!(stops, 1, "the pause-bound stop command");
     // The orchestrator can't take its thread off it.
     let refused = op(&core, agent(&o), json!({"op":"upsertItem","item":{"id":card,"threads":[]}})).await.unwrap_err();
     assert!(refused.contains("paused by the person"), "its thread stays held: {refused}");

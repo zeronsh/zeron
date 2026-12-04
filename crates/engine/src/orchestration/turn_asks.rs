@@ -565,9 +565,10 @@ fn stored(rpc: &EngineRpc, chat: &str, found: &Found) -> Found {
     }
     let cwd = super::ask_images::cwd_of(rpc, chat);
     let uploads = rpc.uploads_ref();
-    found.images = super::ask_images::store_all(uploads, cwd.as_deref(), &found.images);
+    let mut budget = super::ask_images::ImageBudget::default();
+    found.images = budget.store_list(uploads, cwd.as_deref(), &found.images);
     for extra in &mut found.extras {
-        extra.images = super::ask_images::store_all(uploads, cwd.as_deref(), &extra.images);
+        extra.images = budget.store_list(uploads, cwd.as_deref(), &extra.images);
     }
     found
 }

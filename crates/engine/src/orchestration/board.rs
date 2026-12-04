@@ -903,6 +903,7 @@ impl EngineRpc {
         let from_chat = rows.item.orchestrator_id.clone().or_else(|| rows.item.threads.first().cloned());
         let derived_finish = seed.finish.clone();
         let derived_closed = seed.closed.is_some();
+        let derived_paused_at = rows.item.paused_at;
         let derived_closes_or_reopens = derived
             .acts
             .iter()
@@ -915,6 +916,15 @@ impl EngineRpc {
                 let Some(mut item) = doc.work_item(&id).filter(|i| !i.removed) else {
                     return Ok((applied, unpaused_threads));
                 };
+                // Revalidate the pause identity before applying an automatic
+                // Unpause or capturing release generations; if the card was
+                // resumed or re-paused since derivation, discard this stale
+                // transition and schedule a fresh board check so a stale check
+                // can never clear or release a newer user Pause.
+                if wants_unpause && (item.paused_at.is_none() || item.paused_at != derived_paused_at) {
+                    applied.recheck_stale = true;
+                    return Ok((applied, unpaused_threads));
+                }
                 if let Some(expected_threads) = locked_threads {
                     let mut current_threads = item.threads.clone();
                     current_threads.sort_unstable();
@@ -1480,21 +1490,24 @@ impl EngineRpc {
     /// [`OrchestrateOp::CloseItem`]).
     ///
     /// [`OrchestrateOp::CloseItem`]: zeron_proto::orchestration::OrchestrateOp::CloseItem
-    pub(crate) fn close_item(&self, id: &str, by: Mover, reason: Option<String>, dropped: bool, now: DateTime<Utc>) -> Result<Value, RpcError> {
+    pub(crate) fn close_item(
+        &self,
+        who: &super::ops::Who,
+        id: &str,
+        reason: Option<String>,
+        dropped: bool,
+        now: DateTime<Utc>,
+    ) -> Result<Value, RpcError> {
         let orch = self.orchestration();
-        let card = orch.item(id).ok_or_else(|| RpcError::Failed(format!("No board item {id}")))?;
+        let by = if matches!(who, super::ops::Who::Person) {
+            Mover::You
+        } else {
+            Mover::Agent
+        };
         let reason = reason.map(|r| one_line(&r, 200)).filter(|r| !r.is_empty());
         if by != Mover::You {
             if reason.is_none() {
                 return Err(RpcError::BadParams("Say why it's closed (`reason`)".into()));
-            }
-            if card.flow.is_some() {
-                return Err(RpcError::Failed(
-                    "That card is a step of its flow's run: it closes when its step reports done".into(),
-                ));
-            }
-            if card.paused() {
-                return Err(RpcError::Failed("That card is paused by the person: it stays until they resume it".into()));
             }
             if self.card_at_work(id, now) {
                 return Err(RpcError::Failed(
@@ -1507,12 +1520,68 @@ impl EngineRpc {
             (false, Mover::You) => CloseHow::Marked,
             (false, _) => CloseHow::Closed,
         };
-        self.with_card(id, now, |row, item| {
-            row.closed = Some(Closed { at: now, by, how, note: reason.clone() });
-            row.held = false;
-            // (Done or dropped, it's no longer paused.)
-            item.paused_at = None;
-        });
+        let known = self.known_change_requests();
+        // Reauthorize the caller's live role and current card ownership (plus
+        // flow/paused/in-flight guards) inside the SAME registry write that
+        // sets `row.closed` so a concurrent reassignment can never let an
+        // agent close a card it no longer owns.
+        let card = orch
+            .workspace()
+            .write_orchestration(|doc| -> Result<WorkItem, RpcError> {
+                let Some(card) = doc.work_item(id).filter(|c| !c.removed) else {
+                    return Err(RpcError::Failed(format!("No board item {id}")));
+                };
+                if let super::ops::Who::Agent { chat, .. } = who {
+                    let live_role = super::Orchestration::role_in_doc(doc, chat);
+                    let owns = match live_role {
+                        super::ChatRole::Orchestrator { id: mine } => {
+                            card.orchestrator_id.as_deref() == Some(mine.as_str())
+                        }
+                        super::ChatRole::BrainDump { .. } => card.orchestrator_id.is_none(),
+                        _ => false,
+                    };
+                    if !owns {
+                        return Err(RpcError::Failed(
+                            "An orchestrator closes only its own cards, with the reason: the person closes the rest".into(),
+                        ));
+                    }
+                    if card.flow.is_some() {
+                        return Err(RpcError::Failed(
+                            "That card is a step of its flow's run: it closes when its step reports done".into(),
+                        ));
+                    }
+                    if card.paused() {
+                        return Err(RpcError::Failed(
+                            "That card is paused by the person: it stays until they resume it".into(),
+                        ));
+                    }
+                    let in_flight = doc
+                        .board_card(id)
+                        .and_then(|c| c.work_at)
+                        .is_some_and(|sent| now - sent < TimeDelta::seconds(derive::IN_FLIGHT_SECS));
+                    let thread_active = card
+                        .threads
+                        .iter()
+                        .any(|t| self.sessions_ref().turn_in_flight(t));
+                    if in_flight || thread_active {
+                        return Err(RpcError::Failed(
+                            "A thread is working on that card: it closes when its work ends (stop the thread first if the work isn't needed)".into(),
+                        ));
+                    }
+                }
+                Self::with_card_in_doc(doc, &known, id, now, |row, item| {
+                    row.closed = Some(Closed {
+                        at: now,
+                        by,
+                        how,
+                        note: reason.clone(),
+                    });
+                    row.held = false;
+                    // (Done or dropped, it's no longer paused.)
+                    item.paused_at = None;
+                });
+                Ok(card)
+            })?;
         if by == Mover::You {
             // Closed by the person, its questions are settled.
             self.dismiss_asks_of(id, if dropped { "the card was dropped" } else { "the card was marked done" }, now);
@@ -1610,10 +1679,10 @@ impl EngineRpc {
         let title = one_line(&card.title, 80);
         match picked {
             Some(derive::DROP) => {
-                self.close_item(id, Mover::You, None, true, now)?;
+                self.close_item(&super::ops::Who::Person, id, None, true, now)?;
             }
             Some(derive::CLOSE) => {
-                self.close_item(id, Mover::You, None, false, now)?;
+                self.close_item(&super::ops::Who::Person, id, None, false, now)?;
             }
             Some(derive::LOOKS_GOOD) => {
                 self.accept_item(id, now)?;

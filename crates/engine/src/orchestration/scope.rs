@@ -1310,6 +1310,145 @@ mod tests {
             embedded_ask.options[0].images
         );
 
+        // 10. A former orchestrator calling CloseItem on a card reassigned to
+        //     Beta must be rejected inside the registry write, leaving the card open.
+        let stale_close = rpc
+            .run_op(
+                &stale_agent_a,
+                OrchestrateOp::CloseItem {
+                    id: held_item.clone(),
+                    reason: Some("stale close".into()),
+                    dropped: false,
+                },
+            )
+            .await;
+        assert!(
+            stale_close.is_err(),
+            "former orchestrator must not close a card reassigned to another board"
+        );
+        assert!(
+            rpc.board_card(&held_item).is_some_and(|r| r.closed.is_none()),
+            "reassigned card must remain open after rejected stale close"
+        );
+
+        // 11. Brain dump may still close loose cards (orchestrator_id = None),
+        //     while a standard orchestrator may not.
+        let loose_id = rpc
+            .run_op(
+                &super::super::ops::Who::Person,
+                OrchestrateOp::UpsertItem {
+                    item: WorkItemPatch {
+                        title: Some("Loose card".into()),
+                        ..Default::default()
+                    },
+                    ask: None,
+                },
+            )
+            .await
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(
+            rpc.run_op(
+                &stale_agent_a,
+                OrchestrateOp::CloseItem {
+                    id: loose_id.clone(),
+                    reason: Some("not mine".into()),
+                    dropped: false,
+                },
+            )
+            .await
+            .is_err(),
+            "orchestrator must not close a loose card"
+        );
+        let bd_id = "brain-dump-close-check".to_owned();
+        core.workspace.write_orchestration(|doc| {
+            doc.upsert_orchestrator(&zeron_proto::orchestration::Orchestrator {
+                id: bd_id.clone(),
+                kind: zeron_proto::orchestration::OrchestratorKind::BrainDump,
+                name: "Brain dump".into(),
+                goal: String::new(),
+                rules: String::new(),
+                crew_rules: String::new(),
+                notes: String::new(),
+                hue: 0,
+                crew: Default::default(),
+                wake: None,
+                paused: false,
+                archived: false,
+                created_at: chrono::Utc::now(),
+                updated_at: chrono::Utc::now(),
+                workflow: None,
+                flow_run: None,
+            });
+        });
+        let brain_dump_who = super::super::ops::Who::Agent {
+            chat: bd_id.clone(),
+            role: super::super::ChatRole::BrainDump { id: bd_id },
+        };
+        rpc.run_op(
+            &brain_dump_who,
+            OrchestrateOp::CloseItem {
+                id: loose_id.clone(),
+                reason: Some("handled".into()),
+                dropped: false,
+            },
+        )
+        .await
+        .expect("Brain dump must be able to close loose cards");
+        assert!(rpc.board_card(&loose_id).is_some_and(|r| r.closed.is_some()));
+
+        // 12. Excessive image references across ask + options (and embedded card
+        //     asks) are rejected with BadParams before blocking work starts.
+        let too_many_refs: Vec<String> = (0..17).map(|i| format!("img-{i}.png")).collect();
+        let over_cap_ask = rpc
+            .run_op(
+                &stale_agent_a,
+                OrchestrateOp::Ask {
+                    kind: zeron_proto::orchestration::AskKind::Question,
+                    question: "Too many?".into(),
+                    options: Vec::new(),
+                    urgent: false,
+                    item_id: None,
+                    images: too_many_refs.clone(),
+                    recommendation: None,
+                    links: Vec::new(),
+                    context: None,
+                },
+            )
+            .await;
+        assert!(
+            matches!(over_cap_ask, Err(zeron_rpc::RpcError::BadParams(_))),
+            "Ask exceeding MAX_IMAGES_PER_ASK must fail with BadParams: {over_cap_ask:?}"
+        );
+        let over_cap_embedded = rpc
+            .run_op(
+                &stale_agent_a,
+                OrchestrateOp::UpsertItem {
+                    item: WorkItemPatch {
+                        title: Some("Too many embedded images".into()),
+                        orchestrator_id: Some(Some(orch_a.clone())),
+                        ..Default::default()
+                    },
+                    ask: Some(zeron_proto::orchestration::ItemAsk {
+                        question: "Pick?".into(),
+                        options: vec![zeron_proto::orchestration::AskOption {
+                            label: "A".into(),
+                            detail: String::new(),
+                            images: too_many_refs,
+                            scores: Default::default(),
+                        }],
+                        ..Default::default()
+                    }),
+                },
+            )
+            .await;
+        assert!(
+            matches!(over_cap_embedded, Err(zeron_rpc::RpcError::BadParams(_))),
+            "Embedded card ask exceeding MAX_IMAGES_PER_ASK must fail with BadParams: {over_cap_embedded:?}"
+        );
+
         core.shutdown().await;
     }
 }

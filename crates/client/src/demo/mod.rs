@@ -363,7 +363,9 @@ impl DemoHost {
                     }
                 }
                 // The demo has no orchestrators.
-                SessionCommandPayload::CrewReport { .. } | SessionCommandPayload::ProgressCheck {} => {}
+                SessionCommandPayload::CrewReport { .. }
+                | SessionCommandPayload::ProgressCheck {}
+                | SessionCommandPayload::PauseInterrupt { .. } => {}
             }
         }
         if !lock(&self.turns).contains_key(chat_id) {

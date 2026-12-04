@@ -285,3 +285,88 @@ fn the_pr_ask_has_one_id_per_orchestrator() {
     assert_eq!(pr_ask_id(Some("o1")), "prs-o1");
     assert_eq!(pr_ask_id(None), "prs-loose");
 }
+
+#[tokio::test]
+async fn stale_automatic_unpause_does_not_clear_newer_user_pause() {
+    let temp = tempfile::tempdir().unwrap();
+    let core = crate::EngineCore::assemble_with_profile(
+        crate::EngineProfile::local(temp.path()).unwrap(),
+        std::sync::Arc::new(crate::registry::HarnessRegistry::new()),
+        zeron_proto::HarnessId::Codex,
+        None,
+    )
+    .unwrap();
+    core.set_orchestrators(true).await;
+    let rpc = core.rpc_service();
+    let here = core.doc_host.device_id().to_owned();
+    let chat_id = "stale-unpause-thread";
+    core.workspace
+        .create_chat(chat_id, None, Some(&here), None, None)
+        .unwrap();
+
+    let t1 = Utc::now() - TimeDelta::minutes(5);
+    let t2 = Utc::now() - TimeDelta::seconds(5);
+    let mut item_at_t1 = item();
+    item_at_t1.id = "card-stale-unpause".into();
+    item_at_t1.threads = vec![chat_id.into()];
+    item_at_t1.paused_at = Some(t1);
+    item_at_t1.created_at = t1;
+    item_at_t1.updated_at = t1;
+
+    // Commit a NEWER pause timestamp `t2` to the live registry (simulating user
+    // resuming and re-pausing between derivation and write).
+    let mut live_item = item_at_t1.clone();
+    live_item.paused_at = Some(t2);
+    live_item.updated_at = t2;
+    core.workspace.write_orchestration(|doc| {
+        doc.upsert_work_item(&live_item);
+    });
+    assert!(core.doc_host.hold_queue(chat_id));
+
+    let seed = BoardCard::new(&item_at_t1.id, t1);
+    let rows = Rows {
+        item: item_at_t1,
+        row: Some(seed.clone()),
+        asks: Vec::new(),
+        owner: None,
+        waits_on: Vec::new(),
+        route: None,
+        shared: HashMap::new(),
+        pr_ask: None,
+        progress: HashMap::new(),
+        reports: Vec::new(),
+    };
+    let derived = Derived {
+        place: Place::Running,
+        status: CardStatus::Working,
+        note: None,
+        until: None,
+        asks: Vec::new(),
+        why: super::derive::Why::ThreadLive,
+        acts: vec![Act::Unpause],
+        recheck: None,
+    };
+
+    let applied = rpc.apply_derived(&rows, seed, false, &derived, Mover::Engine, Utc::now());
+    assert!(applied.recheck_stale, "changed pause_at must be flagged stale for recheck");
+    assert!(
+        applied.release.is_empty(),
+        "stale automatic Unpause must not schedule any queue release"
+    );
+    let after = core
+        .orchestration
+        .item("card-stale-unpause")
+        .expect("card still exists");
+    assert_eq!(
+        after.paused_at,
+        Some(t2),
+        "stale automatic Unpause must leave the newer user pause intact"
+    );
+    assert!(
+        core.doc_host.queue_held(chat_id),
+        "held queue for the newer pause must stay held"
+    );
+
+    drop(rpc);
+    core.shutdown().await;
+}

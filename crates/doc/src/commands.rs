@@ -13,6 +13,7 @@ pub enum SessionCommandKind {
     RespondInput,
     CrewReport,
     ProgressCheck,
+    PauseInterrupt,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -62,6 +63,16 @@ pub enum SessionCommandPayload {
     /// limited. Never reaches the chat's agent. Hosts that predate it skip
     /// the entry.
     ProgressCheck {},
+    /// A board-card Pause's stop request for a thread, bound to the exact
+    /// `(item_id, paused_at)` pause that issued it so the thread's host can
+    /// verify the pause is still live, bind the stop to the active run under
+    /// its local `queue_gate`, and ignore delayed or superseded pauses.
+    /// Hosts that predate it skip the entry.
+    #[serde(rename_all = "camelCase")]
+    PauseInterrupt {
+        item_id: String,
+        paused_at: chrono::DateTime<chrono::Utc>,
+    },
 }
 
 impl SessionCommandPayload {
@@ -82,6 +93,7 @@ impl SessionCommandPayload {
             SessionCommandPayload::RespondInput { .. } => SessionCommandKind::RespondInput,
             SessionCommandPayload::CrewReport { .. } => SessionCommandKind::CrewReport,
             SessionCommandPayload::ProgressCheck {} => SessionCommandKind::ProgressCheck,
+            SessionCommandPayload::PauseInterrupt { .. } => SessionCommandKind::PauseInterrupt,
         }
     }
 }
@@ -362,6 +374,28 @@ mod tests {
         let mut applied = e.clone();
         applied.status = SessionCommandStatus::Applied;
         assert!(!can_composer_cancel(&applied, "device-a"));
+    }
+
+    #[test]
+    fn pause_interrupt_roundtrips_and_never_supersedes_user_stop() {
+        let paused_at = chrono::DateTime::parse_from_rfc3339("2026-12-04T03:00:00.123456Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let payload = SessionCommandPayload::PauseInterrupt {
+            item_id: "card-1".into(),
+            paused_at,
+        };
+        let encoded = serde_json::to_string(&payload).unwrap();
+        let decoded: SessionCommandPayload = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, payload);
+        assert_eq!(decoded.kind(), SessionCommandKind::PauseInterrupt);
+
+        let user_stop = entry("stop-1", SessionCommandPayload::Interrupt {}, 1_000);
+        let pause_stop = entry("pause-1", payload, 2_000);
+        let entries = vec![user_stop.clone(), pause_stop.clone()];
+        let eval_cx = cx(&entries, &NEVER, &NEVER, 3_000, None);
+        assert_eq!(evaluate_command(&user_stop, &eval_cx), CommandDisposition::Execute);
+        assert_eq!(evaluate_command(&pause_stop, &eval_cx), CommandDisposition::Execute);
     }
 
     fn run_request() -> RunRequest {

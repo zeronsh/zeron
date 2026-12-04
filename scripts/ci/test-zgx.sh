@@ -141,21 +141,41 @@ copy_tests() {
 }
 
 # ui/'s own tests: all of them in place, or ZGX_TESTS's in a copy of ui/.
+# Returns 0 on pass or intentional no-op (when ZGX_TESTS selects only bundled
+# plugin tests), 1 on normal test failure, 66 on staging failure, or zgx's
+# abnormal exit code (>1).
 app_tests() {
   zgx="$1"
   if [ -z "${ZGX_TESTS:-}" ]; then
     "$zgx" test ui
     return
   fi
-  stage="$(mktemp -d)"
-  cp -R "$root/apps/zgx/ui/." "$stage/"
-  rm -rf "$stage/tests"
-  mkdir "$stage/tests"
-  copy_tests "$root/apps/zgx/ui/tests" "$stage/tests"
-  status=0
-  if [ "${copied_tests:-0}" -gt 0 ]; then
-    "$zgx" test "$stage" || status=$?
+  local selected=0
+  for file in "$root/apps/zgx/ui/tests"/*.test.luau; do
+    [ -e "$file" ] || continue
+    name="$(basename "$file" .test.luau)"
+    if ! grep -qw -- "$name" <<<"$ZGX_TESTS"; then
+      continue
+    fi
+    selected=$((selected + 1))
+  done
+  # Preserve the intentional no-op when ZGX_TESTS selects only bundled-plugin tests.
+  if [ "$selected" -eq 0 ]; then
+    return 0
   fi
+  stage=""
+  if ! stage="$(mktemp -d)" \
+    || ! cp -R "$root/apps/zgx/ui/." "$stage/" \
+    || ! rm -rf "$stage/tests" \
+    || ! mkdir "$stage/tests" \
+    || ! copy_tests "$root/apps/zgx/ui/tests" "$stage/tests" \
+    || [ "${copied_tests:-0}" -ne "$selected" ]; then
+    echo "FAIL app tests failed to stage (apps/zgx/ui/tests)"
+    [ -n "$stage" ] && rm -rf "$stage"
+    return 66
+  fi
+  status=0
+  "$zgx" test "$stage" || status=$?
   rm -rf "$stage"
   return "$status"
 }
@@ -181,6 +201,10 @@ judge() {
   # never let the known-failure allowlist mask an incomplete run.
   if [ "$plugin_status" -ne 0 ]; then
     echo "::error::zgx bundled plugin test staging failed (exit $plugin_status)"
+    exit 1
+  fi
+  if [ "$status" -eq 66 ]; then
+    echo "::error::zgx app test staging failed (apps/zgx/ui/tests)"
     exit 1
   fi
   if [ "$status" -gt 1 ]; then

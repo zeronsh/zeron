@@ -3658,11 +3658,14 @@ impl RpcService for EngineRpc {
             }
             methods::QUEUE_COMMAND => {
                 let p: QueueCommandParams = parse_params(params)?;
-                // Reports are Zeron's to file (`report` op), never a caller's.
-                if matches!(p.command, zeron_doc::SessionCommandPayload::CrewReport { .. })
-                    && !zeron_rpc::caller().is_local()
+                // Reports and card pauses are Zeron's to file (`report` / `pauseItem`), never a caller's.
+                if matches!(
+                    p.command,
+                    zeron_doc::SessionCommandPayload::CrewReport { .. }
+                        | zeron_doc::SessionCommandPayload::PauseInterrupt { .. }
+                ) && !zeron_rpc::caller().is_local()
                 {
-                    return Err(RpcError::BadParams("Only Zeron files crew reports".into()));
+                    return Err(RpcError::BadParams("Only Zeron files crew reports and card pauses".into()));
                 }
                 // What the engine's own deliveries say they are (`injected`)
                 // is never a caller's to claim, the local UI's included.

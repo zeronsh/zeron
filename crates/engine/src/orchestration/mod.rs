@@ -1669,11 +1669,11 @@ mod frames_stream_tests {
             "second disable epoch must still release held queue even when run token was already taken"
         );
 
-        // 3. `hold_queues_during_checked` with `should_hold = false` (AlreadyPaused)
+        // 3. `hold_queues_during_checked` with `None` (AlreadyPaused)
         //    must be a complete no-op on queue holds.
         let noop: Result<(), ()> = core
             .doc_host
-            .hold_queues_during_checked(&[chat_id.to_owned()], || Ok(((), false)));
+            .hold_queues_during_checked(&[chat_id.to_owned()], || Ok(((), None)));
         assert!(noop.is_ok());
         assert!(!core.doc_host.queue_held(chat_id), "AlreadyPaused must not hold an unheld queue");
 
@@ -1695,6 +1695,234 @@ mod frames_stream_tests {
         );
 
         orch.shutdown().await;
+        drop(rpc);
+        core.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn remote_pause_interrupt_shared_thread_hold_and_single_resume_claim() {
+        let temp = tempfile::tempdir().unwrap();
+        let core = crate::EngineCore::assemble_with_profile(
+            crate::EngineProfile::local(temp.path()).unwrap(),
+            std::sync::Arc::new(crate::registry::HarnessRegistry::new()),
+            zeron_proto::HarnessId::Codex,
+            None,
+        )
+        .unwrap();
+        core.set_orchestrators(true).await;
+        let rpc = core.rpc_service();
+        let here = core.doc_host.device_id().to_owned();
+        let now = chrono::Utc::now();
+
+        let make_chat = |chat_id: &str| {
+            let config = zeron_proto::ChatConfig {
+                harness: zeron_proto::HarnessId::Codex,
+                model: None,
+                reasoning: None,
+                model_options: Default::default(),
+                sandbox: zeron_proto::SandboxLevel::WorkspaceWrite,
+                access: zeron_proto::AccessMode::FullAccess,
+                plan: false,
+            };
+            core.workspace
+                .create_chat(chat_id, None, Some(&here), Some(config), None)
+                .unwrap();
+        };
+        let make_item = |id: &str, title: &str, thread: &str, paused_at| {
+            zeron_proto::orchestration::WorkItem {
+                id: id.into(),
+                orchestrator_id: None,
+                title: title.into(),
+                detail: String::new(),
+                state: zeron_proto::orchestration::WorkState::Active,
+                priority: zeron_proto::orchestration::Priority::Normal,
+                progress: None,
+                threads: vec![thread.into()],
+                links: Vec::new(),
+                outcome: None,
+                source: None,
+                order: 0.0,
+                created_at: now,
+                updated_at: now,
+                done_at: None,
+                removed: false,
+                removed_at: None,
+                space_id: None,
+                device_id: None,
+                waiting: None,
+                moved_at: None,
+                moved_route_state: None,
+                approved_at: None,
+                paused_at,
+                check: None,
+                threads_at: None,
+                flow: None,
+                depends_on: Vec::new(),
+            }
+        };
+
+        // ── 1. Delayed remote PauseInterrupt must be ignored after Resume or re-Pause ──
+        let remote_thread = "remote-pause-thread";
+        make_chat(remote_thread);
+        let t1 = now - chrono::TimeDelta::seconds(30);
+        let t2 = now - chrono::TimeDelta::seconds(5);
+        let card_remote = make_item("card-remote-pause", "Remote pause check", remote_thread, None);
+        core.workspace.write_orchestration(|doc| doc.upsert_work_item(&card_remote));
+
+        let make_pause_cmd = |cmd_id: &str, paused_at: chrono::DateTime<chrono::Utc>| {
+            zeron_doc::SessionCommandEntry {
+                id: cmd_id.into(),
+                payload: zeron_doc::SessionCommandPayload::PauseInterrupt {
+                    item_id: "card-remote-pause".into(),
+                    paused_at,
+                },
+                issued_by: "other-device".into(),
+                issued_at: chrono::Utc::now().timestamp_millis(),
+                based_on: None,
+                expires_at: Some(chrono::Utc::now().timestamp_millis() + 60_000),
+                status: zeron_doc::SessionCommandStatus::Pending,
+                resolution: None,
+            }
+        };
+
+        // Stale remote PauseInterrupt after card resumed -> superseded, queue stays unheld.
+        let outcome = core
+            .doc_host
+            .ingest_relayed_command(remote_thread, make_pause_cmd("cmd-stale-resumed", t1))
+            .await
+            .unwrap();
+        assert_eq!(outcome, "superseded");
+        assert!(
+            !core.doc_host.queue_held(remote_thread),
+            "delayed remote PauseInterrupt after Resume must not hold the queue"
+        );
+
+        // Card re-paused at t2 -> stale remote PauseInterrupt for t1 is also superseded.
+        core.workspace.write_orchestration(|doc| {
+            let mut item = doc.work_item("card-remote-pause").unwrap();
+            item.paused_at = Some(t2);
+            doc.upsert_work_item(&item);
+        });
+        let outcome = core
+            .doc_host
+            .ingest_relayed_command(remote_thread, make_pause_cmd("cmd-stale-older", t1))
+            .await
+            .unwrap();
+        assert_eq!(outcome, "superseded");
+        assert!(
+            !core.doc_host.queue_held(remote_thread),
+            "stale remote PauseInterrupt for an older paused_at must not act"
+        );
+
+        // Live matching remote PauseInterrupt for t2 -> executes and holds the queue.
+        let outcome = core
+            .doc_host
+            .ingest_relayed_command(remote_thread, make_pause_cmd("cmd-live-pause", t2))
+            .await
+            .unwrap();
+        assert_eq!(outcome, "executed");
+        assert!(
+            core.doc_host.queue_held(remote_thread),
+            "live matching remote PauseInterrupt must hold the thread's queue"
+        );
+
+        // ── 2. Shared thread stays held while another card owning it is still paused ──
+        let shared_thread = "shared-paused-thread";
+        make_chat(shared_thread);
+        for cid in ["card-shared-a", "card-shared-b"] {
+            let item = make_item(cid, cid, shared_thread, None);
+            core.workspace.write_orchestration(|doc| doc.upsert_work_item(&item));
+        }
+        rpc.pause_item("card-shared-a", now).unwrap();
+        rpc.pause_item("card-shared-b", now + chrono::TimeDelta::milliseconds(1))
+            .unwrap();
+        assert!(core.doc_host.queue_held(shared_thread));
+        let queued = zeron_doc::QueuedMessage {
+            id: "held-msg-shared".into(),
+            text: "Wait until both cards resume".into(),
+            attachments: Vec::new(),
+            hold_for_turn_end: false,
+            issued_by: here.clone(),
+            issued_at: chrono::Utc::now().timestamp_millis(),
+            edited_at: None,
+            delivery_gate: None,
+            injected: None,
+            config: None,
+        };
+        core.doc_host
+            .open(shared_thread)
+            .unwrap()
+            .doc()
+            .push_queued(&queued)
+            .unwrap();
+
+        // Resuming A while B is still paused must keep the shared thread held and
+        // must NOT dispatch the queued prompt or enqueue a [Resumed] fallback.
+        rpc.resume_item("card-shared-a", true, chrono::Utc::now())
+            .await
+            .unwrap();
+        assert!(!core.orchestration.item("card-shared-a").unwrap().paused());
+        assert!(core.orchestration.item("card-shared-b").unwrap().paused());
+        assert!(
+            core.doc_host.queue_held(shared_thread),
+            "shared thread must stay held while card B is still paused"
+        );
+        let still_queued = core
+            .doc_host
+            .open(shared_thread)
+            .unwrap()
+            .doc()
+            .read_queue()
+            .unwrap();
+        assert_eq!(still_queued.len(), 1, "held prompt must remain queued while card B is paused");
+        let resumed_cmds = core
+            .doc_host
+            .open(shared_thread)
+            .unwrap()
+            .doc()
+            .read_commands()
+            .unwrap()
+            .into_iter()
+            .filter(|c| matches!(
+                &c.payload,
+                zeron_doc::SessionCommandPayload::Run { request, .. }
+                    if request.prompt.contains("[Resumed]")
+            ))
+            .count();
+        assert_eq!(resumed_cmds, 0, "must not send carry-on while another card holds the thread");
+
+        // ── 3. Concurrent explicit Resumes consume the pause only once ──
+        let single_thread = "single-resume-thread";
+        make_chat(single_thread);
+        let single_card = make_item("card-single-resume", "Single resume claim", single_thread, None);
+        core.workspace.write_orchestration(|doc| doc.upsert_work_item(&single_card));
+        rpc.pause_item("card-single-resume", now).unwrap();
+
+        let (r1, r2) = tokio::join!(
+            rpc.resume_item("card-single-resume", true, chrono::Utc::now()),
+            rpc.resume_item("card-single-resume", true, chrono::Utc::now()),
+        );
+        r1.unwrap();
+        r2.unwrap();
+        let carry_ons = core
+            .doc_host
+            .open(single_thread)
+            .unwrap()
+            .doc()
+            .read_commands()
+            .unwrap()
+            .into_iter()
+            .filter(|c| matches!(
+                &c.payload,
+                zeron_doc::SessionCommandPayload::Run { request, .. }
+                    if request.prompt.contains("[Resumed]")
+            ))
+            .count();
+        assert_eq!(
+            carry_ons, 1,
+            "overlapping explicit Resumes must send at most one [Resumed] continuation"
+        );
+
         drop(rpc);
         core.shutdown().await;
     }

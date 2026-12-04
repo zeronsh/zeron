@@ -1450,16 +1450,16 @@ impl DocHost {
     }
 
     /// Acquire sorted `queue_gate` mutexes for every locally hosted thread in
-    /// `threads`, run `f`, and ONLY if `f` returns `Ok((out, true))` hold every
-    /// locked queue (bumping `hold_gen`, setting `queue_paused`, and queueing a
-    /// pause-bound `Interrupt` tied to `(hold_gen, active_run_id)`) before
-    /// releasing the gates. If `f` returns `Ok((out, false))` (e.g. already
-    /// paused) or `Err(e)` (e.g. thread membership changed), none of the queues
-    /// are modified.
+    /// `threads`, run `f`, and ONLY if `f` returns `Ok((out, Some((item_id, paused_at))))`
+    /// hold every locked queue (bumping `hold_gen`, setting `queue_paused`, and
+    /// queueing a pause-bound `PauseInterrupt` tied to `(item_id, paused_at,
+    /// hold_gen, active_run_id)`) before releasing the gates. If `f` returns
+    /// `Ok((out, None))` (e.g. already paused) or `Err(e)` (e.g. thread
+    /// membership changed), none of the queues are modified.
     pub(crate) fn hold_queues_during_checked<R, E>(
         &self,
         threads: &[String],
-        f: impl FnOnce() -> Result<(R, bool), E>,
+        f: impl FnOnce() -> Result<(R, Option<(String, chrono::DateTime<chrono::Utc>)>), E>,
     ) -> Result<R, E> {
         let mut sorted: Vec<&str> = threads.iter().map(String::as_str).collect();
         sorted.sort_unstable();
@@ -1472,8 +1472,8 @@ impl DocHost {
         let mut interrupts_to_spawn: Vec<(String, SessionCommandEntry)> = Vec::new();
         let out = {
             let _guards: Vec<_> = handles.iter().map(|h| lock(&h.queue_gate)).collect();
-            let (out, should_hold) = f()?;
-            if should_hold {
+            let (out, pause_ref) = f()?;
+            if let Some((item_id, paused_at)) = pause_ref {
                 let sessions = self.sessions();
                 for handle in &handles {
                     let new_gen = handle.hold_gen.fetch_add(1, Ordering::AcqRel) + 1;
@@ -1493,7 +1493,10 @@ impl DocHost {
                     });
                     let entry = SessionCommandEntry {
                         id: cmd_id.clone(),
-                        payload: SessionCommandPayload::Interrupt {},
+                        payload: SessionCommandPayload::PauseInterrupt {
+                            item_id: item_id.clone(),
+                            paused_at,
+                        },
                         issued_by: self.inner.config.device_id.clone(),
                         issued_at: now,
                         based_on,
@@ -5599,6 +5602,7 @@ impl DocHost {
                     }
                     self.execute(&sessions, &handle, &entry).await
                 } {
+                    Ok((SessionCommandStatus::Superseded, _)) => Ok("superseded"),
                     Ok(_) => Ok("executed"),
                     Err(err) => Err(err),
                 },
@@ -6273,9 +6277,11 @@ impl DocHost {
                     skipped.insert(entry.id.clone());
                 }
                 CommandDisposition::Expired => {
+                    lock(&handle.hold_interrupts).remove(&entry.id);
                     self.resolve_command(handle, &entry.id, SessionCommandStatus::Expired, None);
                 }
                 CommandDisposition::Superseded => {
+                    lock(&handle.hold_interrupts).remove(&entry.id);
                     self.resolve_command(handle, &entry.id, SessionCommandStatus::Superseded, None);
                 }
                 CommandDisposition::Execute => {
@@ -6644,49 +6650,6 @@ impl DocHost {
                 .await
             }
             SessionCommandPayload::Interrupt {} => {
-                let pause_bound = lock(&handle.hold_interrupts).remove(&entry.id);
-                if let Some(bound) = pause_bound {
-                    // Pause-bound interrupt: serialize with queue release via
-                    // `drain_lock`, verify the Pause's exact `hold_gen` is still
-                    // active, and only stop the specific run active at Pause time
-                    // so a delayed Pause interrupt can never stop a resumed turn.
-                    let _drain = handle.drain_lock.lock().await;
-                    let still_same_pause = {
-                        let _gate = lock(&handle.queue_gate);
-                        handle.queue_paused.load(Ordering::Acquire)
-                            && handle.hold_gen.load(Ordering::Acquire) == bound.hold_gen
-                    };
-                    if !still_same_pause {
-                        return Ok((SessionCommandStatus::Applied, None));
-                    }
-                    *lock(&handle.stopped_by) = Some(entry.id.clone());
-                    if let Ok(commands) = handle.doc.read_commands()
-                        && let Some(at) = commands.iter().position(|c| c.id == entry.id)
-                    {
-                        let earlier = commands[..at]
-                            .iter()
-                            .filter(|c| c.status == SessionCommandStatus::Pending)
-                            .filter_map(|c| match &c.payload {
-                                SessionCommandPayload::Run { message_id, .. } => {
-                                    Some(message_id.clone())
-                                }
-                                SessionCommandPayload::Steer { message_id, .. } => {
-                                    Some(message_id.clone().unwrap_or_else(|| c.id.clone()))
-                                }
-                                _ => None,
-                            })
-                            .collect();
-                        sessions.cancel_sent_messages(&handle.chat_id, earlier);
-                    }
-                    let delegated = sessions.stop_delegated(&handle.chat_id);
-                    for child in &delegated {
-                        crate::delegation::interrupt(self, child);
-                    }
-                    if let Some(target_run_id) = bound.run_id {
-                        let _ = sessions.interrupt_run_id(&handle.chat_id, &target_run_id).await?;
-                    }
-                    return Ok((SessionCommandStatus::Applied, None));
-                }
                 self.await_earlier_prompts(sessions, handle, &entry.id)
                     .await;
                 *lock(&handle.stopped_by) = Some(entry.id.clone());
@@ -6791,6 +6754,83 @@ impl DocHost {
                     }
                     None => Ok((SessionCommandStatus::Rejected, Some("no progress here".into()))),
                 }
+            }
+            SessionCommandPayload::PauseInterrupt { item_id, paused_at } => {
+                let local_bound = lock(&handle.hold_interrupts).remove(&entry.id);
+                if !self.orchestration_on() {
+                    return Ok((
+                        SessionCommandStatus::Rejected,
+                        Some(crate::orchestration::switch::OFF.into()),
+                    ));
+                }
+                // Pause-bound interrupt (local or remote): serialize with queue
+                // release via `drain_lock`, verify under `queue_gate` that this
+                // exact pause `(item_id, paused_at)` is still live for this
+                // thread, hold the queue + bind to the intended active run
+                // atomically under `queue_gate`, and ignore superseded requests
+                // without holding the queue or stopping a newer resumed turn.
+                let _drain = handle.drain_lock.lock().await;
+                let live_pause_matches = || {
+                    self.workspace().is_some_and(|ws| {
+                        ws.read_orchestration_with(|doc| {
+                            doc.work_item(item_id).is_some_and(|item| {
+                                !item.removed
+                                    && item.threads.contains(&handle.chat_id)
+                                    && item.paused_at == Some(*paused_at)
+                            })
+                        })
+                    })
+                };
+                let target_run: Option<Option<String>> = {
+                    let _gate = lock(&handle.queue_gate);
+                    if let Some(bound) = local_bound {
+                        let still_same_pause = handle.queue_paused.load(Ordering::Acquire)
+                            && handle.hold_gen.load(Ordering::Acquire) == bound.hold_gen
+                            && live_pause_matches();
+                        still_same_pause.then_some(bound.run_id)
+                    } else if live_pause_matches() {
+                        handle.hold_gen.fetch_add(1, Ordering::AcqRel);
+                        if !handle.queue_paused.swap(true, Ordering::AcqRel) {
+                            handle.publish_queue();
+                        }
+                        Some(sessions.active_run_id(&handle.chat_id))
+                    } else {
+                        None
+                    }
+                };
+                let Some(target_run_id) = target_run else {
+                    return Ok((
+                        SessionCommandStatus::Superseded,
+                        Some("card pause is no longer current".into()),
+                    ));
+                };
+                *lock(&handle.stopped_by) = Some(entry.id.clone());
+                if let Ok(commands) = handle.doc.read_commands()
+                    && let Some(at) = commands.iter().position(|c| c.id == entry.id)
+                {
+                    let earlier = commands[..at]
+                        .iter()
+                        .filter(|c| c.status == SessionCommandStatus::Pending)
+                        .filter_map(|c| match &c.payload {
+                            SessionCommandPayload::Run { message_id, .. } => {
+                                Some(message_id.clone())
+                            }
+                            SessionCommandPayload::Steer { message_id, .. } => {
+                                Some(message_id.clone().unwrap_or_else(|| c.id.clone()))
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    sessions.cancel_sent_messages(&handle.chat_id, earlier);
+                }
+                let delegated = sessions.stop_delegated(&handle.chat_id);
+                for child in &delegated {
+                    crate::delegation::interrupt(self, child);
+                }
+                if let Some(run_id) = target_run_id {
+                    let _ = sessions.interrupt_run_id(&handle.chat_id, &run_id).await?;
+                }
+                Ok((SessionCommandStatus::Applied, None))
             }
         }
     }

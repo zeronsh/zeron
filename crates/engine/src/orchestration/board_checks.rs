@@ -18,7 +18,7 @@ use chrono::{DateTime, Duration as TimeDelta, Utc};
 use serde_json::{Value, json};
 use zeron_proto::orchestration::{
     Ask, AskKind, AskOrigin, AskState, CheckKind, CommKind, ItemAsk, LinkKind, Mover, PROGRESS_LIVE_SECS, WorkItem,
-    prompt_text::one_line,
+    WorkState, prompt_text::one_line,
 };
 use zeron_proto::{Chat, DoneStatus, Session, SessionStatus};
 use zeron_rpc::RpcError;
@@ -320,7 +320,7 @@ impl EngineRpc {
                         return Err(PauseRetry::Err(RpcError::Failed(format!("No board item {id}"))));
                     };
                     if item.paused() {
-                        return Ok((PauseAttempt::AlreadyPaused, false));
+                        return Ok((PauseAttempt::AlreadyPaused, None));
                     }
                     if doc.board_card(id).is_some_and(|c| c.closed.is_some()) {
                         return Err(PauseRetry::Err(RpcError::Failed(
@@ -343,7 +343,7 @@ impl EngineRpc {
                         row.work_at = row.work_at.filter(|sent| *sent < now);
                         paused_item = item.clone();
                     });
-                    Ok((PauseAttempt::Paused(paused_item), true))
+                    Ok((PauseAttempt::Paused(paused_item), Some((id.to_owned(), now))))
                 })
             });
             match result {
@@ -355,9 +355,17 @@ impl EngineRpc {
         };
         for t in &card.threads {
             // Locally hosted threads already had pause-bound interrupts queued
-            // atomically under `queue_gate`; forward Stop to remote threads.
+            // atomically under `queue_gate`; forward a pause-bound request to
+            // remote threads so the host validates this exact pause under its
+            // own queue gate and ignores delayed/superseded pauses.
             if !self.doc_host_ref().is_host(t)
-                && let Err(error) = self.doc_host_ref().queue_command(t, zeron_doc::SessionCommandPayload::Interrupt {})
+                && let Err(error) = self.doc_host_ref().queue_command(
+                    t,
+                    zeron_doc::SessionCommandPayload::PauseInterrupt {
+                        item_id: id.to_owned(),
+                        paused_at: now,
+                    },
+                )
             {
                 tracing::warn!(%error, thread = %t, "board: a paused card's thread wasn't stopped");
             }
@@ -380,14 +388,28 @@ impl EngineRpc {
     /// Running): open, then resumed as a paused card is, in one move said
     /// as both ("You reopened and started it").
     pub(crate) async fn reopen_start(&self, id: &str, now: DateTime<Utc>) -> Result<Value, RpcError> {
-        if !self.with_card(id, now, |row, item| {
-            row.closed = None;
-            // (Its thread's old word doesn't close it again.)
-            row.word = None;
-            row.stall = None;
-            item.approved_at = None;
-        }) {
-            return Err(RpcError::Failed(format!("No board item {id}")));
+        let known = self.known_change_requests();
+        let reopened = self.orchestration().workspace().write_orchestration(|doc| -> Result<bool, RpcError> {
+            let Some(item) = doc.work_item(id).filter(|c| !c.removed) else {
+                return Err(RpcError::Failed(format!("No board item {id}")));
+            };
+            let was_closed = doc.board_card(id).is_some_and(|c| c.closed.is_some())
+                || (doc.board_card(id).is_none()
+                    && matches!(item.state, WorkState::Done | WorkState::Dropped));
+            if !was_closed {
+                return Ok(false);
+            }
+            Self::with_card_in_doc(doc, &known, id, now, |row, item| {
+                row.closed = None;
+                // (Its thread's old word doesn't close it again.)
+                row.word = None;
+                row.stall = None;
+                item.approved_at = None;
+            });
+            Ok(true)
+        })?;
+        if !reopened {
+            return Ok(json!({ "id": id }));
         }
         self.orchestration().board().reopened(id);
         self.resume_card(id, true, true, now).await
@@ -402,20 +424,30 @@ impl EngineRpc {
         let mut locked_threads = initial.threads.clone();
         locked_threads.sort_unstable();
         locked_threads.dedup();
+        enum ResumeOutcome {
+            AlreadyUnpaused,
+            Resumed(WorkItem),
+        }
         enum ResumeRetry {
             ThreadsChanged(Vec<String>),
             Err(RpcError),
         }
         let known = self.known_change_requests();
-        // Clear `paused_at` and capture each locally hosted thread's `hold_gen`
-        // under their sorted `queue_gate` mutexes so a later `Pause` bumps
-        // `hold_gen` strictly past our captured values and supersedes this Resume.
+        // Claim the paused->unpaused transition (for explicit Resume) and
+        // capture each locally hosted thread's `hold_gen` under their sorted
+        // `queue_gate` mutexes so:
+        // 1. At most one overlapping explicit Resume consumes a card's pause.
+        // 2. Any later `Pause` bumps `hold_gen` strictly past our captured
+        //    values and supersedes this Resume.
         let (card, hold_gens) = loop {
             let result = self.doc_host_ref().capture_hold_gens_during(&locked_threads, || {
                 orch.workspace().write_orchestration(|doc| {
                     let Some(item) = doc.work_item(id).filter(|c| !c.removed) else {
                         return Err(ResumeRetry::Err(RpcError::Failed(format!("No board item {id}"))));
                     };
+                    if !reopened && !item.paused() {
+                        return Ok(ResumeOutcome::AlreadyUnpaused);
+                    }
                     let mut current_threads = item.threads.clone();
                     current_threads.sort_unstable();
                     current_threads.dedup();
@@ -428,11 +460,12 @@ impl EngineRpc {
                         row.held = false;
                         resumed_item = item.clone();
                     });
-                    Ok(resumed_item)
+                    Ok(ResumeOutcome::Resumed(resumed_item))
                 })
             });
             match result {
-                Ok(ok) => break ok,
+                Ok((ResumeOutcome::AlreadyUnpaused, _)) => return Ok(json!({ "id": id })),
+                Ok((ResumeOutcome::Resumed(card), hold_gens)) => break (card, hold_gens),
                 Err(ResumeRetry::ThreadsChanged(next_threads)) => locked_threads = next_threads,
                 Err(ResumeRetry::Err(err)) => return Err(err),
             }
@@ -447,18 +480,20 @@ impl EngineRpc {
         orch.comms().say(CommKind::Message, YOU, card.orchestrator_id.as_deref().unwrap_or(YOU), &format!("{said}: {}", one_line(&card.title, 80)));
         tracing::info!(card = %id, title = %card.title, carry_on, threads = ?card.threads, "board: the person resumed a paused card");
         // Its threads' held messages go now, bound to the hold_gen captured when
-        // this Resume cleared the pause so an earlier Resume can never release
-        // a later Pause's held queue.
+        // this Resume cleared the pause AND requiring that no other paused card
+        // still holds a shared thread.
         let mut released = std::collections::HashSet::new();
         let mut superseded = std::collections::HashSet::new();
         for t in &live {
             let expected_gen = hold_gens.get(t).copied();
             let orch_check = orch.clone();
             let card_id = id.to_owned();
+            let thread_check = t.clone();
             match self
                 .doc_host_ref()
                 .release_queue_for_hold_gen(t, expected_gen, move || {
                     orch_check.item(&card_id).is_some_and(|c| !c.removed && !c.paused())
+                        && !paused_thread(&orch_check, &thread_check)
                 })
                 .await
             {
@@ -485,7 +520,7 @@ impl EngineRpc {
             return started;
         }
         // Each thread carries on (its held messages, else told to), skipping
-        // any thread superseded by a later Pause.
+        // any thread superseded by a later Pause or still held by another paused card.
         for t in &live {
             if superseded.contains(t) {
                 continue;
@@ -505,7 +540,10 @@ impl EngineRpc {
                         .with_unheld_queue_for_hold_gen(
                             t,
                             expected_gen,
-                            || orch.item(id).is_some_and(|c| !c.removed && !c.paused()),
+                            || {
+                                orch.item(id).is_some_and(|c| !c.removed && !c.paused())
+                                    && !paused_thread(&orch, t)
+                            },
                             || {
                                 super::ops::deliver(
                                     self,
@@ -521,7 +559,9 @@ impl EngineRpc {
                     if let Some(res) = admitted {
                         res?;
                     }
-                } else if orch.item(id).is_some_and(|c| !c.removed && !c.paused()) {
+                } else if orch.item(id).is_some_and(|c| !c.removed && !c.paused())
+                    && !paused_thread(&orch, t)
+                {
                     super::ops::deliver(self, t, &text, None, super::ops::When::Next, Some(zeron_doc::Injected::resumed(&card.id)))?;
                 }
             }
@@ -539,7 +579,12 @@ pub(crate) fn paused_thread(orch: &Orchestration, chat: &str) -> bool {
 
 /// The paused card `chat` is a thread of, if any (its id).
 pub(crate) fn paused_card_of(orch: &Orchestration, chat: &str) -> Option<String> {
-    orch.state().items.into_iter().find(|i| !i.removed && i.paused() && i.threads.iter().any(|t| t == chat)).map(|i| i.id)
+    orch.workspace().read_orchestration_with(|doc| {
+        doc.work_items_where(|i| !i.removed && i.paused() && i.threads.iter().any(|t| t == chat))
+            .into_iter()
+            .next()
+            .map(|i| i.id)
+    })
 }
 
 /// What a paused card's held sends say why: the person paused it.

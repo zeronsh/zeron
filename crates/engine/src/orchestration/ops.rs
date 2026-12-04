@@ -193,6 +193,27 @@ impl EngineRpc {
                 workflow,
             } => {
                 orch.workspace().write_orchestration(|doc| {
+                    if let Who::Agent { chat, .. } = who {
+                        let live_role = super::Orchestration::role_in_doc(doc, chat);
+                        let own = matches!(
+                            live_role,
+                            ChatRole::Orchestrator { id: mine } | ChatRole::BrainDump { id: mine } if mine == id
+                        );
+                        let only_notes = name.is_none()
+                            && goal.is_none()
+                            && rules.is_none()
+                            && crew_rules.is_none()
+                            && crew.is_none()
+                            && wake.is_none()
+                            && paused.is_none()
+                            && archived.is_none()
+                            && workflow.is_none();
+                        if !(own && only_notes) {
+                            return Err(failed(
+                                "An orchestrator changes only its own notes: the person sets the rest",
+                            ));
+                        }
+                    }
                     let mut row = doc
                         .orchestrator(&id)
                         .ok_or_else(|| failed(format!("No orchestrator {id}")))?;
@@ -267,8 +288,7 @@ impl EngineRpc {
             }
             OrchestrateOp::ApproveItem { id } => self.accept_item(&id, now),
             OrchestrateOp::CloseItem { id, reason, dropped } => {
-                let by = if *who == Who::Person { Mover::You } else { Mover::Agent };
-                self.close_item(&id, by, reason, dropped, now)
+                self.close_item(who, &id, reason, dropped, now)
             }
             OrchestrateOp::ReopenItem { id } => self.reopen_item(&id, now),
             OrchestrateOp::HoldItem { id, held } => self.hold_item(&id, held, now),
@@ -317,10 +337,12 @@ impl EngineRpc {
             OrchestrateOp::UpsertItem { mut item, mut ask } => {
                 // Validate any embedded ask BEFORE modifying or creating the card
                 // so a rejected create never leaves an orphaned card behind.
-                if let Some(ask_ref) = ask.as_ref()
-                    && ask_ref.question.trim().is_empty()
-                {
-                    return Err(RpcError::BadParams("The ask needs a question".into()));
+                if let Some(ask_ref) = ask.as_ref() {
+                    if ask_ref.question.trim().is_empty() {
+                        return Err(RpcError::BadParams("The ask needs a question".into()));
+                    }
+                    super::ask_images::check_item_ask_image_count(ask_ref)
+                        .map_err(RpcError::BadParams)?;
                 }
                 // Validate and store any option images on embedded card asks
                 // through the exact same upload-only ask_images path before
@@ -463,8 +485,8 @@ impl EngineRpc {
                             self.board_card(&id).is_none() && matches!(c.state, WorkState::Done | WorkState::Dropped)
                         });
                     match to {
-                        WorkState::Done => return self.close_item(&id, Mover::You, None, false, now).map(reply),
-                        WorkState::Dropped => return self.close_item(&id, Mover::You, None, true, now).map(reply),
+                        WorkState::Done => return self.close_item(&Who::Person, &id, None, false, now).map(reply),
+                        WorkState::Dropped => return self.close_item(&Who::Person, &id, None, true, now).map(reply),
                         WorkState::Blocked if !paused && !created => return self.pause_item(&id, now).map(reply),
                         WorkState::Active => {
                             if closed {
@@ -501,11 +523,11 @@ impl EngineRpc {
             OrchestrateOp::ResumeItem { id, state } => match state {
                 Some(WorkState::Done) => {
                     self.resume_item(&id, false, now).await?;
-                    self.close_item(&id, Mover::You, None, false, now)
+                    self.close_item(&Who::Person, &id, None, false, now)
                 }
                 Some(WorkState::Dropped) => {
                     self.resume_item(&id, false, now).await?;
-                    self.close_item(&id, Mover::You, None, true, now)
+                    self.close_item(&Who::Person, &id, None, true, now)
                 }
                 Some(WorkState::Inbox) => {
                     self.resume_item(&id, false, now).await?;
@@ -518,7 +540,7 @@ impl EngineRpc {
             },
             OrchestrateOp::StartItem { id } => {
                 let by = if *who == Who::Person { Mover::You } else { Mover::Agent };
-                let started = self.start_item(&id, *who == Who::Person);
+                let started = self.start_item_for(who, &id);
                 self.derive_cards(std::slice::from_ref(&id), by, now);
                 started
             }
@@ -618,8 +640,10 @@ impl EngineRpc {
                     context: context.filter(|c| !c.trim().is_empty()),
                     deferred_until: None,
                 };
-                // Its pictures, kept in the uploads store (off the runtime:
-                // up to a few files of 15 MB).
+                super::ask_images::check_ask_image_count(&ask).map_err(RpcError::BadParams)?;
+                // Its pictures, kept in the uploads store (off the runtime,
+                // bounded by aggregate count and byte budgets across the ask
+                // and all its options).
                 if super::ask_images::any(&ask) {
                     let cwd = super::ask_images::cwd_of(self, chat);
                     let uploads = self.uploads_ref().clone();

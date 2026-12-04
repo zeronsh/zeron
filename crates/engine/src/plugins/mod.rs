@@ -638,10 +638,9 @@ impl Plugins {
         let switches = self.account_switches();
         let entries = lock(&self.inner.entries);
         let _switch_gate = lock(&self.inner.switch_gate);
-        for (id, tx) in watches {
-            let on = on_now(&entries, &switches, &id);
-            tx.send_if_modified(|was| std::mem::replace(was, on) != on);
-        }
+        // Update `state_watches` BEFORE `watches` so any caller waking on
+        // `watch()` immediately observes the matching `is_on()` / `disable_gen`
+        // state on `OrchestrationSwitch::state_rx`.
         for (id, tx) in state_watches {
             let on = on_now(&entries, &switches, &id);
             tx.send_if_modified(|state| {
@@ -654,6 +653,10 @@ impl Plugins {
                 state.0 = on;
                 true
             });
+        }
+        for (id, tx) in watches {
+            let on = on_now(&entries, &switches, &id);
+            tx.send_if_modified(|was| std::mem::replace(was, on) != on);
         }
     }
 

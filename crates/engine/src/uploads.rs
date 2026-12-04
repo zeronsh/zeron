@@ -1420,6 +1420,21 @@ impl Uploads {
     }
 
     pub fn store_ask_image(&self, source: &str, cwd: Option<&Path>) -> Result<String, EngineError> {
+        let mut budget = ASK_IMAGE_MAX_BYTES;
+        self.store_ask_image_bounded(source, cwd, &mut budget)
+    }
+
+    /// Like [`Self::store_ask_image`], bounding the file read by both
+    /// [`ASK_IMAGE_MAX_BYTES`] and the caller's remaining aggregate byte
+    /// budget (`remaining_bytes`). Every byte actually read from disk is
+    /// deducted from `remaining_bytes` immediately so an ask with multiple
+    /// distinct local files cannot exceed its aggregate I/O or storage budget.
+    pub fn store_ask_image_bounded(
+        &self,
+        source: &str,
+        cwd: Option<&Path>,
+        remaining_bytes: &mut u64,
+    ) -> Result<String, EngineError> {
         let refuse = |why: &str| EngineError::Other(format!("{source}: {why}"));
         let expanded: PathBuf = match source.strip_prefix("~/") {
             Some(rest) => std::env::var_os("HOME")
@@ -1436,6 +1451,10 @@ impl Uploads {
         if let Some(stored) = jail_without_links(&path, store) {
             return Ok(stored.to_string_lossy().to_string());
         }
+        let limit = (*remaining_bytes).min(ASK_IMAGE_MAX_BYTES);
+        if limit == 0 {
+            return Err(refuse("ask image byte budget exhausted"));
+        }
         let root = cwd.ok_or_else(|| refuse("outside the thread's folder"))?;
         let resolved = jail_without_links(&path, root).ok_or_else(|| refuse("outside the thread's folder"))?;
         let canonical_root = std::fs::canonicalize(root)?;
@@ -1445,15 +1464,17 @@ impl Uploads {
         if !meta.is_file() {
             return Err(refuse("not a file"));
         }
-        if meta.len() > ASK_IMAGE_MAX_BYTES {
+        if meta.len() > limit {
             return Err(refuse("too large"));
         }
         let mut bytes = Vec::with_capacity(meta.len() as usize);
         {
             use std::io::Read;
-            (&file).take(ASK_IMAGE_MAX_BYTES + 1).read_to_end(&mut bytes)?;
+            (&file).take(limit.saturating_add(1)).read_to_end(&mut bytes)?;
         }
-        if bytes.len() as u64 > ASK_IMAGE_MAX_BYTES {
+        let bytes_read = bytes.len() as u64;
+        *remaining_bytes = remaining_bytes.saturating_sub(bytes_read);
+        if bytes_read > limit {
             return Err(refuse("too large"));
         }
         if raster_signature(&bytes).is_none() {
