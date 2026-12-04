@@ -121,6 +121,7 @@ pub struct Described {
 #[derive(Default)]
 pub(crate) struct MemoryPool {
     used: AtomicUsize,
+    waiters: AtomicUsize,
     generation: AtomicU64,
     freed: tokio::sync::Notify,
 }
@@ -128,6 +129,16 @@ pub(crate) struct MemoryPool {
 pub(crate) struct MemoryPermit {
     pool: Arc<MemoryPool>,
     bytes: usize,
+}
+
+pub(crate) struct MemoryWaiter {
+    pool: Arc<MemoryPool>,
+}
+
+impl Drop for MemoryWaiter {
+    fn drop(&mut self) {
+        self.pool.waiters.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 impl MemoryPool {
@@ -143,12 +154,27 @@ impl MemoryPool {
         self.freed.notified()
     }
 
+    pub(crate) fn waiter(self: &Arc<Self>) -> MemoryWaiter {
+        self.waiters.fetch_add(1, Ordering::AcqRel);
+        MemoryWaiter { pool: self.clone() }
+    }
+
+    pub(crate) fn notify_if_waiting(&self) {
+        if self.waiters.load(Ordering::Acquire) > 0 {
+            self.generation.fetch_add(1, Ordering::Release);
+            self.freed.notify_waiters();
+        }
+    }
+
     pub(crate) fn try_acquire(self: &Arc<Self>, bytes: usize, limit: usize) -> Option<MemoryPermit> {
-        if limit == 0 || bytes == 0 {
+        if limit == 0 {
             return Some(MemoryPermit {
                 pool: self.clone(),
                 bytes: 0,
             });
+        }
+        if bytes == 0 {
+            return None;
         }
         let mut current = self.used.load(Ordering::Acquire);
         loop {
@@ -187,7 +213,6 @@ impl Drop for MemoryPermit {
     }
 }
 
-#[derive(Debug)]
 pub struct Status {
     in_flight: AtomicUsize,
     pending: AtomicUsize,
@@ -195,6 +220,7 @@ pub struct Status {
     stopped: AtomicBool,
     ended: AtomicBool,
     ended_notify: tokio::sync::Notify,
+    pool: Option<Arc<MemoryPool>>,
     #[cfg(test)]
     used_memory: AtomicUsize,
     #[cfg(test)]
@@ -203,8 +229,19 @@ pub struct Status {
     idle_gc_runs: AtomicUsize,
 }
 
+impl std::fmt::Debug for Status {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Status")
+            .field("in_flight", &self.in_flight)
+            .field("pending", &self.pending)
+            .field("stopped", &self.stopped)
+            .field("ended", &self.ended)
+            .finish()
+    }
+}
+
 impl Status {
-    fn new() -> Self {
+    fn new(pool: Option<Arc<MemoryPool>>) -> Self {
         Self {
             in_flight: AtomicUsize::new(0),
             pending: AtomicUsize::new(0),
@@ -212,6 +249,7 @@ impl Status {
             stopped: AtomicBool::new(false),
             ended: AtomicBool::new(false),
             ended_notify: tokio::sync::Notify::new(),
+            pool,
             #[cfg(test)]
             used_memory: AtomicUsize::new(0),
             #[cfg(test)]
@@ -250,6 +288,14 @@ impl Status {
         notified.await;
     }
 
+    fn on_work_done(&self) {
+        if !self.busy()
+            && let Some(pool) = &self.pool
+        {
+            pool.notify_if_waiting();
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn used_memory(&self) -> usize {
         self.used_memory.load(Ordering::Acquire)
@@ -277,7 +323,9 @@ impl InFlightGuard {
 
 impl Drop for InFlightGuard {
     fn drop(&mut self) {
-        self.0.in_flight.fetch_sub(1, Ordering::SeqCst);
+        if self.0.in_flight.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.0.on_work_done();
+        }
     }
 }
 
@@ -292,7 +340,9 @@ impl PendingOpGuard {
 
 impl Drop for PendingOpGuard {
     fn drop(&mut self) {
-        self.0.pending.fetch_sub(1, Ordering::SeqCst);
+        if self.0.pending.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.0.on_work_done();
+        }
     }
 }
 
@@ -350,7 +400,7 @@ enum ToVm {
 
 #[derive(Clone)]
 pub struct Vm {
-    tx: mpsc::Sender<ToVm>,
+    mailbox: Arc<Mutex<Option<mpsc::Sender<ToVm>>>>,
     status: Arc<Status>,
 }
 
@@ -375,20 +425,23 @@ impl Vm {
     ) -> (Vm, oneshot::Receiver<Result<Described, String>>) {
         let (tx, rx) = mpsc::channel();
         let (loaded_tx, loaded_rx) = oneshot::channel();
-        let status = Arc::new(Status::new());
+        let pool = permit.as_ref().map(|p| p.pool.clone());
+        let status = Arc::new(Status::new(pool));
+        let mailbox = Arc::new(Mutex::new(Some(tx.clone())));
         let vm = Vm {
-            tx: tx.clone(),
+            mailbox: mailbox.clone(),
             status: status.clone(),
         };
         let name = format!("plugin-service:{}", spec.plugin);
         let spawned = std::thread::Builder::new().name(name).spawn(move || {
             let plugin = spec.plugin.clone();
             let thread_status = status.clone();
+            let thread_mailbox = mailbox.clone();
             let allowed = start_gate.is_none_or(|gate| gate.recv() == Ok(true))
                 && !status.stopped.load(Ordering::Acquire);
             if allowed {
                 let outcome = std::panic::catch_unwind(AssertUnwindSafe(move || {
-                    run(spec, ops, rx, tx, thread_status, loaded_tx)
+                    run(spec, ops, rx, tx, thread_mailbox, thread_status, loaded_tx)
                 }));
                 if outcome.is_err() {
                     tracing::warn!(%plugin, "plugins: a service's VM crashed");
@@ -396,6 +449,8 @@ impl Vm {
             } else {
                 let _ = loaded_tx.send(Err("the service is stopping".into()));
             }
+            status.stopped.store(true, Ordering::SeqCst);
+            mailbox.lock().unwrap_or_else(|e| e.into_inner()).take();
             drop(permit);
             #[cfg(test)]
             status.used_memory.store(0, Ordering::Release);
@@ -403,6 +458,8 @@ impl Vm {
             status.ended_notify.notify_waiters();
         });
         if spawned.is_err() {
+            vm.status.stopped.store(true, Ordering::SeqCst);
+            vm.mailbox.lock().unwrap_or_else(|e| e.into_inner()).take();
             vm.status.ended.store(true, Ordering::SeqCst);
             vm.status.ended_notify.notify_waiters();
         }
@@ -415,9 +472,18 @@ impl Vm {
             let _ = reply.send(Err(Failure::Stopping));
             return rx;
         }
+        let mailbox = self.mailbox.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(tx) = mailbox.as_ref() else {
+            let _ = reply.send(Err(Failure::Stopping));
+            return rx;
+        };
+        if self.status.stopped.load(Ordering::Acquire) {
+            let _ = reply.send(Err(Failure::Stopping));
+            return rx;
+        }
         let guard = InFlightGuard::new(self.status.clone());
         self.status.touch();
-        if let Err(mpsc::SendError(ToVm::Call { reply, .. })) = self.tx.send(ToVm::Call {
+        if let Err(mpsc::SendError(ToVm::Call { reply, .. })) = tx.send(ToVm::Call {
             kind,
             name: name.to_owned(),
             args,
@@ -432,7 +498,10 @@ impl Vm {
 
     pub fn stop(&self) {
         self.status.stopped.store(true, Ordering::Release);
-        let _ = self.tx.send(ToVm::Stop);
+        let mailbox = self.mailbox.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(tx) = mailbox.as_ref() {
+            let _ = tx.send(ToVm::Stop);
+        }
     }
 
     pub fn status(&self) -> &Status {
@@ -520,6 +589,7 @@ fn run(
     ops: Arc<dyn Ops>,
     rx: mpsc::Receiver<ToVm>,
     tx: mpsc::Sender<ToVm>,
+    mailbox: Arc<Mutex<Option<mpsc::Sender<ToVm>>>>,
     status: Arc<Status>,
     loaded: oneshot::Sender<Result<Described, String>>,
 ) {
@@ -771,8 +841,12 @@ fn run(
             }
         }
     }
+    status.stopped.store(true, Ordering::SeqCst);
+    mailbox.lock().unwrap_or_else(|e| e.into_inner()).take();
+    state.watches.borrow_mut().clear();
     state.sleepers.borrow_mut().clear();
     state.replies.borrow_mut().clear();
+    drop(tx);
     while let Ok(msg) = rx.try_recv() {
         if let ToVm::Call { reply, .. } = msg {
             let _ = reply.send(Err(Failure::Stopping));

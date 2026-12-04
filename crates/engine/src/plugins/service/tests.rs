@@ -519,8 +519,14 @@ async fn aggregate_memory_budget_caps_concurrent_service_vms() {
         ..Config::default()
     });
     let v1 = r.plan("1.0.0", V1, &["service"]);
-    assert_eq!(r.ask(&v1, "version", json!({})).await.unwrap(), json!("v1"));
-    assert_eq!(r.services.inner.memory.used(), 64 << 20);
+    let services = r.services.clone();
+    let call_v1 = v1.clone();
+    let inflight = tokio::spawn(async move {
+        services
+            .call(&call_v1, Kind::Method, "slow", json!({}), json!({}), Duration::from_secs(5))
+            .await
+    });
+    until("v1 busy holding permit", || r.services.inner.memory.used() == (64 << 20)).await;
     let other_src = V2.replace("\"svc\"", "\"other\"");
     let mut other = r.plan("other-1.0.0", &other_src, &["service"]);
     other.plugin = "other".into();
@@ -528,8 +534,7 @@ async fn aggregate_memory_budget_caps_concurrent_service_vms() {
     let refused = r.ask(&other, "version", json!({})).await.unwrap_err();
     assert_eq!(refused.reason, reason::NOT_LOADED);
     assert!(refused.message.contains("memory budget"), "{refused:?}");
-    r.services.sync(vec![other.clone()]);
-    until("v1 released permit", || r.services.inner.memory.used() == 0).await;
+    assert_eq!(inflight.await.unwrap().unwrap(), json!("slow v1"));
     assert_eq!(r.ask(&other, "version", json!({})).await.unwrap(), json!("v2"));
 }
 
@@ -582,19 +587,25 @@ async fn deferred_timer_discovery_retries_when_memory_capacity_returns() {
     let mut other = r.plan("other-1.0.0", &other_src, &["service"]);
     other.plugin = "other".into();
     other.name = "Other".into();
-    assert_eq!(r.ask(&other, "version", json!({})).await.unwrap(), json!("v1"));
-    assert_eq!(r.services.inner.memory.used(), 64 << 20);
+    let services = r.services.clone();
+    let call_other = other.clone();
+    let inflight = tokio::spawn(async move {
+        services
+            .call(&call_other, Kind::Method, "slow", json!({}), json!({}), Duration::from_secs(5))
+            .await
+    });
+    until("other busy holding permit", || r.services.inner.memory.used() == (64 << 20)).await;
 
     let timer_plan = r.plan("1.0.0", TICKS, &["service"]);
     r.services.sync(vec![other.clone(), timer_plan.clone()]);
-    until("timer discovery deferred", || {
+    until("timer discovery deferred while other is busy", || {
         lock(&r.services.slot("svc").state).deferred_load.is_some()
     })
     .await;
     assert_eq!(r.starts(), 0);
 
-    r.services.sync(vec![timer_plan]);
-    until("timer service discovered after capacity returned", || r.starts() == 1).await;
+    assert_eq!(inflight.await.unwrap().unwrap(), json!("slow v1"));
+    until("timer service discovered after other became idle", || r.starts() == 1).await;
     assert_eq!(lock(&r.services.slot("svc").state).timers.len(), 1);
 }
 
@@ -745,4 +756,82 @@ async fn idle_stop_race_recovers_after_permit_release_at_full_budget() {
     };
     assert_eq!(r.ask(&plan, "version", json!({})).await.unwrap(), json!("v1"));
     assert!(old_vm.status().ended());
+}
+
+#[tokio::test]
+async fn idle_timer_services_are_reclaimed_when_budget_is_full() {
+    let r = rig(Config {
+        idle: Duration::from_secs(300),
+        limits: Limits {
+            memory: 64 << 20,
+            ..Limits::default()
+        },
+        max_total_memory: 128 << 20,
+        ..Config::default()
+    });
+    let make_timer = |id: &str| {
+        let src = TICKS.replace("\"svc\"", &format!("\"{id}\""));
+        let mut p = r.plan(&format!("{id}-1.0.0"), &src, &["service"]);
+        p.plugin = id.into();
+        p.name = id.into();
+        p
+    };
+    let t1 = make_timer("t1");
+    let t2 = make_timer("t2");
+    let t3 = make_timer("t3");
+    r.services.sync(vec![t1.clone(), t2.clone()]);
+    until("two timer services resident", || {
+        lock(&r.services.slot("t1").state).timers.len() == 1
+            && lock(&r.services.slot("t2").state).timers.len() == 1
+            && r.services.inner.memory.used() == (128 << 20)
+    })
+    .await;
+
+    r.services.sync(vec![t1.clone(), t2.clone(), t3.clone()]);
+    until("third timer service reclaimed idle reservation and discovered timers", || {
+        lock(&r.services.slot("t3").state).timers.len() == 1
+    })
+    .await;
+    assert_eq!(lock(&r.services.slot("t1").state).timers.len(), 1);
+    assert_eq!(lock(&r.services.slot("t2").state).timers.len(), 1);
+    assert_eq!(r.ask(&t3, "ticks", json!({})).await.unwrap(), json!(0));
+}
+
+#[tokio::test]
+async fn rapid_rollback_does_not_poison_failure_cache() {
+    let r = rig(Config::default());
+    let slow_a = r#"
+local zeron = require("./zeron")("svc")
+local t0 = os.clock()
+while os.clock() - t0 < 0.25 do end
+zeron.serve("version", function() return "a" end)
+"#;
+    let plan_a = r.plan("1.0.0", slow_a, &["service"]);
+    let plan_b = r.plan("2.0.0", V2, &["service"]);
+    r.services.sync(vec![plan_a.clone()]);
+    until("plan A loading", || {
+        lock(&r.services.slot("svc").state).starting.is_some()
+    })
+    .await;
+    r.services.sync(vec![plan_b]);
+    r.services.sync(vec![plan_a.clone()]);
+    assert_eq!(r.ask(&plan_a, "version", json!({})).await.unwrap(), json!("a"));
+    assert!(lock(&r.services.slot("svc").state).failed.is_none());
+}
+
+#[tokio::test]
+async fn finite_aggregate_budget_derives_per_vm_memory_limit() {
+    let r = rig(Config {
+        limits: Limits {
+            memory: 0,
+            ..Limits::default()
+        },
+        max_total_memory: 64 << 20,
+        ..Config::default()
+    });
+    assert_eq!(r.services.inner.config.limits.memory, 64 << 20);
+    assert!(r.services.inner.memory.try_acquire(0, 64 << 20).is_none());
+    let plan = r.plan("1.0.0", V1, &["service"]);
+    assert_eq!(r.ask(&plan, "version", json!({})).await.unwrap(), json!("v1"));
+    assert_eq!(r.services.inner.memory.used(), 64 << 20);
 }
