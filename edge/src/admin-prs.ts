@@ -52,6 +52,7 @@ import {
 import {
   computeCompareRebaseSignature,
   computePrRebaseSignature,
+  remapCarriedFindingsForRebase,
   verifyPatchIdenticalRebase,
   type CommitPatchFingerprint,
   type PrRebaseSignature
@@ -367,13 +368,16 @@ const lastReviewActivityMs = (row: Pick<ReviewRow, "steps_json" | "started_at" |
 
 const markOrphanedReviewFailedInD1 = async (
   db: D1Database,
-  row: Pick<ReviewRow, "id" | "stage" | "steps_json">,
+  row: Pick<ReviewRow, "id" | "stage" | "steps_json" | "started_at" | "created_at">,
   message: string,
   nowMs: number
-): Promise<void> => {
+): Promise<boolean> => {
   const steps = safeJson<ReviewStepEntry[]>(row.steps_json, []);
   steps.push({ ts: nowMs, stage: "failed", message });
-  await db
+  const observedStartedAt = row.started_at ?? row.created_at;
+  // Compare-and-swap on the exact observed stage and start timestamp so a delayed status check
+  // on an expired carry claim can NEVER fail a freshly reclaimed running claim.
+  const res = await db
     .prepare(
       `UPDATE admin_pr_reviews
        SET status = 'failed',
@@ -385,11 +389,15 @@ const markOrphanedReviewFailedInD1 = async (
            error_message = ?,
            completed_at = ?,
            steps_json = ?
-       WHERE id = ? AND status IN ('queued', 'running')`
+       WHERE id = ?
+         AND status IN ('queued', 'running')
+         AND stage = ?
+         AND COALESCE(started_at, created_at) = ?`
     )
-    .bind(message, nowMs, JSON.stringify(steps.slice(-80)), row.id)
+    .bind(message, nowMs, JSON.stringify(steps.slice(-80)), row.id, row.stage, observedStartedAt)
     .run()
-    .catch(() => undefined);
+    .catch(() => null);
+  return (res?.meta?.changes ?? 0) === 1;
 };
 
 const CARRY_CLAIM_STALE_MS = 60_000;
@@ -431,13 +439,13 @@ const reconcileActiveReviews = async (
       // Inline rebase-carry claim rows run without a PrReviewer DO; reconcile by staleness only.
       if (row.id.startsWith("rev_carry_")) {
         if (idleMs >= CARRY_CLAIM_STALE_MS) {
-          await markOrphanedReviewFailedInD1(
+          const updated = await markOrphanedReviewFailedInD1(
             env.ERRORS_DB!,
             row,
             "Rebase carry claim timed out before finishing. Trigger carry again to retry safely.",
             nowMs
           );
-          changed = true;
+          if (updated) changed = true;
         }
         return;
       }
@@ -1504,6 +1512,34 @@ export const tryCarryReviewAcrossRebaseService = async (
   const priorDropped = safeJson<DroppedFinding[]>(prior.dropped_findings_json, []);
   const priorSpecialists = safeJson<SpecialistKind[]>(prior.specialists_json, []);
 
+  // Remap finding line coordinates from the source diff hunks to the rebased diff hunks so
+  // carried findings never carry stale line numbers after base-branch insertions shift hunks.
+  let carriedFindings: readonly ReviewFinding[] = priorFindings;
+  if (priorFindings.length > 0) {
+    if (!prior.base_sha || !currentBaseSha) {
+      return {
+        carried: false,
+        reason: "Cannot remap finding line numbers across rebase without recorded base commit SHAs."
+      };
+    }
+    const [priorDiff, currentDiff] = await Promise.all([
+      comparePullRequestFilesChecked(bot.token, options.repo, prior.base_sha, prior.head_sha),
+      comparePullRequestFilesChecked(bot.token, options.repo, currentBaseSha, currentHeadSha, currentChangedFiles)
+    ]);
+    if (!priorDiff.ok || !currentDiff.ok) {
+      return {
+        carried: false,
+        reason: `Unable to fetch commit-pinned diffs to remap carried finding line numbers (${!priorDiff.ok ? priorDiff.error : !currentDiff.ok ? currentDiff.error : ""}).`
+      };
+    }
+    const remapped = remapCarriedFindingsForRebase(priorFindings, priorDiff.files, currentDiff.files);
+    if (!remapped.ok) {
+      return { carried: false, reason: remapped.reason };
+    }
+    carriedFindings = remapped.findings;
+  }
+  const carriedFindingsJson = JSON.stringify(carriedFindings);
+
   // Deterministic review ID keyed by (repo, prNumber, currentHeadSha, currentBaseSha, prior.id)
   // acts as a durable primary-key claim in admin_pr_reviews BEFORE any GitHub submission so
   // overlapping carry requests never create duplicate rows or duplicate GitHub reviews.
@@ -1596,7 +1632,7 @@ export const tryCarryReviewAcrossRebaseService = async (
       prior.score,
       prior.grade,
       prior.penalty,
-      prior.findings_json,
+      carriedFindingsJson,
       prior.dropped_findings_json,
       prior.resolved_json,
       JSON.stringify(steps),
@@ -1747,14 +1783,14 @@ export const tryCarryReviewAcrossRebaseService = async (
           mode: priorMode,
           coverage: carriedCoverage,
           summary: prior.summary ?? "Carried forward from previous review after verifying identical commit patches.",
-          findings: priorFindings,
+          findings: carriedFindings,
           droppedCount: priorDropped.length,
           boatVmUsed: false,
           usage: null,
           model: prior.model,
           adminUrl: `${adminOrigin}/prs/${options.repo}/${options.prNumber}`
         })}\n${reviewMarker}`;
-        const hasVerifiedP0 = priorFindings.some((f) => f.severity === "P0" && f.verified);
+        const hasVerifiedP0 = carriedFindings.some((f) => f.severity === "P0" && f.verified);
 
         try {
           await verifyCarryRevision();
@@ -1818,9 +1854,10 @@ export const tryCarryReviewAcrossRebaseService = async (
               stage: "posting",
               message: `Posted carried review to GitHub on ${currentHeadSha.slice(0, 8)} as ${postedBy}`
             });
-            // Cache the posted review AND advance the parent PR's monotonic synced_at in ONE atomic
-            // D1 batch so an in-flight older comment sync can never prune this review. Also inspect
-            // the pre-bump synced_at atomically so our own bump preserves our carry generation fence.
+            // Cache the posted review (preserving newer GitHub edits on conflict), idempotently
+            // record confirmed GitHub posting metadata on the deterministic carry row even if
+            // claim ownership changed, and advance the parent PR's monotonic synced_at in ONE
+            // atomic D1 batch.
             const cacheBatch = await env.ERRORS_DB.batch([
               env.ERRORS_DB.prepare(
                 `SELECT synced_at FROM admin_pull_requests WHERE repo = ? AND pr_number = ?`
@@ -1829,7 +1866,7 @@ export const tryCarryReviewAcrossRebaseService = async (
                 `INSERT INTO admin_pr_comments
                    (id, repo, pr_number, github_comment_id, kind, author_login, author_avatar, body, review_state, html_url, posted_via_admin, created_at, updated_at)
                  VALUES (?, ?, ?, ?, 'review', ?, ?, ?, ?, ?, 1, ?, ?)
-                 ON CONFLICT(id) DO UPDATE SET body = excluded.body, updated_at = excluded.updated_at`
+                 ON CONFLICT(id) DO UPDATE SET posted_via_admin = 1`
               ).bind(
                 `gh_review_${posted.id}`,
                 options.repo,
@@ -1848,7 +1885,14 @@ export const tryCarryReviewAcrossRebaseService = async (
                  SET synced_at = MAX(synced_at + 1, ?)
                  WHERE repo = ? AND pr_number = ?
                  RETURNING synced_at`
-              ).bind(nowMs, options.repo, options.prNumber)
+              ).bind(nowMs, options.repo, options.prNumber),
+              env.ERRORS_DB.prepare(
+                `UPDATE admin_pr_reviews
+                 SET posted_to_github_at = COALESCE(posted_to_github_at, ?1),
+                     posted_review_id = COALESCE(posted_review_id, ?2),
+                     posted_by = COALESCE(posted_by, ?3)
+                 WHERE id = ?4 AND head_sha = ?5 AND base_sha = ?6 AND posted_review_id IS NULL`
+              ).bind(nowMs, String(posted.id), postedBy, reviewId, currentHeadSha, currentBaseSha)
             ]).catch(() => null);
             if (cacheBatch && expectedPreCarrySyncedAt !== null) {
               const beforeRow = (cacheBatch[0]?.results as { synced_at?: number }[] | undefined)?.[0];
@@ -1890,7 +1934,7 @@ export const tryCarryReviewAcrossRebaseService = async (
       message: `Carried ${prior.grade ?? "—"} (${prior.score ?? 0}/5) across rebase without re-running LLM ($0.00)`
     });
 
-    const counts = gradeFindings(priorFindings).counts;
+    const counts = gradeFindings(carriedFindings).counts;
     // Finalize the claimed carry review (strictly fenced by our ownerToken), insert the PR row
     // ONLY if absent, conditionally promote the PR summary ONLY if our review finalized to completed
     // and the PR row still matches the verified target (or advances from verified source), and update
@@ -2191,7 +2235,7 @@ export const triggerPrReviewService = async (
     const errMsg = `Failed to start PrReviewer DO: ${err instanceof Error ? err.message : String(err)}`;
     await markOrphanedReviewFailedInD1(
       env.ERRORS_DB,
-      { id: reviewId, stage: "queued", steps_json: initialSteps },
+      { id: reviewId, stage: "queued", steps_json: initialSteps, started_at: null, created_at: nowMs },
       errMsg,
       Date.now()
     );
@@ -2201,7 +2245,7 @@ export const triggerPrReviewService = async (
     const errMsg = `Failed to start PrReviewer DO (HTTP ${startRes.status})`;
     await markOrphanedReviewFailedInD1(
       env.ERRORS_DB,
-      { id: reviewId, stage: "queued", steps_json: initialSteps },
+      { id: reviewId, stage: "queued", steps_json: initialSteps, started_at: null, created_at: nowMs },
       errMsg,
       Date.now()
     );
@@ -2449,7 +2493,7 @@ export const postPrCommentService = async (
       `INSERT INTO admin_pr_comments
          (id, repo, pr_number, github_comment_id, kind, author_login, author_avatar, body, path, line, html_url, posted_via_admin, created_at, updated_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
-       ON CONFLICT(id) DO UPDATE SET body = excluded.body, updated_at = excluded.updated_at`
+       ON CONFLICT(id) DO UPDATE SET posted_via_admin = 1`
     ).bind(
       id,
       options.repo,
@@ -2640,7 +2684,7 @@ export const submitPrReviewService = async (
       `INSERT INTO admin_pr_comments
          (id, repo, pr_number, github_comment_id, kind, author_login, author_avatar, body, review_state, html_url, posted_via_admin, created_at, updated_at)
        VALUES (?, ?, ?, ?, 'review', ?, ?, ?, ?, ?, 1, ?, ?)
-       ON CONFLICT(id) DO UPDATE SET body = excluded.body, updated_at = excluded.updated_at`
+       ON CONFLICT(id) DO UPDATE SET posted_via_admin = 1`
     ).bind(
       id,
       options.repo,

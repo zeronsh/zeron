@@ -258,10 +258,24 @@ describe("admin.zeron.sh MCP server + WorkOS OAuth 2.1", () => {
     expect(deniedLoc.searchParams.get("state")).toBe(clientState);
     expect(deniedLoc.searchParams.get("error_description") ?? "").not.toContain("outsider@example.com");
 
-    // 3. Authorized WorkOS admin receives an interactive consent screen (NO auto-issued code, NO browser session cookie).
-    const okCb = await callAdmin(
+    // Replaying the already-consumed MCP login state cookie MUST fail with 400.
+    const replayedCb = await callAdmin(
       `https://admin.zeron.sh/auth/callback?code=code:user_mcp_admin&state=${workosState}`,
       { headers: { cookie: stateCookie! } },
+      prodEnv
+    );
+    expect(replayedCb.status).toBe(400);
+
+    // 3. Authorized WorkOS admin receives an interactive consent screen (NO auto-issued code, NO browser session cookie).
+    const authResOk = await callAdmin(authUrl.toString(), undefined, prodEnv);
+    expect(authResOk.status).toBe(302);
+    const workosStateOk = new URL(authResOk.headers.get("location")!).searchParams.get("state")!;
+    const stateCookieOk = extractCookie(authResOk, "__Host-zeron_admin_state");
+    expect(stateCookieOk).toBeTruthy();
+
+    const okCb = await callAdmin(
+      `https://admin.zeron.sh/auth/callback?code=code:user_mcp_admin&state=${workosStateOk}`,
+      { headers: { cookie: stateCookieOk! } },
       prodEnv
     );
     expect(okCb.status).toBe(200);
@@ -1354,5 +1368,51 @@ describe("admin.zeron.sh MCP server + WorkOS OAuth 2.1", () => {
     } finally {
       globalThis.fetch = origFetch;
     }
+
+    // [f_6] Outside dev mode, verifyAdminAllowedLive MUST fail closed with 503 when WORKOS_API_KEY
+    // is missing even if ADMIN_SESSION_SECRET still verifies an unexpired session cookie!
+    const { verifyAdminAllowedLive } = await import("../../src/admin-auth");
+    const noWorkOsKeyEnv: Env = {
+      ...prodEnv,
+      WORKOS_API_KEY: undefined
+    };
+    const missingKeyAccess = await verifyAdminAllowedLive(noWorkOsKeyEnv, {
+      userId: "user_revoked_org",
+      email: "ada@zeron.sh",
+      orgIds: ["org_zeron_staff"]
+    });
+    expect(missingKeyAccess.allowed).toBe(false);
+    if (!missingKeyAccess.allowed) {
+      expect(missingKeyAccess.status).toBe(503);
+      expect(missingKeyAccess.reason).toBe("upstream_unavailable");
+    }
+
+    // [f_3] A client with a 2,048-char HTTPS redirect_uri MUST keep its WorkOS pre-login state cookie
+    // compact (< 1 KiB, well under browser 4 KiB limits) by storing pending MCP state server-side in D1!
+    const longRedirectUri = `https://long-client.example/cb?p=${"a".repeat(2048 - "https://long-client.example/cb?p=".length)}`;
+    expect(longRedirectUri.length).toBe(2048);
+    const longRegRes = await callAdmin(
+      "https://admin.zeron.sh/oauth/register",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          client_name: "Long Redirect Client",
+          redirect_uris: [longRedirectUri]
+        })
+      },
+      prodEnv
+    );
+    expect(longRegRes.status).toBe(201);
+    const { client_id: longClientId } = (await longRegRes.json()) as { client_id: string };
+    const longAuthRes = await callAdmin(
+      `https://admin.zeron.sh/oauth/authorize?client_id=${encodeURIComponent(longClientId)}&redirect_uri=${encodeURIComponent(longRedirectUri)}&response_type=code&code_challenge=${validChallenge}&code_challenge_method=S256&state=st_long`,
+      { method: "GET" },
+      prodEnv
+    );
+    expect(longAuthRes.status).toBe(302);
+    const stateSetCookie = longAuthRes.headers.get("set-cookie") ?? "";
+    expect(stateSetCookie.length).toBeGreaterThan(20);
+    expect(stateSetCookie.length).toBeLessThan(1024);
   });
 });

@@ -1099,5 +1099,34 @@ describe("Zeron Pages (MCP + Admin API + isolated pages.zeron.sh)", () => {
       .bind(pageId)
       .first<{ detail_json: string }>();
     expect(JSON.parse(rollbackAudit?.detail_json ?? "{}")).toEqual({ fromVersion: 2, toVersion: 1 });
+
+    // [f_7] Rollback MUST verify the historical HTML object exists in R2 BEFORE switching current_version,
+    // even when admin_page_version_assets already has rows for that version!
+    const v2Row = await origAuditVisDb
+      .prepare("SELECT content_hash FROM admin_page_versions WHERE page_id = ? AND version = 2")
+      .bind(pageId)
+      .first<{ content_hash: string }>();
+    expect(v2Row?.content_hash).toBeTruthy();
+    await origAuditVisDb
+      .prepare("INSERT OR IGNORE INTO admin_page_version_assets (page_id, version, asset_id, created_at) VALUES (?, 2, 'as_dummy_existing', ?)")
+      .bind(pageId, Date.now())
+      .run();
+    await customEnv.BLOBS!.delete(`admin-pages/blobs/${v2Row!.content_hash}.html`);
+    const missingBlobRollback = await callAdmin(
+      `https://admin.zeron.sh/api/pages/${pageId}/rollback`,
+      {
+        method: "POST",
+        headers: { authorization: "Bearer test-admin-token-secret", "content-type": "application/json" },
+        body: JSON.stringify({ version: 2, expectedVisibility: "public", expectedCurrentVersion: 1 })
+      },
+      customEnv
+    );
+    expect(missingBlobRollback.status).toBe(404);
+    expect(((await missingBlobRollback.json()) as { error: string }).error).toBe("content_missing");
+    const pageStillAtV1 = await origAuditVisDb
+      .prepare("SELECT current_version FROM admin_pages WHERE id = ?")
+      .bind(pageId)
+      .first<{ current_version: number }>();
+    expect(pageStillAtV1?.current_version).toBe(1);
   });
 });

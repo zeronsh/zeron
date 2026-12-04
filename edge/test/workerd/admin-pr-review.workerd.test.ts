@@ -6361,6 +6361,312 @@ describe("PR Review Dashboard, Settings, ChatGPT & GitHub Connections, PrReviewe
       .first<{ boat_vm_status: string }>();
     expect(dbTerminalAfter?.boat_vm_status).toBe("cleaned");
   });
+
+  it("hardening v8: remaps carried finding line numbers across shifted hunks, declines unmappable shifted findings, fences orphan carry cleanup to observed claim, preserves newer GitHub review edits on POST cache conflict, and persists confirmed carry post metadata even after ownership takeover", async () => {
+    const customEnv = makeEnv();
+    const actor = { via: "token" as const, userId: "u1", email: "alice@zeron.sh", name: "Alice" };
+    const now = Date.now();
+    const {
+      syncPullRequestsService,
+      tryCarryReviewAcrossRebaseService,
+      submitPrReviewService,
+      getPrReviewService
+    } = await import("../../src/admin-prs");
+    const { saveAdminSettings } = await import("../../src/admin-settings");
+    const { sha256Base64Url } = await import("../../src/admin-crypto");
+
+    await saveAdminSettings(customEnv, { syncedRepos: ["zeronsh/zeron"], reviewDepth: "full", autoPostReviews: false }, actor, now);
+
+    // [f_1] Rebase carry MUST remap finding line coordinates across shifted hunks (PR #74 shifts hunk from line 10 -> 142,
+    // so a finding at line 13 on original MUST become line 145 on rebased_identical!).
+    await fetch("https://api.github.com/__reset", { method: "POST" });
+    await fetch("https://api.github.com/__set_pr74_mode", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ mode: "original" })
+    });
+    await syncPullRequestsService(customEnv, { repos: ["zeronsh/zeron"], prNumber: 74 }, now);
+    await env.ERRORS_DB.prepare("DELETE FROM admin_pr_reviews WHERE repo = 'zeronsh/zeron' AND pr_number = 74").run();
+    const shiftedFinding = {
+      id: "f_shift_1",
+      path: "src/dom/text_content.odin",
+      line: 13,
+      severity: "P2",
+      category: "correctness",
+      title: "Check text node rewrite boundary",
+      impact: "Edge case",
+      scenario: "Empty node",
+      fix: "Guard empty string",
+      evidence: "src/dom/text_content.odin:13",
+      verified: true
+    };
+    await env.ERRORS_DB.prepare(
+      `INSERT INTO admin_pr_reviews
+         (id, repo, pr_number, head_sha, base_sha, status, stage, mode, model, provider,
+          score, grade, penalty, summary, findings_json, dropped_findings_json, resolved_json, steps_json,
+          coverage_json, use_boat_vm, triggered_by_user_id, triggered_by_email, created_at, started_at, completed_at)
+       VALUES ('rev_pr74_v8_shift', 'zeronsh/zeron', 74, '385cc92c11111111111111111111111111111111', 'base740000000000000000000000000000000000',
+               'completed', 'completed', 'full', 'gpt-6.2-sol', 'openai_api',
+               4, 'A-', 0.4, 'Minor issue.', ?, '[]', '[]', '[]',
+               '{"requestedMode":"full","effectiveMode":"full","autoEscalated":false,"escalationReasons":[],"triggeredSpecialists":[],"specialistsRun":[],"skippedSpecialists":[],"verifierRan":true}',
+               0, 'u1', 'alice@zeron.sh', ?, ?, ?)`
+    )
+      .bind(JSON.stringify([shiftedFinding]), now - 5000, now - 5000, now - 4000)
+      .run();
+
+    await fetch("https://api.github.com/__set_pr74_mode", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ mode: "rebased_identical" })
+    });
+    const remappedCarry = await tryCarryReviewAcrossRebaseService(
+      customEnv,
+      actor,
+      "https://admin.zeron.sh",
+      { repo: "zeronsh/zeron", prNumber: 74, autoPostReviews: false },
+      now + 10
+    );
+    expect(remappedCarry.carried).toBe(true);
+    if (remappedCarry.carried) {
+      expect(remappedCarry.review.findings).toHaveLength(1);
+      expect(remappedCarry.review.findings[0]!.line).toBe(145);
+    }
+
+    // [f_1b] An off-diff finding (line 500 outside shifted hunks) MUST decline carry rather than carry stale line 500!
+    await env.ERRORS_DB.prepare("DELETE FROM admin_pr_reviews WHERE repo = 'zeronsh/zeron' AND pr_number = 74").run();
+    await env.ERRORS_DB.prepare(
+      `INSERT INTO admin_pr_reviews
+         (id, repo, pr_number, head_sha, base_sha, status, stage, mode, model, provider,
+          score, grade, penalty, summary, findings_json, dropped_findings_json, resolved_json, steps_json,
+          coverage_json, use_boat_vm, triggered_by_user_id, triggered_by_email, created_at, started_at, completed_at)
+       VALUES ('rev_pr74_v8_unmappable', 'zeronsh/zeron', 74, '385cc92c11111111111111111111111111111111', 'base740000000000000000000000000000000000',
+               'completed', 'completed', 'full', 'gpt-6.2-sol', 'openai_api',
+               4, 'A-', 0.4, 'Off-diff issue.', ?, '[]', '[]', '[]',
+               '{"requestedMode":"full","effectiveMode":"full","autoEscalated":false,"escalationReasons":[],"triggeredSpecialists":[],"specialistsRun":[],"skippedSpecialists":[],"verifierRan":true}',
+               0, 'u1', 'alice@zeron.sh', ?, ?, ?)`
+    )
+      .bind(JSON.stringify([{ ...shiftedFinding, line: 500 }]), now - 5000, now - 5000, now - 4000)
+      .run();
+    const declinedCarry = await tryCarryReviewAcrossRebaseService(
+      customEnv,
+      actor,
+      "https://admin.zeron.sh",
+      { repo: "zeronsh/zeron", prNumber: 74, autoPostReviews: false },
+      now + 20
+    );
+    expect(declinedCarry.carried).toBe(false);
+
+    // [f_2] Delayed orphan cleanup on an expired carry claim MUST compare-and-swap on observed stage & started_at
+    // so it NEVER fails a freshly reclaimed running carry with a new owner token!
+    const origDb = customEnv.ERRORS_DB!;
+    const orphanCarryId = "rev_carry_orphan_cas_v8";
+    await origDb
+      .prepare(
+        `INSERT INTO admin_pr_reviews
+           (id, repo, pr_number, head_sha, base_sha, status, stage, mode, model, provider,
+            use_boat_vm, triggered_by_user_id, triggered_by_email, created_at, started_at)
+         VALUES (?, 'zeronsh/zeron', 74, 'a029e9fd22222222222222222222222222222222', 'base749999999999999999999999999999999999',
+                 'running', 'carry_claim:oldExpiredOwner', 'full', 'gpt-6.2-sol', 'openai_api',
+                 0, 'u1', 'alice@zeron.sh', ?, ?)`
+      )
+      .bind(orphanCarryId, now - 120_000, now - 120_000)
+      .run();
+    let injectedFreshTakeover = false;
+    const orphanRaceDb = new Proxy(origDb, {
+      get(target, prop, receiver) {
+        if (prop === "prepare") {
+          return (sql: string) => {
+            const stmt = target.prepare(sql);
+            if (sql.includes("UPDATE admin_pr_reviews") && sql.includes("COALESCE(started_at, created_at) = ?")) {
+              return new Proxy(stmt, {
+                get(sTarget, sProp, sReceiver) {
+                  if (sProp === "bind") {
+                    return (...args: unknown[]) => {
+                      const bound = sTarget.bind(...args);
+                      return new Proxy(bound, {
+                        get(bTarget, bProp, bReceiver) {
+                          if (bProp === "run") {
+                            return async () => {
+                              if (!injectedFreshTakeover) {
+                                injectedFreshTakeover = true;
+                                // Fresh retry reclaims the deterministic ID right before the stale orphan UPDATE runs!
+                                await origDb
+                                  .prepare(
+                                    "UPDATE admin_pr_reviews SET stage = 'carry_claim:freshNewOwner', started_at = ? WHERE id = ?"
+                                  )
+                                  .bind(now, orphanCarryId)
+                                  .run();
+                              }
+                              return bTarget.run();
+                            };
+                          }
+                          return Reflect.get(bTarget, bProp, bReceiver);
+                        }
+                      });
+                    };
+                  }
+                  return Reflect.get(sTarget, sProp, sReceiver);
+                }
+              });
+            }
+            return stmt;
+          };
+        }
+        return Reflect.get(target, prop, receiver);
+      }
+    });
+    const statusAfterRace = await getPrReviewService({ ...customEnv, ERRORS_DB: orphanRaceDb }, orphanCarryId, now);
+    expect(injectedFreshTakeover).toBe(true);
+    expect(statusAfterRace?.status).toBe("running");
+    const orphanDbRow = await origDb
+      .prepare("SELECT status, stage FROM admin_pr_reviews WHERE id = ?")
+      .bind(orphanCarryId)
+      .first<{ status: string; stage: string }>();
+    expect(orphanDbRow?.status).toBe("running");
+    expect(orphanDbRow?.stage).toBe("carry_claim:freshNewOwner");
+
+    // [f_4] submitPrReviewService caching a POST response MUST preserve newer GitHub-synced edits on ON CONFLICT(id)!
+    await fetch("https://api.github.com/__reset", { method: "POST" });
+    await syncPullRequestsService(customEnv, { repos: ["zeronsh/zeron"], prNumber: 42 }, now + 30);
+    // Simulate a concurrent GitHub sync caching a newer edit for the exact review ID right before
+    // submitPrReviewService writes its POST cache row.
+    let capturedCommentId = "";
+    let injectedSyncConflict = false;
+    const conflictCacheDb = new Proxy(origDb, {
+      get(target, prop, receiver) {
+        if (prop === "prepare") {
+          return (sql: string) => {
+            const stmt = target.prepare(sql);
+            if (sql.includes("INSERT INTO admin_pr_comments")) {
+              return new Proxy(stmt, {
+                get(sTarget, sProp, sReceiver) {
+                  if (sProp === "bind") {
+                    return (...args: unknown[]) => {
+                      if (typeof args[0] === "string") capturedCommentId = args[0];
+                      return sTarget.bind(...args);
+                    };
+                  }
+                  return Reflect.get(sTarget, sProp, sReceiver);
+                }
+              });
+            }
+            return stmt;
+          };
+        }
+        if (prop === "batch") {
+          return async (stmts: D1PreparedStatement[]) => {
+            if (!injectedSyncConflict && capturedCommentId.startsWith("gh_review_")) {
+              injectedSyncConflict = true;
+              const ghNumId = Number(capturedCommentId.slice("gh_review_".length));
+              await origDb
+                .prepare(
+                  `INSERT OR REPLACE INTO admin_pr_comments
+                     (id, repo, pr_number, github_comment_id, kind, author_login, author_avatar, body, review_state, html_url, posted_via_admin, created_at, updated_at)
+                   VALUES (?, 'zeronsh/zeron', 42, ?, 'review', 'zeronsh[bot]', NULL, 'Edited on GitHub after POST', 'COMMENTED', ?, 0, ?, ?)`
+                )
+                .bind(
+                  capturedCommentId,
+                  ghNumId,
+                  `https://github.com/zeronsh/zeron/pull/42#pullrequestreview-${ghNumId}`,
+                  now + 35,
+                  now + 39
+                )
+                .run();
+            }
+            return target.batch(stmts);
+          };
+        }
+        return Reflect.get(target, prop, receiver);
+      }
+    });
+    const conflictReviewPost = await submitPrReviewService(
+      { ...customEnv, ERRORS_DB: conflictCacheDb },
+      actor,
+      "https://admin.zeron.sh",
+      { repo: "zeronsh/zeron", prNumber: 42, event: "COMMENT", body: "Original pre-edit body", postAs: "bot" },
+      now + 31
+    );
+    expect(conflictReviewPost.ok).toBe(true);
+    expect(injectedSyncConflict).toBe(true);
+    if (conflictReviewPost.ok) {
+      const cachedReviewRow = await origDb
+        .prepare("SELECT body, updated_at, posted_via_admin FROM admin_pr_comments WHERE id = ?")
+        .bind(`gh_review_${conflictReviewPost.githubReviewId}`)
+        .first<{ body: string; updated_at: number; posted_via_admin: number }>();
+      expect(cachedReviewRow?.body).toBe("Edited on GitHub after POST");
+      expect(cachedReviewRow?.updated_at).toBe(now + 39);
+      expect(cachedReviewRow?.posted_via_admin).toBe(1);
+    }
+
+    // [f_5] If recovery completes a carry row WITHOUT posting metadata while the original owner's GitHub POST
+    // is still in flight, the original owner MUST still record its confirmed GitHub review ID when the POST succeeds!
+    await fetch("https://api.github.com/__reset", { method: "POST" });
+    await fetch("https://api.github.com/__set_pr74_mode", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ mode: "rebased_identical" })
+    });
+    await origDb.prepare("DELETE FROM admin_pr_reviews WHERE repo = 'zeronsh/zeron' AND pr_number = 74").run();
+    await origDb
+      .prepare(
+        `INSERT INTO admin_pr_reviews
+           (id, repo, pr_number, head_sha, base_sha, status, stage, mode, model, provider,
+            score, grade, penalty, summary, findings_json, dropped_findings_json, resolved_json, steps_json,
+            coverage_json, use_boat_vm, triggered_by_user_id, triggered_by_email, created_at, started_at, completed_at)
+         VALUES ('rev_pr74_v8_receipt', 'zeronsh/zeron', 74, '385cc92c11111111111111111111111111111111', 'base740000000000000000000000000000000000',
+                 'completed', 'completed', 'full', 'gpt-6.2-sol', 'openai_api',
+                 5, 'A+', 0, 'Clean.', '[]', '[]', '[]', '[]',
+                 '{"requestedMode":"full","effectiveMode":"full","autoEscalated":false,"escalationReasons":[],"triggeredSpecialists":[],"specialistsRun":[],"skippedSpecialists":[],"verifierRan":true}',
+                 0, 'u1', 'alice@zeron.sh', ?, ?, ?)`
+      )
+      .bind(now - 5000, now - 5000, now - 4000)
+      .run();
+    const receiptCarryHash = await sha256Base64Url(
+      `carry:v1:zeronsh/zeron:74:a029e9fd22222222222222222222222222222222:base749999999999999999999999999999999999:rev_pr74_v8_receipt`
+    );
+    const receiptCarryId = `rev_carry_${receiptCarryHash.replace(/[^A-Za-z0-9]/g, "").slice(0, 20)}`;
+
+    let simulatedRecoveryCompletion = false;
+    const origReceiptFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const u = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const resp = await origReceiptFetch(input, init);
+      if (
+        !simulatedRecoveryCompletion &&
+        (init?.method ?? "GET") === "POST" &&
+        u.includes("/repos/zeronsh/zeron/pulls/74/reviews")
+      ) {
+        simulatedRecoveryCompletion = true;
+        // Simulate recovery taking over and completing the carry row with NULL posting metadata while POST was in flight!
+        await origDb
+          .prepare(
+            "UPDATE admin_pr_reviews SET status = 'completed', stage = 'completed', posted_review_id = NULL, posted_to_github_at = NULL, posted_by = NULL WHERE id = ?"
+          )
+          .bind(receiptCarryId)
+          .run();
+      }
+      return resp;
+    }) as typeof fetch;
+    try {
+      await tryCarryReviewAcrossRebaseService(
+        customEnv,
+        actor,
+        "https://admin.zeron.sh",
+        { repo: "zeronsh/zeron", prNumber: 74, autoPostReviews: true },
+        now + 40
+      );
+    } finally {
+      globalThis.fetch = origReceiptFetch;
+    }
+    expect(simulatedRecoveryCompletion).toBe(true);
+    const receiptRow = await origDb
+      .prepare("SELECT status, posted_review_id, posted_by FROM admin_pr_reviews WHERE id = ?")
+      .bind(receiptCarryId)
+      .first<{ status: string; posted_review_id: string | null; posted_by: string | null }>();
+    expect(receiptRow?.status).toBe("completed");
+    expect(receiptRow?.posted_review_id).toBeTruthy();
+    expect(receiptRow?.posted_by).toBe("zeronsh[bot]");
+  });
 });
 
 

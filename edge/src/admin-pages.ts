@@ -1388,20 +1388,36 @@ export const rollbackPage = async (
     };
   }
 
+  if (!blobs) {
+    return {
+      ok: false,
+      error: "blobs_unavailable",
+      message: "Page content storage (BLOBS) is not configured on this Worker.",
+      status: 503
+    };
+  }
+
+  // Always verify that the historical HTML object actually exists in R2 BEFORE switching the
+  // live page version so a missing blob can never break a working page.
+  const targetBlob = await blobs.get(pageBlobKey(target.content_hash));
+  if (!targetBlob) {
+    return {
+      ok: false,
+      error: "content_missing",
+      message: `Version v${target.version} HTML content is missing from storage and cannot be restored.`,
+      status: 404
+    };
+  }
+
   // Ensure legacy pre-migration versions have immutable versioned asset links populated
-  // in the same atomic transaction that switches `current_version`.
+  // in the same atomic transaction that switches `current_version`, reusing the fetched R2 object.
   const assetLinkStmts: D1PreparedStatement[] = [];
-  if (blobs) {
-    const existingVerAsset = await db
-      .prepare("SELECT 1 AS found FROM admin_page_version_assets WHERE page_id = ?1 AND version = ?2 LIMIT 1")
-      .bind(existing.id, target.version)
-      .first<{ found: number }>();
-    if (!existingVerAsset) {
-      const blob = await blobs.get(pageBlobKey(target.content_hash));
-      if (blob) {
-        assetLinkStmts.push(...buildVersionAssetLinkStmts(db, existing.id, target.version, await blob.text(), nowMs));
-      }
-    }
+  const existingVerAsset = await db
+    .prepare("SELECT 1 AS found FROM admin_page_version_assets WHERE page_id = ?1 AND version = ?2 LIMIT 1")
+    .bind(existing.id, target.version)
+    .first<{ found: number }>();
+  if (!existingVerAsset) {
+    assetLinkStmts.push(...buildVersionAssetLinkStmts(db, existing.id, target.version, await targetBlob.text(), nowMs));
   }
 
   // Guard rollback by BOTH visibility (rejecting if the page was shared/made public after

@@ -186,26 +186,27 @@ export const createAdminReviewFake = () => {
     }
   ];
 
-  const getSamplePr74 = () => {
+  const getSamplePr74 = (modeOverride?: typeof pr74Mode) => {
+    const mode = modeOverride ?? pr74Mode;
     const headSha =
-      pr74Mode === "original"
+      mode === "original"
         ? "385cc92c11111111111111111111111111111111"
-        : pr74Mode === "rebased_identical"
+        : mode === "rebased_identical"
           ? "a029e9fd22222222222222222222222222222222"
-          : pr74Mode === "rebased_mode_changed"
+          : mode === "rebased_mode_changed"
             ? "f075500044444444444444444444444444444444"
             : "b999999933333333333333333333333333333333";
     const baseSha =
-      pr74Mode === "original"
+      mode === "original"
         ? "base740000000000000000000000000000000000"
         : "base749999999999999999999999999999999999";
-    const hunkShift = pr74Mode === "original" ? 10 : 142;
-    const extraEditLine = pr74Mode === "rebased_modified" ? "+  // conflict resolution tweak\n" : "";
+    const hunkShift = mode === "original" ? 10 : 142;
+    const extraEditLine = mode === "rebased_modified" ? "+  // conflict resolution tweak\n" : "";
     const files = [
       {
         filename: "src/dom/text_content.odin",
         status: "modified",
-        additions: pr74Mode === "rebased_modified" ? 6 : 5,
+        additions: mode === "rebased_modified" ? 6 : 5,
         deletions: 1,
         changes: 6,
         patch: [
@@ -267,11 +268,11 @@ export const createAdminReviewFake = () => {
       updated_at: "2026-12-02T15:00:00Z"
     };
     const c1Sha =
-      pr74Mode === "original"
+      mode === "original"
         ? "c111111111111111111111111111111111111111"
-        : pr74Mode === "rebased_identical"
+        : mode === "rebased_identical"
           ? "d111111111111111111111111111111111111111"
-          : pr74Mode === "rebased_mode_changed"
+          : mode === "rebased_mode_changed"
             ? "f111111111111111111111111111111111111111"
             : "e111111111111111111111111111111111111111";
     const c2Sha = headSha;
@@ -573,15 +574,24 @@ export const createAdminReviewFake = () => {
     }
     if (request.method === "GET" && p.startsWith("/repos/zeronsh/zeron/commits/")) {
       const sha = decodeURIComponent(p.slice("/repos/zeronsh/zeron/commits/".length));
-      const s = getSamplePr74();
-      const hit = s.commits.find((c) => c.sha === sha);
-      if (hit) {
-        return json({
-          sha: hit.sha,
-          parents: [{ sha: hit.parentSha }],
-          commit: { message: hit.subject },
-          files: hit.files
-        });
+      const candidateModes: (typeof pr74Mode)[] = [
+        pr74Mode,
+        "original",
+        "rebased_identical",
+        "rebased_mode_changed",
+        "rebased_modified"
+      ];
+      for (const m of candidateModes) {
+        const s = getSamplePr74(m);
+        const hit = s.commits.find((c) => c.sha === sha);
+        if (hit) {
+          return json({
+            sha: hit.sha,
+            parents: [{ sha: hit.parentSha }],
+            commit: { message: hit.subject },
+            files: hit.files
+          });
+        }
       }
     }
     if (request.method === "GET" && p.startsWith("/repos/zeronsh/zeron/compare/")) {
@@ -604,7 +614,16 @@ export const createAdminReviewFake = () => {
           files: sampleFiles76
         });
       }
-      const s = getSamplePr74();
+      const rangeMode: typeof pr74Mode | undefined = range.includes("385cc92c11111111111111111111111111111111")
+        ? "original"
+        : range.includes("a029e9fd22222222222222222222222222222222")
+          ? "rebased_identical"
+          : range.includes("f075500044444444444444444444444444444444")
+            ? "rebased_mode_changed"
+            : range.includes("b999999933333333333333333333333333333333")
+              ? "rebased_modified"
+              : undefined;
+      const s = getSamplePr74(rangeMode);
       return json({
         total_commits: s.commits.length,
         commits: s.commits.map((c) => ({ sha: c.sha, commit: { message: c.subject } })),

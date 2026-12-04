@@ -30,6 +30,7 @@ import {
   signingSecret,
   STATE_TTL_SECONDS,
   stateCookieName,
+  storePendingMcpLoginState,
   verifyAdminAllowedLive,
   verifyCookiePayload,
   WORKOS_AUTHORIZE_URL,
@@ -171,6 +172,7 @@ const sha256B64Url = async (input: string): Promise<string> => {
 };
 
 const MAX_OAUTH_TOKEN_BODY_BYTES = 16 * 1024;
+const MAX_OAUTH_CONSENT_BODY_BYTES = 64 * 1024;
 
 const readBoundedRequestBytes = async (
   request: Request,
@@ -214,13 +216,14 @@ const readBoundedRequestBytes = async (
 };
 
 const parseTokenParams = async (
-  request: Request
+  request: Request,
+  maxBytes = MAX_OAUTH_TOKEN_BODY_BYTES
 ): Promise<
   | { readonly ok: true; readonly params: Record<string, string> }
   | { readonly ok: false; readonly tooLarge: boolean }
 > => {
   const ct = (request.headers.get("content-type") ?? "").toLowerCase();
-  const bounded = await readBoundedRequestBytes(request, MAX_OAUTH_TOKEN_BODY_BYTES);
+  const bounded = await readBoundedRequestBytes(request, maxBytes);
   if (!bounded.ok) return bounded;
   try {
     const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(bounded.bytes);
@@ -686,13 +689,26 @@ export const handleAdminOAuthRoute = async (
       }
     }
 
+    if (!env.ERRORS_DB) {
+      return errorPage("Database unavailable", "ERRORS_DB is required to start MCP OAuth sign-in.", 503);
+    }
+    try {
+      await assertAdminHardeningSchemaReady(env.ERRORS_DB);
+    } catch (err) {
+      const msg = err instanceof AdminSchemaNotReadyError ? err.message : "Database schema is not ready.";
+      return errorPage("Database migration required", msg, 503);
+    }
+
+    // Store the full MCP authorization request server-side in D1 and put only a compact opaque
+    // reference in the signed state cookie so long redirect URIs never exceed the 4 KiB browser limit.
     const workosState = randomToken(24);
+    const mcpStateRef = await storePendingMcpLoginState(env.ERRORS_DB, secret, mcpState, nowMs);
     const stateCookie = await signCookiePayload(
       secret,
       {
         state: workosState,
         exp: nowMs + STATE_TTL_SECONDS * 1000,
-        mcp: mcpState
+        mcpStateRef
       },
       "admin_state"
     );
@@ -742,7 +758,7 @@ export const handleAdminOAuthRoute = async (
       );
     }
 
-    const parsed = await parseTokenParams(request);
+    const parsed = await parseTokenParams(request, MAX_OAUTH_CONSENT_BODY_BYTES);
     if (!parsed.ok && parsed.tooLarge) {
       return errorPage(
         "Request too large",
@@ -886,7 +902,7 @@ export const handleAdminOAuthRoute = async (
       const msg = err instanceof AdminSchemaNotReadyError ? err.message : "Database schema is not ready.";
       return oauthError("temporarily_unavailable", msg, 503);
     }
-    const parsed = await parseTokenParams(request);
+    const parsed = await parseTokenParams(request, MAX_OAUTH_TOKEN_BODY_BYTES);
     if (!parsed.ok) {
       if (parsed.tooLarge) {
         return oauthError("invalid_request", "Token request body exceeds maximum size.", 413);

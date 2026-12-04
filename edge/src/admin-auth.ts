@@ -35,6 +35,7 @@ export const constantTimeEqualStrings = async (left: string, right: string): Pro
 export type CookiePurpose =
   | "admin_session"
   | "admin_state"
+  | "mcp_login_state"
   | "mcp_consent"
   | "mcp_client"
   | "mcp_code"
@@ -322,9 +323,76 @@ export const verifyAdminAllowedLive = async (
     }
   }
 
+  // Outside explicit dev mode, NEVER trust stale session/org claims without live WorkOS verification.
+  if (env.AUTH_MODE !== "dev") {
+    return { allowed: false, status: 503, reason: "upstream_unavailable" };
+  }
+
   return isAdminAllowed(env, identity)
     ? { allowed: true, email: identity.email, name: identity.name ?? null, orgIds: identity.orgIds ?? [] }
     : { allowed: false, status: 403, reason: "forbidden" };
+};
+
+const MCP_LOGIN_STATE_USER_SENTINEL = "__mcp_login_state__";
+
+const sha256B64UrlLocal = async (input: string): Promise<string> => {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(input));
+  return b64urlEncode(new Uint8Array(digest));
+};
+
+/**
+ * Store pending MCP authorization state server-side in `admin_oauth_codes` under a domain-separated
+ * `mcp_state:` key so the browser `admin_state` cookie stays compact (< 400 bytes) even when a
+ * dynamically registered client has long redirect URIs.
+ */
+export const storePendingMcpLoginState = async (
+  db: D1Database,
+  secret: string,
+  mcp: AdminMcpAuthState,
+  nowMs = Date.now()
+): Promise<string> => {
+  const rawRef = randomToken(24);
+  const digest = await sha256B64UrlLocal(rawRef);
+  const jti = `mcp_state:${digest}`;
+  const signedPayload = await signCookiePayload(secret, mcp, "mcp_login_state");
+  const expiresAt = nowMs + STATE_TTL_SECONDS * 1000;
+  await db.batch([
+    db
+      .prepare(`DELETE FROM admin_oauth_codes WHERE user_id = ?1 AND expires_at <= ?2`)
+      .bind(MCP_LOGIN_STATE_USER_SENTINEL, nowMs),
+    db
+      .prepare(
+        `INSERT INTO admin_oauth_codes (jti, client_id, user_id, expires_at, consumed_at, created_at, encrypted_grant)
+         VALUES (?1, ?2, ?3, ?4, NULL, ?5, ?6)`
+      )
+      .bind(jti, mcp.clientName.slice(0, 128), MCP_LOGIN_STATE_USER_SENTINEL, expiresAt, nowMs, signedPayload)
+  ]);
+  return rawRef;
+};
+
+/** Atomically consume and scrub a server-side pending MCP login state reference during `/auth/callback`. */
+export const consumePendingMcpLoginState = async (
+  db: D1Database,
+  secret: string,
+  rawRef: string,
+  nowMs = Date.now()
+): Promise<AdminMcpAuthState | null> => {
+  if (!rawRef) return null;
+  const digest = await sha256B64UrlLocal(rawRef);
+  const jti = `mcp_state:${digest}`;
+  const row = await db
+    .prepare(
+      `DELETE FROM admin_oauth_codes
+       WHERE jti = ?1 AND user_id = ?2 AND consumed_at IS NULL AND expires_at > ?3
+       RETURNING encrypted_grant`
+    )
+    .bind(jti, MCP_LOGIN_STATE_USER_SENTINEL, nowMs)
+    .first<{ encrypted_grant: string | null }>()
+    .catch(() => null);
+  if (!row?.encrypted_grant) return null;
+  const parsed = await verifyCookiePayload<AdminMcpAuthState>(secret, row.encrypted_grant, "mcp_login_state");
+  if (!parsed || !parsed.clientId || !parsed.redirectUri || !parsed.codeChallenge) return null;
+  return parsed;
 };
 
 /** Verify either a WorkOS admin session cookie (with live `ADMIN_ACCESS` check)
@@ -619,7 +687,12 @@ export const handleAdminAuthRoute = async (
       return errorPage("WorkOS not configured", "WORKOS_API_KEY is not set on this Worker.", 503);
     }
     const cookies = parseCookies(request.headers.get("cookie"));
-    const saved = await verifyCookiePayload<{ state?: string; exp?: number; mcp?: AdminMcpAuthState }>(
+    const saved = await verifyCookiePayload<{
+      state?: string;
+      exp?: number;
+      mcp?: AdminMcpAuthState;
+      mcpStateRef?: string;
+    }>(
       secret,
       cookies[stateCookieName(url)],
       "admin_state"
@@ -645,12 +718,32 @@ export const handleAdminAuthRoute = async (
       );
     }
 
+    let savedMcp: AdminMcpAuthState | undefined = saved.mcp;
+    if (!savedMcp && saved.mcpStateRef) {
+      if (!env.ERRORS_DB) {
+        return errorPage("Database unavailable", "ERRORS_DB is required to complete MCP sign-in.", 503, "", {
+          "set-cookie": clearCookie(stateCookieName(url), url)
+        });
+      }
+      const loadedMcp = await consumePendingMcpLoginState(env.ERRORS_DB, secret, saved.mcpStateRef, nowMs);
+      if (!loadedMcp) {
+        return errorPage(
+          "Sign-in expired",
+          "The MCP login session expired or was already used. Please restart sign-in from your MCP client.",
+          400,
+          "",
+          { "set-cookie": clearCookie(stateCookieName(url), url) }
+        );
+      }
+      savedMcp = loadedMcp;
+    }
+
     const errParam = url.searchParams.get("error");
     if (errParam) {
-      if (saved.mcp) {
+      if (savedMcp) {
         return mcpCallbackRedirect(
-          saved.mcp.redirectUri,
-          { error: "access_denied", error_description: GENERIC_UNAUTHORIZED_OAUTH_DESC, state: saved.mcp.clientState },
+          savedMcp.redirectUri,
+          { error: "access_denied", error_description: GENERIC_UNAUTHORIZED_OAUTH_DESC, state: savedMcp.clientState },
           url
         );
       }
@@ -660,10 +753,10 @@ export const handleAdminAuthRoute = async (
     }
     const code = url.searchParams.get("code");
     if (!code) {
-      if (saved.mcp) {
+      if (savedMcp) {
         return mcpCallbackRedirect(
-          saved.mcp.redirectUri,
-          { error: "access_denied", error_description: GENERIC_UNAUTHORIZED_OAUTH_DESC, state: saved.mcp.clientState },
+          savedMcp.redirectUri,
+          { error: "access_denied", error_description: GENERIC_UNAUTHORIZED_OAUTH_DESC, state: savedMcp.clientState },
           url
         );
       }
@@ -678,10 +771,10 @@ export const handleAdminAuthRoute = async (
     } catch (e) {
       const msg = e instanceof WorkOsAuthFailed ? e.message : "Could not complete WorkOS sign-in.";
       console.warn("admin/auth: WorkOS exchange failed", msg);
-      if (saved.mcp) {
+      if (savedMcp) {
         return mcpCallbackRedirect(
-          saved.mcp.redirectUri,
-          { error: "access_denied", error_description: GENERIC_UNAUTHORIZED_OAUTH_DESC, state: saved.mcp.clientState },
+          savedMcp.redirectUri,
+          { error: "access_denied", error_description: GENERIC_UNAUTHORIZED_OAUTH_DESC, state: savedMcp.clientState },
           url
         );
       }
@@ -704,13 +797,13 @@ export const handleAdminAuthRoute = async (
       orgIds
     };
     if (!isAdminAllowed(env, identity)) {
-      if (saved.mcp) {
+      if (savedMcp) {
         return mcpCallbackRedirect(
-          saved.mcp.redirectUri,
+          savedMcp.redirectUri,
           {
             error: "access_denied",
             error_description: GENERIC_UNAUTHORIZED_OAUTH_DESC,
-            state: saved.mcp.clientState
+            state: savedMcp.clientState
           },
           url
         );
@@ -728,11 +821,11 @@ export const handleAdminAuthRoute = async (
     }
 
     const fullName = [exchanged.user.firstName, exchanged.user.lastName].filter(Boolean).join(" ").trim() || null;
-    if (saved.mcp) {
+    if (savedMcp) {
       return renderMcpConsentResponse(
         secret,
         url,
-        saved.mcp,
+        savedMcp,
         {
           userId: exchanged.user.id,
           email: exchanged.user.email,

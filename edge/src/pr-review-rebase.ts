@@ -11,7 +11,7 @@ import {
   resolveGitTreeFileModes,
   type GitHubPrCommitRef
 } from "./admin-github";
-import type { PrFileSummary } from "./pr-review-grade";
+import type { PrFileSummary, ReviewFinding } from "./pr-review-grade";
 
 export interface CommitPatchFingerprint {
   readonly sha: string;
@@ -432,4 +432,169 @@ export const verifyPatchIdenticalRebase = (
     matchedCommits: current.commitPatchIds.length,
     diffPatchId: current.diffPatchId
   };
+};
+
+interface ParsedPatchHunk {
+  readonly oldStart: number;
+  readonly oldCount: number;
+  readonly newStart: number;
+  readonly newCount: number;
+  readonly normalizedBody: string;
+}
+
+const parseUnifiedPatchHunks = (patch: string): ParsedPatchHunk[] => {
+  const lines = patch.replace(/\r\n/g, "\n").split("\n");
+  const hunks: ParsedPatchHunk[] = [];
+  let cur: { oldStart: number; oldCount: number; newStart: number; newCount: number; body: string[] } | null = null;
+  for (const line of lines) {
+    const m = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(line);
+    if (m) {
+      if (cur) {
+        hunks.push({
+          oldStart: cur.oldStart,
+          oldCount: cur.oldCount,
+          newStart: cur.newStart,
+          newCount: cur.newCount,
+          normalizedBody: cur.body.join("\n")
+        });
+      }
+      cur = {
+        oldStart: Number(m[1]),
+        oldCount: m[2] !== undefined ? Number(m[2]) : 1,
+        newStart: Number(m[3]),
+        newCount: m[4] !== undefined ? Number(m[4]) : 1,
+        body: []
+      };
+      continue;
+    }
+    if (cur) {
+      cur.body.push(line);
+    }
+  }
+  if (cur) {
+    hunks.push({
+      oldStart: cur.oldStart,
+      oldCount: cur.oldCount,
+      newStart: cur.newStart,
+      newCount: cur.newCount,
+      normalizedBody: cur.body.join("\n")
+    });
+  }
+  return hunks;
+};
+
+/**
+ * Remap carried finding line numbers from the prior PR diff's hunks onto the rebased PR diff's
+ * corresponding hunks. Fails closed (`ok: false`) whenever a finding's location cannot be mapped
+ * unambiguously (e.g. an off-diff finding in a file whose hunk coordinates shifted, or missing patches),
+ * so a carried review never attaches stale line numbers to the new head SHA.
+ */
+export const remapCarriedFindingsForRebase = (
+  priorFindings: readonly ReviewFinding[],
+  priorFiles: readonly PrFileSummary[],
+  currentFiles: readonly PrFileSummary[]
+):
+  | { readonly ok: true; readonly findings: readonly ReviewFinding[] }
+  | { readonly ok: false; readonly reason: string } => {
+  if (priorFindings.length === 0) {
+    return { ok: true, findings: [] };
+  }
+
+  const priorByPath = new Map<string, PrFileSummary>();
+  for (const f of priorFiles) priorByPath.set(f.filename, f);
+  const currentByPath = new Map<string, PrFileSummary>();
+  for (const f of currentFiles) currentByPath.set(f.filename, f);
+
+  const hunksCache = new Map<string, { prior: ParsedPatchHunk[]; current: ParsedPatchHunk[] }>();
+  const getMatchedHunks = (
+    path: string
+  ): { ok: true; prior: ParsedPatchHunk[]; current: ParsedPatchHunk[] } | { ok: false; reason: string } => {
+    const cached = hunksCache.get(path);
+    if (cached) return { ok: true, ...cached };
+    const pf = priorByPath.get(path);
+    const cf = currentByPath.get(path);
+    if (!pf || !cf || typeof pf.patch !== "string" || typeof cf.patch !== "string") {
+      return { ok: false, reason: `Cannot map finding location in '${path}' across rebase (missing diff patch).` };
+    }
+    const pHunks = parseUnifiedPatchHunks(pf.patch);
+    const cHunks = parseUnifiedPatchHunks(cf.patch);
+    if (pHunks.length === 0 || pHunks.length !== cHunks.length) {
+      return { ok: false, reason: `Cannot map finding location in '${path}' across rebase (hunk structure mismatch).` };
+    }
+    for (let i = 0; i < pHunks.length; i++) {
+      if (
+        pHunks[i]!.normalizedBody !== cHunks[i]!.normalizedBody ||
+        pHunks[i]!.newCount !== cHunks[i]!.newCount
+      ) {
+        return { ok: false, reason: `Cannot map finding location in '${path}' across rebase (hunk content changed).` };
+      }
+    }
+    hunksCache.set(path, { prior: pHunks, current: cHunks });
+    return { ok: true, prior: pHunks, current: cHunks };
+  };
+
+  const remapLocation = (
+    path: string,
+    line: number
+  ): { readonly ok: true; readonly line: number } | { readonly ok: false; readonly reason: string } => {
+    const matched = getMatchedHunks(path);
+    if (!matched.ok) return matched;
+    const { prior: pHunks, current: cHunks } = matched;
+
+    for (let i = 0; i < pHunks.length; i++) {
+      const ph = pHunks[i]!;
+      const ch = cHunks[i]!;
+      const phEnd = ph.newStart + Math.max(1, ph.newCount) - 1;
+      if (line >= ph.newStart && line <= phEnd) {
+        return { ok: true, line: ch.newStart + (line - ph.newStart) };
+      }
+    }
+
+    // Off-diff line in a changed file: only safe to keep unchanged if ZERO hunk coordinates shifted in this file.
+    const zeroShift = pHunks.every(
+      (ph, idx) =>
+        ph.oldStart === cHunks[idx]!.oldStart &&
+        ph.oldCount === cHunks[idx]!.oldCount &&
+        ph.newStart === cHunks[idx]!.newStart &&
+        ph.newCount === cHunks[idx]!.newCount
+    );
+    if (!zeroShift) {
+      return {
+        ok: false,
+        reason: `Finding at ${path}:${line} lies outside shifted hunks and cannot be remapped unambiguously across rebase.`
+      };
+    }
+    return { ok: true, line };
+  };
+
+  const remapped: ReviewFinding[] = [];
+  for (const finding of priorFindings) {
+    const primary = remapLocation(finding.path, finding.line);
+    if (!primary.ok) return primary;
+
+    let remappedAlsoAt = finding.alsoAt;
+    if (finding.alsoAt && finding.alsoAt.length > 0) {
+      const nextAlsoAt: { readonly path: string; readonly line: number }[] = [];
+      let alsoChanged = false;
+      for (const loc of finding.alsoAt) {
+        const mappedLoc = remapLocation(loc.path, loc.line);
+        if (!mappedLoc.ok) return mappedLoc;
+        if (mappedLoc.line !== loc.line) alsoChanged = true;
+        nextAlsoAt.push(mappedLoc.line === loc.line ? loc : { path: loc.path, line: mappedLoc.line });
+      }
+      if (alsoChanged) remappedAlsoAt = nextAlsoAt;
+    }
+
+    if (primary.line === finding.line && remappedAlsoAt === finding.alsoAt) {
+      remapped.push(finding);
+    } else {
+      remapped.push({
+        ...finding,
+        line: primary.line,
+        ...(remappedAlsoAt ? { alsoAt: remappedAlsoAt } : {})
+      });
+    }
+  }
+
+  return { ok: true, findings: remapped };
 };

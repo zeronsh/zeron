@@ -4132,7 +4132,7 @@ export class PrReviewer extends DurableObject<Env> {
                     `INSERT INTO admin_pr_comments
                        (id, repo, pr_number, github_comment_id, kind, author_login, author_avatar, body, review_state, html_url, posted_via_admin, created_at, updated_at)
                      VALUES (?, ?, ?, ?, 'review', ?, ?, ?, ?, ?, 1, ?, ?)
-                     ON CONFLICT(id) DO UPDATE SET body = excluded.body, updated_at = excluded.updated_at`
+                     ON CONFLICT(id) DO UPDATE SET posted_via_admin = 1`
                   ).bind(
                     `gh_review_${posted.id}`,
                     payload.repo,
