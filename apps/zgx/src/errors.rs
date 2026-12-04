@@ -206,6 +206,14 @@ pub fn capture_error(
     }
 }
 
+/// An error that ends the app: written to the crash reports folder at once,
+/// as a panic is, since the process is about to go.
+pub fn capture_fatal(kind: &str, message: &str) {
+    if let Some(reporter) = REPORTER.get() {
+        reporter.capture(kind, "fatal", message, None, None, None, true);
+    }
+}
+
 pub fn attach_host(host: &ScriptHost, entry: &str) {
     set_screen(entry);
     record_breadcrumb("nav", &format!("opened {entry}"));

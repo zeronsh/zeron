@@ -18,6 +18,7 @@ mod engine;
 mod engine_update;
 mod editor_menu;
 mod errors;
+mod exit_reason;
 mod favicons;
 mod files;
 mod fonts;
@@ -166,6 +167,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if argv.get(1).map(String::as_str) == Some("terminal-bridge") {
         std::process::exit(terminal::bridge(&argv[2..]));
     }
+    let mut window = false;
+    let result = run(argv, &mut window);
+    if window && let Err(error) = &result {
+        exit_reason::failed(&format!("the app stopped on an error: {error}"));
+    }
+    result
+}
+
+fn run(argv: Vec<String>, window: &mut bool) -> Result<(), Box<dyn std::error::Error>> {
     relaunch::remember();
     if std::env::var_os("ZGX_CHECK").is_none() {
         unsafe { std::env::set_var("ZGX_CHECK", "0") };
@@ -204,6 +214,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     errors::init();
+    *window = true;
+    exit_reason::note_signals();
     let mut screen = Screen::Intro;
     let mut asked_for_intro = false;
     let mut inspect = false;
@@ -285,6 +297,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     })?;
     if !relaunch::asked() {
+        if let Some(why) = about::quitting_for() {
+            exit_reason::note(&why);
+        } else {
+            exit_reason::note("the last window closed");
+        }
         quit_prompt::after_quit();
     }
     zeron_voice::release_models();
@@ -537,7 +554,13 @@ fn script_host_at(cx: &mut WindowContext, path: PathBuf, entry: &str) -> ScriptH
     let window = cx.window.clone();
     host.action("window.full_screen", move |on| window.set_fullscreen(matches!(on, Value::Bool(true))));
     let windows = cx.windows.clone();
-    host.action("app.relaunch", move |_| relaunch::ask(|| windows.quit()));
+    host.action("app.relaunch", move |by| {
+        let by = match &by {
+            Value::Str(by) => Some(by.to_string()),
+            _ => None,
+        };
+        relaunch::ask(by.as_deref(), || windows.quit())
+    });
     let (window, windows) = (cx.window.clone(), cx.windows.clone());
     let left = std::cell::Cell::new(false);
     host.action("app.open_main", move |_| {
