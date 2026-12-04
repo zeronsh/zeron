@@ -523,7 +523,9 @@ where
                         current: super::signing::SigningKey,
                         current_reg: Registration,
                     },
-                    AlreadyRotated,
+                    AlreadyRotated {
+                        revoked_now: bool,
+                    },
                 }
                 let step = {
                     let _rotate_guard =
@@ -537,7 +539,15 @@ where
                             current_reg,
                         }
                     } else if rotated {
-                        RotationStep::AlreadyRotated
+                        let mut revoked_now = false;
+                        if error == RegisterError::Revoked {
+                            record_revocation()
+                                .map_err(RegisterAttemptError::RevocationRecordFailed)?;
+                            super::signing::delete_key(data_dir);
+                            let _ = std::fs::remove_file(data_dir.join(REGISTRATION_FILE));
+                            revoked_now = true;
+                        }
+                        RotationStep::AlreadyRotated { revoked_now }
                     } else {
                         tracing::info!(
                             "plugins: this device's signing key can't be used for this account; making a new one"
@@ -585,7 +595,10 @@ where
                             return Ok(rotated);
                         }
                     }
-                    RotationStep::AlreadyRotated => {
+                    RotationStep::AlreadyRotated { revoked_now } => {
+                        if revoked_now {
+                            after_revocation_unlocked();
+                        }
                         return Err(RegisterAttemptError::Other(format!("{error:?}")));
                     }
                 }
@@ -1020,5 +1033,86 @@ pub(crate) mod tests {
                 "delayed reply for discarded K1 must never overwrite K2 registration"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn revocation_of_still_current_replacement_key_is_persisted_after_rotation_limit() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Mutex;
+
+        let dir = tempfile::tempdir().unwrap();
+        let fake = FakeDirectory::default();
+        let rotate_lock = Mutex::new(());
+        // Attempt 1 on K1 receives Taken -> rotates to K2 (consumes rotation budget).
+        // Attempt 2 on still-current K2 receives Revoked -> must persist revocation
+        // and invoke the post-revocation callback even though it will not rotate again.
+        fake.register_answers.lock().unwrap().extend([
+            Err(RegisterError::Taken),
+            Err(RegisterError::Revoked),
+        ]);
+        let revocations = AtomicUsize::new(0);
+        let after_callbacks = AtomicUsize::new(0);
+        let res = ensure_registered_checked(
+            dir.path(),
+            &fake,
+            "dev1",
+            "u1",
+            None,
+            Some(&rotate_lock),
+            || {
+                revocations.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+            || {
+                after_callbacks.fetch_add(1, Ordering::SeqCst);
+            },
+        )
+        .await;
+        assert!(
+            matches!(res, Err(RegisterAttemptError::Other(_))),
+            "replacement key revocation after rotation limit should still return error: {res:?}"
+        );
+        assert_eq!(
+            revocations.load(Ordering::SeqCst),
+            1,
+            "confirmed revocation of still-current replacement key must persist revocation epoch"
+        );
+        assert_eq!(
+            after_callbacks.load(Ordering::SeqCst),
+            1,
+            "confirmed revocation of still-current replacement key must run post-revocation hook"
+        );
+        assert!(
+            super::super::signing::load_key(dir.path()).is_none(),
+            "confirmed revoked replacement key must be deleted once epoch is recorded"
+        );
+
+        // If persisting the revocation epoch fails on the still-current replacement key,
+        // propagate RevocationRecordFailed and keep the key on disk for retry.
+        let dir2 = tempfile::tempdir().unwrap();
+        let fake2 = FakeDirectory::default();
+        fake2.register_answers.lock().unwrap().extend([
+            Err(RegisterError::Taken),
+            Err(RegisterError::Revoked),
+        ]);
+        let res2 = ensure_registered_checked(
+            dir2.path(),
+            &fake2,
+            "dev1",
+            "u1",
+            None,
+            Some(&rotate_lock),
+            || Err("disk full".into()),
+            || {},
+        )
+        .await;
+        assert!(
+            matches!(res2, Err(RegisterAttemptError::RevocationRecordFailed(_))),
+            "failed epoch persistence on replacement revocation must fail closed: {res2:?}"
+        );
+        assert!(
+            super::super::signing::load_key(dir2.path()).is_some(),
+            "replacement key must remain on disk until revocation epoch persists"
+        );
     }
 }

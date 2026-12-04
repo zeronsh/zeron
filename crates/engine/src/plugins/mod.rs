@@ -49,7 +49,7 @@ pub(super) const STATE_UNREADABLE_ERROR: &str =
 pub(super) const PLUGINS_ROOT_UNAVAILABLE_ERROR: &str =
     "Plugins folder is temporarily unavailable";
 
-pub(crate) fn forget_storage(plugins_dir: &Path, id: &str) {
+fn storage_file_names(id: &str) -> Vec<String> {
     let mut names: Vec<String> = ["json", "settings.json", "sqlite3", "sqlite3-wal", "sqlite3-shm"]
         .into_iter()
         .map(|end| format!("{id}.{end}"))
@@ -60,7 +60,17 @@ pub(crate) fn forget_storage(plugins_dir: &Path, id: &str) {
     {
         names.push(store_name.to_owned());
     }
+    names
+}
+
+pub(crate) fn forget_storage(plugins_dir: &Path, id: &str) {
+    let names = storage_file_names(id);
     snapshot::remove_files_in_child_dir_nofollow(plugins_dir, ".storage", &names);
+}
+
+pub(crate) fn forget_storage_in_pinned(pinned_root: &snapshot::PinnedRoot, id: &str) {
+    let names = storage_file_names(id);
+    pinned_root.remove_files_in_child_dir(".storage", &names);
 }
 
 /// Take away what removing plugins left in `plugins_dir/.removed` (each is
@@ -899,6 +909,8 @@ struct Inner {
     install_watch_before_store_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     #[cfg(test)]
     install_before_commit_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(test)]
+    install_after_commit_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     account: Mutex<Option<AccountFn>>,
     links: Mutex<Option<Arc<zeron_rpc::LinkCache>>>,
     /// Serializes signing-key rotation/deletion against `auto_resign` manifest
@@ -1653,6 +1665,8 @@ impl Plugins {
                 install_watch_before_store_hook: Mutex::new(None),
                 #[cfg(test)]
                 install_before_commit_hook: Mutex::new(None),
+                #[cfg(test)]
+                install_after_commit_hook: Mutex::new(None),
                 account: Mutex::new(None),
                 links: Mutex::new(None),
                 resign_io: Mutex::new(()),
@@ -2027,6 +2041,25 @@ impl Plugins {
         }
     }
 
+    async fn run_blocking_in_shutdown_barrier<F>(&self, work: F)
+    where
+        F: FnOnce(Plugins) + Send + 'static,
+    {
+        if self.inner.shut_down.load(Ordering::SeqCst) {
+            return;
+        }
+        let guard = Arc::clone(&self.inner.scan_lock).lock_owned().await;
+        if self.inner.shut_down.load(Ordering::SeqCst) {
+            return;
+        }
+        let this = self.clone();
+        let _ = tokio::spawn(async move {
+            let _guard = guard;
+            let _ = tokio::task::spawn_blocking(move || work(this)).await;
+        })
+        .await;
+    }
+
     async fn worker(weak: Weak<Inner>, mut rx: mpsc::UnboundedReceiver<Kick>) {
         while let Some(first) = rx.recv().await {
             let Some(inner) = weak.upgrade() else { return };
@@ -2053,13 +2086,13 @@ impl Plugins {
                 }
             }
             if !resign.is_empty() {
-                let this = plugins.clone();
-                let _ = tokio::task::spawn_blocking(move || {
-                    for id in resign {
-                        this.auto_resign(&id);
-                    }
-                })
-                .await;
+                plugins
+                    .run_blocking_in_shutdown_barrier(move |this| {
+                        for id in resign {
+                            this.auto_resign(&id);
+                        }
+                    })
+                    .await;
                 scan = true;
             }
             if scan {
@@ -2415,16 +2448,15 @@ impl Plugins {
                 cached.save(&self.inner.data_dir);
                 lock(&self.inner.new_keys).retain(|row| row.key != *old_key);
             }
-            let this = self.clone();
-            let _ = tokio::task::spawn_blocking(move || {
+            self.run_blocking_in_shutdown_barrier(|this| {
                 this.apply_revocation_reset_and_seed_resign();
             })
             .await;
         }
         match result {
             Ok(true) => {
-                let this = self.clone();
-                let _ = tokio::task::spawn_blocking(move || this.resign_all_own()).await;
+                self.run_blocking_in_shutdown_barrier(|this| this.resign_all_own())
+                    .await;
                 self.kick(Kick::Rescan);
             }
             Ok(false) => {
@@ -2638,8 +2670,7 @@ impl Plugins {
             cache.clone()
         };
         cached.save(&self.inner.data_dir);
-        let this = self.clone();
-        let _ = tokio::task::spawn_blocking(move || {
+        self.run_blocking_in_shutdown_barrier(|this| {
             this.apply_revocation_reset_and_seed_resign();
             if signing::load_or_create_key(&this.inner.data_dir).is_ok() {
                 this.resign_all_own();
@@ -4816,6 +4847,103 @@ impl Plugins {
                 Err(failed(err))
             }
         }
+    }
+
+    pub(super) fn try_update_state_in_pinned(
+        &self,
+        pinned: &snapshot::PinnedRoot,
+        change: impl FnOnce(&mut State) -> Result<(), RpcError>,
+    ) -> Result<(), RpcError> {
+        let io = lock(&self.inner.state_io);
+        if !self.try_reload_unreadable_state_locked(&io) {
+            return Err(failed(STATE_UNREADABLE_ERROR));
+        }
+        if !pinned.root_matches_path(&self.inner.plugins_dir) {
+            self.schedule_transient_retry();
+            return Err(failed(PLUGINS_ROOT_UNAVAILABLE_ERROR));
+        }
+        match self.reconcile_pending_journal_locked(&io) {
+            JournalReconcile::Clean => {
+                if let Err(err) = self.apply_revocation_reset_locked(&io) {
+                    return Err(failed(err));
+                }
+            }
+            JournalReconcile::RootMissing
+                if !self.inner.journal_pending.load(Ordering::SeqCst) =>
+            {
+                if self.inner.user_root_initialized.load(Ordering::SeqCst) {
+                    if let Err(err) = self.apply_revocation_reset_locked(&io) {
+                        return Err(failed(err));
+                    }
+                } else {
+                    let _ = self.sync_revocation_epoch_from_disk();
+                    if self
+                        .inner
+                        .revocation_epoch_unreadable
+                        .load(Ordering::SeqCst)
+                        || self.inner.revocation_write_pending.load(Ordering::SeqCst)
+                    {
+                        self.schedule_transient_retry();
+                        return Err(failed("Couldn't verify signing key revocation state"));
+                    }
+                }
+            }
+            JournalReconcile::Pending | JournalReconcile::RootMissing => {
+                self.schedule_transient_retry();
+                return Err(failed("Couldn't save your plugin choices"));
+            }
+            JournalReconcile::Unavailable(msg) => {
+                self.schedule_transient_retry();
+                return Err(failed(msg));
+            }
+        }
+        if !pinned.root_matches_path(&self.inner.plugins_dir) {
+            self.schedule_transient_retry();
+            return Err(failed(PLUGINS_ROOT_UNAVAILABLE_ERROR));
+        }
+        let recorded_root = lock(&self.inner.user_root_pin).clone();
+        match recorded_root.as_ref() {
+            Some(pin) => {
+                if !pinned.matches_pin_for_write(pin, status::STATE_FILE) {
+                    self.schedule_transient_retry();
+                    return Err(failed(PLUGINS_ROOT_UNAVAILABLE_ERROR));
+                }
+            }
+            None => {
+                if pinned.file_exists_in_root(status::STATE_FILE).unwrap_or(true)
+                    || pinned
+                        .file_exists_in_root(status::STATE_ROLLBACK_FILE)
+                        .unwrap_or(true)
+                {
+                    self.schedule_transient_retry();
+                    return Err(failed(PLUGINS_ROOT_UNAVAILABLE_ERROR));
+                }
+            }
+        }
+        let mut next_state = lock(&self.inner.state).clone();
+        change(&mut next_state)?;
+        if recorded_root.is_none() {
+            let epoch = self.inner.revocation_epoch.load(Ordering::SeqCst);
+            strip_own_outside_sandbox(&mut next_state);
+            next_state.revocation_epoch = next_state.revocation_epoch.max(epoch);
+        }
+        let root_id = next_state.root_id.get_or_insert_with(crate::new_id).clone();
+        let bytes = serde_json::to_vec_pretty(&next_state).unwrap_or_default();
+        pinned
+            .write_private_in_root(status::STATE_FILE, &bytes)
+            .map_err(|err| {
+                self.schedule_transient_retry();
+                failed(err)
+            })?;
+        let pin = pinned.pin().with_state_provenance(true, Some(&root_id));
+        let id = pin.identity();
+        *lock(&self.inner.state) = next_state;
+        self.inner.state_gen.fetch_add(1, Ordering::SeqCst);
+        *lock(&self.inner.user_root_pin) = Some(pin);
+        lock(&self.inner.deferred_root_states).remove(&id);
+        self.inner.user_root_initialized.store(true, Ordering::SeqCst);
+        self.inner.state_dirty.store(false, Ordering::SeqCst);
+        Ok(())
     }
 
     /// Commit a privately staged `NewPlugin` directory (`staged`) and its

@@ -8963,3 +8963,297 @@ fn plugins_annotate_discards_cached_update_when_source_changes_with_same_hash() 
     ));
     assert_eq!(unchanged.update, Some(prior_update));
 }
+
+#[tokio::test]
+async fn plugins_cancelled_reinstall_stays_inside_shutdown_barrier_and_preserves_state_on_rollback() {
+    // Part A: cancelling a reinstall RPC after the existing directory has been
+    // moved aside keeps `scan_lock` held across commit until shutdown drains.
+    let f = fixture();
+    let fake = Arc::new(FakeDirectory::default());
+    let ada = someone(&f, &fake, "ada");
+    let pkg_path = package_file(
+        &f,
+        "reinstall-pkg.zeron-plugin",
+        &signed_package(&ada, "reinstall-pkg", "1.0.0", &["ui.add"], "return 1"),
+    );
+    let installed = call(
+        &f.plugins,
+        methods::INSTALL_PLUGIN,
+        serde_json::json!({ "path": pkg_path }),
+    )
+    .await
+    .unwrap();
+    call(
+        &f.plugins,
+        methods::DECIDE_PLUGIN,
+        serde_json::json!({
+            "id": "reinstall-pkg",
+            "allow": true,
+            "hash": installed["plugin"]["hash"],
+        }),
+    )
+    .await
+    .unwrap();
+
+    // Update the source file to v1.0.1 and trigger reinstall, pausing right
+    // after the old directory was moved aside into `.incoming`.
+    std::fs::write(
+        &pkg_path,
+        signed_package(&ada, "reinstall-pkg", "1.0.1", &["ui.add"], "return 2"),
+    )
+    .unwrap();
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    *f.plugins.inner.install_before_commit_hook.lock().unwrap() = Some(Box::new(move || {
+        let _ = entered_tx.send(());
+        let _ = release_rx.recv();
+    }));
+
+    let plugins_reinstall = f.plugins.clone();
+    let rpc_task = tokio::spawn(async move {
+        let _ = call(
+            &plugins_reinstall,
+            methods::INSTALL_PLUGIN,
+            serde_json::json!({ "reinstall": "reinstall-pkg" }),
+        )
+        .await;
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(5), entered_rx)
+        .await
+        .expect("reinstall reached post-move-aside hook")
+        .unwrap();
+    rpc_task.abort();
+    let _ = rpc_task.await;
+
+    let plugins_shutdown = f.plugins.clone();
+    let shutdown_task = tokio::spawn(async move {
+        plugins_shutdown.shutdown().await;
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+    assert!(
+        !shutdown_task.is_finished(),
+        "shutdown must wait while cancelled reinstall holds scan_lock"
+    );
+
+    release_tx.send(()).unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), shutdown_task)
+        .await
+        .expect("shutdown finishes once cancelled reinstall commits")
+        .unwrap();
+    assert!(
+        f.plugins.plugins_dir().join("reinstall-pkg").is_dir(),
+        "cancelled reinstall must finish installing replacement rather than leaving plugin in .incoming"
+    );
+    let init = std::fs::read_to_string(
+        f.plugins.plugins_dir().join("reinstall-pkg").join("init.luau"),
+    )
+    .unwrap();
+    assert_eq!(init, "return 2");
+
+    // Part B: if state update fails during reinstall, both the prior directory
+    // AND prior approval decision are preserved cleanly.
+    let f2 = fixture();
+    let fake2 = Arc::new(FakeDirectory::default());
+    let ada2 = someone(&f2, &fake2, "ada");
+    let pkg_path2 = package_file(
+        &f2,
+        "rollback-pkg.zeron-plugin",
+        &signed_package(&ada2, "rollback-pkg", "1.0.0", &["ui.add"], "return 1"),
+    );
+    let installed2 = call(
+        &f2.plugins,
+        methods::INSTALL_PLUGIN,
+        serde_json::json!({ "path": pkg_path2 }),
+    )
+    .await
+    .unwrap();
+    call(
+        &f2.plugins,
+        methods::DECIDE_PLUGIN,
+        serde_json::json!({
+            "id": "rollback-pkg",
+            "allow": true,
+            "hash": installed2["plugin"]["hash"],
+        }),
+    )
+    .await
+    .unwrap();
+    std::fs::write(
+        &pkg_path2,
+        signed_package(&ada2, "rollback-pkg", "1.0.1", &["ui.add"], "return 2"),
+    )
+    .unwrap();
+    // Force `try_update_state_in_pinned` to fail closed during reinstall.
+    f2.plugins
+        .inner
+        .state_unreadable
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    // Prevent `try_reload_unreadable_state_locked` from clearing `state_unreadable`
+    // by writing invalid JSON to `.state.json` after backing it up.
+    let state_file = f2.plugins.plugins_dir().join(status::STATE_FILE);
+    let orig_state_bytes = std::fs::read(&state_file).unwrap();
+    std::fs::write(&state_file, b"{corrupt").unwrap();
+
+    let err = call(
+        &f2.plugins,
+        methods::INSTALL_PLUGIN,
+        serde_json::json!({ "reinstall": "rollback-pkg" }),
+    )
+    .await
+    .unwrap_err();
+    assert!(!err.is_empty());
+    let restored_init = std::fs::read_to_string(
+        f2.plugins.plugins_dir().join("rollback-pkg").join("init.luau"),
+    )
+    .unwrap();
+    assert_eq!(
+        restored_init, "return 1",
+        "failed reinstall state update must restore original plugin directory"
+    );
+    assert!(
+        f2.plugins
+            .inner
+            .state
+            .lock()
+            .unwrap()
+            .decisions
+            .get("rollback-pkg")
+            .is_some_and(|d| d.allowed),
+        "failed reinstall must preserve prior approval decision in memory"
+    );
+    std::fs::write(&state_file, orig_state_bytes).unwrap();
+}
+
+#[tokio::test]
+async fn plugins_install_root_swap_after_commit_leaves_replacement_root_storage_and_state_untouched() {
+    let f = fixture();
+    f.plugins.rescan().await;
+    let own_key = signing::load_or_create_key(&f.data).unwrap();
+    let pkg_path = package_file(
+        &f,
+        "swap-pkg.zeron-plugin",
+        &signed_package(&own_key, "swap-pkg", "1.0.0", &["ui.add"], "return 1"),
+    );
+
+    // Prepare replacement Root B with existing storage, update notice, and state for `swap-pkg`.
+    let root_b = f.data.join("plugins-root-b");
+    let root_a_aside = f.data.join("plugins-root-a-aside");
+    std::fs::create_dir_all(root_b.join(".storage")).unwrap();
+    std::fs::create_dir_all(root_b.join(".updates")).unwrap();
+    std::fs::write(root_b.join(".storage").join("swap-pkg.json"), b"{\"keep\":true}").unwrap();
+    std::fs::write(root_b.join(".updates").join("swap-pkg.json"), b"{\"version\":\"9.9.9\"}").unwrap();
+    let root_b_state = b"{\"decisions\":{\"swap-pkg\":{\"allowed\":true,\"permissions\":[\"ui.add\"]}}}";
+    std::fs::write(root_b.join(status::STATE_FILE), root_b_state).unwrap();
+
+    // Right after `install_in_pinned` commits into Root A, swap Root A aside and place Root B
+    // at `plugins_dir` before cleanup (`forget_storage_in_pinned`, `forget_found_in_pinned`,
+    // `try_update_state_in_pinned`) executes.
+    let plugins_dir = f.plugins.plugins_dir().to_path_buf();
+    let root_b_for_hook = root_b.clone();
+    let root_a_aside_for_hook = root_a_aside.clone();
+    *f.plugins.inner.install_after_commit_hook.lock().unwrap() = Some(Box::new(move || {
+        std::fs::rename(&plugins_dir, &root_a_aside_for_hook).unwrap();
+        std::fs::rename(&root_b_for_hook, &plugins_dir).unwrap();
+    }));
+
+    let res = call(
+        &f.plugins,
+        methods::INSTALL_PLUGIN,
+        serde_json::json!({ "path": pkg_path }),
+    )
+    .await;
+    assert!(
+        res.is_err(),
+        "state update must fail closed when configured plugins path swapped to Root B"
+    );
+
+    // Root B (now at `plugins_dir`) must be completely untouched.
+    assert_eq!(
+        std::fs::read(f.plugins.plugins_dir().join(".storage").join("swap-pkg.json")).unwrap(),
+        b"{\"keep\":true}",
+        "install committed in Root A must NEVER delete Root B's .storage files"
+    );
+    assert_eq!(
+        std::fs::read(f.plugins.plugins_dir().join(".updates").join("swap-pkg.json")).unwrap(),
+        b"{\"version\":\"9.9.9\"}",
+        "install committed in Root A must NEVER delete Root B's .updates files"
+    );
+    assert_eq!(
+        std::fs::read(f.plugins.plugins_dir().join(status::STATE_FILE)).unwrap(),
+        root_b_state,
+        "install committed in Root A must NEVER overwrite Root B's .state.json"
+    );
+    assert!(
+        root_a_aside.join("swap-pkg").is_dir(),
+        "package committed strictly in Root A"
+    );
+}
+
+#[tokio::test]
+async fn plugins_shutdown_drains_in_flight_worker_resign_before_clearing_root_pin() {
+    let f = fixture();
+    let own_key = signing::load_or_create_key(&f.data).unwrap();
+    write_plugin(
+        f.plugins.plugins_dir(),
+        "resign-drain",
+        serde_json::json!({ "name": "Resign Drain", "permissions": [] }),
+        Some(&own_key),
+    );
+    let dir = f.plugins.plugins_dir().join("resign-drain");
+    f.plugins.rescan().await;
+    // Mark `resign-drain` owned + pending_resign and edit its script so `auto_resign` signs it.
+    f.plugins
+        .update_state(|state| {
+            state.own.insert("resign-drain".into());
+            state.pending_resign.insert("resign-drain".into());
+        })
+        .unwrap();
+    std::fs::write(dir.join("init.luau"), "return 42").unwrap();
+
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    *f.plugins.inner.auto_resign_before_write_hook.lock().unwrap() = Some(Box::new(move || {
+        let _ = entered_tx.send(());
+        let _ = release_rx.recv();
+    }));
+
+    f.plugins.start();
+    f.plugins
+        .inner
+        .deferred_resign
+        .lock()
+        .unwrap()
+        .insert("resign-drain".into());
+    f.plugins.kick(Kick::Rescan);
+
+    tokio::time::timeout(std::time::Duration::from_secs(5), entered_rx)
+        .await
+        .expect("worker auto_resign reached before-write hook")
+        .unwrap();
+
+    let plugins_shutdown = f.plugins.clone();
+    let shutdown_task = tokio::spawn(async move {
+        plugins_shutdown.shutdown().await;
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+    assert!(
+        !shutdown_task.is_finished(),
+        "shutdown must drain in-flight worker auto_resign before clearing root pins"
+    );
+    assert!(
+        f.plugins.inner.user_root_pin.lock().unwrap().is_some(),
+        "user_root_pin must remain intact until in-flight auto_resign acknowledges"
+    );
+
+    release_tx.send(()).unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), shutdown_task)
+        .await
+        .expect("shutdown completes after auto_resign finishes")
+        .unwrap();
+    assert!(f.plugins.inner.user_root_pin.lock().unwrap().is_none());
+    let persisted = status::State::load(f.plugins.plugins_dir());
+    assert!(
+        !persisted.pending_resign.contains("resign-drain"),
+        "in-flight worker auto_resign must acknowledge pending_resign before shutdown clears root pin"
+    );
+}

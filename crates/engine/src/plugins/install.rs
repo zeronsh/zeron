@@ -267,6 +267,21 @@ fn installed(dir: &Path) -> Result<(String, Replaced), String> {
 }
 
 pub fn install(plugins_dir: &Path, package: &Package, source: &Source, rotated_from: Option<&str>) -> Result<Option<Replaced>, String> {
+    let pinned_root = super::snapshot::PinnedRoot::open_existing(plugins_dir)
+        .map_err(|_| super::PLUGINS_ROOT_UNAVAILABLE_ERROR.to_string())?;
+    install_in_pinned(plugins_dir, &pinned_root, package, source, rotated_from)
+}
+
+pub fn install_in_pinned(
+    plugins_dir: &Path,
+    pinned_root: &super::snapshot::PinnedRoot,
+    package: &Package,
+    source: &Source,
+    rotated_from: Option<&str>,
+) -> Result<Option<Replaced>, String> {
+    if !pinned_root.root_matches_path(plugins_dir) {
+        return Err(super::PLUGINS_ROOT_UNAVAILABLE_ERROR.to_string());
+    }
     let id = package.id().to_owned();
     let dir = plugins_dir.join(&id);
     let replaced = if std::fs::symlink_metadata(&dir).is_ok() {
@@ -284,7 +299,7 @@ pub fn install(plugins_dir: &Path, package: &Package, source: &Source, rotated_f
     } else {
         None
     };
-    if !zeron_update::is_real_dir(plugins_dir) {
+    if !pinned_root.root_matches_path(plugins_dir) {
         return Err(super::PLUGINS_ROOT_UNAVAILABLE_ERROR.to_string());
     }
     let incoming = plugins_dir.join(INCOMING_DIR);
@@ -297,7 +312,7 @@ pub fn install(plugins_dir: &Path, package: &Package, source: &Source, rotated_f
             return Err(super::PLUGINS_ROOT_UNAVAILABLE_ERROR.to_string());
         }
         Err(_) => {
-            if !zeron_update::is_real_dir(plugins_dir) {
+            if !pinned_root.root_matches_path(plugins_dir) {
                 return Err(super::PLUGINS_ROOT_UNAVAILABLE_ERROR.to_string());
             }
             return Err("Couldn't make room for it".to_string());
@@ -310,13 +325,13 @@ pub fn install(plugins_dir: &Path, package: &Package, source: &Source, rotated_f
             StageError::Failed(msg) => msg,
         })
         .and_then(|()| {
-            if !zeron_update::is_real_dir(plugins_dir) || !zeron_update::is_real_dir(&incoming) {
+            if !pinned_root.root_matches_path(plugins_dir) || !zeron_update::is_real_dir(&incoming) {
                 return Err(super::PLUGINS_ROOT_UNAVAILABLE_ERROR.to_string());
             }
             // What's about to be installed is what was verified.
             let check = scan::inspect(&staged, false);
             if check.sig != SigCheck::Valid(package.key.clone()) || check.hash != package.hash {
-                if !zeron_update::is_real_dir(plugins_dir)
+                if !pinned_root.root_matches_path(plugins_dir)
                     || !zeron_update::is_real_dir(&incoming)
                     || !zeron_update::is_real_dir(&staged)
                 {
@@ -328,7 +343,7 @@ pub fn install(plugins_dir: &Path, package: &Package, source: &Source, rotated_f
                 let old = incoming.join(format!("{id}-old-{}", crate::new_id()));
                 std::fs::rename(&dir, &old).map_err(|err| {
                     if err.kind() == std::io::ErrorKind::NotFound
-                        || !zeron_update::is_real_dir(plugins_dir)
+                        || !pinned_root.root_matches_path(plugins_dir)
                         || !zeron_update::is_real_dir(&incoming)
                     {
                         super::PLUGINS_ROOT_UNAVAILABLE_ERROR.to_string()
@@ -337,10 +352,12 @@ pub fn install(plugins_dir: &Path, package: &Package, source: &Source, rotated_f
                     }
                 })?;
                 if let Err(err) = std::fs::rename(&staged, &dir) {
-                    let _ = std::fs::rename(&old, &dir);
+                    if pinned_root.root_matches_path(plugins_dir) {
+                        let _ = std::fs::rename(&old, &dir);
+                    }
                     return Err(
                         if err.kind() == std::io::ErrorKind::NotFound
-                            || !zeron_update::is_real_dir(plugins_dir)
+                            || !pinned_root.root_matches_path(plugins_dir)
                             || !zeron_update::is_real_dir(&incoming)
                         {
                             super::PLUGINS_ROOT_UNAVAILABLE_ERROR.to_string()
@@ -349,12 +366,14 @@ pub fn install(plugins_dir: &Path, package: &Package, source: &Source, rotated_f
                         },
                     );
                 }
-                let _ = std::fs::remove_dir_all(&old);
+                if pinned_root.root_matches_path(plugins_dir) {
+                    let _ = std::fs::remove_dir_all(&old);
+                }
                 Ok(())
             } else {
                 std::fs::rename(&staged, &dir).map_err(|err| {
                     if err.kind() == std::io::ErrorKind::NotFound
-                        || !zeron_update::is_real_dir(plugins_dir)
+                        || !pinned_root.root_matches_path(plugins_dir)
                         || !zeron_update::is_real_dir(&incoming)
                     {
                         super::PLUGINS_ROOT_UNAVAILABLE_ERROR.to_string()
@@ -365,8 +384,10 @@ pub fn install(plugins_dir: &Path, package: &Package, source: &Source, rotated_f
             }
         });
     if result.is_err() {
-        let _ = std::fs::remove_dir_all(&staged);
-        if !zeron_update::is_real_dir(plugins_dir) || !zeron_update::is_real_dir(&incoming) {
+        if pinned_root.root_matches_path(plugins_dir) {
+            let _ = std::fs::remove_dir_all(&staged);
+        }
+        if !pinned_root.root_matches_path(plugins_dir) || !zeron_update::is_real_dir(&incoming) {
             return Err(super::PLUGINS_ROOT_UNAVAILABLE_ERROR.to_string());
         }
     }
@@ -923,6 +944,11 @@ pub fn found_checked(plugins_dir: &Path, id: &str, hash: &str) -> Option<Option<
 pub fn forget_found(plugins_dir: &Path, id: &str) {
     let _ = std::fs::remove_file(found_path(plugins_dir, id));
     let _ = std::fs::remove_file(found_package_path(plugins_dir, id));
+}
+
+pub fn forget_found_in_pinned(pinned_root: &super::snapshot::PinnedRoot, id: &str) {
+    let names = [format!("{id}.json"), format!("{id}.{EXTENSION}")];
+    pinned_root.remove_files_in_child_dir(UPDATES_DIR, &names);
 }
 
 pub fn keep_found(plugins_dir: &Path, id: &str, found: &Found, package: Option<&Package>) -> Result<(), String> {

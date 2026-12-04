@@ -24,6 +24,9 @@ mkdir -p "$OUT_DIR"
 
 ENGINE_SRC="${ZGX_ENGINE:-}"
 [[ -n "$ENGINE_SRC" ]] || die "ZGX_ENGINE: a built engine, a Zeron.app, its app tarball or its Zeron Engine"
+if [[ "$ENGINE_SRC" != /* && -e "$ENGINE_SRC" ]]; then
+  ENGINE_SRC="$(cd "$(dirname "$ENGINE_SRC")" && pwd)/$(basename "$ENGINE_SRC")"
+fi
 ENGINE_BIN="$ENGINE_SRC"
 if [[ "$ENGINE_SRC" == *.tar.gz ]]; then
   UNPACK="$OUT_DIR/.stable"

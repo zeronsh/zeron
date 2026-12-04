@@ -2328,6 +2328,15 @@ impl PinnedRoot {
                 .map_err(|e| e.to_string())
         }
     }
+
+    pub fn remove_files_in_child_dir(&self, child_dir: &str, names: &[String]) {
+        let Ok(child) = self.open_child_dir(child_dir) else {
+            return;
+        };
+        for name in names {
+            let _ = child.unlink_file_in_root(name);
+        }
+    }
 }
 
 /// Handle to a private staged directory tree (`.new-<child>-<id>`) inside a

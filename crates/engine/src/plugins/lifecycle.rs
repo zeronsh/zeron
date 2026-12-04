@@ -298,69 +298,91 @@ impl Plugins {
                 return Err(failed("Zeron is shutting down"));
             }
             this.ensure_plugins_root_for_write(true)?;
+            let pinned_root = super::snapshot::PinnedRoot::open_existing(&this.inner.plugins_dir)
+                .map_err(|_| failed(super::PLUGINS_ROOT_UNAVAILABLE_ERROR))?;
             let plugins_dir = this.inner.plugins_dir.clone();
             let staged = package_for_task.clone();
             #[cfg(test)]
             let before_commit = super::lock(&this.inner.install_before_commit_hook).take();
-            let replaced = blocking(move || {
+            #[cfg(test)]
+            let after_commit = super::lock(&this.inner.install_after_commit_hook).take();
+            let (replaced, pinned_root) = tokio::task::spawn_blocking(move || {
                 #[cfg(test)]
                 if let Some(hook) = before_commit {
                     hook();
                 }
-                install::install(&plugins_dir, &staged, &source, rotated_from.as_deref())
+                let res = install::install_in_pinned(
+                    &plugins_dir,
+                    &pinned_root,
+                    &staged,
+                    &source,
+                    rotated_from.as_deref(),
+                );
+                #[cfg(test)]
+                if res.is_ok()
+                    && let Some(hook) = after_commit
+                {
+                    hook();
+                }
+                (res, pinned_root)
             })
-            .await?;
+            .await
+            .map_err(|_| failed("Couldn't finish installing the plugin"))?;
+            let replaced = replaced.map_err(failed)?;
             let record = capability::record(&package_for_task.manifest);
             if replaced.is_none() && !keep_storage {
-                super::forget_storage(&this.inner.plugins_dir, &id_for_task);
+                super::forget_storage_in_pinned(&pinned_root, &id_for_task);
             }
-            this.update_state(|state| match &replaced {
-                None => {
-                    state.decisions.remove(&id_for_task);
-                    if author == Author::You && local {
-                        let granted = capability::inside_sandbox(&record);
-                        let permissions = granted["permissions"]
-                            .as_array()
-                            .into_iter()
-                            .flatten()
-                            .filter_map(|p| p.as_str().map(str::to_owned))
-                            .collect();
-                        state.decisions.insert(
-                            id_for_task.clone(),
-                            Decision {
-                                allowed: true,
-                                author_key: Some(package_for_task.key.clone()),
-                                permissions,
-                                content_hash: None,
-                                off: false,
-                                grants: Some(granted),
-                                reask: false,
-                            },
-                        );
+            install::forget_found_in_pinned(&pinned_root, &id_for_task);
+            this.try_update_state_in_pinned(&pinned_root, |state| {
+                match &replaced {
+                    None => {
+                        state.decisions.remove(&id_for_task);
+                        if author == Author::You && local {
+                            let granted = capability::inside_sandbox(&record);
+                            let permissions = granted["permissions"]
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .filter_map(|p| p.as_str().map(str::to_owned))
+                                .collect();
+                            state.decisions.insert(
+                                id_for_task.clone(),
+                                Decision {
+                                    allowed: true,
+                                    author_key: Some(package_for_task.key.clone()),
+                                    permissions,
+                                    content_hash: None,
+                                    off: false,
+                                    grants: Some(granted),
+                                    reask: false,
+                                },
+                            );
+                        }
+                    }
+                    Some(old) if old.key != package_for_task.key => {
+                        if let Some(d) = state.decisions.get_mut(&id_for_task)
+                            && d.allowed
+                        {
+                            d.author_key = Some(package_for_task.key.clone());
+                            d.content_hash = None;
+                            d.reask = true;
+                        }
+                    }
+                    Some(old) => {
+                        if let Some(d) = state.decisions.get_mut(&id_for_task)
+                            && d.allowed
+                            && d.author_key.is_none()
+                            && d.content_hash.as_deref() == Some(old.hash.as_str())
+                            && old.hash != package_for_task.hash
+                        {
+                            d.content_hash = Some(package_for_task.hash.clone());
+                            d.reask = true;
+                        }
                     }
                 }
-                Some(old) if old.key != package_for_task.key => {
-                    if let Some(d) = state.decisions.get_mut(&id_for_task)
-                        && d.allowed
-                    {
-                        d.author_key = Some(package_for_task.key.clone());
-                        d.content_hash = None;
-                        d.reask = true;
-                    }
-                }
-                Some(old) => {
-                    if let Some(d) = state.decisions.get_mut(&id_for_task)
-                        && d.allowed
-                        && d.author_key.is_none()
-                        && d.content_hash.as_deref() == Some(old.hash.as_str())
-                        && old.hash != package_for_task.hash
-                    {
-                        d.content_hash = Some(package_for_task.hash.clone());
-                        d.reask = true;
-                    }
-                }
+                Ok(())
             })?;
-            install::forget_found(&this.inner.plugins_dir, &id_for_task);
             Ok::<Option<install::Replaced>, RpcError>(replaced)
         })
         .await
@@ -568,38 +590,146 @@ impl Plugins {
         if fresh.path.is_none() {
             fresh.path = source.path.clone();
         }
-        let aside = {
-            let _scan = self.inner.scan_lock.lock().await;
-            if self.inner.shut_down.load(Ordering::SeqCst) {
-                return Err(failed("Zeron is shutting down"));
+        self.ensure_scanned().await;
+        if let Some(entry) = self.entry(id) {
+            if entry.item.builtin {
+                return Err(failed(super::manifest::RESERVED_ID_ERROR));
             }
-            let incoming = self.ensure_incoming_dir(false)?;
-            let aside = incoming.join(format!("{id}-reinstall-{}", crate::new_id()));
-            std::fs::rename(&dir, &aside).map_err(|_| failed("Couldn't replace the installed one"))?;
-            aside
-        };
-        let reinstall_result = match self.update_state(|state| {
-            state.decisions.remove(id);
-        }) {
-            Ok(()) => {
-                install::forget_found(&self.inner.plugins_dir, id);
-                self.install_package_keeping(package, fresh, true).await
-            }
-            Err(error) => Err(error),
-        };
-        match reinstall_result {
-            Ok(reply) => {
-                let _ = std::fs::remove_dir_all(&aside);
-                Ok(reply)
-            }
-            Err(error) => {
-                if std::fs::symlink_metadata(&dir).is_err() {
-                    let _ = std::fs::rename(&aside, &dir);
-                }
-                self.rescan().await;
-                Err(error)
+            if entry.item.own {
+                return Err(failed(format!(
+                    "You're making a plugin called {id} on this device. Remove or rename it first to install this one."
+                )));
             }
         }
+        fresh.version = package.manifest.version.clone();
+        fresh.installed_at = now_secs();
+        let local = zeron_rpc::caller().is_local();
+        let author = self.resolve_now(&package.key).await;
+        if self.inner.shut_down.load(Ordering::SeqCst) {
+            return Err(failed("Zeron is shutting down"));
+        }
+        let scan_guard = std::sync::Arc::clone(&self.inner.scan_lock).lock_owned().await;
+        if self.inner.shut_down.load(Ordering::SeqCst) {
+            return Err(failed("Zeron is shutting down"));
+        }
+        let this = self.clone();
+        let id_owned = id.to_owned();
+        let package_for_task = package.clone();
+        tokio::spawn(async move {
+            let _scan_guard = scan_guard;
+            if this.inner.shut_down.load(Ordering::SeqCst) {
+                return Err(failed("Zeron is shutting down"));
+            }
+            this.ensure_plugins_root_for_write(false)?;
+            let pinned_root = super::snapshot::PinnedRoot::open_existing(&this.inner.plugins_dir)
+                .map_err(|_| failed(super::PLUGINS_ROOT_UNAVAILABLE_ERROR))?;
+            let incoming = this.ensure_incoming_dir(false)?;
+            let aside = incoming.join(format!("{id_owned}-reinstall-{}", crate::new_id()));
+            let plugins_dir = this.inner.plugins_dir.clone();
+            let dir_block = plugins_dir.join(&id_owned);
+            let aside_block = aside.clone();
+            let staged = package_for_task.clone();
+            #[cfg(test)]
+            let before_commit = super::lock(&this.inner.install_before_commit_hook).take();
+            let (install_res, pinned_root) = tokio::task::spawn_blocking(move || {
+                if !pinned_root.root_matches_path(&plugins_dir) {
+                    return (
+                        Err(super::PLUGINS_ROOT_UNAVAILABLE_ERROR.to_string()),
+                        pinned_root,
+                    );
+                }
+                if std::fs::rename(&dir_block, &aside_block).is_err() {
+                    return (
+                        Err("Couldn't replace the installed one".to_string()),
+                        pinned_root,
+                    );
+                }
+                #[cfg(test)]
+                if let Some(hook) = before_commit {
+                    hook();
+                }
+                let res = install::install_in_pinned(
+                    &plugins_dir,
+                    &pinned_root,
+                    &staged,
+                    &fresh,
+                    None,
+                );
+                if res.is_err()
+                    && pinned_root.root_matches_path(&plugins_dir)
+                    && std::fs::symlink_metadata(&dir_block).is_err()
+                {
+                    let _ = std::fs::rename(&aside_block, &dir_block);
+                }
+                (res, pinned_root)
+            })
+            .await
+            .map_err(|_| failed("Couldn't finish reinstalling the plugin"))?;
+            install_res.map_err(failed)?;
+            let record = capability::record(&package_for_task.manifest);
+            let state_result = this.try_update_state_in_pinned(&pinned_root, |state| {
+                state.decisions.remove(&id_owned);
+                if author == Author::You && local {
+                    let granted = capability::inside_sandbox(&record);
+                    let permissions = granted["permissions"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|p| p.as_str().map(str::to_owned))
+                        .collect();
+                    state.decisions.insert(
+                        id_owned.clone(),
+                        Decision {
+                            allowed: true,
+                            author_key: Some(package_for_task.key.clone()),
+                            permissions,
+                            content_hash: None,
+                            off: false,
+                            grants: Some(granted),
+                            reask: false,
+                        },
+                    );
+                }
+                Ok(())
+            });
+            match state_result {
+                Ok(()) => {
+                    install::forget_found_in_pinned(&pinned_root, &id_owned);
+                    if pinned_root.root_matches_path(&this.inner.plugins_dir) {
+                        let _ = std::fs::remove_dir_all(&aside);
+                    }
+                    Ok(())
+                }
+                Err(error) => {
+                    if pinned_root.root_matches_path(&this.inner.plugins_dir) {
+                        let live_dir = this.inner.plugins_dir.join(&id_owned);
+                        if std::fs::symlink_metadata(&aside).is_ok() {
+                            let _ = std::fs::remove_dir_all(&live_dir);
+                            let _ = std::fs::rename(&aside, &live_dir);
+                        }
+                    }
+                    Err(error)
+                }
+            }
+        })
+        .await
+        .map_err(|_| failed("Couldn't finish reinstalling the plugin"))??;
+        self.rescan().await;
+        let entry = self
+            .entry(id)
+            .ok_or_else(|| failed(format!("There's no plugin {id}")))?;
+        let change = install::grant_change(&[], &package.manifest.permissions);
+        let mut reply = json!({
+            "plugin": entry.item,
+            "update": false,
+            "added": change.added,
+            "removed": change.removed,
+            "waiting": matches!(entry.item.status, Status::Pending | Status::Tampered),
+        });
+        if let Some(diff) = &entry.item.digest_diff {
+            reply["digest_diff"] = diff.clone();
+        }
+        RpcReply::value(&reply)
     }
 
     pub(super) fn spawn_update_checks(&self) {

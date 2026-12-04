@@ -12,6 +12,9 @@ if [[ -n "$ZGX_VERSION" ]]; then
   [[ "$ZGX_VERSION" == "$VERSION" || "$ZGX_VERSION" =~ ^"$VERSION"-(beta|dev)\.[0-9]+$ ]] ||
     { echo "ZGX_VERSION $ZGX_VERSION isn't the workspace's $VERSION, a beta of it or a staging build of it" >&2; exit 1; }
   [[ -f "${ZGX_ENGINE:-}" ]] || { echo "ZGX_ENGINE: a zeron-engine binary, or a release's linux tarball" >&2; exit 1; }
+  if [[ "$ZGX_ENGINE" != /* ]]; then
+    ZGX_ENGINE="$(cd "$(dirname "$ZGX_ENGINE")" && pwd)/$(basename "$ZGX_ENGINE")"
+  fi
   VERSION="$ZGX_VERSION"
 fi
 OUT_DIR="$ROOT/target/package"
