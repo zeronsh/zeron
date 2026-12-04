@@ -1,0 +1,14 @@
+/target/
+**/target/
+**/node_modules/
+/benchmark-results/
+.DS_Store
+__pycache__/
+*.pyc
+/comparison.csv*
+
+.wrangler/
+
+# An app's generated types (`zgx types`, `zgx check`).
+.zgx/
+crates/zgx-video/examples/showcase/score.wav

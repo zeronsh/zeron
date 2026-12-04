@@ -1,0 +1,1140 @@
+@import 'tailwindcss';
+@import 'fumadocs-ui/css/neutral.css';
+/* Fumadocs' preset, less the layouts this site doesn't use (flux, notebook,
+   home) and its code block styles (lib/code-frame.mjs has its own). */
+@import 'fumadocs-ui/css/lib/base.css';
+@plugin '../../node_modules/fumadocs-ui/dist/tailwind/typography.js';
+@import 'fumadocs-ui/css/generated/docs.css';
+@import 'fumadocs-ui/css/generated/shared.css';
+@import '@fontsource-variable/geist';
+@import '@fontsource-variable/geist-mono';
+
+@source '../../content-src/**/*.mdx';
+
+/* ---- Tokens (design/BRIEF.md): white ground, green-black ink, one green. -- */
+@theme {
+  --font-sans: 'Geist Variable', ui-sans-serif, system-ui, sans-serif;
+  --font-mono: 'Geist Mono Variable', ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  --color-paper: #ffffff;
+  --color-paper-2: #f6f8f7;
+  --color-surface: #ffffff;
+  --color-ink: #11231b;
+  --color-ink-2: #4d6157;
+  --color-hairline: color-mix(in oklab, #11231b 10%, transparent);
+  --color-hairline-strong: color-mix(in oklab, #11231b 17%, transparent);
+  --color-signal: #0b7a4f;
+  --color-signal-soft: color-mix(in oklab, #0b7a4f 9%, transparent);
+  --color-wash: linear-gradient(135deg, #eef6f1 0%, #f7f5ef 60%, #f6efe9 100%);
+  --color-code: #ffffff;
+  --color-zgx: #0b7a4f;
+  --color-zgx-luau: #5aa585;
+
+  --color-fd-background: var(--color-paper);
+  --color-fd-foreground: var(--color-ink);
+  --color-fd-muted: var(--color-paper-2);
+  --color-fd-muted-foreground: #5a6d63;
+  --color-fd-popover: var(--color-surface);
+  --color-fd-popover-foreground: var(--color-ink);
+  --color-fd-card: var(--color-surface);
+  --color-fd-card-foreground: var(--color-ink);
+  --color-fd-border: var(--color-hairline);
+  --color-fd-primary: var(--color-signal);
+  --color-fd-primary-foreground: #ffffff;
+  --color-fd-secondary: var(--color-paper-2);
+  --color-fd-secondary-foreground: var(--color-ink);
+  --color-fd-accent: color-mix(in oklab, #161614 5%, transparent);
+  --color-fd-accent-foreground: var(--color-ink);
+  --color-fd-ring: var(--color-signal);
+  --color-fd-overlay: color-mix(in oklab, #161614 24%, transparent);
+}
+
+/* Dark is its own palette, not the light one turned over: a green-black
+   ground, warm ink, and a mint signal bright enough to read as light. */
+.dark,
+.dark #nd-sidebar {
+  --color-paper: #0a0f0c;
+  --color-paper-2: #0d1310;
+  --color-surface: #101712;
+  --color-ink: #e9f1ec;
+  --color-ink-2: #a9bcb1;
+  --color-hairline: color-mix(in oklab, #e9f1ec 10%, transparent);
+  --color-hairline-strong: color-mix(in oklab, #e9f1ec 17%, transparent);
+  --color-signal: #4ad69c;
+  --color-signal-soft: color-mix(in oklab, #4ad69c 12%, transparent);
+  --color-wash: linear-gradient(135deg, #0f1d17 0%, #111614 60%, #18130f 100%);
+  --color-code: #0c120f;
+  --color-zgx: #4ad69c;
+  --color-zgx-luau: #2e8f67;
+
+  --color-fd-background: var(--color-paper);
+  --color-fd-foreground: var(--color-ink);
+  --color-fd-muted: var(--color-paper-2);
+  --color-fd-muted-foreground: #97ab9f;
+  --color-fd-popover: var(--color-surface);
+  --color-fd-popover-foreground: var(--color-ink);
+  --color-fd-card: var(--color-surface);
+  --color-fd-card-foreground: var(--color-ink);
+  --color-fd-border: var(--color-hairline);
+  --color-fd-primary: var(--color-signal);
+  --color-fd-primary-foreground: #04150d;
+  --color-fd-secondary: #131b16;
+  --color-fd-secondary-foreground: var(--color-ink);
+  --color-fd-accent: color-mix(in oklab, #f1f0ea 7%, transparent);
+  --color-fd-accent-foreground: var(--color-ink);
+  --color-fd-ring: var(--color-signal);
+  --color-fd-overlay: color-mix(in oklab, black 50%, transparent);
+}
+
+html {
+  scrollbar-gutter: stable;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+/* The doc set switcher's menu is placed against the page but hangs from the
+   sticky sidebar, so a page scrolling under it drags it along until script
+   puts it back, every wheel tick. The page holds still while it's open, as
+   under a native menu; the stable gutter above keeps the layout where it is. */
+html:has(#nd-sidebar button[data-popup-open]) {
+  overflow: hidden;
+}
+
+html > body[data-scroll-locked] {
+  margin-right: 0px !important;
+  --removed-body-scroll-bar-size: 0px !important;
+}
+
+::selection {
+  background: color-mix(in oklab, var(--color-fd-primary) 28%, transparent);
+}
+
+/* ---- Code blocks (lib/code-frame.mjs builds them, CodeBlocks.astro runs them). */
+:root {
+  --cb-bg: var(--color-code);
+  --cb-head: #f7f9f8;
+  --cb-border: color-mix(in oklab, var(--color-fd-foreground) 11%, transparent);
+  --cb-line-hl: color-mix(in oklab, var(--color-fd-primary) 9%, transparent);
+}
+.dark {
+  --cb-bg: var(--color-code);
+  --cb-head: #111915;
+  --cb-border: color-mix(in oklab, var(--color-fd-foreground) 10%, transparent);
+  --cb-line-hl: color-mix(in oklab, var(--color-fd-primary) 12%, transparent);
+}
+.cb {
+  position: relative;
+  margin: 1.5rem 0;
+  border: 1px solid var(--cb-border);
+  border-radius: 0.75rem;
+  background: var(--cb-bg);
+  overflow: hidden;
+  font-size: 0.8125rem;
+}
+.cb-head {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  min-height: 2.375rem;
+  padding: 0 0.375rem 0 1rem;
+  border-bottom: 1px solid var(--cb-border);
+  background: var(--cb-head);
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+  line-height: 1;
+  color: var(--color-fd-muted-foreground);
+}
+.cb-title {
+  color: var(--color-fd-foreground);
+  font-weight: 500;
+}
+.cb-lang-end {
+  margin-left: auto;
+}
+.cb-copy {
+  display: grid;
+  place-items: center;
+  width: 1.75rem;
+  height: 1.75rem;
+  margin-left: auto;
+  border-radius: 0.375rem;
+  color: var(--color-fd-muted-foreground);
+  transition: color 120ms ease, background-color 120ms ease;
+}
+.cb-lang-end + .cb-copy {
+  margin-left: 0;
+}
+.cb-copy:hover {
+  color: var(--color-fd-foreground);
+  background: color-mix(in oklab, var(--color-fd-foreground) 7%, transparent);
+}
+.cb-copy[data-copied] {
+  color: var(--color-fd-primary);
+}
+.cb-copy:focus-visible,
+.cb-tab:focus-visible,
+.cb-pre:focus-visible {
+  outline: 2px solid var(--color-fd-ring);
+  outline-offset: -2px;
+}
+.cb-tabs {
+  display: flex;
+  align-self: stretch;
+  gap: 1rem;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.cb-tab {
+  position: relative;
+  display: flex;
+  align-items: center;
+  padding: 0 0.125rem;
+  white-space: nowrap;
+  color: var(--color-fd-muted-foreground);
+  font: inherit;
+  transition: color 120ms ease;
+}
+.cb-tab:hover,
+.cb-tab[aria-selected='true'] {
+  color: var(--color-fd-foreground);
+}
+.cb-tab[aria-selected='true']::after {
+  content: '';
+  position: absolute;
+  inset: auto 0 -1px;
+  height: 1.5px;
+  background: var(--color-fd-foreground);
+}
+.cb-pre,
+.prose .cb-pre {
+  margin: 0;
+  padding: 0.95rem 0;
+  overflow-x: auto;
+  background: transparent !important;
+  border: 0;
+  border-radius: 0;
+  font-family: var(--font-mono);
+  font-size: 0.8125rem;
+  line-height: 1.65;
+  tab-size: 4;
+  font-variant-ligatures: none;
+  font-feature-settings: 'liga' 0, 'calt' 0;
+  scrollbar-width: thin;
+  scrollbar-color: var(--cb-border) transparent;
+}
+.cb-pre code {
+  display: grid;
+  width: max-content;
+  min-width: 100%;
+  padding: 0;
+  border: 0;
+  background: none;
+  font-size: inherit;
+  white-space: pre;
+}
+.cb-pre .line {
+  position: relative;
+  padding: 0 1.125rem;
+  min-height: 1lh;
+}
+.cb-pre .line.highlighted {
+  background: var(--cb-line-hl);
+  box-shadow: inset 2px 0 var(--color-fd-primary);
+}
+.cb-pre .line.diff.add {
+  background: color-mix(in oklab, #2ea043 14%, transparent);
+}
+.cb-pre .line.diff.remove {
+  background: color-mix(in oklab, #e5534b 13%, transparent);
+  opacity: 0.8;
+}
+.cb-pre .line.diff::before {
+  position: absolute;
+  left: 0.375rem;
+  color: var(--color-fd-muted-foreground);
+}
+.cb-pre .line.diff.add::before {
+  content: '+';
+}
+.cb-pre .line.diff.remove::before {
+  content: '−';
+}
+.cb-pre.has-focused .line:not(.focused) {
+  opacity: 0.45;
+}
+/* The themes' colours: light by default, dark under .dark. */
+.cb-pre span {
+  color: var(--shiki-light);
+}
+.dark .cb-pre span {
+  color: var(--shiki-dark);
+}
+@media (forced-colors: active) {
+  .cb-pre span {
+    color: CanvasText !important;
+  }
+}
+
+/* ---- Docs chrome and typography (design/BRIEF.md). ---------------------- */
+
+/* The sidebar sits on a slightly darker paper than the page. */
+#nd-sidebar {
+  background: var(--color-paper-2);
+  border-color: var(--color-hairline);
+}
+#nd-sidebar a[href='/'] {
+  font-size: 1rem;
+}
+/* Search: a field, its keys in mono. */
+#nd-sidebar button[data-search-full] {
+  height: 2.25rem;
+  padding-inline: 0.65rem 0.4rem;
+  border-color: var(--color-hairline);
+  border-radius: 0.6rem;
+  background: var(--color-surface);
+  box-shadow: 0 1px 0 color-mix(in oklab, var(--color-ink) 4%, transparent);
+  font-size: 0.8125rem;
+}
+#nd-sidebar button[data-search-full] kbd {
+  border-color: var(--color-hairline);
+  background: var(--color-paper-2);
+  font-family: var(--font-mono);
+  font-size: 0.6875rem;
+}
+/* The doc set switcher: a card, the set's icon on a signal tile, its line beneath. */
+#nd-sidebar button[aria-haspopup='dialog']:not([data-search-full]) {
+  align-items: center;
+  gap: 0.7rem;
+  padding: 0.55rem 0.6rem;
+  border-color: var(--color-hairline);
+  border-radius: 0.75rem;
+  background: var(--color-surface);
+  box-shadow: 0 1px 0 color-mix(in oklab, var(--color-ink) 4%, transparent);
+}
+#nd-sidebar button[aria-haspopup='dialog']:not([data-search-full]):hover {
+  border-color: var(--color-hairline-strong);
+  background: var(--color-surface);
+}
+#nd-sidebar button[aria-haspopup='dialog']:not([data-search-full]) > div:first-child {
+  width: 2rem;
+  height: 2rem;
+  padding: 0.4rem;
+  border-radius: 0.55rem;
+  background: var(--color-signal-soft);
+  color: var(--color-signal);
+}
+#nd-sidebar button[aria-haspopup='dialog']:not([data-search-full]) p {
+  margin: 0;
+  font-size: 0.875rem;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+#nd-sidebar button[aria-haspopup='dialog']:not([data-search-full]) p + p {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  margin-top: 0.1rem;
+  font-size: 0.75rem;
+  font-weight: 400;
+  line-height: 1.35;
+  letter-spacing: 0;
+  color: var(--color-fd-muted-foreground);
+}
+/* Group labels: small mono capitals. */
+#nd-sidebar p:not(button p) {
+  margin-top: 1.6rem;
+  margin-bottom: 0.35rem;
+  font-family: var(--font-mono);
+  font-size: 0.6875rem;
+  font-weight: 500;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--color-fd-muted-foreground);
+}
+#nd-sidebar p:not(button p):first-child {
+  margin-top: 0.6rem;
+}
+/* Items: quiet until hovered; the page you're on carries the signal. */
+#nd-sidebar a[data-active] {
+  position: relative;
+  padding-block: 0.36rem;
+  border-radius: 0.5rem;
+  font-size: 0.84375rem;
+  line-height: 1.35;
+  color: color-mix(in oklab, var(--color-ink) 72%, transparent);
+}
+#nd-sidebar a[data-active]:hover {
+  background: color-mix(in oklab, var(--color-ink) 4.5%, transparent);
+  color: var(--color-ink);
+}
+#nd-sidebar a[data-active='true'] {
+  background: var(--color-surface);
+  box-shadow: 0 0 0 1px var(--color-hairline), 0 1px 2px color-mix(in oklab, var(--color-ink) 5%, transparent);
+  color: var(--color-ink);
+  font-weight: 550;
+}
+#nd-sidebar a[data-active='true']::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 0.45rem;
+  bottom: 0.45rem;
+  width: 2px;
+  border-radius: 2px;
+  background: var(--color-signal);
+}
+
+/* Contents: mono heading, a signal bar for where you are. */
+#nd-toc #toc-title {
+  font-family: var(--font-mono);
+  font-size: 0.6875rem;
+  font-weight: 500;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--color-fd-muted-foreground);
+}
+#nd-toc #toc-title svg {
+  display: none;
+}
+#nd-toc a {
+  padding-block: 0.28rem;
+  font-size: 0.8125rem;
+  line-height: 1.4;
+  color: var(--color-fd-muted-foreground);
+}
+#nd-toc a:hover {
+  color: var(--color-ink);
+}
+#nd-toc a[data-active='true'] {
+  color: var(--color-signal);
+}
+
+/* The page: a mono eyebrow, a serif title, a quiet lede. */
+#nd-page {
+  max-width: 50rem;
+}
+.doc-eyebrow {
+  margin: 0 0 0.75rem;
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+  letter-spacing: 0.02em;
+  color: var(--color-signal);
+}
+#nd-page h1 {
+  font-size: clamp(1.9rem, 3.2vw, 2.4rem);
+  font-weight: 600;
+  line-height: 1.12;
+  letter-spacing: -0.035em;
+  text-wrap: balance;
+}
+#nd-page h1 + p {
+  margin-top: 0.4rem;
+  font-size: 1.0625rem;
+  line-height: 1.55;
+  color: var(--color-fd-muted-foreground);
+  text-wrap: pretty;
+}
+.prose {
+  font-size: 0.96875rem;
+  line-height: 1.75;
+  color: var(--color-ink-2);
+}
+.prose :where(h2, h3, h4) {
+  color: var(--color-ink);
+  scroll-margin-top: 5.5rem;
+  text-wrap: balance;
+}
+.prose :where(h2) {
+  margin: 3em 0 0.8em;
+  padding-top: 1.4em;
+  border-top: 1px solid var(--color-hairline);
+  font-size: 1.4375rem;
+  line-height: 1.3;
+  letter-spacing: -0.02em;
+  font-weight: 600;
+}
+.prose > :first-child,
+.prose > div > :first-child,
+.prose > h2:first-child {
+  margin-top: 0;
+}
+.prose :where(h3) {
+  margin: 2.1em 0 0.6em;
+  font-size: 1.125rem;
+  line-height: 1.4;
+  letter-spacing: -0.012em;
+  font-weight: 600;
+}
+.prose :where(h4) {
+  margin: 1.8em 0 0.5em;
+  font-size: 1rem;
+  font-weight: 600;
+}
+.prose :where(p) {
+  margin: 1.05em 0;
+  text-wrap: pretty;
+}
+.prose :where(strong) {
+  font-weight: 600;
+  color: var(--color-ink);
+}
+.prose :where(a):not(.heading-anchor) {
+  color: var(--color-ink);
+  font-weight: 500;
+  text-decoration-line: underline;
+  text-decoration-thickness: 1px;
+  text-underline-offset: 0.22em;
+  text-decoration-color: color-mix(in oklab, var(--color-signal) 55%, transparent);
+  transition: text-decoration-color 150ms ease-out, color 150ms ease-out;
+}
+.prose :where(a):not(.heading-anchor):hover {
+  color: var(--color-signal);
+  text-decoration-color: var(--color-signal);
+}
+.prose :where(code):not(pre code) {
+  padding: 0.14em 0.38em;
+  border: 0;
+  border-radius: 0.375rem;
+  background: color-mix(in oklab, var(--color-ink) 6.5%, transparent);
+  color: var(--color-ink);
+  font-family: var(--font-mono);
+  font-size: 0.84em;
+  font-weight: 450;
+  font-variant-ligatures: none;
+  overflow-wrap: anywhere;
+}
+.prose :where(a code) {
+  color: inherit;
+}
+.prose :where(ul, ol) {
+  margin: 1em 0;
+  padding-left: 1.4em;
+}
+.prose :where(li) {
+  margin: 0.35em 0;
+  padding-left: 0.2em;
+}
+.prose :where(ul > li)::marker {
+  color: var(--color-signal);
+}
+.prose :where(ol > li)::marker {
+  font-family: var(--font-mono);
+  font-size: 0.85em;
+  color: var(--color-fd-muted-foreground);
+}
+.prose :where(hr) {
+  margin: 2.5em 0;
+  border-color: var(--color-hairline);
+}
+.heading-anchor {
+  margin-left: 0.45rem;
+  color: var(--color-fd-muted-foreground);
+  font-weight: 400;
+  text-decoration: none;
+  opacity: 0;
+  transition: opacity 150ms ease-out;
+}
+:is(h2, h3):hover > .heading-anchor,
+.heading-anchor:focus-visible {
+  opacity: 1;
+}
+
+/* Tables: a rounded frame that scrolls sideways when wide. */
+.prose table:not(.perf-table) {
+  display: block;
+  width: max-content;
+  max-width: 100%;
+  overflow-x: auto;
+  margin: 1.75em 0;
+  border: 1px solid var(--cb-border);
+  border-radius: 0.75rem;
+  border-collapse: separate;
+  border-spacing: 0;
+  font-size: 0.875rem;
+  line-height: 1.55;
+  font-variant-numeric: tabular-nums;
+}
+.prose table:not(.perf-table) :where(th, td) {
+  padding: 0.6rem 0.9rem;
+  border: 0;
+  text-align: left;
+  vertical-align: top;
+}
+.prose table:not(.perf-table) {
+  background: var(--color-surface);
+}
+.prose table:not(.perf-table) code {
+  overflow-wrap: normal;
+  white-space: nowrap;
+}
+.prose table:not(.perf-table) th {
+  background: var(--cb-head);
+  border-bottom: 1px solid var(--cb-border);
+  color: var(--color-fd-muted-foreground);
+  font-family: var(--font-mono);
+  font-size: 0.6875rem;
+  font-weight: 500;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+.prose table:not(.perf-table) tbody tr + tr td {
+  border-top: 1px solid var(--cb-border);
+}
+
+/* Callouts (lib/rehype-prose.mjs). */
+.callout {
+  display: flex;
+  gap: 0.75rem;
+  margin: 1.75em 0;
+  padding: 0.95rem 1.15rem;
+  border: 1px solid var(--callout-border);
+  border-left: 3px solid var(--callout-accent);
+  border-radius: 0.6rem;
+  background: var(--callout-bg);
+  font-size: 0.9375rem;
+  line-height: 1.65;
+}
+.callout[data-kind='note'] {
+  --callout-accent: hsl(212, 80%, 46%);
+  --callout-border: color-mix(in oklab, var(--callout-accent) 28%, transparent);
+  --callout-bg: color-mix(in oklab, var(--callout-accent) 6%, transparent);
+}
+.callout[data-kind='warning'] {
+  --callout-accent: hsl(35, 92%, 38%);
+  --callout-border: color-mix(in oklab, var(--callout-accent) 30%, transparent);
+  --callout-bg: color-mix(in oklab, var(--callout-accent) 6.5%, transparent);
+}
+.dark .callout[data-kind='note'] {
+  --callout-accent: hsl(212, 90%, 66%);
+}
+.dark .callout[data-kind='warning'] {
+  --callout-accent: hsl(38, 92%, 60%);
+}
+.callout-icon {
+  flex: none;
+  margin-top: 0.22rem;
+  color: var(--callout-accent);
+}
+.callout-body {
+  min-width: 0;
+}
+.callout-body > :first-child {
+  margin-top: 0;
+}
+.callout-body > :last-child {
+  margin-bottom: 0;
+}
+
+/* ---- Performance charts (components/perf). ------------------------------ */
+.perf-headline {
+  margin: 0.5rem 0 2rem;
+}
+.perf-verdict {
+  font-size: clamp(1.4rem, 2.4vw, 1.75rem);
+  line-height: 1.25;
+  font-weight: 600;
+  letter-spacing: -0.03em;
+  text-wrap: balance;
+  margin: 0;
+  color: var(--color-ink);
+}
+.perf-meta {
+  margin: 0.75rem 0 1.5rem;
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+  color: var(--color-fd-muted-foreground);
+}
+.perf-meta a {
+  color: inherit;
+}
+.perf-meta code {
+  font-size: inherit;
+  background: none;
+  padding: 0;
+}
+.perf-cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 10rem), 1fr));
+  margin: 0;
+  border: 1px solid var(--color-hairline);
+  border-radius: 1rem;
+  background: var(--color-surface);
+  overflow: hidden;
+}
+.perf-card {
+  display: flex;
+  flex-direction: column;
+  gap: 0.2rem;
+  padding: 1.1rem 1.15rem 1rem;
+  box-shadow: -1px 0 0 var(--color-hairline), 0 -1px 0 var(--color-hairline);
+}
+.perf-card dt {
+  order: 2;
+  margin-top: 0.3rem;
+  font-size: 0.8125rem;
+  font-weight: 600;
+  line-height: 1.35;
+  color: var(--color-ink);
+}
+.perf-card dd {
+  margin: 0;
+}
+.perf-big {
+  order: 1;
+  font-size: 2.1rem;
+  font-weight: 600;
+  line-height: 1;
+  letter-spacing: -0.04em;
+  font-variant-numeric: tabular-nums;
+  color: var(--color-ink);
+}
+.perf-detail {
+  order: 3;
+  display: flex;
+  flex-direction: column;
+  font-size: 0.75rem;
+  line-height: 1.45;
+  color: var(--color-fd-muted-foreground);
+}
+.perf-note {
+  color: var(--color-fd-muted-foreground);
+}
+.perf-charts {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 19rem), 1fr));
+  gap: 1rem 1.5rem;
+  margin: 1rem 0 2rem;
+}
+.perf-chart {
+  margin: 0;
+}
+.perf-chart table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.78rem;
+  font-variant-numeric: tabular-nums;
+  table-layout: fixed;
+}
+.perf-chart caption {
+  text-align: left;
+  padding-bottom: 0.5rem;
+}
+.perf-chart-title {
+  display: block;
+  font-weight: 600;
+  font-size: 0.875rem;
+  color: var(--color-fd-foreground);
+}
+.perf-chart-unit {
+  display: block;
+  color: var(--color-fd-muted-foreground);
+  font-size: 0.75rem;
+  line-height: 1.4;
+}
+.perf-chart tbody {
+  border-top: 1px solid var(--color-fd-border);
+}
+.perf-chart th,
+.perf-chart td {
+  padding: 0.12rem 0;
+  line-height: 1.35;
+  text-align: left;
+  font-weight: 400;
+  vertical-align: middle;
+  border: 0;
+  background: none;
+}
+.perf-col-mode {
+  width: 4.75rem;
+}
+.perf-col-fw {
+  width: 5.5rem;
+}
+.perf-chart .perf-mode {
+  padding-right: 0.5rem;
+  color: var(--color-fd-muted-foreground);
+  vertical-align: top;
+  padding-top: 0.3rem;
+}
+.perf-chart .perf-fw {
+  padding-right: 0.5rem;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--color-fd-foreground);
+}
+.perf-chart tr[data-fw^='zgx'] .perf-fw,
+.perf-chart tr[data-fw^='zgx'] .perf-value {
+  font-weight: 600;
+}
+.perf-cell {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+}
+.perf-track {
+  position: relative;
+  margin-right: 0.35rem;
+  flex: 1 1 auto;
+  min-width: 2rem;
+  height: 0.7rem;
+  display: block;
+}
+/* The trials' range (or p10–p90): a hairline across the bar's end. */
+.perf-whisker {
+  position: absolute;
+  top: 50%;
+  height: 1px;
+  min-width: 1px;
+  background: var(--color-fd-foreground);
+  opacity: 0.55;
+}
+.perf-whisker::before,
+.perf-whisker::after {
+  content: '';
+  position: absolute;
+  top: -3px;
+  width: 1px;
+  height: 7px;
+  background: inherit;
+}
+.perf-whisker::before {
+  left: 0;
+}
+.perf-whisker::after {
+  right: 0;
+}
+.perf-bar {
+  display: block;
+  height: 100%;
+  border-radius: 0 4px 4px 0;
+  background: color-mix(in oklab, var(--color-fd-muted-foreground) 45%, transparent);
+}
+tr[data-fw='zgx'] .perf-bar {
+  background: var(--color-zgx);
+}
+tr[data-fw='zgx-luau'] .perf-bar {
+  background: var(--color-zgx-luau);
+}
+.perf-value {
+  flex: none;
+  width: 2.9rem;
+  text-align: right;
+  color: var(--color-fd-foreground);
+}
+@media (forced-colors: active) {
+  .perf-bar {
+    background: CanvasText !important;
+  }
+}
+
+/* ---- The Luau API index (components/LuauApi). -------------------------- */
+.api-list {
+  margin: 0 0 2.5rem;
+}
+.api-item {
+  padding: 0.75rem 0;
+  border-top: 1px solid var(--color-fd-border);
+  scroll-margin-top: 5rem;
+}
+.api-item dt code {
+  font-family: var(--font-mono);
+  font-size: 0.875rem;
+  font-weight: 600;
+  color: var(--color-fd-foreground);
+}
+.api-item dt a:hover code {
+  color: var(--color-fd-primary);
+}
+.api-item dd {
+  margin: 0.3rem 0 0;
+}
+.api-type code {
+  display: block;
+  font-family: var(--font-mono);
+  font-size: 0.78rem;
+  line-height: 1.55;
+  color: var(--color-fd-muted-foreground);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.api-doc {
+  font-size: 0.875rem;
+  line-height: 1.55;
+  color: var(--color-fd-foreground);
+}
+.api-doc code {
+  font-family: var(--font-mono);
+  font-size: 0.85em;
+}
+
+/* Skip past the header or sidebar to the page, for the keyboard. */
+.skip {
+  position: fixed;
+  left: -999px;
+  top: 0.5rem;
+  z-index: 100;
+  padding: 0.5rem 0.75rem;
+  border-radius: 0.5rem;
+  background: var(--color-fd-primary);
+  color: var(--color-fd-primary-foreground);
+  font-weight: 550;
+}
+.skip:focus {
+  left: 0.5rem;
+}
+
+/* ---- The home page's benchmark chart (components/home/BenchDots). ------- */
+:root {
+  --dot-gpui-fast: #2f6fd6;
+  --dot-mygo: #c26a12;
+  --dot-rune: #8b46c9;
+}
+.dark {
+  --dot-gpui-fast: #4a8bf0;
+  --dot-mygo: #c97d26;
+  --dot-rune: #a578f0;
+}
+.dots {
+  --dots-label: 11.5rem;
+  --dots-value: 4.5rem;
+}
+.dots-axis,
+.dots-row {
+  display: grid;
+  grid-template-columns: var(--dots-label) minmax(0, 1fr) var(--dots-value);
+  align-items: center;
+  column-gap: 1rem;
+}
+.dots-axis {
+  height: 1.5rem;
+  margin-bottom: 0.25rem;
+  font-size: 0.75rem;
+  color: var(--color-fd-muted-foreground);
+}
+.dots-axis-label {
+  font-size: 0.75rem;
+}
+.dots-ticks {
+  position: relative;
+  height: 100%;
+}
+.dots-ticks span {
+  position: absolute;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+.dots-axis-end {
+  text-align: right;
+  font-family: var(--font-mono);
+  color: var(--color-zgx);
+  font-weight: 600;
+}
+.dots-rows {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.dots-row {
+  height: 2.6rem;
+  border-top: 1px solid color-mix(in oklab, var(--color-fd-foreground) 7%, transparent);
+}
+.dots-label {
+  font-size: 0.875rem;
+  font-weight: 550;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.dots-mode {
+  font-weight: 400;
+  color: var(--color-fd-muted-foreground);
+}
+.dots-track {
+  position: relative;
+  height: 100%;
+}
+.dots-grid,
+.dots-one {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 1px;
+  background: color-mix(in oklab, var(--color-fd-foreground) 8%, transparent);
+}
+.dots-one {
+  width: 2px;
+  margin-left: -1px;
+  background: var(--color-zgx);
+}
+.dots-value {
+  text-align: right;
+  font-family: var(--font-mono);
+  font-size: 0.8125rem;
+  font-variant-numeric: tabular-nums;
+  color: var(--color-fd-foreground);
+}
+.dot {
+  position: absolute;
+  top: 50%;
+  width: 0.7rem;
+  height: 0.7rem;
+  transform: translate(-50%, -50%);
+  border: 2px solid var(--cb-bg, var(--color-fd-background));
+  box-sizing: content-box;
+}
+.dot-gpui-fast {
+  border-radius: 50%;
+  background: var(--dot-gpui-fast);
+}
+.dot-mygo {
+  border-radius: 2px;
+  background: var(--dot-mygo);
+}
+.dot-rune {
+  background: var(--dot-rune);
+  border-radius: 1px;
+  transform: translate(-50%, -50%) rotate(45deg) scale(0.92);
+}
+.legend .dot-rune {
+  transform: rotate(45deg) scale(0.92);
+}
+@media (max-width: 640px) {
+  /* On a phone each test's name sits above a full-width track. */
+  .dots {
+    --dots-value: 3.2rem;
+  }
+  .dots-axis,
+  .dots-row {
+    grid-template-columns: minmax(0, 1fr) var(--dots-value);
+  }
+  .dots-axis-label {
+    display: none;
+  }
+  .dots-row {
+    grid-template-rows: auto 1.6rem;
+    height: auto;
+    padding: 0.55rem 0 0.25rem;
+    row-gap: 0.15rem;
+  }
+  .dots-label {
+    grid-column: 1 / -1;
+    font-size: 0.8125rem;
+  }
+  .dots-mode {
+    display: inline;
+    font-size: inherit;
+  }
+  .dots-track {
+    grid-row: 2;
+  }
+  .dots-value {
+    grid-row: 2;
+  }
+}
+
+@media (max-width: 640px) {
+  /* Luau's tabs at half the width: a phone's column is narrow. */
+  .cb-pre {
+    tab-size: 2;
+  }
+  .cb-pre .line {
+    padding-inline: 0.875rem;
+  }
+  /* Under the mobile header and its table-of-contents bar. */
+  .prose :where(h2, h3, h4) {
+    scroll-margin-top: 7.5rem;
+  }
+}
+
+/* "Edit on GitHub": a quiet link under the page, not a bar across it. */
+#nd-page a[href*='/edit/main/'] {
+  align-self: flex-start;
+  margin-top: 1.5rem;
+  padding: 0;
+  border: 0;
+  background: none;
+  font-size: 0.8125rem;
+  font-weight: 500;
+  color: var(--color-fd-muted-foreground);
+}
+#nd-page a[href*='/edit/main/']:hover {
+  background: none;
+  color: var(--color-fd-foreground);
+}
+
+/* The page's actions (copy as Markdown, open in…): quiet, under the title. */
+#nd-page h1 ~ div button,
+#nd-page h1 ~ div a[data-slot],
+#nd-page h1 + p + div button {
+  border-color: var(--color-hairline);
+  background: transparent;
+  font-size: 0.75rem;
+  color: var(--color-fd-muted-foreground);
+}
+#nd-page h1 ~ div button:hover {
+  background: color-mix(in oklab, var(--color-ink) 5%, transparent);
+  color: var(--color-ink);
+}
+
+/* The chart's entrance: each mark travels from the zgx line to its value. */
+.dots .dot {
+  animation: dot-in 900ms cubic-bezier(0.2, 0.8, 0.2, 1) both paused;
+  animation-delay: calc(120ms + var(--row, 0) * 45ms);
+}
+.bench-card.in .dots .dot {
+  animation-play-state: running;
+}
+@keyframes dot-in {
+  from {
+    left: var(--one);
+    opacity: 0;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .dots .dot {
+    animation: none;
+  }
+}
+
+@media (max-width: 640px) {
+  /* A wide table scrolls sideways rather than squeezing its prose to a word a line. */
+  .prose table:not(.perf-table) td {
+    min-width: 9.5rem;
+  }
+}
+
+/* The doc set switcher's list: each set's icon on the same signal tile as the button's. */
+[role='dialog'][data-side] {
+  padding: 0.35rem;
+  border-color: var(--color-hairline);
+  border-radius: 0.9rem;
+  background: color-mix(in oklab, var(--color-surface) 92%, transparent);
+  box-shadow: 0 18px 50px -20px color-mix(in oklab, black 35%, transparent);
+}
+[role='dialog'][data-side] > a {
+  gap: 0.7rem;
+  padding: 0.55rem 0.6rem;
+  border-radius: 0.65rem;
+}
+[role='dialog'][data-side] > a > div:first-child {
+  width: 2rem;
+  height: 2rem;
+  margin: 0;
+  padding: 0.42rem;
+  border-radius: 0.55rem;
+  background: var(--color-signal-soft);
+  color: var(--color-signal);
+}
+[role='dialog'][data-side] > a p:first-child {
+  font-size: 0.875rem;
+  font-weight: 600;
+}
+[role='dialog'][data-side] > a p + p {
+  font-size: 0.75rem;
+  line-height: 1.4;
+}

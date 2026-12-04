@@ -1,0 +1,710 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>zgx performance: the latest benchmark</title>
+<meta name="description" content="In every test, zgx uses less CPU and less GPU power than GPUI Fast, MyGo and Rune, except that animation&#x27;s GPU power is within noise of MyGo&#x27;s (zgx 115–123 mW, MyGo 110–141 mW). WindowServer spends up to 0.6 points of a core more on its window than on the lowest rival&#x27;s, in 9 of 10 tests.">
+<meta name="color-scheme" content="light dark">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header>
+<p class="eyebrow">zgx performance · macOS · 2026-10-31</p>
+<h1>In every test, zgx uses less CPU and less GPU power than GPUI Fast, MyGo and Rune, except that animation&#x27;s GPU power is within noise of MyGo&#x27;s (zgx 115–123 mW, MyGo 110–141 mW). WindowServer spends up to 0.6 points of a core more on its window than on the lowest rival&#x27;s, in 9 of 10 tests.</h1>
+<p class="lede">zgx against GPUI Fast (Zed's GPUI with its fast-path optimizations, as apps ship it) MyGo (a Go desktop framework, through its GPU-drawn native UI) and Rune (Rust, wgpu, Taffy and Parley): the same four scenes, built from the same workload code, measured on one Mac in one session. Lower is better throughout.</p>
+<dl class="cards">
+<div class="card"><dt>CPU, heavy dashboard (both)</dt><dd><span class="big">5.8%</span><span class="note">53% less than GPUI Fast, 58% less than MyGo, 70% less than Rune</span></dd></div>
+<div class="card"><dt>GPU power, heavy dashboard (both)</dt><dd><span class="big">147 mW</span><span class="note">19% less than GPUI Fast, 36% less than MyGo, 71% less than Rune</span></dd></div>
+<div class="card"><dt>long frames (over 25 ms), at most</dt><dd><span class="big">0.2%</span><span class="note">median of each mode&#x27;s captures, every scene; GPUI Fast, MyGo and Rune: up to 21.5%</span></dd></div>
+<div class="card"><dt>CPU while idle</dt><dd><span class="big">0.00%</span><span class="note">GPUI Fast 0.36%, MyGo 0.00%, Rune 0.00%</span></dd></div>
+</dl>
+<nav aria-label="Scenes"><a href="#heavy">Heavy dashboard</a> <a href="#lab">Text and a 100,000-row list</a> <a href="#animate">Animation</a> <a href="#vlist">Variable-height list</a> <a href="#release">Since 0.1.7</a> <a href="#field">A focused field</a> <a href="#method">How this was measured</a></nav>
+</header>
+<main>
+<section id="heavy" aria-labelledby="heavy-h"><h2 id="heavy-h">Heavy dashboard</h2><p class="scene-note">A 1280×800 dashboard: 6 tiles, 30 cards of 26 sparkline bars, a status table and a log. Most values change 60 times a second; the table scrolls. <a href="https://github.com/zeronsh/zgx/tree/main/docs/results/suite-macos-2026-10-31-afa2960/heavy">Raw data</a></p><div class="charts"><figure class="chart"><table><caption><span class="title">CPU</span> <span class="unit">% of one core</span> <span class="better">lower is better</span></caption>
+<colgroup><col class="c-mode"><col class="c-fw"><col></colgroup><thead><tr><th scope="col">Mode</th><th scope="col">Framework</th><th scope="col">Median <span class="range-head">(range)</span></th></tr></thead>
+<tbody>
+<tr class="fw-zgx"><th scope="rowgroup" rowspan="4" class="mode">Idle</th><th scope="row">zgx</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:0.0%"></span></span><span class="value">0.00</span></td></tr>
+<tr class="fw-gpui-fast"><th scope="row">GPUI Fast</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:1.9%"></span></span><span class="value">0.36</span> <span class="range">(0.34–0.37)</span></td></tr>
+<tr class="fw-mygo"><th scope="row">MyGo</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:0.0%"></span></span><span class="value">0.00</span></td></tr>
+<tr class="fw-rune"><th scope="row">Rune</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:0.0%"></span></span><span class="value">0.00</span></td></tr>
+</tbody>
+<tbody>
+<tr class="fw-zgx"><th scope="rowgroup" rowspan="4" class="mode">Streaming</th><th scope="row">zgx</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:25.9%"></span></span><span class="value">5.0</span> <span class="range">(4.7–5.4)</span></td></tr>
+<tr class="fw-gpui-fast"><th scope="row">GPUI Fast</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:58.9%"></span></span><span class="value">11.4</span> <span class="range">(10.3–12.1)</span></td></tr>
+<tr class="fw-mygo"><th scope="row">MyGo</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:69.2%"></span></span><span class="value">13.4</span> <span class="range">(12.5–13.8)</span></td></tr>
+<tr class="fw-rune"><th scope="row">Rune</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:83.2%"></span></span><span class="value">16.1</span> <span class="range">(15.0–17.2)</span></td></tr>
+</tbody>
+<tbody>
+<tr class="fw-zgx"><th scope="rowgroup" rowspan="4" class="mode">Scrolling</th><th scope="row">zgx</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:12.7%"></span></span><span class="value">2.5</span> <span class="range">(2.4–2.5)</span></td></tr>
+<tr class="fw-gpui-fast"><th scope="row">GPUI Fast</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:33.3%"></span></span><span class="value">6.5</span> <span class="range">(5.9–6.8)</span></td></tr>
+<tr class="fw-mygo"><th scope="row">MyGo</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:56.1%"></span></span><span class="value">10.9</span> <span class="range">(10.6–11.4)</span></td></tr>
+<tr class="fw-rune"><th scope="row">Rune</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:86.0%"></span></span><span class="value">16.6</span> <span class="range">(14.8–17.4)</span></td></tr>
+</tbody>
+<tbody>
+<tr class="fw-zgx"><th scope="rowgroup" rowspan="4" class="mode">Both</th><th scope="row">zgx</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:29.8%"></span></span><span class="value">5.8</span> <span class="range">(5.3–5.9)</span></td></tr>
+<tr class="fw-gpui-fast"><th scope="row">GPUI Fast</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:63.0%"></span></span><span class="value">12.2</span> <span class="range">(11.8–12.4)</span></td></tr>
+<tr class="fw-mygo"><th scope="row">MyGo</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:71.1%"></span></span><span class="value">13.8</span> <span class="range">(13.3–14.0)</span></td></tr>
+<tr class="fw-rune"><th scope="row">Rune</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:100.0%"></span></span><span class="value">19.4</span> <span class="range">(17.0–20.2)</span></td></tr>
+</tbody>
+</table></figure>
+<figure class="chart"><table><caption><span class="title">WindowServer CPU</span> <span class="unit">% of one core: the system compositor, while the app runs (the desktop alone: 0.5)</span> <span class="better">lower is better</span></caption>
+<colgroup><col class="c-mode"><col class="c-fw"><col></colgroup><thead><tr><th scope="col">Mode</th><th scope="col">Framework</th><th scope="col">Median <span class="range-head">(range)</span></th></tr></thead>
+<tbody>
+<tr class="fw-zgx"><th scope="rowgroup" rowspan="4" class="mode">Idle, less the desktop: within noise (no app above the desktop alone's own spread, 0.43–1.39)</th><th scope="row">zgx</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:0.0%"></span></span><span class="value">0.0</span> <span class="range">(-0.9–0.3)</span></td></tr>
+<tr class="fw-gpui-fast"><th scope="row">GPUI Fast</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:0.0%"></span></span><span class="value">-0.0</span> <span class="range">(-0.9–0.1)</span></td></tr>
+<tr class="fw-mygo"><th scope="row">MyGo</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:0.5%"></span></span><span class="value">0.1</span> <span class="range">(-0.9–0.5)</span></td></tr>
+<tr class="fw-rune"><th scope="row">Rune</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:0.0%"></span></span><span class="value">0.0</span> <span class="range">(-0.9–0.4)</span></td></tr>
+</tbody>
+<tbody>
+<tr class="fw-zgx"><th scope="rowgroup" rowspan="4" class="mode">Streaming, less the desktop</th><th scope="row">zgx</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:92.0%"></span></span><span class="value">9.5</span> <span class="range">(8.6–9.8)</span></td></tr>
+<tr class="fw-gpui-fast"><th scope="row">GPUI Fast</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:88.8%"></span></span><span class="value">9.2</span> <span class="range">(8.4–9.4)</span></td></tr>
+<tr class="fw-mygo"><th scope="row">MyGo</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:100.0%"></span></span><span class="value">10.3</span> <span class="range">(9.3–12.3)</span></td></tr>
+<tr class="fw-rune"><th scope="row">Rune</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:89.4%"></span></span><span class="value">9.2</span> <span class="range">(9.0–13.7)</span></td></tr>
+</tbody>
+<tbody>
+<tr class="fw-zgx"><th scope="rowgroup" rowspan="4" class="mode">Scrolling, less the desktop</th><th scope="row">zgx</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:91.6%"></span></span><span class="value">9.4</span> <span class="range">(8.7–9.9)</span></td></tr>
+<tr class="fw-gpui-fast"><th scope="row">GPUI Fast</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:87.4%"></span></span><span class="value">9.0</span> <span class="range">(8.2–9.2)</span></td></tr>
+<tr class="fw-mygo"><th scope="row">MyGo</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:97.6%"></span></span><span class="value">10.1</span> <span class="range">(9.1–11.0)</span></td></tr>
+<tr class="fw-rune"><th scope="row">Rune</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:88.7%"></span></span><span class="value">9.1</span> <span class="range">(8.0–9.3)</span></td></tr>
+</tbody>
+<tbody>
+<tr class="fw-zgx"><th scope="rowgroup" rowspan="4" class="mode">Both, less the desktop</th><th scope="row">zgx</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:92.9%"></span></span><span class="value">9.6</span> <span class="range">(9.1–13.5)</span></td></tr>
+<tr class="fw-gpui-fast"><th scope="row">GPUI Fast</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:88.3%"></span></span><span class="value">9.1</span> <span class="range">(8.3–10.1)</span></td></tr>
+<tr class="fw-mygo"><th scope="row">MyGo</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:97.4%"></span></span><span class="value">10.0</span> <span class="range">(10.0–10.2)</span></td></tr>
+<tr class="fw-rune"><th scope="row">Rune</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:88.6%"></span></span><span class="value">9.1</span> <span class="range">(8.5–9.2)</span></td></tr>
+</tbody>
+</table></figure>
+<figure class="chart"><table><caption><span class="title">GPU power</span> <span class="unit">mW, the whole GPU (the window server's compositing included), less the desktop alone (0.7 mW)</span> <span class="better">lower is better</span></caption>
+<colgroup><col class="c-mode"><col class="c-fw"><col></colgroup><thead><tr><th scope="col">Mode</th><th scope="col">Framework</th><th scope="col">Median <span class="range-head">(range)</span></th></tr></thead>
+<tbody>
+<tr class="fw-zgx"><th scope="rowgroup" rowspan="4" class="mode">Streaming</th><th scope="row">zgx</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:25.0%"></span></span><span class="value">125.1</span> <span class="range">(124.1–131.6)</span></td></tr>
+<tr class="fw-gpui-fast"><th scope="row">GPUI Fast</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:36.3%"></span></span><span class="value">181.2</span> <span class="range">(176.9–184.5)</span></td></tr>
+<tr class="fw-mygo"><th scope="row">MyGo</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:46.3%"></span></span><span class="value">231.6</span> <span class="range">(227.1–233.5)</span></td></tr>
+<tr class="fw-rune"><th scope="row">Rune</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:99.0%"></span></span><span class="value">494.8</span> <span class="range">(486.7–509.2)</span></td></tr>
+</tbody>
+<tbody>
+<tr class="fw-zgx"><th scope="rowgroup" rowspan="4" class="mode">Scrolling</th><th scope="row">zgx</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:17.1%"></span></span><span class="value">85.2</span> <span class="range">(83.4–88.5)</span></td></tr>
+<tr class="fw-gpui-fast"><th scope="row">GPUI Fast</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:34.2%"></span></span><span class="value">170.7</span> <span class="range">(167.8–178.3)</span></td></tr>
+<tr class="fw-mygo"><th scope="row">MyGo</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:23.6%"></span></span><span class="value">117.8</span> <span class="range">(115.7–121.1)</span></td></tr>
+<tr class="fw-rune"><th scope="row">Rune</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:99.4%"></span></span><span class="value">496.9</span> <span class="range">(478.1–508.2)</span></td></tr>
+</tbody>
+<tbody>
+<tr class="fw-zgx"><th scope="rowgroup" rowspan="4" class="mode">Both</th><th scope="row">zgx</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:29.5%"></span></span><span class="value">147.3</span> <span class="range">(144.9–152.0)</span></td></tr>
+<tr class="fw-gpui-fast"><th scope="row">GPUI Fast</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:36.6%"></span></span><span class="value">182.9</span> <span class="range">(176.4–192.3)</span></td></tr>
+<tr class="fw-mygo"><th scope="row">MyGo</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:46.3%"></span></span><span class="value">231.4</span> <span class="range">(228.5–233.5)</span></td></tr>
+<tr class="fw-rune"><th scope="row">Rune</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:100.0%"></span></span><span class="value">499.8</span> <span class="range">(493.9–509.1)</span></td></tr>
+</tbody>
+</table></figure>
+<figure class="chart"><table><caption><span class="title">App GPU time</span> <span class="unit">million GPU cycles a second, the app's own; includes per-frame wake latency</span> <span class="better">lower is better</span></caption>
+<colgroup><col class="c-mode"><col class="c-fw"><col></colgroup><thead><tr><th scope="col">Mode</th><th scope="col">Framework</th><th scope="col">Median <span class="range-head">(range)</span></th></tr></thead>
+<tbody>
+<tr class="fw-zgx"><th scope="rowgroup" rowspan="4" class="mode">Streaming</th><th scope="row">zgx</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:36.6%"></span></span><span class="value">16.7</span> <span class="range">(16.1–17.1)</span></td></tr>
+<tr class="fw-gpui-fast"><th scope="row">GPUI Fast</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:47.2%"></span></span><span class="value">21.5</span> <span class="range">(21.1–21.6)</span></td></tr>
+<tr class="fw-mygo"><th scope="row">MyGo</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:57.0%"></span></span><span class="value">26.0</span> <span class="range">(23.8–26.2)</span></td></tr>
+<tr class="fw-rune"><th scope="row">Rune</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:99.2%"></span></span><span class="value">45.3</span> <span class="range">(43.8–46.0)</span></td></tr>
+</tbody>
+<tbody>
+<tr class="fw-zgx"><th scope="rowgroup" rowspan="4" class="mode">Scrolling</th><th scope="row">zgx</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:27.5%"></span></span><span class="value">12.5</span> <span class="range">(11.8–12.9)</span></td></tr>
+<tr class="fw-gpui-fast"><th scope="row">GPUI Fast</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:48.2%"></span></span><span class="value">22.0</span> <span class="range">(21.7–22.2)</span></td></tr>
+<tr class="fw-mygo"><th scope="row">MyGo</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:36.6%"></span></span><span class="value">16.7</span> <span class="range">(15.9–16.9)</span></td></tr>
+<tr class="fw-rune"><th scope="row">Rune</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:99.7%"></span></span><span class="value">45.5</span> <span class="range">(43.9–45.7)</span></td></tr>
+</tbody>
+<tbody>
+<tr class="fw-zgx"><th scope="rowgroup" rowspan="4" class="mode">Both</th><th scope="row">zgx</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:41.1%"></span></span><span class="value">18.8</span> <span class="range">(17.8–19.1)</span></td></tr>
+<tr class="fw-gpui-fast"><th scope="row">GPUI Fast</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:47.2%"></span></span><span class="value">21.5</span> <span class="range">(21.5–21.6)</span></td></tr>
+<tr class="fw-mygo"><th scope="row">MyGo</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:56.3%"></span></span><span class="value">25.7</span> <span class="range">(24.7–26.2)</span></td></tr>
+<tr class="fw-rune"><th scope="row">Rune</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:100.0%"></span></span><span class="value">45.6</span> <span class="range">(44.6–46.0)</span></td></tr>
+</tbody>
+</table></figure>
+<figure class="chart"><table><caption><span class="title">Frame time, 99th percentile</span> <span class="unit">ms between frames</span> <span class="better">lower is better</span></caption>
+<colgroup><col class="c-mode"><col class="c-fw"><col></colgroup><thead><tr><th scope="col">Mode</th><th scope="col">Framework</th><th scope="col">Median <span class="range-head">(range)</span></th></tr></thead>
+<tbody>
+<tr class="fw-zgx"><th scope="rowgroup" rowspan="4" class="mode">Streaming</th><th scope="row">zgx</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:53.2%"></span></span><span class="value">17.9</span> <span class="range">(17.7–18.2)</span></td></tr>
+<tr class="fw-gpui-fast"><th scope="row">GPUI Fast</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:75.8%"></span></span><span class="value">25.5</span> <span class="range">(25.4–25.7)</span></td></tr>
+<tr class="fw-mygo"><th scope="row">MyGo</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:75.9%"></span></span><span class="value">25.6</span> <span class="range">(25.5–25.6)</span></td></tr>
+<tr class="fw-rune"><th scope="row">Rune</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:99.1%"></span></span><span class="value">33.4</span> <span class="range">(24.6–33.9)</span></td></tr>
+</tbody>
+<tbody>
+<tr class="fw-zgx"><th scope="rowgroup" rowspan="4" class="mode">Scrolling</th><th scope="row">zgx</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:53.3%"></span></span><span class="value">18.0</span> <span class="range">(17.8–23.1)</span></td></tr>
+<tr class="fw-gpui-fast"><th scope="row">GPUI Fast</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:74.8%"></span></span><span class="value">25.2</span> <span class="range">(18.9–25.8)</span></td></tr>
+<tr class="fw-mygo"><th scope="row">MyGo</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:76.3%"></span></span><span class="value">25.7</span> <span class="range">(25.4–29.1)</span></td></tr>
+<tr class="fw-rune"><th scope="row">Rune</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:99.8%"></span></span><span class="value">33.6</span> <span class="range">(25.7–33.9)</span></td></tr>
+</tbody>
+<tbody>
+<tr class="fw-zgx"><th scope="rowgroup" rowspan="4" class="mode">Both</th><th scope="row">zgx</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:67.2%"></span></span><span class="value">22.6</span> <span class="range">(17.7–25.2)</span></td></tr>
+<tr class="fw-gpui-fast"><th scope="row">GPUI Fast</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:75.4%"></span></span><span class="value">25.4</span> <span class="range">(25.1–25.6)</span></td></tr>
+<tr class="fw-mygo"><th scope="row">MyGo</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:70.1%"></span></span><span class="value">23.6</span> <span class="range">(17.6–24.5)</span></td></tr>
+<tr class="fw-rune"><th scope="row">Rune</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:100.0%"></span></span><span class="value">33.7</span> <span class="range">(24.1–33.8)</span></td></tr>
+</tbody>
+</table></figure>
+<figure class="chart"><table><caption><span class="title">Long frames</span> <span class="unit">% of frames over 25 ms</span> <span class="better">lower is better</span></caption>
+<colgroup><col class="c-mode"><col class="c-fw"><col></colgroup><thead><tr><th scope="col">Mode</th><th scope="col">Framework</th><th scope="col">Median <span class="range-head">(range)</span></th></tr></thead>
+<tbody>
+<tr class="fw-zgx"><th scope="rowgroup" rowspan="4" class="mode">Streaming</th><th scope="row">zgx</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:1.3%"></span></span><span class="value">0.2</span> <span class="range">(0.0–0.2)</span></td></tr>
+<tr class="fw-gpui-fast"><th scope="row">GPUI Fast</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:24.3%"></span></span><span class="value">3.8</span> <span class="range">(2.7–3.9)</span></td></tr>
+<tr class="fw-mygo"><th scope="row">MyGo</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:16.2%"></span></span><span class="value">2.5</span> <span class="range">(1.2–2.9)</span></td></tr>
+<tr class="fw-rune"><th scope="row">Rune</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:95.0%"></span></span><span class="value">14.6</span> <span class="range">(0.4–20.5)</span></td></tr>
+</tbody>
+<tbody>
+<tr class="fw-zgx"><th scope="rowgroup" rowspan="4" class="mode">Scrolling</th><th scope="row">zgx</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:0.0%"></span></span><span class="value">0.0</span> <span class="range">(0.0–0.2)</span></td></tr>
+<tr class="fw-gpui-fast"><th scope="row">GPUI Fast</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:12.2%"></span></span><span class="value">1.9</span> <span class="range">(0.4–2.5)</span></td></tr>
+<tr class="fw-mygo"><th scope="row">MyGo</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:13.5%"></span></span><span class="value">2.1</span> <span class="range">(1.7–5.3)</span></td></tr>
+<tr class="fw-rune"><th scope="row">Rune</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:84.6%"></span></span><span class="value">13.1</span> <span class="range">(2.9–20.9)</span></td></tr>
+</tbody>
+<tbody>
+<tr class="fw-zgx"><th scope="rowgroup" rowspan="4" class="mode">Both</th><th scope="row">zgx</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:1.3%"></span></span><span class="value">0.2</span> <span class="range">(0.0–1.0)</span></td></tr>
+<tr class="fw-gpui-fast"><th scope="row">GPUI Fast</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:18.4%"></span></span><span class="value">2.8</span> <span class="range">(1.6–5.7)</span></td></tr>
+<tr class="fw-mygo"><th scope="row">MyGo</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:1.3%"></span></span><span class="value">0.2</span> <span class="range">(0.0–0.4)</span></td></tr>
+<tr class="fw-rune"><th scope="row">Rune</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:100.0%"></span></span><span class="value">15.4</span> <span class="range">(0.2–19.3)</span></td></tr>
+</tbody>
+</table></figure>
+<figure class="chart"><table><caption><span class="title">Memory</span> <span class="unit">MB, physical footprint</span> <span class="better">lower is better</span></caption>
+<colgroup><col class="c-mode"><col class="c-fw"><col></colgroup><thead><tr><th scope="col">Mode</th><th scope="col">Framework</th><th scope="col">Median <span class="range-head">(range)</span></th></tr></thead>
+<tbody>
+<tr class="fw-zgx"><th scope="rowgroup" rowspan="4" class="mode">Idle</th><th scope="row">zgx</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:8.4%"></span></span><span class="value">53</span></td></tr>
+<tr class="fw-gpui-fast"><th scope="row">GPUI Fast</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:11.8%"></span></span><span class="value">75</span> <span class="range">(74–79)</span></td></tr>
+<tr class="fw-mygo"><th scope="row">MyGo</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:10.5%"></span></span><span class="value">66</span> <span class="range">(65–67)</span></td></tr>
+<tr class="fw-rune"><th scope="row">Rune</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:12.0%"></span></span><span class="value">75</span> <span class="range">(75–79)</span></td></tr>
+</tbody>
+<tbody>
+<tr class="fw-zgx"><th scope="rowgroup" rowspan="4" class="mode">Streaming</th><th scope="row">zgx</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:41.8%"></span></span><span class="value">264</span> <span class="range">(263–264)</span></td></tr>
+<tr class="fw-gpui-fast"><th scope="row">GPUI Fast</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:44.9%"></span></span><span class="value">283</span> <span class="range">(266–284)</span></td></tr>
+<tr class="fw-mygo"><th scope="row">MyGo</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:48.9%"></span></span><span class="value">309</span> <span class="range">(308–309)</span></td></tr>
+<tr class="fw-rune"><th scope="row">Rune</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:75.6%"></span></span><span class="value">477</span></td></tr>
+</tbody>
+<tbody>
+<tr class="fw-zgx"><th scope="rowgroup" rowspan="4" class="mode">Scrolling</th><th scope="row">zgx</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:41.2%"></span></span><span class="value">260</span> <span class="range">(260–261)</span></td></tr>
+<tr class="fw-gpui-fast"><th scope="row">GPUI Fast</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:44.1%"></span></span><span class="value">278</span> <span class="range">(266–283)</span></td></tr>
+<tr class="fw-mygo"><th scope="row">MyGo</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:47.2%"></span></span><span class="value">298</span></td></tr>
+<tr class="fw-rune"><th scope="row">Rune</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:99.8%"></span></span><span class="value">630</span> <span class="range">(630–631)</span></td></tr>
+</tbody>
+<tbody>
+<tr class="fw-zgx"><th scope="rowgroup" rowspan="4" class="mode">Both</th><th scope="row">zgx</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:42.0%"></span></span><span class="value">265</span> <span class="range">(264–265)</span></td></tr>
+<tr class="fw-gpui-fast"><th scope="row">GPUI Fast</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:43.7%"></span></span><span class="value">276</span> <span class="range">(267–284)</span></td></tr>
+<tr class="fw-mygo"><th scope="row">MyGo</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:48.9%"></span></span><span class="value">308</span> <span class="range">(308–309)</span></td></tr>
+<tr class="fw-rune"><th scope="row">Rune</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:100.0%"></span></span><span class="value">631</span></td></tr>
+</tbody>
+</table></figure></div></section><section id="lab" aria-labelledby="lab-h"><h2 id="lab-h">Text and a 100,000-row list</h2><p class="scene-note">A streaming transcript beside a 100,000-row virtual list, updated 60 times a second. <a href="https://github.com/zeronsh/zgx/tree/main/docs/results/suite-macos-2026-10-31-afa2960/lab">Raw data</a></p><div class="charts"><figure class="chart"><table><caption><span class="title">CPU</span> <span class="unit">% of one core</span> <span class="better">lower is better</span></caption>
+<colgroup><col class="c-mode"><col class="c-fw"><col></colgroup><thead><tr><th scope="col">Mode</th><th scope="col">Framework</th><th scope="col">Median <span class="range-head">(range)</span></th></tr></thead>
+<tbody>
+<tr class="fw-zgx"><th scope="rowgroup" rowspan="4" class="mode">Streaming</th><th scope="row">zgx</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:34.7%"></span></span><span class="value">2.3</span> <span class="range">(2.3–2.5)</span></td></tr>
+<tr class="fw-gpui-fast"><th scope="row">GPUI Fast</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:68.0%"></span></span><span class="value">4.6</span> <span class="range">(4.2–4.7)</span></td></tr>
+<tr class="fw-mygo"><th scope="row">MyGo</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:100.0%"></span></span><span class="value">6.7</span> <span class="range">(6.5–6.9)</span></td></tr>
+<tr class="fw-rune"><th scope="row">Rune</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:85.8%"></span></span><span class="value">5.8</span> <span class="range">(5.6–5.9)</span></td></tr>
+</tbody>
+<tbody>
+<tr class="fw-zgx"><th scope="rowgroup" rowspan="4" class="mode">Scrolling</th><th scope="row">zgx</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:32.1%"></span></span><span class="value">2.2</span> <span class="range">(2.1–2.3)</span></td></tr>
+<tr class="fw-gpui-fast"><th scope="row">GPUI Fast</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:54.9%"></span></span><span class="value">3.7</span> <span class="range">(3.5–3.9)</span></td></tr>
+<tr class="fw-mygo"><th scope="row">MyGo</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:81.7%"></span></span><span class="value">5.5</span> <span class="range">(5.2–5.7)</span></td></tr>
+<tr class="fw-rune"><th scope="row">Rune</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:79.5%"></span></span><span class="value">5.4</span> <span class="range">(5.1–5.5)</span></td></tr>
+</tbody>
+<tbody>
+<tr class="fw-zgx"><th scope="rowgroup" rowspan="4" class="mode">Both</th><th scope="row">zgx</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:39.3%"></span></span><span class="value">2.6</span> <span class="range">(2.5–2.8)</span></td></tr>
+<tr class="fw-gpui-fast"><th scope="row">GPUI Fast</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:71.0%"></span></span><span class="value">4.8</span> <span class="range">(4.6–5.0)</span></td></tr>
+<tr class="fw-mygo"><th scope="row">MyGo</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:99.7%"></span></span><span class="value">6.7</span> <span class="range">(6.6–6.9)</span></td></tr>
+<tr class="fw-rune"><th scope="row">Rune</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:89.0%"></span></span><span class="value">6.0</span> <span class="range">(5.7–6.2)</span></td></tr>
+</tbody>
+</table></figure>
+<figure class="chart"><table><caption><span class="title">WindowServer CPU</span> <span class="unit">% of one core: the system compositor, while the app runs (the desktop alone: 0.5)</span> <span class="better">lower is better</span></caption>
+<colgroup><col class="c-mode"><col class="c-fw"><col></colgroup><thead><tr><th scope="col">Mode</th><th scope="col">Framework</th><th scope="col">Median <span class="range-head">(range)</span></th></tr></thead>
+<tbody>
+<tr class="fw-zgx"><th scope="rowgroup" rowspan="4" class="mode">Streaming, less the desktop</th><th scope="row">zgx</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:91.7%"></span></span><span class="value">9.3</span> <span class="range">(9.0–10.1)</span></td></tr>
+<tr class="fw-gpui-fast"><th scope="row">GPUI Fast</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:87.7%"></span></span><span class="value">8.9</span> <span class="range">(8.6–9.2)</span></td></tr>
+<tr class="fw-mygo"><th scope="row">MyGo</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:100.0%"></span></span><span class="value">10.1</span> <span class="range">(9.6–10.3)</span></td></tr>
+<tr class="fw-rune"><th scope="row">Rune</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:89.5%"></span></span><span class="value">9.1</span> <span class="range">(8.8–9.2)</span></td></tr>
+</tbody>
+<tbody>
+<tr class="fw-zgx"><th scope="rowgroup" rowspan="4" class="mode">Scrolling, less the desktop</th><th scope="row">zgx</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:92.5%"></span></span><span class="value">9.4</span> <span class="range">(9.0–14.0)</span></td></tr>
+<tr class="fw-gpui-fast"><th scope="row">GPUI Fast</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:89.2%"></span></span><span class="value">9.0</span> <span class="range">(8.5–9.1)</span></td></tr>
+<tr class="fw-mygo"><th scope="row">MyGo</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:98.7%"></span></span><span class="value">10.0</span> <span class="range">(9.8–10.5)</span></td></tr>
+<tr class="fw-rune"><th scope="row">Rune</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:87.0%"></span></span><span class="value">8.8</span> <span class="range">(8.6–9.1)</span></td></tr>
+</tbody>
+<tbody>
+<tr class="fw-zgx"><th scope="rowgroup" rowspan="4" class="mode">Both, less the desktop</th><th scope="row">zgx</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:92.2%"></span></span><span class="value">9.3</span> <span class="range">(9.2–9.4)</span></td></tr>
+<tr class="fw-gpui-fast"><th scope="row">GPUI Fast</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:87.1%"></span></span><span class="value">8.8</span> <span class="range">(8.5–8.9)</span></td></tr>
+<tr class="fw-mygo"><th scope="row">MyGo</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:97.9%"></span></span><span class="value">9.9</span> <span class="range">(9.6–10.0)</span></td></tr>
+<tr class="fw-rune"><th scope="row">Rune</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:88.0%"></span></span><span class="value">8.9</span> <span class="range">(8.5–9.2)</span></td></tr>
+</tbody>
+</table></figure>
+<figure class="chart"><table><caption><span class="title">GPU power</span> <span class="unit">mW, the whole GPU (the window server's compositing included), less the desktop alone (0.5 mW)</span> <span class="better">lower is better</span></caption>
+<colgroup><col class="c-mode"><col class="c-fw"><col></colgroup><thead><tr><th scope="col">Mode</th><th scope="col">Framework</th><th scope="col">Median <span class="range-head">(range)</span></th></tr></thead>
+<tbody>
+<tr class="fw-zgx"><th scope="rowgroup" rowspan="4" class="mode">Streaming</th><th scope="row">zgx</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:18.8%"></span></span><span class="value">59.2</span> <span class="range">(58.4–68.7)</span></td></tr>
+<tr class="fw-gpui-fast"><th scope="row">GPUI Fast</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:34.6%"></span></span><span class="value">109.0</span> <span class="range">(108.2–110.4)</span></td></tr>
+<tr class="fw-mygo"><th scope="row">MyGo</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:20.9%"></span></span><span class="value">65.9</span> <span class="range">(64.7–70.5)</span></td></tr>
+<tr class="fw-rune"><th scope="row">Rune</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:99.4%"></span></span><span class="value">312.7</span> <span class="range">(308.2–317.3)</span></td></tr>
+</tbody>
+<tbody>
+<tr class="fw-zgx"><th scope="rowgroup" rowspan="4" class="mode">Scrolling</th><th scope="row">zgx</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:20.2%"></span></span><span class="value">63.7</span> <span class="range">(63.0–65.1)</span></td></tr>
+<tr class="fw-gpui-fast"><th scope="row">GPUI Fast</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:33.9%"></span></span><span class="value">106.8</span> <span class="range">(105.7–107.8)</span></td></tr>
+<tr class="fw-mygo"><th scope="row">MyGo</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:31.8%"></span></span><span class="value">100.1</span> <span class="range">(98.9–103.4)</span></td></tr>
+<tr class="fw-rune"><th scope="row">Rune</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:98.9%"></span></span><span class="value">311.1</span> <span class="range">(303.2–314.3)</span></td></tr>
+</tbody>
+<tbody>
+<tr class="fw-zgx"><th scope="rowgroup" rowspan="4" class="mode">Both</th><th scope="row">zgx</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:21.5%"></span></span><span class="value">67.7</span> <span class="range">(66.2–86.0)</span></td></tr>
+<tr class="fw-gpui-fast"><th scope="row">GPUI Fast</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:34.6%"></span></span><span class="value">109.0</span> <span class="range">(108.1–109.8)</span></td></tr>
+<tr class="fw-mygo"><th scope="row">MyGo</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:33.4%"></span></span><span class="value">105.0</span> <span class="range">(104.3–108.7)</span></td></tr>
+<tr class="fw-rune"><th scope="row">Rune</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:100.0%"></span></span><span class="value">314.6</span> <span class="range">(308.1–320.1)</span></td></tr>
+</tbody>
+</table></figure>
+<figure class="chart"><table><caption><span class="title">App GPU time</span> <span class="unit">million GPU cycles a second, the app's own; includes per-frame wake latency</span> <span class="better">lower is better</span></caption>
+<colgroup><col class="c-mode"><col class="c-fw"><col></colgroup><thead><tr><th scope="col">Mode</th><th scope="col">Framework</th><th scope="col">Median <span class="range-head">(range)</span></th></tr></thead>
+<tbody>
+<tr class="fw-zgx"><th scope="rowgroup" rowspan="4" class="mode">Streaming</th><th scope="row">zgx</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:34.4%"></span></span><span class="value">11.5</span> <span class="range">(10.8–12.0)</span></td></tr>
+<tr class="fw-gpui-fast"><th scope="row">GPUI Fast</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:55.1%"></span></span><span class="value">18.5</span> <span class="range">(18.3–18.5)</span></td></tr>
+<tr class="fw-mygo"><th scope="row">MyGo</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:37.1%"></span></span><span class="value">12.4</span> <span class="range">(12.3–12.5)</span></td></tr>
+<tr class="fw-rune"><th scope="row">Rune</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:99.9%"></span></span><span class="value">33.5</span> <span class="range">(32.9–33.9)</span></td></tr>
+</tbody>
+<tbody>
+<tr class="fw-zgx"><th scope="rowgroup" rowspan="4" class="mode">Scrolling</th><th scope="row">zgx</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:37.8%"></span></span><span class="value">12.7</span> <span class="range">(12.1–12.9)</span></td></tr>
+<tr class="fw-gpui-fast"><th scope="row">GPUI Fast</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:54.5%"></span></span><span class="value">18.3</span> <span class="range">(17.9–18.4)</span></td></tr>
+<tr class="fw-mygo"><th scope="row">MyGo</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:47.2%"></span></span><span class="value">15.8</span> <span class="range">(15.6–16.1)</span></td></tr>
+<tr class="fw-rune"><th scope="row">Rune</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:99.7%"></span></span><span class="value">33.5</span> <span class="range">(32.8–33.7)</span></td></tr>
+</tbody>
+<tbody>
+<tr class="fw-zgx"><th scope="rowgroup" rowspan="4" class="mode">Both</th><th scope="row">zgx</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:40.1%"></span></span><span class="value">13.5</span> <span class="range">(12.2–13.7)</span></td></tr>
+<tr class="fw-gpui-fast"><th scope="row">GPUI Fast</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:55.3%"></span></span><span class="value">18.6</span> <span class="range">(18.4–18.7)</span></td></tr>
+<tr class="fw-mygo"><th scope="row">MyGo</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:48.5%"></span></span><span class="value">16.3</span> <span class="range">(15.7–16.6)</span></td></tr>
+<tr class="fw-rune"><th scope="row">Rune</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:100.0%"></span></span><span class="value">33.6</span> <span class="range">(32.9–33.9)</span></td></tr>
+</tbody>
+</table></figure>
+<figure class="chart"><table><caption><span class="title">Frame time, 99th percentile</span> <span class="unit">ms between frames</span> <span class="better">lower is better</span></caption>
+<colgroup><col class="c-mode"><col class="c-fw"><col></colgroup><thead><tr><th scope="col">Mode</th><th scope="col">Framework</th><th scope="col">Median <span class="range-head">(range)</span></th></tr></thead>
+<tbody>
+<tr class="fw-zgx"><th scope="rowgroup" rowspan="4" class="mode">Streaming</th><th scope="row">zgx</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:54.5%"></span></span><span class="value">17.9</span> <span class="range">(17.7–18.0)</span></td></tr>
+<tr class="fw-gpui-fast"><th scope="row">GPUI Fast</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:55.8%"></span></span><span class="value">18.4</span> <span class="range">(18.0–18.4)</span></td></tr>
+<tr class="fw-mygo"><th scope="row">MyGo</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:54.7%"></span></span><span class="value">18.0</span> <span class="range">(17.8–24.7)</span></td></tr>
+<tr class="fw-rune"><th scope="row">Rune</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:100.0%"></span></span><span class="value">32.9</span> <span class="range">(32.5–33.6)</span></td></tr>
+</tbody>
+<tbody>
+<tr class="fw-zgx"><th scope="rowgroup" rowspan="4" class="mode">Scrolling</th><th scope="row">zgx</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:54.8%"></span></span><span class="value">18.0</span> <span class="range">(18.0–18.7)</span></td></tr>
+<tr class="fw-gpui-fast"><th scope="row">GPUI Fast</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:75.1%"></span></span><span class="value">24.7</span> <span class="range">(18.1–24.8)</span></td></tr>
+<tr class="fw-mygo"><th scope="row">MyGo</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:55.8%"></span></span><span class="value">18.4</span> <span class="range">(17.9–25.2)</span></td></tr>
+<tr class="fw-rune"><th scope="row">Rune</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:78.1%"></span></span><span class="value">25.7</span> <span class="range">(25.5–34.0)</span></td></tr>
+</tbody>
+<tbody>
+<tr class="fw-zgx"><th scope="rowgroup" rowspan="4" class="mode">Both</th><th scope="row">zgx</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:53.7%"></span></span><span class="value">17.7</span> <span class="range">(17.7–17.8)</span></td></tr>
+<tr class="fw-gpui-fast"><th scope="row">GPUI Fast</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:55.7%"></span></span><span class="value">18.3</span> <span class="range">(17.8–18.6)</span></td></tr>
+<tr class="fw-mygo"><th scope="row">MyGo</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:57.6%"></span></span><span class="value">19.0</span> <span class="range">(17.9–25.4)</span></td></tr>
+<tr class="fw-rune"><th scope="row">Rune</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:97.7%"></span></span><span class="value">32.2</span> <span class="range">(25.6–33.3)</span></td></tr>
+</tbody>
+</table></figure>
+<figure class="chart"><table><caption><span class="title">Long frames</span> <span class="unit">% of frames over 25 ms</span> <span class="better">lower is better</span></caption>
+<colgroup><col class="c-mode"><col class="c-fw"><col></colgroup><thead><tr><th scope="col">Mode</th><th scope="col">Framework</th><th scope="col">Median <span class="range-head">(range)</span></th></tr></thead>
+<tbody>
+<tr class="fw-zgx"><th scope="rowgroup" rowspan="4" class="mode">Streaming</th><th scope="row">zgx</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:0.0%"></span></span><span class="value">0.0</span></td></tr>
+<tr class="fw-gpui-fast"><th scope="row">GPUI Fast</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:1.8%"></span></span><span class="value">0.2</span> <span class="range">(0.0–0.4)</span></td></tr>
+<tr class="fw-mygo"><th scope="row">MyGo</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:0.0%"></span></span><span class="value">0.0</span> <span class="range">(0.0–0.4)</span></td></tr>
+<tr class="fw-rune"><th scope="row">Rune</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:100.0%"></span></span><span class="value">11.3</span> <span class="range">(10.3–14.6)</span></td></tr>
+</tbody>
+<tbody>
+<tr class="fw-zgx"><th scope="rowgroup" rowspan="4" class="mode">Scrolling</th><th scope="row">zgx</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:0.0%"></span></span><span class="value">0.0</span></td></tr>
+<tr class="fw-gpui-fast"><th scope="row">GPUI Fast</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:3.6%"></span></span><span class="value">0.4</span> <span class="range">(0.2–0.8)</span></td></tr>
+<tr class="fw-mygo"><th scope="row">MyGo</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:1.8%"></span></span><span class="value">0.2</span> <span class="range">(0.0–1.9)</span></td></tr>
+<tr class="fw-rune"><th scope="row">Rune</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:82.9%"></span></span><span class="value">9.4</span> <span class="range">(5.6–13.5)</span></td></tr>
+</tbody>
+<tbody>
+<tr class="fw-zgx"><th scope="rowgroup" rowspan="4" class="mode">Both</th><th scope="row">zgx</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:0.0%"></span></span><span class="value">0.0</span></td></tr>
+<tr class="fw-gpui-fast"><th scope="row">GPUI Fast</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:0.0%"></span></span><span class="value">0.0</span> <span class="range">(0.0–0.2)</span></td></tr>
+<tr class="fw-mygo"><th scope="row">MyGo</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:3.7%"></span></span><span class="value">0.4</span> <span class="range">(0.0–3.7)</span></td></tr>
+<tr class="fw-rune"><th scope="row">Rune</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:91.9%"></span></span><span class="value">10.4</span> <span class="range">(5.4–11.5)</span></td></tr>
+</tbody>
+</table></figure>
+<figure class="chart"><table><caption><span class="title">Memory</span> <span class="unit">MB, physical footprint</span> <span class="better">lower is better</span></caption>
+<colgroup><col class="c-mode"><col class="c-fw"><col></colgroup><thead><tr><th scope="col">Mode</th><th scope="col">Framework</th><th scope="col">Median <span class="range-head">(range)</span></th></tr></thead>
+<tbody>
+<tr class="fw-zgx"><th scope="rowgroup" rowspan="4" class="mode">Streaming</th><th scope="row">zgx</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:57.0%"></span></span><span class="value">244</span> <span class="range">(243–244)</span></td></tr>
+<tr class="fw-gpui-fast"><th scope="row">GPUI Fast</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:58.0%"></span></span><span class="value">248</span> <span class="range">(248–259)</span></td></tr>
+<tr class="fw-mygo"><th scope="row">MyGo</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:63.9%"></span></span><span class="value">273</span> <span class="range">(272–273)</span></td></tr>
+<tr class="fw-rune"><th scope="row">Rune</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:99.6%"></span></span><span class="value">426</span> <span class="range">(422–433)</span></td></tr>
+</tbody>
+<tbody>
+<tr class="fw-zgx"><th scope="rowgroup" rowspan="4" class="mode">Scrolling</th><th scope="row">zgx</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:56.5%"></span></span><span class="value">241</span> <span class="range">(241–242)</span></td></tr>
+<tr class="fw-gpui-fast"><th scope="row">GPUI Fast</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:57.7%"></span></span><span class="value">247</span> <span class="range">(246–257)</span></td></tr>
+<tr class="fw-mygo"><th scope="row">MyGo</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:61.5%"></span></span><span class="value">263</span> <span class="range">(263–264)</span></td></tr>
+<tr class="fw-rune"><th scope="row">Rune</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:98.0%"></span></span><span class="value">419</span></td></tr>
+</tbody>
+<tbody>
+<tr class="fw-zgx"><th scope="rowgroup" rowspan="4" class="mode">Both</th><th scope="row">zgx</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:57.0%"></span></span><span class="value">244</span> <span class="range">(243–244)</span></td></tr>
+<tr class="fw-gpui-fast"><th scope="row">GPUI Fast</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:58.0%"></span></span><span class="value">248</span> <span class="range">(248–259)</span></td></tr>
+<tr class="fw-mygo"><th scope="row">MyGo</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:63.8%"></span></span><span class="value">273</span> <span class="range">(272–274)</span></td></tr>
+<tr class="fw-rune"><th scope="row">Rune</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:100.0%"></span></span><span class="value">427</span> <span class="range">(422–433)</span></td></tr>
+</tbody>
+</table></figure></div></section><section id="animate" aria-labelledby="animate-h"><h2 id="animate-h">Animation</h2><p class="scene-note">48 blinking dots and a shimmering line of text, animated on every refresh of a 120 Hz display. <a href="https://github.com/zeronsh/zgx/tree/main/docs/results/suite-macos-2026-10-31-afa2960/animate">Raw data</a></p><div class="charts"><figure class="chart"><table><caption><span class="title">CPU</span> <span class="unit">% of one core</span> <span class="better">lower is better</span></caption>
+<colgroup><col class="c-mode"><col class="c-fw"><col></colgroup><thead><tr><th scope="col">Mode</th><th scope="col">Framework</th><th scope="col">Median <span class="range-head">(range)</span></th></tr></thead>
+<tbody>
+<tr class="fw-zgx"><th scope="rowgroup" rowspan="4" class="mode">Animating</th><th scope="row">zgx</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:50.3%"></span></span><span class="value">3.3</span> <span class="range">(3.0–3.3)</span></td></tr>
+<tr class="fw-gpui-fast"><th scope="row">GPUI Fast</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:78.3%"></span></span><span class="value">5.1</span> <span class="range">(4.7–5.4)</span></td></tr>
+<tr class="fw-mygo"><th scope="row">MyGo</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:100.0%"></span></span><span class="value">6.5</span> <span class="range">(6.3–6.6)</span></td></tr>
+<tr class="fw-rune"><th scope="row">Rune</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:95.4%"></span></span><span class="value">6.2</span> <span class="range">(6.0–6.8)</span></td></tr>
+</tbody>
+</table></figure>
+<figure class="chart"><table><caption><span class="title">WindowServer CPU</span> <span class="unit">% of one core: the system compositor, while the app runs (the desktop alone: 0.4)</span> <span class="better">lower is better</span></caption>
+<colgroup><col class="c-mode"><col class="c-fw"><col></colgroup><thead><tr><th scope="col">Mode</th><th scope="col">Framework</th><th scope="col">Median <span class="range-head">(range)</span></th></tr></thead>
+<tbody>
+<tr class="fw-zgx"><th scope="rowgroup" rowspan="4" class="mode">Animating, less the desktop</th><th scope="row">zgx</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:80.4%"></span></span><span class="value">17.5</span> <span class="range">(16.7–21.7)</span></td></tr>
+<tr class="fw-gpui-fast"><th scope="row">GPUI Fast</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:93.7%"></span></span><span class="value">20.4</span> <span class="range">(19.4–27.7)</span></td></tr>
+<tr class="fw-mygo"><th scope="row">MyGo</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:100.0%"></span></span><span class="value">21.7</span> <span class="range">(19.2–22.9)</span></td></tr>
+<tr class="fw-rune"><th scope="row">Rune</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:88.2%"></span></span><span class="value">19.2</span> <span class="range">(16.0–20.0)</span></td></tr>
+</tbody>
+</table></figure>
+<figure class="chart"><table><caption><span class="title">GPU power</span> <span class="unit">mW, the whole GPU (the window server's compositing included), less the desktop alone (0.5 mW)</span> <span class="better">lower is better</span></caption>
+<colgroup><col class="c-mode"><col class="c-fw"><col></colgroup><thead><tr><th scope="col">Mode</th><th scope="col">Framework</th><th scope="col">Median <span class="range-head">(range)</span></th></tr></thead>
+<tbody>
+<tr class="fw-zgx"><th scope="rowgroup" rowspan="4" class="mode">Animating</th><th scope="row">zgx</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:41.2%"></span></span><span class="value">120.7</span> <span class="range">(114.8–122.7)</span></td></tr>
+<tr class="fw-gpui-fast"><th scope="row">GPUI Fast</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:48.4%"></span></span><span class="value">141.6</span> <span class="range">(128.2–147.1)</span></td></tr>
+<tr class="fw-mygo"><th scope="row">MyGo</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:39.2%"></span></span><span class="value">114.9</span> <span class="range">(110.2–141.2)</span></td></tr>
+<tr class="fw-rune"><th scope="row">Rune</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:100.0%"></span></span><span class="value">292.8</span> <span class="range">(288.2–320.9)</span></td></tr>
+</tbody>
+</table></figure>
+<figure class="chart"><table><caption><span class="title">App GPU time</span> <span class="unit">million GPU cycles a second, the app's own; includes per-frame wake latency</span> <span class="better">lower is better</span></caption>
+<colgroup><col class="c-mode"><col class="c-fw"><col></colgroup><thead><tr><th scope="col">Mode</th><th scope="col">Framework</th><th scope="col">Median <span class="range-head">(range)</span></th></tr></thead>
+<tbody>
+<tr class="fw-zgx"><th scope="rowgroup" rowspan="4" class="mode">Animating</th><th scope="row">zgx</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:49.9%"></span></span><span class="value">20.9</span> <span class="range">(20.7–21.3)</span></td></tr>
+<tr class="fw-gpui-fast"><th scope="row">GPUI Fast</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:61.3%"></span></span><span class="value">25.7</span> <span class="range">(18.6–28.3)</span></td></tr>
+<tr class="fw-mygo"><th scope="row">MyGo</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:54.9%"></span></span><span class="value">23.1</span> <span class="range">(22.9–23.1)</span></td></tr>
+<tr class="fw-rune"><th scope="row">Rune</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:100.0%"></span></span><span class="value">42.0</span> <span class="range">(41.7–42.2)</span></td></tr>
+</tbody>
+</table></figure>
+<figure class="chart"><table><caption><span class="title">Frame time, 99th percentile</span> <span class="unit">ms between frames</span> <span class="better">lower is better</span></caption>
+<colgroup><col class="c-mode"><col class="c-fw"><col></colgroup><thead><tr><th scope="col">Mode</th><th scope="col">Framework</th><th scope="col">Median <span class="range-head">(range)</span></th></tr></thead>
+<tbody>
+<tr class="fw-zgx"><th scope="rowgroup" rowspan="4" class="mode">Animating</th><th scope="row">zgx</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:100.0%"></span></span><span class="value">14.6</span> <span class="range">(14.3–14.7)</span></td></tr>
+<tr class="fw-gpui-fast"><th scope="row">GPUI Fast</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:90.6%"></span></span><span class="value">13.2</span> <span class="range">(13.0–13.3)</span></td></tr>
+<tr class="fw-mygo"><th scope="row">MyGo</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:91.5%"></span></span><span class="value">13.4</span></td></tr>
+<tr class="fw-rune"><th scope="row">Rune</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:90.8%"></span></span><span class="value">13.3</span> <span class="range">(13.1–13.3)</span></td></tr>
+</tbody>
+</table></figure>
+<figure class="chart"><table><caption><span class="title">Long frames</span> <span class="unit">% of frames over 25 ms</span> <span class="better">lower is better</span></caption>
+<colgroup><col class="c-mode"><col class="c-fw"><col></colgroup><thead><tr><th scope="col">Mode</th><th scope="col">Framework</th><th scope="col">Median <span class="range-head">(range)</span></th></tr></thead>
+<tbody>
+<tr class="fw-zgx"><th scope="rowgroup" rowspan="4" class="mode">Animating</th><th scope="row">zgx</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:0.0%"></span></span><span class="value">0.0</span></td></tr>
+<tr class="fw-gpui-fast"><th scope="row">GPUI Fast</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:0.0%"></span></span><span class="value">0.0</span></td></tr>
+<tr class="fw-mygo"><th scope="row">MyGo</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:0.0%"></span></span><span class="value">0.0</span></td></tr>
+<tr class="fw-rune"><th scope="row">Rune</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:0.0%"></span></span><span class="value">0.0</span></td></tr>
+</tbody>
+</table></figure>
+<figure class="chart"><table><caption><span class="title">Memory</span> <span class="unit">MB, physical footprint</span> <span class="better">lower is better</span></caption>
+<colgroup><col class="c-mode"><col class="c-fw"><col></colgroup><thead><tr><th scope="col">Mode</th><th scope="col">Framework</th><th scope="col">Median <span class="range-head">(range)</span></th></tr></thead>
+<tbody>
+<tr class="fw-zgx"><th scope="rowgroup" rowspan="4" class="mode">Animating</th><th scope="row">zgx</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:56.8%"></span></span><span class="value">241</span> <span class="range">(241–243)</span></td></tr>
+<tr class="fw-gpui-fast"><th scope="row">GPUI Fast</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:60.2%"></span></span><span class="value">256</span></td></tr>
+<tr class="fw-mygo"><th scope="row">MyGo</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:62.1%"></span></span><span class="value">264</span></td></tr>
+<tr class="fw-rune"><th scope="row">Rune</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:100.0%"></span></span><span class="value">425</span> <span class="range">(415–427)</span></td></tr>
+</tbody>
+</table></figure></div></section><section id="vlist" aria-labelledby="vlist-h"><h2 id="vlist-h">Variable-height list</h2><p class="scene-note">100,000 chat rows of wrapped text, 1 to 8 lines each, about one in four with an image, in each framework&#x27;s own list widget, which measures the rows: scrolled steadily, flung, and scrolled with a jump to a far row every half second. <a href="https://github.com/zeronsh/zgx/tree/main/docs/results/suite-macos-2026-10-31-afa2960/vlist">Raw data</a></p><div class="charts"><figure class="chart"><table><caption><span class="title">CPU</span> <span class="unit">% of one core</span> <span class="better">lower is better</span></caption>
+<colgroup><col class="c-mode"><col class="c-fw"><col></colgroup><thead><tr><th scope="col">Mode</th><th scope="col">Framework</th><th scope="col">Median <span class="range-head">(range)</span></th></tr></thead>
+<tbody>
+<tr class="fw-zgx"><th scope="rowgroup" rowspan="5" class="mode">Scrolling</th><th scope="row">zgx</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:25.9%"></span></span><span class="value">2.3</span> <span class="range">(2.2–2.4)</span></td></tr>
+<tr class="fw-zgx-luau"><th scope="row">zgx (Luau)</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:26.6%"></span></span><span class="value">2.3</span> <span class="range">(2.3–2.4)</span></td></tr>
+<tr class="fw-gpui-fast"><th scope="row">GPUI Fast</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:48.1%"></span></span><span class="value">4.2</span> <span class="range">(4.0–4.2)</span></td></tr>
+<tr class="fw-mygo"><th scope="row">MyGo</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:90.3%"></span></span><span class="value">7.9</span> <span class="range">(7.2–8.3)</span></td></tr>
+<tr class="fw-rune"><th scope="row">Rune</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:74.0%"></span></span><span class="value">6.4</span> <span class="range">(6.1–6.7)</span></td></tr>
+</tbody>
+<tbody>
+<tr class="fw-zgx"><th scope="rowgroup" rowspan="5" class="mode">Flinging</th><th scope="row">zgx</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:28.2%"></span></span><span class="value">2.5</span> <span class="range">(2.3–2.6)</span></td></tr>
+<tr class="fw-zgx-luau"><th scope="row">zgx (Luau)</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:28.5%"></span></span><span class="value">2.5</span> <span class="range">(2.4–2.6)</span></td></tr>
+<tr class="fw-gpui-fast"><th scope="row">GPUI Fast</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:50.7%"></span></span><span class="value">4.4</span> <span class="range">(3.9–4.6)</span></td></tr>
+<tr class="fw-mygo"><th scope="row">MyGo</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:91.9%"></span></span><span class="value">8.0</span> <span class="range">(7.9–8.3)</span></td></tr>
+<tr class="fw-rune"><th scope="row">Rune</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:83.0%"></span></span><span class="value">7.2</span> <span class="range">(7.1–7.5)</span></td></tr>
+</tbody>
+<tbody>
+<tr class="fw-zgx"><th scope="rowgroup" rowspan="5" class="mode">Jumping</th><th scope="row">zgx</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:28.1%"></span></span><span class="value">2.4</span> <span class="range">(2.3–2.5)</span></td></tr>
+<tr class="fw-zgx-luau"><th scope="row">zgx (Luau)</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:28.5%"></span></span><span class="value">2.5</span> <span class="range">(2.4–2.6)</span></td></tr>
+<tr class="fw-gpui-fast"><th scope="row">GPUI Fast</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:52.2%"></span></span><span class="value">4.5</span> <span class="range">(4.3–4.7)</span></td></tr>
+<tr class="fw-mygo"><th scope="row">MyGo</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:100.0%"></span></span><span class="value">8.7</span> <span class="range">(8.3–9.1)</span></td></tr>
+<tr class="fw-rune"><th scope="row">Rune</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:99.2%"></span></span><span class="value">8.6</span> <span class="range">(8.5–9.0)</span></td></tr>
+</tbody>
+</table></figure>
+<figure class="chart"><table><caption><span class="title">WindowServer CPU</span> <span class="unit">% of one core: the system compositor, while the app runs (the desktop alone: 0.5)</span> <span class="better">lower is better</span></caption>
+<colgroup><col class="c-mode"><col class="c-fw"><col></colgroup><thead><tr><th scope="col">Mode</th><th scope="col">Framework</th><th scope="col">Median <span class="range-head">(range)</span></th></tr></thead>
+<tbody>
+<tr class="fw-zgx"><th scope="rowgroup" rowspan="5" class="mode">Scrolling, less the desktop</th><th scope="row">zgx</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:88.6%"></span></span><span class="value">9.3</span> <span class="range">(8.8–10.8)</span></td></tr>
+<tr class="fw-zgx-luau"><th scope="row">zgx (Luau)</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:90.3%"></span></span><span class="value">9.5</span> <span class="range">(8.9–9.6)</span></td></tr>
+<tr class="fw-gpui-fast"><th scope="row">GPUI Fast</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:84.8%"></span></span><span class="value">8.9</span> <span class="range">(8.4–9.0)</span></td></tr>
+<tr class="fw-mygo"><th scope="row">MyGo</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:100.0%"></span></span><span class="value">10.5</span> <span class="range">(10.0–10.6)</span></td></tr>
+<tr class="fw-rune"><th scope="row">Rune</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:85.3%"></span></span><span class="value">8.9</span> <span class="range">(8.5–9.1)</span></td></tr>
+</tbody>
+<tbody>
+<tr class="fw-zgx"><th scope="rowgroup" rowspan="5" class="mode">Flinging, less the desktop</th><th scope="row">zgx</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:87.4%"></span></span><span class="value">9.2</span> <span class="range">(8.9–9.6)</span></td></tr>
+<tr class="fw-zgx-luau"><th scope="row">zgx (Luau)</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:89.2%"></span></span><span class="value">9.4</span> <span class="range">(8.9–10.0)</span></td></tr>
+<tr class="fw-gpui-fast"><th scope="row">GPUI Fast</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:84.2%"></span></span><span class="value">8.8</span> <span class="range">(8.2–9.3)</span></td></tr>
+<tr class="fw-mygo"><th scope="row">MyGo</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:99.5%"></span></span><span class="value">10.4</span> <span class="range">(9.8–10.8)</span></td></tr>
+<tr class="fw-rune"><th scope="row">Rune</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:86.6%"></span></span><span class="value">9.1</span> <span class="range">(8.1–9.1)</span></td></tr>
+</tbody>
+<tbody>
+<tr class="fw-zgx"><th scope="rowgroup" rowspan="5" class="mode">Jumping, less the desktop</th><th scope="row">zgx</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:89.2%"></span></span><span class="value">9.4</span> <span class="range">(8.8–9.7)</span></td></tr>
+<tr class="fw-zgx-luau"><th scope="row">zgx (Luau)</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:89.3%"></span></span><span class="value">9.4</span> <span class="range">(9.1–9.5)</span></td></tr>
+<tr class="fw-gpui-fast"><th scope="row">GPUI Fast</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:83.4%"></span></span><span class="value">8.7</span> <span class="range">(8.3–8.8)</span></td></tr>
+<tr class="fw-mygo"><th scope="row">MyGo</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:98.1%"></span></span><span class="value">10.3</span> <span class="range">(9.8–10.9)</span></td></tr>
+<tr class="fw-rune"><th scope="row">Rune</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:83.5%"></span></span><span class="value">8.8</span> <span class="range">(8.2–9.0)</span></td></tr>
+</tbody>
+</table></figure>
+<figure class="chart"><table><caption><span class="title">GPU power</span> <span class="unit">mW, the whole GPU (the window server's compositing included), less the desktop alone (0.7 mW)</span> <span class="better">lower is better</span></caption>
+<colgroup><col class="c-mode"><col class="c-fw"><col></colgroup><thead><tr><th scope="col">Mode</th><th scope="col">Framework</th><th scope="col">Median <span class="range-head">(range)</span></th></tr></thead>
+<tbody>
+<tr class="fw-zgx"><th scope="rowgroup" rowspan="5" class="mode">Scrolling</th><th scope="row">zgx</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:24.5%"></span></span><span class="value">60.0</span> <span class="range">(59.1–81.8)</span></td></tr>
+<tr class="fw-zgx-luau"><th scope="row">zgx (Luau)</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:24.5%"></span></span><span class="value">60.1</span> <span class="range">(59.0–66.4)</span></td></tr>
+<tr class="fw-gpui-fast"><th scope="row">GPUI Fast</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:36.1%"></span></span><span class="value">88.5</span> <span class="range">(88.2–91.1)</span></td></tr>
+<tr class="fw-mygo"><th scope="row">MyGo</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:38.5%"></span></span><span class="value">94.5</span> <span class="range">(91.8–95.8)</span></td></tr>
+<tr class="fw-rune"><th scope="row">Rune</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:100.0%"></span></span><span class="value">245.1</span> <span class="range">(242.8–248.2)</span></td></tr>
+</tbody>
+<tbody>
+<tr class="fw-zgx"><th scope="rowgroup" rowspan="5" class="mode">Flinging</th><th scope="row">zgx</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:24.8%"></span></span><span class="value">60.8</span> <span class="range">(59.9–86.8)</span></td></tr>
+<tr class="fw-zgx-luau"><th scope="row">zgx (Luau)</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:25.1%"></span></span><span class="value">61.5</span> <span class="range">(59.8–62.1)</span></td></tr>
+<tr class="fw-gpui-fast"><th scope="row">GPUI Fast</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:36.7%"></span></span><span class="value">90.0</span> <span class="range">(88.3–91.6)</span></td></tr>
+<tr class="fw-mygo"><th scope="row">MyGo</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:38.9%"></span></span><span class="value">95.2</span> <span class="range">(93.2–97.0)</span></td></tr>
+<tr class="fw-rune"><th scope="row">Rune</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:100.0%"></span></span><span class="value">245.1</span> <span class="range">(240.5–246.8)</span></td></tr>
+</tbody>
+<tbody>
+<tr class="fw-zgx"><th scope="rowgroup" rowspan="5" class="mode">Jumping</th><th scope="row">zgx</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:24.7%"></span></span><span class="value">60.5</span> <span class="range">(59.5–62.1)</span></td></tr>
+<tr class="fw-zgx-luau"><th scope="row">zgx (Luau)</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:24.7%"></span></span><span class="value">60.7</span> <span class="range">(59.0–62.9)</span></td></tr>
+<tr class="fw-gpui-fast"><th scope="row">GPUI Fast</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:36.5%"></span></span><span class="value">89.5</span> <span class="range">(88.5–92.4)</span></td></tr>
+<tr class="fw-mygo"><th scope="row">MyGo</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:39.3%"></span></span><span class="value">96.3</span> <span class="range">(93.2–99.8)</span></td></tr>
+<tr class="fw-rune"><th scope="row">Rune</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:99.8%"></span></span><span class="value">244.7</span> <span class="range">(241.8–247.8)</span></td></tr>
+</tbody>
+</table></figure>
+<figure class="chart"><table><caption><span class="title">App GPU time</span> <span class="unit">million GPU cycles a second, the app's own; includes per-frame wake latency</span> <span class="better">lower is better</span></caption>
+<colgroup><col class="c-mode"><col class="c-fw"><col></colgroup><thead><tr><th scope="col">Mode</th><th scope="col">Framework</th><th scope="col">Median <span class="range-head">(range)</span></th></tr></thead>
+<tbody>
+<tr class="fw-zgx"><th scope="rowgroup" rowspan="5" class="mode">Scrolling</th><th scope="row">zgx</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:45.9%"></span></span><span class="value">13.3</span> <span class="range">(12.6–13.6)</span></td></tr>
+<tr class="fw-zgx-luau"><th scope="row">zgx (Luau)</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:45.2%"></span></span><span class="value">13.1</span> <span class="range">(12.4–13.4)</span></td></tr>
+<tr class="fw-gpui-fast"><th scope="row">GPUI Fast</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:58.7%"></span></span><span class="value">17.0</span> <span class="range">(16.9–17.1)</span></td></tr>
+<tr class="fw-mygo"><th scope="row">MyGo</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:54.4%"></span></span><span class="value">15.7</span> <span class="range">(15.0–16.0)</span></td></tr>
+<tr class="fw-rune"><th scope="row">Rune</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:100.0%"></span></span><span class="value">28.9</span> <span class="range">(28.6–29.0)</span></td></tr>
+</tbody>
+<tbody>
+<tr class="fw-zgx"><th scope="rowgroup" rowspan="5" class="mode">Flinging</th><th scope="row">zgx</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:44.1%"></span></span><span class="value">12.7</span> <span class="range">(12.5–13.6)</span></td></tr>
+<tr class="fw-zgx-luau"><th scope="row">zgx (Luau)</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:46.7%"></span></span><span class="value">13.5</span> <span class="range">(12.9–13.6)</span></td></tr>
+<tr class="fw-gpui-fast"><th scope="row">GPUI Fast</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:59.3%"></span></span><span class="value">17.1</span> <span class="range">(16.8–17.2)</span></td></tr>
+<tr class="fw-mygo"><th scope="row">MyGo</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:54.7%"></span></span><span class="value">15.8</span> <span class="range">(14.9–16.1)</span></td></tr>
+<tr class="fw-rune"><th scope="row">Rune</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:99.3%"></span></span><span class="value">28.7</span> <span class="range">(27.9–28.9)</span></td></tr>
+</tbody>
+<tbody>
+<tr class="fw-zgx"><th scope="rowgroup" rowspan="5" class="mode">Jumping</th><th scope="row">zgx</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:46.0%"></span></span><span class="value">13.3</span> <span class="range">(13.1–13.6)</span></td></tr>
+<tr class="fw-zgx-luau"><th scope="row">zgx (Luau)</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:45.6%"></span></span><span class="value">13.2</span> <span class="range">(12.4–13.5)</span></td></tr>
+<tr class="fw-gpui-fast"><th scope="row">GPUI Fast</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:59.4%"></span></span><span class="value">17.1</span> <span class="range">(17.1–17.3)</span></td></tr>
+<tr class="fw-mygo"><th scope="row">MyGo</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:55.3%"></span></span><span class="value">16.0</span> <span class="range">(15.2–16.2)</span></td></tr>
+<tr class="fw-rune"><th scope="row">Rune</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:99.2%"></span></span><span class="value">28.6</span> <span class="range">(28.4–29.2)</span></td></tr>
+</tbody>
+</table></figure>
+<figure class="chart"><table><caption><span class="title">Frame time, 99th percentile</span> <span class="unit">ms between frames</span> <span class="better">lower is better</span></caption>
+<colgroup><col class="c-mode"><col class="c-fw"><col></colgroup><thead><tr><th scope="col">Mode</th><th scope="col">Framework</th><th scope="col">Median <span class="range-head">(range)</span></th></tr></thead>
+<tbody>
+<tr class="fw-zgx"><th scope="rowgroup" rowspan="5" class="mode">Scrolling</th><th scope="row">zgx</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:43.4%"></span></span><span class="value">18.0</span> <span class="range">(17.7–18.5)</span></td></tr>
+<tr class="fw-zgx-luau"><th scope="row">zgx (Luau)</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:44.3%"></span></span><span class="value">18.4</span> <span class="range">(18.1–18.4)</span></td></tr>
+<tr class="fw-gpui-fast"><th scope="row">GPUI Fast</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:44.3%"></span></span><span class="value">18.3</span> <span class="range">(17.6–18.5)</span></td></tr>
+<tr class="fw-mygo"><th scope="row">MyGo</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:44.3%"></span></span><span class="value">18.3</span> <span class="range">(18.3–25.5)</span></td></tr>
+<tr class="fw-rune"><th scope="row">Rune</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:82.9%"></span></span><span class="value">34.3</span> <span class="range">(34.1–41.2)</span></td></tr>
+</tbody>
+<tbody>
+<tr class="fw-zgx"><th scope="rowgroup" rowspan="5" class="mode">Flinging</th><th scope="row">zgx</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:44.1%"></span></span><span class="value">18.2</span> <span class="range">(17.9–18.6)</span></td></tr>
+<tr class="fw-zgx-luau"><th scope="row">zgx (Luau)</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:44.6%"></span></span><span class="value">18.4</span> <span class="range">(17.8–18.5)</span></td></tr>
+<tr class="fw-gpui-fast"><th scope="row">GPUI Fast</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:43.9%"></span></span><span class="value">18.2</span> <span class="range">(17.8–18.4)</span></td></tr>
+<tr class="fw-mygo"><th scope="row">MyGo</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:60.4%"></span></span><span class="value">25.0</span> <span class="range">(18.3–25.2)</span></td></tr>
+<tr class="fw-rune"><th scope="row">Rune</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:100.0%"></span></span><span class="value">41.4</span> <span class="range">(41.0–41.8)</span></td></tr>
+</tbody>
+<tbody>
+<tr class="fw-zgx"><th scope="rowgroup" rowspan="5" class="mode">Jumping</th><th scope="row">zgx</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:44.2%"></span></span><span class="value">18.3</span> <span class="range">(18.1–18.5)</span></td></tr>
+<tr class="fw-zgx-luau"><th scope="row">zgx (Luau)</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:43.2%"></span></span><span class="value">17.9</span> <span class="range">(17.8–18.1)</span></td></tr>
+<tr class="fw-gpui-fast"><th scope="row">GPUI Fast</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:45.7%"></span></span><span class="value">18.9</span> <span class="range">(18.3–25.1)</span></td></tr>
+<tr class="fw-mygo"><th scope="row">MyGo</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:43.5%"></span></span><span class="value">18.0</span> <span class="range">(17.5–25.1)</span></td></tr>
+<tr class="fw-rune"><th scope="row">Rune</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:99.3%"></span></span><span class="value">41.1</span> <span class="range">(33.2–41.7)</span></td></tr>
+</tbody>
+</table></figure>
+<figure class="chart"><table><caption><span class="title">Long frames</span> <span class="unit">% of frames over 25 ms</span> <span class="better">lower is better</span></caption>
+<colgroup><col class="c-mode"><col class="c-fw"><col></colgroup><thead><tr><th scope="col">Mode</th><th scope="col">Framework</th><th scope="col">Median <span class="range-head">(range)</span></th></tr></thead>
+<tbody>
+<tr class="fw-zgx"><th scope="rowgroup" rowspan="5" class="mode">Scrolling</th><th scope="row">zgx</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:0.0%"></span></span><span class="value">0.0</span></td></tr>
+<tr class="fw-zgx-luau"><th scope="row">zgx (Luau)</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:0.0%"></span></span><span class="value">0.0</span> <span class="range">(0.0–0.2)</span></td></tr>
+<tr class="fw-gpui-fast"><th scope="row">GPUI Fast</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:0.0%"></span></span><span class="value">0.0</span> <span class="range">(0.0–0.2)</span></td></tr>
+<tr class="fw-mygo"><th scope="row">MyGo</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:1.0%"></span></span><span class="value">0.2</span> <span class="range">(0.0–2.7)</span></td></tr>
+<tr class="fw-rune"><th scope="row">Rune</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:82.5%"></span></span><span class="value">17.7</span> <span class="range">(17.3–18.6)</span></td></tr>
+</tbody>
+<tbody>
+<tr class="fw-zgx"><th scope="rowgroup" rowspan="5" class="mode">Flinging</th><th scope="row">zgx</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:0.0%"></span></span><span class="value">0.0</span></td></tr>
+<tr class="fw-zgx-luau"><th scope="row">zgx (Luau)</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:0.0%"></span></span><span class="value">0.0</span> <span class="range">(0.0–0.2)</span></td></tr>
+<tr class="fw-gpui-fast"><th scope="row">GPUI Fast</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:0.0%"></span></span><span class="value">0.0</span> <span class="range">(0.0–0.2)</span></td></tr>
+<tr class="fw-mygo"><th scope="row">MyGo</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:4.9%"></span></span><span class="value">1.0</span> <span class="range">(0.2–2.0)</span></td></tr>
+<tr class="fw-rune"><th scope="row">Rune</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:100.0%"></span></span><span class="value">21.5</span> <span class="range">(20.3–22.1)</span></td></tr>
+</tbody>
+<tbody>
+<tr class="fw-zgx"><th scope="rowgroup" rowspan="5" class="mode">Jumping</th><th scope="row">zgx</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:0.0%"></span></span><span class="value">0.0</span> <span class="range">(0.0–0.2)</span></td></tr>
+<tr class="fw-zgx-luau"><th scope="row">zgx (Luau)</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:0.0%"></span></span><span class="value">0.0</span></td></tr>
+<tr class="fw-gpui-fast"><th scope="row">GPUI Fast</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:1.9%"></span></span><span class="value">0.4</span> <span class="range">(0.0–1.5)</span></td></tr>
+<tr class="fw-mygo"><th scope="row">MyGo</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:0.0%"></span></span><span class="value">0.0</span> <span class="range">(0.0–1.9)</span></td></tr>
+<tr class="fw-rune"><th scope="row">Rune</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:79.1%"></span></span><span class="value">17.0</span> <span class="range">(6.1–20.3)</span></td></tr>
+</tbody>
+</table></figure>
+<figure class="chart"><table><caption><span class="title">Unfilled rows</span> <span class="unit">% of window captures showing a gap</span> <span class="better">lower is better</span></caption>
+<colgroup><col class="c-mode"><col class="c-fw"><col></colgroup><thead><tr><th scope="col">Mode</th><th scope="col">Framework</th><th scope="col">Median <span class="range-head">(range)</span></th></tr></thead>
+<tbody>
+<tr class="fw-zgx"><th scope="rowgroup" rowspan="5" class="mode">Scrolling</th><th scope="row">zgx</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:0.0%"></span></span><span class="value">0.0</span></td></tr>
+<tr class="fw-zgx-luau"><th scope="row">zgx (Luau)</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:0.0%"></span></span><span class="value">0.0</span></td></tr>
+<tr class="fw-gpui-fast"><th scope="row">GPUI Fast</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:0.0%"></span></span><span class="value">0.0</span></td></tr>
+<tr class="fw-mygo"><th scope="row">MyGo</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:0.0%"></span></span><span class="value">0.0</span></td></tr>
+<tr class="fw-rune"><th scope="row">Rune</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:0.0%"></span></span><span class="value">0.0</span></td></tr>
+</tbody>
+<tbody>
+</tbody>
+<tbody>
+<tr class="fw-zgx"><th scope="rowgroup" rowspan="5" class="mode">Jumping</th><th scope="row">zgx</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:0.0%"></span></span><span class="value">0.0</span></td></tr>
+<tr class="fw-zgx-luau"><th scope="row">zgx (Luau)</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:0.0%"></span></span><span class="value">0.0</span></td></tr>
+<tr class="fw-gpui-fast"><th scope="row">GPUI Fast</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:0.0%"></span></span><span class="value">0.0</span></td></tr>
+<tr class="fw-mygo"><th scope="row">MyGo</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:0.0%"></span></span><span class="value">0.0</span></td></tr>
+<tr class="fw-rune"><th scope="row">Rune</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:0.0%"></span></span><span class="value">0.0</span></td></tr>
+</tbody>
+</table></figure>
+<figure class="chart"><table><caption><span class="title">Memory</span> <span class="unit">MB, physical footprint</span> <span class="better">lower is better</span></caption>
+<colgroup><col class="c-mode"><col class="c-fw"><col></colgroup><thead><tr><th scope="col">Mode</th><th scope="col">Framework</th><th scope="col">Median <span class="range-head">(range)</span></th></tr></thead>
+<tbody>
+<tr class="fw-zgx"><th scope="rowgroup" rowspan="5" class="mode">Scrolling</th><th scope="row">zgx</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:53.7%"></span></span><span class="value">244</span> <span class="range">(244–245)</span></td></tr>
+<tr class="fw-zgx-luau"><th scope="row">zgx (Luau)</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:54.2%"></span></span><span class="value">247</span> <span class="range">(246–247)</span></td></tr>
+<tr class="fw-gpui-fast"><th scope="row">GPUI Fast</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:62.4%"></span></span><span class="value">284</span> <span class="range">(283–293)</span></td></tr>
+<tr class="fw-mygo"><th scope="row">MyGo</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:58.1%"></span></span><span class="value">264</span> <span class="range">(263–265)</span></td></tr>
+<tr class="fw-rune"><th scope="row">Rune</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:98.9%"></span></span><span class="value">450</span> <span class="range">(449–451)</span></td></tr>
+</tbody>
+<tbody>
+<tr class="fw-zgx"><th scope="rowgroup" rowspan="5" class="mode">Flinging</th><th scope="row">zgx</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:53.8%"></span></span><span class="value">245</span> <span class="range">(244–245)</span></td></tr>
+<tr class="fw-zgx-luau"><th scope="row">zgx (Luau)</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:54.4%"></span></span><span class="value">247</span></td></tr>
+<tr class="fw-gpui-fast"><th scope="row">GPUI Fast</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:63.7%"></span></span><span class="value">290</span> <span class="range">(287–297)</span></td></tr>
+<tr class="fw-mygo"><th scope="row">MyGo</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:58.2%"></span></span><span class="value">265</span> <span class="range">(264–265)</span></td></tr>
+<tr class="fw-rune"><th scope="row">Rune</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:99.3%"></span></span><span class="value">452</span> <span class="range">(450–452)</span></td></tr>
+</tbody>
+<tbody>
+<tr class="fw-zgx"><th scope="rowgroup" rowspan="5" class="mode">Jumping</th><th scope="row">zgx</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:54.0%"></span></span><span class="value">246</span> <span class="range">(245–246)</span></td></tr>
+<tr class="fw-zgx-luau"><th scope="row">zgx (Luau)</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:54.5%"></span></span><span class="value">248</span> <span class="range">(247–248)</span></td></tr>
+<tr class="fw-gpui-fast"><th scope="row">GPUI Fast</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:63.7%"></span></span><span class="value">290</span> <span class="range">(284–294)</span></td></tr>
+<tr class="fw-mygo"><th scope="row">MyGo</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:59.0%"></span></span><span class="value">269</span> <span class="range">(267–269)</span></td></tr>
+<tr class="fw-rune"><th scope="row">Rune</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:100.0%"></span></span><span class="value">455</span> <span class="range">(454–455)</span></td></tr>
+</tbody>
+</table></figure></div></section>
+<section id="field" aria-labelledby="field-h"><h2 id="field-h">A focused field, left alone</h2><p class="scene-note">The window most apps show most of the time: a text field with the focus, its user reading. Each framework&#8217;s own field in a 960 &#215; 720 window, sampled 20&#8211;30 s after launch, 5 launches each. A window that draws a frame every few seconds keeps the Metal driver&#8217;s memory for its command queue, about 176 MB, for as long as it does. A window that changes only its layers (a caret Core Animation draws) settles at one of two levels, launch to launch, about 25 MB apart: after any Metal work, macOS keeps part of that memory in about half the launches while a process keeps changing its layers (reproduced in a plain Swift app: two Metal frames, then a layer flipped twice a second). Read zgx&#8217;s memory with its range. Measured separately from the suite, at <code>238ef98</code>.</p><ul class="facts"><li><strong>zgx:</strong> zgx&#8217;s text input: its caret blinks as the system&#8217;s, a Core Animation layer shown and hidden each phase, so the window draws no frame while it blinks.</li><li><strong>GPUI Fast:</strong> GPUI has no text field of its own: a 2 &#215; 20 point bar shown and hidden every 530 ms in a still window, as a caret blinks.</li><li><strong>MyGo:</strong> MyGo&#8217;s <code>TextInput</code>: its caret blinks every 530 ms, a frame each time.</li><li><strong>Rune:</strong> Rune&#8217;s <code>text_input</code>: its caret does not blink, so the window draws no frame while it is left alone.</li></ul><div class="charts"><figure class="chart"><table><caption><span class="title">Memory</span> <span class="unit">MB, physical footprint</span> <span class="better">lower is better</span></caption>
+<colgroup><col class="c-mode"><col class="c-fw"><col></colgroup><thead><tr><th scope="col">Mode</th><th scope="col">Framework</th><th scope="col">Median <span class="range-head">(range)</span></th></tr></thead>
+<tbody>
+<tr class="fw-zgx"><th scope="rowgroup" rowspan="4" class="mode">Idle</th><th scope="row">zgx</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:25.6%"></span></span><span class="value">66</span> <span class="range">(40–74)</span></td></tr>
+<tr class="fw-gpui-fast"><th scope="row">GPUI Fast</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:89.2%"></span></span><span class="value">230</span></td></tr>
+<tr class="fw-mygo"><th scope="row">MyGo</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:100.0%"></span></span><span class="value">258</span> <span class="range">(258–259)</span></td></tr>
+<tr class="fw-rune"><th scope="row">Rune</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:17.8%"></span></span><span class="value">46</span></td></tr>
+</tbody>
+</table></figure><figure class="chart"><table><caption><span class="title">CPU</span> <span class="unit">% of one core</span> <span class="better">lower is better</span></caption>
+<colgroup><col class="c-mode"><col class="c-fw"><col></colgroup><thead><tr><th scope="col">Mode</th><th scope="col">Framework</th><th scope="col">Median <span class="range-head">(range)</span></th></tr></thead>
+<tbody>
+<tr class="fw-zgx"><th scope="rowgroup" rowspan="4" class="mode">Idle</th><th scope="row">zgx</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:7.3%"></span></span><span class="value">0.04</span></td></tr>
+<tr class="fw-gpui-fast"><th scope="row">GPUI Fast</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:100.0%"></span></span><span class="value">0.53</span> <span class="range">(0.52–0.54)</span></td></tr>
+<tr class="fw-mygo"><th scope="row">MyGo</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:57.4%"></span></span><span class="value">0.30</span> <span class="range">(0.29–0.36)</span></td></tr>
+<tr class="fw-rune"><th scope="row">Rune</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:0.3%"></span></span><span class="value">0.00</span></td></tr>
+</tbody>
+</table></figure><figure class="chart"><table><caption><span class="title">WindowServer CPU</span> <span class="unit">% of one core: the system compositor, while the app runs (the desktop alone: 0.2)</span> <span class="better">lower is better</span></caption>
+<colgroup><col class="c-mode"><col class="c-fw"><col></colgroup><thead><tr><th scope="col">Mode</th><th scope="col">Framework</th><th scope="col">Median <span class="range-head">(range)</span></th></tr></thead>
+<tbody>
+<tr class="fw-zgx"><th scope="rowgroup" rowspan="4" class="mode">Idle</th><th scope="row">zgx</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:99.4%"></span></span><span class="value">0.7</span> <span class="range">(0.6–0.8)</span></td></tr>
+<tr class="fw-gpui-fast"><th scope="row">GPUI Fast</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:98.8%"></span></span><span class="value">0.7</span> <span class="range">(0.6–1.0)</span></td></tr>
+<tr class="fw-mygo"><th scope="row">MyGo</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:100.0%"></span></span><span class="value">0.7</span> <span class="range">(0.7–1.0)</span></td></tr>
+<tr class="fw-rune"><th scope="row">Rune</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:28.7%"></span></span><span class="value">0.2</span> <span class="range">(0.1–0.2)</span></td></tr>
+</tbody>
+</table></figure></div></section>
+<section id="release" aria-labelledby="release-h"><h2 id="release-h">0.1.7 &#8594; 0.1.8</h2>
+<p class="scene-note">Instructions each scene of the CI gate runs (scripts/perf/gate.py: exact instruction counts under cachegrind, Linux arm64 (gate.md, the speed-of-light lane&#x27;s release run; x86 in gate-x86.md, from CI&#x27;s perf job on probe PR #1346); Luau scenes the median of 3 heap placements), 0.1.7 (<code>b03245c4</code>) against 0.1.8 (<code>12a539a7</code>): exact counts, not samples. 29 of 32 scenes run fewer.</p>
+<figure class="chart"><table><caption><span class="title">Instructions per scene</span> <span class="unit">million instructions</span> <span class="better">lower is better</span></caption><thead><tr><th scope="col">Scene</th><th scope="col">0.1.7</th><th scope="col">0.1.8</th><th scope="col">Change</th></tr></thead><tbody>
+<tr><th scope="row">micro-state</th><td>56.0</td><td>35.6</td><td>&#8722;36.51%</td></tr>
+<tr><th scope="row">micro-state-luau</th><td>76.9</td><td>52.7</td><td>&#8722;31.49%</td></tr>
+<tr><th scope="row">lab-scroll</th><td>62.9</td><td>46.6</td><td>&#8722;25.92%</td></tr>
+<tr><th scope="row">micro-vscroll-fixed</th><td>45.8</td><td>34.1</td><td>&#8722;25.59%</td></tr>
+<tr><th scope="row">micro-vscroll-variable</th><td>81.9</td><td>63.2</td><td>&#8722;22.83%</td></tr>
+<tr><th scope="row">micro-vscroll-fixed-luau</th><td>60.6</td><td>47.9</td><td>&#8722;20.93%</td></tr>
+<tr><th scope="row">micro-vscroll-variable-luau</th><td>124.1</td><td>102.7</td><td>&#8722;17.26%</td></tr>
+<tr><th scope="row">heavy-scroll</th><td>74.9</td><td>62.4</td><td>&#8722;16.59%</td></tr>
+<tr><th scope="row">animate</th><td>275.7</td><td>264.5</td><td>&#8722;4.07%</td></tr>
+<tr><th scope="row">script-update</th><td>1,008.6</td><td>968.4</td><td>&#8722;3.98%</td></tr>
+<tr><th scope="row">app-code</th><td>91.8</td><td>88.3</td><td>&#8722;3.79%</td></tr>
+<tr><th scope="row">heavy-stream</th><td>948.5</td><td>922.5</td><td>&#8722;2.74%</td></tr>
+<tr><th scope="row">heavy-stream-at</th><td>963.9</td><td>937.9</td><td>&#8722;2.70%</td></tr>
+<tr><th scope="row">heavy-both</th><td>996.4</td><td>970.0</td><td>&#8722;2.65%</td></tr>
+<tr><th scope="row">3d-mixed</th><td>354.7</td><td>346.9</td><td>&#8722;2.18%</td></tr>
+<tr><th scope="row">app-code-search</th><td>80.9</td><td>79.5</td><td>&#8722;1.82%</td></tr>
+<tr><th scope="row">mount</th><td>296.5</td><td>292.4</td><td>&#8722;1.59%</td></tr>
+<tr><th scope="row">app-dashboard-sort</th><td>110.3</td><td>108.6</td><td>&#8722;1.58%</td></tr>
+<tr><th scope="row">app-dashboard</th><td>167.0</td><td>164.4</td><td>&#8722;1.56%</td></tr>
+<tr><th scope="row">spans-plain</th><td>48.5</td><td>48.0</td><td>&#8722;1.01%</td></tr>
+<tr><th scope="row">app-sketch</th><td>44.5</td><td>44.1</td><td>&#8722;0.86%</td></tr>
+<tr><th scope="row">app-chat</th><td>46.5</td><td>46.2</td><td>&#8722;0.78%</td></tr>
+<tr><th scope="row">spans-md</th><td>55.5</td><td>55.2</td><td>&#8722;0.51%</td></tr>
+<tr><th scope="row">app-mail</th><td>286.4</td><td>286.1</td><td>&#8722;0.12%</td></tr>
+<tr><th scope="row">script-layout</th><td>2,817.8</td><td>2,814.8</td><td>&#8722;0.11%</td></tr>
+<tr><th scope="row">3d-textured</th><td>129.7</td><td>129.6</td><td>&#8722;0.09%</td></tr>
+<tr><th scope="row">widgets</th><td>137.6</td><td>137.4</td><td>&#8722;0.09%</td></tr>
+<tr><th scope="row">list-state</th><td>819.6</td><td>819.3</td><td>&#8722;0.04%</td></tr>
+<tr><th scope="row">anime</th><td>2,947.8</td><td>2,947.5</td><td>&#8722;0.01%</td></tr>
+<tr><th scope="row">style</th><td>1,246.0</td><td>1,246.0</td><td>&#8722;0.00%</td></tr>
+<tr><th scope="row">spans-follow</th><td>49.7</td><td>49.7</td><td>+0.02%</td></tr>
+<tr><th scope="row">lab-stream</th><td>430.7</td><td>432.3</td><td>+0.37%</td></tr>
+</tbody></table></figure>
+<p class="scene-note"><strong>script-update changed:</strong> since 0.1.8 the cell leaves uncounted its bench&#x27;s own data (#1321) and counts without glibc&#x27;s fastbins (#1333). Both releases are counted that way, with v0.1.8&#x27;s bench on v0.1.7: 1,008.6 M and 968.4 M on arm64, −3.98% (x86: 1,041.8 M and 1,000.4 M, −4.02%). Against v0.1.7&#x27;s own bench the gate read −27.4%, which was the change of definition.</p>
+<p class="scene-note">The suite on this page is 0.1.7&#8217;s (<code>afa2960</code>), not run again for 0.1.8: only the instruction counts above are new.</p></section>
+<section id="startup" aria-labelledby="startup-h"><h2 id="startup-h">Startup</h2><p class="scene-note">From launch to the window&#8217;s first content, 10 launches of each in alternating order: the probe starts the app, waits for its window, then captures the top of its content until the first text has drawn, and reads the process&#8217;s CPU time and instructions retired at that moment. Both apps build the same menu bar at launch (Services, Hide, Quit, and the Window menu), so they start the same work. Launches are warm: each finds the caches the launches before it wrote (zgx&#8217;s system-font cache among them), as an app&#8217;s second launch onward does; a first launch&#8217;s one-time cache misses are not measured. Measured separately from the suite, on the same Mac, at <code>03a9d89</code>.</p><div class="charts"><figure class="chart"><table><caption><span class="title">Launch to first content</span> <span class="unit">ms</span> <span class="better">lower is better</span></caption>
+<colgroup><col class="c-fw"><col></colgroup><thead><tr><th scope="col">Framework</th><th scope="col">Median <span class="range-head">(range)</span></th></tr></thead><tbody>
+<tr class="fw-zgx"><th scope="row">zgx</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:90.0%"></span></span><span class="value">163</span> <span class="range">(144–437)</span></td></tr>
+<tr class="fw-gpui-fast"><th scope="row">GPUI Fast</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:100.0%"></span></span><span class="value">181</span> <span class="range">(170–435)</span></td></tr>
+</tbody></table></figure><figure class="chart"><table><caption><span class="title">CPU to first content</span> <span class="unit">ms of CPU</span> <span class="better">lower is better</span></caption>
+<colgroup><col class="c-fw"><col></colgroup><thead><tr><th scope="col">Framework</th><th scope="col">Median <span class="range-head">(range)</span></th></tr></thead><tbody>
+<tr class="fw-zgx"><th scope="row">zgx</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:94.3%"></span></span><span class="value">93</span> <span class="range">(85–104)</span></td></tr>
+<tr class="fw-gpui-fast"><th scope="row">GPUI Fast</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:100.0%"></span></span><span class="value">99</span> <span class="range">(94–113)</span></td></tr>
+</tbody></table></figure><figure class="chart"><table><caption><span class="title">Instructions to first content</span> <span class="unit">million instructions</span> <span class="better">lower is better</span></caption>
+<colgroup><col class="c-fw"><col></colgroup><thead><tr><th scope="col">Framework</th><th scope="col">Median <span class="range-head">(range)</span></th></tr></thead><tbody>
+<tr class="fw-zgx"><th scope="row">zgx</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:89.9%"></span></span><span class="value">850</span> <span class="range">(761–880)</span></td></tr>
+<tr class="fw-gpui-fast"><th scope="row">GPUI Fast</th><td><span class="track" aria-hidden="true"><span class="bar" style="width:100.0%"></span></span><span class="value">945</span> <span class="range">(934–958)</span></td></tr>
+</tbody></table></figure></div></section>
+
+<section id="method" aria-labelledby="method-h">
+<h2 id="method-h">How this was measured</h2>
+<ul class="facts">
+<li><strong>Machine:</strong> Apple M5 Max (Mac17,6, 18 cores, 128 GB), macOS 26.4 (25E246), AC Power.</li>
+<li><strong>Displays:</strong> 2 × Studio Display XDR (3200 x 1800 @ 120.00Hz); the window on the main display, nothing covering it.</li>
+<li><strong>Builds:</strong> zgx and GPUI Fast with their <code>dist</code> profile (release, fat LTO, one codegen unit), rustc 1.96.0 (ac68faa20 2026-05-25); MyGo v0.6.3 (<code>1524290</code>, MIT) built with go1.27.3 darwin/arm64, <code>go build -trimpath -ldflags=-s -w</code>, cgo off; Rune at <code>998bef58</code> (dev, MIT), profile dist (Rune&#x27;s perf with fat LTO and codegen-units 1) (Rune's own bench scripts use perf), and a 14-line patch exposing its wheel path (see below). Every framework uses the system allocator. zgx at <a href="https://github.com/zeronsh/zgx/commit/afa2960e00463a8c067e4bc1e8aca836c4a60d37"><code>afa2960</code></a>.</li>
+<li><strong>Trials:</strong> each a fresh launch, the first 5 s after its window was ready (frontmost and uncovered) discarded and the next 10 s sampled every 50 ms; 6 trials of each mode, in alternating order, and 1 more of any whose CPU or GPU spread past 10% of its median; idle 6 times in the dashboard, 20–30 s after its window was ready. Every trial had to run as long as asked, at 60 updates a second. Medians are shown, the trials' range beside them. Frame timing is 3 separate 8 s captures of each mode.</li>
+<li><strong>CPU:</strong> the app process's CPU time over the sample, as a percentage of one core (it can exceed 100).</li>
+<li><strong>WindowServer CPU:</strong> the CPU of macOS's compositor, which puts every app's frames on screen, over the same sample: what showing the app costs the system beside the app's own CPU. It includes what WindowServer does anyway (the desktop alone, measured each repeat, is beside each chart's title).</li>
+<li><strong>GPU power:</strong> the whole GPU's energy over the sample, from the system's energy model (IOReport), in milliwatts, less the desktop alone (measured each repeat; beside each chart's title). It counts everything the GPU does for the app, the window server's compositing of its window included, so a framework is charged for how it presents its frames as well as for drawing them.</li>
+<li><strong>App GPU time</strong> (secondary): the GPU time macOS accounts to the app's process, as cycles at the GPU's mean clock. It includes the time from each submission to the GPU starting it, about half a millisecond after the GPU idles, so an app that draws small frames often reads high: measured with Metal System Trace, zgx's animation frames execute in 46 µs against GPUI Fast's 318 µs, yet this counter charges zgx more. It also moves with whatever else keeps the GPU awake. Kept for comparison with earlier runs.</li>
+<li><strong>Frame time:</strong> the 99th percentile of the intervals between frames shown on screen, read through ScreenCaptureKit; at 60 updates a second, 16.7 ms is on time (8.3 ms for the animation, drawn at 120 Hz). <strong>Long frames</strong> are intervals over 25 ms.</li>
+<li><strong>Unfilled rows</strong> (the list): the window captured 10 times a second for 8 s in scrolling and jumping; a capture counts when a stretch of the rows' padding over 24 points shows the window's background, where no row was drawn.</li>
+<li><strong>Memory:</strong> the process's physical footprint (what Activity Monitor shows: resident memory plus GPU memory it owns), averaged over the sample.</li>
+<li><strong>The list widgets:</strong> zgx's measured virtual list, the same list from a Luau script (<code>ui.list { measured = true }</code>), and GPUI Fast's <code>list</code> measure each row as they lay it out; MyGo's <code>ui.List</code> keeps its place by an anchor row and estimates unmeasured rows at the average height; Rune's virtual rows estimate unmeasured rows (28 pt fixed, a three-line row variable) and measure as they mount.</li>
+</ul>
+<h3>How Rune is driven</h3><ul class="facts"><li><strong>Ticks through <code>AppHandle::update_if</code>.</strong> Rune's per-frame <code>poll</code>, woken by <code>wake_after</code>, ran on frame boundaries up to 16 ms late and dropped about 5% of ticks. A timer thread now hands each tick to the UI thread through <code>update_if</code>, Rune's API for a timer or feed, and waits for it to run, as the other adapters' loops do. This changes the measurement: Rune now does the same 60 ticks a second of work as the others.</li>
+<li><strong>Updates apply at once (<code>Tx::instant</code>).</strong> Rune animates every layout and colour change on a 0.3 s spring by default. Each tick is applied instantly, as the other frameworks apply live data. Leaving the springs on would add animation frames the other frameworks don't draw.</li>
+<li><strong>sRGB blending (<code>App::srgb_blend(true)</code>).</strong> Rune blends translucency in linear light by default, so 10% opacity looked brighter than in the others. Its documented sRGB mode matches CSS and the other three. It is a surface format and a shader flag, with no extra pass, so it changes pixels, not cost.</li>
+<li><strong>Heavy's panel contents sit 1 pt in.</strong> A Rune border takes no layout space, while CSS, which the scene's geometry follows, places absolute children inside the border. The children are offset by the border's width so that everything lands on the same pixels. Geometry only; the cost doesn't change.</li>
+<li><strong>vlist scrolls through a small patch exposing Rune's own wheel path (<code>rune-wheel.patch</code>, 14 lines).</strong> Rune's public API can't set a vertical scroll offset, and only user wheel input moves a list. The patch adds <code>Tx::wheel</code>, which feeds the same <code>Runtime::wheel_xy</code> a real wheel event goes through, at once, between frames. Nothing else in Rune changes. This is what makes Rune's scroll and fling measurable; it adds no work of its own.</li>
+<li><strong>Jump reveals the row (nearest), not at the top.</strong> Rune's <code>scroll_into_view</code> scrolls just far enough to show a row, where the other adapters put the jumped-to row at the top. A jump still mounts and lays out the far rows, but the row lands at a different place in the viewport.</li>
+<li><strong>Rune's window isn't colour-matched by the window server.</strong> Its Metal layer is untagged (wgpu 30's default, which Rune keeps), so sRGB values reach the display unconverted and look slightly more saturated. The window server converts the other three, whose layers are tagged sRGB. Rune may skip that colour-matching work, which could lower its WindowServer cost. Kept as Rune ships it.</li>
+<li><strong>The vlist probe runs headless.</strong> Row heights are read from Rune's headless runtime, with the same font and 720 pt width, after revealing each row. A row's height doesn't depend on where it sits. Only the layout check uses this; it doesn't feed any measured figure.</li></ul>
+<h3>Caveats</h3>
+<ul class="facts">
+<li>Since 2026-10-26 a trial&#8217;s sample starts from its window being ready (frontmost and uncovered, polled up to 2.5 s), not from its launch, and each app runs 3 s longer; this run is therefore not ranked against earlier ones, which measured from launch.</li>
+<li>Frame time and frames shown are measured while the window is captured, and capturing a window changes its pacing: macOS skips frames it would otherwise show, more for some ways of presenting than others (zgx at 120 Hz, by the system&#8217;s own count: 0.2% skipped uncaptured on M1 Max and M5, 12.2% and 3.7% captured). They show pacing under a capture (screen sharing, recording), compared under the same capture; CPU, GPU power, memory and WindowServer CPU come from trials with nothing attached. See <a href="https://github.com/zeronsh/zgx/blob/main/docs/benchmarking.md#frame-pacing-a-capture-changes-it">the benchmarking notes</a>.</li>
+<li>Compare within this run only: the same binaries measured hours apart read differently (the machine's state changes), so a cell is not comparable across runs, while the frameworks in one run share its session.</li>
+<li>Idle memory is two-level: an idle window settles at one of two levels about 25 MB apart, launch to launch, as the Metal driver returns its startup memory. Which level a launch lands on is the driver's timing, not the app's, so read idle memory with its range.</li>
+<li>MyGo is immediate mode: each frame it draws builds and draws its whole window, which is how MyGo apps work.</li>
+
+<li>WindowServer spends more CPU on zgx&#8217;s window than on the cheapest rival&#8217;s in 9 of 10 tests, by at most 0.6 points of a core (its chart follows CPU in each scene).</li>
+<li>GPU power is within the trials&#8217; spread, or higher for zgx, in: text and a 100,000-row list (streaming) against MyGo, animation (animating) against MyGo.</li>
+<li>Until 2026-10-25 these pages' GPU figure was app GPU time; it is now GPU power, which measures what the GPU spends rather than how long it was held (see How this was measured). In the animation, zgx uses 19% less than GPUI Fast, 9% less than MyGo, 50% less than Rune on app GPU time and 15% less than GPUI Fast, 5% more than MyGo, 59% less than Rune on power.</li>
+<li>No app exited abnormally during the run.</li>
+<li>Binary size is not compared.</li>
+<li>One machine, one session; a personal Mac in use, other applications kept running (the run waited until the machine was quiet). Windows and Linux are not compared here.</li>
+</ul>
+<h3>Data</h3>
+<ul class="facts">
+<li>This page's numbers: <a href="data.csv">data.csv</a>, <a href="data.json">data.json</a>.</li>
+<li>Every trial, raw:<ul><li><a href="https://github.com/zeronsh/zgx/tree/main/docs/results/suite-macos-2026-10-31-afa2960/heavy"><code>docs/results/suite-macos-2026-10-31-afa2960/heavy</code></a> (109 trials, 36 pacing captures)</li><li><a href="https://github.com/zeronsh/zgx/tree/main/docs/results/suite-macos-2026-10-31-afa2960/lab"><code>docs/results/suite-macos-2026-10-31-afa2960/lab</code></a> (82 trials, 36 pacing captures)</li><li><a href="https://github.com/zeronsh/zgx/tree/main/docs/results/suite-macos-2026-10-31-afa2960/animate"><code>docs/results/suite-macos-2026-10-31-afa2960/animate</code></a> (34 trials, 12 pacing captures)</li><li><a href="https://github.com/zeronsh/zgx/tree/main/docs/results/suite-macos-2026-10-31-afa2960/vlist"><code>docs/results/suite-macos-2026-10-31-afa2960/vlist</code></a> (101 trials, 45 pacing captures)</li></ul></li>
+<li>How the runs are made: <a href="https://github.com/zeronsh/zgx/blob/main/docs/benchmarking.md">benchmarking</a>; the adapters: <a href="https://github.com/zeronsh/zgx/tree/main/comparisons">comparisons</a>; the code: <a href="https://github.com/zeronsh/zgx">github.com/zeronsh/zgx</a>.</li>
+</ul>
+</section>
+</main>
+<footer><p>Built by <code>scripts/build_site.py</code> from the accepted run; every number recomputed from its trials.</p></footer>
+</body>
+</html>

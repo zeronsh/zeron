@@ -1,0 +1,49 @@
+[package]
+name = "zgx-terminal"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+rust-version.workspace = true
+keywords = ["terminal", "pty", "conpty", "gui", "zgx"]
+categories = ["gui", "command-line-interface"]
+description = "Terminal sessions for zgx: a shell on a pseudoterminal (openpty, ConPTY) and its screen, kept by alacritty_terminal."
+
+[dependencies]
+zgx = { path = "../zgx", version = "0.2.0", default-features = false }
+# The screen model: the VT parser, grid, scrollback, selection and modes,
+# and the pseudoterminals (openpty on Unix, ConPTY on Windows).
+alacritty_terminal = { package = "zgx-alacritty-terminal", version = "=0.26.8", path = "../../vendor/alacritty-terminal", default-features = false }
+# The session's I/O thread sleeps in it until the shell writes or the app does.
+polling = "3"
+# Escapes found in the output a word at a time, not a byte.
+memchr = "2.7"
+# Pictures programs send (the kitty graphics protocol): base64 in the
+# escape codes, zlib-compressed or PNG.
+base64 = "0.22"
+flate2 = "1"
+png = "0.18"
+# A run's cells on the grid, counted as the shaper's grid counts them (the
+# version cosmic-text and the screen model use).
+unicode-width = "0.2.2"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+# The shell's foreground descendant (Toolhelp snapshots), and Ctrl+C handling
+# restored for it.
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_Console", "Win32_System_Diagnostics_ToolHelp"] }
+
+[dev-dependencies]
+# The perf gate's output check, called by the gate benches each frame.
+zgx-fingerprint = { path = "../../scripts/perf/fingerprint" }
+# The gate's benches (`examples/terminal_bench.rs`,
+# `examples/terminal_pictures_bench.rs`): text measured as a renderer would,
+# in the benches' bundled font. The second draws, by wgpu's no-op backend; the
+# gate builds this crate alone (Cargo would turn it on for every bench built
+# beside it).
+zgx-gpu = { path = "../zgx-gpu", default-features = false }
+zgx-workload = { path = "../../comparisons/workload" }
+wgpu = { version = "29.0.4", default-features = false, features = ["noop"] }
