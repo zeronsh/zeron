@@ -1214,5 +1214,124 @@ describe("Zeron Pages (MCP + Admin API + isolated pages.zeron.sh)", () => {
       .all<{ detail_json: string }>();
     expect(visAuditsAfterCommit.results).toHaveLength(1);
     expect(JSON.parse(visAuditsAfterCommit.results[0]!.detail_json)).toEqual({ from: "private", to: "public" });
+
+    // [f_2] Publishing changed HTML with an explicit description when a concurrent delete wins before
+    // the batch MUST return 404 AND commit ZERO version/asset rows to D1!
+    const delRaceAssetUpload = await mcpCall(customEnv, "upload_page_asset", {
+      pageId: atomicPage.id,
+      contentType: "image/svg+xml",
+      dataBase64: btoa('<svg xmlns="http://www.w3.org/2000/svg"><text>del-race</text></svg>')
+    });
+    const delRaceAssetUrl = String(delRaceAssetUpload.result?.structuredContent?.url ?? "");
+    const delRaceHtml = `<!doctype html><html><body><img src="${delRaceAssetUrl}"/></body></html>`;
+    let injectedDelete = false;
+    const deleteRaceDb = new Proxy(origAuditVisDb, {
+      get(target, prop, receiver) {
+        if (prop === "batch") {
+          return async (stmts: D1PreparedStatement[]) => {
+            if (!injectedDelete) {
+              injectedDelete = true;
+              await origAuditVisDb
+                .prepare("UPDATE admin_pages SET deleted_at = ? WHERE id = ?")
+                .bind(Date.now(), atomicPage.id)
+                .run();
+            }
+            return target.batch(stmts);
+          };
+        }
+        return Reflect.get(target, prop, receiver);
+      }
+    });
+    const versionsBeforeDelRace = await origAuditVisDb
+      .prepare("SELECT COUNT(*) AS cnt FROM admin_page_versions WHERE page_id = ?")
+      .bind(atomicPage.id)
+      .first<{ cnt: number }>();
+    const assetsBeforeDelRace = await origAuditVisDb
+      .prepare("SELECT COUNT(*) AS cnt FROM admin_page_version_assets WHERE page_id = ?")
+      .bind(atomicPage.id)
+      .first<{ cnt: number }>();
+    const delRaceRes = await callAdmin(
+      "https://admin.zeron.sh/api/pages",
+      {
+        method: "POST",
+        headers: { authorization: "Bearer test-admin-token-secret", "content-type": "application/json" },
+        body: JSON.stringify({
+          pageId: atomicPage.id,
+          title: "Atomic Page v2",
+          description: "Explicit description during delete race",
+          html: delRaceHtml
+        })
+      },
+      { ...customEnv, ERRORS_DB: deleteRaceDb }
+    );
+    expect(injectedDelete).toBe(true);
+    expect(delRaceRes.status).toBe(404);
+    const versionsAfterDelRace = await origAuditVisDb
+      .prepare("SELECT COUNT(*) AS cnt FROM admin_page_versions WHERE page_id = ?")
+      .bind(atomicPage.id)
+      .first<{ cnt: number }>();
+    const assetsAfterDelRace = await origAuditVisDb
+      .prepare("SELECT COUNT(*) AS cnt FROM admin_page_version_assets WHERE page_id = ?")
+      .bind(atomicPage.id)
+      .first<{ cnt: number }>();
+    expect(versionsAfterDelRace?.cnt).toBe(versionsBeforeDelRace?.cnt);
+    expect(assetsAfterDelRace?.cnt).toBe(assetsBeforeDelRace?.cnt);
+
+    // [f_7] PATCH supplying observed title + new description while another admin concurrently changes
+    // title MUST CAS-detect the stale title, retry against the live row, and audit BOTH title & description!
+    const metaCasCreate = await callAdmin(
+      "https://admin.zeron.sh/api/pages",
+      {
+        method: "POST",
+        headers: { authorization: "Bearer test-admin-token-secret", "content-type": "application/json" },
+        body: JSON.stringify({
+          title: "Original Title",
+          description: "Original Desc",
+          slug: "meta-cas-audit-page",
+          html: "<!doctype html><html><body><h1>Meta CAS</h1></body></html>",
+          visibility: "private"
+        })
+      },
+      customEnv
+    );
+    expect(metaCasCreate.status).toBe(201);
+    const { page: metaCasPage } = (await metaCasCreate.json()) as { page: { id: string } };
+    let injectedTitleEdit = false;
+    const racingMetaDb = new Proxy(origAuditVisDb, {
+      get(target, prop, receiver) {
+        if (prop === "batch") {
+          return async (stmts: D1PreparedStatement[]) => {
+            if (!injectedTitleEdit) {
+              injectedTitleEdit = true;
+              await origAuditVisDb
+                .prepare("UPDATE admin_pages SET title = 'Concurrent New Title' WHERE id = ?")
+                .bind(metaCasPage.id)
+                .run();
+            }
+            return target.batch(stmts);
+          };
+        }
+        return Reflect.get(target, prop, receiver);
+      }
+    });
+    const metaCasPatch = await callAdmin(
+      `https://admin.zeron.sh/api/pages/${metaCasPage.id}`,
+      {
+        method: "PATCH",
+        headers: { authorization: "Bearer test-admin-token-secret", "content-type": "application/json" },
+        body: JSON.stringify({ title: "Original Title", description: "Updated Desc" })
+      },
+      { ...customEnv, ERRORS_DB: racingMetaDb }
+    );
+    expect(injectedTitleEdit).toBe(true);
+    expect(metaCasPatch.status).toBe(200);
+    const metaAudit = await origAuditVisDb
+      .prepare("SELECT detail_json FROM admin_page_audit WHERE page_id = ? AND action = 'update_meta' ORDER BY created_at DESC, id DESC LIMIT 1")
+      .bind(metaCasPage.id)
+      .first<{ detail_json: string }>();
+    expect(JSON.parse(metaAudit?.detail_json ?? "{}")).toEqual({
+      title: "Original Title",
+      description: "Updated Desc"
+    });
   });
 });

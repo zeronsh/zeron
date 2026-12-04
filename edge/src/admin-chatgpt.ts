@@ -986,7 +986,9 @@ export const refreshStoredChatGptToken = async (
           env.ERRORS_DB.prepare(
             `INSERT INTO admin_chatgpt_pool_stats
                (connection_id, owner_user_id, owner_email, auth_method, enabled, last_used_at, use_count, error_count, rate_limited_until, last_status_code, updated_at)
-             VALUES (?1, '', NULL, ?2, 1, ?3, 0, 1, ?4, ?5, ?3)
+             SELECT ?1, '', NULL, ?2, 1, ?3, 0, 1, ?4, ?5, ?3
+             FROM (SELECT 1)
+             WHERE changes() > 0
              ON CONFLICT(connection_id) DO UPDATE SET
                error_count = admin_chatgpt_pool_stats.error_count + 1,
                rate_limited_until = MAX(admin_chatgpt_pool_stats.rate_limited_until, excluded.rate_limited_until),

@@ -1672,7 +1672,11 @@ export class PrReviewer extends DurableObject<Env> {
    * (e.g. pre-cleanup state) can NEVER clear `pending_d1_sync` after a newer terminal snapshot
    * (e.g. post-cleanup `boatVmStatus = "cleaned"`) has been persisted to DO SQLite.
    */
-  private async flushPendingTerminalD1(options?: { readonly incrementAttempts?: boolean }): Promise<boolean> {
+  private async flushPendingTerminalD1(options?: {
+    readonly incrementAttempts?: boolean;
+    readonly joinInFlight?: boolean;
+    readonly honorBackoff?: boolean;
+  }): Promise<boolean> {
     if (!this.env.ERRORS_DB) {
       this.savePendingD1Sync(null);
       return true;
@@ -1724,9 +1728,24 @@ export class PrReviewer extends DurableObject<Env> {
       return !this.loadPendingD1Sync();
     };
 
-    while (this.terminalD1FlushPromise) {
-      await this.terminalD1FlushPromise.catch(() => false);
-      if (!this.loadPendingD1Sync()) return true;
+    if (this.terminalD1FlushPromise) {
+      if (options?.joinInFlight) {
+        // Status callers share the in-flight flush outcome (including backoff on failure)
+        // instead of queuing sequential failing D1 retries during an outage.
+        return await this.terminalD1FlushPromise.catch(() => false);
+      }
+      while (this.terminalD1FlushPromise) {
+        await this.terminalD1FlushPromise.catch(() => false);
+        if (!this.loadPendingD1Sync()) return true;
+      }
+    }
+
+    if (options?.honorBackoff) {
+      const latestPending = this.loadPendingD1Sync();
+      if (!latestPending) return true;
+      if (typeof latestPending.nextAttemptAt === "number" && Date.now() < latestPending.nextAttemptAt) {
+        return false;
+      }
     }
 
     const promise = runLoop();
@@ -2395,8 +2414,8 @@ export class PrReviewer extends DurableObject<Env> {
             }
           }
         }
-        if (this.loadPendingD1Sync()) {
-          const ok = await this.flushPendingTerminalD1();
+        if (this.terminalD1FlushPromise || this.loadPendingD1Sync()) {
+          const ok = await this.flushPendingTerminalD1({ joinInFlight: true, honorBackoff: true });
           if (ok) {
             progressed = true;
           }

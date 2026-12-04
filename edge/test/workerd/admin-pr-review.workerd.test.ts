@@ -4719,11 +4719,17 @@ describe("PR Review Dashboard, Settings, ChatGPT & GitHub Connections, PrReviewe
       const alarmWhileDown = await state.storage.getAlarm();
       expect(alarmWhileDown).not.toBeNull();
       expect(alarmWhileDown! - Date.now()).toBeGreaterThan(60_000);
-      // Restore D1 — now GET /status immediately repairs D1 and clears the pending alarm!
+      // Restore D1 — GET /status during active backoff respects nextAttemptAt (no premature write),
+      // and running the scheduled slow-backoff alarm repairs D1 and clears the pending alarm!
       doObj.env.ERRORS_DB = origDb;
     });
-    const repairedRes = await retryCapStub.fetch("https://do/status");
-    expect(repairedRes.status).toBe(200);
+    const statusDuringBackoff = await retryCapStub.fetch("https://do/status");
+    expect(statusDuringBackoff.status).toBe(200);
+    const rowDuringBackoff = await env.ERRORS_DB.prepare("SELECT status FROM admin_pr_reviews WHERE id = ?")
+      .bind(retryCapId)
+      .first<{ status: string }>();
+    expect(rowDuringBackoff?.status).toBe("running");
+    await runDurableObjectAlarm(retryCapStub);
     const repairedRow = await env.ERRORS_DB.prepare("SELECT status, grade FROM admin_pr_reviews WHERE id = ?")
       .bind(retryCapId)
       .first<{ status: string; grade: string | null }>();
@@ -8473,15 +8479,24 @@ describe("PR Review Dashboard, Settings, ChatGPT & GitHub Connections, PrReviewe
       })
     });
     expect(staleStart.status).toBe(202);
-    await runDurableObjectAlarm(staleClaimStub);
-    const staleAfterScope = (await (await staleClaimStub.fetch("https://pr-reviewer.internal/status")).json()) as {
+    let staleAfterScope: {
       status: string;
       headSha: string;
       steps: { message: string }[];
-    };
-    expect(staleAfterScope.status).toBe("canceled");
-    expect(staleAfterScope.headSha).toBe("old_claimed_head_111111111111111111111111");
-    expect(staleAfterScope.steps.some((s) => s.message.includes("canceled stale claimed run"))).toBe(true);
+    } | null = null;
+    for (let i = 0; i < 40; i++) {
+      await runDurableObjectAlarm(staleClaimStub);
+      staleAfterScope = (await (await staleClaimStub.fetch("https://pr-reviewer.internal/status")).json()) as {
+        status: string;
+        headSha: string;
+        steps: { message: string }[];
+      };
+      if (["completed", "failed", "canceled"].includes(staleAfterScope.status)) break;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    expect(staleAfterScope?.status).toBe("canceled");
+    expect(staleAfterScope?.headSha).toBe("old_claimed_head_111111111111111111111111");
+    expect(staleAfterScope?.steps.some((s) => s.message.includes("canceled stale claimed run"))).toBe(true);
 
     // [f_3] When Boat cleanup is backed off (nextAttemptAt far in future) and D1 sync wakes the shared alarm
     // sooner, alarm() MUST flush D1 WITHOUT sending a premature Boat DELETE!
@@ -8642,6 +8657,269 @@ describe("PR Review Dashboard, Settings, ChatGPT & GitHub Connections, PrReviewe
         state.storage.setAlarm = origSetAlarm;
       }
     });
+  });
+
+  it("hardening v14: shares failed D1 retries across concurrent status polls, fences refresh cooldown writes to credential revision, and prevents existing review IDs from claiming a new revision", async () => {
+    const now = Date.now();
+    const customEnv = makeEnv();
+    const origDb = env.ERRORS_DB;
+    const actor = { userId: "u1", email: "alice@zeron.sh", name: "Alice", via: "token" as const };
+    const { triggerPrReviewService } = await import("../../src/admin-prs");
+    const { refreshStoredChatGptToken } = await import("../../src/admin-chatgpt");
+    const { sealAdminSecret } = await import("../../src/admin-crypto");
+
+    // [f_3] Overlapping GET /status polls on a terminal review during a D1 outage MUST share ONE failing
+    // flush and honor nextAttemptAt backoff instead of serializing repeated failing D1 batches!
+    const d1OutageId = "rev_d1_status_backoff_v14";
+    const d1OutageStub = customEnv.PR_REVIEWERS!.get(customEnv.PR_REVIEWERS!.idFromName(`rev/${d1OutageId}`));
+    await runInDurableObject(d1OutageStub, async (instance, state) => {
+      const doObj = instance as unknown as {
+        writeSqlJson(id: string, value: unknown, ts?: number): void;
+        readSqlJson<T>(id: string): T | null;
+        env: { ERRORS_DB?: D1Database };
+      };
+      const origDoDb = doObj.env.ERRORS_DB!;
+      doObj.writeSqlJson(
+        "current",
+        {
+          reviewId: d1OutageId,
+          repo: "zeronsh/zeron",
+          prNumber: 42,
+          headSha: "head222222222222222222222222222222222222",
+          baseSha: "base111111111111111111111111111111111111",
+          status: "completed",
+          stage: "completed",
+          mode: "quick",
+          focus: null,
+          model: "gpt-6.2-sol",
+          provider: "openai_api",
+          riskTier: "low",
+          specialists: [],
+          coverage: null,
+          diffPatchId: null,
+          commitPatchIds: [],
+          carriedFromReviewId: null,
+          carriedFromHeadSha: null,
+          useBoatVm: false,
+          boatSandboxId: null,
+          boatVmStatus: "unused",
+          boatLogs: [],
+          summary: "Done",
+          prImpact: "low",
+          score: 5,
+          grade: "A+",
+          penalty: 0,
+          findings: [],
+          droppedFindings: [],
+          resolved: [],
+          steps: [],
+          usage: { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0, reasoningTokens: 0, totalTokens: 0, llmCalls: 0, estimatedCostUsd: 0 },
+          errorMessage: null,
+          postedToGithubAt: null,
+          postedReviewId: null,
+          postedBy: null,
+          startedAt: now,
+          completedAt: now,
+          lastHeartbeatAt: now,
+          canceled: false
+        },
+        now
+      );
+      doObj.writeSqlJson("pending_d1_sync", { attempts: 1, generation: 1 }, now);
+      let d1BatchAttempts = 0;
+      doObj.env.ERRORS_DB = new Proxy(origDoDb, {
+        get(target, prop, receiver) {
+          if (prop === "batch") {
+            return async () => {
+              d1BatchAttempts += 1;
+              await new Promise((r) => setTimeout(r, 30));
+              throw new Error("D1_OUTAGE_V14");
+            };
+          }
+          return Reflect.get(target, prop, receiver);
+        }
+      });
+      try {
+        // Fire 4 concurrent GET /status polls during D1 outage -> MUST attempt ONLY 1 D1 batch!
+        const [r1, r2, r3, r4] = await Promise.all([
+          instance.fetch(new Request("https://pr-reviewer.internal/status")),
+          instance.fetch(new Request("https://pr-reviewer.internal/status")),
+          instance.fetch(new Request("https://pr-reviewer.internal/status")),
+          instance.fetch(new Request("https://pr-reviewer.internal/status"))
+        ]);
+        expect(r1.status).toBe(200);
+        expect(r2.status).toBe(200);
+        expect(r3.status).toBe(200);
+        expect(r4.status).toBe(200);
+        expect(d1BatchAttempts).toBe(1);
+        // Immediate subsequent poll during active backoff MUST also skip D1 (still 1 attempt)!
+        const r5 = await instance.fetch(new Request("https://pr-reviewer.internal/status"));
+        expect(r5.status).toBe(200);
+        expect(d1BatchAttempts).toBe(1);
+        const pendingAfter = doObj.readSqlJson<{ nextAttemptAt?: number }>("pending_d1_sync");
+        expect(typeof pendingAfter?.nextAttemptAt).toBe("number");
+        expect((pendingAfter?.nextAttemptAt ?? 0) > Date.now()).toBe(true);
+        expect(await state.storage.getAlarm()).not.toBeNull();
+        await state.storage.deleteAlarm();
+      } finally {
+        doObj.env.ERRORS_DB = origDoDb;
+      }
+    });
+
+    // [f_4] Superseded ChatGPT refresh returning 429 MUST NOT write cooldown/error stats to
+    // admin_chatgpt_pool_stats after a reconnect bumps admin_connections.updated_at!
+    const connId = "chatgpt:u1:acct_v14";
+    const sealedV14 = await sealAdminSecret(customEnv, `chatgpt||${connId}`, {
+      accessToken: "old_access_tok_v14",
+      refreshToken: "old_refresh_tok_v14",
+      expiresAt: now - 10_000,
+      lastRefresh: now - 3_600_000,
+      authMethod: "codex_oauth",
+      accountId: "acct_v14",
+      email: "alice@zeron.sh"
+    });
+    await origDb.batch([
+      origDb
+        .prepare(
+          `INSERT INTO admin_connections
+             (id, scope, owner_user_id, provider, status, account_label, account_email, account_id, plan, encrypted_payload, expires_at, last_refresh_at, last_error, created_at, updated_at)
+           VALUES (?1, 'user', 'u1', 'chatgpt', 'connected', 'alice@zeron.sh', 'alice@zeron.sh', 'acct_v14', 'pro', ?2, ?3, ?4, NULL, ?4, ?4)`
+        )
+        .bind(connId, sealedV14, now - 10_000, now - 5_000),
+      origDb.prepare("DELETE FROM admin_chatgpt_pool_stats WHERE connection_id = ?").bind(connId)
+    ]);
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const u = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (u.includes("auth.openai.com/oauth/token")) {
+        // Simulate a concurrent reconnect bumping admin_connections.updated_at while old refresh is in flight!
+        await origDb
+          .prepare("UPDATE admin_connections SET updated_at = updated_at + 5000 WHERE id = ?")
+          .bind(connId)
+          .run();
+        return new Response(JSON.stringify({ error: "rate_limited" }), {
+          status: 429,
+          headers: { "content-type": "application/json", "retry-after": "60" }
+        });
+      }
+      return origFetch(input, init);
+    }) as typeof fetch;
+    try {
+      const refRes = await refreshStoredChatGptToken(customEnv, now + 100, connId);
+      expect(refRes.ok).toBe(false);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+    const poolAfterSuperseded429 = await origDb
+      .prepare("SELECT error_count, rate_limited_until FROM admin_chatgpt_pool_stats WHERE connection_id = ?")
+      .bind(connId)
+      .first<{ error_count: number; rate_limited_until: number }>();
+    expect(poolAfterSuperseded429).toBeNull();
+
+    // [f_6] An existing review ID (from revision A) MUST NOT claim revision B's admin_refresh_locks slot,
+    // and an independent trigger for revision B MUST start a fresh review for B instead of returning A!
+    await origDb.batch([
+      origDb.prepare("DELETE FROM admin_pr_reviews WHERE repo = 'zeronsh/zeron' AND pr_number = 42"),
+      origDb.prepare("DELETE FROM admin_refresh_locks WHERE connection_id LIKE 'review_start:%'")
+    ]);
+    await origDb
+      .prepare(
+        `INSERT INTO admin_pull_requests
+           (repo, pr_number, title, state, draft, author_login, head_ref, head_sha, base_ref, base_sha, additions, deletions, changed_files, html_url, created_at, updated_at, synced_at)
+         VALUES ('zeronsh/zeron', 42, 'PR 42 Rev A', 'open', 0, 'alice', 'feat/auth', 'head_rev_A_111111111111111111111111111111', 'main', 'base_rev_A_111111111111111111111111111111', 5, 1, 1, 'https://github.com/zeronsh/zeron/pull/42', ?, ?, ?)
+         ON CONFLICT(repo, pr_number) DO UPDATE SET head_sha = excluded.head_sha, base_sha = excluded.base_sha`
+      )
+      .bind(now, now, now)
+      .run();
+    const firstIdemA = await triggerPrReviewService(
+      customEnv,
+      actor,
+      "https://admin.zeron.sh",
+      { repo: "zeronsh/zeron", prNumber: 42, idempotencyKey: "shared_idem_v14", useBoatVm: false, autoPostReviews: false },
+      now + 10
+    );
+    expect(firstIdemA.ok).toBe(true);
+    const revAId = firstIdemA.ok ? firstIdemA.review.id : "";
+
+    // Advance PR #42 to revision B and simulate a racing duplicate with the SAME idempotencyKey
+    // whose pre-check missed revAId (by hiding the first SELECT on revAId)!
+    await origDb
+      .prepare(
+        `UPDATE admin_pull_requests
+         SET head_sha = 'head_rev_B_222222222222222222222222222222', base_sha = 'base_rev_B_222222222222222222222222222222'
+         WHERE repo = 'zeronsh/zeron' AND pr_number = 42`
+      )
+      .run();
+    let hidPrecheckOnce = false;
+    const stalePrecheckDb = new Proxy(origDb, {
+      get(target, prop, receiver) {
+        if (prop === "prepare") {
+          return (query: string) => {
+            const stmt = target.prepare(query);
+            if (query === "SELECT * FROM admin_pr_reviews WHERE id = ?" && !hidPrecheckOnce) {
+              return new Proxy(stmt, {
+                get(sTarget, sProp, sReceiver) {
+                  if (sProp === "bind") {
+                    return (...args: unknown[]) => {
+                      const bound = sTarget.bind(...args);
+                      if (args[0] === revAId && !hidPrecheckOnce) {
+                        hidPrecheckOnce = true;
+                        return { ...bound, first: async () => null };
+                      }
+                      return bound;
+                    };
+                  }
+                  return Reflect.get(sTarget, sProp, sReceiver);
+                }
+              });
+            }
+            return stmt;
+          };
+        }
+        return Reflect.get(target, prop, receiver);
+      }
+    });
+    const racingDupB = await triggerPrReviewService(
+      { ...customEnv, ERRORS_DB: stalePrecheckDb },
+      actor,
+      "https://admin.zeron.sh",
+      { repo: "zeronsh/zeron", prNumber: 42, idempotencyKey: "shared_idem_v14", useBoatVm: false, autoPostReviews: false },
+      now + 20
+    );
+    expect(hidPrecheckOnce).toBe(true);
+    expect(racingDupB.ok).toBe(true);
+    if (racingDupB.ok) {
+      // Idempotent caller still gets its existing review A
+      expect(racingDupB.review.id).toBe(revAId);
+    }
+    // Revision B's claim lock MUST NOT be owned by revAId!
+    const lockB = await origDb
+      .prepare("SELECT owner_id FROM admin_refresh_locks WHERE connection_id = ?")
+      .bind("review_start:zeronsh/zeron:42:head_rev_B_222222222222222222222222222222:base_rev_B_222222222222222222222222222222")
+      .first<{ owner_id: string }>();
+    expect(lockB).toBeNull();
+    // An independent trigger for revision B MUST start a brand-new review for B (NOT return revAId)!
+    const independentB = await triggerPrReviewService(
+      customEnv,
+      actor,
+      "https://admin.zeron.sh",
+      { repo: "zeronsh/zeron", prNumber: 42, useBoatVm: false, autoPostReviews: false },
+      now + 30
+    );
+    expect(independentB.ok).toBe(true);
+    if (independentB.ok) {
+      expect(independentB.review.id).not.toBe(revAId);
+      await customEnv.PR_REVIEWERS!.get(customEnv.PR_REVIEWERS!.idFromName(`rev/${independentB.review.id}`)).fetch(
+        "https://pr-reviewer.internal/cancel",
+        { method: "POST" }
+      );
+    }
+    if (revAId) {
+      await customEnv.PR_REVIEWERS!.get(customEnv.PR_REVIEWERS!.idFromName(`rev/${revAId}`)).fetch(
+        "https://pr-reviewer.internal/cancel",
+        { method: "POST" }
+      );
+    }
   });
 });
 

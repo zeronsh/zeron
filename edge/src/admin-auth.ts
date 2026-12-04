@@ -371,34 +371,99 @@ const sha256B64UrlLocal = async (input: string): Promise<string> => {
   return b64urlEncode(new Uint8Array(digest));
 };
 
+export const MAX_PENDING_MCP_LOGIN_STATES = 500;
+const BOUNDED_EXPIRED_LOGIN_STATE_DELETE_LIMIT = 100;
+
+export class PendingMcpLoginStateCapacityError extends Error {
+  constructor() {
+    super("Too many pending MCP login sessions are active. Please retry shortly.");
+    this.name = "PendingMcpLoginStateCapacityError";
+  }
+}
+
+/**
+ * Bounded off-path cleanup of expired server-side MCP login state rows (called from the
+ * hourly Worker cron and opportunistically only when the pending-state cap is reached).
+ */
+export const cleanupExpiredMcpLoginStates = async (
+  env: Env,
+  nowMs = Date.now(),
+  limit = 500
+): Promise<number> => {
+  if (!env.ERRORS_DB) return 0;
+  const boundedLimit = Math.max(1, Math.min(1000, Math.floor(limit)));
+  const res = await env.ERRORS_DB.prepare(
+    `DELETE FROM admin_oauth_codes
+     WHERE jti IN (
+       SELECT jti FROM admin_oauth_codes
+       WHERE user_id = ?1 AND expires_at <= ?2
+       LIMIT ?3
+     )`
+  )
+    .bind(MCP_LOGIN_STATE_USER_SENTINEL, nowMs, boundedLimit)
+    .run();
+  return res.meta?.changes ?? 0;
+};
+
 /**
  * Store pending MCP authorization state server-side in `admin_oauth_codes` under a domain-separated
  * `mcp_state:` key so the browser `admin_state` cookie stays compact (< 400 bytes) even when a
  * dynamically registered client has long redirect URIs.
+ *
+ * Enforces a hard active-row capacity cap and avoids unbounded expired-row DELETE scans on the
+ * hot request path (expired rows are purged in the scheduled cron, or via one bounded reclaim pass
+ * only if the cap is reached).
  */
 export const storePendingMcpLoginState = async (
   db: D1Database,
   secret: string,
   mcp: AdminMcpAuthState,
-  nowMs = Date.now()
+  nowMs = Date.now(),
+  maxActive = MAX_PENDING_MCP_LOGIN_STATES
 ): Promise<string> => {
   const rawRef = randomToken(24);
   const digest = await sha256B64UrlLocal(rawRef);
   const jti = `mcp_state:${digest}`;
   const signedPayload = await signCookiePayload(secret, mcp, "mcp_login_state");
   const expiresAt = nowMs + STATE_TTL_SECONDS * 1000;
-  await db.batch([
-    db
-      .prepare(`DELETE FROM admin_oauth_codes WHERE user_id = ?1 AND expires_at <= ?2`)
-      .bind(MCP_LOGIN_STATE_USER_SENTINEL, nowMs),
+  const cap = Math.max(1, Math.floor(maxActive));
+
+  const tryInsert = () =>
     db
       .prepare(
         `INSERT INTO admin_oauth_codes (jti, client_id, user_id, expires_at, consumed_at, created_at, encrypted_grant)
-         VALUES (?1, ?2, ?3, ?4, NULL, ?5, ?6)`
+         SELECT ?1, ?2, ?3, ?4, NULL, ?5, ?6
+         WHERE (
+           SELECT COUNT(*) FROM admin_oauth_codes
+           WHERE user_id = ?3 AND expires_at > ?5
+         ) < ?7`
       )
-      .bind(jti, mcp.clientName.slice(0, 128), MCP_LOGIN_STATE_USER_SENTINEL, expiresAt, nowMs, signedPayload)
-  ]);
-  return rawRef;
+      .bind(jti, mcp.clientName.slice(0, 128), MCP_LOGIN_STATE_USER_SENTINEL, expiresAt, nowMs, signedPayload, cap)
+      .run();
+
+  const firstAttempt = await tryInsert();
+  if ((firstAttempt.meta?.changes ?? 0) > 0) {
+    return rawRef;
+  }
+
+  // Capacity reached: perform ONE bounded expired-row reclaim and retry insert once.
+  await db
+    .prepare(
+      `DELETE FROM admin_oauth_codes
+       WHERE jti IN (
+         SELECT jti FROM admin_oauth_codes
+         WHERE user_id = ?1 AND expires_at <= ?2
+         LIMIT ?3
+       )`
+    )
+    .bind(MCP_LOGIN_STATE_USER_SENTINEL, nowMs, BOUNDED_EXPIRED_LOGIN_STATE_DELETE_LIMIT)
+    .run();
+
+  const secondAttempt = await tryInsert();
+  if ((secondAttempt.meta?.changes ?? 0) > 0) {
+    return rawRef;
+  }
+  throw new PendingMcpLoginStateCapacityError();
 };
 
 /** Atomically consume and scrub a server-side pending MCP login state reference during `/auth/callback`. */

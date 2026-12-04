@@ -24,6 +24,7 @@ import {
   handleRunnerPublicRoute
 } from "./cloud/routes";
 import { handleAdminRoute, runCloudCron } from "./cloud/billing";
+import { cleanupExpiredMcpLoginStates } from "./admin-auth";
 import { sandboxProvider } from "./cloud/providers";
 import { FakeProvider } from "./cloud/providers/fake";
 import { handleAttachmentBlob, handleToolSidecarBlob } from "./attachment-blobs";
@@ -312,6 +313,10 @@ export default {
         runErrorRetentionCron(env, controller.scheduledTime).catch((err) => {
           console.error("edge: error retention cron failed", String(err));
           return captureWorkerError(env, err, { handler: "scheduled", path: "cron:error-retention" });
+        }),
+        cleanupExpiredMcpLoginStates(env, controller.scheduledTime).catch((err) => {
+          console.error("edge: mcp login state cleanup failed", String(err));
+          return captureWorkerError(env, err, { handler: "scheduled", path: "cron:mcp-login-state-cleanup" });
         })
       ])
     );

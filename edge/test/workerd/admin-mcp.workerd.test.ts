@@ -1442,5 +1442,80 @@ describe("admin.zeron.sh MCP server + WorkOS OAuth 2.1", () => {
       orgIds: []
     });
     expect(unverifiedByUserId.allowed).toBe(true);
+
+    // [f_5] Unauthenticated /oauth/authorize state creation MUST be rate-limited per caller IP
+    // (cannot be bypassed by registering distinct public clients), AND pending login-state capacity
+    // + off-path bounded cleanup MUST bound D1 usage!
+    const { cleanupExpiredMcpLoginStates, storePendingMcpLoginState, PendingMcpLoginStateCapacityError } =
+      await import("../../src/admin-auth");
+    const floodIp = "203.0.113.77";
+    const reg2Res = await callAdmin(
+      "https://admin.zeron.sh/oauth/register",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ client_name: "Second Public Client", redirect_uris: [longRedirectUri] })
+      },
+      prodEnv
+    );
+    expect(reg2Res.status).toBe(201);
+    const { client_id: secondClientId } = (await reg2Res.json()) as { client_id: string };
+    // First 15 requests succeed across two distinct registered client_ids from the same caller IP
+    for (let k = 0; k < 15; k++) {
+      const cid = k % 2 === 0 ? longClientId : secondClientId;
+      const r = await callAdmin(
+        `https://admin.zeron.sh/oauth/authorize?client_id=${encodeURIComponent(cid)}&redirect_uri=${encodeURIComponent(longRedirectUri)}&response_type=code&code_challenge=${validChallenge}&code_challenge_method=S256&state=st_${k}`,
+        { method: "GET", headers: { "cf-connecting-ip": floodIp } },
+        prodEnv
+      );
+      expect(r.status).toBe(302);
+    }
+    const rowsBeforeLimit = await env.ERRORS_DB.prepare(
+      "SELECT COUNT(*) AS cnt FROM admin_oauth_codes WHERE user_id = '__mcp_login_state__'"
+    ).first<{ cnt: number }>();
+    // 16th request from the same IP (even with a different client_id) MUST hit 429 BEFORE touching D1!
+    const limitedRes = await callAdmin(
+      `https://admin.zeron.sh/oauth/authorize?client_id=${encodeURIComponent(secondClientId)}&redirect_uri=${encodeURIComponent(longRedirectUri)}&response_type=code&code_challenge=${validChallenge}&code_challenge_method=S256&state=st_over`,
+      { method: "GET", headers: { "cf-connecting-ip": floodIp } },
+      prodEnv
+    );
+    expect(limitedRes.status).toBe(429);
+    expect(limitedRes.headers.get("retry-after")).toBe("60");
+    const rowsAfterLimit = await env.ERRORS_DB.prepare(
+      "SELECT COUNT(*) AS cnt FROM admin_oauth_codes WHERE user_id = '__mcp_login_state__'"
+    ).first<{ cnt: number }>();
+    expect(rowsAfterLimit?.cnt).toBe(rowsBeforeLimit?.cnt);
+
+    // Edge RateLimit binding rejection also blocks before D1 even on a fresh caller IP!
+    const deniedEdgeLimitEnv: Env = {
+      ...prodEnv,
+      ERROR_INGEST: { limit: async () => ({ success: false }) } as unknown as RateLimit
+    };
+    const edgeDeniedRes = await callAdmin(
+      `https://admin.zeron.sh/oauth/authorize?client_id=${encodeURIComponent(longClientId)}&redirect_uri=${encodeURIComponent(longRedirectUri)}&response_type=code&code_challenge=${validChallenge}&code_challenge_method=S256&state=st_edge`,
+      { method: "GET", headers: { "cf-connecting-ip": "198.51.100.44" } },
+      deniedEdgeLimitEnv
+    );
+    expect(edgeDeniedRes.status).toBe(429);
+
+    // Capacity cap + off-path bounded cleanup verification
+    await env.ERRORS_DB.prepare("DELETE FROM admin_oauth_codes WHERE user_id = '__mcp_login_state__'").run();
+    const capNow = Date.now();
+    const sampleMcpState = {
+      clientId: longClientId,
+      clientName: "Cap Client",
+      redirectUri: longRedirectUri,
+      codeChallenge: validChallenge,
+      state: "st",
+      resource: "https://admin.zeron.sh/mcp"
+    };
+    await storePendingMcpLoginState(env.ERRORS_DB, "mcp-oauth-hardening-secret", sampleMcpState, capNow, 2);
+    await storePendingMcpLoginState(env.ERRORS_DB, "mcp-oauth-hardening-secret", sampleMcpState, capNow, 2);
+    await expect(
+      storePendingMcpLoginState(env.ERRORS_DB, "mcp-oauth-hardening-secret", sampleMcpState, capNow, 2)
+    ).rejects.toBeInstanceOf(PendingMcpLoginStateCapacityError);
+    // Once expired, off-path cleanup deletes them cleanly!
+    const cleaned = await cleanupExpiredMcpLoginStates(prodEnv, capNow + 3600_000, 100);
+    expect(cleaned).toBe(2);
   });
 });

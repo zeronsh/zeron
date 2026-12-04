@@ -2541,7 +2541,11 @@ export const triggerPrReviewService = async (
     const claimBatch = await env.ERRORS_DB.batch([
       env.ERRORS_DB.prepare(
         `INSERT INTO admin_refresh_locks (connection_id, owner_id, expires_at)
-         VALUES (?1, ?2, ?3)
+         SELECT ?1, ?2, ?3
+         FROM (SELECT 1)
+         WHERE NOT EXISTS (
+           SELECT 1 FROM admin_pr_reviews WHERE id = ?2
+         )
          ON CONFLICT(connection_id) DO UPDATE SET
            owner_id = excluded.owner_id,
            expires_at = excluded.expires_at
@@ -2550,8 +2554,10 @@ export const triggerPrReviewService = async (
               SELECT 1 FROM admin_pr_reviews r
               WHERE r.id = admin_refresh_locks.owner_id
                 AND r.status IN ('queued', 'running')
+                AND r.head_sha = ?5
+                AND r.base_sha = ?6
             )`
-      ).bind(activeClaimKey, reviewId, nowMs + 600_000, nowMs),
+      ).bind(activeClaimKey, reviewId, nowMs + 600_000, nowMs, targetHeadSha, targetBaseSha),
       env.ERRORS_DB.prepare(
         `INSERT OR IGNORE INTO admin_pr_reviews
            (id, repo, pr_number, head_sha, base_sha, status, stage, mode, focus, model, provider,
@@ -2593,7 +2599,12 @@ export const triggerPrReviewService = async (
         .first<{ owner_id: string }>();
       if (winnerLock?.owner_id) {
         const winnerRev = await getPrReviewService(env, winnerLock.owner_id, nowMs);
-        if (winnerRev) {
+        if (
+          winnerRev &&
+          (winnerRev.status === "queued" || winnerRev.status === "running") &&
+          winnerRev.headSha === targetHeadSha &&
+          winnerRev.baseSha === targetBaseSha
+        ) {
           return { ok: true, review: winnerRev };
         }
       }

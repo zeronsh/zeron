@@ -623,7 +623,10 @@ const buildVersionAssetLinkStmts = (
     db
       .prepare(
         `INSERT OR IGNORE INTO admin_page_version_assets (page_id, version, asset_id, created_at)
-         VALUES (?1, ?2, ?3, ?4)`
+         SELECT ?1, ?2, ?3, ?4
+         WHERE EXISTS (
+           SELECT 1 FROM admin_page_versions WHERE page_id = ?1 AND version = ?2
+         )`
       )
       .bind(pageId, version, assetId, nowMs)
   );
@@ -800,10 +803,22 @@ export const publishPage = async (
         const idIdx = bindValues.length - 2;
         const verIdx = bindValues.length - 1;
         const hashIdx = bindValues.length;
-        let visGuardSql = "";
+        let casGuardSql = "";
+        // CAS all supplied metadata columns against the observed row using SQLite null-safe IS
+        // so concurrent metadata/visibility edits are never overwritten without an accurate audit.
+        bindValues.push(existing.title);
+        casGuardSql += `\n               AND title IS ?${bindValues.length}`;
+        if (hasRequestedDescription) {
+          bindValues.push(existing.description);
+          casGuardSql += `\n               AND description IS ?${bindValues.length}`;
+        }
+        if (hasRequestedSlug) {
+          bindValues.push(existing.slug);
+          casGuardSql += `\n               AND slug IS ?${bindValues.length}`;
+        }
         if (requestedVisibility !== undefined) {
           bindValues.push(existing.visibility);
-          visGuardSql = `\n               AND visibility = ?${bindValues.length}`;
+          casGuardSql += `\n               AND visibility = ?${bindValues.length}`;
         }
 
         const auditEntries: AuditEntryInput[] = [];
@@ -833,8 +848,8 @@ export const publishPage = async (
         }
 
         // Bind unchanged-content metadata/visibility updates strictly to the observed version,
-        // content hash, and visibility, and commit the audit entries in the SAME D1 transaction
-        // so a page can never become public without its audit record.
+        // content hash, and metadata/visibility values, and commit the audit entries in the SAME
+        // D1 transaction so a page can never become public or change metadata without its audit record.
         const updateStmt = db
           .prepare(
             `UPDATE admin_pages
@@ -842,7 +857,7 @@ export const publishPage = async (
              WHERE id = ?${idIdx}
                AND deleted_at IS NULL
                AND current_version = ?${verIdx}
-               AND current_hash = ?${hashIdx}${visGuardSql}`
+               AND current_hash = ?${hashIdx}${casGuardSql}`
           )
           .bind(...bindValues);
         const batchResults = await db.batch([
@@ -921,13 +936,16 @@ export const publishPage = async (
         )
         .bind(...updateBinds);
 
-      // When description is omitted, inherit the live page row's current description atomically inside the batch.
+      // Gate version insertion on the parent page still being active (deleted_at IS NULL) for BOTH
+      // explicit and inherited description paths so a concurrent delete turns the entire batch into a no-op.
       const insertVersionStmt = hasRequestedDescription
         ? db
             .prepare(
               `INSERT INTO admin_page_versions
                  (page_id, version, title, description, note, content_hash, size_bytes, created_by_id, created_by_email, created_by_name, created_at)
-               VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)`
+               SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11
+               FROM admin_pages
+               WHERE id = ?1 AND deleted_at IS NULL`
             )
             .bind(
               existing.id,
@@ -1284,11 +1302,23 @@ export const updatePageSettings = async (
       bindValues.push(guardVersion);
       extraGuardsSql += ` AND current_version = ?${bindValues.length}`;
     }
-    // Whenever this UPDATE writes visibility, CAS against the observed visibility so an
-    // interleaved visibility change is detected and audited on retry instead of silently undone.
+    // CAS every supplied field (visibility, title, description, slug) against the observed row
+    // using null-safe comparisons so concurrent edits are detected and accurately audited on retry.
     if (requestedVisibility !== undefined) {
       bindValues.push(current.visibility);
       extraGuardsSql += ` AND visibility = ?${bindValues.length}`;
+    }
+    if (requestedTitle !== undefined) {
+      bindValues.push(current.title);
+      extraGuardsSql += ` AND title IS ?${bindValues.length}`;
+    }
+    if (hasRequestedDescription) {
+      bindValues.push(current.description);
+      extraGuardsSql += ` AND description IS ?${bindValues.length}`;
+    }
+    if (requestedSlug !== undefined) {
+      bindValues.push(current.slug);
+      extraGuardsSql += ` AND slug IS ?${bindValues.length}`;
     }
 
     const auditEntries: AuditEntryInput[] = [];
@@ -1343,7 +1373,12 @@ export const updatePageSettings = async (
           status: 409
         };
       }
-      if (requestedVisibility !== undefined && live.visibility !== current.visibility && attempt < 2) {
+      const suppliedFieldChanged =
+        (requestedVisibility !== undefined && live.visibility !== current.visibility) ||
+        (requestedTitle !== undefined && live.title !== current.title) ||
+        (hasRequestedDescription && live.description !== current.description) ||
+        (requestedSlug !== undefined && live.slug !== current.slug);
+      if (suppliedFieldChanged && attempt < 2) {
         current = live;
         continue;
       }

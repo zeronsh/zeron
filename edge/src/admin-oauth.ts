@@ -23,6 +23,7 @@ import {
   MCP_CODE_TTL_SECONDS,
   mcpCallbackRedirect,
   parseCookies,
+  PendingMcpLoginStateCapacityError,
   randomToken,
   renderMcpConsentResponse,
   sessionCookieName,
@@ -53,6 +54,63 @@ const ACCESS_TOKEN_TTL_SECONDS = 60 * 60; // 1 hour
 const REFRESH_TOKEN_TTL_SECONDS = 30 * 24 * 60 * 60; // 30 days
 const MAX_REDIRECT_URIS = 10;
 const MAX_REDIRECT_URI_LENGTH = 2048;
+const OAUTH_UNAUTH_RATE_WINDOW_MS = 60_000;
+const OAUTH_UNAUTH_RATE_MAX_PER_IP = 15;
+const OAUTH_UNAUTH_RATE_MAX_BUCKETS = 2_000;
+
+interface LocalRateBucket {
+  windowStart: number;
+  count: number;
+}
+const unauthOauthStateRateBuckets = new Map<string, LocalRateBucket>();
+
+const extractOauthCallerKey = (request: Request): string => {
+  const cfIp = request.headers.get("cf-connecting-ip")?.trim();
+  if (cfIp) return cfIp.slice(0, 96);
+  const xff = request.headers.get("x-forwarded-for")?.split(",")[0]?.trim();
+  if (xff) return xff.slice(0, 96);
+  return "unknown";
+};
+
+const checkUnauthOauthStateRateLimit = async (
+  request: Request,
+  env: Env,
+  nowMs: number
+): Promise<boolean> => {
+  const callerKey = extractOauthCallerKey(request);
+  // 1) Cloudflare edge rate limiter (per caller IP, independent of registered client_id).
+  if (env.ERROR_INGEST) {
+    const edgeLimit = await env.ERROR_INGEST.limit({ key: `mcp-oauth-auth:${callerKey}` }).catch(() => ({
+      success: true
+    }));
+    if (!edgeLimit.success) {
+      return false;
+    }
+  }
+  // 2) Tighter bounded per-isolate caller-IP window cap before any D1 write.
+  if (unauthOauthStateRateBuckets.size >= OAUTH_UNAUTH_RATE_MAX_BUCKETS) {
+    for (const [key, bucket] of unauthOauthStateRateBuckets) {
+      if (nowMs - bucket.windowStart >= OAUTH_UNAUTH_RATE_WINDOW_MS) {
+        unauthOauthStateRateBuckets.delete(key);
+      }
+      if (unauthOauthStateRateBuckets.size < OAUTH_UNAUTH_RATE_MAX_BUCKETS) break;
+    }
+    if (unauthOauthStateRateBuckets.size >= OAUTH_UNAUTH_RATE_MAX_BUCKETS) {
+      const oldestKey = unauthOauthStateRateBuckets.keys().next().value;
+      if (oldestKey !== undefined) unauthOauthStateRateBuckets.delete(oldestKey);
+    }
+  }
+  const existing = unauthOauthStateRateBuckets.get(callerKey);
+  if (!existing || nowMs - existing.windowStart >= OAUTH_UNAUTH_RATE_WINDOW_MS) {
+    unauthOauthStateRateBuckets.set(callerKey, { windowStart: nowMs, count: 1 });
+    return true;
+  }
+  if (existing.count >= OAUTH_UNAUTH_RATE_MAX_PER_IP) {
+    return false;
+  }
+  existing.count += 1;
+  return true;
+};
 
 const FORBIDDEN_REDIRECT_SCHEMES = new Set([
   "javascript:",
@@ -689,6 +747,18 @@ export const handleAdminOAuthRoute = async (
       }
     }
 
+    // Rate-limit unauthenticated OAuth login-state creation per caller IP BEFORE touching D1 so
+    // anonymous callers cannot exhaust D1 write/storage capacity by registering public clients.
+    if (!(await checkUnauthOauthStateRateLimit(request, env, nowMs))) {
+      return errorPage(
+        "Too many sign-in attempts",
+        "Too many authorization requests from this network. Wait a minute and try again.",
+        429,
+        "",
+        { "retry-after": "60" }
+      );
+    }
+
     if (!env.ERRORS_DB) {
       return errorPage("Database unavailable", "ERRORS_DB is required to start MCP OAuth sign-in.", 503);
     }
@@ -702,7 +772,21 @@ export const handleAdminOAuthRoute = async (
     // Store the full MCP authorization request server-side in D1 and put only a compact opaque
     // reference in the signed state cookie so long redirect URIs never exceed the 4 KiB browser limit.
     const workosState = randomToken(24);
-    const mcpStateRef = await storePendingMcpLoginState(env.ERRORS_DB, secret, mcpState, nowMs);
+    let mcpStateRef: string;
+    try {
+      mcpStateRef = await storePendingMcpLoginState(env.ERRORS_DB, secret, mcpState, nowMs);
+    } catch (err) {
+      if (err instanceof PendingMcpLoginStateCapacityError) {
+        return errorPage(
+          "Sign-in temporarily busy",
+          "Too many sign-in sessions are currently pending. Wait a moment and try again.",
+          429,
+          "",
+          { "retry-after": "60" }
+        );
+      }
+      throw err;
+    }
     const stateCookie = await signCookiePayload(
       secret,
       {
