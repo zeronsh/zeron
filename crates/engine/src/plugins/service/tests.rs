@@ -819,7 +819,7 @@ zeron.serve("ping", function() return "pong" end)
     let auth = Arc::new(AtomicBool::new(true));
     let ops = Arc::new(PluginOps {
         plan: plan.clone(),
-        auth,
+        auth: auth.clone(),
         hooks: r.hooks.clone(),
         http: guarded_client(&plan.hosts).unwrap(),
         runtime: tokio::runtime::Handle::current(),
@@ -837,13 +837,14 @@ zeron.serve("ping", function() return "pong" end)
         },
     };
     let (gate_tx, gate_rx) = std::sync::mpsc::channel();
-    let (vm, loaded) = Vm::start_gated(spec, ops, Some(permit), Some(gate_rx));
+    let (vm, loaded) = Vm::start_gated(spec, ops, Some(permit), Some(auth.clone()), Some(gate_rx));
     let _ = gate_tx.send(false);
     assert!(loaded.await.unwrap().is_err());
     until("gated vm exited", || {
         vm.status().ended() && r.services.inner.memory.used() == 0
     })
     .await;
+    assert!(!auth.load(Ordering::Acquire));
     assert!(
         lock(&r.hooks.emitted).is_empty(),
         "entry code must not run when startup gate rejects: {:?}",
@@ -958,12 +959,11 @@ zeron.serve("version", function() return "v2" end, { safe = true })
     let v2 = r.plan("2.0.0", slow_v2, &["service"]);
     r.services.sync(vec![v2.clone()]);
     until("swap started", || {
-        lock(&r.services.slot("svc").state).swapping_epoch.is_some()
+        lock(&r.services.slot("svc").state).starting.is_some()
     })
     .await;
 
     r.services.sync(vec![v1.clone()]);
-    assert!(lock(&r.services.slot("svc").state).swapping_epoch.is_none());
     until("superseded v2 loader cleared", || {
         lock(&r.services.slot("svc").state).starting.is_none()
     })
@@ -1254,4 +1254,115 @@ end)
     })
     .await;
     assert_eq!(r.ask(&other, "version", json!({})).await.unwrap(), json!("v2"));
+}
+
+#[tokio::test]
+async fn vm_exit_invalidates_generation_auth_before_ended() {
+    let r = rig(Config::default());
+    let plan = r.plan("1.0.0", V1, &["service", "notifications"]);
+    r.services.sync(vec![plan.clone()]);
+    assert_eq!(r.ask(&plan, "version", json!({})).await.unwrap(), json!("v1"));
+    let (vm, auth) = {
+        let slot = r.services.slot("svc");
+        let st = lock(&slot.state);
+        let running = st.running.as_ref().expect("running");
+        (running.vm.clone(), running.auth.clone())
+    };
+    assert!(auth.load(Ordering::Acquire));
+
+    let v2 = r.plan("2.0.0", V2, &["service", "notifications"]);
+    r.services.sync(vec![v2]);
+    tokio::time::timeout(Duration::from_secs(5), vm.status().wait_ended())
+        .await
+        .unwrap();
+    assert!(
+        !auth.load(Ordering::Acquire),
+        "exited VM generation must invalidate its auth token before publishing ended"
+    );
+}
+
+#[tokio::test]
+async fn new_call_during_compatible_swap_runs_only_matching_plan() {
+    let r = rig(Config::default());
+    let v1 = r.plan("1.0.0", V1, &["service"]);
+    r.services.sync(vec![v1.clone()]);
+    assert_eq!(r.ask(&v1, "version", json!({})).await.unwrap(), json!("v1"));
+
+    let slow_v2 = r#"
+local zeron = require("./zeron")("svc")
+local t0 = os.clock()
+while os.clock() - t0 < 0.2 do end
+zeron.serve("version", function() return "v2" end, { safe = true })
+"#;
+    let v2 = r.plan("2.0.0", slow_v2, &["service"]);
+    r.services.sync(vec![v2.clone()]);
+    until("v2 starting", || {
+        lock(&r.services.slot("svc").state).starting.is_some()
+    })
+    .await;
+
+    assert_eq!(r.ask(&v2, "version", json!({})).await.unwrap(), json!("v2"));
+}
+
+#[tokio::test]
+async fn expired_deadline_during_verify_leaves_startup_gate_closed() {
+    struct SlowVerifyHooks {
+        emitted: Mutex<Vec<String>>,
+    }
+    impl Hooks for SlowVerifyHooks {
+        fn emit(&self, _plugin: &str, event: &str, _data: Json) {
+            lock(&self.emitted).push(event.to_owned());
+        }
+        fn notify(&self, _plugin: &str, _title: &str, _body: &str, _session: Option<&str>) -> String {
+            "posted".into()
+        }
+        fn device(&self) -> Json {
+            json!({ "id": "dev-1", "name": "Laptop" })
+        }
+        fn verify(&self, _plan: &Plan) -> Result<(), String> {
+            std::thread::sleep(Duration::from_millis(80));
+            Ok(())
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let services = Services::new(&dir.path().join(".storage"), Config::default());
+    let hooks = Arc::new(SlowVerifyHooks {
+        emitted: Mutex::new(Vec::new()),
+    });
+    services.set_hooks(hooks.clone());
+    let snap = dir.path().join("snap-1.0.0");
+    std::fs::create_dir_all(&snap).unwrap();
+    std::fs::write(
+        snap.join("service.luau"),
+        r#"
+local zeron = require("./zeron")("svc")
+zeron.emit("ran_entry", { ran = true })
+zeron.serve("ping", function() return "pong" end)
+"#,
+    )
+    .unwrap();
+    std::fs::write(snap.join("zeron.luau"), crate::plugins::scaffold::SDK).unwrap();
+    let plan = Plan {
+        plugin: "svc".into(),
+        name: "Svc".into(),
+        version: "1.0.0".into(),
+        hash: "hash-1.0.0".into(),
+        dir: snap,
+        entry: "service.luau".into(),
+        allowed: vec!["service".into()],
+        commands: Vec::new(),
+        hosts: Vec::new(),
+    };
+    let err = services
+        .call(&plan, Kind::Method, "ping", json!({}), json!({}), Duration::from_millis(30))
+        .await
+        .unwrap_err();
+    assert_eq!(err.reason, reason::TIMEOUT, "{err:?}");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        lock(&hooks.emitted).is_empty(),
+        "entry code must not run when caller deadline expired during verify: {:?}",
+        lock(&hooks.emitted)
+    );
+    assert_eq!(services.inner.memory.used(), 0);
 }

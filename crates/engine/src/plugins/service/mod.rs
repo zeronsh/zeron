@@ -202,7 +202,6 @@ struct SlotState {
     described: Option<(String, Described)>,
     failed: Option<(String, String)>,
     deferred_load: Option<(u64, Plan, u64)>,
-    swapping_epoch: Option<u64>,
     timers: Vec<Timer>,
     retired: bool,
     supervisor: Option<tokio::task::JoinHandle<()>>,
@@ -383,7 +382,9 @@ impl Services {
                 .collect();
             let gone: Vec<Arc<Slot>> = gone.iter().filter_map(|id| slots.remove(id)).collect();
             for slot in &gone {
-                lock(&slot.state).retired = true;
+                let mut st = lock(&slot.state);
+                st.retired = true;
+                revoke_all(&st);
             }
             gone
         };
@@ -413,24 +414,26 @@ impl Services {
                         st.failed = None;
                     }
                     st.deferred_load = None;
-                    st.swapping_epoch = None;
-                    st.draining.retain(|d| !d.vm.status().ended());
-                    let mut stop_vms: Vec<(Vm, Option<Arc<AtomicBool>>, Option<&'static str>)> = Vec::new();
+                    let mut stop_vms: Vec<(Vm, Option<&'static str>)> = Vec::new();
                     if let Some((_, starting, auth)) = st.starting.take() {
-                        stop_vms.push((starting, Some(auth), None));
+                        auth.store(false, Ordering::SeqCst);
+                        stop_vms.push((starting, None));
                     }
                     if let Some(old) = st
                         .running
                         .take_if(|running| plan.narrows_permissions(&running.plan))
                     {
-                        stop_vms.push((old.vm, Some(old.auth), Some("stopped: permissions narrowed")));
+                        old.revoke();
+                        stop_vms.push((old.vm, Some("stopped: permissions narrowed")));
                     }
                     for draining in &mut st.draining {
                         if plan.narrows_permissions(&draining.plan) {
                             draining.compatible = false;
-                            stop_vms.push((draining.vm.clone(), Some(draining.auth.clone()), None));
+                            draining.auth.store(false, Ordering::SeqCst);
+                            stop_vms.push((draining.vm.clone(), None));
                         }
                     }
+                    st.draining.retain(|d| !d.vm.status().ended());
                     st.plan = Some(plan.clone());
                     let should_load = match &st.running {
                         Some(running) => running.plan != plan,
@@ -440,10 +443,7 @@ impl Services {
                     (should_load.then_some(epoch), stop_vms)
                 }
             };
-            for (vm, auth, note) in stop_vms {
-                if let Some(auth) = auth {
-                    auth.store(false, Ordering::SeqCst);
-                }
+            for (vm, note) in stop_vms {
                 vm.stop();
                 if let Some(note) = note {
                     slot.note(note.into());
@@ -463,24 +463,17 @@ impl Services {
         let this = self.clone();
         runtime.spawn(async move {
             let swap = {
-                let mut st = lock(&slot.state);
+                let st = lock(&slot.state);
                 if st.retired || st.epoch != epoch || st.plan.as_ref() != Some(&plan) {
                     return;
                 }
-                let swap = st.running.is_some();
-                if swap {
-                    st.swapping_epoch = Some(epoch);
-                }
-                swap
+                st.running.is_some()
             };
             let loaded = this
-                .ensure_inner(&slot, &plan, Some(epoch), false, None, None)
+                .ensure_inner(&slot, &plan, Some(epoch), None, None)
                 .await;
             let defer = {
                 let mut st = lock(&slot.state);
-                if st.swapping_epoch == Some(epoch) {
-                    st.swapping_epoch = None;
-                }
                 match loaded {
                     Ok(running) => {
                         if !swap
@@ -530,21 +523,13 @@ impl Services {
         slot: &Arc<Slot>,
         plan: &Plan,
         expected_epoch: Option<u64>,
-        serve_old: bool,
         wait_for: Option<Arc<vm::Status>>,
         call_deadline: Option<Instant>,
     ) -> Result<Running, EnsureError> {
-        let usable = |st: &SlotState, swapping_ok: bool| -> Option<Running> {
+        let usable = |st: &SlotState| -> Option<Running> {
             st.running
                 .as_ref()
-                .filter(|r| {
-                    !r.vm.status().ended()
-                        && (r.plan == *plan
-                            || (swapping_ok
-                                && st.plan.as_ref() == Some(plan)
-                                && st.swapping_epoch == Some(st.epoch)
-                                && !plan.narrows_permissions(&r.plan)))
-                })
+                .filter(|r| !r.vm.status().ended() && r.plan == *plan)
                 .cloned()
         };
         let off = || Refusal::new(reason::OFF, format!("{} was turned off here", plan.name));
@@ -562,14 +547,11 @@ impl Services {
             if st.retired || self.inner.closed.load(Ordering::SeqCst) {
                 return Err(EnsureError::Refusal(off()));
             }
-            if expected_epoch.is_some_and(|e| st.epoch != e) {
+            if expected_epoch.is_some_and(|e| st.epoch != e) || st.plan.as_ref() != Some(plan) {
                 return Err(EnsureError::Refusal(superseded()));
             }
-            if let Some(running) = usable(&st, serve_old) {
+            if let Some(running) = usable(&st) {
                 return Ok(running);
-            }
-            if st.plan.as_ref() != Some(plan) {
-                return Err(EnsureError::Refusal(superseded()));
             }
             if let Some((_, why)) = st.failed.as_ref().filter(|(hash, _)| *hash == plan.hash) {
                 return Err(EnsureError::Refusal(not_loaded(why)));
@@ -592,26 +574,22 @@ impl Services {
             if st.retired || self.inner.closed.load(Ordering::SeqCst) {
                 return Err(EnsureError::Refusal(off()));
             }
-            if expected_epoch.is_some_and(|e| st.epoch != e) {
+            if expected_epoch.is_some_and(|e| st.epoch != e) || st.plan.as_ref() != Some(plan) {
                 return Err(EnsureError::Refusal(superseded()));
             }
-            if let Some(running) = usable(&st, false) {
+            if let Some(running) = usable(&st) {
                 return Ok(running);
-            }
-            if st.plan.as_ref() != Some(plan) {
-                return Err(EnsureError::Refusal(superseded()));
             }
             if let Some((_, why)) = st.failed.as_ref().filter(|(hash, _)| *hash == plan.hash) {
                 return Err(EnsureError::Refusal(not_loaded(why)));
             }
             let narrowed = st.running.take_if(|r| plan.narrows_permissions(&r.plan));
-            if narrowed.is_some() {
-                st.swapping_epoch = None;
+            if let Some(old) = &narrowed {
+                old.revoke();
             }
             (st.epoch, narrowed)
         };
         if let Some(old) = narrowed_old {
-            old.revoke();
             old.vm.stop();
             slot.note("stopped: permissions narrowed".into());
         }
@@ -625,15 +603,19 @@ impl Services {
             slot.note(format!("not loaded: {why}"));
             return Err(EnsureError::Refusal(not_loaded(&why)));
         }
+        let http = match guarded_client(&plan.hosts) {
+            Ok(http) => http,
+            Err(why) => return Err(EnsureError::Refusal(not_loaded(&why))),
+        };
+        if call_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            return Err(EnsureError::Timeout);
+        }
         let auth = Arc::new(AtomicBool::new(true));
         let ops = Arc::new(PluginOps {
             plan: plan.clone(),
             auth: auth.clone(),
             hooks: hooks.clone(),
-            http: match guarded_client(&plan.hosts) {
-                Ok(http) => http,
-                Err(why) => return Err(EnsureError::Refusal(not_loaded(&why))),
-            },
+            http,
             runtime: tokio::runtime::Handle::current(),
             slot: Arc::downgrade(slot),
         });
@@ -676,12 +658,15 @@ impl Services {
                     st.draining.retain(|d| !d.vm.status().ended());
                     let outgoing = st.running.take_if(|r| r.plan != *plan);
                     if let Some(old) = &outgoing {
-                        st.swapping_epoch = None;
+                        let narrowed = plan.narrows_permissions(&old.plan);
+                        if narrowed {
+                            old.revoke();
+                        }
                         st.draining.push(Draining {
                             plan: old.plan.clone(),
                             vm: old.vm.clone(),
                             auth: old.auth.clone(),
-                            compatible: !plan.narrows_permissions(&old.plan),
+                            compatible: !narrowed,
                         });
                     }
                     let existing_draining = if outgoing.is_none() && call_deadline.is_some() {
@@ -696,7 +681,6 @@ impl Services {
                 };
                 if let Some(old) = outgoing {
                     if plan.narrows_permissions(&old.plan) {
-                        old.revoke();
                         old.vm.stop();
                     } else {
                         old.vm.drain();
@@ -772,17 +756,34 @@ impl Services {
             }
         };
         let (gate_tx, gate_rx) = std::sync::mpsc::channel();
-        let (vm, loaded) = Vm::start_gated(spec, ops, Some(permit), Some(gate_rx));
+        let (vm, loaded) = Vm::start_gated(spec, ops, Some(permit), Some(auth.clone()), Some(gate_rx));
         let mut starting = StartingVm::new(slot.clone(), vm.clone(), auth.clone());
-        let abort = {
+        let (abort, load_wait, caller_bounded) = {
             let mut st = lock(&slot.state);
             if st.retired || self.inner.closed.load(Ordering::SeqCst) {
-                Some(EnsureError::Refusal(off()))
+                (Some(EnsureError::Refusal(off())), Duration::ZERO, false)
             } else if st.epoch != start_epoch || st.plan.as_ref() != Some(plan) {
-                Some(EnsureError::Refusal(superseded()))
+                (Some(EnsureError::Refusal(superseded())), Duration::ZERO, false)
             } else {
-                st.starting = Some((start_epoch, vm.clone(), auth));
-                None
+                match call_deadline {
+                    Some(deadline) => {
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        if remaining.is_zero() {
+                            (Some(EnsureError::Timeout), Duration::ZERO, false)
+                        } else {
+                            st.starting = Some((start_epoch, vm.clone(), auth));
+                            if remaining < self.inner.config.load_timeout {
+                                (None, remaining, true)
+                            } else {
+                                (None, self.inner.config.load_timeout, false)
+                            }
+                        }
+                    }
+                    None => {
+                        st.starting = Some((start_epoch, vm.clone(), auth));
+                        (None, self.inner.config.load_timeout, false)
+                    }
+                }
             }
         };
         if let Some(err) = abort {
@@ -791,21 +792,6 @@ impl Services {
             return Err(err);
         }
         let _ = gate_tx.send(true);
-        let (load_wait, caller_bounded) = match call_deadline {
-            Some(deadline) => {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    drop(starting);
-                    return Err(EnsureError::Timeout);
-                }
-                if remaining < self.inner.config.load_timeout {
-                    (remaining, true)
-                } else {
-                    (self.inner.config.load_timeout, false)
-                }
-            }
-            None => (self.inner.config.load_timeout, false),
-        };
         let outcome = match tokio::time::timeout(load_wait, loaded).await {
             Ok(Ok(Ok(described))) => Ok(described),
             Ok(Ok(Err(why))) => Err(Some(why)),
@@ -879,7 +865,6 @@ impl Services {
                 st.starts += 1;
                 st.failed = None;
                 st.deferred_load = None;
-                st.swapping_epoch = None;
                 st.described = Some((plan.hash.clone(), described.clone()));
                 let now = Instant::now();
                 let timers = described
@@ -903,11 +888,15 @@ impl Services {
                 let old = st.running.replace(running.clone());
                 st.draining.retain(|d| !d.vm.status().ended());
                 if let Some(prev) = &old {
+                    let narrowed = plan.narrows_permissions(&prev.plan);
+                    if narrowed {
+                        prev.revoke();
+                    }
                     st.draining.push(Draining {
                         plan: prev.plan.clone(),
                         vm: prev.vm.clone(),
                         auth: prev.auth.clone(),
-                        compatible: !plan.narrows_permissions(&prev.plan),
+                        compatible: !narrowed,
                     });
                 }
                 Ok((running, old))
@@ -926,7 +915,6 @@ impl Services {
         }
         if let Some(old) = old {
             if plan.narrows_permissions(&old.plan) {
-                old.revoke();
                 old.vm.stop();
             } else {
                 old.vm.drain();
@@ -988,7 +976,7 @@ impl Services {
         let mut retry_after: Option<Arc<vm::Status>> = None;
         for attempt in 0..2 {
             let running = match self
-                .ensure_inner(&slot, plan, expected_epoch, true, retry_after.take(), Some(deadline))
+                .ensure_inner(&slot, plan, expected_epoch, retry_after.take(), Some(deadline))
                 .await
             {
                 Ok(running) => running,
@@ -1067,7 +1055,7 @@ impl Services {
             }
         }
         self.supervise(&slot);
-        match self.ensure_inner(&slot, plan, None, true, None, None).await {
+        match self.ensure_inner(&slot, plan, None, None, None).await {
             Ok(running) => Ok(running.described.tools),
             Err(EnsureError::Refusal(refusal)) => Err(refusal),
             Err(EnsureError::BudgetFull(_)) => Err(self.budget_refusal(plan)),
@@ -1143,7 +1131,9 @@ impl Services {
             self.inner.closed.store(true, Ordering::SeqCst);
             let drained: Vec<Arc<Slot>> = slots.drain().map(|(_, s)| s).collect();
             for slot in &drained {
-                lock(&slot.state).retired = true;
+                let mut st = lock(&slot.state);
+                st.retired = true;
+                revoke_all(&st);
             }
             drained
         };
@@ -1153,31 +1143,40 @@ impl Services {
     }
 }
 
+fn revoke_all(st: &SlotState) {
+    if let Some((_, _, auth)) = &st.starting {
+        auth.store(false, Ordering::SeqCst);
+    }
+    if let Some(running) = &st.running {
+        running.revoke();
+    }
+    for old in &st.draining {
+        old.auth.store(false, Ordering::SeqCst);
+    }
+}
+
 fn retire(slot: &Arc<Slot>, why: &str) {
     let (starting, running, draining, task) = {
         let mut st = lock(&slot.state);
         st.epoch += 1;
         st.retired = true;
+        revoke_all(&st);
         st.deferred_load = None;
-        st.swapping_epoch = None;
-        let starting = st.starting.take().map(|(_, vm, auth)| (vm, auth));
+        let starting = st.starting.take().map(|(_, vm, _)| vm);
         let running = st.running.take();
         let draining = std::mem::take(&mut st.draining);
         let task = st.supervisor.take();
         slot.state_changed.notify_waiters();
         (starting, running, draining, task)
     };
-    if let Some((vm, auth)) = starting {
-        auth.store(false, Ordering::SeqCst);
+    if let Some(vm) = starting {
         vm.stop();
     }
     if let Some(running) = running {
-        running.revoke();
         running.vm.stop();
         slot.note(format!("stopped: {why}"));
     }
     for old in draining {
-        old.auth.store(false, Ordering::SeqCst);
         old.vm.stop();
     }
     if let Some(task) = task {

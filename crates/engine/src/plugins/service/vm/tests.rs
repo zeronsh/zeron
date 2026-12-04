@@ -312,7 +312,7 @@ async fn calls_submitted_during_drain_are_rejected_without_invoking_lua() {
 }
 
 #[tokio::test]
-async fn awaiting_sleeper_drains_cleanly_when_stop_interrupts_another_call() {
+async fn compatible_drain_lets_awaiting_sleeper_finish_and_force_stop_escalates_stuck_continuation() {
     let script = r#"
 local zeron = require("./zeron")("svc")
 
@@ -325,31 +325,39 @@ zeron.serve("nap_loop", function()
 	return sum
 end)
 
-zeron.serve("spin", function()
+zeron.serve("nap_spin", function()
+	zeron.sleep(0.03):await()
 	while true do end
+end)
+
+zeron.on_stop(function()
+	zeron.emit("on_stop_ran", { ok = true })
 end)
 "#;
     let dir = folder(&[("service.luau", script)]);
-    let (vm, described, _) = start(dir.path(), Limits::default()).await;
+    let (vm, described, ops) = start(dir.path(), Limits::default()).await;
     described.unwrap();
     let sleeper = vm.call(Kind::Method, "nap_loop", json!({}), json!({}));
     tokio::time::sleep(Duration::from_millis(5)).await;
-    let spinner = vm.call(Kind::Method, "spin", json!({}), json!({}));
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    vm.stop();
-    match tokio::time::timeout(Duration::from_secs(2), spinner).await.unwrap().unwrap() {
+    vm.drain();
+    let resumed = tokio::time::timeout(Duration::from_secs(2), sleeper).await.unwrap().unwrap().unwrap();
+    assert_eq!(resumed, json!(2001000));
+    vm.status().wait_ended().await;
+    assert!(ops.emitted.lock().unwrap().iter().any(|(e, _)| e == "on_stop_ran"));
+
+    let (vm2, described2, ops2) = start(dir.path(), Limits::default()).await;
+    described2.unwrap();
+    let stuck = vm2.call(Kind::Method, "nap_spin", json!({}), json!({}));
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    vm2.drain();
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    vm2.stop();
+    match tokio::time::timeout(Duration::from_secs(2), stuck).await.unwrap().unwrap() {
         Err(Failure::Error(why)) => assert!(why.contains("stopping"), "{why}"),
         other => panic!("{other:?}"),
     }
-    let resumed = tokio::time::timeout(Duration::from_secs(2), sleeper).await.unwrap().unwrap().unwrap();
-    assert_eq!(resumed, json!(2001000));
-    for _ in 0..200 {
-        if vm.status().ended() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    assert!(vm.status().ended());
+    tokio::time::timeout(Duration::from_secs(2), vm2.status().wait_ended()).await.unwrap();
+    assert!(ops2.emitted.lock().unwrap().iter().any(|(e, _)| e == "on_stop_ran"));
 }
 
 #[tokio::test]

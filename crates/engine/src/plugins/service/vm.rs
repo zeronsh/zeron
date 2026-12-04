@@ -348,7 +348,7 @@ pub struct Vm {
 
 impl Vm {
     pub fn start(spec: Spec, ops: Arc<dyn Ops>) -> (Vm, oneshot::Receiver<Result<Described, String>>) {
-        Self::start_gated(spec, ops, None, None)
+        Self::start_gated(spec, ops, None, None, None)
     }
 
     #[cfg(test)]
@@ -357,13 +357,14 @@ impl Vm {
         ops: Arc<dyn Ops>,
         permit: Option<MemoryPermit>,
     ) -> (Vm, oneshot::Receiver<Result<Described, String>>) {
-        Self::start_gated(spec, ops, permit, None)
+        Self::start_gated(spec, ops, permit, None, None)
     }
 
     pub(crate) fn start_gated(
         spec: Spec,
         ops: Arc<dyn Ops>,
         permit: Option<MemoryPermit>,
+        auth: Option<Arc<AtomicBool>>,
         start_gate: Option<mpsc::Receiver<bool>>,
     ) -> (Vm, oneshot::Receiver<Result<Described, String>>) {
         let (tx, rx) = mpsc::channel();
@@ -374,6 +375,7 @@ impl Vm {
             status: status.clone(),
         };
         let name = format!("plugin-service:{}", spec.plugin);
+        let exit_auth = auth.clone();
         let spawned = std::thread::Builder::new().name(name).spawn(move || {
             let plugin = spec.plugin.clone();
             let thread_status = status.clone();
@@ -389,12 +391,18 @@ impl Vm {
             } else {
                 let _ = loaded_tx.send(Err("the service is stopping".into()));
             }
+            if let Some(auth) = exit_auth {
+                auth.store(false, Ordering::SeqCst);
+            }
             drop(permit);
             status.used_memory.store(0, Ordering::Release);
             status.ended.store(true, Ordering::SeqCst);
             status.ended_notify.notify_waiters();
         });
         if spawned.is_err() {
+            if let Some(auth) = auth {
+                auth.store(false, Ordering::SeqCst);
+            }
             vm.status.ended.store(true, Ordering::SeqCst);
             vm.status.ended_notify.notify_waiters();
         }
@@ -551,8 +559,9 @@ fn run(
         next_watch: Cell::new(1),
     });
     let deadline: Rc<Cell<Option<Instant>>> = Rc::default();
-    let draining: Rc<Cell<bool>> = Rc::default();
-    let (lua, entry) = match setup(&spec, &ops, &tx, &state, &deadline, &draining) {
+    let in_on_stop: Rc<Cell<bool>> = Rc::default();
+    let ticks: Rc<Cell<u32>> = Rc::default();
+    let (lua, entry) = match setup(&spec, &ops, &tx, &state, &deadline, &in_on_stop, &ticks) {
         Ok(vm) => vm,
         Err(error) => {
             let _ = loaded.send(Err(error));
@@ -565,6 +574,7 @@ fn run(
         let next_deadline = (budget != Duration::MAX)
             .then(|| Instant::now().checked_add(budget))
             .flatten();
+        ticks.set(0);
         deadline.set(next_deadline);
         let result = f();
         deadline.set(None);
@@ -618,7 +628,6 @@ fn run(
     let begin_stop = |stopping: &mut Option<Instant>| {
         if stopping.is_none() {
             *stopping = Some(Instant::now() + limits.drain);
-            draining.set(true);
             state.watches.borrow_mut().clear();
         }
     };
@@ -633,7 +642,7 @@ fn run(
             begin_stop(&mut stopping);
         }
         if drain_done(stopping) {
-            draining.set(true);
+            in_on_stop.set(true);
             let _ = enter_with(limits.slice.min(STOPPING_BUDGET), &|| entry.stopping.call::<()>(()));
             break;
         }
@@ -683,7 +692,7 @@ fn run(
         }
         if drain_done(stopping) {
             drop(message);
-            draining.set(true);
+            in_on_stop.set(true);
             let _ = enter_with(limits.slice.min(STOPPING_BUDGET), &|| entry.stopping.call::<()>(()));
             break;
         }
@@ -810,7 +819,8 @@ fn setup(
     tx: &mpsc::Sender<ToVm>,
     state: &Rc<State>,
     deadline: &Rc<Cell<Option<Instant>>>,
-    draining: &Rc<Cell<bool>>,
+    in_on_stop: &Rc<Cell<bool>>,
+    ticks: &Rc<Cell<u32>>,
 ) -> Result<(Lua, Entry), String> {
     let fail = |e: mlua::Error| lua_message(&e);
     let lua = Lua::new_with(
@@ -819,15 +829,15 @@ fn setup(
     )
     .map_err(fail)?;
     lua.set_memory_limit(spec.limits.memory).map_err(fail)?;
-    let ticks = Cell::new(0u32);
+    let ticks = ticks.clone();
     let watched = deadline.clone();
-    let in_drain = draining.clone();
+    let in_on_stop = in_on_stop.clone();
     let cancel = state.status.clone();
     lua.set_interrupt(move |_| {
         let tick = ticks.get().wrapping_add(1);
         ticks.set(tick);
         if tick.is_multiple_of(256) {
-            if !in_drain.get() && cancel.force_stop.load(Ordering::Acquire) {
+            if !in_on_stop.get() && cancel.force_stop.load(Ordering::Acquire) {
                 return Err(mlua::Error::RuntimeError("the service is stopping".into()));
             }
             if let Some(deadline) = watched.get()
