@@ -503,7 +503,8 @@ mod tests {
                 for method in methods(id, platform) {
                     if let Method::Shell(script, shell) = method {
                         assert!(script.ends_with(&format!("| {shell}")), "{id:?}: `{script}` isn't run by {shell}");
-                        let posix = matches!(id, HarnessId::Codex | HarnessId::Pi);
+                        let posix =
+                            matches!(id, HarnessId::Codex | HarnessId::Pi | HarnessId::Droid);
                         assert_eq!(shell, if posix { "sh" } else { "bash" }, "{id:?}");
                     }
                 }
