@@ -38,6 +38,17 @@ local function open_home(app: any)
 	app:frames(30)
 end
 
+test("an unresolved session leaves the no-project panel on the home route", function()
+	local app = mount("panel_route_fixture.luau")
+	app:resize(900, 640)
+	expect(app:wait('"Nothing open"', { timeout_ms = 15000 })).to_be(true)
+	expect(app:has("#panel-open-terminal")).to_be(false)
+	app:command("test.new_chat")
+	expect(app:wait("#panel-open-terminal", { timeout_ms = 15000 })).to_be(true)
+	expect(app:has("#panel-open-files")).to_be(false)
+	expect(app:error()).to_be_nil()
+end)
+
 test("the home's letter keys work from the title bar's Panel button, as the panel opens", function()
 	local app = mount("shell_fixture.luau")
 	app:resize(1200, 800)
