@@ -13,7 +13,6 @@ pub struct MockHarness {
     pub script: Vec<AgentEvent>,
 }
 
-/// `ZERON_MOCK_MERMAID`'s passage: one diagram of each common kind.
 const MOCK_MERMAID: &str = r#"
 ### Diagram check
 
@@ -775,10 +774,6 @@ impl Harness for MockHarness {
             )
             .into(),
         });
-        // Dev/testing knob: `ZERON_MOCK_MERMAID=1` appends Mermaid fences — a
-        // simple flowchart, a large one (subgraphs, shapes, classDef), a
-        // sequence, a state and a class diagram — for checking how diagrams
-        // draw in a reply.
         let mock_mermaid = std::env::var("ZERON_MOCK_MERMAID")
             .ok()
             .is_some_and(|v| !v.is_empty() && v != "0");

@@ -193,7 +193,6 @@ M.Diagram = ui.component(function(props: Props): Node
 		return p
 	end
 
-	-- Expand, the toggle, Copy) over the diagram or its source.
 	local function frame(showing_source: boolean): Node
 		return ui.column {
 			class = `md-code lang-mermaid md-mermaid`,
@@ -220,8 +219,6 @@ M.Diagram = ui.component(function(props: Props): Node
 					grow = 1,
 					min_w = 0,
 				},
-				-- Expand: the drawn diagram whole, over the window (the lightbox
-				-- a click on it opens too), with its zoom and Save.
 				if showing_source
 					then nil
 					else ui.show(function(): boolean

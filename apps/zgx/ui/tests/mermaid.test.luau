@@ -1,5 +1,3 @@
--- the same frame; a click (or Expand) opens the diagram in the lightbox,
--- which offers Save for it; one that
 local function open_reply(): any
 	local app = mount("mermaid_fixture.luau")
 	app:resize(900, 900)
@@ -75,23 +73,19 @@ test("Expand opens the drawn diagram in the lightbox, which offers Save", functi
 	app:command("test.all")
 	expect(app:wait('role:button "View diagram"', { timeout_ms = 2000 })).to_be(true)
 	app:frames(20)
-	-- One Expand per drawn diagram (the fence that can't be drawn has none).
 	expect(app:count('role:button "Expand diagram"')).to_be(diagrams(app))
 	app:click('role:button "Expand diagram"[1]')
 	app:frames(90)
 	local open = app:state("ds/lightbox.luau::open")
 	expect(open).never.to_be_nil()
 	expect(open.items[1].name).to_be("Mermaid diagram")
-	-- A diagram (its vectors with it) can be saved; the island says so.
 	expect(open.items[1].svg).never.to_be_nil()
-	-- It shows on a panel of its own fill (rounded as a dialog), not loose.
 	expect(open.items[1].bg).to_be("#202022")
 	expect(app:has('#reply')).to_be(true)
 	expect(app:count('role:button "Save image"')).to_be(1)
 	app:key("Escape")
 	app:frames(120)
 	expect(app:state("ds/lightbox.luau::open")).to_be_nil()
-	-- Its source showing, there's nothing to expand.
 	app:click('role:button "Show source"[1]')
 	app:frames(10)
 	expect(app:count('role:button "Expand diagram"')).to_be(diagrams(app))
@@ -103,7 +97,6 @@ test("diagrams taller than the reply's view open and close with the reply left w
 	app:command("test.all")
 	expect(app:wait('role:button "View diagram"', { timeout_ms = 2000 })).to_be(true)
 	app:frames(20)
-	-- A view shorter than a diagram (as a long diagram shows in a reply).
 	app:resize(900, 240)
 	app:frames(10)
 	local function top(n: number): number
@@ -113,9 +106,6 @@ test("diagrams taller than the reply's view open and close with the reply left w
 	local function offset(): number
 		return top(1)
 	end
-	-- Each diagram in turn, its top above the view, opened and closed by
-	-- the pointer, twice; then the first again: the reply never moves (it
-	-- did, back to the diagram closed before, or to show the one opened).
 	local function round(n: number)
 		app:scroll("role:scroll[1]", top(n) + 120)
 		app:frames(20)
@@ -135,8 +125,6 @@ test("diagrams taller than the reply's view open and close with the reply left w
 	round(1)
 	round(2)
 	round(1)
-	-- Expand pressed on the first (its strip in view: the button takes
-	-- focus), then the second opened and closed: the reply stays on it.
 	app:scroll("role:scroll[1]", top(1) - 20)
 	app:frames(20)
 	app:click('role:button "Expand diagram"[1]')
@@ -145,8 +133,6 @@ test("diagrams taller than the reply's view open and close with the reply left w
 	app:key("Escape")
 	app:frames(120)
 	round(2)
-	-- From the keyboard: Tab to a diagram (which shows it), Enter, Escape:
-	-- focus back on it, and the reply where Tab left it.
 	for _ = 1, 12 do
 		if (app:tree('role:button "View diagram"[1]'):match("[^\n]+") or ""):find("focused") then
 			break
