@@ -446,6 +446,11 @@ impl ProbeError {
             }
             ProbeError::Http { .. } | ProbeError::Schema => Duration::from_secs(15 * 60),
             ProbeError::Network { .. } => Duration::from_secs(MIN),
+            // 403 can clear server-side without the token changing (e.g. a
+            // newly added Antigravity account finishing Google verification or
+            // onboarding), so allow a retry as soon as the forced-refresh
+            // interval elapses instead of locking usage out for 10 minutes.
+            ProbeError::Unauthorized { status: 403 } => Duration::from_secs(MIN),
             ProbeError::Unauthorized { .. }
             | ProbeError::NoCredentials { .. }
             | ProbeError::UntrustedEndpoint => Duration::from_secs(10 * 60),
@@ -4687,6 +4692,7 @@ fn usage_error_message(
         (HarnessId::Cursor, _) => "Cursor",
         (HarnessId::Grok, _) => "xAI",
         (HarnessId::Devin, _) => "Devin",
+        (HarnessId::Antigravity, _) => "Google",
         (_, Some(key)) => stores::upstream_vendor(key),
         _ => "the provider",
     };
@@ -6216,6 +6222,20 @@ mod probe_tests {
         let soon = 1_000 + FORCED_MIN_INTERVAL.as_millis() as i64 + 1;
         assert!(!entry.probe_due("old", soon));
         assert!(entry.probe_due("refreshed", soon));
+    }
+
+    #[test]
+    fn a_403_reprobes_after_min_interval_even_with_same_credentials() {
+        let mut entry = UsageEntry::default();
+        entry.record(
+            Err(ProbeError::Unauthorized { status: 403 }),
+            "same".into(),
+            1_000,
+        );
+        let too_soon = 1_000 + FORCED_MIN_INTERVAL.as_millis() as i64 - 1;
+        let soon = 1_000 + FORCED_MIN_INTERVAL.as_millis() as i64 + 1;
+        assert!(!entry.probe_due("same", too_soon));
+        assert!(entry.probe_due("same", soon));
     }
 
     #[test]
