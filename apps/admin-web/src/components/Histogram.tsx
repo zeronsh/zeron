@@ -16,12 +16,13 @@ export function Histogram(props: HistogramProps) {
     if (raw.length === 0) return [] as TrendPoint[];
     const step = Math.max(60_000, props.bucketMs || 86_400_000);
     const map = new Map<number, number>();
-    let minB = raw[0]!.bucket;
-    let maxB = raw[raw.length - 1]!.bucket;
+    let minB = Math.floor(raw[0]!.bucket / step) * step;
+    let maxB = Math.floor(raw[raw.length - 1]!.bucket / step) * step;
     for (const pt of raw) {
-      map.set(pt.bucket, (map.get(pt.bucket) ?? 0) + pt.count);
-      if (pt.bucket < minB) minB = pt.bucket;
-      if (pt.bucket > maxB) maxB = pt.bucket;
+      const aligned = Math.floor(pt.bucket / step) * step;
+      map.set(aligned, (map.get(aligned) ?? 0) + pt.count);
+      if (aligned < minB) minB = aligned;
+      if (aligned > maxB) maxB = aligned;
     }
 
     const minBuckets =
@@ -36,7 +37,10 @@ export function Histogram(props: HistogramProps) {
               : 7;
     const span = Math.round((maxB - minB) / step);
     if (span > 48) {
-      return raw.slice(-48);
+      return Array.from(map.entries())
+        .sort((a, b) => a[0] - b[0])
+        .slice(-48)
+        .map(([bucket, count]) => ({ bucket, count }));
     }
 
     const startB = Math.min(minB, maxB - (minBuckets - 1) * step);
@@ -80,7 +84,7 @@ export function Histogram(props: HistogramProps) {
                 when={normalized().length > 0}
                 fallback={`0 events · ${rangeText()}`}
               >
-                {`${formatExactCount(totalCount())} events · ${rangeText()}`}
+                {`${formatExactCount(totalCount())} ${totalCount() === 1 ? "event" : "events"} · ${rangeText()}`}
               </Show>
             }
           >

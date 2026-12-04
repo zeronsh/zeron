@@ -30,6 +30,7 @@ interface Invitation {
 interface User {
   id: string;
   email: string;
+  email_verified: boolean;
   first_name: string | null;
   last_name: string | null;
   profile_picture_url: string | null;
@@ -85,7 +86,8 @@ export const createWorkOsFake = () => {
     const body =
       request.method === "POST" || request.method === "PUT" ? ((await request.json()) as Record<string, string | number>) : {};
     if (url.pathname === "/__fail") {
-      failures.set(body.path as string, {
+      const key = body.user_id ? `${body.path as string}?user_id=${body.user_id as string}` : (body.path as string);
+      failures.set(key, {
         times: body.times as number,
         status: (body.status as number | undefined) ?? 500,
         code: body.code as string | undefined,
@@ -98,6 +100,7 @@ export const createWorkOsFake = () => {
       const user: User = {
         id: body.id as string,
         email: body.email as string,
+        email_verified: (body.email_verified as unknown) !== false,
         first_name: (body.first_name as string | undefined) ?? null,
         last_name: (body.last_name as string | undefined) ?? null,
         profile_picture_url: (body.profile_picture_url as string | undefined) ?? null,
@@ -128,7 +131,10 @@ export const createWorkOsFake = () => {
         addMembership(body.user_id as string, body.organization_id as string, body.role as string, body.email as string | undefined)
       );
     }
-    const failing = failures.get(url.pathname);
+    const queryUserId = url.searchParams.get("user_id");
+    const failing =
+      (queryUserId ? failures.get(`${url.pathname}?user_id=${queryUserId}`) : undefined) ??
+      failures.get(url.pathname);
     if (failing && failing.times > 0 && (!failing.method || failing.method === request.method)) {
       failing.times -= 1;
       return reply(failing.status, { message: "fake WorkOS failure", ...(failing.code ? { code: failing.code } : {}) });
