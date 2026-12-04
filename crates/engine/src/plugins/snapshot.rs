@@ -2337,6 +2337,126 @@ impl PinnedRoot {
             let _ = child.unlink_file_in_root(name);
         }
     }
+
+    pub fn move_child_dir_to_subdir(
+        &self,
+        child: &str,
+        subdir: &str,
+        dest_name: &str,
+    ) -> Result<(), String> {
+        validate_component(child, "plugin folder name")?;
+        validate_component(subdir, "directory name")?;
+        validate_component(dest_name, "destination folder name")?;
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsFd as _;
+            let child_cstr = unix_nofollow::cstr_name(std::ffi::OsStr::new(child))
+                .map_err(|e| e.to_string())?;
+            let subdir_cstr = unix_nofollow::cstr_name(std::ffi::OsStr::new(subdir))
+                .map_err(|e| e.to_string())?;
+            let dest_cstr = unix_nofollow::cstr_name(std::ffi::OsStr::new(dest_name))
+                .map_err(|e| e.to_string())?;
+            let sub_fd = unix_nofollow::ensure_child_dir_nofollow(self.root.as_fd(), &subdir_cstr)
+                .map_err(|e| e.to_string())?;
+            unix_nofollow::rename_between_dirs(
+                self.root.as_fd(),
+                &child_cstr,
+                sub_fd.as_fd(),
+                &dest_cstr,
+            )
+            .map_err(|e| e.to_string())?;
+            let _ = unix_nofollow::sync_dir_fd(sub_fd.as_fd());
+            let _ = unix_nofollow::sync_dir_fd(self.root.as_fd());
+            Ok(())
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsHandle as _;
+            let child_u16 = win_nofollow::encode_name(std::ffi::OsStr::new(child));
+            let subdir_u16 = win_nofollow::encode_name(std::ffi::OsStr::new(subdir));
+            let dest_u16 = win_nofollow::encode_name(std::ffi::OsStr::new(dest_name));
+            let sub_h =
+                win_nofollow::ensure_child_dir_nofollow(self.root.as_handle(), &subdir_u16)
+                    .map_err(|e| e.to_string())?;
+            win_nofollow::rename_child_dir_between(
+                self.root.as_handle(),
+                &child_u16,
+                sub_h.as_handle(),
+                &dest_u16,
+            )
+            .map_err(|e| e.to_string())
+        }
+    }
+
+    pub fn move_subdir_entry_to_child(
+        &self,
+        subdir: &str,
+        src_name: &str,
+        child: &str,
+    ) -> Result<(), String> {
+        validate_component(subdir, "directory name")?;
+        validate_component(src_name, "source folder name")?;
+        validate_component(child, "plugin folder name")?;
+        let sub = self
+            .open_child_dir(subdir)
+            .map_err(|_| "Couldn't open staging folder".to_string())?;
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsFd as _;
+            let src_cstr = unix_nofollow::cstr_name(std::ffi::OsStr::new(src_name))
+                .map_err(|e| e.to_string())?;
+            let child_cstr = unix_nofollow::cstr_name(std::ffi::OsStr::new(child))
+                .map_err(|e| e.to_string())?;
+            unix_nofollow::rename_between_dirs(
+                sub.root.as_fd(),
+                &src_cstr,
+                self.root.as_fd(),
+                &child_cstr,
+            )
+            .map_err(|e| e.to_string())?;
+            let _ = unix_nofollow::sync_dir_fd(self.root.as_fd());
+            let _ = unix_nofollow::sync_dir_fd(sub.root.as_fd());
+            Ok(())
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsHandle as _;
+            let src_u16 = win_nofollow::encode_name(std::ffi::OsStr::new(src_name));
+            let child_u16 = win_nofollow::encode_name(std::ffi::OsStr::new(child));
+            win_nofollow::rename_child_dir_between(
+                sub.root.as_handle(),
+                &src_u16,
+                self.root.as_handle(),
+                &child_u16,
+            )
+            .map_err(|e| e.to_string())
+        }
+    }
+
+    pub fn remove_child_dir(&self, child: &str) -> Result<(), String> {
+        validate_component(child, "folder name")?;
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsFd as _;
+            let child_cstr = unix_nofollow::cstr_name(std::ffi::OsStr::new(child))
+                .map_err(|e| e.to_string())?;
+            unix_nofollow::remove_at_nofollow(self.root.as_fd(), &child_cstr)
+                .map_err(|e| e.to_string())
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsHandle as _;
+            let child_u16 = win_nofollow::encode_name(std::ffi::OsStr::new(child));
+            win_nofollow::remove_child_nofollow(self.root.as_handle(), &child_u16)
+                .map_err(|e| e.to_string())
+        }
+    }
+
+    pub fn remove_subdir_entry(&self, subdir: &str, name: &str) {
+        if let Ok(sub) = self.open_child_dir(subdir) {
+            let _ = sub.remove_child_dir(name);
+        }
+    }
 }
 
 /// Handle to a private staged directory tree (`.new-<child>-<id>`) inside a
@@ -4103,12 +4223,21 @@ mod unix_nofollow {
     }
 
     pub(super) fn rename_at(dir_fd: BorrowedFd<'_>, from: &CStr, to: &CStr) -> io::Result<()> {
-        // SAFETY: `dir_fd` is valid and `from`/`to` are NUL-terminated.
+        rename_between_dirs(dir_fd, from, dir_fd, to)
+    }
+
+    pub(super) fn rename_between_dirs(
+        from_dir: BorrowedFd<'_>,
+        from: &CStr,
+        to_dir: BorrowedFd<'_>,
+        to: &CStr,
+    ) -> io::Result<()> {
+        // SAFETY: `from_dir` and `to_dir` are valid directory fds and `from`/`to` are NUL-terminated.
         let rc = unsafe {
             libc::renameat(
-                dir_fd.as_raw_fd(),
+                from_dir.as_raw_fd(),
                 from.as_ptr(),
-                dir_fd.as_raw_fd(),
+                to_dir.as_raw_fd(),
                 to.as_ptr(),
             )
         };
@@ -4898,6 +5027,25 @@ mod win_nofollow {
         unreachable!()
     }
 
+    pub(super) fn rename_child_dir_between(
+        from_parent: BorrowedHandle<'_>,
+        from_name: &[u16],
+        to_parent: BorrowedHandle<'_>,
+        to_name: &[u16],
+    ) -> io::Result<()> {
+        let handle = open_child_nofollow(
+            from_parent,
+            from_name,
+            DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+            FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
+        )?;
+        let attrs = handle_attrs(handle.as_handle())?;
+        if !attrs_is_real_dir(attrs) {
+            return Err(io::Error::other("not a real directory"));
+        }
+        rename_open_handle(handle.as_handle(), to_parent, to_name, false)
+    }
+
     pub(super) fn create_private_file_for_rename(
         parent: BorrowedHandle<'_>,
         name: &[u16],
@@ -5573,6 +5721,25 @@ mod win_nofollow {
             }
         }
         unreachable!()
+    }
+
+    pub(super) fn rename_child_dir_between(
+        from_parent: BorrowedHandle<'_>,
+        from_name: &[u16],
+        to_parent: BorrowedHandle<'_>,
+        to_name: &[u16],
+    ) -> io::Result<()> {
+        let handle = open_child_nofollow(
+            from_parent,
+            from_name,
+            DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+            FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
+        )?;
+        let attrs = handle_attrs(handle.as_handle())?;
+        if !attrs_is_real_dir(attrs) {
+            return Err(io::Error::other("not a real directory"));
+        }
+        rename_open_handle(handle.as_handle(), to_parent, to_name, false)
     }
 
     /// Delete child `name` under `parent` ONLY if the opened handle confirms it

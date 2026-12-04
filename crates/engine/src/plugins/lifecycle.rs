@@ -237,23 +237,6 @@ impl Plugins {
             .map_err(|_| failed("Couldn't make room for it"))
     }
 
-    /// Ensure `<data>/plugins/.incoming` exists inside an existing real plugins
-    /// root without ever recreating a temporarily missing initialized root.
-    fn ensure_incoming_dir(&self, allow_create_fresh: bool) -> Result<PathBuf, RpcError> {
-        self.ensure_plugins_root_for_write(allow_create_fresh)?;
-        let dir = self.inner.plugins_dir.join(install::INCOMING_DIR);
-        match std::fs::create_dir(&dir) {
-            Ok(()) => Ok(dir),
-            Err(err)
-                if err.kind() == std::io::ErrorKind::AlreadyExists
-                    && zeron_update::is_real_dir(&dir) =>
-            {
-                Ok(dir)
-            }
-            Err(_) => Err(failed("Couldn't make room for it")),
-        }
-    }
-
     async fn install_package(&self, package: Package, source: Source) -> Result<RpcReply, RpcError> {
         self.install_package_keeping(package, source, false).await
     }
@@ -572,15 +555,47 @@ impl Plugins {
             return Err(failed("It's one you're making on this device: there's nowhere else to get it from"));
         }
         let dir = PathBuf::from(&entry.item.dir);
-        let source = Source::load(&dir).ok_or_else(|| {
-            failed(install::failure(
-                install::reason::NO_SOURCE,
-                "Where it came from isn't known, so it can't be installed again from there",
-            ))
-        })?;
+        let (orig_root_identity, orig_dir_identity, source, orig_hash, orig_sig) = {
+            let orig_root = super::snapshot::PinnedRoot::open_existing(&self.inner.plugins_dir)
+                .map_err(|_| failed(super::PLUGINS_ROOT_UNAVAILABLE_ERROR))?;
+            let orig_child = orig_root.open_child_dir(id).map_err(|_| {
+                failed(install::failure(
+                    install::reason::NO_SOURCE,
+                    "Where it came from isn't known, so it can't be installed again from there",
+                ))
+            })?;
+            let source_bytes = orig_child
+                .read_file_in_root(install::SOURCE_FILE)
+                .ok()
+                .flatten()
+                .ok_or_else(|| {
+                    failed(install::failure(
+                        install::reason::NO_SOURCE,
+                        "Where it came from isn't known, so it can't be installed again from there",
+                    ))
+                })?;
+            let source: Source = serde_json::from_slice(&source_bytes).map_err(|_| {
+                failed(install::failure(
+                    install::reason::NO_SOURCE,
+                    "Where it came from isn't known, so it can't be installed again from there",
+                ))
+            })?;
+            let inspected = super::scan::inspect_pinned(&orig_child, &dir, id, false);
+            (
+                orig_root.identity(),
+                orig_child.identity(),
+                source,
+                inspected.hash,
+                inspected.sig,
+            )
+        };
         self.ensure_plugins_root_available_for_write(false)?;
         let scratch = Self::fetch_scratch()?;
         let (package, mut fresh) = install::refetch(&source, scratch.path()).await.map_err(failed)?;
+        #[cfg(test)]
+        if let Some(hook) = super::lock(&self.inner.reinstall_after_fetch_hook).take() {
+            hook();
+        }
         if package.id() != id {
             return Err(failed(install::failure(
                 install::reason::DIFFERENT_PLUGIN,
@@ -615,22 +630,36 @@ impl Plugins {
         let this = self.clone();
         let id_owned = id.to_owned();
         let package_for_task = package.clone();
+        let orig_source = source;
         tokio::spawn(async move {
             let _scan_guard = scan_guard;
             if this.inner.shut_down.load(Ordering::SeqCst) {
                 return Err(failed("Zeron is shutting down"));
             }
+            if super::lock(&this.inner.state).own.contains(&id_owned)
+                || this
+                    .entry(&id_owned)
+                    .is_some_and(|e| e.item.builtin || e.item.own)
+            {
+                return Err(failed(
+                    "That plugin changed while it was being fetched; try again",
+                ));
+            }
             this.ensure_plugins_root_for_write(false)?;
             let pinned_root = super::snapshot::PinnedRoot::open_existing(&this.inner.plugins_dir)
                 .map_err(|_| failed(super::PLUGINS_ROOT_UNAVAILABLE_ERROR))?;
-            let incoming = this.ensure_incoming_dir(false)?;
-            let aside = incoming.join(format!("{id_owned}-reinstall-{}", crate::new_id()));
+            if pinned_root.identity() != orig_root_identity {
+                return Err(failed(super::PLUGINS_ROOT_UNAVAILABLE_ERROR));
+            }
+            let aside_name = format!("{id_owned}-reinstall-{}", crate::new_id());
             let plugins_dir = this.inner.plugins_dir.clone();
-            let dir_block = plugins_dir.join(&id_owned);
-            let aside_block = aside.clone();
+            let id_for_block = id_owned.clone();
+            let aside_for_block = aside_name.clone();
             let staged = package_for_task.clone();
             #[cfg(test)]
             let before_commit = super::lock(&this.inner.install_before_commit_hook).take();
+            #[cfg(test)]
+            let after_commit = super::lock(&this.inner.install_after_commit_hook).take();
             let (install_res, pinned_root) = tokio::task::spawn_blocking(move || {
                 if !pinned_root.root_matches_path(&plugins_dir) {
                     return (
@@ -638,7 +667,41 @@ impl Plugins {
                         pinned_root,
                     );
                 }
-                if std::fs::rename(&dir_block, &aside_block).is_err() {
+                let still_same_target = (|| -> bool {
+                    let Ok(live_child) = pinned_root.open_child_dir(&id_for_block) else {
+                        return false;
+                    };
+                    if live_child.identity() != orig_dir_identity {
+                        return false;
+                    }
+                    let Ok(Some(src_bytes)) = live_child.read_file_in_root(install::SOURCE_FILE)
+                    else {
+                        return false;
+                    };
+                    let Ok(live_source) = serde_json::from_slice::<Source>(&src_bytes) else {
+                        return false;
+                    };
+                    if live_source != orig_source {
+                        return false;
+                    }
+                    let live_inspected = super::scan::inspect_pinned(
+                        &live_child,
+                        &plugins_dir.join(&id_for_block),
+                        &id_for_block,
+                        false,
+                    );
+                    live_inspected.hash == orig_hash && live_inspected.sig == orig_sig
+                })();
+                if !still_same_target {
+                    return (
+                        Err("That plugin changed while it was being fetched; try again".to_string()),
+                        pinned_root,
+                    );
+                }
+                if pinned_root
+                    .move_child_dir_to_subdir(&id_for_block, install::INCOMING_DIR, &aside_for_block)
+                    .is_err()
+                {
                     return (
                         Err("Couldn't replace the installed one".to_string()),
                         pinned_root,
@@ -655,11 +718,17 @@ impl Plugins {
                     &fresh,
                     None,
                 );
-                if res.is_err()
-                    && pinned_root.root_matches_path(&plugins_dir)
-                    && std::fs::symlink_metadata(&dir_block).is_err()
-                {
-                    let _ = std::fs::rename(&aside_block, &dir_block);
+                if res.is_ok() {
+                    #[cfg(test)]
+                    if let Some(hook) = after_commit {
+                        hook();
+                    }
+                } else if pinned_root.child_missing(&id_for_block).unwrap_or(false) {
+                    let _ = pinned_root.move_subdir_entry_to_child(
+                        install::INCOMING_DIR,
+                        &aside_for_block,
+                        &id_for_block,
+                    );
                 }
                 (res, pinned_root)
             })
@@ -695,18 +764,22 @@ impl Plugins {
             match state_result {
                 Ok(()) => {
                     install::forget_found_in_pinned(&pinned_root, &id_owned);
-                    if pinned_root.root_matches_path(&this.inner.plugins_dir) {
-                        let _ = std::fs::remove_dir_all(&aside);
-                    }
+                    pinned_root.remove_subdir_entry(install::INCOMING_DIR, &aside_name);
                     Ok(())
                 }
                 Err(error) => {
-                    if pinned_root.root_matches_path(&this.inner.plugins_dir) {
-                        let live_dir = this.inner.plugins_dir.join(&id_owned);
-                        if std::fs::symlink_metadata(&aside).is_ok() {
-                            let _ = std::fs::remove_dir_all(&live_dir);
-                            let _ = std::fs::rename(&aside, &live_dir);
-                        }
+                    let has_aside = pinned_root
+                        .open_child_dir(install::INCOMING_DIR)
+                        .ok()
+                        .and_then(|inc| inc.child_missing(&aside_name).ok())
+                        == Some(false);
+                    if has_aside {
+                        let _ = pinned_root.remove_child_dir(&id_owned);
+                        let _ = pinned_root.move_subdir_entry_to_child(
+                            install::INCOMING_DIR,
+                            &aside_name,
+                            &id_owned,
+                        );
                     }
                     Err(error)
                 }

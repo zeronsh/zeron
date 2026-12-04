@@ -9257,3 +9257,233 @@ async fn plugins_shutdown_drains_in_flight_worker_resign_before_clearing_root_pi
         "in-flight worker auto_resign must acknowledge pending_resign before shutdown clears root pin"
     );
 }
+
+#[tokio::test]
+async fn plugins_reinstall_rolls_back_in_original_root_when_root_moves_after_move_aside() {
+    // Case A: Root A is moved aside after reinstall moves `move-rollback` into `.incoming`
+    // and before `install_in_pinned` runs. Install fails -> rollback MUST restore
+    // `move-rollback` inside displaced Root A while leaving replacement Root B untouched.
+    let f = fixture();
+    let fake = Arc::new(FakeDirectory::default());
+    let ada = someone(&f, &fake, "ada");
+    let pkg_path = package_file(
+        &f,
+        "move-rollback.zeron-plugin",
+        &signed_package(&ada, "move-rollback", "1.0.0", &["ui.add"], "return 1"),
+    );
+    let installed = call(
+        &f.plugins,
+        methods::INSTALL_PLUGIN,
+        serde_json::json!({ "path": pkg_path }),
+    )
+    .await
+    .unwrap();
+    call(
+        &f.plugins,
+        methods::DECIDE_PLUGIN,
+        serde_json::json!({
+            "id": "move-rollback",
+            "allow": true,
+            "hash": installed["plugin"]["hash"],
+        }),
+    )
+    .await
+    .unwrap();
+    std::fs::write(
+        &pkg_path,
+        signed_package(&ada, "move-rollback", "1.0.1", &["ui.add"], "return 2"),
+    )
+    .unwrap();
+
+    let root_b = f.data.join("plugins-root-b");
+    let root_a_displaced = f.data.join("plugins-root-a-displaced");
+    std::fs::create_dir_all(root_b.join("move-rollback")).unwrap();
+    std::fs::write(root_b.join("move-rollback").join("init.luau"), "return 99").unwrap();
+
+    let plugins_dir = f.plugins.plugins_dir().to_path_buf();
+    let root_b_hook = root_b.clone();
+    let root_a_hook = root_a_displaced.clone();
+    *f.plugins.inner.install_before_commit_hook.lock().unwrap() = Some(Box::new(move || {
+        std::fs::rename(&plugins_dir, &root_a_hook).unwrap();
+        std::fs::rename(&root_b_hook, &plugins_dir).unwrap();
+    }));
+
+    let err = call(
+        &f.plugins,
+        methods::INSTALL_PLUGIN,
+        serde_json::json!({ "reinstall": "move-rollback" }),
+    )
+    .await
+    .unwrap_err();
+    assert!(!err.is_empty());
+    assert_eq!(
+        std::fs::read_to_string(root_a_displaced.join("move-rollback").join("init.luau")).unwrap(),
+        "return 1",
+        "failed reinstall must restore the original plugin inside displaced Root A"
+    );
+    assert_eq!(
+        std::fs::read_to_string(f.plugins.plugins_dir().join("move-rollback").join("init.luau"))
+            .unwrap(),
+        "return 99",
+        "rollback inside displaced Root A must never touch replacement Root B"
+    );
+
+    // Case B: Root A is moved aside AFTER `install_in_pinned` commits v1.0.1 into Root A
+    // and BEFORE `try_update_state_in_pinned` runs. State update fails -> rollback MUST
+    // restore v1.0.0 inside displaced Root A without touching Root B.
+    let f2 = fixture();
+    let fake2 = Arc::new(FakeDirectory::default());
+    let ada2 = someone(&f2, &fake2, "ada");
+    let pkg_path2 = package_file(
+        &f2,
+        "move-rollback2.zeron-plugin",
+        &signed_package(&ada2, "move-rollback2", "1.0.0", &["ui.add"], "return 1"),
+    );
+    call(
+        &f2.plugins,
+        methods::INSTALL_PLUGIN,
+        serde_json::json!({ "path": pkg_path2 }),
+    )
+    .await
+    .unwrap();
+    std::fs::write(
+        &pkg_path2,
+        signed_package(&ada2, "move-rollback2", "1.0.1", &["ui.add"], "return 2"),
+    )
+    .unwrap();
+
+    let root_b2 = f2.data.join("plugins-root-b2");
+    let root_a2_displaced = f2.data.join("plugins-root-a2-displaced");
+    std::fs::create_dir_all(root_b2.join("move-rollback2")).unwrap();
+    std::fs::write(root_b2.join("move-rollback2").join("init.luau"), "return 88").unwrap();
+
+    let plugins_dir2 = f2.plugins.plugins_dir().to_path_buf();
+    let root_b2_hook = root_b2.clone();
+    let root_a2_hook = root_a2_displaced.clone();
+    *f2.plugins.inner.install_after_commit_hook.lock().unwrap() = Some(Box::new(move || {
+        std::fs::rename(&plugins_dir2, &root_a2_hook).unwrap();
+        std::fs::rename(&root_b2_hook, &plugins_dir2).unwrap();
+    }));
+
+    let err2 = call(
+        &f2.plugins,
+        methods::INSTALL_PLUGIN,
+        serde_json::json!({ "reinstall": "move-rollback2" }),
+    )
+    .await
+    .unwrap_err();
+    assert!(!err2.is_empty());
+    assert_eq!(
+        std::fs::read_to_string(root_a2_displaced.join("move-rollback2").join("init.luau"))
+            .unwrap(),
+        "return 1",
+        "state-update failure after root swap must roll back inside displaced Root A"
+    );
+    assert_eq!(
+        std::fs::read_to_string(f2.plugins.plugins_dir().join("move-rollback2").join("init.luau"))
+            .unwrap(),
+        "return 88",
+        "state-update rollback inside displaced Root A must never touch replacement Root B"
+    );
+}
+
+#[tokio::test]
+async fn plugins_reinstall_rejects_stale_target_replaced_during_fetch() {
+    let f = fixture();
+    let fake = Arc::new(FakeDirectory::default());
+    let ada = someone(&f, &fake, "ada");
+    let bob = someone(&f, &fake, "bob");
+    let pkg_a = package_file(
+        &f,
+        "source-a.zeron-plugin",
+        &signed_package(&ada, "swap-target", "1.0.0", &["ui.add"], "return 'from-a'"),
+    );
+    let pkg_b = package_file(
+        &f,
+        "source-b.zeron-plugin",
+        &signed_package(&bob, "swap-target", "1.0.0", &["ui.add"], "return 'from-b'"),
+    );
+
+    // Install plugin X from source A and approve it.
+    let installed_a = call(
+        &f.plugins,
+        methods::INSTALL_PLUGIN,
+        serde_json::json!({ "path": pkg_a }),
+    )
+    .await
+    .unwrap();
+    call(
+        &f.plugins,
+        methods::DECIDE_PLUGIN,
+        serde_json::json!({
+            "id": "swap-target",
+            "allow": true,
+            "hash": installed_a["plugin"]["hash"],
+        }),
+    )
+    .await
+    .unwrap();
+
+    // While reinstall from source A is fetching, remove A and install an ordinary
+    // non-owned plugin with the same ID from source B, with its own approval decision.
+    let plugins_dir = f.plugins.plugins_dir().to_path_buf();
+    let pkg_b_bytes = std::fs::read(&pkg_b).unwrap();
+    let pkg_b_path_str = pkg_b.display().to_string();
+    let plugins_for_hook = f.plugins.clone();
+    let bob_pub = bob.public();
+    *f.plugins.inner.reinstall_after_fetch_hook.lock().unwrap() = Some(Box::new(move || {
+        std::fs::remove_dir_all(plugins_dir.join("swap-target")).unwrap();
+        let parsed_b = install::parse(pkg_b_bytes).unwrap();
+        let src_b = install::Source {
+            kind: "file".into(),
+            url: None,
+            path: Some(pkg_b_path_str),
+            git_ref: None,
+            commit: None,
+            version: "1.0.0".into(),
+            installed_at: 200,
+        };
+        install::install(&plugins_dir, &parsed_b, &src_b, None).unwrap();
+        plugins_for_hook
+            .update_state(|state| {
+                state.decisions.insert(
+                    "swap-target".into(),
+                    status::Decision {
+                        allowed: true,
+                        author_key: Some(bob_pub),
+                        permissions: vec!["ui.add".into()],
+                        content_hash: None,
+                        off: false,
+                        grants: None,
+                        reask: false,
+                    },
+                );
+            })
+            .unwrap();
+    }));
+
+    let err = call(
+        &f.plugins,
+        methods::INSTALL_PLUGIN,
+        serde_json::json!({ "reinstall": "swap-target" }),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err.contains("changed while it was being fetched"),
+        "expected stale reinstall conflict error, got: {err}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(f.plugins.plugins_dir().join("swap-target").join("init.luau"))
+            .unwrap(),
+        "return 'from-b'",
+        "stale reinstall must not overwrite replacement plugin B"
+    );
+    let persisted = status::State::load(f.plugins.plugins_dir());
+    let decision = persisted
+        .decisions
+        .get("swap-target")
+        .expect("replacement plugin B's saved decision must remain intact");
+    assert!(decision.allowed);
+    assert_eq!(decision.author_key.as_deref(), Some(bob.public().as_str()));
+}
