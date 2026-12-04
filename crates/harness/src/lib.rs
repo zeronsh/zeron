@@ -196,6 +196,7 @@ pub struct ModelCatalog {
 #[derive(Clone, Debug)]
 pub struct ModelContext {
     pub hash: String,
+    pub sample_fingerprint: Option<String>,
     pub binary_path: std::path::PathBuf,
     pub binary_version: Option<String>,
     pub cacheable: bool,

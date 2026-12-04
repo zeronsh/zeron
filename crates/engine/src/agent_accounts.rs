@@ -89,6 +89,10 @@ enum ClaudeCredentialOwnership {
 static BEFORE_CREATE_NEW_COMMIT: Mutex<Option<Box<dyn FnOnce() + Send>>> = Mutex::new(None);
 
 #[cfg(test)]
+static BEFORE_EXISTING_WRITE_COMMIT: Mutex<Option<Box<dyn FnOnce() -> bool + Send>>> =
+    Mutex::new(None);
+
+#[cfg(test)]
 static CREATE_NEW_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[derive(Clone)]
@@ -1212,15 +1216,17 @@ impl AgentAccounts {
     }
 
     async fn activate_claude(&self, slot: &Slot) -> Result<(), EngineError> {
-        let mut guard_new_oauth = false;
+        let mut expected_live = ExpectedLiveOauth::Any;
         for attempt in 0..2 {
-            match self.activate_claude_once(slot, guard_new_oauth).await {
+            match self.activate_claude_once(slot, &expected_live).await {
                 Ok(()) => return Ok(()),
-                Err(ActivateClaudeError::CreateConflict) if attempt == 0 => {
-                    guard_new_oauth = true;
+                Err(ActivateClaudeError::StoreChanged(prev_oauth)) if attempt == 0 => {
+                    expected_live = match prev_oauth {
+                        Some(oauth) => ExpectedLiveOauth::Same(oauth),
+                        None => ExpectedLiveOauth::None,
+                    };
                     continue;
                 }
-                Err(ActivateClaudeError::StoreChanged) if attempt == 0 => continue,
                 Err(ActivateClaudeError::CompetingLogin) => {
                     return Err(EngineError::Other(
                         "Another Claude Code login appeared while switching — refresh and try \
@@ -1228,7 +1234,7 @@ impl AgentAccounts {
                             .into(),
                     ));
                 }
-                Err(ActivateClaudeError::CreateConflict | ActivateClaudeError::StoreChanged) => {
+                Err(ActivateClaudeError::StoreChanged(_)) => {
                     return Err(EngineError::Other(
                         "Claude Code's credential store changed while switching — refresh and \
                          try again."
@@ -1244,29 +1250,34 @@ impl AgentAccounts {
     async fn activate_claude_once(
         &self,
         slot: &Slot,
-        guard_new_oauth: bool,
+        expected_live: &ExpectedLiveOauth,
     ) -> Result<(), ActivateClaudeError> {
         let (live, warning, source) = self.read_claude_credentials_with_source().await;
         if let Some(warning) = warning {
             return Err(ActivateClaudeError::Failed(EngineError::Other(warning)));
         }
-        let had_live_oauth = live
+        let live_oauth = live
             .as_ref()
             .and_then(|v| v.get("claudeAiOauth"))
-            .is_some_and(|v| !v.is_null());
-        if guard_new_oauth && had_live_oauth {
-            return Err(ActivateClaudeError::CompetingLogin);
+            .filter(|v| !v.is_null())
+            .cloned();
+        match (expected_live, live_oauth.as_ref()) {
+            (ExpectedLiveOauth::Any, _) => {}
+            (ExpectedLiveOauth::None, Some(_)) => {
+                return Err(ActivateClaudeError::CompetingLogin);
+            }
+            (ExpectedLiveOauth::None, None) => {}
+            (ExpectedLiveOauth::Same(prev), Some(curr)) if curr == prev => {}
+            (ExpectedLiveOauth::Same(_), Some(_)) => {
+                return Err(ActivateClaudeError::CompetingLogin);
+            }
+            (ExpectedLiveOauth::Same(_), None) => {}
         }
         let credentials = compose_claude_credentials(&slot.credentials, live.as_ref());
         self.write_claude_credentials_for_source(&credentials, &source)
             .await
             .map_err(|err| match err {
-                StoreWriteError::StoreChanged
-                    if matches!(source, CredentialSource::Missing) || !had_live_oauth =>
-                {
-                    ActivateClaudeError::CreateConflict
-                }
-                StoreWriteError::StoreChanged => ActivateClaudeError::StoreChanged,
+                StoreWriteError::StoreChanged => ActivateClaudeError::StoreChanged(live_oauth),
                 StoreWriteError::Failed(err) => ActivateClaudeError::Failed(err),
             })?;
         let file = &self.inner.config.claude_config_file;
@@ -1371,23 +1382,25 @@ impl AgentAccounts {
         };
         let store_key = slot.store_key.as_deref();
         if slot.harness == HarnessId::ClaudeCode {
-            let mut guard_new_oauth = false;
+            let mut expected_live = ExpectedLiveOauth::Any;
             for attempt in 0..2 {
                 let live = self.live_account_key(slot.harness, store_key).await;
                 if live.is_some() && live.as_deref() != Some(slot.account_key.as_str()) {
                     return Ok(());
                 }
-                match self.activate_claude_once(slot, guard_new_oauth).await {
+                match self.activate_claude_once(slot, &expected_live).await {
                     Ok(()) | Err(ActivateClaudeError::CompetingLogin) => {
                         *lock(&self.inner.claude_credentials) = None;
                         return Ok(());
                     }
-                    Err(ActivateClaudeError::CreateConflict) if attempt == 0 => {
-                        guard_new_oauth = true;
+                    Err(ActivateClaudeError::StoreChanged(prev_oauth)) if attempt == 0 => {
+                        expected_live = match prev_oauth {
+                            Some(oauth) => ExpectedLiveOauth::Same(oauth),
+                            None => ExpectedLiveOauth::None,
+                        };
                         continue;
                     }
-                    Err(ActivateClaudeError::StoreChanged) if attempt == 0 => continue,
-                    Err(ActivateClaudeError::CreateConflict | ActivateClaudeError::StoreChanged) => {
+                    Err(ActivateClaudeError::StoreChanged(_)) => {
                         return Err(EngineError::Other(
                             "Claude Code's credential store changed while switching — refresh and \
                              try again."
@@ -4110,6 +4123,12 @@ impl AgentAccounts {
         if matches!(source, CredentialSource::Missing) {
             return write_file_create_new(&file, json.as_bytes(), true);
         }
+        #[cfg(test)]
+        if let Some(hook) = lock(&BEFORE_EXISTING_WRITE_COMMIT).take()
+            && hook()
+        {
+            return Err(StoreWriteError::StoreChanged);
+        }
         write_file_atomic(&file, json.as_bytes(), true).map_err(StoreWriteError::Failed)
     }
 
@@ -5460,9 +5479,14 @@ enum StoreWriteError {
     Failed(EngineError),
 }
 
+enum ExpectedLiveOauth {
+    Any,
+    None,
+    Same(serde_json::Value),
+}
+
 enum ActivateClaudeError {
-    StoreChanged,
-    CreateConflict,
+    StoreChanged(Option<serde_json::Value>),
     CompetingLogin,
     Failed(EngineError),
 }
@@ -9497,6 +9521,82 @@ mod snapshot_watch_tests {
         assert_eq!(
             switch_kept["claudeAiOauth"]["accessToken"].as_str(),
             Some("at-b-competing")
+        );
+
+        let store_change_dir = tempfile::tempdir().unwrap();
+        let store_change_cfg = AgentAccountsConfig::isolated(store_change_dir.path());
+        let store_change_accounts = AgentAccounts::new(store_change_cfg.clone());
+        let store_change_path = store_change_cfg.claude_creds_file();
+        let initial_oauth = serde_json::json!({
+            "claudeAiOauth": { "accessToken": "at-a-live", "refreshToken": "rt-a-live", "expiresAt": 1000 }
+        });
+        write(&store_change_path, &initial_oauth.to_string());
+        let competing_store = serde_json::json!({
+            "claudeAiOauth": { "accessToken": "at-c-competing", "refreshToken": "rt-c-competing", "expiresAt": 2000 }
+        })
+        .to_string();
+        let hook_path = store_change_path.clone();
+        *lock(&BEFORE_EXISTING_WRITE_COMMIT) = Some(Box::new(move || {
+            std::fs::write(&hook_path, competing_store).unwrap();
+            true
+        }));
+        let err = store_change_accounts.activate_claude(&slot_b).await.unwrap_err();
+        *lock(&BEFORE_EXISTING_WRITE_COMMIT) = None;
+        assert!(err.to_string().contains("Another Claude Code login"), "{err}");
+        assert_eq!(
+            read_json(&store_change_path)
+                .unwrap()["claudeAiOauth"]["accessToken"]
+                .as_str(),
+            Some("at-c-competing")
+        );
+
+        write(&store_change_path, &initial_oauth.to_string());
+        write(
+            &store_change_cfg.claude_config_file,
+            &serde_json::json!({
+                "oauthAccount": { "accountUuid": "u-a", "emailAddress": "a@example.com" }
+            })
+            .to_string(),
+        );
+        let adopt_competing = serde_json::json!({
+            "claudeAiOauth": { "accessToken": "at-c-adopt-competing", "refreshToken": "rt-c-adopt-competing", "expiresAt": 2000 }
+        })
+        .to_string();
+        let hook_path = store_change_path.clone();
+        *lock(&BEFORE_EXISTING_WRITE_COMMIT) = Some(Box::new(move || {
+            std::fs::write(&hook_path, adopt_competing).unwrap();
+            true
+        }));
+        store_change_accounts.adopt_if_live(&slot_a).await.unwrap();
+        *lock(&BEFORE_EXISTING_WRITE_COMMIT) = None;
+        assert_eq!(
+            read_json(&store_change_path)
+                .unwrap()["claudeAiOauth"]["accessToken"]
+                .as_str(),
+            Some("at-c-adopt-competing")
+        );
+
+        write(&store_change_path, &initial_oauth.to_string());
+        let mirrored_same_oauth = serde_json::json!({
+            "claudeAiOauth": { "accessToken": "at-a-live", "refreshToken": "rt-a-live", "expiresAt": 1000 },
+            "mcpOAuth": { "srv": { "token": "mirrored-sibling" } }
+        })
+        .to_string();
+        let hook_path = store_change_path.clone();
+        *lock(&BEFORE_EXISTING_WRITE_COMMIT) = Some(Box::new(move || {
+            std::fs::write(&hook_path, mirrored_same_oauth).unwrap();
+            true
+        }));
+        store_change_accounts.activate_claude(&slot_b).await.unwrap();
+        *lock(&BEFORE_EXISTING_WRITE_COMMIT) = None;
+        let final_mirrored = read_json(&store_change_path).unwrap();
+        assert_eq!(
+            final_mirrored["claudeAiOauth"]["accessToken"].as_str(),
+            Some("at-b")
+        );
+        assert_eq!(
+            final_mirrored["mcpOAuth"]["srv"]["token"].as_str(),
+            Some("mirrored-sibling")
         );
     }
 

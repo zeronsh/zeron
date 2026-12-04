@@ -162,7 +162,12 @@ async fn check_context(
     budget: Duration,
 ) -> ContextCheck {
     match harness.resolve_model_context(budget).await {
-        Ok(Some(now)) if now.hash == expected.hash && now.cacheable == expected.cacheable => {
+        Ok(Some(now))
+            if (now.hash == expected.hash && now.cacheable == expected.cacheable)
+                || (!expected.cacheable
+                    && expected.sample_fingerprint.is_some()
+                    && now.sample_fingerprint == expected.sample_fingerprint) =>
+        {
             ContextCheck::Unchanged
         }
         Ok(Some(_)) => ContextCheck::Changed,
@@ -258,6 +263,17 @@ async fn list_inner(
             .map_err(|error| {
                 HarnessError::Protocol(format!("model discovery task failed: {error}"))
             })?;
+            let cli = tokio::task::spawn_blocking({
+                let harness = harness.clone();
+                move || {
+                    harness
+                        .executable_path()
+                        .and_then(|path| zeron_harness::binary_version(&path))
+                }
+            })
+            .await
+            .ok()
+            .flatten();
             if harness
                 .resolve_model_context(Duration::from_millis(1500))
                 .await
@@ -289,17 +305,6 @@ async fn list_inner(
                     static_fallback(harness.as_ref())?
                 }
             };
-            let cli = tokio::task::spawn_blocking({
-                let harness = harness.clone();
-                move || {
-                    harness
-                        .executable_path()
-                        .and_then(|path| zeron_harness::binary_version(&path))
-                }
-            })
-            .await
-            .ok()
-            .flatten();
             tracing::info!(
                 harness = ?harness.id(),
                 source = catalog.source,
@@ -478,6 +483,7 @@ mod tests {
     fn context(hash: &str) -> ModelContext {
         ModelContext {
             hash: hash.into(),
+            sample_fingerprint: None,
             binary_path: "fixture".into(),
             binary_version: Some("1.0.0".into()),
             cacheable: true,
@@ -778,8 +784,10 @@ mod tests {
                 if self.uncheckable.load(SeqCst) {
                     return Ok(None);
                 }
+                let sample = self.sample.load(SeqCst);
                 Ok(Some(ModelContext {
-                    hash: format!("opaque-{}", self.sample.load(SeqCst)),
+                    hash: format!("opaque-{sample}"),
+                    sample_fingerprint: Some(format!("opaque-{sample}")),
                     binary_path: "fixture".into(),
                     binary_version: Some("1.0.0".into()),
                     cacheable: false,
@@ -1279,6 +1287,187 @@ mod tests {
         assert!(
             err.to_string().contains("context changed; retry"),
             "login switch during blocking disk commit must return context-change retry instead of old account's models: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn context_becoming_verifiable_during_cli_version_lookup_triggers_retry() {
+        struct VersionRaceProbe {
+            verifiable: std::sync::atomic::AtomicBool,
+        }
+        #[async_trait::async_trait]
+        impl Harness for VersionRaceProbe {
+            fn id(&self) -> zeron_proto::HarnessId {
+                zeron_proto::HarnessId::ClaudeCode
+            }
+            fn display_name(&self) -> &str {
+                "Claude"
+            }
+            fn supports_steering(&self) -> bool {
+                false
+            }
+            fn steering_mode(&self) -> zeron_proto::SteeringMode {
+                zeron_proto::SteeringMode::TurnBoundary
+            }
+            fn reasoning_levels(&self) -> &[zeron_proto::ReasoningLevel] {
+                &[]
+            }
+            fn executable_path(&self) -> Option<PathBuf> {
+                self.verifiable.store(true, SeqCst);
+                None
+            }
+            fn model_context(&self) -> Result<Option<ModelContext>, HarnessError> {
+                if self.verifiable.load(SeqCst) {
+                    Ok(Some(context("now-verifiable")))
+                } else {
+                    Ok(None)
+                }
+            }
+            async fn models(&self) -> Result<Vec<Model>, HarnessError> {
+                Ok(models())
+            }
+            async fn model_catalog_uncached(&self) -> Result<ModelCatalog, HarnessError> {
+                Ok(ModelCatalog {
+                    models: models(),
+                    source: "live",
+                })
+            }
+            async fn run(
+                &self,
+                _: zeron_proto::RunRequest,
+                _: zeron_harness::RunControls,
+            ) -> Result<
+                futures::stream::BoxStream<'static, Result<zeron_proto::AgentEvent, HarnessError>>,
+                HarnessError,
+            > {
+                unreachable!()
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let probe = Arc::new(VersionRaceProbe {
+            verifiable: false.into(),
+        });
+        let err = list(dir.path(), probe, false).await.unwrap_err();
+        assert!(
+            err.to_string().contains("context changed; retry"),
+            "login becoming resolvable during CLI version lookup must trigger retry: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn uncacheable_claude_sample_becoming_verified_mid_probe_keeps_live_result() {
+        struct BindingTransitionProbe {
+            start_cacheable: std::sync::atomic::AtomicBool,
+            end_cacheable: std::sync::atomic::AtomicBool,
+            change_sample: std::sync::atomic::AtomicBool,
+            probed: std::sync::atomic::AtomicBool,
+            probe_calls: std::sync::atomic::AtomicUsize,
+        }
+        #[async_trait::async_trait]
+        impl Harness for BindingTransitionProbe {
+            fn id(&self) -> zeron_proto::HarnessId {
+                zeron_proto::HarnessId::ClaudeCode
+            }
+            fn display_name(&self) -> &str {
+                "Claude"
+            }
+            fn supports_steering(&self) -> bool {
+                false
+            }
+            fn steering_mode(&self) -> zeron_proto::SteeringMode {
+                zeron_proto::SteeringMode::TurnBoundary
+            }
+            fn reasoning_levels(&self) -> &[zeron_proto::ReasoningLevel] {
+                &[]
+            }
+            fn model_context(&self) -> Result<Option<ModelContext>, HarnessError> {
+                let after = self.probed.load(SeqCst);
+                let cacheable = if after {
+                    self.end_cacheable.load(SeqCst)
+                } else {
+                    self.start_cacheable.load(SeqCst)
+                };
+                let fp = if after && self.change_sample.load(SeqCst) {
+                    "sample-fp-2"
+                } else {
+                    "sample-fp-1"
+                };
+                let hash = if cacheable {
+                    "verified-account-key".to_string()
+                } else {
+                    fp.to_string()
+                };
+                Ok(Some(ModelContext {
+                    hash,
+                    sample_fingerprint: Some(fp.into()),
+                    binary_path: "fixture".into(),
+                    binary_version: Some("1.0.0".into()),
+                    cacheable,
+                }))
+            }
+            async fn models(&self) -> Result<Vec<Model>, HarnessError> {
+                Ok(models())
+            }
+            async fn model_catalog_with_context(
+                &self,
+                _force: bool,
+                _context: Option<&ModelContext>,
+            ) -> Result<ModelCatalog, HarnessError> {
+                self.probe_calls.fetch_add(1, SeqCst);
+                self.probed.store(true, SeqCst);
+                Ok(ModelCatalog {
+                    models: models(),
+                    source: "live",
+                })
+            }
+            async fn run(
+                &self,
+                _: zeron_proto::RunRequest,
+                _: zeron_harness::RunControls,
+            ) -> Result<
+                futures::stream::BoxStream<'static, Result<zeron_proto::AgentEvent, HarnessError>>,
+                HarnessError,
+            > {
+                unreachable!()
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let probe = Arc::new(BindingTransitionProbe {
+            start_cacheable: false.into(),
+            end_cacheable: true.into(),
+            change_sample: false.into(),
+            probed: false.into(),
+            probe_calls: 0.into(),
+        });
+        assert_eq!(
+            list(dir.path(), probe.clone(), false).await.unwrap(),
+            models(),
+            "verifying the same sampled credentials mid-probe must return the live result without retrying"
+        );
+        assert_eq!(probe.probe_calls.load(SeqCst), 1);
+        assert!(
+            !dir.path().join("model-catalogs").exists(),
+            "uncacheable request must not persist to disk cache even after binding is verified mid-probe"
+        );
+
+        probe.probed.store(false, SeqCst);
+        probe.change_sample.store(true, SeqCst);
+        let changed = list(dir.path(), probe.clone(), false).await.unwrap_err();
+        assert!(
+            changed.to_string().contains("context changed; retry"),
+            "an actual credential sample change mid-probe must still trigger context-change retry: {changed}"
+        );
+
+        probe.probed.store(false, SeqCst);
+        probe.change_sample.store(false, SeqCst);
+        probe.start_cacheable.store(true, SeqCst);
+        probe.end_cacheable.store(false, SeqCst);
+        let downgraded = list(dir.path(), probe, false).await.unwrap_err();
+        assert!(
+            downgraded.to_string().contains("context changed; retry"),
+            "a cacheable request whose context becomes uncacheable mid-probe must not persist and must retry: {downgraded}"
         );
     }
 }

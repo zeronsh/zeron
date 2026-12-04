@@ -6657,6 +6657,7 @@ mod tests {
             ) -> Result<Option<zeron_harness::ModelContext>, zeron_harness::HarnessError> {
                 Ok(Some(zeron_harness::ModelContext {
                     hash: format!("ctx-{}", self.context_id.load(SeqCst)),
+                    sample_fingerprint: None,
                     binary_path: "claude".into(),
                     binary_version: Some("2.1.322".into()),
                     cacheable: true,

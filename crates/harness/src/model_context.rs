@@ -138,14 +138,20 @@ pub(crate) fn context_opt_with_budget(
     }
     hash_files(&mut hash, files.iter().chain(extra))?;
     let mut cacheable = true;
+    let mut sample_hash = (id == HarnessId::ClaudeCode).then(|| hash.clone());
     if id == HarnessId::ClaudeCode {
         match hash_claude_auth(
             &mut hash,
+            sample_hash.as_mut(),
             &claude_root,
             &claude_config_file,
             read_claude_keychain(claude_env_dir.as_deref(), keychain_budget),
         )? {
-            ClaudeAuthHash::Cacheable => {}
+            ClaudeAuthHash::Cacheable { has_oauth_sample } => {
+                if !has_oauth_sample {
+                    sample_hash = None;
+                }
+            }
             ClaudeAuthHash::UncacheableSample => {
                 cacheable = false;
             }
@@ -181,10 +187,18 @@ pub(crate) fn context_opt_with_budget(
     for (key, value) in env {
         field(&mut hash, key.as_encoded_bytes());
         field(&mut hash, value.as_encoded_bytes());
+        if let Some(sample) = sample_hash.as_mut() {
+            field(sample, key.as_encoded_bytes());
+            field(sample, value.as_encoded_bytes());
+        }
     }
     crate::catalog_env::hash_into(&mut hash, id);
+    if let Some(sample) = sample_hash.as_mut() {
+        crate::catalog_env::hash_into(sample, id);
+    }
     Ok(Some(ModelContext {
         hash: format!("{:x}", hash.finalize()),
+        sample_fingerprint: sample_hash.map(|sample| format!("{:x}", sample.finalize())),
         binary_path: binary,
         binary_version: version,
         cacheable,
@@ -415,14 +429,24 @@ fn run_security_bin(bin: &Path, args: &[&str], timeout: std::time::Duration) -> 
     const MAX_SECRET: usize = 256 * 1024;
     const ITEM_NOT_FOUND: i32 = 44;
 
-    let Ok(mut child) = std::process::Command::new(bin)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-    else {
-        return KeychainExec::Failed;
+    let deadline = Instant::now() + timeout;
+    let mut child = loop {
+        match std::process::Command::new(bin)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            Ok(child) => break child,
+            Err(e)
+                if e.kind() == std::io::ErrorKind::ExecutableFileBusy
+                    && Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(_) => return KeychainExec::Failed,
+        }
     };
     let kill_reap = |child: &mut std::process::Child| {
         let _ = child.kill();
@@ -440,7 +464,6 @@ fn run_security_bin(bin: &Path, args: &[&str], timeout: std::time::Duration) -> 
     let mut stdout = Some(pipe);
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
-    let deadline = Instant::now() + timeout;
     let mut status: Option<std::process::ExitStatus> = None;
     loop {
         let mut eof = false;
@@ -826,7 +849,7 @@ fn hash_claude_sibling_keys(
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ClaudeAuthHash {
-    Cacheable,
+    Cacheable { has_oauth_sample: bool },
     UncacheableSample,
     Uncheckable,
 }
@@ -862,6 +885,7 @@ fn read_claude_config_org(config_file: &Path) -> ClaudeConfigOrg {
 
 fn hash_claude_auth(
     hash: &mut Sha256,
+    sample_hash: Option<&mut Sha256>,
     claude_root: &Path,
     claude_config_file: &Path,
     keychain: KeychainRead,
@@ -885,7 +909,9 @@ fn hash_claude_auth(
     };
     let Some(bytes) = raw_bytes else {
         hash.update([0]);
-        return Ok(ClaudeAuthHash::Cacheable);
+        return Ok(ClaudeAuthHash::Cacheable {
+            has_oauth_sample: false,
+        });
     };
     let Some(doc) = parse_claude_credentials_json(&bytes) else {
         return Ok(ClaudeAuthHash::Uncheckable);
@@ -898,9 +924,18 @@ fn hash_claude_auth(
             hash.update([1]);
             field(hash, store_tag);
             hash_claude_sibling_keys(hash, map);
-            Ok(ClaudeAuthHash::Cacheable)
+            Ok(ClaudeAuthHash::Cacheable {
+                has_oauth_sample: false,
+            })
         }
         Some(serde_json::Value::Object(oauth)) => {
+            if let Some(sample) = sample_hash {
+                field(sample, b"claude-active-auth");
+                sample.update([3]);
+                field(sample, store_tag);
+                field(sample, cfg_org.as_deref().unwrap_or_default().as_bytes());
+                field(sample, &bytes);
+            }
             let embedded_account =
                 non_empty_str(oauth, &["accountUuid", "account_uuid"]).map(str::to_owned);
             let embedded_org = non_empty_str(
@@ -966,7 +1001,9 @@ fn hash_claude_auth(
                 field(hash, scope.as_bytes());
             }
             hash_claude_sibling_keys(hash, map);
-            Ok(ClaudeAuthHash::Cacheable)
+            Ok(ClaudeAuthHash::Cacheable {
+                has_oauth_sample: true,
+            })
         }
         Some(_) => Ok(ClaudeAuthHash::Uncheckable),
     }
@@ -1072,13 +1109,34 @@ mod tests {
     fn claude_auth_handles_token_rotation_unverified_bypass_and_keychain_switches() {
         let dir = tempfile::tempdir().unwrap();
         let config_path = dir.path().join(".claude.json");
+        let hash_with_sample =
+            |keychain: KeychainRead| -> Option<(String, Option<String>, bool)> {
+                let mut hash = Sha256::new();
+                let mut sample = Sha256::new();
+                match hash_claude_auth(
+                    &mut hash,
+                    Some(&mut sample),
+                    dir.path(),
+                    &config_path,
+                    keychain,
+                )
+                .unwrap()
+                {
+                    ClaudeAuthHash::Cacheable { has_oauth_sample } => Some((
+                        format!("{:x}", hash.finalize()),
+                        has_oauth_sample.then(|| format!("{:x}", sample.finalize())),
+                        true,
+                    )),
+                    ClaudeAuthHash::UncacheableSample => Some((
+                        format!("{:x}", hash.finalize()),
+                        Some(format!("{:x}", sample.finalize())),
+                        false,
+                    )),
+                    ClaudeAuthHash::Uncheckable => None,
+                }
+            };
         let hash_for = |keychain: KeychainRead| -> Option<(String, bool)> {
-            let mut hash = Sha256::new();
-            match hash_claude_auth(&mut hash, dir.path(), &config_path, keychain).unwrap() {
-                ClaudeAuthHash::Cacheable => Some((format!("{:x}", hash.finalize()), true)),
-                ClaudeAuthHash::UncacheableSample => Some((format!("{:x}", hash.finalize()), false)),
-                ClaudeAuthHash::Uncheckable => None,
-            }
+            hash_with_sample(keychain).map(|(h, _, cacheable)| (h, cacheable))
         };
 
         let (logged_out, logged_out_cacheable) =
@@ -1117,12 +1175,23 @@ mod tests {
             }
         });
         std::fs::write(&creds_path, verified_opaque.to_string()).unwrap();
-        assert!(!hash_for(KeychainRead::Absent).unwrap().1);
+        let (opaque_unverified_h, opaque_unverified_sample, opaque_unverified_cacheable) =
+            hash_with_sample(KeychainRead::Absent).expect("unverified opaque sample hashes");
+        assert!(!opaque_unverified_cacheable);
+        assert_eq!(
+            opaque_unverified_sample.as_deref(),
+            Some(opaque_unverified_h.as_str())
+        );
         remember_verified_claude_binding(&verified_opaque, "acct-opaque-1", Some("org-1"));
-        let (opaque_h1, opaque_cacheable) =
-            hash_for(KeychainRead::Absent).expect("verified opaque binding hashes");
+        let (opaque_h1, opaque_verified_sample, opaque_cacheable) =
+            hash_with_sample(KeychainRead::Absent).expect("verified opaque binding hashes");
         assert!(opaque_cacheable);
         assert_ne!(opaque_h1, logged_out);
+        assert_ne!(opaque_h1, opaque_unverified_h);
+        assert_eq!(
+            opaque_verified_sample, opaque_unverified_sample,
+            "registering a verified binding for the same opaque credentials must preserve the sample fingerprint"
+        );
 
         use base64::Engine;
         let org_only_jwt = format!(
@@ -1185,10 +1254,16 @@ mod tests {
             }
         });
         std::fs::write(&creds_path, rotated_access_only.to_string()).unwrap();
+        let (rotated_h, rotated_sample, rotated_cacheable) =
+            hash_with_sample(KeychainRead::Absent).expect("rotated verified token hashes");
+        assert!(rotated_cacheable);
         assert_eq!(
-            hash_for(KeychainRead::Absent),
-            Some((opaque_h1.clone(), true)),
+            rotated_h, opaque_h1,
             "access token rotation with verified refresh token must preserve hash"
+        );
+        assert_ne!(
+            rotated_sample, opaque_verified_sample,
+            "token rotation must change the raw credential sample fingerprint"
         );
 
         let zeron_authored_1 = serde_json::json!({

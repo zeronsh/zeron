@@ -1713,15 +1713,13 @@ impl Chats {
             .filter_map(|id| self.catalog_probe_revision(&id).map(|rev| (id, rev)))
             .collect();
         let left = Rc::new(Cell::new(probe_ids.len()));
-        let failed = Rc::new(RefCell::new(Vec::<(String, u64)>::new()));
         if probe_ids.is_empty() {
             self.catalog_state.set(CatalogState::Ready);
             self.publish_catalog();
             return;
         }
         for (id, rev) in probe_ids {
-            let (me, rpc, left, failed) =
-                (self.clone(), rpc.clone(), left.clone(), failed.clone());
+            let (me, rpc, left) = (self.clone(), rpc.clone(), left.clone());
             engine::get().spawn(async move {
                 let fetched = fetch_models_with_retry(
                     || {
@@ -1745,15 +1743,13 @@ impl Chats {
                 }
                 if me.apply_catalog_probe_models(&id, rev, fetched, force) == Some(false) {
                     eprintln!("zeron-zgx: chat: {id}'s models didn't list after retries");
-                    failed.borrow_mut().push((id, rev));
+                    if me.needs_missing_recovery(&id, rev) {
+                        me.schedule_missing_retry(rpc, turn, vec![(id, rev)]);
+                    }
                 }
                 left.set(left.get() - 1);
                 if left.get() == 0 {
                     me.catalog_state.set(CatalogState::Ready);
-                    let retry = std::mem::take(&mut *failed.borrow_mut());
-                    if !retry.is_empty() {
-                        me.schedule_missing_retry(rpc, turn, retry);
-                    }
                 }
                 me.publish_catalog();
             });
@@ -1865,11 +1861,8 @@ impl Chats {
             self.publish_catalog();
             return;
         }
-        let left = Rc::new(Cell::new(probe_ids.len()));
-        let failed = Rc::new(RefCell::new(Vec::<(String, u64)>::new()));
         for (id, rev) in probe_ids {
-            let (me, rpc, left, failed) =
-                (self.clone(), rpc.clone(), left.clone(), failed.clone());
+            let (me, rpc) = (self.clone(), rpc.clone());
             engine::get().spawn(async move {
                 let fetched = fetch_models_with_retry(
                     || {
@@ -1893,13 +1886,8 @@ impl Chats {
                 }
                 if me.apply_catalog_probe_models(&id, rev, fetched, false) == Some(false) {
                     eprintln!("zeron-zgx: chat: {id}'s models didn't list after retries");
-                    failed.borrow_mut().push((id, rev));
-                }
-                left.set(left.get() - 1);
-                if left.get() == 0 {
-                    let retry = std::mem::take(&mut *failed.borrow_mut());
-                    if !retry.is_empty() {
-                        me.schedule_missing_retry(rpc, turn, retry);
+                    if me.needs_missing_recovery(&id, rev) {
+                        me.schedule_missing_retry(rpc, turn, vec![(id, rev)]);
                     }
                 }
                 me.publish_catalog();
