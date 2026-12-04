@@ -3217,7 +3217,7 @@
         "chat_gone": "This chat isn't here any more, or can't be reached from this workspace",
         "outside_remote": "Outside this chat's folder",
         "preview": "→ preview {name}",
-        "elsewhere": "On {device}, not this Mac"
+        "elsewhere": "On {device}, not this computer"
       },
       "localhost_elsewhere": "localhost:{port} is on {device}",
       "another_device": "another device"

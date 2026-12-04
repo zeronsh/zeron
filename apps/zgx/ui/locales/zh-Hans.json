@@ -3217,7 +3217,7 @@
         "chat_gone": "此对话已不存在，或无法从当前工作区访问",
         "outside_remote": "位于此对话的文件夹之外",
         "preview": "→ 预览 {name}",
-        "elsewhere": "在 {device} 上，不在这台 Mac"
+        "elsewhere": "在 {device} 上，不在此电脑"
       },
       "localhost_elsewhere": "localhost:{port} 在 {device} 上",
       "another_device": "另一台设备"

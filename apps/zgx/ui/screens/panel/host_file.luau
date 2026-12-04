@@ -371,7 +371,7 @@ M.Tab = ui.component(function(props: { tab: string, path: string, device: string
 		tone = "warning",
 		title = function(): string
 			local t = trouble:get()
-			return if t then ui.t(t.what, { name = name }):get() else ""
+			return if t then ui.t(t.what, { name = name, platform = ds.Locale.platform() }):get() else ""
 		end,
 		body = function(): string
 			local t = trouble:get()

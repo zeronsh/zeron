@@ -138,10 +138,10 @@ test("a localhost link's tooltip says where it goes for its chat: its preview, o
 	local lines = string.split(tip(app, DEV, "the dev server"), "\n")
 	expect(lines[1]).to_be("localhost:3000")
 	expect(lines[3]).to_be("→ preview web")
-	-- On the box, with none there: it is not this Mac's.
+	-- On the box, with none there: it is not this computer's.
 	app:command("chat_on_box")
 	serving(app, "s2", {})
-	expect(string.split(tip(app, DEV, "the dev server"), "\n")[3]).to_be("On Build box, not this Mac")
+	expect(string.split(tip(app, DEV, "the dev server"), "\n")[3]).to_be("On Build box, not this computer")
 	expect(app:error()).to_be(nil)
 end)
 
