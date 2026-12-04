@@ -21,9 +21,12 @@ case "${1:-}" in
       && [ ! -L "$dir/zeron-engine" ] \
       && [ -x "$dir/zeron-engine" ] \
       && [ -s "$dir/zeron-engine" ] \
-      && exit 0
-    echo "missing packaged desktop file or engine helper" >&2
-    exit 1
+      || { echo "missing packaged desktop file or engine helper" >&2; exit 1; }
+    eng_ver="$("$dir/zeron-engine" --version)" || exit 1
+    case "$eng_ver" in
+      "zeron-engine "*) exit 0 ;;
+      *) echo "unexpected zeron-engine --version output: $eng_ver" >&2; exit 1 ;;
+    esac
     ;;
   *) exit 0 ;;
 esac
@@ -57,6 +60,18 @@ cp -R "$WORK/pkg/$PKG" "$WORK/no-engine-pkg/$PKG"
 rm -f "$WORK/no-engine-pkg/$PKG/zeron-engine"
 echo "$VERSION" >"$WORK/no-engine-site/releases/latest.txt"
 tar -czf "$WORK/no-engine-site/releases/$PKG.tar.gz" -C "$WORK/no-engine-pkg" "$PKG"
+
+# Desktop package whose zeron-engine helper exists & is executable but fails to start (missing shared lib).
+mkdir -p "$WORK/broken-engine-site/releases" "$WORK/broken-engine-pkg"
+cp -R "$WORK/pkg/$PKG" "$WORK/broken-engine-pkg/$PKG"
+cat >"$WORK/broken-engine-pkg/$PKG/zeron-engine" <<'SHIM'
+#!/bin/sh
+echo "zeron-engine: error while loading shared libraries: libmissing.so.1: cannot open shared object file" >&2
+exit 127
+SHIM
+chmod 755 "$WORK/broken-engine-pkg/$PKG/zeron-engine"
+echo "$VERSION" >"$WORK/broken-engine-site/releases/latest.txt"
+tar -czf "$WORK/broken-engine-site/releases/$PKG.tar.gz" -C "$WORK/broken-engine-pkg" "$PKG"
 
 # Pre-PR legacy desktop archive: ships ui/intro.luau, plugins-builtin/, and zeron-engine,
 # WITHOUT package-manifest.json, zgx-package, or verifier flag support.
@@ -253,6 +268,23 @@ for installer in curl tarball; do
   [ -x "$home/.zeron/app/current/zeron-engine" ] \
     || fail "$installer: package missing zeron-engine damaged existing zeron-engine"
   check_clean_app_root "$home" "$installer-after-no-engine"
+
+  # 2b2. Staged desktop package whose sibling zeron-engine fails to start (loader error)
+  #      must be rejected BEFORE modifying the healthy installation and surface the error.
+  if [ "$installer" = "curl" ]; then
+    if run_curl_from "$WORK/broken-engine-site" "$home" >"$WORK/broken-engine.log" 2>&1; then
+      fail "$installer: staged desktop package with unstartable zeron-engine unexpectedly succeeded"
+    fi
+  else
+    if run_tarball_from "$WORK/broken-engine-pkg/$PKG" "$home" >"$WORK/broken-engine.log" 2>&1; then
+      fail "$installer: staged desktop package with unstartable zeron-engine unexpectedly succeeded"
+    fi
+  fi
+  grep -q "libmissing.so.1" "$WORK/broken-engine.log" \
+    || fail "$installer: loader error from zeron-engine was not surfaced"
+  [ "$(readlink "$home/.zeron/app/current")" = "$healthy_target" ] \
+    || fail "$installer: package with unstartable zeron-engine altered current symlink"
+  check_clean_app_root "$home" "$installer-after-broken-engine"
 
   # 2c. Running desktop/engine process in previous generation preserves that generation's
   #     files during a same-version reinstall, then cleans up once the process exits.

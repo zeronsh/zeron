@@ -2218,11 +2218,41 @@ fn strip_unused_from_versions(app_root: &Path) {
     }
 }
 
+#[cfg(unix)]
+fn try_lock_install_root(app_root: &Path) -> Option<std::fs::File> {
+    use std::os::unix::io::AsRawFd as _;
+    let lock_dir = app_root.parent().unwrap_or(app_root);
+    let lock_path = lock_dir.join(".install.lock");
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+        .ok()?;
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if rc == 0 { Some(file) } else { None }
+}
+
+fn parse_managed_dir_version(name: &str) -> Option<Version> {
+    let normalized = match name.strip_prefix("beta-") {
+        Some(version) if Channel::of_version(version) == Channel::Beta => version,
+        _ => name,
+    };
+    parse_version(normalized)
+}
+
 pub fn prune_installed_versions(
     app_root: &Path,
     older_kept: usize,
     abandoned: Option<&str>,
 ) -> Vec<String> {
+    if !app_root.exists() {
+        return Vec::new();
+    }
+    #[cfg(unix)]
+    let Some(_install_lock) = try_lock_install_root(app_root) else {
+        return Vec::new();
+    };
     let Some(current_target) = std::fs::read_link(app_root.join("current")).ok() else {
         return Vec::new();
     };
@@ -2241,7 +2271,7 @@ pub fn prune_installed_versions(
     else {
         return Vec::new();
     };
-    let Some(current_version) = parse_version(&current) else {
+    let Some(current_version) = parse_managed_dir_version(&current) else {
         return Vec::new();
     };
     let current_canonical =
@@ -2256,6 +2286,9 @@ pub fn prune_installed_versions(
     let is_protected = |dir: &Path| {
         let canonical = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
         canonical == current_canonical || running_dir.as_deref() == Some(canonical.as_path())
+    };
+    let is_abandoned = |dir_name: &str| {
+        abandoned.is_some_and(|a| a == dir_name || managed_dir(a) == dir_name)
     };
     let mut older = Vec::new();
     let mut doomed = Vec::new();
@@ -2289,10 +2322,10 @@ pub fn prune_installed_versions(
                     if is_protected(&inner) {
                         continue;
                     }
-                    let Some(version) = parse_version(ver_name) else {
+                    let Some(version) = parse_managed_dir_version(ver_name) else {
                         continue;
                     };
-                    if abandoned == Some(ver_name) || ver_name == current {
+                    if is_abandoned(ver_name) || ver_name == current {
                         doomed.push((ver_name.to_owned(), gen_path));
                     } else if version < current_version {
                         older.push((version, ver_name.to_owned(), gen_path));
@@ -2305,10 +2338,10 @@ pub fn prune_installed_versions(
         if is_protected(&entry_path) {
             continue;
         }
-        let Some(version) = parse_version(&name) else {
+        let Some(version) = parse_managed_dir_version(&name) else {
             continue;
         };
-        if abandoned == Some(name.as_str()) || name == current {
+        if is_abandoned(&name) || name == current {
             doomed.push((name, entry_path));
         } else if version < current_version {
             older.push((version, name, entry_path));
@@ -4549,6 +4582,73 @@ mod tests {
         assert!(!gen_prev_same.parent().unwrap().exists());
         assert!(legacy_mid.exists(), "newest older version must be kept");
         assert!(gen_cur.join("zeron").is_file(), "active generation must stay");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prune_installed_versions_defers_while_install_lock_is_held() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app_root = tmp.path().join("app");
+        let gen_old = app_root.join(".releases/0.2.12.gen-aaaaaa/0.2.12");
+        let gen_new = app_root.join(".releases/0.2.12.gen-bbbbbb/0.2.12");
+        for dir in [&gen_old, &gen_new] {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join("zeron"), "").unwrap();
+        }
+        std::os::unix::fs::symlink(&gen_old, app_root.join("current")).unwrap();
+
+        let held = try_lock_install_root(&app_root).expect("acquire install lock");
+        assert!(
+            prune_installed_versions(&app_root, 0, None).is_empty(),
+            "pruner must defer while an installer holds .install.lock"
+        );
+        assert!(
+            gen_new.join("zeron").is_file(),
+            "in-progress installer generation must remain untouched under lock"
+        );
+        drop(held);
+
+        let removed = prune_installed_versions(&app_root, 0, None);
+        assert_eq!(removed, ["0.2.12"]);
+        assert!(!gen_new.parent().unwrap().exists());
+        assert!(gen_old.join("zeron").is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prune_installed_versions_applies_retention_to_beta_generations_and_stable_switch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app_root = tmp.path().join("app");
+        let beta1 = app_root.join(".releases/beta-0.3.24-beta.1.gen-aaaaaa/beta-0.3.24-beta.1");
+        let beta2 = app_root.join(".releases/beta-0.3.24-beta.2.gen-bbbbbb/beta-0.3.24-beta.2");
+        let beta3 = app_root.join(".releases/beta-0.3.24-beta.3.gen-cccccc/beta-0.3.24-beta.3");
+        let beta3_dup = app_root.join(".releases/beta-0.3.24-beta.3.gen-dddddd/beta-0.3.24-beta.3");
+        for dir in [&beta1, &beta2, &beta3, &beta3_dup] {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join("zeron"), "").unwrap();
+        }
+        std::os::unix::fs::symlink(&beta3, app_root.join("current")).unwrap();
+
+        let removed_beta = prune_installed_versions(&app_root, 1, None);
+        assert!(removed_beta.contains(&"beta-0.3.24-beta.1".to_owned()), "{removed_beta:?}");
+        assert!(removed_beta.contains(&"beta-0.3.24-beta.3".to_owned()), "{removed_beta:?}");
+        assert!(!beta1.parent().unwrap().exists());
+        assert!(!beta3_dup.parent().unwrap().exists());
+        assert!(beta2.join("zeron").is_file(), "newest older beta must be kept");
+        assert!(beta3.join("zeron").is_file(), "active beta generation must stay");
+
+        // Switching current to a stable release reclaims older beta generations too.
+        let stable = app_root.join(".releases/0.3.25.gen-eeeeee/0.3.25");
+        std::fs::create_dir_all(&stable).unwrap();
+        std::fs::write(stable.join("zeron"), "").unwrap();
+        std::fs::remove_file(app_root.join("current")).unwrap();
+        std::os::unix::fs::symlink(&stable, app_root.join("current")).unwrap();
+
+        let removed_after_stable = prune_installed_versions(&app_root, 1, None);
+        assert_eq!(removed_after_stable, ["beta-0.3.24-beta.2"]);
+        assert!(!beta2.parent().unwrap().exists());
+        assert!(beta3.join("zeron").is_file(), "most recent prior beta kept as older_kept=1");
+        assert!(stable.join("zeron").is_file(), "active stable generation must stay");
     }
 
     #[cfg(target_os = "linux")]

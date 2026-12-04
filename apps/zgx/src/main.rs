@@ -1301,17 +1301,78 @@ fn linux_engine_helper_valid(resource_root: &std::path::Path) -> bool {
     true
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn linux_engine_helper_starts(resource_root: &std::path::Path) -> Result<(), String> {
+    if !linux_engine_helper_valid(resource_root) {
+        return Err(format!(
+            "Zeron {} couldn't find an executable zeron-engine helper next to this executable. Reinstall Zeron and try again.",
+            about::APP_VERSION
+        ));
+    }
+    let engine = resource_root.join("zeron-engine");
+    let mut child = std::process::Command::new(&engine)
+        .arg("--version")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|err| format!("failed to launch {}: {err}", engine.display()))?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let mut stdout = String::new();
+                let mut stderr = String::new();
+                if let Some(mut out) = child.stdout.take() {
+                    let _ = std::io::Read::read_to_string(&mut out, &mut stdout);
+                }
+                if let Some(mut err) = child.stderr.take() {
+                    let _ = std::io::Read::read_to_string(&mut err, &mut stderr);
+                }
+                let stdout = stdout.trim();
+                let stderr = stderr.trim();
+                if status.success() && stdout.starts_with("zeron-engine ") {
+                    return Ok(());
+                }
+                return Err(if stderr.is_empty() {
+                    format!(
+                        "{} --version failed ({status}; stdout={stdout:?})",
+                        engine.display()
+                    )
+                } else {
+                    format!("{} --version failed ({status}): {stderr}", engine.display())
+                });
+            }
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("{} --version timed out", engine.display()));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!(
+                    "waiting for {} --version failed: {err}",
+                    engine.display()
+                ));
+            }
+        }
+    }
+}
+
 fn verify_packaged_resources() -> Result<(), Box<dyn std::error::Error>> {
     let Some(ui) = bundled_ui() else {
         return Err(missing_bundled_ui_message().into());
     };
     #[cfg(target_os = "linux")]
-    if !ui.parent().is_some_and(linux_engine_helper_valid) {
-        return Err(format!(
-            "Zeron {} couldn't find an executable zeron-engine helper next to this executable. Reinstall Zeron and try again.",
-            about::APP_VERSION
-        )
-        .into());
+    {
+        let Some(root) = ui.parent() else {
+            return Err(missing_bundled_ui_message().into());
+        };
+        linux_engine_helper_starts(root)?;
     }
     #[cfg(not(target_os = "linux"))]
     let _ = ui;
@@ -1765,13 +1826,37 @@ mod bundled_ui_tests {
         assert!(linux_engine_helper_valid(&helper_root));
         #[cfg(unix)]
         {
-            let target = root.join("external-engine");
-            std::fs::write(&target, b"#!/bin/sh\nexit 0\n").unwrap();
             use std::os::unix::fs::PermissionsExt as _;
+            std::fs::write(&engine_path, b"#!/bin/sh\necho 'zeron-engine 0.3.24'\n").unwrap();
+            std::fs::set_permissions(&engine_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(linux_engine_helper_starts(&helper_root).is_ok());
+
+            std::fs::write(
+                &engine_path,
+                b"#!/bin/sh\necho 'libmissing.so.1: cannot open shared object file' >&2\nexit 127\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(&engine_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let err = linux_engine_helper_starts(&helper_root).unwrap_err();
+            assert!(
+                err.contains("libmissing.so.1"),
+                "expected loader error in message, got {err:?}"
+            );
+
+            std::fs::write(&engine_path, b"#!/bin/sh\necho 'not-an-engine'\n").unwrap();
+            std::fs::set_permissions(&engine_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(
+                linux_engine_helper_starts(&helper_root).is_err(),
+                "helper printing unexpected --version output must be rejected"
+            );
+
+            let target = root.join("external-engine");
+            std::fs::write(&target, b"#!/bin/sh\necho 'zeron-engine 0.3.24'\n").unwrap();
             std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
             std::fs::remove_file(&engine_path).unwrap();
             std::os::unix::fs::symlink(&target, &engine_path).unwrap();
             assert!(!linux_engine_helper_valid(&helper_root), "symlinked zeron-engine must be rejected");
+            assert!(linux_engine_helper_starts(&helper_root).is_err());
         }
 
         let _ = std::fs::remove_dir_all(&root);

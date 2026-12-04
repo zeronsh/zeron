@@ -280,6 +280,16 @@ impl Plugins {
             if this.inner.shut_down.load(Ordering::SeqCst) {
                 return Err(failed("Zeron is shutting down"));
             }
+            if this.entry(&id_for_task).is_some_and(|e| e.item.builtin) {
+                return Err(failed(super::manifest::RESERVED_ID_ERROR));
+            }
+            if super::lock(&this.inner.state).own.contains(&id_for_task)
+                || this.entry(&id_for_task).is_some_and(|e| e.item.own)
+            {
+                return Err(failed(format!(
+                    "You're making a plugin called {id_for_task} on this device. Remove or rename it first to install this one."
+                )));
+            }
             this.ensure_plugins_root_for_write(true)?;
             let pinned_root = super::snapshot::PinnedRoot::open_existing(&this.inner.plugins_dir)
                 .map_err(|_| failed(super::PLUGINS_ROOT_UNAVAILABLE_ERROR))?;

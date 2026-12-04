@@ -5783,43 +5783,59 @@ impl Plugins {
                         "\"{unknown}\" isn't a permission Zeron knows"
                     )));
                 }
+                if self.inner.shut_down.load(Ordering::SeqCst) {
+                    return Err(failed("Zeron is shutting down"));
+                }
+                let scan_guard = Arc::clone(&self.inner.scan_lock).lock_owned().await;
+                if self.inner.shut_down.load(Ordering::SeqCst) {
+                    return Err(failed("Zeron is shutting down"));
+                }
                 let this = self.clone();
                 let id = p.id.clone();
-                tokio::task::spawn_blocking(move || -> Result<(), String> {
-                    this.ensure_plugins_root_for_write(true)
-                        .map_err(|e| match e {
-                            RpcError::Failed(msg) => msg,
-                            other => other.to_string(),
-                        })?;
-                    let key = signing::load_or_create_key(&this.inner.data_dir)?;
-                    let (guide, _) = guides::ensure(&this.inner.data_dir);
-                    let readme = guides::plugin_readme(p.name.trim(), &guide);
-                    // Stages every scaffold file (including README.md and
-                    // signed zeron-plugin.json) inside a private
-                    // `.new-<id>-<uuid>` folder strictly relative to a verified
-                    // nofollow `plugins_dir` handle, then atomically commits
-                    // `.state.json` (with rollback journal) and publishes `<id>`
-                    // with strict no-replace semantics.
-                    let (signed_bytes, staged) = scaffold::stage_signed_in_root(
-                        &this.inner.plugins_dir,
-                        &id,
-                        p.name.trim(),
-                        p.description.as_deref().unwrap_or(""),
-                        &p.permissions,
-                        &readme,
-                        &key,
-                    )?;
-                    this.commit_staged_new_plugin(staged, &id, signed_bytes, &key.public())
-                        .map_err(|err| match err {
-                            RpcError::Failed(msg) => msg,
-                            other => other.to_string(),
-                        })?;
+                let name = p.name.trim().to_owned();
+                let description = p.description.clone();
+                let permissions = p.permissions.clone();
+                tokio::spawn(async move {
+                    let scan_guard = scan_guard;
+                    if this.inner.shut_down.load(Ordering::SeqCst) {
+                        return Err(failed("Zeron is shutting down"));
+                    }
+                    let this_block = this.clone();
+                    tokio::task::spawn_blocking(move || -> Result<(), String> {
+                        this_block
+                            .ensure_plugins_root_for_write(true)
+                            .map_err(|e| match e {
+                                RpcError::Failed(msg) => msg,
+                                other => other.to_string(),
+                            })?;
+                        let key = signing::load_or_create_key(&this_block.inner.data_dir)?;
+                        let (guide, _) = guides::ensure(&this_block.inner.data_dir);
+                        let readme = guides::plugin_readme(&name, &guide);
+                        let (signed_bytes, staged) = scaffold::stage_signed_in_root(
+                            &this_block.inner.plugins_dir,
+                            &id,
+                            &name,
+                            description.as_deref().unwrap_or(""),
+                            &permissions,
+                            &readme,
+                            &key,
+                        )?;
+                        this_block
+                            .commit_staged_new_plugin(staged, &id, signed_bytes, &key.public())
+                            .map_err(|err| match err {
+                                RpcError::Failed(msg) => msg,
+                                other => other.to_string(),
+                            })?;
+                        Ok(())
+                    })
+                    .await
+                    .map_err(|_| failed("Couldn't make it"))?
+                    .map_err(failed)?;
+                    this.rescan_with_guard(scan_guard).await;
                     Ok(())
                 })
                 .await
-                .map_err(|_| failed("Couldn't make it"))?
-                .map_err(failed)?;
-                self.rescan().await;
+                .map_err(|_| failed("Couldn't make it"))??;
                 let entry = self
                     .entry(&p.id)
                     .ok_or_else(|| failed(format!("There's no plugin {}", p.id)))?;
@@ -5863,43 +5879,77 @@ impl Plugins {
                     return Err(failed(manifest::RESERVED_ID_ERROR));
                 }
                 let id = Some(id);
+                if self.inner.shut_down.load(Ordering::SeqCst) {
+                    return Err(failed("Zeron is shutting down"));
+                }
+                let scan_guard = Arc::clone(&self.inner.scan_lock).lock_owned().await;
+                if self.inner.shut_down.load(Ordering::SeqCst) {
+                    return Err(failed("Zeron is shutting down"));
+                }
                 let this = self.clone();
-                let id_for_sign = id.clone();
-                let dir_for_sign = dir.clone();
-                let files = tokio::task::spawn_blocking(move || -> Result<usize, String> {
-                    let key = signing::load_or_create_key(&this.inner.data_dir)?;
-                    if let Some(id) = &id_for_sign {
-                        let own = lock(&this.inner.state).own.contains(id);
-                        if !own {
-                            if let SigCheck::Valid(theirs) = scan::inspect(&dir_for_sign, true).sig
-                                && theirs != key.public()
-                            {
-                                return Err("It's signed by someone else, so it can't be made yours. Copy it under a new id to make your own version.".into());
-                            }
+                let id_for_task = id.clone();
+                let dir_for_task = dir.clone();
+                let files = tokio::spawn(async move {
+                    let scan_guard = scan_guard;
+                    if this.inner.shut_down.load(Ordering::SeqCst) {
+                        return Err(failed("Zeron is shutting down"));
+                    }
+                    this.ensure_state_readable()?;
+                    if let Some(id) = &id_for_task
+                        && this.entry(id).is_some_and(|e| e.item.builtin)
+                    {
+                        return Err(failed(manifest::RESERVED_ID_ERROR));
+                    }
+                    let this_block = this.clone();
+                    let id_for_sign = id_for_task.clone();
+                    let dir_for_sign = dir_for_task.clone();
+                    let files = tokio::task::spawn_blocking(move || -> Result<usize, String> {
+                        if !std::fs::symlink_metadata(&dir_for_sign).is_ok_and(|m| m.is_dir()) {
+                            return Err("That folder can't be found".into());
                         }
-                        this.update_state(|state| {
+                        let key = signing::load_or_create_key(&this_block.inner.data_dir)?;
+                        if let Some(id) = &id_for_sign {
+                            let own = lock(&this_block.inner.state).own.contains(id);
                             if !own {
-                                state.decisions.remove(id);
+                                if let SigCheck::Valid(theirs) =
+                                    scan::inspect(&dir_for_sign, true).sig
+                                    && theirs != key.public()
+                                {
+                                    return Err("It's signed by someone else, so it can't be made yours. Copy it under a new id to make your own version.".into());
+                                }
                             }
-                            state.own.insert(id.clone());
-                        })
-                        .map_err(|e| e.to_string())?;
+                            this_block
+                                .update_state(|state| {
+                                    if !own {
+                                        state.decisions.remove(id);
+                                    }
+                                    state.own.insert(id.clone());
+                                })
+                                .map_err(|e| e.to_string())?;
+                        }
+                        let written = sign_folder(&dir_for_sign, &key)?;
+                        if let (Some(id), Some(bytes)) = (&id_for_sign, written) {
+                            lock(&this_block.inner.written).insert(id.clone(), bytes);
+                        }
+                        Ok(files::hash_files(&dir_for_sign)
+                            .map(|f| f.len())
+                            .unwrap_or(0))
+                    })
+                    .await
+                    .map_err(|_| failed("Couldn't sign it"))?
+                    .map_err(failed)?;
+                    if id_for_task.is_some() {
+                        this.rescan_with_guard(scan_guard).await;
+                    } else {
+                        drop(scan_guard);
                     }
-                    let written = sign_folder(&dir_for_sign, &key)?;
-                    if let (Some(id), Some(bytes)) = (&id_for_sign, written) {
-                        lock(&this.inner.written).insert(id.clone(), bytes);
-                    }
-                    Ok(files::hash_files(&dir_for_sign)
-                        .map(|f| f.len())
-                        .unwrap_or(0))
+                    Ok(files)
                 })
                 .await
-                .map_err(|_| failed("Couldn't sign it"))?
-                .map_err(failed)?;
+                .map_err(|_| failed("Couldn't sign it"))??;
                 self.spawn_register();
                 match id {
                     Some(id) => {
-                        self.rescan().await;
                         let mut reply = serde_json::to_value(
                             self.entry(&id)
                                 .ok_or_else(|| failed(format!("There's no plugin {id}")))?

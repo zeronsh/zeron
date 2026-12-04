@@ -9839,3 +9839,127 @@ async fn plugins_reinstall_verifies_moved_aside_dir_and_preserves_in_place_edits
         "return 'ada-v1'"
     );
 }
+
+#[tokio::test]
+async fn plugins_install_rechecks_ownership_when_plugin_is_signed_during_lookup() {
+    struct PausingDirectory {
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+        pause_once: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl super::keys::KeyDirectory for PausingDirectory {
+        async fn lookup(&self, _key: &str) -> Result<super::keys::Lookup, String> {
+            if self
+                .pause_once
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                self.entered.notify_one();
+                self.release.notified().await;
+            }
+            Ok(super::keys::Lookup::Found {
+                username: Some("me".into()),
+                mine: true,
+                revoked: false,
+                verified: None,
+            })
+        }
+
+        async fn register(
+            &self,
+            _key: &str,
+            _device_id: &str,
+            _proof: &str,
+            _step_up: Option<&str>,
+        ) -> Result<(), super::keys::RegisterError> {
+            Ok(())
+        }
+
+        async fn revoke(&self, _key: &str) -> Result<(), String> {
+            Ok(())
+        }
+
+        async fn keys_since(&self, _since: i64) -> Result<(Vec<super::keys::KeyRow>, i64), String> {
+            Ok((Vec::new(), 0))
+        }
+    }
+
+    let f = fixture();
+    let scratch_dir = tempfile::tempdir().unwrap();
+    let other_key = signing::load_or_create_key(scratch_dir.path()).unwrap();
+    write_plugin(
+        f.plugins.plugins_dir(),
+        "own-race",
+        serde_json::json!({ "name": "Own Race", "version": "1.0.0", "permissions": ["ui.add"] }),
+        None,
+    );
+    std::fs::write(
+        f.plugins.plugins_dir().join("own-race").join("init.luau"),
+        "return 'v1-editable'",
+    )
+    .unwrap();
+    f.plugins.rescan().await;
+    assert_eq!(item(&f.plugins, "own-race").await["own"], false);
+
+    let v2_pkg = package_file(
+        &f,
+        "own-race-v2.zeron-plugin",
+        &signed_package(&other_key, "own-race", "1.1.0", &["ui.add"], "return 'v2-overwrite'"),
+    );
+
+    // Install pausing directory so the incoming v2 install pauses in `resolve_now`
+    // AFTER passing the initial `!entry.item.own` check and BEFORE acquiring `scan_lock`.
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    f.plugins.set_account(|| Some("acct-own-race".to_owned()));
+    f.plugins.set_directory(Arc::new(PausingDirectory {
+        entered: Arc::clone(&entered),
+        release: Arc::clone(&release),
+        pause_once: std::sync::atomic::AtomicBool::new(true),
+    }));
+
+    let plugins_for_install = f.plugins.clone();
+    let v2_path = v2_pkg.clone();
+    let install_task = tokio::spawn(async move {
+        call(
+            &plugins_for_install,
+            methods::INSTALL_PLUGIN,
+            serde_json::json!({ "path": v2_path }),
+        )
+        .await
+    });
+
+    // Wait until `install_package_keeping` is paused inside `resolve_now`.
+    entered.notified().await;
+
+    // Mark the installed plugin editable via SIGN_PLUGIN while install awaits lookup.
+    let signed = call(
+        &f.plugins,
+        methods::SIGN_PLUGIN,
+        serde_json::json!({ "id": "own-race" }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(signed["own"], true);
+
+    // Release the paused lookup: install MUST recheck ownership under `scan_lock`
+    // and refuse to overwrite the now-owned plugin.
+    release.notify_one();
+    let err = install_task.await.unwrap().unwrap_err();
+    assert!(
+        err.contains("You're making a plugin called own-race on this device"),
+        "expected ownership refusal after concurrent SIGN_PLUGIN, got: {err}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(f.plugins.plugins_dir().join("own-race").join("init.luau")).unwrap(),
+        "return 'v1-editable'",
+        "locally editable plugin must not be overwritten by concurrent install"
+    );
+    assert!(
+        status::State::load(f.plugins.plugins_dir())
+            .own
+            .contains("own-race"),
+        "ownership must remain recorded"
+    );
+}
