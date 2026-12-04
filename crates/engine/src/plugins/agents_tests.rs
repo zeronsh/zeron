@@ -1143,3 +1143,56 @@ async fn with_nobody_listening_the_pre_run_hook_reads_nothing_and_waits_for_no_o
     f.answer("p", Ok(json!({ "account": "a2" })), Duration::ZERO);
     assert_eq!(f.agents.preparing(HarnessId::ClaudeCode, "c1").await.as_deref(), Some("a2"));
 }
+
+#[tokio::test]
+async fn call_scoped_intersects_snapshot_grants_and_rejects_revoked_auth() {
+    let f = Fixture::new();
+    f.grant("p", &[ACCOUNTS_READ, USAGE_READ]);
+    let auth = std::sync::atomic::AtomicBool::new(true);
+    let snapshot = vec![ACCOUNTS_READ.to_owned()];
+    let err = f
+        .agents
+        .call_scoped("p", Some(&snapshot), Some(&auth), json!({ "op": "usage" }))
+        .await
+        .unwrap_err();
+    assert_eq!(err.reason, reason::NOT_ALLOWED, "{err:?}");
+    let ok = f
+        .agents
+        .call_scoped("p", Some(&snapshot), Some(&auth), json!({ "op": "accounts" }))
+        .await;
+    assert!(ok.is_ok(), "{ok:?}");
+
+    auth.store(false, Ordering::SeqCst);
+    let revoked = f
+        .agents
+        .call_scoped("p", Some(&snapshot), Some(&auth), json!({ "op": "accounts" }))
+        .await
+        .unwrap_err();
+    assert_eq!(revoked.reason, reason::NOT_ALLOWED, "{revoked:?}");
+}
+
+#[tokio::test]
+async fn listen_for_ignores_stale_generation_updates() {
+    let f = Fixture::new();
+    f.grant("p", &[USAGE_READ]);
+    f.agents.listen_for("p", Target::Service, 2, &[]);
+    f.agents.listen_for(
+        "p",
+        Target::Service,
+        1,
+        &[("@1".into(), "usage.changed".into(), json!({}))],
+    );
+    assert!(
+        f.agents.state().listeners.get(&("p".into(), Target::Service)).is_none(),
+        "stale generation must not re-install cleared listeners"
+    );
+    f.agents.listen_for(
+        "p",
+        Target::Service,
+        2,
+        &[("@2".into(), "usage.changed".into(), json!({}))],
+    );
+    let list = f.agents.state().listeners.get(&("p".into(), Target::Service)).cloned().unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!((list[0].key.as_str(), list[0].generation), ("@2", 2));
+}

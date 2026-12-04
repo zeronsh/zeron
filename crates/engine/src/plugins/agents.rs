@@ -185,8 +185,28 @@ pub trait Sink: Send + Sync + 'static {
     fn grants(&self, plugin: &str) -> Option<Grant>;
     fn to_window(&self, plugin: &str, listener: &str, event: &str, data: Json);
     fn to_service(&self, plugin: &str, listener: &str, event: &str, data: Json) -> BoxFuture<'static, Result<(), String>>;
+    fn to_service_gen(
+        &self,
+        plugin: &str,
+        _generation: u64,
+        listener: &str,
+        event: &str,
+        data: Json,
+    ) -> BoxFuture<'static, Result<(), String>> {
+        self.to_service(plugin, listener, event, data)
+    }
     fn ask_service(&self, _plugin: &str, _listener: &str, _event: &str, _data: Json) -> BoxFuture<'static, Result<Json, String>> {
         Box::pin(async { Err("its service isn't running here".into()) })
+    }
+    fn ask_service_gen(
+        &self,
+        plugin: &str,
+        _generation: u64,
+        listener: &str,
+        event: &str,
+        data: Json,
+    ) -> BoxFuture<'static, Result<Json, String>> {
+        self.ask_service(plugin, listener, event, data)
     }
 }
 
@@ -201,6 +221,7 @@ struct Listener {
     key: String,
     event: String,
     opts: Json,
+    generation: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -227,6 +248,7 @@ type ChatModel = (Option<String>, Option<ReasoningLevel>, Map<String, Json>);
 #[derive(Default)]
 struct State {
     listeners: BTreeMap<(String, Target), Vec<Listener>>,
+    listener_gen: HashMap<(String, Target), u64>,
     below: HashMap<(String, Target, String, String, String, String), bool>,
     accounts: Option<AgentAccountsSnapshot>,
     sessions: Option<HashMap<String, SessionStatus>>,
@@ -484,10 +506,29 @@ impl Agents {
     }
 
     pub async fn call(&self, plugin: &str, args: Json) -> Result<Json, Refused> {
-        let grant = self
+        self.call_scoped(plugin, None, None, args).await
+    }
+
+    pub async fn call_scoped(
+        &self,
+        plugin: &str,
+        snapshot_allowed: Option<&[String]>,
+        auth: Option<&std::sync::atomic::AtomicBool>,
+        args: Json,
+    ) -> Result<Json, Refused> {
+        if auth.is_some_and(|a| !a.load(std::sync::atomic::Ordering::Acquire)) {
+            return Err(Refused::new(
+                reason::NOT_ALLOWED,
+                format!("{plugin}'s permissions changed while stopping"),
+            ));
+        }
+        let mut grant = self
             .sink()
             .and_then(|s| s.grants(plugin))
             .ok_or_else(|| Refused::new(reason::NOT_ALLOWED, format!("{plugin} isn't on here")))?;
+        if let Some(allowed) = snapshot_allowed {
+            grant.allowed.retain(|p| allowed.iter().any(|a| a == p));
+        }
         let op = args.get("op").and_then(Json::as_str).unwrap_or_default().to_owned();
         let need = |permission: &str, what: &str| {
             if grant.allows(permission) {
@@ -777,7 +818,7 @@ impl Agents {
     pub async fn preparing(&self, harness: HarnessId, chat: &str) -> Option<String> {
         let (host, sink) = (self.host().ok()?, self.sink()?);
         let _one_at_a_time = self.inner.preparing.lock().await;
-        let listeners: Vec<(String, String)> = {
+        let listeners: Vec<(String, String, u64)> = {
             let st = self.state();
             if st.declined.contains(&(chat.to_owned(), harness)) {
                 return None;
@@ -788,7 +829,7 @@ impl Agents {
                 .flat_map(|((plugin, _), list)| {
                     list.iter()
                         .filter(|l| l.event == "run.preparing" && matches(&l.opts, &json!({ "provider": harness.as_str() })))
-                        .map(move |l| (plugin.clone(), l.key.clone()))
+                        .map(move |l| (plugin.clone(), l.key.clone(), l.generation))
                 })
                 .collect()
         };
@@ -800,7 +841,7 @@ impl Agents {
             return None;
         }
         let mut chosen = None;
-        for (plugin, key) in listeners {
+        for (plugin, key, generation) in listeners {
             let Some(grant) = sink.grants(&plugin).filter(|g| g.allows(ACCOUNTS_PIN)) else { continue };
             let by = By { plugin: plugin.clone(), name: grant.name.clone() };
             let mut data = json!({ "provider": harness.as_str() });
@@ -809,7 +850,7 @@ impl Agents {
             }
             let asked = tokio::time::timeout(
                 self.inner.pacing.prepare_wait,
-                sink.ask_service(&plugin, &key, "run.preparing", data),
+                sink.ask_service_gen(&plugin, generation, &key, "run.preparing", data),
             )
             .await;
             let answer = match asked {
@@ -1147,8 +1188,18 @@ impl Agents {
     }
 
     pub fn listen(&self, plugin: &str, target: Target, listeners: &[(String, String, Json)]) {
+        self.listen_for(plugin, target, 0, listeners);
+    }
+
+    pub fn listen_for(&self, plugin: &str, target: Target, generation: u64, listeners: &[(String, String, Json)]) {
         let mut st = self.state();
         let key = (plugin.to_owned(), target);
+        if generation > 0 {
+            if st.listener_gen.get(&key).is_some_and(|&cur| generation < cur) {
+                return;
+            }
+            st.listener_gen.insert(key.clone(), generation);
+        }
         let listeners: Vec<Listener> = listeners
             .iter()
             .filter(|(_, event, _)| EVENTS.contains(&event.as_str()))
@@ -1156,6 +1207,7 @@ impl Agents {
                 key: key.clone(),
                 event: event.clone(),
                 opts: if opts.is_object() { opts.clone() } else { json!({}) },
+                generation,
             })
             .collect();
         if listeners.is_empty() {
@@ -1195,7 +1247,7 @@ impl Agents {
                 let own = raw.data.get("by").and_then(|b| b.get("plugin")).and_then(Json::as_str) == Some(plugin.as_str());
                 let mut told = false;
                 for listener in list.iter().filter(|l| l.event == raw.event && matches(&l.opts, &data)) {
-                    self.deliver(&sink, &plugin, target, &listener.key, raw.event, data.clone());
+                    self.deliver(&sink, &plugin, target, listener.generation, &listener.key, raw.event, data.clone());
                     told = true;
                 }
                 if told {
@@ -1210,12 +1262,13 @@ impl Agents {
         }
     }
 
-    fn deliver(&self, sink: &Arc<dyn Sink>, plugin: &str, target: Target, key: &str, event: &str, data: Json) {
+    #[allow(clippy::too_many_arguments)]
+    fn deliver(&self, sink: &Arc<dyn Sink>, plugin: &str, target: Target, generation: u64, key: &str, event: &str, data: Json) {
         match target {
             Target::Window => sink.to_window(plugin, key, event, data),
             Target::Service => {
                 let Ok(runtime) = tokio::runtime::Handle::try_current() else { return };
-                let told = sink.to_service(plugin, key, event, data);
+                let told = sink.to_service_gen(plugin, generation, key, event, data);
                 let (this, plugin, key, event) = (self.clone(), plugin.to_owned(), key.to_owned(), event.to_owned());
                 runtime.spawn(async move {
                     let outcome = told.await;
@@ -1381,14 +1434,14 @@ impl Agents {
                             {
                                 data["email"] = json!(email);
                             }
-                            tell.push((plugin.clone(), target, listener.key.clone(), data));
+                            tell.push((plugin.clone(), target, listener.generation, listener.key.clone(), data));
                         }
                     }
                 }
             }
         }
-        for (plugin, target, key, data) in tell {
-            self.deliver(&sink, &plugin, target, &key, "usage.threshold", data);
+        for (plugin, target, generation, key, data) in tell {
+            self.deliver(&sink, &plugin, target, generation, &key, "usage.threshold", data);
         }
     }
 

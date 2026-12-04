@@ -3,7 +3,7 @@ pub mod vm;
 
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
@@ -11,7 +11,7 @@ use serde_json::{Value as Json, json};
 use zeron_plugin_guard::net;
 
 pub use vm::{Described, Failure, Kind, Limits};
-use vm::{Done, MemoryPool, Ops, Spec, Vm};
+use vm::{Done, MemoryPool, Ops, Spec, StartGate, Vm};
 
 pub mod reason {
     pub const NOT_INSTALLED: &str = "not_installed";
@@ -96,10 +96,10 @@ pub trait Hooks: Send + Sync + 'static {
     fn verify(&self, _plan: &Plan) -> Result<(), String> {
         Ok(())
     }
-    fn agents(&self, _plugin: &str, _args: Json, done: Done) {
+    fn agents(&self, _plan: &Plan, _auth: Arc<AtomicBool>, _args: Json, done: Done) {
         done(Err("Usage, accounts and models aren't available here".into()));
     }
-    fn listeners(&self, _plugin: &str, _listeners: &[(String, String, Json)]) {}
+    fn listeners(&self, _plugin: &str, _generation: u64, _listeners: &[(String, String, Json)]) {}
 }
 
 #[cfg(target_pointer_width = "64")]
@@ -149,6 +149,7 @@ struct Shared {
     hooks: OnceLock<Arc<dyn Hooks>>,
     slots: Mutex<HashMap<String, Arc<Slot>>>,
     memory: Arc<MemoryPool>,
+    next_epoch: AtomicU64,
     synced: AtomicBool,
     closed: AtomicBool,
 }
@@ -165,10 +166,12 @@ struct Slot {
 }
 
 impl Slot {
-    fn new(plugin: &str) -> Self {
+    fn new(plugin: &str, epoch: u64) -> Self {
+        let mut state = SlotState::default();
+        state.epoch = epoch;
         Self {
             plugin: plugin.to_owned(),
-            state: Mutex::new(SlotState::default()),
+            state: Mutex::new(state),
             start: tokio::sync::Mutex::new(()),
             log: Mutex::new(VecDeque::new()),
             wake: Arc::new(tokio::sync::Notify::new()),
@@ -185,24 +188,19 @@ impl Drop for Slot {
     }
 }
 
-struct Draining {
-    plan: Plan,
-    vm: Vm,
-    auth: Arc<AtomicBool>,
-    compatible: bool,
-}
-
 #[derive(Default)]
 struct SlotState {
     epoch: u64,
     plan: Option<Plan>,
     running: Option<Running>,
+    previous: Option<Running>,
     starting: Option<(u64, Vm, Arc<AtomicBool>)>,
-    draining: Vec<Draining>,
     described: Option<(String, Described)>,
     failed: Option<(String, String)>,
-    deferred_load: Option<(u64, Plan, u64)>,
+    deferred_load: Option<(u64, Plan, u64, bool)>,
     timers: Vec<Timer>,
+    timers_epoch: Option<u64>,
+    listeners_epoch: Option<u64>,
     retired: bool,
     supervisor: Option<tokio::task::JoinHandle<()>>,
     starts: u32,
@@ -291,10 +289,15 @@ impl Services {
                 hooks: OnceLock::new(),
                 slots: Mutex::new(HashMap::new()),
                 memory: MemoryPool::new(),
+                next_epoch: AtomicU64::new(1),
                 synced: AtomicBool::new(false),
                 closed: AtomicBool::new(false),
             }),
         }
+    }
+
+    fn next_epoch(&self) -> u64 {
+        self.inner.next_epoch.fetch_add(1, Ordering::SeqCst)
     }
 
     pub fn set_hooks(&self, hooks: Arc<dyn Hooks>) {
@@ -317,7 +320,7 @@ impl Services {
         Some(
             slots
                 .entry(plugin.to_owned())
-                .or_insert_with(|| Arc::new(Slot::new(plugin)))
+                .or_insert_with(|| Arc::new(Slot::new(plugin, self.next_epoch())))
                 .clone(),
         )
     }
@@ -336,7 +339,7 @@ impl Services {
                 format!("{} was turned off here", plan.name),
             ));
         }
-        let slot = Arc::new(Slot::new(&plan.plugin));
+        let slot = Arc::new(Slot::new(&plan.plugin, self.next_epoch()));
         {
             let mut st = lock(&slot.state);
             st.plan = Some(plan.clone());
@@ -389,109 +392,138 @@ impl Services {
             gone
         };
         for slot in gone {
-            retire(&slot, "it's off, removed or no longer allowed here");
+            let epoch = self.next_epoch();
+            retire(&slot, epoch, "it's off, removed or no longer allowed here");
+            if let Some(hooks) = self.hooks() {
+                hooks.listeners(&slot.plugin, epoch, &[]);
+            }
         }
         for plan in plans {
             let Some(slot) = self.try_slot(&plan.plugin) else {
                 return;
             };
-            let (load, stop_vms) = {
+            let (load, clear_listeners, force_stop_vms, drain_vms) = {
                 let mut st = lock(&slot.state);
                 if st.retired {
                     continue;
                 }
+                if st.previous.as_ref().is_some_and(|p| p.vm.status().ended()) {
+                    st.previous = None;
+                }
                 if st.plan.as_ref() == Some(&plan) {
                     let needs_discover = st.running.is_none()
+                        && st.previous.is_none()
                         && st.starting.is_none()
                         && st.deferred_load.is_none()
                         && st.described.is_none()
                         && st.failed.is_none();
-                    (needs_discover.then_some(st.epoch), Vec::new())
+                    (needs_discover.then_some((st.epoch, false)), None, Vec::new(), Vec::new())
                 } else {
-                    st.epoch += 1;
-                    let epoch = st.epoch;
+                    let epoch = self.next_epoch();
+                    st.epoch = epoch;
+                    st.listeners_epoch = None;
                     if st.failed.as_ref().is_some_and(|(hash, _)| *hash != plan.hash) {
                         st.failed = None;
                     }
                     st.deferred_load = None;
-                    let mut stop_vms: Vec<(Vm, Option<&'static str>)> = Vec::new();
+                    let mut force_stop_vms: Vec<(Vm, Option<&'static str>)> = Vec::new();
+                    let mut drain_vms: Vec<Vm> = Vec::new();
                     if let Some((_, starting, auth)) = st.starting.take() {
                         auth.store(false, Ordering::SeqCst);
-                        stop_vms.push((starting, None));
+                        force_stop_vms.push((starting, None));
                     }
-                    if let Some(old) = st
-                        .running
-                        .take_if(|running| plan.narrows_permissions(&running.plan))
-                    {
-                        old.revoke();
-                        stop_vms.push((old.vm, Some("stopped: permissions narrowed")));
-                    }
-                    for draining in &mut st.draining {
-                        if plan.narrows_permissions(&draining.plan) {
-                            draining.compatible = false;
-                            draining.auth.store(false, Ordering::SeqCst);
-                            stop_vms.push((draining.vm.clone(), None));
+                    if let Some(prev) = &st.previous {
+                        if plan.narrows_permissions(&prev.plan) {
+                            prev.revoke();
+                            force_stop_vms.push((prev.vm.clone(), None));
                         }
                     }
-                    st.draining.retain(|d| !d.vm.status().ended());
+                    let mut keep_running = false;
+                    if let Some(old) = st.running.take() {
+                        let narrowed = plan.narrows_permissions(&old.plan);
+                        if narrowed {
+                            old.revoke();
+                            force_stop_vms.push((old.vm.clone(), Some("stopped: permissions narrowed")));
+                        } else {
+                            keep_running = true;
+                            drain_vms.push(old.vm.clone());
+                        }
+                        st.previous = Some(old);
+                    }
                     st.plan = Some(plan.clone());
-                    let should_load = match &st.running {
-                        Some(running) => running.plan != plan,
-                        None => st.described.as_ref().is_none_or(|(hash, _)| *hash != plan.hash),
-                    };
+                    let has_schedule = st
+                        .described
+                        .as_ref()
+                        .is_some_and(|(_, d)| !d.timers.is_empty() || !d.listeners.is_empty());
+                    let should_load = keep_running
+                        || has_schedule
+                        || st.described.as_ref().is_none_or(|(hash, _)| *hash != plan.hash);
                     slot.state_changed.notify_waiters();
-                    (should_load.then_some(epoch), stop_vms)
+                    (
+                        should_load.then_some((epoch, keep_running)),
+                        Some(epoch),
+                        force_stop_vms,
+                        drain_vms,
+                    )
                 }
             };
-            for (vm, note) in stop_vms {
+            if let Some(epoch) = clear_listeners
+                && let Some(hooks) = self.hooks()
+            {
+                hooks.listeners(&plan.plugin, epoch, &[]);
+            }
+            for (vm, note) in force_stop_vms {
                 vm.stop();
                 if let Some(note) = note {
                     slot.note(note.into());
                 }
             }
+            for vm in drain_vms {
+                vm.drain();
+            }
             self.supervise(&slot);
-            if let Some(epoch) = load {
-                self.load_beside(slot, plan, epoch);
+            if let Some((epoch, keep_running)) = load {
+                self.load_beside(slot, plan, epoch, keep_running);
             }
         }
     }
 
-    fn load_beside(&self, slot: Arc<Slot>, plan: Plan, epoch: u64) {
+    fn load_beside(&self, slot: Arc<Slot>, plan: Plan, epoch: u64, keep_running: bool) {
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             return;
         };
         let this = self.clone();
         runtime.spawn(async move {
-            let swap = {
+            {
                 let st = lock(&slot.state);
                 if st.retired || st.epoch != epoch || st.plan.as_ref() != Some(&plan) {
                     return;
                 }
-                st.running.is_some()
-            };
+            }
             let loaded = this
-                .ensure_inner(&slot, &plan, Some(epoch), None, None)
+                .ensure_inner(&slot, &plan, Some(epoch), None)
                 .await;
-            let defer = {
+            let (defer, stop_idle) = {
                 let mut st = lock(&slot.state);
                 match loaded {
                     Ok(running) => {
-                        if !swap
+                        let stop_idle = if !keep_running
                             && running.described.timers.is_empty()
                             && !running.vm.status().busy()
                             && st.running.as_ref().is_some_and(|r| r.vm.same(&running.vm))
-                            && let Some(old) = st.running.take()
                         {
-                            st.draining.retain(|d| !d.vm.status().ended());
-                            st.draining.push(Draining {
-                                plan: old.plan,
-                                vm: old.vm.clone(),
-                                auth: old.auth,
-                                compatible: false,
-                            });
-                            old.vm.stop();
-                        }
-                        false
+                            let old = st.running.take();
+                            if let Some(old) = old {
+                                let vm = old.vm.clone();
+                                st.previous = Some(old);
+                                Some(vm)
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+                        (false, stop_idle)
                     }
                     Err(EnsureError::BudgetFull(gen_before)) => {
                         let fits = this.inner.config.max_total_memory == 0
@@ -503,15 +535,18 @@ impl Services {
                             && st.plan.as_ref() == Some(&plan)
                             && st.running.as_ref().is_none_or(|r| r.plan != plan)
                         {
-                            st.deferred_load = Some((epoch, plan, gen_before));
-                            true
+                            st.deferred_load = Some((epoch, plan, gen_before, keep_running));
+                            (true, None)
                         } else {
-                            false
+                            (false, None)
                         }
                     }
-                    Err(EnsureError::Refusal(_)) | Err(EnsureError::Timeout) => false,
+                    Err(EnsureError::Refusal(_)) | Err(EnsureError::Timeout) => (false, None),
                 }
             };
+            if let Some(vm) = stop_idle {
+                vm.stop();
+            }
             if defer {
                 this.supervise(&slot);
             }
@@ -523,7 +558,6 @@ impl Services {
         slot: &Arc<Slot>,
         plan: &Plan,
         expected_epoch: Option<u64>,
-        wait_for: Option<Arc<vm::Status>>,
         call_deadline: Option<Instant>,
     ) -> Result<Running, EnsureError> {
         let usable = |st: &SlotState| -> Option<Running> {
@@ -569,7 +603,7 @@ impl Services {
             }
             None => slot.start.lock().await,
         };
-        let (start_epoch, narrowed_old) = {
+        let (start_epoch, stop_old) = {
             let mut st = lock(&slot.state);
             if st.retired || self.inner.closed.load(Ordering::SeqCst) {
                 return Err(EnsureError::Refusal(off()));
@@ -583,15 +617,62 @@ impl Services {
             if let Some((_, why)) = st.failed.as_ref().filter(|(hash, _)| *hash == plan.hash) {
                 return Err(EnsureError::Refusal(not_loaded(why)));
             }
-            let narrowed = st.running.take_if(|r| plan.narrows_permissions(&r.plan));
-            if let Some(old) = &narrowed {
-                old.revoke();
-            }
-            (st.epoch, narrowed)
+            let stop_old = st.running.take().and_then(|old| {
+                if old.vm.status().ended() {
+                    return None;
+                }
+                let narrowed = plan.narrows_permissions(&old.plan);
+                if narrowed {
+                    old.revoke();
+                }
+                let vm = old.vm.clone();
+                st.previous = Some(old);
+                Some((vm, narrowed))
+            });
+            (st.epoch, stop_old)
         };
-        if let Some(old) = narrowed_old {
-            old.vm.stop();
-            slot.note("stopped: permissions narrowed".into());
+        if let Some((vm, narrowed)) = stop_old {
+            if narrowed {
+                vm.stop();
+                slot.note("stopped: permissions narrowed".into());
+            } else {
+                vm.drain();
+            }
+        }
+        loop {
+            let state_changed = slot.state_changed.notified();
+            tokio::pin!(state_changed);
+            state_changed.as_mut().enable();
+            let prev_status = {
+                let mut st = lock(&slot.state);
+                if st.retired || self.inner.closed.load(Ordering::SeqCst) {
+                    return Err(EnsureError::Refusal(off()));
+                }
+                if st.epoch != start_epoch || st.plan.as_ref() != Some(plan) {
+                    return Err(EnsureError::Refusal(superseded()));
+                }
+                if st.previous.as_ref().is_some_and(|p| p.vm.status().ended()) {
+                    st.previous = None;
+                }
+                st.previous.as_ref().map(|p| p.vm.status_handle())
+            };
+            let Some(prev_status) = prev_status else { break };
+            if let Some(deadline) = call_deadline {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(EnsureError::Timeout);
+                }
+                tokio::select! {
+                    () = prev_status.wait_ended() => {}
+                    () = &mut state_changed => {}
+                    () = tokio::time::sleep(remaining) => return Err(EnsureError::Timeout),
+                }
+            } else {
+                tokio::select! {
+                    () = prev_status.wait_ended() => {}
+                    () = &mut state_changed => {}
+                }
+            }
         }
         let Some(hooks) = self.hooks() else {
             return Err(EnsureError::Refusal(Refusal::new(
@@ -627,172 +708,62 @@ impl Services {
             store: Some(Self::store_path(&self.inner.store_dir, &plan.plugin)),
             limits: self.inner.config.limits.clone(),
         };
-        let mut tearing_down = wait_for;
-        let mut waited_for_teardown = false;
-        let permit = loop {
-            {
-                let st = lock(&slot.state);
-                if st.retired || self.inner.closed.load(Ordering::SeqCst) {
-                    return Err(EnsureError::Refusal(off()));
-                }
-                if st.epoch != start_epoch || st.plan.as_ref() != Some(plan) {
-                    return Err(EnsureError::Refusal(superseded()));
-                }
+        {
+            let st = lock(&slot.state);
+            if st.retired || self.inner.closed.load(Ordering::SeqCst) {
+                return Err(EnsureError::Refusal(off()));
             }
-            let gen_before = self.inner.memory.generation();
-            if let Some(permit) = self.inner.memory.try_acquire(
-                spec.limits.memory,
-                self.inner.config.max_total_memory,
-            ) {
-                break permit;
+            if st.epoch != start_epoch || st.plan.as_ref() != Some(plan) {
+                return Err(EnsureError::Refusal(superseded()));
             }
-            if tearing_down.is_none() {
-                let (outgoing, existing_draining) = {
-                    let mut st = lock(&slot.state);
-                    if st.retired || self.inner.closed.load(Ordering::SeqCst) {
-                        return Err(EnsureError::Refusal(off()));
-                    }
-                    if st.epoch != start_epoch || st.plan.as_ref() != Some(plan) {
-                        return Err(EnsureError::Refusal(superseded()));
-                    }
-                    st.draining.retain(|d| !d.vm.status().ended());
-                    let outgoing = st.running.take_if(|r| r.plan != *plan);
-                    if let Some(old) = &outgoing {
-                        let narrowed = plan.narrows_permissions(&old.plan);
-                        if narrowed {
-                            old.revoke();
-                        }
-                        st.draining.push(Draining {
-                            plan: old.plan.clone(),
-                            vm: old.vm.clone(),
-                            auth: old.auth.clone(),
-                            compatible: !narrowed,
-                        });
-                    }
-                    let existing_draining = if outgoing.is_none() && call_deadline.is_some() {
-                        st.draining
-                            .iter()
-                            .find(|d| d.compatible)
-                            .map(|d| d.vm.status_handle())
-                    } else {
-                        None
-                    };
-                    (outgoing, existing_draining)
-                };
-                if let Some(old) = outgoing {
-                    if plan.narrows_permissions(&old.plan) {
-                        old.vm.stop();
-                    } else {
-                        old.vm.drain();
-                    }
-                    if call_deadline.is_some() {
-                        tearing_down = Some(old.vm.status_handle());
-                        waited_for_teardown = false;
-                        continue;
-                    }
-                    let why = format!(
-                        "engine plugin memory budget ({} MiB) is full while other services are running or draining",
-                        self.inner.config.max_total_memory >> 20
-                    );
-                    slot.note(format!("not loaded: {why}"));
-                    return Err(EnsureError::BudgetFull(gen_before));
-                }
-                if let Some(draining) = existing_draining {
-                    tearing_down = Some(draining);
-                    waited_for_teardown = false;
-                }
-            }
-            let (Some(tearing_down_status), Some(wait_deadline)) = (tearing_down.as_ref(), call_deadline) else {
-                let why = format!(
-                    "engine plugin memory budget ({} MiB) is full while other services are running or draining",
-                    self.inner.config.max_total_memory >> 20
-                );
-                slot.note(format!("not loaded: {why}"));
-                return Err(EnsureError::BudgetFull(gen_before));
-            };
-            let state_changed = slot.state_changed.notified();
-            tokio::pin!(state_changed);
-            state_changed.as_mut().enable();
-            let freed = self.inner.memory.freed();
-            tokio::pin!(freed);
-            freed.as_mut().enable();
-            {
-                let st = lock(&slot.state);
-                if st.retired || self.inner.closed.load(Ordering::SeqCst) {
-                    return Err(EnsureError::Refusal(off()));
-                }
-                if st.epoch != start_epoch || st.plan.as_ref() != Some(plan) {
-                    return Err(EnsureError::Refusal(superseded()));
-                }
-            }
-            if self.inner.memory.generation() != gen_before {
-                continue;
-            }
-            if tearing_down_status.ended() {
-                if waited_for_teardown {
-                    let why = format!(
-                        "engine plugin memory budget ({} MiB) is full while other services are running or draining",
-                        self.inner.config.max_total_memory >> 20
-                    );
-                    slot.note(format!("not loaded: {why}"));
-                    return Err(EnsureError::BudgetFull(self.inner.memory.generation()));
-                }
-                waited_for_teardown = true;
-                continue;
-            }
-            let remaining = wait_deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Err(EnsureError::Timeout);
-            }
-            tokio::select! {
-                () = &mut freed => {}
-                () = &mut state_changed => {}
-                () = tearing_down_status.wait_ended() => {
-                    waited_for_teardown = true;
-                }
-                () = tokio::time::sleep(remaining) => {
-                    return Err(EnsureError::Timeout);
-                }
-            }
+        }
+        let gen_before = self.inner.memory.generation();
+        let Some(permit) = self.inner.memory.try_acquire(
+            spec.limits.memory,
+            self.inner.config.max_total_memory,
+        ) else {
+            let why = format!(
+                "engine plugin memory budget ({} MiB) is full while other services are running or draining",
+                self.inner.config.max_total_memory >> 20
+            );
+            slot.note(format!("not loaded: {why}"));
+            return Err(EnsureError::BudgetFull(gen_before));
         };
         let (gate_tx, gate_rx) = std::sync::mpsc::channel();
         let (vm, loaded) = Vm::start_gated(spec, ops, Some(permit), Some(auth.clone()), Some(gate_rx));
         let mut starting = StartingVm::new(slot.clone(), vm.clone(), auth.clone());
-        let (abort, load_wait, caller_bounded) = {
+        let (abort, load_deadline, caller_bounded) = {
             let mut st = lock(&slot.state);
+            let now = Instant::now();
             if st.retired || self.inner.closed.load(Ordering::SeqCst) {
-                (Some(EnsureError::Refusal(off())), Duration::ZERO, false)
+                let _ = gate_tx.send(StartGate::Abort);
+                (Some(EnsureError::Refusal(off())), now, false)
             } else if st.epoch != start_epoch || st.plan.as_ref() != Some(plan) {
-                (Some(EnsureError::Refusal(superseded())), Duration::ZERO, false)
+                let _ = gate_tx.send(StartGate::Abort);
+                (Some(EnsureError::Refusal(superseded())), now, false)
+            } else if call_deadline.is_some_and(|d| now >= d) {
+                let _ = gate_tx.send(StartGate::Abort);
+                (Some(EnsureError::Timeout), now, false)
             } else {
+                st.starting = Some((start_epoch, vm.clone(), auth));
+                let _ = gate_tx.send(StartGate::Go(call_deadline));
+                let default_deadline = now + self.inner.config.load_timeout;
                 match call_deadline {
-                    Some(deadline) => {
-                        let remaining = deadline.saturating_duration_since(Instant::now());
-                        if remaining.is_zero() {
-                            (Some(EnsureError::Timeout), Duration::ZERO, false)
-                        } else {
-                            st.starting = Some((start_epoch, vm.clone(), auth));
-                            if remaining < self.inner.config.load_timeout {
-                                (None, remaining, true)
-                            } else {
-                                (None, self.inner.config.load_timeout, false)
-                            }
-                        }
-                    }
-                    None => {
-                        st.starting = Some((start_epoch, vm.clone(), auth));
-                        (None, self.inner.config.load_timeout, false)
-                    }
+                    Some(deadline) if deadline < default_deadline => (None, deadline, true),
+                    _ => (None, default_deadline, false),
                 }
             }
         };
         if let Some(err) = abort {
-            let _ = gate_tx.send(false);
             drop(starting);
             return Err(err);
         }
-        let _ = gate_tx.send(true);
-        let outcome = match tokio::time::timeout(load_wait, loaded).await {
+        let outcome = match tokio::time::timeout_at(
+            tokio::time::Instant::from_std(load_deadline),
+            loaded,
+        )
+        .await
+        {
             Ok(Ok(Ok(described))) => Ok(described),
             Ok(Ok(Err(why))) => Err(Some(why)),
             Ok(Err(_)) => Err(Some("it crashed while loading".to_owned())),
@@ -816,22 +787,6 @@ impl Services {
                 if st.epoch != start_epoch || st.plan.as_ref() != Some(plan) {
                     return Err(EnsureError::Refusal(superseded()));
                 }
-                if let Some(old) = st.running.take_if(|r| r.plan != *plan) {
-                    let narrowed = plan.narrows_permissions(&old.plan);
-                    st.draining.retain(|d| !d.vm.status().ended());
-                    st.draining.push(Draining {
-                        plan: old.plan.clone(),
-                        vm: old.vm.clone(),
-                        auth: old.auth.clone(),
-                        compatible: false,
-                    });
-                    if narrowed {
-                        old.revoke();
-                        old.vm.stop();
-                    } else {
-                        old.vm.drain();
-                    }
-                }
                 return Err(EnsureError::Refusal(match why {
                     Some(why) => {
                         slot.note(format!("didn't load: {why}"));
@@ -845,6 +800,24 @@ impl Services {
                 }));
             }
         };
+        let now = Instant::now();
+        let mut parsed_timers = Vec::with_capacity(described.timers.len());
+        for (key, seconds) in &described.timers {
+            if !seconds.is_finite() || *seconds < 0.0 {
+                drop(starting);
+                return Err(EnsureError::Refusal(not_loaded("invalid timer interval")));
+            }
+            let clamped = seconds.clamp(30.0, 365.0 * 24.0 * 3600.0);
+            let Ok(period) = Duration::try_from_secs_f64(clamped) else {
+                drop(starting);
+                return Err(EnsureError::Refusal(not_loaded("invalid timer interval")));
+            };
+            let Some(default_due) = now.checked_add(period) else {
+                drop(starting);
+                return Err(EnsureError::Refusal(not_loaded("timer deadline overflow")));
+            };
+            parsed_timers.push((key.clone(), period, default_due));
+        }
         let published = {
             let mut st = lock(&slot.state);
             if st.starting.as_ref().is_some_and(|(_, s, _)| s.same(&vm)) {
@@ -866,59 +839,37 @@ impl Services {
                 st.failed = None;
                 st.deferred_load = None;
                 st.described = Some((plan.hash.clone(), described.clone()));
-                let now = Instant::now();
-                let timers = described
-                    .timers
-                    .iter()
-                    .map(|(key, seconds)| {
-                        let period = Duration::from_secs_f64(seconds.max(30.0));
+                st.timers = parsed_timers
+                    .into_iter()
+                    .map(|(key, period, default_due)| {
                         let due = st
                             .timers
                             .iter()
-                            .find(|t| t.key == *key && t.period == period)
-                            .map_or(now + period, |t| t.due);
-                        Timer {
-                            key: key.clone(),
-                            period,
-                            due,
-                        }
+                            .find(|t| t.key == key && t.period == period)
+                            .map_or(default_due, |t| t.due);
+                        Timer { key, period, due }
                     })
                     .collect();
-                st.timers = timers;
-                let old = st.running.replace(running.clone());
-                st.draining.retain(|d| !d.vm.status().ended());
-                if let Some(prev) = &old {
-                    let narrowed = plan.narrows_permissions(&prev.plan);
-                    if narrowed {
-                        prev.revoke();
-                    }
-                    st.draining.push(Draining {
-                        plan: prev.plan.clone(),
-                        vm: prev.vm.clone(),
-                        auth: prev.auth.clone(),
-                        compatible: !narrowed,
-                    });
-                }
-                Ok((running, old))
+                st.timers_epoch = Some(start_epoch);
+                st.listeners_epoch = Some(start_epoch);
+                st.running = Some(running.clone());
+                Ok(running)
             }
         };
-        let (running, old) = match published {
-            Ok(pair) => pair,
+        let running = match published {
+            Ok(running) => running,
             Err(err) => {
                 drop(starting);
                 return Err(err);
             }
         };
         slot.note(format!("started ({} {})", plan.name, plan.version));
-        if !lock(&slot.state).retired {
-            hooks.listeners(&plan.plugin, &described.listeners);
-        }
-        if let Some(old) = old {
-            if plan.narrows_permissions(&old.plan) {
-                old.vm.stop();
-            } else {
-                old.vm.drain();
-            }
+        let register_listeners = {
+            let st = lock(&slot.state);
+            !st.retired && st.epoch == start_epoch
+        };
+        if register_listeners {
+            hooks.listeners(&plan.plugin, start_epoch, &described.listeners);
         }
         self.supervise(slot);
         Ok(running)
@@ -935,6 +886,55 @@ impl Services {
     ) -> Result<Json, Refusal> {
         let slot = self.lookup_or_init_slot(plan)?;
         self.call_slot(slot, plan, None, kind, name, args, call, timeout).await
+    }
+
+    pub async fn deliver_event(
+        &self,
+        plugin: &str,
+        expected_epoch: u64,
+        listener: &str,
+        event: &str,
+        data: Json,
+        timeout: Duration,
+    ) -> Result<Json, Refusal> {
+        let slot = {
+            let slots = lock(&self.inner.slots);
+            if self.inner.closed.load(Ordering::SeqCst) {
+                return Err(Refusal::new(reason::OFF, "Zeron is stopping"));
+            }
+            let Some(slot) = slots.get(plugin).cloned() else {
+                return Err(Refusal::new(reason::OFF, format!("{plugin} was turned off here")));
+            };
+            slot
+        };
+        let plan = {
+            let st = lock(&slot.state);
+            if st.retired || self.inner.closed.load(Ordering::SeqCst) {
+                return Err(Refusal::new(reason::OFF, format!("{plugin} was turned off here")));
+            }
+            if st.epoch != expected_epoch || st.listeners_epoch != Some(expected_epoch) {
+                return Err(Refusal::new(
+                    reason::INTERRUPTED,
+                    format!("{plugin}'s service subscription changed before this event could run"),
+                ));
+            }
+            let Some(plan) = st.plan.clone() else {
+                return Err(Refusal::new(reason::OFF, format!("{plugin} was turned off here")));
+            };
+            plan
+        };
+        let call = json!({ "kind": "event", "event": event });
+        self.call_slot(
+            slot,
+            &plan,
+            Some(expected_epoch),
+            Kind::Event,
+            listener,
+            data,
+            call,
+            timeout,
+        )
+        .await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -973,10 +973,9 @@ impl Services {
             )
         };
         let deadline = Instant::now() + timeout;
-        let mut retry_after: Option<Arc<vm::Status>> = None;
         for attempt in 0..2 {
             let running = match self
-                .ensure_inner(&slot, plan, expected_epoch, retry_after.take(), Some(deadline))
+                .ensure_inner(&slot, plan, expected_epoch, Some(deadline))
                 .await
             {
                 Ok(running) => running,
@@ -987,39 +986,66 @@ impl Services {
             let safe = match kind {
                 Kind::Method => *running.described.methods.get(name).ok_or_else(unknown)?,
                 Kind::Tool if !running.described.tools.iter().any(|t| t == name) => return Err(unknown()),
-                Kind::Event if !running.described.listeners.iter().any(|l| l.0 == name) => return Err(unknown()),
+                Kind::Event
+                    if !running.described.listeners.iter().any(|l| {
+                        l.0 == name
+                            && call
+                                .get("event")
+                                .and_then(Json::as_str)
+                                .is_none_or(|ev| l.1 == ev)
+                    }) =>
+                {
+                    return Err(unknown());
+                }
                 Kind::Tool | Kind::Timer | Kind::Event => false,
             };
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 return Err(timeout_refusal());
             }
-            let reply = running.vm.call(kind, name, args.clone(), call.clone());
+            let (dispatched_vm, reply) = {
+                let st = lock(&slot.state);
+                if st.retired || self.inner.closed.load(Ordering::SeqCst) {
+                    return Err(Refusal::new(reason::OFF, format!("{} was turned off here", plan.name)));
+                }
+                if expected_epoch.is_some_and(|e| st.epoch != e) || st.plan.as_ref() != Some(plan) {
+                    return Err(Refusal::new(
+                        reason::INTERRUPTED,
+                        format!("{}'s service was updated before this call could run", plan.name),
+                    ));
+                }
+                let Some(current) = st.running.as_ref().filter(|r| !r.vm.status().ended() && r.plan == *plan) else {
+                    return Err(Refusal::new(
+                        reason::INTERRUPTED,
+                        format!("{}'s service stopped before this call could run", plan.name),
+                    ));
+                };
+                let reply = current.vm.call(kind, name, args.clone(), call.clone());
+                (current.vm.clone(), reply)
+            };
             match tokio::time::timeout(remaining, reply).await {
                 Ok(Ok(Ok(value))) => return Ok(value),
                 Ok(Ok(Err(Failure::Error(why)))) => return Err(Refusal::new(reason::FAILED, why)),
                 Ok(Ok(Err(Failure::Unknown))) => return Err(unknown()),
                 Ok(Err(_)) => {
-                    let still_current = {
+                    let (still_current, dead_vm) = {
                         let mut st = lock(&slot.state);
-                        if let Some(dead) = st.running.take_if(|r| r.vm.same(&running.vm)) {
-                            st.draining.retain(|d| !d.vm.status().ended());
-                            st.draining.push(Draining {
-                                plan: dead.plan,
-                                vm: dead.vm.clone(),
-                                auth: dead.auth,
-                                compatible: false,
-                            });
-                            dead.vm.stop();
-                        }
-                        !st.retired
+                        let dead_vm = st.running.take_if(|r| r.vm.same(&dispatched_vm)).map(|dead| {
+                            let vm = dead.vm.clone();
+                            st.previous = Some(dead);
+                            vm
+                        });
+                        let current = !st.retired
                             && !self.inner.closed.load(Ordering::SeqCst)
                             && expected_epoch.is_none_or(|e| st.epoch == e)
-                            && st.plan.as_ref() == Some(plan)
+                            && st.plan.as_ref() == Some(plan);
+                        (current, dead_vm)
                     };
+                    if let Some(vm) = dead_vm {
+                        vm.stop();
+                    }
                     if safe && still_current && attempt == 0 {
                         slot.note(format!("stopped during {name}; running it again (it's safe)"));
-                        retry_after = Some(running.vm.status_handle());
                         continue;
                     }
                     return Err(Refusal::new(
@@ -1055,7 +1081,7 @@ impl Services {
             }
         }
         self.supervise(&slot);
-        match self.ensure_inner(&slot, plan, None, None, None).await {
+        match self.ensure_inner(&slot, plan, None, None).await {
             Ok(running) => Ok(running.described.tools),
             Err(EnsureError::Refusal(refusal)) => Err(refusal),
             Err(EnsureError::BudgetFull(_)) => Err(self.budget_refusal(plan)),
@@ -1138,7 +1164,11 @@ impl Services {
             drained
         };
         for slot in slots {
-            retire(&slot, "Zeron is stopping");
+            let epoch = self.next_epoch();
+            retire(&slot, epoch, "Zeron is stopping");
+            if let Some(hooks) = self.hooks() {
+                hooks.listeners(&slot.plugin, epoch, &[]);
+            }
         }
     }
 }
@@ -1150,24 +1180,25 @@ fn revoke_all(st: &SlotState) {
     if let Some(running) = &st.running {
         running.revoke();
     }
-    for old in &st.draining {
-        old.auth.store(false, Ordering::SeqCst);
+    if let Some(prev) = &st.previous {
+        prev.revoke();
     }
 }
 
-fn retire(slot: &Arc<Slot>, why: &str) {
-    let (starting, running, draining, task) = {
+fn retire(slot: &Arc<Slot>, epoch: u64, why: &str) {
+    let (starting, running, previous, task) = {
         let mut st = lock(&slot.state);
-        st.epoch += 1;
+        st.epoch = epoch;
         st.retired = true;
         revoke_all(&st);
         st.deferred_load = None;
+        st.listeners_epoch = None;
         let starting = st.starting.take().map(|(_, vm, _)| vm);
         let running = st.running.take();
-        let draining = std::mem::take(&mut st.draining);
+        let previous = st.previous.take();
         let task = st.supervisor.take();
         slot.state_changed.notify_waiters();
-        (starting, running, draining, task)
+        (starting, running, previous, task)
     };
     if let Some(vm) = starting {
         vm.stop();
@@ -1176,8 +1207,8 @@ fn retire(slot: &Arc<Slot>, why: &str) {
         running.vm.stop();
         slot.note(format!("stopped: {why}"));
     }
-    for old in draining {
-        old.vm.stop();
+    if let Some(prev) = previous {
+        prev.vm.stop();
     }
     if let Some(task) = task {
         task.abort();
@@ -1200,13 +1231,16 @@ async fn supervisor(slot: Weak<Slot>, shared: Weak<Shared>) {
         let now = Instant::now();
         #[cfg(test)]
         slot.looks.fetch_add(1, Ordering::SeqCst);
-        let (fire, plan, epoch, next, retry_load, wait_for_memory) = {
+        let (fire, plan, epoch, next, retry_load, wait_for_memory, stop_idle) = {
             let mut st = lock(&slot.state);
             if st.retired {
                 return;
             }
-            st.draining.retain(|d| !d.vm.status().ended());
+            if st.previous.as_ref().is_some_and(|p| p.vm.status().ended()) {
+                st.previous = None;
+            }
             let mut look_at = None;
+            let mut stop_idle = None;
             if let Some(running) = &st.running {
                 let status = running.vm.status();
                 if status.ended() {
@@ -1217,14 +1251,8 @@ async fn supervisor(slot: Weak<Slot>, shared: Weak<Shared>) {
                     let idle_for = status.idle_for();
                     if idle_for >= config.idle {
                         if let Some(old) = st.running.take() {
-                            st.draining.push(Draining {
-                                plan: old.plan,
-                                vm: old.vm.clone(),
-                                auth: old.auth,
-                                compatible: false,
-                            });
-                            old.vm.stop();
-                            slot.note("stopped (idle)".into());
+                            stop_idle = Some(old.vm.clone());
+                            st.previous = Some(old);
                         }
                     } else {
                         look_at = Some(now + (config.idle - idle_for));
@@ -1233,7 +1261,7 @@ async fn supervisor(slot: Weak<Slot>, shared: Weak<Shared>) {
             }
             let mut retry_load = None;
             let mut wait_for_memory = None;
-            if let Some((deferred_epoch, deferred_plan, seen_gen)) = st.deferred_load.clone() {
+            if let Some((deferred_epoch, deferred_plan, seen_gen, keep_running)) = st.deferred_load.clone() {
                 if st.epoch != deferred_epoch
                     || st.plan.as_ref() != Some(&deferred_plan)
                     || st.running.as_ref().is_some_and(|r| r.plan == deferred_plan)
@@ -1241,23 +1269,31 @@ async fn supervisor(slot: Weak<Slot>, shared: Weak<Shared>) {
                     st.deferred_load = None;
                 } else if services.inner.memory.generation() != seen_gen {
                     st.deferred_load = None;
-                    retry_load = Some((deferred_plan, deferred_epoch));
+                    retry_load = Some((deferred_plan, deferred_epoch, keep_running));
                 } else {
                     wait_for_memory = Some(seen_gen);
                 }
             }
             let mut fire = Vec::new();
-            for timer in st.timers.iter_mut() {
-                if timer.due <= now {
-                    fire.push(timer.key.clone());
-                    timer.due = now + timer.period;
+            let timers_live = st.timers_epoch == Some(st.epoch);
+            if timers_live {
+                for timer in st.timers.iter_mut() {
+                    if timer.due <= now {
+                        fire.push(timer.key.clone());
+                        timer.due = now + timer.period;
+                    }
                 }
             }
-            let next = st.timers.iter().map(|t| t.due).chain(look_at).min();
-            (fire, st.plan.clone(), st.epoch, next, retry_load, wait_for_memory)
+            let timer_due = timers_live.then(|| st.timers.iter().map(|t| t.due).min()).flatten();
+            let next = [timer_due, look_at].into_iter().flatten().min();
+            (fire, st.plan.clone(), st.epoch, next, retry_load, wait_for_memory, stop_idle)
         };
-        if let Some((retry_plan, retry_epoch)) = retry_load {
-            services.load_beside(slot.clone(), retry_plan, retry_epoch);
+        if let Some(vm) = stop_idle {
+            vm.stop();
+            slot.note("stopped (idle)".into());
+        }
+        if let Some((retry_plan, retry_epoch, keep_running)) = retry_load {
+            services.load_beside(slot.clone(), retry_plan, retry_epoch, keep_running);
         }
         if let Some(plan) = plan {
             for key in fire {
@@ -1416,9 +1452,9 @@ impl Ops for PluginOps {
                 });
             }
             "agents" => {
-                let (hooks, plugin) = (self.hooks.clone(), self.plan.plugin.clone());
+                let (hooks, plan, auth) = (self.hooks.clone(), self.plan.clone(), self.auth.clone());
                 let _runtime = self.runtime.enter();
-                hooks.agents(&plugin, args, done);
+                hooks.agents(&plan, auth, args, done);
             }
             other => done(Err(format!("zeron.{other} isn't something a service can do"))),
         }

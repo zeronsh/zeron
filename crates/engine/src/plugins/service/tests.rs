@@ -5,6 +5,8 @@ use serde_json::json;
 struct Recorder {
     emitted: Mutex<Vec<(String, String, Json)>>,
     notified: Mutex<Vec<String>>,
+    listeners: Mutex<Vec<(String, u64, Vec<(String, String, Json)>)>>,
+    agent_calls: Mutex<Vec<(Vec<String>, bool, Json)>>,
 }
 
 impl Hooks for Recorder {
@@ -17,6 +19,21 @@ impl Hooks for Recorder {
     }
     fn device(&self) -> Json {
         json!({ "id": "dev-1", "name": "Laptop" })
+    }
+    fn agents(&self, plan: &Plan, auth: Arc<AtomicBool>, args: Json, done: Done) {
+        let allowed = plan.allowed.clone();
+        let active = auth.load(Ordering::Acquire);
+        lock(&self.agent_calls).push((allowed.clone(), active, args));
+        if !active {
+            return done(Err(format!("{}'s permissions changed while stopping", plan.name)));
+        }
+        if !allowed.iter().any(|p| p == "usage.read") {
+            return done(Err(format!("{} wasn't allowed to read usage", plan.name)));
+        }
+        done(Ok(json!({ "ok": true })))
+    }
+    fn listeners(&self, plugin: &str, generation: u64, listeners: &[(String, String, Json)]) {
+        lock(&self.listeners).push((plugin.into(), generation, listeners.to_vec()));
     }
 }
 
@@ -766,10 +783,18 @@ async fn permission_narrowing_at_full_budget_stops_old_vm_and_revokes_watch() {
     tokio::time::sleep(Duration::from_millis(80)).await;
     std::fs::write(folder.path().join("src/a.rs"), "after-revoke").unwrap();
     let refused = r
-        .ask(&v2, "watch", json!({ "folder": path, "quiet": 50 }))
+        .services
+        .call(
+            &v2,
+            Kind::Method,
+            "watch",
+            json!({ "folder": path, "quiet": 50 }),
+            json!({}),
+            Duration::from_millis(80),
+        )
         .await
         .unwrap_err();
-    assert_eq!(refused.reason, reason::NOT_LOADED, "{refused:?}");
+    assert_eq!(refused.reason, reason::TIMEOUT, "{refused:?}");
 
     assert_eq!(slow.await.unwrap().unwrap(), json!("slow"));
     tokio::time::sleep(Duration::from_millis(200)).await;
@@ -838,7 +863,7 @@ zeron.serve("ping", function() return "pong" end)
     };
     let (gate_tx, gate_rx) = std::sync::mpsc::channel();
     let (vm, loaded) = Vm::start_gated(spec, ops, Some(permit), Some(auth.clone()), Some(gate_rx));
-    let _ = gate_tx.send(false);
+    let _ = gate_tx.send(StartGate::Abort);
     assert!(loaded.await.unwrap().is_err());
     until("gated vm exited", || {
         vm.status().ended() && r.services.inner.memory.used() == 0
@@ -865,8 +890,11 @@ zeron.serve("delayed_notify", function()
 	return { ok = ok, err = tostring(err) }
 end)
 zeron.on_stop(function()
-	local ran = zeron.store("on_stop_ran", 0)
-	ran:set(ran:get() + 1)
+	print("on_stop_ran")
+	pcall(function()
+		local ran = zeron.store("on_stop_ran", 0)
+		ran:set(ran:get() + 1)
+	end)
 	pcall(function()
 		zeron.notify({ title = "DuringStopping" })
 	end)
@@ -896,9 +924,18 @@ end)
     let reply = inflight.await.unwrap().unwrap();
     assert_eq!(reply["ok"], json!(false), "draining callback succeeded after revocation: {reply}");
     until("old vm exited", || r.services.inner.memory.used() == 0).await;
-    let store = std::fs::read_to_string(Services::store_path(&r.dir.path().join(".storage"), "svc"))
-        .expect("store written by on_stop");
-    assert!(store.contains("\"on_stop_ran\":1"), "{store}");
+    let logs = r.services.status("svc")["log"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        logs.iter().any(|l| l.as_str() == Some("on_stop_ran")),
+        "on_stop did not run: {logs:?}"
+    );
+    assert!(
+        !Services::store_path(&r.dir.path().join(".storage"), "svc").exists(),
+        "revoked on_stop must not write to store"
+    );
     assert!(
         lock(&r.hooks.notified).is_empty(),
         "revoked notifications must not fire during drain or stopping: {:?}",
@@ -1083,8 +1120,8 @@ end)
 
     let v2 = r.plan("2.0.0", V2, &["service", "notifications"]);
     r.services.sync(vec![v2]);
-    until("v2 published while v1 drains", || {
-        r.services.status("svc")["version"] == "2.0.0"
+    until("v1 draining under compatible v2", || {
+        lock(&r.services.slot("svc").state).previous.is_some()
     })
     .await;
 
@@ -1365,4 +1402,253 @@ zeron.serve("ping", function() return "pong" end)
         lock(&hooks.emitted)
     );
     assert_eq!(services.inner.memory.used(), 0);
+}
+
+#[tokio::test]
+async fn store_updates_never_lost_across_compatible_update() {
+    let r = rig(Config::default());
+    let v1_src = r#"
+local zeron = require("./zeron")("svc")
+zeron.serve("write_a", function()
+	local a = zeron.store("a", 0)
+	zeron.sleep(0.2):await()
+	a:set(1)
+	return "a"
+end)
+"#;
+    let v2_src = r#"
+local zeron = require("./zeron")("svc")
+zeron.serve("write_b", function()
+	local b = zeron.store("b", 0)
+	b:set(2)
+	return {
+		a = zeron.store("a", 0):get(),
+		b = b:get(),
+	}
+end)
+"#;
+    let v1 = r.plan("1.0.0", v1_src, &["service"]);
+    r.services.sync(vec![v1.clone()]);
+    until("v1 discovered", || {
+        lock(&r.services.slot("svc").state).described.is_some()
+    })
+    .await;
+    let services = r.services.clone();
+    let call_v1 = v1.clone();
+    let inflight = tokio::spawn(async move {
+        services
+            .call(&call_v1, Kind::Method, "write_a", json!({}), json!({}), Duration::from_secs(5))
+            .await
+    });
+    until("v1 running", || r.running()).await;
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    let v2 = r.plan("2.0.0", v2_src, &["service"]);
+    r.services.sync(vec![v2.clone()]);
+    let res = r.ask(&v2, "write_b", json!({})).await.unwrap();
+    assert_eq!(inflight.await.unwrap().unwrap(), json!("a"));
+    assert_eq!(res, json!({ "a": 1, "b": 2 }));
+}
+
+#[tokio::test]
+async fn invalid_timer_interval_refuses_load_and_releases_permit() {
+    for expr in ["0/0", "math.huge", "-math.huge", "-5"] {
+        let r = rig(Config {
+            limits: Limits {
+                memory: 64 << 20,
+                ..Limits::default()
+            },
+            max_total_memory: 64 << 20,
+            ..Config::default()
+        });
+        let src = format!(
+            "local zeron = require(\"./zeron\")(\"svc\")\nzeron.every({expr}, function() end)\nzeron.serve(\"ping\", function() return \"pong\" end)\n"
+        );
+        let plan = r.plan("1.0.0", &src, &["service"]);
+        let err = r.ask(&plan, "ping", json!({})).await.unwrap_err();
+        assert_eq!(err.reason, reason::NOT_LOADED, "{expr}: {err:?}");
+        until("failed invalid timer released permit", || {
+            r.services.inner.memory.used() == 0
+        })
+        .await;
+    }
+    let r = rig(Config::default());
+    let huge_finite = "local zeron = require(\"./zeron\")(\"svc\")\nzeron.every(1e308, function() end)\nzeron.serve(\"ping\", function() return \"pong\" end)\n";
+    let plan = r.plan("1.0.0", huge_finite, &["service"]);
+    assert_eq!(r.ask(&plan, "ping", json!({})).await.unwrap(), json!("pong"));
+}
+
+#[tokio::test]
+async fn stale_generation_timers_do_not_fire_under_replacement_plan() {
+    let r = rig(quick());
+    let v1 = r.plan("1.0.0", TICKS, &["service"]);
+    r.services.sync(vec![v1]);
+    until("v1 timer discovered", || {
+        lock(&r.services.slot("svc").state).timers.len() == 1
+    })
+    .await;
+    let v2 = r.plan("2.0.0", "local broken = = 1", &["service"]);
+    r.services.sync(vec![v2]);
+    until("v2 load failed", || {
+        lock(&r.services.slot("svc").state).failed.is_some()
+    })
+    .await;
+    {
+        let slot = r.services.slot("svc");
+        let mut st = lock(&slot.state);
+        assert_ne!(st.timers_epoch, Some(st.epoch));
+        if let Some(t) = st.timers.first_mut() {
+            t.due = Instant::now();
+        }
+        slot.wake.notify_one();
+    }
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert!(
+        !Services::store_path(&r.dir.path().join(".storage"), "svc").exists(),
+        "stale v1 timer fired under replacement plan"
+    );
+}
+
+#[tokio::test]
+async fn draining_vm_cannot_use_agent_grant_added_by_replacement() {
+    let r = rig(Config::default());
+    let v1_src = r#"
+local zeron = require("./zeron")("svc")
+zeron.serve("delayed_usage", function()
+	zeron.sleep(0.2):await()
+	local ok, err = pcall(function()
+		return zeron.usage():await()
+	end)
+	return { ok = ok, err = tostring(err) }
+end)
+"#;
+    let v1 = r.plan("1.0.0", v1_src, &["service"]);
+    r.services.sync(vec![v1.clone()]);
+    until("v1 discovered", || {
+        lock(&r.services.slot("svc").state).described.is_some()
+    })
+    .await;
+    let services = r.services.clone();
+    let call_v1 = v1.clone();
+    let inflight = tokio::spawn(async move {
+        services
+            .call(&call_v1, Kind::Method, "delayed_usage", json!({}), json!({}), Duration::from_secs(5))
+            .await
+    });
+    until("v1 running", || r.running()).await;
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    let v2 = r.plan("2.0.0", V2, &["service", "usage.read"]);
+    r.services.sync(vec![v2]);
+    let reply = inflight.await.unwrap().unwrap();
+    assert_eq!(reply["ok"], json!(false), "v1 escalated into v2 usage grant: {reply}");
+    let calls = lock(&r.hooks.agent_calls);
+    assert_eq!(calls.len(), 1);
+    assert!(
+        !calls[0].0.iter().any(|p| p == "usage.read"),
+        "draining v1 saw replacement grant: {:?}",
+        calls[0].0
+    );
+}
+
+#[tokio::test]
+async fn stale_listener_generation_rejected_by_deliver_event_and_narrowing_re_registers() {
+    let r = rig(Config::default());
+    let listener_src = r#"
+local zeron = require("./zeron")("svc")
+zeron.on("usage.changed", function(ev)
+	return { heard = ev.provider }
+end)
+zeron.serve("ping", function() return "pong" end)
+"#;
+    let v1 = r.plan("1.0.0", listener_src, &["service", "usage.read", "notifications"]);
+    r.services.sync(vec![v1.clone()]);
+    until("v1 listeners registered", || {
+        lock(&r.hooks.listeners)
+            .iter()
+            .any(|(p, _, list)| p == "svc" && !list.is_empty())
+    })
+    .await;
+    let (v1_epoch, listener_key) = {
+        let log = lock(&r.hooks.listeners);
+        let (_, epoch, list) = log
+            .iter()
+            .rev()
+            .find(|(p, _, list)| p == "svc" && !list.is_empty())
+            .unwrap();
+        (*epoch, list[0].0.clone())
+    };
+    assert_eq!(
+        r.services
+            .deliver_event(
+                "svc",
+                v1_epoch,
+                &listener_key,
+                "usage.changed",
+                json!({ "provider": "codex" }),
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap(),
+        json!({ "heard": "codex" })
+    );
+
+    let mut narrowed = v1.clone();
+    narrowed.allowed = vec!["service".into(), "usage.read".into()];
+    r.services.sync(vec![narrowed]);
+    until("narrowed listeners re-registered under new epoch", || {
+        lock(&r.hooks.listeners)
+            .iter()
+            .any(|(p, epoch, list)| p == "svc" && *epoch > v1_epoch && !list.is_empty())
+    })
+    .await;
+    let stale = r
+        .services
+        .deliver_event(
+            "svc",
+            v1_epoch,
+            &listener_key,
+            "usage.changed",
+            json!({ "provider": "codex" }),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(stale.reason, reason::INTERRUPTED, "{stale:?}");
+
+    let v2_epoch = {
+        let log = lock(&r.hooks.listeners);
+        log.iter()
+            .rev()
+            .find(|(p, epoch, list)| p == "svc" && *epoch > v1_epoch && !list.is_empty())
+            .unwrap()
+            .1
+    };
+    let wrong_event = r
+        .services
+        .deliver_event(
+            "svc",
+            v2_epoch,
+            &listener_key,
+            "model.changed",
+            json!({}),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(wrong_event.reason, reason::UNKNOWN_METHOD, "{wrong_event:?}");
+    assert_eq!(
+        r.services
+            .deliver_event(
+                "svc",
+                v2_epoch,
+                &listener_key,
+                "usage.changed",
+                json!({ "provider": "claude" }),
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap(),
+        json!({ "heard": "claude" })
+    );
 }

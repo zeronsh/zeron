@@ -340,6 +340,11 @@ enum ToVm {
     Stop,
 }
 
+pub(crate) enum StartGate {
+    Abort,
+    Go(Option<Instant>),
+}
+
 #[derive(Clone)]
 pub struct Vm {
     tx: mpsc::Sender<ToVm>,
@@ -365,7 +370,7 @@ impl Vm {
         ops: Arc<dyn Ops>,
         permit: Option<MemoryPermit>,
         auth: Option<Arc<AtomicBool>>,
-        start_gate: Option<mpsc::Receiver<bool>>,
+        start_gate: Option<mpsc::Receiver<StartGate>>,
     ) -> (Vm, oneshot::Receiver<Result<Described, String>>) {
         let (tx, rx) = mpsc::channel();
         let (loaded_tx, loaded_rx) = oneshot::channel();
@@ -379,11 +384,23 @@ impl Vm {
         let spawned = std::thread::Builder::new().name(name).spawn(move || {
             let plugin = spec.plugin.clone();
             let thread_status = status.clone();
-            let allowed = start_gate.is_none_or(|gate| gate.recv() == Ok(true))
-                && !status.stopped.load(Ordering::Acquire);
+            let gate_deadline = match start_gate {
+                Some(gate) => match gate.recv() {
+                    Ok(StartGate::Go(deadline)) => Some(deadline),
+                    _ => None,
+                },
+                None => Some(None),
+            };
+            let allowed = gate_deadline.is_some_and(|deadline| {
+                deadline.is_none_or(|d| Instant::now() < d)
+                    && !status.stopped.load(Ordering::Acquire)
+                    && exit_auth.as_ref().is_none_or(|a| a.load(Ordering::Acquire))
+            });
             if allowed {
+                let caller_deadline = gate_deadline.flatten();
+                let run_auth = exit_auth.clone();
                 let outcome = std::panic::catch_unwind(AssertUnwindSafe(move || {
-                    run(spec, ops, rx, tx, thread_status, loaded_tx)
+                    run(spec, ops, rx, tx, thread_status, loaded_tx, run_auth, caller_deadline)
                 }));
                 if outcome.is_err() {
                     tracing::warn!(%plugin, "plugins: a service's VM crashed");
@@ -464,6 +481,7 @@ struct State {
     sleepers: RefCell<BinaryHeap<Sleeper>>,
     store_path: Option<PathBuf>,
     store: RefCell<Option<serde_json::Map<String, Json>>>,
+    auth: Option<Arc<AtomicBool>>,
     dead: Cell<bool>,
     status: Arc<Status>,
     watches: RefCell<HashMap<u64, Watching>>,
@@ -543,6 +561,8 @@ fn run(
     tx: mpsc::Sender<ToVm>,
     status: Arc<Status>,
     loaded: oneshot::Sender<Result<Described, String>>,
+    auth: Option<Arc<AtomicBool>>,
+    caller_deadline: Option<Instant>,
 ) {
     let limits = spec.limits.clone();
     let state = Rc::new(State {
@@ -553,6 +573,7 @@ fn run(
         sleepers: RefCell::default(),
         store_path: spec.store.clone(),
         store: RefCell::default(),
+        auth: auth.clone(),
         dead: Cell::new(false),
         status: status.clone(),
         watches: RefCell::default(),
@@ -604,12 +625,19 @@ fn run(
             return;
         }
     };
-    if status.stopped.load(Ordering::Acquire) {
+    if status.stopped.load(Ordering::Acquire)
+        || auth.as_ref().is_some_and(|a| !a.load(Ordering::Acquire))
+        || caller_deadline.is_some_and(|d| Instant::now() >= d)
+    {
         let _ = loaded.send(Err("the service is stopping".into()));
         return;
     }
     let chunk_name = format!("@{}", spec.entry);
-    if let Err(error) = enter(None, &|| lua.load(source.as_str()).set_name(chunk_name.as_str()).set_mode(ChunkMode::Text).exec()) {
+    let entry_budget = match caller_deadline {
+        Some(d) => limits.slice.min(d.saturating_duration_since(Instant::now())),
+        None => limits.slice,
+    };
+    if let Err(error) = enter_with(entry_budget, &|| lua.load(source.as_str()).set_name(chunk_name.as_str()).set_mode(ChunkMode::Text).exec()) {
         let _ = loaded.send(Err(lua_message(&error)));
         return;
     }
@@ -1055,6 +1083,9 @@ fn natives(
     host.set(
         "store_set",
         lua.create_function(move |_, (key, value): (String, Value)| {
+            if set_state.auth.as_ref().is_some_and(|a| !a.load(Ordering::Acquire)) {
+                return Err(mlua::Error::runtime("zeron.store: the service is stopping"));
+            }
             let value = to_json(&value, 0).map_err(mlua::Error::runtime)?;
             let mut store = set_state.store();
             let map = store.get_or_insert_with(serde_json::Map::new);
@@ -1173,9 +1204,13 @@ fn describe(table: &Table) -> Result<Described, String> {
     let timers: Table = table.get("timers").map_err(fail)?;
     for timer in timers.sequence_values::<Table>() {
         let timer = timer.map_err(fail)?;
+        let seconds: f64 = timer.get("seconds").map_err(fail)?;
+        if !seconds.is_finite() || seconds < 0.0 {
+            return Err("zeron.every: timer interval must be a finite non-negative number".into());
+        }
         described
             .timers
-            .push((timer.get("key").map_err(fail)?, timer.get("seconds").map_err(fail)?));
+            .push((timer.get("key").map_err(fail)?, seconds));
     }
     if let Ok(listeners) = table.get::<Table>("listeners") {
         for listener in listeners.sequence_values::<Table>() {
