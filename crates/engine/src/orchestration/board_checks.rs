@@ -122,14 +122,56 @@ impl Thread {
         }
     }
 
+    /// What a thread that isn't [`Thread::Live`] is still busy with, by its
+    /// session, so its card is never called stalled under it: a background
+    /// task it started (a long test suite, a build), a tool call blocked on
+    /// a wait, or its terminal program at work. `local`: this engine hosts
+    /// it (its row is the truth); else only while its host's heartbeat is
+    /// fresh. `None`: truly idle. `Some("")`: busy with nothing to name.
+    ///
+    /// Not work on the card the way [`Thread::of`] reads it (a done report
+    /// still closes it, a dev server left running doesn't keep it open):
+    /// only what stops the stall check flagging it.
+    pub(crate) fn busy(session: Option<&Session>, local: bool, now: DateTime<Utc>) -> Option<String> {
+        use zeron_proto::view;
+        let s = session?;
+        let fresh = local || now - s.updated_at <= TimeDelta::milliseconds(view::SESSION_STALE_MS);
+        if !fresh {
+            return None;
+        }
+        if let Some(task) = s.background_tasks.first() {
+            let label = task.description.as_deref().filter(|d| !d.trim().is_empty()).unwrap_or(&task.command);
+            return Some(match s.background_tasks.len() {
+                1 => one_line(label, 60),
+                n => format!("{} and {} more", one_line(label, 60), n - 1),
+            });
+        }
+        if s.blocked_on_wait || s.waiting.is_some() || s.running_subagents > 0 {
+            return Some(String::new());
+        }
+        if s.terminal_activity
+            .as_ref()
+            .is_some_and(|a| matches!(a.report.state, zeron_proto::ProgramState::Working | zeron_proto::ProgramState::Blocked))
+        {
+            return Some("its terminal".to_owned());
+        }
+        None
+    }
+
     /// When `chat`'s thread last did anything, as its session and progress
-    /// row say: a turn started or ended, a wait began, a step, a tool.
+    /// row say: a turn started or ended, a wait began, its terminal program
+    /// reported, a step, a tool.
     pub(crate) fn active_at(
         session: Option<&Session>,
         progress: Option<&zeron_proto::orchestration::Progress>,
     ) -> Option<DateTime<Utc>> {
         let s = session.into_iter().flat_map(|s| {
-            [s.started_at, s.last_turn_outcome.map(|o| o.finished_at), s.waiting.as_ref().map(|w| w.since)]
+            [
+                s.started_at,
+                s.last_turn_outcome.map(|o| o.finished_at),
+                s.waiting.as_ref().map(|w| w.since),
+                s.terminal_activity.as_ref().map(|a| a.updated_at),
+            ]
         });
         let p = progress.into_iter().flat_map(|p| [p.started_at, p.last_step_at, p.tool_since]);
         s.chain(p).flatten().max()

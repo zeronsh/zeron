@@ -76,6 +76,7 @@ pub(crate) fn thread(standing: Thread) -> ThreadFact {
         ended_at: None,
         elsewhere: false,
         resuming: false,
+        busy: None,
     }
 }
 
@@ -718,6 +719,110 @@ fn an_archived_thread_comes_off_a_stalled_card_and_it_stays_started() {
     assert!(c.row.stall.is_some());
 }
 
+// ── 6. Never stalled under a thread that is busy ────────────────────────────
+
+/// A card whose thread's turn ended long ago with no report: what the stall
+/// check sees, at `mins(20)`.
+fn quiet(t: ThreadFact) -> Case {
+    let mut c = Case::with(t);
+    c.row.finish = Finish::of(FinishKind::Merged);
+    c
+}
+
+fn stalls(d: &Derived) -> bool {
+    d.acts.iter().any(|a| matches!(a, Act::StallBegin { .. } | Act::Raise(Raise::Stalled)))
+}
+
+#[test]
+fn a_working_thread_is_never_stalled() {
+    let mut c = quiet(ThreadFact { active_at: Some(mins(1)), ..thread(Thread::Live { started_at: Some(mins(1)) }) });
+    for at in [mins(20), mins(60), mins(600)] {
+        let d = c.step(at);
+        assert!(!stalls(&d), "{at}: {:?}", d.acts);
+        assert_eq!((d.place, d.status), (Place::Running, CardStatus::Working));
+    }
+}
+
+#[test]
+fn a_thread_waiting_on_its_own_work_is_never_stalled() {
+    // Its turn ended into a wait (`waiting` set): live, waiting on it.
+    let mut c = quiet(ThreadFact { waiting: Some("cargo test -p zeron-engine".into()), ..live() });
+    let d = c.step(mins(60));
+    assert!(!stalls(&d), "{:?}", d.acts);
+    assert_eq!((d.place, d.status), (Place::Running, CardStatus::Waiting));
+    // Its session's wait as `busy` on a thread whose turn ended (a remote
+    // row read before it's live): not stalled either.
+    let mut c = quiet(ThreadFact { busy: Some(String::new()), ..finished(mins(5)) });
+    let d = c.step(mins(20));
+    assert!(!stalls(&d), "{:?}", d.acts);
+    assert_eq!((d.place, d.status), (Place::Running, CardStatus::Waiting));
+    assert_eq!(d.note, None);
+}
+
+#[test]
+fn a_thread_with_background_tasks_is_never_stalled() {
+    let mut c = quiet(ThreadFact { busy: Some("cargo test --workspace".into()), ..finished(mins(5)) });
+    for at in [mins(20), mins(90)] {
+        let d = c.step(at);
+        assert!(!stalls(&d), "{at}: {:?}", d.acts);
+        assert_eq!((d.place, d.status), (Place::Running, CardStatus::Waiting));
+        assert_eq!(d.note.as_deref(), Some("cargo test --workspace"));
+        // (Looked at again soon: the stall check resumes when it ends.)
+        assert!(d.recheck.is_some_and(|r| r <= at + TimeDelta::seconds(STALL_SETTLE_SECS)), "{:?}", d.recheck);
+    }
+    assert!(c.row.stall.is_none());
+    // A stall already begun (nobody to wake) is over once the thread is
+    // seen busy, and the person isn't asked.
+    let mut c = quiet(finished(mins(5)));
+    c.owner = Some(Owner { wakeable: false, ..owner() });
+    c.step(mins(20));
+    assert!(c.row.stall.is_some());
+    c.threads[0].busy = Some("npm test".into());
+    let d = c.step(mins(20) + TimeDelta::seconds(STALL_ASK_SECS + 1));
+    assert!(d.acts.contains(&Act::ClearStall), "{:?}", d.acts);
+    assert!(!stalls(&d), "{:?}", d.acts);
+    assert!(c.row.stall.is_none());
+    // Its task done, it is truly idle: the stall check runs again.
+    c.threads[0].busy = None;
+    let d = c.step(mins(30));
+    assert!(d.acts.contains(&Act::StallBegin { wake: false }), "{:?}", d.acts);
+    // A done report still closes the card while a dev server runs on.
+    let mut c = quiet(ThreadFact { busy: Some("npm run dev".into()), ..finished(mins(5)) });
+    c.row.finish = Finish::of(FinishKind::Report);
+    c.row.word = word(ReportState::Done, mins(5));
+    assert_eq!(c.at(mins(20)).place, Place::Done);
+}
+
+#[test]
+fn a_recently_active_thread_is_never_stalled() {
+    // Its turn ended long ago, but it did something a moment ago (its
+    // terminal reported, a progress step): the settle wait runs from that.
+    let mut c = quiet(ThreadFact { active_at: Some(mins(19)), ..finished(mins(5)) });
+    let d = c.step(mins(20));
+    assert!(!stalls(&d), "{:?}", d.acts);
+    assert_eq!((d.place, d.status), (Place::Running, CardStatus::Checking));
+    assert_eq!(d.recheck, Some(mins(19) + TimeDelta::seconds(STALL_SETTLE_SECS)));
+    let d = c.step(mins(19) + TimeDelta::seconds(STALL_SETTLE_SECS - 1));
+    assert!(!stalls(&d), "inside the grace: {:?}", d.acts);
+}
+
+#[test]
+fn a_truly_idle_thread_with_no_report_stalls_after_the_grace() {
+    let mut c = quiet(finished(mins(5)));
+    let d = c.step(mins(5) + TimeDelta::seconds(STALL_SETTLE_SECS - 1));
+    assert!(!stalls(&d), "inside the grace: {:?}", d.acts);
+    let d = c.step(mins(5) + TimeDelta::seconds(STALL_SETTLE_SECS + 1));
+    assert_eq!(d.acts, [Act::StallBegin { wake: true }]);
+}
+
+#[test]
+fn a_dismissed_stall_stays_left_alone_while_its_thread_is_busy() {
+    let mut c = quiet(ThreadFact { busy: Some("npm run dev".into()), ..finished(mins(5)) });
+    c.row.stall = Some(Stall { since: mins(10), woken_at: Some(mins(10)), settled_at: Some(mins(11)), ask: Some("s1".into()) });
+    let d = c.at(mins(20));
+    assert_eq!((d.place, d.status), (Place::Planned, CardStatus::Held));
+}
+
 // ── Invariants ──────────────────────────────────────────────────────────────
 
 /// Every combination of the facts that pick a rung.
@@ -736,6 +841,7 @@ fn every_case() -> Vec<(String, Case)> {
         ("stopped", vec![ThreadFact { ended_at: Some(mins(5)), active_at: Some(mins(5)), ..thread(Thread::Stopped { at: mins(5) }) }]),
         ("resuming", vec![ThreadFact { resuming: true, ..thread(Thread::Stopped { at: mins(5) }) }]),
         ("gone", vec![thread(Thread::Gone)]),
+        ("finished, busy", vec![ThreadFact { busy: Some("cargo test".into()), ..finished(mins(5)) }]),
     ];
     let asks: Vec<(&str, Vec<Ask>)> = vec![
         ("no ask", vec![]),
@@ -834,7 +940,9 @@ fn something_is_on_it(c: &Case, now: DateTime<Utc>) -> bool {
         .any(|e| now - e < TimeDelta::seconds(HANDOFF_SECS));
     // The engine's own check of a stalled card, which has a deadline.
     let checking_a_stall = c.row.stall.as_ref().is_some_and(|s| s.ask.is_none());
-    live || in_flight || resuming || owner_turn || just_ended || checking_a_stall
+    // Its session says a thread of it is busy (a background task, a wait).
+    let busy = c.threads.iter().any(|t| t.busy.is_some() && !t.elsewhere);
+    live || busy || in_flight || resuming || owner_turn || just_ended || checking_a_stall
 }
 
 #[test]
@@ -909,7 +1017,10 @@ fn running_always_ends_by_itself() {
         let live = c.threads.iter().any(|t| matches!(t.standing, Thread::Live { .. }) && !t.elsewhere);
         let turn = c.owner.as_ref().is_some_and(|o| o.live);
         let resuming = c.threads.iter().any(|t| t.resuming);
-        if live || turn || resuming {
+        // (A thread busy by its session holds it there as a live one does,
+        // until its session says it's idle.)
+        let busy = c.threads.iter().any(|t| t.busy.is_some() && !t.elsewhere);
+        if live || turn || resuming || busy {
             continue;
         }
         let mut at = now;

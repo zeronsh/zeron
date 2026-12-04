@@ -765,6 +765,7 @@ impl EngineRpc {
                         ended_at: session.filter(|_| !turn).and_then(|s| s.last_turn_outcome.map(|o| o.finished_at)),
                         elsewhere: at_work_elsewhere(row.work_at, &item.id, rows.shared.get(t)),
                         resuming: !live && resumed.contains(t),
+                        busy: (!live).then(|| Thread::busy(session, local.contains(t), now)).flatten(),
                     }
                 })
                 // (A linked chat counts only while it works: it isn't the
@@ -1733,7 +1734,7 @@ struct Applied {
 /// What a stalled card's orchestrator is told, once.
 pub(crate) fn stall_text(cards: &[(String, String, String)]) -> String {
     let mut out = String::from(
-        "[Board] Nothing is moving on these cards of yours. For each, do one: send its thread on (`send_message`), ask the person what only they can decide (`ask`, on the card), or close it saying why (`item_close`). Any still unmoved 2 minutes after your turn goes to the person as a question.",
+        "[Board] Nothing is moving on these cards of yours. For each, do one: send its thread on (`send_message` in mode `queue` or `auto`, the default: neither cuts a turn it is in), ask the person what only they can decide (`ask`, on the card), or close it saying why (`item_close`). Any still unmoved 2 minutes after your turn goes to the person as a question.",
     );
     for (id, title, said) in cards {
         out.push_str(&format!("\n- \"{}\" ({}): {}", one_line(title, 80), one_line(id, 40), one_line(said, 160)));

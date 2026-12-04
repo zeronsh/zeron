@@ -134,6 +134,61 @@ fn a_thread_reads_from_its_session() {
     assert_eq!(Thread::of(Some(&c), Some(&stopped), None, false, mins(3)), Thread::Stopped { at: mins(2) });
 }
 
+// ── Busy by its session, though not live ────────────────────────────────────
+
+fn task(command: &str, description: Option<&str>) -> zeron_proto::BackgroundTask {
+    serde_json::from_value(serde_json::json!({"id": "b1", "command": command, "description": description, "startedAt": mins(1)}))
+        .unwrap()
+}
+
+#[test]
+fn a_thread_busy_by_its_session_is_never_idle() {
+    let now = mins(1);
+    // Truly idle: nothing running, nothing waited on.
+    assert_eq!(Thread::busy(Some(&session("t1", SessionStatus::Idle)), false, now), None);
+    assert_eq!(Thread::busy(None, true, now), None);
+    // A background task of its own (a test suite): named by what it is.
+    let mut bg = session("t1", SessionStatus::Idle);
+    bg.background_tasks = vec![task("cargo test --workspace", None)];
+    assert_eq!(Thread::busy(Some(&bg), false, now).as_deref(), Some("cargo test --workspace"));
+    bg.background_tasks = vec![task("npm test", Some("Unit tests")), task("npm run dev", None)];
+    assert_eq!(Thread::busy(Some(&bg), true, now).as_deref(), Some("Unit tests and 1 more"));
+    // Another host's row with no heartbeat: what it left says nothing.
+    assert_eq!(Thread::busy(Some(&bg), false, mins(5)), None);
+    // This engine hosts it: its row is the truth, however old.
+    assert!(Thread::busy(Some(&bg), true, mins(5)).is_some());
+    // Its turn ended into a wait, or a tool call blocked on one, or
+    // subagents still running.
+    let mut waiting = session("t1", SessionStatus::Idle);
+    waiting.waiting = Some(serde_json::from_value(serde_json::json!({"since": mins(1), "on": []})).unwrap());
+    assert_eq!(Thread::busy(Some(&waiting), false, now).as_deref(), Some(""));
+    let mut blocked = session("t1", SessionStatus::Idle);
+    blocked.blocked_on_wait = true;
+    assert_eq!(Thread::busy(Some(&blocked), false, now).as_deref(), Some(""));
+    let mut subagents = session("t1", SessionStatus::Idle);
+    subagents.running_subagents = 2;
+    assert!(Thread::busy(Some(&subagents), false, now).is_some());
+    // Its terminal program at work.
+    let mut terminal = session("t1", SessionStatus::Idle);
+    terminal.terminal_activity = Some(serde_json::from_value(serde_json::json!({
+        "terminalId": "term1", "report": {"id": "p1", "state": "working"}, "updatedAt": mins(1),
+    })).unwrap());
+    assert_eq!(Thread::busy(Some(&terminal), false, now).as_deref(), Some("its terminal"));
+    // (And that report is the last thing it did.)
+    assert_eq!(Thread::active_at(Some(&terminal), None), Some(mins(1)));
+}
+
+#[test]
+fn a_working_or_waiting_thread_is_live_not_merely_busy() {
+    let c = chat("t1", "here");
+    // Streaming or in a long tool call: live (the card is Running, never stalled).
+    assert!(Thread::of(Some(&c), Some(&session("t1", SessionStatus::Working)), None, true, mins(30)).live());
+    // Its turn ended into a wait it will be woken from: live.
+    let mut waiting = session("t1", SessionStatus::Idle);
+    waiting.waiting = Some(serde_json::from_value(serde_json::json!({"since": mins(1), "on": []})).unwrap());
+    assert!(Thread::of(Some(&c), Some(&waiting), None, false, mins(1)).live());
+}
+
 // ── After a restart ─────────────────────────────────────────────────────────
 
 // ── Progress rows ───────────────────────────────────────────────────────────

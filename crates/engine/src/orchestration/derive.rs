@@ -33,7 +33,10 @@
 //!    turn ends, the engine asks the person itself ("Nothing is moving on
 //!    this": Continue / Close / Drop), which is rung 2. While the engine's
 //!    own check runs the card reads "Orchestrator checking" in Running: the
-//!    check is on it, and it has a deadline.
+//!    check is on it, and it has a deadline. Never while a thread of it is
+//!    busy by its session (a background task, a blocked wait, its terminal
+//!    at work: Running, waiting on that), nor until
+//!    [`STALL_SETTLE_SECS`] after the last thing its threads did.
 //!
 //! [`derive`] also says what the engine must do for the place to be true
 //! ([`Act`]): record a closing, raise or resolve one of its own asks, wake
@@ -86,6 +89,10 @@ pub(crate) struct ThreadFact {
     pub elsewhere: bool,
     /// At work when the engine stopped, its resume on its way.
     pub resuming: bool,
+    /// Not live, but its session says it isn't idle either: a background
+    /// task of its own, a blocked wait, its terminal at work
+    /// ([`Thread::busy`]): what on. Never stalled under it.
+    pub busy: Option<String>,
 }
 
 impl ThreadFact {
@@ -614,8 +621,26 @@ pub(crate) fn derive(f: &Facts, now: DateTime<Utc>) -> Derived {
         acts.push(Act::Raise(Raise::Stalled));
         Derived { acts, recheck, ..Derived::at(Place::NeedsYou, CardStatus::Stalled, Why::StallAsked) }
     };
-    // The last turn on it: its thread's, or its orchestrator's.
-    let last_end = here.iter().filter(|t| !t.elsewhere).filter_map(|t| t.ended_at).chain(f.owner.as_ref().and_then(|o| o.ended_at)).max();
+    // A thread of it is busy with work of its own (a test suite in the
+    // background, a blocked wait, its terminal): not stalled, and its
+    // orchestrator isn't told to send it on, which could cut that work. A
+    // stall the person was asked about and dismissed stays left alone.
+    if let Some(on) = here.iter().filter(|t| !t.elsewhere).find_map(|t| t.busy.clone())
+        && card.stall.as_ref().is_none_or(|s| s.ask.is_none())
+    {
+        let mut d = running(CardStatus::Waiting, Why::ThreadLive, Some(on).filter(|s| !s.is_empty()), None, acts);
+        d.recheck = sooner(d.recheck, Some(now + TimeDelta::seconds(STALL_SETTLE_SECS)));
+        return d;
+    }
+    // The last turn on it (its thread's, or its orchestrator's), or the
+    // last thing its threads did.
+    let last_end = here
+        .iter()
+        .filter(|t| !t.elsewhere)
+        .flat_map(|t| [t.ended_at, t.active_at])
+        .flatten()
+        .chain(f.owner.as_ref().and_then(|o| o.ended_at))
+        .max();
     let settles = last_end.map(|e| e + TimeDelta::seconds(STALL_SETTLE_SECS)).filter(|until| now < *until);
     match &card.stall {
         // A turn on it ended a moment ago: what it ended on (a route's

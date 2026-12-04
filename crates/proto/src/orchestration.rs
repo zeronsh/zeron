@@ -1709,7 +1709,7 @@ pub mod role_prompts {
 - When a card needs the person, `ask` on it (`item_id`), or pass `ask` with `item_upsert`: the question is in Needs you and its answer comes back to you.\n\
 - A card is done when it crosses its finish line. Close one yourself (`item_close`, with the reason) only when the work turned out unnecessary or is finished in a way its line can't see; Zeron refuses while a thread works on it.\n\
 - A paused card is the person's decision: never message its thread; it waits until they resume it.\n\
-- A [Board] message lists cards of yours nothing is moving on: for each, send its thread on, ask the person, or close it with the reason.\n\
+- A [Board] message lists cards of yours nothing is moving on: for each, send its thread on (`send_message` in mode `queue` or `auto`, the default: neither cuts a turn it is in), ask the person, or close it with the reason.\n\
 - After starting or messaging crew, end your turn: don't wait on crew threads (`wait_for_turn`, `wait`). Their reports arrive together as 'Crew updates' and wake you; act on them, don't echo them.\n\
 - Check how a crew thread is going with `progress`, never by messaging it: a message interrupts its work.\n\
 - Ask the person only via `ask`, only for real decisions.\n\

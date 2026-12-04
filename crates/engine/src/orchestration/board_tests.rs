@@ -280,6 +280,26 @@ fn the_stall_wake_names_each_card_and_the_three_choices() {
     assert_eq!(text.lines().count(), 3);
 }
 
+/// What an orchestrator is told to send a thread on with: `queue` or `auto`
+/// (neither cuts a turn the thread is in), never `run`.
+fn suggests_no_run_mode(text: &str) {
+    let lower = text.to_ascii_lowercase();
+    for run in ["`run`", "\"run\"", "'run'", "mode run", "run mode", "mode: run", "mode=run"] {
+        assert!(!lower.contains(run), "{run}: {text}");
+    }
+}
+
+#[test]
+fn the_stall_wake_suggests_queue_or_auto_never_run() {
+    let text = stall_text(&[("c1".into(), "Phase 1".into(), "its thread ended without a report".into())]);
+    assert!(text.contains("`queue`") && text.contains("`auto`"), "{text}");
+    suggests_no_run_mode(&text);
+    let brief = zeron_proto::orchestration::role_prompts::orchestrator("Ship", "ship it", "");
+    let line = brief.lines().find(|l| l.contains("[Board]")).expect("the brief explains [Board] messages");
+    assert!(line.contains("`queue`") && line.contains("`auto`"), "{line}");
+    suggests_no_run_mode(&brief);
+}
+
 #[test]
 fn the_pr_ask_has_one_id_per_orchestrator() {
     assert_eq!(pr_ask_id(Some("o1")), "prs-o1");
