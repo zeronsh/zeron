@@ -1,13 +1,3 @@
-//! Mermaid diagrams for the scripts (`ds/mermaid`): Merman 0.11 (a headless
-//! port of Mermaid's own parser, layouts and SVG, so diagrams lay out as
-//! Mermaid lays them out) in Zeron's style, as vectors zgx draws sharp at
-//! any size. Labels are measured with rustybuzz over the very faces usvg
-//! then draws them with (the app's Geist first), so text fits its boxes.
-//!   mermaid.save   { to, plate, svg }   a drawn diagram written to `to`
-//!                  (SVG for a `.svg` name, else the plate's PNG)
-//! answers `{ svg, plate_svg, plate, plate_color, w, h }`: `svg` the diagram on a clear
-//! The work goes on a thread of its own, one diagram at a time, under a
-//! deadline and Merman's interactive resource policy; the pictures are kept on disk by a
 use std::{
     collections::{HashMap, VecDeque},
     path::{Path, PathBuf},
@@ -30,17 +20,13 @@ const FILTER_COST: f32 = 10.0;
 const KEEP_FILES: usize = 600;
 const KEEP_FAILURES: usize = 256;
 
-/// The longest one diagram may take to lay out and draw.
 const DEADLINE: std::time::Duration = std::time::Duration::from_secs(4);
 
-// Bound inputs and serialize the CPU work across diagrams (the shipping
-// app's RENDER_LOCK); Merman stops a diagram at its deadline.
 static RENDER_LOCK: Mutex<()> = Mutex::new(());
 
 pub fn install(host: &ScriptHost) {
     host.async_action("mermaid.render", |arg| async move {
         let request = Request::from_value(&arg)?;
-        // (The plate's colour: the lightbox's panel is it.)
         let plate_color = Palette::from_request(&request).plate.hex();
         let dir = diagrams_dir();
         let drawn = off_thread(move || draw_cached(&request, &dir)).await.ok_or("Diagram could not be rendered")??;
@@ -53,8 +39,6 @@ pub fn install(host: &ScriptHost) {
             ("h", Value::from(drawn.h as f64)),
         ]))
     });
-    // `mermaid.save { to, plate, svg }`: the diagram written where the
-    // reader chose in the save panel.
     host.async_action("mermaid.save", |arg| async move {
         let text = |k: &str| arg.field(k).map(crate::auth::text).unwrap_or_default();
         let (to, plate, svg) = (text("to"), text("plate"), text("svg"));
@@ -63,15 +47,10 @@ pub fn install(host: &ScriptHost) {
     });
 }
 
-/// Where diagrams are kept: the engine's data dir, else the user's cache.
 fn diagrams_dir() -> PathBuf {
     crate::engine::data_dir().map(|d| d.join("mermaid")).unwrap_or_else(cache_dir)
 }
 
-/// A diagram saved where the reader chose (`ui.save_file`'s answer): as SVG
-/// (its vectors on their plate, text as outlines, so it reads anywhere) for
-/// a `.svg` name, else its PNG. The PNG is only ever one this module drew,
-/// in its own folder: the scripts can't have it copy any other file.
 fn save(to: String, plate: String, doc: String) -> Result<(), String> {
     let to = PathBuf::from(to);
     if to.as_os_str().is_empty() || !to.is_absolute() {
@@ -149,25 +128,21 @@ impl Rgba {
         format!("#{:02x}{:02x}{:02x}", b(self.0[0]), b(self.0[1]), b(self.0[2]))
     }
 
-    /// As CSS, alpha kept: a wash that lets what's under it show.
     fn css(self) -> String {
         let b = |v: f32| (v.clamp(0., 1.) * 255.).round() as u8;
         format!("rgba({}, {}, {}, {:.3})", b(self.0[0]), b(self.0[1]), b(self.0[2]), self.0[3].clamp(0., 1.))
     }
 
-    /// WCAG relative luminance (opaque).
     fn luminance(self) -> f32 {
         let lin = |c: f32| if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) };
         0.2126 * lin(self.0[0]) + 0.7152 * lin(self.0[1]) + 0.0722 * lin(self.0[2])
     }
 
-    /// WCAG contrast ratio between two opaque colours (1 to 21).
     fn contrast(self, other: Rgba) -> f32 {
         let (a, b) = (self.luminance(), other.luminance());
         (a.max(b) + 0.05) / (a.min(b) + 0.05)
     }
 
-    /// Hue (0..1), saturation and lightness.
     fn hsl(self) -> (f32, f32, f32) {
         let [r, g, b, _] = self.0;
         let (max, min) = (r.max(g).max(b), r.min(g).min(b));
@@ -274,16 +249,10 @@ pub struct Palette {
     accent_line: String,
     accent_wash: String,
     plate: Rgba,
-    /// The accent, opaque: the hue a mindmap's or a pie's sections turn from.
     accent: Rgba,
-    /// An edge label's pill: a step deeper than the fence in dark, the
-    /// window's own ground in light.
     badge: String,
-    /// A subgraph's ground: an ink wash over the fence; a composite
-    /// state's title strip a step stronger.
     cluster: String,
     cluster_head: String,
-    /// Ink for labels on a fill of the diagram's own (dark and light).
     ink_dark: Rgba,
     ink_light: Rgba,
 }
@@ -308,8 +277,6 @@ impl Palette {
             accent_wash: r.accent.opacity(0.12).over(node).hex(),
             plate: canvas,
             accent: r.accent.over(canvas),
-            // (Washes, not solid colours: the fence they sit on is glass over
-            // whatever the window shows, lighter than any opaque guess.)
             badge: if r.dark { Rgba::BLACK.opacity(0.32).css() } else { Rgba::WHITE.opacity(0.85).css() },
             cluster: r.text.opacity(if r.dark { 0.035 } else { 0.03 }).css(),
             cluster_head: r.text.opacity(if r.dark { 0.07 } else { 0.06 }).css(),
@@ -319,7 +286,6 @@ impl Palette {
     }
 }
 
-/// The app's Geist faces (fonts/), always there for a diagram's labels.
 const GEIST: [&[u8]; 5] = [
     include_bytes!("../fonts/Geist.ttf"),
     include_bytes!("../fonts/Geist-Medium.ttf"),
@@ -328,17 +294,12 @@ const GEIST: [&[u8]; 5] = [
     include_bytes!("../fonts/Geist-Italic.ttf"),
 ];
 
-/// This machine's fonts and the app's Geist: what labels are measured with
-/// (`measurement`) and drawn with (`svg_options`), so what is drawn fits
-/// the boxes Merman laid out.
 fn fonts() -> Arc<usvg::fontdb::Database> {
     static FONTS: OnceLock<Arc<usvg::fontdb::Database>> = OnceLock::new();
     FONTS
         .get_or_init(|| {
             let mut db = usvg::fontdb::Database::new();
             db.load_system_fonts();
-            // The app's own sans, installed or not: what the transcript
-            // reads in, so a diagram's labels match the prose around it.
             for face in GEIST {
                 db.load_font_data(face.to_vec());
             }
@@ -347,8 +308,6 @@ fn fonts() -> Arc<usvg::fontdb::Database> {
         .clone()
 }
 
-/// The theme's sans when this machine has it, else the app's Geist, then
-/// common sans faces, in the order they're looked for.
 fn font_family(theme: &str) -> String {
     let theme = theme.trim().trim_matches('"');
     let fallbacks = "Geist, Helvetica Neue, Helvetica, Arial, Liberation Sans, DejaVu Sans, Noto Sans, sans-serif";
@@ -563,10 +522,6 @@ fn on_plate(svg: &str, w: f32, h: f32, fill: &str) -> String {
     }
 }
 
-/// The source as SVG in Zeron's style: Merman's `base` theme with every
-/// role the palette's, labels measured in the faces they're drawn with,
-/// and the output kept to what resvg draws (`resvg_safe`: no
-/// `foreignObject`, inline labels as text).
 pub fn render(source: &str, palette: &Palette) -> Result<String, String> {
     if source.trim().is_empty() {
         return Err("Diagram is empty".into());
@@ -595,8 +550,6 @@ pub fn render(source: &str, palette: &Palette) -> Result<String, String> {
             ..Default::default()
         };
         let control = OperationControl::new().with_deadline(DEADLINE);
-        // Decisions as Zeron's question cards; should the rewrite not parse,
-        // the source as written.
         let softened = soften_decisions(source, palette);
         let output = match softened.as_deref() {
             Some(soft) => renderer
@@ -617,9 +570,6 @@ pub fn render(source: &str, palette: &Palette) -> Result<String, String> {
     .unwrap_or_else(|_| Err("Diagram could not be rendered".into()))
 }
 
-/// Mermaid's own theme variables, every role from the palette (`base` is
-/// the theme Mermaid derives nothing surprising from). Explicit `style`,
-/// `classDef` and `%%{init}%%` in a source still win over these.
 fn site_config(p: &Palette) -> serde_json::Value {
     use serde_json::{Map, Value as Json, json};
     let colors: &[(&str, &String)] = &[
@@ -662,7 +612,6 @@ fn site_config(p: &Palette) -> serde_json::Value {
         ("altBackground", &p.group),
         ("stateBkg", &p.node),
         ("stateBorder", &p.border),
-        // (Unset, Mermaid derives it as the node's own fill: invisible.)
         ("stateLabelColor", &p.text),
         ("compositeBackground", &p.group),
         ("compositeTitleBackground", &p.node),
@@ -699,12 +648,7 @@ fn site_config(p: &Palette) -> serde_json::Value {
         ("git0", &p.accent_line),
     ];
     let mut variables: Map<String, Json> = colors.iter().map(|(k, v)| (k.to_string(), Json::from(v.as_str()))).collect();
-    // No ground of Mermaid's own under edge labels: their pills are
-    // (`badges`), and a baked square would show inside them.
     variables.insert("edgeLabelBackground".into(), Json::from("transparent"));
-    // A git graph's branches after the first, each its own hue turned from
-    // the accent's (unset, `base` greys them all), labels in the theme's
-    // text on them.
     let (hue, sat, _) = p.accent.hsl();
     for i in 1..8 {
         let h = hue + i as f32 / 8. * 0.85;
@@ -721,9 +665,6 @@ fn site_config(p: &Palette) -> serde_json::Value {
         "darkMode": p.dark,
         "fontFamily": p.font,
         "fontSize": "14px",
-        // ELK's orthogonal routing with its bends rounded: edges read as
-        // tidy wiring rather than crossing curves. (A source's own
-        // `%%{init}%%` still picks another layout or curve.)
         "layout": "elk",
         "flowchart": { "padding": 12, "nodeSpacing": 40, "rankSpacing": 44, "curve": "rounded" },
         "sequence": { "mirrorActors": false, "actorMargin": 40, "boxMargin": 8, "noteMargin": 10, "messageMargin": 32 },
@@ -731,11 +672,6 @@ fn site_config(p: &Palette) -> serde_json::Value {
     })
 }
 
-/// What Mermaid's CSS can't be told through its variables: decisions in
-/// the accent, a quiet ground under edge labels, no drop shadow on actors,
-/// and a mindmap's deep branches drawn (Mermaid sizes them `17 - 3 * depth`,
-/// negative past the fourth level: a browser falls back to 1px, resvg draws
-/// nothing).
 fn host_css(p: &Palette) -> String {
     format!(
         ".node polygon.label-container {{ fill: {wash}; stroke: {accent}; }}\n\
@@ -759,10 +695,6 @@ fn host_css(p: &Palette) -> String {
     )
 }
 
-/// A mindmap's (and timeline's) sections: Mermaid colours them from
-/// `cScale0..11`, which `base` derives as near black here. Each turns from
-/// the accent's hue, soft enough for the theme's text on it; its edges a
-/// step stronger, so they read on the canvas. The root (`-1`) is the accent.
 fn section_css(p: &Palette) -> String {
     let (hue, sat, _) = p.accent.hsl();
     let sat = sat.clamp(0.25, 0.55);
@@ -791,8 +723,6 @@ fn short(error: &str) -> String {
     if line.chars().count() > 160 { format!("{}…", line.chars().take(159).collect::<String>()) } else { line.to_string() }
 }
 
-/// Finishing touches on Merman's output: softer corners on plain node and
-/// cluster boxes (Zeron's card corner), whatever corner Mermaid gave them.
 fn restyle(svg: String) -> String {
     let mut out = String::with_capacity(svg.len() + 1024);
     let mut rest = svg.as_str();
@@ -813,22 +743,15 @@ fn restyle(svg: String) -> String {
     out
 }
 
-/// Edge labels as pills: a rounded badge under each (a flowchart's, a
-/// state's, a class's relation), its size the label's own (Merman places
-/// each label's box at `translate(-w/2, -h/2)`), in place of Mermaid's
-/// square ground.
 fn badges(svg: String, _palette: &Palette) -> String {
     const EDGE_LABEL: &str = "<g class=\"edgeLabel\"";
     const LABEL: &str = "<g class=\"label\"";
     let mut out = String::with_capacity(svg.len() + 4096);
     let mut rest = svg.as_str();
-    // The label documents edge labels draw (`<use href>`), whose baked
-    // ground goes.
     let mut grounds: Vec<String> = Vec::new();
     while let Some(at) = rest.find(EDGE_LABEL) {
         out.push_str(&rest[..at]);
         rest = &rest[at..];
-        // Its label, before the edge label closes (an empty one has none).
         let close = rest.find("</g>").unwrap_or(rest.len());
         let Some(label) = rest[..close].find(LABEL) else {
             out.push_str(&rest[..EDGE_LABEL.len()]);
@@ -859,10 +782,6 @@ fn badges(svg: String, _palette: &Palette) -> String {
     drop_grounds(out, &grounds)
 }
 
-/// `svg` with the filled backdrop rect taken out of each of the `ids`'
-/// label documents: the HTML label's `background-color`, which Merman
-/// bakes in as a square (Mermaid's theme turns a clear one into half
-/// black).
 fn drop_grounds(mut svg: String, ids: &[String]) -> String {
     for id in ids {
         let needle = format!("id=\"{id}\"");
@@ -884,8 +803,6 @@ fn drop_grounds(mut svg: String, ids: &[String]) -> String {
     svg
 }
 
-/// A label box's size from its `translate(-w/2,-h/2)`; none for an empty
-/// label.
 fn label_size(tag: &str) -> Option<(f32, f32)> {
     let at = tag.find("translate(")? + "translate(".len();
     let inner = &tag[at..at + tag[at..].find(')')?];
@@ -895,8 +812,6 @@ fn label_size(tag: &str) -> Option<(f32, f32)> {
     (w > 1. && h > 1.).then_some((w, h))
 }
 
-/// A flowchart's arrowheads as fine open chevrons (Mermaid's are solid
-/// wedges): the same markers and placement, their paths only.
 fn thin_arrows(svg: String) -> String {
     const STYLE: &str = "fill:none;stroke-width:1.4;stroke-linecap:round;stroke-linejoin:round";
     let shapes = [
@@ -932,13 +847,6 @@ fn thin_arrows(svg: String) -> String {
     out
 }
 
-/// A flowchart's decisions (`id{text}`) as Zeron's question cards: rounded
-/// boxes, dashed in the accent, rather than Mermaid's diamonds, which take
-/// twice the room for the same words and shrink a diagram fitted to the
-/// reading column. Only decisions the source doesn't style itself
-/// (`style`, `class`, `:::`); `{{hexagons}}`, `@{ shape }` and braces in
-/// quotes or edge labels stay as they are. None when there's nothing to
-/// change, or not a flowchart.
 fn soften_decisions(source: &str, palette: &Palette) -> Option<String> {
     if !matches!(diagram_keyword(source), Some("flowchart" | "graph")) {
         return None;
@@ -976,8 +884,6 @@ fn soften_decisions(source: &str, palette: &Palette) -> Option<String> {
                     let prev = if i > 0 { chars[i - 1] } else { ' ' };
                     let next = chars.get(i + 1).copied().unwrap_or(' ');
                     let id_start = (0..i).rev().take_while(|&j| ident(chars[j])).last();
-                    // A body with no brace in it (a hexagon's `{{` or a
-                    // `@{` shape aren't decisions), closed on this line.
                     let close = (i + 1..chars.len()).find(|&j| chars[j] == '}' || chars[j] == '{').filter(|&j| chars[j] == '}');
                     if let (Some(start), Some(close)) = (id_start, close)
                         && ident(prev)
@@ -1030,15 +936,8 @@ fn diagram_keyword(source: &str) -> Option<&str> {
     lines.find(|line| !line.starts_with("%%")).and_then(|line| line.split_whitespace().next())
 }
 
-/// Labels kept legible on fills a source gives its nodes (`classDef`,
-/// `style`): a light fill written for Mermaid's light theme leaves the
-/// theme's light text unreadable in dark, and the other way round. A label
-/// (drawn from `<defs>`, by `<use href>`) whose ink has less than 3:1
-/// against its node's own fill takes whichever of dark and light ink reads
-/// best; an ink the source chose that reads is kept.
 fn legible_labels(svg: String, palette: &Palette) -> String {
     const NODE: &str = "<g class=\"node";
-    // Each node's own fill, by the labels it draws.
     let mut fills: HashMap<String, Rgba> = HashMap::new();
     let mut at = 0;
     while let Some(start) = svg[at..].find(NODE).map(|i| at + i) {
@@ -1062,7 +961,6 @@ fn legible_labels(svg: String, palette: &Palette) -> String {
     for (id, fill) in fills {
         let needle = format!("id=\"{id}\"");
         let Some(from) = out.find(&needle) else { continue };
-        // Its label: up to the next label's definition.
         let to = out[from + needle.len()..].find(" id=\"").map_or(out.len(), |i| from + needle.len() + i);
         let region = &out[from..to];
         let mut fixed = String::with_capacity(region.len());
@@ -1079,8 +977,6 @@ fn legible_labels(svg: String, palette: &Palette) -> String {
     out
 }
 
-/// A node's own fill: its shape's `style="fill:#…"` (a source's), not the
-/// theme's (which comes from the stylesheet).
 fn own_fill(node: &str) -> Option<Rgba> {
     let at = node.find("style=\"fill:#")?;
     let hex = &node[at + 12..];
@@ -1088,8 +984,6 @@ fn own_fill(node: &str) -> Option<Rgba> {
     Rgba::parse(&hex[..end]).filter(|c| c.0[3] > 0.5)
 }
 
-/// A `<text>` tag with its ink, if it can't be read on `fill`, made one
-/// that can.
 fn legible_tag(tag: &str, fill: Rgba, palette: &Palette) -> String {
     let ink_of = |tag: &str| -> Option<(String, Rgba)> {
         let at = tag.find(" fill=\"#")?;
@@ -1106,7 +1000,6 @@ fn legible_tag(tag: &str, fill: Rgba, palette: &Palette) -> String {
         .replace(&format!("fill:{written}"), &format!("fill:{}", better.hex()))
 }
 
-/// `tag` without its ` name="…"`.
 fn strip_attribute(tag: String, name: &str) -> String {
     let needle = format!(" {name}=\"");
     let Some(at) = tag.find(&needle) else { return tag };
@@ -1114,8 +1007,6 @@ fn strip_attribute(tag: String, name: &str) -> String {
     format!("{}{}", &tag[..at], &tag[at + needle.len() + close + 1..])
 }
 
-/// How labels are measured: Merman's own line breaking and heights, each
-/// line's width shaped by rustybuzz in the face usvg will draw it with.
 fn measurement() -> merman::svg::TextMeasurementPolicy {
     use merman::svg::{DeterministicTextMeasurer, MeasurementProfileId, TextMeasurementPolicy, TextMeasurementProfile, TextMeasurementProfileIdentity};
     static POLICY: OnceLock<TextMeasurementPolicy> = OnceLock::new();
@@ -1133,8 +1024,6 @@ fn measurement() -> merman::svg::TextMeasurementPolicy {
         .clone()
 }
 
-/// Shaped widths, in ems, by face and text; kept for the run (labels repeat
-/// across a diagram's wrap probes and across diagrams).
 #[derive(Default)]
 struct Widths {
     kept: Mutex<HashMap<(usvg::fontdb::ID, String), f64>>,
@@ -1142,9 +1031,6 @@ struct Widths {
 }
 
 impl Widths {
-    /// `text`'s width in pixels at `style`: the face usvg picks for the
-    /// style's families, weight and slant, and for any character it lacks,
-    /// the first face that has it (as usvg falls back when drawing).
     fn width(&self, text: &str, style: &merman::svg::TextStyle) -> f64 {
         if text.is_empty() {
             return 0.;
@@ -1154,7 +1040,6 @@ impl Widths {
         let Some(face) = query(&db, style) else {
             return text.chars().count() as f64 * size * 0.55;
         };
-        // Runs of characters the face has, and of each it lacks.
         let runs = db
             .with_face_data(face, |data, index| {
                 let parsed = ttf_parser::Face::parse(data, index).ok()?;
@@ -1185,7 +1070,6 @@ impl Widths {
         em * size
     }
 
-    /// The first face that has `c`, found once a run.
     fn fallback(&self, db: &usvg::fontdb::Database, c: char) -> Option<usvg::fontdb::ID> {
         if let Some(found) = self.fallbacks.lock().unwrap_or_else(|e| e.into_inner()).get(&c) {
             return *found;
@@ -1227,7 +1111,6 @@ impl Widths {
     }
 }
 
-/// The face usvg would draw `style` in: its families in order, then sans.
 fn query(db: &usvg::fontdb::Database, style: &merman::svg::TextStyle) -> Option<usvg::fontdb::ID> {
     use usvg::fontdb::{Family, Query, Stretch, Style, Weight};
     let names: Vec<String> = style
@@ -1358,10 +1241,6 @@ mod tests {
             format!("<g {attr}>").repeat(n) + "<rect width='3000' height='2000' fill='red'/>" + &"</g>".repeat(n)
         };
         let blur = "<filter id='f'><feGaussianBlur stdDeviation='50'/></filter>";
-        // enough to matter (these took gigabytes and minutes to draw with
-        // the old renderer, which wrote the value out unescaped). Merman
-        // escapes it: no element of the agent's reaches the SVG, and what
-        // is drawn stays cheap; refused is fine too.
         for body in [nest("opacity='.9'", 300), format!("{blur}{}", nest("filter='url(#f)'", 60))] {
             let source = format!("flowchart TD\n  A[\"{}\"]\n  style A fill:#fff\"/>{body}<rect x=\"0", "w".repeat(420));
             let Ok(svg) = render(&source, &palette) else { continue };
@@ -1379,8 +1258,6 @@ mod tests {
         assert!(draw(&doc(nest("opacity='.9'", 1)), &palette).is_ok());
     }
 
-    /// Labels are measured in the faces they're drawn with: every node's
-    /// label sits inside its box (the old renderer's measure overflowed).
     #[test]
     fn labels_fit_their_boxes() {
         let palette = Palette::from_request(&request(FLOWCHART, false));
@@ -1405,8 +1282,6 @@ mod tests {
         }
     }
 
-    /// No label is inked in the fill it sits on: Mermaid derives some label
-    /// colours (a state's) from the node's when its variable is unset.
     #[test]
     fn labels_are_never_inked_in_their_node_s_fill() {
         let sources = [
@@ -1433,8 +1308,6 @@ mod tests {
         }
     }
 
-    /// A light `classDef` fill (written for Mermaid's light theme) keeps a
-    /// readable label in dark; an ink the source chose that reads is kept.
     #[test]
     fn labels_on_a_source_s_fills_stay_legible() {
         let palette = Palette::from_request(&request(FLOWCHART, true));
@@ -1454,8 +1327,6 @@ mod tests {
         assert!(inks.iter().any(|ink| ink.hex() == "#78350f"), "the source's own ink is kept");
     }
 
-    /// A mindmap's deep branches are drawn (Mermaid sizes them negative
-    /// past the fourth level) and its sections aren't black.
     #[test]
     fn mindmap_branches_are_all_drawn() {
         let palette = Palette::from_request(&request(FLOWCHART, true));
@@ -1467,8 +1338,6 @@ mod tests {
         assert!(pics.w > 50.);
     }
 
-    /// A flowchart's own decisions become question cards; a styled one, a
-    /// hexagon, a shape, and braces in quotes or edge labels stay put.
     #[test]
     fn decisions_become_cards_unless_the_source_says_otherwise() {
         let palette = Palette::from_request(&request(FLOWCHART, true));
@@ -1478,23 +1347,18 @@ mod tests {
         assert!(soft.contains("C{Styled}") && soft.contains("D{{Hex}}") && soft.contains("E@{ shape: diam }"), "{soft}");
         assert!(soft.contains("F[\"a {b} c\"]") && soft.contains("G{Inline}:::mine") && soft.contains("|\"x{y}\"|"), "{soft}");
         assert!(soft.trim_end().ends_with("class A,B zeronDecision"), "{soft}");
-        // It still draws, with no diamond for them.
         let svg = render(source, &palette).unwrap();
         assert!(svg.contains("zeronDecision"));
-        // Other diagrams, and a flowchart with none, are left alone.
         assert_eq!(soften_decisions(SEQUENCE, &palette), None);
         assert_eq!(soften_decisions("flowchart LR\n  A --> B", &palette), None);
     }
 
-    /// A rewrite Mermaid can't parse falls back to the source as written.
     #[test]
     fn a_decision_rewrite_that_fails_draws_the_source() {
         let palette = Palette::from_request(&request(FLOWCHART, false));
         assert!(render("flowchart TD\n  A{Ready?} --> B\n  click A call x()", &palette).is_ok());
     }
 
-    /// Edge labels sit on pills sized to them; arrowheads are open
-    /// chevrons; edges are routed by ELK.
     #[test]
     fn labels_are_pills_and_arrows_are_fine() {
         let palette = Palette::from_request(&request(FLOWCHART, true));
@@ -1507,8 +1371,6 @@ mod tests {
         assert!(draw(&svg, &palette).is_ok());
     }
 
-    /// Save writes the vectors for a `.svg` name, else copies a PNG this
-    /// module drew; it copies no other file.
     #[test]
     fn save_writes_only_diagrams() {
         let out = scratch("save");
@@ -1524,8 +1386,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&out);
     }
 
-    /// Class diagrams with annotations (`<<interface>>`), which the old
-    /// renderer refused, draw.
     #[test]
     fn class_annotations_draw() {
         let palette = Palette::from_request(&request(FLOWCHART, true));
@@ -1561,7 +1421,6 @@ mod tests {
         assert!(Rgba::parse("red").is_none());
         let palette = Palette::from_request(&request(FLOWCHART, false));
         let svg = render("flowchart TD\nA[Start] --> B{Ready?}\nB --> C[End]", &palette).unwrap();
-        // Nodes as Zeron's cards, in the palette; no foreign HTML for usvg.
         assert!(svg.contains("<rect rx=\"8\" ry=\"8\" "));
         assert!(svg.contains(&palette.node) && svg.contains(&palette.accent_wash));
         assert!(!svg.contains("<foreignObject"));

@@ -1,5 +1,3 @@
--- message's, the composer's), ⌘C copies the picture, ⌘S saves a diagram
--- (an item with `svg`), and its controls (a
 local Icon = require("@self/icon")
 local IconButton = require("@self/icon_button").IconButton
 local glass = require("@self/glass")
@@ -17,9 +15,6 @@ export type Item = {
 	w: number?,
 	h: number?,
 	svg: string?,
-	-- A vector picture's own ground (a diagram's fill): with `svg`, it shows
-	-- on a panel of that colour, rounded as Zeron's dialogs, rather than
-	-- loose over the scrim.
 	bg: string?,
 	key: string?,
 }
@@ -28,8 +23,6 @@ type Shown = { items: { Item }, index: number, group: string? }
 type Rect = { x: number, y: number, w: number, h: number }
 
 local OPEN = ui.state("open", nil :: Shown?)
--- An opening waiting for the harbor to take focus first (`M.open`), and
--- the hosts that have one.
 local HARBOR = ui.state("harbor", nil :: Shown?)
 local hosts = 0
 local LIFTED = ui.state("lifted", nil :: string?)
@@ -45,15 +38,10 @@ local DRAG = 4
 local SETTLE = 140
 local SVG_PIXELS = 8000000
 local IDLE = 1600
--- A diagram opening: drawn unseen this long first (its SVG rasterizes in
--- the first frame that shows it, 10-20 ms for a large one, and its plate
--- is uploaded), at this opacity (drawn, not skipped), then it grows in
--- from this scale as a dialog does, and back to it as it goes.
 local PREPARE = 64
 local UNSEEN = 0.001
 local ENTER_SCALE = 0.96
 
--- A set shown whose picture is a diagram (an item with `svg`).
 local function is_vector(s: Shown): boolean
 	local it = s.items[s.index]
 	return it ~= nil and it.svg ~= nil
@@ -109,15 +97,6 @@ function M.open(items: { Item }, index: number, group: string?)
 	end
 	index = math.clamp(index, 1, #items)
 	local want = { items = items, index = index, group = group }
-	-- zgx's modal gives focus back, as it closes, to what had it as it
-	-- opened, scrolling to show it: a diagram's Expand or Copy pressed
-	-- earlier and read past since, or the thumbnail itself (taller than
-	-- its view, it can't all show), and closing scrolled the reply there.
-	-- So focus goes first to the host's harbor, off the reply (left where
-	-- it is), and the modal opens once it has it; closing gives it back to
-	-- the harbor, and the thumbnail is given focus without a scroll
-	-- (`leave`). Already open (another of the set), or with no host to
-	-- show it, it opens as it is.
 	if OPEN:peek() ~= nil or hosts == 0 then
 		OPEN:set(want)
 		return
@@ -145,8 +124,6 @@ local function copy_image(item: Item)
 	end
 end
 
--- A diagram (an item with `svg`) saved where the reader picks, through the
--- host (`mermaid.save`): SVG for a `.svg` name, else its PNG.
 local function save_image(item: Item)
 	if not item.svg then
 		return
@@ -249,9 +226,6 @@ local StageView = ui.component(function(st: Stage): Node
 		local foot = n("zeron.lightbox.foot", 72)
 		return inset, inset, math.max(1, size.width - inset * 2), math.max(1, size.height - inset - foot)
 	end
-	-- A diagram's panel (an item with `svg`): the room, rounded as a
-	-- dialog's, on the diagram's own fill; the diagram zooms and pans inside
-	-- it, a margin kept round it when fitted. Nil for a picture.
 	local function panel(): Rect?
 		local it = item()
 		if not it or not it.svg then
@@ -290,8 +264,6 @@ local StageView = ui.component(function(st: Stage): Node
 		end
 		local p = panel()
 		if p then
-			-- (A diagram keeps to its panel: its edges never inside the
-			-- panel's once it's larger.)
 			view.cx = p.x + axis(view.cx - p.x, nat.w * view.s, p.w, p.w / 2)
 			view.cy = p.y + axis(view.cy - p.y, nat.h * view.s, p.h, p.h / 2)
 			return
@@ -606,9 +578,6 @@ local StageView = ui.component(function(st: Stage): Node
 		local pan = panel()
 		local radius = n("zeron.dialog.radius", 16)
 		if pan and st.morphing:get() and st.from.rect then
-			-- A diagram from its thumbnail: the clip opens from the
-			-- thumbnail's box to the panel, its corner to a dialog's, while
-			-- the diagram grows from the thumbnail's crop to its fitted size.
 			local t = st.t:get()
 			local a = st.from.rect :: Rect
 			local cx, cy = lerp(a.x, pan.x, t), lerp(a.y, pan.y, t)
@@ -666,9 +635,6 @@ local StageView = ui.component(function(st: Stage): Node
 			sn = { x = mx - sw / 2, y = my - sh / 2, w = sw, h = sh }
 		end
 		if pan then
-			-- A diagram at rest: clipped to its panel, placed in it (the
-			-- panel growing in and out with it about the middle, as a dialog
-			-- does: `settle`).
 			local pw, ph = pan.w * settle, pan.h * settle
 			local px, py = pan.x + (pan.w - pw) / 2, pan.y + (pan.h - ph) / 2
 			return {
@@ -755,7 +721,6 @@ local StageView = ui.component(function(st: Stage): Node
 	local press: { x: number, y: number, cx: number, cy: number, dragged: boolean, samples: { { number } } }? = nil
 	local last_move: { number }? = nil
 	local function inside(px: number, py: number): boolean
-		-- (A diagram's whole panel is its: a click on its margin keeps it.)
 		local r = panel() or rest_rect()
 		return r ~= nil and px >= r.x and px <= r.x + r.w and py >= r.y and py <= r.y + r.h
 	end
@@ -981,7 +946,6 @@ local StageView = ui.component(function(st: Stage): Node
 			copy_image(it)
 		end
 	end))
-	-- (A diagram's: its vectors or its picture, to a file.)
 	table.insert(island_props, ui.show(function(): boolean
 		local it = item()
 		return it ~= nil and it.svg ~= nil
@@ -1175,7 +1139,6 @@ local StageView = ui.component(function(st: Stage): Node
 				return math.clamp(st.alpha:get(), 0, 1)
 			end,
 		},
-		-- The picture, in its clip (a diagram's panel, on its own fill).
 		ui.div {
 			ref = stage_ref,
 			absolute = true,
@@ -1356,7 +1319,6 @@ local StageView = ui.component(function(st: Stage): Node
 					return geo().k
 				end,
 			},
-			-- scaled up past that.
 			ui.svg {
 				src = function(): string
 					local it = item()
@@ -1456,7 +1418,6 @@ local HostBody = ui.component(function(): Node
 	local from: { rect: Rect?, radius: number } = { rect = nil, radius = 0 }
 	local api: { rect: () -> Rect?, ready: () -> boolean, gone: () -> boolean }? = nil
 	local moving: { any } = {}
-	-- (A diagram's preparing, superseded by a later opening or a close.)
 	local prepare_gen = 0
 	local function stop()
 		for _, a in moving do
@@ -1496,13 +1457,6 @@ local HostBody = ui.component(function(): Node
 		local rect, radius = thumb(s)
 		local snappy = Motion.SNAPPY
 		if s and is_vector(s) and not reduced() then
-			-- A diagram comes up as a dialog does, not out of its thumbnail:
-			-- zgx rasterizes an SVG in the first frame that shows it, and a
-			-- morph has the thumbnail's pixels, the plate's and the SVG's
-			-- taking over from each other mid-motion (a flicker). So it is
-			-- drawn first, unseen (`PREPARE`, the frames its raster takes),
-			-- then fades and grows in, drawn whole all the way. Its
-			-- thumbnail stays where it is, under the scrim.
 			prepare_gen += 1
 			local gen = prepare_gen
 			local function enter()
@@ -1579,15 +1533,10 @@ local HostBody = ui.component(function(): Node
 		local rect, radius = thumb(s)
 		local snappy = Motion.SNAPPY
 		local function done()
-			-- (The thumbnail shows again first, so it can take focus
-			-- below: a hidden node takes none.)
 			ui.batch(function()
 				LIFTED:set(nil)
 			end)
 			up:set(false)
-			-- (The modal gives focus back to the harbor: the thumbnail
-			-- takes it, left where it is, for the keyboard, and the harbor
-			-- goes.)
 			local el = if s then thumbs[key_of(s.group, s.index, s.items) or ""] else nil
 			if el and el.mounted then
 				el:focus({ scroll = false })
@@ -1599,7 +1548,6 @@ local HostBody = ui.component(function(): Node
 				snap:set("")
 			end)
 		end
-		-- (A diagram's preparing, if it hadn't come up yet, comes to nothing.)
 		prepare_gen += 1
 		local vector = s ~= nil and is_vector(s)
 		if rect and not vector and api and api.ready() and not api.gone() and not reduced() then
@@ -1698,10 +1646,6 @@ local HostBody = ui.component(function(): Node
 	end)
 	return ui.div {
 		theme = { backdrop = "#00000000" },
-		-- The harbor: what holds focus as the modal opens, off the reply,
-		-- so the modal, closing, gives focus back here and scrolls nothing
-		-- (`M.open`). Shown only while an opening waits for it, or the
-		-- lightbox is up: the modal holds focus then, so Tab never finds it.
 		ui.show(
 			function(): boolean
 				return HARBOR:get() ~= nil
@@ -1773,9 +1717,6 @@ function M.source(group: string, id: string | number, radius: number?): { [strin
 		opacity = function(): number
 			return if LIFTED:get() == key then 0 else 1
 		end,
-		-- (A press leaves focus where it is: taking it would scroll a
-		-- thumbnail taller than its view to show it, under the lightbox
-		-- opening, and the modal would scroll back to it as it closed.)
 		focus_on_press = false,
 	}
 end
