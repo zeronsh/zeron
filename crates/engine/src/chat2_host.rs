@@ -97,6 +97,9 @@ impl EngineChatSink {
             }
         }
         self.persistence.applied(cursor, false);
+        if let Some(handle) = self.handle.upgrade() {
+            handle.wake_checkpoint_if_parked_for_size();
+        }
         RowImportOutcome::Applied
     }
 
@@ -175,9 +178,11 @@ impl ChatDocSink for EngineChatSink {
         if result.is_ok()
             && let Some(handle) = self.handle.upgrade()
             && handle.has_checkpoint_barrier()
-            && let Ok(meta) = loro::LoroDoc::decode_import_blob_meta(bytes, true)
         {
-            handle.retire_covered_rejections(&self.store, &meta.partial_end_vv);
+            handle.wake_checkpoint_if_parked_for_size();
+            if let Ok(meta) = loro::LoroDoc::decode_import_blob_meta(bytes, true) {
+                handle.retire_covered_rejections(&self.store, &meta.partial_end_vv);
+            }
         }
         result
     }
@@ -288,6 +293,7 @@ impl ChatDocSink for EngineChatSink {
             if let Some(handle) = self.handle.upgrade()
                 && doc.doc().oplog_vv() != before
             {
+                handle.wake_checkpoint_if_parked_for_size();
                 if handle.republishes_imports() {
                     if let Ok(exported) = export_updates_capped(doc.doc(), &before) {
                         match exported {

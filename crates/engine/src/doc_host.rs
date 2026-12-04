@@ -601,6 +601,7 @@ pub struct ChatDocHandle {
     checkpoint_barrier: AtomicBool,
     checkpoint_barrier_lock: Mutex<()>,
     barrier_wake: Arc<tokio::sync::Notify>,
+    checkpoint_too_large_vv: Mutex<Option<loro::VersionVector>>,
     chat2_local_sub: Mutex<Option<loro::Subscription>>,
     relay: Mutex<Option<Arc<relay::ChatRelayState>>>,
     reopen: Mutex<ReopenRefresh>,
@@ -726,6 +727,36 @@ impl ChatDocHandle {
         self.checkpoint_barrier.load(Ordering::Acquire)
     }
 
+    pub(crate) fn checkpoint_parked_for_size(&self) -> bool {
+        let parked = lock(&self.checkpoint_too_large_vv);
+        parked
+            .as_ref()
+            .is_some_and(|vv| *vv == self.doc.doc().oplog_vv())
+    }
+
+    pub(crate) fn park_checkpoint_too_large(&self, vv: loro::VersionVector) {
+        *lock(&self.checkpoint_too_large_vv) = Some(vv);
+    }
+
+    pub(crate) fn clear_checkpoint_too_large(&self) {
+        *lock(&self.checkpoint_too_large_vv) = None;
+    }
+
+    pub(crate) fn wake_checkpoint_if_parked_for_size(&self) {
+        if !self.has_checkpoint_barrier() {
+            return;
+        }
+        let mut parked = lock(&self.checkpoint_too_large_vv);
+        if parked
+            .as_ref()
+            .is_some_and(|vv| *vv != self.doc.doc().oplog_vv())
+        {
+            *parked = None;
+            drop(parked);
+            self.barrier_wake.notify_one();
+        }
+    }
+
     pub(crate) fn note_checkpoint_barrier(&self) {
         let _barrier = lock(&self.checkpoint_barrier_lock);
         self.checkpoint_barrier.store(true, Ordering::Release);
@@ -778,21 +809,32 @@ impl ChatDocHandle {
 
     pub(crate) fn release_checkpoint_barrier(&self, store: &DocsStore) {
         let client_guard = lock(&self.chat2);
-        let (pending, promoted_oversized) = {
-            let barrier = lock(&self.checkpoint_barrier_lock);
-            match self.select_uploadable_prefix_locked(store, &barrier) {
-                Ok(result) => result,
-                Err(_) => return,
-            }
-        };
         let relay_state = lock(&self.relay).clone();
-        if let Some(client) = &*client_guard {
+        loop {
+            let epoch_before = client_guard
+                .as_ref()
+                .map(|client| client.rejection_epoch());
+            let (pending, promoted_oversized) = {
+                let barrier = lock(&self.checkpoint_barrier_lock);
+                match self.select_uploadable_prefix_locked(store, &barrier) {
+                    Ok(result) => result,
+                    Err(_) => return,
+                }
+            };
+            let Some(client) = &*client_guard else {
+                if promoted_oversized
+                    && let Some(state) = &relay_state
+                {
+                    state.publish_oversized_local(&[]);
+                }
+                return;
+            };
             let uploadable = match &relay_state {
                 Some(state) => state.uploadable(pending),
                 None => pending,
             };
-            for (id, bytes) in uploadable {
-                client.enqueue_batch_with_durability(id, bytes, true);
+            if !client.enqueue_replay_prefix(epoch_before.unwrap_or(0), uploadable) {
+                continue;
             }
             if promoted_oversized {
                 if let Some(state) = &relay_state {
@@ -800,10 +842,7 @@ impl ChatDocHandle {
                 }
                 client.notify_checkpoint_needed();
             }
-        } else if promoted_oversized
-            && let Some(state) = &relay_state
-        {
-            state.publish_oversized_local(&[]);
+            return;
         }
     }
 
@@ -2196,6 +2235,7 @@ impl DocHost {
             ),
             checkpoint_barrier_lock: Mutex::new(()),
             barrier_wake: Arc::new(tokio::sync::Notify::new()),
+            checkpoint_too_large_vv: Mutex::new(None),
             chat2_local_sub: Mutex::new(None),
             relay: Mutex::new(None),
             reopen: Mutex::new(ReopenRefresh::default()),
@@ -2235,6 +2275,7 @@ impl DocHost {
                     .doc()
                     .subscribe_local_update(Box::new(move |bytes: &Vec<u8>| {
                         if let Some(handle) = weak_push.upgrade() {
+                            handle.wake_checkpoint_if_parked_for_size();
                             let client_guard = lock(&handle.chat2);
                             let relay_state = lock(&handle.relay).clone();
                             match lock(&own_order).order(handle.doc.doc(), bytes) {
@@ -2962,16 +3003,19 @@ impl DocHost {
                         {
                             let mut client_slot = lock(&handle.chat2);
                             if host.inner.edge_disconnected.load(Ordering::Acquire) || cancel.is_cancelled() { return; }
-                            let (pending, promoted_oversized) = handle
-                                .select_uploadable_prefix(&host.inner.store)
-                                .unwrap_or_default();
-                            let pending = match &relay_state {
-                                Some(state) => state.uploadable(pending),
-                                None => pending,
+                            let promoted_oversized = loop {
+                                let epoch_before = client.rejection_epoch();
+                                let (pending, promoted) = handle
+                                    .select_uploadable_prefix(&host.inner.store)
+                                    .unwrap_or_default();
+                                let pending = match &relay_state {
+                                    Some(state) => state.uploadable(pending),
+                                    None => pending,
+                                };
+                                if client.enqueue_replay_prefix(epoch_before, pending) {
+                                    break promoted;
+                                }
                             };
-                            for (id, bytes) in pending {
-                                client.enqueue_batch_with_durability(id, bytes, true);
-                            }
                             handle.flush_pending_local_with_client(
                                 &host.inner.store,
                                 Some(&client),
@@ -2981,7 +3025,9 @@ impl DocHost {
                                 if let Some(state) = &relay_state {
                                     state.publish_oversized_local(&[]);
                                 }
-                                client.notify_checkpoint_needed();
+                                if !handle.checkpoint_parked_for_size() {
+                                    client.notify_checkpoint_needed();
+                                }
                             }
                             *client_slot = Some(client);
                         }
@@ -2999,7 +3045,9 @@ impl DocHost {
                                     if checkpoint_host.inner.edge_disconnected.load(Ordering::Acquire) {
                                         return;
                                     }
-                                    if handle.has_checkpoint_barrier() {
+                                    if handle.has_checkpoint_barrier()
+                                        && !handle.checkpoint_parked_for_size()
+                                    {
                                         None
                                     } else {
                                         Some(handle.barrier_wake.clone())
@@ -3009,10 +3057,13 @@ impl DocHost {
                                     let notified = wake.notified();
                                     tokio::pin!(notified);
                                     notified.as_mut().enable();
-                                    let still_clear = checkpoint_weak
+                                    let still_parked = checkpoint_weak
                                         .upgrade()
-                                        .is_none_or(|h| !h.has_checkpoint_barrier());
-                                    if still_clear {
+                                        .is_none_or(|h| {
+                                            !h.has_checkpoint_barrier()
+                                                || h.checkpoint_parked_for_size()
+                                        });
+                                    if still_parked {
                                         notified.await;
                                         continue;
                                     }
@@ -3020,7 +3071,9 @@ impl DocHost {
                                 tokio::time::sleep(std::time::Duration::from_secs(10)).await;
                                 let Some(handle) = checkpoint_weak.upgrade() else { return };
                                 if checkpoint_host.inner.edge_disconnected.load(Ordering::Acquire) { return; }
-                                if !handle.has_checkpoint_barrier() {
+                                if !handle.has_checkpoint_barrier()
+                                    || handle.checkpoint_parked_for_size()
+                                {
                                     continue;
                                 }
                                 let known = lock(&handle.chat2).as_ref().is_some_and(|c| c.stats().server_known);
@@ -3598,6 +3651,11 @@ impl DocHost {
         if !self.can_post_checkpoint(handle, reason) {
             return;
         }
+        if matches!(reason, "durable-rejection" | "threshold")
+            && handle.checkpoint_parked_for_size()
+        {
+            return;
+        }
         let relay_state = lock(&handle.relay).clone();
         let relay_era = reason.starts_with("relay-")
             || relay_state.as_ref().is_some_and(|state| state.relaying());
@@ -3666,6 +3724,11 @@ impl DocHost {
             };
             if !checkpoint_fits(snapshot.len()) {
                 tracing::warn!(chat = %chat_id, bytes = snapshot.len(), reason, "chat2 checkpoint too big for the room; not sent");
+                if let Some(handle) = weak_note.upgrade()
+                    && let Ok(version) = loro::VersionVector::decode(&frontier)
+                {
+                    handle.park_checkpoint_too_large(version);
+                }
                 if let Some(state) = &relay_state {
                     state.checkpoint_refused(413, "", None);
                 }
@@ -3689,6 +3752,9 @@ impl DocHost {
             match post_chat2_checkpoint(&http, &edge.url, &chat_id, &bearer, seq_covered, &frontier, &commit_flags, snapshot).await {
                 Ok(()) => {
                     tracing::info!(chat = %chat_id, seq_covered, reason, size, parts, "chat2 checkpoint posted");
+                    if let Some(handle) = weak_note.upgrade() {
+                        handle.clear_checkpoint_too_large();
+                    }
                     if let Some(state) = &relay_state
                         && let Ok(version) = loro::VersionVector::decode(&frontier_sent)
                     {
@@ -3721,6 +3787,12 @@ impl DocHost {
                 }
                 Err(CheckpointPost::Rejected(status, body)) => {
                     tracing::warn!(chat = %chat_id, status, %body, size, parts, "chat2 checkpoint rejected");
+                    if status == 413
+                        && let Some(handle) = weak_note.upgrade()
+                        && let Ok(version) = loro::VersionVector::decode(&frontier_sent)
+                    {
+                        handle.park_checkpoint_too_large(version);
+                    }
                     if let Some(state) = &relay_state {
                         state.checkpoint_failed();
                         state.checkpoint_refused(status, &body, weak_note.upgrade().as_deref());

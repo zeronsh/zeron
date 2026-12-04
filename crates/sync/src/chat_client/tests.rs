@@ -3145,3 +3145,107 @@ async fn relay_frames_go_out_before_the_backfill_finishes() {
     assert!(announced, "the announce waited for the backfill");
     client.unwrap().shutdown().await;
 }
+
+#[tokio::test(start_paused = true)]
+async fn permanent_rejection_parks_subsequent_durable_rows_and_rejects_stale_replay_prefix() {
+    let (pipe, mut end) = pipe_pair();
+    let sink = Arc::new(RecordingSink::default());
+    let (fetch, _) = fetcher(b"");
+    let empty_state = serde_json::json!({"headSeq": 0, "seqFloor": 0,
+        "checkpointSeq": 0, "checkpointSize": 0, "rowCount": 0, "rowBytes": 0});
+    let quota_sent = Arc::new(tokio::sync::Notify::new());
+    let quota_sent_srv = quota_sent.clone();
+    let batch_b_queued = Arc::new(tokio::sync::Notify::new());
+    let batch_b_queued_srv = batch_b_queued.clone();
+
+    let server = tokio::spawn(async move {
+        serve_join(&mut end, empty_state, &[], vec![], false).await;
+        let first = expect_kind(&mut end, frame_type::PUSH).await;
+        let first_id = first.header["batchId"].as_str().unwrap().to_string();
+        assert_eq!(first_id, "batch-a");
+        send(
+            &end,
+            frame_type::ERROR,
+            serde_json::json!({"code": "quota", "message": "wait", "batchId": first_id}),
+            &[],
+        )
+        .await;
+        quota_sent_srv.notify_one();
+        batch_b_queued_srv.notified().await;
+        let retry = expect_kind(&mut end, frame_type::PUSH).await;
+        assert_eq!(retry.header["batchId"].as_str().unwrap(), "batch-a");
+        send(
+            &end,
+            frame_type::ERROR,
+            serde_json::json!({"code": "too_large", "message": "too big", "batchId": "batch-a"}),
+            &[],
+        )
+        .await;
+        let unexpected = tokio::time::timeout(Duration::from_millis(200), async {
+            loop {
+                let bytes = end.rx.recv().await?;
+                let frame = decode(&bytes)?;
+                if frame.kind == frame_type::PUSH {
+                    return Some(frame);
+                }
+            }
+        })
+        .await;
+        assert!(
+            unexpected.is_err(),
+            "dependent durable batch-b must be parked when batch-a is permanently rejected"
+        );
+        end
+    });
+
+    let client = ChatClient::connect_with_tuned(
+        connector(vec![pipe]),
+        sink.clone(),
+        fetch,
+        "dev-a",
+        0,
+        ChatTuning::default(),
+    )
+    .await
+    .expect("join succeeds");
+
+    let epoch_before = client.rejection_epoch();
+    let mut events = client.events();
+    client.enqueue_batch_with_durability("batch-a".into(), vec![0x01], true);
+    quota_sent.notified().await;
+    while client.stats().rejected == 0 {
+        tokio::task::yield_now().await;
+    }
+    client.enqueue_batch_with_durability("batch-b".into(), vec![0x02], true);
+    assert_eq!(client.stats().pending_pushes, 2);
+    batch_b_queued.notify_one();
+
+    loop {
+        if let Ok(ChatEvent::PushRejected) = events.recv().await {
+            break;
+        }
+    }
+    assert_eq!(
+        client.stats().pending_pushes,
+        0,
+        "permanent rejection must drop both rejected batch-a and durable successor batch-b"
+    );
+    assert!(
+        client.rejection_epoch() > epoch_before,
+        "rejection epoch must advance on permanent rejection"
+    );
+    assert!(
+        !client.enqueue_replay_prefix(
+            epoch_before,
+            vec![
+                ("batch-a".into(), vec![0x01]),
+                ("batch-b".into(), vec![0x02]),
+            ],
+        ),
+        "stale replay prefix captured before rejection must be rejected"
+    );
+    assert_eq!(client.stats().pending_pushes, 0);
+
+    let _keep = server.await.unwrap();
+    client.shutdown().await;
+}

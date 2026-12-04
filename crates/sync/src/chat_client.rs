@@ -225,6 +225,7 @@ struct Shared {
     room_frontier: Vec<u8>,
     park_wait: Option<Duration>,
     checkpoint_deferred: bool,
+    rejection_epoch: u64,
 }
 
 fn ensure_durable(shared: &Mutex<Shared>, sink: &dyn ChatDocSink, push: &PendingPush) -> bool {
@@ -669,6 +670,10 @@ impl ChatClient {
             );
             self.flags.rejected.fetch_add(1, Relaxed);
             let _ = self.sink.reject_update(&batch_id);
+            {
+                let mut shared = lock(&self.shared);
+                shared.rejection_epoch = shared.rejection_epoch.wrapping_add(1);
+            }
             let _ = self.events.send(ChatEvent::PushRejected);
             return;
         }
@@ -683,6 +688,40 @@ impl ChatClient {
             }
         }
         let _ = self.nudge.try_send(());
+    }
+
+    pub fn rejection_epoch(&self) -> u64 {
+        lock(&self.shared).rejection_epoch
+    }
+
+    pub fn enqueue_replay_prefix(
+        &self,
+        expected_epoch: u64,
+        updates: Vec<(String, Vec<u8>)>,
+    ) -> bool {
+        let mut shared = lock(&self.shared);
+        if shared.rejection_epoch != expected_epoch {
+            return false;
+        }
+        let mut added = false;
+        for (batch_id, bytes) in updates {
+            if bytes.len() > MAX_PUSH_BYTES {
+                return false;
+            }
+            if !shared.pending.iter().any(|p| p.batch_id == batch_id) {
+                shared.pending.push_back(PendingPush {
+                    batch_id,
+                    bytes,
+                    durable: true,
+                });
+                added = true;
+            }
+        }
+        drop(shared);
+        if added {
+            let _ = self.nudge.try_send(());
+        }
+        true
     }
 
     pub fn notify_checkpoint_needed(&self) {
@@ -1980,9 +2019,25 @@ impl Actor {
                             return false;
                         }
                         let mut shared = lock(&self.shared);
-                        let before = shared.pending.len();
-                        shared.pending.retain(|p| p.batch_id != batch_id);
-                        let dropped = before != shared.pending.len();
+                        shared.rejection_epoch = shared.rejection_epoch.wrapping_add(1);
+                        let dropped = if let Some(pos) = shared
+                            .pending
+                            .iter()
+                            .position(|p| p.batch_id == batch_id)
+                        {
+                            shared.pending.remove(pos);
+                            let mut idx = pos;
+                            while idx < shared.pending.len() {
+                                if shared.pending[idx].durable {
+                                    shared.pending.remove(idx);
+                                } else {
+                                    idx += 1;
+                                }
+                            }
+                            true
+                        } else {
+                            false
+                        };
                         drop(shared);
                         if dropped {
                             tracing::error!(

@@ -2180,4 +2180,175 @@ mod tests {
 
         host.shutdown_workers().await;
     }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn oversized_checkpoint_parks_retries_until_document_changes() {
+        use futures::{SinkExt, StreamExt};
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::AsyncWriteExt;
+        use zeron_sync::chat_frames::{decode, encode, frame_type};
+
+        let _budget_guard = super::super::SYNC_TEST_LOCK.lock().await;
+        let checkpoint_posts = Arc::new(AtomicUsize::new(0));
+        let reject_413 = Arc::new(AtomicBool::new(true));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+
+        let srv_posts = checkpoint_posts.clone();
+        let srv_reject = reject_413.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else { return };
+                let posts = srv_posts.clone();
+                let reject = srv_reject.clone();
+                tokio::spawn(async move {
+                    let mut peek = vec![0u8; 64 * 1024];
+                    let headers = loop {
+                        let n = stream.peek(&mut peek).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        if let Some(end) = peek[..n].windows(4).position(|v| v == b"\r\n\r\n") {
+                            break String::from_utf8_lossy(&peek[..end]).to_ascii_lowercase();
+                        }
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    };
+                    if !headers.contains("upgrade: websocket") {
+                        let Some((first, _, _)) = read_http_request(&mut stream).await else {
+                            return;
+                        };
+                        if first.starts_with("POST") && first.contains("/checkpoint") {
+                            posts.fetch_add(1, Ordering::SeqCst);
+                            let reply: &[u8] = if reject.load(Ordering::Acquire) {
+                                b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 21\r\nConnection: close\r\n\r\n{\"error\":\"too_large\"}"
+                            } else {
+                                b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}"
+                            };
+                            let _ = stream.write_all(reply).await;
+                        } else {
+                            let reply = b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                            let _ = stream.write_all(reply).await;
+                        }
+                        return;
+                    }
+                    let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                        return;
+                    };
+                    while let Some(Ok(message)) = ws.next().await {
+                        if matches!(&message, tokio_tungstenite::tungstenite::Message::Text(_)) {
+                            continue;
+                        }
+                        let Some(frame) = decode(&message.into_data()) else {
+                            continue;
+                        };
+                        let reply = match frame.kind {
+                            frame_type::HELLO => encode(
+                                frame_type::STATE,
+                                &serde_json::json!({
+                                    "headSeq": 0, "seqFloor": 0, "checkpointSeq": 0,
+                                    "checkpointSize": 0, "rowCount": 0, "rowBytes": 0,
+                                }),
+                                &[],
+                            ),
+                            frame_type::ROWS_REQ => encode(
+                                frame_type::ROWS_DONE,
+                                &serde_json::json!({ "headSeq": 0 }),
+                                &[],
+                            ),
+                            frame_type::PUSH => encode(
+                                frame_type::ACK,
+                                &serde_json::json!({
+                                    "batchId": frame.header["batchId"],
+                                    "seq": 1,
+                                    "dup": false
+                                }),
+                                &[],
+                            ),
+                            _ => continue,
+                        };
+                        if ws.send(reply.into()).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let (host, store) = host_on(&url, dir.path());
+        let workspace = crate::workspace_host::WorkspaceHost::open(
+            store.clone(),
+            crate::workspace_host::WorkspaceHostConfig {
+                device_id: "host".into(),
+                device_name: "host".into(),
+                platform: "linux".into(),
+                org_id: "org".into(),
+                user_id: "user".into(),
+                edge: None,
+                local_only: false,
+            },
+        )
+        .unwrap();
+        workspace
+            .create_chat("size-park", None, Some("host"), None, None)
+            .unwrap();
+        let mut row = workspace.chat("size-park").unwrap().unwrap();
+        row.room_gen = Some(STORED_ROOM_GEN);
+        workspace.import_chat_row(&row).unwrap();
+        host.set_workspace(workspace);
+
+        let handle = host.open("size-park").unwrap();
+        until("client caught up", || {
+            lock(&handle.chat2)
+                .as_ref()
+                .is_some_and(|client| client.caught_up())
+        })
+        .await;
+
+        handle.doc.doc().get_text("body").insert(0, "v1").unwrap();
+        handle.doc.doc().commit();
+        let blob = handle
+            .doc
+            .doc()
+            .export(loro::ExportMode::all_updates())
+            .unwrap();
+        handle.enqueue_checkpoint_obligation(&store, blob);
+
+        until("first checkpoint attempt rejected with 413 and parked", || {
+            checkpoint_posts.load(Ordering::SeqCst) == 1
+                && !handle.checkpointing.load(Ordering::Acquire)
+                && handle.checkpoint_parked_for_size()
+        })
+        .await;
+
+        assert!(handle.has_checkpoint_barrier());
+        assert!(store.has_rejected_chat_updates("size-park").unwrap());
+
+        host.spawn_chat2_checkpoint(&handle, "durable-rejection");
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(
+            checkpoint_posts.load(Ordering::SeqCst),
+            1,
+            "unchanged document must stay parked and not retry durable-rejection"
+        );
+
+        reject_413.store(false, Ordering::Release);
+        handle.doc.doc().get_text("body").insert(2, " v2").unwrap();
+        handle.doc.doc().commit();
+        assert!(
+            !handle.checkpoint_parked_for_size(),
+            "document version change must unpark checkpoint retries"
+        );
+
+        host.spawn_chat2_checkpoint(&handle, "durable-rejection");
+        until("checkpoint succeeds once document changed", || {
+            checkpoint_posts.load(Ordering::SeqCst) == 2
+                && !handle.has_checkpoint_barrier()
+                && !store.has_rejected_chat_updates("size-park").unwrap()
+        })
+        .await;
+
+        host.shutdown_workers().await;
+        server.abort();
+    }
 }
