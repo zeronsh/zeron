@@ -91,6 +91,14 @@ pub(crate) fn chat_checkpoint(edge: &str, chat_id: &str) -> String {
     )
 }
 
+pub(crate) fn chat_checkpoint_part(edge: &str, chat_id: &str) -> String {
+    format!(
+        "{}/chat2/{}/checkpoint-part",
+        edge.trim_end_matches('/'),
+        encode(chat_id)
+    )
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PullReader {
     Stored,
