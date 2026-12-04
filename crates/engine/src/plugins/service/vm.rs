@@ -364,6 +364,15 @@ impl Vm {
         ops: Arc<dyn Ops>,
         permit: Option<MemoryPermit>,
     ) -> (Vm, oneshot::Receiver<Result<Described, String>>) {
+        Self::start_gated(spec, ops, permit, None)
+    }
+
+    pub(crate) fn start_gated(
+        spec: Spec,
+        ops: Arc<dyn Ops>,
+        permit: Option<MemoryPermit>,
+        start_gate: Option<mpsc::Receiver<bool>>,
+    ) -> (Vm, oneshot::Receiver<Result<Described, String>>) {
         let (tx, rx) = mpsc::channel();
         let (loaded_tx, loaded_rx) = oneshot::channel();
         let status = Arc::new(Status::new());
@@ -375,11 +384,17 @@ impl Vm {
         let spawned = std::thread::Builder::new().name(name).spawn(move || {
             let plugin = spec.plugin.clone();
             let thread_status = status.clone();
-            let outcome = std::panic::catch_unwind(AssertUnwindSafe(move || {
-                run(spec, ops, rx, tx, thread_status, loaded_tx)
-            }));
-            if outcome.is_err() {
-                tracing::warn!(%plugin, "plugins: a service's VM crashed");
+            let allowed = start_gate.is_none_or(|gate| gate.recv() == Ok(true))
+                && !status.stopped.load(Ordering::Acquire);
+            if allowed {
+                let outcome = std::panic::catch_unwind(AssertUnwindSafe(move || {
+                    run(spec, ops, rx, tx, thread_status, loaded_tx)
+                }));
+                if outcome.is_err() {
+                    tracing::warn!(%plugin, "plugins: a service's VM crashed");
+                }
+            } else {
+                let _ = loaded_tx.send(Err("the service is stopping".into()));
             }
             drop(permit);
             #[cfg(test)]
@@ -567,6 +582,10 @@ fn run(
             return;
         }
     };
+    if status.stopped.load(Ordering::Acquire) {
+        let _ = loaded.send(Err("the service is stopping".into()));
+        return;
+    }
     let chunk_name = format!("@{}", spec.entry);
     if let Err(error) = enter(None, &|| lua.load(source.as_str()).set_name(chunk_name.as_str()).set_mode(ChunkMode::Text).exec()) {
         let _ = loaded.send(Err(lua_message(&error)));

@@ -641,3 +641,108 @@ async fn invalid_timer_interval_refuses_load_and_releases_permit() {
     let plan = r.plan("1.0.0", huge_finite, &["service"]);
     assert_eq!(r.ask(&plan, "ping", json!({})).await.unwrap(), json!("pong"));
 }
+
+#[tokio::test]
+async fn disabling_service_cancels_in_flight_startup_before_load_timeout() {
+    let r = rig(Config {
+        load_timeout: Duration::from_secs(10),
+        limits: Limits {
+            memory: 64 << 20,
+            ..Limits::default()
+        },
+        max_total_memory: 64 << 20,
+        ..Config::default()
+    });
+    let slow_init = r#"
+local zeron = require("./zeron")("svc")
+local t0 = os.clock()
+while os.clock() - t0 < 5.0 do end
+zeron.emit("late_init", { ran = true })
+zeron.serve("ping", function() return "pong" end)
+"#;
+    let plan = r.plan("1.0.0", slow_init, &["service"]);
+    let started = Instant::now();
+    r.services.sync(vec![plan.clone()]);
+    until("startup active and holding permit", || {
+        r.services.inner.memory.used() == (64 << 20)
+    })
+    .await;
+
+    r.services.sync(vec![]);
+    until("disabled startup cancelled and freed permit", || {
+        r.services.inner.memory.used() == 0
+    })
+    .await;
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "cancellation waited for load timeout: {:?}",
+        started.elapsed()
+    );
+    assert!(r.services.status("svc").is_null());
+    assert!(
+        lock(&r.hooks.emitted).is_empty(),
+        "disabled startup ran past cancellation: {:?}",
+        lock(&r.hooks.emitted)
+    );
+}
+
+#[tokio::test]
+async fn back_to_back_sync_deduplicates_timerless_discovery() {
+    let r = rig(Config::default());
+    let slow_discover = r#"
+local zeron = require("./zeron")("svc")
+local t0 = os.clock()
+while os.clock() - t0 < 0.15 do end
+zeron.emit("init", { ok = true })
+zeron.serve("ping", function() return "pong" end)
+"#;
+    let plan = r.plan("1.0.0", slow_discover, &["service"]);
+    r.services.sync(vec![plan.clone()]);
+    r.services.sync(vec![plan.clone()]);
+    r.services.sync(vec![plan.clone()]);
+    until("discovery finished and timerless vm stopped", || {
+        lock(&r.services.slot("svc").state).described.is_some()
+            && !r.running()
+            && lock(&r.services.slot("svc").state).discovering.is_none()
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(r.starts(), 1, "duplicate discovery started extra VMs");
+    let inits = lock(&r.hooks.emitted)
+        .iter()
+        .filter(|(_, event, _)| event == "init")
+        .count();
+    assert_eq!(inits, 1, "duplicate discovery re-ran top-level init");
+}
+
+#[tokio::test]
+async fn idle_stop_race_recovers_after_permit_release_at_full_budget() {
+    let r = rig(Config {
+        idle: Duration::from_millis(80),
+        tick: Duration::from_millis(20),
+        limits: Limits {
+            memory: 64 << 20,
+            ..Limits::default()
+        },
+        max_total_memory: 64 << 20,
+        ..Config::default()
+    });
+    let plan = r.plan("1.0.0", V1, &["service"]);
+    r.services.sync(vec![plan.clone()]);
+    until("discovered", || {
+        lock(&r.services.slot("svc").state).described.is_some()
+            && r.services.inner.memory.used() == 0
+    })
+    .await;
+    assert_eq!(r.ask(&plan, "version", json!({})).await.unwrap(), json!("v1"));
+    let old_vm = {
+        let slot = r.services.slot("svc");
+        let mut st = lock(&slot.state);
+        let old = st.running.take().expect("running");
+        old.vm.stop();
+        st.stopping = Some(old.vm.clone());
+        old.vm
+    };
+    assert_eq!(r.ask(&plan, "version", json!({})).await.unwrap(), json!("v1"));
+    assert!(old_vm.status().ended());
+}
