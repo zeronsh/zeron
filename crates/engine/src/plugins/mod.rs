@@ -4613,13 +4613,12 @@ impl Plugins {
         });
     }
 
-    fn tools_value(&self) -> serde_json::Value {
+    fn tools_value_from(&self, snap: &ScanSnapshot, device_name: String) -> serde_json::Value {
         let window = self.inner.tools.serve.is_open();
-        let snap = lock(&self.inner.snapshot);
         let tools: Vec<serde_json::Value> = snap
             .entries
             .iter()
-            .map(|e| self.effective_entry_for_snapshot(&snap, e))
+            .map(|e| self.effective_entry_for_snapshot(snap, e))
             .filter(|e| e.allows("tools"))
             .flat_map(|e| {
                 let open = window || service_plan(&e).is_some();
@@ -4638,15 +4637,22 @@ impl Plugins {
                 })
             })
             .collect();
-        drop(snap);
         serde_json::json!({
-            "device": { "id": self.inner.device_id, "name": self.device_name(&self.inner.device_id) },
+            "device": { "id": self.inner.device_id, "name": device_name },
             "tools": tools,
         })
     }
 
+    fn tools_value(&self) -> serde_json::Value {
+        let device_name = self.device_name(&self.inner.device_id);
+        let snap = lock(&self.inner.snapshot);
+        self.tools_value_from(&snap, device_name)
+    }
+
     fn publish_tools(&self) {
-        let value = self.tools_value();
+        let device_name = self.device_name(&self.inner.device_id);
+        let snap = lock(&self.inner.snapshot);
+        let value = self.tools_value_from(&snap, device_name);
         self.inner.tools_tx.send_if_modified(|current| {
             if *current == value {
                 return false;

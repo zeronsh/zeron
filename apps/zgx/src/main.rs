@@ -1282,12 +1282,40 @@ fn is_verify_package_command(argv: &[String]) -> bool {
     argv.len() == 2 && argv[1] == "--verify-package"
 }
 
-fn verify_packaged_resources() -> Result<(), Box<dyn std::error::Error>> {
-    if bundled_ui().is_some() {
-        Ok(())
-    } else {
-        Err(missing_bundled_ui_message().into())
+#[cfg(any(target_os = "linux", test))]
+fn linux_engine_helper_valid(resource_root: &std::path::Path) -> bool {
+    let engine = resource_root.join("zeron-engine");
+    let Ok(meta) = std::fs::symlink_metadata(&engine) else {
+        return false;
+    };
+    if !meta.file_type().is_file() || meta.len() == 0 {
+        return false;
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        if meta.permissions().mode() & 0o111 == 0 {
+            return false;
+        }
+    }
+    true
+}
+
+fn verify_packaged_resources() -> Result<(), Box<dyn std::error::Error>> {
+    let Some(ui) = bundled_ui() else {
+        return Err(missing_bundled_ui_message().into());
+    };
+    #[cfg(target_os = "linux")]
+    if !ui.parent().is_some_and(linux_engine_helper_valid) {
+        return Err(format!(
+            "Zeron {} couldn't find an executable zeron-engine helper next to this executable. Reinstall Zeron and try again.",
+            about::APP_VERSION
+        )
+        .into());
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = ui;
+    Ok(())
 }
 
 fn missing_bundled_ui_message() -> String {
@@ -1713,6 +1741,38 @@ mod bundled_ui_tests {
             "--verify-package".into(),
             "extra".into()
         ]));
+
+        // Linux package verification requires a real, non-empty, executable sibling `zeron-engine`.
+        let helper_root = root.join("linux-helper");
+        std::fs::create_dir_all(&helper_root).unwrap();
+        assert!(!linux_engine_helper_valid(&helper_root));
+        let engine_path = helper_root.join("zeron-engine");
+        std::fs::write(&engine_path, b"").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&engine_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        assert!(!linux_engine_helper_valid(&helper_root), "empty zeron-engine must be rejected");
+        std::fs::write(&engine_path, b"#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&engine_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(!linux_engine_helper_valid(&helper_root), "non-executable zeron-engine must be rejected");
+            std::fs::set_permissions(&engine_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        assert!(linux_engine_helper_valid(&helper_root));
+        #[cfg(unix)]
+        {
+            let target = root.join("external-engine");
+            std::fs::write(&target, b"#!/bin/sh\nexit 0\n").unwrap();
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::remove_file(&engine_path).unwrap();
+            std::os::unix::fs::symlink(&target, &engine_path).unwrap();
+            assert!(!linux_engine_helper_valid(&helper_root), "symlinked zeron-engine must be rejected");
+        }
 
         let _ = std::fs::remove_dir_all(&root);
     }

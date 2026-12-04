@@ -240,22 +240,49 @@ esac
 GEN_ROOT=""
 CUR_TMP=""
 BIN_TMP=""
-LOCK_DIR=""
+PUBLISHING=0
 PUBLISHED=0
 cleanup() {
+  trap '' INT TERM HUP
   [ -n "$CUR_TMP" ] && rm -f "$CUR_TMP" || true
   [ -n "$BIN_TMP" ] && rm -f "$BIN_TMP" || true
   if [ "$PUBLISHED" -eq 0 ] && [ -n "$GEN_ROOT" ]; then
-    rm -rf "$GEN_ROOT" || true
-  fi
-  if [ -n "$LOCK_DIR" ]; then
-    rmdir "$LOCK_DIR" 2>/dev/null || true
+    local cur_now="" cur_now_real="" gen_now="$GEN_ROOT/$DIR_NAME" gen_now_real=""
+    [ -L "$APP_ROOT/current" ] && cur_now="$(readlink "$APP_ROOT/current" 2>/dev/null || true)"
+    [ -e "$APP_ROOT/current" ] && cur_now_real="$(cd "$APP_ROOT/current" && pwd -P 2>/dev/null || true)"
+    [ -d "$gen_now" ] && gen_now_real="$(cd "$gen_now" && pwd -P 2>/dev/null || true)"
+    if [ "$cur_now" = "$gen_now" ] \
+      || { [ -n "$cur_now_real" ] && [ "$cur_now_real" = "$gen_now_real" ]; }; then
+      :
+    elif [ "$PUBLISHING" -eq 1 ] && { [ -e "$APP_ROOT/current" ] || [ -L "$APP_ROOT/current" ]; } \
+      && [ -z "$cur_now" ] && [ -z "$cur_now_real" ]; then
+      :
+    else
+      rm -rf "$GEN_ROOT" || true
+    fi
   fi
 }
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 trap 'exit 129' HUP
+
+dir_in_use() {
+  local d_check="$1" d_real exe_link exe_path
+  [ -n "$d_check" ] || return 1
+  d_real="$(cd "$d_check" && pwd -P 2>/dev/null || true)"
+  [ -n "$d_real" ] || return 1
+  [ -d /proc ] && [ -L /proc/self/exe ] && [ -n "$(readlink /proc/self/exe 2>/dev/null || true)" ] || return 0
+  for exe_link in /proc/[0-9]*/exe; do
+    [ -L "$exe_link" ] || continue
+    exe_path="$(readlink "$exe_link" 2>/dev/null || true)"
+    exe_path="${exe_path% (deleted)}"
+    case "$exe_path" in
+      "$d_real" | "$d_real"/*) return 0 ;;
+    esac
+  done
+  return 1
+}
 
 verify_staged_release() {
   local target="$1"
@@ -264,9 +291,16 @@ verify_staged_release() {
     return 1
   fi
   if [ -f "$target/package-manifest.json" ] || [ -f "$target/zgx-package" ] \
-    || [ -d "$target/ui" ] || [ -d "$target/plugins-builtin" ] \
     || LC_ALL=C grep -aq -- "--verify-package" "$target/zeron" 2>/dev/null; then
     if ! "$target/zeron" --verify-package >/dev/null; then
+      echo "Zeron install: the staged desktop package is incomplete or damaged; existing installation was not modified." >&2
+      return 1
+    fi
+  elif [ -d "$target/ui" ] || [ -d "$target/plugins-builtin" ]; then
+    if [ ! -d "$target/ui" ] || [ ! -f "$target/ui/intro.luau" ] \
+      || [ ! -d "$target/plugins-builtin" ] \
+      || [ ! -f "$target/zeron-engine" ] || [ -L "$target/zeron-engine" ] \
+      || [ ! -x "$target/zeron-engine" ] || [ ! -s "$target/zeron-engine" ]; then
       echo "Zeron install: the staged desktop package is incomplete or damaged; existing installation was not modified." >&2
       return 1
     fi
@@ -274,24 +308,14 @@ verify_staged_release() {
   return 0
 }
 
-mkdir -p "$APP_ROOT" "$RELEASES_ROOT"
-LOCK_FILE="$DATA_ROOT/.install.lock"
-if command -v flock >/dev/null 2>&1; then
-  exec 9>"$LOCK_FILE"
-  flock 9
-else
-  LOCK_CAND="$DATA_ROOT/.install.lock.d"
-  LOCK_WAIT=0
-  while ! mkdir "$LOCK_CAND" 2>/dev/null; do
-    LOCK_WAIT=$((LOCK_WAIT + 1))
-    if [ "$LOCK_WAIT" -ge 300 ]; then
-      echo "Zeron install: timed out waiting for another installer ($LOCK_CAND)." >&2
-      exit 1
-    fi
-    sleep 1
-  done
-  LOCK_DIR="$LOCK_CAND"
+if ! command -v flock >/dev/null 2>&1; then
+  echo "Zeron install: 'flock' (from util-linux) is required to install safely." >&2
+  exit 1
 fi
+
+mkdir -p "$APP_ROOT" "$RELEASES_ROOT"
+exec 9>"$DATA_ROOT/.install.lock"
+flock 9
 
 HERE_REAL="$(cd "$HERE" && pwd -P)"
 CURRENT_REAL=""
@@ -325,12 +349,15 @@ else
   CUR_TMP="$APP_ROOT/.current.$$"
   rm -f "$CUR_TMP"
   ln -s "$GEN_DEST" "$CUR_TMP"
+  PUBLISHING=1
   if ! mv -Tf "$CUR_TMP" "$APP_ROOT/current"; then
+    PUBLISHING=0
     echo "Zeron install: could not update $APP_ROOT/current; existing installation was not modified." >&2
     exit 1
   fi
   CUR_TMP=""
   PUBLISHED=1
+  PUBLISHING=0
   ACTIVE_DEST="$GEN_DEST"
 
   mkdir -p "$HOME/.local/bin"
@@ -358,6 +385,7 @@ else
       case "$HERE_REAL" in
         "$old_gen" | "$old_gen"/*) continue ;;
       esac
+      dir_in_use "$old_gen" && continue
       rm -rf "$old_gen" || echo "warn: could not remove superseded release at $old_gen" >&2
     done
     LEGACY_DEST="$APP_ROOT/$DIR_NAME"
@@ -366,7 +394,7 @@ else
       if [ -d "$LEGACY_DEST" ]; then
         LEGACY_REAL="$(cd "$LEGACY_DEST" && pwd -P 2>/dev/null || true)"
       fi
-      if [ -z "$LEGACY_REAL" ] || { [ "$LEGACY_REAL" != "$ACTIVE_REAL" ] && [ "$LEGACY_REAL" != "$HERE_REAL" ]; }; then
+      if [ -z "$LEGACY_REAL" ] || { [ "$LEGACY_REAL" != "$ACTIVE_REAL" ] && [ "$LEGACY_REAL" != "$HERE_REAL" ] && ! dir_in_use "$LEGACY_DEST"; }; then
         rm -rf "$LEGACY_DEST" || echo "warn: could not remove superseded release at $LEGACY_DEST" >&2
       fi
     fi

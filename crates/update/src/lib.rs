@@ -2574,6 +2574,17 @@ fn prune_stale_stages(updates: &Path, keep: &str) {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn strip_deleted_suffix(path: &Path) -> PathBuf {
+    use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
+    let bytes = path.as_os_str().as_bytes();
+    if let Some(stripped) = bytes.strip_suffix(b" (deleted)") {
+        PathBuf::from(std::ffi::OsString::from_vec(stripped.to_vec()))
+    } else {
+        path.to_path_buf()
+    }
+}
+
 pub fn process_runs_from(dir: &Path) -> bool {
     #[cfg(target_os = "macos")]
     {
@@ -2592,7 +2603,34 @@ pub fn process_runs_from(dir: &Path) -> bool {
             len > 0 && Path::new(std::ffi::OsStr::from_bytes(&path[..len as usize])).starts_with(&dir)
         })
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        let dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+        let Ok(entries) = std::fs::read_dir("/proc") else {
+            return true;
+        };
+        if std::fs::read_link("/proc/self/exe").is_err() {
+            return true;
+        }
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(pid) = name.to_str() else {
+                continue;
+            };
+            if pid.is_empty() || !pid.bytes().all(|b| b.is_ascii_digit()) {
+                continue;
+            }
+            let Ok(exe) = std::fs::read_link(entry.path().join("exe")) else {
+                continue;
+            };
+            let exe = strip_deleted_suffix(&exe);
+            if exe.starts_with(&dir) {
+                return true;
+            }
+        }
+        false
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         let _ = dir;
         false
@@ -4511,6 +4549,31 @@ mod tests {
         assert!(!gen_prev_same.parent().unwrap().exists());
         assert!(legacy_mid.exists(), "newest older version must be kept");
         assert!(gen_cur.join("zeron").is_file(), "active generation must stay");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn process_runs_from_detects_running_linux_binary() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("gen");
+        std::fs::create_dir_all(&dir).unwrap();
+        let sleep_src = ["/usr/bin/sleep", "/bin/sleep"]
+            .into_iter()
+            .map(Path::new)
+            .find(|p| p.is_file())
+            .expect("sleep binary present on Linux");
+        let bin = dir.join("zeron-engine");
+        std::fs::copy(sleep_src, &bin).unwrap();
+        assert!(!process_runs_from(&dir));
+        let mut child = std::process::Command::new(&bin)
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let detected = process_runs_from(&dir);
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(detected, "running process in {dir:?} must be detected");
+        assert!(!process_runs_from(&dir), "exited process must no longer block cleanup");
     }
     #[test]
     fn schedule_is_wall_clock_with_failure_backoff() {

@@ -15,14 +15,22 @@ dir="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 case "${1:-}" in
   --version) echo "zeron 9.9.9"; exit 0 ;;
   --verify-package)
-    [ -f "$dir/package-manifest.json" ] && [ -f "$dir/ui/ds/transcript.luau" ] && exit 0
-    echo "missing packaged UI file" >&2
+    [ -f "$dir/package-manifest.json" ] \
+      && [ -f "$dir/ui/ds/transcript.luau" ] \
+      && [ -f "$dir/zeron-engine" ] \
+      && [ ! -L "$dir/zeron-engine" ] \
+      && [ -x "$dir/zeron-engine" ] \
+      && [ -s "$dir/zeron-engine" ] \
+      && exit 0
+    echo "missing packaged desktop file or engine helper" >&2
     exit 1
     ;;
   *) exit 0 ;;
 esac
 SHIM
 chmod 755 "$WORK/pkg/$PKG/zeron"
+printf '#!/bin/sh\necho "zeron-engine 9.9.9"\n' >"$WORK/pkg/$PKG/zeron-engine"
+chmod 755 "$WORK/pkg/$PKG/zeron-engine"
 cp "$ROOT/dist/zeron.desktop" "$WORK/pkg/$PKG/zeron.desktop"
 printf 'not-really-a-png' >"$WORK/pkg/$PKG/zeron.png"
 printf 'return "ok"\n' >"$WORK/pkg/$PKG/ui/ds/transcript.luau"
@@ -43,7 +51,42 @@ rm -f "$WORK/bad-pkg/$PKG/ui/ds/transcript.luau"
 echo "$VERSION" >"$WORK/bad-site/releases/latest.txt"
 tar -czf "$WORK/bad-site/releases/$PKG.tar.gz" -C "$WORK/bad-pkg" "$PKG"
 
-# Legacy CLI-only package: no desktop markers, rejects unknown flags such as --verify-package.
+# Damaged desktop package missing ONLY sibling zeron-engine helper.
+mkdir -p "$WORK/no-engine-site/releases" "$WORK/no-engine-pkg"
+cp -R "$WORK/pkg/$PKG" "$WORK/no-engine-pkg/$PKG"
+rm -f "$WORK/no-engine-pkg/$PKG/zeron-engine"
+echo "$VERSION" >"$WORK/no-engine-site/releases/latest.txt"
+tar -czf "$WORK/no-engine-site/releases/$PKG.tar.gz" -C "$WORK/no-engine-pkg" "$PKG"
+
+# Pre-PR legacy desktop archive: ships ui/intro.luau, plugins-builtin/, and zeron-engine,
+# WITHOUT package-manifest.json, zgx-package, or verifier flag support.
+mkdir -p "$WORK/prepr-site/releases" "$WORK/prepr-pkg/$PKG/ui" "$WORK/prepr-pkg/$PKG/plugins-builtin/sample"
+cat >"$WORK/prepr-pkg/$PKG/zeron" <<'SHIM'
+#!/bin/sh
+case "${1:-}" in
+  --version) echo "zeron 9.9.9"; exit 0 ;;
+  *) echo "unexpected argument $1" >&2; exit 2 ;;
+esac
+SHIM
+chmod 755 "$WORK/prepr-pkg/$PKG/zeron"
+printf '#!/bin/sh\necho "zeron-engine 9.9.9"\n' >"$WORK/prepr-pkg/$PKG/zeron-engine"
+chmod 755 "$WORK/prepr-pkg/$PKG/zeron-engine"
+cp "$ROOT/dist/zeron.desktop" "$WORK/prepr-pkg/$PKG/zeron.desktop"
+printf 'not-really-a-png' >"$WORK/prepr-pkg/$PKG/zeron.png"
+printf 'return "intro"\n' >"$WORK/prepr-pkg/$PKG/ui/intro.luau"
+printf 'return "builtin"\n' >"$WORK/prepr-pkg/$PKG/plugins-builtin/sample/init.luau"
+cp "$WORK/pkg/$PKG/install.sh" "$WORK/prepr-pkg/$PKG/install.sh"
+echo "$VERSION" >"$WORK/prepr-site/releases/latest.txt"
+tar -czf "$WORK/prepr-site/releases/$PKG.tar.gz" -C "$WORK/prepr-pkg" "$PKG"
+
+# Damaged pre-PR legacy desktop archive missing zeron-engine.
+mkdir -p "$WORK/prepr-bad-site/releases" "$WORK/prepr-bad-pkg"
+cp -R "$WORK/prepr-pkg/$PKG" "$WORK/prepr-bad-pkg/$PKG"
+rm -f "$WORK/prepr-bad-pkg/$PKG/zeron-engine"
+echo "$VERSION" >"$WORK/prepr-bad-site/releases/latest.txt"
+tar -czf "$WORK/prepr-bad-site/releases/$PKG.tar.gz" -C "$WORK/prepr-bad-pkg" "$PKG"
+
+# Legacy CLI-only package: no desktop markers, rejects unknown flags.
 mkdir -p "$WORK/legacy-site/releases" "$WORK/legacy-pkg/$PKG"
 cat >"$WORK/legacy-pkg/$PKG/zeron" <<'SHIM'
 #!/bin/sh
@@ -58,6 +101,31 @@ printf 'not-really-a-png' >"$WORK/legacy-pkg/$PKG/zeron.png"
 cp "$WORK/pkg/$PKG/install.sh" "$WORK/legacy-pkg/$PKG/install.sh"
 echo "$VERSION" >"$WORK/legacy-site/releases/latest.txt"
 tar -czf "$WORK/legacy-site/releases/$PKG.tar.gz" -C "$WORK/legacy-pkg" "$PKG"
+
+# PATH without flock to test single-lock-protocol enforcement.
+mkdir -p "$WORK/no-flock-bin"
+for tool in sh bash curl tar mktemp mkdir rm mv ln cp cd cat grep sed tr uname readlink dirname basename chmod; do
+  tpath="$(command -v "$tool" || true)"
+  [ -n "$tpath" ] && ln -sf "$tpath" "$WORK/no-flock-bin/$tool"
+done
+ln -sf "$WORK/shim/uname" "$WORK/no-flock-bin/uname"
+
+# mv shim that sends SIGTERM to its parent shell immediately AFTER replacing app/current,
+# reproducing the publication-boundary signal window before published=1 runs.
+mkdir -p "$WORK/sigterm-shim"
+REAL_MV="$(command -v mv)"
+cat >"$WORK/sigterm-shim/mv" <<SHIM
+#!/bin/sh
+"$REAL_MV" "\$@"
+rc=\$?
+if [ "\$rc" -eq 0 ]; then
+  case "\$*" in
+    *"/.zeron/app/current") kill -TERM "\$PPID" ;;
+  esac
+fi
+exit "\$rc"
+SHIM
+chmod 755 "$WORK/sigterm-shim/mv"
 
 fn_body() { sed -n '/^install_desktop_entry() {$/,/^}$/p' "$1"; }
 [ -n "$(fn_body "$ROOT/edge/src/install.sh")" ] || fail "install_desktop_entry not found"
@@ -169,6 +237,60 @@ for installer in curl tarball; do
     || fail "$installer: damaged staged package damaged existing ui/ds/transcript.luau"
   check_clean_app_root "$home" "$installer-after-bad-stage"
 
+  # 2b. Staged desktop package missing ONLY sibling zeron-engine helper must be rejected
+  #     BEFORE modifying the healthy installation.
+  if [ "$installer" = "curl" ]; then
+    if run_curl_from "$WORK/no-engine-site" "$home" >"$WORK/no-engine.log" 2>&1; then
+      fail "$installer: staged desktop package missing zeron-engine unexpectedly succeeded"
+    fi
+  else
+    if run_tarball_from "$WORK/no-engine-pkg/$PKG" "$home" >"$WORK/no-engine.log" 2>&1; then
+      fail "$installer: staged desktop package missing zeron-engine unexpectedly succeeded"
+    fi
+  fi
+  [ "$(readlink "$home/.zeron/app/current")" = "$healthy_target" ] \
+    || fail "$installer: package missing zeron-engine altered current symlink"
+  [ -x "$home/.zeron/app/current/zeron-engine" ] \
+    || fail "$installer: package missing zeron-engine damaged existing zeron-engine"
+  check_clean_app_root "$home" "$installer-after-no-engine"
+
+  # 2c. Running desktop/engine process in previous generation preserves that generation's
+  #     files during a same-version reinstall, then cleans up once the process exits.
+  SLEEP_BIN="$(command -v sleep)"
+  home_busy="$WORK/$installer-busy/home"; mkdir -p "$home_busy"
+  run "$home_busy"
+  busy_old="$(readlink "$home_busy/.zeron/app/current")"
+  cp "$SLEEP_BIN" "$busy_old/zeron-engine"
+  chmod 755 "$busy_old/zeron-engine"
+  "$busy_old/zeron-engine" 30 &
+  busy_pid=$!
+  run "$home_busy"
+  busy_new="$(readlink "$home_busy/.zeron/app/current")"
+  [ "$busy_new" != "$busy_old" ] || { kill "$busy_pid" 2>/dev/null || true; wait "$busy_pid" 2>/dev/null || true; fail "$installer: current did not switch to new generation"; }
+  [ -f "$busy_old/ui/ds/transcript.luau" ] || { kill "$busy_pid" 2>/dev/null || true; wait "$busy_pid" 2>/dev/null || true; fail "$installer: deleted running generation's ui/ds/transcript.luau"; }
+  kill "$busy_pid" 2>/dev/null || true
+  wait "$busy_pid" 2>/dev/null || true
+  run "$home_busy"
+  [ ! -e "$(dirname "$busy_old")" ] || fail "$installer: did not clean up superseded generation after process exited"
+  check_clean_app_root "$home_busy" "$installer-after-busy-exit"
+
+  # 2d. Same running-process preservation for a legacy $app_root/$VERSION directory.
+  home_leg_busy="$WORK/$installer-legacy-busy/home"
+  mkdir -p "$home_leg_busy/.zeron/app/$VERSION"
+  cp -R "$WORK/pkg/$PKG/." "$home_leg_busy/.zeron/app/$VERSION/"
+  ln -s "$home_leg_busy/.zeron/app/$VERSION" "$home_leg_busy/.zeron/app/current"
+  cp "$SLEEP_BIN" "$home_leg_busy/.zeron/app/$VERSION/zeron-engine"
+  chmod 755 "$home_leg_busy/.zeron/app/$VERSION/zeron-engine"
+  "$home_leg_busy/.zeron/app/$VERSION/zeron-engine" 30 &
+  leg_busy_pid=$!
+  run "$home_leg_busy"
+  [ -f "$home_leg_busy/.zeron/app/$VERSION/ui/ds/transcript.luau" ] || { kill "$leg_busy_pid" 2>/dev/null || true; wait "$leg_busy_pid" 2>/dev/null || true; fail "$installer: deleted running legacy version directory"; }
+  kill "$leg_busy_pid" 2>/dev/null || true
+  wait "$leg_busy_pid" 2>/dev/null || true
+  run "$home_leg_busy"
+  [ ! -e "$home_leg_busy/.zeron/app/$VERSION" ] || fail "$installer: did not clean up legacy directory after process exited"
+  check_clean_app_root "$home_leg_busy" "$installer-after-legacy-busy-exit"
+
   # 3. Concurrent overlapping same-version installers must serialize cleanly,
   #    never drop the live current/zeron path, and never nest generations.
   stop_probe="$WORK/$installer-stop-probe"
@@ -262,6 +384,74 @@ for installer in curl tarball; do
       || { cat "$WORK/cli.log" >&2; fail "$installer: legacy CLI-only package failed"; }
   fi
   check_clean_app_root "$home_cli" "$installer-legacy-cli"
+
+  # 6b. Pre-PR legacy desktop archive (ui/ + plugins-builtin/ + zeron-engine, no --verify-package)
+  #     succeeds when complete and fails without modifying existing install when damaged.
+  home_prepr="$WORK/$installer-prepr/home"; mkdir -p "$home_prepr"
+  if [ "$installer" = "curl" ]; then
+    run_curl_from "$WORK/prepr-site" "$home_prepr" >"$WORK/prepr.log" 2>&1 \
+      || { cat "$WORK/prepr.log" >&2; fail "$installer: complete pre-PR desktop archive failed"; }
+  else
+    run_tarball_from "$WORK/prepr-pkg/$PKG" "$home_prepr" >"$WORK/prepr.log" 2>&1 \
+      || { cat "$WORK/prepr.log" >&2; fail "$installer: complete pre-PR desktop archive failed"; }
+  fi
+  check_clean_app_root "$home_prepr" "$installer-prepr-ok"
+  prepr_target="$(readlink "$home_prepr/.zeron/app/current")"
+  if [ "$installer" = "curl" ]; then
+    if run_curl_from "$WORK/prepr-bad-site" "$home_prepr" >"$WORK/prepr-bad.log" 2>&1; then
+      fail "$installer: damaged pre-PR desktop archive unexpectedly succeeded"
+    fi
+  else
+    if run_tarball_from "$WORK/prepr-bad-pkg/$PKG" "$home_prepr" >"$WORK/prepr-bad.log" 2>&1; then
+      fail "$installer: damaged pre-PR desktop archive unexpectedly succeeded"
+    fi
+  fi
+  [ "$(readlink "$home_prepr/.zeron/app/current")" = "$prepr_target" ] \
+    || fail "$installer: damaged pre-PR desktop archive altered current symlink"
+  check_clean_app_root "$home_prepr" "$installer-prepr-after-bad"
+
+  # 6c. Missing flock fails cleanly before modifying an existing installation.
+  home_noflock="$WORK/$installer-noflock/home"; mkdir -p "$home_noflock"
+  run "$home_noflock"
+  noflock_target="$(readlink "$home_noflock/.zeron/app/current")"
+  if [ "$installer" = "curl" ]; then
+    if env -i HOME="$home_noflock" USER=tester PATH="$WORK/no-flock-bin" TMPDIR="$WORK/tmp" \
+      ZERON_BASE_URL="file://$WORK/site" sh "$ROOT/edge/src/install.sh" >"$WORK/noflock.log" 2>&1; then
+      fail "$installer: installer unexpectedly succeeded without flock"
+    fi
+  else
+    if env -i HOME="$home_noflock" USER=tester PATH="$WORK/no-flock-bin" TMPDIR="$WORK/tmp" \
+      bash "$WORK/pkg/$PKG/install.sh" >"$WORK/noflock.log" 2>&1; then
+      fail "$installer: installer unexpectedly succeeded without flock"
+    fi
+  fi
+  [ "$(readlink "$home_noflock/.zeron/app/current")" = "$noflock_target" ] \
+    || fail "$installer: missing-flock run modified existing installation"
+  check_clean_app_root "$home_noflock" "$installer-noflock"
+
+  # 6d. SIGTERM delivered right after mv -Tf replaces app/current (before published=1)
+  #     must NOT delete the newly published live generation during EXIT cleanup.
+  home_sig="$WORK/$installer-sigterm/home"; mkdir -p "$home_sig"
+  run "$home_sig"
+  sig_before="$(readlink "$home_sig/.zeron/app/current")"
+  if [ "$installer" = "curl" ]; then
+    if env -i HOME="$home_sig" USER=tester PATH="$WORK/sigterm-shim:$WORK/shim:/usr/bin:/bin" TMPDIR="$WORK/tmp" \
+      ZERON_BASE_URL="file://$WORK/site" sh "$ROOT/edge/src/install.sh" >"$WORK/sig.log" 2>&1; then
+      fail "$installer: SIGTERM test unexpectedly exited zero"
+    fi
+  else
+    if env -i HOME="$home_sig" USER=tester PATH="$WORK/sigterm-shim:/usr/bin:/bin" TMPDIR="$WORK/tmp" \
+      bash "$WORK/pkg/$PKG/install.sh" >"$WORK/sig.log" 2>&1; then
+      fail "$installer: SIGTERM test unexpectedly exited zero"
+    fi
+  fi
+  sig_after="$(readlink "$home_sig/.zeron/app/current")"
+  [ "$sig_after" != "$sig_before" ] \
+    || fail "$installer: SIGTERM shim did not trigger after current swap"
+  [ -x "$home_sig/.zeron/app/current/zeron" ] \
+    && [ -f "$home_sig/.zeron/app/current/ui/ds/transcript.luau" ] \
+    && [ -x "$home_sig/.zeron/app/current/zeron-engine" ] \
+    || fail "$installer: EXIT cleanup deleted the live published generation after SIGTERM ($sig_after)"
 
   if [ "$installer" = "tarball" ]; then
     # 7. Running install.sh directly from active current directory verifies in place.
