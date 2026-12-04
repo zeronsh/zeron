@@ -550,6 +550,23 @@ test("⌃Tab from the shell steps the panel's tabs only while the panel has the 
 	end)).to_be(true)
 end)
 
+test("arrowing to a terminal keeps focus on its tab until clicked", function()
+	local app = open_panel()
+	open_files(app)
+	local terminal = '#panel-strip >> role:tab "Terminal 1"'
+	app:command("test.show_terminal")
+	expect(app:wait("#stub-terminal", { timeout_ms = 15000 })).to_be(true)
+	app:click('#panel-strip >> role:tab "Files"')
+	app:key("ArrowRight")
+	expect(app:wait("#stub-terminal", { timeout_ms = 15000 })).to_be(true)
+	app:frames(10)
+	expect(app:tree(terminal)).to_contain("focused")
+	app:click(terminal)
+	expect(eventually(app, function(): boolean
+		return string.find(app:tree("#stub-terminal"), "focused", 1, true) ~= nil
+	end)).to_be(true)
+end)
+
 test("a terminal opened or turned to takes the keyboard: typing reaches its shell, no click", function()
 	local app = open_panel()
 	local function terminal_has_keys(): boolean

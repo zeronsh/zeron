@@ -157,10 +157,12 @@ function M.open(key: string, kind: Kind, extra: { [string]: any }?): string
 	return id
 end
 
-function M.activate(key: string, id: string?)
+function M.activate(key: string, id: string?, keys: boolean?)
 	local s = copy(peek(key))
 	if s.active == id then
-		M.want_keys(key, id)
+		if keys ~= false then
+			M.want_keys(key, id)
+		end
 		return
 	end
 	s.active = id
@@ -168,7 +170,9 @@ function M.activate(key: string, id: string?)
 	ui.batch(function()
 		write(key, s)
 	end)
-	M.want_keys(key, id)
+	if keys ~= false then
+		M.want_keys(key, id)
+	end
 end
 
 function M.find(key: string, id: string): Tab?
