@@ -951,6 +951,7 @@ impl ChatDocHandle {
                     kind: PendingLocalKind::Republish,
                 });
             }
+            self.publication_failed.store(true, Ordering::Release);
             drop(pending);
             self.sync_kick.notify_one();
             return;
@@ -974,7 +975,6 @@ impl ChatDocHandle {
                 }
             }
             Err(err) => {
-                self.publication_failed.store(true, Ordering::Release);
                 let mut pending = lock(&self.chat2_pending_local);
                 for (batch_id, bytes) in batches {
                     pending.push(PendingLocalUpdate {
@@ -983,6 +983,7 @@ impl ChatDocHandle {
                         kind: PendingLocalKind::Republish,
                     });
                 }
+                self.publication_failed.store(true, Ordering::Release);
                 drop(pending);
                 self.sync_kick.notify_one();
                 tracing::error!(chat = %self.chat_id, %err, "chat2: durable outbox write failed");
@@ -1080,30 +1081,49 @@ impl ChatDocHandle {
         relay_state: Option<&Arc<relay::ChatRelayState>>,
         blob: Vec<u8>,
     ) {
+        if self.publication_failed.load(Ordering::Acquire) {
+            self.flush_pending_local_with_client(store, client_guard.as_ref(), relay_state);
+        }
         let batch_id = uuid::Uuid::new_v4().to_string();
-        let persisted = {
+        let (persisted, kick_sync) = {
             let _barrier = lock(&self.checkpoint_barrier_lock);
             self.checkpoint_barrier.store(true, Ordering::Release);
             self.barrier_wake.notify_one();
-            match store.enqueue_rejected_chat_update(&self.chat_id, &batch_id, &blob) {
-                Ok(()) => true,
-                Err(err) => {
-                    self.publication_failed.store(true, Ordering::Release);
-                    lock(&self.chat2_pending_local).push(PendingLocalUpdate {
-                        batch_id,
-                        bytes: blob.clone(),
-                        kind: PendingLocalKind::Checkpoint,
-                    });
-                    self.sync_kick.notify_one();
-                    tracing::error!(
-                        chat = %self.chat_id,
-                        %err,
-                        "chat2: durable checkpoint obligation write failed"
-                    );
-                    false
+            let mut pending = lock(&self.chat2_pending_local);
+            if !pending.is_empty() {
+                pending.push(PendingLocalUpdate {
+                    batch_id,
+                    bytes: blob.clone(),
+                    kind: PendingLocalKind::Checkpoint,
+                });
+                self.publication_failed.store(true, Ordering::Release);
+                (false, true)
+            } else {
+                drop(pending);
+                match store.enqueue_rejected_chat_update(&self.chat_id, &batch_id, &blob) {
+                    Ok(()) => (true, false),
+                    Err(err) => {
+                        let mut pending = lock(&self.chat2_pending_local);
+                        pending.push(PendingLocalUpdate {
+                            batch_id,
+                            bytes: blob.clone(),
+                            kind: PendingLocalKind::Checkpoint,
+                        });
+                        self.publication_failed.store(true, Ordering::Release);
+                        drop(pending);
+                        tracing::error!(
+                            chat = %self.chat_id,
+                            %err,
+                            "chat2: durable checkpoint obligation write failed"
+                        );
+                        (false, true)
+                    }
                 }
             }
         };
+        if kick_sync {
+            self.sync_kick.notify_one();
+        }
         if persisted {
             if let Some(state) = relay_state {
                 state.publish_oversized_local(&blob);
@@ -2364,6 +2384,7 @@ impl DocHost {
                                                 kind: PendingLocalKind::Local,
                                             });
                                         }
+                                        handle.publication_failed.store(true, Ordering::Release);
                                         drop(pending);
                                         publication_kick.notify_one();
                                     } else {
@@ -2405,9 +2426,6 @@ impl DocHost {
                                                 }
                                             }
                                             Err(err) => {
-                                                handle
-                                                    .publication_failed
-                                                    .store(true, Ordering::Release);
                                                 let mut pending = lock(&handle.chat2_pending_local);
                                                 for (batch_id, bytes) in batches {
                                                     pending.push(PendingLocalUpdate {
@@ -2416,6 +2434,9 @@ impl DocHost {
                                                         kind: PendingLocalKind::Local,
                                                     });
                                                 }
+                                                handle
+                                                    .publication_failed
+                                                    .store(true, Ordering::Release);
                                                 drop(pending);
                                                 publication_kick.notify_one();
                                                 tracing::error!(chat = %publication_chat, %err, "chat2: durable outbox write failed");
@@ -8083,6 +8104,67 @@ mod publication_eviction_tests {
                 .as_ref(),
             third_val.as_str()
         );
+        host.shutdown_workers().await;
+    }
+
+    #[tokio::test]
+    async fn publication_failed_stays_set_while_pending_local_is_nonempty_under_frontier_retirement() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(DocsStore::open(dir.path()).unwrap());
+        let host = DocHost::new(
+            store.clone(),
+            DocHostConfig {
+                device_id: "host".into(),
+                default_harness: HarnessId::Mock,
+                edge: Some(EdgeConfig::with_static_token("http://127.0.0.1:1", "test")),
+            },
+        );
+        let handle = host.open_local("flag-sync").unwrap();
+
+        let cp_doc = loro::LoroDoc::new();
+        cp_doc.get_text("t").insert(0, "covered-obligation").unwrap();
+        cp_doc.commit();
+        let cp_bytes = cp_doc.export(loro::ExportMode::all_updates()).unwrap();
+        let cp_vv = cp_doc.oplog_vv();
+
+        let db = rusqlite::Connection::open(dir.path().join("docs.sqlite3")).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER fail_flag_sync BEFORE INSERT ON chat_outbox \
+             WHEN NEW.doc_id='flag-sync' \
+             BEGIN SELECT RAISE(FAIL, 'simulated disk error'); END;",
+        )
+        .unwrap();
+
+        handle.enqueue_checkpoint_obligation(&store, cp_bytes);
+        handle
+            .doc
+            .doc()
+            .get_text("body")
+            .insert(0, "failed local behind obligation")
+            .unwrap();
+        handle.doc.doc().commit();
+
+        assert!(handle.publication_failed.load(Ordering::Acquire));
+        assert_eq!(lock(&handle.chat2_pending_local).len(), 2);
+
+        handle.retire_covered_rejections(&store, &cp_vv);
+        assert!(
+            handle.publication_failed.load(Ordering::Acquire),
+            "retiring covered checkpoint must keep publication_failed set while failed local entry remains"
+        );
+        assert_eq!(lock(&handle.chat2_pending_local).len(), 1);
+
+        db.execute_batch("DROP TRIGGER fail_flag_sync;").unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while handle.publication_failed.load(Ordering::Acquire) {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("remaining failed local entry should flush once SQLite recovers");
+        assert!(lock(&handle.chat2_pending_local).is_empty());
+        assert!(!store.pending_non_rejected_chat_updates("flag-sync").unwrap().is_empty());
+
         host.shutdown_workers().await;
     }
 

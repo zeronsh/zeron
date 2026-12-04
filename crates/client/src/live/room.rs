@@ -382,6 +382,7 @@ impl ViewerSink {
                 .iter()
                 .map(|entry| (entry.batch_id.clone(), entry.bytes.clone()))
                 .collect();
+            let has_durable = !durable_updates.is_empty();
             match client.enqueue_replay_with_undurable(
                 epoch_before.unwrap_or(0),
                 durable_updates,
@@ -391,7 +392,12 @@ impl ViewerSink {
                     pending.drain(..undurable_prefix_len);
                     return;
                 }
-                EnqueueReplayResult::Deferred => return,
+                EnqueueReplayResult::Deferred => {
+                    if has_durable {
+                        self.barrier.blocked.store(true, Ordering::Release);
+                    }
+                    return;
+                }
                 EnqueueReplayResult::StaleEpoch => {
                     drop(pending);
                     continue;
@@ -643,6 +649,44 @@ impl ViewerSink {
             relay.local_update(bytes.to_vec(), false);
         }
         self.persister.dirty(false);
+    }
+
+    fn has_pending_pushes(&self) -> bool {
+        let slot = lock(&self.slot);
+        slot.has_unsent_durable
+            || self.barrier.blocked.load(Ordering::Acquire)
+            || !lock(&self.barrier.pending).is_empty()
+            || slot
+                .client
+                .as_ref()
+                .is_some_and(|c| c.stats().pending_pushes > 0)
+    }
+
+    fn teardown_flush(&self) {
+        let client = lock(&self.slot).client.take();
+        let mut pending = lock(&self.barrier.pending);
+        if let Some(client) = client {
+            let undurable = client.take_undurable_updates();
+            if !undurable.is_empty() {
+                let mut combined: Vec<ViewerPending> = undurable
+                    .into_iter()
+                    .map(|(batch_id, bytes)| ViewerPending {
+                        batch_id,
+                        bytes,
+                        needs_checkpoint: false,
+                    })
+                    .collect();
+                combined.append(&mut *pending);
+                *pending = combined;
+            }
+            crate::runtime::shared().spawn(client.shutdown());
+        }
+        let _ = flush_pending_to_store_locked(
+            &self.store,
+            &self.chat_id,
+            &self.barrier,
+            &mut pending,
+        );
     }
 
     fn import(&self, bytes: &[u8], cursor: u64, urgent: bool) -> RowImportOutcome {
@@ -1060,8 +1104,7 @@ impl RoomRelay {
 pub(crate) struct Room {
     pub(crate) chat_id: String,
     slot: Arc<Mutex<Slot>>,
-    barrier: Arc<BarrierState>,
-    store: Arc<DocsStore>,
+    sink: Arc<ViewerSink>,
     pub(crate) status: Arc<RoomStatus>,
     pub(crate) persister: Arc<Persister>,
     cancel: CancellationToken,
@@ -1164,8 +1207,7 @@ impl Room {
         let room = Arc::new(Self {
             chat_id: chat_id.to_owned(),
             slot,
-            barrier,
-            store: deps.store.clone(),
+            sink: sink.clone(),
             status: Arc::new(RoomStatus::default()),
             persister,
             cancel,
@@ -1331,13 +1373,7 @@ impl Room {
     }
 
     pub(crate) fn has_pending_pushes(&self) -> bool {
-        let slot = lock(&self.slot);
-        slot.has_unsent_durable
-            || !lock(&self.barrier.pending).is_empty()
-            || slot
-                .client
-                .as_ref()
-                .is_some_and(|c| c.stats().pending_pushes > 0)
+        self.sink.has_pending_pushes()
     }
 
     pub(crate) fn retry_at_ms(&self) -> Option<i64> {
@@ -1353,19 +1389,7 @@ impl Room {
 impl Drop for Room {
     fn drop(&mut self) {
         self.cancel.cancel();
-        if let Some(client) = lock(&self.slot).client.take() {
-            let _ = client.flush_undurable();
-            crate::runtime::shared().spawn(client.shutdown());
-        }
-        {
-            let mut pending = lock(&self.barrier.pending);
-            let _ = flush_pending_to_store_locked(
-                &self.store,
-                &self.chat_id,
-                &self.barrier,
-                &mut pending,
-            );
-        }
+        self.sink.teardown_flush();
         self.persister.flush();
     }
 }
@@ -1758,5 +1782,226 @@ mod tests {
                 ("later-c".to_string(), bytes_c),
             ]
         );
+    }
+
+    struct EmptyFetcher;
+
+    impl CheckpointFetcher for EmptyFetcher {
+        fn fetch(&self) -> BoxFuture<'static, Result<Vec<u8>, SyncError>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+    }
+
+    async fn spawn_mock_chat_ws() -> (String, tokio::task::JoinHandle<Vec<String>>) {
+        use futures::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message as WsMessage;
+        use zeron_sync::chat_frames::{decode, encode, frame_type};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let mut pushed = Vec::new();
+            let Ok((stream, _)) = listener.accept().await else {
+                return pushed;
+            };
+            let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                return pushed;
+            };
+            let mut seq = 0u64;
+            while let Some(Ok(msg)) = ws.next().await {
+                let WsMessage::Binary(raw) = msg else {
+                    continue;
+                };
+                let Some(frame) = decode(&raw) else {
+                    continue;
+                };
+                match frame.kind {
+                    frame_type::HELLO => {
+                        let state = encode(
+                            frame_type::STATE,
+                            &serde_json::json!({
+                                "headSeq": seq,
+                                "seqFloor": 0,
+                                "checkpointSeq": 0,
+                                "checkpointSize": 0,
+                                "rowCount": 0,
+                                "rowBytes": 0
+                            }),
+                            &[],
+                        );
+                        let _ = ws.send(WsMessage::Binary(state)).await;
+                    }
+                    frame_type::ROWS_REQ => {
+                        let done = encode(
+                            frame_type::ROWS_DONE,
+                            &serde_json::json!({"headSeq": seq}),
+                            &[],
+                        );
+                        let _ = ws.send(WsMessage::Binary(done)).await;
+                    }
+                    frame_type::PUSH => {
+                        if let Some(id) = frame.header["batchId"].as_str() {
+                            pushed.push(id.to_owned());
+                            seq += 1;
+                            let ack = encode(
+                                frame_type::ACK,
+                                &serde_json::json!({"batchId": id, "seq": seq}),
+                                &[],
+                            );
+                            let _ = ws.send(WsMessage::Binary(ack)).await;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            pushed
+        });
+        (format!("ws://{addr}"), handle)
+    }
+
+    fn oversized_update() -> (loro::LoroDoc, Vec<u8>) {
+        let doc = loro::LoroDoc::new();
+        let mut big = String::with_capacity(zeron_sync::chat_client::MAX_PUSH_BYTES + 200_000);
+        for i in 0..70_000u32 {
+            use std::fmt::Write;
+            let _ = write!(&mut big, "{i:08x}-{}", i.wrapping_mul(2654435761));
+        }
+        doc.get_text("t").insert(0, &big).unwrap();
+        doc.commit();
+        let bytes = doc.export(loro::ExportMode::all_updates()).unwrap();
+        assert!(bytes.len() > zeron_sync::chat_client::MAX_PUSH_BYTES);
+        (doc, bytes)
+    }
+
+    #[tokio::test]
+    async fn viewer_teardown_flush_keeps_undurable_prefix_and_parked_suffix_ordered_atomically() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(DocsStore::open(dir.path()).unwrap());
+        let doc = Arc::new(SessionDoc::from_doc(loro::LoroDoc::new()));
+        let sink = Arc::new(sink(store.clone(), &doc, "viewer-teardown"));
+
+        let (ws_url, server) = spawn_mock_chat_ws().await;
+        let client = ChatClient::connect(
+            &ws_url,
+            sink.clone(),
+            Arc::new(EmptyFetcher),
+            "viewer-dev",
+            0,
+        )
+        .await
+        .unwrap();
+        lock(&sink.slot).client = Some(client);
+
+        store
+            .exec_sql_for_test(
+                "CREATE TRIGGER fail_viewer_teardown BEFORE INSERT ON chat_outbox \
+                 BEGIN SELECT RAISE(FAIL, 'simulated outbox failure'); END;",
+            )
+            .unwrap();
+
+        let (_, bytes_a) = update("prefix-a");
+        let (_, oversized_b) = oversized_update();
+
+        sink.handle_local_update("batch-a".into(), &bytes_a, None);
+        sink.handle_local_update("oversized-b".into(), &oversized_b, None);
+
+        assert_eq!(lock(&sink.barrier.pending).len(), 1);
+        assert_eq!(lock(&sink.barrier.pending)[0].batch_id, "oversized-b");
+
+        sink.teardown_flush();
+        assert!(lock(&sink.slot).client.is_none());
+        assert!(
+            store
+                .pending_chat_updates("viewer-teardown")
+                .unwrap()
+                .is_empty(),
+            "failed teardown flush must not persist suffix without undurable prefix"
+        );
+        {
+            let retained = lock(&sink.barrier.pending);
+            assert_eq!(retained.len(), 2);
+            assert_eq!(retained[0].batch_id, "batch-a");
+            assert!(!retained[0].needs_checkpoint);
+            assert_eq!(retained[1].batch_id, "oversized-b");
+            assert!(retained[1].needs_checkpoint);
+        }
+
+        store
+            .exec_sql_for_test("DROP TRIGGER fail_viewer_teardown;")
+            .unwrap();
+        sink.teardown_flush();
+
+        assert!(lock(&sink.barrier.pending).is_empty());
+        assert_eq!(
+            store
+                .pending_uploadable_chat_updates("viewer-teardown")
+                .unwrap(),
+            vec![("batch-a".to_string(), bytes_a)]
+        );
+        assert_eq!(
+            store.rejected_chat_updates("viewer-teardown").unwrap(),
+            vec![("oversized-b".to_string(), oversized_b)]
+        );
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn viewer_has_pending_pushes_counts_durable_checkpoint_blocked_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(DocsStore::open(dir.path()).unwrap());
+        let doc = Arc::new(SessionDoc::from_doc(loro::LoroDoc::new()));
+        let sink = Arc::new(sink(store.clone(), &doc, "viewer-pending-flag"));
+
+        let (ws_url, server) = spawn_mock_chat_ws().await;
+        let client = ChatClient::connect(
+            &ws_url,
+            sink.clone(),
+            Arc::new(EmptyFetcher),
+            "viewer-dev",
+            0,
+        )
+        .await
+        .unwrap();
+        {
+            let mut slot = lock(&sink.slot);
+            slot.client = Some(client);
+            slot.has_unsent_durable = false;
+        }
+        assert!(!sink.has_pending_pushes());
+
+        let (oversized_doc, oversized_a) = oversized_update();
+        let (_, small_b) = update("dependent-b");
+        sink.handle_local_update("oversized-a".into(), &oversized_a, None);
+        sink.handle_local_update("small-b".into(), &small_b, None);
+
+        assert!(lock(&sink.barrier.pending).is_empty());
+        assert_eq!(
+            lock(&sink.slot)
+                .client
+                .as_ref()
+                .unwrap()
+                .stats()
+                .pending_pushes,
+            0
+        );
+        assert!(
+            sink.has_pending_pushes(),
+            "attached room with durable checkpoint-blocked edits must report pending pushes"
+        );
+
+        let frontier = oversized_doc.oplog_vv().encode();
+        sink.observe_checkpoint_frontier(&frontier);
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while sink.has_pending_pushes() {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("dependent edit should upload and clear pending pushes after checkpoint coverage");
+
+        sink.teardown_flush();
+        let pushed = server.await.unwrap();
+        assert_eq!(pushed, vec!["small-b".to_string()]);
     }
 }

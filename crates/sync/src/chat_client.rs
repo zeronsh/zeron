@@ -797,6 +797,22 @@ impl ChatClient {
         true
     }
 
+    pub fn take_undurable_updates(&self) -> Vec<(String, Vec<u8>)> {
+        let mut shared = lock(&self.shared);
+        let mut undurable = Vec::new();
+        let mut idx = 0;
+        while idx < shared.pending.len() {
+            if !shared.pending[idx].durable {
+                if let Some(item) = shared.pending.remove(idx) {
+                    undurable.push((item.batch_id, item.bytes));
+                }
+            } else {
+                idx += 1;
+            }
+        }
+        undurable
+    }
+
     pub fn enqueue_replay_prefix(
         &self,
         expected_epoch: u64,
