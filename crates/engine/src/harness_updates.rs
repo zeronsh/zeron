@@ -60,6 +60,7 @@ enum LatestSource {
         tag_prefix: &'static str,
     },
     Command(&'static [&'static str]),
+    Droid,
     Hermes,
     Muse,
     Registry,
@@ -463,7 +464,7 @@ fn provider(id: HarnessId) -> ProviderSpec {
         },
         HarnessId::Droid => ProviderSpec {
             version_args: &["--version"],
-            latest: LatestSource::Command(&["update", "--check"]),
+            latest: LatestSource::Droid,
             update_args: Some(&["update"]),
             manual_command: "droid update",
         },
@@ -502,7 +503,7 @@ fn update_plan(
         resolve_brew(&package.brew)?;
         return Ok(UpdatePlan::Homebrew(package.clone()));
     }
-    if let Some(package) = ownership::npm_package(harness, context.installed)
+    if let Some(package) = ownership::installed_npm_package(harness, context.installed, executable)
         && let Some(owner) = ownership::package_owner(executable, package)
     {
         let tag = match harness {
@@ -517,6 +518,9 @@ fn update_plan(
             package,
             tag,
         });
+    }
+    if harness == HarnessId::Droid && ownership::package_owner(executable, "droid").is_some() {
+        return Err("Update Droid with the package manager that installed it".into());
     }
     if let Some(package) = homebrew {
         resolve_brew(&package.brew)?;
@@ -590,11 +594,14 @@ fn manual_update_command(harness: HarnessId, executable: &Path, can_apply: bool)
     if ownership::mise_managed(executable) {
         return Some(ownership::Manual::Mise.instruction().into());
     }
-    if ownership::npm_package(harness, None)
+    if ownership::installed_npm_package(harness, None, executable)
         .and_then(|package| ownership::package_owner(executable, package))
         == Some(ownership::PackageOwner::Project)
     {
         return Some(ownership::Manual::Project.instruction().into());
+    }
+    if harness == HarnessId::Droid && ownership::package_owner(executable, "droid").is_some() {
+        return Some("Update Droid with the package manager that installed it".into());
     }
     if harness == HarnessId::Antigravity
         && zeron_harness::acp::is_managed_antigravity_server(executable)
@@ -1274,12 +1281,15 @@ impl HarnessUpdateCoordinator {
                 drop(lease);
                 result.map(UpdateCheck::Version)
             }
-            LatestSource::Hermes => {
+            LatestSource::Droid | LatestSource::Hermes => {
                 let lease = self.inner.registry.execution_lease(harness).await;
                 let result =
                     run_command_output(&executable, &["update", "--check"], COMMAND_TIMEOUT)
                         .await
-                        .and_then(|output| parse_hermes_update_check(&output));
+                        .and_then(|output| match harness {
+                            HarnessId::Droid => parse_droid_update_check(&output),
+                            _ => parse_hermes_update_check(&output),
+                        });
                 drop(lease);
                 result
             }
@@ -3056,6 +3066,24 @@ fn parse_claude_release_channel(output: &str) -> Option<&'static str> {
     )
 }
 
+fn parse_droid_update_check(output: &str) -> Result<UpdateCheck, String> {
+    for line in output.lines() {
+        let line = line.trim_start_matches(|ch: char| !ch.is_ascii_alphanumeric());
+        if line.starts_with("Auto-update is disabled") {
+            return Ok(UpdateCheck::Manual);
+        }
+        if line == "Already up to date!" {
+            return Ok(UpdateCheck::Current);
+        }
+        if line.starts_with("Latest version:") || line.starts_with("Update available:") {
+            return Ok(extract_latest_version(line)
+                .map(UpdateCheck::Version)
+                .unwrap_or(UpdateCheck::Available));
+        }
+    }
+    Err("Droid's update check did not report its update status".into())
+}
+
 fn parse_hermes_update_check(output: &str) -> Result<UpdateCheck, String> {
     for line in output.lines() {
         let line = line.trim_start_matches(|ch: char| !ch.is_ascii_alphanumeric());
@@ -3893,12 +3921,47 @@ fn prerelease_is_newer(latest: Option<&str>, installed: Option<&str>) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn droid_update_check_distinguishes_current_from_disabled() {
+        use super::{UpdateCheck, parse_droid_update_check as parse};
+        assert!(matches!(
+            parse(
+                "Droid Update\nCurrent version: 1.27.0\nChecking for updates...\n✓ Already up to date!"
+            ),
+            Ok(UpdateCheck::Current)
+        ));
+        assert!(matches!(
+            parse(
+                "Auto-update is disabled by environment or build configuration.\nFor npm installations, run: npm update -g @factory/cli"
+            ),
+            Ok(UpdateCheck::Manual)
+        ));
+        assert!(parse("Current version: 1.27.0").is_err());
+    }
+
+    #[test]
+    fn droid_npm_updates_require_the_installed_package_name() {
+        for package in ["droid", "@factory/cli"] {
+            let path = format!("/fixture/lib/node_modules/{package}/bin/droid");
+            assert_eq!(
+                super::ownership::installed_npm_package(HarnessId::Droid, None, Path::new(&path)),
+                Some(package)
+            );
+        }
+        for path in ["/fixture/bin/droid", "/fixture/.bun/bin/droid"] {
+            assert_eq!(
+                super::ownership::installed_npm_package(HarnessId::Droid, None, Path::new(path)),
+                None
+            );
+        }
+    }
+
     use super::{
         LatestSource, activate_codex_release, codex_standalone_install, extract_latest_version,
         extract_version, installed_version, opencode_release_package, provider,
         validate_codex_package, version_is_newer,
     };
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::sync::Arc;
     use std::time::Duration;
 

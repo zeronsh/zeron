@@ -9,10 +9,27 @@ pub(super) fn npm_package(harness: HarnessId, installed: Option<&str>) -> Option
         HarnessId::ClaudeCode => Some("@anthropic-ai/claude-code"),
         HarnessId::Codex => Some("@openai/codex"),
         HarnessId::Pi => Some("@earendil-works/pi-coding-agent"),
-        HarnessId::Droid => Some("droid"),
         HarnessId::Opencode => Some(super::opencode_release_package(installed.unwrap_or(""))),
         _ => None,
     }
+}
+
+pub(super) fn installed_npm_package(
+    harness: HarnessId,
+    installed: Option<&str>,
+    launcher: &Path,
+) -> Option<&'static str> {
+    if harness != HarnessId::Droid {
+        return npm_package(harness, installed);
+    }
+    let resolved = real_target(launcher);
+    let path = slash(&resolved).to_ascii_lowercase();
+    let mut packages = ["droid", "@factory/cli"].into_iter().filter(|package| {
+        path.contains(&format!("/node_modules/{package}/"))
+            || volta_home(launcher, &resolved, package).is_some()
+    });
+    let package = packages.next()?;
+    packages.next().is_none().then_some(package)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
