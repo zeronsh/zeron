@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
@@ -147,8 +147,96 @@ fn is_sqlite_busy(err: &rusqlite::Error) -> bool {
     )
 }
 
+pub(crate) struct TimedMutex<T> {
+    state: Mutex<Option<T>>,
+    released: Condvar,
+}
+
+pub(crate) struct TimedMutexGuard<'a, T> {
+    lock: &'a TimedMutex<T>,
+    value: Option<T>,
+}
+
+impl<T> std::ops::Deref for TimedMutexGuard<'_, T> {
+    type Target = T;
+    fn deref(&self) -> &Self::Target {
+        self.value.as_ref().expect("timed mutex held")
+    }
+}
+
+impl<T> std::ops::DerefMut for TimedMutexGuard<'_, T> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.value.as_mut().expect("timed mutex held")
+    }
+}
+
+impl<T> Drop for TimedMutexGuard<'_, T> {
+    fn drop(&mut self) {
+        let mut slot = self
+            .lock
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *slot = self.value.take();
+        self.lock.released.notify_one();
+    }
+}
+
+impl<T> TimedMutex<T> {
+    fn new(value: T) -> Self {
+        Self {
+            state: Mutex::new(Some(value)),
+            released: Condvar::new(),
+        }
+    }
+
+    fn lock(&self) -> TimedMutexGuard<'_, T> {
+        let mut slot = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if let Some(value) = slot.take() {
+                return TimedMutexGuard {
+                    lock: self,
+                    value: Some(value),
+                };
+            }
+            slot = self
+                .released
+                .wait(slot)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    fn try_lock_until(&self, deadline_at: Instant) -> Option<TimedMutexGuard<'_, T>> {
+        let mut slot = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if let Some(value) = slot.take() {
+                return Some(TimedMutexGuard {
+                    lock: self,
+                    value: Some(value),
+                });
+            }
+            let remaining = deadline_at.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return None;
+            }
+            let (guard, _) = self
+                .released
+                .wait_timeout(slot, remaining)
+                .unwrap_or_else(PoisonError::into_inner);
+            slot = guard;
+        }
+    }
+}
+
+fn sqlite_busy_err() -> rusqlite::Error {
+    rusqlite::Error::SqliteFailure(
+        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+        None,
+    )
+}
+
 fn retry_locked_conn<T>(
-    mutex: &Mutex<Connection>,
+    mutex: &TimedMutex<Connection>,
     deadline: Duration,
     op: &mut impl FnMut(&mut Connection) -> rusqlite::Result<T>,
 ) -> Result<T, StoreError> {
@@ -156,12 +244,12 @@ fn retry_locked_conn<T>(
     let mut backoff = BUSY_RETRY_INITIAL_BACKOFF;
     let mut last_busy: Option<rusqlite::Error> = None;
     loop {
-        let mut conn = mutex.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(mut conn) = mutex.try_lock_until(deadline_at) else {
+            return Err(last_busy.unwrap_or_else(sqlite_busy_err).into());
+        };
         let remaining = deadline_at.saturating_duration_since(Instant::now());
-        if let Some(prev) = last_busy.take()
-            && remaining.is_zero()
-        {
-            return Err(prev.into());
+        if remaining.is_zero() {
+            return Err(last_busy.unwrap_or_else(sqlite_busy_err).into());
         }
         let guard = BusyTimeoutRestore::bounded(&mut conn, remaining);
         match op(guard.conn) {
@@ -255,8 +343,8 @@ impl Drop for OutboxWaiterGuard<'_> {
 }
 
 pub struct DocsStore {
-    conn: Mutex<Connection>,
-    snap_conn: Mutex<Connection>,
+    conn: TimedMutex<Connection>,
+    snap_conn: TimedMutex<Connection>,
     outbox_gate: (Mutex<usize>, Condvar),
     failed_publications: Mutex<HashSet<String>>,
     pub snapshot_writer: std::sync::Arc<tokio::sync::Mutex<()>>,
@@ -310,8 +398,8 @@ impl DocsStore {
         snap_conn.pragma_update(None, "synchronous", "NORMAL")?;
         snap_conn.pragma_update(None, "journal_size_limit", JOURNAL_SIZE_LIMIT_BYTES)?;
         Ok(Self {
-            conn: Mutex::new(conn),
-            snap_conn: Mutex::new(snap_conn),
+            conn: TimedMutex::new(conn),
+            snap_conn: TimedMutex::new(snap_conn),
             outbox_gate: (Mutex::new(0), Condvar::new()),
             failed_publications: Mutex::new(HashSet::new()),
             snapshot_writer: std::sync::Arc::new(tokio::sync::Mutex::new(())),
@@ -1551,12 +1639,12 @@ impl DocsStore {
         Ok(rows)
     }
 
-    fn snap_conn(&self) -> MutexGuard<'_, Connection> {
-        self.snap_conn.lock().unwrap_or_else(PoisonError::into_inner)
+    fn snap_conn(&self) -> TimedMutexGuard<'_, Connection> {
+        self.snap_conn.lock()
     }
 
-    pub(crate) fn conn(&self) -> MutexGuard<'_, Connection> {
-        self.conn.lock().unwrap_or_else(PoisonError::into_inner)
+    pub(crate) fn conn(&self) -> TimedMutexGuard<'_, Connection> {
+        self.conn.lock()
     }
 }
 
@@ -2940,7 +3028,7 @@ mod maintenance_tests {
             start_rx.recv().unwrap();
             let _ = waiting_tx.send(());
             let _guard = holder_store.conn();
-            std::thread::sleep(Duration::from_millis(260));
+            std::thread::sleep(Duration::from_millis(450));
         });
 
         let started = Instant::now();
@@ -2963,11 +3051,57 @@ mod maintenance_tests {
         holder.join().unwrap();
 
         assert!(matches!(err, StoreError::Sqlite(ref e) if is_sqlite_busy(e)));
-        assert!(elapsed >= Duration::from_millis(200));
+        assert!(
+            elapsed < Duration::from_millis(350),
+            "retry mutex wait must time out at deadline instead of waiting out the holder ({elapsed:?})"
+        );
         assert_eq!(
             attempts.load(Ordering::SeqCst),
             1,
             "retry must not execute SQL after mutex wait exceeds deadline"
+        );
+    }
+
+    #[test]
+    fn retry_conn_first_attempt_times_out_before_sql_when_mutex_held_past_deadline() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(DocsStore::open(dir.path()).unwrap());
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+
+        let holder_store = store.clone();
+        let holder = std::thread::spawn(move || {
+            let _guard = holder_store.conn();
+            let _ = locked_tx.send(());
+            std::thread::sleep(Duration::from_millis(450));
+        });
+        locked_rx.recv().unwrap();
+
+        let started = Instant::now();
+        let attempts_cb = attempts.clone();
+        let err = store
+            .retry_conn_for(Duration::from_millis(100), &mut |_conn| {
+                attempts_cb.fetch_add(1, Ordering::SeqCst);
+                Ok::<(), _>(())
+            })
+            .unwrap_err();
+        let elapsed = started.elapsed();
+        holder.join().unwrap();
+
+        assert!(matches!(err, StoreError::Sqlite(ref e) if is_sqlite_busy(e)));
+        assert!(
+            elapsed < Duration::from_millis(350),
+            "first attempt must time out at deadline while waiting for connection mutex ({elapsed:?})"
+        );
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            0,
+            "first attempt must not execute SQL after deadline expires waiting for mutex"
         );
     }
 

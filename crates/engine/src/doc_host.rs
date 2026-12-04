@@ -895,10 +895,13 @@ impl ChatDocHandle {
         }
         match store.enqueue_chat_updates(&self.chat_id, &batches) {
             Ok(()) => {
-                if !self.checkpoint_barrier.load(Ordering::Acquire) {
-                    for (batch_id, bytes) in batches {
-                        client.enqueue_batch_with_durability(batch_id, bytes, true);
-                    }
+                let epoch_before = client.rejection_epoch();
+                let blocked = {
+                    let _barrier = lock(&self.checkpoint_barrier_lock);
+                    self.checkpoint_barrier.load(Ordering::Acquire)
+                };
+                if !blocked {
+                    let _ = client.enqueue_replay_prefix(epoch_before, batches);
                 }
             }
             Err(err) => {
@@ -924,6 +927,7 @@ impl ChatDocHandle {
         client: Option<&zeron_sync::ChatClient>,
         relay_state: Option<&Arc<relay::ChatRelayState>>,
     ) {
+        let epoch_before = client.map(|c| c.rejection_epoch());
         let (mut blocked, persisted) = {
             let _barrier = lock(&self.checkpoint_barrier_lock);
             let mut failed = lock(&self.chat2_pending_local);
@@ -961,6 +965,7 @@ impl ChatDocHandle {
             (blocked_before, std::mem::take(&mut *failed))
         };
         let mut notify_checkpoint = false;
+        let mut live_batches = Vec::new();
         for entry in persisted {
             match entry.kind {
                 PendingLocalKind::Checkpoint => {
@@ -976,20 +981,21 @@ impl ChatDocHandle {
                     {
                         continue;
                     }
-                    if !blocked
-                        && let Some(client) = client
-                    {
-                        client.enqueue_batch_with_durability(entry.batch_id, entry.bytes, true);
+                    if !blocked {
+                        live_batches.push((entry.batch_id, entry.bytes));
                     }
                 }
                 PendingLocalKind::Republish => {
-                    if !blocked
-                        && let Some(client) = client
-                    {
-                        client.enqueue_batch_with_durability(entry.batch_id, entry.bytes, true);
+                    if !blocked {
+                        live_batches.push((entry.batch_id, entry.bytes));
                     }
                 }
             }
+        }
+        if !live_batches.is_empty()
+            && let Some(client) = client
+        {
+            let _ = client.enqueue_replay_prefix(epoch_before.unwrap_or(0), live_batches);
         }
         if notify_checkpoint
             && let Some(client) = client
@@ -2307,22 +2313,32 @@ impl DocHost {
                                             .enqueue_chat_updates(&publication_chat, &batches)
                                         {
                                             Ok(()) => {
-                                                let blocked = handle
-                                                    .checkpoint_barrier
-                                                    .load(Ordering::Acquire);
+                                                let epoch_before = client_guard
+                                                    .as_ref()
+                                                    .map(|client| client.rejection_epoch());
+                                                let blocked = {
+                                                    let _barrier =
+                                                        lock(&handle.checkpoint_barrier_lock);
+                                                    handle.checkpoint_barrier.load(Ordering::Acquire)
+                                                };
+                                                let mut live_batches = Vec::new();
                                                 for (batch_id, bytes) in batches {
                                                     if relay_state.as_ref().is_some_and(|state| {
                                                         state.publish_local(&batch_id, &bytes)
                                                     }) {
                                                         continue;
                                                     }
-                                                    if !blocked
-                                                        && let Some(client) = &*client_guard
-                                                    {
-                                                        client.enqueue_batch_with_durability(
-                                                            batch_id, bytes, true,
-                                                        );
+                                                    if !blocked {
+                                                        live_batches.push((batch_id, bytes));
                                                     }
+                                                }
+                                                if !live_batches.is_empty()
+                                                    && let Some(client) = &*client_guard
+                                                {
+                                                    let _ = client.enqueue_replay_prefix(
+                                                        epoch_before.unwrap_or(0),
+                                                        live_batches,
+                                                    );
                                                 }
                                             }
                                             Err(err) => {

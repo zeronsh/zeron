@@ -241,6 +241,20 @@ pub(crate) struct RelayRoute {
 
 const DEFER_PATIENCE: Duration = Duration::from_secs(8);
 
+struct BarrierState {
+    blocked: AtomicBool,
+    lock: Mutex<()>,
+}
+
+impl BarrierState {
+    fn new(blocked: bool) -> Self {
+        Self {
+            blocked: AtomicBool::new(blocked),
+            lock: Mutex::new(()),
+        }
+    }
+}
+
 pub(crate) struct ViewerSink {
     pub(crate) doc: Weak<SessionDoc>,
     pub(crate) store: Arc<DocsStore>,
@@ -249,9 +263,121 @@ pub(crate) struct ViewerSink {
     pub(crate) on_applied: Arc<dyn Fn() + Send + Sync>,
     pub(crate) relay: bool,
     pub(crate) defer_checkpoint: Arc<AtomicBool>,
+    slot: Arc<Mutex<Slot>>,
+    barrier: Arc<BarrierState>,
 }
 
 impl ViewerSink {
+    fn select_uploadable_prefix_locked(
+        &self,
+        _guard: &std::sync::MutexGuard<'_, ()>,
+    ) -> Result<Vec<(String, Vec<u8>)>, String> {
+        let pending = self
+            .store
+            .pending_uploadable_chat_updates(&self.chat_id)
+            .map_err(|e| e.to_string())?;
+        let mut updates = Vec::new();
+        let mut promoted = false;
+        for (id, bytes) in pending {
+            if bytes.len() > zeron_sync::chat_client::MAX_PUSH_BYTES {
+                self.store
+                    .reject_chat_update(&self.chat_id, &id)
+                    .map_err(|e| e.to_string())?;
+                promoted = true;
+                break;
+            }
+            updates.push((id, bytes));
+        }
+        let still_blocked = promoted
+            || self
+                .store
+                .has_rejected_chat_updates(&self.chat_id)
+                .unwrap_or(true);
+        self.barrier.blocked.store(still_blocked, Ordering::Release);
+        Ok(updates)
+    }
+
+    fn select_uploadable_prefix(&self) -> Result<Vec<(String, Vec<u8>)>, String> {
+        let guard = lock(&self.barrier.lock);
+        self.select_uploadable_prefix_locked(&guard)
+    }
+
+    fn release_checkpoint_barrier(&self) {
+        let mut slot = lock(&self.slot);
+        let unsent = std::mem::take(&mut slot.unsent);
+        let mut still_undurable = Vec::new();
+        for (batch_id, bytes, durable) in unsent {
+            if !durable
+                && self
+                    .store
+                    .enqueue_chat_update(&self.chat_id, &batch_id, &bytes)
+                    .is_err()
+            {
+                still_undurable.push((batch_id, bytes));
+            }
+        }
+        loop {
+            let epoch_before = slot.client.as_ref().map(|c| c.rejection_epoch());
+            let updates = {
+                let guard = lock(&self.barrier.lock);
+                match self.select_uploadable_prefix_locked(&guard) {
+                    Ok(updates) => updates,
+                    Err(_) => {
+                        for (batch_id, bytes) in still_undurable {
+                            slot.unsent.push((batch_id, bytes, false));
+                        }
+                        return;
+                    }
+                }
+            };
+            let Some(client) = &slot.client else {
+                for (batch_id, bytes) in still_undurable {
+                    slot.unsent.push((batch_id, bytes, false));
+                }
+                return;
+            };
+            if client.enqueue_replay_prefix(epoch_before.unwrap_or(0), updates) {
+                let blocked = {
+                    let _guard = lock(&self.barrier.lock);
+                    self.barrier.blocked.load(Ordering::Acquire)
+                };
+                if !blocked {
+                    for (batch_id, bytes) in still_undurable {
+                        client.enqueue_batch(batch_id, bytes);
+                    }
+                } else {
+                    for (batch_id, bytes) in still_undurable {
+                        slot.unsent.push((batch_id, bytes, false));
+                    }
+                }
+                return;
+            }
+        }
+    }
+
+    fn retire_covered_rejections(&self, vv: &VersionVector) {
+        let Ok(rejected) = self.store.rejected_chat_updates(&self.chat_id) else {
+            return;
+        };
+        let mut retired = false;
+        for (batch_id, bytes) in rejected {
+            let covered = loro::LoroDoc::decode_import_blob_meta(&bytes, true)
+                .ok()
+                .is_some_and(|meta| vv.includes_vv(&meta.partial_end_vv));
+            if covered
+                && self
+                    .store
+                    .acknowledge_chat_update(&self.chat_id, &batch_id)
+                    .is_ok()
+            {
+                retired = true;
+            }
+        }
+        if retired {
+            self.release_checkpoint_barrier();
+        }
+    }
+
     fn import(&self, bytes: &[u8], cursor: u64, urgent: bool) -> RowImportOutcome {
         let Some(doc) = self.doc.upgrade() else {
             return RowImportOutcome::Applied;
@@ -284,22 +410,7 @@ impl ChatDocSink for ViewerSink {
     }
 
     fn pending_updates(&self) -> Result<Vec<(String, Vec<u8>)>, String> {
-        let rejected: std::collections::HashSet<String> = self
-            .store
-            .rejected_chat_updates(&self.chat_id)
-            .map_err(|e| e.to_string())?
-            .into_iter()
-            .map(|(id, _)| id)
-            .collect();
-        Ok(self
-            .store
-            .pending_chat_updates(&self.chat_id)
-            .map_err(|e| e.to_string())?
-            .into_iter()
-            .filter(|(id, bytes)| {
-                !rejected.contains(id) && bytes.len() <= zeron_sync::chat_client::MAX_PUSH_BYTES
-            })
-            .collect())
+        self.select_uploadable_prefix()
     }
 
     fn persist_update(&self, batch_id: &str, bytes: &[u8]) -> Result<(), String> {
@@ -323,9 +434,12 @@ impl ChatDocSink for ViewerSink {
     }
 
     fn reject_update(&self, batch_id: &str) -> Result<(), String> {
+        let _guard = lock(&self.barrier.lock);
         self.store
             .reject_chat_update(&self.chat_id, batch_id)
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        self.barrier.blocked.store(true, Ordering::Release);
+        Ok(())
     }
 
     fn apply_row(&self, bytes: &[u8], cursor: u64) -> RowImportOutcome {
@@ -334,7 +448,14 @@ impl ChatDocSink for ViewerSink {
 
     fn apply_checkpoint(&self, bytes: &[u8], cursor: u64) -> Result<(), String> {
         match self.import(bytes, cursor, true) {
-            RowImportOutcome::Applied => Ok(()),
+            RowImportOutcome::Applied => {
+                if self.barrier.blocked.load(Ordering::Acquire)
+                    && let Ok(meta) = loro::LoroDoc::decode_import_blob_meta(bytes, true)
+                {
+                    self.retire_covered_rejections(&meta.partial_end_vv);
+                }
+                Ok(())
+            }
             RowImportOutcome::PendingDependencies => {
                 Err("checkpoint is missing causal dependencies".into())
             }
@@ -349,6 +470,19 @@ impl ChatDocSink for ViewerSink {
             Ok(vv) if !vv.is_empty() => doc.doc().oplog_vv().includes_vv(&vv),
             _ => false,
         }
+    }
+
+    fn observe_checkpoint_frontier(&self, frontier: &[u8]) {
+        if !self.barrier.blocked.load(Ordering::Acquire) || frontier.is_empty() {
+            return;
+        }
+        let Ok(vv) = VersionVector::decode(frontier) else {
+            return;
+        };
+        if vv.is_empty() {
+            return;
+        }
+        self.retire_covered_rejections(&vv);
     }
 
     fn advance_cursor(&self, cursor: u64) {
@@ -688,6 +822,11 @@ impl Room {
             persister.dirty(false);
         }
         let slot = Arc::new(Mutex::new(Slot::default()));
+        let barrier = Arc::new(BarrierState::new(
+            deps.store
+                .has_rejected_chat_updates(chat_id)
+                .unwrap_or(false),
+        ));
         let sink = Arc::new(ViewerSink {
             doc: Arc::downgrade(doc),
             store: deps.store.clone(),
@@ -696,6 +835,8 @@ impl Room {
             on_applied: deps.on_applied.clone(),
             relay: deps.relay_layer,
             defer_checkpoint: Arc::new(AtomicBool::new(false)),
+            slot: slot.clone(),
+            barrier: barrier.clone(),
         });
         let relay = deps.relay_layer.then(|| {
             let _runtime = crate::runtime::handle().enter();
@@ -719,6 +860,7 @@ impl Room {
             .map_or_else(|| Arc::new(Mutex::new(deps.route.host.clone())), |r| r.host.clone());
 
         let publish_slot = slot.clone();
+        let publish_barrier = barrier.clone();
         let store = deps.store.clone();
         let publish_chat = chat_id.to_owned();
         let publish_persister = persister.clone();
@@ -730,6 +872,22 @@ impl Room {
             .subscribe_local_update(Box::new(move |bytes: &Vec<u8>| {
                 let batch_id = crate::new_id();
                 let mut slot = lock(&publish_slot);
+                if bytes.len() > zeron_sync::chat_client::MAX_PUSH_BYTES {
+                    {
+                        let _guard = lock(&publish_barrier.lock);
+                        publish_barrier.blocked.store(true, Ordering::Release);
+                        if let Err(err) =
+                            store.enqueue_rejected_chat_update(&publish_chat, &batch_id, bytes)
+                        {
+                            tracing::warn!(chat = %publish_chat, error = %err, "outbox rejection write failed");
+                        }
+                    }
+                    if let Some((relay, _)) = &shortcut {
+                        relay.local_update(bytes.clone(), false);
+                    }
+                    publish_persister.dirty(false);
+                    return true;
+                }
                 let durable = match store.enqueue_chat_update(&publish_chat, &batch_id, bytes) {
                     Ok(()) => true,
                     Err(err) => {
@@ -737,9 +895,26 @@ impl Room {
                         false
                     }
                 };
-                match &slot.client {
-                    Some(client) => client.enqueue_batch_with_durability(batch_id, bytes.clone(), durable),
-                    None => slot.unsent.push((batch_id, bytes.clone(), durable)),
+                let epoch_before = slot.client.as_ref().map(|c| c.rejection_epoch());
+                let blocked = {
+                    let _guard = lock(&publish_barrier.lock);
+                    publish_barrier.blocked.load(Ordering::Acquire)
+                };
+                if !blocked {
+                    match &slot.client {
+                        Some(client) if durable => {
+                            let _ = client.enqueue_replay_prefix(
+                                epoch_before.unwrap_or(0),
+                                vec![(batch_id, bytes.clone())],
+                            );
+                        }
+                        Some(client) => {
+                            client.enqueue_batch_with_durability(batch_id, bytes.clone(), false);
+                        }
+                        None => slot.unsent.push((batch_id, bytes.clone(), durable)),
+                    }
+                } else if !durable {
+                    slot.unsent.push((batch_id, bytes.clone(), false));
                 }
                 if let Some((relay, relayed)) = &shortcut
                     && relayed.load(Ordering::Acquire)
@@ -850,11 +1025,36 @@ impl Room {
             {
                 let Some(room) = weak.upgrade() else { return };
                 let mut slot = lock(&room.slot);
-                for (batch_id, bytes, durable) in std::mem::take(&mut slot.unsent) {
-                    if durable {
-                        client.enqueue_batch_with_durability(batch_id, bytes, true);
-                    } else {
+                let unsent = std::mem::take(&mut slot.unsent);
+                let mut still_undurable = Vec::new();
+                for (batch_id, bytes, durable) in unsent {
+                    if !durable
+                        && sink
+                            .store
+                            .enqueue_chat_update(&sink.chat_id, &batch_id, &bytes)
+                            .is_err()
+                    {
+                        still_undurable.push((batch_id, bytes));
+                    }
+                }
+                loop {
+                    let epoch_before = client.rejection_epoch();
+                    let updates = sink.select_uploadable_prefix().unwrap_or_default();
+                    if client.enqueue_replay_prefix(epoch_before, updates) {
+                        break;
+                    }
+                }
+                let blocked = {
+                    let _guard = lock(&sink.barrier.lock);
+                    sink.barrier.blocked.load(Ordering::Acquire)
+                };
+                if !blocked {
+                    for (batch_id, bytes) in still_undurable {
                         client.enqueue_batch(batch_id, bytes);
+                    }
+                } else {
+                    for (batch_id, bytes) in still_undurable {
+                        slot.unsent.push((batch_id, bytes, false));
                     }
                 }
                 slot.client = Some(client);
@@ -957,10 +1157,14 @@ mod tests {
             doc: Arc::downgrade(doc),
             store: store.clone(),
             chat_id: chat.into(),
-            persister: Persister::new(doc, store, chat, 0),
+            persister: Persister::new(doc, store.clone(), chat, 0),
             on_applied: Arc::new(|| {}),
             relay: true,
             defer_checkpoint: Arc::new(AtomicBool::new(false)),
+            slot: Arc::new(Mutex::new(Slot::default())),
+            barrier: Arc::new(BarrierState::new(
+                store.has_rejected_chat_updates(chat).unwrap_or(false),
+            )),
         }
     }
 
@@ -1131,5 +1335,44 @@ mod tests {
         relay.apply_route(&RelayRoute { generation: 2, ..route });
         assert!(!relay.relayed.load(Ordering::Acquire));
         assert!(!relay.defer_checkpoint.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn viewer_sink_holds_suffix_behind_rejection_and_retires_on_covering_checkpoint_frontier() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(DocsStore::open(dir.path()).unwrap());
+        let doc = Arc::new(SessionDoc::from_doc(loro::LoroDoc::new()));
+        let sink = sink(store.clone(), &doc, "viewer-barrier");
+
+        let (doc_a, bytes_a) = update("first");
+        let (_, bytes_b) = update("second");
+        store
+            .enqueue_chat_update("viewer-barrier", "batch-a", &bytes_a)
+            .unwrap();
+        store
+            .enqueue_chat_update("viewer-barrier", "batch-b", &bytes_b)
+            .unwrap();
+
+        sink.reject_update("batch-a").unwrap();
+        assert!(sink.barrier.blocked.load(Ordering::Acquire));
+        assert!(
+            sink.pending_updates().unwrap().is_empty(),
+            "suffix batch-b must stay held behind rejected batch-a"
+        );
+
+        let frontier = doc_a.oplog_vv().encode();
+        sink.observe_checkpoint_frontier(&frontier);
+
+        assert!(!sink.barrier.blocked.load(Ordering::Acquire));
+        assert!(
+            store
+                .rejected_chat_updates("viewer-barrier")
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            sink.pending_updates().unwrap(),
+            vec![("batch-b".to_string(), bytes_b)]
+        );
     }
 }
