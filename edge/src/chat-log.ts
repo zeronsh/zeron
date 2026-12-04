@@ -163,12 +163,20 @@ const landCheckpoint = (
   const before = rowCount(sql);
   sql.exec("DELETE FROM rows WHERE seq <= ?", seqCovered);
   const pruned = before - rowCount(sql);
+  const prevSeq = getMeta(sql, "checkpointSeq");
+  const prevRev = getMeta(sql, "checkpointRev");
+  const resetSeq = getMeta(sql, "resetCheckpointSeq");
+  const sameSeqReplaced =
+    (prevRev !== undefined && prevSeq === String(seqCovered))
+    || (resetSeq !== undefined && resetSeq === String(seqCovered));
   const nextRev = crypto.randomUUID();
   setMeta(sql, "seqFloor", String(seqCovered));
   setMeta(sql, "checkpointSeq", String(seqCovered));
   setMeta(sql, "checkpointSize", String(size));
   setMeta(sql, "checkpointAt", String(committedAt));
   setMeta(sql, "checkpointRev", nextRev);
+  setMeta(sql, "checkpointSameSeqReplaced", sameSeqReplaced ? "1" : "0");
+  if (resetSeq !== undefined) sql.exec("DELETE FROM meta WHERE key = 'resetCheckpointSeq'");
   return { ok: true, seqFloor: seqCovered, pruned };
 };
 

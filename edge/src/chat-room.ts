@@ -261,7 +261,8 @@ export class ChatRoom implements DurableObject {
       const rev = this.currentCheckpointRev(size);
       const etag = `"${rev}"`;
       const ifRange = request.headers.get("if-range")?.trim();
-      const rangeAllowed = ifRange === etag;
+      const bareRangeSafe = getMeta(sql, "checkpointSameSeqReplaced") !== "1";
+      const rangeAllowed = ifRange !== undefined ? ifRange === etag : bareRangeSafe;
       const range = rangeAllowed ? parseRangeStart(request.headers.get("range")) : null;
       if (range !== null && range >= size) {
         return new Response(null, {
@@ -421,11 +422,14 @@ export class ChatRoom implements DurableObject {
     }
 
     if (url.pathname === "/reset" && request.method === "POST") {
+      const prevCheckpointSeq =
+        this.blobs.size(CHECKPOINT_BLOB) !== undefined ? getMeta(sql, "checkpointSeq") : undefined;
       sql.exec("DELETE FROM rows");
       sql.exec("DELETE FROM meta");
       sql.exec("DELETE FROM blobs");
       sql.exec("DELETE FROM chat_wake");
       sql.exec("DROP TABLE IF EXISTS relay_queue");
+      if (prevCheckpointSeq !== undefined) setMeta(sql, "resetCheckpointSeq", prevCheckpointSeq);
       this.relayQueueReady = false;
       this.unflushedOutcomes.clear();
       this.flushAt = undefined;
@@ -1247,9 +1251,14 @@ export class ChatRoom implements DurableObject {
       const checkpoint = inline ? this.blobs.get(CHECKPOINT_BLOB) : undefined;
       const frontier = this.blobs.get(FRONTIER_BLOB);
       const prefix = `backup/chat2/${this.ctx.id.toString()}`;
-      const checkpointObject = inline ? undefined : `${prefix}/checkpoint-${rev}.bin`;
       const prevObject = getMeta(sql, "backupCheckpointObject");
-      const alreadyUploaded = checkpointObject !== undefined && prevObject === checkpointObject;
+      const prevRev = getMeta(sql, "backupRev") ?? "";
+      const alreadyUploaded = !inline && prevObject !== undefined && prevRev === rev;
+      const checkpointObject = inline
+        ? undefined
+        : alreadyUploaded
+          ? prevObject
+          : `${prefix}/checkpoint-${rev}-${crypto.randomUUID()}.bin`;
       if (checkpointObject && !alreadyUploaded) {
         await this.env.BLOBS.put(
           checkpointObject,

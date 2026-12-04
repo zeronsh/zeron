@@ -275,21 +275,21 @@ impl ChatDocSink for EngineChatSink {
             } else {
                 ""
             };
-            let before = doc.doc().oplog_vv();
-            match doc.import_with(bytes, origin) {
+            let status = match doc.import_with(bytes, origin) {
                 Ok(status) if status.pending.is_some() => {
                     if let Err(err) = self.store.journal_chat_inbox(&parked_inbox(&self.chat_id), bytes) {
                         tracing::warn!(chat = %self.chat_id, %err, "chat relay: parked journal write failed");
                     }
                     return RelayImport::Parked;
                 }
-                Ok(_) => {}
+                Ok(status) => status,
                 Err(err) => {
                     tracing::warn!(chat = %self.chat_id, error = %err, "chat relay: import failed");
                     return RelayImport::Unreadable;
                 }
-            }
-            if doc.doc().oplog_vv() != before {
+            };
+            let applied = !status.success.is_empty();
+            if applied {
                 match self.store.journal_chat_inbox(&self.chat_id, bytes) {
                     Ok(ordinal) => {
                         if let Some(handle) = self.handle.upgrade() {
@@ -301,11 +301,11 @@ impl ChatDocSink for EngineChatSink {
             }
             self.persistence.dirty(false);
             if let Some(handle) = self.handle.upgrade()
-                && doc.doc().oplog_vv() != before
+                && applied
             {
                 handle.wake_checkpoint_if_parked_for_size();
                 if handle.republishes_imports() {
-                    if let Ok(exported) = export_updates_capped(doc.doc(), &before) {
+                    if let Ok(exported) = export_version_range_capped(doc.doc(), &status.success) {
                         match exported {
                             CappedExport::Chunks(chunks) => {
                                 handle.republish_chunks(&self.store, chunks);
@@ -323,7 +323,7 @@ impl ChatDocSink for EngineChatSink {
                 } else if handle.is_relay_host()
                     && bytes.len() > zeron_sync::chat_client::MAX_PUSH_BYTES / 2
                     && let Ok(CappedExport::NeedsCheckpoint { blob }) =
-                        export_updates_capped(doc.doc(), &before)
+                        export_version_range_capped(doc.doc(), &status.success)
                 {
                     tracing::warn!(
                         chat = %self.chat_id,
@@ -776,8 +776,10 @@ pub(crate) fn select_uploadable_prefix_in_store(
 }
 
 pub(crate) use zeron_sync::chat_export::{
-    CappedExport, OwnOpsOrder, export_updates_capped, publication_updates,
+    CappedExport, OwnOpsOrder, export_version_range_capped, publication_updates,
 };
+#[cfg(test)]
+use zeron_sync::chat_export::export_updates_capped;
 
 #[cfg(test)]
 mod own_ops_order_tests {

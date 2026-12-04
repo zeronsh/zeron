@@ -67,6 +67,12 @@ it("rotates checkpoint ETag at the same sequence and enforces If-Range on resume
   expect(etag1).toBeTruthy();
   await firstGet.arrayBuffer();
 
+  const bareUnchanged = await stub.fetch("https://chat/checkpoint", {
+    headers: { [AUTH_USER_HEADER]: "user", range: "bytes=32-" }
+  });
+  expect(bareUnchanged.status).toBe(206);
+  expect(new Uint8Array(await bareUnchanged.arrayBuffer())).toEqual(firstBody.subarray(32));
+
   const secondBody = new Uint8Array(96).fill(0x22);
   const secondPost = await stub.fetch("https://chat/checkpoint?seqCovered=1", {
     method: "POST",
@@ -226,4 +232,10 @@ it("does not reuse checkpoint ETags across a room reset", async () => {
   const etagAfterReset = resumeWithPreResetEtag.headers.get("etag")!;
   expect(etagAfterReset).not.toBe(etagBeforeReset);
   expect(new Uint8Array(await resumeWithPreResetEtag.arrayBuffer())).toEqual(afterBody);
+
+  const bareResumeAfterReset = await stub.fetch("https://chat/checkpoint", {
+    headers: { [AUTH_USER_HEADER]: "user", range: "bytes=16-" }
+  });
+  expect(bareResumeAfterReset.status).toBe(200);
+  expect(new Uint8Array(await bareResumeAfterReset.arrayBuffer())).toEqual(afterBody);
 });
