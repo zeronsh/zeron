@@ -501,6 +501,17 @@ fn login_provider(id: &str) -> Option<&'static str> {
     }
 }
 
+fn is_terminal_paste_error(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    lower.contains("start again")
+        || lower.contains("expired")
+        || lower.contains("already completed")
+        || lower.contains("cancelled")
+        || lower.contains("canceled")
+        || lower.contains("saved no ")
+        || lower.contains("can't read")
+}
+
 fn openable(url: &str) -> bool {
     !url.chars().any(char::is_control)
         && (url.starts_with("https://")
@@ -1052,7 +1063,10 @@ impl Agents {
             }
             Err(error) => {
                 eprintln!("zeron-zgx: agents: {id}'s code didn't finish the sign-in: {error}");
-                self.settle(&id, generation, true);
+                self.note(&id, generation, Some(&error));
+                if is_terminal_paste_error(&error) {
+                    self.settle(&id, generation, true);
+                }
                 Err(fail(&error))
             }
         }
@@ -1102,13 +1116,19 @@ impl Agents {
             }
         }
         if start["mode"].as_str() == Some("paste-code") {
-            if let Some(url) = start["url"].as_str().filter(|u| !u.is_empty() && openable(u))
+            let page = start["url"]
+                .as_str()
+                .filter(|u| !u.is_empty() && openable(u));
+            if let Some(url) = page
                 && let Err(error) = crate::auth::open_sign_in(url)
             {
                 eprintln!("zeron-zgx: agents: the browser didn't open: {error}");
             }
-            if let Some(login) = self.logins.borrow_mut().get_mut(&id) {
+            if let Some(login) = self.logins.borrow_mut().get_mut(&id)
+                && login.generation == generation
+            {
                 login.code = true;
+                login.page = page.map(str::to_owned);
             }
             self.publish();
             return Ok(Value::Nil);
@@ -1958,6 +1978,17 @@ mod tests {
         assert_eq!(reset_failure("This Codex account is no longer saved."), "missing");
         assert_eq!(reset_failure("offline"), "offline");
         assert_eq!(reset_failure("Could not use Codex reset: 500"), "failed");
+    }
+
+    #[test]
+    fn paste_code_errors_distinguish_retryable_from_terminal() {
+        assert!(!is_terminal_paste_error("That code looks empty — paste the authorization code or callback URL."));
+        assert!(!is_terminal_paste_error("Paste a single-line authorization code or callback URL."));
+        assert!(!is_terminal_paste_error("That's the sign-in link, not the callback URL or code from Google — finish signing in and paste the code shown."));
+        assert!(!is_terminal_paste_error("vault temporarily unavailable"));
+        assert!(is_terminal_paste_error("This sign-in attempt expired — start again."));
+        assert!(is_terminal_paste_error("This sign-in attempt already completed — start again."));
+        assert!(is_terminal_paste_error("Antigravity reported a successful sign-in, but saved no Google login."));
     }
 
     #[test]

@@ -909,6 +909,10 @@ pub struct ToolDiff {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub old_text: Option<String>,
     pub new_text: String,
+    /// 1-based starting line number in the source file when `old_text`/`new_text`
+    /// represent a trimmed window of a larger file. `None` means line 1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_line: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

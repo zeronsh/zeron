@@ -343,11 +343,13 @@ fn diff(tool: &str, args: &Value) -> Option<ToolDiff> {
             path,
             old_text: arg(args, &["old_string", "old_str", "oldText"]).map(|s| cap(s, 65536)),
             new_text: cap(arg(args, &["new_string", "new_str", "newText"])?, 65536),
+            start_line: None,
         }),
         "write" | "write_file" | "create_file" => Some(ToolDiff {
             path,
             old_text: None,
             new_text: cap(arg(args, &["content", "text"])?, 65536),
+            start_line: None,
         }),
         _ => None,
     }

@@ -215,6 +215,7 @@ export interface GrantRequest {
   readonly sig: string;
   readonly repo?: string;
   readonly inheritFrom?: string;
+  readonly forceRefresh?: boolean;
 }
 
 export interface Grant {
