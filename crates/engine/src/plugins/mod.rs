@@ -1115,10 +1115,10 @@ impl Plugins {
             return;
         };
         *lock(&self.inner.entries) = entries;
-        self.sync_services();
         self.inner.scanned.store(true, Ordering::SeqCst);
         self.publish_list();
         self.publish_tools();
+        self.sync_services();
         self.spawn_lookups(owed);
         if keeps && !self.inner.sweep_scheduled.swap(true, Ordering::SeqCst) {
             let weak = Arc::downgrade(&self.inner);
@@ -2444,33 +2444,20 @@ impl service::Hooks for ServiceHooks {
         folders.map(|f| f()).unwrap_or_default()
     }
 
-    fn agents(
-        &self,
-        plan: &service::Plan,
-        auth: Arc<std::sync::atomic::AtomicBool>,
-        args: serde_json::Value,
-        done: service::vm::Done,
-    ) {
+    fn agents(&self, plugin: &str, args: serde_json::Value, done: service::vm::Done) {
         let (Some(inner), Ok(runtime)) = (self.inner.upgrade(), tokio::runtime::Handle::try_current()) else {
             return done(Err("Zeron is stopping".into()));
         };
-        let (agents, plugin, allowed) = (inner.agents.clone(), plan.plugin.clone(), plan.allowed.clone());
+        let (agents, plugin) = (inner.agents.clone(), plugin.to_owned());
         drop(inner);
         runtime.spawn(async move {
-            done(
-                agents
-                    .call_scoped(&plugin, Some(&allowed), Some(&auth), args)
-                    .await
-                    .map_err(|refused| refused.text()),
-            );
+            done(agents.call(&plugin, args).await.map_err(|refused| refused.text()));
         });
     }
 
-    fn listeners(&self, plugin: &str, generation: u64, listeners: &[(String, String, serde_json::Value)]) {
+    fn listeners(&self, plugin: &str, listeners: &[(String, String, serde_json::Value)]) {
         if let Some(inner) = self.inner.upgrade() {
-            inner
-                .agents
-                .listen_for(plugin, agents::Target::Service, generation, listeners);
+            inner.agents.listen(plugin, agents::Target::Service, listeners);
         }
     }
 
@@ -2524,18 +2511,6 @@ impl agents::Sink for AgentSink {
         Box::pin(async move { asked.await.map(|_| ()) })
     }
 
-    fn to_service_gen(
-        &self,
-        plugin: &str,
-        generation: u64,
-        listener: &str,
-        event: &str,
-        data: serde_json::Value,
-    ) -> futures::future::BoxFuture<'static, Result<(), String>> {
-        let asked = self.ask_service_gen(plugin, generation, listener, event, data);
-        Box::pin(async move { asked.await.map(|_| ()) })
-    }
-
     fn ask_service(
         &self,
         plugin: &str,
@@ -2555,30 +2530,6 @@ impl agents::Sink for AgentSink {
             let call = serde_json::json!({ "kind": "event", "event": event });
             services
                 .call(&plan, service::Kind::Event, &listener, data, call, AGENT_EVENT_TIMEOUT)
-                .await
-                .map_err(|refusal| refusal.message)
-        })
-    }
-
-    fn ask_service_gen(
-        &self,
-        plugin: &str,
-        generation: u64,
-        listener: &str,
-        event: &str,
-        data: serde_json::Value,
-    ) -> futures::future::BoxFuture<'static, Result<serde_json::Value, String>> {
-        if generation == 0 {
-            return self.ask_service(plugin, listener, event, data);
-        }
-        let services = self.inner.upgrade().map(|inner| inner.services.clone());
-        let (plugin, listener, event) = (plugin.to_owned(), listener.to_owned(), event.to_owned());
-        Box::pin(async move {
-            let Some(services) = services else {
-                return Err("its service isn't running here".into());
-            };
-            services
-                .deliver_event(&plugin, generation, &listener, &event, data, AGENT_EVENT_TIMEOUT)
                 .await
                 .map_err(|refusal| refusal.message)
         })

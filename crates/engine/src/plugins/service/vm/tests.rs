@@ -213,6 +213,9 @@ async fn running_out_of_memory_ends_the_vm() {
 #[tokio::test]
 async fn default_limits_allow_large_allocations_with_finite_containment() {
     let defaults = Limits::default();
+    #[cfg(target_pointer_width = "64")]
+    assert!(defaults.memory >= (256 << 20));
+    #[cfg(not(target_pointer_width = "64"))]
     assert!(defaults.memory >= (128 << 20));
     assert!(defaults.slice >= Duration::from_secs(10) && defaults.slice < Duration::MAX);
     let script = r#"
@@ -300,7 +303,7 @@ async fn calls_submitted_during_drain_are_rejected_without_invoking_lua() {
     tokio::time::sleep(Duration::from_millis(10)).await;
     vm.stop();
     let rejected = ask(&vm, "spin", json!({})).await;
-    assert_eq!(rejected, Err("ended"));
+    assert_eq!(rejected, Ok(Err(Failure::Stopping)));
     assert_eq!(slow.await.unwrap().unwrap(), json!("napnap"));
     for _ in 0..200 {
         if vm.status().ended() {
@@ -309,10 +312,11 @@ async fn calls_submitted_during_drain_are_rejected_without_invoking_lua() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     assert!(vm.status().ended());
+    assert!(!vm.status().busy());
 }
 
 #[tokio::test]
-async fn compatible_drain_lets_awaiting_sleeper_finish_and_force_stop_escalates_stuck_continuation() {
+async fn awaiting_sleeper_drains_cleanly_when_stop_interrupts_another_call() {
     let script = r#"
 local zeron = require("./zeron")("svc")
 
@@ -325,39 +329,31 @@ zeron.serve("nap_loop", function()
 	return sum
 end)
 
-zeron.serve("nap_spin", function()
-	zeron.sleep(0.03):await()
+zeron.serve("spin", function()
 	while true do end
-end)
-
-zeron.on_stop(function()
-	zeron.emit("on_stop_ran", { ok = true })
 end)
 "#;
     let dir = folder(&[("service.luau", script)]);
-    let (vm, described, ops) = start(dir.path(), Limits::default()).await;
+    let (vm, described, _) = start(dir.path(), Limits::default()).await;
     described.unwrap();
     let sleeper = vm.call(Kind::Method, "nap_loop", json!({}), json!({}));
     tokio::time::sleep(Duration::from_millis(5)).await;
-    vm.drain();
-    let resumed = tokio::time::timeout(Duration::from_secs(2), sleeper).await.unwrap().unwrap().unwrap();
-    assert_eq!(resumed, json!(2001000));
-    vm.status().wait_ended().await;
-    assert!(ops.emitted.lock().unwrap().iter().any(|(e, _)| e == "on_stop_ran"));
-
-    let (vm2, described2, ops2) = start(dir.path(), Limits::default()).await;
-    described2.unwrap();
-    let stuck = vm2.call(Kind::Method, "nap_spin", json!({}), json!({}));
-    tokio::time::sleep(Duration::from_millis(5)).await;
-    vm2.drain();
-    tokio::time::sleep(Duration::from_millis(60)).await;
-    vm2.stop();
-    match tokio::time::timeout(Duration::from_secs(2), stuck).await.unwrap().unwrap() {
+    let spinner = vm.call(Kind::Method, "spin", json!({}), json!({}));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    vm.stop();
+    match tokio::time::timeout(Duration::from_secs(2), spinner).await.unwrap().unwrap() {
         Err(Failure::Error(why)) => assert!(why.contains("stopping"), "{why}"),
         other => panic!("{other:?}"),
     }
-    tokio::time::timeout(Duration::from_secs(2), vm2.status().wait_ended()).await.unwrap();
-    assert!(ops2.emitted.lock().unwrap().iter().any(|(e, _)| e == "on_stop_ran"));
+    let resumed = tokio::time::timeout(Duration::from_secs(2), sleeper).await.unwrap().unwrap().unwrap();
+    assert_eq!(resumed, json!(2001000));
+    for _ in 0..200 {
+        if vm.status().ended() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(vm.status().ended());
 }
 
 #[tokio::test]
@@ -389,12 +385,11 @@ zeron.serve("burst_and_wait", function()
 	do
 		local temp = {}
 		local chunk = string.rep("x", 1024)
-		for i = 1, 45000 do
+		for i = 1, 40000 do
 			temp[i] = chunk .. tostring(i)
 		end
 	end
-	zeron.run("hold", {}):await()
-	return true
+	return zeron.run("gate", {}):await().ok
 end)
 "#;
     let dir = folder(&[("service.luau", script)]);
@@ -404,37 +399,28 @@ end)
         started: Mutex::new(Some(started_tx)),
         release: Mutex::new(Some(release_rx)),
     });
-    let (vm, loaded) = Vm::start(spec(dir.path(), Limits::default()), ops);
+    let limits = Limits {
+        memory: 96 << 20,
+        ..Limits::default()
+    };
+    let (vm, loaded) = Vm::start(spec(dir.path(), limits), ops);
     loaded.await.unwrap().unwrap();
     let call = vm.call(Kind::Method, "burst_and_wait", json!({}), json!({}));
     tokio::time::timeout(Duration::from_secs(5), started_rx).await.unwrap().unwrap();
-    let mut collected = false;
     for _ in 0..200 {
-        if vm.status().idle_gc_runs() > 0 {
-            collected = true;
+        if vm.status().idle_gc_runs() >= 1 {
             break;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    assert!(
-        collected,
-        "expected idle GC run while awaiting native op (used={}, peak={})",
-        vm.status().used_memory(),
-        vm.status().peak_used_memory()
-    );
+    assert!(vm.status().idle_gc_runs() >= 1, "idle GC did not run while parked");
     let peak = vm.status().peak_used_memory();
-    let after = vm.status().used_memory();
-    assert!(
-        peak > IDLE_GC_THRESHOLD,
-        "expected heap to exceed idle GC threshold before collection, peak={peak}"
-    );
-    assert!(
-        after < (16 << 20) && after < peak,
-        "expected idle GC to drop temporary heap while awaiting native op (peak={peak}, after={after})"
-    );
+    let live = vm.status().used_memory();
+    assert!(peak > IDLE_GC_THRESHOLD, "expected burst > threshold, peak={peak}");
+    assert!(live * 2 < peak, "expected heap drop before resuming callback: peak={peak}, live={live}");
     let _ = release_tx.send(());
-    assert_eq!(tokio::time::timeout(Duration::from_secs(5), call).await.unwrap().unwrap().unwrap(), json!(true));
-    assert!(!vm.status().busy());
+    assert_eq!(call.await.unwrap().unwrap(), json!(true));
+    assert!(!vm.status().ended());
 }
 
 #[tokio::test]
@@ -495,6 +481,49 @@ end)
     assert!(vm.status().ended());
     assert!(!vm.status().busy());
     assert!(ops.emitted.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn watch_registration_during_drain_is_rejected() {
+    struct WatchOps;
+    impl Ops for WatchOps {
+        fn start(&self, _kind: &str, _args: Json, done: Done) {
+            done(Ok(json!({})));
+        }
+        fn emit(&self, _event: &str, _data: Json) {}
+        fn log(&self, _line: &str) {}
+        fn watch(&self, _folders: Vec<PathBuf>, _heard: Heard) -> Result<Box<dyn Send>, String> {
+            Ok(Box::new(()))
+        }
+    }
+    let script = r#"
+local zeron = require("./zeron")("svc")
+
+zeron.serve("watch_late", function()
+	zeron.sleep(0.05):await()
+	local ok, err = pcall(function()
+		zeron.watch({ "/tmp" }, function() end, { quiet = 10 })
+	end)
+	return { ok = ok, err = tostring(err) }
+end)
+"#;
+    let dir = folder(&[("service.luau", script)]);
+    let (vm, loaded) = Vm::start(spec(dir.path(), Limits::default()), Arc::new(WatchOps));
+    loaded.await.unwrap().unwrap();
+    let call = vm.call(Kind::Method, "watch_late", json!({}), json!({}));
+    tokio::time::sleep(Duration::from_millis(15)).await;
+    vm.stop();
+    let res = call.await.unwrap().unwrap();
+    assert_eq!(res["ok"], json!(false), "{res}");
+    assert!(res["err"].as_str().is_some_and(|s| s.contains("stopping")), "{res}");
+    for _ in 0..200 {
+        if vm.status().ended() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(vm.status().ended());
+    assert!(!vm.status().busy());
 }
 
 #[tokio::test]
