@@ -4481,20 +4481,64 @@ mod keychain {
     }
 
     async fn exec_code(args: &[&str]) -> (Option<i32>, String, String) {
+        exec_code_with_timeout(args, Some(EXEC_TIMEOUT)).await
+    }
+
+    async fn exec_code_with_timeout(
+        args: &[&str],
+        timeout: Option<Duration>,
+    ) -> (Option<i32>, String, String) {
         if crate::runner::is_cloud_platform() {
             return (None, String::new(), "a Cloud device has no keychain".into());
         }
-        let run = tokio::process::Command::new(security_bin())
+        let mut child = match tokio::process::Command::new(security_bin())
             .args(args)
             .stdin(std::process::Stdio::null())
-            .output();
-        match tokio::time::timeout(EXEC_TIMEOUT, run).await {
-            Ok(Ok(out)) => (
-                out.status.code(),
-                String::from_utf8_lossy(&out.stdout).to_string(),
-                String::from_utf8_lossy(&out.stderr).to_string(),
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+        {
+            Ok(child) => child,
+            Err(err) => return (None, String::new(), err.to_string()),
+        };
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        let read_out = async move {
+            let mut buf = Vec::new();
+            if let Some(mut pipe) = stdout {
+                let _ = tokio::io::AsyncReadExt::read_to_end(&mut pipe, &mut buf).await;
+            }
+            buf
+        };
+        let read_err = async move {
+            let mut buf = Vec::new();
+            if let Some(mut pipe) = stderr {
+                let _ = tokio::io::AsyncReadExt::read_to_end(&mut pipe, &mut buf).await;
+            }
+            buf
+        };
+        let outcome = {
+            let run = async { tokio::join!(child.wait(), read_out, read_err) };
+            match timeout {
+                Some(limit) => tokio::time::timeout(limit, run).await.ok(),
+                None => Some(run.await),
+            }
+        };
+        match outcome {
+            Some((Ok(status), out, err)) => (
+                status.code(),
+                String::from_utf8_lossy(&out).to_string(),
+                String::from_utf8_lossy(&err).to_string(),
             ),
-            _ => (None, String::new(), "security timed out".into()),
+            Some((Err(err), _, _)) => {
+                let _ = child.kill().await;
+                (None, String::new(), err.to_string())
+            }
+            None => {
+                let _ = child.kill().await;
+                (None, String::new(), "security timed out".into())
+            }
         }
     }
 
@@ -4783,28 +4827,30 @@ mod keychain {
         let service = service.to_owned();
         let target = target.clone();
         let json = json.to_owned();
-        match tokio::time::timeout(
-            EXEC_TIMEOUT,
-            tokio::task::spawn_blocking(move || update_existing_item_sync(&service, &target, &json)),
-        )
+        match tokio::task::spawn_blocking(move || {
+            update_existing_item_sync(&service, &target, &json)
+        })
         .await
         {
-            Ok(Ok(result)) => result,
-            _ => WriteExistingResult::Unknown,
+            Ok(result) => result,
+            Err(_) => WriteExistingResult::Unknown,
         }
     }
 
     pub(super) async fn write_new_credentials(service: &str, json: &str) -> WriteNewResult {
         let who = account();
-        let (code, _, stderr) = exec_code(&[
-            "add-generic-password",
-            "-a",
-            &who,
-            "-s",
-            service,
-            "-w",
-            json,
-        ])
+        let (code, _, stderr) = exec_code_with_timeout(
+            &[
+                "add-generic-password",
+                "-a",
+                &who,
+                "-s",
+                service,
+                "-w",
+                json,
+            ],
+            None,
+        )
         .await;
         match code {
             Some(0) => WriteNewResult::Created,

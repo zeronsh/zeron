@@ -376,6 +376,26 @@ mod unix {
         snapshot_shell(shell, timeout, Instant::now() + timeout * 4)?.path
     }
 
+    pub(super) fn set_nonblocking(fd: std::os::fd::RawFd) -> bool {
+        let flags = loop {
+            let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+            if flags >= 0 {
+                break flags;
+            }
+            if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+                return false;
+            }
+        };
+        loop {
+            if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } >= 0 {
+                return true;
+            }
+            if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+                return false;
+            }
+        }
+    }
+
     fn run_and_capture(shell: &Path, flags: &[&str], script: &str, timeout: Duration) -> Vec<u8> {
         let mut cmd = std::process::Command::new(shell);
         cmd.args(flags)
@@ -399,22 +419,22 @@ mod unix {
             let _ = child.kill();
             let _ = child.wait();
         };
-        let mut stdout = child.stdout.take();
-        if let Some(ref pipe) = stdout {
-            let fd = pipe.as_raw_fd();
-            unsafe {
-                let flags = libc::fcntl(fd, libc::F_GETFL);
-                if flags >= 0 {
-                    libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
-                }
-            }
+        let Some(pipe) = child.stdout.take() else {
+            kill(&mut child);
+            return Vec::new();
+        };
+        if !set_nonblocking(pipe.as_raw_fd()) {
+            drop(pipe);
+            kill(&mut child);
+            return Vec::new();
         }
+        let mut stdout = Some(pipe);
         let mut buf = Vec::<u8>::new();
         let deadline = Instant::now() + timeout;
         let mut exited_at: Option<Instant> = None;
         let mut timed_out = false;
         let mut scanned = 0usize;
-        let mut eof = stdout.is_none();
+        let mut eof = false;
         let mut chunk = [0u8; 8192];
         loop {
             if !eof && let Some(ref mut pipe) = stdout {
@@ -973,5 +993,17 @@ mod tests {
             !still_alive,
             "timed-out incomplete capture after EOF must kill stuck helper in shell process group"
         );
+
+        assert!(!unix::set_nonblocking(-1));
+        let mut fds = [-1 as libc::c_int; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        let ok = unix::set_nonblocking(fds[0]);
+        let flags = unsafe { libc::fcntl(fds[0], libc::F_GETFL) };
+        unsafe {
+            libc::close(fds[0]);
+            libc::close(fds[1]);
+        }
+        assert!(ok);
+        assert!(flags >= 0 && (flags & libc::O_NONBLOCK) != 0);
     }
 }

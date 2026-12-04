@@ -1011,32 +1011,42 @@ impl Agents {
             .collect()
     }
 
-    fn clear_failed_force(&self, key: &str, started_at: Instant) {
+    fn reserve_device_load(&self, key: &str, force: bool) -> Option<(bool, Option<u64>, u64)> {
+        let mut devices = self.device_accounts.borrow_mut();
+        let device = devices.entry(key.to_owned()).or_default();
+        let force_token = if force {
+            if device.last_forced.is_some_and(|(at, _)| at.elapsed() < DEVICE_USAGE_MIN) {
+                return None;
+            }
+            device.force_token = device.force_token.wrapping_add(1);
+            let token = device.force_token;
+            device.last_forced = Some((Instant::now(), token));
+            Some(token)
+        } else {
+            None
+        };
+        device.load_generation = device.load_generation.wrapping_add(1);
+        Some((force && device.accounts.is_empty(), force_token, device.load_generation))
+    }
+
+    fn clear_failed_force(&self, key: &str, token: u64) {
         if let Some(device) = self.device_accounts.borrow_mut().get_mut(key)
-            && device.last_forced == Some(started_at)
+            && device.last_forced.is_some_and(|(_, current)| current == token)
         {
             device.last_forced = None;
         }
     }
 
     fn load_device(self: &Rc<Self>, key: String, force: bool) {
-        let (paint_first, forced_at, generation) = {
-            let mut devices = self.device_accounts.borrow_mut();
-            let device = devices.entry(key.clone()).or_default();
-            let forced_at = if force {
-                if device.last_forced.is_some_and(|at| at.elapsed() < DEVICE_USAGE_MIN) {
-                    return;
-                }
-                let now = Instant::now();
-                device.last_forced = Some(now);
-                Some(now)
-            } else {
-                None
-            };
-            device.load_generation = device.load_generation.wrapping_add(1);
-            (force && device.accounts.is_empty(), forced_at, device.load_generation)
+        let Some((paint_first, force_token, generation)) = self.reserve_device_load(&key, force) else {
+            return;
         };
         let me = self.clone();
+        let mut reservation = ForceReservation {
+            agents: self.clone(),
+            key: key.clone(),
+            token: force_token,
+        };
         engine::get().spawn(async move {
             let target = (!key.is_empty()).then_some(key.as_str());
             let params = |force: bool| addressed_to(target, json!({ "forceUsage": force }));
@@ -1053,17 +1063,9 @@ impl Agents {
             if !me.is_current_device_load(&key, generation) {
                 return;
             }
-            let forced_ok =
-                if let Ok(snapshot) = engine::get().call("ListAgentAccounts", params(force)).await {
-                    me.keep_device_if_current(key.clone(), generation, &snapshot)
-                } else {
-                    false
-                };
-            if !forced_ok
-                && me.is_current_device_load(&key, generation)
-                && let Some(started_at) = forced_at
-            {
-                me.clear_failed_force(&key, started_at);
+            if let Ok(snapshot) = engine::get().call("ListAgentAccounts", params(force)).await {
+                reservation.keep();
+                me.keep_device_if_current(key.clone(), generation, &snapshot);
             }
         });
     }
@@ -1673,8 +1675,29 @@ struct DeviceAccounts {
     accounts: Vec<Json>,
     seen: bool,
     asked: bool,
-    last_forced: Option<Instant>,
+    last_forced: Option<(Instant, u64)>,
+    force_token: u64,
     load_generation: u64,
+}
+
+struct ForceReservation {
+    agents: Rc<Agents>,
+    key: String,
+    token: Option<u64>,
+}
+
+impl ForceReservation {
+    fn keep(&mut self) {
+        self.token = None;
+    }
+}
+
+impl Drop for ForceReservation {
+    fn drop(&mut self) {
+        if let Some(token) = self.token.take() {
+            self.agents.clear_failed_force(&self.key, token);
+        }
+    }
 }
 
 fn changed_logins(before: &[Json], after: &[Json]) -> Vec<String> {
@@ -2099,7 +2122,7 @@ mod tests {
 
     #[test]
     fn watched_devices_clear_throttle_on_reconnect_and_failed_load() {
-        let agents = Agents::new();
+        let agents = Rc::new(Agents::new());
         let started = Instant::now();
         {
             let mut devices = agents.device_accounts.borrow_mut();
@@ -2109,7 +2132,8 @@ mod tests {
                     accounts: Vec::new(),
                     seen: false,
                     asked: true,
-                    last_forced: Some(started),
+                    last_forced: None,
+                    force_token: 0,
                     load_generation: 0,
                 },
             );
@@ -2119,16 +2143,52 @@ mod tests {
                     accounts: Vec::new(),
                     seen: false,
                     asked: false,
-                    last_forced: Some(started),
+                    last_forced: Some((started, 1)),
+                    force_token: 1,
                     load_generation: 0,
                 },
             );
         }
-        agents.clear_failed_force("", started);
-        assert!(agents.device_accounts.borrow()[""].last_forced.is_none());
+
+        let (paint_first, token1, gen1) = agents.reserve_device_load("", true).unwrap();
+        assert!(paint_first);
+        let token1 = token1.unwrap();
+        assert!(agents.reserve_device_load("", true).is_none());
+        let superseded_gen = agents.advance_device_load("");
+        assert!(!agents.is_current_device_load("", gen1));
+        assert!(agents.is_current_device_load("", superseded_gen));
+        drop(ForceReservation {
+            agents: agents.clone(),
+            key: String::new(),
+            token: Some(token1),
+        });
+        assert!(
+            agents.device_accounts.borrow()[""].last_forced.is_none(),
+            "superseded watched load must release its throttle even after load_generation advances"
+        );
+
+        let (_, token2, _) = agents.reserve_device_load("", true).unwrap();
+        let token2 = token2.unwrap();
+        assert_ne!(token1, token2);
+        drop(ForceReservation {
+            agents: agents.clone(),
+            key: String::new(),
+            token: Some(token1),
+        });
+        assert!(
+            agents.device_accounts.borrow()[""].last_forced.is_some(),
+            "stale reservation token must not clear a newer force reservation"
+        );
+        let mut kept = ForceReservation {
+            agents: agents.clone(),
+            key: String::new(),
+            token: Some(token2),
+        };
+        kept.keep();
+        drop(kept);
+        assert!(agents.device_accounts.borrow()[""].last_forced.is_some());
 
         let stale_gen = agents.advance_device_load("");
-        agents.device_accounts.borrow_mut().get_mut("").unwrap().last_forced = Some(started);
         let keys = agents.take_watched_device_keys();
         assert_eq!(keys, vec![String::new()]);
         assert!(agents.device_accounts.borrow()[""].last_forced.is_none());

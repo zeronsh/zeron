@@ -1506,6 +1506,7 @@ impl Chats {
         let conn = self.connect_turn.get().wrapping_add(1);
         self.connect_turn.set(conn);
         for state in self.harness_revisions.borrow_mut().values_mut() {
+            state.rev = state.rev.wrapping_add(1);
             state.account_refresh = false;
         }
         self.preserved_inconclusive.borrow_mut().clear();
@@ -1518,6 +1519,16 @@ impl Chats {
         turn
     }
 
+    fn retain_harnesses(&self, keep_ids: &[String]) {
+        self.models.borrow_mut().retain(|id, _| keep_ids.contains(id));
+        for (id, state) in self.harness_revisions.borrow_mut().iter_mut() {
+            if !keep_ids.contains(id) {
+                state.rev = state.rev.wrapping_add(1);
+                state.account_refresh = false;
+            }
+        }
+    }
+
     fn harness_revision_state(&self, id: &str) -> HarnessRevision {
         self.harness_revisions
             .borrow()
@@ -1526,16 +1537,10 @@ impl Chats {
             .unwrap_or_default()
     }
 
-    fn catalog_probe_revision(&self, id: &str, force: bool) -> Option<u64> {
-        if force {
-            let mut revisions = self.harness_revisions.borrow_mut();
-            let entry = revisions.entry(id.to_owned()).or_default();
-            entry.rev = entry.rev.wrapping_add(1);
-            entry.account_refresh = false;
-            return Some(entry.rev);
-        }
-        let state = self.harness_revision_state(id);
-        (!state.account_refresh).then_some(state.rev)
+    fn catalog_probe_revision(&self, id: &str) -> Option<u64> {
+        let mut revisions = self.harness_revisions.borrow_mut();
+        let entry = revisions.entry(id.to_owned()).or_default();
+        (!entry.account_refresh).then_some(entry.rev)
     }
 
     fn catalog_probe_current(&self, id: &str, expected_rev: u64) -> bool {
@@ -1675,10 +1680,10 @@ impl Chats {
         crate::agents::remember_icons(&harnesses);
         *self.harnesses.borrow_mut() = harnesses;
         *self.preserved_inconclusive.borrow_mut() = preserved_ids.into_iter().collect();
-        self.models.borrow_mut().retain(|id, _| keep_ids.contains(id));
+        self.retain_harnesses(&keep_ids);
         let probe_ids: Vec<(String, u64)> = ids
             .into_iter()
-            .filter_map(|id| self.catalog_probe_revision(&id, force).map(|rev| (id, rev)))
+            .filter_map(|id| self.catalog_probe_revision(&id).map(|rev| (id, rev)))
             .collect();
         let left = Rc::new(Cell::new(probe_ids.len()));
         let failed = Rc::new(RefCell::new(Vec::<(String, u64)>::new()));
@@ -1803,13 +1808,13 @@ impl Chats {
         crate::agents::remember_icons(&harnesses);
         *self.harnesses.borrow_mut() = harnesses;
         *self.preserved_inconclusive.borrow_mut() = next_preserved.into_iter().collect();
-        self.models.borrow_mut().retain(|id, _| keep_ids.contains(id));
+        self.retain_harnesses(&keep_ids);
         if still_inconclusive && remaining > 0 {
             self.schedule_harness_retry(rpc.clone(), turn, remaining);
         }
         let probe_ids: Vec<(String, u64)> = added_ids
             .into_iter()
-            .filter_map(|id| self.catalog_probe_revision(&id, false).map(|rev| (id, rev)))
+            .filter_map(|id| self.catalog_probe_revision(&id).map(|rev| (id, rev)))
             .collect();
         if probe_ids.is_empty() {
             self.publish_catalog();
@@ -7812,18 +7817,19 @@ mod tests {
             "claude-code"
         );
 
-        let recovery_rev = chats.catalog_probe_revision("claude-code", false).unwrap();
+        let recovery_rev = chats.catalog_probe_revision("claude-code").unwrap();
         let fresh_rev = chats.advance_account_refresh_revision("claude-code");
         assert_ne!(recovery_rev, fresh_rev);
         chats.advance_catalog_turn();
         assert!(
             chats.account_refresh_current("claude-code", fresh_rev),
-            "ordinary catalog restart must not cancel an in-flight account refresh"
+            "catalog restart must not cancel an in-flight account refresh"
         );
+        chats.retain_harnesses(&["claude-code".into(), "codex".into()]);
         assert_eq!(
-            chats.catalog_probe_revision("claude-code", false),
+            chats.catalog_probe_revision("claude-code"),
             None,
-            "ordinary catalog reload must defer to an in-flight account refresh"
+            "general and forced catalog reloads must defer to an in-flight account refresh"
         );
         assert!(
             !chats.apply_recovered_models(
@@ -7867,17 +7873,33 @@ mod tests {
             "claude-new-account"
         );
 
+        let removed_rev = chats.advance_account_refresh_revision("claude-code");
+        chats.retain_harnesses(&["codex".into()]);
+        assert!(
+            !chats.account_refresh_current("claude-code", removed_rev),
+            "removing a harness must invalidate its in-flight account refresh"
+        );
+        assert_eq!(
+            chats.apply_account_refresh_models(
+                "claude-code",
+                removed_rev,
+                Some(vec![json!({ "id": "claude-removed" })]),
+            ),
+            None
+        );
+        assert!(chats.models.borrow().get("claude-code").is_none());
+
         let inflight_rev = chats.advance_account_refresh_revision("claude-code");
-        assert_eq!(chats.catalog_probe_revision("claude-code", false), None);
+        assert_eq!(chats.catalog_probe_revision("claude-code"), None);
         chats.advance_connect_turn();
         assert!(!chats.account_refresh_current("claude-code", inflight_rev));
-        assert_eq!(
-            chats.catalog_probe_revision("claude-code", false),
-            Some(inflight_rev),
-            "reconnect clears account-refresh ownership for subsequent reloads"
+        let post_reconnect_rev = chats.catalog_probe_revision("claude-code").unwrap();
+        assert_ne!(
+            post_reconnect_rev, inflight_rev,
+            "reconnect clears account-refresh ownership and advances revision"
         );
 
-        let codex_rev = chats.catalog_probe_revision("codex", false).unwrap();
+        let codex_rev = chats.catalog_probe_revision("codex").unwrap();
         assert!(chats.apply_recovered_models(
             "codex",
             codex_rev,
