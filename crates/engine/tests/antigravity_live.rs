@@ -47,9 +47,14 @@ fn antigravity_binary() -> PathBuf {
         return PathBuf::from(path);
     }
     let home = std::env::var("HOME").expect("HOME set");
-    let unified = PathBuf::from(&home).join(".zeron/adapters/antigravity-acp/1.5.15/antigravity");
-    if unified.exists() {
-        return unified;
+    for version in ["1.5.24", "1.5.15"] {
+        let unified = PathBuf::from(&home)
+            .join(".zeron/adapters/antigravity-acp")
+            .join(version)
+            .join("antigravity");
+        if unified.exists() {
+            return unified;
+        }
     }
     PathBuf::from(home).join(".zeron/adapters/antigravity-acp/1.5.0/agy_acp_server.par")
 }

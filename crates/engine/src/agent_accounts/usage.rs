@@ -245,6 +245,17 @@ impl AgentAccounts {
                 source = disk;
             }
         }
+        if self.inner.config.antigravity_keychain
+            && let Some(kc) = read_antigravity_keychain_token().await
+            && is_unified_antigravity_token(&kc)
+            && antigravity_refresh_token(&kc) == antigravity_refresh_token(token)
+        {
+            let kc_exp = antigravity_token_expiry(&kc);
+            let src_exp = antigravity_token_expiry(&source);
+            if kc_exp > src_exp || antigravity_access_token(&source).is_none() {
+                source = kc;
+            }
+        }
 
         let fresh_enough = antigravity_token_expiry(&source)
             .is_some_and(|exp| exp > Utc::now() + chrono::TimeDelta::minutes(2));
@@ -277,6 +288,13 @@ impl AgentAccounts {
         updated.saved_at = now_ms();
         if let Err(err) = self.write_slot(&updated) {
             tracing::warn!(slot = %slot.id, error = %err, "refreshed Antigravity slot write failed");
+        }
+        if self.inner.config.antigravity_keychain
+            && let Some(kc) = read_antigravity_keychain_token().await
+            && antigravity_refresh_token(&kc) == antigravity_refresh_token(&refreshed_doc)
+            && let Err(err) = write_antigravity_keychain_token(&refreshed_doc).await
+        {
+            tracing::warn!(slot = %slot.id, error = %err, "refreshed Antigravity Keychain sync failed");
         }
         self.antigravity_usage_with_token(&refreshed_doc, &access_token)
             .await

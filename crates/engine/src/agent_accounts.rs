@@ -1005,7 +1005,7 @@ impl AgentAccounts {
                 self.write_grok_entry(slot.store_key.as_deref(), &slot.credentials)?
             }
             HarnessId::Devin => self.write_devin_credentials(&slot.credentials)?,
-            HarnessId::Antigravity => self.write_antigravity_token(&slot.credentials)?,
+            HarnessId::Antigravity => self.write_antigravity_token(&slot.credentials).await?,
             HarnessId::Muse => self.set_muse_active(Some(&slot.id))?,
             HarnessId::Opencode | HarnessId::Pi => {
                 let key = slot.store_key.as_deref().ok_or_else(|| {
@@ -1200,7 +1200,7 @@ impl AgentAccounts {
             HarnessId::Cursor => self.write_cursor_auth(&slot.credentials)?,
             HarnessId::Grok => self.write_grok_entry(store_key, &slot.credentials)?,
             HarnessId::Devin => self.write_devin_credentials(&slot.credentials)?,
-            HarnessId::Antigravity => self.write_antigravity_token(&slot.credentials)?,
+            HarnessId::Antigravity => self.write_antigravity_token(&slot.credentials).await?,
             HarnessId::Opencode | HarnessId::Pi => {
                 if let Some(key) = store_key {
                     self.write_keyed_entry(slot.harness, key, Some(&slot.credentials))?;
@@ -1271,6 +1271,9 @@ impl AgentAccounts {
                 let home = self.antigravity_home()?;
                 remove_if_exists(&zeron_harness::acp::antigravity_oauth_token_file(home))?;
                 remove_if_exists(&zeron_harness::acp::antigravity_token_file(home))?;
+                if self.inner.config.antigravity_keychain {
+                    delete_antigravity_keychain_tokens().await;
+                }
             }
             HarnessId::Opencode | HarnessId::Pi => {
                 let key = store_key
@@ -3186,7 +3189,13 @@ impl AgentAccounts {
         {
             return None;
         }
-        let token = read_antigravity_token_file(home)?;
+        let token = match read_antigravity_token_file(home) {
+            Some(token) => token,
+            None if self.inner.config.antigravity_keychain => {
+                read_antigravity_keychain_token().await?
+            }
+            None => return None,
+        };
         let email = self.antigravity_email(&token).await;
         antigravity_file_login(&token, email)
     }
@@ -3224,14 +3233,15 @@ impl AgentAccounts {
         })
     }
 
-    fn write_antigravity_token(&self, token: &serde_json::Value) -> Result<(), EngineError> {
+    async fn write_antigravity_token(&self, token: &serde_json::Value) -> Result<(), EngineError> {
         let home = self.antigravity_home()?;
         let oauth_file = zeron_harness::acp::antigravity_oauth_token_file(home);
         let legacy_file = zeron_harness::acp::antigravity_token_file(home);
         if let Some(dir) = oauth_file.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        if let Some(oauth_doc) = antigravity_oauth_token_from_slot(token) {
+        let oauth_doc = antigravity_oauth_token_from_slot(token);
+        if let Some(ref oauth_doc) = oauth_doc {
             write_file_atomic(&oauth_file, oauth_doc.to_string().as_bytes(), true)?;
         }
         if str_field(token, "refresh_token").is_some() && str_field(token, "client_id").is_some() {
@@ -3249,6 +3259,13 @@ impl AgentAccounts {
             }
             settings["auth"]["type"] = serde_json::json!("oauth-personal");
             write_file_atomic(&settings_file, settings.to_string().as_bytes(), true)?;
+        }
+        if self.inner.config.antigravity_keychain
+            && let Some(ref oauth_doc) = oauth_doc
+            && antigravity_keychain_item(ANTIGRAVITY_KEYCHAIN_UNIFIED_ACCOUNT).await
+            && let Err(err) = write_antigravity_keychain_token(oauth_doc).await
+        {
+            tracing::warn!(error = %err, "Antigravity Keychain sync failed; file token remains active");
         }
         Ok(())
     }
@@ -4006,6 +4023,97 @@ mod keychain {
             .0
     }
 
+    pub(super) async fn read_account_secret(service: &str, account: &str) -> Option<String> {
+        if exec_code(&["find-generic-password", "-s", service, "-a", account])
+            .await
+            .0
+            != Some(0)
+        {
+            return None;
+        }
+        let (ok, stdout, _) =
+            exec(&["find-generic-password", "-s", service, "-a", account, "-w"]).await;
+        ok.then_some(stdout)
+    }
+
+    pub(super) async fn write_account_secret(
+        service: &str,
+        account: &str,
+        secret: &str,
+    ) -> Result<(), EngineError> {
+        if crate::runner::is_cloud_platform() {
+            return Err(EngineError::Other("a Cloud device has no keychain".into()));
+        }
+        use tokio::io::AsyncWriteExt;
+        let mut child = tokio::process::Command::new(security_bin())
+            .arg("-i")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .map_err(|err| EngineError::Other(format!("Keychain write failed: {err}")))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            let line = format!(
+                "add-generic-password -U -s {} -a {} -w {}\n",
+                security_quote(service),
+                security_quote(account),
+                security_quote(secret),
+            );
+            stdin
+                .write_all(line.as_bytes())
+                .await
+                .map_err(|err| EngineError::Other(format!("Keychain write failed: {err}")))?;
+            let _ = stdin.flush().await;
+            drop(stdin);
+        }
+        let output = tokio::time::timeout(EXEC_TIMEOUT, child.wait_with_output())
+            .await
+            .map_err(|_| EngineError::Other("Keychain write timed out".into()))?
+            .map_err(|err| EngineError::Other(format!("Keychain write failed: {err}")))?;
+        if output.status.success() {
+            Ok(())
+        } else {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            Err(EngineError::Other(format!(
+                "Keychain write failed: {}",
+                if stderr.trim().is_empty() {
+                    "unknown error"
+                } else {
+                    stderr.trim()
+                }
+            )))
+        }
+    }
+
+    pub(super) async fn delete_account_item(service: &str, account: &str) -> Result<(), EngineError> {
+        let (code, _, stderr) =
+            exec_code(&["delete-generic-password", "-s", service, "-a", account]).await;
+        match code {
+            Some(0) | Some(ITEM_NOT_FOUND) => Ok(()),
+            _ => Err(EngineError::Other(format!(
+                "Keychain delete failed: {}",
+                if stderr.trim().is_empty() {
+                    "unknown error"
+                } else {
+                    stderr.trim()
+                }
+            ))),
+        }
+    }
+
+    fn security_quote(value: &str) -> String {
+        let mut out = String::with_capacity(value.len() + 2);
+        out.push('"');
+        for ch in value.chars() {
+            if matches!(ch, '"' | '\\') {
+                out.push('\\');
+            }
+            out.push(ch);
+        }
+        out.push('"');
+        out
+    }
+
     pub(super) async fn read_credentials(
         service: &str,
     ) -> (Option<serde_json::Value>, Option<String>) {
@@ -4156,6 +4264,71 @@ fn is_unified_antigravity_token(blob: &serde_json::Value) -> bool {
         .is_some()
 }
 
+#[cfg(target_os = "macos")]
+const ANTIGRAVITY_KEYCHAIN_SERVICE: &str = "gemini";
+const ANTIGRAVITY_KEYCHAIN_UNIFIED_ACCOUNT: &str = "antigravity";
+const ANTIGRAVITY_KEYCHAIN_LEGACY_ACCOUNT: &str = "antigravity-acp";
+const ANTIGRAVITY_KEYCHAIN_BUSINESS_ACCOUNT: &str = "antigravity-acp-business";
+#[cfg(any(target_os = "macos", test))]
+const GO_KEYRING_BASE64_PREFIX: &str = "go-keyring-base64:";
+
+#[cfg(any(target_os = "macos", test))]
+fn decode_hex_utf8(hex: &str) -> Option<String> {
+    if hex.is_empty() || !hex.len().is_multiple_of(2) || !hex.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(hex.len() / 2);
+    for pair in hex.as_bytes().chunks_exact(2) {
+        let text = std::str::from_utf8(pair).ok()?;
+        bytes.push(u8::from_str_radix(text, 16).ok()?);
+    }
+    String::from_utf8(bytes).ok()
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn decode_go_keyring_secret(raw: &str) -> Option<String> {
+    let trimmed = raw.trim_end_matches(['\r', '\n']);
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(encoded) = trimmed.strip_prefix(GO_KEYRING_BASE64_PREFIX) {
+        let bytes = BASE64.decode(encoded.trim()).ok()?;
+        return String::from_utf8(bytes).ok();
+    }
+    if trimmed.starts_with('{') {
+        return Some(trimmed.to_owned());
+    }
+    if let Some(decoded) = decode_hex_utf8(trimmed) {
+        if let Some(encoded) = decoded.trim_end_matches(['\r', '\n']).strip_prefix(GO_KEYRING_BASE64_PREFIX) {
+            let bytes = BASE64.decode(encoded.trim()).ok()?;
+            return String::from_utf8(bytes).ok();
+        }
+        return Some(decoded);
+    }
+    None
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn encode_go_keyring_secret(json: &str) -> String {
+    format!("{GO_KEYRING_BASE64_PREFIX}{}", BASE64.encode(json.as_bytes()))
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn parse_antigravity_keychain_token(raw: &str) -> Option<serde_json::Value> {
+    let decoded = decode_go_keyring_secret(raw)?;
+    let doc: serde_json::Value = serde_json::from_str(&decoded).ok()?;
+    if !doc.is_object() {
+        return None;
+    }
+    if is_unified_antigravity_token(&doc)
+        || (str_field(&doc, "refresh_token").is_some() && str_field(&doc, "client_id").is_some())
+    {
+        return Some(doc);
+    }
+    None
+}
+
 fn read_antigravity_token_file(home: &Path) -> Option<serde_json::Value> {
     let oauth_file = zeron_harness::acp::antigravity_oauth_token_file(home);
     if let Some(blob) = read_json(&oauth_file)
@@ -4163,7 +4336,9 @@ fn read_antigravity_token_file(home: &Path) -> Option<serde_json::Value> {
     {
         return Some(blob);
     }
-    read_json(&zeron_harness::acp::antigravity_token_file(home))
+    read_json(&zeron_harness::acp::antigravity_token_file(home)).filter(|doc| {
+        str_field(doc, "refresh_token").is_some() && str_field(doc, "client_id").is_some()
+    })
 }
 
 fn antigravity_oauth_token_from_slot(token: &serde_json::Value) -> Option<serde_json::Value> {
@@ -4220,13 +4395,15 @@ async fn detect_antigravity_login(home: &Path, keychain: bool) -> Option<Antigra
         "oauth-personal" => {
             zeron_harness::acp::antigravity_oauth_token_file(home).is_file()
                 || zeron_harness::acp::antigravity_token_file(home).is_file()
-                || (keychain && antigravity_keychain_item("antigravity-acp").await)
+                || (keychain
+                    && (antigravity_keychain_item(ANTIGRAVITY_KEYCHAIN_UNIFIED_ACCOUNT).await
+                        || antigravity_keychain_item(ANTIGRAVITY_KEYCHAIN_LEGACY_ACCOUNT).await))
         }
         "oauth-business" => {
             home.join("antigravity-acp")
                 .join("acp_business_token.json")
                 .is_file()
-                || (keychain && antigravity_keychain_item("antigravity-acp-business").await)
+                || (keychain && antigravity_keychain_item(ANTIGRAVITY_KEYCHAIN_BUSINESS_ACCOUNT).await)
         }
         _ => true,
     };
@@ -4238,13 +4415,69 @@ async fn detect_antigravity_login(home: &Path, keychain: bool) -> Option<Antigra
 
 #[cfg(target_os = "macos")]
 async fn antigravity_keychain_item(account: &str) -> bool {
-    keychain::has_account_item("gemini", account).await
+    keychain::has_account_item(ANTIGRAVITY_KEYCHAIN_SERVICE, account).await
 }
 
 #[cfg(not(target_os = "macos"))]
 async fn antigravity_keychain_item(_account: &str) -> bool {
     false
 }
+
+#[cfg(target_os = "macos")]
+pub(super) async fn read_antigravity_keychain_token() -> Option<serde_json::Value> {
+    for account in [
+        ANTIGRAVITY_KEYCHAIN_UNIFIED_ACCOUNT,
+        ANTIGRAVITY_KEYCHAIN_LEGACY_ACCOUNT,
+    ] {
+        if let Some(raw) = keychain::read_account_secret(ANTIGRAVITY_KEYCHAIN_SERVICE, account).await
+            && let Some(token) = parse_antigravity_keychain_token(&raw)
+        {
+            return Some(token);
+        }
+    }
+    None
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(super) async fn read_antigravity_keychain_token() -> Option<serde_json::Value> {
+    None
+}
+
+#[cfg(target_os = "macos")]
+pub(super) async fn write_antigravity_keychain_token(
+    oauth_doc: &serde_json::Value,
+) -> Result<(), EngineError> {
+    let encoded = encode_go_keyring_secret(&oauth_doc.to_string());
+    keychain::write_account_secret(
+        ANTIGRAVITY_KEYCHAIN_SERVICE,
+        ANTIGRAVITY_KEYCHAIN_UNIFIED_ACCOUNT,
+        &encoded,
+    )
+    .await
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(super) async fn write_antigravity_keychain_token(
+    _oauth_doc: &serde_json::Value,
+) -> Result<(), EngineError> {
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+async fn delete_antigravity_keychain_tokens() {
+    for account in [
+        ANTIGRAVITY_KEYCHAIN_UNIFIED_ACCOUNT,
+        ANTIGRAVITY_KEYCHAIN_LEGACY_ACCOUNT,
+    ] {
+        if let Err(err) = keychain::delete_account_item(ANTIGRAVITY_KEYCHAIN_SERVICE, account).await
+        {
+            tracing::warn!(account, error = %err, "Antigravity Keychain delete failed");
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+async fn delete_antigravity_keychain_tokens() {}
 
 fn provider_group(harness: HarnessId, store_key: Option<&str>) -> Option<String> {
     matches!(
@@ -5644,8 +5877,12 @@ mod tests {
     use super::*;
 
     #[cfg(target_os = "macos")]
+    static SECURITY_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn claude_login_falls_back_to_the_file_when_the_keychain_refuses() {
+        let _lock = SECURITY_TEST_LOCK.lock().await;
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let security = dir.path().join("security");
@@ -5700,6 +5937,172 @@ mod tests {
             !config.claude_creds_file().exists(),
             "no file the Keychain item would shadow"
         );
+
+        *keychain::SECURITY_OVERRIDE.lock().unwrap() = None;
+    }
+
+    #[test]
+    fn go_keyring_secret_decodes_base64_plain_and_hex_formats() {
+        let doc = serde_json::json!({
+            "token": {
+                "access_token": "ya29.abc",
+                "token_type": "Bearer",
+                "refresh_token": "1//refresh-xyz",
+                "expiry": "2099-01-01T00:00:00Z"
+            },
+            "auth_method": "consumer"
+        });
+        let raw_json = doc.to_string();
+        let encoded = encode_go_keyring_secret(&raw_json);
+        assert!(encoded.starts_with(GO_KEYRING_BASE64_PREFIX));
+        assert_eq!(parse_antigravity_keychain_token(&encoded), Some(doc.clone()));
+        assert_eq!(
+            parse_antigravity_keychain_token(&format!("{encoded}\n")),
+            Some(doc.clone())
+        );
+        assert_eq!(
+            parse_antigravity_keychain_token(&raw_json),
+            Some(doc.clone())
+        );
+        let hex_json: String = raw_json.bytes().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(
+            parse_antigravity_keychain_token(&hex_json),
+            Some(doc.clone())
+        );
+        let hex_b64: String = encoded.bytes().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(parse_antigravity_keychain_token(&hex_b64), Some(doc));
+        assert_eq!(parse_antigravity_keychain_token("{}"), None);
+        assert_eq!(parse_antigravity_keychain_token("not-json"), None);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn antigravity_unified_keychain_login_is_detected_read_synced_and_deleted() {
+        let _lock = SECURITY_TEST_LOCK.lock().await;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store_dir = dir.path().join("kc");
+        std::fs::create_dir_all(&store_dir).unwrap();
+        let security = dir.path().join("security");
+        std::fs::write(
+            &security,
+            format!(
+                r#"#!/usr/bin/env python3
+import os, shlex, sys
+
+store = {store:?}
+
+def path_for(s, a):
+    return os.path.join(store, f"{{s}}__{{a}}")
+
+def run(args):
+    if not args:
+        return 1
+    cmd = args[0]
+    s = a = w = None
+    want_w = False
+    i = 1
+    while i < len(args):
+        arg = args[i]
+        if arg == "-s" and i + 1 < len(args):
+            s = args[i + 1]; i += 2
+        elif arg == "-a" and i + 1 < len(args):
+            a = args[i + 1]; i += 2
+        elif arg == "-w":
+            if cmd == "add-generic-password" and i + 1 < len(args):
+                w = args[i + 1]; i += 2
+            else:
+                want_w = True; i += 1
+        else:
+            i += 1
+    if not s or not a:
+        return 1
+    p = path_for(s, a)
+    if cmd == "find-generic-password":
+        if not os.path.exists(p):
+            return 44
+        if want_w:
+            sys.stdout.write(open(p).read() + "\n")
+        return 0
+    if cmd == "add-generic-password":
+        open(p, "w").write(w or "")
+        return 0
+    if cmd == "delete-generic-password":
+        if not os.path.exists(p):
+            return 44
+        os.remove(p)
+        return 0
+    return 1
+
+if len(sys.argv) == 2 and sys.argv[1] == "-i":
+    code = 0
+    for line in sys.stdin:
+        line = line.strip()
+        if line:
+            code = run(shlex.split(line))
+            if code != 0:
+                sys.exit(code)
+    sys.exit(code)
+sys.exit(run(sys.argv[1:]))
+"#,
+                store = store_dir.to_string_lossy()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&security, std::fs::Permissions::from_mode(0o755)).unwrap();
+        *keychain::SECURITY_OVERRIDE.lock().unwrap() = Some(security);
+
+        let initial = serde_json::json!({
+            "token": {
+                "access_token": "ya29.kc-initial",
+                "token_type": "Bearer",
+                "refresh_token": "1//kc-refresh-1",
+                "expiry": "2099-01-01T00:00:00Z"
+            },
+            "auth_method": "consumer"
+        });
+        std::fs::write(
+            store_dir.join("gemini__antigravity"),
+            encode_go_keyring_secret(&initial.to_string()),
+        )
+        .unwrap();
+
+        let gemini_home = dir.path().join("gemini");
+        let mut config = AgentAccountsConfig::isolated(&dir.path().join("root"));
+        config.antigravity_home = Some(gemini_home.clone());
+        config.antigravity_keychain = true;
+        let accounts = AgentAccounts::new(config);
+
+        // 1. Login presence detects unified CLI Keychain item (`gemini` / `antigravity`).
+        let login = detect_antigravity_login(&gemini_home, true).await;
+        assert_eq!(
+            login,
+            Some(AntigravityLogin {
+                method: "oauth-personal".into()
+            })
+        );
+
+        // 2. Full credential detection reads the unified Keychain token when no file exists.
+        let detected = accounts.detect_antigravity_file().await.expect("keychain token");
+        assert_eq!(detected.credentials.as_ref(), Some(&initial));
+
+        // 3. Switching/writing syncs updated token to Keychain when Keychain item exists.
+        let switched = serde_json::json!({
+            "token": {
+                "access_token": "ya29.kc-switched",
+                "token_type": "Bearer",
+                "refresh_token": "1//kc-refresh-2",
+                "expiry": "2099-01-01T00:00:00Z"
+            },
+            "auth_method": "consumer"
+        });
+        accounts.write_antigravity_token(&switched).await.unwrap();
+        assert_eq!(read_antigravity_keychain_token().await, Some(switched));
+
+        // 4. Deleting live login removes both file and Keychain item.
+        delete_antigravity_keychain_tokens().await;
+        assert!(!antigravity_keychain_item(ANTIGRAVITY_KEYCHAIN_UNIFIED_ACCOUNT).await);
 
         *keychain::SECURITY_OVERRIDE.lock().unwrap() = None;
     }
