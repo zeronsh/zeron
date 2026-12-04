@@ -1585,11 +1585,11 @@ impl Chats {
         *self.harnesses.borrow_mut() = harnesses;
         self.models.borrow_mut().retain(|id, _| keep_ids.contains(id));
         let left = Rc::new(Cell::new(ids.len()));
-        let failed = Rc::new(RefCell::new(Vec::<String>::new()));
+        let failed = Rc::new(RefCell::new(Vec::<(String, u64)>::new()));
         if ids.is_empty() {
             self.catalog_state.set(CatalogState::Ready);
             if inconclusive_harnesses {
-                self.schedule_harness_retry(rpc, turn);
+                self.schedule_harness_retry(rpc, turn, 2);
             }
             self.publish_catalog();
             return;
@@ -1623,15 +1623,16 @@ impl Chats {
                     && !apply_local_models(&mut me.models.borrow_mut(), id.clone(), fetched, force)
                 {
                     eprintln!("zeron-zgx: chat: {id}'s models didn't list after retries");
-                    failed.borrow_mut().push(id);
+                    failed.borrow_mut().push((id, rev));
                 }
                 left.set(left.get() - 1);
                 if left.get() == 0 {
                     me.catalog_state.set(CatalogState::Ready);
                     let retry = std::mem::take(&mut *failed.borrow_mut());
                     if inconclusive_harnesses {
-                        me.schedule_harness_retry(rpc, turn);
-                    } else if !retry.is_empty() {
+                        me.schedule_harness_retry(rpc.clone(), turn, 2);
+                    }
+                    if !retry.is_empty() {
                         me.schedule_missing_retry(rpc, turn, retry);
                     }
                 }
@@ -1640,7 +1641,10 @@ impl Chats {
         }
     }
 
-    fn schedule_harness_retry(self: &Rc<Self>, rpc: Rpc, turn: u64) {
+    fn schedule_harness_retry(self: &Rc<Self>, rpc: Rpc, turn: u64, remaining: u8) {
+        if remaining == 0 {
+            return;
+        }
         let weak = Rc::downgrade(self);
         engine::get().spawn(async move {
             zgx::timer::sleep(std::time::Duration::from_secs(16)).await;
@@ -1648,12 +1652,116 @@ impl Chats {
             if me.catalog_turn.get() != turn || rpc.is_closed() {
                 return;
             }
-            let next = me.advance_catalog_turn();
-            me.load_catalog_on(rpc, next, false).await;
+            me.retry_inconclusive_harnesses(rpc, turn, remaining - 1).await;
         });
     }
 
-    fn schedule_missing_retry(self: &Rc<Self>, rpc: Rpc, turn: u64, mut failed: Vec<String>) {
+    async fn retry_inconclusive_harnesses(
+        self: &Rc<Self>,
+        rpc: Rpc,
+        turn: u64,
+        remaining: u8,
+    ) {
+        if self.catalog_turn.get() != turn || rpc.is_closed() {
+            return;
+        }
+        let mock = std::env::var("ZERON_ZGX_MOCK").is_ok_and(|v| v == "1");
+        let Some(list) = fetch_with_retry(
+            || {
+                let rpc = rpc.clone();
+                async move {
+                    rpc.call("ListHarnesses", json!({ "includeRegistry": true }))
+                        .await
+                }
+            },
+            || self.catalog_turn.get() == turn && !rpc.is_closed(),
+            |wait| zgx::timer::sleep(wait),
+            MODEL_RETRIES,
+        )
+        .await
+        else {
+            return;
+        };
+        if self.catalog_turn.get() != turn || rpc.is_closed() {
+            return;
+        }
+        let (harnesses, added_ids, still_inconclusive) = {
+            let previous_harnesses = self.harnesses.borrow();
+            let previous_models = self.models.borrow();
+            let (harnesses, probe_ids, inconclusive) = merge_harnesses_preserving_inconclusive(
+                &previous_harnesses,
+                &previous_models,
+                list.as_array().map(Vec::as_slice).unwrap_or_default(),
+                mock,
+            );
+            let added = inconclusive_retry_probe_ids(&previous_harnesses, &probe_ids);
+            (harnesses, added, inconclusive)
+        };
+        let keep_ids: Vec<String> = harnesses
+            .iter()
+            .filter_map(|h| h["id"].as_str().map(Into::into))
+            .collect();
+        crate::agents::remember_icons(&harnesses);
+        *self.harnesses.borrow_mut() = harnesses;
+        self.models.borrow_mut().retain(|id, _| keep_ids.contains(id));
+        if still_inconclusive && remaining > 0 {
+            self.schedule_harness_retry(rpc.clone(), turn, remaining);
+        }
+        if added_ids.is_empty() {
+            self.publish_catalog();
+            return;
+        }
+        let left = Rc::new(Cell::new(added_ids.len()));
+        let failed = Rc::new(RefCell::new(Vec::<(String, u64)>::new()));
+        for id in added_ids {
+            let rev = self.harness_revision(&id);
+            let (me, rpc, left, failed) =
+                (self.clone(), rpc.clone(), left.clone(), failed.clone());
+            engine::get().spawn(async move {
+                let fetched = fetch_models_with_retry(
+                    || {
+                        let (rpc, id) = (rpc.clone(), id.clone());
+                        async move {
+                            rpc.call("ListModels", json!({ "harness": id, "force": false }))
+                                .await
+                        }
+                    },
+                    || {
+                        me.catalog_turn.get() == turn
+                            && me.harness_revision(&id) == rev
+                            && !rpc.is_closed()
+                    },
+                    |wait| zgx::timer::sleep(wait),
+                    MODEL_RETRIES,
+                )
+                .await;
+                if me.catalog_turn.get() != turn || rpc.is_closed() {
+                    return;
+                }
+                if me.harness_revision(&id) == rev
+                    && !apply_local_models(&mut me.models.borrow_mut(), id.clone(), fetched, false)
+                {
+                    eprintln!("zeron-zgx: chat: {id}'s models didn't list after retries");
+                    failed.borrow_mut().push((id, rev));
+                }
+                left.set(left.get() - 1);
+                if left.get() == 0 {
+                    let retry = std::mem::take(&mut *failed.borrow_mut());
+                    if !retry.is_empty() {
+                        me.schedule_missing_retry(rpc, turn, retry);
+                    }
+                }
+                me.publish_catalog();
+            });
+        }
+    }
+
+    fn schedule_missing_retry(
+        self: &Rc<Self>,
+        rpc: Rpc,
+        turn: u64,
+        mut failed: Vec<(String, u64)>,
+    ) {
         let weak = Rc::downgrade(self);
         engine::get().spawn(async move {
             for &wait in &[
@@ -1666,17 +1774,23 @@ impl Chats {
                 if me.catalog_turn.get() != turn || rpc.is_closed() {
                     return;
                 }
-                let missing =
-                    pending_failed_harnesses(&failed, &me.harnesses.borrow(), &me.models.borrow());
+                let missing = pending_failed_harnesses(
+                    &failed,
+                    &me.harnesses.borrow(),
+                    &me.models.borrow(),
+                    &me.harness_revisions.borrow(),
+                );
                 if missing.is_empty() {
                     return;
                 }
                 let mut next_failed = Vec::new();
-                for id in missing {
+                for (id, rev) in missing {
                     if me.catalog_turn.get() != turn || rpc.is_closed() {
                         return;
                     }
-                    let rev = me.harness_revision(&id);
+                    if me.harness_revision(&id) != rev {
+                        continue;
+                    }
                     match rpc
                         .call("ListModels", json!({ "harness": id, "force": false }))
                         .await
@@ -1692,13 +1806,13 @@ impl Chats {
                             if me.apply_recovered_models(&id, rev, list) {
                                 me.publish_catalog();
                             } else if me.models.borrow().get(&id).is_none_or(Vec::is_empty) {
-                                next_failed.push(id);
+                                next_failed.push((id, rev));
                             }
                         }
                         Err(error) => {
                             eprintln!("zeron-zgx: chat: {id}'s models still didn't list: {error}");
                             if me.harness_revision(&id) == rev {
-                                next_failed.push(id);
+                                next_failed.push((id, rev));
                             }
                         }
                     }
@@ -2228,15 +2342,32 @@ fn apply_local_models(
 }
 
 fn pending_failed_harnesses(
-    failed: &[String],
+    failed: &[(String, u64)],
     listed: &[Json],
     models: &HashMap<String, Vec<Json>>,
-) -> Vec<String> {
+    revisions: &HashMap<String, u64>,
+) -> Vec<(String, u64)> {
     failed
         .iter()
-        .filter(|id| {
-            listed.iter().any(|h| h["id"].as_str() == Some(id.as_str()))
+        .filter(|(id, rev)| {
+            revisions.get(id.as_str()).copied().unwrap_or(0) == *rev
+                && listed.iter().any(|h| h["id"].as_str() == Some(id.as_str()))
                 && models.get(id.as_str()).is_none_or(Vec::is_empty)
+        })
+        .cloned()
+        .collect()
+}
+
+fn inconclusive_retry_probe_ids(
+    previous_harnesses: &[Json],
+    probe_ids: &[String],
+) -> Vec<String> {
+    probe_ids
+        .iter()
+        .filter(|id| {
+            !previous_harnesses
+                .iter()
+                .any(|h| h["id"].as_str() == Some(id.as_str()))
         })
         .cloned()
         .collect()
@@ -7451,9 +7582,34 @@ mod tests {
             json!({ "id": "opencode" }),
         ];
         models.insert("codex".into(), vec![json!({ "id": "gpt" })]);
+        let mut revisions = HashMap::new();
         assert_eq!(
-            pending_failed_harnesses(&["claude-code".into(), "codex".into()], &listed, &models),
-            vec!["claude-code".to_owned()]
+            pending_failed_harnesses(
+                &[("claude-code".into(), 0), ("codex".into(), 0)],
+                &listed,
+                &models,
+                &revisions,
+            ),
+            vec![("claude-code".to_owned(), 0)]
+        );
+        revisions.insert("claude-code".into(), 1);
+        assert!(
+            pending_failed_harnesses(
+                &[("claude-code".into(), 0)],
+                &listed,
+                &models,
+                &revisions,
+            )
+            .is_empty(),
+            "failed probe from an older account revision must be dropped even when models are empty"
+        );
+        assert_eq!(
+            inconclusive_retry_probe_ids(
+                &[json!({ "id": "claude-code" })],
+                &["claude-code".into(), "grok".into()],
+            ),
+            vec!["grok".to_owned()],
+            "inconclusive harness retry must only probe newly discovered harnesses"
         );
 
         let prev_harnesses = vec![

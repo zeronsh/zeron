@@ -1112,16 +1112,8 @@ impl AgentAccounts {
 
     async fn activate_claude(&self, slot: &Slot) -> Result<(), EngineError> {
         for attempt in 0..2 {
-            let (live, warning, source) = self.read_claude_credentials_with_source().await;
-            if let Some(warning) = warning {
-                return Err(EngineError::Other(warning));
-            }
-            let credentials = compose_claude_credentials(&slot.credentials, live.as_ref());
-            match self
-                .write_claude_credentials_for_source(&credentials, &source)
-                .await
-            {
-                Ok(()) => break,
+            match self.activate_claude_once(slot).await {
+                Ok(()) => return Ok(()),
                 Err(StoreWriteError::StoreChanged) if attempt == 0 => continue,
                 Err(StoreWriteError::StoreChanged) => {
                     return Err(EngineError::Other(
@@ -1133,18 +1125,31 @@ impl AgentAccounts {
                 Err(StoreWriteError::Failed(err)) => return Err(err),
             }
         }
+        Ok(())
+    }
+
+    async fn activate_claude_once(&self, slot: &Slot) -> Result<(), StoreWriteError> {
+        let (live, warning, source) = self.read_claude_credentials_with_source().await;
+        if let Some(warning) = warning {
+            return Err(StoreWriteError::Failed(EngineError::Other(warning)));
+        }
+        let credentials = compose_claude_credentials(&slot.credentials, live.as_ref());
+        self.write_claude_credentials_for_source(&credentials, &source)
+            .await?;
         let file = &self.inner.config.claude_config_file;
         let cfg = read_json(file);
         if cfg.is_none() && file.exists() {
-            return Err(EngineError::Other(
+            return Err(StoreWriteError::Failed(EngineError::Other(
                 "~/.claude.json exists but could not be parsed — not switching to avoid wiping \
                  it. Fix or remove the file and try again."
                     .into(),
-            ));
+            )));
         }
         let mut merged = cfg.unwrap_or_else(|| serde_json::json!({}));
         let map = merged.as_object_mut().ok_or_else(|| {
-            EngineError::Other("~/.claude.json is not a JSON object — not switching.".into())
+            StoreWriteError::Failed(EngineError::Other(
+                "~/.claude.json is not a JSON object — not switching.".into(),
+            ))
         })?;
         let (oauth_account, user_id) = match &slot.claude_config {
             Some(cc) => (cc.get("oauthAccount").cloned(), cc.get("userID").cloned()),
@@ -1170,6 +1175,7 @@ impl AgentAccounts {
             }
         }
         write_file_atomic(file, merged.to_string().as_bytes(), false)
+            .map_err(StoreWriteError::Failed)
     }
 
     fn activate_codex(&self, slot: &Slot) -> Result<(), EngineError> {
@@ -1219,6 +1225,30 @@ impl AgentAccounts {
             _ => None,
         };
         let store_key = slot.store_key.as_deref();
+        if slot.harness == HarnessId::ClaudeCode {
+            for attempt in 0..2 {
+                let live = self.live_account_key(slot.harness, store_key).await;
+                if live.is_some() && live.as_deref() != Some(slot.account_key.as_str()) {
+                    return Ok(());
+                }
+                match self.activate_claude_once(slot).await {
+                    Ok(()) => {
+                        *lock(&self.inner.claude_credentials) = None;
+                        return Ok(());
+                    }
+                    Err(StoreWriteError::StoreChanged) if attempt == 0 => continue,
+                    Err(StoreWriteError::StoreChanged) => {
+                        return Err(EngineError::Other(
+                            "Claude Code's credential store changed while switching — refresh and \
+                             try again."
+                                .into(),
+                        ));
+                    }
+                    Err(StoreWriteError::Failed(err)) => return Err(err),
+                }
+            }
+            return Ok(());
+        }
         let live = self.live_account_key(slot.harness, store_key).await;
         let usable = match slot.harness {
             HarnessId::Cursor => self.cursor_live_usable(),
@@ -1228,7 +1258,6 @@ impl AgentAccounts {
             return Ok(());
         }
         match slot.harness {
-            HarnessId::ClaudeCode => self.activate_claude(slot).await?,
             HarnessId::Codex => self.activate_codex(slot)?,
             HarnessId::Cursor => self.write_cursor_auth(&slot.credentials)?,
             HarnessId::Grok => self.write_grok_entry(store_key, &slot.credentials)?,
@@ -3753,9 +3782,35 @@ impl AgentAccounts {
                             return Err(StoreWriteError::StoreChanged);
                         }
                         match keychain::write_new_credentials(service, &json).await {
-                            Ok(()) => return Ok(()),
-                            Err(err) => {
-                                tracing::warn!(error = %err, "Keychain write failed; using Claude Code's credentials file");
+                            keychain::WriteNewResult::Created => return Ok(()),
+                            keychain::WriteNewResult::AlreadyExists => {
+                                return Err(StoreWriteError::StoreChanged);
+                            }
+                            keychain::WriteNewResult::Failed(err) => {
+                                match keychain::lookup_target(service).await {
+                                    keychain::TargetLookup::Absent => {
+                                        tracing::warn!(error = %err, "Keychain write failed; using Claude Code's credentials file");
+                                    }
+                                    keychain::TargetLookup::Present(_) => {
+                                        return Err(StoreWriteError::StoreChanged);
+                                    }
+                                    keychain::TargetLookup::Ambiguous => {
+                                        return Err(StoreWriteError::Failed(EngineError::Other(
+                                            "macOS Keychain holds a Claude Code login under an \
+                                             unrecognized account or keychain, so it can't be \
+                                             switched safely here. Run `claude` in a terminal and \
+                                             sign in with /login, then refresh."
+                                                .into(),
+                                        )));
+                                    }
+                                    keychain::TargetLookup::Unknown => {
+                                        return Err(StoreWriteError::Failed(EngineError::Other(
+                                            "macOS Keychain didn't answer for the Claude Code \
+                                             login — refresh and try again."
+                                                .into(),
+                                        )));
+                                    }
+                                }
                             }
                         }
                     }
@@ -4356,6 +4411,13 @@ mod keychain {
     }
 
     const ITEM_NOT_FOUND: i32 = 44;
+    const DUPLICATE_ITEM: i32 = 45;
+
+    pub(super) enum WriteNewResult {
+        Created,
+        AlreadyExists,
+        Failed(String),
+    }
 
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub(super) enum TargetLookup {
@@ -4542,14 +4604,10 @@ mod keychain {
         }
     }
 
-    pub(super) async fn write_new_credentials(
-        service: &str,
-        json: &str,
-    ) -> Result<(), EngineError> {
+    pub(super) async fn write_new_credentials(service: &str, json: &str) -> WriteNewResult {
         let who = account();
-        let (ok, _, stderr) = exec(&[
+        let (code, _, stderr) = exec_code(&[
             "add-generic-password",
-            "-U",
             "-a",
             &who,
             "-s",
@@ -4558,17 +4616,17 @@ mod keychain {
             json,
         ])
         .await;
-        if ok {
-            Ok(())
-        } else {
-            Err(EngineError::Other(format!(
+        match code {
+            Some(0) => WriteNewResult::Created,
+            Some(DUPLICATE_ITEM) => WriteNewResult::AlreadyExists,
+            _ => WriteNewResult::Failed(format!(
                 "Keychain write failed: {}",
                 if stderr.trim().is_empty() {
                     "unknown error"
                 } else {
                     stderr.trim()
                 }
-            )))
+            )),
         }
     }
 }
@@ -6508,6 +6566,65 @@ mod tests {
                 .is_some_and(|m| m.contains("denied access")),
             "{denied_warning:?}"
         );
+
+        let log = dir.path().join("create-calls.log");
+        let create_mode = dir.path().join("create-mode");
+        let create_security = dir.path().join("create-security");
+        std::fs::write(&create_mode, "duplicate").unwrap();
+        std::fs::write(
+            &create_security,
+            format!(
+                "#!/bin/sh\n\
+                 printf '%s\\n' \"$*\" >> '{}'\n\
+                 MODE=$(cat '{}')\n\
+                 CMD=\"$1\"; shift\n\
+                 if [ \"$CMD\" = add-generic-password ]; then\n\
+                   for arg in \"$@\"; do [ \"$arg\" = \"-U\" ] && exit 99; done\n\
+                   if [ \"$MODE\" = \"duplicate\" ]; then exit 45; fi\n\
+                   if [ \"$MODE\" = \"raced-fail\" ]; then printf 'present' > '{}'; exit 1; fi\n\
+                   exit 1\n\
+                 fi\n\
+                 if [ \"$CMD\" = find-generic-password ]; then\n\
+                   if [ \"$MODE\" = \"present\" ]; then\n\
+                     printf 'keychain: \"%s\"\\n    \"acct\"<blob>=\"other-user\"\\n' '{}'\n\
+                     exit 0\n\
+                   fi\n\
+                   exit 44\n\
+                 fi\n\
+                 exit 1\n",
+                log.display(),
+                create_mode.display(),
+                create_mode.display(),
+                kc_new.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&create_security, std::fs::Permissions::from_mode(0o755)).unwrap();
+        *keychain::SECURITY_OVERRIDE.lock().unwrap() = Some(create_security);
+
+        let mut cfg = AgentAccountsConfig::isolated(&dir.path().join("kc-create-root"));
+        cfg.claude_keychain_service = Some("Claude Code-credentials-test".into());
+        let accounts = AgentAccounts::new(cfg.clone());
+        let creds = serde_json::json!({ "claudeAiOauth": { "accessToken": "at-new", "refreshToken": "rt-new" } });
+        assert!(matches!(
+            accounts
+                .write_claude_credentials_for_source(&creds, &CredentialSource::Missing)
+                .await,
+            Err(StoreWriteError::StoreChanged)
+        ));
+        assert!(!cfg.claude_creds_file().exists());
+
+        std::fs::write(&create_mode, "raced-fail").unwrap();
+        assert!(matches!(
+            accounts
+                .write_claude_credentials_for_source(&creds, &CredentialSource::Missing)
+                .await,
+            Err(StoreWriteError::StoreChanged)
+        ));
+        assert!(!cfg.claude_creds_file().exists());
+
+        let logged = std::fs::read_to_string(&log).unwrap();
+        assert!(!logged.contains(" -U "), "create-only write must omit -U: {logged}");
 
         *keychain::SECURITY_OVERRIDE.lock().unwrap() = None;
     }
@@ -8660,6 +8777,57 @@ mod snapshot_watch_tests {
         assert_eq!(
             final_creds["mcpOAuth"]["srv"]["token"].as_str(),
             Some("merged-on-retry")
+        );
+
+        let adopt_dir = tempfile::tempdir().unwrap();
+        let adopt_cfg = AgentAccountsConfig::isolated(adopt_dir.path());
+        let adopt_accounts = AgentAccounts::new(adopt_cfg.clone());
+        let adopt_creds_path = adopt_cfg.claude_creds_file();
+        let adopt_cfg_path = adopt_cfg.claude_config_file.clone();
+        let race_creds = serde_json::json!({
+            "claudeAiOauth": { "accountUuid": "u-b", "accessToken": "at-b-live", "refreshToken": "rt-b-live" }
+        })
+        .to_string();
+        let race_cfg = serde_json::json!({
+            "oauthAccount": { "accountUuid": "u-b", "emailAddress": "b@example.com" }
+        })
+        .to_string();
+        *lock(&BEFORE_CREATE_NEW_COMMIT) = Some(Box::new(move || {
+            std::fs::write(&adopt_creds_path, race_creds).unwrap();
+            std::fs::write(&adopt_cfg_path, race_cfg).unwrap();
+        }));
+        let slot_a = Slot {
+            id: slot_id_for(HarnessId::ClaudeCode, "u-a"),
+            harness: HarnessId::ClaudeCode,
+            account_key: "u-a".into(),
+            profile: SlotProfile {
+                email: "a@example.com".into(),
+                display_name: None,
+                organization: None,
+                plan: None,
+                auth_kind: AgentAuthKind::Oauth,
+            },
+            credentials: serde_json::json!({
+                "claudeAiOauth": { "accountUuid": "u-a", "accessToken": "at-a", "refreshToken": "rt-a" }
+            }),
+            claude_config: Some(serde_json::json!({
+                "oauthAccount": { "accountUuid": "u-a", "emailAddress": "a@example.com" }
+            })),
+            saved_at: now_ms(),
+            created_at: None,
+            store_key: None,
+        };
+        adopt_accounts.adopt_if_live(&slot_a).await.unwrap();
+        *lock(&BEFORE_CREATE_NEW_COMMIT) = None;
+        let kept_creds = read_json(&adopt_cfg.claude_creds_file()).unwrap();
+        assert_eq!(
+            kept_creds["claudeAiOauth"]["accessToken"].as_str(),
+            Some("at-b-live")
+        );
+        let kept_cfg = read_json(&adopt_cfg.claude_config_file).unwrap();
+        assert_eq!(
+            kept_cfg["oauthAccount"]["accountUuid"].as_str(),
+            Some("u-b")
         );
     }
 }
