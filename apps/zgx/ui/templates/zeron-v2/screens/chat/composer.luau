@@ -14,6 +14,7 @@ local sessions = require("@account/sessions")
 local cloud = require("@account/cloud")
 local LinkNotice = require("@app/screens/chat/link_notice")
 local CloudTray = require("@app/screens/chat/cloud_tray")
+local IdleCompact = require("@app/screens/chat/idle_compact")
 local Held = require("@app/screens/chat/held")
 local CloudMachine = require("@app/screens/chat/cloud_machine")
 local Where = require("@app/screens/chat/where")
@@ -524,6 +525,16 @@ local function Composer(): Node
 			return CloudMachine.sending_last(store.messages)
 		end,
 	}
+	local idle = IdleCompact.bind {
+		session = open,
+		text = shared.text,
+		send = function(id: string)
+			store.send({ session = id, text = "/compact" } :: any):after(function() end, function()
+				own_notice:set { tone = "danger", key = "chat.composer.didnt_send", dismissable = true }
+			end)
+		end,
+	}
+	local alerts = idle.merged(machine.alerts)
 	local outbox = ui.computed(function(): { any }?
 		local s = open()
 		return s and s.waiting
@@ -1281,9 +1292,9 @@ local function Composer(): Node
 				own_notice:set(nil)
 			end,
 			on_notice_action = machine.wake,
-			alerts = machine.alerts,
-			on_alert_action = machine.on_alert,
-			on_dismiss_alert = machine.dismiss,
+			alerts = alerts,
+			on_alert_action = idle.on_alert(machine.on_alert),
+			on_dismiss_alert = idle.on_dismiss(machine.dismiss),
 			disabled = function(): boolean
 				local s = store.session:get()
 				local id = session_id:get()

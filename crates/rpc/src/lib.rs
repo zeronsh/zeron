@@ -45,6 +45,8 @@ pub mod methods {
     pub const ADD_OWN_AGENT: &str = "AddOwnAgent";
     pub const GET_TITLE_SETTINGS: &str = "GetTitleSettings";
     pub const SET_TITLE_SETTINGS: &str = "SetTitleSettings";
+    pub const GET_IDLE_COMPACT_SETTINGS: &str = "GetIdleCompactSettings";
+    pub const SET_IDLE_COMPACT_SETTINGS: &str = "SetIdleCompactSettings";
     pub const GET_COMMIT_CREDIT: &str = "GetCommitCredit";
     pub const SET_COMMIT_CREDIT: &str = "SetCommitCredit";
     pub const GET_NATIVE_SUBAGENTS: &str = "GetNativeSubagents";

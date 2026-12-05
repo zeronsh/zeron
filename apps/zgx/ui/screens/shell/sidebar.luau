@@ -19,6 +19,7 @@ local control = require("@ds/control")
 local locale = require("@ds/locale")
 local ds_session_row = require("@ds/session_row")
 local activity = require("@app/screens/shell/activity")
+local IdleCompact = require("@app/screens/chat/idle_compact")
 
 export type Props = {
 	collapsed: State<boolean>,
@@ -1109,6 +1110,28 @@ local function menu_of(wanted: { string }): { any }?
 	local one = if #ids == 1 then chats[1] else nil
 	local side = one ~= nil and is_side(one.id)
 	local pinned = all_in(ids, shared.places:peek().pinned)
+	local compact_idle: any = false
+	if one ~= nil and one.harness == "claude-code" and not side then
+		local c = one
+		IdleCompact.load_setting()
+		compact_idle = {
+			label = locale.s("shell.sidebar.menu.compact_idle"),
+			icon = "clock-circle",
+			checked = function(): boolean
+				return IdleCompact.compacts(c)
+			end,
+			on_select = function()
+				IdleCompact.toggle(c):after(function() end, function(err: any)
+					local outdated = type(err) == "table" and err.message == "outdated"
+					ds.toast.show {
+						title = locale.s("shell.sidebar.menu.compact_idle_failed"),
+						body = if outdated then locale.s("settings.engine.outdated") else nil,
+						tone = "danger",
+					}
+				end)
+			end,
+		}
+	end
 	local all: { any } = {
 		one ~= nil and {
 			label = locale.s("common.rename"),
@@ -1138,6 +1161,7 @@ local function menu_of(wanted: { string }): { any }?
 		not side and activity.on:peek() and sleep_entry(chats),
 		stop_waiting_entry(chats),
 		stop_delegated_entry(chats),
+		compact_idle,
 		{ separator = true },
 		{
 			label = locale.s("common.archive"),

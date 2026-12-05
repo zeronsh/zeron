@@ -139,6 +139,19 @@ fn render_one(entry: &SessionMessageEntry, options: RenderOptions) -> RenderedMe
             }
             MessagePart::Error { message, .. } => errors.push(message.clone()),
             MessagePart::Fork { .. } | MessagePart::Switch { .. } => {}
+            MessagePart::Compaction {
+                pre_tokens,
+                post_tokens,
+                ..
+            } => {
+                if options.include_tools {
+                    tools.push(match (pre_tokens, post_tokens) {
+                        (Some(pre), Some(post)) => format!("compacted: {pre} → {post} tokens"),
+                        (_, Some(post)) => format!("compacted: → {post} tokens"),
+                        _ => "compacting".to_owned(),
+                    });
+                }
+            }
         }
     }
     RenderedMessage {

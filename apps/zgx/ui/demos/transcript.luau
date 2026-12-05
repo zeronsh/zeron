@@ -81,11 +81,24 @@ local function with_delegation(list: { Message }): { Message }
 	} :: any)
 	return list
 end
+local function with_compaction(list: { Message }): { Message }
+	table.insert(list, {
+		id = "compacted",
+		role = "compaction",
+		text = "",
+		pre = 240000,
+		post = 18000,
+		summary = "We were porting **the deck** to the new layout.\n\nNext: its tests.",
+	} :: any)
+	table.insert(list, { id = "compacted-u", role = "user", text = "Carry on with the tests." })
+	table.insert(list, { id = "compacting", role = "compaction", text = "", pre = 180000, live = true } :: any)
+	return list
+end
 local CHILDREN: { [string]: any } = {
 	["demo-audit"] = { title = "Audit the parser", mark = "openai", detail = "Codex · Build box" },
 	["demo-notes"] = { title = "Draft the release notes", mark = "cursor", status = "working", detail = "Cursor" },
 }
-local messages = ui.state("transcript_messages_v6", with_delegation(with_tools(with_pictures(samples.conversation(TURNS)))) :: { Message })
+local messages = ui.state("transcript_messages_v6", with_compaction(with_delegation(with_tools(with_pictures(samples.conversation(TURNS))))) :: { Message })
 
 local ToolDetail = require("@ds/tool_detail")
 ToolDetail.fetch = function(blob_ref: string): any

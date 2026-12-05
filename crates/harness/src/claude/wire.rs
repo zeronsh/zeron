@@ -12,6 +12,7 @@ pub(crate) enum Frame {
     ControlRequest(ControlRequestFrame),
     ControlResponse(ControlResponseFrame),
     CommandLifecycle(CommandLifecycleFrame),
+    ConversationReset,
     Other,
 }
 
@@ -136,6 +137,8 @@ pub(crate) struct MessageFrame {
     pub error: Option<String>,
     #[serde(default, rename = "isMeta", alias = "is_meta")]
     pub is_meta: bool,
+    #[serde(default, rename = "isSynthetic", alias = "is_synthetic")]
+    pub is_synthetic: bool,
     #[serde(default, rename = "toolUseResult", alias = "tool_use_result")]
     pub tool_use_result: Option<Value>,
 }
@@ -355,6 +358,7 @@ fn typed_frame(value: Value) -> Result<Frame, serde_json::Error> {
         "control_request" => Frame::ControlRequest(serde_json::from_value(value)?),
         "control_response" => Frame::ControlResponse(serde_json::from_value(value)?),
         "command_lifecycle" => Frame::CommandLifecycle(serde_json::from_value(value)?),
+        "conversation_reset" => Frame::ConversationReset,
         _ => Frame::Other,
     };
     Ok(frame)

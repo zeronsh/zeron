@@ -102,6 +102,7 @@ local engine: { [string]: any } = {
 	GetCodeMode = { supported = { "codex", "muse" }, enabled = {} },
 	GetZeronMcpOnly = { supported = { "claude-code", "codex", "pi" }, on = {} },
 	GetBackgroundSettings = { keepRunningAfterQuit = true },
+	GetIdleCompactSettings = { compactIdleChats = true },
 }
 local banners = { desktop = true, background_only = true, agent_updates = true }
 
@@ -283,7 +284,7 @@ local answers: { [string]: (arg: any) -> any } = {
 				local w = table.clone(engine[get])
 				w.settings = arg.params
 				engine[get] = w
-			elseif m == "SetTitleSettings" or m == "SetBackgroundSettings" then
+			elseif m == "SetTitleSettings" or m == "SetBackgroundSettings" or m == "SetIdleCompactSettings" then
 				engine[get] = arg.params
 			elseif m == "SetZeronMcpOnly" then
 				local cur = engine[get]
